@@ -8,6 +8,8 @@
  *       A server on 127.0.0.1:PORT (0: any) with options.quic - tests/native/quic_peer.h's configuration: hq-interop,
  *       the test credential, the library's random source - on WORKERS workers over IO ("epoll" or "uring": a server
  *       asking for io_uring that does not get it says so and exits 1), every request answered 200 with ANSWER octets.
+ *       (M4 step 10) With QUICBENCH_TLS=1 it serves HTTPS on the same port over TCP as well (TLS 1.3, the same
+ *       credential, ALPN "h2" then "http/1.1"): HTTP/2 over TLS and HTTP/3 from one process, for benchmarks/flagship.sh.
  *       Prints "quicbench: listening on port N" once it serves, then serves until SIGINT or SIGTERM, then destroys the
  *       server (a graceful stop) and exits 0.
  *   quicbench load PORT THREADS CONNECTIONS STREAMS SECONDS
@@ -24,6 +26,9 @@
  *       control stream (an empty SETTINGS) once connected, and each request is a HEADERS frame of QPACK's static table
  *       - GET / - with the stream's FIN (quic_peer.h's qp_h3_head); the answer's octets counted are its frames'. What
  *       the server's HTTP/3 engine adds to a request is then the difference against the same load over hq-interop.
+ *       With QUICBENCH_GRO=1 (M4 step 10) the load's sockets take UDP_GRO: the server's GSO trains arrive whole, one
+ *       buffer and one wake-up each, and the load cuts them into datagrams (gro_mode's comment says why the server's
+ *       measured cost depends on it).
  *
  * Exit status: 0; 1 on a failure (printed: a connection that could not start or ended, a request reset); 2 on a usage
  * error. Linux only (epoll, UDP on loopback); built by benchmarks/quic.sh against a tree's libhttpasm.so.
@@ -37,14 +42,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netinet/udp.h>
 #include <sys/epoll.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 
 #include "quic_peer.h"
 
 /* The handler's answer: ANSWER octets of a repeated pattern (the octets do not matter; their count does). */
 static uint8_t *answer;
 static size_t answer_length;
+
+/* (M4 step 10) QUICBENCH_TLS=1: the server also serves HTTPS on the same port over TCP - TLS 1.3 under quic_peer.h's
+ * credential (its Ed25519 key and certificate), ALPN offering "h2" then "http/1.1" - so one process answers HTTP/2 over
+ * TLS and HTTP/3 alike, and benchmarks/flagship.sh compares their CPU per octet on the same server (h2load drives the
+ * HTTP/2 side). The configuration and its certificate room live as long as the server. */
+static httpasm_tls13_server_config tls_tcp;
+static uint8_t tls_tcp_certificate[400];
+static const uint8_t tls_tcp_alpn[] = { 2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
 
 /* handler: every request answered 200 with the answer, at once, on the worker's thread.
  *   context  unused; exchange  the request. */
@@ -102,6 +117,23 @@ static int serve(char **argv)
     o.port = (uint16_t)port;
     o.flags = HTTPASM_SERVER_IPV4 | (uring ? HTTPASM_SERVER_URING : 0);
     o.quic = qp_server_config();
+    const char *tls = getenv("QUICBENCH_TLS");
+    if (tls != NULL && strcmp(tls, "1") == 0) {
+        /* the TCP side's TLS: the same credential qp_setup loaded for QUIC (qp_key, qp_cert_der), without QUIC's flag */
+        const uint8_t *chain[1] = { qp_cert_der };
+        size_t lengths[1] = { sizeof qp_cert_der };
+        tls_tcp.key = &qp_key;
+        tls_tcp.random = httpasm_tls_random;
+        tls_tcp.time = httpasm_tls_time;
+        tls_tcp.alpn = tls_tcp_alpn;
+        tls_tcp.alpn_length = sizeof tls_tcp_alpn;
+        if (httpasm_tls13_server_config_init(&tls_tcp, chain, lengths, 1, tls_tcp_certificate,
+                                             sizeof tls_tcp_certificate) != 0) {
+            fprintf(stderr, "quicbench: the library refused the TLS configuration\n");
+            return 1;
+        }
+        o.tls = &tls_tcp;
+    }
     int error = 0;
     httpasm_server *server = httpasm_server_create(&o, &error);
     if (server == NULL) {
@@ -164,6 +196,40 @@ static const char request_line[] = "GET /\r\n";
  * HEADERS frame, made once by load() before any thread starts and read by all (the library reads written octets until
  * they are acknowledged: a buffer no one changes is safe to share). */
 static int h3_mode;
+
+/* (M4 step 10) QUICBENCH_GRO=1: the load's sockets take UDP_GRO, so a train of the server's datagrams (its GSO burst)
+ * arrives as one buffer and one wake-up, the segment size in a cmsg, cut here into its datagrams - a receiver as
+ * frugal as h2load's TCP is. Without it the kernel cuts every train datagram by datagram on its way in, and on loopback
+ * that work runs in the sender's context: it lands in the server's system time, which flagship.sh measures. */
+static int gro_mode;
+
+/* load_receive: the next message on a load socket into buffer (room octets) - with QUICBENCH_GRO, by recvmsg with
+ * UDP_GRO's cmsg read. Returns the octets (<= 0: nothing more, or an error) and, in *segment, the size of each datagram
+ * the buffer holds (the last may be shorter; the whole buffer when the kernel joined none).
+ *   fd  the socket;  buffer, room  where the message goes;  segment  receives the datagrams' size. */
+static ssize_t load_receive(int fd, uint8_t *buffer, size_t room, size_t *segment)
+{
+    if (!gro_mode) {
+        ssize_t got = recv(fd, buffer, room, 0);
+        *segment = got > 0 ? (size_t)got : 0;
+        return got;
+    }
+    union { struct cmsghdr align; char room[CMSG_SPACE(sizeof(int))]; } control;
+    struct iovec v = { .iov_base = buffer, .iov_len = room };
+    struct msghdr m = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = control.room,
+                        .msg_controllen = sizeof control.room };
+    ssize_t got = recvmsg(fd, &m, 0);
+    *segment = got > 0 ? (size_t)got : 0;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); got > 0 && c != NULL; c = CMSG_NXTHDR(&m, c)) {
+        if (c->cmsg_level == SOL_UDP && c->cmsg_type == UDP_GRO && c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            int size;
+            memcpy(&size, CMSG_DATA(c), sizeof size);
+            if (size > 0)
+                *segment = (size_t)size;
+        }
+    }
+    return got;
+}
 static uint8_t h3_request[256];
 static size_t h3_request_length;
 
@@ -275,6 +341,13 @@ static void *load_main(void *arg)
         }
         int big = 4 << 20;
         (void)setsockopt(k->fd, SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
+        if (gro_mode) {
+            int one = 1;
+            if (setsockopt(k->fd, SOL_UDP, UDP_GRO, &one, sizeof one) != 0) {
+                failed = 1;                     /* a GRO run that silently ran without it would mislead */
+                break;
+            }
+        }
         uint32_t loopback = htonl(INADDR_LOOPBACK);
         memset(&k->path, 0, sizeof k->path);
         k->path.local.family = k->path.remote.family = AF_INET;
@@ -337,15 +410,21 @@ static void *load_main(void *arg)
         int n = epoll_wait(ep, ready, 64, wait_ms);
         for (int r = 0; r < n && t->failure[0] == '\0'; r++) {
             load_conn *k = ready[r].data.ptr;
-            for (;;) {
-                ssize_t got = recv(k->fd, in, sizeof in, 0);
+            for (int ended = 0; !ended;) {
+                size_t segment;
+                ssize_t got = load_receive(k->fd, in, sizeof in, &segment);
                 if (got <= 0)
                     break;
-                int64_t count = httpasm_quic_receive(k->c, in, (size_t)got, &k->path, 0, qp_now(), events, 64);
-                if (count < 0 || load_events(t, k, events, count, counting) != 0) {
-                    if (t->failure[0] == '\0')
-                        snprintf(t->failure, sizeof t->failure, "a connection ended");
-                    break;
+                /* each datagram of the message (one without QUICBENCH_GRO), in order */
+                for (size_t at = 0; at < (size_t)got; at += segment) {
+                    size_t length = (size_t)got - at < segment ? (size_t)got - at : segment;
+                    int64_t count = httpasm_quic_receive(k->c, in + at, length, &k->path, 0, qp_now(), events, 64);
+                    if (count < 0 || load_events(t, k, events, count, counting) != 0) {
+                        if (t->failure[0] == '\0')
+                            snprintf(t->failure, sizeof t->failure, "a connection ended");
+                        ended = 1;
+                        break;
+                    }
                 }
                 k->dirty = 1;
             }
@@ -407,7 +486,9 @@ static int load(char **argv)
         return 1;
     const char *spin = getenv("QUICBENCH_SPIN");
     const char *h3 = getenv("QUICBENCH_H3");
+    const char *gro = getenv("QUICBENCH_GRO");
     h3_mode = h3 != NULL && strcmp(h3, "1") == 0;
+    gro_mode = gro != NULL && strcmp(gro, "1") == 0;
     if (h3_mode)
         h3_request_length = qp_h3_head(h3_request, "/", 0);   /* (before any thread: they share it, read-only) */
     for (long i = 0; i < threads; i++) {

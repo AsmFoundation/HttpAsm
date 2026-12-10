@@ -845,7 +845,9 @@ enum { CONN_SPACES = 4160, SPACE_SIZE = 104, SPACE_SENT = 72, SPACE_HEAD = 80, S
        CONN_OBS_ACKED = 8928, CONN_OBS_CWND = 8936, CONN_OBS_TOLD = 8944, CONN_CR_PHASE = 8952, CONN_CR_FLAGS = 8953,
        CR_NONE = 0, CR_RECON = 1, CR_UNVALIDATED = 2, CR_RETREAT = 4, CR_FLAGS_ALL = 0x07,
        SAVED_CWND = 400 * MIN_DATAGRAM, SAVED_RTT = 1500 };
-_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8960, "conn.inc's layout moved: update recovery_rules' offsets");
+/* (M4 step 10 grew the connection at its end - the send call's header protection list after .sframe_mask - so every
+ * offset above stands) */
+_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8976, "conn.inc's layout moved: update recovery_rules' offsets");
 
 /* recovery_rules: (5a) recovery's counts against the records they count, after a call returned: the bytes in flight
  * exactly the octets of the in-flight records not released - (5b) of those sent under the current path generation: a move

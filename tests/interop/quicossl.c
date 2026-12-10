@@ -367,7 +367,8 @@ enum { HELD_MAX = 8192 };                   /* (5d) our datagrams the delay hold
 /* (5d) Careful Resume's phase, white-box: conn.inc's .cr_phase (0 none, 1 Reconnaissance, 2 Unvalidated, 3 Validating,
  * 4 Safe Retreat) - the build stops here when the connection's layout moves. */
 enum { CONN_CR_PHASE = 8952, CONN_OBS_CWND = 8936, CONN_OBS_TOLD = 8944 };
-_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8960, "conn.inc's layout moved: update CONN_CR_PHASE");
+/* (M4 step 10 grew the connection at its end: the offsets above stand) */
+_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8976, "conn.inc's layout moved: update CONN_CR_PHASE");
 static int cr_phase(const httpasm_quic_connection *c)
 {
     return ((const uint8_t *)c)[CONN_CR_PHASE];

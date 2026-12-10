@@ -68,7 +68,9 @@
 ; exceed it.
 ;
 ; The pacer (7.7): a bucket of tokens - octets - filled at 1.25 windows per smoothed RTT (kInitialRtt
-; before a sample; (5d) 1.0 while a Careful Resume jump is unvalidated: qc_gain), up to the initial window (7.7-2#2: bursts no larger), filled lazily as each send
+; before a sample; (5d) 1.0 while a Careful Resume jump is unvalidated: qc_gain), up to the initial window (7.7-2#2: bursts no larger)
+; - or, (M4 step 10, the owner's pick of 2026-12-09) on a path whose smoothed RTT is under 1 ms, up to 1 ms of the
+; rate, a GSO train at most (qc_bucket: 7.7-2#3's MAY, the measured RTT the path's knowledge) -, filled lazily as each send
 ; asks. A datagram in flight takes its octets; ACK-only datagrams none. One held back names the time
 ; the bucket holds the datagram, or 1 ms of the rate if that is more (the quantum - at most the
 ; bucket: a fast connection wakes about a thousand times a second, not once a packet; to be measured
@@ -149,7 +151,8 @@ ha_quic_cc_mds:
 
 ; -----------------------------------------------------------------------------
 ; qc_initial - kInitialWindow for the active path's datagram size (RFC 9002 7.2-1): ten datagrams, held
-; to the larger of 14,720 octets and two datagrams. Also the pacer's bucket (7.7-2#2). qc_initial_of:
+; to the larger of 14,720 octets and two datagrams. Also the pacer's bucket (7.7-2#2) - on a path of 1 ms or
+; more, and the least it is anywhere (qc_bucket). qc_initial_of:
 ; the same for a datagram size given in eax (a path that is not active yet). (5d) ha_quic_cc_initial:
 ; qc_initial, for quic_resume.asm (RFC 9959's IW).
 ;   In: rbx the connection (qc_initial_of: eax the datagram's size). Out: rax the octets. Clobbers rcx,
@@ -1040,11 +1043,51 @@ qc_gain:
     ret
 
 ; -----------------------------------------------------------------------------
+; qc_bucket - (M4 step 10) the pacer's bucket: the initial window (RFC 9002 7.7-2#2: bursts no larger) - but on a
+; path whose smoothed RTT is under QC_BURST_RTT, 1 ms of the pacing rate when that is more, a GSO train at most
+; (QC_BURST_MAX): 7.7-2#3's MAY ("A sender with knowledge that the network path to the receiver can absorb larger
+; bursts MAY use a higher limit"), the measured RTT standing for that knowledge. The owner's pick of 2026-12-09, of four
+; measured options (DESIGN.md's decision log): on loopback the burst of 10 datagrams made every GSO train 10 datagrams,
+; and the kernel's cost a train made HTTP/3 cost 1.636 ns an octet of server CPU against 0.861 with this rule (paired
+; A/B, 3,486 MB/s against 1,625); the simulator's grid (QuicNetGrid's burst set) found such bursts harmless at 0.2 ms
+; and 2 ms, but at 20 ms over a 1 Gbit/s link with a 16-datagram queue they took one flow's goodput from 891 Mbit/s to
+; 231 - so they go only where the path is local (the host, the rack, a LAN). 1 ms of the rate is Linux TCP's own burst
+; size (tcp_tso_autosize's pacing shift of 10); a connection's first round trips use kInitialRtt (333 ms: no sample yet),
+; so its first bursts are the initial window whatever the path.
+;   In: rbx the connection, r9 the RTT qc_srtt answers (1 .. QC_RTT_MAX). Out: rax the bucket's size in octets.
+;   Clobbers rcx, rdx.
+; -----------------------------------------------------------------------------
+QC_BURST_RTT        equ 1000                    ; the smoothed RTT under which bursts pass the initial window, us
+QC_BURST_MAX        equ 65535                   ; a burst's octets at most there: a GSO train (UDP's 64 KB datagram)
+align 16
+qc_bucket:
+    call    qc_initial                      ; rax: the initial window (rcx, rdx)
+    cmp     r9, QC_BURST_RTT
+    jae     .done                           ; 1 ms or more: the initial window alone
+    push    rax
+    call    qc_gain                         ; edx: g quarters of the window an RTT
+    imul    ecx, edx, QC_PACE_QUANTUM / 4   ; 1 ms x g / 4 windows an RTT = 250 g windows / RTT
+    mov     rax, [rbx + ha_quic_conn.cwnd]
+    mul     rcx                             ; (the window below 2^48 and 250 g below 2^11: under 2^59)
+    div     r9                              ; 1 ms of the rate, octets (the RTT at least 1)
+    mov     ecx, QC_BURST_MAX
+    cmp     rax, rcx
+    cmova   rax, rcx                        ; a GSO train at most
+    pop     rcx
+    cmp     rax, rcx
+    cmovb   rax, rcx                        ; never below the initial window
+.done:
+    ret
+
+; -----------------------------------------------------------------------------
 ; qc_fill - the pacer's bucket filled to now: 1.25 windows per smoothed RTT of elapsed time (RFC 9002
-; 7.7's rate, N = 1.25; (5d) 1.0 while a jump is unvalidated - qc_gain), up to the initial window. Four
+; 7.7's rate, N = 1.25; (5d) 1.0 while a jump is unvalidated - qc_gain), up to the bucket's size (qc_bucket). Four
 ; RTTs or more fill it whatever the window (at its minimum, two datagrams, they bring ten: the initial
 ; window at most; a jump's window is past the initial one, so its four windows fill it too), which also
-; keeps the 128-bit product's quotient within 64 bits. A clock that went back only moves the stamp.
+; keeps the 128-bit product's quotient within 64 bits. (M4 step 10) A sub-millisecond path's larger bucket can pass
+; what four RTTs bring at a small window (1 ms of the rate is 12.5 windows at a 100 us RTT); four RTTs fill it all the
+; same - harmless: the window, not the pacer, holds such a connection to what it may send, and the shortcut is what
+; keeps the quotient within 64 bits. A clock that went back only moves the stamp.
 ;   In: rbx the connection. Clobbers rax, rcx, rdx, r8, r9.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1057,7 +1100,7 @@ qc_fill:
     mov     r8, rax                         ; elapsed
     call    qc_srtt
     mov     r9, rax                         ; the RTT (1 .. 2^40)
-    call    qc_initial                      ; (rcx, rdx) the bucket's size
+    call    qc_bucket                       ; (rcx, rdx) the bucket's size (M4 step 10: was the initial window)
     xchg    rax, r8                         ; r8 the size, rax elapsed
     ; (Mutation testing: the "four RTTs fill it" test is the arithmetic's guard - past four RTTs the
     ; product gives five windows or more, which the bucket's cap takes to full all the same, until
@@ -1085,7 +1128,9 @@ qc_fill:
 ; holds the datagram, or the quantum - 1 ms of the rate, the bucket's size at most - if that is more;
 ; into .pace_next, CC_PACED set (httpasm_quic_deadline names it). At least 1 us after now (the time is
 ; rounded up: the bucket holds enough then). (5d) The rate is qc_gain's: 1.25 windows per RTT, or 1.0
-; while a jump is unvalidated - qc_fill's, so the time named is when the bucket holds it.
+; while a jump is unvalidated - qc_fill's, so the time named is when the bucket holds it. (M4 step 10) The bucket is
+; qc_bucket's: on a sub-millisecond path the quantum it holds is 1 ms of the rate itself, a GSO train at most - the
+; pacer then lets a whole train go about a thousand times a second.
 ;   In: rbx the connection, rax the octets. Clobbers rax, rcx, rdx, rsi, r8, r9.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1093,7 +1138,7 @@ qc_wait:
     mov     rsi, rax                        ; the datagram
     call    qc_srtt
     mov     r9, rax                         ; the RTT
-    call    qc_initial
+    call    qc_bucket                       ; (M4 step 10: was the initial window)
     mov     r8, rax                         ; the bucket's size
     ; The quantum: 1,000 us x g / 4 windows / RTT = 250 g windows / RTT (1,250; (5d) 1,000 while a jump is
     ; unvalidated), held to the bucket.

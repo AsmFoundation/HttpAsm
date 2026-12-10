@@ -455,6 +455,7 @@ ha_quic_new_id_in:
     cmp     [r15 + ha_quic_peerid.seq], r14
     jae     .retire_next
     or      byte [r15 + ha_quic_peerid.flags], PI_RETIRE
+    mov     byte [rbx + ha_quic_conn.ids_owed], 1   ; (step 10: its RETIRE_CONNECTION_ID owed - conn.inc)
 .retire_next:
     add     r15, HA_QUIC_ID_SIZE
     dec     ebp
@@ -490,6 +491,7 @@ ha_quic_new_id_in:
     cmp     r13, [rbx + ha_quic_conn.peer_rpt]
     jae     .flagged
     or      al, PI_RETIRE
+    mov     byte [rbx + ha_quic_conn.ids_owed], 1   ; (step 10: retired at once - its frame owed)
 .flagged:
     mov     [r15 + ha_quic_peerid.flags], al
     ; ---- More active IDs than our active_connection_id_limit: CONNECTION_ID_LIMIT_ERROR (5.1.1-5).
@@ -780,6 +782,7 @@ ha_quic_ids_report:
     test    al, OI_PARAM
     jnz     .told_set
     or      al, OI_OWED
+    mov     byte [rbx + ha_quic_conn.ids_owed], 1   ; (step 10: its NEW_CONNECTION_ID owed - conn.inc)
 .told_set:
     mov     [r12 + ha_quic_ourid.flags], al
     clc
@@ -852,12 +855,17 @@ ha_quic_ids_reclaim:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_ids_wants - whether a NEW_CONNECTION_ID or RETIRE_CONNECTION_ID is owed (quic_flow.asm's
-; ha_quic_flow_wants asks: either is ack-eliciting).
+; ha_quic_flow_wants asks: either is ack-eliciting). (M4 step 10) .ids_owed 0 answers 0 at once - no
+; flag was set since the last scan that found none; a scan that finds none clears it. The scan ran for
+; every packet before: about 200 instructions a packet in the flagship's profile.
 ;   In: rbx the connection. Out: eax 1 or 0. Clobbers rcx, rdx.
 ; -----------------------------------------------------------------------------
 global ha_quic_ids_wants:function hidden (ha_quic_ids_wants.end - ha_quic_ids_wants)
 align 16
 ha_quic_ids_wants:
+    xor     eax, eax
+    cmp     byte [rbx + ha_quic_conn.ids_owed], 0
+    je      .none                           ; nothing set since the last scan found none
     lea     rcx, [rbx + ha_quic_conn.our_ids]
     mov     edx, HA_QUIC_OUR_IDS
 .ours:
@@ -876,7 +884,11 @@ ha_quic_ids_wants:
     add     rcx, HA_QUIC_ID_SIZE
     dec     edx
     jnz     .theirs
+    ; None owed: the hint goes until a site sets a flag again (a frame written since the hint was set
+    ; cleared its own flag, so this is where a hint ends).
+    mov     byte [rbx + ha_quic_conn.ids_owed], 0
     xor     eax, eax
+.none:
     ret
 .yes:
     mov     eax, 1
@@ -889,13 +901,19 @@ ha_quic_ids_wants:
 ; written whole or left for the next packet, each recorded (SK_NEW_ID, SK_RETIRE_ID) for its
 ; acknowledgment and, from step 5, its loss. quic_flow.asm's ha_quic_flow_out calls it first, so
 ; its records lie in the packet's run. A RETIRE_CONNECTION_ID never names the ID the packet goes to
-; (19.16-8#1): an ID is retired only once no path - the active one included - uses it.
+; (19.16-8#1): an ID is retired only once no path - the active one included - uses it. (M4 step 10)
+; With .ids_owed 0 nothing is owed: no frame, at once, rather than both tables walked for every packet.
 ;   In: rbx the connection, rdi the cursor, r13 the end. Out: rdi past what was written, eax the
 ;   frame records made. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_ids_out:function hidden (ha_quic_ids_out.end - ha_quic_ids_out)
 align 16
 ha_quic_ids_out:
+    xor     eax, eax                        ; no record made
+    cmp     byte [rbx + ha_quic_conn.ids_owed], 0
+    jne     .owed
+    ret                                     ; (rdi untouched: nothing written)
+.owed:
     push    r12
     push    r14
     push    r15
@@ -1056,6 +1074,7 @@ ha_quic_ids_lost:
     test    byte [rax + ha_quic_ourid.flags], OI_RETIRED
     jnz     .done                           ; the peer retired it: it had it
     or      byte [rax + ha_quic_ourid.flags], OI_OWED
+    mov     byte [rbx + ha_quic_conn.ids_owed], 1   ; (step 10: owed again - conn.inc)
     ret
 .ours_next:
     add     rax, HA_QUIC_ID_SIZE
@@ -1074,6 +1093,7 @@ ha_quic_ids_lost:
     and     cl, ~PI_RETIRING
     or      cl, PI_RETIRE
     mov     [rax + ha_quic_peerid.flags], cl
+    mov     byte [rbx + ha_quic_conn.ids_owed], 1   ; (step 10: owed again - conn.inc)
     ret
 .theirs_next:
     add     rax, HA_QUIC_ID_SIZE
@@ -1188,6 +1208,7 @@ ha_quic_peer_release:
     test    byte [rax + ha_quic_peerid.flags], PI_RETIRE | PI_RETIRING
     jnz     .done
     or      byte [rax + ha_quic_peerid.flags], PI_RETIRE
+    mov     byte [rbx + ha_quic_conn.ids_owed], 1   ; (step 10: its RETIRE_CONNECTION_ID owed - conn.inc)
 .done:
     ret
 .end:

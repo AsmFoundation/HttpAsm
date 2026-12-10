@@ -86,6 +86,9 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-07 | **A UDP socket leaves its SO_REUSEPORT group before it closes** (M4 step 6b): bound to an interface index that does not exist (`SO_BINDTOIFINDEX`, unprivileged), it is rehashed out of the group and matches no datagram - a fork holding a copy of it would otherwise keep a share of the port's datagrams after the server stopped, and the next start's steering would name the wrong sockets. **The workers' structs are whole cache lines, their array 64-aligned**: at 1,100 octets the odd workers' qwords sat 4 off an 8-octet boundary (LeakSanitizer could not see their pointers; their `lock cmpxchg` split cache lines). |
 | 2026-12-09 | **A server never joins another socket's SO_REUSEPORT group on its UDP port** (found by M4 step 9d's suite: a first connect's handshake unanswered for 5 s, "0 datagrams in"): a stopping server keeps its UDP sockets in their group through the stop's grace while its TCP listener closes at once, so a server starting on that port - the kernel's choice for port 0, or the same port named - joined the group under the same user, and the kernel's hash handed a share of new clients' datagrams to the stopping server, which takes no new connection (4 of 8 handshakes unanswered, both backends). The first worker's socket of each family now probes the port first (`udp.asm`'s `udp_port_taken`): a socket without SO_REUSEPORT, bound to the loopback device, binds the same address and port, which the kernel refuses for any live socket there bound to no device - and not for a stopped server's detached one (bound to an index no interface has). Taken, a port-0 start tries another port; a named port fails with -EADDRINUSE: a server started on the port of one still in its stop's grace fails until that stop ends, rather than leave a share of its new clients unanswered. |
 | 2026-12-09 | **From the second probe timeout in a row, a PTO's probes carry each stream's head of line** (found as the HTTP/3 upload stall of CI runs 48148525124, 48194778843 and 48320160478; reproduced 23 times in about 250 runs of four stress loops on two CPUs): a receiver whose reassembly pool is full drops, unacknowledged, every packet past its gap (the pool's rule since step 4b), and a PTO's probes carry the oldest packets in flight, each reclaimed once (step 5a, msquic's way). When the gap's retransmission was lost too, every original after it went into the full pool and was dropped, no acknowledgment came to declare the retransmission lost, each PTO reclaimed the next oldest originals past the gap, and the stream stalled for good. Now `quic_flow.asm`'s `ha_quic_flow_heads` queues each stream's first unacknowledged octets (1,200 at most) into its recovery window at every Application PTO after the first: a receiver takes them whatever its pool holds, its acknowledgment restarts loss detection, and the rest follows (RFC 9002 6.2.4-4#3's freedom of a probe's content). The first PTO's probes stay the oldest packets' alone. Only a slot the stream index finds under its ID counts: a freed slot keeps its counters (its state alone is zeroed), and the first build that walked it crashed the suite. |
+| 2026-12-10 | **The pacer's bursts pass the initial window only on a path under 1 ms of smoothed RTT** (M4 step 10; the owner's pick, "RTT-gated", of four measured options shown as pages: keep 10 datagrams; 1 ms of the rate, 64 KB at most, everywhere; that rule gated by the RTT; that rule by configuration, 10 by default). There a burst may hold 1 ms of the pacing rate, a GSO train (65,535 octets) at most - Linux TCP's own burst size (`tcp_tso_autosize`) - as RFC 9002 7.7-2#3's MAY lets "a sender with knowledge that the network path to the receiver can absorb larger bursts", the measured RTT standing for that knowledge; on every other path the initial window, 7.7-2#2's SHOULD, as before (`quic_cc.asm`'s `qc_bucket`). The numbers: on loopback (1 MiB answers, 4 workers, a paired A/B of 4 fresh process pairs whose slots swap) the server's CPU went from 1.636 ns an octet to 0.861 and its throughput from 1,625 to 3,486 MB/s, the flagship's h3/h2 from 3.72-3.93 to 1.70-2.06 (the 64 KB rule everywhere: 1.93-1.96); on the simulator's new grid set (`QuicNetGrid`'s `burst`: 100 Mbit/s and 1 Gbit/s; 0.2, 2 and 20 ms; a 16-datagram queue and one BDP; alone and in pairs) the 64 KB rule everywhere took a 1 Gbit/s, 20 ms path with the shallow queue from 891 Mbit/s to 231 (two flows: 766 to 445) and was harmless at 0.2 and 2 ms - the gated rule matches today's pacer in every cell at 2 and 20 ms and the 64 KB rule's goodput at 0.2 ms. Wide-area paths, fast ones included, keep today's bursts and their CPU cost. |
+| 2026-12-10 | **The receiver's ACK rate stays RFC 9000 13.2.2's every second ack-eliciting packet** (M4 step 10, by measurement, the SHOULD kept): acknowledging every tenth instead - Chrome's decimation - measured nothing on the flagship (a paired A/B with each server loaded by its own build's receiver: couples 1.008 and 0.983, inside the A/A's spread), since a receiver that reads a GSO train whole (UDP_GRO) already acknowledges once a read, not once two packets. |
+| 2026-12-10 | **A send call's 1-RTT packets get their header protection a burst at a time** (M4 step 10; the transport's approved shape, "header protection and the AEADs a burst at a time", whose masks routine step 2 built but the send path never used): `ha_quic_packet_out` seals each 1-RTT packet's AEAD (`ha_quic_seal_aead`) and lists it on `httpasm_quic_send`'s frame; the call's end - or a full list of 64 - masks them all in passes of eight samples side by side (`ha_quic_hp_apply`). Measured on its own (`sealbench.c`): a mask a packet is 4.8% of a 1,445-octet seal, the batched masks 1% (bursts of 10 and of 44 alike). `httpasm_quic_seals` gives callers the same (struct id 96, `httpasm_quic_seal_item`); the connection grew 16 octets to 8,976 for the list's place and count. |
 | 2026-12-07 | **Teardown is tested under glibc's checked allocator** (M4 step 6b): `tests/run-linux.sh`'s `run_heap` runs the tests tagged `Heap=checked` - answers and zombie connections left to a stop, a restart or a destroy - again on both backends with `libc_malloc_debug.so` and `MALLOC_CHECK_=3`, where a double free aborts instead of corrupting the heap quietly. It was found by `drain_queues` freeing an HTTP/2 zombie at the first of its two queued answers, which the plain allocator let pass with the suite green. |
 | 2026-12-07 | **The server listens on IPv6** (M4 step 6a; the architecture's "IPv6 for both listeners"): the options' IPv4-only `bind_address` became `address4` beside `address6` and `scope_id`, a hard break. **Which families listen**: the flags `HTTPASM_SERVER_IPV4` / `_IPV6` when either is set; else each family whose address is set; else both on their unspecified addresses, IPv6 left out only where the kernel has none - so a server told 127.0.0.1 never listens on every IPv6 interface, and one told nothing serves both. An unknown flag fails create. |
 
@@ -7109,7 +7112,8 @@ and the approved architecture review of that day, section 1):
           the PLPMTU whenever the controller starts; a live window never rises with the PLPMTU - RFC 8899 3-3.7#5's MUST
           NOT outranks the SHOULD); 7.2-2#2 (max_datagram_size never shrinks to complete a handshake: 1,200 from the
           start); 7.4-1#1 (no loss ignored, so 7.4-1#2 holds - named by a test); 7.6.2-5#2 (taken beyond what the rings
-          hold: a record a ring already dropped is neither); 7.7-2#3 (no larger bursts); 7.8-3 (no RFC 7661 window
+          hold: a record a ring already dropped is neither); 7.7-2#3 (no larger bursts - taken at step 10 on a path under
+          1 ms of smoothed RTT, the owner's pick: the decision log's 2026-12-10 row); 7.8-3 (no RFC 7661 window
           validation); RFC 9000 13.4.2-6 (no other validation method), 13.4.2.2-2 (no revalidation on a path that
           failed); RFC 8899 3-3.7#2 (the probes are congestion controlled: #1 taken) and #6 (the window is in octets).
         - *Found on the way* (each with the test or check that showed it): the pacer's debit first took the change in
@@ -8517,7 +8521,50 @@ and the approved architecture review of that day, section 1):
           from the second timeout in a row; `QuicRecoveryTests.ProbesTheHeadOfLineFromTheSecondTimeout`, and the
           white-box diagnostics that found it kept for the next stall (`QuicLoss.Describe`, `Pool`, `Sends`;
           `H3ScriptServer.Describe`).
-   10. **The flagship:** the batched paths measured and tuned against our HTTP/2 over TLS.
+   10. **The flagship:** the batched paths measured and tuned against our HTTP/2 over TLS. In parts: 10a the measure
+      and the per-packet hints, 10b the pacer's burst limit (the owner's decision, measured), 10c the batched seal (the
+      transport's approved shape: "header protection and the AEADs a burst at a time"), 10d a bulk path for full packets
+      of one stream if the profile says it pays, 10e RFC 9001 9.5's length-oblivious open (RFC9001-9.5-1, a MUST: step
+      2's residual, which no test names yet), 10f HPACK's vector compare (7d's note), 10g the numbers, one core and four.
+      - **10a, the measure and the per-packet hints** (2026-12-09).
+        - *The measure:* `benchmarks/flagship.sh` - one tree's quicbench server serving HTTP/2 over TLS and HTTP/3 from
+          one process (`QUICBENCH_TLS=1`), h2load and quicbench's own HTTP/3 load (`QUICBENCH_GRO=1`: the load reads a GSO
+          train whole, as TCP's receiving is coalesced), the server's CPU per octet of the answers, two servers as the
+          A/A; the h3/h2 ratio within one server is the flagship's figure. `benchmarks/flagship-ab.sh` - two trees' servers
+          in PAIRS of fresh processes, the builds trading slots pair to pair, each couple's geometric mean the verdict:
+          one process is no proof - two servers of the same build measured 9-10% apart by slot (A/A runs: B/A 1.095 and
+          1.098 for one pair), as `bench.sh`'s in-process A/B found for routines; with the pairs, the calm machine's A/A
+          gave couples of 1.014 and 1.023. `LOADS=own` loads each server with its own build's receiver (a receiver's
+          change, an ACK rate say, runs nowhere else); `WARMUP` was tried and is no cure for the slot.
+        - *What it found first* (89e6b5eb, before any change): large answers cost HTTP/3 4.8 times HTTP/2's CPU an octet
+          (2.35-2.58 against 0.49-0.54 ns), small ones 0.94-0.97 (requests are at parity); the system time 6-7 times
+          HTTP/2's - a GSO train of ten datagrams a `sendmsg`, the load's wake charged to the sender on loopback - and
+          the user time three times, callgrind's 6.74 instructions an octet (h2's 4.4): AES-GCM, the copies, and about
+          2,400 instructions of bookkeeping a packet, the connection IDs' two scans the largest item.
+        - *The hints* (quic_cid.asm, quic_flow.asm): `.ids_owed`, set beside every OI_OWED and PI_RETIRE (six sites,
+          all in quic_cid.asm) and cleared by the scan that finds none, lets `ha_quic_ids_wants` and `ha_quic_ids_out`
+          answer at once instead of walking both tables a packet; `ha_quic_flow_out` skips the six control-frame tests
+          when `.conn_owed` is 0. No packet changes; callgrind counted 6.74 instructions an octet before and 6.52 after
+          (-3.3%), and the time A/B found no difference beyond its noise (couples 1.068 and 0.974).
+      - **10b, the pacer's burst limit** (2026-12-10): the owner's pick of four measured options - bursts pass the
+        initial window only on a path under 1 ms of smoothed RTT (`qc_bucket`), the decision log's 2026-12-10 row has the
+        numbers. `QuicNetGrid`'s `burst` set is the simulator's half of the evidence (run per library: one built with
+        each rule). Tests: `QuicCongestionTests.BurstsATrainOnlyOnAPathUnderAMillisecond` (an 800 us path: 54 datagrams
+        at once; 1.2 ms: ten), `GatesTheTrainAtOneMillisecondOfSmoothedRtt` (999 us and 1,000 us on one connection);
+        `PacesOnARoundTripOfNoTime` now names the train's fill (5 us at its window) where the initial window's took 1.
+        The ACK rate was measured beside it and stays RFC 9000's (the decision log's row).
+      - **10c, the batched seal - its header protection half** (2026-12-10): the send call's 1-RTT packets are sealed
+        but for their header protection and masked in passes at the call's end (the decision log's row);
+        `httpasm_quic_seals` gives callers a burst at a time. Measured first, as a bound (`sealbench.c`, scratch, on the
+        build's own routines): of a 1,445-octet packet's seal, the AEAD is 95.2%, the mask 4.8%; a masks pass makes the
+        masks 1% - so the AEAD's fixed part (its J0 block, a 16-block tail step, the frame's wipe: about 40% of a seal of
+        this size) is the other half's to take, a GCM over the burst in one pass, measured before it is kept. With 10a's
+        hints, callgrind counts 6.714 instructions an HTTP/3 octet at 7b81fd90 and 6.379 with both (-5.0%). Tests:
+        `QuicProtectTests` (every count from 0 to 20 and 63 to 130, every suite and version, octet for octet the single
+        seals; a bad item refuses the whole burst; AES-GCM's limit for the burst as a whole; struct id 96),
+        `QuicCongestionTests.MasksEveryPacketOfACallPastItsListsLength` (a call of more than 64 packets: the list masked
+        mid-call and at its end, every packet opened); `tests/native/tiers.c` (bursts of 0 to 70 at every tier),
+        `ct.c` (a burst of secret payloads), `stack.c` (66 packets: two passes).
    11. **AF_XDP:** the opt-in path, measured on the worker's NIC.
    12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18
        stacks in both roles; h3spec; Chromium and Firefox; curl; OpenSSL 3.5's QUIC; the fuzzing

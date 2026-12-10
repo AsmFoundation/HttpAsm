@@ -1782,6 +1782,22 @@ static void run_quic_hp_masks_chacha20(void)
     httpasm_quic_hp_masks(&quic_key, quic_samples, 16, 18, out);
     out_n = 18 * 5;
 }
+/* (M4 step 10) run_quic_seals: a burst of 66 short-header packets of 100 octets each sealed in one httpasm_quic_seals
+ * call - the AEAD's own depth under the seals' frame, then two masks passes (64 and 2) under ha_quic_hp_apply's frame
+ * of 64 samples and masks (1,352 octets) and, at v1, httpasm_quic_hp_masks' expanded keys beneath it. */
+static uint8_t quic_burst[66 * 128];
+static void run_quic_seals(void)
+{
+    static httpasm_quic_seal_item items[66];
+    result = httpasm_quic_key_init(&quic_key, HTTPASM_QUIC_V1, HTTPASM_TLS_AES_128_GCM_SHA256, quic_secret);
+    for (size_t p = 0; p < 66; p++) {
+        quic_burst[p * 128] = 0x41;                 /* a short header, a 2-octet number: header 11, payload 100 */
+        items[p] = (httpasm_quic_seal_item){ quic_burst + p * 128, 11, 100, p };
+    }
+    if (result == 0)
+        result = (int)httpasm_quic_seals(&quic_key, items, 66);
+    out_n = 0;
+}
 
 static httpasm_tls13_client_config cc_client_config;
 static httpasm_tls13_server_config cc_server_config, cc_all_config;
@@ -2560,7 +2576,8 @@ static uint8_t quic_claims[64 + 8 * 64] __attribute__((aligned(64)));
 static uint8_t quic_resume_from_client[QUIC_DATAGRAMS][QUIC_DATAGRAM];
 static size_t quic_resume_from_client_n[QUIC_DATAGRAMS], quic_resume_from_client_count;
 enum { QUIC_CR_PHASE = 8952 };                      /* (5d) conn.inc's .cr_phase: 1, the Reconnaissance Phase */
-_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8960, "conn.inc's layout moved: update QUIC_CR_PHASE");
+/* (M4 step 10 grew the connection at its end: the offset above stands) */
+_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8976, "conn.inc's layout moved: update QUIC_CR_PHASE");
 static size_t quic_from_client_n[QUIC_DATAGRAMS], quic_from_server_n[QUIC_DATAGRAMS], quic_from_client_count, quic_from_server_count;
 static uint8_t quic_datagram[QUIC_DATAGRAM], quic_burst_out[16384];
 static const uint8_t quic_reset_key[32] = { 's', 't', 'a', 'c', 'k', ' ', 'r', 'e', 's', 'e', 't', ' ', 'k', 'e', 'y', '.',
@@ -3520,6 +3537,8 @@ static const stack_call calls[] = {
     { "quic_hp_masks (M4 step 2: v1's expanded keys above the bitsliced cipher; AES-NI's has no frame)", run_quic_hp_masks },
     { "quic_hp_masks, ChaCha20 (M4 step 2: a vertical step's 64-aligned frame, then the horizontal pair)",
       run_quic_hp_masks_chacha20 },
+    { "quic_seals (M4 step 10: 66 packets, the AEADs then two masks passes under ha_quic_hp_apply's 1,352-octet frame)",
+      run_quic_seals },
     { "path_validate (6c: a self-signed path, name_equal and Ed25519 under it)", run_path_validate },
     { "chain_verify (6d: the end entity trusted as itself, path_validate under the search)", run_chain_verify },
     { "crl_store_add (7a: the CRL read and indexed, its issuer's canonical form under cs_place's frame)", run_crl_store_add },

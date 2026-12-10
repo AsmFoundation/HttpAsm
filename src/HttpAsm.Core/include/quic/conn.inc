@@ -670,7 +670,14 @@ struc ha_quic_conn
     .response_count:    resb 1
     .pmtu_data:         resb 1      ; an ack-eliciting packet other than a probe went since the last
                                     ; DPLPMTUD probe: an idle connection sends none (RFC8899-4.3-6#1)
-    .pad4c:             resb 7
+    .ids_owed:          resb 1      ; (M4 step 10) a NEW_CONNECTION_ID or RETIRE_CONNECTION_ID may be owed:
+                                    ; set wherever OI_OWED or PI_RETIRE is (quic_cid.asm), cleared only by
+                                    ; ha_quic_ids_wants's scan that finds none - so 0 means none is owed, and
+                                    ; ha_quic_ids_wants and ha_quic_ids_out answer at once instead of walking
+                                    ; both tables for every packet (the step 10 profile's largest per-packet
+                                    ; item). A site that sets either flag without setting this one leaves
+                                    ; its frame unsent until another site does: set it beside every one
+    .pad4c:             resb 6
     .rx_size:           resq 1      ; the datagram being taken: its octets (a new path's first count)
     .rx_addr:           resq 1      ; and the caller's path it came on (a new slot copies it)
     ; ---- 4d: the key update (RFC 9001 6, quic/quic_rekey.asm) and the idle timeout (RFC 9000 10.1) ----
@@ -835,7 +842,20 @@ struc ha_quic_conn
     .pad5d:             resb 2
     ; ---- (5e) the frame ring's size by config.flight (in 5d's padding: the connection stays 8,960)
     .sframe_mask:       resd 1      ; the frame records less 1 (a power of two less 1: indexes are masked)
+    ; ---- (M4 step 10) header protection a burst at a time (quic/quic_send.asm; the connection grew to 8,976)
+    .hp_batch:          resq 1      ; httpasm_quic_send's frame array of 1-RTT packets sealed but for their header
+                                    ; protection, which the call's masks passes apply (QS_GROUP at most a pass:
+                                    ; ha_quic_hp_flush); 0 outside a send call, where no packet is written
+                                    ; (ha_quic_packet_out runs only inside one)
+    .hp_count:          resd 1      ; packets in it, waiting for their masks
+    .pad10a:            resd 1      ; (the size a multiple of 8: httpasm.h's opaque array of uint64_t)
 endstruc
+
+; (M4 step 10) The send call's list of 1-RTT packets waiting for their header protection (.hp_batch): its places,
+; httpasm_quic_seal_item each (24 octets on httpasm_quic_send's frame). A full list is masked at once and starts again,
+; so a call's packets beyond it cost one more masks pass each 64, nothing more: 64 is a 64 KB GSO train's datagrams
+; at 1,024 octets, and the masks routine takes eight samples a pass side by side.
+HA_QUIC_HP_BATCH    equ 64
 
 ; (5b) .cc_flags.
 CC_APP_LIMITED      equ 0x01        ; the last send call left a datagram's room in the window with nothing

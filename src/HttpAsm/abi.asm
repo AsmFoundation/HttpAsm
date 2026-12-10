@@ -54,8 +54,8 @@ httpasm_abi_version:
 ;   87 httpasm_quic_address, 88 httpasm_quic_path, 89 httpasm_quic_config, 90 httpasm_quic_event,
 ;   91 httpasm_quic_burst, 92 httpasm_quic_connection (opaque: HTTPASM_QUIC_CONNECTION_SIZE, which
 ;   the core checks against its layout) (M4 step 4a-2), 93 httpasm_h3_event, 94 httpasm_h3_setting,
-;   95 httpasm_h3_reader (opaque: HTTPASM_H3_READER_SIZE, checked the same way) (M4 step 7b); 0 for
-;   anything else.
+;   95 httpasm_h3_reader (opaque: HTTPASM_H3_READER_SIZE, checked the same way) (M4 step 7b),
+;   96 httpasm_quic_seal_item (M4 step 10); 0 for anything else.
 ;   In: edi. Out: eax. Clobbers rcx and the flags.
 ; -----------------------------------------------------------------------------
 section .rodata
@@ -157,6 +157,7 @@ struct_sizes:
     dd httpasm_h3_event_size                        ; 93-95: HTTP/3's frames (M4 step 7b)
     dd httpasm_h3_setting_size
     dd HTTPASM_H3_READER_SIZE
+    dd httpasm_quic_seal_item_size                  ; 96: a burst's packets sealed in one call (M4 step 10)
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

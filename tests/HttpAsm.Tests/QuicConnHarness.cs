@@ -21,8 +21,9 @@ internal static class QuicApi
     /// register.</summary>
     public const uint CfResume = 0x0008;
 
-    /// <summary>HTTPASM_QUIC_CONNECTION_SIZE: a connection's octets.</summary>
-    public const int ConnectionSize = 8960;
+    /// <summary>HTTPASM_QUIC_CONNECTION_SIZE: a connection's octets (8,976 since M4 step 10 added the send call's header
+    /// protection list at its end; every offset before it as it was).</summary>
+    public const int ConnectionSize = 8976;
 
     /// <summary>HTTPASM_QUIC_IDS_MAX (4c): the most connection IDs each side holds of the other's.</summary>
     public const int IdsMax = 8;
@@ -657,6 +658,59 @@ internal sealed unsafe class QuicEndpoint : IDisposable
         }
 
         return datagrams;
+    }
+
+    /// <summary>
+    /// (M4 step 10) httpasm_quic_send into a room of its own, past <see cref="OutputSize"/> - so one call can write more
+    /// datagrams than the endpoint's buffer holds (64 KB: 54 datagrams of 1,200 octets) - split into datagrams as the burst
+    /// says. For a test of what a call does past a count no smaller room reaches (the send call's list of 64 packets
+    /// waiting for their header protection, masked when it fills). The burst is checked as <see cref="Send"/> checks it,
+    /// and <see cref="LastBurst"/> and <see cref="LastPath"/> are left as a call through <see cref="Send"/> would leave them.
+    /// </summary>
+    /// <param name="now">Now, microseconds.</param>
+    /// <param name="capacity">The room given.</param>
+    /// <returns>The datagrams.</returns>
+    /// <exception cref="InvalidOperationException">The burst disagrees with the octets written, or names no path.</exception>
+    public List<byte[]> SendWide(ulong now, int capacity)
+    {
+        byte* room = (byte*)NativeMemory.AllocZeroed((nuint)capacity);
+        try
+        {
+            QuicBurst burst = default;
+            burst.Size = 0xA5A5A5A5;
+            SendAnswer = Native.QuicSend(connection, room, (nuint)capacity, now, &burst);
+            LastBurst = burst;
+            List<byte[]> datagrams = [];
+            if (SendAnswer <= 0)
+            {
+                return datagrams;
+            }
+
+            if (burst.Length != (ulong)SendAnswer || burst.Count == 0 || burst.Size == 0
+                || burst.Length > burst.Size * burst.Count || burst.Length <= burst.Size * (burst.Count - 1))
+            {
+                throw new InvalidOperationException($"the burst ({burst.Count} x {burst.Size}, {burst.Length}) disagrees with {SendAnswer}");
+            }
+
+            if (burst.Path is null)
+            {
+                throw new InvalidOperationException("the burst names no path");
+            }
+
+            LastPath = *burst.Path;
+            for (ulong i = 0, at = 0; i < burst.Count; i++)
+            {
+                ulong size = Math.Min(burst.Size, burst.Length - at);
+                datagrams.Add(new ReadOnlySpan<byte>(room + at, (int)size).ToArray());
+                at += size;
+            }
+
+            return datagrams;
+        }
+        finally
+        {
+            NativeMemory.Free(room);
+        }
     }
 
     /// <summary>httpasm_quic_deadline.</summary>

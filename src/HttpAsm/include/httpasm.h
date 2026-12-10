@@ -326,8 +326,9 @@ uint32_t httpasm_abi_version(void);
  * 80 httpasm_ct_input, 81 httpasm_ct_policy, 82 httpasm_ct_result, 83 httpasm_quic_key,
  * 84 httpasm_quic_frame, 85 httpasm_quic_params, 86 httpasm_quic_header_view,
  * 87 httpasm_quic_address, 88 httpasm_quic_path, 89 httpasm_quic_config, 90 httpasm_quic_event,
- * 91 httpasm_quic_burst, 92 httpasm_quic_connection (HTTPASM_QUIC_CONNECTION_SIZE);
- * 0 for any other value. */
+ * 91 httpasm_quic_burst, 92 httpasm_quic_connection (HTTPASM_QUIC_CONNECTION_SIZE),
+ * 93 httpasm_h3_event, 94 httpasm_h3_setting, 95 httpasm_h3_reader (HTTPASM_H3_READER_SIZE),
+ * 96 httpasm_quic_seal_item; 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
 /* ------------------------------------------------------------------------------------------
@@ -6687,6 +6688,28 @@ void httpasm_quic_hp_masks(const httpasm_quic_key *key, const uint8_t *samples, 
 int64_t httpasm_quic_seal(httpasm_quic_key *key, uint8_t *packet, size_t header_length,
                           size_t payload_length, uint64_t pn);
 
+/* One packet of a burst for httpasm_quic_seals (M4 step 10): httpasm_quic_seal's arguments for
+ * it - the packet (its header, unprotected, the packet number's octets last; its payload; the
+ * tag's 16 octets of room after it), the header's and the payload's octets, the full number. */
+typedef struct httpasm_quic_seal_item {
+    uint8_t *packet;
+    uint32_t header_length;
+    uint32_t payload_length;
+    uint64_t pn;
+} httpasm_quic_seal_item;
+
+/* Protects count packets in place under one key, a burst at a time: what count calls of
+ * httpasm_quic_seal do, octet for octet - each packet's AEAD, then the header protection masks
+ * of up to 64 packets a pass, several through the cipher's rounds side by side (the masks a GSO
+ * burst needs cost far less than its packets' one at a time) - and the key's sealed count grows
+ * by count. Every item is checked before anything is sealed: returns -1 (nothing changed) when
+ * one cannot hold its number or leaves no sample (httpasm_quic_seal's -1); -2 (nothing changed)
+ * when the burst would take an AES-GCM key past its 2^23 packets (RFC 9001 6.6: update the key
+ * first - judged for the burst as a whole); else 0 (count 0 included). Footgun: the items'
+ * packets must not overlap (each is sealed in place). */
+int64_t httpasm_quic_seals(httpasm_quic_key *key, const httpasm_quic_seal_item *items,
+                           size_t count);
+
 /* Removes header protection in place from the packet at packet[0..length) - a long header
  * packet as its Length framed it, or a short header packet (the datagram's rest) - whose packet
  * number starts at pn_offset, and recovers the number given `largest`, the largest one
@@ -7413,8 +7436,9 @@ typedef struct httpasm_quic_burst {
                                            httpasm_quic_deadline names when it may */
 } httpasm_quic_burst;
 
-#define HTTPASM_QUIC_CONNECTION_SIZE 8960
-/* A connection (8,960 octets), opaque; best 16-aligned. Its secrets are secret: httpasm_quic_wipe. */
+#define HTTPASM_QUIC_CONNECTION_SIZE 8976
+/* A connection (8,976 octets since M4 step 10; 8,960 before), opaque; best 16-aligned. Its secrets
+ * are secret: httpasm_quic_wipe. */
 typedef struct httpasm_quic_connection {
     uint64_t opaque[HTTPASM_QUIC_CONNECTION_SIZE / 8];
 } httpasm_quic_connection;

@@ -1746,6 +1746,15 @@ struc httpasm_quic_key
     .hp:                resb httpasm_aes_key_size       ; AES's key, or ChaCha20's 32 octets ("quic hp")
 endstruc
 
+; One packet of a burst for httpasm_quic_seals (M4 step 10): httpasm_quic_seal's arguments for it, a burst's packets
+; under one key sealed in one call (struct id 96).
+struc httpasm_quic_seal_item
+    .packet:            resq 1      ; the packet: its header, unprotected, then its payload, then the tag's 16 octets
+    .header_length:     resd 1      ; the header's octets, the packet number's last (their count: the first octet's)
+    .payload_length:    resd 1      ; the payload's octets, sealed in place
+    .pn:                resq 1      ; the full packet number (the nonce's)
+endstruc
+
 ; QUIC's frames (M4 step 4; RFC 9000 12.4, 19; RFC 9221 4): the types, by their one-octet
 ; encodings (RFC9000-12.4-18#1: every type the library knows takes one octet). STREAM's low three
 ; bits and the pairs ACK / ACK_ECN, MAX_STREAMS, STREAMS_BLOCKED, CONNECTION_CLOSE and DATAGRAM
@@ -2182,7 +2191,7 @@ endstruc
 ; A connection's octets (httpasm_quic_connection, opaque to callers): quic/quic_conn.asm stops
 ; the build unless its layout (include/quic/conn.inc's ha_quic_conn) is exactly this size, and
 ; httpasm_struct_size(92) reports it, so httpasm.h's HTTPASM_QUIC_CONNECTION_SIZE is checked too.
-HTTPASM_QUIC_CONNECTION_SIZE    equ 8960
+HTTPASM_QUIC_CONNECTION_SIZE    equ 8976        ; (M4 step 10: 8,960 until the send call's header protection list)
 
 ; httpasm_quic_state's answers (httpasm.h's HTTPASM_QUIC_STATE_*; the core's conn.inc names them QC_*): the
 ; driver (M4 step 6b) frees a connection once it is CLOSED.

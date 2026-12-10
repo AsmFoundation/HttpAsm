@@ -1411,10 +1411,20 @@ public sealed class H3PushTests
         client.Quic.Flush();
         Assert.Equal(sent + 1, client.Quic.Sent);                   // one packet: the ACK of both, then the STOP_SENDING
 
-        // Everything the server sends in the next 20 ms is lost - its answer to that packet, the CANCEL_PUSH's first
+        // Everything the server sends in the 20 ms from its first answer to that packet is lost - the CANCEL_PUSH's first
         // sending among it - so the frame comes again from its chunk (the server's loss recovery: a probe after ~26 ms).
-        ulong until = QuicUdpClient.Now + 20_000;
-        client.Quic.DropIncoming = _ => QuicUdpClient.Now < until;
+        // (M4 step 10) Timed from that first answer, not from the stop: under the whole suite's load the server once took
+        // past 20 ms to answer, the window had shut, and nothing was dropped - the frame's first sending arrived.
+        ulong until = 0;
+        client.Quic.DropIncoming = _ =>
+        {
+            if (until == 0)
+            {
+                until = QuicUdpClient.Now + 20_000;
+            }
+
+            return QuicUdpClient.Now < until;
+        };
         client.Quic.Pump(() => client.ServerCancels().Count > 0, what: "the CANCEL_PUSH, sent again");
         client.Quic.DropIncoming = null;
         Assert.NotEqual(0, client.Quic.Dropped);

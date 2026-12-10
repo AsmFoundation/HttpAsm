@@ -261,7 +261,11 @@ ha_quic_flow_out:
     ; records first in the packet's run).
     call    ha_quic_ids_out
     add     [rsp + 8], rax
-    ; ---- The connection's control frames.
+    ; ---- The connection's control frames. (M4 step 10) None owed - every packet of a bulk transfer - skips the
+    ; six kinds' tests at once: each of them below acts only on its own CO_* bit, and these are all the bits there
+    ; are, so the skip changes no packet (about 30 instructions a packet in the flagship's profile).
+    cmp     dword [rbx + ha_quic_conn.conn_owed], 0
+    je      .control
     test    dword [rbx + ha_quic_conn.conn_owed], CO_MAX_DATA
     jz      .max_streams
     call    .ring

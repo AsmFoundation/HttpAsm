@@ -315,6 +315,13 @@ internal static unsafe class QuicPaths
     /// <returns>Its value.</returns>
     public static ulong SmoothedRtt(QuicEndpoint e) => *(ulong*)(e.Connection + SmoothedRttAt);
 
+    /// <summary>(M4 step 10) Sets the smoothed RTT white-box - for a test of a rule that reads it to the microsecond (the
+    /// pacer's burst gate, qc_bucket), on a connection with a sample already (RttFlags nonzero), so the next sample
+    /// folds into the value set rather than replacing it.</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="us">The value, microseconds.</param>
+    public static void SetSmoothedRtt(QuicEndpoint e, ulong us) => *(ulong*)(e.Connection + SmoothedRttAt) = us;
+
     /// <summary>The RTT estimate's variation (us; RFC 9002 5.3's rttvar, right after smoothed_rtt).</summary>
     /// <param name="e">The connection.</param>
     /// <returns>Its value.</returns>

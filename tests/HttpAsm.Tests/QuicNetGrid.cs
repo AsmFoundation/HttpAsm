@@ -13,7 +13,9 @@ namespace HttpAsm.Tests;
 /// minutes, and its numbers are a decision's evidence, not a pass or fail: <c>HTTPASM_QUIC_GRID=&lt;folder&gt;</c> names
 /// where the runs (runs.jsonl, a line each) and the summary (summary.md) go, <c>HTTPASM_QUIC_GRID_SET</c> picks the grid
 /// (quick: a corner of it, one seed - a look while building; full: the decision's; pacing: shallow and one-BDP queues at
-/// 10 and 100 Mbit/s, alone and in pairs - the pacer's quantum, run once per library built with each quantum).
+/// 10 and 100 Mbit/s, alone and in pairs - the pacer's quantum, run once per library built with each quantum; burst: the
+/// pacer's burst limit (M4 step 10), shallow and one-BDP queues at 100 Mbit/s and 1 Gbit/s over 0.2, 2 and 20 ms, alone and in
+/// pairs, the default configuration alone - run once per library built with each limit).
 /// </summary>
 /// <remarks>
 /// A run's numbers: each flow's steady goodput (its octets delivered between two marks - after slow start and the
@@ -61,10 +63,12 @@ public sealed unsafe class QuicNetGrid
         new(QuicCc.Cubic, QuicCc.HyStart, "CUBIC+HyStart++"),
     ];
 
-    /// <summary>The cells of a set, and its seeds.</summary>
-    /// <param name="set">quick or full.</param>
-    /// <returns>The cells and the seeds.</returns>
-    private static (List<Cell> Cells, int[] Seeds) Grid(string set)
+    /// <summary>The cells of a set, its seeds and the configurations it measures.</summary>
+    /// <param name="set">quick, pacing, burst or full (any other name: full).</param>
+    /// <returns>The cells, the seeds and the configurations: every one of <see cref="Configs"/>, but under burst the
+    /// library's default alone (CUBIC with HyStart++, chosen by 5e's full grid) - the pacer's burst limit is the same
+    /// under every controller, and a gigabit cell is minutes of simulation a configuration.</returns>
+    private static (List<Cell> Cells, int[] Seeds, Config[] Configs) Grid(string set)
     {
         (ulong[] rates, ulong[] rtts, double[] losses, int[] buffers, string[] competition, int[] seeds) = set switch
         {
@@ -72,9 +76,14 @@ public sealed unsafe class QuicNetGrid
                 new[] { "alone" }, new[] { 1 }),
             "pacing" => (new[] { 10 * Mbps, 100 * Mbps }, new[] { 10_000UL, 40_000UL }, new[] { 0.0 }, new[] { 0, 1 },
                 new[] { "alone", "pair" }, new[] { 1, 2 }),
+            // (Above 100 Mbit/s, where 1 ms of a pacing rate passes the initial window and a larger limit would differ:
+            // the shallow floor shows what a burst past a queue costs, one BDP what it does not.)
+            "burst" => (new[] { 100 * Mbps, 1000 * Mbps }, new[] { 200UL, 2_000UL, 20_000UL }, new[] { 0.0 }, new[] { 0, 1 },
+                new[] { "alone", "pair" }, new[] { 1, 2 }),
             _ => (new[] { 5 * Mbps, 20 * Mbps, 100 * Mbps }, new[] { 10_000UL, 40_000UL, 160_000UL }, new[] { 0, 0.001, 0.01 },
                 new[] { 1, 4 }, new[] { "alone", "pair", "vs NewReno", "vs CUBIC" }, new[] { 1, 2, 3 }),
         };
+        Config[] configs = set == "burst" ? [Configs.Single(c => c.Cc == QuicCc.Cubic && c.SlowStart == QuicCc.HyStart)] : Configs;
         List<Cell> cells = [];
         foreach (ulong rate in rates)
         {
@@ -93,7 +102,7 @@ public sealed unsafe class QuicNetGrid
             }
         }
 
-        return (cells, seeds);
+        return (cells, seeds, configs);
     }
 
     /// <summary>
@@ -114,13 +123,13 @@ public sealed unsafe class QuicNetGrid
         Platform.RequireLinuxX64();
         string set = Environment.GetEnvironmentVariable("HTTPASM_QUIC_GRID_SET") ?? "quick";
         Directory.CreateDirectory(folder);
-        (List<Cell> cells, int[] seeds) = Grid(set);
+        (List<Cell> cells, int[] seeds, Config[] configs) = Grid(set);
         using var world = new QuicWorld();
         using var runs = new StreamWriter(Path.Combine(folder, "runs.jsonl"));
         var results = new List<(Cell Cell, Config Config, int Seed, Run Run)>();
         foreach (Cell cell in cells)
         {
-            foreach (Config config in Configs)
+            foreach (Config config in configs)
             {
                 foreach (int seed in seeds)
                 {
@@ -144,7 +153,7 @@ public sealed unsafe class QuicNetGrid
             }
         }
 
-        File.WriteAllText(Path.Combine(folder, "summary.md"), Summarize(set, results));
+        File.WriteAllText(Path.Combine(folder, "summary.md"), Summarize(set, results, configs));
     }
 
     /// <summary>A run's numbers.</summary>
@@ -256,8 +265,10 @@ public sealed unsafe class QuicNetGrid
     /// </summary>
     /// <param name="set">The grid's set.</param>
     /// <param name="results">Every run.</param>
+    /// <param name="configs">The configurations the set measured (<see cref="Grid"/>): the cell's best is the best of
+    /// these, so under a set of one the score is 1 by definition and the cells' own numbers are the evidence.</param>
     /// <returns>Markdown.</returns>
-    private static string Summarize(string set, List<(Cell Cell, Config Config, int Seed, Run Run)> results)
+    private static string Summarize(string set, List<(Cell Cell, Config Config, int Seed, Run Run)> results, Config[] configs)
     {
         CultureInfo inv = CultureInfo.InvariantCulture;
         var sb = new StringBuilder();
@@ -282,14 +293,14 @@ public sealed unsafe class QuicNetGrid
         double Value(Cell cell, Run run) => cell.Competition == "pair" ? run.Goodput + run.Other : run.Goodput;
         sb.AppendLine("| configuration | score (goodput vs the cell's best, geometric mean) | startup vs best (geo. mean) | fairness in a pair (Jain) | share vs NewReno | share vs CUBIC | mean queue delay (ms) | overhead | failures |");
         sb.AppendLine("|---|---|---|---|---|---|---|---|---|");
-        foreach (Config config in Configs)
+        foreach (Config config in configs)
         {
             double logScore = 0, logStart = 0, queue = 0, overhead = 0, jain = 0, vsReno = 0, vsCubic = 0;
             int n = 0, starts = 0, failures = 0, pairs = 0, renos = 0, cubics = 0;
             foreach (var g in byCell)
             {
                 Run me = mean[(g.Key, config.Label)];
-                double best = Configs.Max(c => Value(g.Key, mean[(g.Key, c.Label)]));
+                double best = configs.Max(c => Value(g.Key, mean[(g.Key, c.Label)]));
                 logScore += Math.Log(Math.Max(Value(g.Key, me), 1) / Math.Max(best, 1));
                 queue += me.QueueMean;
                 overhead += me.Overhead;
@@ -297,7 +308,7 @@ public sealed unsafe class QuicNetGrid
                 failures += me.Failure is null ? 0 : 1;
                 if (me.Startup > 0)
                 {
-                    double fastest = Configs.Select(c => mean[(g.Key, c.Label)].Startup).Where(s => s > 0).Min();
+                    double fastest = configs.Select(c => mean[(g.Key, c.Label)].Startup).Where(s => s > 0).Min();
                     logStart += Math.Log(fastest / me.Startup);
                     starts++;
                 }
@@ -329,7 +340,7 @@ public sealed unsafe class QuicNetGrid
         sb.AppendLine("|---|---|---|---|---|---|---|---|---|---|---|---|---|");
         foreach (var g in byCell)
         {
-            foreach (Config config in Configs)
+            foreach (Config config in configs)
             {
                 Run m = mean[(g.Key, config.Label)];
                 sb.AppendLine(inv, $"| {g.Key.Rate / Mbps} | {g.Key.Rtt / 1000} | {g.Key.Loss} | {g.Key.Buffer} | {g.Key.Competition} | {config.Label} | {m.Goodput / 1e6:F2} | {m.Other / 1e6:F2} | {m.QueueMean / 1000:F1} / {m.QueueMax / 1000:F1} | {m.Drops} | {m.Overhead:F3} | {m.Startup / 1000:F0} | {m.Wakeups:F0} |{(m.Failure is null ? "" : " FAILED: " + m.Failure)}");

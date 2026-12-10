@@ -100,6 +100,17 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_quic_seal")]
     internal static partial long QuicSeal(QuicKey* key, byte* packet, nuint headerLength, nuint payloadLength, ulong pn);
 
+    /// <summary>int64_t httpasm_quic_seals(key, items, count) (M4 step 10): count packets sealed under one key, a burst
+    /// at a time - each packet's AEAD, then the header protection masks of up to 64 packets a pass - octet for octet as
+    /// count calls of httpasm_quic_seal.</summary>
+    /// <param name="key">The key (its sealed count grows by count).</param>
+    /// <param name="items">The packets, each with httpasm_quic_seal's arguments; they must not overlap.</param>
+    /// <param name="count">How many.</param>
+    /// <returns>0; -1 when an item cannot hold its number or leaves no sample, -2 when the burst would take an AES-GCM
+    /// key past its 2^23 packets - nothing changed then, the items checked before anything is sealed.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_seals")]
+    internal static partial long QuicSeals(QuicKey* key, QuicSealItem* items, nuint count);
+
     /// <summary>int64_t httpasm_quic_unprotect(key, packet, length, pn_offset, largest, uint64_t *pn).</summary>
     /// <param name="key">The key whose hp key masked it.</param>
     /// <param name="packet">The packet, unmasked in place.</param>
@@ -971,6 +982,27 @@ internal unsafe struct QuicHeaderView
 
     /// <summary>The packet number's offset.</summary>
     public ulong PnOffset;
+}
+
+/// <summary>
+/// httpasm_quic_seal_item (httpasm.h, M4 step 10; struct id 96): one packet of a burst for httpasm_quic_seals, 24
+/// octets - the packet, its header's and its payload's octets, its full number.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct QuicSealItem
+{
+    /// <summary>The packet: its header, unprotected (the packet number's octets last), its payload, then the tag's 16
+    /// octets of room.</summary>
+    public byte* Packet;
+
+    /// <summary>The header's octets.</summary>
+    public uint HeaderLength;
+
+    /// <summary>The payload's octets, sealed in place.</summary>
+    public uint PayloadLength;
+
+    /// <summary>The full packet number (the nonce's).</summary>
+    public ulong Pn;
 }
 
 /// <summary>

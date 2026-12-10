@@ -3760,9 +3760,57 @@ static int quic_tiers(long randoms)
             }
             checked++;
         }
+        /* (M4 step 10) a burst: 0 to 70 packets of random shapes side by side, sealed one at a time at v1 (the
+         * reference), then at every tier sealed whole by httpasm_quic_seals (its AEADs, then masks passes of 64):
+         * octet for octet v1's single seals. Every eighth input only - a burst is up to 70 packets of 400 octets. */
+        if (i % 8 == 0) {
+            enum { BURST_MAX = 70, BURST_ROOM = 400 + 40 + 16 };
+            static uint8_t burst_plain[BURST_MAX * BURST_ROOM], burst_v1[BURST_MAX * BURST_ROOM],
+                burst_work[BURST_MAX * BURST_ROOM];
+            static httpasm_quic_seal_item items[BURST_MAX];
+            size_t n = (size_t)(rng() % (BURST_MAX + 1)), used = 0;
+            for (size_t p = 0; p < n; p++) {
+                size_t pl = 1 + (size_t)(rng() % 4), bf = 1 + (size_t)(rng() % 30);
+                size_t body = (size_t)(rng() % 400) + (pl < 4 ? 4 - pl : 0);
+                uint8_t *at = burst_plain + used;
+                for (size_t k = 0; k < bf + pl + body; k++)
+                    at[k] = (uint8_t)rng();
+                at[0] = (uint8_t)((rng() % 2 ? 0xC0 : 0x40) | (at[0] & 0x3C) | (pl - 1));
+                items[p].packet = (uint8_t *)(uintptr_t)used;    /* an offset for now: each buffer's own below */
+                items[p].header_length = (uint32_t)(bf + pl);
+                items[p].payload_length = (uint32_t)body;
+                items[p].pn = rng() >> 34;
+                used += bf + pl + body + 16;
+            }
+            httpasm_cpu_limit(caps[0]);
+            memcpy(burst_v1, burst_plain, used);
+            key.sealed = 0;
+            for (size_t p = 0; p < n; p++)
+                if (httpasm_quic_seal(&key, burst_v1 + (uintptr_t)items[p].packet, items[p].header_length,
+                                      items[p].payload_length, items[p].pn) < 0) {
+                    fprintf(stderr, "httpasm_quic_seal at v1 refused packet %zu of a burst\n", p);
+                    return 1;
+                }
+            static httpasm_quic_seal_item placed[BURST_MAX];
+            for (size_t t = 0; t < TIERS; t++) {
+                uint64_t features = httpasm_cpu_limit(caps[t]);
+                memcpy(burst_work, burst_plain, used);
+                for (size_t p = 0; p < n; p++) {
+                    placed[p] = items[p];
+                    placed[p].packet = burst_work + (uintptr_t)items[p].packet;
+                }
+                key.sealed = 0;
+                if (httpasm_quic_seals(&key, placed, n) != 0 || key.sealed != n || memcmp(burst_work, burst_v1, used) != 0) {
+                    fprintf(stderr, "httpasm_quic_seals at %s (features %#llx), suite %#x: a burst of %zu differs from v1's single seals\n",
+                            cap_names[t], (unsigned long long)features, suite, n);
+                    return 1;
+                }
+                checked++;
+            }
+        }
     }
     explicit_bzero(&key, sizeof key);
-    printf("httpasm_quic_hp_masks, _seal, _unprotect, _open: %ld bursts and packets at tiers above v1, every one equal to v1's\n", checked);
+    printf("httpasm_quic_hp_masks, _seal, _seals, _unprotect, _open: %ld bursts and packets at every tier, every one equal to v1's\n", checked);
     return 0;
 }
 

@@ -771,6 +771,315 @@ httpasm_quic_seal:
 .end:
 
 ; -----------------------------------------------------------------------------
+; int64_t httpasm_quic_seals(httpasm_quic_key *key, const httpasm_quic_seal_item *items, size_t count)
+;   (M4 step 10) Protects count packets in place under one key, a burst at a time - the transport's shape the
+;   architecture approved (DESIGN.md, M4: "header protection and the AEADs a burst at a time"): every item checked
+;   first, as httpasm_quic_seal checks its one; then each packet's AEAD; then the header protection masks of up to
+;   QS_GROUP packets a pass (ha_quic_hp_apply: their samples gathered on a frame at one stride - a burst's items need
+;   not lie at one - for one httpasm_quic_hp_masks call, which takes eight samples through the rounds side by side
+;   where one packet's mask is one block's whole latency: DESIGN.md 4a-1, 1 mask 14.3 ns, 8 masks 18.0), each packet's
+;   first octet and number masked as httpasm_quic_seal masks them. The packets come out octet for octet as count
+;   calls of httpasm_quic_seal would leave them, and the key's sealed count grows by count.
+;   Returns 0 (count 0 included); -1 (nothing changed) when an item cannot hold its packet number and first octet, or
+;   its number's and payload's octets come to fewer than 4 (no sample: httpasm_quic_seal's -1); -2 (nothing changed)
+;   when sealing the burst would take an AES-GCM key past its 2^23 packets (RFC 9001 6.6) - the burst as a whole,
+;   where httpasm_quic_seal judges a packet at a time: update the key first. Footgun: items must not overlap one
+;   another (each packet is sealed in place; an overlap seals octets twice). Clobbers the caller-saved registers.
+;   Frame: the AEAD's stack arguments at SS_ARGS, the nonce at SS_NONCE (wiped before the return: the IV's output).
+; -----------------------------------------------------------------------------
+QS_GROUP        equ 64                      ; the packets one masks pass takes: a 64 KB GSO train's at 1,024 octets
+SS_ARGS         equ 0
+SS_NONCE        equ 16
+SS_FRAME        equ 40                      ; six pushes + this: aligned for the calls
+
+global httpasm_quic_seals:function (httpasm_quic_seals.end - httpasm_quic_seals)
+align 16
+httpasm_quic_seals:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, SS_FRAME
+    mov     rbx, rdi                        ; the key
+    mov     r12, rsi                        ; the items
+    mov     r13, rdx                        ; their count
+    ; Every item checked before anything is sealed (httpasm_quic_seal's -1, item by item): the number's octets from
+    ; the first octet's low two bits; the header holding them and the first octet; 4 octets of the number and the
+    ; payload together, the sample's start. One bad item leaves the whole burst as it came - so a caller's records of
+    ; what it sent never disagree with what was sealed.
+    xor     ecx, ecx
+    mov     rsi, r12
+.check:
+    cmp     rcx, r13
+    jae     .checked
+    mov     rdi, [rsi + httpasm_quic_seal_item.packet]
+    movzx   eax, byte [rdi]
+    and     eax, 3
+    inc     eax                             ; the number's octets (1 to 4)
+    lea     edx, [rax + 1]
+    cmp     [rsi + httpasm_quic_seal_item.header_length], edx
+    jb      .bad                            ; no room for the first octet and the number
+    mov     edx, [rsi + httpasm_quic_seal_item.payload_length]
+    add     rax, rdx                        ; (64 bits: no 32-bit wrap can pass a short payload)
+    cmp     rax, 4
+    jb      .bad                            ; no sample 4 octets after the number's start
+    inc     rcx
+    add     rsi, httpasm_quic_seal_item_size
+    jmp     .check
+.checked:
+    ; AES-GCM's limit for the burst as a whole (RFC 9001 6.6): count more packets only while sealed + count stays
+    ; within QP_GCM_LIMIT - httpasm_quic_seal's test (sealed below the limit) for each of them. (The key never passes
+    ; the limit, so the subtraction is never negative.) ChaCha20-Poly1305 has none within the number space.
+    cmp     dword [rbx + httpasm_quic_key.suite], HTTPASM_TLS_CHACHA20_POLY1305_SHA256
+    je      .aeads
+    mov     rax, QP_GCM_LIMIT
+    sub     rax, [rbx + httpasm_quic_key.sealed]
+    cmp     r13, rax
+    ja      .spent
+.aeads:
+    ; Each packet's AEAD, as httpasm_quic_seal makes it: the nonce from its number, the header the associated data,
+    ; the payload sealed in place, the tag after it.
+    xor     r14d, r14d
+    mov     r15, r12
+.aead:
+    cmp     r14, r13
+    jae     .aeads_done
+    QP_NONCE rbx, SS_NONCE, [r15 + httpasm_quic_seal_item.pn]
+    mov     rdx, [r15 + httpasm_quic_seal_item.packet]    ; the header: the associated data
+    mov     ecx, [r15 + httpasm_quic_seal_item.header_length]
+    mov     r9d, [r15 + httpasm_quic_seal_item.payload_length]
+    lea     r8, [rdx + rcx]                 ; the payload, in place
+    mov     [rsp + SS_ARGS], r8             ; out
+    lea     rax, [r8 + r9]
+    mov     [rsp + SS_ARGS + 8], rax        ; the tag after it
+    lea     rdi, [rbx + httpasm_quic_key.aead]
+    lea     rsi, [rsp + SS_NONCE]
+    cmp     dword [rbx + httpasm_quic_key.suite], HTTPASM_TLS_CHACHA20_POLY1305_SHA256
+    je      .chacha
+    call    httpasm_aes_gcm_seal
+    jmp     .aead_next
+.chacha:
+    call    httpasm_chacha20_poly1305_seal
+.aead_next:
+    inc     r14
+    add     r15, httpasm_quic_seal_item_size
+    jmp     .aead
+.aeads_done:
+    add     [rbx + httpasm_quic_key.sealed], r13
+    pxor    xmm0, xmm0
+    movdqa  [rsp + SS_NONCE], xmm0          ; the nonce: wiped (a count of 0 never wrote it)
+    mov     rdi, rbx
+    mov     rsi, r12
+    mov     rdx, r13
+    call    ha_quic_hp_apply
+    xor     eax, eax
+.done:
+    add     rsp, SS_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.bad:
+    mov     rax, -1
+    jmp     .done
+.spent:
+    mov     rax, -2
+    jmp     .done
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_hp_apply - (M4 step 10) the header protection of count packets whose AEADs are done (RFC 9001 5.4): QS_GROUP
+; packets a pass - each one's sample (16 octets from 4 past its number's start, httpasm_quic_seal's) gathered onto the
+; frame, one httpasm_quic_hp_masks call over them, then each packet's first octet (its low four bits under a long
+; header, five under a short) and its number's octets masked, all four octets after the number's start under a length
+; mask, as httpasm_quic_seal masks its one (RFC9001-9.5-2: no time follows the number's length). httpasm_quic_seals'
+; second half, and what httpasm_quic_send's masks passes run over the 1-RTT packets ha_quic_packet_out sealed but for
+; this (quic_send.asm's ha_quic_hp_flush). Nothing is checked: the items are packets their sealer built and checked.
+; The header protection key is the same in every key generation (RFC 9001 5.4: it is never updated), so a burst that
+; spans a key update takes the masks of either generation's key.
+;   In: rdi the key (its header protection key is used), rsi the items (httpasm_quic_seal_item: .packet and
+;   .header_length read), rdx their count (0: nothing). Clobbers the caller-saved registers.
+;   Frame: a pass's samples at SA_SAMPLES and its masks at SA_MASKS; what the passes used of them is wiped before the
+;   return (the masks are the header protection key's output).
+; -----------------------------------------------------------------------------
+SA_SAMPLES      equ 0
+SA_MASKS        equ SA_SAMPLES + QS_GROUP * HTTPASM_QUIC_SAMPLE
+SA_FRAME        equ SA_MASKS + QS_GROUP * HTTPASM_QUIC_MASK + 8 ; six pushes + this: aligned for the calls
+
+global ha_quic_hp_apply:function hidden (ha_quic_hp_apply.end - ha_quic_hp_apply)
+align 16
+ha_quic_hp_apply:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, SA_FRAME
+    mov     rbx, rdi                        ; the key
+    mov     r15, rsi                        ; the pass's first item
+    mov     r13, rdx                        ; the count (kept for the wipe)
+    mov     r14, rdx                        ; items left
+.group:
+    test    r14, r14
+    jz      .masked
+    mov     ebp, QS_GROUP
+    cmp     r14, rbp
+    cmovb   rbp, r14                        ; this pass's packets
+    xor     ecx, ecx
+    mov     rsi, r15
+.gather:
+    mov     rdi, [rsi + httpasm_quic_seal_item.packet]
+    movzx   eax, byte [rdi]
+    and     eax, 3                          ; the number's octets, less one
+    mov     edx, [rsi + httpasm_quic_seal_item.header_length]
+    sub     rdx, rax                        ; header_length - (pn_length - 1): the sample is 3 octets on
+    movdqu  xmm0, [rdi + rdx + 3]           ; (header_length - pn_length + 4: httpasm_quic_seal's)
+    mov     eax, ecx
+    shl     eax, 4
+    movdqa  [rsp + SA_SAMPLES + rax], xmm0
+    inc     ecx
+    add     rsi, httpasm_quic_seal_item_size
+    cmp     ecx, ebp
+    jb      .gather
+    mov     rdi, rbx
+    lea     rsi, [rsp + SA_SAMPLES]
+    mov     edx, HTTPASM_QUIC_SAMPLE        ; the stride: the frame's
+    mov     rcx, rbp
+    lea     r8, [rsp + SA_MASKS]
+    call    httpasm_quic_hp_masks
+    xor     r11d, r11d
+    mov     rsi, r15
+.apply:
+    mov     rdi, [rsi + httpasm_quic_seal_item.packet]
+    lea     r10, [r11 + r11 * 4]            ; the packet's mask: 5 octets each
+    ; the first octet: four bits under a long header, five under a short (RFC 9001 5.4.1)
+    movzx   eax, byte [rdi]
+    mov     r8d, 0x1F
+    mov     edx, 0x0F
+    test    al, 0x80                        ; the header form bit is never masked
+    cmovnz  r8d, edx
+    and     r8b, [rsp + SA_MASKS + r10]
+    xor     [rdi], r8b
+    ; the number's octets: all four after its start under the mask's octets 1..4 cut to its length (its length
+    ; from the first octet as it was before its mask: eax)
+    and     eax, 3
+    inc     eax                             ; the number's octets (1 to 4)
+    lea     ecx, [rax * 8]
+    mov     edx, 1
+    shl     rdx, cl
+    dec     edx                             ; the low pn_length octets' bits
+    and     edx, [rsp + SA_MASKS + r10 + 1] ; mask[1..5), little-endian as loaded: mask[1] low
+    mov     ecx, [rsi + httpasm_quic_seal_item.header_length]
+    sub     rcx, rax                        ; the number's start
+    xor     [rdi + rcx], edx                ; (the payload's first octets beyond it: xor 0)
+    inc     r11
+    add     rsi, httpasm_quic_seal_item_size
+    cmp     r11, rbp
+    jb      .apply
+    sub     r14, rbp
+    imul    rax, rbp, httpasm_quic_seal_item_size
+    add     r15, rax
+    jmp     .group
+.masked:
+    ; What the passes used of the samples and masks: wiped - the first pass was the largest (min(count, QS_GROUP)
+    ; packets), a loop of 16-octet stores over [SA_SAMPLES, + 16 n) and the masks' [SA_MASKS, + 5 n) rounded up to 16
+    ; (within the masks' QS_GROUP * 5 octets, a multiple of 16 that 5 n never passes; a count of 0 wipes nothing).
+    pxor    xmm0, xmm0
+    mov     ecx, QS_GROUP
+    cmp     r13, rcx
+    cmovb   rcx, r13                        ; the first pass's packets
+    mov     rdx, rcx
+    shl     rdx, 4                          ; their samples' octets
+    xor     eax, eax
+.wipe_samples:
+    cmp     rax, rdx
+    jae     .wipe_masks
+    movdqa  [rsp + SA_SAMPLES + rax], xmm0
+    add     rax, 16
+    jmp     .wipe_samples
+.wipe_masks:
+    lea     rdx, [rcx + rcx * 4]            ; their masks' octets
+    xor     eax, eax
+.wipe_mask:
+    cmp     rax, rdx
+    jae     .wiped
+    movdqu  [rsp + SA_MASKS + rax], xmm0
+    add     rax, 16
+    jmp     .wipe_mask
+.wiped:
+    add     rsp, SA_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_seal_aead - (M4 step 10) httpasm_quic_seal's AEAD alone: the payload at packet + header_length sealed in
+; place under the key with the header as the associated data and the nonce from pn, the tag after it, the key's sealed
+; count one more - the header protection left for a masks pass over the burst (ha_quic_hp_apply). httpasm_quic_send's
+; 1-RTT packets go this way (ha_quic_packet_out); nothing is checked: the caller built the packet and judged the key's
+; limit before it (ha_quic_wants keeps a spent key out, counting each packet as this does).
+;   In: rdi the key, rsi the packet, rdx header_length, rcx payload_length, r8 pn. Out: rax the packet's length
+;   (header + payload + 16). Clobbers the caller-saved registers.
+;   Frame: the AEAD's stack arguments at SA1_ARGS, the nonce at SA1_NONCE (wiped before the return).
+; -----------------------------------------------------------------------------
+SA1_ARGS        equ 0
+SA1_NONCE       equ 16
+SA1_FRAME       equ 32                      ; four pushes + this + the return: aligned for the call
+
+global ha_quic_seal_aead:function hidden (ha_quic_seal_aead.end - ha_quic_seal_aead)
+align 16
+ha_quic_seal_aead:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, SA1_FRAME + 8
+    mov     rbx, rdi                        ; the key
+    mov     r12, rsi                        ; the packet
+    mov     r13, rdx                        ; header_length
+    mov     r14, rcx                        ; payload_length
+    QP_NONCE rbx, SA1_NONCE, r8
+    lea     rax, [r12 + r13]                ; the payload, in place
+    mov     [rsp + SA1_ARGS], rax           ; out
+    lea     rcx, [rax + r14]
+    mov     [rsp + SA1_ARGS + 8], rcx       ; the tag after it
+    lea     rdi, [rbx + httpasm_quic_key.aead]
+    lea     rsi, [rsp + SA1_NONCE]
+    mov     rdx, r12                        ; the header: the associated data
+    mov     rcx, r13
+    mov     r8, rax
+    mov     r9, r14
+    cmp     dword [rbx + httpasm_quic_key.suite], HTTPASM_TLS_CHACHA20_POLY1305_SHA256
+    je      .chacha
+    call    httpasm_aes_gcm_seal
+    jmp     .sealed
+.chacha:
+    call    httpasm_chacha20_poly1305_seal
+.sealed:
+    inc     qword [rbx + httpasm_quic_key.sealed]
+    pxor    xmm0, xmm0
+    movdqa  [rsp + SA1_NONCE], xmm0         ; the nonce: wiped
+    lea     rax, [r13 + r14 + 16]
+    add     rsp, SA1_FRAME + 8
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; int64_t httpasm_quic_unprotect(const httpasm_quic_key *key, uint8_t *packet, size_t length,
 ;                                size_t pn_offset, int64_t largest, uint64_t *pn)
 ;   Removes header protection in place (RFC 9001 5.4) from the packet at packet[0..length) - a

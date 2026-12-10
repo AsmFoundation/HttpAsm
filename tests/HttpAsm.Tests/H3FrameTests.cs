@@ -87,7 +87,8 @@ public sealed unsafe class H3FrameTests
     private static H3Outcome Failed(int error, params H3Seen[] events) => new(events, error);
 
     /// <summary>The .NET copies of the structures have the library's sizes, and the reader's opaque size is the one
-    /// httpasm.h gives.</summary>
+    /// httpasm.h gives. (The table's end is QuicProtectTests.SealItemMatchesTheLibrary's to check since M4 step 10
+    /// added id 96.)</summary>
     [Fact]
     public void StructuresMatchTheLibrary()
     {
@@ -97,7 +98,6 @@ public sealed unsafe class H3FrameTests
         Assert.Equal(16u, Native.StructSize(94));
         Assert.Equal((uint)sizeof(H3Setting), Native.StructSize(94));
         Assert.Equal((uint)H3.ReaderSize, Native.StructSize(95));
-        Assert.Equal(0u, Native.StructSize(96));
     }
 
     /// <summary>httpasm_h3_reader_init takes a request stream and a unidirectional one, either side, and refuses every

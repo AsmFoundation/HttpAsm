@@ -296,7 +296,49 @@ QUICBENCH_SPIN=1 QUIC_IO_A=epoll QUIC_IO_B=uring benchmarks/quic.sh . . 5 10  # 
 benchmarks/quic.sh ../before . 5 10                                         # a change, against the commit before
 ```
 
+### The flagship: `flagship.sh` and `flagship-ab.sh`
+
+M4's flagship goal is HTTP/3 at or below HTTP/2 over TLS's CPU per octet (docs/DESIGN.md, section 1). `flagship.sh`
+(M4 step 10) measures it on one tree: a quicbench server with `QUICBENCH_TLS=1` serves HTTPS over TCP (TLS 1.3, ALPN h2)
+and HTTP/3 from one process; h2load (held to TLS_AES_128_GCM_SHA256, QUIC's suite) and quicbench's own HTTP/3 load
+(`QUICBENCH_H3=1`; `QUICBENCH_GRO=1` lets it read a GSO train whole, as TCP's receive is coalesced) take turns on two
+such servers (the A/A); the figure is each server's own h3/h2 ratio of CPU per octet - within one process, so the
+process's layout cancels. Scenarios `large` (1 MiB answers on 8 connections) and `small` (13 octets, 64 x 8 in flight).
+
+`flagship-ab.sh` compares two builds on that measure. One process a build is no proof: two servers of the same build
+measured 9-10% apart by their slot (2026-12-09: B/A 1.095 and 1.098 in two A/A runs), as `bench.sh`'s in-process A/B
+found for routines. So the servers run in `PAIRS` (4 by default) of fresh processes, the builds trading slots pair to
+pair (start order and port), and the verdict is each couple of pairs' geometric mean - each build once in each slot.
+`LOADS=own` loads each server with its own build's receiver (a receiver's change - an ACK rate - runs nowhere under the
+default, which loads both with build A's); `WARMUP` adds an unmeasured run before each measured one.
+
+```bash
+QUICBENCH_GRO=1 SCENARIOS=large benchmarks/flagship.sh . 3 10                  # h3 against h2, one build
+QUICBENCH_GRO=1 PAIRS=4 benchmarks/flagship-ab.sh ../before . 3 10             # a change, paired
+```
+
 ## Results
+
+**2026-12-09/10: the flagship's first levers (M4 step 10a-c).** i9-13900K, WSL2, 4 workers on CPUs 0-3, the load on
+8-15, `QUICBENCH_GRO=1`, 1 MiB answers. Another session's 12-core job loaded the machine until about 20:08 on 2026-12-09
+(every figure then ~30% higher, rounds +-20%); the figures below are from the calm window after it, where the A/A of
+`flagship-ab.sh` gave couples of 1.014 and 1.023.
+
+| What | Before | After | Run |
+|---|---:|---:|---|
+| HTTP/3 large, server CPU ns/octet (user, sys): the pacer's bursts past the initial window under 1 ms of RTT (10b) | 1.636 (0.744, 0.891) | 0.861 (0.583, 0.278) | `flagship-ab.sh`, 4 pairs x 3 rounds; couples 0.545, 0.501 |
+| HTTP/3 large, MB/s | 1,625 | 3,486 | the same runs |
+| UDP datagrams a MiB (both ends) | 131-135 | 30.5 | counts over 10 s |
+| Flagship h3/h2 CPU per octet, each server's own | 3.72, 3.93 | 1.70, 2.06 | `flagship.sh`, 3 rounds (h2: 0.41-0.48 ns/octet) |
+| callgrind instructions an octet, HTTP/3 (10a's hints + 10c's masks pass) | 6.714 | 6.379 | one worker under valgrind, 24 s |
+| The ACK rate: every 10th packet instead of every 2nd (not taken) | - | couples 1.008, 0.983 | `LOADS=own flagship-ab.sh` |
+| A seal's header protection, 1,445-octet packets: a mask each, then one masks pass | 4.8% of the seal | 1.0% | scratch `sealbench.c`, bursts of 10 and 44 |
+
+The simulator's half of the burst decision (not a timing; `QuicNetGrid`'s `burst` set, CUBIC with HyStart++, a
+library built with each rule): the ungated 64 KB rule took a 1 Gbit/s, 20 ms path with a 16-datagram queue from 891 to
+231 Mbit/s (two flows: 766 to 445) and was harmless at 0.2 and 2 ms; the rule kept - 64 KB only under 1 ms of smoothed
+RTT - matches the old pacer in every cell at 2 and 20 ms. Before any change (89e6b5eb), large answers cost HTTP/3 4.8x
+HTTP/2's CPU an octet (2.35-2.58 against 0.49-0.54 ns) and small ones 0.94-0.97x.
 
 **2026-12-08: the QUIC server's backend (M4 step 6c).** Full report in
 [results/2026-12-08-0335-quic-backends.md](results/2026-12-08-0335-quic-backends.md): `quic.sh` on 61d38523, 4 workers,

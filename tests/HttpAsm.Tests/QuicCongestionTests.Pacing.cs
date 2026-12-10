@@ -206,6 +206,106 @@ public sealed unsafe partial class QuicCongestionTests
     }
 
     /// <summary>
+    /// (M4 step 10, the owner's pick of 2026-12-09) The bucket passes the initial window only on a path under 1 ms of
+    /// smoothed RTT (qc_bucket: RFC 9002 7.7-2#3's MAY, the measured RTT standing for the knowledge it asks), and there it
+    /// holds a GSO train at most (65,535 octets): with the window opened wide white-box, after a quiet second the bucket
+    /// is full - over a one-way delay of 400 us (an 800 us round trip) what goes at once is 54 datagrams of 1,200 octets
+    /// (64,800 octets: a 55th would pass the train), over 600 us (1.2 ms) ten, the initial window (7.7-2#2) - and the
+    /// pacer holds the rest either way. (Under 1 ms, 1 ms of the rate is 1.25 windows or more, so it never binds there:
+    /// the train or the window's room does.)
+    /// </summary>
+    /// <param name="delay">The network's one-way delay, microseconds.</param>
+    /// <param name="burst">The datagrams that go at once.</param>
+    [Theory]
+    [InlineData(400UL, 54)]
+    [InlineData(600UL, 10)]
+    [Requirement("RFC9002-7.7-2#2", "RFC9002-7.7-2#3")]
+    public void BurstsATrainOnlyOnAPathUnderAMillisecond(ulong delay, int burst)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world, delay: delay);
+        using (server)
+        using (client)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            ulong rtt = QuicPaths.SmoothedRtt(c);
+            Assert.True(delay < 500 ? rtt < 1_000 : rtt >= 1_000, $"{rtt}");  // (the gate's two sides)
+            QuicCc.SetWindow(c, Plenty);
+            Assert.Equal(0, c.OpenStream());
+            Assert.Equal(0, c.Write(0, new byte[200_000]));
+            link.Now += 1_000_000;
+            Assert.Equal(burst, Drain(link).Count);
+            Assert.NotEqual(0, QuicCc.Flags(c) & QuicCc.Paced);
+        }
+    }
+
+    /// <summary>
+    /// (M4 step 10) Every 1-RTT packet a send call writes gets its header protection, however many there are: the call
+    /// lists each one sealed but for it (ha_quic_seal_aead) and masks the list when it is full - 64 packets - and at its
+    /// end (ha_quic_hp_flush). With the bucket and the window opened wide white-box, one call into a 160,000-octet room
+    /// (past the endpoint's 64 KB) writes the stream's 100,000 octets in more than 64 datagrams - the list fills mid-call
+    /// and is masked twice - and the server opens every one: the stream arrives whole, in order.
+    /// </summary>
+    [Fact]
+    public void MasksEveryPacketOfACallPastItsListsLength()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world);
+        using (server)
+        using (client)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            QuicCc.SetWindow(c, Plenty);
+            Assert.Equal(0, c.OpenStream());
+            byte[] data = new byte[100_000];
+            new Random(1010).NextBytes(data);
+            Assert.Equal(0, c.Write(0, data));
+            QuicCc.SetTokens(c, Plenty, link.Now);                              // (this call only: the next fill caps it)
+            List<byte[]> datagrams = c.SendWide(link.Now, 160_000);
+            Assert.True(datagrams.Count > 64, $"{datagrams.Count}");
+            foreach (byte[] d in datagrams)
+            {
+                link.Server!.Receive(d, link.Now);
+            }
+
+            Assert.Equal(Convert.ToHexString(data), Convert.ToHexString(link.Server!.Delivered(0).Data));
+        }
+    }
+
+    /// <summary>
+    /// (M4 step 10) The gate is the smoothed RTT's own, to the microsecond: on one connection whose estimate is set
+    /// white-box, 999 us lets the train go and 1,000 us holds the burst to the initial window - each after a quiet second
+    /// with the window opened wide (so the bucket, not the window, decides).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9002-7.7-2#3")]
+    public void GatesTheTrainAtOneMillisecondOfSmoothedRtt()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world, delay: 400);
+        using (server)
+        using (client)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            QuicCc.SetWindow(c, Plenty);
+            Assert.Equal(0, c.OpenStream());
+            Assert.Equal(0, c.Write(0, new byte[400_000]));
+            foreach ((ulong srtt, int burst) in new[] { (999UL, 54), (1_000UL, 10), (999UL, 54) })
+            {
+                QuicPaths.SetSmoothedRtt(c, srtt);
+                link.Now += 1_000_000;
+                Assert.Equal(burst, Drain(link).Count);
+            }
+        }
+    }
+
+    /// <summary>
     /// Before any RTT sample the pacer's rate uses kInitialRtt (RFC 9002 7.7's rate over the RTT the PTO's 6.2.2 assumes):
     /// a client's first flight, its bucket emptied white-box before it goes - nothing goes (its Initial, padded to 1,200
     /// octets, is in flight like data), and the pacer's time is when 1.25 windows per 333 ms bring a datagram: 1,200 x 4 x
@@ -231,7 +331,11 @@ public sealed unsafe partial class QuicCongestionTests
     /// <summary>
     /// A smoothed RTT of 0 - a first sample taken in the microsecond its packet left - paces as one of a microsecond
     /// (qc_srtt: never a division by 0): after the client moves (the estimate started again), its packet acknowledged in
-    /// the same microsecond, the bucket emptied - the pacer names the next microsecond, its quantum the whole bucket.
+    /// the same microsecond, the bucket emptied - the pacer names the time its quantum, the whole bucket, takes to fill.
+    /// (M4 step 10) Such a path is under 1 ms, so the bucket is qc_bucket's GSO train (65,535 octets: 1 ms of a rate of
+    /// 1.25 windows a microsecond is far past it): 65,535 x 4 RTTs / (5 windows), rounded up - 5 us at the window here,
+    /// where the initial window's bucket took 1 us. What then goes is the window's room (about ten datagrams), not the
+    /// bucket's: the window, not the pacer, holds a window this small.
     /// </summary>
     [Fact]
     [Requirement("RFC9002-7.7-1")]
@@ -255,9 +359,12 @@ public sealed unsafe partial class QuicCongestionTests
             Assert.Equal(0, c.Write(0, new byte[40_000]));
             QuicCc.SetTokens(c, 0, link.Now);
             Assert.Empty(Drain(link));
-            Assert.Equal(link.Now + 1, QuicCc.PaceNext(c));
-            link.Now += 1;
-            Assert.InRange(Drain(link).Count, 9, 10);                           // (the whole bucket in a microsecond)
+            ulong window = QuicCc.Window(c);
+            ulong wait = ((65_535UL * 4) + (5 * window) - 1) / (5 * window);    // the bucket's fill, rounded up
+            Assert.Equal(5UL, wait);                                            // (the window as the exchange left it)
+            Assert.Equal(link.Now + wait, QuicCc.PaceNext(c));
+            link.Now += wait;
+            Assert.InRange(Drain(link).Count, 9, 11);                           // (the window's room, not the bucket's)
         }
     }
 

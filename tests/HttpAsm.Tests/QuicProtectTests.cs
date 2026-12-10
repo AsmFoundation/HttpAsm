@@ -7,7 +7,8 @@ namespace HttpAsm.Tests;
 /// <summary>
 /// QUIC's packet protection through the C ABI (M4 step 2: httpasm_quic_initial_secrets,
 /// _key_init, _key_update, _hp_mask(s), _seal, _unprotect, _open, _retry_tag/_verify,
-/// _reset_token(_equal), _token_seal/_open): RFC 9001's and RFC 9369's Appendix A read from the
+/// _reset_token(_equal), _token_seal/_open; M4 step 10: _seals, a burst at a time against the
+/// single form): RFC 9001's and RFC 9369's Appendix A read from the
 /// pinned XML (the keys, the client's and the server's Initial packets byte for byte both ways,
 /// the Retry, the ChaCha20-Poly1305 short header packet and its key update's secret); a C#
 /// model built on .NET's HKDF, AES, AesGcm and ChaCha20Poly1305 for random packets of every
@@ -272,6 +273,180 @@ public sealed unsafe class QuicProtectTests
                     Assert.Equal(Hex(one), Hex(masks.AsSpan(i * 5, 5)));
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// (M4 step 10) The ABI: httpasm_quic_seal_item registered as struct id 96 (24 octets, the C# mirror's size), the
+    /// table's last: id 97 answers 0.
+    /// </summary>
+    [Fact]
+    public void SealItemMatchesTheLibrary()
+    {
+        Platform.RequireLinuxX64();
+        Assert.Equal(24u, Native.StructSize(96));
+        Assert.Equal((uint)sizeof(QuicSealItem), Native.StructSize(96));
+        Assert.Equal(0u, Native.StructSize(97));
+    }
+
+    /// <summary>
+    /// (M4 step 10) The burst form of sealing equals the single form: httpasm_quic_seals over bursts of every count from
+    /// 0 to 20 and of 63, 64, 65 and 130 (each side of a masks pass of 64, and two passes and a part), every suite, both
+    /// versions - packets of either header form, numbers of 1 to 4 octets, payloads from the fewest a sample allows to a
+    /// full datagram's, at uneven places in one buffer with random octets between them - leaves every octet as
+    /// httpasm_quic_seal leaves it one packet at a time (so as the model does: <see cref="SealsAsTheModelDoes"/>), the
+    /// octets between the packets as they were, and the key's sealed count as many packets on.
+    /// </summary>
+    /// <param name="suite">The suite.</param>
+    [Theory]
+    [MemberData(nameof(Suites))]
+    public void SealsBurstsAsOneAtATime(int suite)
+    {
+        Platform.RequireLinuxX64();
+        var random = new Random(910 + suite);
+        foreach (uint version in new[] { 1u, V2 })
+        {
+            byte[] secret = RandomBytes(random, suite == Aes256 ? 48 : 32);
+            foreach (int count in Enumerable.Range(0, 21).Concat([63, 64, 65, 130]))
+            {
+                var layout = new List<(int Offset, int Header, int Payload, ulong Pn)>();
+                int at = random.Next(0, 9);
+                byte[] buffer = new byte[count * (60 + 4 + 1400 + 16 + 9) + 16];
+                random.NextBytes(buffer);
+                for (int i = 0; i < count; i++)
+                {
+                    int pnLength = random.Next(1, 5);
+                    bool longHeader = random.Next(4) == 0;
+                    int before = longHeader ? random.Next(7, 60) : random.Next(1, 22);
+                    int payload = Math.Max(4 - pnLength, random.Next(0, 1400));
+                    ulong pn = (ulong)random.NextInt64(1L << 40);
+                    buffer[at] = (byte)((longHeader ? 0xC0 : 0x40) | (buffer[at] & 0x3C) | (pnLength - 1));
+                    PutPn(buffer, at + before, pnLength, pn);
+                    layout.Add((at, before + pnLength, payload, pn));
+                    at += before + pnLength + payload + 16 + random.Next(0, 9);
+                }
+
+                byte[] single = (byte[])buffer.Clone();
+                QuicKey one = NewKey(version, suite, secret);
+                QuicKey burst = NewKey(version, suite, secret);
+                var items = new QuicSealItem[Math.Max(count, 1)];
+                fixed (byte* s = single, b = buffer)
+                fixed (QuicSealItem* it = items)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        (int offset, int header, int payload, ulong pn) = layout[i];
+                        Assert.Equal(header + payload + 16, Native.QuicSeal(&one, s + offset, (nuint)header, (nuint)payload, pn));
+                        it[i] = new QuicSealItem { Packet = b + offset, HeaderLength = (uint)header, PayloadLength = (uint)payload, Pn = pn };
+                    }
+
+                    Assert.Equal(0, Native.QuicSeals(&burst, it, (nuint)count));
+                }
+
+                Assert.Equal(Hex(single), Hex(buffer));
+                Assert.Equal((ulong)count, burst.Sealed);
+                Assert.Equal(one.Sealed, burst.Sealed);
+            }
+        }
+    }
+
+    /// <summary>
+    /// (M4 step 10) A burst with one item that httpasm_quic_seal would refuse - its header too short for its first
+    /// octet and number, or its number's and payload's octets under 4 (no sample) - is refused whole with -1, wherever
+    /// the item stands in it: no packet changed, the key's count as it was. (A caller's records of a burst then never
+    /// disagree with what went out sealed.)
+    /// </summary>
+    [Fact]
+    public void RefusesABurstWithAnItemOneSealWouldRefuse()
+    {
+        Platform.RequireLinuxX64();
+        var random = new Random(911);
+        foreach (int bad in new[] { 0, 2, 4 })
+        {
+            foreach (bool noSample in new[] { false, true })
+            {
+                QuicKey k = NewKey(1, Aes128, new byte[32]);
+                byte[] buffer = RandomBytes(random, 5 * 64);
+                var items = new QuicSealItem[5];
+                fixed (byte* b = buffer)
+                fixed (QuicSealItem* it = items)
+                {
+                    for (int i = 0; i < 5; i++)
+                    {
+                        b[i * 64] = 0x41;                    // a short header, a 2-octet number
+                        it[i] = new QuicSealItem { Packet = b + (i * 64), HeaderLength = 10, PayloadLength = 20, Pn = (ulong)i };
+                    }
+
+                    if (noSample)
+                    {
+                        it[bad].PayloadLength = 1;           // 2 + 1 octets from the number's start: no sample
+                    }
+                    else
+                    {
+                        it[bad].HeaderLength = 2;            // the first octet and 1 of the number's 2
+                    }
+
+                    byte[] before = buffer.ToArray();
+                    Assert.Equal(-1, Native.QuicSeals(&k, it, 5));
+                    Assert.Equal(Hex(before), Hex(buffer));
+                    Assert.Equal(0UL, k.Sealed);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// (M4 step 10) AES-GCM's limit holds for a burst as a whole (RFC9001-6.6-4#2): a key 3 packets short of 2^23 seals
+    /// no burst of 4 (-2, nothing changed), seals one of 3 to the limit exactly, then refuses even one more; an empty
+    /// burst is no packet and passes even then. ChaCha20-Poly1305's limit lies past the number space: it seals on.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9001-6.6-4#2")]
+    public void StopsABurstAtTheConfidentialityLimit()
+    {
+        Platform.RequireLinuxX64();
+        foreach (int suite in new[] { Aes128, Aes256 })
+        {
+            QuicKey k = NewKey(1, suite, new byte[suite == Aes256 ? 48 : 32]);
+            k.Sealed = (1UL << 23) - 3;
+            byte[] buffer = new byte[4 * 28];
+            var items = new QuicSealItem[4];
+            fixed (byte* b = buffer)
+            fixed (QuicSealItem* it = items)
+            {
+                for (int i = 0; i < 4; i++)
+                {
+                    b[i * 28] = 0x40;
+                    it[i] = new QuicSealItem { Packet = b + (i * 28), HeaderLength = 2, PayloadLength = 10, Pn = (ulong)i };
+                }
+
+                byte[] before = buffer.ToArray();
+                Assert.Equal(-2, Native.QuicSeals(&k, it, 4));
+                Assert.Equal(Hex(before), Hex(buffer));
+                Assert.Equal((1UL << 23) - 3, k.Sealed);
+                Assert.Equal(0, Native.QuicSeals(&k, it, 3));
+                Assert.Equal(1UL << 23, k.Sealed);
+                Assert.Equal(-2, Native.QuicSeals(&k, it + 3, 1));
+                Assert.Equal(0, Native.QuicSeals(&k, it, 0));
+                Assert.Equal(1UL << 23, k.Sealed);
+            }
+        }
+
+        QuicKey c = NewKey(1, ChaCha, new byte[32]);
+        c.Sealed = 1UL << 40;
+        byte[] chacha = new byte[3 * 28];
+        var chachaItems = new QuicSealItem[3];
+        fixed (byte* b = chacha)
+        fixed (QuicSealItem* it = chachaItems)
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                b[i * 28] = 0x40;
+                it[i] = new QuicSealItem { Packet = b + (i * 28), HeaderLength = 2, PayloadLength = 10, Pn = (ulong)i };
+            }
+
+            Assert.Equal(0, Native.QuicSeals(&c, it, 3));
+            Assert.Equal((1UL << 40) + 3, c.Sealed);
         }
     }
 

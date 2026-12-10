@@ -86,6 +86,8 @@ default rel
 
 extern httpasm_quic_pn_length
 extern httpasm_quic_seal
+extern ha_quic_seal_aead                ; (M4 step 10) quic_protect.asm: a 1-RTT packet's AEAD alone
+extern ha_quic_hp_apply                 ; and the header protection of a list of them, in masks passes
 extern ha_quic_varint_put
 extern ha_quic_ack_write
 extern ha_quic_sent
@@ -155,6 +157,10 @@ DM_HELD             equ 2           ; something more than ACK frames was due and
 SE_NOTHING          equ 0           ; nothing more was due
 SE_HELD             equ 1           ; the window or the pacer held something back
 SE_ROOM             equ 2           ; the caller's room or the amplification limit
+; httpasm_quic_send's frame: its five quadwords (the header's comment at the sub), then (M4 step 10) the call's list
+; of 1-RTT packets waiting for their header protection (conn.inc's .hp_batch: HA_QUIC_HP_BATCH places).
+SQ_HP               equ 40
+SQ_FRAME            equ SQ_HP + HA_QUIC_HP_BATCH * httpasm_quic_seal_item_size  ; six pushes + this: aligned
 
 section .rodata
 ; A space's write level (HTTPASM_QUIC_*), and its long header packet type's bits (already in place,
@@ -184,11 +190,12 @@ httpasm_quic_send:
     push    r14
     push    r15
     push    rbp
-    sub     rsp, 40                         ; [rsp] the burst's segment size, [rsp+8] the path slot
+    sub     rsp, SQ_FRAME                   ; [rsp] the burst's segment size, [rsp+8] the path slot
                                             ; it goes on, [rsp+16] a datagram's octets (kept across
                                             ; a call); (5b) [rsp+24] why the active path's loop
                                             ; stopped (SE_*), [rsp+32] the window's and the pacer's
-                                            ; verdict on the datagram; 16-aligned for the calls
+                                            ; verdict on the datagram; (M4 step 10) [rsp+SQ_HP] the
+                                            ; header protection's list; 16-aligned for the calls
     mov     rbx, rdi
     mov     r12, rsi                        ; out
     mov     r13, rdx                        ; capacity
@@ -199,6 +206,12 @@ httpasm_quic_send:
     cmp     dword [rbx + ha_quic_conn.state], QC_CLOSED
     je      .out
     mov     [rbx + ha_quic_conn.now], rcx
+    ; (M4 step 10) The call's 1-RTT packets get their header protection a burst at a time: ha_quic_packet_out seals
+    ; each one's AEAD and lists it here, and .written masks the list (ha_quic_hp_flush) - every path that writes a
+    ; packet ends there, and the list is gone (.hp_batch 0) before the call returns.
+    lea     rax, [rsp + SQ_HP]
+    mov     [rbx + ha_quic_conn.hp_batch], rax
+    mov     dword [rbx + ha_quic_conn.hp_count], 0
     ; (4d) This call has no events array: the last call's, which the caller may have reused, is not
     ; written - an event made here (a failure's CLOSED: ha_quic_fail) is owed to the next call instead.
     xor     eax, eax
@@ -429,9 +442,13 @@ httpasm_quic_send:
     mov     rax, [rbx + ha_quic_conn.now]
     mov     [rbp + httpasm_quic_burst.release], rax
 .written:
+    ; (M4 step 10) The listed 1-RTT packets' header protection, in masks passes (none listed: nothing); then no list -
+    ; it lives on this frame.
+    call    ha_quic_hp_flush
+    mov     qword [rbx + ha_quic_conn.hp_batch], 0
     mov     rax, r14
 .out:
-    add     rsp, 40
+    add     rsp, SQ_FRAME
     pop     rbp
     pop     r15
     pop     r14
@@ -440,6 +457,25 @@ httpasm_quic_send:
     pop     rbx
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_hp_flush - (M4 step 10) the send call's listed 1-RTT packets (.hp_batch, .hp_count) get their header
+; protection, in masks passes of eight samples through the rounds side by side (ha_quic_hp_apply), and the list is
+; empty again. The 1-RTT write key's header protection key masks them whichever generation sealed their AEADs: it is
+; never updated (RFC 9001 6-6), so a key update's next key carries the same one (httpasm_quic_key_update keeps it).
+;   In: rbx the connection (inside httpasm_quic_send: .hp_batch set). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+ha_quic_hp_flush:
+    mov     edx, [rbx + ha_quic_conn.hp_count]
+    test    edx, edx
+    jz      .none
+    mov     dword [rbx + ha_quic_conn.hp_count], 0
+    mov     rdi, [rbx + ha_quic_conn.keys_tx + HTTPASM_QUIC_APPLICATION * 8]
+    mov     rsi, [rbx + ha_quic_conn.hp_batch]
+    jmp     ha_quic_hp_apply                ; (it returns to our caller)
+.none:
+    ret
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_alternate_out - one datagram for a path other than the active one that owes answers to
@@ -1315,8 +1351,33 @@ ha_quic_packet_out:
     mov     rdx, [rsp + PO_HEADER]
     mov     rcx, [rsp + PO_PAYLOAD]
     mov     r8, [rsp + PO_PN]
+    ; (M4 step 10) A 1-RTT packet: its AEAD now (the key's count one more, as a whole seal makes it - ha_quic_wants
+    ; judges the limit by it), its header protection with the call's other 1-RTT packets in a masks pass
+    ; (httpasm_quic_send's .written; at once when the list is full). Nothing reads a packet's octets between: what is
+    ; recorded below is its number and frames, and the datagrams leave the call whole. (This routine runs only inside
+    ; httpasm_quic_send - its three callers, ha_quic_datagram_out, ha_quic_alternate_out and ha_quic_probe_out, are that
+    ; call's - which sets .hp_batch before any of them: a caller outside it would write through a null list and fault.)
+    cmp     ebp, HTTPASM_QUIC_APPLICATION
+    jne     .seal_whole
+    call    ha_quic_seal_aead
+    mov     [rsp + PO_SIZE], rax
+    mov     ecx, [rbx + ha_quic_conn.hp_count]
+    imul    rcx, rcx, httpasm_quic_seal_item_size
+    add     rcx, [rbx + ha_quic_conn.hp_batch]
+    mov     [rcx + httpasm_quic_seal_item.packet], r12
+    mov     rax, [rsp + PO_HEADER]
+    mov     [rcx + httpasm_quic_seal_item.header_length], eax
+    inc     dword [rbx + ha_quic_conn.hp_count]
+    cmp     dword [rbx + ha_quic_conn.hp_count], HA_QUIC_HP_BATCH
+    jb      .listed
+    call    ha_quic_hp_flush                ; (the list full: masked now, and empty again)
+.listed:
+    mov     rax, [rsp + PO_SIZE]
+    jmp     .seal_done
+.seal_whole:
     call    httpasm_quic_seal
     mov     [rsp + PO_SIZE], rax
+.seal_done:
     ; Recorded for recovery - with (4c) the path slot it went on; the space's next number.
     mov     rsi, [rsp + PO_SPACE]
     mov     rdx, [rsp + PO_PN]

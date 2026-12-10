@@ -3842,6 +3842,37 @@ static void quic(const char *tier)
                 public(&pn, sizeof pn);
                 expect(pn == full, "quic_unprotect (the packet number)", tier);
             }
+            /* (M4 step 10) a burst: four packets of secret payloads, numbers of 1 to 4 octets, sealed in one
+             * httpasm_quic_seals call (the AEADs, then one masks pass), each then unprotected and opened back */
+            {
+                static uint8_t burst[4][160];
+                httpasm_quic_seal_item items[4];
+                for (size_t p = 0; p < 4; p++) {
+                    size_t pl = p + 1, header = 9 + pl;
+                    uint64_t full = 3000 + p;
+                    memset(burst[p], 0, sizeof burst[p]);
+                    burst[p][0] = (uint8_t)(0x40 | (pl - 1));
+                    for (size_t k = 0; k < pl; k++)
+                        burst[p][9 + k] = (uint8_t)(full >> (8 * (pl - 1 - k)));
+                    fill(payload, sizeof payload, 930 + (unsigned)p);
+                    secret(payload, sizeof payload);
+                    memcpy(burst[p] + header, payload, sizeof payload);
+                    items[p] = (httpasm_quic_seal_item){ burst[p], (uint32_t)header, (uint32_t)sizeof payload, full };
+                }
+                expect(httpasm_quic_seals(&next, items, 4) == 0, "quic_seals", tier);
+                public(burst, sizeof burst);                /* they go on the wire */
+                for (size_t p = 0; p < 4; p++) {
+                    size_t header = 9 + p + 1, total = header + sizeof payload + 16;
+                    uint64_t pn = 0;
+                    int64_t hl = httpasm_quic_unprotect(&next, burst[p], total, 9, 2999, &pn);
+                    expect(hl == (int64_t)header, "quic_unprotect (a burst's)", tier);
+                    expect(httpasm_quic_open(&next, burst[p], (size_t)hl, total, pn) == (int64_t)sizeof payload,
+                           "quic_open (a burst's)", tier);
+                    public(burst[p], sizeof burst[p]);
+                    public(&pn, sizeof pn);
+                    expect(pn == 3000 + p, "quic_unprotect (a burst's number)", tier);
+                }
+            }
             /* (4d) a packet under generation 2: sealed with a secret payload, unprotected and opened */
             {
                 size_t header = 9 + 4, total = header + sizeof payload + 16;

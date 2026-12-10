@@ -7,7 +7,7 @@ namespace HttpAsm.Tests;
 /// and 5c's after it): what the tests of RFC 9002 7, RFC 9000 13.4, RFC 9438 and RFC 9406 check beside what goes on the
 /// wire - the window and its threshold, the recovery period's start, the pacer's bucket and its time, the ECN state and its
 /// counts, CUBIC's curve and HyStart++'s rounds. The offsets follow conn.inc's layout, which the connection's size pins
-/// (QuicConnTests checks HTTPASM_QUIC_CONNECTION_SIZE, 8,960: 5d's tail ends there), so a field added before them moves
+/// (QuicConnTests checks HTTPASM_QUIC_CONNECTION_SIZE, 8,976: 5d's tail ends at 8,960, M4 step 10's list after it), so a field added before them moves
 /// the size and the tests fail loudly rather than read the wrong octets.
 /// </summary>
 internal static unsafe class QuicCc
