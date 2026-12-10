@@ -319,6 +319,28 @@ QUICBENCH_GRO=1 PAIRS=4 benchmarks/flagship-ab.sh ../before . 3 10             #
 
 ## Results
 
+**2026-12-10: the length-oblivious open (M4 step 10e).** `quic/open_ct_*` (new in `suite_quic.c`: the packet of
+`quic/open_*` opened by `httpasm_quic_unprotect_ct` and `httpasm_quic_open_ct`, which the receive path takes since
+this step - RFC9001-9.5-1, nothing following the packet number's length until the tag verified), 41 rounds, one
+thread pinned to CPU 12, OpenSSL 3.5.9 beside (its open as for `quic/open_*`: it follows the length). The host's
+Windows side was at about 53% (other sessions); every A/A control within 0.5%. ns, the packet's copy in each call:
+
+| Case | step by step, v3 | length-oblivious, v3 | v2 | v1 | OpenSSL 3.5.9 |
+|---|---:|---:|---:|---:|---:|
+| AES-128-GCM, 50 octets | 117.6 | 132.7 | 138.2 | 2,090 | 173.5 |
+| AES-128-GCM, 1,200 octets | 249.1 | 301.9 | 460.5 | 10,520 | 377.9 |
+| ChaCha20-Poly1305, 50 octets | 365.0 | 384.3 | 387.2 | 437.2 | 560.7 |
+| ChaCha20-Poly1305, 1,200 octets | 1,149 | 1,466 | 1,842 | 2,144 | 1,415 |
+
+(The step-by-step pair at v2 and v1: 118.6 and 1,515; 351.2 and 9,721; 365.1 and 409.9; 1,447 and 1,672.) The parts,
+timed apart by a scratch program linked with the build's objects (docs/DESIGN.md's step 10e record has its table), set
+each lever in turn: the first form took 1,012 and 2,069 ns at 1,200 octets - its move reloaded a block the store before
+it overlapped, a store-forwarding stall a block (carried in a register: 454 and 1,411), its tag check copied the GHASH
+table and reduced every eight blocks in legacy SSE (YMM pairs, sixteen a reduction: 178 to 126 ns), its decryption was
+`seal`'s pass with a GHASH nobody read (`ha_gcm_ctr`: 174 to 82 ns), ChaCha20's one-time key was a call of its own
+(made beside block 1: 140 ns gone, and a short packet's decryption a 10 ns xor), and the move went two blocks a step in
+YMM (66 to 46 ns). Left: ChaCha20-Poly1305's Poly1305 pass, latency bound - the next lever, a vectorized Poly1305.
+
 **2026-12-09/10: the flagship's first levers (M4 step 10a-c).** i9-13900K, WSL2, 4 workers on CPUs 0-3, the load on
 8-15, `QUICBENCH_GRO=1`, 1 MiB answers. Another session's 12-core job loaded the machine until about 20:08 on 2026-12-09
 (every figure then ~30% higher, rounds +-20%); the figures below are from the calm window after it, where the A/A of

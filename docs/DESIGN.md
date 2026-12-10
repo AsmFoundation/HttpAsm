@@ -89,6 +89,7 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-10 | **The pacer's bursts pass the initial window only on a path under 1 ms of smoothed RTT** (M4 step 10; the owner's pick, "RTT-gated", of four measured options shown as pages: keep 10 datagrams; 1 ms of the rate, 64 KB at most, everywhere; that rule gated by the RTT; that rule by configuration, 10 by default). There a burst may hold 1 ms of the pacing rate, a GSO train (65,535 octets) at most - Linux TCP's own burst size (`tcp_tso_autosize`) - as RFC 9002 7.7-2#3's MAY lets "a sender with knowledge that the network path to the receiver can absorb larger bursts", the measured RTT standing for that knowledge; on every other path the initial window, 7.7-2#2's SHOULD, as before (`quic_cc.asm`'s `qc_bucket`). The numbers: on loopback (1 MiB answers, 4 workers, a paired A/B of 4 fresh process pairs whose slots swap) the server's CPU went from 1.636 ns an octet to 0.861 and its throughput from 1,625 to 3,486 MB/s, the flagship's h3/h2 from 3.72-3.93 to 1.70-2.06 (the 64 KB rule everywhere: 1.93-1.96); on the simulator's new grid set (`QuicNetGrid`'s `burst`: 100 Mbit/s and 1 Gbit/s; 0.2, 2 and 20 ms; a 16-datagram queue and one BDP; alone and in pairs) the 64 KB rule everywhere took a 1 Gbit/s, 20 ms path with the shallow queue from 891 Mbit/s to 231 (two flows: 766 to 445) and was harmless at 0.2 and 2 ms - the gated rule matches today's pacer in every cell at 2 and 20 ms and the 64 KB rule's goodput at 0.2 ms. Wide-area paths, fast ones included, keep today's bursts and their CPU cost. |
 | 2026-12-10 | **The receiver's ACK rate stays RFC 9000 13.2.2's every second ack-eliciting packet** (M4 step 10, by measurement, the SHOULD kept): acknowledging every tenth instead - Chrome's decimation - measured nothing on the flagship (a paired A/B with each server loaded by its own build's receiver: couples 1.008 and 0.983, inside the A/A's spread), since a receiver that reads a GSO train whole (UDP_GRO) already acknowledges once a read, not once two packets. |
 | 2026-12-10 | **A send call's 1-RTT packets get their header protection a burst at a time** (M4 step 10; the transport's approved shape, "header protection and the AEADs a burst at a time", whose masks routine step 2 built but the send path never used): `ha_quic_packet_out` seals each 1-RTT packet's AEAD (`ha_quic_seal_aead`) and lists it on `httpasm_quic_send`'s frame; the call's end - or a full list of 64 - masks them all in passes of eight samples side by side (`ha_quic_hp_apply`). Measured on its own (`sealbench.c`): a mask a packet is 4.8% of a 1,445-octet seal, the batched masks 1% (bursts of 10 and of 44 alike). `httpasm_quic_seals` gives callers the same (struct id 96, `httpasm_quic_seal_item`); the connection grew 16 octets to 8,976 for the list's place and count. |
+| 2026-12-10 | **QUIC's receive path opens length-obliviously: two passes, the tag first, then the decryption** (M4 step 10e; RFC9001-9.5-1 is a MUST, so the question was only how): `httpasm_quic_unprotect_ct` keeps the packet number's length secret, and `httpasm_quic_open_ct` moves the ciphertext to the longest number's place, checks the tag with every count the longest number's and the uncertain blocks chosen by mask, and decrypts after the verdict over the region's public length. The other shape - a length-oblivious variant of each stitched AEAD driver, decrypting while it hashes and zeroing on a mismatch as `httpasm_quic_open` does - was weighed by measurement of the parts: the drivers TLS shares stay untouched, no unauthenticated plaintext is ever written, and with each pass made fast (GHASH in YMM pairs, GCM's counter mode alone, ChaCha20's one-time key beside block 1, the move two blocks a step) the pair costs AES-128-GCM 302 ns against the step-by-step 249 at 1,200 octets and 133 against 118 at 50 (`bench.sh`, v3, one core; OpenSSL 3.5.9's open 378 and 173). ChaCha20-Poly1305's 1,466 against 1,149 (OpenSSL 1,415) is Poly1305's latency-bound pass, the next lever (step 10e's record). |
 | 2026-12-07 | **Teardown is tested under glibc's checked allocator** (M4 step 6b): `tests/run-linux.sh`'s `run_heap` runs the tests tagged `Heap=checked` - answers and zombie connections left to a stop, a restart or a destroy - again on both backends with `libc_malloc_debug.so` and `MALLOC_CHECK_=3`, where a double free aborts instead of corrupting the heap quietly. It was found by `drain_queues` freeing an HTTP/2 zombie at the first of its two queued answers, which the plain allocator let pass with the suite green. |
 | 2026-12-07 | **The server listens on IPv6** (M4 step 6a; the architecture's "IPv6 for both listeners"): the options' IPv4-only `bind_address` became `address4` beside `address6` and `scope_id`, a hard break. **Which families listen**: the flags `HTTPASM_SERVER_IPV4` / `_IPV6` when either is set; else each family whose address is set; else both on their unspecified addresses, IPv6 left out only where the kernel has none - so a server told 127.0.0.1 never listens on every IPv6 interface, and one told nothing serves both. An unknown flag fails create. |
 
@@ -6393,7 +6394,8 @@ and the approved architecture review of that day, section 1):
         length they return then sets the AEAD's lengths, so `_open`'s time follows the number's
         length at the AEAD's block granularity (RFC9001-9.5-1 asks for none). Declassified there
         for the constant-time check and recorded in the source's header: a length-oblivious open
-        is designed and measured against this one at step 10.
+        is designed and measured against this one at step 10. *Resolved at step 10e* (below): the
+        receive path takes `_unprotect_ct` and `_open_ct`, which leave no residual.
       - **Two levers** (`benchmarks/README.md`, 2026-12-06), found when the first forms lost to
         OpenSSL on single masks and on every ChaCha20 mask: AES-NI's masks with no frame (eight
         samples straight into registers: one mask 74 to 14.3 ns, OpenSSL 17.0); ChaCha20's masks
@@ -8574,6 +8576,66 @@ and the approved architecture review of that day, section 1):
         B5 (the gate's floor of the initial window - `QuicCongestionTests.KeepsTheInitialWindowAsTheBucketsLeastOnAFastPath`:
         a two-datagram window on a 900 us path, where 1 ms of the rate is under the initial window); I4 and I5 (an ID
         frame owed again after a loss) were caught by `QuicRecoveryTests` once it judged them.
+      - **10e, the length-oblivious open** (2026-12-10; RFC9001-9.5-1, a MUST, step 2's residual): the receive path
+        (quic_recv.asm) takes `httpasm_quic_unprotect_ct` and `httpasm_quic_open_ct`, and from the header protection's
+        mask to the tag's verdict no branch, address or count follows the packet number's length or value.
+        - *How:* `_unprotect_ct` is `_unprotect` without its declassification: the number's length stays secret and is
+          handed over. `_open_ct` (quic_protect.asm) saves the tag; moves the ciphertext to where the longest number
+          leaves it, pn_offset + 4 (`ha_quic_ct_move`: the shift by s = length - 1 made in registers - pshufb under masks
+          from s at v2 and v3, two blocks a step in YMM at v3; v1's four candidates under masks - every load, store and
+          count the longest number's, the s octets after the ciphertext zeroed, a block's second input carried in a
+          register: a reload overlaps the store just made, which the CPU cannot forward); checks the tag with every
+          count h0's (pn_offset + 1) and c_hi's (length - 16 - h0), the associated data's last one or two blocks and the
+          ciphertext's last hashed whatever s is and kept or dropped by a mask, the lengths block from s
+          (`ha_gcm_verify_ct`: three tiers - v3's bulk sixteen blocks a reduction in YMM pairs from the VAES driver's own
+          GHASH steps, CLMUL's, v1's; `ha_chacha20_poly1305_verify_ct`); and only after a tag that verified decrypts
+          the region over its public length (`ha_gcm_ctr`: GCM's counter mode alone, a routine per tier from each
+          driver's own step; ChaCha20 from counter 1, its first 64 octets from block 1, which the verifier made beside
+          the one-time key - `ha_chacha20_ct_decrypt`), makes the payload's length public and zeroes the s octets after
+          it again. No unauthenticated plaintext is ever written; a refused packet's region is zeroed and counted
+          (RFC 9001 6.6). Frames are read at pn_offset + 4 whatever the length.
+        - *Measured part by part* (`partbench.c`, scratch: each part alone on the build's own routines, v3, one core, a
+          1-RTT packet with an 8-octet DCID and a 2-octet number, ns, the packet's copy subtracted), each lever found by
+          the measurement before it:
+
+          | 1,200-octet payload | AES-128-GCM | ChaCha20-Poly1305 |
+          |---|---:|---:|
+          | the step-by-step pair (`_unprotect`, `_open`) | 223 | 1,032 |
+          | the first form, whole (`bench.sh`'s row, the copy in it) | 1,012 | 2,069 |
+          | ... the move reloading a block the store before it overlaps: carried in a register | 454 | 1,411 |
+          | ... the tag check's GHASH in YMM pairs (v3), no table copied: 178 to 126 ns | | |
+          | ... GCM's counter mode alone (`ha_gcm_ctr`) for `seal`'s with its tag discarded: 174 to 82 ns | 304 | |
+          | ... ChaCha20's blocks 0 and 1 side by side (the one-time key's own call, 140 ns, gone) | | 1,357 |
+          | ... the move two blocks a step in YMM (v3): 66 to 46 ns | 282 | 1,333 |
+
+          At 50 octets: AES-128-GCM 133 against 105, ChaCha20-Poly1305 358 against 337 (its decryption is now a 10 ns
+          xor with the verifier's block 1). `bench.sh`'s rows (`quic/open_ct_*`, new; 41 rounds, one core, the copy in
+          each call; benchmarks/README.md): AES-128-GCM at v3 133 ns against the step-by-step 118 at 50 octets and 302
+          against 249 at 1,200, OpenSSL 3.5.9's open 173 and 378; ChaCha20-Poly1305 384 against 365 and 1,466 against
+          1,149, OpenSSL's 561 and 1,415. What is left at ChaCha20's 1,200 octets is Poly1305's own pass, latency bound
+          at about 16 cycles a block (the stitched open hides most of it under ChaCha20's rounds): a vectorized Poly1305
+          (four blocks a step, 26-bit limbs) is the next lever, measured before it is kept. At v1 the AES-GCM pair pays
+          the bitsliced key schedule twice (E_K(J0) in the check, the counter mode after it: 2,090 ns against 1,515 at
+          50 octets); one batch for both, its keystream kept as ChaCha20's block 1 is, is v1's lever.
+        - *Found on the way* (the fuzzers' replays, every tier compared): a frame type cut short (a two-octet type's
+          first octet at the payload's end) left `httpasm_quic_frame_read`'s view type unwritten, and the connection put
+          what the stack held there into its CONNECTION_CLOSE - 4 octets of whatever an earlier call left, sent to the
+          peer. The quic_conn fuzzer's tiers disagreed on one corpus input once the open's tiers left different contents
+          there. The reader's fresh view now zeroes the type too: 0, RFC 9000 19.19's frame type for an unknown one
+          (`QuicFrameTests.LeavesTheTypeZeroWhenItIsCutShort`, a view filled with 0xA5 first - it failed without the fix;
+          `QuicConnRulesTests.ClosesOnAFrameAnInitialMayNotCarry`'s new case).
+        - *Proof:* `QuicProtectTests.OpensWithNothingFollowingTheNumbersLength` (both pairs from copies of random packets
+          of every suite and version, either header form, offsets 1 to 80, numbers of 1 to 4 octets, payloads 0 to 300
+          and around each multiple of 256: the same header, number, length and plaintext, the s octets after the
+          payload zeros, the tag's last 13 octets and the next packet untouched), `RefusesWithNothingFollowingTheNumbersLength`
+          (a bit flipped in the payload, the tag or the protected length bits: -1, the region zeros, a forgery counted),
+          `UnprotectsAsTheStepByStepCallWithTheLengthKept` - each at v3, v2 and v1, and the whole suite with the receive
+          path on the pair; `tests/native/ct.c` (memcheck: nothing declassified from the unmasking to the verdict, offsets
+          reaching every public branch of the verifiers, forged payloads and length bits; v1, v2 and v3 - each verifier's
+          every tier); `tiers.c` (the pair at every tier, the packet's last octet against a guard page: no read past
+          it); `stack.c` (AES-GCM's pair 3,072 octets deep at v1 and 1,624 at the best tier, ChaCha20-Poly1305's 1,752
+          and 1,872; the whole server's deepest unchanged); `tests/fuzz/quic_protect.c` (the pair beside the step-by-step
+          one on hostile and sealed packets, against an inaccessible page), every QUIC fuzzer's corpus replayed.
    11. **AF_XDP:** the opt-in path, measured on the worker's NIC.
    12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18
        stacks in both roles; h3spec; Chromium and Firefox; curl; OpenSSL 3.5's QUIC; the fuzzing

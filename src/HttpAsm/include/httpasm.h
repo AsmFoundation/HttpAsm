@@ -6725,13 +6725,16 @@ int httpasm_quic_unprotect_ct(const httpasm_quic_key *key, uint8_t *packet, size
  * tag verified (RFC 9001 9.5-1): packet[0..length) is a packet whose header httpasm_quic_unprotect_ct
  * unmasked, its number pn of pn_length octets (both as it gave them) from pn_offset; the ciphertext is
  * moved, by fixed-offset loads realigned in registers, to start at packet + pn_offset + 4 - where a
- * 4-octet number's payload would - and opened there, every block count and address the longest
- * number's whatever this one's is, the last block's share of the authenticator chosen by mask. On
- * success the payload's plaintext is at packet + pn_offset + 4 and its length is returned (made public
- * only then); the octets after it, to length - 13, are overwritten. Returns -1 when the tag does not
+ * 4-octet number's payload would - and its tag checked there, every block count and address the
+ * longest number's whatever this one's is, the blocks whose presence the length decides hashed
+ * whatever it is and kept or dropped by mask; only a packet whose tag verified is then decrypted (no
+ * unauthenticated plaintext is ever written). On success the payload's plaintext is at packet +
+ * pn_offset + 4 and its length is returned (made public only then); the octets after it, to length -
+ * 13, are zeros, and the tag's last 13 octets are as they came. Returns -1 when the tag does not
  * verify - the octets from pn_offset + 4 to length - 13 are then zeros and the key's forged count one
- * more - or when the packet cannot hold its number, a sample and the tag. Footgun: the plaintext is NOT
- * at the header's end, where httpasm_quic_open leaves it. */
+ * more - or when the packet cannot hold its number, a sample and the tag. Measured against the
+ * step-by-step pair in docs/DESIGN.md (M4 step 10e). Footgun: the plaintext is NOT at the header's
+ * end, where httpasm_quic_open leaves it. */
 int64_t httpasm_quic_open_ct(httpasm_quic_key *key, uint8_t *packet, size_t length, size_t pn_offset,
                              uint32_t pn_length, uint64_t pn);
 
@@ -6742,7 +6745,9 @@ int64_t httpasm_quic_open_ct(httpasm_quic_key *key, uint8_t *packet, size_t leng
  * number's octets are written back unmasked, and the header's length is returned, for
  * httpasm_quic_open. No branch or address depends on the mask, the number's length or its value
  * (RFC 9001 9.5); the AEAD's work in httpasm_quic_open follows the length then, at its 16-octet
- * block granularity (docs/DESIGN.md, M4 step 2, records this residual). Returns -1 (nothing
+ * block granularity (docs/DESIGN.md, M4 step 2, records this residual - which the library's own
+ * receive path avoids since M4 step 10e: it takes httpasm_quic_unprotect_ct and
+ * httpasm_quic_open_ct, whose open follows nothing of the length). Returns -1 (nothing
  * changed) when the packet is too short for the sample (RFC 9001 5.4.2: drop it). The header
  * protection key does not change with key updates, so a short header's Key Phase bit, read
  * after this, picks the key for httpasm_quic_open. Footgun: decide that a packet is a duplicate
@@ -6905,7 +6910,9 @@ typedef struct httpasm_quic_frame {
  * STREAMS_BLOCKED past 2^60, a NEW_CONNECTION_ID whose ID is not 1-20 octets or whose Retire Prior
  * To passes its Sequence Number. Who may send a frame (NEW_TOKEN or HANDSHAKE_DONE to a server,
  * DATAGRAM unnegotiated) and the limits of state are the transport's. A packet with no frame at
- * all is PROTOCOL_VIOLATION (12.4-3): the caller's, which reads a frame at a time. */
+ * all is PROTOCOL_VIOLATION (12.4-3): the caller's, which reads a frame at a time. On an error,
+ * frame->type is the type when it was read and 0 when it was cut short (RFC 9000 19.19's frame
+ * type for an unknown one, which a CONNECTION_CLOSE then names); the other fields are unspecified. */
 int64_t httpasm_quic_frame_read(const uint8_t *in, size_t length, int level,
                                 httpasm_quic_frame *frame);
 

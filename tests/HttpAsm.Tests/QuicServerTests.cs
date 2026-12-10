@@ -1344,7 +1344,9 @@ public sealed class QuicServerTests
     /// IPv6 socket's own probe finds it (a device it binds the probe to must be a real one there: udp.asm's
     /// HA_PROBE_IFINDEX). Before the probe either start succeeded, the server's sockets in the stand-in's group. The port
     /// is one no UDP socket held a moment before (a plain bind's choice; the group's SO_REUSEPORT bind to port 0 could have
-    /// shared a live server's).
+    /// shared a live server's) - chosen again, ten times at most, when another socket took it before the stand-in's bind:
+    /// the suite's classes run side by side, and a closed socket's port is anyone's (seen once, 2026-12-10, in a whole
+    /// run: "Address already in use" at the stand-in's own bind, before any server).
     /// </summary>
     /// <param name="ipv6">The stand-in's family: IPv6 (and the server on both families), or IPv4.</param>
     [Theory]
@@ -1355,21 +1357,35 @@ public sealed class QuicServerTests
         Platform.RequireLinuxX64();
         using var quic = new QuicServerConfig();
         IPAddress loopback = ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback;
-        int port;
-        using (var plain = new Socket(loopback.AddressFamily, SocketType.Dgram, ProtocolType.Udp))
+        int port = 0;
+        Socket? stand = null;
+        for (int attempt = 0; stand is null; attempt++)
         {
-            plain.Bind(new IPEndPoint(loopback, 0));
-            port = ((IPEndPoint)plain.LocalEndPoint!).Port;
+            using (var plain = new Socket(loopback.AddressFamily, SocketType.Dgram, ProtocolType.Udp))
+            {
+                plain.Bind(new IPEndPoint(loopback, 0));
+                port = ((IPEndPoint)plain.LocalEndPoint!).Port;
+            }
+
+            var candidate = new Socket(loopback.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+            if (ipv6)
+            {
+                candidate.DualMode = false;                             // IPV6_V6ONLY, as the server's own
+            }
+
+            candidate.SetRawSocketOption(1, 15, BitConverter.GetBytes(1)); // SOL_SOCKET, SO_REUSEPORT: before the bind
+            try
+            {
+                candidate.Bind(new IPEndPoint(loopback, port));
+                stand = candidate;
+            }
+            catch (SocketException e) when (e.SocketErrorCode == SocketError.AddressAlreadyInUse && attempt < 9)
+            {
+                candidate.Dispose();                                    // taken in between: another port
+            }
         }
 
-        using var group = new Socket(loopback.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
-        if (ipv6)
-        {
-            group.DualMode = false;                                     // IPV6_V6ONLY, as the server's own
-        }
-
-        group.SetRawSocketOption(1, 15, BitConverter.GetBytes(1));     // SOL_SOCKET, SO_REUSEPORT: before the bind
-        group.Bind(new IPEndPoint(loopback, port));
+        using Socket group = stand;
         TestServer.OptionsEdit quicEdit = quic.Options();
         var refused = Assert.Throws<InvalidOperationException>(() => new TestServer(x => x.Respond(200, "never"), workers: 1,
             edit: (ref ServerOptions o) =>

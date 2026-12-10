@@ -456,7 +456,9 @@ public sealed unsafe class QuicProtectTests
     /// the number's length moves), numbers of 1 to 4 octets, payloads from the fewest a sample allows to 1,500 octets with
     /// every length up to 300 and those around each multiple of 256 - sealed, then opened both ways from copies:
     /// httpasm_quic_unprotect_ct and httpasm_quic_open_ct leave the same unmasked header, the same number and its length,
-    /// and the same plaintext - at pn_offset + 4 rather than at the header's end - of the same length; the octets after the
+    /// and the same plaintext - at pn_offset + 4 rather than at the header's end - of the same length; the number's length
+    /// less one octets after the payload zeros again (the decryption ran over the longest number's region, turning the
+    /// zeros the move left there into keystream), the tag's last 13 octets (past that region) and the octets after the
     /// packet (a coalesced datagram's next packet) untouched; no forgery counted.
     /// </summary>
     /// <param name="suite">The suite.</param>
@@ -515,6 +517,10 @@ public sealed unsafe class QuicProtectTests
                 Assert.True(plB == payload, $"{what}: {plB}");
                 Assert.Equal(Hex(a.AsSpan(0, (int)hl)), Hex(b.AsSpan(0, (int)hl)));
                 Assert.True(Hex(a.AsSpan((int)hl, payload)) == Hex(b.AsSpan(pnOffset + 4, payload)), what);
+                // the s octets after the payload (zeros the counter mode turned into keystream) zeroed again, and the
+                // tag's last 13 octets - past the region the move writes - untouched
+                Assert.True(b.AsSpan(pnOffset + 4 + payload, total - 13 - (pnOffset + 4 + payload)).ToArray().All(x => x == 0), what);
+                Assert.Equal(Hex(packet.AsSpan(total - 13, 13)), Hex(b.AsSpan(total - 13, 13)));
                 Assert.Equal(Hex(packet.AsSpan(total)), Hex(b.AsSpan(total)));
                 Assert.Equal(0UL, oblivious.Forged);
             }

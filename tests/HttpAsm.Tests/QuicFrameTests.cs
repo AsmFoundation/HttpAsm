@@ -228,6 +228,39 @@ public sealed unsafe class QuicFrameTests
     }
 
     /// <summary>
+    /// (M4 step 10e) A type cut short leaves the view's type 0 - RFC 9000 19.19's frame type for an unknown one, which the
+    /// connection's CONNECTION_CLOSE then names - never what the view held before: each of the three multi-octet lengths
+    /// cut at every length short of it, at every level, into a view filled with 0xA5 first. (Unwritten, the type was the
+    /// caller's stack contents, which a connection sent to its peer: the quic_conn fuzzer's tiers disagreed on it once
+    /// the receive path's tiers left different contents there.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-12.4-16")]
+    public void LeavesTheTypeZeroWhenItIsCutShort()
+    {
+        Platform.RequireLinuxX64();
+        foreach (byte first in new byte[] { 0x40, 0x80, 0xc0 })
+        {
+            int whole = 1 << (first >> 6);
+            for (int length = 1; length < whole; length++)
+            {
+                byte[] cut = new byte[length];
+                cut[0] = first;
+                for (int level = 0; level < 4; level++)
+                {
+                    using GuardedBuffer guarded = new();
+                    byte* start = guarded.AtPageEnd(cut);
+                    QuicFrame view;
+                    new Span<byte>(&view, sizeof(QuicFrame)).Fill(0xA5);
+                    long taken = Native.QuicFrameRead(start, (nuint)length, level, &view);
+                    Assert.Equal(-QuicModel.FrameEncodingError, taken);
+                    Assert.True(view.Type == 0, $"first octet {first:x2}, {length} of {whole}, level {level}: type {view.Type:x}");
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// Every frame of every type cut at every length short of its end: FRAME_ENCODING_ERROR, or - where a frame's end is
     /// the payload's (STREAM without LEN, DATAGRAM 0x30, a PADDING run) - the shorter frame the cut leaves, exactly as the
     /// model reads it. No read passes the cut: each sits against the guard page.

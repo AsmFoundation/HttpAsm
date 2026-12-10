@@ -88,7 +88,9 @@ public sealed unsafe class QuicConnRulesTests
     /// CONNECTION_CLOSE 0x1c alone) - HANDSHAKE_DONE, NEW_TOKEN (with a token: the type is judged first), MAX_DATA,
     /// CONNECTION_CLOSE 0x1d - close the client with PROTOCOL_VIOLATION naming the frame's type (12.4-12); a type it does
     /// not know (0x1f) with FRAME_ENCODING_ERROR (12.4-16); a known type in two octets (PADDING as 0x4000) with
-    /// PROTOCOL_VIOLATION (12.4-18#2's choice); and its next datagram carries that close in an Initial.
+    /// PROTOCOL_VIOLATION (12.4-18#2's choice); (M4 step 10e) a two-octet type cut short at the payload's end - 31
+    /// octets of PADDING, then 0x40 alone - with FRAME_ENCODING_ERROR naming frame type 0 (RFC 9000 19.19: an unknown
+    /// type's; it was the stack's contents before); and its next datagram carries that close in an Initial.
     /// </summary>
     /// <param name="frame">The frame's octets, in hex.</param>
     /// <param name="error">The error expected.</param>
@@ -100,6 +102,7 @@ public sealed unsafe class QuicConnRulesTests
     [InlineData("1d0000", ProtocolViolation, 0x1dUL)]
     [InlineData("1f", FrameEncodingError, 0x1fUL)]
     [InlineData("4000", ProtocolViolation, 0x00UL)]
+    [InlineData("0000000000000000000000000000000000000000000000000000000000000040", FrameEncodingError, 0x00UL)]
     [Requirement("RFC9000-12.4-12", "RFC9000-12.4-16")]
     public void ClosesOnAFrameAnInitialMayNotCarry(string frame, ulong error, ulong type)
     {

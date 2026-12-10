@@ -220,7 +220,8 @@ ha_quic_varint_put:
 ;                                      longer encoding than one octet; also any level outside 0-3
 ;   -HTTPASM_QUIC_FRAME_ENCODING_ERROR an unknown type, a field past the payload's end, or a
 ;                                      value the frame's own rules forbid (the file's header)
-;   On an error, frame->type holds the type when it was read and the other fields are
+;   On an error, frame->type holds the type when it was read, 0 when it was cut short (RFC 9000
+;   19.19: a CONNECTION_CLOSE names frame type 0 for an unknown one), and the other fields are
 ;   unspecified. A packet whose payload holds no frame at all is the caller's PROTOCOL_VIOLATION
 ;   (RFC9000-12.4-3#3): this reads one frame at a time. Callee-saved registers kept.
 ; -----------------------------------------------------------------------------
@@ -240,8 +241,13 @@ httpasm_quic_frame_read:
     xor     eax, eax
     test    rsi, rsi
     jz      .done                           ; the payload is done
-    ; A fresh view: no field of an earlier frame may survive into this one's.
+    ; A fresh view: no field of an earlier frame may survive into this one's - the type's included, 0
+    ; until it is read: a type cut short (.long_type's .encoding) leaves it so, RFC 9000 19.19's "0 ...
+    ; when the frame type is unknown" for the CONNECTION_CLOSE that names it. (M4 step 10e: unwritten,
+    ; the caller's stack contents went into that frame - the quic_conn fuzzer's tiers disagreed on it
+    ; once the open's tiers left different contents there.)
     xor     ecx, ecx
+    mov     [rbx + httpasm_quic_frame.type], rcx
     mov     [rbx + httpasm_quic_frame.v1], rcx
     mov     [rbx + httpasm_quic_frame.v2], rcx
     mov     [rbx + httpasm_quic_frame.v3], rcx

@@ -232,12 +232,21 @@ make_pki || { echo "run.sh: the test PKI could not be made (openssl)" >&2; exit 
 serve_pid=""; serve_port=""
 
 # start_serve OPTIONS...: httpasm-serve on a free port; serve_port set (empty when it did not start).
+# Waits up to 20 s for its listening line, and when none came prints what the server said, so a CI
+# log alone tells a slow start from a failed one: on 2026-12-10 main's run (48460825658) had one
+# start pass the 5 s this waited before, and its case ran gnutls-cli against port 0 with nothing
+# to show why (the same commit had passed on its CI branch).
 start_serve() {
   "$work/serve" --port 0 "$@" > "$work/serve.out" 2>&1 &
   serve_pid=$!
   local i
-  for i in $(seq 1 100); do grep -q listening "$work/serve.out" && break; sleep 0.05; done
+  for i in $(seq 1 400); do grep -q listening "$work/serve.out" && break; sleep 0.05; done
   serve_port="$(sed -n 's/.*listening on [0-9.]*:\([0-9]*\).*/\1/p' "$work/serve.out" | head -1)"
+  if [ -z "$serve_port" ]; then
+    echo "interop: httpasm-serve $* said no listening line within 20 s; its output:" >&2
+    head -c 2000 "$work/serve.out" >&2
+    echo >&2
+  fi
 }
 
 # stop_serve: the server stopped (SIGTERM: it ends cleanly).

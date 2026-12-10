@@ -1337,8 +1337,9 @@ httpasm_quic_unprotect_ct:
 ; buffer takes the rest) and no store passes h0 + 3 + c_hi, which is the packet's length less 13: a coalesced
 ; datagram's next packet is never touched.
 ;   In: rdi the packet, rsi h0 (pn_offset + 1), rdx c_hi (the packet's length - 16 - h0: 3 at least), ecx s
-;   (0 .. 3). Clobbers rax, rcx, rdx, rsi, rdi, r8 - r11, xmm0 - xmm10 (legacy SSE: a v3 caller cleans the YMM
-;   upper halves first) and the flags.
+;   (0 .. 3). Clobbers rax, rcx, rdx, rsi, rdi, r8 - r11, xmm0 - xmm10 (legacy SSE but v3's direct blocks, two a
+;   step in YMM registers, which end with vzeroupper: a v3 caller cleans the upper halves first, and finds them
+;   clean after) and the flags.
 ;   Frame: TIN (48 octets: the last blocks' input, zero past it) and TOUT (32: their output); wiped after.
 ; -----------------------------------------------------------------------------
 QM_TIN          equ 0
@@ -1427,6 +1428,7 @@ ha_quic_ct_move:
     ; first carried, are the tail's input in TIN (at least the 3 a shift takes from them). The tier is chosen
     ; once: a loop each.
     movdqa  xmm1, [rsp + QM_TIN]
+    HA_CPU_PICK1 HTTPASM_CPU_V3, .direct_v3
     HA_CPU_PICK1 HTTPASM_CPU_V2, .direct_v2
 .direct_v1:
     test    r10, r10
@@ -1450,6 +1452,40 @@ ha_quic_ct_move:
     movdqu  [r13 + r11], xmm8
     movdqa  xmm1, xmm0
     jmp     .direct_v2
+.direct_v3:
+    ; v3 (AVX2): two blocks a step, j and j + 1 - each lane realigned as v2's xmm (the masks in both
+    ; lanes; pshufb works within a lane): the first inputs (in_j, in_j+1) one load, the second inputs
+    ; (in_j+1, in_j+2) that load's high lane and the carried in_j+2 (the step above's first lane, or
+    ; the tail's) put together by vperm2i128 - no load overlaps a store (the step above's starts 3
+    ; octets past this one's input). Half the instructions of v2's octet for octet (measured: the
+    ; xmm form moved 1,203 octets in 66 ns). A block left alone at the bottom (j_tail odd) goes as
+    ; v2's. VEX throughout, the upper halves cleared before the legacy wipe.
+    vinserti128 ymm6, ymm6, xmm6, 1
+    vinserti128 ymm7, ymm7, xmm7, 1
+.pairs_v3:
+    cmp     r10, 2
+    jb      .single_v3
+    sub     r10, 2
+    mov     r11, r10
+    shl     r11, 4                          ; the pair's first block, 16 j
+    vmovdqu ymm0, [r12 + r11]               ; (in_j, in_j+1)
+    vperm2i128 ymm2, ymm0, ymm1, 0x21       ; (in_j+1, in_j+2): the high lane, then the carry's low
+    vpshufb ymm8, ymm0, ymm6
+    vpshufb ymm9, ymm2, ymm7
+    vpor    ymm8, ymm8, ymm9
+    vmovdqu [r13 + r11], ymm8
+    vmovdqa ymm1, ymm0                      ; its low lane in_j: the pair below's in_j+2
+    jmp     .pairs_v3
+.single_v3:
+    test    r10, r10
+    jz      .direct_v3_done
+    vmovdqu xmm0, [r12]                     ; block 0: in_0, and in_1 the carry's low lane
+    vpshufb xmm8, xmm0, xmm6
+    vpshufb xmm9, xmm1, xmm7
+    vpor    xmm8, xmm8, xmm9
+    vmovdqu [r13], xmm8
+.direct_v3_done:
+    vzeroupper
 .wipe:
     pxor    xmm0, xmm0
     movdqa  [rsp + QM_TIN], xmm0
