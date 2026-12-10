@@ -57,8 +57,8 @@ default rel
 %include "quic/conn.inc"
 
 extern httpasm_quic_header
-extern httpasm_quic_unprotect
-extern httpasm_quic_open
+extern httpasm_quic_unprotect_ct              ; (M4 step 10e) the length-oblivious pair (RFC9001-9.5-1)
+extern httpasm_quic_open_ct
 extern httpasm_quic_retry_verify
 extern httpasm_quic_frame_read
 extern httpasm_tls13_wipe
@@ -384,8 +384,9 @@ ha_quic_packet:
     push    r14
     push    r15
     push    rbp
-    sub     rsp, 32                         ; [rsp] the packet number, [rsp+8] the header's octets,
-                                            ; [rsp+16] a client's candidate version (0: none)
+    sub     rsp, 32                         ; [rsp] the packet number, [rsp+8] its octets (a dword,
+                                            ; secret until the open: M4 step 10e), [rsp+16] a client's
+                                            ; candidate version (0: none)
     mov     r12, rdi                        ; the packet
     mov     r13, rsi                        ; its view
     movzx   r14d, byte [r13 + httpasm_quic_header_view.type]   ; its level
@@ -483,17 +484,25 @@ ha_quic_packet:
     lea     rax, [rbx + ha_quic_conn.spaces + rax]
     test    dword [rax + ha_quic_space.flags], SF_DISCARDED
     jnz     .dropped
-    ; Header protection off, then the AEAD (RFC 9001 5.3, 5.4).
+    ; Header protection off, then the AEAD (RFC 9001 5.3, 5.4) - (M4 step 10e) the length-oblivious
+    ; pair: the packet number's length stays secret from here until the tag has verified - no
+    ; branch, address or count follows it in between, the open's included (RFC9001-9.5-1: "the
+    ; entire process of header protection removal, packet number recovery, and packet protection
+    ; removal MUST be applied together without timing and other side channels"). The payload then
+    ; sits at pn_offset + 4 whatever the length (quic_protect.asm: httpasm_quic_open_ct).
     mov     rdi, rbp
     mov     rsi, r12
     mov     rdx, [r13 + httpasm_quic_header_view.length]
     mov     rcx, [r13 + httpasm_quic_header_view.pn_offset]
     mov     r8, [rax + ha_quic_space.largest_received]
-    mov     r9, rsp
-    call    httpasm_quic_unprotect
-    test    rax, rax
-    js      .dropped
-    mov     [rsp + 8], rax                  ; the header's octets
+    mov     r9, rsp                         ; the number
+    lea     rax, [rsp + 8]                  ; its octets
+    sub     rsp, 16                         ; the seventh argument, rsp kept aligned for the call
+    mov     [rsp], rax
+    call    httpasm_quic_unprotect_ct
+    add     rsp, 16
+    test    eax, eax
+    jnz     .dropped                        ; no room for the sample (public: the lengths alone)
     ; (4d) A 1-RTT packet's read key by its Key Phase bit, unmasked now (RFC 9001 6.5; header
     ; protection never changes with an update, so the current key's took it off): the current
     ; generation's when the bit is its phase; else, numbered below the current generation's first
@@ -545,13 +554,14 @@ ha_quic_packet:
 .keyed:
     mov     rdi, rbp
     mov     rsi, r12
-    mov     rdx, [rsp + 8]
-    mov     rcx, [r13 + httpasm_quic_header_view.length]
-    mov     r8, [rsp]
-    call    httpasm_quic_open
-    test    rax, rax
+    mov     rdx, [r13 + httpasm_quic_header_view.length]
+    mov     rcx, [r13 + httpasm_quic_header_view.pn_offset]
+    mov     r8d, [rsp + 8]                  ; the number's octets (secret)
+    mov     r9, [rsp]                       ; the number (secret)
+    call    httpasm_quic_open_ct
+    test    rax, rax                        ; (the verdict and, once it verified, the length: public)
     js      .forged
-    mov     rbp, rax                        ; the payload's octets (at r12 + header)
+    mov     rbp, rax                        ; the payload's octets (at r12 + pn_offset + 4)
     ; Reserved bits, unprotected now: 0 (17.2-8.2.1#2, 17.3.1-4.8.1#2).
     movzx   eax, byte [r12]
     mov     ecx, 0x0C                       ; a long header's
@@ -652,8 +662,8 @@ ha_quic_packet:
     test    eax, eax
     js      .out
 .frames:
-    mov     rdi, r12
-    add     rdi, [rsp + 8]                  ; the payload
+    mov     rdi, [r13 + httpasm_quic_header_view.pn_offset]
+    lea     rdi, [r12 + rdi + 4]            ; the payload: where httpasm_quic_open_ct leaves it
     mov     rsi, rbp
     mov     edx, r14d
     mov     ecx, r15d

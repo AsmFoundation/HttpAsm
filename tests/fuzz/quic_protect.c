@@ -18,6 +18,9 @@
  *     octets then zeros and the key's forged count one higher - or the payload's length, n - header - 16;
  *   - a sealed packet of header + payload + 16 octets, unprotected back to the same header and packet number and
  *     opened back to the same payload (the seal is refused only where the rules say: no sample);
+ *   - (M4 step 10e) the length-oblivious pair, httpasm_quic_unprotect_ct and httpasm_quic_open_ct, answering as the
+ *     step-by-step pair does on both packets - refusing exactly what it refuses, the refused region zeros, the same
+ *     number, length and plaintext, the payload at offset + 4 - each copy against an inaccessible page;
  *   - the same answers and octets at every tier;
  *   - no read past the input: it sits against an inaccessible page.
  */
@@ -121,6 +124,36 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                            (long long)ol, n, (long long)hl);
             }
         }
+        /* (M4 step 10e) the length-oblivious pair on the same wire packet, its copy against an inaccessible page:
+         * refused with nothing changed exactly when unprotect refused; else the same unmasked header, number and
+         * length (hl - offset), and an open that refuses exactly when open did - the region from offset + 4 to the
+         * packet's last 13 octets zeros, a forgery counted - or opens the same payload, at offset + 4. */
+        {
+            httpasm_quic_key kc = keys[v][s];
+            uint8_t *edge = fuzz_out(n);
+            memcpy(edge, packet, n);
+            uint64_t pn_ct = 0;
+            uint32_t length_ct = 0;
+            int ub = httpasm_quic_unprotect_ct(&kc, edge, n, offset, largest, &pn_ct, &length_ct);
+            if (hl < 0) {
+                FUZZ_CHECK(ub == -1 && memcmp(edge, packet, n) == 0, "unprotect_ct answered %d where unprotect refused", ub);
+            } else {
+                FUZZ_CHECK(ub == 0 && pn_ct == pn && (int64_t)length_ct == hl - (int64_t)offset
+                               && memcmp(edge, work[t], (size_t)hl) == 0,
+                           "unprotect_ct: %d, number %llu, length %u; unprotect: header %lld, number %llu", ub,
+                           (unsigned long long)pn_ct, length_ct, (long long)hl, (unsigned long long)pn);
+                int64_t oc = httpasm_quic_open_ct(&kc, edge, n, offset, length_ct, pn_ct);
+                if (ol == -1) {
+                    FUZZ_CHECK(oc == -1 && kc.forged == keys[v][s].forged + 1, "open_ct answered %lld (forged %llu) where open "
+                               "refused", (long long)oc, (unsigned long long)kc.forged);
+                    for (size_t i = offset + 4; i < n - 13; i++)
+                        FUZZ_CHECK(edge[i] == 0, "a refused packet's region octet %zu is %#x", i, edge[i]);
+                } else {
+                    FUZZ_CHECK(oc == ol && memcmp(edge + offset + 4, work[t] + hl, (size_t)ol) == 0,
+                               "open_ct answered %lld where open opened %lld", (long long)oc, (long long)ol);
+                }
+            }
+        }
         if (t == 0) {
             first_hl = hl, first_ol = ol, first_pn = pn;
         } else {
@@ -157,6 +190,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                    (unsigned long long)pn, (unsigned long long)full);
         FUZZ_CHECK(httpasm_quic_open(&k, work[t], header, n + 16, pn) == (int64_t)payload, "the sealed packet did not open");
         FUZZ_CHECK(memcmp(work[t], plain, n) == 0, "the opened packet differs from what was sealed");
+        /* (M4 step 10e) v1's sealed octets through the length-oblivious pair, against an inaccessible page: the same
+         * header, number and length back, and the payload at offset + 4 */
+        uint8_t *edge = fuzz_out(n + 16);
+        memcpy(edge, sealed_v1, n + 16);
+        uint64_t pn_ct = 0;
+        uint32_t length_ct = 0;
+        FUZZ_CHECK(httpasm_quic_unprotect_ct(&k, edge, n + 16, offset, (int64_t)full - 1, &pn_ct, &length_ct) == 0
+                       && pn_ct == full && length_ct == pn_length,
+                   "unprotect_ct: number %llu, length %u (sealed %llu, %zu)", (unsigned long long)pn_ct, length_ct,
+                   (unsigned long long)full, pn_length);
+        FUZZ_CHECK(httpasm_quic_open_ct(&k, edge, n + 16, offset, length_ct, pn_ct) == (int64_t)payload,
+                   "the sealed packet did not open length-obliviously");
+        FUZZ_CHECK(memcmp(edge, plain, header) == 0 && memcmp(edge + offset + 4, plain + header, payload) == 0,
+                   "the packet opened length-obliviously differs from what was sealed");
     }
     return 0;
 }

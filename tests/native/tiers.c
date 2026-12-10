@@ -3658,7 +3658,9 @@ static int hpack_tiers(long randoms)
  * the CPU has AES-NI), or v1's bitsliced cipher; ChaCha20's suite goes through httpasm_chacha20's
  * own tiers. The proof: random keys of every suite and both versions, bursts of 0 to 40 samples
  * at random strides whose last sample ends against the guard page, every tier's masks equal to
- * v1's - and whole packets sealed, unprotected and opened at every tier, octet for octet v1's. */
+ * v1's - and whole packets sealed, unprotected and opened at every tier, octet for octet v1's;
+ * (M4 step 10e) and through the length-oblivious pair at every tier, the packet's last octet
+ * against the guard page, a forged tag refused. */
 
 /* quic_secret: a random secret of the suite hash's length into s; returns that length. */
 static size_t quic_secret(int suite, uint8_t s[48])
@@ -3760,6 +3762,35 @@ static int quic_tiers(long randoms)
             }
             checked++;
         }
+        /* (M4 step 10e) the length-oblivious pair at every tier, v1 included, on the packet v1 sealed - its last octet
+         * against the guard page, so a read past the packet faults (the move's direct blocks, the verifiers' whole
+         * associated-data loads): the same header, number and length as the reference's, and the payload at
+         * pn_offset + 4; then the packet with its last tag octet flipped, refused (-1) at every tier */
+        for (size_t t = 0; t < TIERS; t++) {
+            uint64_t features = httpasm_cpu_limit(caps[t]);
+            uint8_t *edge = page_end - total;
+            memcpy(edge, sealed_v1, total);
+            uint64_t recovered = 0;
+            uint32_t length = 0;
+            int ub = httpasm_quic_unprotect_ct(&key, edge, total, before, (int64_t)pn - 1, &recovered, &length);
+            int64_t pl = ub == 0 ? httpasm_quic_open_ct(&key, edge, total, before, length, recovered) : -1;
+            if (ub != 0 || recovered != pn || length != pn_length || pl != (int64_t)payload
+                || memcmp(edge, plain, header_length) != 0 || memcmp(edge + before + 4, plain + header_length, payload) != 0) {
+                fprintf(stderr, "httpasm_quic_unprotect_ct/open_ct at %s (features %#llx), suite %#x: %d, pn %llu, length %u, "
+                        "payload %lld\n", cap_names[t], (unsigned long long)features, suite, ub, (unsigned long long)recovered,
+                        length, (long long)pl);
+                return 1;
+            }
+            memcpy(edge, sealed_v1, total);
+            edge[total - 1] ^= 0x80;
+            ub = httpasm_quic_unprotect_ct(&key, edge, total, before, (int64_t)pn - 1, &recovered, &length);
+            if (ub != 0 || httpasm_quic_open_ct(&key, edge, total, before, length, recovered) != -1) {
+                fprintf(stderr, "httpasm_quic_open_ct at %s (features %#llx), suite %#x: a forged tag not refused\n",
+                        cap_names[t], (unsigned long long)features, suite);
+                return 1;
+            }
+            checked++;
+        }
         /* (M4 step 10) a burst: 0 to 70 packets of random shapes side by side, sealed one at a time at v1 (the
          * reference), then at every tier sealed whole by httpasm_quic_seals (its AEADs, then masks passes of 64):
          * octet for octet v1's single seals. Every eighth input only - a burst is up to 70 packets of 400 octets. */
@@ -3810,7 +3841,8 @@ static int quic_tiers(long randoms)
         }
     }
     explicit_bzero(&key, sizeof key);
-    printf("httpasm_quic_hp_masks, _seal, _seals, _unprotect, _open: %ld bursts and packets at every tier, every one equal to v1's\n", checked);
+    printf("httpasm_quic_hp_masks, _seal, _seals, _unprotect, _open, _unprotect_ct, _open_ct: %ld bursts and packets at every tier, "
+           "every one equal to v1's\n", checked);
     return 0;
 }
 

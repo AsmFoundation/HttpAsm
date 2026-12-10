@@ -17,7 +17,8 @@
 ; the next key all the same (one open whatever the bits say, 6.3-1: such a late packet fails to open,
 ; and one that opens is the peer's next keys on a number below a packet of older ones - 6.4-2#1,
 ; KEY_UPDATE_ERROR); else the next key. One key is tried per packet: a failed open destroys the
-; payload (httpasm_quic_open zeroes it). A packet the next key opens is the peer's update or its
+; payload (httpasm_quic_open_ct moves the ciphertext before the tag is checked and zeroes it on a
+; failure: M4 step 10e). A packet the next key opens is the peer's update or its
 ; answer to ours: the read side moves on (ha_quic_ku_read) and, when the peer began it, the write
 ; side too, before anything else goes (6.2-2).
 ;

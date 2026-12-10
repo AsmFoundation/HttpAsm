@@ -26,6 +26,11 @@
  *                                      httpasm_quic_open; OpenSSL's the mask, the header unmasked,
  *                                      the AEAD's decryption with the tag set - both from a copy
  *                                      of the protected packet;
+ *   quic/open_ct_<aead>/<payload>      (M4 step 10e) the same packet opened by the length-oblivious
+ *                                      pair the receive path takes, httpasm_quic_unprotect_ct and
+ *                                      httpasm_quic_open_ct (RFC9001-9.5-1), beside the same rival;
+ *                                      a build without the pair has no rows here (an A/B's older
+ *                                      build keeps every other case);
  * for AES-128-GCM and ChaCha20-Poly1305, payloads of 50 octets (an ACK-sized packet) and 1,200
  * (a full one). The rival's output is checked once against ours before its row is timed (a seal
  * whose octets differ, or an open that fails, would time the wrong work).
@@ -131,6 +136,49 @@ static void bench_quic_open(const bench_build *b, const bench_case *c, long call
         uint64_t pn = 0;
         int64_t hl = b->api.httpasm_quic_unprotect(k, qs_work, n, 1 + QS_DCID, 0x1200, &pn);
         bench_sink += (size_t)b->api.httpasm_quic_open(k, qs_work, (size_t)hl, n, pn);
+    }
+}
+
+/* qs_key_ct_aes128 / qs_key_ct_chacha: (M4 step 10e) as qs_key_aes128 / qs_key_chacha, for the
+ * length-oblivious open's cases - a state of their own (bench_state's key), which refuses a build
+ * without httpasm_quic_unprotect_ct and httpasm_quic_open_ct (an A/B's older build): that build then
+ * has no rows for these cases, and keeps every other. Returns 0, or -1 for such a build. */
+static int qs_key_ct_aes128(const bench_build *b, void *memory, size_t size)
+{
+    if (b->api.httpasm_quic_unprotect_ct == NULL || b->api.httpasm_quic_open_ct == NULL) {
+        fprintf(stderr, "bench: build %s has no length-oblivious QUIC open: no open_ct rows\n", b->name);
+        return -1;
+    }
+    return qs_key_aes128(b, memory, size);
+}
+static int qs_key_ct_chacha(const bench_build *b, void *memory, size_t size)
+{
+    if (b->api.httpasm_quic_unprotect_ct == NULL || b->api.httpasm_quic_open_ct == NULL) {
+        fprintf(stderr, "bench: build %s has no length-oblivious QUIC open: no open_ct rows\n", b->name);
+        return -1;
+    }
+    return qs_key_chacha(b, memory, size);
+}
+
+/* bench_quic_open_ct: (M4 step 10e) the protected packet copied, unprotected and opened by the
+ * length-oblivious pair the receive path takes (httpasm_quic_unprotect_ct, then httpasm_quic_open_ct:
+ * the move, the tag checked with every count the longest number's, the decryption after it), `calls`
+ * times - against quic/open_<aead>'s step-by-step pair, the price of RFC9001-9.5-1. */
+static void bench_quic_open_ct(const bench_build *b, const bench_case *c, long calls)
+{
+    const qs_case *q = c->state;
+    int chacha = q->suite == HTTPASM_TLS_CHACHA20_POLY1305_SHA256;
+    httpasm_quic_key *k = bench_state(b, chacha ? (const void *)qs_key_ct_chacha : (const void *)qs_key_ct_aes128,
+                                      sizeof(httpasm_quic_key), chacha ? qs_key_ct_chacha : qs_key_ct_aes128);
+    if (k == NULL)
+        return;
+    size_t n = QS_HEADER + q->payload + 16;
+    for (long i = 0; i < calls; i++) {
+        memcpy(qs_work, q->sealed, n);
+        uint64_t pn = 0;
+        uint32_t length = 0;
+        b->api.httpasm_quic_unprotect_ct(k, qs_work, n, 1 + QS_DCID, 0x1200, &pn, &length);
+        bench_sink += (size_t)b->api.httpasm_quic_open_ct(k, qs_work, n, 1 + QS_DCID, length, pn);
     }
 }
 
@@ -386,6 +434,13 @@ void bench_suite_quic(void)
             o.ours = bench_quic_open;
             o.rivals = agree ? ossl_open_rivals : NULL;
             bench_add(&o);
+            /* (M4 step 10e) the same packet through the length-oblivious pair, beside the same rival */
+            static char open_ct_names[2 * 2][40];
+            snprintf(open_ct_names[a * 2 + p], sizeof open_ct_names[0], "open_ct_%s", aeads[a]);
+            bench_case oc = o;
+            oc.name = open_ct_names[a * 2 + p];
+            oc.ours = bench_quic_open_ct;
+            bench_add(&oc);
             made++;
         }
     }

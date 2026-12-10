@@ -1798,6 +1798,33 @@ static void run_quic_seals(void)
         result = (int)httpasm_quic_seals(&quic_key, items, 66);
     out_n = 0;
 }
+/* (M4 step 10e) quic_open_ct_suite: a short-header packet - a 2-octet number at offset 14, so the associated data's
+ * second uncertain block runs (h0 = 15) - with a 284-octet payload, sealed, then unprotected and opened by the
+ * length-oblivious pair: ha_quic_ct_move's frame, then the suite's verifier (AES-GCM: ha_gcm_verify_ct's 376-octet
+ * frame - H's powers, the state - with httpasm_aes_encrypt_block's beneath it, v1's expanded keys; ChaCha20-Poly1305:
+ * the one-time key's httpasm_chacha20 and Poly1305's area), then the decryption (httpasm_aes_gcm_seal's counter mode,
+ * or ChaCha20 from counter 1). The plaintext, at pn_offset + 4, is the output that must match across stacks. */
+static uint8_t quic_ct_packet[400];
+static void quic_open_ct_suite(int suite)
+{
+    result = httpasm_quic_key_init(&quic_key, HTTPASM_QUIC_V1, suite, quic_secret);
+    memset(quic_ct_packet, 0, sizeof quic_ct_packet);
+    quic_ct_packet[0] = 0x41;                       /* a short header, a 2-octet number: header 16 */
+    for (size_t k = 0; k < 284; k++)
+        quic_ct_packet[16 + k] = (uint8_t)k;
+    if (result == 0)
+        result = httpasm_quic_seal(&quic_key, quic_ct_packet, 16, 284, 7) == 316 ? 0 : -1;
+    uint64_t pn = 0;
+    uint32_t length = 0;
+    if (result == 0)
+        result = httpasm_quic_unprotect_ct(&quic_key, quic_ct_packet, 316, 14, 6, &pn, &length);
+    if (result == 0)
+        result = httpasm_quic_open_ct(&quic_key, quic_ct_packet, 316, 14, length, pn) == 284 ? 0 : -1;
+    memcpy(out, quic_ct_packet + 18, 284);
+    out_n = 284;
+}
+static void run_quic_open_ct(void) { quic_open_ct_suite(HTTPASM_TLS_AES_128_GCM_SHA256); }
+static void run_quic_open_ct_chacha20(void) { quic_open_ct_suite(HTTPASM_TLS_CHACHA20_POLY1305_SHA256); }
 
 static httpasm_tls13_client_config cc_client_config;
 static httpasm_tls13_server_config cc_server_config, cc_all_config;
@@ -3539,6 +3566,10 @@ static const stack_call calls[] = {
       run_quic_hp_masks_chacha20 },
     { "quic_seals (M4 step 10: 66 packets, the AEADs then two masks passes under ha_quic_hp_apply's 1,352-octet frame)",
       run_quic_seals },
+    { "quic_unprotect_ct + quic_open_ct, AES-GCM (M4 step 10e: the move, ha_gcm_verify_ct's frame and the block cipher's under it)",
+      run_quic_open_ct },
+    { "quic_unprotect_ct + quic_open_ct, ChaCha20-Poly1305 (M4 step 10e: the one-time key, Poly1305's area, ChaCha20)",
+      run_quic_open_ct_chacha20 },
     { "path_validate (6c: a self-signed path, name_equal and Ed25519 under it)", run_path_validate },
     { "chain_verify (6d: the end entity trusted as itself, path_validate under the search)", run_chain_verify },
     { "crl_store_add (7a: the CRL read and indexed, its issuer's canonical form under cs_place's frame)", run_crl_store_add },

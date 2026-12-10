@@ -31,9 +31,15 @@
 ; packet number's length (RFC9001-9.5-2). Receiving: httpasm_quic_unprotect removes the mask,
 ; recovers the packet number's length and value, and writes the unmasked octets back without a
 ; branch or an address that depends on them; the length it returns then sets the AEAD's lengths
-; in httpasm_quic_open, whose time follows them at the AEAD's 16-octet block granularity. That
-; residual (RFC9001-9.5-1 asks for none) is recorded in docs/DESIGN.md, M4 step 2: a
-; length-oblivious open is designed for step 10, where it is measured against this one.
+; in httpasm_quic_open, whose time follows them at the AEAD's 16-octet block granularity - the
+; residual docs/DESIGN.md's M4 step 2 recorded (RFC9001-9.5-1 asks for none). Since M4 step 10e
+; the receive path (quic_recv.asm) takes the length-oblivious pair instead, which leaves none:
+; httpasm_quic_unprotect_ct keeps the length secret, and httpasm_quic_open_ct moves the
+; ciphertext to where the longest number would leave it (ha_quic_ct_move), checks the tag with
+; every count the longest number's and the uncertain blocks chosen by mask (crypto/gcm.asm's
+; ha_gcm_verify_ct, crypto/chacha20_poly1305.asm's ha_chacha20_poly1305_verify_ct), and decrypts
+; - over the region's public length - only after a tag that verified. The step-by-step pair stays
+; for the callers that know the length (the tests' references, the C ABI's users).
 ;
 ; AEAD limits (RFC 9001 6.6). The AES-GCM suites may seal 2^23 packets under one key
 ; (confidentiality); ChaCha20-Poly1305's limit is past the packet number space. httpasm_quic_seal
@@ -55,6 +61,10 @@ extern httpasm_chacha20_poly1305_seal
 extern httpasm_chacha20_poly1305_open
 extern httpasm_hmac_sha256
 extern httpasm_quic_pn_decode               ; quic/quic_wire.asm: RFC 9000 A.3, branch-free
+extern ha_gcm_verify_ct                     ; crypto/gcm.asm: (10e) AES-GCM's tag checked, length-oblivious
+extern ha_gcm_ctr                           ; crypto/gcm.asm: (10e) GCM's counter mode alone, after the tag
+extern ha_chacha20_poly1305_verify_ct       ; crypto/chacha20_poly1305.asm: (10e) Poly1305's, likewise
+extern ha_chacha20_ct_decrypt               ; crypto/chacha20_poly1305.asm: (10e) ChaCha20's, after the tag
 
 QP_GCM_LIMIT    equ 1 << 23                 ; AES-GCM's confidentiality limit, packets (6.6)
 
@@ -75,6 +85,16 @@ qp_server_in:   db "server in"
 ; The labels per version: v1's, then v2's, at offsets QL_* inside each version's row.
 qp_labels_v1:   db "quic key", "quic iv", "quic hp", "quic ku"
 qp_labels_v2:   db "quicv2 key", "quicv2 iv", "quicv2 hp", "quicv2 ku"
+; (M4 step 10e) ha_quic_ct_move's constants (16-aligned: legacy SSE's memory operands): each octet's index, the
+; shifts 0 .. 3 in every octet (v1's candidates' masks), and 15 and 16 in every octet (v2's).
+align 16
+qm_iota:        db 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+qm_k0:          times 16 db 0
+qm_k1:          times 16 db 1
+qm_k2:          times 16 db 2
+qm_k3:          times 16 db 3
+qm_k15:         times 16 db 15
+qm_k16:         times 16 db 16
 
 section .text
 
@@ -1162,6 +1182,426 @@ httpasm_quic_unprotect:
     ; for the constant-time check, as the residual this file's header records.
     HA_DECLASSIFY rax
     add     rsp, UP_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.short:
+    mov     rax, -1
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_quic_unprotect_ct(const httpasm_quic_key *key, uint8_t *packet, size_t length,
+;                               size_t pn_offset, int64_t largest, uint64_t *pn, uint32_t *pn_length)
+;   (M4 step 10e) httpasm_quic_unprotect's work - the first octet and the number's octets unmasked in place
+;   (RFC 9001 5.4), the number recovered (RFC 9000 A.3) - with nothing of it made public: the full number into
+;   *pn and its octets (1 to 4) into *pn_length, both secret until httpasm_quic_open_ct's tag verified
+;   (RFC9001-9.5-1: header protection removal, packet number recovery and packet protection removal "applied
+;   together without timing and other side channels"; httpasm_quic_unprotect declassifies the header's length
+;   for httpasm_quic_open's sake - the residual DESIGN.md's step 2 recorded). The same instructions as
+;   httpasm_quic_unprotect's, so the same guarantees: no branch and no address follows the mask, the number's
+;   length or its value. Returns 0, or -1 (nothing changed) when the packet is too short to hold the sample
+;   (RFC 9001 5.4.2) - judged on public lengths alone, before anything secret exists. Clobbers the caller-saved
+;   registers.
+; -----------------------------------------------------------------------------
+UC_ARG_LEN      equ UP_FRAME + 6 * 8 + 8    ; the seventh argument, *pn_length, past the frame, pushes, return
+
+global httpasm_quic_unprotect_ct:function (httpasm_quic_unprotect_ct.end - httpasm_quic_unprotect_ct)
+align 16
+httpasm_quic_unprotect_ct:
+    lea     rax, [rcx + 20]
+    cmp     rdx, rax
+    jb      .short                          ; no 16-octet sample 4 octets after the start
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, UP_FRAME
+    mov     r12, rsi                        ; the packet
+    mov     r13, rcx                        ; pn_offset
+    mov     r14, r8                         ; largest
+    mov     r15, r9                         ; *pn
+    lea     rsi, [r12 + r13 + 4]
+    lea     rdx, [rsp + UP_MASK]
+    call    httpasm_quic_hp_mask            ; (rdi = the key, kept from the entry)
+    ; the first octet unmasked: four bits under a long header, five under a short
+    movzx   eax, byte [r12]
+    mov     ecx, 0x1F
+    mov     edx, 0x0F
+    test    al, 0x80                        ; the form bit: public, never masked
+    cmovnz  ecx, edx
+    and     cl, [rsp + UP_MASK]
+    xor     al, cl
+    mov     [r12], al
+    and     eax, 3
+    lea     ebp, [rax + 1]                  ; the number's octets, from the unmasked bits (secret)
+    ; The four octets after the start, unmasked as a whole; then the number's own octets kept and the others
+    ; restored, with masks: no branch or address follows ebp.
+    mov     eax, [r12 + r13]                ; network order: the first octet lowest
+    mov     edx, [rsp + UP_MASK + 1]
+    xor     edx, eax                        ; all four unmasked
+    lea     ecx, [rbp * 8]
+    mov     r8d, 1
+    shl     r8, cl
+    dec     r8d                             ; the low (first) pn_length octets' bits
+    mov     r9d, r8d
+    not     r9d
+    and     eax, r9d                        ; the octets after the number: as they were
+    mov     r10d, edx
+    and     r10d, r8d
+    or      eax, r10d
+    mov     [r12 + r13], eax
+    bswap   edx                             ; the four octets as a big-endian number
+    mov     ecx, 4
+    sub     ecx, ebp
+    shl     ecx, 3
+    shr     edx, cl                         ; the truncated number: its first pn_length octets
+    ; the full number (RFC 9000 A.3, branch-free)
+    mov     rdi, r14
+    mov     esi, edx
+    mov     edx, ebp
+    call    httpasm_quic_pn_decode
+    mov     [r15], rax
+    mov     rax, [rsp + UC_ARG_LEN]
+    mov     [rax], ebp                      ; the number's octets: kept secret (httpasm_quic_open_ct takes them)
+    pxor    xmm0, xmm0
+    movdqa  [rsp + UP_MASK], xmm0           ; the mask: wiped
+    xor     eax, eax
+    add     rsp, UP_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.short:
+    mov     eax, -1
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; QM_REALIGN dst, a, b, t (v = 2 or 1): dst = the sixteen octets s .. s + 15 of the 32 at a then b (s the
+; shift, secret, 0 to 3), with no branch or address on s - the realigning step of ha_quic_ct_move.
+;   v2 (SSSE3): two pshufb under masks made from s once (xmm6: s + i, or past 15 bit 7 set - a zero; xmm7:
+;   s + i - 16, below 16 negative - a zero), or-ed. v1 (SSE2: no variable shuffle): the four shifts by
+;   0 .. 3 octets (immediates), each and-ed with its mask (xmm4 .. xmm7: all ones where s is its k), or-ed.
+;   Clobbers t (and, at v1, xmm3).
+; -----------------------------------------------------------------------------
+%macro QM_REALIGN_V2 4
+    movdqa      %1, %2
+    pshufb      %1, xmm6
+    movdqa      %4, %3
+    pshufb      %4, xmm7
+    por         %1, %4
+%endmacro
+%macro QM_REALIGN_V1 4
+    movdqa      %1, %2
+    pand        %1, xmm4                    ; k = 0: a itself
+%assign k 1
+%rep 3
+    movdqa      %4, %2
+    psrldq      %4, k
+    movdqa      xmm3, %3
+    pslldq      xmm3, 16 - k
+    por         %4, xmm3                    ; a's octets k.., then b's first k
+  %if k == 1
+    pand        %4, xmm5
+  %elif k == 2
+    pand        %4, xmm6
+  %else
+    pand        %4, xmm7
+  %endif
+    por         %1, %4
+  %assign k k + 1
+%endrep
+%endmacro
+
+; -----------------------------------------------------------------------------
+; ha_quic_ct_move - (M4 step 10e) the ciphertext moved to the place that does not follow the number's length:
+; packet[h0 + s .. h0 + c_hi) - its c_hi - s octets, s = the number's octets less one (secret) - copied to
+; packet[h0 + 3 .. h0 + 3 + c_hi - s), and the s octets after it, to h0 + 3 + c_hi, zeroed. Every load, store
+; and count is c_hi's and h0's (public); the shift by s is done in registers (QM_REALIGN). The last blocks go
+; first, through a zeroed local buffer (TIN) that holds their input - the ciphertext's last octets, never the
+; tag's, so the s octets past the ciphertext come out as zeros - and is read whole before anything is written;
+; then the rest, a block at a time from the last, each loading one new input block - the other, the next
+; block's first, carried in a register from its load (see the loop: a reload would overlap the store just
+; made) - so every octet is read before any store reaches it (the output starts 3 octets past the input).
+; No load reaches the packet's end (the direct blocks' loads end at least 3 octets short of the tag; the local
+; buffer takes the rest) and no store passes h0 + 3 + c_hi, which is the packet's length less 13: a coalesced
+; datagram's next packet is never touched.
+;   In: rdi the packet, rsi h0 (pn_offset + 1), rdx c_hi (the packet's length - 16 - h0: 3 at least), ecx s
+;   (0 .. 3). Clobbers rax, rcx, rdx, rsi, rdi, r8 - r11, xmm0 - xmm10 (legacy SSE: a v3 caller cleans the YMM
+;   upper halves first) and the flags.
+;   Frame: TIN (48 octets: the last blocks' input, zero past it) and TOUT (32: their output); wiped after.
+; -----------------------------------------------------------------------------
+QM_TIN          equ 0
+QM_TOUT         equ 48
+QM_FRAME        equ 80                      ; three pushes + 80: rsp 16-aligned (TIN and TOUT movdqa)
+
+; (hidden, global: sized for tools that name routines - valgrind, the measurements that time it alone)
+global ha_quic_ct_move:function hidden (ha_quic_ct_move.end - ha_quic_ct_move)
+align 16
+ha_quic_ct_move:
+    push    rbx
+    push    r12
+    push    r13
+    sub     rsp, QM_FRAME
+    lea     r12, [rdi + rsi]                ; IN: where the shortest number's ciphertext starts (h0)
+    lea     r13, [r12 + 3]                  ; OUT: where every payload starts here (pn_offset + 4)
+    mov     rbx, rdx                        ; c_hi
+    ; The masks, from s alone (no table: no address follows it).
+    HA_CPU_PICK1 HTTPASM_CPU_V2, .masks_v2
+    movd    xmm0, ecx
+    punpcklbw xmm0, xmm0
+    punpcklwd xmm0, xmm0
+    pshufd  xmm0, xmm0, 0                   ; s in every octet
+    movdqa  xmm4, xmm0
+    pcmpeqb xmm4, [rel qm_k0]
+    movdqa  xmm5, xmm0
+    pcmpeqb xmm5, [rel qm_k1]
+    movdqa  xmm6, xmm0
+    pcmpeqb xmm6, [rel qm_k2]
+    movdqa  xmm7, xmm0
+    pcmpeqb xmm7, [rel qm_k3]
+    jmp     .masked
+.masks_v2:
+    movd    xmm6, ecx
+    pxor    xmm0, xmm0
+    pshufb  xmm6, xmm0                      ; s in every octet
+    paddb   xmm6, [rel qm_iota]             ; s + i
+    movdqa  xmm7, xmm6
+    psubb   xmm7, [rel qm_k16]              ; s + i - 16: negative (a zero) below 16
+    movdqa  xmm0, xmm6
+    pcmpgtb xmm0, [rel qm_k15]
+    por     xmm6, xmm0                      ; s + i, or all ones (a zero) past 15
+.masked:
+    ; The tail: the blocks from j_tail on (j_tail = 0 when c_hi < 19, else (c_hi - 19) / 16 + 1: the first block
+    ; whose input would pass the ciphertext's last 19 octets) - c_hi - 16 j_tail octets out (18 at most).
+    xor     r10d, r10d
+    cmp     rbx, 19
+    jb      .tail_from
+    lea     r10, [rbx - 19]
+    shr     r10, 4
+    inc     r10                             ; j_tail
+.tail_from:
+    pxor    xmm0, xmm0
+    movdqa  [rsp + QM_TIN], xmm0
+    movdqa  [rsp + QM_TIN + 16], xmm0
+    movdqa  [rsp + QM_TIN + 32], xmm0
+    mov     r11, r10
+    shl     r11, 4                          ; 16 j_tail
+    lea     rsi, [r12 + r11]
+    lea     rdi, [rsp + QM_TIN]
+    mov     rcx, rbx
+    sub     rcx, r11                        ; the tail's octets: the ciphertext's, never the tag's
+    call    ha_copy_short                   ; (keeps rcx, r11 and the masks: rax, rdx, xmm0 alone)
+    movdqa  xmm0, [rsp + QM_TIN]
+    movdqa  xmm1, [rsp + QM_TIN + 16]
+    movdqa  xmm2, [rsp + QM_TIN + 32]
+    HA_CPU_PICK1 HTTPASM_CPU_V2, .tail_v2
+    QM_REALIGN_V1 xmm8, xmm0, xmm1, xmm9
+    QM_REALIGN_V1 xmm10, xmm1, xmm2, xmm9
+    jmp     .tail_out
+.tail_v2:
+    QM_REALIGN_V2 xmm8, xmm0, xmm1, xmm9
+    QM_REALIGN_V2 xmm10, xmm1, xmm2, xmm9
+.tail_out:
+    movdqa  [rsp + QM_TOUT], xmm8
+    movdqa  [rsp + QM_TOUT + 16], xmm10
+    lea     rdi, [r13 + r11]
+    lea     rsi, [rsp + QM_TOUT]
+    call    ha_copy_short                   ; (rcx: the tail's octets still)
+    ; The direct blocks, the last first: block j's input the two blocks at IN + 16 j, its output at OUT + 16 j.
+    ; The second of the two is the first of block j + 1's, carried in xmm1 from that block's load rather than
+    ; loaded again: a load of it now would overlap the store block j + 1 just made (the output runs 3 octets past
+    ; the input), which the CPU cannot forward to it - a stall a block, until the store reached the cache (the
+    ; first form loaded it: 1,200 octets took 1,012 ns to open at v3 against 249 for httpasm_quic_open) - and
+    ; it would read octets already moved (those the realign then drops). Block j_tail's first 16 octets, the
+    ; first carried, are the tail's input in TIN (at least the 3 a shift takes from them). The tier is chosen
+    ; once: a loop each.
+    movdqa  xmm1, [rsp + QM_TIN]
+    HA_CPU_PICK1 HTTPASM_CPU_V2, .direct_v2
+.direct_v1:
+    test    r10, r10
+    jz      .wipe
+    dec     r10
+    mov     r11, r10
+    shl     r11, 4
+    movdqu  xmm0, [r12 + r11]               ; block j's first input (its second: xmm1, carried)
+    QM_REALIGN_V1 xmm8, xmm0, xmm1, xmm9
+    movdqu  [r13 + r11], xmm8
+    movdqa  xmm1, xmm0                      ; block j - 1's second
+    jmp     .direct_v1
+.direct_v2:
+    test    r10, r10
+    jz      .wipe
+    dec     r10
+    mov     r11, r10
+    shl     r11, 4
+    movdqu  xmm0, [r12 + r11]
+    QM_REALIGN_V2 xmm8, xmm0, xmm1, xmm9
+    movdqu  [r13 + r11], xmm8
+    movdqa  xmm1, xmm0
+    jmp     .direct_v2
+.wipe:
+    pxor    xmm0, xmm0
+    movdqa  [rsp + QM_TIN], xmm0
+    movdqa  [rsp + QM_TIN + 16], xmm0
+    movdqa  [rsp + QM_TIN + 32], xmm0
+    movdqa  [rsp + QM_TOUT], xmm0
+    movdqa  [rsp + QM_TOUT + 16], xmm0
+    add     rsp, QM_FRAME
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int64_t httpasm_quic_open_ct(httpasm_quic_key *key, uint8_t *packet, size_t length, size_t pn_offset,
+;                              uint32_t pn_length, uint64_t pn)
+;   (M4 step 10e) Packet protection removed with nothing following the packet number's length - pn_length, as
+;   httpasm_quic_unprotect_ct gave it, secret - until the tag verified (RFC9001-9.5-1; httpasm.h). In order:
+;   - the tag (the packet's last 16 octets, a public place) saved, since the move may overwrite its first 3;
+;   - the nonce from pn (RFC 9001 5.3: the IV xored with it - no branch, no address);
+;   - the ciphertext moved to pn_offset + 4 (ha_quic_ct_move), the octets past it zeroed to length - 13;
+;   - the tag checked by the suite's length-oblivious verifier (ha_gcm_verify_ct, ha_chacha20_poly1305_verify_ct):
+;     the associated data packet[0 .. pn_offset + pn_length) and the ciphertext of length - 16 - pn_offset -
+;     pn_length octets, every count and address the longest number's, the last blocks' shares chosen by mask;
+;   - its verdict made public (it is: the packet is taken or dropped), and then - only for a packet that verified -
+;     the payload decrypted over the region's public length (AES-GCM's counter mode alone, crypto/gcm.asm's
+;     ha_gcm_ctr, from the counter the open's would start at; or ChaCha20 from counter 1 - its first 64 octets'
+;     keystream the block the ChaCha20 verifier made beside the one-time key, ha_chacha20_ct_decrypt), its length -
+;     now authentic - made public and returned, and the s octets after it (zeros the pass turned into keystream)
+;     zeroed again. So no unauthenticated plaintext is ever written, and the payload sits at pn_offset + 4 whatever
+;     the number's length: the caller reads its frames there.
+;   A tag that does not verify zeroes the region (pn_offset + 4 to length - 13) and counts a forgery (RFC 9001 6.6:
+;   the key's integrity limit); -1. Returns -1 without touching anything when the packet cannot hold its number, a
+;   sample and the tag (length below pn_offset + 20: public). Clobbers the caller-saved registers.
+;   Frame: the verifier's stack arguments at OC_ARGS (c_hi, the tag, the pair), the nonce at OC_NONCE (wiped before
+;   the return), the saved tag at OC_TAG (public: it came off the wire), ChaCha20's keystream pair at OC_PAIR (blocks
+;   0 and 1: wiped by the decryption, or here on a forgery).
+; -----------------------------------------------------------------------------
+OC_ARGS         equ 0
+OC_NONCE        equ 32
+OC_TAG          equ 48
+OC_PAIR         equ 64                      ; 128 octets, 16-aligned (cc_hz2's output)
+OC_FRAME        equ 200                     ; six pushes + 200: aligned for the calls
+
+global httpasm_quic_open_ct:function (httpasm_quic_open_ct.end - httpasm_quic_open_ct)
+align 16
+httpasm_quic_open_ct:
+    lea     rax, [rcx + 20]
+    cmp     rdx, rax
+    jb      .short                          ; no number, sample and tag (public lengths alone)
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, OC_FRAME
+    mov     rbx, rdi                        ; the key
+    mov     r12, rsi                        ; the packet
+    mov     r13, rdx                        ; its length
+    mov     r14, rcx                        ; pn_offset
+    lea     ebp, [r8 - 1]
+    and     ebp, 3                          ; s: the number's octets less one (secret; held to 0 .. 3)
+    mov     r15, r9                         ; pn (secret)
+    movdqu  xmm0, [r12 + r13 - 16]
+    movdqa  [rsp + OC_TAG], xmm0            ; the tag, before the move reaches it
+    QP_NONCE rbx, OC_NONCE, r15
+    mov     rdi, r12
+    lea     rsi, [r14 + 1]                  ; h0
+    lea     rdx, [r13 - 17]
+    sub     rdx, r14                        ; c_hi: length - 16 - h0
+    mov     ecx, ebp
+    call    ha_quic_ct_move
+    ; The tag checked, length-oblivious, by the suite's verifier (the suite is public).
+    lea     rdi, [rbx + httpasm_quic_key.aead]
+    lea     rsi, [rsp + OC_NONCE]
+    mov     rdx, r12                        ; the associated data: the header
+    lea     rcx, [r14 + 1]                  ; h0
+    mov     r8d, ebp                        ; s
+    lea     r9, [r12 + r14 + 4]             ; the ciphertext, moved
+    lea     rax, [r13 - 17]
+    sub     rax, r14
+    mov     [rsp + OC_ARGS], rax            ; c_hi
+    lea     rax, [rsp + OC_TAG]
+    mov     [rsp + OC_ARGS + 8], rax        ; the tag
+    lea     rax, [rsp + OC_PAIR]
+    mov     [rsp + OC_ARGS + 16], rax       ; ChaCha20's pair (AES-GCM's verifier reads two arguments)
+    cmp     dword [rbx + httpasm_quic_key.suite], HTTPASM_TLS_CHACHA20_POLY1305_SHA256
+    je      .verify_chacha
+    call    ha_gcm_verify_ct
+    jmp     .verified
+.verify_chacha:
+    call    ha_chacha20_poly1305_verify_ct
+.verified:
+    HA_DECLASSIFY rax                       ; the verdict: public by design (the packet is taken or dropped)
+    test    eax, eax
+    jnz     .forged
+    ; Authentic: the payload decrypted in place over the region's public length.
+    lea     r9, [r12 + r14 + 4]             ; the region
+    lea     r8, [r13 - 17]
+    sub     r8, r14                         ; its octets (c_hi)
+    cmp     dword [rbx + httpasm_quic_key.suite], HTTPASM_TLS_CHACHA20_POLY1305_SHA256
+    je      .decrypt_chacha
+    lea     rdi, [rbx + httpasm_quic_key.aead]
+    lea     rsi, [rsp + OC_NONCE]
+    mov     rdx, r9                         ; in: the region
+    mov     rcx, r8                         ; its octets
+    mov     r8, r9                          ; out: in place
+    call    ha_gcm_ctr
+    jmp     .decrypted
+.decrypt_chacha:
+    lea     rdi, [rbx + httpasm_quic_key.aead]
+    lea     rsi, [rsp + OC_NONCE]
+    lea     rdx, [rsp + OC_PAIR]            ; block 1 for the first 64 octets (RFC 8439 2.8: counter 1)
+    mov     rcx, r9                         ; the region, in place; r8 its octets already
+    call    ha_chacha20_ct_decrypt          ; (wipes the pair)
+.decrypted:
+    lea     rax, [r13 - 16]
+    sub     rax, r14
+    sub     rax, rbp
+    dec     rax                             ; the payload's octets: length - 16 - pn_offset - pn_length
+    HA_DECLASSIFY rax                       ; authentic now: the packet's own length, made public
+    ; The s octets after the payload were zeros the counter mode turned into keystream (it ran over
+    ; the region's public length): zeroed again, now that their count is public too.
+    mov     r15, rax
+    lea     rdi, [r12 + r14 + 4]
+    add     rdi, rax
+    lea     rcx, [r13 - 17]
+    sub     rcx, r14
+    sub     rcx, rax                        ; s: 0 to 3
+    xor     eax, eax
+    rep     stosb
+    mov     rax, r15
+    jmp     .done
+.forged:
+    ; No unauthenticated plaintext was written (the region holds ciphertext): zeroed all the same, as
+    ; httpasm_quic_open's failure zeroes its payload, and a forgery counted (the integrity limit).
+    lea     rdi, [r12 + r14 + 4]
+    lea     rcx, [r13 - 17]
+    sub     rcx, r14
+    xor     eax, eax
+    rep     stosb
+    lea     rdi, [rsp + OC_PAIR]            ; ChaCha20's pair, never decrypted with: wiped (AES-GCM's: unused)
+    mov     ecx, 128
+    rep     stosb
+    inc     qword [rbx + httpasm_quic_key.forged]
+    mov     rax, -1
+.done:
+    pxor    xmm0, xmm0
+    movdqa  [rsp + OC_NONCE], xmm0          ; the nonce: wiped
+    add     rsp, OC_FRAME
     pop     r15
     pop     r14
     pop     r13

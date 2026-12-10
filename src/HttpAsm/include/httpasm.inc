@@ -418,6 +418,8 @@ extern httpasm_quic_hp_mask         ; void (key, sample[16], mask[5])
 extern httpasm_quic_hp_masks        ; void (key, samples, stride, count, masks)
 extern httpasm_quic_seal            ; int64_t (key, packet, header_length, payload_length, pn): length, -1, -2
 extern httpasm_quic_seals           ; int64_t (key, items, count): 0, -1, -2 (M4 step 10: a burst at a time)
+extern httpasm_quic_unprotect_ct    ; int (key, packet, length, pn_offset, largest, *pn, *pn_length): 0, -1 (M4 step 10e)
+extern httpasm_quic_open_ct         ; int64_t (key, packet, length, pn_offset, pn_length, pn): payload at pn_offset + 4, -1
 extern httpasm_quic_unprotect       ; int64_t (key, packet, length, pn_offset, largest, uint64_t *pn): header length, -1
 extern httpasm_quic_open            ; int64_t (key, packet, header_length, length, pn): payload length, -1
 extern httpasm_quic_retry_tag       ; int (version, odcid, odcid_length, retry, length, tag[16])

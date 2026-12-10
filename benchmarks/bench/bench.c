@@ -244,6 +244,10 @@ static int load_build(const char *name, const char *path)
     }
     BENCH_API(BENCH_API_LOOKUP)
 #undef BENCH_API_LOOKUP
+    /* The optional ones: NULL when the build predates them (its cases refuse it in their states). */
+#define BENCH_API_LOOKUP_OPTIONAL(fn) b->api.fn = (__typeof__(b->api.fn))dlsym(b->handle, #fn);
+    BENCH_API_OPTIONAL(BENCH_API_LOOKUP_OPTIONAL)
+#undef BENCH_API_LOOKUP_OPTIONAL
     b->found = b->api.httpasm_cpu_found();
     build_count++;
     return 0;

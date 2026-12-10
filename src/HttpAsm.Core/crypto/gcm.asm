@@ -41,6 +41,8 @@ gcm_bswap:      db 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0    ; psh
 gcm_poly:       dq 0x0000000000000001, 0xC200000000000000   ; the twist's reduction: x^-1's terms
 gcm_one:        dd 1, 0, 0, 0                               ; +1 to a counter in reversed form
 gcm_two:        dd 2, 0, 0, 0, 2, 0, 0, 0                   ; +2 to both lanes' counters (VAES)
+align 16
+gcm_iota:       db 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15  ; (10e) each octet's place
 
 section .text
 
@@ -1769,4 +1771,639 @@ httpasm_aes_gcm_open:
 .refused:
     mov     eax, -1
     ret
+.end:
+
+; =============================================================================
+; QUIC's length-oblivious tag check (M4 step 10e, RFC9001-9.5-1): the tag of a packet whose
+; packet number length is still secret - header protection hid it, and nothing may follow it
+; before the tag has verified (RFC 9001 9.5) - checked with every count, address and branch
+; independent of it. quic/quic_protect.asm's httpasm_quic_open_ct moves the ciphertext to the
+; place the longest number would leave it (ha_quic_ct_move), calls this, and decrypts only after
+; a tag that verified, by the counter mode alone (ha_gcm_ctr, below). Placed after everything
+; else in this file: none of the code above moved.
+;
+; Three tiers, chosen per call: vx (v3 with VPCLMULQDQ: the key's tables read in place, the
+; ciphertext's bulk sixteen blocks a reduction in YMM register pairs - gcm_ghash_vy, built from
+; the VAES driver's own GHASH steps - the rest by gcm_ghash_vx), ni (CLMUL and v2: gcm_ghash_ni
+; over the powers copied to the aligned frame), v1 (gcm_ghash_v1's integer multiplications).
+; Measured at v3 on a 1,200-octet payload (M4 step 10e's partbench, docs/DESIGN.md): the check
+; took 178 ns with ni's helper at every tier that has CLMUL, as long as the whole VAES open of
+; the same packet - eight blocks a reduction, legacy forms, the table copied each call.
+; =============================================================================
+
+; -----------------------------------------------------------------------------
+; gcm_ghash_vy: the accumulator xmm14 through rdx whole blocks at rsi: sixteen a step in YMM
+; register pairs, each pair times its powers from the key's tables (GCM_VX_STEP: H^16 .. H^1 over
+; the step) and one reduction a step (GCM_VX_REDUCE) - the VAES driver's GHASH without its AES -
+; then the blocks left (under sixteen) by gcm_ghash_vx. v3 with VPCLMULQDQ.
+;   In: rbx = the key, rsi = the blocks, rdx = how many (0 does nothing), xmm14 = the
+;   accumulator (upper lane zero). Out: xmm14 (upper lane zero), xmm13 = the byte-reversing
+;   mask. Ends with the YMM upper halves zero (vzeroupper before the rest: gcm_ghash_vx is VEX
+;   xmm only), so a caller's legacy SSE after it pays no transition. Clobbers rax, rcx, rdx, rsi,
+;   ymm0-ymm2, ymm9-ymm13 and the flags.
+; -----------------------------------------------------------------------------
+align 16
+gcm_ghash_vy:
+    vbroadcasti128 ymm13, [rel gcm_bswap]   ; both lanes (GCM_VX_STEP's vpshufb)
+.step:
+    cmp     rdx, 16
+    jb      .rest
+    vpxor   ymm9, ymm9, ymm9
+    vpxor   ymm10, ymm10, ymm10
+    vpxor   ymm11, ymm11, ymm11
+%assign j 0
+%rep 8
+    GCM_VX_STEP rsi, j                      ; (j = 0: the accumulator into the step's first block)
+  %assign j j + 1
+%endrep
+    GCM_VX_REDUCE                           ; into xmm14, its upper lane zero
+    add     rsi, 256
+    sub     rdx, 16
+    jmp     .step
+.rest:
+    vzeroupper                              ; (xmm13 and xmm14 keep their low lanes)
+    jmp     gcm_ghash_vx                    ; (a tail call: its ret is ours)
+
+; -----------------------------------------------------------------------------
+; VG_HASH t (vx, ni or v1): GHASH's accumulator through rdx whole blocks at rsi, by the tier's
+; helper (gcm_ghash_vx with the key's tables in place; gcm_ghash_ni with the frame's aligned
+; table; gcm_ghash_v1 with the frame's state). VG_BULK t: the same for the ciphertext's bulk -
+; gcm_ghash_vy at vx (sixteen blocks a reduction in YMM pairs), VG_HASH's helper otherwise.
+; Clobber what the helper does (rax, rcx, rdx, rsi, xmm0-xmm2, xmm9-xmm12 at vx and ni, and at vx's
+; bulk ymm0-ymm2, ymm9-ymm13, the upper halves left zero; rax, rcx, rdx, rsi, rdi, r8-r11, xmm0 at
+; v1) and the flags.
+; -----------------------------------------------------------------------------
+%macro VG_HASH 1
+  %ifidn %1, vx
+    call    gcm_ghash_vx
+  %elifidn %1, ni
+    lea     r11, [rsp + VG_HT]
+    call    gcm_ghash_ni
+  %else
+    lea     rdi, [rsp + VG_GV]
+    call    gcm_ghash_v1
+  %endif
+%endmacro
+%macro VG_BULK 1
+  %ifidn %1, vx
+    call    gcm_ghash_vy
+  %else
+    VG_HASH %1
+  %endif
+%endmacro
+
+; VG_SAVE t: the accumulator kept before an uncertain block (xmm15 at vx and ni: their helpers
+; leave it; the frame's VG_YSAVE at v1). Clobbers xmm0 (v1).
+%macro VG_SAVE 1
+  %ifidn %1, v1
+    movdqa  xmm0, [rsp + VG_GV + GV_Y1]     ; Y1 then Y0: the state's first 16 octets
+    movdqa  [rsp + VG_YSAVE], xmm0
+  %else
+    movdqa  xmm15, xmm14
+  %endif
+%endmacro
+
+; VG_KEEP t: after the uncertain block was hashed, the accumulator chosen by the mask in rax (all
+; ones: the block was there, keep the new one; zero: it was not, take back the saved one) - a
+; select, no branch: s decides the mask. Clobbers xmm3 (vx, ni), rcx, rdx (v1) and nothing else.
+%macro VG_KEEP 1
+  %ifnidn %1, v1
+    movq    xmm3, rax
+    punpcklqdq xmm3, xmm3
+    pand    xmm14, xmm3
+    pandn   xmm3, xmm15                     ; the saved one where the mask is zero
+    por     xmm14, xmm3
+  %else
+    mov     rcx, [rsp + VG_YSAVE]
+    mov     rdx, [rsp + VG_GV + GV_Y1]
+    xor     rdx, rcx
+    and     rdx, rax
+    xor     rdx, rcx                        ; saved ^ ((new ^ saved) & mask)
+    mov     [rsp + VG_GV + GV_Y1], rdx
+    mov     rcx, [rsp + VG_YSAVE + 8]
+    mov     rdx, [rsp + VG_GV + GV_Y0]
+    xor     rdx, rcx
+    and     rdx, rax
+    xor     rdx, rcx
+    mov     [rsp + VG_GV + GV_Y0], rdx
+  %endif
+%endmacro
+
+; VG_MASKED_BLOCK off: into the frame's VG_BLK, the 16 associated-data octets at (h0 rounded down
+; to 16) + off with those at or past the bound in eax (a signed octet: -2 to 18) zeroed - the
+; padding GCM puts after the associated data's true end (pcmpgtb against each octet's place).
+; The load stays in aad[0 .. h0 + 18) (the caller's contract). Clobbers rax, xmm0, xmm1.
+%macro VG_MASKED_BLOCK 1
+    movd    xmm0, eax
+    punpcklbw xmm0, xmm0
+    punpcklwd xmm0, xmm0
+    pshufd  xmm0, xmm0, 0                   ; the bound in every octet
+    pcmpgtb xmm0, [rel gcm_iota]            ; all ones below it
+    mov     rax, r13
+    and     rax, -16
+    movdqu  xmm1, [r12 + rax + %1]
+    pand    xmm1, xmm0
+    movdqa  [rsp + VG_BLK], xmm1
+%endmacro
+
+; VG_FLOW t: S - GHASH over the associated data, the ciphertext and the lengths block, the blocks s
+; decides by mask - into xmm0 in GCM's octet order. In: rbx the key, rbp s, r12 the associated
+; data, r13 h0, r14 the ciphertext, r15 c_hi. Clobbers the caller-saved registers (and xmm13 -
+; xmm15 at vx and ni; at vx the YMM upper halves are left zero: legacy SSE and VEX-128 alone
+; follow gcm_ghash_vy's vzeroupper, so the flow's own legacy forms pay no transition).
+%macro VG_FLOW 1
+  %ifidn %1, vx
+    movdqa  xmm13, [rel gcm_bswap]          ; (gcm_ghash_vx reads the key's tables in place)
+    pxor    xmm14, xmm14
+  %elifidn %1, ni
+    ; The powers H^8 .. H^1 and their Karatsuba halves to the aligned frame: gcm_ghash_ni's legacy
+    ; SSE memory operands need the alignment the key does not promise (as gcm_crypt_ni copies them).
+    xor     eax, eax
+%%copy:
+    movdqu  xmm0, [rbx + httpasm_aes_gcm_key.htable + 8 * 16 + rax]
+    movdqa  [rsp + VG_HT + rax], xmm0
+    movdqu  xmm0, [rbx + httpasm_aes_gcm_key.hkara + 8 * 16 + rax]
+    movdqa  [rsp + VG_HT + 128 + rax], xmm0
+    add     eax, 16
+    cmp     eax, 8 * 16
+    jb      %%copy
+    movdqa  xmm13, [rel gcm_bswap]
+    pxor    xmm14, xmm14
+  %else
+    lea     rdi, [rsp + VG_GV]
+    mov     rsi, rbx
+    call    gcm_state_v1
+  %endif
+    ; The associated data's whole blocks before h0 - floor(h0 / 16), associated data whatever s is.
+    mov     rsi, r12
+    mov     rdx, r13
+    shr     rdx, 4
+    VG_HASH %1
+    ; Its next block, from h0 rounded down: the r = h0 mod 16 + s octets below its true end kept (r
+    ; is 0 to 18), hashed, and the hash kept when r > 0 - GCM pads nothing when the associated data
+    ; ends on the block's start, and a zero block is not no block (Y = Y H).
+    mov     eax, r13d
+    and     eax, 15
+    add     eax, ebp                        ; r
+    VG_MASKED_BLOCK 0
+    VG_SAVE %1
+    lea     rsi, [rsp + VG_BLK]
+    mov     edx, 1
+    VG_HASH %1
+    mov     eax, r13d
+    and     eax, 15
+    add     eax, ebp
+    neg     rax
+    sar     rax, 63                         ; all ones when r > 0
+    VG_KEEP %1
+    ; The block after it holds associated data only when r passes 16, which needs h0 mod 16 of 14 or
+    ; 15 (public: other headers skip it): its r - 16 octets kept, hashed, kept when r > 16.
+    mov     eax, r13d
+    and     eax, 15
+    cmp     eax, 14
+    jb      %%aad_done
+    lea     rax, [rax + rbp - 16]           ; r - 16: -2 to 2 (64-bit: its sign reaches bit 63)
+    VG_MASKED_BLOCK 16
+    VG_SAVE %1
+    lea     rsi, [rsp + VG_BLK]
+    mov     edx, 1
+    VG_HASH %1
+    mov     eax, r13d
+    and     eax, 15
+    lea     rax, [rax + rbp - 16]
+    neg     rax
+    sar     rax, 63                         ; all ones when r > 16
+    VG_KEEP %1
+%%aad_done:
+    ; The ciphertext's blocks but its last: floor((c_hi - 1) / 16), ciphertext whatever s is (it is
+    ; at least c_hi - 3 octets long, and its last block starts at or before the true end).
+    mov     rsi, r14
+    lea     rdx, [r15 - 1]
+    shr     rdx, 4
+    VG_BULK %1
+    ; Its last block: c_hi's last 1 to 16 octets, padded with zeros through the frame (a load of 16
+    ; could pass the packet's end); the s octets past the true end are zeros already (the caller's
+    ; contract). Hashed, and the hash kept when the true ciphertext reaches into it: c_hi - s > 16
+    ; floor((c_hi - 1) / 16), that is when its octets outnumber s.
+    pxor    xmm0, xmm0
+    movdqa  [rsp + VG_BLK], xmm0
+    lea     rax, [r15 - 1]
+    and     rax, -16
+    lea     rsi, [r14 + rax]
+    mov     rcx, r15
+    sub     rcx, rax                        ; its octets: 1 to 16 (public)
+    lea     rdi, [rsp + VG_BLK]
+    call    ha_copy_short
+    VG_SAVE %1
+    lea     rsi, [rsp + VG_BLK]
+    mov     edx, 1
+    VG_HASH %1
+    lea     rax, [r15 - 1]
+    and     rax, -16
+    sub     rax, r15                        ; - its octets
+    add     rax, rbp                        ; s - its octets: negative when the block holds ciphertext
+    sar     rax, 63
+    VG_KEEP %1
+    ; The lengths block: 8 (h0 + s) || 8 (c_hi - s), bits, big-endian - always there.
+    lea     rax, [r13 + rbp]
+    shl     rax, 3
+    bswap   rax
+    mov     [rsp + VG_BLK], rax
+    mov     rax, r15
+    sub     rax, rbp
+    shl     rax, 3
+    bswap   rax
+    mov     [rsp + VG_BLK + 8], rax
+    lea     rsi, [rsp + VG_BLK]
+    mov     edx, 1
+    VG_HASH %1
+  %ifnidn %1, v1
+    movdqa  xmm0, xmm14
+    pshufb  xmm0, xmm13                     ; S, in GCM's order
+  %else
+    mov     rax, [rsp + VG_GV + GV_Y1]      ; S = Y's halves, big-endian
+    bswap   rax
+    mov     [rsp + VG_BLK], rax
+    mov     rax, [rsp + VG_GV + GV_Y0]
+    bswap   rax
+    mov     [rsp + VG_BLK + 8], rax
+    movdqa  xmm0, [rsp + VG_BLK]
+  %endif
+%endmacro
+
+; -----------------------------------------------------------------------------
+; int ha_gcm_verify_ct(const httpasm_aes_gcm_key *k, const uint8_t nonce[12], const uint8_t *aad,
+;                      size_t h0, uint32_t s, const uint8_t *c, size_t c_hi, const uint8_t tag[16])
+;   AES-GCM's tag over the associated data aad[0 .. h0 + s) and the ciphertext c[0 .. c_hi - s)
+;   checked against tag, with no branch, address or count that follows s - the secret 0 to 3 by
+;   which both lengths move (QUIC: the packet number's octets less one, unauthenticated yet). Every
+;   count is h0's or c_hi's; the blocks whose presence s decides (the associated data's last one or
+;   two, the ciphertext's last) are hashed whatever s is, and their result kept or dropped by mask.
+;   Decrypts nothing: the caller runs the counter mode after a tag that verified (ha_gcm_ctr), so
+;   a forgery yields no plaintext. GHASH by the section's tiers (vx: v3 with VPCLMULQDQ, the bulk
+;   sixteen blocks a reduction in YMM pairs; ni: CLMUL and v2's pshufb; v1); E_K(J0) by
+;   httpasm_aes_encrypt_block (its own tier).
+;   Contract (the caller's, unchecked): s is 0 to 3 (only its low 2 bits are read); c_hi is 3 or
+;   more (s at most); c[c_hi - s .. c_hi) are zeros (ha_quic_ct_move leaves them so); aad[0 .. h0 +
+;   18) and c[0 .. c_hi) are readable (the uncertain associated-data blocks are loaded whole).
+;   Returns 0 when the tag matches, -1 (all ones in eax) when it does not - still secret: the
+;   caller declassifies the verdict, which a receiver makes public by taking or dropping the packet.
+;   Clobbers the caller-saved registers; the frame (H's powers, E_K(J0), the state) is wiped and
+;   xmm0-xmm15 cleared.
+; -----------------------------------------------------------------------------
+VG_HT       equ 0                           ; ni: H^8 .. H^1, their Karatsuba halves at +128
+VG_GV       equ VG_HT + 256                 ; v1: the GHASH state (GV_*)
+VG_BLK      equ VG_GV + GV_SIZE             ; a block: masked associated data, the last, the lengths
+VG_YSAVE    equ VG_BLK + 16                 ; v1: Y before an uncertain block
+VG_EJ0      equ VG_YSAVE + 16               ; J0, then E_K(J0)
+VG_END      equ VG_EJ0 + 16
+VG_FRAME    equ VG_END + 8                  ; six pushes + the frame: rsp 16-byte aligned
+VG_ARGS     equ VG_FRAME + 56               ; the caller's stack arguments: c_hi, then tag
+
+global ha_gcm_verify_ct:function hidden (ha_gcm_verify_ct.end - ha_gcm_verify_ct)
+align 16
+ha_gcm_verify_ct:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, VG_FRAME
+    mov     rbx, rdi                        ; the key
+    mov     r12, rdx                        ; the associated data
+    mov     r13, rcx                        ; h0
+    mov     ebp, r8d
+    and     ebp, 3                          ; s (secret; zero-extended: 64-bit sums below)
+    mov     r14, r9                         ; the ciphertext
+    mov     r15, [rsp + VG_ARGS]            ; c_hi
+    ; J0 = nonce || 1 (SP 800-38D 7.2 step 2, a 96-bit nonce), and E_K(J0) for the tag: first, as
+    ; the call clobbers what the flow below keeps in registers.
+    mov     rax, [rsi]
+    mov     [rsp + VG_EJ0], rax
+    mov     eax, [rsi + 8]
+    mov     [rsp + VG_EJ0 + 8], eax
+    mov     dword [rsp + VG_EJ0 + 12], 0x01000000
+    mov     rdi, rbx                        ; the AES key: the GCM key's first member
+    lea     rsi, [rsp + VG_EJ0]
+    mov     rdx, rsi                        ; in place
+    call    httpasm_aes_encrypt_block
+    HA_CPU_PICK HTTPASM_CPU_V3 | HTTPASM_CPU_VCLMUL | HTTPASM_CPU_CLMUL, .vx
+    HA_CPU_PICK HTTPASM_CPU_CLMUL | HTTPASM_CPU_V2, .ni
+    VG_FLOW v1
+    mov     ecx, VG_GV                      ; the wipe's start: the parts this tier wrote (VG_HT unused)
+    jmp     .compare
+.vx:
+    VG_FLOW vx
+    mov     ecx, VG_BLK                     ; (neither the table nor v1's state)
+    jmp     .compare
+.ni:
+    VG_FLOW ni
+    xor     ecx, ecx                        ; (the copied powers too)
+.compare:
+    pxor    xmm0, [rsp + VG_EJ0]            ; T = E_K(J0) ^ S
+    mov     rax, [rsp + VG_ARGS + 8]        ; the tag given
+    movdqu  xmm1, [rax]
+    pcmpeqb xmm0, xmm1
+    pmovmskb eax, xmm0
+    xor     eax, 0xFFFF                     ; 0 when all sixteen octets matched
+    neg     eax                             ; CF: some octet differed
+    sbb     eax, eax                        ; the verdict: all ones on a mismatch
+    ; The frame's parts the tier wrote held H's powers, E_K(J0) and the accumulator: wiped from ecx
+    ; (a loop: its size is an equ, which the coverage build's preprocessor cannot count a %rep with);
+    ; the registers cleared (at vx the upper halves are zero already: gcm_ghash_vy's vzeroupper).
+    pxor    xmm0, xmm0
+.wipe:
+    movdqa  [rsp + rcx], xmm0
+    add     ecx, 16
+    cmp     ecx, VG_END
+    jb      .wipe
+%assign b 1
+%rep 15
+    pxor    xmm%[b], xmm%[b]
+  %assign b b + 1
+%endrep
+    add     rsp, VG_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.end:
+
+; =============================================================================
+; GCM's counter mode alone (M4 step 10e): the decryption httpasm_quic_open_ct runs after a tag
+; that verified - an open's work without its GHASH, which ha_gcm_verify_ct has done. Measured at
+; v3 on a 1,200-octet payload (partbench, docs/DESIGN.md): httpasm_aes_gcm_seal over the region
+; with its tag discarded took 174 ns, its GHASH computed for nothing. One routine per tier, each
+; from its driver's own step: the VAES driver's GCM_VX_ITER and AES-NI's GCM_NI_ITER without
+; GHASH (ghash = 0, as the drivers' first seal step), v1's GCM_V1_BATCH; the last octets under a
+; step through a zeroed frame buffer, as the drivers take them.
+;   In (each): rdi the key, rsi the 12-octet nonce, rdx in, rcx the octets, r8 out (in itself, or
+;   not overlapping it: each step reads its input before its stores). The keystream from J0 + 1
+;   (SP 800-38D 7.2 step 3: GCTR from inc32(J0), J0 = nonce || 1), the 32-bit counter wrapping
+;   (inc32). No limit check (the C ABI's 2^36 - 32): the caller's length is a packet's.
+; =============================================================================
+
+; -----------------------------------------------------------------------------
+; gcm_ctr_vaes: sixteen blocks a step in YMM register pairs (VAES; the round keys broadcast from
+; the key itself, VEX's operands needing no alignment). Ends with vzeroall (keystream, round keys).
+;   Frame: the tail's 256 octets (keystream and plaintext: wiped). Clobbers the caller-saved
+;   registers.
+; -----------------------------------------------------------------------------
+CY_TAIL     equ 0                           ; the last octets (under 256), padded with zeros
+CY_END      equ CY_TAIL + 256
+CY_FRAME    equ CY_END + 8                  ; four pushes + the frame: rsp 16-byte aligned
+
+align 16
+gcm_ctr_vaes:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, CY_FRAME
+    mov     rbx, rdi                        ; the key (GCM_VX_ITER reads its round keys)
+    mov     r12, rdx                        ; in
+    mov     r13, rcx                        ; octets left
+    mov     r14, r8                         ; out
+    vbroadcasti128 ymm13, [rel gcm_bswap]
+    ; J0 + 1 and J0 + 2 in the two lanes, reversed (the drivers' form: vpaddd steps the counter dword)
+    vmovq   xmm0, [rsi]
+    vpinsrd xmm0, xmm0, [rsi + 8], 2
+    mov     eax, 0x01000000
+    vpinsrd xmm0, xmm0, eax, 3
+    vpshufb xmm15, xmm0, xmm13
+    vpaddd  xmm15, xmm15, [rel gcm_one]
+    vpaddd  xmm1, xmm15, [rel gcm_one]
+    vinserti128 ymm15, ymm15, xmm1, 1
+.steps:
+    cmp     r13, 256
+    jb      .tail
+    GCM_VX_ITER 0, none, r12, r14
+    add     r12, 256
+    add     r14, 256
+    sub     r13, 256
+    jmp     .steps
+.tail:
+    test    r13, r13
+    jz      .done
+    vpxor   xmm0, xmm0, xmm0
+%assign j 0
+%rep 8
+    vmovdqu [rsp + CY_TAIL + 32 * j], ymm0
+  %assign j j + 1
+%endrep
+    lea     rdi, [rsp + CY_TAIL]
+    mov     rsi, r12
+    mov     rcx, r13
+    call    gcm_copy_vx                     ; (VEX: no legacy SSE while the upper halves are live)
+    lea     rsi, [rsp + CY_TAIL]
+    GCM_VX_ITER 0, none, rsi, rsi
+    mov     rdi, r14
+    lea     rsi, [rsp + CY_TAIL]
+    mov     rcx, r13
+    call    gcm_copy_vx
+    vpxor   xmm0, xmm0, xmm0                ; the buffer held keystream and plaintext: wiped
+%assign j 0
+%rep 8
+    vmovdqu [rsp + CY_TAIL + 32 * j], ymm0
+  %assign j j + 1
+%endrep
+.done:
+    vzeroall
+    add     rsp, CY_FRAME
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; gcm_ctr_ni: eight blocks a step (AES-NI and v2's pshufb), the round keys copied to the aligned
+; frame first (GCM_NI_ITER reads them at rsp + CN_RK: legacy SSE's aligned memory operands).
+;   Frame: the round keys, the tail's 128 octets; wiped, xmm0-xmm15 cleared. Legacy SSE: a v3
+;   caller cleans the YMM upper halves first. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+CZ_TAIL     equ CN_RK + 15 * 16             ; (the round keys at CN_RK, where GCM_NI_ITER reads them)
+CZ_END      equ CZ_TAIL + 128
+CZ_FRAME    equ CZ_END + 8                  ; four pushes + the frame: rsp 16-byte aligned
+
+align 16
+gcm_ctr_ni:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, CZ_FRAME
+    mov     rbx, rdi
+    mov     r12, rdx
+    mov     r13, rcx
+    mov     r14, r8
+    xor     eax, eax
+.copy_keys:
+    movdqu  xmm0, [rbx + GCM_RK + rax]
+    movdqa  [rsp + CN_RK + rax], xmm0
+    add     eax, 16
+    cmp     eax, 15 * 16
+    jb      .copy_keys
+    movdqa  xmm13, [rel gcm_bswap]
+    ; J0 + 1, reversed (paddd steps the counter dword: inc32)
+    movq    xmm0, [rsi]
+    movd    xmm1, [rsi + 8]
+    punpcklqdq xmm0, xmm1
+    mov     ecx, 0x01000000
+    movd    xmm1, ecx
+    pslldq  xmm1, 12
+    por     xmm0, xmm1
+    movdqa  xmm15, xmm0
+    pshufb  xmm15, xmm13
+    paddd   xmm15, [rel gcm_one]
+.steps:
+    cmp     r13, 128
+    jb      .tail
+    GCM_NI_ITER 0, none, r12, r14
+    add     r12, 128
+    add     r14, 128
+    sub     r13, 128
+    jmp     .steps
+.tail:
+    test    r13, r13
+    jz      .done
+    pxor    xmm0, xmm0
+%assign b 0
+%rep 8
+    movdqa  [rsp + CZ_TAIL + 16 * b], xmm0
+  %assign b b + 1
+%endrep
+    lea     rdi, [rsp + CZ_TAIL]
+    mov     rsi, r12
+    mov     rcx, r13
+    call    ha_copy_short
+    lea     rsi, [rsp + CZ_TAIL]
+    GCM_NI_ITER 0, none, rsi, rsi
+    mov     rdi, r14
+    lea     rsi, [rsp + CZ_TAIL]
+    mov     rcx, r13
+    call    ha_copy_short
+.done:
+    pxor    xmm0, xmm0                      ; round keys, keystream, plaintext: wiped
+    xor     eax, eax
+.wipe:
+    movdqa  [rsp + rax], xmm0
+    add     eax, 16
+    cmp     eax, CZ_END
+    jb      .wipe
+%assign b 1
+%rep 15
+    pxor    xmm%[b], xmm%[b]
+  %assign b b + 1
+%endrep
+    add     rsp, CZ_FRAME
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; gcm_ctr_v1: constant time without AES-NI: the bitsliced cipher eight counters a call
+; (GCM_V1_BATCH, which reads gcm_crypt_v1's frame offsets CV_KEYS and CV_CTR and its request's
+; nonce through rbp: here rbp points at the frame's copy of the nonce's address, GR_NONCE being
+; 0), the data xored a block at a time, the last octets through a zeroed block.
+;   Frame: v1's expanded keys and the keystream (CV_*), the nonce's address, a block; wiped.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+CW_NONCE    equ CV_CTR + 128                ; the nonce's address (GCM_V1_BATCH's [rbp + GR_NONCE])
+CW_PART     equ CW_NONCE + 16               ; the last octets, padded with zeros
+CW_END      equ CW_PART + 16
+CW_FRAME    equ CW_END + 8                  ; six pushes + the frame: rsp 16-byte aligned
+
+align 16
+gcm_ctr_v1:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, CW_FRAME
+    mov     rbx, rdi                        ; the key (its AES key at offset 0; the rounds)
+    mov     [rsp + CW_NONCE], rsi
+    lea     rbp, [rsp + CW_NONCE]           ; (times -(GR_NONCE != 0) below holds the layout)
+    mov     r12, rdx
+    mov     r13, rcx
+    mov     r15, r8
+    lea     rsi, [rsp + CV_KEYS]
+    call    ha_aes_ct_expand                ; rdi: the key
+    mov     r14d, 2                         ; the first counter: J0 + 1 = nonce || 2
+.batch:
+    test    r13, r13
+    jz      .done
+    GCM_V1_BATCH                            ; eight keystream blocks into CV_CTR; r14d += 8
+    xor     r8d, r8d                        ; the batch's next block
+.block:
+    cmp     r13, 16
+    jb      .partial
+    movdqu  xmm0, [r12]
+    pxor    xmm0, [rsp + CV_CTR + r8]
+    movdqu  [r15], xmm0
+    add     r12, 16
+    add     r15, 16
+    sub     r13, 16
+    jz      .done
+    add     r8d, 16
+    cmp     r8d, 128
+    jb      .block
+    jmp     .batch
+.partial:
+    pxor    xmm0, xmm0
+    movdqa  [rsp + CW_PART], xmm0
+    lea     rdi, [rsp + CW_PART]
+    mov     rsi, r12
+    mov     rcx, r13
+    call    ha_copy_short                   ; (keeps r8)
+    movdqa  xmm0, [rsp + CW_PART]
+    pxor    xmm0, [rsp + CV_CTR + r8]
+    movdqa  [rsp + CW_PART], xmm0
+    mov     rdi, r15
+    lea     rsi, [rsp + CW_PART]
+    mov     rcx, r13
+    call    ha_copy_short
+.done:
+    pxor    xmm0, xmm0                      ; expanded keys, keystream, plaintext: wiped (a loop: see
+    xor     eax, eax                        ; gcm_crypt_v1)
+.wipe:
+    movdqa  [rsp + rax], xmm0
+    add     eax, 16
+    cmp     eax, CW_END
+    jb      .wipe
+    add     rsp, CW_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+    times -(GR_NONCE != 0) db 0             ; (assembles only while rbp's pointing above is the request's)
+
+; -----------------------------------------------------------------------------
+; void ha_gcm_ctr(const httpasm_aes_gcm_key *k, const uint8_t nonce[12], const uint8_t *in,
+;                 size_t length, uint8_t *out)
+;   out[0 .. length) = in ^ GCM's keystream from J0 + 1 (the section's header): the tier's
+;   routine - VAES (v3, VAES, AES-NI), AES-NI (v2), v1 - by a tail call. Clobbers the
+;   caller-saved registers; frames wiped, vector registers cleared.
+; -----------------------------------------------------------------------------
+global ha_gcm_ctr:function hidden (ha_gcm_ctr.end - ha_gcm_ctr)
+align 16
+ha_gcm_ctr:
+    HA_CPU_PICK HTTPASM_CPU_V3 | HTTPASM_CPU_VAES | HTTPASM_CPU_AESNI, .vaes
+    HA_CPU_PICK HTTPASM_CPU_AESNI | HTTPASM_CPU_V2, .ni
+    jmp     gcm_ctr_v1
+.vaes:
+    jmp     gcm_ctr_vaes
+.ni:
+    jmp     gcm_ctr_ni
 .end:

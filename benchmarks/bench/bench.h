@@ -168,13 +168,22 @@
     X(httpasm_quic_unprotect)       \
     X(httpasm_quic_open)
 
+/* BENCH_API_OPTIONAL: functions a build may lack - newer than builds an A/B still compares - left
+ * NULL when dlsym finds none, so such a build keeps every other suite's rows. A case that needs
+ * one refuses that build through its state's init (bench_state: the build then has no rows for the
+ * case, said on stderr), never by calling NULL. (M4 step 10e) The length-oblivious QUIC open. */
+#define BENCH_API_OPTIONAL(X)       \
+    X(httpasm_quic_unprotect_ct)    \
+    X(httpasm_quic_open_ct)
+
 #define BENCH_API_FIELD(name) __typeof__(&name) name;
 
-/* bench_api: one build's functions, resolved by name; every field is set once the build is
- * loaded (a build missing one of them is refused: an older build that lacks a routine cannot
- * run the cases that measure it). */
+/* bench_api: one build's functions, resolved by name; every BENCH_API field is set once the build
+ * is loaded (a build missing one of them is refused: an older build that lacks a routine cannot
+ * run the cases that measure it), the BENCH_API_OPTIONAL ones when the build has them. */
 typedef struct bench_api {
     BENCH_API(BENCH_API_FIELD)
+    BENCH_API_OPTIONAL(BENCH_API_FIELD)
 } bench_api;
 
 /* bench_build: one libhttpasm.so in this process.

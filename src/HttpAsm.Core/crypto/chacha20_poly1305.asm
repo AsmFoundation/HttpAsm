@@ -53,6 +53,8 @@ cc_eight:   dd 8, 8, 8, 8, 8, 8, 8, 8       ; the next eight blocks' counters
 cc_sigma:   dd 0x61707865, 0x3320646e, 0x79622d32, 0x6b206574   ; "expand 32-byte k" (2.3)
 cc_four:    dd 4, 4, 4, 4                   ; the next four blocks' counters
 cc_one:     dd 1, 0, 0, 0                   ; a horizontal block's counter + 1 (modulo 2^32)
+align 16
+cc_iota:    db 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15     ; (10e) each octet's place
 
 section .text
 
@@ -1836,6 +1838,317 @@ ha_chacha20_masks:
 .clear:
     CC_CLEAR_XMM                            ; (legacy SSE: the upper halves are clean - the
                                             ; v3 step ends with vzeroupper)
+    pop         r15
+    pop         r14
+    pop         r13
+    pop         r12
+    pop         rbx
+    ret
+.end:
+
+; =============================================================================
+; QUIC's length-oblivious tag check (M4 step 10e, RFC9001-9.5-1): Poly1305's tag of a packet
+; whose packet number length is still secret - header protection hid it, and nothing may follow
+; it before the tag has verified (RFC 9001 9.5) - checked with every count, address and branch
+; independent of it. quic/quic_protect.asm's httpasm_quic_open_ct moves the ciphertext to the
+; place the longest number would leave it (ha_quic_ct_move), calls this, and decrypts only after
+; a tag that verified, by ChaCha20 alone from counter 1. Placed after everything else in this
+; file, as the masks above are: none of the code before it moved.
+; =============================================================================
+
+; VC_SAVE: h (r8-r10) kept in the frame before an uncertain block.
+%macro VC_SAVE 0
+    mov         [rbp + VC_HSAVE], r8
+    mov         [rbp + VC_HSAVE + 8], r9
+    mov         [rbp + VC_HSAVE + 16], r10
+%endmacro
+
+; VC_KEEP: after the uncertain block went through h, h chosen by the mask in rax (all ones: the
+; block was there, keep the new h; zero: it was not, take back the saved one) - a select, no
+; branch: s decides the mask. Clobbers rdx.
+%macro VC_KEEP 0
+    mov         rdx, [rbp + VC_HSAVE]
+    xor         r8, rdx
+    and         r8, rax
+    xor         r8, rdx                     ; saved ^ ((new ^ saved) & mask)
+    mov         rdx, [rbp + VC_HSAVE + 8]
+    xor         r9, rdx
+    and         r9, rax
+    xor         r9, rdx
+    mov         rdx, [rbp + VC_HSAVE + 16]
+    xor         r10, rdx
+    and         r10, rax
+    xor         r10, rdx
+%endmacro
+
+; VC_MASKED_BLOCK off: into the area's PA_PART, the 16 associated-data octets at (h0 rounded down
+; to 16) + off with those at or past the bound in eax (a signed octet: -2 to 18) zeroed - RFC 8439
+; 2.8's pad16 after the associated data's true end (pcmpgtb against each octet's place). The load
+; stays in aad[0 .. h0 + 18) (the caller's contract). Clobbers rax, xmm0, xmm1.
+%macro VC_MASKED_BLOCK 1
+    movd        xmm0, eax
+    punpcklbw   xmm0, xmm0
+    punpcklwd   xmm0, xmm0
+    pshufd      xmm0, xmm0, 0               ; the bound in every octet
+    pcmpgtb     xmm0, [rel cc_iota]         ; all ones below it
+    mov         rax, r14
+    and         rax, -16
+    movdqu      xmm1, [r13 + rax + %1]
+    pand        xmm1, xmm0
+    movdqa      [rbp + PA_PART], xmm1
+%endmacro
+
+; VC_FLOW v, bmi: h through the associated data padded, the ciphertext padded and the lengths
+; block (RFC 8439 2.8: every block a whole one, with 2^128), the blocks s decides by mask, and the
+; tag into the frame's VC_TAG. In: rbp the area (P_KEY done, h = 0), rbx s, r13 the associated
+; data, r14 h0, r15 the ciphertext, c_hi in the caller's stack arguments. Clobbers rax, rcx, rdx,
+; rsi, rdi, r8-r12, xmm0, xmm1 and the flags.
+%macro VC_FLOW 2
+    ; The associated data's whole blocks before h0: floor(h0 / 16), associated data whatever s is.
+    mov         r12, r13
+    mov         rcx, r14
+    shr         rcx, 4
+    call        cp_blocks_v%1
+    ; Its next block, from h0 rounded down: the r = h0 mod 16 + s octets below its true end kept (r
+    ; is 0 to 18), through h, and h kept when r > 0 (pad16 adds nothing when the associated data
+    ; ends on a block's start, and a zero block is not no block: h moves).
+    mov         eax, r14d
+    and         eax, 15
+    add         eax, ebx                    ; r
+    VC_MASKED_BLOCK 0
+    VC_SAVE
+    lea         r12, [rbp + PA_PART]
+    P_BLOCK     %2, r12, 1
+    mov         eax, r14d
+    and         eax, 15
+    add         eax, ebx
+    neg         rax
+    sar         rax, 63                     ; all ones when r > 0
+    VC_KEEP
+    ; The block after it holds associated data only when r passes 16, which needs h0 mod 16 of 14
+    ; or 15 (public: other headers skip it): its r - 16 octets kept, kept when r > 16.
+    mov         eax, r14d
+    and         eax, 15
+    cmp         eax, 14
+    jb          %%aad_done
+    lea         rax, [rax + rbx - 16]       ; r - 16: -2 to 2 (64-bit: its sign reaches bit 63)
+    VC_MASKED_BLOCK 16
+    VC_SAVE
+    lea         r12, [rbp + PA_PART]
+    P_BLOCK     %2, r12, 1
+    mov         eax, r14d
+    and         eax, 15
+    lea         rax, [rax + rbx - 16]
+    neg         rax
+    sar         rax, 63                     ; all ones when r > 16
+    VC_KEEP
+%%aad_done:
+    ; The ciphertext's blocks but its last: floor((c_hi - 1) / 16), ciphertext whatever s is.
+    mov         r12, r15
+    mov         rcx, [rbp + VC_ARGS]
+    dec         rcx
+    shr         rcx, 4
+    call        cp_blocks_v%1
+    ; Its last block: c_hi's last 1 to 16 octets, padded with zeros through the area (a load of 16
+    ; could pass the packet's end); the s octets past the true end are zeros already (the caller's
+    ; contract). Through h, and h kept when the true ciphertext reaches into it: its octets
+    ; outnumber s.
+    pxor        xmm0, xmm0
+    movdqa      [rbp + PA_PART], xmm0
+    mov         rcx, [rbp + VC_ARGS]
+    lea         rax, [rcx - 1]
+    and         rax, -16
+    sub         rcx, rax                    ; its octets: 1 to 16 (public)
+    lea         rsi, [r15 + rax]
+    lea         rdi, [rbp + PA_PART]
+    call        ha_copy_short
+    VC_SAVE
+    lea         r12, [rbp + PA_PART]
+    P_BLOCK     %2, r12, 1
+    mov         rcx, [rbp + VC_ARGS]
+    lea         rax, [rcx - 1]
+    and         rax, -16
+    sub         rax, rcx                    ; - its octets
+    add         rax, rbx                    ; s - its octets: negative when the block holds ciphertext
+    sar         rax, 63
+    VC_KEEP
+    ; The lengths block: le64(h0 + s) || le64(c_hi - s), always there.
+    lea         rax, [r14 + rbx]
+    mov         [rbp + PA_PART], rax
+    mov         rax, [rbp + VC_ARGS]
+    sub         rax, rbx
+    mov         [rbp + PA_PART + 8], rax
+    lea         r12, [rbp + PA_PART]
+    P_BLOCK     %2, r12, 1
+    lea         rdi, [rbp + VC_TAG]
+    P_FINAL     rdi
+%endmacro
+
+; -----------------------------------------------------------------------------
+; int ha_chacha20_poly1305_verify_ct(const uint8_t key[32], const uint8_t nonce[12],
+;                                    const uint8_t *aad, size_t h0, uint32_t s, const uint8_t *c,
+;                                    size_t c_hi, const uint8_t tag[16], uint8_t pair[128])
+;   ChaCha20-Poly1305's tag over the associated data aad[0 .. h0 + s) and the ciphertext c[0 ..
+;   c_hi - s) checked against tag, with no branch, address or count that follows s - the secret 0
+;   to 3 by which both lengths move (QUIC: the packet number's octets less one, unauthenticated
+;   yet). Every count is h0's or c_hi's; the blocks whose presence s decides (the associated data's
+;   last one or two, the ciphertext's last) go through Poly1305 whatever s is, and h is kept or
+;   taken back by mask. The one-time key is ChaCha20's block 0 (RFC 8439 2.6), made here beside
+;   block 1 - the horizontal pair, cc_hz2: two blocks in one block's time - into the caller's
+;   pair[128]: block 0 there (its first 32 octets the key), then block 1, the payload's first 64
+;   octets' keystream, which the caller's decryption takes after a tag that verified
+;   (ha_chacha20_ct_decrypt, which wipes the pair). Decrypts nothing itself, so a forgery yields no
+;   plaintext. (A ChaCha20 call for the one-time key alone took 140 ns at v3 - a block's chain of
+;   dependent rounds - in this routine's first form; the stitched open makes it free beside block
+;   1, so this does too.) Poly1305 by mul (v1, v2) or BMI2's mulx (v3), as httpasm_poly1305.
+;   Contract (the caller's, unchecked): s is 0 to 3 (only its low 2 bits are read); c_hi is 3 or
+;   more (s at most); c[c_hi - s .. c_hi) are zeros (ha_quic_ct_move leaves them so); aad[0 .. h0 +
+;   18) and c[0 .. c_hi) are readable (the uncertain associated-data blocks are loaded whole);
+;   pair is 16-aligned, and the caller wipes it if it does not decrypt (a forgery). Legacy SSE: a
+;   v3 caller cleans the YMM upper halves first.
+;   Returns 0 when the tag matches, -1 (all ones in eax) when it does not - still secret: the
+;   caller declassifies the verdict. Clobbers the caller-saved registers; the frame (the state with
+;   the key, r, s, h's saves, the computed tag) is wiped and xmm0, xmm1 cleared (cc_hz2 leaves
+;   xmm2-xmm11 holding keystream rounds: cleared too).
+; -----------------------------------------------------------------------------
+VC_AREA     equ 0                           ; Poly1305's area (PA_*): PA_PART 16-aligned
+VC_STATE    equ VC_AREA + PA_SIZE           ; ChaCha20's input state for the pair (64 octets: the key)
+VC_TAG      equ VC_STATE + 64               ; the computed tag
+VC_HSAVE    equ VC_TAG + 16                 ; h before an uncertain block (24 octets)
+VC_END      equ VC_HSAVE + 32
+VC_FRAME    equ VC_END + 8                  ; six pushes + the frame: rsp 16-byte aligned
+VC_ARGS     equ VC_FRAME + 56               ; the caller's stack arguments: c_hi, tag, pair
+
+global ha_chacha20_poly1305_verify_ct:function hidden (ha_chacha20_poly1305_verify_ct.end - ha_chacha20_poly1305_verify_ct)
+align 16
+ha_chacha20_poly1305_verify_ct:
+    push        rbx
+    push        rbp
+    push        r12
+    push        r13
+    push        r14
+    push        r15
+    sub         rsp, VC_FRAME
+    mov         rbp, rsp                    ; the area: P_* address it from rbp
+    mov         ebx, r8d
+    and         ebx, 3                      ; s (secret; zero-extended: 64-bit sums below)
+    mov         r13, rdx                    ; the associated data
+    mov         r14, rcx                    ; h0
+    mov         r15, r9                     ; the ciphertext
+    ; Blocks 0 and 1 side by side into the caller's pair: the state sigma, key, counter 0, nonce.
+    movdqa      xmm0, [rel cc_sigma]
+    movdqa      [rbp + VC_STATE], xmm0
+    movdqu      xmm0, [rdi]
+    movdqa      [rbp + VC_STATE + 16], xmm0
+    movdqu      xmm0, [rdi + 16]
+    movdqa      [rbp + VC_STATE + 32], xmm0
+    mov         dword [rbp + VC_STATE + 48], 0
+    mov         rax, [rsi]
+    mov         [rbp + VC_STATE + 52], rax
+    mov         eax, [rsi + 8]
+    mov         [rbp + VC_STATE + 60], eax
+    lea         rdi, [rbp + VC_STATE]
+    mov         rsi, [rbp + VC_ARGS + 16]   ; the pair (16-aligned)
+    HA_CPU_PICK1 HTTPASM_CPU_V2, .pair_v2
+    call        cc_hz2_v1
+    jmp         .paired
+.pair_v2:
+    call        cc_hz2_v2
+.paired:
+    mov         rcx, [rbp + VC_ARGS + 16]
+    P_KEY       rcx                         ; block 0's first 32 octets: r clamped, s; h = 0
+    pxor        xmm0, xmm0                  ; the state held the key: wiped
+    movdqa      [rbp + VC_STATE], xmm0
+    movdqa      [rbp + VC_STATE + 16], xmm0
+    movdqa      [rbp + VC_STATE + 32], xmm0
+    movdqa      [rbp + VC_STATE + 48], xmm0
+    HA_CPU_PICK1 HTTPASM_CPU_V3, .v3
+    VC_FLOW     1, 0
+    jmp         .compare
+.v3:
+    VC_FLOW     3, 1
+.compare:
+    mov         rax, [rbp + VC_ARGS + 8]    ; the tag given
+    movdqu      xmm0, [rax]
+    movdqu      xmm1, [rbp + VC_TAG]
+    pcmpeqb     xmm0, xmm1
+    pmovmskb    eax, xmm0
+    xor         eax, 0xFFFF                 ; 0 when all sixteen octets matched
+    neg         eax                         ; CF: some octet differed
+    sbb         eax, eax                    ; the verdict: all ones on a mismatch
+    ; The frame held r, s, h's saves and the tag: wiped (a loop: its size is an equ, which the
+    ; coverage build's preprocessor cannot count a %rep with); the pair's rounds cleared from the
+    ; registers (the pair itself is the caller's to wipe).
+    pxor        xmm0, xmm0
+    pxor        xmm1, xmm1
+%assign b 2
+%rep 10
+    pxor        xmm%[b], xmm%[b]
+  %assign b b + 1
+%endrep
+    xor         ecx, ecx
+.wipe:
+    movdqa      [rsp + rcx], xmm0
+    add         ecx, 16
+    cmp         ecx, VC_END
+    jb          .wipe
+    add         rsp, VC_FRAME
+    pop         r15
+    pop         r14
+    pop         r13
+    pop         r12
+    pop         rbp
+    pop         rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; void ha_chacha20_ct_decrypt(const uint8_t key[32], const uint8_t nonce[12], uint8_t pair[128],
+;                             uint8_t *c, size_t length)
+;   (M4 step 10e) The decryption after ha_chacha20_poly1305_verify_ct's tag verified: c[0 ..
+;   length) xored in place with ChaCha20's keystream from counter 1 (RFC 8439 2.8) - its first 64
+;   octets from the pair the verifier left (block 1, at pair + 64: no ChaCha20 call for a packet
+;   that short), the rest by httpasm_chacha20 from counter 2. length is public (the region's, the
+;   longest number's), so every count and branch here is too. The pair is wiped.
+;   Clobbers the caller-saved registers (httpasm_chacha20 clears the vector registers it used).
+; -----------------------------------------------------------------------------
+global ha_chacha20_ct_decrypt:function hidden (ha_chacha20_ct_decrypt.end - ha_chacha20_ct_decrypt)
+align 16
+ha_chacha20_ct_decrypt:
+    push        rbx
+    push        r12
+    push        r13
+    push        r14
+    push        r15
+    mov         rbx, rdi                    ; the key
+    mov         r12, rsi                    ; the nonce
+    mov         r13, rdx                    ; the pair
+    mov         r14, rcx                    ; c
+    mov         r15, r8                     ; its octets
+    mov         rcx, r8
+    mov         eax, 64
+    cmp         rcx, rax
+    cmova       rcx, rax                    ; the first min(length, 64): block 1's
+    mov         rsi, r14
+    mov         rdi, r14                    ; in place
+    lea         rdx, [r13 + 64]
+    call        cc_xor_tail
+    cmp         r15, 64
+    jbe         .wipe
+    mov         rdi, rbx
+    mov         esi, 2                      ; the rest from block 2
+    mov         rdx, r12
+    lea         rcx, [r14 + 64]
+    lea         r8, [r15 - 64]
+    mov         r9, rcx                     ; in place
+    call        httpasm_chacha20
+.wipe:
+    pxor        xmm0, xmm0                  ; the pair: block 0 (the one-time key) and block 1
+%assign b 0
+%rep 8
+    movdqa      [r13 + 16 * b], xmm0
+  %assign b b + 1
+%endrep
     pop         r15
     pop         r14
     pop         r13

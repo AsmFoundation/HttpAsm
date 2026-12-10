@@ -6710,6 +6710,31 @@ typedef struct httpasm_quic_seal_item {
 int64_t httpasm_quic_seals(httpasm_quic_key *key, const httpasm_quic_seal_item *items,
                            size_t count);
 
+/* (M4 step 10e) Header protection removed for httpasm_quic_open_ct: as httpasm_quic_unprotect - the
+ * first octet and the number's octets unmasked in place, the number recovered given `largest` - but
+ * nothing of the mask, the number's length or its value made public: the number into *pn and its
+ * octets (1 to 4) into *pn_length, both secret until httpasm_quic_open_ct's tag verified (RFC 9001
+ * 9.5-1: header protection removal, packet number recovery and packet protection removal "applied
+ * together without timing and other side channels"). No branch, address or loop count follows
+ * them. Returns 0, or -1 (nothing changed) when the packet is too short to hold the sample (RFC 9001
+ * 5.4.2: drop it). */
+int httpasm_quic_unprotect_ct(const httpasm_quic_key *key, uint8_t *packet, size_t length,
+                              size_t pn_offset, int64_t largest, uint64_t *pn, uint32_t *pn_length);
+
+/* (M4 step 10e) Packet protection removed with nothing following the packet number's length until the
+ * tag verified (RFC 9001 9.5-1): packet[0..length) is a packet whose header httpasm_quic_unprotect_ct
+ * unmasked, its number pn of pn_length octets (both as it gave them) from pn_offset; the ciphertext is
+ * moved, by fixed-offset loads realigned in registers, to start at packet + pn_offset + 4 - where a
+ * 4-octet number's payload would - and opened there, every block count and address the longest
+ * number's whatever this one's is, the last block's share of the authenticator chosen by mask. On
+ * success the payload's plaintext is at packet + pn_offset + 4 and its length is returned (made public
+ * only then); the octets after it, to length - 13, are overwritten. Returns -1 when the tag does not
+ * verify - the octets from pn_offset + 4 to length - 13 are then zeros and the key's forged count one
+ * more - or when the packet cannot hold its number, a sample and the tag. Footgun: the plaintext is NOT
+ * at the header's end, where httpasm_quic_open leaves it. */
+int64_t httpasm_quic_open_ct(httpasm_quic_key *key, uint8_t *packet, size_t length, size_t pn_offset,
+                             uint32_t pn_length, uint64_t pn);
+
 /* Removes header protection in place from the packet at packet[0..length) - a long header
  * packet as its Length framed it, or a short header packet (the datagram's rest) - whose packet
  * number starts at pn_offset, and recovers the number given `largest`, the largest one

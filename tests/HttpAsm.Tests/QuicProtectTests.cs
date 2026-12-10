@@ -451,6 +451,187 @@ public sealed unsafe class QuicProtectTests
     }
 
     /// <summary>
+    /// (M4 step 10e) The length-oblivious pair equals the step-by-step one: random packets of every suite and both versions
+    /// - either header form, the number's offset from 1 to 80 (a long header's AAD crossing one to five 16-octet blocks as
+    /// the number's length moves), numbers of 1 to 4 octets, payloads from the fewest a sample allows to 1,500 octets with
+    /// every length up to 300 and those around each multiple of 256 - sealed, then opened both ways from copies:
+    /// httpasm_quic_unprotect_ct and httpasm_quic_open_ct leave the same unmasked header, the same number and its length,
+    /// and the same plaintext - at pn_offset + 4 rather than at the header's end - of the same length; the octets after the
+    /// packet (a coalesced datagram's next packet) untouched; no forgery counted.
+    /// </summary>
+    /// <param name="suite">The suite.</param>
+    [Theory]
+    [MemberData(nameof(Suites))]
+    [Requirement("RFC9001-9.5-1")]
+    public void OpensWithNothingFollowingTheNumbersLength(int suite)
+    {
+        Platform.RequireLinuxX64();
+        var random = new Random(950 + suite);
+        IEnumerable<int> payloads = Enumerable.Range(0, 301)
+            .Concat(new[] { 256, 512, 768, 1024, 1280 }.SelectMany(m => Enumerable.Range(m - 5, 11)))
+            .Concat(Enumerable.Range(0, 40).Select(_ => random.Next(0, 1501)));
+        foreach (uint version in new[] { 1u, V2 })
+        {
+            byte[] secret = RandomBytes(random, suite == Aes256 ? 48 : 32);
+            QuicKey sealer = NewKey(version, suite, secret);
+            QuicKey reference = NewKey(version, suite, secret);
+            QuicKey oblivious = NewKey(version, suite, secret);
+            foreach (int wanted in payloads)
+            {
+                int pnLength = random.Next(1, 5);
+                bool longHeader = random.Next(3) == 0;
+                int pnOffset = longHeader ? random.Next(7, 81) : random.Next(1, 22);
+                int payload = Math.Max(wanted, 4 - pnLength);
+                int total = pnOffset + pnLength + payload + 16;
+                byte[] packet = RandomBytes(random, total + 16);                 // 16 octets past it: the next packet
+                packet[0] = (byte)((longHeader ? 0xC0 : 0x40) | (packet[0] & 0x3C) | (pnLength - 1));
+                ulong pn = (ulong)random.NextInt64(1L << 30) + 300;
+                PutPn(packet, pnOffset, pnLength, pn);
+                fixed (byte* p = packet)
+                {
+                    sealer.Sealed = 0;
+                    Assert.Equal(total, Native.QuicSeal(&sealer, p, (nuint)(pnOffset + pnLength), (nuint)payload, pn));
+                }
+
+                byte[] a = (byte[])packet.Clone(), b = (byte[])packet.Clone();
+                long largest = (long)pn - 1 - random.Next(0, 3);
+                ulong pnA = 0, pnB = 0;
+                uint lengthB = 0;
+                long hl, plA, plB;
+                int ub;
+                fixed (byte* pa = a, pb = b)
+                {
+                    hl = Native.QuicUnprotect(&reference, pa, (nuint)total, (nuint)pnOffset, largest, &pnA);
+                    plA = Native.QuicOpen(&reference, pa, (nuint)hl, (nuint)total, pnA);
+                    ub = Native.QuicUnprotectCt(&oblivious, pb, (nuint)total, (nuint)pnOffset, largest, &pnB, &lengthB);
+                    plB = Native.QuicOpenCt(&oblivious, pb, (nuint)total, (nuint)pnOffset, lengthB, pnB);
+                }
+
+                string what = $"suite {suite:x}, v{version:x}, offset {pnOffset}, number {pnLength}, payload {payload}";
+                Assert.Equal(pnOffset + pnLength, hl);
+                Assert.Equal(payload, plA);
+                Assert.True(ub == 0, what);
+                Assert.Equal((pn, (uint)pnLength), (pnB, lengthB));
+                Assert.True(plB == payload, $"{what}: {plB}");
+                Assert.Equal(Hex(a.AsSpan(0, (int)hl)), Hex(b.AsSpan(0, (int)hl)));
+                Assert.True(Hex(a.AsSpan((int)hl, payload)) == Hex(b.AsSpan(pnOffset + 4, payload)), what);
+                Assert.Equal(Hex(packet.AsSpan(total)), Hex(b.AsSpan(total)));
+                Assert.Equal(0UL, oblivious.Forged);
+            }
+        }
+    }
+
+    /// <summary>
+    /// (M4 step 10e) What does not verify is refused, length-oblivious, as httpasm_quic_open refuses it: a packet with one
+    /// bit flipped anywhere past its header - payload or tag - or in its protected number-length bits (the receiver then
+    /// reads another length: other associated data, another split) opens to -1; the region from pn_offset + 4 to the
+    /// packet's last 13 octets is zeros (no unauthenticated plaintext stays), the octets past the packet are untouched, and
+    /// the key's forged count grows by one each time.
+    /// </summary>
+    /// <param name="suite">The suite.</param>
+    [Theory]
+    [MemberData(nameof(Suites))]
+    [Requirement("RFC9001-9.5-1")]
+    public void RefusesWithNothingFollowingTheNumbersLength(int suite)
+    {
+        Platform.RequireLinuxX64();
+        var random = new Random(960 + suite);
+        byte[] secret = RandomBytes(random, suite == Aes256 ? 48 : 32);
+        QuicKey sealer = NewKey(1, suite, secret);
+        QuicKey opener = NewKey(1, suite, secret);
+        ulong forged = 0;
+        for (int i = 0; i < 400; i++)
+        {
+            int pnLength = random.Next(1, 5);
+            int pnOffset = random.Next(1, 40);
+            int payload = Math.Max(random.Next(0, 600), 4 - pnLength);
+            int total = pnOffset + pnLength + payload + 16;
+            byte[] packet = RandomBytes(random, total + 16);
+            packet[0] = (byte)(0x40 | (packet[0] & 0x3C) | (pnLength - 1));
+            ulong pn = (ulong)random.NextInt64(1L << 20) + 300;
+            PutPn(packet, pnOffset, pnLength, pn);
+            fixed (byte* p = packet)
+            {
+                sealer.Sealed = 0;
+                Assert.Equal(total, Native.QuicSeal(&sealer, p, (nuint)(pnOffset + pnLength), (nuint)payload, pn));
+            }
+
+            bool headerBit = i % 4 == 0;
+            if (headerBit)
+            {
+                packet[0] ^= (byte)(1 << random.Next(0, 2));                    // the number's length, under its mask
+            }
+            else
+            {
+                int at = random.Next(pnOffset + pnLength, total);
+                packet[at] ^= (byte)(1 << random.Next(0, 8));
+            }
+
+            byte[] after = packet.AsSpan(total).ToArray();
+            ulong got = 0;
+            uint gotLength = 0;
+            long opened;
+            fixed (byte* p = packet)
+            {
+                Assert.Equal(0, Native.QuicUnprotectCt(&opener, p, (nuint)total, (nuint)pnOffset, (long)pn - 1, &got, &gotLength));
+                opened = Native.QuicOpenCt(&opener, p, (nuint)total, (nuint)pnOffset, gotLength, got);
+            }
+
+            Assert.Equal(-1, opened);
+            forged++;
+            Assert.Equal(forged, opener.Forged);
+            Assert.True(packet.AsSpan(pnOffset + 4, total - 13 - (pnOffset + 4)).ToArray().All(x => x == 0), $"packet {i}");
+            Assert.Equal(Hex(after), Hex(packet.AsSpan(total)));
+        }
+    }
+
+    /// <summary>
+    /// (M4 step 10e) httpasm_quic_unprotect_ct unmasks as httpasm_quic_unprotect does - the same first octet, the same
+    /// number octets, the same full number - and gives the number's length besides; a packet too short for the sample is
+    /// refused by both, nothing changed (RFC9001-5.4.2-3).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9001-5.4.2-3")]
+    public void UnprotectsAsTheStepByStepCallWithTheLengthKept()
+    {
+        Platform.RequireLinuxX64();
+        var random = new Random(970);
+        foreach (int suite in new[] { Aes128, ChaCha })
+        {
+            QuicKey k = NewKey(1, suite, RandomBytes(random, 32));
+            for (int i = 0; i < 300; i++)
+            {
+                int pnOffset = random.Next(1, 30);
+                int total = pnOffset + random.Next(0, 60);
+                byte[] packet = RandomBytes(random, total + 8);
+                byte[] a = (byte[])packet.Clone(), b = (byte[])packet.Clone();
+                long largest = random.NextInt64(-1, 1L << 30);
+                ulong pnA = 0, pnB = 0;
+                uint length = 0;
+                long hl;
+                int ub;
+                fixed (byte* pa = a, pb = b)
+                {
+                    hl = Native.QuicUnprotect(&k, pa, (nuint)total, (nuint)pnOffset, largest, &pnA);
+                    ub = Native.QuicUnprotectCt(&k, pb, (nuint)total, (nuint)pnOffset, largest, &pnB, &length);
+                }
+
+                if (total < pnOffset + 20)
+                {
+                    Assert.Equal((-1L, -1), (hl, ub));
+                    Assert.Equal(Hex(packet), Hex(b));
+                    continue;
+                }
+
+                Assert.Equal(0, ub);
+                Assert.Equal(hl - pnOffset, (long)length);
+                Assert.Equal(pnA, pnB);
+                Assert.Equal(Hex(a), Hex(b));
+            }
+        }
+    }
+
+    /// <summary>
     /// A packet too short to hold the sample (fewer than 20 octets from the packet number's
     /// start) is refused with nothing changed (RFC9001-5.4.2-3: "MUST discard"); and sealing
     /// refuses a packet number and payload under 4 octets together, which would leave none.

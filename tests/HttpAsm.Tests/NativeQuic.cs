@@ -111,6 +111,34 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_quic_seals")]
     internal static partial long QuicSeals(QuicKey* key, QuicSealItem* items, nuint count);
 
+    /// <summary>int httpasm_quic_unprotect_ct(key, packet, length, pn_offset, largest, *pn, *pn_length) (M4 step 10e):
+    /// header protection removed as httpasm_quic_unprotect does, nothing of the number made public.</summary>
+    /// <param name="key">The key (its header protection key).</param>
+    /// <param name="packet">The packet, unmasked in place.</param>
+    /// <param name="length">The packet's octets.</param>
+    /// <param name="pnOffset">Where its number starts.</param>
+    /// <param name="largest">The largest number processed in its space (-1: none).</param>
+    /// <param name="pn">Receives the full number.</param>
+    /// <param name="pnLength">Receives the number's octets (1 to 4).</param>
+    /// <returns>0, or -1 when the packet is too short for the sample (nothing changed).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_unprotect_ct")]
+    internal static partial int QuicUnprotectCt(QuicKey* key, byte* packet, nuint length, nuint pnOffset, long largest, ulong* pn,
+        uint* pnLength);
+
+    /// <summary>int64_t httpasm_quic_open_ct(key, packet, length, pn_offset, pn_length, pn) (M4 step 10e): packet
+    /// protection removed with nothing following the number's length until the tag verified; the plaintext at
+    /// packet + pn_offset + 4.</summary>
+    /// <param name="key">The key (its forged count grows on a failure).</param>
+    /// <param name="packet">The packet httpasm_quic_unprotect_ct unmasked.</param>
+    /// <param name="length">The packet's octets, the tag's 16 last.</param>
+    /// <param name="pnOffset">Where its number starts.</param>
+    /// <param name="pnLength">The number's octets, as unprotect_ct gave them.</param>
+    /// <param name="pn">The full number.</param>
+    /// <returns>The payload's octets (its plaintext at packet + pn_offset + 4), or -1 (the region to length - 13 then
+    /// zeros).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_open_ct")]
+    internal static partial long QuicOpenCt(QuicKey* key, byte* packet, nuint length, nuint pnOffset, uint pnLength, ulong pn);
+
     /// <summary>int64_t httpasm_quic_unprotect(key, packet, length, pn_offset, largest, uint64_t *pn).</summary>
     /// <param name="key">The key whose hp key masked it.</param>
     /// <param name="packet">The packet, unmasked in place.</param>

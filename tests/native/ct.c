@@ -62,7 +62,9 @@
  * P-256, P-384 and RSA keys and declined, application data and close_notify both ways); and
  * QUIC's packet protection (quic(), M4 step 2: keys and their next generation from a secret
  * traffic secret, header protection masks, packets sealed with secret payloads, unprotected and
- * opened, a forged one refused, stateless reset tokens and address tokens under secret keys; M4 step
+ * opened, a forged one refused - since M4 step 10e through the length-oblivious pair the receive
+ * path takes too, nothing declassified from the unmasking to the tag's verdict (RFC9001-9.5-1) -
+ * stateless reset tokens and address tokens under secret keys; M4 step
  * 4c's worker steering: a stateless Retry's new ID drawn under the secret multiplier's inverse, and
  * (6a) the classic BPF steering program made from the secret multiplier itself; M4 step
  * 4d's key update chained as a connection chains it - generation 2 made from the next secret the
@@ -3785,7 +3787,13 @@ static void quic_steering(const httpasm_aes_gcm_key *token_key, const char *tier
  * payloads, unprotected - the mask is secret, so the first octet's unmasked bits and the number's
  * length and value are, and nothing may branch on them until httpasm_quic_unprotect's
  * declassified header length (the residual quic/quic_protect.asm's header records) - opened, and
- * a forged one refused (the verdict alone public); stateless reset tokens made under a secret
+ * a forged one refused (the verdict alone public); (M4 step 10e) the same through the
+ * length-oblivious pair the receive path takes, httpasm_quic_unprotect_ct then
+ * httpasm_quic_open_ct, with nothing declassified between the unmasking and the tag's verdict -
+ * the number's length and value secret through the move, the tag check and the decryption
+ * (RFC9001-9.5-1) - over headers whose length reaches every public branch of the verifiers (the
+ * associated data's second uncertain block, and its first one decided by mask alone), a forged
+ * payload and flipped length bits refused; stateless reset tokens made under a secret
  * static key and compared, equal and one bit off (the verdict public by design); address tokens
  * sealed with secret content under a secret key and opened, a forged one refused. */
 static void quic(const char *tier)
@@ -3893,6 +3901,61 @@ static void quic(const char *tier)
                        tier);
                 public(packet, sizeof packet);
                 public(&pn, sizeof pn);
+            }
+            /* (M4 step 10e) the length-oblivious pair: packets of numbers 1 to 4 octets long sealed with secret
+             * payloads, then unprotected by httpasm_quic_unprotect_ct - which declassifies nothing: the first octet's
+             * unmasked bits, the number's length and its value stay secret - and opened by httpasm_quic_open_ct, whose
+             * move, tag check and decryption may follow none of them until the verdict (memcheck sees every branch
+             * and address in between). Numbers at offsets 9, 13, 14 and 15 - the associated data's length h0 + s
+             * from h0 = 10, 14, 15 and 16: the verifiers' second uncertain block runs at 14 and 15 (public by h0),
+             * and at 16 the first one is there or not by the mask alone. Each packet then forged twice from its wire
+             * copy - a payload bit, and its first octet's protected length bit (another length, so other associated
+             * data and another split) - and refused: the verdict alone made public. */
+            {
+                static const size_t offsets[] = { 9, 13, 14, 15 };
+                static uint8_t wire[160];
+                for (size_t o = 0; o < sizeof offsets / sizeof offsets[0]; o++) {
+                    for (size_t pn_length = 1; pn_length <= 4; pn_length++) {
+                        size_t at = offsets[o], header = at + pn_length, total = header + sizeof payload + 16;
+                        uint64_t full = 4000 + pn_length;
+                        memset(packet, 0, sizeof packet);
+                        packet[0] = (uint8_t)(0x40 | (pn_length - 1));
+                        for (size_t k = 0; k < pn_length; k++)
+                            packet[at + k] = (uint8_t)(full >> (8 * (pn_length - 1 - k)));
+                        fill(payload, sizeof payload, 940 + (unsigned)(o * 4 + pn_length));
+                        secret(payload, sizeof payload);
+                        memcpy(packet + header, payload, sizeof payload);
+                        expect(httpasm_quic_seal(&next, packet, header, sizeof payload, full) == (int64_t)total,
+                               "quic_seal (for the length-oblivious pair)", tier);
+                        public(packet, sizeof packet);      /* it goes on the wire */
+                        memcpy(wire, packet, sizeof wire);
+                        uint64_t pn = 0;
+                        uint32_t length = 0;
+                        expect(httpasm_quic_unprotect_ct(&next, packet, total, at, 3999, &pn, &length) == 0, "quic_unprotect_ct",
+                               tier);
+                        expect(httpasm_quic_open_ct(&next, packet, total, at, length, pn) == (int64_t)sizeof payload,
+                               "quic_open_ct", tier);
+                        public(packet, sizeof packet);
+                        public(&pn, sizeof pn);
+                        public(&length, sizeof length);
+                        expect(pn == full && length == pn_length, "quic_unprotect_ct (the number and its length)", tier);
+                        for (int f = 0; f < 2; f++) {
+                            memcpy(packet, wire, sizeof packet);
+                            if (f == 0)
+                                packet[header + 3] ^= 1;    /* a payload bit */
+                            else
+                                packet[0] ^= 1;             /* the number's length, under its mask */
+                            pn = 0;
+                            length = 0;
+                            expect(httpasm_quic_unprotect_ct(&next, packet, total, at, 3999, &pn, &length) == 0,
+                                   "quic_unprotect_ct (forged)", tier);
+                            expect(httpasm_quic_open_ct(&next, packet, total, at, length, pn) == -1, "quic_open_ct (forged)", tier);
+                            public(packet, sizeof packet);
+                            public(&pn, sizeof pn);
+                            public(&length, sizeof length);
+                        }
+                    }
+                }
             }
             public(&key, sizeof key);
             public(&next, sizeof next);
