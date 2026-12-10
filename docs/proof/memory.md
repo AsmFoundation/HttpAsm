@@ -1,0 +1,53 @@
+# Memory safety
+
+Assembly has no bounds checks, no lifetimes and no stack protector. What would catch a read past a
+buffer, a use after free or a stack overflow in another language is replaced here by checks that make each
+such fault loud.
+
+## Reads and writes past a buffer
+
+- **Guard pages under the tests' buffers.** The .NET tests hand the C ABI buffers that end against a
+  `PROT_NONE` page, so an octet read or written past the end faults at once instead of reading
+  something harmless by chance.
+- **The fuzzers' inputs end against a guard page too,** and so do the outputs that can grow: a decoder
+  that writes past its capacity faults (see [Fuzzing](fuzzing.md)).
+- **The tier program's buffers end against a guard page** while every faster version of a routine is
+  held to v1's answers on random inputs (see [The native checks](native.md)).
+- **The fuzzers' C side runs under AddressSanitizer and UndefinedBehaviorSanitizer,** so the harnesses and
+  the reference implementations they compare against are checked as well.
+
+## Use after free and double free
+
+- **glibc's checked allocator.** The tests tagged `Heap=checked` - answers and connections left to a stop,
+  a restart or a destroy, pushes cancelled mid-flight - run a second time on both I/O backends under
+  `libc_malloc_debug.so` with `MALLOC_CHECK_=3` and `MALLOC_PERTURB_`. A double free aborts instead of
+  corrupting the heap quietly, and freed memory reads back as `0xA5`, so a use after free shows as wrong
+  data or a fault. It was adopted after the plain allocator let a double free pass with the suite green
+  (an HTTP/2 connection freed at the first of its two queued answers, 2026-12-07).
+- **Leaks.** LeakSanitizer ends every fuzzing run; it found a leak in HTTP/2's answer to a stream answered
+  early (see [Fuzzing](fuzzing.md)). Tests that must free per request count the process's heap with
+  `mallinfo2` before and after many requests.
+- **Bounded memory under attack.** The flood program interposes `malloc` and `free` and holds the peak
+  heap of a server whose peer never reads under a fixed limit (see [Floods and smuggling](floods.md)).
+
+## The stack
+
+- **Every routine's depth is measured** (`tests/native/stack`): the stack painted, the routine run, the
+  deepest touched octet found, at v1 and at the best tier. Then the routine runs again in a forked child on
+  stacks too small by 64 octets up to 1 KiB, each above a `PROT_NONE` guard page and a shared sentinel
+  below it: every run must fault inside its guard with the sentinel intact.
+- **No stack clash.** A function that takes more than a page of stack in one subtraction and then writes
+  below it can step over a thread's guard page into whatever is mapped beneath, when the thread's stack is
+  nearly spent (CVE-2017-1000364's class). No function of the library subtracts more than 4,032 octets
+  from the stack pointer at once: larger frames are taken a page at a time, each page touched on the way
+  down (`HA_STACK_DOWN`). The check's negative control was real: built from the sources before the fix,
+  RSA's public-key setup at v1 on a 3,872-octet stack did not fault, and wrote into the sentinel below the
+  guard. The deepest frames today: RSA's private-key setup 54,992 octets, its signing 48,192, ML-KEM-1024
+  at v3 27,232.
+
+## Secrets left behind
+
+A secret copied to the stack stays in memory after its function returns, where a later bug elsewhere
+could leak it. Functions that hold keys, keystream or intermediate secrets wipe their frames and clear the
+vector registers they used before they return. `tests/native/stack` checks it where it matters most: no
+octet of TLS 1.2's key block is left on the stack after its derivation, at v1 and at the best tier.

@@ -1,0 +1,15 @@
+# The top navigation bar. Each entry opens the first page of its section's toc.yml.
+- name: Docs
+  href: guide/
+- name: Examples
+  href: examples/
+- name: Reference
+  href: reference/
+- name: Architecture
+  href: architecture/
+- name: Proof
+  href: proof/
+- name: Benchmarks
+  href: benchmarks/
+- name: Articles
+  href: articles/

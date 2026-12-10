@@ -1,0 +1,70 @@
+# Faults
+
+On a healthy machine, `malloc` does not return NULL and `accept4` does not fail with `EMFILE`, so no
+ordinary test reaches the code that handles them. That code is where servers crash, hang or spin under
+load. `tests/native/faults.c` reaches it on purpose: it fails each allocation and each system call in
+turn, at every point a whole server's life reaches, and requires the server to survive each one.
+
+## The scenario
+
+One run of the scenario is a whole life, through the public API as any caller drives it:
+
+- **The cleartext server:** created and started on 127.0.0.1 and ::1; an HTTP/1.1 request; a deferred one
+  answered from another thread; a chunked 40 KB upload with a trailer, echoed; over QUIC, hq-interop
+  requests over IPv4 and IPv6 and the same over HTTP/3 (a GET whose QPACK instruction comes cut, a POST
+  with a body and trailers deferred and answered with 256 KiB), HTTP/3 pushes; HTTP/2 requests whose
+  heads span CONTINUATION frames, uploads with trailers, a 256 KiB answer past its stream's window,
+  pushes promised in a handler and from a thread.
+- **The client:** its own requests over HTTP/1.1 (one whose 64 KB head outgrows its input, one whose 5 KB
+  head outgrows its output), then over HTTP/3: a POST echoed, three requests in one call, a request
+  whose 4,100 fields outgrow its room.
+- **The stop and the destroy.**
+- **HTTPS:** a second server under a TLS configuration that issues tickets; the client's requests over
+  TLS with the sessions they give; HTTP/2 over TLS; a cleartext request on the TLS port, answered with an
+  alert.
+- **Certificates:** trust stores and CRL stores loaded from files, directories and the system's paths;
+  fetches over HTTP (a large body under the client's limit and deadline, a query too long for the fetch's
+  frame, a name through the resolver, OCSP requests as GET and as POST); the online verification asking
+  both responders, answering again from its cache, and fetching CRLs into its store.
+
+## What fails, and what must hold
+
+1. **Every allocation, in turn.** The program defines `malloc`, `calloc` and `realloc`, which replace the
+   C library's for the whole process, the library included. One run counts the allocations; then each
+   one returns NULL in a child process of its own. An allocation is named so it is the same one in every
+   run - by its order on the scenario's own thread, and by step, call site and call count on the worker
+   threads, where threads running at once would make plain ordinals name different sites from run to
+   run.
+2. **System calls, lastingly.** For each system call the server and the client make, a child installs a
+   seccomp filter that fails every call of it with an error (`EMFILE`, `ENOMEM`, `ENOBUFS`, ...), then runs
+   the scenario.
+3. **System calls, one at a time.** A filter that fails every call reaches only the first place that
+   makes it. Here a seccomp user-notification filter hands each call to a supervisor thread, which lets
+   every call through but the k-th; one run counts the calls, then k takes every value. Each call site
+   meets its own failure, the transient ones (`EINTR`, `EAGAIN`, `ECONNABORTED`) included.
+4. **Descriptor exhaustion, on each backend:** a server whose process can open only four more descriptors,
+   and twelve connections from another process. Accepting must stop at the limit, the server must rest
+   (its CPU over a second near zero, where a spinning worker uses all of it), then take the waiting
+   connections once descriptors free and answer the request that waited, with both families' listeners.
+5. **The datapath's own rules,** under the conditions they answer: a route that cannot segment (every
+   send asking for GSO refused with `EIO`, as the kernel does), and the like.
+
+The sweep table holds 74 system-call failures over 29 system calls, among them `socket`, `bind`,
+`listen`, `accept4`, `epoll_ctl`, `epoll_wait`, `epoll_pwait2`, `io_uring_setup`, `recvmmsg`, `sendmmsg`,
+`clone3`, `clock_gettime` and `sched_getaffinity`.
+
+**Every child must end by itself** - the scenario succeeding, or an API call reporting the failure - never
+by a signal, within 20 seconds, and without spinning past a CPU limit. A child's exit status says how far
+its scenario got. Where QUIC recovers from a failure (one send the kernel refused, one receive interrupted),
+the requests must still be served.
+
+## Lessons kept in the program
+
+- **Name allocations by call site on threads that run at once.** Counting them in one sequence across
+  threads named a different allocation from run to run, and some were never failed: on 2026-11-26 the
+  client's third allocation and the copy of an HTTP/2 answer were found missed that way.
+- **Fail every call one at a time, not only lastingly.** A filter that fails every call of a system call
+  reaches only the first place that makes it; transient errors failed lastingly can only become a spin.
+- **A partial load is a failure.** While only allocations fail, a store loaded from a directory must hold
+  every entry its files hold or report the failure: a CRL store that quietly passed over a file would read
+  "unknown" where it should read "revoked".

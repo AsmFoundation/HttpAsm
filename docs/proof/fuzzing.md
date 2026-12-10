@@ -1,0 +1,76 @@
+# Fuzzing
+
+Every parser in HttpAsm takes bytes from the network, a file or a peer it does not trust. Each one has a
+fuzzer, and so do the whole server and client: 62 fuzzers in `tests/fuzz/`.
+
+## How a fuzzer runs
+
+- **libFuzzer, steered by the assembly's own branches.** The Fuzz build marks every branch edge of the
+  core in libFuzzer's extra-counters section, so coverage guidance sees the assembly, not only the C
+  harness around it.
+- **Every input at every CPU tier.** A fuzzer runs each input at v1, v2, v3 and v4 (each tier the CPU
+  lacks folds into the best one below), and requires the same answers and output at each.
+- **Against a guard page.** The input is copied so that its last octet is the last readable one before
+  an inaccessible page: a read one octet past the input faults. Outputs that can grow get the same guard
+  past their capacity.
+- **Sanitizers on the C side.** The harnesses and the reference implementations they compare against are
+  built with AddressSanitizer and UndefinedBehaviorSanitizer; LeakSanitizer runs at the end.
+- **Dictionaries** (`tests/fuzz/<name>.dict`) carry the words the assembly compares against, which
+  libFuzzer cannot see in NASM code.
+
+`tests/fuzz/run.sh [seconds] [names]` builds the Fuzz configuration and runs each fuzzer;
+`tests/fuzz/one.sh` runs one. A finding (a crash, a leak, a hang past 10 seconds, memory exhausted)
+leaves its input and prints it in base64, so a CI log alone reproduces it. Once the bug is fixed, the
+input becomes a seed.
+
+## Differential fuzzers
+
+Some fuzzers hold HttpAsm to an implementation written apart from it, input by input:
+
+| Fuzzer | Reference |
+|---|---|
+| `h1_request_diff` | llhttp 9.4.4 (Node.js's HTTP/1.1 parser) and picohttpparser (h2o's); every difference falls into a triaged class |
+| `hpack_nghttp2` | nghttp2 1.71.0's HPACK decoder |
+| `qpack_nghttp3` | nghttp3 1.19.0's QPACK |
+| `zlib`, `brotli`, `zstd` | zlib 1.3.1, Brotli's and Zstandard's reference libraries: every stream decoded by both |
+
+## The fuzzers
+
+| Area | Fuzzers |
+|---|---|
+| HTTP/1.1 | `h1_request`, `h1_request_diff`, `h1_response`, `h1_write`, `chunked`, `url` |
+| HTTP/2 and HPACK | `h2_request`, `hpack`, `hpack_nghttp2` |
+| HTTP/3 and QPACK | `h3_frame`, `h3_request`, `qpack`, `qpack_nghttp3` |
+| QUIC | `quic_codec`, `quic_protect`, `quic_conn`, `quic_heap`, `quic_table`, `quic_server`, `quic_client` |
+| TLS | `tls_record`, `tls_messages`, `tls_server`, `tls_client`, `tls_session`, `tls_post`, `tls_quic`, `tls12_record`, `tls12_post`, `ech`, `delegated`, `hpke`, `certcomp`, `server_tls`, `client_tls` |
+| Certificates | `asn1`, `pem`, `key`, `x509`, `x509ext`, `x500`, `certsig`, `path`, `chain`, `identity`, `crl`, `crl_load`, `revocation`, `ocsp`, `ocsp_path`, `online`, `fetch`, `uri`, `store`, `transparency`, `pkcs7`, `pkcs12` |
+| Codecs | `zlib`, `brotli`, `zstd` |
+| Whole programs | `server` (the server over HTTP/1.1 and HTTP/2), `client` |
+
+The QUIC server and client fuzzers drive the whole program against a hostile peer built on HttpAsm's own
+QUIC core: `quic_server` feeds the server's datapath, `quic_client` plays a server to the HTTP/3 client.
+
+## In CI, and as tests
+
+- **On every push:** each fuzzer for 30 seconds at every CPU tier. A finding fails the run.
+- **On every test run:** `tests/fuzz/replay.sh` builds each harness without libFuzzer and replays every
+  input the fuzzers ever kept (the seeds and the minimized corpora) with all of the harness's checks,
+  against the Release build. The fuzzers' invariants become deterministic tests.
+
+## Campaigns
+
+Longer runs close a step's work, each input at every tier. Some of them, as recorded:
+
+| When | What ran | Inputs | Found |
+|---|---|---|---|
+| 2026-11-27 | HTTP's fuzzers, 600 s each on a core of its own | `h2_request` 104.2 million, `h1_request` 85.2 million, `h1_response` 62.2 million, `hpack` 46.3 million, `h1_request_diff` 43.8 million, `chunked` 33.9 million, and the rest | Nothing; every difference from llhttp and picohttpparser in its triaged classes |
+| Milestone 2 | TLS's fuzzers and the codecs' decoders, 10 minutes each | 104.7 million | Nothing; then a review found three surfaces no fuzzer reached, each given a fuzzer of its own |
+| Milestone 3 | X.509's extensions, a 30-minute campaign | 159 million | Nothing; 355 inputs kept |
+| 2026-12-05 | Milestone 3's parsers: DER, X.509, PKCS #12, OCSP, CRLs | 1.36 billion | Nothing in the library; two harnesses' models brought up to date |
+| 2026-12-09 | `server` (HTTP/2 push) and `quic_server` (HTTP/3 push), two hours each | `server` 38.6 million | LeakSanitizer: HTTP/2 answering a stream it had answered early a second time - after a 413, 417 or 431 waiting on the client's window, more data past the head's limit drew another final HEADERS and leaked the first body's copy. Fixed; the input is a seed |
+
+## What fuzzing does not cover
+
+A fuzzer proves no property it does not check: the harnesses check that the parser agrees with itself
+across tiers, with the reference where there is one, and with the invariants each harness writes down.
+The registry, the conformance suites and the interop cases prove that the answers are the right ones.

@@ -1,0 +1,41 @@
+# Continuous integration
+
+Every push to `main` runs every gate HttpAsm has, in one job on Linux x64 (the only platform built so far).
+A step that fails fails the run, and `main` moves only once a run passes.
+
+| Step | What must hold |
+|---|---|
+| The registry | The pinned documents match their SHA-256, and `specs/requirements.tsv` is exactly what they produce (`specs/specs.cs extract --check`) |
+| Generated tables | HPACK's and QPACK's tables, the Huffman code and the known fields match the documents (`specs/generate.cs --check`) |
+| Proven constants | The crypto circuits, DES, the string preparation tables, every curve's constants and fixed-base table, FFDHE's primes and Brotli's dictionary are proven again and match the committed code (see [Generated and proven tables](generated.md)) |
+| Build | The core, `libhttpasm.so` and the tests, with every NASM and C# warning an error |
+| The runner's CPU | Printed, so each run says which tiers it could test natively |
+| Tests | The .NET suite at every CPU tier the runner has (v1, v2, v3, and v4 with AVX-512), each on epoll and then with every server asking for io_uring; the tier program natively and under Intel SDE; the native checks; every input the fuzzers kept, replayed; h2spec's 146 cases |
+| BoGo | BoringSSL's TLS test runner against the shim: every test that runs passes |
+| tlsfuzzer | Its TLS 1.3 and 1.2 scripts against the test server: every script passes |
+| Interop | Our server and client against curl, OpenSSL, GnuTLS, BoringSSL, rustls, nginx, h2o, Chromium and Firefox over TLS 1.3 and 1.2: every case passes, and a missing peer fails the run |
+| Coverage | Every block and branch edge runs under the tests, or is listed with its reason (see [The coverage gate](coverage.md)) |
+| Constant time | Every secret through valgrind's memcheck, a negative control first (see [Constant time](constant-time.md)) |
+| Fuzzing | Each fuzzer 30 seconds at every CPU tier; a finding fails the run and prints its input |
+
+## Nothing passes by not running
+
+- `HTTPASM_REQUIRE_LINUX=1`: a native test that would skip fails instead.
+- `HTTPASM_REQUIRE_URING=1`: the runner's kernel has io_uring, so a server that asks for it and silently
+  falls back to epoll fails the run.
+- A missing interop peer fails the run.
+- h2spec's 146 cases are required, not merely run.
+
+## The supply chain
+
+Every action is pinned to a full commit SHA. The token is read-only, and the checkout keeps no credentials.
+Every tool the tests fetch (h2spec, Intel SDE, the interop peers' sources, the vectors) is pinned by
+version and SHA-256 in `tests/tools.sh`; a changed release is refused and reviewed, never trusted
+silently.
+
+## What CI does not run
+
+- **Benchmarks.** Timing on a shared runner is too noisy for a verdict, so benchmarks run locally, where a
+  change is measured against the commit before it (see [Benchmarks](../benchmarks/index.md)).
+- **dudect,** the statistical timing test, for the same reason (see [Constant time](constant-time.md)).
+- **Windows' Schannel** as an interop peer: it runs only from WSL on Windows.

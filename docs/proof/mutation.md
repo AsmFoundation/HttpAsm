@@ -1,0 +1,58 @@
+# Mutation testing
+
+Coverage says an instruction ran. It does not say a test would notice if the instruction were wrong. A
+mutation test changes one instruction - a jump's condition inverted, an offset moved, a check removed, a
+count off by one - rebuilds, and runs the tests that should catch it. A mutant the tests miss is a place
+where the code could be wrong and the suite would stay green.
+
+## How a round runs
+
+- **The mutants are written for the step's code:** each branch, bound, count and check of the new code,
+  with the boundary cases its rules name. A script applies each one to a copy of the tree, rebuilds, and
+  runs the tests that judge it: the step's own test classes first, then the wider suites, the fuzzers'
+  replays, the fault program or the interop peers where they reach further.
+- **Rounds run in worktrees of their own**, beside the work, often two side by side.
+- **Every survivor ends one of three ways:**
+  - **caught by a test written for it**, which is run again against its mutant to see it fail;
+  - **equivalent:** the mutant changes nothing observable (a guard the dispatch already makes
+    unreachable, a refusal another check makes with the same alert), said beside the code it mutates;
+  - **rare:** reachable only under a condition no test provokes yet, named beside the code.
+- **A survivor that shows a fault gets the fault fixed**, and a test that fails without the fix.
+
+## The rounds
+
+| Step | The code | Mutants | Outcome |
+|---|---|---:|---|
+| TLS 1.2 (milestone 3) | The engine's nine files | 293 | 260 caught in the batch; of 33 survivors, 16 caught by tests written for them, 2 by a class outside the batch's filter, 15 equivalent |
+| TLS 1.2's conformance fixes | The engine's changes for BoGo and tlsfuzzer | 31 | All caught |
+| QUIC's codecs | Integers, packets, Retry and Version Negotiation | 119 | 116 caught (4 after tests for the gaps they showed: the varint value 64, exactly 256 offered versions, a 20-octet Retry ID, a random source failing only its first draw), 2 equivalent, 1 retired with the redundant check it mutated |
+| The QUIC connection | The handshake, both roles | 103 | 84 caught (21 by tests written for them), 19 explained; one survivor showed a fault - a reordered ACK left without its RTT sample - fixed |
+| QUIC: streams and flow control | Streams both ways, flow control, datagrams | 149 | 135 caught (31 by tests written for them, 4 by hanging), 11 equivalent, 3 explained |
+| QUIC: IDs, paths, migration, DPLPMTUD | `quic_cid`, `quic_path` | 286 | 269 caught (48 once the tests the first run asked for were written) |
+| QUIC: idle timeout, closing, key update | `quic_rekey` and the connection's end | 104 | 98 caught (13 after tests) |
+| QUIC: loss recovery | `quic_loss`, `quic_ack` | 152 | 127 caught at once; of 25 left, 18 caught by tests written for them |
+| QUIC: NewReno, pacing, ECN | `quic_cc` | 196 | 159 caught at once, 15 by tests written for them, 12 equivalent, 10 rare |
+| QUIC: CUBIC and HyStart++ | `quic_cc` | 160 | 148 caught at once, 6 by tests, 1 equivalent, 5 rare |
+| QUIC: the sent packets' records | The ring of frame records each sent packet keeps | 33 | 28 caught at once, 4 by tests written for them (records walked across the ring's end) |
+| The listeners (IPv6) | `server.asm`'s listeners, the steering | 54 | 45 caught at once, 5 by tests written for them |
+| The QUIC server | The datapath, hq-interop | 137 | 119 caught; of the first run's 45 survivors, 27 caught by new tests and cases, 18 explained (9 equivalent) |
+| HTTP/3's frames and rules | `h3_frame.asm`, HTTP/3's request rules | 109 | 106 caught; 2 by a test of the Length's edge, 1 dead code removed |
+| The HTTP/3 engine | `h3.asm` | 263 | 205 caught at once; 33 asked for tests, written and each seen to fail on its mutant |
+| Server push | HTTP/2's and HTTP/3's push, `httpasm_exchange_push` | 185 | 162 caught, 16 equivalent, 7 rare |
+| The HTTP/3 client | `client_quic.asm`, the client's hand-overs | 138 | 114 caught at once, 17 by tests written for them, 3 equivalent, 4 rare |
+| The flagship's first levers | Per-packet hints, the burst gate, batched header protection | 27 | 26 caught (2 by tests written for them), 1 equivalent |
+
+## What the mutants found
+
+Beyond the tests they asked for, rounds found defects the suite had not:
+
+- **The QUIC connection:** a reordered ACK lost its RTT sample (RFC 9002 5.1: the frame's own Largest
+  Acknowledged, newly acknowledged, is enough).
+- **Server push:** an HTTP/3 answer that the core refused for want of a segment was lost, behind an
+  unacknowledged 100 Continue, PUSH_PROMISE or CANCEL_PUSH; the write now waits for the stream's next
+  acknowledgment.
+- **The HTTP/3 client:** chasing version 2's survivor showed the client's switch to QUIC version 2
+  stalling whenever the server acknowledged the first datagram of a two-datagram first flight before the
+  second came. The client had taken any server packet as settling the version; RFC 9369 4 settles it
+  only by a long header in another version, or by a CRYPTO frame in the original one. Fixed, with a test
+  that fails without the fix.
