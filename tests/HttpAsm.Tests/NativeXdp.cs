@@ -18,19 +18,22 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_xdp_frame_parse")]
     internal static partial int XdpFrameParse(byte* frame, nuint length, XdpFrameView* view);
 
-    /// <summary>int64_t httpasm_xdp_frame_build(frame, path, local_mac, remote_mac, payload_length, ecn) (M4 step 11):
-    /// the Ethernet, IP and UDP headers written before a payload already in place, both checksums computed.</summary>
+    /// <summary>int64_t httpasm_xdp_frame_build(frame, path, local_mac, remote_mac, payload_length, ecn, flow_label) (M4
+    /// step 11): the Ethernet, IP and UDP headers written before a payload already in place, both checksums
+    /// computed.</summary>
     /// <param name="frame">The frame: its first h octets are written, the payload must already be at frame + h.</param>
     /// <param name="path">The datagram's addresses: from path.Local to path.Remote.</param>
     /// <param name="localMac">The source MAC (6 octets).</param>
     /// <param name="remoteMac">The destination MAC (6 octets).</param>
     /// <param name="payloadLength">The payload's octets.</param>
     /// <param name="ecn">The IP header's ECN field (its low two bits are used).</param>
+    /// <param name="flowLabel">IPv6's flow label (its low 20 bits are used; IPv4 ignores it). The seventh argument: on
+    /// the stack under System V, which the marshaller handles.</param>
     /// <returns>h - 42 over IPv4, 62 over IPv6 - or -1 (nothing written) for a path's families that differ or are
     /// neither 2 nor 10, or a payload longer than the IP header can say.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_xdp_frame_build")]
     internal static partial long XdpFrameBuild(byte* frame, QuicPath* path, byte* localMac, byte* remoteMac, uint payloadLength,
-        uint ecn);
+        uint ecn, uint flowLabel);
 }
 
 /// <summary>

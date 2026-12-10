@@ -378,20 +378,24 @@ httpasm_xdp_frame_parse:
 
 ; -----------------------------------------------------------------------------
 ; int64_t httpasm_xdp_frame_build(uint8_t *frame, const httpasm_quic_path *path, const uint8_t local_mac[6],
-;                                 const uint8_t remote_mac[6], uint32_t payload_length, uint32_t ecn)
+;                                 const uint8_t remote_mac[6], uint32_t payload_length, uint32_t ecn,
+;                                 uint32_t flow_label)
 ;   (M4 step 11) Writes the headers of a frame that carries payload_length octets of UDP payload - already at frame
 ;   + h, h the headers' octets the answer gives - from path's local address and port to its remote ones, from
 ;   local_mac to remote_mac (the peer's, or the next router's), with ecn's low two bits as the IP header's ECN field:
 ;   Ethernet (14 octets), IPv4 (20: no options; don't-fragment set and an identification of 0, as RFC 6864 4.1 lets
-;   an atomic datagram have; TTL 64) or IPv6 (40: hop limit 64, flow label 0), then UDP (8), both checksums computed
-;   - UDP's over the pseudo-header, the header and the payload, as IPv6 requires and IPv4 allows (a computed 0 goes
-;   as all ones, RFC 768). The path's scope_id is not the frame's business (the datapath picks the interface).
+;   an atomic datagram have; TTL 64) or IPv6 (40: hop limit 64, flow_label's low 20 bits as its flow label - RFC 9000
+;   9.7's SHOULD, the label the connection keys per path, httpasm_quic_burst.flow_label; IPv4 has none and ignores
+;   it), then UDP (8), both checksums computed - UDP's over the pseudo-header, the header and the payload, as IPv6
+;   requires and IPv4 allows (a computed 0 goes as all ones, RFC 768). The path's scope_id is not the frame's
+;   business (the datapath picks the interface).
 ;   Returns h - HTTPASM_XDP_IPV4_HEADERS (42) or HTTPASM_XDP_IPV6_HEADERS (62) - or -1 (nothing written) when the
 ;   path's two families differ or are neither 2 (AF_INET) nor 10 (AF_INET6), or the datagram is longer than its IP
 ;   header can say (65,507 octets of payload over IPv4, 65,527 over IPv6). Footgun: nothing checks that the frame
 ;   holds h + payload_length octets - the caller's frame (an AF_XDP UMEM frame) bounds it.
-;   In: rdi frame, rsi path, rdx local_mac, rcx remote_mac, r8d payload_length, r9d ecn. A leaf but for xf_sum:
-;   clobbers rax, rcx, rdx, rsi, r8-r11 and the flags.
+;   In: rdi frame, rsi path, rdx local_mac, rcx remote_mac, r8d payload_length, r9d ecn, [rsp + 8] flow_label (the
+;   seventh argument: System V's stack; nothing is pushed before it is read). A leaf but for xf_sum: clobbers rax,
+;   rcx, rdx, rsi, r8-r11 and the flags.
 ; -----------------------------------------------------------------------------
 global httpasm_xdp_frame_build:function (httpasm_xdp_frame_build.end - httpasm_xdp_frame_build)
 align 16
@@ -455,13 +459,22 @@ httpasm_xdp_frame_build:
     mov     eax, HTTPASM_XDP_IPV4_HEADERS
     ret
 .ipv6:
-    mov     eax, r9d                        ; the EtherType (86 DD), version 6 with the traffic class's high four
-    shl     eax, 28                         ; bits 0, then the class's low four (ECN their low two) and the flow
-    or      eax, 0x0060dd86                 ; label's high four 0
+    mov     edx, [rsp + 8]                  ; the flow label (the seventh argument), its low 20 bits
+    and     edx, 0xfffff
+    mov     eax, r9d                        ; octet 15: the traffic class's low four bits (ECN their low two),
+    shl     eax, 4                          ; then the label's high four
+    mov     ecx, edx
+    shr     ecx, 16
+    or      eax, ecx
+    shl     eax, 24                         ; under it the EtherType (86 DD), and version 6 with the class's high
+    or      eax, 0x0060dd86                 ; four bits 0
     mov     [rdi + 12], eax
-    mov     eax, r11d                       ; the flow label's low 16 bits 0, then the payload length (UDP's
-    rol     ax, 8                           ; header and payload), big-endian
+    mov     eax, r11d                       ; the label's low 16 bits, then the payload length (UDP's header and
+    rol     ax, 8                           ; payload), both big-endian
     shl     eax, 16
+    rol     dx, 8
+    movzx   edx, dx
+    or      eax, edx
     mov     [rdi + XF_ETH + 2], eax
     mov     eax, (64 << 8) | XF_UDP         ; the next header, UDP; the hop limit, 64
     mov     [rdi + XF_ETH + 6], ax

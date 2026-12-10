@@ -7302,15 +7302,17 @@ int httpasm_xdp_frame_parse(const uint8_t *frame, size_t length, httpasm_xdp_fra
  * path->local's address and port to path->remote's, from local_mac to remote_mac (the peer's, or the
  * next router's), with ecn's low two bits (HTTPASM_QUIC_ECN_*) as the IP header's ECN field. Ethernet
  * II, then IPv4 (no options, don't-fragment with identification 0 - RFC 6864 4.1's atomic datagram -,
- * TTL 64) or IPv6 (hop limit 64, flow label 0), then UDP, both checksums computed (UDP's over IPv4 too;
- * a computed 0 is sent as 0xFFFF, RFC 768). The path's scope_id is not the frame's: the interface is
- * the caller's choice. Returns h, or -1 (nothing written) when the path's two families differ or are
- * neither 2 (AF_INET) nor 10 (AF_INET6), or the payload is longer than its IP header can say (65,507
- * octets over IPv4, 65,527 over IPv6). Footgun: nothing checks the frame holds h + payload_length
- * octets - the caller's frame (an AF_XDP UMEM frame) bounds it. */
+ * TTL 64; flow_label ignored) or IPv6 (hop limit 64, flow_label's low 20 bits as the flow label - RFC
+ * 9000 9.7 asks for one: httpasm_quic_burst.flow_label, which the connection keys per path), then UDP,
+ * both checksums computed (UDP's over IPv4 too; a computed 0 is sent as 0xFFFF, RFC 768). The path's
+ * scope_id is not the frame's: the interface is the caller's choice. Returns h, or -1 (nothing
+ * written) when the path's two families differ or are neither 2 (AF_INET) nor 10 (AF_INET6), or the
+ * payload is longer than its IP header can say (65,507 octets over IPv4, 65,527 over IPv6). Footgun:
+ * nothing checks the frame holds h + payload_length octets - the caller's frame (an AF_XDP UMEM frame)
+ * bounds it. */
 int64_t httpasm_xdp_frame_build(uint8_t *frame, const httpasm_quic_path *path,
                                 const uint8_t local_mac[6], const uint8_t remote_mac[6],
-                                uint32_t payload_length, uint32_t ecn);
+                                uint32_t payload_length, uint32_t ecn, uint32_t flow_label);
 
 /* A configuration, shared by every connection made from it and kept by pointer while they live. */
 typedef struct httpasm_quic_config {

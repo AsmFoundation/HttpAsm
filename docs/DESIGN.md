@@ -8868,6 +8868,11 @@ and the approved architecture review of that day, section 1):
           of the new builder (each word it sums, each carry, the payload's start and length, the complement, the
           all-ones rule, and 11a's builder mutants on the text it kept), all caught - the three that drop a carry only
           by the forced carries.
+        - **Its third part:** IPv6's flow label. The connection keys one per path for RFC 9000 9.7's SHOULD
+          (`httpasm_quic_burst.flow_label`, 4c); the kernel's UDP path leaves the label to the kernel, which draws its
+          own, but on AF_XDP the server writes the header, so the builder takes the label as a seventh argument (its low
+          20 bits; IPv4 ignores it) - an API change before any release. The kernel's IPv6 frames are now rebuilt whole,
+          the labels the kernel drew included; 8 cases more (176), 7 mutants all caught, and no measurable cost (`bench.sh ab`, three processes: noise).
    12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18
        stacks in both roles; h3spec; Chromium and Firefox; curl; OpenSSL 3.5's QUIC; the fuzzing
        campaign; the benchmarks against quiche, ngtcp2, msquic, OpenSSL, nginx and h2o. Then the

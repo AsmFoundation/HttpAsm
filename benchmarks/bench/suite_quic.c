@@ -205,6 +205,9 @@ typedef struct xq_case {
 /* The build case's frame: the payload copied in once a batch, the headers rewritten by every call. */
 static uint8_t xq_work[HTTPASM_XDP_IPV6_HEADERS + QS_PAYLOAD_MAX];
 
+/* IPv6's flow label in the frames (IPv4 ignores it): any label costs the same. */
+#define XQ_FLOW_LABEL 0x12345u
+
 /* The frames' MACs: the sender's (locally administered) and the receiver's. */
 static const uint8_t xq_mac_from[6] = { 0x02, 0x00, 0x5e, 0x00, 0x53, 0x01 };
 static const uint8_t xq_mac_to[6] = { 0x02, 0x00, 0x5e, 0x00, 0x53, 0x02 };
@@ -265,7 +268,8 @@ static void bench_xdp_build(const bench_build *b, const bench_case *c, long call
     xq_path(x->family, &path);
     memcpy(xq_work, x->frame, x->length);
     for (long i = 0; i < calls; i++)
-        bench_sink += (size_t)b->api.httpasm_xdp_frame_build(xq_work, &path, xq_mac_from, xq_mac_to, QS_PAYLOAD_MAX, 2);
+        bench_sink += (size_t)b->api.httpasm_xdp_frame_build(xq_work, &path, xq_mac_from, xq_mac_to, QS_PAYLOAD_MAX, 2,
+                                                             XQ_FLOW_LABEL);
 }
 
 /* ---- OpenSSL's libcrypto, through dlopen ----------------------------------------------------- */
@@ -545,7 +549,8 @@ void bench_suite_quic(void)
         httpasm_quic_path path;
         xq_path(x->family, &path);
         if (first == NULL || first->api.httpasm_xdp_frame_build == NULL ||
-            first->api.httpasm_xdp_frame_build(x->frame, &path, xq_mac_from, xq_mac_to, QS_PAYLOAD_MAX, 2) != (int64_t)h) {
+            first->api.httpasm_xdp_frame_build(x->frame, &path, xq_mac_from, xq_mac_to, QS_PAYLOAD_MAX, 2, XQ_FLOW_LABEL) !=
+                (int64_t)h) {
             fprintf(stderr, "bench: quic: the first build has no AF_XDP frame codec: no xdp_frame rows\n");
             return;
         }

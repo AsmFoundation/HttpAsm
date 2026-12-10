@@ -214,7 +214,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     uint8_t *out = fuzz_out(total);
     memcpy(out + h, in + view.payload, view.payload_length);
     httpasm_quic_path sender = { view.path.remote, view.path.local };
-    int64_t built = httpasm_xdp_frame_build(out, &sender, view.remote_mac, view.local_mac, view.payload_length, view.ecn);
+    /* IPv6's flow label as the input carried it (the view has none: a receiver needs none), so the rebuilt header
+     * carries it too; IPv4 ignores the argument */
+    uint32_t label = h == HTTPASM_XDP_IPV6_HEADERS ? (uint32_t)(in[15] & 0x0f) << 16 | (uint32_t)in[16] << 8 | in[17] : 0;
+    int64_t built = httpasm_xdp_frame_build(out, &sender, view.remote_mac, view.local_mac, view.payload_length, view.ecn,
+                                            label);
     FUZZ_CHECK(built == (int64_t)h, "build answered %lld for %zu header octets", (long long)built, h);
     httpasm_xdp_frame_view again, ref_again;
     memset(&again, 0xa5, sizeof again);

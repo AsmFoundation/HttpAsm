@@ -115,10 +115,11 @@ public sealed unsafe class XdpFrameTests
 
     /// <summary>
     /// Each frame the kernel built, built again from what it read - the same addresses, ports, MACs, ECN mark and
-    /// payload - is the kernel's frame octet for octet, but for what the kernel drew and we fix: IPv4's identification
-    /// (ours is 0, as RFC 6864 4.1 lets an atomic datagram have) with the header checksum that covers it, and IPv6's
-    /// flow label (ours 0). UDP's checksum is the kernel's own in every case (0xFFFF where it computed to 0), but the
-    /// one the kernel was told not to compute, where ours is the model's.
+    /// payload, and over IPv6 the flow label the kernel drew (its own hash of the flow: the builder takes whatever
+    /// label it is given) - is the kernel's frame octet for octet: every IPv6 frame whole, and every IPv4 one but for
+    /// its identification (ours is 0, as RFC 6864 4.1 lets an atomic datagram have) with the header checksum that
+    /// covers it. UDP's checksum is the kernel's own in every case (0xFFFF where it computed to 0), but the one the
+    /// kernel was told not to compute, where ours is the model's.
     /// </summary>
     /// <param name="name">The case.</param>
     [Theory]
@@ -131,7 +132,9 @@ public sealed unsafe class XdpFrameTests
         int h = v4 ? Ipv4Headers : Ipv6Headers;
         var sender = new Ends(IPAddress.Parse(v4 ? "10.99.0.2" : "fd99::2"), k.SourcePort,
             IPAddress.Parse(v4 ? "10.99.0.1" : "fd99::1"), 443);
-        byte[] built = Build(sender, k.Frame[6..12], k.Frame[0..6], k.Frame.AsSpan(h, k.PayloadLength), k.Ecn);
+        uint flowLabel = v4 ? 0 : (uint)((k.Frame[15] & 0x0F) << 16 | k.Frame[16] << 8 | k.Frame[17]);
+        Assert.True(v4 || flowLabel != 0, "the kernel's IPv6 frames carry its flow labels");
+        byte[] built = Build(sender, k.Frame[6..12], k.Frame[0..6], k.Frame.AsSpan(h, k.PayloadLength), k.Ecn, flowLabel);
         byte[] expected = (byte[])k.Frame.Clone();
         if (v4)
         {
@@ -145,14 +148,41 @@ public sealed unsafe class XdpFrameTests
                 FixUdp(expected, keepZero: false);
             }
         }
-        else
-        {
-            expected[15] &= 0xF0;
-            expected[16] = 0;
-            expected[17] = 0;
-        }
 
         Assert.Equal(Convert.ToHexString(expected), Convert.ToHexString(built));
+    }
+
+    /// <summary>
+    /// (11a's third part) IPv6's flow label is the argument's low 20 bits (RFC 9000 9.7 asks a sender for one: the
+    /// connection keys it per path) - 0, 1, a label in every nibble, the largest, and wider values cut to 20 bits -
+    /// in the header's last four bits of its second octet and its next two, beside the ECN mark in the octet it
+    /// shares; an IPv4 frame is the same whatever label it is given (it has no flow label). The frames read back,
+    /// the label ignored by the parser as it should be.
+    /// </summary>
+    /// <param name="family">4 or 6.</param>
+    /// <param name="label">The flow label passed.</param>
+    [Theory]
+    [InlineData(6, 0u)]
+    [InlineData(6, 1u)]
+    [InlineData(6, 0x12345u)]
+    [InlineData(6, 0xFFFFFu)]
+    [InlineData(6, 0x100000u)]
+    [InlineData(6, 0xFFFFFFFFu)]
+    [InlineData(4, 0x12345u)]
+    [InlineData(4, 0xFFFFFFFFu)]
+    public void TakesTheFlowLabelsLowTwentyBits(int family, uint label)
+    {
+        Platform.RequireLinuxX64();
+        var random = new Random((int)(label ^ (uint)family));
+        Ends sender = RandomEnds(random, family);
+        byte[] payload = RandomOctets(random, 61);
+        for (int ecn = 0; ecn < 4; ecn++)
+        {
+            byte[] built = Build(sender, SenderMac, ReceiverMac, payload, ecn, label);
+            Assert.Equal(Convert.ToHexString(Model(sender, SenderMac, ReceiverMac, payload, ecn, family == 6 ? label & 0xFFFFF : 0)),
+                Convert.ToHexString(built));
+            Assert.Equal(0, Parse(built).Status);
+        }
     }
 
     /// <summary>
@@ -212,8 +242,8 @@ public sealed unsafe class XdpFrameTests
         Array.Fill(frame, (byte)0xC5);
         fixed (byte* f = frame, local = SenderMac, remote = ReceiverMac)
         {
-            Assert.Equal(-1, Native.XdpFrameBuild(f, &path, local, remote, (uint)largest + 1, 2));
-            Assert.Equal(-1, Native.XdpFrameBuild(f, &path, local, remote, uint.MaxValue, 2));
+            Assert.Equal(-1, Native.XdpFrameBuild(f, &path, local, remote, (uint)largest + 1, 2, 0));
+            Assert.Equal(-1, Native.XdpFrameBuild(f, &path, local, remote, uint.MaxValue, 2, 0));
         }
 
         Assert.All(frame, b => Assert.Equal(0xC5, b));
@@ -243,7 +273,7 @@ public sealed unsafe class XdpFrameTests
         Array.Fill(frame, (byte)0x3C);
         fixed (byte* f = frame, local = SenderMac, remote = ReceiverMac)
         {
-            Assert.Equal(-1, Native.XdpFrameBuild(f, &path, local, remote, 16, 0));
+            Assert.Equal(-1, Native.XdpFrameBuild(f, &path, local, remote, 16, 0, 0));
         }
 
         Assert.All(frame, b => Assert.Equal(0x3C, b));
@@ -278,7 +308,7 @@ public sealed unsafe class XdpFrameTests
         payload.CopyTo(frame, h);
         fixed (byte* f = frame, local = SenderMac, remote = ReceiverMac)
         {
-            Assert.Equal(h, Native.XdpFrameBuild(f, &path, local, remote, (uint)payload.Length, ecn));
+            Assert.Equal(h, Native.XdpFrameBuild(f, &path, local, remote, (uint)payload.Length, ecn, 0));
         }
 
         Assert.Equal(Convert.ToHexString(Model(sender, SenderMac, ReceiverMac, payload, (int)(ecn & 3))),
@@ -733,15 +763,18 @@ public sealed unsafe class XdpFrameTests
     /// <summary>
     /// The model: the frame RFC 791 (IPv4), RFC 8200 (IPv6), RFC 768 (UDP) and RFC 1071 (the checksum) make for a
     /// datagram with httpasm_xdp_frame_build's choices - IPv4 without options, identification 0, don't-fragment, TTL
-    /// 64; IPv6 with flow label 0 and hop limit 64; UDP's checksum always computed, all ones where it computes to 0.
+    /// 64; IPv6 with the flow label given and hop limit 64; UDP's checksum always computed, all ones where it computes
+    /// to 0.
     /// </summary>
     /// <param name="sender">The ends: from Local to Remote.</param>
     /// <param name="senderMac">The source MAC.</param>
     /// <param name="receiverMac">The destination MAC.</param>
     /// <param name="payload">The UDP payload.</param>
     /// <param name="ecn">The ECN field (0-3).</param>
+    /// <param name="flowLabel">IPv6's flow label (20 bits; IPv4 has none).</param>
     /// <returns>The frame.</returns>
-    private static byte[] Model(Ends sender, byte[] senderMac, byte[] receiverMac, ReadOnlySpan<byte> payload, int ecn)
+    private static byte[] Model(Ends sender, byte[] senderMac, byte[] receiverMac, ReadOnlySpan<byte> payload, int ecn,
+        uint flowLabel = 0)
     {
         bool v4 = sender.Local.AddressFamily == AddressFamily.InterNetwork;
         int u = v4 ? 34 : 54;
@@ -767,7 +800,8 @@ public sealed unsafe class XdpFrameTests
         {
             SetU16(f, 12, 0x86DD);
             f[14] = 0x60;
-            f[15] = (byte)(ecn << 4);
+            f[15] = (byte)(ecn << 4 | (int)(flowLabel >> 16));
+            SetU16(f, 16, (int)(flowLabel & 0xFFFF));
             SetU16(f, 18, udpLength);
             f[20] = 17;
             f[21] = 64;
@@ -888,8 +922,10 @@ public sealed unsafe class XdpFrameTests
     /// <param name="receiverMac">The destination MAC.</param>
     /// <param name="payload">The payload.</param>
     /// <param name="ecn">The ECN field.</param>
+    /// <param name="flowLabel">What the builder is given as IPv6's flow label (its low 20 bits are taken).</param>
     /// <returns>The frame.</returns>
-    private static byte[] Build(Ends sender, byte[] senderMac, byte[] receiverMac, ReadOnlySpan<byte> payload, int ecn)
+    private static byte[] Build(Ends sender, byte[] senderMac, byte[] receiverMac, ReadOnlySpan<byte> payload, int ecn,
+        uint flowLabel = 0)
     {
         int h = sender.Local.AddressFamily == AddressFamily.InterNetwork ? Ipv4Headers : Ipv6Headers;
         byte[] buffer = new byte[h + payload.Length + 64];
@@ -899,7 +935,7 @@ public sealed unsafe class XdpFrameTests
         long built;
         fixed (byte* f = buffer, local = senderMac, remote = receiverMac)
         {
-            built = Native.XdpFrameBuild(f, &path, local, remote, (uint)payload.Length, (uint)ecn);
+            built = Native.XdpFrameBuild(f, &path, local, remote, (uint)payload.Length, (uint)ecn, flowLabel);
         }
 
         Assert.Equal(h, built);

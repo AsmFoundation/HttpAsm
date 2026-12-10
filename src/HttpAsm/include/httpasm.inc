@@ -438,7 +438,7 @@ extern httpasm_quic_retry           ; int64_t (received, scid, scid_length, toke
 extern httpasm_quic_stateless_reset ; int64_t (token[16], received, random, context, out, capacity): octets, -1
 extern httpasm_quic_steer_program   ; int (multiplier, shift, out): HTTPASM_QUIC_STEER_LENGTH, -1 (6a)
 extern httpasm_xdp_frame_parse      ; int (frame, length, view): 0, -1 (M4 step 11: AF_XDP's frames)
-extern httpasm_xdp_frame_build      ; int64_t (frame, path, local_mac, remote_mac, payload_length, ecn): headers' octets, -1
+extern httpasm_xdp_frame_build      ; int64_t (frame, path, local_mac, remote_mac, payload_length, ecn, flow_label): headers' octets, -1
 extern httpasm_quic_config_init     ; int (config): 0, -1 (fills config->memory)
 extern httpasm_quic_connect         ; int (c, config, memory, length, path, tls, now): 0, -1
 extern httpasm_quic_accept          ; int (c, config, memory, length, datagram, size, path, now): 0, -1, -2
