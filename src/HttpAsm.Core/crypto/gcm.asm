@@ -755,21 +755,46 @@ gcm_powers_clmul:
 ; their AES rounds (one block after each of rounds 1-8: the AES unit and the carry-less multiplier
 ; work at once), seal hashing the previous step's output and open its own input, as the VAES
 ; driver does with sixteen; the last octets (under 128) one more step through a zeroed buffer
-; and one aggregated GHASH. Registers in the step: xmm8 the round key, xmm9-xmm11 GHASH's low,
-; high and middle sums, xmm12 and xmm14 GHASH's temporaries (xmm14 the accumulator between
-; steps), xmm13 the byte-reversing mask, xmm15 the next counter, reversed (its 32-bit counter
-; then the low dword, which paddd increments modulo 2^32: inc32). Round keys and the powers
+; and one aggregated GHASH - since M4 step 10c with the lengths block and (under one step of text)
+; the AAD's last block in the same batch, and a seal's last full step hashed during the tail's
+; rounds, as gcm_crypt_vaes's header says. Registers in the step: xmm8 the round key, xmm9-xmm11
+; GHASH's low, high and middle sums, xmm12 and xmm14 GHASH's temporaries (xmm14 the accumulator
+; between steps), xmm13 the byte-reversing mask, xmm15 the next counter, reversed (its 32-bit
+; counter then the low dword, which paddd increments modulo 2^32: inc32). Round keys and the powers
 ; H^8 .. H^1 are copied to the aligned stack: the legacy SSE forms need aligned memory operands.
 ; GPRs: rbx the key, rbp the request, r12 the data's offset, r13 octets left, r14 in, r15 out.
 ; -----------------------------------------------------------------------------
 CN_RK       equ 0                           ; the round keys, aligned: 15 * 16
 CN_HT       equ CN_RK + 15 * 16             ; H^8 .. H^1
 CN_HK       equ CN_HT + 8 * 16              ; their Karatsuba halves (gcm_ghash_ni reads them at +128)
-CN_TAIL     equ CN_HK + 8 * 16              ; the last octets (under 128), padded with zeros
-CN_PART     equ CN_TAIL + 128               ; the AAD's last octets, then the lengths block
+CN_AADP     equ CN_HK + 8 * 16              ; (10c) the AAD's last octets, padded: right before the tail's blocks
+CN_TAIL     equ CN_AADP + 16                ; the last octets (under 128), padded with zeros; the lengths after them
+CN_PART     equ CN_TAIL + 128               ; the lengths block's place when the tail is eight blocks
 CN_EJ0      equ CN_PART + 16
 CN_END      equ CN_EJ0 + 16
 CN_FRAME    equ CN_END + 8                  ; six pushes + the frame: aligned
+
+; CN_BATCH: (10c) gcm_crypt_vaes's CX_BATCH for this driver (its ends are arranged the same way:
+; see gcm_crypt_vaes's header) - the lengths block right after the tail's c blocks (at CN_TAIL +
+; r8, r8 = 16 c), then one GHASH over the AAD's waiting block (r9 = 16; none with r9 = 0), those c
+; blocks and the lengths block, gcm_ghash_ni's batches of eight. Clobbers rax, rcx, rdx, rsi, r11,
+; xmm0-xmm2, xmm9-xmm12 and the flags.
+%macro CN_BATCH 0
+    mov     rax, [rbp + GR_AADLEN]
+    shl     rax, 3
+    bswap   rax
+    mov     [rsp + CN_TAIL + r8], rax
+    mov     rax, [rbp + GR_LEN]
+    shl     rax, 3
+    bswap   rax
+    mov     [rsp + CN_TAIL + r8 + 8], rax
+    lea     r11, [rsp + CN_HT]
+    lea     rsi, [rsp + CN_TAIL]
+    sub     rsi, r9                         ; from the AAD's waiting block, when one waits
+    lea     rdx, [r8 + r9 + 16]
+    shr     rdx, 4                          ; the blocks: the AAD's waiting one, the tail's c, the lengths
+    call    gcm_ghash_ni
+%endmacro
 
 ; GCM_NI_BLOCK x, k: one block x through AES with the stack's round keys (k: a scratch register).
 ; Clobbers rax, ecx, k.
@@ -1002,26 +1027,33 @@ gcm_crypt_ni:
     paddd   xmm15, [rel gcm_one]
     GCM_NI_BLOCK xmm0, xmm1
     movdqa  [rsp + CN_EJ0], xmm0
-    ; The AAD: whole blocks, then its last octets padded.
+    ; The AAD: whole blocks, then its last octets padded (CN_AADP) - hashed now when a full step
+    ; follows (its stitched GHASH continues from them), or waiting for the text's batch (r9: the
+    ; waiting AAD's octets right before CN_TAIL, 16, or 0), as gcm_crypt_vaes does.
     lea     r11, [rsp + CN_HT]
     mov     rsi, [rbp + GR_AAD]
     mov     rdx, [rbp + GR_AADLEN]
     shr     rdx, 4
     call    gcm_ghash_ni
+    xor     r9d, r9d
     mov     rcx, [rbp + GR_AADLEN]
     and     ecx, 15
     jz      .aad_done
     pxor    xmm0, xmm0
-    movdqa  [rsp + CN_PART], xmm0
-    lea     rdi, [rsp + CN_PART]
+    movdqa  [rsp + CN_AADP], xmm0
+    lea     rdi, [rsp + CN_AADP]
     mov     rsi, [rbp + GR_AADLEN]
     and     rsi, -16
     add     rsi, [rbp + GR_AAD]
     call    ha_copy_short
+    mov     r9d, 16
+    cmp     qword [rbp + GR_LEN], 128
+    jb      .aad_done                       ; it waits for the text's batch
     lea     r11, [rsp + CN_HT]
-    lea     rsi, [rsp + CN_PART]
+    lea     rsi, [rsp + CN_AADP]
     mov     edx, 1
     call    gcm_ghash_ni
+    xor     r9d, r9d
 .aad_done:
     xor     r12d, r12d
     mov     r13, [rbp + GR_LEN]
@@ -1037,7 +1069,7 @@ gcm_crypt_ni:
     sub     r13, 128
 .seal_steps:
     cmp     r13, 128
-    jb      .seal_pending
+    jb      .tail                           ; the last step's ciphertext is the tail's to hash
     lea     r10, [r15 + r12 - 128]          ; the step before's ciphertext
     lea     rsi, [r14 + r12]
     lea     rdi, [r15 + r12]
@@ -1045,12 +1077,6 @@ gcm_crypt_ni:
     add     r12, 128
     sub     r13, 128
     jmp     .seal_steps
-.seal_pending:
-    lea     r11, [rsp + CN_HT]
-    lea     rsi, [r15 + r12 - 128]          ; the last step's ciphertext
-    mov     edx, 8
-    call    gcm_ghash_ni
-    jmp     .tail
 .open_steps:
     cmp     r13, 128
     jb      .tail
@@ -1062,8 +1088,8 @@ gcm_crypt_ni:
     jmp     .open_steps
 .tail:
     test    r13, r13
-    jz      .lengths
-    ; Under 128 octets left: through the zeroed buffer, one counter-mode step, one GHASH.
+    jz      .no_tail
+    ; Under 128 octets left: through the zeroed buffer, one counter-mode step, one GHASH batch.
     pxor    xmm0, xmm0
 %assign b 0
 %rep 8
@@ -1074,50 +1100,63 @@ gcm_crypt_ni:
     lea     rsi, [r14 + r12]
     mov     rcx, r13
     call    ha_copy_short
+    lea     r8, [r13 + 15]
+    and     r8, -16                         ; 16 c, c = the tail's blocks: the lengths block's place
     cmp     byte [rbp + GR_OPEN], 0
-    je      .tail_crypt
-    lea     r11, [rsp + CN_HT]              ; open: the ciphertext, padded with zeros
+    jne     .tail_open
+    ; seal: the tail's counter mode, the last full step's ciphertext (after a step) hashed during
+    ; its rounds.
     lea     rsi, [rsp + CN_TAIL]
-    lea     rdx, [r13 + 15]
-    shr     rdx, 4
-    call    gcm_ghash_ni
-.tail_crypt:
+    test    r12, r12
+    jz      .tail_first
+    lea     r10, [r15 + r12 - 128]          ; the last full step's ciphertext
+    GCM_NI_ITER 1, r10, rsi, rsi
+    jmp     .tail_written
+.tail_first:
+    GCM_NI_ITER 0, none, rsi, rsi
+.tail_written:
+    lea     rdi, [r15 + r12]
+    lea     rsi, [rsp + CN_TAIL]
+    mov     rcx, r13
+    call    ha_copy_short
+    ; The last block's octets past the ciphertext (keystream over the zeros) zeroed for GHASH.
+    mov     ecx, r13d
+    and     ecx, 15
+    jz      .tail_hash
+    movd    xmm1, ecx
+    pxor    xmm2, xmm2
+    pshufb  xmm1, xmm2                      ; the count in every octet
+    pcmpgtb xmm1, [rel gcm_iota]            ; all ones below it
+    pand    xmm1, [rsp + CN_TAIL + r8 - 16]
+    movdqa  [rsp + CN_TAIL + r8 - 16], xmm1
+.tail_hash:
+    CN_BATCH
+    jmp     .tag
+.tail_open:
+    ; open: the ciphertext hashed first (padded with zeros), then decrypted.
+    CN_BATCH
     lea     rsi, [rsp + CN_TAIL]
     GCM_NI_ITER 0, none, rsi, rsi
     lea     rdi, [r15 + r12]
     lea     rsi, [rsp + CN_TAIL]
     mov     rcx, r13
     call    ha_copy_short
+    jmp     .tag
+.no_tail:
+    ; No octets past the full steps (or no text): a seal's last step still to hash, then the
+    ; batch of the AAD's waiting block, if any, and the lengths block at CN_TAIL.
+    xor     r8d, r8d
     cmp     byte [rbp + GR_OPEN], 0
-    jne     .lengths
-    pxor    xmm0, xmm0                      ; seal: the ciphertext's octets, padded with zeros
-%assign b 0
-%rep 8
-    movdqa  [rsp + CN_TAIL + 16 * b], xmm0
-  %assign b b + 1
-%endrep
-    lea     rdi, [rsp + CN_TAIL]
-    lea     rsi, [r15 + r12]
-    mov     rcx, r13
-    call    ha_copy_short
+    jne     .no_tail_batch
+    test    r12, r12
+    jz      .no_tail_batch
     lea     r11, [rsp + CN_HT]
-    lea     rsi, [rsp + CN_TAIL]
-    lea     rdx, [r13 + 15]
-    shr     rdx, 4
+    lea     rsi, [r15 + r12 - 128]          ; the last step's ciphertext
+    mov     edx, 8
     call    gcm_ghash_ni
-.lengths:
-    mov     rax, [rbp + GR_AADLEN]          ; the lengths block, in bits, big-endian
-    shl     rax, 3
-    bswap   rax
-    mov     [rsp + CN_PART], rax
-    mov     rax, [rbp + GR_LEN]
-    shl     rax, 3
-    bswap   rax
-    mov     [rsp + CN_PART + 8], rax
-    lea     r11, [rsp + CN_HT]
-    lea     rsi, [rsp + CN_PART]
-    mov     edx, 1
-    call    gcm_ghash_ni
+.no_tail_batch:
+    CN_BATCH
+.tag:
     pshufb  xmm14, xmm13                    ; S, in the GCM order
     pxor    xmm14, [rsp + CN_EJ0]
     mov     rax, [rbp + GR_TAG]
@@ -1154,7 +1193,9 @@ gcm_crypt_ni:
 ; and reduced once. seal hashes the previous step's output (none before the first step, the
 ; last step's after the loop); open hashes the step's own input before it is written over.
 ; What is left (under 256 octets) takes one more counter-mode step through a zeroed stack buffer
-; and one aggregated GHASH: no block-at-a-time tail. Round keys and powers are read from the key
+; and one aggregated GHASH: no block-at-a-time tail (M4 step 10c: one batch with the lengths block
+; and, for a text under one step, the AAD's last block - gcm_crypt_vaes's header has the
+; arrangement and its measure). Round keys and powers are read from the key
 ; itself (VEX memory operands need no alignment). Registers in the loop: ymm0-ymm7 the blocks,
 ; ymm8 the round key, ymm9-ymm11 GHASH's low, high and middle sums, ymm12 and ymm14 GHASH's
 ; temporaries (xmm14 the accumulator between steps, its upper lane zero), ymm13 the
@@ -1440,12 +1481,44 @@ gcm_ghash_vx:
 ; gcm_crypt_vaes: one seal or open with VAES and VPCLMULQDQ; the tag into [request + GR_TAG].
 ;   In: rdi = the key, rsi = the request. Keeps rbx, rbp, r12-r15. The frame is wiped and
 ;   vzeroall clears every YMM register (keystream, round keys, H) before returning.
+; (M4 step 10c) The ends, measured as a seal's fixed price (54.6 ns a call beside 0.091 ns an
+; octet at v3; a 1,445-octet QUIC packet paid 204 ns where the octets alone are 131), are one
+; aggregated GHASH where they were three reductions in a row: the lengths block lies right after
+; the tail's blocks in the frame, and when no full step comes (a text under 256 octets) the
+; AAD's last block waits right before them, so the AAD's last block, the tail's and the lengths
+; go through GHASH as one batch - one reduction's latency where each of the three was one. A
+; seal's last full step is no longer hashed alone (sixteen blocks one at a time) but during the
+; tail's counter-mode rounds, as the steps hash the step before; and the tail's ciphertext is
+; hashed from the buffer it was made in - the last block's octets past it (keystream over the
+; zeros) masked off - instead of copied back from the output into a buffer zeroed again.
 ; -----------------------------------------------------------------------------
-CX_TAIL     equ 0                           ; the last octets (under 256), padded with zeros
-CX_PART     equ CX_TAIL + 256               ; the AAD's last octets, then the lengths block
+CX_AADP     equ 0                           ; the AAD's last octets, padded: right before the tail's blocks
+CX_TAIL     equ CX_AADP + 16                ; the last octets (under 256), padded with zeros; the lengths after them
+CX_PART     equ CX_TAIL + 256               ; the lengths block's place when the tail is sixteen blocks
 CX_EJ0      equ CX_PART + 16
 CX_END      equ CX_EJ0 + 16
 CX_FRAME    equ CX_END + 8                  ; six pushes + the frame: rsp 16-byte aligned
+
+; CX_BATCH: (10c) the lengths block (len(A) || len(C) in bits, big-endian) written right after the
+; tail's c blocks (at CX_TAIL + r8, r8 = 16 c), then one GHASH over the AAD's waiting block (r11 =
+; 16; none with r11 = 0), those c blocks and the lengths block: gcm_ghash_vx takes them as one
+; batch (two when they pass sixteen), with the accumulator in xmm14 added to the first.
+; Clobbers rax, rcx, rdx, rsi, xmm0-xmm2, xmm9-xmm12 and the flags.
+%macro CX_BATCH 0
+    mov     rax, [rbp + GR_AADLEN]
+    shl     rax, 3
+    bswap   rax
+    mov     [rsp + CX_TAIL + r8], rax
+    mov     rax, [rbp + GR_LEN]
+    shl     rax, 3
+    bswap   rax
+    mov     [rsp + CX_TAIL + r8 + 8], rax
+    lea     rsi, [rsp + CX_TAIL]
+    sub     rsi, r11                        ; from the AAD's waiting block, when one waits
+    lea     rdx, [r8 + r11 + 16]
+    shr     rdx, 4                          ; the blocks: the AAD's waiting one, the tail's c, the lengths
+    call    gcm_ghash_vx
+%endmacro
 
 align 16
 gcm_crypt_vaes:
@@ -1472,24 +1545,32 @@ gcm_crypt_vaes:
     vpaddd  xmm15, xmm15, [rel gcm_one]
     vpaddd  xmm1, xmm15, [rel gcm_one]
     vinserti128 ymm15, ymm15, xmm1, 1
-    ; The AAD: whole blocks, then its last octets padded.
+    ; The AAD: whole blocks, then its last octets padded (CX_AADP). With a full step ahead they go
+    ; through GHASH now (the first step's stitched GHASH continues from them); with none - a text
+    ; under 256 octets - they wait, hashed in one batch with the text's blocks and the lengths
+    ; block (r11: the waiting AAD's octets right before CX_TAIL, 16, or 0).
     mov     rsi, [rbp + GR_AAD]
     mov     rdx, [rbp + GR_AADLEN]
     shr     rdx, 4
     call    gcm_ghash_vx
+    xor     r11d, r11d
     mov     rcx, [rbp + GR_AADLEN]
     and     ecx, 15
     jz      .aad_done
     vpxor   xmm0, xmm0, xmm0
-    vmovdqu [rsp + CX_PART], xmm0
-    lea     rdi, [rsp + CX_PART]
+    vmovdqu [rsp + CX_AADP], xmm0
+    lea     rdi, [rsp + CX_AADP]
     mov     rsi, [rbp + GR_AADLEN]
     and     rsi, -16
     add     rsi, [rbp + GR_AAD]
     call    gcm_copy_vx
-    lea     rsi, [rsp + CX_PART]
+    mov     r11d, 16
+    cmp     qword [rbp + GR_LEN], 256
+    jb      .aad_done                       ; it waits for the text's batch
+    lea     rsi, [rsp + CX_AADP]
     mov     edx, 1
     call    gcm_ghash_vx
+    xor     r11d, r11d
 .aad_done:
     xor     r12d, r12d
     mov     r13, [rbp + GR_LEN]
@@ -1505,7 +1586,7 @@ gcm_crypt_vaes:
     sub     r13, 256
 .seal_steps:
     cmp     r13, 256
-    jb      .seal_pending
+    jb      .tail                           ; the last step's ciphertext is the tail's to hash
     lea     r10, [r15 + r12 - 256]          ; the step before's ciphertext
     lea     rsi, [r14 + r12]
     lea     rdi, [r15 + r12]
@@ -1513,11 +1594,6 @@ gcm_crypt_vaes:
     add     r12, 256
     sub     r13, 256
     jmp     .seal_steps
-.seal_pending:
-    lea     rsi, [r15 + r12 - 256]          ; the last step's ciphertext
-    mov     edx, 16
-    call    gcm_ghash_vx
-    jmp     .tail
 .open_steps:
     cmp     r13, 256
     jb      .tail
@@ -1529,8 +1605,8 @@ gcm_crypt_vaes:
     jmp     .open_steps
 .tail:
     test    r13, r13
-    jz      .lengths
-    ; Under 256 octets left: through the zeroed buffer, one counter-mode step, one GHASH.
+    jz      .no_tail
+    ; Under 256 octets left: through the zeroed buffer, one counter-mode step, one GHASH batch.
     vpxor   xmm0, xmm0, xmm0
 %assign j 0
 %rep 8
@@ -1541,47 +1617,63 @@ gcm_crypt_vaes:
     lea     rsi, [r14 + r12]
     mov     rcx, r13
     call    gcm_copy_vx
+    lea     r8, [r13 + 15]
+    and     r8, -16                         ; 16 c, c = the tail's blocks: the lengths block's place
     cmp     byte [rbp + GR_OPEN], 0
-    je      .tail_crypt
-    lea     rsi, [rsp + CX_TAIL]            ; open: the ciphertext, padded with zeros
-    lea     rdx, [r13 + 15]
-    shr     rdx, 4
-    call    gcm_ghash_vx
-.tail_crypt:
+    jne     .tail_open
+    ; seal: the tail's counter mode; after a full step, that step's ciphertext is hashed during
+    ; these rounds (the steps leave it, as each step hashes the one before).
+    lea     rsi, [rsp + CX_TAIL]
+    test    r12, r12
+    jz      .tail_first
+    lea     r10, [r15 + r12 - 256]          ; the last full step's ciphertext
+    GCM_VX_ITER 1, r10, rsi, rsi
+    jmp     .tail_written
+.tail_first:
+    GCM_VX_ITER 0, none, rsi, rsi
+.tail_written:
+    lea     rdi, [r15 + r12]
+    lea     rsi, [rsp + CX_TAIL]
+    mov     rcx, r13
+    call    gcm_copy_vx
+    ; The buffer holds the ciphertext, and keystream past it (the zeros xored): hashed from here,
+    ; its last block's octets past the ciphertext zeroed first (the blocks after are not hashed).
+    mov     ecx, r13d
+    and     ecx, 15
+    jz      .tail_hash
+    vmovd   xmm1, ecx
+    vpbroadcastb xmm1, xmm1
+    vpcmpgtb xmm1, xmm1, [rel gcm_iota]     ; all ones below the count
+    vpand   xmm1, xmm1, [rsp + CX_TAIL + r8 - 16]
+    vmovdqu [rsp + CX_TAIL + r8 - 16], xmm1
+.tail_hash:
+    CX_BATCH
+    jmp     .tag
+.tail_open:
+    ; open: the ciphertext hashed first (padded with zeros in the buffer), then decrypted; the
+    ; keystream xored over the lengths block's place afterwards is never copied out.
+    CX_BATCH
     lea     rsi, [rsp + CX_TAIL]
     GCM_VX_ITER 0, none, rsi, rsi
     lea     rdi, [r15 + r12]
     lea     rsi, [rsp + CX_TAIL]
     mov     rcx, r13
     call    gcm_copy_vx
+    jmp     .tag
+.no_tail:
+    ; No octets past the full steps (or no text at all): a seal's last step still to hash, then
+    ; the batch of the AAD's waiting block, if any, and the lengths block at CX_TAIL.
+    xor     r8d, r8d
     cmp     byte [rbp + GR_OPEN], 0
-    jne     .lengths
-    vpxor   xmm0, xmm0, xmm0                ; seal: the ciphertext's octets, padded with zeros
-%assign j 0
-%rep 8
-    vmovdqu [rsp + CX_TAIL + 32 * j], ymm0
-  %assign j j + 1
-%endrep
-    lea     rdi, [rsp + CX_TAIL]
-    lea     rsi, [r15 + r12]
-    mov     rcx, r13
-    call    gcm_copy_vx
-    lea     rsi, [rsp + CX_TAIL]
-    lea     rdx, [r13 + 15]
-    shr     rdx, 4
-    call    gcm_ghash_vx
-.lengths:
-    mov     rax, [rbp + GR_AADLEN]          ; the lengths block, in bits, big-endian
-    shl     rax, 3
-    bswap   rax
-    mov     [rsp + CX_PART], rax
-    mov     rax, [rbp + GR_LEN]
-    shl     rax, 3
-    bswap   rax
-    mov     [rsp + CX_PART + 8], rax
-    lea     rsi, [rsp + CX_PART]
-    mov     edx, 1
-    call    gcm_ghash_vx
+    jne     .no_tail_batch
+    test    r12, r12
+    jz      .no_tail_batch
+    lea     rsi, [r15 + r12 - 256]          ; the last step's ciphertext: in YMM pairs (no AES is
+    mov     edx, 16                         ; left, so gcm_ghash_vy's vzeroupper takes nothing
+    call    gcm_ghash_vy                    ; needed: xmm13 and xmm14 keep their low lanes)
+.no_tail_batch:
+    CX_BATCH
+.tag:
     vpshufb xmm14, xmm14, xmm13
     vpxor   xmm14, xmm14, [rsp + CX_EJ0]
     mov     rax, [rbp + GR_TAG]

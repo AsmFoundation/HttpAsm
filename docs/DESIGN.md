@@ -8576,6 +8576,47 @@ and the approved architecture review of that day, section 1):
         B5 (the gate's floor of the initial window - `QuicCongestionTests.KeepsTheInitialWindowAsTheBucketsLeastOnAFastPath`:
         a two-datagram window on a 900 us path, where 1 ms of the rate is under the initial window); I4 and I5 (an ID
         frame owed again after a loss) were caught by `QuicRecoveryTests` once it judged them.
+      - **10c, the other half - the AEAD's fixed part** (2026-12-10). Measured first (`gcmcurve.c`, scratch: one
+        `httpasm_aes_gcm_seal` with 11 octets of AAD at each of 21 lengths, v3, one core, a least-squares line through
+        the lengths from 256 up): 0.0908 ns an octet plus 54.6 ns a call. A 1,445-octet QUIC packet paid 204 ns where
+        its octets alone are 131, and its last 165 octets 45 ns where a whole step of 256 costs 23: the ends of a call,
+        not a burst's want of sharing, were most of the fixed part. The ends of both carry-less drivers changed
+        (`gcm_crypt_vaes`, `gcm_crypt_ni`: TLS's records and QUIC's packets alike):
+        - one GHASH batch where three reductions ran in a row: the lengths block lies right after the tail's blocks in
+          the frame, and when no full step comes (a text under 256 octets, 128 for AES-NI) the AAD's last block waits
+          right before them - the three go through GHASH together, one reduction's latency;
+        - a seal's last full step is hashed during the tail's counter-mode rounds (the steps leave it, as each hashes
+          the one before), where it ran alone afterwards, sixteen blocks one at a time; with no tail, in YMM pairs
+          (`gcm_ghash_vy`, 10e's);
+        - the tail's ciphertext is hashed from the buffer it was made in, its last block's octets past it (keystream
+          over the zeros) masked off, where the buffer was zeroed again and the ciphertext copied back into it.
+
+        | seal, ns (v3, VAES; `gcmcurve.c`) | 16 | 64 | 192 | 256 | 257 | 1,200 | 1,445 | 4,096 |
+        |---|---:|---:|---:|---:|---:|---:|---:|---:|
+        | before | 64.6 | 68.2 | 75.9 | 65.6 | 97.2 | 175.3 | 204.0 | 417.9 |
+        | after | 40.5 | 40.3 | 47.8 | 56.7 | 70.2 | 145.2 | 171.0 | 414.0 |
+
+        open (v3): 16 octets 55.9 to 36.4, 64: 58.6 to 40.8, 1,200: 162.1 to 151.3, 1,445: 190.2 to 175.4, the
+        multiples of 256 unchanged. AES-NI (v2): seal 16 octets 61.7 to 51.1, 192: 97.4 to 81.9, 1,445: 343.1 to
+        311.5; open 16: 66.1 to 50.3, 1,445: 320.7 to 310.6. At the multiples of 128 AES-NI's open measured 2-3 ns
+        slower in this build (128: 64.5 to 67.0, 512: 132.5 to 134.5) where the old and new code do the same work there
+        (no tail: the lengths block alone): the step loop's address moved (`.open_steps` 21 to 15 modulo 64), and no
+        `bench.sh` row shows it. `bench.sh ab 83eed0d5` (three processes, OpenSSL 3.5.9 beside): `quic/seal_aes128`
+        1.48x at 50 octets (120.7 to 81.4 ns at v3) and 1.11-1.12x at 1,200, at v2 1.50x and 1.07x; `quic/open_aes128`
+        (the step-by-step open) 1.37-1.38x and 1.04x, at v2 1.31-1.34x and 1.04x; `rivals/aes_128_gcm_seal` 1.64-1.73x
+        at 64 octets, `aes_128_gcm_open` 1.42-1.45x, `aes_256_gcm_seal` at 1 KiB 1.04x, `tiers/aes_128_gcm_seal` at
+        1 KiB 1.04x at v3 - every other row no difference: 16 KiB, v1 (its driver untouched), and the controls whose
+        code did not change (`quic/open_ct_aes128`, `quic/hp_mask_aes128`). The new line: 0.0925 ns an octet plus 39.4
+        ns a call. A GCM over a whole burst (one pass over many packets' blocks) could still share the wipe,
+        `vzeroall` and the J0 blocks between packets - the rest of those 39.4 ns, perhaps 10 a packet - for a driver of
+        its own beside TLS's: measured, not built. *Proof:* the whole suite at v3, the AES-GCM, TLS, QUIC and HTTP/3
+        classes at v2 and v1 (`AesGcmTests.MatchesDotNetAndRefusesForgeries`: .NET's AesGcm on 3,000 random keys, AAD
+        of 0 to 300 octets on both sides of 16 and 128, texts of 0 to 2,100 octets, in place too, forgeries refused),
+        `tiers.c`, `ct.c` (both drivers' AES-NI form under memcheck), the TLS and QUIC record fuzzers' corpora replayed.
+        *Mutation testing* (18 mutants on d804651c with the change, in a worktree of its own: each driver's batch start
+        and count, the AAD's wait threshold and its clearing, the stitched last step, the partial block's mask, the
+        lengths block's place, the seal's last step without a tail, open's batch - VAES's judged at v3, AES-NI's at
+        v2): all 18 caught, every one by `MatchesDotNetAndRefusesForgeries`.
       - **10e, the length-oblivious open** (2026-12-10; RFC9001-9.5-1, a MUST, step 2's residual): the receive path
         (quic_recv.asm) takes `httpasm_quic_unprotect_ct` and `httpasm_quic_open_ct`, and from the header protection's
         mask to the tag's verdict no branch, address or count follows the packet number's length or value.

@@ -319,6 +319,27 @@ QUICBENCH_GRO=1 PAIRS=4 benchmarks/flagship-ab.sh ../before . 3 10             #
 
 ## Results
 
+**2026-12-10: AES-GCM's ends (M4 step 10c).** One GHASH batch for the tail's blocks, the lengths block and (under one
+step of text) the AAD's last block; a seal's last full step hashed during the tail's rounds; the tail hashed from its
+own buffer - in both carry-less drivers. `bench.sh ab 83eed0d5 --filter '*aes_*_gcm_*'` and `--filter 'quic/*aes128*'`,
+3 processes x 41 rounds, OpenSSL 3.5.9 beside. ns, fastest, process 1 (the ratios are each process's paired verdict):
+
+| Case | 83eed0d5, v3 | this build, v3 | v3, the three processes | v2, the three processes |
+|---|---:|---:|---|---|
+| `quic/seal_aes128`, 50 octets | 120.7 | 81.4 | 1.482x, 1.489x, 1.480x | 1.509x, 1.498x, 1.505x |
+| `quic/seal_aes128`, 1,200 octets | 235.9 | 211.1 | 1.114x, 1.119x, 1.124x | 1.072x, 1.070x, 1.071x |
+| `quic/open_aes128`, 50 octets | 117.6 | 85.7 | 1.374x, 1.380x, 1.377x | 1.339x, 1.311x, 1.316x |
+| `quic/open_aes128`, 1,200 octets | 244.5 | 233.7 | 1.044x, 1.037x, 1.041x | 1.035x, 1.038x, 1.036x |
+| `rivals/aes_128_gcm_seal`, 64 octets (best) | 73.9 | 42.2 | 1.712x, 1.639x, 1.733x | |
+| `rivals/aes_128_gcm_open`, 64 octets (best) | 66.9 | 46.0 | 1.448x, 1.417x, 1.441x | |
+| `rivals/aes_256_gcm_seal`, 1 KiB (best) | 165.0 | 157.4 | 1.044x, 1.048x, 1.046x | |
+| `tiers/aes_128_gcm_seal`, 1 KiB | 154.0 | 148.1 | 1.041x, 1.039x, 1.045x | no difference |
+
+No difference: every 16 KiB row, every v1 row (the bitsliced driver is untouched), `rivals/aes_*_gcm_open` at 1 KiB,
+and the controls whose code did not change - `quic/open_ct_aes128` (the length-oblivious pair has its own GCM
+routines) and `quic/hp_mask_aes128`. (`rivals/aes_128_gcm_seal` at 1 KiB: 1.040x, 1.050x, 1.030x, "not proven".)
+DESIGN.md's step 10c record has the cost curve before and after.
+
 **2026-12-10: Poly1305 four blocks a step (M4 step 10e).** ChaCha20-Poly1305's length-oblivious verifier hashes the
 ciphertext's bulk in AVX2 at v3 (`cp_blocks_avx2`, from 12 blocks): `bench.sh ab 83eed0d5 --filter
 'quic/open*_chacha20/*'`, 3 processes x 41 rounds, one thread pinned to CPU 24, OpenSSL 3.5.9 beside. ns, fastest, the
