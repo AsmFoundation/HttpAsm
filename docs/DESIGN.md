@@ -8752,6 +8752,41 @@ and the approved architecture review of that day, section 1):
         literal: the tests now ask both tables for an empty value's index (HPACK's static user-agent, 58; each dynamic
         table's own entry). The second round - Q2b (16 octets struck off a step), Q3b (the loop taken with 7 left) and
         Q7 - caught all three.
+      - **10d, the bulk path - measured, not built** (2026-12-10): the profile it waited on (callgrind, the HTTP/3
+        server answering 1 MiB answers, 24 s of load, scratch `profile-tree.sh` and `profile-top.sh` on 90c7e71f: 6.28
+        instructions an octet, 151 thousand packets). Under valgrind the AEAD runs AES-NI's driver and `rep movsb` counts
+        an instruction an octet, so its share overstates both: `gcm_crypt_ni` 40.7%, the stream data's copy into
+        packets (`ha_quic_flow_out`'s) 17.4%, the answer body's copy (`h3_answer`) 15.9%. The rest, about 2,100
+        instructions a packet, is the bookkeeping a bulk path would cut - and it is spread over some seventy routines,
+        none above 234 a packet: `ha_quic_packet_out` 234, `ha_quic_flow_out` 158, `ha_quic_datagram_out` 124,
+        `ha_quic_wants` 103, `ha_quic_ack_in` 84, `httpasm_quic_send` 76, `ha_quic_flow_wants` 63, `ha_quic_sent` 58,
+        the header protection's two 104, then many under 40 (the loss timers, the paths, the IDs, the varints). A path
+        for consecutive full packets of one stream could skip the general selection - `ha_quic_wants`,
+        `ha_quic_datagram_out`, `ha_quic_packet_out` and `ha_quic_flow_out`'s choices, about 680 a packet, some 7.6% of
+        the instructions an octet - at the price of a second send path every rule of the first must hold for (the loss
+        records, the pacer's bucket, the window's flight, ECN, the key phase, a path's limits, the packet number's
+        length). Not taken in M4: the measured ceiling is below the price; the hints of 10a (-3.3%) were the shape that
+        paid for that profile, and the same kind - each routine's own work cut - stays open.
+      - **10g, the numbers** (2026-12-10, 90c7e71f: step 10 whole): `flagship.sh`, QUICBENCH_GRO=1, the load on CPUs
+        8-15, 3 rounds of 10 s, two servers of the build (s1, s2: the A/A), medians; the host's Windows side at about
+        30% (other sessions), so the figures carry that load as the 10b row's calm window did not. Server CPU, ns an
+        octet of the answers (user, system):
+
+        | | HTTP/2 over TLS | HTTP/3 | h3/h2 an octet | h3/h2 a request |
+        |---|---:|---:|---:|---:|
+        | large (1 MiB), four workers on CPUs 0-3 | 0.469, 0.456 (0.29, 0.17) | 0.881, 0.906 (0.59-0.62, 0.28) | 1.878, 1.987 | |
+        | large, one worker on CPU 0 | 0.393, 0.395 (0.24-0.25, 0.14-0.15) | 0.795, 0.798 (0.52-0.54, 0.28) | 2.023, 2.020 | |
+        | small (13 octets), four workers | 128.7-134.9 ns a request octet | 34.4-34.9 | | 0.943, 1.000 |
+        | small, one worker | 1.22-1.23 µs a request | 1.49-1.51 µs | | 1.221, 1.228 |
+
+        Step 10 took large answers' h3/h2 from 4.8 (89e6b5eb, before it) to about 2: the pacer's trains (10b) were most
+        of it, the hints, the masks pass, the AEAD's ends and the length-oblivious open's levers the rest. The goal -
+        HTTP/3 at or below HTTP/2 over TLS's CPU an octet - is not reached: both halves are about twice TCP's, the
+        system half (0.28 against 0.14-0.18: UDP's segments through the kernel, and on loopback the load's receiving
+        charged to the sender) and the user half (0.52-0.62 against 0.24-0.29: about 2,100 instructions of
+        bookkeeping a 1,445-octet packet, 10d's profile, and an AEAD call's 39 ns where TLS pays it a 16 KiB record).
+        Small answers are at parity per request on four workers and 1.22x on one. Step 11's AF_XDP is the system
+        half's lever; 10d's measured bulk path, the user half's.
    11. **AF_XDP:** the opt-in path, measured on the worker's NIC.
    12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18
        stacks in both roles; h3spec; Chromium and Firefox; curl; OpenSSL 3.5's QUIC; the fuzzing

@@ -319,6 +319,22 @@ QUICBENCH_GRO=1 PAIRS=4 benchmarks/flagship-ab.sh ../before . 3 10             #
 
 ## Results
 
+**2026-12-10: the flagship after step 10 (M4 step 10g).** `flagship.sh` on 90c7e71f, `QUICBENCH_GRO=1`, the load on
+CPUs 8-15, 3 rounds of 10 s, medians of each server (s1, s2); the Windows side at about 30% from other sessions. Server
+CPU, ns an octet (user, system), and the h3/h2 ratio of each server:
+
+| Scenario, workers | HTTP/2 over TLS | HTTP/3 | h3/h2 |
+|---|---:|---:|---:|
+| large (1 MiB answers), 4 on CPUs 0-3 | 0.469, 0.456 (0.29, 0.17) | 0.881, 0.906 (0.59-0.62, 0.28) | 1.878, 1.987 an octet |
+| large, 1 on CPU 0 | 0.393, 0.395 (0.24-0.25, 0.14-0.15) | 0.795, 0.798 (0.52-0.54, 0.28) | 2.023, 2.020 an octet |
+| small (13-octet answers), 4 | 1.75, 1.67 µs a request | 1.65, 1.67 µs | 0.943, 1.000 a request |
+| small, 1 | 1.22, 1.23 µs a request | 1.49, 1.51 µs | 1.221, 1.228 a request |
+
+Before step 10 (89e6b5eb) large answers cost HTTP/3 4.8 times HTTP/2's CPU an octet; now about 2. The goal - at or
+below HTTP/2 - is not reached: HTTP/3's user and system halves are each about twice TCP's (DESIGN.md's step 10g record:
+the system half is UDP's kernel path, AF_XDP's lever; the user half the per-packet bookkeeping, 10d's measured bulk
+path).
+
 **2026-12-10: HPACK's and QPACK's table compares (M4 step 10f).** `repe cmpsb` gave way to `ha_octets_equal`, eight
 octets a compare. `parsers/hpack_encode/an answer's 7 fields, indexed` is new (`suite_parsers.c`: an HTTP/2 answer's
 :status, date, content-type, server, cache-control, vary and content-encoding through a table that holds them after the
