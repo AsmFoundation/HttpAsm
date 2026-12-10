@@ -55,6 +55,9 @@ cc_four:    dd 4, 4, 4, 4                   ; the next four blocks' counters
 cc_one:     dd 1, 0, 0, 0                   ; a horizontal block's counter + 1 (modulo 2^32)
 align 16
 cc_iota:    db 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15     ; (10e) each octet's place
+align 32
+cc_mask26:  times 4 dq 0x3ffffff        ; (10e) a 26-bit limb, in each lane (cp_blocks_avx2)
+cc_hibit26: times 4 dq 1 << 24          ; (10e) a block's 2^128 in its top limb (2^128 = 2^(104 + 24))
 
 section .text
 
@@ -1902,7 +1905,8 @@ ha_chacha20_masks:
 ; block (RFC 8439 2.8: every block a whole one, with 2^128), the blocks s decides by mask, and the
 ; tag into the frame's VC_TAG. In: rbp the area (P_KEY done, h = 0), rbx s, r13 the associated
 ; data, r14 h0, r15 the ciphertext, c_hi in the caller's stack arguments. Clobbers rax, rcx, rdx,
-; rsi, rdi, r8-r12, xmm0, xmm1 and the flags.
+; rsi, rdi, r8-r12, xmm0, xmm1 and the flags; at v3 every vector register (cp_blocks_avx2 leaves
+; them all zero).
 %macro VC_FLOW 2
     ; The associated data's whole blocks before h0: floor(h0 / 16), associated data whatever s is.
     mov         r12, r13
@@ -1943,12 +1947,18 @@ ha_chacha20_masks:
     sar         rax, 63                     ; all ones when r > 16
     VC_KEEP
 %%aad_done:
-    ; The ciphertext's blocks but its last: floor((c_hi - 1) / 16), ciphertext whatever s is.
+    ; The ciphertext's blocks but its last: floor((c_hi - 1) / 16), ciphertext whatever s is - the
+    ; bulk of the work, which v3 does four blocks a step (cp_blocks_avx2: from CPV_MIN blocks up,
+    ; the scalar loop below that).
     mov         r12, r15
     mov         rcx, [rbp + VC_ARGS]
     dec         rcx
     shr         rcx, 4
+  %if %1 == 3
+    call        cp_blocks_avx2
+  %else
     call        cp_blocks_v%1
+  %endif
     ; Its last block: c_hi's last 1 to 16 octets, padded with zeros through the area (a load of 16
     ; could pass the packet's end); the s octets past the true end are zeros already (the caller's
     ; contract). Through h, and h kept when the true ciphertext reaches into it: its octets
@@ -2000,7 +2010,8 @@ ha_chacha20_masks:
 ;   (ha_chacha20_ct_decrypt, which wipes the pair). Decrypts nothing itself, so a forgery yields no
 ;   plaintext. (A ChaCha20 call for the one-time key alone took 140 ns at v3 - a block's chain of
 ;   dependent rounds - in this routine's first form; the stitched open makes it free beside block
-;   1, so this does too.) Poly1305 by mul (v1, v2) or BMI2's mulx (v3), as httpasm_poly1305.
+;   1, so this does too.) Poly1305 by mul (v1, v2) or BMI2's mulx (v3), as httpasm_poly1305; at v3
+;   the ciphertext's bulk four blocks a step in AVX2 (cp_blocks_avx2) once it has CPV_MIN blocks.
 ;   Contract (the caller's, unchecked): s is 0 to 3 (only its low 2 bits are read); c_hi is 3 or
 ;   more (s at most); c[c_hi - s .. c_hi) are zeros (ha_quic_ct_move leaves them so); aad[0 .. h0 +
 ;   18) and c[0 .. c_hi) are readable (the uncertain associated-data blocks are loaded whole);
@@ -2156,3 +2167,343 @@ ha_chacha20_ct_decrypt:
     pop         rbx
     ret
 .end:
+
+; =============================================================================
+; Poly1305 four blocks a step in AVX2 (M4 step 10e): the length-oblivious verifier's bulk pass at
+; v3. The verifier cannot stitch Poly1305 into ChaCha20's rounds as the AEAD does (it decrypts
+; nothing until the tag has verified), so its scalar pass ran alone, bound by one block's chain of
+; dependent multiplications (about 16 cycles a block: 75 blocks were 400 of the verifier's 575 ns at
+; a 1,200-octet payload). Four independent chains in the lanes of YMM registers, each multiplied
+; by r^4, break it.
+;
+; The representation (OpenSSL's poly1305_blocks_avx2, by Andy Polyakov, has the same arrangement):
+; five 26-bit limbs, h = h0 + 2^26 h1 + 2^52 h2 + 2^78 h3 + 2^104 h4, one value a 64-bit lane,
+; because vpmuludq multiplies the low 32 bits of each lane into 64: a product of two limbs is below
+; 2^57, and five of them summed fit a lane with room for four lanes' sums. A limb's product past
+; 2^130 folds back times 5 (2^130 = 5 modulo 2^130 - 5), so each multiplier comes with
+; s_i = 5 r_i:
+;   d0 = h0 r0 + h1 s4 + h2 s3 + h3 s2 + h4 s1      d3 = h0 r3 + h1 r2 + h2 r1 + h3 r0 + h4 s4
+;   d1 = h0 r1 + h1 r0 + h2 s4 + h3 s3 + h4 s2      d4 = h0 r4 + h1 r3 + h2 r2 + h3 r1 + h4 r0
+;   d2 = h0 r2 + h1 r1 + h2 r0 + h3 s4 + h4 s3
+; then a lazy carry (each limb's bits 26 and up into the next, h4's times 5 into h0, in two
+; interleaved chains) leaves every limb below 2^26 + 2^9 - small enough that h + a message limb
+; stays below 2^28, inside vpmuludq's 32 bits, and the next products inside their bounds.
+;
+; Horner's rule over blocks m_1 .. m_n is h' = h r^n + m_1 r^n + m_2 r^(n-1) + ... + m_n r. Lane j
+; of four takes blocks 4t + j and computes acc_j = (acc_j + m) r^4 for every group of four but the
+; last, which multiplies lane j by r^(4-j) instead; h starts in lane 0; the lanes' sum is h'. The
+; lanes hold the blocks 0, 2, 1, 3 of a group (vpunpcklqdq pairs the low halves within each
+; 128-bit half: two plain loads, no cross-lane permutation a step), so the last group's
+; multipliers are r^4, r^2, r^3 and r in lanes 0 to 3.
+;
+; Constant time as the scalar pass is: every count, address and branch follows the number of
+; blocks (public), never h, r or the text; vpmuludq's latency does not depend on its operands.
+; =============================================================================
+
+; The frame (32-byte aligned: the multipliers are memory operands of 256-bit multiplications).
+PV_LANE     equ 0                           ; the last group's multipliers: R0-R4, S1-S4 at 32 i, lane j's power in qword j
+PV_BCAST    equ PV_LANE + 9 * 32            ; r^4's multipliers in all four lanes, in the same order
+PV_ZERO     equ PV_BCAST + 9 * 32           ; 16 octets of zeros: P_BLOCK's block while the powers are made
+PV_H        equ PV_ZERO + 16                ; h (24 octets), kept while r8-r10 make the powers
+PV_COUNT    equ PV_H + 24                   ; the blocks' count
+PV_END      equ PV_COUNT + 8
+PV_FRAME    equ (PV_END + 31) & -32         ; 640: twenty 32-octet stores wipe it
+
+; CPV_MIN: the fewest blocks cp_blocks_avx2 takes on; fewer go to the scalar loop whole. The vector
+; pass pays a fixed price first (three multiplications for r^2 to r^4 in a chain, the tables, the
+; lanes' sums at the end: about 30 ns), then about 7.5 cycles a block against the scalar loop's
+; 15.4. Measured at v3 on one core (the verifier alone, each count built both ways, three rounds:
+; step 10e's record), the two tie at 12 blocks (241 ns), the scalar loop wins at 8 (220 against
+; 230) and the vector pass from 14 (243 against 251; 75 blocks: 403 against 575). A preprocessor
+; value, so the check below runs under nasm -E too: at least 8 makes two groups of four, so the
+; loop over the groups before the last runs at least once and needs no test before its first step.
+%assign CPV_MIN 12
+%if CPV_MIN < 8
+  %error "CPV_MIN below 8: cp_blocks_avx2's loop needs two groups of four"
+%endif
+
+; PV_POWER lane: the 130-bit value in r8, r9, r10 (r10 at most 4: P_BLOCK's partial reduction) as
+; five 26-bit limbs and four limbs times 5 into the frame's PV_LANE table at qword lane. The value
+; is not reduced fully, so its top limb holds bits 104-130 (below 2^27; 5 times it below 2^30):
+; only its residue matters, and the products' bounds above allow it. Keeps r8-r10 (the next
+; power's input). Clobbers rax, rdx.
+%macro PV_POWER 1
+    mov         eax, r8d
+    and         eax, 0x3ffffff
+    mov         [rsp + PV_LANE + 8 * %1], rax               ; R0: bits 0-25
+    mov         rax, r8
+    shr         rax, 26
+    and         eax, 0x3ffffff
+    mov         [rsp + PV_LANE + 32 + 8 * %1], rax          ; R1: bits 26-51
+    lea         rdx, [rax + 4 * rax]
+    mov         [rsp + PV_LANE + 160 + 8 * %1], rdx         ; S1 = 5 R1
+    mov         rax, r8
+    shrd        rax, r9, 52
+    and         eax, 0x3ffffff
+    mov         [rsp + PV_LANE + 64 + 8 * %1], rax          ; R2: bits 52-77, across the words
+    lea         rdx, [rax + 4 * rax]
+    mov         [rsp + PV_LANE + 192 + 8 * %1], rdx         ; S2
+    mov         rax, r9
+    shr         rax, 14
+    and         eax, 0x3ffffff
+    mov         [rsp + PV_LANE + 96 + 8 * %1], rax          ; R3: bits 78-103
+    lea         rdx, [rax + 4 * rax]
+    mov         [rsp + PV_LANE + 224 + 8 * %1], rdx         ; S3
+    mov         rax, r9
+    shrd        rax, r10, 40                                ; R4: bits 104-130 (r10's bits at 24-26)
+    mov         [rsp + PV_LANE + 128 + 8 * %1], rax
+    lea         rdx, [rax + 4 * rax]
+    mov         [rsp + PV_LANE + 256 + 8 * %1], rdx         ; S4
+%endmacro
+
+; PV_LOAD: the next four blocks at r12 as limbs, each with 2^128, added to the accumulators
+; (ymm0-ymm4: limb i of the four lanes in ymm i); r12 advanced by 64. Lanes: blocks 0, 2, 1, 3.
+; Clobbers ymm10-ymm12 (ymm15 holds the 26-bit mask).
+%macro PV_LOAD 0
+    vmovdqu     ymm10, [r12]                ; blocks 0 | 1
+    vmovdqu     ymm11, [r12 + 32]           ; blocks 2 | 3
+    vpunpckhqdq ymm12, ymm10, ymm11         ; bits 64-127 of blocks 0, 2 | 1, 3
+    vpunpcklqdq ymm10, ymm10, ymm11         ; bits 0-63, the same lanes
+    vpand       ymm11, ymm10, ymm15
+    vpaddq      ymm0, ymm0, ymm11           ; + limb 0: bits 0-25
+    vpsrlq      ymm11, ymm10, 26
+    vpand       ymm11, ymm11, ymm15
+    vpaddq      ymm1, ymm1, ymm11           ; + limb 1: bits 26-51
+    vpsrlq      ymm10, ymm10, 52
+    vpsllq      ymm11, ymm12, 12
+    vpor        ymm10, ymm10, ymm11
+    vpand       ymm10, ymm10, ymm15
+    vpaddq      ymm2, ymm2, ymm10           ; + limb 2: bits 52-77, across the halves
+    vpsrlq      ymm11, ymm12, 14
+    vpand       ymm11, ymm11, ymm15
+    vpaddq      ymm3, ymm3, ymm11           ; + limb 3: bits 78-103
+    vpsrlq      ymm12, ymm12, 40
+    vpor        ymm12, ymm12, [rel cc_hibit26]
+    vpaddq      ymm4, ymm4, ymm12           ; + limb 4: bits 104-127, and the block's 2^128
+    add         r12, 64
+%endmacro
+
+; PV_MUL table: d = h r lane by lane, the products' sums d0-d4 into ymm5-ymm9, from h in ymm0-ymm4
+; and the multipliers at table (an address expression: R0-R4 at +0 to +128, S1-S4 at +160 to +256).
+; Every multiplication takes its multiplier from memory (micro-fused: the loads ride along), which
+; leaves ymm10-ymm14 for the products. Clobbers ymm10-ymm14.
+%macro PV_MUL 1
+    vpmuludq    ymm5, ymm0, [%1 + 0]        ; d0 = h0 r0
+    vpmuludq    ymm6, ymm0, [%1 + 32]       ; d1 = h0 r1
+    vpmuludq    ymm7, ymm0, [%1 + 64]       ; d2 = h0 r2
+    vpmuludq    ymm8, ymm0, [%1 + 96]       ; d3 = h0 r3
+    vpmuludq    ymm9, ymm0, [%1 + 128]      ; d4 = h0 r4
+    vpmuludq    ymm10, ymm1, [%1 + 256]     ; h1 s4
+    vpmuludq    ymm11, ymm1, [%1 + 0]       ; h1 r0
+    vpmuludq    ymm12, ymm1, [%1 + 32]      ; h1 r1
+    vpmuludq    ymm13, ymm1, [%1 + 64]      ; h1 r2
+    vpmuludq    ymm14, ymm1, [%1 + 96]      ; h1 r3
+    vpaddq      ymm5, ymm5, ymm10
+    vpaddq      ymm6, ymm6, ymm11
+    vpaddq      ymm7, ymm7, ymm12
+    vpaddq      ymm8, ymm8, ymm13
+    vpaddq      ymm9, ymm9, ymm14
+    vpmuludq    ymm10, ymm2, [%1 + 224]     ; h2 s3
+    vpmuludq    ymm11, ymm2, [%1 + 256]     ; h2 s4
+    vpmuludq    ymm12, ymm2, [%1 + 0]       ; h2 r0
+    vpmuludq    ymm13, ymm2, [%1 + 32]      ; h2 r1
+    vpmuludq    ymm14, ymm2, [%1 + 64]      ; h2 r2
+    vpaddq      ymm5, ymm5, ymm10
+    vpaddq      ymm6, ymm6, ymm11
+    vpaddq      ymm7, ymm7, ymm12
+    vpaddq      ymm8, ymm8, ymm13
+    vpaddq      ymm9, ymm9, ymm14
+    vpmuludq    ymm10, ymm3, [%1 + 192]     ; h3 s2
+    vpmuludq    ymm11, ymm3, [%1 + 224]     ; h3 s3
+    vpmuludq    ymm12, ymm3, [%1 + 256]     ; h3 s4
+    vpmuludq    ymm13, ymm3, [%1 + 0]       ; h3 r0
+    vpmuludq    ymm14, ymm3, [%1 + 32]      ; h3 r1
+    vpaddq      ymm5, ymm5, ymm10
+    vpaddq      ymm6, ymm6, ymm11
+    vpaddq      ymm7, ymm7, ymm12
+    vpaddq      ymm8, ymm8, ymm13
+    vpaddq      ymm9, ymm9, ymm14
+    vpmuludq    ymm10, ymm4, [%1 + 160]     ; h4 s1
+    vpmuludq    ymm11, ymm4, [%1 + 192]     ; h4 s2
+    vpmuludq    ymm12, ymm4, [%1 + 224]     ; h4 s3
+    vpmuludq    ymm13, ymm4, [%1 + 256]     ; h4 s4
+    vpmuludq    ymm14, ymm4, [%1 + 0]       ; h4 r0
+    vpaddq      ymm5, ymm5, ymm10
+    vpaddq      ymm6, ymm6, ymm11
+    vpaddq      ymm7, ymm7, ymm12
+    vpaddq      ymm8, ymm8, ymm13
+    vpaddq      ymm9, ymm9, ymm14
+%endmacro
+
+; PV_CARRY: the lazy carry, d (ymm5-ymm9, each below 2^58) into h (ymm0-ymm4): two chains
+; interleaved, d3 -> d4 -> h0 -> h1 and d0 -> d1 -> d2 -> h3 -> h4, so neither waits on the other.
+; After it h0, h2 and h3 are below 2^26, h1 below 2^26 + 2^9 and h4 below 2^26 + 2^7 (the carries
+; out of h0 and h3 are what a second pass would still move). Clobbers ymm10, ymm11.
+%macro PV_CARRY 0
+    vpsrlq      ymm10, ymm8, 26
+    vpand       ymm3, ymm8, ymm15
+    vpaddq      ymm9, ymm9, ymm10           ; d3's carry -> d4
+    vpsrlq      ymm10, ymm5, 26
+    vpand       ymm0, ymm5, ymm15
+    vpaddq      ymm6, ymm6, ymm10           ; d0's -> d1
+    vpsrlq      ymm10, ymm9, 26
+    vpand       ymm4, ymm9, ymm15
+    vpsrlq      ymm11, ymm6, 26
+    vpand       ymm1, ymm6, ymm15
+    vpaddq      ymm7, ymm7, ymm11           ; d1's -> d2
+    vpaddq      ymm0, ymm0, ymm10
+    vpsllq      ymm10, ymm10, 2
+    vpaddq      ymm0, ymm0, ymm10           ; d4's, times 5 (2^130 = 5) -> h0
+    vpsrlq      ymm11, ymm7, 26
+    vpand       ymm2, ymm7, ymm15
+    vpaddq      ymm3, ymm3, ymm11           ; d2's -> h3
+    vpsrlq      ymm10, ymm0, 26
+    vpand       ymm0, ymm0, ymm15
+    vpaddq      ymm1, ymm1, ymm10           ; h0's -> h1
+    vpsrlq      ymm11, ymm3, 26
+    vpand       ymm3, ymm3, ymm15
+    vpaddq      ymm4, ymm4, ymm11           ; h3's -> h4
+%endmacro
+
+; PV_HSUM d, reg: the four lanes of ymm d summed into the 64-bit reg (each below 2^58: the sum
+; fits). Clobbers xmm10, xmm11.
+%macro PV_HSUM 2
+    vextracti128 xmm10, ymm%1, 1
+    vpaddq      xmm10, xmm10, xmm%1         ; lanes 0 + 2, 1 + 3
+    vpunpckhqdq xmm11, xmm10, xmm10
+    vpaddq      xmm10, xmm10, xmm11
+    vmovq       %2, xmm10
+%endmacro
+
+; -----------------------------------------------------------------------------
+; cp_blocks_avx2: cp_blocks_v3's contract, four blocks a step (above): h through rcx whole blocks
+; at r12, each with 2^128, r12 advanced past them. Fewer than CPV_MIN blocks go to cp_blocks_v3
+; whole (a tail jump). Otherwise the first rcx mod 4 blocks go through the scalar loop, while the
+; powers' chain is still in flight (nothing ties the two: the out-of-order core runs them side by
+; side), and the rest in groups of four; h comes back partially reduced, as P_BLOCK leaves it (h2
+; at most 4), so scalar blocks may follow.
+;   In: rbp = the Poly1305 area (PA_R0, PA_R1, PA_S1 from P_KEY), r8-r10 = h, r12 = the blocks,
+;   rcx = their count (public). AVX2 and BMI2 (v3 only).
+;   Clobbers rax, rcx, rdx, rsi, rdi, r11, the flags and every vector register: they are all zero
+;   on return (vzeroall - the lanes held h and r's powers - which also leaves the upper halves
+;   clean for the legacy SSE code that follows). The frame (r's powers, h) is wiped.
+; -----------------------------------------------------------------------------
+align 16
+cp_blocks_avx2:
+    cmp         rcx, CPV_MIN
+    jb          cp_blocks_v3                ; too few to pay for the powers: the scalar loop
+    push        rbx
+    mov         rbx, rsp
+    and         rsp, -32
+    sub         rsp, PV_FRAME
+    mov         [rsp + PV_COUNT], rcx
+    mov         [rsp + PV_H], r8
+    mov         [rsp + PV_H + 8], r9
+    mov         [rsp + PV_H + 16], r10
+    xor         eax, eax
+    mov         [rsp + PV_ZERO], rax
+    mov         [rsp + PV_ZERO + 8], rax
+    ; r^1 to r^4 into the last group's table: r^4 in lane 0 (block 0), r^2 in lane 1 (block 2), r^3
+    ; in lane 2 (block 1), r in lane 3 (block 3). Each power is P_BLOCK's product of the one before
+    ; and r over a block of zeros with no 2^128: (p + 0) r.
+    mov         r8, [rbp + PA_R0]
+    mov         r9, [rbp + PA_R1]
+    xor         r10d, r10d
+    PV_POWER    3
+    P_BLOCK     1, rsp + PV_ZERO, 0         ; r^2
+    PV_POWER    1
+    P_BLOCK     1, rsp + PV_ZERO, 0         ; r^3
+    PV_POWER    2
+    P_BLOCK     1, rsp + PV_ZERO, 0         ; r^4
+    PV_POWER    0
+    ; The first count mod 4 blocks, one by one (h's own chain, independent of the powers'), so the
+    ; lanes take whole groups of what is left.
+    mov         r8, [rsp + PV_H]
+    mov         r9, [rsp + PV_H + 8]
+    mov         r10, [rsp + PV_H + 16]
+    mov         rcx, [rsp + PV_COUNT]
+    and         ecx, 3
+    call        cp_blocks_v3
+    ; r^4 in every lane, for the groups before the last.
+%assign pv 0
+%rep 9
+    vpbroadcastq ymm0, [rsp + PV_LANE + 32 * pv]
+    vmovdqa     [rsp + PV_BCAST + 32 * pv], ymm0
+  %assign pv pv + 1
+%endrep
+    ; h into lane 0 as limbs (vmovq zeroes lanes 1-3: they start empty), h2's bits in limb 4's
+    ; 24-26.
+    mov         eax, r8d
+    and         eax, 0x3ffffff
+    vmovq       xmm0, rax
+    mov         rax, r8
+    shr         rax, 26
+    and         eax, 0x3ffffff
+    vmovq       xmm1, rax
+    mov         rax, r8
+    shrd        rax, r9, 52
+    and         eax, 0x3ffffff
+    vmovq       xmm2, rax
+    mov         rax, r9
+    shr         rax, 14
+    and         eax, 0x3ffffff
+    vmovq       xmm3, rax
+    mov         rax, r9
+    shrd        rax, r10, 40
+    vmovq       xmm4, rax
+    vmovdqa     ymm15, [rel cc_mask26]
+    mov         rcx, [rsp + PV_COUNT]
+    shr         rcx, 2                      ; the groups of four: at least CPV_MIN / 4
+    dec         rcx                         ; all but the last multiply by r^4
+.step:
+    PV_LOAD
+    PV_MUL      rsp + PV_BCAST
+    PV_CARRY
+    dec         rcx
+    jnz         .step
+    ; The last group: each lane by its block's power, then the lanes' sums (each limb's below
+    ; 2^60) as one number, h = d0 + 2^26 d1 + 2^52 d2 + 2^78 d3 + 2^104 d4, in three words: each d
+    ; split where a word ends (d1 at bit 38, d2 at 12, d3 at 50, d4 at 24).
+    PV_LOAD
+    PV_MUL      rsp + PV_LANE
+    PV_HSUM     5, rax
+    PV_HSUM     6, rdx
+    PV_HSUM     7, rsi
+    PV_HSUM     8, rdi
+    PV_HSUM     9, r11
+    xor         r10d, r10d
+    mov         r8, rdx
+    shl         r8, 26
+    shr         rdx, 38
+    add         r8, rax                     ; d0 + the low part of 2^26 d1
+    mov         r9, rdx
+    adc         r9, 0                       ; its high part (below 2^22: no carry out)
+    mov         rax, rsi
+    shl         rax, 52
+    shr         rsi, 12
+    add         r8, rax
+    adc         r9, rsi                     ; 2^52 d2 (r9 stays below 2^49: no carry out)
+    mov         rax, rdi
+    shl         rax, 14
+    shr         rdi, 50
+    add         r9, rax
+    adc         r10, rdi                    ; 2^78 d3
+    mov         rax, r11
+    shl         rax, 40
+    shr         r11, 24
+    add         r9, rax
+    adc         r10, r11                    ; 2^104 d4: r10 below 2^37
+    P_FOLD                                  ; bits 130 and up times 5 back in: h2 at most 4
+    ; Wipe: the registers (h's limbs, the products, r^4) and the frame (every power, h) - a loop,
+    ; as the verifier's own wipe: the coverage build preprocesses this file alone (nasm -E), which
+    ; cannot count a %rep by an equ.
+    vzeroall
+    xor         ecx, ecx
+.wipe:
+    vmovdqa     [rsp + rcx], ymm0
+    add         ecx, 32
+    cmp         ecx, PV_FRAME
+    jb          .wipe
+    mov         rsp, rbx
+    pop         rbx
+    ret

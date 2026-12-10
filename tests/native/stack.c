@@ -1802,8 +1802,10 @@ static void run_quic_seals(void)
  * second uncertain block runs (h0 = 15) - with a 284-octet payload, sealed, then unprotected and opened by the
  * length-oblivious pair: ha_quic_ct_move's frame, then the suite's verifier (AES-GCM: ha_gcm_verify_ct's 376-octet
  * frame - H's powers, the state - with httpasm_aes_encrypt_block's beneath it, v1's expanded keys; ChaCha20-Poly1305:
- * the one-time key's httpasm_chacha20 and Poly1305's area), then the decryption (httpasm_aes_gcm_seal's counter mode,
- * or ChaCha20 from counter 1). The plaintext, at pn_offset + 4, is the output that must match across stacks. */
+ * the verifier's frame - the state for blocks 0 and 1, made side by side, and Poly1305's area - and at v3, the 284
+ * octets being 17 of Poly1305's blocks, cp_blocks_avx2's 640-octet table of r's powers beneath it), then the decryption
+ * (ha_gcm_ctr, GCM's counter mode alone; or ChaCha20 from counter 2 after the pair's block 1). The plaintext, at
+ * pn_offset + 4, is the output that must match across stacks. */
 static uint8_t quic_ct_packet[400];
 static void quic_open_ct_suite(int suite)
 {

@@ -319,6 +319,20 @@ QUICBENCH_GRO=1 PAIRS=4 benchmarks/flagship-ab.sh ../before . 3 10             #
 
 ## Results
 
+**2026-12-10: Poly1305 four blocks a step (M4 step 10e).** ChaCha20-Poly1305's length-oblivious verifier hashes the
+ciphertext's bulk in AVX2 at v3 (`cp_blocks_avx2`, from 12 blocks): `bench.sh ab 83eed0d5 --filter
+'quic/open*_chacha20/*'`, 3 processes x 41 rounds, one thread pinned to CPU 24, OpenSSL 3.5.9 beside. ns, fastest, the
+packet's copy in each call:
+
+| Case | 83eed0d5, v3 | this build, v3 | the three processes' verdicts | step by step, v3 | OpenSSL 3.5.9 |
+|---|---:|---:|---|---:|---:|
+| `open_ct_chacha20`, 1,200 octets | 1,463 | 1,267 | 1.154x, 1.158x, 1.148x: faster (v4 alike) | 1,144 | 1,412 |
+| `open_ct_chacha20`, 50 octets | 384.2 | 385.1 | no difference (3 blocks: the scalar loop) | 365.0 | 556.3 |
+
+v1 and v2 (the scalar loop) and the step-by-step open (untouched: the control) show no difference in any process. The
+threshold is the verifier's own measurement (DESIGN.md's step 10e record): the scalar loop is faster at 8 blocks, the two
+tie at 12, the vector pass is faster from 14.
+
 **2026-12-10: the length-oblivious open (M4 step 10e).** `quic/open_ct_*` (new in `suite_quic.c`: the packet of
 `quic/open_*` opened by `httpasm_quic_unprotect_ct` and `httpasm_quic_open_ct`, which the receive path takes since
 this step - RFC9001-9.5-1, nothing following the packet number's length until the tag verified), 41 rounds, one
@@ -339,7 +353,8 @@ it overlapped, a store-forwarding stall a block (carried in a register: 454 and 
 table and reduced every eight blocks in legacy SSE (YMM pairs, sixteen a reduction: 178 to 126 ns), its decryption was
 `seal`'s pass with a GHASH nobody read (`ha_gcm_ctr`: 174 to 82 ns), ChaCha20's one-time key was a call of its own
 (made beside block 1: 140 ns gone, and a short packet's decryption a 10 ns xor), and the move went two blocks a step in
-YMM (66 to 46 ns). Left: ChaCha20-Poly1305's Poly1305 pass, latency bound - the next lever, a vectorized Poly1305.
+YMM (66 to 46 ns). Left: ChaCha20-Poly1305's Poly1305 pass, latency bound - the next lever, a vectorized Poly1305
+(done the same day: the entry above).
 
 **2026-12-09/10: the flagship's first levers (M4 step 10a-c).** i9-13900K, WSL2, 4 workers on CPUs 0-3, the load on
 8-15, `QUICBENCH_GRO=1`, 1 MiB answers. Another session's 12-core job loaded the machine until about 20:08 on 2026-12-09

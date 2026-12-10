@@ -660,6 +660,89 @@ public sealed unsafe class QuicProtectTests
     }
 
     /// <summary>
+    /// (M4 step 10e) The length-oblivious open takes ciphertexts at Poly1305's extremes: ChaCha20-Poly1305 packets whose
+    /// ciphertext is all zeros or all ones - each plaintext the keystream or its complement, made by httpasm_chacha20 from
+    /// counter 1 under the packet's nonce, so the seal writes exactly that - for every count of 16-octet blocks from 0 to
+    /// 94 (the verifier's AVX2 pass at v3 from 12 of them), with the number's four lengths in turn. All ones gives the
+    /// verifier's lanes the largest limbs a block can (26 bits set in each, the top limb with the block's 2^128 beside
+    /// them), the case cp_blocks_avx2's bounds - every lane's sums below 2^64, every limb below vpmuludq's 32 bits - are
+    /// about; all zeros the smallest. Random texts, which every other test uses, almost never come near either. Each packet
+    /// opens to its payload with the plaintext sealed, no forgery counted.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9001-9.5-1")]
+    public void OpensChaCha20CiphertextsOfAllZerosAndAllOnes()
+    {
+        Platform.RequireLinuxX64();
+        var random = new Random(990);
+        byte[] secret = RandomBytes(random, 32);
+        QuicKey sealer = NewKey(1, ChaCha, secret);
+        QuicKey opener = NewKey(1, ChaCha, secret);
+        const int pnOffset = 9;
+        foreach (byte fill in new byte[] { 0x00, 0xFF })
+        {
+            for (int blocks = 0; blocks < 95; blocks++)
+            {
+                int pnLength = 1 + (blocks % 4);
+                int payload = Math.Max((16 * blocks) + (blocks % 16), 4 - pnLength);   // every remainder in turn
+                int total = pnOffset + pnLength + payload + 16;
+                byte[] packet = new byte[total];
+                packet[0] = (byte)(0x40 | (pnLength - 1));
+                for (int i = 1; i < pnOffset; i++)
+                {
+                    packet[i] = (byte)(0x30 + i);
+                }
+
+                ulong pn = 300 + (ulong)blocks;
+                PutPn(packet, pnOffset, pnLength, pn);
+
+                // The AEAD's nonce (RFC 9001 5.3: the IV xored with the number, left-padded) and its keystream from
+                // block 1 (RFC 8439 2.8): the plaintext that seals to the chosen ciphertext.
+                byte[] nonce = new byte[12];
+                for (int i = 0; i < 12; i++)
+                {
+                    nonce[i] = sealer.Iv[i];
+                }
+
+                for (int i = 0; i < 8; i++)
+                {
+                    nonce[11 - i] ^= (byte)(pn >> (8 * i));
+                }
+
+                byte[] keystream = new byte[payload];
+                fixed (byte* n = nonce, ks = keystream)
+                {
+                    QuicKey* k = &sealer;
+                    Native.ChaCha20((byte*)&k->Aead, 1, n, ks, (nuint)payload, ks);
+                }
+
+                for (int i = 0; i < payload; i++)
+                {
+                    packet[pnOffset + pnLength + i] = (byte)(fill ^ keystream[i]);
+                }
+
+                byte[] plain = (byte[])packet.Clone();
+                string what = $"fill {fill:x2}, number {pnLength}, payload {payload}";
+                long opened;
+                fixed (byte* p = packet)
+                {
+                    sealer.Sealed = 0;
+                    Assert.Equal(total, Native.QuicSeal(&sealer, p, (nuint)(pnOffset + pnLength), (nuint)payload, pn));
+                    Assert.True(packet.AsSpan(pnOffset + pnLength, payload).ToArray().All(x => x == fill), $"{what}: sealed");
+                    ulong got = 0;
+                    uint length = 0;
+                    Assert.Equal(0, Native.QuicUnprotectCt(&opener, p, (nuint)total, pnOffset, (long)pn - 1, &got, &length));
+                    opened = Native.QuicOpenCt(&opener, p, (nuint)total, pnOffset, length, got);
+                }
+
+                Assert.True(opened == payload, $"{what}: {opened}");
+                Assert.True(Hex(plain.AsSpan(pnOffset + pnLength, payload)) == Hex(packet.AsSpan(pnOffset + 4, payload)), what);
+                Assert.Equal(0UL, opener.Forged);
+            }
+        }
+    }
+
+    /// <summary>
     /// (M4 step 10e) httpasm_quic_unprotect_ct unmasks as httpasm_quic_unprotect does - the same first octet, the same
     /// number octets, the same full number - and gives the number's length besides; a packet too short for the sample is
     /// refused by both, nothing changed (RFC9001-5.4.2-3), and by httpasm_quic_open_ct too - called on it directly with

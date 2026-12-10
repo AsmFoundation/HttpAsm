@@ -3910,49 +3910,55 @@ static void quic(const char *tier)
              * from h0 = 10, 14, 15 and 16: the verifiers' second uncertain block runs at 14 and 15 (public by h0),
              * and at 16 the first one is there or not by the mask alone. Each packet then forged twice from its wire
              * copy - a payload bit, and its first octet's protected length bit (another length, so other associated
-             * data and another split) - and refused: the verdict alone made public. */
+             * data and another split) - and refused: the verdict alone made public. Payloads of 100 and 300 octets:
+             * 6 and 18 of the ciphertext's whole blocks, below and above the count from which ChaCha20-Poly1305's
+             * verifier hashes them four a step in AVX2 at v3 (cp_blocks_avx2: 12), so memcheck sees both passes. */
             {
-                static const size_t offsets[] = { 9, 13, 14, 15 };
-                static uint8_t wire[160];
-                for (size_t o = 0; o < sizeof offsets / sizeof offsets[0]; o++) {
-                    for (size_t pn_length = 1; pn_length <= 4; pn_length++) {
-                        size_t at = offsets[o], header = at + pn_length, total = header + sizeof payload + 16;
-                        uint64_t full = 4000 + pn_length;
-                        memset(packet, 0, sizeof packet);
-                        packet[0] = (uint8_t)(0x40 | (pn_length - 1));
-                        for (size_t k = 0; k < pn_length; k++)
-                            packet[at + k] = (uint8_t)(full >> (8 * (pn_length - 1 - k)));
-                        fill(payload, sizeof payload, 940 + (unsigned)(o * 4 + pn_length));
-                        secret(payload, sizeof payload);
-                        memcpy(packet + header, payload, sizeof payload);
-                        expect(httpasm_quic_seal(&next, packet, header, sizeof payload, full) == (int64_t)total,
-                               "quic_seal (for the length-oblivious pair)", tier);
-                        public(packet, sizeof packet);      /* it goes on the wire */
-                        memcpy(wire, packet, sizeof wire);
-                        uint64_t pn = 0;
-                        uint32_t length = 0;
-                        expect(httpasm_quic_unprotect_ct(&next, packet, total, at, 3999, &pn, &length) == 0, "quic_unprotect_ct",
-                               tier);
-                        expect(httpasm_quic_open_ct(&next, packet, total, at, length, pn) == (int64_t)sizeof payload,
-                               "quic_open_ct", tier);
-                        public(packet, sizeof packet);
-                        public(&pn, sizeof pn);
-                        public(&length, sizeof length);
-                        expect(pn == full && length == pn_length, "quic_unprotect_ct (the number and its length)", tier);
-                        for (int f = 0; f < 2; f++) {
-                            memcpy(packet, wire, sizeof packet);
-                            if (f == 0)
-                                packet[header + 3] ^= 1;    /* a payload bit */
-                            else
-                                packet[0] ^= 1;             /* the number's length, under its mask */
-                            pn = 0;
-                            length = 0;
-                            expect(httpasm_quic_unprotect_ct(&next, packet, total, at, 3999, &pn, &length) == 0,
-                                   "quic_unprotect_ct (forged)", tier);
-                            expect(httpasm_quic_open_ct(&next, packet, total, at, length, pn) == -1, "quic_open_ct (forged)", tier);
-                            public(packet, sizeof packet);
+                static const size_t offsets[] = { 9, 13, 14, 15 }, lengths[] = { 100, 300 };
+                static uint8_t text[300], frame[352], wire[352];
+                for (size_t z = 0; z < sizeof lengths / sizeof lengths[0]; z++) {
+                    size_t plen = lengths[z];
+                    for (size_t o = 0; o < sizeof offsets / sizeof offsets[0]; o++) {
+                        for (size_t pn_length = 1; pn_length <= 4; pn_length++) {
+                            size_t at = offsets[o], header = at + pn_length, total = header + plen + 16;
+                            uint64_t full = 4000 + pn_length;
+                            memset(frame, 0, sizeof frame);
+                            frame[0] = (uint8_t)(0x40 | (pn_length - 1));
+                            for (size_t k = 0; k < pn_length; k++)
+                                frame[at + k] = (uint8_t)(full >> (8 * (pn_length - 1 - k)));
+                            fill(text, plen, 940 + (unsigned)(z * 16 + o * 4 + pn_length));
+                            secret(text, plen);
+                            memcpy(frame + header, text, plen);
+                            expect(httpasm_quic_seal(&next, frame, header, plen, full) == (int64_t)total,
+                                   "quic_seal (for the length-oblivious pair)", tier);
+                            public(frame, sizeof frame);    /* it goes on the wire */
+                            memcpy(wire, frame, sizeof wire);
+                            uint64_t pn = 0;
+                            uint32_t length = 0;
+                            expect(httpasm_quic_unprotect_ct(&next, frame, total, at, 3999, &pn, &length) == 0,
+                                   "quic_unprotect_ct", tier);
+                            expect(httpasm_quic_open_ct(&next, frame, total, at, length, pn) == (int64_t)plen, "quic_open_ct",
+                                   tier);
+                            public(frame, sizeof frame);
                             public(&pn, sizeof pn);
                             public(&length, sizeof length);
+                            expect(pn == full && length == pn_length, "quic_unprotect_ct (the number and its length)", tier);
+                            for (int f = 0; f < 2; f++) {
+                                memcpy(frame, wire, sizeof frame);
+                                if (f == 0)
+                                    frame[header + 3] ^= 1;     /* a payload bit */
+                                else
+                                    frame[0] ^= 1;              /* the number's length, under its mask */
+                                pn = 0;
+                                length = 0;
+                                expect(httpasm_quic_unprotect_ct(&next, frame, total, at, 3999, &pn, &length) == 0,
+                                       "quic_unprotect_ct (forged)", tier);
+                                expect(httpasm_quic_open_ct(&next, frame, total, at, length, pn) == -1, "quic_open_ct (forged)",
+                                       tier);
+                                public(frame, sizeof frame);
+                                public(&pn, sizeof pn);
+                                public(&length, sizeof length);
+                            }
                         }
                     }
                 }
