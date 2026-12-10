@@ -28,8 +28,9 @@ branches on the data.
 
 QUIC's header protection under ChaCha20 runs ChaCha20 keyed by the packet's sample over five zero octets (RFC 9001
 5.4.4), and a burst's masks are made eight (AVX2) or four at a time. QUIC's length-oblivious open checks the tag in
-a pass of its own before decrypting (see [Packet protection](../quic/packet-protection.md)); Poly1305's latency-bound
-pass is the lever being worked on.
+a pass of its own before decrypting (see [Packet protection](../quic/packet-protection.md)), where Poly1305 cannot
+hide under ChaCha20's rounds: there Poly1305 hashes four blocks a step in AVX2 (five 26-bit limbs a 64-bit lane,
+Horner's rule split over four lanes), from 12 blocks on - 7.5 cycles a block against the scalar chain's 15.4.
 
 ## Proven by
 

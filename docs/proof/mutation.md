@@ -41,6 +41,7 @@ where the code could be wrong and the suite would stay green.
 | Server push | HTTP/2's and HTTP/3's push, `httpasm_exchange_push` | 185 | 162 caught, 16 equivalent, 7 rare |
 | The HTTP/3 client | `client_quic.asm`, the client's hand-overs | 138 | 114 caught at once, 17 by tests written for them, 3 equivalent, 4 rare |
 | The flagship's first levers | Per-packet hints, the burst gate, batched header protection | 27 | 26 caught (2 by tests written for them), 1 equivalent |
+| The length-oblivious open | `httpasm_quic_unprotect_ct`, `httpasm_quic_open_ct`: the move, the tag checks, the counter modes | 45 | All caught, 2 by checks written for them (the move's tail buffer checked against a stack filled with 0xA5; the AVX2 verifier entered with dirty vector registers) |
 
 ## What the mutants found
 

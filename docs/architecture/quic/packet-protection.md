@@ -47,9 +47,12 @@ block granularity:
 |---|---|---|---|---|
 | AES-128-GCM | 1,200 octets | 302 ns | 249 ns | 378 ns |
 | AES-128-GCM | 50 octets | 133 ns | 118 ns | 173 ns |
-| ChaCha20-Poly1305 | 1,200 octets | 1,466 ns | 1,149 ns | 1,415 ns |
+| ChaCha20-Poly1305 | 1,200 octets | 1,267 ns | 1,144 ns | 1,412 ns |
 
-Poly1305's pass is the next lever; this work (milestone 4's step 10e) is in progress. The step-by-step calls
+The length-oblivious open beats OpenSSL's open in both suites. ChaCha20-Poly1305's verifier cannot hide
+Poly1305 under ChaCha20's rounds, as the stitched open does, so its Poly1305 pass ran alone, bound by one
+block's chain of dependent multiplications (1,466 ns at first); hashing four blocks a step in AVX2, from 12
+blocks on, took the verifier from 575 ns to 403 at 1,200 octets. The step-by-step calls
 (`httpasm_quic_unprotect`, `httpasm_quic_open`) remain for other callers.
 
 **Footgun:** `httpasm_quic_open_ct` leaves the plaintext 4 octets past the packet number's start, not at the
