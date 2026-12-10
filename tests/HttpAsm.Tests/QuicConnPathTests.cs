@@ -1078,7 +1078,8 @@ public sealed unsafe class QuicConnPathTests
 
     /// <summary>
     /// A packet number far past the largest the peer acknowledged takes four octets (RFC 9000 17.1: a size that represents
-    /// more than twice the range in flight): the client's 1-RTT space moved on to 2^26 (white-box: what 2^26 packets sent
+    /// more than twice the range in flight) - as every number does since M4 step 12a (RFC 9001 9.5-2: HA_QUIC_PN_OCTETS),
+    /// so here it is the receiver's side that counts: the client's 1-RTT space moved on to 2^26 (white-box: what 2^26 packets sent
     /// would leave, checked first to be the small count the handshake left), its ACK goes out with a four-octet number
     /// that a reader decodes as 2^26, and the server opens it too: the ACK inside acknowledges the test's forged packet 5,
     /// which the server never sent, and the server closes for it (13.1: PROTOCOL_VIOLATION, in an ACK frame) - which it

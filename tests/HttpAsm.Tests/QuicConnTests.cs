@@ -33,7 +33,9 @@ public sealed unsafe class QuicConnTests
     /// (RFC9001-4.9.1-2); no Handshake packet follows a side's confirmation (RFC9001-4.9.2-1). (M4 step 12a) Every packet
     /// holds a frame at least (RFC9000-12.4-3#1); a server's Initial carries no token (RFC9000-17.2.2-4.2.1#1); and on a
     /// wire that starts with the client's first Initial, every long header the client sends before the server's first
-    /// datagram carries one Destination ID (RFC9000-7.2-3#2) - a wire captured later starts past that rule's reach.
+    /// datagram carries one Destination ID (RFC9000-7.2-3#2) - a wire captured later starts past that rule's reach. Every
+    /// packet carries its number in four octets, whatever the number and the peer's acknowledgments, so that nothing of a
+    /// packet's construction can reveal the number's encoded size (RFC9001-9.5-2: HA_QUIC_PN_OCTETS).
     /// </summary>
     /// <param name="link">The link whose wire is judged.</param>
     /// <param name="greased">The QUIC bit may be 0 (both sides grease it).</param>
@@ -72,6 +74,7 @@ public sealed unsafe class QuicConnTests
             foreach (QuicWire.Packet p in packets)
             {
                 Assert.True(p.Pn != ulong.MaxValue, $"a packet does not open\n{wire}");
+                Assert.True(p.PnLength == 4, $"a packet number in {p.PnLength} octets, not 4\n{wire}");
                 Assert.True(p.Whole, $"a packet's frames do not read whole\n{wire}");
                 Assert.True(p.Frames.Any(), $"a packet without a frame\n{wire}");
                 Assert.True(fromClient || p.Header.Type != 0 || p.Header.Token is not { Length: > 0 }, $"a server's Initial with a token\n{wire}");
@@ -249,8 +252,9 @@ public sealed unsafe class QuicConnTests
     /// 6-2: the same for both); until the server's first packet every client packet carries one Destination ID
     /// (7.2-3#2), and the server's carry the Source ID of the client's first Initial (7.2-8#2); each side's IDs are
     /// what its transport parameters name, which the other checks (7.3-3#1); packet numbers grow by one at least and
-    /// never repeat (12.3-8, 12.3-10#1); every packet holds a frame (12.4-3#1); reserved bits are 0 (17.2-8.2.1#1); and
-    /// a server's Initial carries no token (17.2.2-4.2.1#1).
+    /// never repeat (12.3-8, 12.3-10#1); every packet holds a frame (12.4-3#1); reserved bits are 0 (17.2-8.2.1#1); a
+    /// server's Initial carries no token (17.2.2-4.2.1#1); and every packet of either side, in every space, carries its
+    /// number in four octets (RFC 9001 9.5-2: no construction of it can reveal the number's encoded size).
     /// </summary>
     [Fact]
     [Requirement("RFC9001-4.1.2-1", "RFC9001-4.9.1-2#1", "RFC9001-4.9.1-2#2", "RFC9001-4.9.1-2#3", "RFC9001-4.9.2-1", "RFC9001-9.3-2")]
@@ -258,6 +262,7 @@ public sealed unsafe class QuicConnTests
     [Requirement("RFC9000-8.1-4#1", "RFC9000-8.1-5", "RFC9001-4.1.4-3#1")]
     [Requirement("RFC9000-6-2", "RFC9000-7.2-3#2", "RFC9000-7.2-8#2", "RFC9000-7.3-3#1", "RFC9000-12.3-8",
         "RFC9000-12.3-10#1", "RFC9000-12.4-3#1", "RFC9000-17.2-8.2.1#1", "RFC9000-17.2.2-4.2.1#1")]
+    [Requirement("RFC9001-9.5-2")]
     public void CompletesAHandshake()
     {
         Platform.RequireLinuxX64();
@@ -727,10 +732,11 @@ public sealed unsafe class QuicConnTests
     /// for a Retry - and keeps no state, so the 0-RTT packets reach no connection. After the Retry the client sends its
     /// Initial again with the token and, in 0-RTT packets to the Retry's ID numbered on past the first ones (17.2.3-5#2), its
     /// data again from the stream's start; the server takes the 0-RTT (RESUMED, EARLY) and the data arrives whole - and a
-    /// stream after it carries its octets whole too, every one acknowledged.
+    /// stream after it carries its octets whole too, every one acknowledged. Its wire is judged: every packet, 0-RTT's
+    /// too, carries its number in four octets (RFC 9001 9.5-2).
     /// </summary>
     [Fact]
-    [Requirement("RFC9000-17.2.3-5#1", "RFC9000-17.2.5.3-3")]
+    [Requirement("RFC9000-17.2.3-5#1", "RFC9000-17.2.5.3-3", "RFC9001-9.5-2")]
     public void SendsItsZeroRttDataAgainAfterARetry()
     {
         Platform.RequireLinuxX64();

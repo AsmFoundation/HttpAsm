@@ -9,7 +9,7 @@ holds for the code as it stands.
 
 | Check | What it covers | The state of it |
 |---|---|---|
-| [The requirement registry](registry.md) | Every MUST, SHOULD and MAY of every document HttpAsm implements, and every grammar block | 92 documents pinned by SHA-256; 5,481 rows: 2,880 proven by tests that name them, 1,849 deferred each with its reason, 752 open (milestone 4's gate, and HTTP caching, which no milestone has taken). The gates of milestones 1 to 3 pass: no row of theirs is open |
+| [The requirement registry](registry.md) | Every MUST, SHOULD and MAY of every document HttpAsm implements, and every grammar block | 92 documents pinned by SHA-256; 5,481 rows: 3,082 proven by tests that name them, 2,291 deferred each with its reason, 108 open (HTTP caching, which no milestone has taken). The gates of milestones 1 to 4 pass: no row of theirs is open |
 | [Generated and proven tables](generated.md) | Every table taken from a standard: HPACK's and QPACK's, the Huffman code, the curves' constants and fixed-base tables, the AES and DES circuits, FFDHE's primes, Brotli's dictionary, LDAPprep's tables | Rebuilt from the pinned documents and proven again by another route on every CI run |
 | [Conformance suites](conformance.md) | HTTP/2, TLS 1.3 and 1.2, X.509 path validation, the primitives | h2spec 146 of 146; BoGo about 1,080 tests passing and none failing; tlsfuzzer's 86 script runs, about 46,000 probes; x509-limbo's 9,807 cases, each agreeing or one of 29 documented deviations; Wycheproof's 62 pinned files |
 | [Interop](interop.md) | Our server and client against other implementations | curl, OpenSSL 3.0 and 3.5.9, GnuTLS, BoringSSL, rustls, nginx, h2o, Chromium and Firefox over TLS 1.3 and 1.2, both ways; Windows' Schannel; over QUIC, OpenSSL 3.5.9's QUIC in both roles and aioquic |
@@ -33,7 +33,5 @@ emulation where the CPU lacks AVX-512.
 
 ## What is not claimed
 
-- **Milestone 4's gate is not run yet.** QUIC, HTTP/3, QPACK and their extensions hold 644 open rows;
-  milestone 4's last step proves or defers each, as milestones 1 to 3 did.
 - **Only Linux x64 is built and tested.** Nothing here speaks for other platforms.
 - **Benchmarks are not proof of correctness**, and they do not run in CI: see [Benchmarks](../benchmarks/index.md).

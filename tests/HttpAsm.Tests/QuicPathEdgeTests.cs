@@ -119,7 +119,19 @@ public sealed unsafe class QuicPathEdgeTests
         client.Random.Broken = false;
         Assert.Equal(0x4001u, QuicPaths.PathFlags(c, left));
         Assert.Equal(0, QuicPaths.PeerIdOf(c, left));
-        c.Receive(QuicPaths.ToClient(link, 800, [0x0b, 0x01, 0x01, 0x2a], QuicPaths.LiveId(c)), link.Now, QuicLink.ClientPath);
+        // (the forged packet's number one the server skipped, white-box - numbers may be skipped (RFC 9000 12.3) - below a
+        // real packet it sends first: the client's acknowledgment of it then names nothing past what the server sent, which
+        // would close the server (13.1-3) - a close the client would take, every number of the server's in four octets
+        // decoded whatever it took last (M4 step 12a))
+        ulong skipped = QuicPaths.NextPn(s) + 5;
+        QuicPaths.SetNextPn(s, skipped + 5);
+        Assert.Equal(0, s.Ping());
+        foreach ((byte[] d, QuicPath p) in s.SendAll(link.Now))
+        {
+            link.Cross(false, d, p);
+        }
+
+        c.Receive(QuicPaths.ToClient(link, skipped, [0x0b, 0x01, 0x01, 0x2a], QuicPaths.LiveId(c)), link.Now, QuicLink.ClientPath);
         Assert.Equal([0x2a], c.Delivered(1).Data);
 
         QuicPath preferred = QuicPaths.Path(QuicLink.ClientPath.Local, QuicPaths.ServerPreferred);

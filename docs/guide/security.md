@@ -26,6 +26,8 @@ CPU per octet. See [Limits, floods and timeouts](../architecture/http/limits.md)
   wipe.
 - **No unauthenticated plaintext:** a record or packet whose tag fails is zeroed, and QUIC's receive path checks the
   tag before it decrypts anything, with nothing timed by the packet number's length.
+- **Packet numbers:** every QUIC packet the library sends carries its number in four octets, so its construction
+  reveals neither the number nor how long it would be in the shortest encoding.
 - **Randomness** comes from the kernel's generator, and a failure is an error: nothing weaker is substituted.
 
 ## The key log

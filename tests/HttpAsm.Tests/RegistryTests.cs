@@ -19,7 +19,8 @@ public sealed class RegistryTests(ITestOutputHelper output)
     /// (RFC 5480, 4055), and RFC 5280, whose certificate structure step 3 reads (the rest is M3's).
     /// RFC 8448, TLS 1.3's example handshake traces (pinned for step 4), has no BCP 14 keyword
     /// either: its traces are the key schedule's and the record layer's test data. M3 step 9d
-    /// added the TLS 1.2 documents; step 10a, the rest of M3's (<see cref="M3Documents"/>).
+    /// added the TLS 1.2 documents; step 10a, the rest of M3's (<see cref="M3Documents"/>); M4
+    /// step 12a, the rest of M4's (<see cref="M4Documents"/>).
     /// </summary>
     private static readonly string[] Documents =
         ["RFC9110", "RFC9111", "RFC9112", "RFC9113", "RFC7541", "RFC9846", "RFC10024", "RFC9963", "RFC8449", "RFC7301", "RFC6066",
@@ -28,7 +29,9 @@ public sealed class RegistryTests(ITestOutputHelper output)
          "RFC9000", "RFC9001", "RFC9002", "RFC9114", "RFC9204",
          "RFC5246", "RFC7627", "RFC8422", "RFC5288", "RFC5289", "RFC5746", "RFC7685", "RFC9325", "RFC8996", "RFC9852", "RFC10015", "RFC9155",
          "RFC6818", "RFC9549", "RFC9598", "RFC9608", "RFC9618", "RFC9925", "RFC10007", "RFC4518", "RFC3454", "RFC9525", "RFC7292",
-         "RFC8018", "RFC9879", "RFC6960", "RFC9654", "RFC9919", "RFC6962", "RFC9162"];
+         "RFC8018", "RFC9879", "RFC6960", "RFC9654", "RFC9919", "RFC6962", "RFC9162",
+         "RFC8999", "RFC9368", "RFC9369", "RFC9287", "RFC9221", "RFC8899", "RFC9438", "RFC9406", "RFC9959", "RFC7838", "RFC9931",
+         "RFC5756", "RFC8813", "RFC9295"];
 
     /// <summary>A typo in a [Requirement] would claim a proof of nothing: every id must be a row.</summary>
     [Fact]
@@ -144,6 +147,36 @@ public sealed class RegistryTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// The documents milestone 4 must account for, row by row (docs/DESIGN.md, M4 step 12a): QUIC (RFC 9000), its TLS
+    /// (RFC 9001), loss recovery and congestion control (RFC 9002), HTTP/3 (RFC 9114) and QPACK (RFC 9204); QUIC's
+    /// invariants (RFC 8999), version negotiation and version 2 (RFC 9368, 9369), the greased QUIC bit (RFC 9287),
+    /// DATAGRAM frames (RFC 9221), DPLPMTUD (RFC 8899), CUBIC (RFC 9438) and HyStart++ (RFC 9406), Careful Resume (RFC
+    /// 9959), Alt-Svc (RFC 7838), HTTP's optimistic transitions (RFC 9931), and the certificate profile updates the QUIC
+    /// stacks' certificates meet (RFC 5756, 8813, 9295) - every document specs/documents.json assigns to M4.
+    /// </summary>
+    private static readonly string[] M4Documents =
+        ["RFC9000", "RFC9001", "RFC9002", "RFC9114", "RFC9204", "RFC8999", "RFC9368", "RFC9369", "RFC9287", "RFC9221", "RFC8899",
+         "RFC9438", "RFC9406", "RFC9959", "RFC7838", "RFC9931", "RFC5756", "RFC8813", "RFC9295"];
+
+    /// <summary>
+    /// M4's gate (step 12a), as M3's: every row of <see cref="M4Documents"/> is proven by a test that names it, or
+    /// deferred in specs/deferred-m4.tsv with a milestone (M5's full client, M6's extensions) or a kind (option, design,
+    /// spec, app) and a reason, the same staleness rules holding - a rule naming a proven row, or deferring none, fails
+    /// it; and every row the registry assigns to M4 belongs to one of the documents named here, so a document pinned for
+    /// M4 later cannot slip past the gate. Its rows were read in four parts, each departure they showed fixed and tested,
+    /// and the last open one - RFC 9001 9.5-2, sending free of a side channel on the packet number's size - decided by
+    /// measurement (every number in four octets).
+    /// </summary>
+    [Fact]
+    public void AccountsForEveryM4Row()
+    {
+        string[] outside = Registry.Rows.Values.Where(r => r.Milestone == "M4" && !M4Documents.Contains(r.Document))
+            .Select(r => r.Document).Distinct().ToArray();
+        Assert.True(outside.Length == 0, "M4 rows of documents the gate does not name: " + string.Join(", ", outside));
+        AccountFor(M4Documents, "deferred-m4.tsv");
+    }
+
+    /// <summary>
     /// A milestone's accounting: each row of the documents proven by a test or matched by a rule
     /// of the deferral file (the first that matches speaks for it); the per-document report to
     /// the test output; and the gate's three failures - rules naming an exact id a test proves,
@@ -188,7 +221,7 @@ public sealed class RegistryTests(ITestOutputHelper output)
 }
 
 /// <summary>
-/// One rule of specs/deferred.tsv (M1), specs/deferred-m2.tsv (M2) or specs/deferred-m3.tsv (M3): rows it matches are
+/// One rule of specs/deferred.tsv (M1), specs/deferred-m2.tsv (M2), deferred-m3.tsv (M3) or deferred-m4.tsv (M4): rows it matches are
 /// not proven in that milestone, for the reason it gives. Columns: match (an id, or a glob with *
 /// over ids), actor (empty: any), keyword (empty: any), milestone (where the work belongs, or
 /// the kind of reason: option, design, spec, app), reason.
@@ -209,7 +242,7 @@ internal sealed record Deferral(string Match, string Actor, string Keyword, stri
         && (Keyword.Length == 0 || Keyword == row.Keyword);
 
     /// <summary>Reads a deferral file of specs/ (copied next to the tests: deferred.tsv for M1,
-    /// deferred-m2.tsv for M2, deferred-m3.tsv for M3); lines starting with # are comments.</summary>
+    /// deferred-m2.tsv for M2, deferred-m3.tsv for M3, deferred-m4.tsv for M4); lines starting with # are comments.</summary>
     /// <param name="file">The file's name.</param>
     /// <returns>The rules.</returns>
     /// <exception cref="InvalidDataException">A rule does not have five columns, or has an empty reason.</exception>

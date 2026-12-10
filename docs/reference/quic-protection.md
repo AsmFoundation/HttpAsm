@@ -58,7 +58,10 @@ size_t httpasm_quic_varint_write(uint8_t *out, size_t capacity, uint64_t value);
  * acknowledged in its space (-1: none yet): the whole number while nothing is acknowledged
  * (RFC 9000 17.1: "not to be truncated"), else enough for "more than twice as large a range as
  * the difference" (17.1's MUST: one octet more than Appendix A.2's sample gives when the
- * difference is a power of two). 4 at most; full must exceed largest_acked. */
+ * difference is a power of two). 4 at most; full must exceed largest_acked. (M4 step 12a) The
+ * library's own connections do not use it: they send every number in 4 octets, so that nothing
+ * about a packet's construction reveals the number or its encoded size (RFC 9001 9.5-2) - this
+ * shortest encoding is for a caller that builds its own packets and accepts that. */
 size_t httpasm_quic_pn_length(uint64_t full, int64_t largest_acked);
 ```
 

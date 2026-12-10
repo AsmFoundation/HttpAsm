@@ -115,7 +115,8 @@ public sealed unsafe partial class QuicRecoveryTests
             List<byte[]> probes = Drain(link);
             Assert.Equal(2, probes.Count);
             Assert.Equal([(0UL, 100UL)], Spans(Carried(link, [probes[0]], 0)));    // the reclaimed octets alone
-            Assert.Equal(130, probes[0].Length);
+            Assert.Equal(133, probes[0].Length);                                   // (1 + an 8-octet ID + the 4-octet
+                                                                                    // number, 104 of STREAM, 16 of tag)
             List<(ulong Offset, ulong End)> fresh = Spans(Carried(link, [probes[1]], 0));
             Assert.Single(fresh);
             Assert.Equal(100UL, fresh[0].Offset);                                   // then new octets

@@ -5,16 +5,16 @@
 //
 // A row's status is the gate's: proven when a test names it ([Requirement("RFC9001-5.2-8")]);
 // otherwise deferred when its document belongs to a milestone's gate (RegistryTests' M1Documents,
-// M2Documents, M3Documents) and a rule of that gate's file (specs/deferred.tsv, deferred-m2.tsv,
-// deferred-m3.tsv) matches it - the first rule that matches speaks for it, as in the gate; otherwise
-// open (a document no gate has taken yet: milestone 4's until its last step, HTTP caching's).
+// M2Documents, M3Documents, M4Documents) and a rule of that gate's file (specs/deferred.tsv,
+// deferred-m2.tsv, deferred-m3.tsv, deferred-m4.tsv) matches it - the first rule that matches speaks for
+// it, as in the gate; otherwise open (a document no gate has taken yet: HTTP caching's).
 //
 // Commands (a .NET 10 file-based app; run them from the repository root):
 //   dotnet run specs/pages.cs -- write    write docs/proof/registry/ (index.md, toc.yml, a page a document)
 //   dotnet run specs/pages.cs -- check    exit 1 when a page differs from what write would make, or one
 //                                         is missing or left over (for CI, as specs.cs extract --check)
 //
-// Inputs: specs/documents.json, specs/requirements.tsv, the three deferral files, the gates' document
+// Inputs: specs/documents.json, specs/requirements.tsv, the four deferral files, the gates' document
 // lists read out of tests/HttpAsm.Tests/RegistryTests.cs (a gate added or renamed there makes this tool
 // fail rather than guess), and every tests/HttpAsm.Tests/*.cs for the [Requirement] names and the test
 // method each belongs to. The pages name no other .md file (the knowledge base's rule): a deferral reason's pointer to
@@ -132,6 +132,7 @@ internal sealed class Registry
                 LoadGate(tests, specs, "M1", "M1Documents", "deferred.tsv"),
                 LoadGate(tests, specs, "M2", "M2Documents", "deferred-m2.tsv"),
                 LoadGate(tests, specs, "M3", "M3Documents", "deferred-m3.tsv"),
+                LoadGate(tests, specs, "M4", "M4Documents", "deferred-m4.tsv"),
             ],
             Named = LoadNamed(tests),
         };
@@ -619,7 +620,6 @@ internal static class Pages
     /// <returns>The reason, for the counts' table.</returns>
     private static string OpenWhy(Document document) => document.Milestone switch
     {
-        "M4" => "milestone 4's registry gate, its last step, proves or defers each",
         "open" => "no milestone has taken this document yet",
         _ => $"its gate ({document.Milestone}) must account for these",
     };

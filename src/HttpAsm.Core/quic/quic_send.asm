@@ -14,10 +14,11 @@
 ; carries a client's Initial is padded to 1,200 octets, a server's when its Initial is
 ; ack-eliciting (14.1-1): the padding goes into the datagram's last packet as PADDING frames, and
 ; each earlier packet leaves room for the ones after it (HA_QUIC_PACKET_RESERVE), so the last one
-; always fits and the padding always lands. Every packet holds 4 octets of packet number and
-; payload at least, for header protection's sample (RFC 9001 5.4.2), and a short header packet at
-; least our ID's length plus 22 octets (10.3-11#1), so that a stateless reset the peer answers it
-; with can be both shorter and indistinguishable.
+; always fits and the padding always lands. Every packet carries its number in four octets
+; ((M4 step 12a) HA_QUIC_PN_OCTETS, whatever the number: no length or offset reveals it, RFC 9001
+; 9.5-2 - which also puts header protection's sample in the tag at least, 5.4.2), and a short
+; header packet holds at least our ID's length plus 22 octets (10.3-11#1), so that a stateless
+; reset the peer answers it with can be both shorter and indistinguishable.
 ;
 ; Nothing is written past the room a packet is given, and no state moves for a packet that is not
 ; sent: the header's octets are known before any of them is written, and a space whose write key
@@ -84,7 +85,6 @@ default rel
 %include "httpasm_core.inc"
 %include "quic/conn.inc"
 
-extern httpasm_quic_pn_length
 extern httpasm_quic_seal
 extern ha_quic_seal_aead                ; (M4 step 10) quic_protect.asm: a 1-RTT packet's AEAD alone
 extern ha_quic_hp_apply                 ; and the header protection of a list of them, in masks passes
@@ -126,7 +126,7 @@ HA_QUIC_PACKET_RESERVE equ 96       ; the room an earlier packet of a datagram l
 
 ; ha_quic_packet_out's frame (above five pushes: 16-aligned).
 PO_PN               equ 0           ; the packet number
-PO_PN_LENGTH        equ 8           ; its octets in the header (1 to 4)
+                                    ; (8: free - (M4 step 12a) the number's octets are HA_QUIC_PN_OCTETS)
 PO_HEADER           equ 16          ; the header's octets
 PO_FLAGS            equ 24          ; the record's QR_* flags
 PO_CRYPTO_OFFSET    equ 32          ; the CRYPTO octets it carries: their stream offset
@@ -940,14 +940,13 @@ ha_quic_packet_out:
     cmp     rdi, rax
     jae     .numbers_spent
     mov     [rsp + PO_PN], rdi
-    mov     rsi, [r14 + ha_quic_space.largest_acked]
-    call    httpasm_quic_pn_length
-    mov     [rsp + PO_PN_LENGTH], rax
     ; The header's octets, before any is written: a short header's first octet, the peer's ID and
     ; the number; a long header's first octet, version, both IDs with their lengths, an Initial's
-    ; token with its length (a client's; a server's is empty), the 2-octet Length and the number.
+    ; token with its length (a client's; a server's is empty), the 2-octet Length and the number -
+    ; (M4 step 12a) always HA_QUIC_PN_OCTETS of it, so neither the number nor how far it is past
+    ; what the peer acknowledged moves any length or offset below (RFC 9001 9.5-2; conn.inc).
     mov     rcx, [rsp + PO_DCID_LENGTH]
-    lea     rcx, [rcx + rax + 1]
+    add     rcx, HA_QUIC_PN_OCTETS + 1
     cmp     ebp, HTTPASM_QUIC_APPLICATION
     je      .measured
     movzx   edx, byte [rbx + ha_quic_conn.scid_length]
@@ -965,14 +964,12 @@ ha_quic_packet_out:
                                             ; is 1,024)
 .measured:
     mov     [rsp + PO_HEADER], rcx
-    ; The room: the header, the payload the sample needs (4 octets with the number's, 1 at least),
-    ; the tag.
-    mov     edx, 4
-    sub     edx, eax
-    jnz     .least
-    mov     edx, 1                          ; (a 4-octet number: one octet of payload still)
-.least:
-    lea     rax, [rcx + rdx + HTTPASM_QUIC_TAG]
+    ; The room: the header, one octet of payload at least, the tag. (Header protection's sample - 16
+    ; octets from the number's fourth on, RFC 9001 5.4.2 - always fits: the tag alone covers it.)
+    ; (Mutation testing: asking no payload octet survives as equivalent - a room of the header and the tag
+    ; alone takes no frame, so the packet ends at .nothing all the same; a fill, which could carry an
+    ; empty packet, never meets such a room: every earlier packet leaves HA_QUIC_PACKET_RESERVE.)
+    lea     rax, [rcx + 1 + HTTPASM_QUIC_TAG]
     cmp     rax, r15
     ja      .nothing                        ; (nothing written, nothing moved)
     lea     rax, [r12 + r15 - HTTPASM_QUIC_TAG]
@@ -988,9 +985,8 @@ ha_quic_packet_out:
     lea     rax, [rel qs_type_v2]
 .typed:
     movzx   eax, byte [rax + rsi]
-    or      eax, 0xC0                       ; Header Form and the QUIC Bit (greased below)
-    mov     rcx, [rsp + PO_PN_LENGTH]
-    lea     eax, [rax + rcx - 1]            ; the number's octets - 1, in the low bits
+    or      eax, 0xC0 | (HA_QUIC_PN_OCTETS - 1)    ; Header Form, the QUIC Bit (greased below), the
+                                            ; number's octets - 1 in the low bits
     call    .grease
     mov     [rdi], al
     mov     eax, [rbx + ha_quic_conn.version]
@@ -1031,9 +1027,7 @@ ha_quic_packet_out:
     ; what tells the peer an update happened), the number's length.
     movzx   eax, byte [rbx + ha_quic_conn.tx_phase]
     shl     eax, 2
-    or      eax, 0x40
-    mov     rcx, [rsp + PO_PN_LENGTH]
-    lea     eax, [rax + rcx - 1]
+    or      eax, 0x40 | (HA_QUIC_PN_OCTETS - 1)
     call    .short_bits
     mov     [rdi], al
     inc     rdi
@@ -1041,17 +1035,11 @@ ha_quic_packet_out:
     mov     rsi, [rsp + PO_DCID]
     rep     movsb
 .number:
-    ; The number's low octets, big-endian.
+    ; The number's low four octets, big-endian, in one store whatever the number (RFC 9001 9.5-2).
     mov     rax, [rsp + PO_PN]
-    mov     rcx, [rsp + PO_PN_LENGTH]
-    lea     rdx, [rdi + rcx]
-.pn_octet:
-    dec     rdx
-    mov     [rdx], al
-    shr     rax, 8
-    cmp     rdx, rdi
-    ja      .pn_octet
-    add     rdi, rcx
+    bswap   eax
+    mov     [rdi], eax
+    add     rdi, HA_QUIC_PN_OCTETS
     mov     r15, rdi                        ; the payload's start
     mov     r13, [rsp + PO_END]             ; (the writers' end)
     ; The frames.
@@ -1303,8 +1291,9 @@ ha_quic_packet_out:
     mov     [rsp + PO_CRYPTO_OFFSET], rax   ; (the slots given back: the record carries no CRYPTO)
     mov     [rsp + PO_CRYPTO_LENGTH], rax
 .padding:
-    ; PADDING: the sample's octets with the number (RFC 9001 5.4.2), a short header's our ID's
-    ; length + 22 octets in all (10.3-11#1), and the fill asked for.
+    ; PADDING: a short header's our ID's length + 22 octets in all (10.3-11#1), and the fill asked
+    ; for. (Header protection's sample needs none: (M4 step 12a) the number's four octets put it in
+    ; the tag at least - RFC 9001 5.4.2.)
     mov     rax, rdi
     sub     rax, r15                        ; the payload's octets so far
     jnz     .sized_up
@@ -1312,12 +1301,6 @@ ha_quic_packet_out:
     je      .nothing                        ; nothing due after all (the ACK had no range): no
                                             ; frame was written, so no state moved
 .sized_up:
-    mov     edx, 4
-    sub     rdx, [rsp + PO_PN_LENGTH]       ; the payload the sample needs (0 .. 3)
-    cmp     rax, rdx
-    jae     .sample_kept
-    mov     rax, rdx
-.sample_kept:
     ; The packet at this payload: header + payload + tag, raised to the minimums.
     mov     rdx, [rsp + PO_HEADER]
     lea     rdx, [rdx + rax + HTTPASM_QUIC_TAG]
@@ -1352,8 +1335,7 @@ ha_quic_packet_out:
     ; A long header's Length: the number, the payload and the tag (17.2), in two octets.
     cmp     ebp, HTTPASM_QUIC_APPLICATION
     je      .seal
-    add     rax, [rsp + PO_PN_LENGTH]
-    add     eax, HTTPASM_QUIC_TAG
+    add     eax, HA_QUIC_PN_OCTETS + HTTPASM_QUIC_TAG
     or      eax, 0x4000
     xchg    al, ah
     mov     rdx, [rsp + PO_LENGTH_AT]

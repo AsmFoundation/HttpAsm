@@ -1046,6 +1046,11 @@ public sealed unsafe class QuicMigrationTests
         byte[] inUse = s.Events.First(v => v.Kind == QuicApi.EventNewId && v.A == 1).Data!;
         byte[] lateFrame = [0x0b, .. TlsQuic.Varint((ulong)late), 4, .. "late"u8, 0x1a, 1, 2, 3, 4, 5, 6, 7, 8];
         int sentBefore = link.Wire.Count;
+        // (The client's own numbers moved past the forged ones below, white-box - numbers may be skipped (RFC 9000 12.3):
+        // the server acknowledges what it takes, and an acknowledgment of a number the client never sent would close the
+        // client (13.1-3). Its next packets carry their numbers in four octets (M4 step 12a), which the server decodes
+        // whatever it took last, so their acknowledgments ride the server's packets from then on.)
+        QuicPaths.SetNextPn(c, 4000);
 
         // three challenges on the path in use come first, the late packet then, a fourth challenge after it
         for (int i = 0; i < 3; i++)

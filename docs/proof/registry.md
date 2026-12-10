@@ -58,9 +58,9 @@ public void DerivesTheInitialKeys()
 
 ## The gates
 
-Each milestone ends with a gate over its documents (`RegistryTests.AccountsForEveryM1Row`, `M2`, `M3`):
-every row of those documents is proven by a test that names it, or matched by a rule of the
-milestone's deferral file (`specs/deferred.tsv`, `deferred-m2.tsv`, `deferred-m3.tsv`).
+Each milestone ends with a gate over its documents (`RegistryTests.AccountsForEveryM1Row`, `M2`, `M3`,
+`M4`): every row of those documents is proven by a test that names it, or matched by a rule of the
+milestone's deferral file (`specs/deferred.tsv`, `deferred-m2.tsv`, `deferred-m3.tsv`, `deferred-m4.tsv`).
 
 - **A rule** matches rows by id or glob, and optionally by actor and keyword. It names where the work
   belongs (a later milestone) or the kind of reason (an option HttpAsm does not take, a design choice,
@@ -80,10 +80,12 @@ The state today, from the gates' own inputs:
 | 1: HTTP/1.1 and HTTP/2 | 5 | 1,003 | 459 | 544 | 0 |
 | 2: TLS 1.3 and cryptography | 31 (5 without rows) | 1,289 | 845 | 444 | 0 |
 | 3: TLS 1.2 and certificates | 36 (5 without rows) | 1,695 | 834 | 861 | 0 |
-| 4: QUIC and HTTP/3 | 19 | 1,386 | 742 | 0 | 644 |
+| 4: QUIC and HTTP/3 | 19 | 1,386 | 944 | 442 | 0 |
 | Not taken yet (HTTP caching) | 1 | 108 | 0 | 0 | 108 |
 
-Milestone 4's gate is its last step: until it runs, its rows are proven or open, never deferred.
+Milestone 4's gate passes: its rows were read in four parts, every departure they showed fixed and
+tested, and its last open row - RFC 9001 9.5-2, sending free of a side channel on the packet number's
+size - decided by measurement (every number in four octets).
 
 ## The registry, document by document
 

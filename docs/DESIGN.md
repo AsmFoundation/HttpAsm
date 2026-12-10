@@ -9154,6 +9154,39 @@ and the approved architecture review of that day, section 1):
           showed a check another routine makes (the refusal's 20-octet ID: the Initial secrets refuse it), removed.
           The coverage preview removed three guards no state reaches (the numbers' end in draining, the keep-alive's
           state and its told-at-this-limit test).
+        - **The fifth part: RFC 9001 9.5-2, decided by measurement** (the last open row: 1,386 rows, 944 proven, 442
+          deferred, none open). The row: "construction and protection of packet payloads and packet numbers MUST be free
+          from side channels that would reveal the packet number or its encoded size". Ours chose each number's octets
+          by its distance from the largest acknowledged (`httpasm_quic_pn_length`, 1 to 4), and that length moved the
+          header's end, the payload's offset, the AEAD's split between associated data and ciphertext (GHASH's and
+          Poly1305's padded blocks, the cipher's counter blocks) and a store loop - each a difference in time a sender
+          shows. The rivals:
+          - *A, every number in four octets* (`HA_QUIC_PN_OCTETS`, conn.inc): one length, one store, one split per
+            path, whatever the number - nothing to reveal, by construction. Its price on the wire: 0 to 3 octets a
+            packet over the shortest encoding (a flight's numbers took 1 or 2 octets: 0.1 to 0.3% of a full packet, 3
+            to 6% of an ACK-sized one). Its price in time, measured (`benchmarks/flagship-ab.sh`, HTTP/3, the shortest
+            encoding's build a5f89edd as A, four octets as B, pairs of fresh processes with their slots swapped): two
+            runs, 4 then 8 pairs - large 0.464 / 0.481 ns an octet, then 0.507 / 0.514 (B/A 1.037, 1.013), small 18.60
+            / 19.15, then 17.99 / 18.27 (1.030, 1.016) - and in every one of the twelve couples' sets the couples on
+            both sides of 1 (large 1.006 0.982, then 1.002 1.032 0.983 1.014; small 0.993 1.016, then 0.973 1.058 0.993
+            1.005): no verdict, nothing measurable.
+          - *B, the shortest encoding sealed obliviously*: every seal path (AES-GCM and ChaCha20-Poly1305 at every
+            tier, one packet and a burst) made to hash and encrypt the most blocks any length gives, the extra ones
+            masked off, the header's end and the payload's offset moved into place without a length-timed copy, header
+            protection masked over four octets. Not built: its floor is measured already - at least one block more of
+            the AEAD a packet (`bench.sh`'s quic/seal cases at v3: AES-128-GCM 41.7 ns at 50 octets and 113.4 at 1,200,
+            about 1 ns a 16-octet block; ChaCha20-Poly1305 195 and 669 ns, about 6.6 ns) - work A does not do, for the
+            0 to 3 octets A spends.
+          A was taken: nothing measurable in time against B's certain cost, and its proof is a property of every packet,
+          not of every seal path's timing. `QuicConnTests`' wire judge holds every packet of either side to four
+          octets in every exchange it reads (`CompletesAHandshake` and `SendsItsZeroRttDataAgainAfterARetry` name the
+          row: every space, 0-RTT included). `httpasm_quic_pn_length` stays a public routine for callers that build
+          their own packets. Four tests had leaned on the short numbers: each forged a peer's packet far past the
+          peer's own numbers, whose acknowledgment closed the side that never sent it - unseen while that side's close,
+          in one or two octets, was decoded wrong by the other and dropped; four octets decode whatever came last, so
+          the tests now skip the numbers they forge (white-box) or lose the closing side's datagrams. 7 mutants: 6
+          caught, 1 equivalent (no payload octet asked of the room: a room of a header and a tag alone takes no frame).
+          Interop: every peer passes.
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built

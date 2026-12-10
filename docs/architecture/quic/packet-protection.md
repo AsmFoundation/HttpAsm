@@ -26,6 +26,14 @@ The connection keeps AES-GCM's confidentiality limit itself: it updates the keys
 no update can go in time it closes with AEAD_LIMIT_REACHED - the last 64 packets under an AES-GCM key are kept
 for a CONNECTION_CLOSE.
 
+## Sending without a timing side channel
+
+RFC 9001 9.5 also asks that constructing and protecting a packet reveal neither its number nor the number's
+encoded size. A shorter number would shift the header's end, the payload's start and the AEAD's split between
+associated data and ciphertext - each a difference in timing a sender could show. So every packet of the
+library's connections carries its number in four octets: one length, one store, one split per path, whatever
+the number. That costs 0 to 3 octets a packet against the shortest encoding, and nothing measurable in time.
+
 ## Opening without a timing side channel
 
 RFC 9001 9.5 requires that header protection removal, packet number recovery and packet protection removal

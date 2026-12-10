@@ -272,10 +272,12 @@ public sealed unsafe class QuicIdTests
         QuicSeen fresh = Assert.Single(events, v => v.Kind == QuicApi.EventNewId);
         Assert.Equal(3UL, fresh.A);
         int mark = link.Wire.Count;
-        link.Run();
-        // The replacement's frame, and only it. (Since M4 step 5a it may go more than once: the forged packet's number,
-        // 300, is one the real client never sent, so the server's acknowledgment of it closes the client (RFC 9000 13.1-3),
-        // which acknowledges nothing after - and the server's PTO sends the unacknowledged frame again, as it should.)
+        // (The server's datagrams lost from here: the forged packet's number, 300, is one the real client never sent, so
+        // the server's acknowledgment of it would close the client (RFC 9000 13.1-3) - and the client's CONNECTION_CLOSE,
+        // its number in four octets that decode whatever the server took last (M4 step 12a), would close the server too.
+        // Its PTO sends the frame again, unacknowledged, as it should.)
+        QuicPaths.Drive(link, deliver: (fromClient, _, _) => fromClient);
+        // The replacement's frame, and only it - once or more.
         List<ulong> issued = [.. QuicPaths.FramesOf(link, false, 0x18, mark).Select(f => f.Frame.V1)];
         Assert.NotEmpty(issued);
         Assert.All(issued, n => Assert.Equal(3UL, n));

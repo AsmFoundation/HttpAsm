@@ -12,9 +12,13 @@ frame parser checks. The writer always writes the shortest encoding, and nothing
 
 ## Packet numbers
 
-- **Sending:** `httpasm_quic_pn_length` gives the octets to send a number with: the whole number while
-  nothing is acknowledged, else enough for "more than twice as large a range as the difference" (RFC 9000
-  17.1) - one octet more than appendix A.2's sample code gives when the difference is a power of two.
+- **Sending:** the library's connections send every packet number in four octets, whatever the number and
+  however far it is past what the peer acknowledged, so that nothing of a packet's construction - its header's
+  length, its payload's offset, the AEAD's split of header and payload - can reveal the number's encoded size
+  (RFC 9001 9.5). Four octets hold far more than twice any range in flight (RFC 9000 17.1). For a caller that
+  builds its own packets, `httpasm_quic_pn_length` gives the shortest encoding 17.1 allows: the whole number
+  while nothing is acknowledged, else enough for "more than twice as large a range as the difference" - one octet
+  more than appendix A.2's sample code gives when the difference is a power of two.
 - **Receiving:** `httpasm_quic_pn_decode` recovers the full number from its truncation, branch-free (RFC
   9000 A.3), with one rule past the sample code: at the top of the number space an answer of 2^62 or more,
   which no packet number is, steps down a window.

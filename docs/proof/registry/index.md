@@ -2,7 +2,7 @@
 
 Each document HttpAsm implements is pinned by its SHA-256, and every MUST, SHOULD and MAY in its text, with each grammar block, is a row of the requirement registry. A row is proven by a test that names it, deferred by a rule that gives its reason, or open. These pages are written by `specs/pages.cs` from the registry, the tests' names and the deferral rules, and change only when those do.
 
-**In all:** 92 documents, 5,481 rows: 3,081 proven, 1,849 deferred, 551 open. 10 documents give no rows: test data proves them.
+**In all:** 92 documents, 5,481 rows: 3,082 proven, 2,291 deferred, 108 open. 10 documents give no rows: test data proves them.
 
 ## Milestone 1: HTTP/1.1 and HTTP/2
 
@@ -98,26 +98,26 @@ Each document HttpAsm implements is pinned by its SHA-256, and every MUST, SHOUL
 
 | Document | Title | Rows | Proven | Deferred | Open |
 |---|---|---:|---:|---:|---:|
-| [RFC 9000](rfc9000.md) | QUIC: A UDP-Based Multiplexed and Secure Transport | 545 | 414 | 0 | 131 |
-| [RFC 9001](rfc9001.md) | Using TLS to Secure QUIC | 127 | 99 | 0 | 28 |
-| [RFC 9002](rfc9002.md) | QUIC Loss Detection and Congestion Control | 85 | 65 | 0 | 20 |
-| [RFC 9114](rfc9114.md) | HTTP/3 | 260 | 146 | 0 | 114 |
+| [RFC 9000](rfc9000.md) | QUIC: A UDP-Based Multiplexed and Secure Transport | 545 | 414 | 131 | 0 |
+| [RFC 9001](rfc9001.md) | Using TLS to Secure QUIC | 127 | 100 | 27 | 0 |
+| [RFC 9002](rfc9002.md) | QUIC Loss Detection and Congestion Control | 85 | 65 | 20 | 0 |
+| [RFC 9114](rfc9114.md) | HTTP/3 | 260 | 146 | 114 | 0 |
 | [RFC 9204](rfc9204.md) | QPACK: Field Compression for HTTP/3 | 48 | 48 | 0 | 0 |
 | [RFC 8999](rfc8999.md) | Version-Independent Properties of QUIC | 5 | 5 | 0 | 0 |
-| [RFC 9368](rfc9368.md) | Compatible Version Negotiation for QUIC | 52 | 37 | 0 | 15 |
+| [RFC 9368](rfc9368.md) | Compatible Version Negotiation for QUIC | 52 | 37 | 15 | 0 |
 | [RFC 9369](rfc9369.md) | QUIC Version 2 | 16 | 16 | 0 | 0 |
-| [RFC 9287](rfc9287.md) | Greasing the QUIC Bit | 9 | 7 | 0 | 2 |
-| [RFC 9221](rfc9221.md) | An Unreliable Datagram Extension to QUIC | 23 | 18 | 0 | 5 |
-| [RFC 8899](rfc8899.md) | Packetization Layer Path MTU Discovery for Datagram Transports | 87 | 33 | 0 | 54 |
-| [RFC 9438](rfc9438.md) | CUBIC for Fast and Long-Distance Networks | 25 | 18 | 0 | 7 |
-| [RFC 9406](rfc9406.md) | HyStart++: Modified Slow Start for TCP | 9 | 7 | 0 | 2 |
-| [RFC 9959](rfc9959.md) | Careful Resume: Convergence of Congestion Control from Retained State | 19 | 18 | 0 | 1 |
-| [RFC 7838](rfc7838.md) | HTTP Alternative Services | 38 | 8 | 0 | 30 |
-| [RFC 9931](rfc9931.md) | Security Considerations for Optimistic Protocol Transitions in HTTP/1.1 | 9 | 3 | 0 | 6 |
-| [RFC 5756](rfc5756.md) | Updates for RSAES-OAEP and RSASSA-PSS Algorithm Parameters | 17 | 1 | 0 | 16 |
-| [RFC 8813](rfc8813.md) | Clarifications for Elliptic Curve Cryptography Subject Public Key Information | 2 | 0 | 0 | 2 |
-| [RFC 9295](rfc9295.md) | Clarifications for Ed25519, Ed448, X25519, and X448 Algorithm Identifiers | 10 | 0 | 0 | 10 |
-| **All** | | **1,386** | **943** | **0** | **443** |
+| [RFC 9287](rfc9287.md) | Greasing the QUIC Bit | 9 | 7 | 2 | 0 |
+| [RFC 9221](rfc9221.md) | An Unreliable Datagram Extension to QUIC | 23 | 18 | 5 | 0 |
+| [RFC 8899](rfc8899.md) | Packetization Layer Path MTU Discovery for Datagram Transports | 87 | 33 | 54 | 0 |
+| [RFC 9438](rfc9438.md) | CUBIC for Fast and Long-Distance Networks | 25 | 18 | 7 | 0 |
+| [RFC 9406](rfc9406.md) | HyStart++: Modified Slow Start for TCP | 9 | 7 | 2 | 0 |
+| [RFC 9959](rfc9959.md) | Careful Resume: Convergence of Congestion Control from Retained State | 19 | 18 | 1 | 0 |
+| [RFC 7838](rfc7838.md) | HTTP Alternative Services | 38 | 8 | 30 | 0 |
+| [RFC 9931](rfc9931.md) | Security Considerations for Optimistic Protocol Transitions in HTTP/1.1 | 9 | 3 | 6 | 0 |
+| [RFC 5756](rfc5756.md) | Updates for RSAES-OAEP and RSASSA-PSS Algorithm Parameters | 17 | 1 | 16 | 0 |
+| [RFC 8813](rfc8813.md) | Clarifications for Elliptic Curve Cryptography Subject Public Key Information | 2 | 0 | 2 | 0 |
+| [RFC 9295](rfc9295.md) | Clarifications for Ed25519, Ed448, X25519, and X448 Algorithm Identifiers | 10 | 0 | 10 | 0 |
+| **All** | | **1,386** | **944** | **442** | **0** |
 
 ## Not taken by a milestone yet
 

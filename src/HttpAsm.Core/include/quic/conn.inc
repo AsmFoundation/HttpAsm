@@ -373,6 +373,15 @@ HA_QUIC_TICKET_ROOM equ HTTPASM_TLS_TICKETS_MAX * (4 + 4 + 4 + 2 + 2 + HTTPASM_T
                                     ; it (4,096 did: INTERNAL_ERROR after the handshake)
 HA_QUIC_PN_END      equ (1 << 62) - 1 ; (M4 step 12a) a packet number never sent: a space that reaches it
                                     ; ends the connection silently (RFC 9000 12.3-10#2; quic_send.asm)
+HA_QUIC_PN_OCTETS   equ 4           ; (M4 step 12a) the octets every packet of ours carries its number
+                                    ; in: one size whatever the number and the peer's acknowledgments,
+                                    ; so nothing about it - the header's length, the payload's offset,
+                                    ; the AEAD's split of header and payload, header protection's
+                                    ; octets - can reveal it (RFC 9001 9.5-2). Four octets hold 2^32
+                                    ; numbers, far more than twice any range in flight (RFC 9000
+                                    ; 17.1-4), and every number before an acknowledgment whole
+                                    ; (17.1-3); their price, 0 to 3 octets a packet over the shortest
+                                    ; encoding, was measured (docs/DESIGN.md, M4 step 12a)
 HA_QUIC_HELD        equ 4           ; packets held for keys not there yet (RFC 9001 4.1.4: SHOULD
                                     ; buffer): a Handshake packet behind a ServerHello a large key
                                     ; share split across datagrams, 1-RTT before the handshake ends
