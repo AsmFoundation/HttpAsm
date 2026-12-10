@@ -22,6 +22,10 @@ tests/fuzz/.work/
 benchmarks/.build/
 benchmarks/.ab/
 
+# The documentation site DocFX builds from docs/ (dotnet docfx build docs/docfx.json; the docs
+# workflow publishes it), with llms.cs's and og.cs's additions
+docs/_site/
+
 # The ITU-T Recommendations specs.cs fetch downloads to check their hashes: free to download,
 # not to redistribute (their rows are transcribed in specs/x690.tsv)
 specs/itu/

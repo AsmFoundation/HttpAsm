@@ -229,11 +229,27 @@ internal sealed class Registry
 
     /// <summary>
     /// Every row id the tests name, each with the tests that name it. A [Requirement] attribute may list several
-    /// ids and span lines; its test is the first method declared after it, in the class declared last before it
-    /// (a partial class split across files names itself in each).
+    /// ids and span lines; its test is the first method declared after it, in the class that encloses it: the
+    /// class declared last before it whose declaration is indented less than the attribute (a partial class split
+    /// across files names itself in each).
     /// </summary>
     /// <param name="tests">The test project's folder.</param>
     /// <returns>Id to "Class.Method" names, each list sorted and without repeats.</returns>
+    /// <exception cref="InvalidDataException">An attribute is followed by a closing brace before any test method
+    /// this reader can recognize, so the row would be credited to the wrong test.</exception>
+    /// <remarks>
+    /// Two ways the class was once misread, both found when DocFX first built the pages (2026-12-10):
+    /// <list type="bullet">
+    /// <item>The word "class" in prose. Doc comments say "at every length class it finds ...", and a pattern
+    /// that matched <c>class\s+\w+</c> anywhere credited the tests below them to a class "it" or "the". Only a
+    /// declaration line counts now: indentation, any attributes, modifiers, then <c>class</c>.</item>
+    /// <item>A nested helper class. OcspValidationTests and RevocationTests declare <c>Hierarchy</c> inside them,
+    /// above their tests, and "the class declared last" credited those tests to <c>Hierarchy</c>. A test's
+    /// attribute sits one level inside its class, so its class is the last declaration indented less than the
+    /// attribute; a nested class at the attribute's own depth is a sibling of the test, never its owner. This
+    /// holds for file-scoped namespaces (classes at column 0) and block-scoped ones (column 4) alike.</item>
+    /// </list>
+    /// </remarks>
     private static Dictionary<string, IReadOnlyList<string>> LoadNamed(string tests)
     {
         var named = new Dictionary<string, SortedSet<string>>(StringComparer.Ordinal);
@@ -241,7 +257,9 @@ internal sealed class Registry
         // Modifiers in any order and number (public unsafe void, internal static async Task, ...): a test's return
         // type is void, Task or ValueTask.
         var method = new Regex(@"\b(?:(?:public|internal|private|protected|static|async|unsafe|override|virtual|sealed|new|extern)\s+)+(?:void|Task|ValueTask)\s+(?<name>\w+)\s*\(");
-        var type = new Regex(@"\bclass\s+(?<name>\w+)");
+        // A class declaration: at the start of a line after its indentation (captured, to tell nesting), any
+        // attributes on the same line, then modifiers in any order. Never the word in a comment or a string.
+        var type = new Regex(@"^(?<indent>[ \t]*)(?:\[[^\]\r\n]*\]\s*)*(?:(?:public|internal|private|protected|static|sealed|abstract|partial|unsafe|file|new)\s+)*class\s+(?<name>\w+)", RegexOptions.Multiline);
         var blockEnd = new Regex(@"^\s*\}", RegexOptions.Multiline);
         foreach (string file in Directory.EnumerateFiles(tests, "*.cs", SearchOption.AllDirectories).Order(StringComparer.Ordinal))
         {
@@ -252,11 +270,14 @@ internal sealed class Registry
             }
 
             string source = Read(file);
-            Match[] classes = type.Matches(source).ToArray();   // in source order: the last before an attribute owns it
+            Match[] classes = type.Matches(source).ToArray();   // in source order, each with its indentation
             foreach (Match a in attribute.Matches(source))
             {
                 Match m = method.Match(source, a.Index + a.Length);
-                Match? c = classes.LastOrDefault(k => k.Index < a.Index);
+                // The attribute's column: its class is the last declaration before it indented less than this,
+                // so a helper class nested beside the tests (at the attribute's own depth) is passed over.
+                int column = a.Index - (source.LastIndexOf('\n', a.Index) + 1);
+                Match? c = classes.LastOrDefault(k => k.Index < a.Index && k.Groups["indent"].Length < column);
                 if (!m.Success || c is null)
                 {
                     continue;   // RequirementAttribute.cs's own documentation mentions the form: no test follows it

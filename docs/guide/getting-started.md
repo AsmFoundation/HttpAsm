@@ -2,8 +2,8 @@
 
 ## What you need
 
-- **To build:** the .NET 10 SDK, on Windows, Linux or macOS. [AsmSdk](https://asmfoundation.github.io/AsmSdk/)
-  - the `AsmFoundation.Sdk` package, which `global.json` pins - brings its own NASM and lld from NuGet, so nothing
+- **To build:** the .NET 10 SDK, on Windows, Linux or macOS. [AsmSdk](https://asmfoundation.github.io/AsmSdk/) -
+  the `AsmFoundation.Sdk` package, which `global.json` pins - brings its own NASM and lld from NuGet, so nothing
   else is installed: the build assembles and links `libhttpasm.so` for Linux x64 on any of the three.
 - **To run:** Linux x64 - a machine, a container, or WSL2 on Windows. The library is a Linux ELF shared object.
 - **To build your own C programs against it:** a C compiler on that Linux side.

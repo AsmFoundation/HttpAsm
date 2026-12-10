@@ -1,7 +1,7 @@
 # Server push
 
-Push (RFC 9113 8.4, RFC 9114 4.6) lets a server answer a request the client did not send. Browsers removed it
-- Chrome in version 106 for HTTP/2, and none ever took HTTP/3's - but the documents still define it, and
+Push (RFC 9113 8.4, RFC 9114 4.6) lets a server answer a request the client did not send. Browsers removed it -
+Chrome in version 106 for HTTP/2, and none ever took HTTP/3's - but the documents still define it, and
 HttpAsm implements each protocol to the fullest: push serves the clients that still ask for it.
 
 ## One call for both versions

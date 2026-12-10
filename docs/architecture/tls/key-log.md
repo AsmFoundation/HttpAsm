@@ -16,8 +16,8 @@ The callback gets the label, the connection's client random and the secret; a ca
 
 ## Never in production
 
-RFC 9850 says the key log "MUST NOT be used in a production system": whoever reads the log reads - and can forge
-- every logged connection's traffic. So HttpAsm offers a guarantee a deployment can rely on: **a library built
+RFC 9850 says the key log "MUST NOT be used in a production system": whoever reads the log reads - and can forge -
+every logged connection's traffic. So HttpAsm offers a guarantee a deployment can rely on: **a library built
 with `HttpAsmNoKeyLog=true` has no key log at all**, and its configuration inits refuse a key log callback. The
 guarantee comes from conditional assembly, not from a setting that could be turned on.
 

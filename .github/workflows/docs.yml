@@ -1,0 +1,140 @@
+# =============================================================================
+# Docs - the documentation site, https://asmfoundation.github.io/HttpAsm/.
+#
+# The site is the knowledge base under docs/ (everything there but DESIGN.md, which is not part
+# of it), built with DocFX - pinned in .config/dotnet-tools.json - in the foundation's theme
+# (docs/template/public), the same setup as AsmSdk's site. What runs, in one job:
+#   1. The knowledge base is current and keeps its rules, before anything is built:
+#      - docs/reference.cs check: the Reference section's 61 pages are exactly what httpasm.h,
+#        httpasm_fields.h and httpasm.inc make (a declaration changed without its page fails);
+#      - specs/pages.cs check: the registry's pages (Proof > the registry, document by
+#        document) are exactly what the registry, the deferral files and the tests' [Requirement]
+#        names make (a test that proves a new row fails until its page says so);
+#      - no page names an .md file of the repository other than the knowledge base's own (the
+#        owner's rule of 2026-12-10): the pages may carry what those files say, never their names.
+#   2. dotnet docfx build --warningsAsErrors: a link to a missing page, or to an anchor a page
+#      lacks, fails the build (DocFX reports both as warnings and exits non-zero under the flag).
+#   3. docs/llms.cs: llms.txt, llms-full.txt and a .html.md copy of every page, for AI tools; it
+#      fails on a toc entry or a page link that leads nowhere, and once the landing page stops
+#      saying HttpAsm is unreleased (its llms.txt sentence must change with it).
+#   4. docs/og.cs: Open Graph and Twitter tags on every page, so a shared link gets the
+#      repository's card. DocFX's template writes none.
+# On main the second job deploys the result to GitHub Pages (the repository's Pages source is
+# "GitHub Actions"). On a pull request, or a dispatch on another branch, the site is built and
+# checked but not deployed.
+#
+# The examples' programs (docs/examples/verify.sh) are not run here: they need the built library
+# and a Linux toolchain, which is ci.yml's job's whole build; run verify.sh after changing the ABI.
+#
+# The triggers are the site's inputs: docs/ (but DESIGN.md), the generators' inputs (the public
+# headers; the registry, its deferral files and the tests), the tool manifest and this file. A
+# push that changes an input without regenerating the pages fails here, at the commit that made
+# them stale, rather than at the next docs change.
+# Actions are pinned by commit, like ci.yml's.
+# =============================================================================
+name: Docs
+
+# The two path lists are the same list, written out twice: the order matters (the negation after
+# docs/** takes DESIGN.md back out), so change both together.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "!docs/DESIGN.md"
+      - "src/HttpAsm/include/**"
+      - "specs/documents.json"
+      - "specs/requirements.tsv"
+      - "specs/deferred*.tsv"
+      - "specs/pages.cs"
+      - "tests/HttpAsm.Tests/**"
+      - ".config/dotnet-tools.json"
+      - ".github/workflows/docs.yml"
+  pull_request:
+    paths:
+      - "docs/**"
+      - "!docs/DESIGN.md"
+      - "src/HttpAsm/include/**"
+      - "specs/documents.json"
+      - "specs/requirements.tsv"
+      - "specs/deferred*.tsv"
+      - "specs/pages.cs"
+      - "tests/HttpAsm.Tests/**"
+      - ".config/dotnet-tools.json"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deployment at a time; a newer push waits rather than cancelling one in flight, so the
+# live site is never left half-published.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      DOTNET_NOLOGO: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+    steps:
+      - name: Check out HttpAsm
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0   # full history: DocFX reads git for each page's source links
+          persist-credentials: false
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: The Reference pages match the headers
+        run: dotnet run docs/reference.cs -- check
+
+      - name: The registry pages match the registry and the tests
+        run: dotnet run specs/pages.cs -- check
+
+      # The same names as the generators refuse in their own pages, over every hand-written page and
+      # toc. GNU grep exits 0 when it finds a line, so a match fails the step after printing it.
+      - name: No page names another .md file
+        run: |
+          if grep -rnE '\b(DESIGN|README|CHANGELOG|CONTRIBUTING|SECURITY)\.md\b|results/[A-Za-z0-9._-]+\.md\b' docs \
+               --include='*.md' --include='*.yml' --exclude=DESIGN.md --exclude-dir=_site; then
+            echo "::error::the lines above name an .md file outside the knowledge base"
+            exit 1
+          fi
+
+      - name: Restore DocFX
+        run: dotnet tool restore
+
+      - name: Build the site
+        run: dotnet docfx build docs/docfx.json --warningsAsErrors
+
+      - name: Write the files for AI tools
+        run: dotnet run docs/llms.cs -- docs docs/_site https://asmfoundation.github.io/HttpAsm/
+
+      - name: Add the link-preview tags
+        run: dotnet run docs/og.cs -- docs/_site https://asmfoundation.github.io/HttpAsm/
+
+      - name: Upload the site
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: docs/_site
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write      # publish to GitHub Pages
+      id-token: write   # the deployment proves its origin with an OIDC token
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

@@ -17,7 +17,8 @@
 //
 // The knowledge base's rule: its pages name no .md file but its own. The header names a few of the
 // repository's documents in its comments; Rewrites below replaces each of those passages (each must occur
-// exactly once, so a header that changed fails the tool), and the tool fails when any ".md" name is left
+// exactly once, so a header that changed fails the tool), PointerShapes then drops a pointer to the plan
+// written in one of its two common parenthesized shapes, and the tool fails when any ".md" name is left
 // in what it would write.
 //
 // Exit status: 0 success; 1 a check failed or an input is missing or malformed; 2 wrong usage.
@@ -93,6 +94,25 @@ internal sealed class Header
         ("measured in its P0: docs/DESIGN.md section 7)", "measured in its P0)"),
         ("(Linux 5.15, benchmarks/README.md):", "(Linux 5.15):"),
         ("more server CPU: docs/DESIGN.md,\n * 7d)", "more server CPU: M4 step\n * 7d)"),
+    ];
+
+    /// <summary>
+    /// The two shapes of a pointer to the plan inside parentheses, which a new header comment takes most often:
+    /// "(docs/DESIGN.md, M4 step 11)" keeps what follows the name, "(M4 step 2; docs/DESIGN.md, M4)" keeps what
+    /// precedes it. Applied after <see cref="Rewrites"/>, to any passage the table does not hold, so a comment
+    /// written this way during a milestone's step does not fail the docs build. A pointer in any other shape - in
+    /// a sentence, or the only thing inside its parentheses - still reaches the .md check and fails it, so its
+    /// passage gets a rewrite of its own, written by a person who read it.
+    /// </summary>
+    /// <remarks>
+    /// Dropping only the pointer is safe in both shapes: the knowledge base's reader cannot follow it (the plan is
+    /// not part of the site), and the rest of the parentheses - the step, the RFC - still says where the passage
+    /// comes from. Neither pattern crosses a parenthesis or a line, so it never reaches into the next comment.
+    /// </remarks>
+    private static readonly (Regex Pattern, string Replacement)[] PointerShapes =
+    [
+        (new Regex(@"\(docs/DESIGN\.md, ([^()\n]+)\)", RegexOptions.Compiled), "($1)"),
+        (new Regex(@"\(([^()\n]+?); docs/DESIGN\.md[^()\n]*\)", RegexOptions.Compiled), "($1)"),
     ];
 
     /// <summary>
@@ -175,8 +195,8 @@ internal sealed class Header
     private Header(IReadOnlyList<Section> all) => All = all;
 
     /// <summary>
-    /// Reads httpasm.h: applies Rewrites, splits it at its banners, names each section by the table, and
-    /// groups each section's lines.
+    /// Reads httpasm.h: applies Rewrites, then PointerShapes, splits it at its banners, names each section by the
+    /// table, and groups each section's lines.
     /// </summary>
     /// <param name="path">httpasm.h's path.</param>
     /// <returns>The header's sections.</returns>
@@ -197,6 +217,12 @@ internal sealed class Header
             }
 
             text = text.Replace(from, to, StringComparison.Ordinal);
+        }
+
+        // Then the common shapes of a new pointer, wherever the table above does not already speak for the passage.
+        foreach ((Regex pattern, string replacement) in PointerShapes)
+        {
+            text = pattern.Replace(text, replacement);
         }
 
         string[] lines = text.Split('\n');
@@ -638,7 +664,9 @@ internal static class Reference
         b.Append("> [!NOTE]\n> **Not released yet.** The ABI's version is 0 (`httpasm_abi_version`), and nothing is promised before the first\n> release: check the version against the header a program was compiled with.\n\n");
         b.Append("## Conventions\n\n");
         b.Append("- **System V AMD64**, Linux x64. Every function is `httpasm_*`; nothing else is exported.\n");
-        b.Append("- **Structures have fixed layouts.** `httpasm_struct_size(id)` returns each one's size (see [Structures](structures.md#httpasm_struct_size)),\n  so a binding checks its own copies.\n");
+        // The function's contract is on the Basics section's library page, not the structures page: DocFX's
+        // --warningsAsErrors build checks every bookmark, and refuses a link to an anchor the target page lacks.
+        b.Append("- **Structures have fixed layouts.** `httpasm_struct_size(id)` returns each one's size (see [the library](library.md#httpasm_struct_size)),\n  so a binding checks its own copies.\n");
         b.Append("- **No function allocates unless it says so.** Parsers fill the caller's structures, with pointers into the caller's\n  buffers, valid while those are.\n");
         b.Append("- **Errors are negative:** `-errno` for the system's failures, `-(HTTPASM_ERROR_RULE + rule)` for an HTTP rule,\n  `HTTPASM_ERROR_TLS_ALERT + alert` for TLS, and each protocol's own codes negated.\n");
         b.Append("- **Footguns are marked** `Footgun:` in the comments.\n\n");

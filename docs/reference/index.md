@@ -10,7 +10,7 @@ with its contract - what it takes, what it returns, what it refuses, its footgun
 ## Conventions
 
 - **System V AMD64**, Linux x64. Every function is `httpasm_*`; nothing else is exported.
-- **Structures have fixed layouts.** `httpasm_struct_size(id)` returns each one's size (see [Structures](structures.md#httpasm_struct_size)),
+- **Structures have fixed layouts.** `httpasm_struct_size(id)` returns each one's size (see [the library](library.md#httpasm_struct_size)),
   so a binding checks its own copies.
 - **No function allocates unless it says so.** Parsers fill the caller's structures, with pointers into the caller's
   buffers, valid while those are.

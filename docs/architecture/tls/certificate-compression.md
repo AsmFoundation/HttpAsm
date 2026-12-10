@@ -8,8 +8,8 @@ message compressed in an algorithm the other side lists: zlib (RFC 1950), Brotli
 
 A configuration with any of `HTTPASM_TLS_COMPRESS_ZLIB`, `_BROTLI` and `_ZSTD`:
 
-- **precompresses its Certificate messages at init,** in each algorithm, keeping each only where it is smaller
-  - the plain chain, the delegated credential's, each stapled variant, each with the server's SCTs;
+- **precompresses its Certificate messages at init,** in each algorithm, keeping each only where it is smaller -
+  the plain chain, the delegated credential's, each stapled variant, each with the server's SCTs;
 - **sends the smallest one in an algorithm the peer lists,** in place of the Certificate message - so a
   handshake compresses nothing at run time;
 - **offers all of them** for the peer's chain, in its ClientHello or its CertificateRequests.

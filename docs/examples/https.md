@@ -148,8 +148,8 @@ int main(int argc, char **argv)
 - **The key** is prepared once by `httpasm_private_key_load` and kept for the server's life; its structure
   holds the secret, so it is wiped at the end.
 - **The chain** is decoded from PEM by `httpasm_pem_certificates`, the leaf first.
-- **The configuration** holds what every connection shares. `httpasm_tls13_server_config_init` checks it whole
-  - the leaf's key must be the configuration's key - builds the Certificate message, and writes the memory each
+- **The configuration** holds what every connection shares. `httpasm_tls13_server_config_init` checks it whole -
+  the leaf's key must be the configuration's key - builds the Certificate message, and writes the memory each
   connection takes. It is read on every worker at once, so it stays as init made it while the server runs.
 - **ALPN chooses the protocol:** `h2` speaks HTTP/2, `http/1.1` or none speaks HTTP/1.1. The server offers both
   versions of TLS: 1.3, and 1.2 to a client that offers no more.

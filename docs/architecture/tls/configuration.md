@@ -30,8 +30,8 @@ certificate, a staple or a store, initialize a new configuration.
 ## Many names on one server
 
 A server chooses its configuration by the ClientHello's server name (RFC 6066 3) through an **SNI callback**:
-given the name, it returns 0 to go on with the configuration the connection started with, or with another one
-- whose key, certificate, lists, protocols and tickets then serve the whole handshake - or an alert:
+given the name, it returns 0 to go on with the configuration the connection started with, or with another one -
+whose key, certificate, lists, protocols and tickets then serve the whole handshake - or an alert:
 `unrecognized_name` for a name the server does not serve, `missing_extension` when a name is required and
 none came. The callback runs once per connection, on its thread.
 

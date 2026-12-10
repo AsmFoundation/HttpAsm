@@ -6,8 +6,8 @@ TLS 1.2 too.
 
 ## Sans-I/O
 
-The engine does no I/O. Bytes go in - `httpasm_tls13_receive` takes one record a call and opens it in place
-- and bytes come out: the connection's output span, which the caller drains (`httpasm_tls13_output`,
+The engine does no I/O. Bytes go in - `httpasm_tls13_receive` takes one record a call and opens it in place -
+and bytes come out: the connection's output span, which the caller drains (`httpasm_tls13_output`,
 `_output_done`). Memory, randomness and time are the caller's: a configuration shared by connections, each
 connection's state and spans in memory the caller gives, randomness and the clock through callbacks.
 
