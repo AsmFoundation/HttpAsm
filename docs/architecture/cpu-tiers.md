@@ -74,7 +74,7 @@ Read from the code: every routine whose entry chooses a version, with the versio
 |---|---|---|
 | HTTP/1.1 heads | `httpasm_h1_parse_request` (its field scan too), `httpasm_h1_parse_response` | v2 |
 | HTTP/2 and HTTP/3 requests | the shared request rules and the request view (`include/semantics/request.inc`) | v2 |
-| Field values | `httpasm_field_value_scan` | v4 (AVX-512), v3 (AVX2) |
+| Field values | `httpasm_field_value_scan`, the C ABI's check for programs (the parsers assemble the same rule inline) | v4 (AVX-512BW, 64 octets a step), v3 (AVX2, 32); the baseline is SSE2, 16 octets a step, and values under 32 octets take it at every tier, where the wider versions only add work |
 | Tokens and known fields | the token scan, the known-field lookup | v2 |
 | HPACK | string literals | v3, v2 |
 | PEM | `httpasm_pem_read`, `httpasm_pem_write` (Base64) | v2 |

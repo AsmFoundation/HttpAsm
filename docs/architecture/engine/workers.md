@@ -1,0 +1,98 @@
+# Workers
+
+A server runs one worker thread per CPU its process may run on (its affinity mask), or as many as
+`options.workers` says. Each worker owns everything it touches: its listening sockets, its connections,
+their buffers and timers, its QUIC state. Nothing is shared between workers on a request's path.
+
+## Sockets
+
+- **TCP:** each worker binds its own listener to the server's port with SO_REUSEPORT, one per address
+  family the server listens on (IPv4 on `address4`, IPv6 on `address6` with IPV6_V6ONLY). The kernel
+  spreads new connections across the group.
+- **UDP (QUIC):** each worker has a UDP socket per family on the same port, in the port's SO_REUSEPORT
+  group. A classic BPF program on the group sends each datagram to the worker its connection ID names;
+  one that still reaches another worker is handed over to its owner (see
+  [The datapath](../quic/datapath.md)).
+
+## The loop
+
+A worker sleeps until an event arrives or its earliest deadline is due; with no connection and no timer it
+waits without a timeout at all. Nothing ticks. A turn:
+
+1. **Wait** - in `epoll_wait`, or in the worker's own `io_uring_enter` (see [Backends](backends.md)). With
+   QUIC the wait is to the microsecond (`epoll_pwait2`, or io_uring's own timespec): a pacer's next send or
+   an acknowledgment's delay is often under a millisecond away.
+2. **Events:** accept, read, parse, call handlers (or collect the requests for the ring), flush.
+3. **QUIC's input:** datagrams other workers handed over, the timers that came due.
+4. **Ring delivery,** when the server uses it: the turn's requests published together.
+5. **Answers posted from other threads:** the worker takes its lock-free stack whole and appends each answer
+   to its connection; requests pipelined behind them are parsed and go in this turn too.
+6. **QUIC's output:** every connection with something to send, the turn's answers included, then one
+   `sendmmsg` per family.
+7. **Deadlines:** each connection whose window ended is judged (see [Timers and timeouts](timers.md)).
+
+## Handlers and rings
+
+A server is created with exactly one of the two:
+
+- **A handler,** called on the worker for each complete request (head, body, trailers). It answers before
+  it returns, or defers the exchange and answers later from any thread. It must not block: every
+  connection of that worker waits meanwhile. A handler that returns without doing either answers 500 and
+  closes the connection.
+- **Rings** (`ring_slots`, a power of two from 16 to 65,536): the worker defers every request itself and
+  publishes the turn's requests into its own ring at the turn's end, or as soon as 64 have gathered. One
+  thread per worker takes them in batches (`httpasm_ring_take`), sleeping on a futex while the ring is
+  empty, and answers them from any thread. The worker never calls the program, so a garbage collection or
+  a blocked thread holds up nothing of the network side. A request that finds its worker's ring full is
+  refused at once (HTTP/1.1 with `refusal_status`, 503 by default, or 429 with Retry-After; HTTP/2 with
+  REFUSED_STREAM; HTTP/3 with H3_REQUEST_REJECTED) and never reaches the program.
+
+## Answering later
+
+`httpasm_exchange_defer` in the handler keeps the exchange open: its connection waits, and so do the
+requests pipelined behind it, since answers leave in request order. HTTP/2 and HTTP/3 streams are
+independent: a deferred stream holds up nothing else.
+
+Answered from another thread, the answer is serialized on that thread - the writer touches no worker
+state - posted on the worker's lock-free stack (a compare-and-swap), and the worker's eventfd is written if
+the worker sleeps; a busy worker takes its stack at the end of its turn. Each worker's eventfd and stack
+live as long as the server, not only while it runs: an answer may come at any time, after a stop too, and
+then waits for the next start or for `httpasm_server_destroy`, which frees it.
+
+## Stopping
+
+`httpasm_server_stop` sets the server's stop flag and wakes every worker:
+
+- The listeners stop at once: each is shut before it is closed, so that a copy of its descriptor in a
+  forked child cannot keep it listening. Connections to the port are refused from then on, or taken by a
+  restart's listeners alone.
+- Connections between requests close; exchanges in flight - deferred ones too, even when their client is
+  gone - may finish for 5 seconds; then whatever remains closes.
+- QUIC connections close once their exchanges are answered or the grace ends; an HTTP/3 one after its
+  GOAWAY is acknowledged.
+- The UDP sockets stay open until their worker exits, and then leave the port's SO_REUSEPORT group before
+  they close (bound to an interface index no interface has), so a forked child's copy takes no share of the
+  port's datagrams.
+
+`stop` returns when every worker has exited. The server may be started again; a restart tries the last
+start's port first.
+
+## Ports
+
+Port 0 asks the kernel for a free port. TCP's choice never looks at UDP, so a start that finds the
+kernel's TCP port taken on the UDP side - another program's socket, or IPv6's beside IPv4's - closes
+everything and tries again from port 0, up to 8 times. A port the caller named is never changed: such a start
+fails with `-EADDRINUSE`.
+
+"Taken" includes another server's SO_REUSEPORT sockets, of this process or one of the same user. A server
+in its stop's grace keeps its UDP side until the stop ends; a server started on that port meanwhile would
+join the group, and the kernel would hand a share of its new clients to the stopping one. So each start
+probes the port first, with a socket bound to the loopback device, which the kernel refuses for any live
+socket there but not for a stopped server's detached one.
+
+## Forks
+
+A child between its fork and its exec holds copies of every descriptor the server has. HttpAsm's
+registrations and listeners end with its own descriptors whatever copies exist: a closed connection gets
+no more events, a stopping server's listener stops listening, and a restart's listeners take every
+connection, on epoll and on io_uring (`tests/native/forks`).

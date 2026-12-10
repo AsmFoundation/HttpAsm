@@ -1,0 +1,71 @@
+# HTTP/1.1
+
+HTTP/1.1 (RFC 9112) is a codec in the core - parsers and writers that do no I/O - and a connection loop in
+the engine that drives it.
+
+## Parsing a request head
+
+`httpasm_h1_parse_request` parses one head from the octets received so far:
+
+- **> 0:** the head's length. The request view and its field records point into the buffer.
+- **0:** the head is incomplete. The caller appends what arrives next and calls again; `scan_from`
+  remembers where the search for the head's end resumes, so no octet is searched twice. A stale
+  `scan_from` past the buffer's end costs a rescan, never a missed line.
+- **< 0:** a status to answer before closing the connection: 400, 414, 417, 431, 501 or 505, with the
+  broken rule named.
+
+The parser is strict where leniency is what request smuggling feeds on:
+
+- **Lines end in CRLF.** A bare LF is refused.
+- **Transfer-Encoding with Content-Length is refused,** as is Transfer-Encoding in an HTTP/1.0 message, or
+  one whose final coding is not chunked. Codings other than chunked answer 501.
+- **Limits:** a head of 65,536 octets at most (431 past it), a target of 8,192 (414), 128 field lines
+  (431) - each the caller's to change (`httpasm_h1_limits`).
+
+The head is scanned sixteen octets at a time: the baseline uses SSE2, which every x86-64 processor has,
+and a v2 version SSE4.2 (see [CPU tiers](../cpu-tiers.md)).
+
+## Bodies
+
+- **Content-Length** bodies are read to their length.
+- **Chunked bodies are decoded in place** (`httpasm_h1_chunked_decode`): the data octets move to the front
+  of the buffer, the framing goes. A chunk size past 2^63 is refused; chunk extensions are skipped, at most
+  4,096 octets a line, without control characters.
+- **Trailers** come after the last chunk and are kept apart from the head (`HTTPASM_FIELD_FLAG_TRAILER`),
+  never merged into it.
+- **`Expect: 100-continue`** gets one 100 (Continue) while the body has not all arrived; an HTTP/1.0
+  request never gets a 1xx (RFC 9110 15.2).
+
+## The connection
+
+- **The input buffer always starts with the current message,** which the parser reads in place. When a body
+  is larger than the buffer, the buffer grows, and every pointer into it moves by the same distance.
+- **Pipelining:** every request a read brought is answered before the flush, in request order, so pipelined
+  requests cost one send for the batch (RFC 9112 9.3.2). A request deferred to another thread holds the ones
+  behind it: answers leave in order.
+- **Back-pressure:** while more than 1 MiB of output waits to be sent, the connection is not read.
+- **Persistence:** a connection stays open after an answer unless the request asked to close it, or is
+  HTTP/1.0 without keep-alive (RFC 9112 9.3).
+- **A 505** says which versions the server speaks - "HTTP/1.1, and HTTP/2 with prior knowledge" - not only
+  that it refused one.
+
+## The client's side
+
+`httpasm_h1_parse_response` reads one response head for a request whose method it is told (HEAD and
+CONNECT decide the framing). An obsolete line folding is replaced with spaces in place, as RFC 9112 5.2
+requires of a user agent. A 1xx comes back marked bodiless: the caller reads the final answer after it.
+
+## Writers
+
+- `httpasm_h1_write_response`: the status line, the framing fields, Date, the caller's fields.
+- `httpasm_h1_write_request`: the request line, Host first, the fields, the framing.
+- `httpasm_h1_write_chunk` and `httpasm_h1_write_last_chunk`: chunks, and the end with its trailers.
+
+A writer never sends what HttpAsm's own parser would refuse to read: a Content-Length past 2^63 - 1 is
+refused on writing as on reading.
+
+## Proven by
+
+The registry's rows of RFC 9110 and 9112, the two published smuggling corpora (1,671 requests, each judged
+by the parser and by an independent strict reading: see [Floods and smuggling](../../proof/floods.md)), the
+HTTP/1.1 fuzzers, and interop with curl and the reference servers.

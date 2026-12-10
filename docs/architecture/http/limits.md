@@ -1,0 +1,62 @@
+# Limits, floods and timeouts
+
+Every resource a peer can make the server spend has a bound, and past each bound the server answers the way
+its protocol says. The defaults, and what happens past them:
+
+## Requests
+
+| Limit | Default | Past it |
+|---|---|---|
+| A request head (HTTP/1.1), a field section (HTTP/2's list size, HTTP/3's SETTINGS_MAX_FIELD_SECTION_SIZE) | 65,536 octets (`limits.max_head`) | 431 |
+| A request target | 8,192 octets (`limits.max_target`) | 414 |
+| Field lines | 128 (`limits.max_fields`) | 431 |
+| A request body | 1 MiB (`options.max_body`) | 413 |
+| HTTP/3: a HEADERS frame | twice `max_head` | 431, the frame unread |
+
+The body is read whole before the handler runs, on every version: streaming bodies are not built yet.
+
+## Connections
+
+| Limit | Default | Past it |
+|---|---|---|
+| Idle, or a head not complete | 60 s (`idle_timeout_ms`) | the connection closes |
+| A transfer's pace | 240 octets a second (`min_data_rate`) | the connection closes at its window's end |
+| Output waiting to be sent | 1 MiB | the connection is not read until it drains |
+| A stop's grace for exchanges in flight | 5 s | whatever remains closes |
+| QUIC connections a worker holds | 1,024 (`quic_connections`) | a client's first datagram is dropped; it tries again |
+| Handshakes in progress on a worker before new clients must prove their address | never (`quic_retry_above`: 0) | above the number set, a new client whose first Initial carries no token gets a Retry first |
+
+See [Timers and timeouts](../engine/timers.md) for how the windows are judged.
+
+## HTTP/2
+
+| Limit | Value | Past it |
+|---|---|---|
+| Concurrent streams | 100 | REFUSED_STREAM |
+| CONTINUATION frames in a field block | 128 | the connection ends (a flood) |
+| Resets | 128, then one for every two streams opened | ENHANCE_YOUR_CALM |
+| Glitches (PRIORITY, empty DATA, unknown frames, peer-caused stream errors) | 10,000 at once, 330 a second | ENHANCE_YOUR_CALM |
+| Promised streams | 32 a connection | the push is refused to the caller |
+
+## HTTP/3 and QPACK
+
+| Limit | Value | Past it |
+|---|---|---|
+| The QPACK table the server offers | 4,096 octets, no blocked streams | QPACK's errors |
+| Push streams | 32 a connection | the push is refused to the caller |
+| A QPACK integer | 62 bits | that stream's error (QPACK_TOO_LARGE), the connection goes on |
+| Streams a client opens | the server's transport parameters (`initial_max_streams_bidi` and `_uni`), raised again only as streams end | QUIC's STREAM_LIMIT_ERROR |
+
+## Overload
+
+A server refuses work it cannot take before it costs anything: a full ring refuses the request at once
+(HTTP/1.1 503, or 429 with Retry-After; HTTP/2 REFUSED_STREAM; HTTP/3 H3_REQUEST_REJECTED), and a program may
+refuse any request it has not acted on with `httpasm_exchange_refuse`. Only a request nothing acted on may be
+refused so: REFUSED_STREAM tells the client it may send the request again.
+
+## Floods
+
+The published attacks have a corpus each, and HttpAsm is held to all of them: HTTP/2's floods (each frame at
+most 4 times a baseline's CPU per octet, the heap bounded), HPACK bombs, CONTINUATION floods, rapid reset and
+MadeYouReset, slowloris, slow bodies and slow reads, and request smuggling (see
+[Floods and smuggling](../../proof/floods.md)).

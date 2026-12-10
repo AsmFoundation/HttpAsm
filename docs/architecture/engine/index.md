@@ -1,0 +1,54 @@
+# The engine
+
+The engine is the library's Linux side: the code that owns sockets, threads and clocks, and feeds the
+core's codecs and engines from them. It lives in `src/HttpAsm/`, one file per part.
+
+| File | What it does |
+|---|---|
+| `server.asm` | A server's life - create, start, stop, destroy - and each worker's event loop |
+| `connection.asm` | One HTTP/1.1 connection: the request loop (head, body, trailers, the handler), answers into the output buffer, flushing with back-pressure, closing |
+| `h2.asm` | HTTP/2 on a connection: frames parsed in place, streams, flow control, SETTINGS, answers framed |
+| `tls.asm` | HTTPS: each connection's TLS layer between its socket and the HTTP layers, on both backends |
+| `uring.asm` | The io_uring backend, in place of epoll when asked for and offered |
+| `udp.asm` | QUIC's datapath: each worker's UDP sockets, batched receiving and sending |
+| `quic_driver.asm` | A worker's QUIC connections: routing datagrams, starting connections, the stateless replies, the timers, hand-overs between workers, sending, the stop |
+| `h3.asm`, `hq.asm` | The applications over QUIC: HTTP/3, and hq-interop (HTTP/0.9 over QUIC, the interop runner's) |
+| `timers.asm` | A worker's QUIC timers: a 4-ary heap |
+| `exchange.asm` | The C ABI a handler uses: the request, its body and trailers, the answer now or later, refusals, push |
+| `date.asm` | The Date field's value, formatted once a second |
+| `client.asm`, `client_quic.asm` | The client: HTTP/1.1 in the clear or over TLS, and HTTP/3 over QUIC |
+| `fetch.asm`, `online.asm` | Fetching what certificates name, and online verification with its shared cache |
+| `trust.asm` | Trust stores from files and directories |
+| `random.asm` | The random source: the kernel's `getrandom` |
+| `cpu_abi.asm`, `abi.asm` | The CPU tiers' choice at load; the ABI's version and structure sizes |
+
+## A request's path
+
+On a cleartext HTTP/1.1 connection:
+
+1. **Accept.** The kernel spreads new connections across the workers' listeners in the port's
+   SO_REUSEPORT group: no accept lock, no hand-off, and a connection never changes thread.
+2. **Read.** The worker reads into the connection's input buffer, which always starts with the current
+   message.
+3. **Parse in place.** The core's HTTP/1.1 parser fills an `httpasm_request` whose pointers point into that
+   buffer; the body is read and, when chunked, decoded.
+4. **Deliver.** The handler is called on the worker - or, under ring delivery, the request is published to
+   the worker's ring at the end of its turn.
+5. **Answer.** An answer given in the handler is written into the connection's output buffer at once; one
+   given later from another thread is serialized there and posted to the worker.
+6. **Flush.** Every request a read brought is answered before the flush, so pipelined requests cost one
+   send, not one each; answers leave in request order, and the octets after an answered request move to the
+   front of the input buffer. **Back-pressure:** while more than a set amount of output waits to be sent,
+   the connection is not read, so a client that sends requests and never reads the answers cannot make the
+   server buffer without bound.
+
+HTTP/2 runs the same way with frames in place of lines: streams are independent, and a deferred stream holds
+up nothing else. HTTPS adds the TLS layer between the socket and the buffers. QUIC replaces the listener and
+the connection's socket with the worker's UDP sockets and a QUIC connection per client.
+
+## The parts
+
+- [Workers](workers.md): one per CPU, the loop's turn, handlers and rings, deferral, the stop.
+- [epoll and io_uring](backends.md): the two backends, which is the default and why.
+- [Timers and timeouts](timers.md): the idle windows, the minimum data rate, QUIC's timer heap.
+- [The client](client.md): HTTP/1.1, HTTPS and HTTP/3 from the calling thread.

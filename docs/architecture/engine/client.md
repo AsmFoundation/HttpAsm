@@ -1,0 +1,67 @@
+# The client
+
+The client is blocking and simple by design: one connection, driven by the calling thread, one thread at a
+time per client. It is built on the same codecs the server uses.
+
+| Connect with | Speaks | Requests |
+|---|---|---|
+| `httpasm_client_connect` | HTTP/1.1 in the clear, to an IPv4 address | one at a time, answered in order |
+| `httpasm_client_connect_tls` | HTTP/1.1 over TLS 1.3, or TLS 1.2 to a server that speaks no more | one at a time |
+| `httpasm_client_connect_quic` | HTTP/3 over QUIC, to an IPv4 or IPv6 address | one at a time (`httpasm_client_send`), or many at once (`httpasm_client_send_many`) |
+
+## A request
+
+`httpasm_client_send` writes the request - the client adds the framing: Content-Length when there is a body
+or the method defines one - and reads the final answer whole before it returns: interim answers skipped,
+the body by its framing (chunked decoded, trailers kept apart, or until the close). Every pointer in the
+answer stays valid until the next call on the client.
+
+- **Unsolicited octets are never read as an answer** (RFC 9112 9.2). Octets after an answer close the
+  connection once it is returned; octets that came while idle fail the next send with `-EPROTO`, and an idle
+  connection the server closed fails it with `-ECONNRESET` - before anything is sent, so that request can
+  safely be retried on a new connection.
+- **Over TLS** the idle check takes what a server may send while idle (session tickets, saved for
+  `httpasm_client_session`; key updates). A body delimited by the close ends only at close_notify: a FIN
+  without it is a truncation (RFC 9112 9.8).
+
+## Bounds
+
+`timeout_ms` bounds the connect and each later wait, not their sum. `httpasm_client_limit` adds two bounds
+to every later send: `max_response` octets of input (a Content-Length past it fails at once) and `total_ms`
+for the whole send, writing and reading together. Under `total_ms` every wait is a poll for the time left,
+sends never block, and an interrupted or empty call is made again: only the time ends a send.
+
+**Footgun:** without them, the server sets the cost - the input grows as long as octets come, and a server
+sending one octet per wait holds a send as long as it likes. A client talking to a server it does not trust
+wants both; the fetcher sets both (see [Fetching](../certificates/online.md)).
+
+## HTTP/3
+
+`httpasm_client_connect_quic` completes the QUIC handshake before it returns - version 1 first with version
+2 offered (RFC 9368), ALPN `h3` - and writes its control stream (SETTINGS_MAX_FIELD_SECTION_SIZE 65,536 and
+a reserved setting). Its QPACK decoder's table is 0 octets and its encoder uses the static table alone, so it
+opens no QPACK streams.
+
+- **Many requests at once:** `httpasm_client_send_many` opens a stream per request, as the server's
+  MAX_STREAMS and the connection's own limit allow, and returns once every one settled. Each answer carries
+  its own result: an answer, a rule's refusal, `-EAGAIN` for a request the server did not process
+  (H3_REQUEST_REJECTED, or past a GOAWAY - safe to retry), a reset, a bound.
+- **0-RTT:** a session whose ticket allows early data makes the next call's safe requests (GET, HEAD,
+  OPTIONS, TRACE) go in 0-RTT, before anything of the server's is read; any other method waits for the
+  handshake, since early data is replayable. A server that refuses the 0-RTT gets the requests again in
+  1-RTT. **Footgun:** with 0-RTT, the handshake's failures - the server's certificate, its protocol - fail
+  that next call, not the connect.
+- **Bounds fail the request alone:** its stream is cancelled, and the connection goes on.
+
+## Who the server is
+
+With a trust store in its TLS configuration, the engine validates the server's chain and holds it to the
+name the caller gives. **Footgun: without a store, the engine proves only that the server holds the key of
+the certificate it sent, not who the server is.** Check `httpasm_tls13_peer_certificates` on
+`httpasm_client_tls` - pin the leaf, or validate its chain - before sending anything the wrong server must
+not see.
+
+## Not built
+
+The client speaks HTTP/1.1 and HTTP/3; an HTTP/2 client is not built, and the HTTP/1.1 client connects to
+IPv4 addresses only. An `HttpClient` handler for .NET is planned.
