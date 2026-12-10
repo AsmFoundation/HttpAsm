@@ -319,6 +319,24 @@ QUICBENCH_GRO=1 PAIRS=4 benchmarks/flagship-ab.sh ../before . 3 10             #
 
 ## Results
 
+**2026-12-10: AF_XDP's frame codec (M4 step 11a).** `quic/xdp_frame_parse` and `quic/xdp_frame_build` (new in
+`suite_quic.c`): a frame carrying a 1,200-octet UDP payload read by `httpasm_xdp_frame_parse` (every length and
+address, IPv4's header checksum, UDP's over the whole datagram) and its headers written by `httpasm_xdp_frame_build`
+(the same sum, and the headers) - the codec's share of the AF_XDP datapath's cost a datagram, which no zero-copy NIC
+here can measure whole (DESIGN.md's step 11). `bench.sh run --filter 'quic/xdp_frame*'`, 41 rounds, one thread pinned
+to CPU 26; the codec has one version, so `best` and `v1` are the same code (their rows agree: noise). ns:
+
+| Case, 1,200-octet payload | fastest | median | octets/ns |
+|---|---:|---:|---:|
+| `xdp_frame_parse`, IPv4 | 59.84 | 67.05 | 20.05 |
+| `xdp_frame_parse`, IPv6 | 60.18 | 67.24 | 19.94 |
+| `xdp_frame_build`, IPv4 | 88.48 | 89.59 | 13.56 |
+| `xdp_frame_build`, IPv6 | 78.81 | 80.70 | 15.23 |
+
+The build costs more than the parse though both sum the same datagram: its checksums read back, a qword at a time,
+the header fields it has just stored a dword or a word at a time, and a load spanning several pending stores cannot be
+forwarded from them (IPv4 has three such loads, IPv6 one) - the next step measures summing them from registers.
+
 **2026-12-10: the flagship after step 10 (M4 step 10g).** `flagship.sh` on 90c7e71f, `QUICBENCH_GRO=1`, the load on
 CPUs 8-15, 3 rounds of 10 s, medians of each server (s1, s2); the Windows side at about 30% from other sessions. Server
 CPU, ns an octet (user, system), and the h3/h2 ratio of each server:

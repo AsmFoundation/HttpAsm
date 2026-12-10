@@ -53,6 +53,6 @@ uint32_t httpasm_abi_version(void);
  * 87 httpasm_quic_address, 88 httpasm_quic_path, 89 httpasm_quic_config, 90 httpasm_quic_event,
  * 91 httpasm_quic_burst, 92 httpasm_quic_connection (HTTPASM_QUIC_CONNECTION_SIZE),
  * 93 httpasm_h3_event, 94 httpasm_h3_setting, 95 httpasm_h3_reader (HTTPASM_H3_READER_SIZE),
- * 96 httpasm_quic_seal_item; 0 for any other value. */
+ * 96 httpasm_quic_seal_item, 97 httpasm_xdp_frame_view; 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 ```

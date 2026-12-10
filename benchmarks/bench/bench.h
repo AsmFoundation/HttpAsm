@@ -171,10 +171,13 @@
 /* BENCH_API_OPTIONAL: functions a build may lack - newer than builds an A/B still compares - left
  * NULL when dlsym finds none, so such a build keeps every other suite's rows. A case that needs
  * one refuses that build through its state's init (bench_state: the build then has no rows for the
- * case, said on stderr), never by calling NULL. (M4 step 10e) The length-oblivious QUIC open. */
+ * case, said on stderr), never by calling NULL. (M4 step 10e) The length-oblivious QUIC open; (M4 step
+ * 11a) AF_XDP's frame codec. */
 #define BENCH_API_OPTIONAL(X)       \
     X(httpasm_quic_unprotect_ct)    \
-    X(httpasm_quic_open_ct)
+    X(httpasm_quic_open_ct)         \
+    X(httpasm_xdp_frame_parse)      \
+    X(httpasm_xdp_frame_build)
 
 #define BENCH_API_FIELD(name) __typeof__(&name) name;
 

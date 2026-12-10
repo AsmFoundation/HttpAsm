@@ -277,8 +277,8 @@ public sealed unsafe class QuicProtectTests
     }
 
     /// <summary>
-    /// (M4 step 10) The ABI: httpasm_quic_seal_item registered as struct id 96 (24 octets, the C# mirror's size), the
-    /// table's last: id 97 answers 0.
+    /// (M4 step 10) The ABI: httpasm_quic_seal_item registered as struct id 96 (24 octets, the C# mirror's size); M4
+    /// step 11's id follows it (97: XdpFrameTests.ViewMatchesTheLibrary, which checks that 98 answers 0).
     /// </summary>
     [Fact]
     public void SealItemMatchesTheLibrary()
@@ -286,7 +286,7 @@ public sealed unsafe class QuicProtectTests
         Platform.RequireLinuxX64();
         Assert.Equal(24u, Native.StructSize(96));
         Assert.Equal((uint)sizeof(QuicSealItem), Native.StructSize(96));
-        Assert.Equal(0u, Native.StructSize(97));
+        Assert.NotEqual(0u, Native.StructSize(97));
     }
 
     /// <summary>

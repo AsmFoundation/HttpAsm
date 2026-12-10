@@ -8810,6 +8810,54 @@ and the approved architecture review of that day, section 1):
         zero-copy NICs): "All, for zero-copy NICs" - the whole datapath, opt-in, refusing a NIC without zero-copy;
         tested here in copy mode behind a test-only switch; its speed unmeasured until a zero-copy NIC exists, and
         nothing claimed for it.
+      - **In four parts.** 11a the frame codec (below). 11b `xdp.asm`: the XDP program (raw eBPF, written by the
+        library as the steering program is: the frames of the server's UDP port that the codec takes - IPv4 without
+        options and not a fragment, IPv6 with UDP next - to the AF_XDP socket of the queue they came on, every other
+        frame to the kernel), an AF_XDP socket and UMEM a worker on the queue of its index, zero-copy asked for and a
+        NIC without it refused, every frame read into the QUIC driver (another worker's datagram handed over as the
+        driver hands strays, copied), every datagram sent built into a frame for the MAC its peer's frames came from,
+        the kernel's UDP sockets kept beside it (the frames the program leaves them, a peer whose MAC is not known
+        yet). 11c the privileged tests (two namespaces over veth, in VM 920 and on CI's runners with sudo, copy mode
+        behind the test-only switch). 11d copy mode's measure, documented; nothing claimed.
+      - **11a, the frame codec** (2026-12-10; `net/xdp_frame.asm`: `httpasm_xdp_frame_parse` and
+        `httpasm_xdp_frame_build`, struct id 97 `httpasm_xdp_frame_view`): an Ethernet frame carrying a UDP datagram
+        over IPv4 or IPv6, read with every length, address and checksum checked, or its headers written with both
+        checksums - the kernel's IP and UDP work, which AF_XDP leaves to the program that owns the frames. Sans-I/O, in
+        the core, as every codec is.
+        - **What it takes** is what the kernel would deliver to a UDP socket, narrowed to what 11b's XDP program hands
+          over: untagged Ethernet II; IPv4 without options (IHL 5) and not a fragment, its header checksum holding; IPv6
+          with UDP as the next header. Read against Linux's own receive path (`ip_rcv`, `__udp4_lib_rcv`, `ipv6_rcv`,
+          `__udp6_lib_rcv`), the first draft changed three rules: a UDP length shorter than the IP payload is taken, as
+          the kernel takes it (it trims the surplus: UDP options' area); what the kernel drops as a martian before any
+          socket sees it is refused (IPv4's 0/8, 127/8, 224/4 and 255.255.255.255 sources; IPv6's multicast source and
+          ::1) - AF_XDP passes the kernel's IP layer by, so those drops are the codec's now - and so is what no server
+          answers from or to (IPv4's multicast and broadcast destinations, IPv6's multicast destinations, :: and
+          ::ffff:0:0/96 either way); IPv4 options are left to the kernel rather than skipped (source routing among
+          them). A subnet's directed broadcast looks unicast without the interface's prefix: the datapath checks the
+          destination is one of its own.
+        - **The checksum** (RFC 1071) is summed as little-endian qwords, every carry added back, 32 octets a step: RFC
+          1071 2(B)'s byte-order independence makes that the byte-swapped sum, so folded, complemented and stored
+          little-endian it lands in network order.
+        - **Tested:** `XdpFrameTests` (164 cases). Fourteen frames Linux 6.12's own UDP stack built in VM 920 (both
+          families, every ECN mark, odd lengths, an IPv4 datagram sent without a checksum, two whose checksums computed
+          to 0 - `tests/HttpAsm.Tests/data/xdp/`, with the scripts that made them) read to what their senders sent, and
+          built again to the kernel's octets but for IPv4's identification and IPv6's flow label (ours 0): every UDP
+          checksum is the kernel's. A model written from RFC 791, 768, 8200 and 1071 at every payload length from 0 to
+          300 octets and at the largest datagrams (65,507 and 65,527 octets). 66 refusals, one rule at a time, each
+          frame otherwise sound with its checksums fixed after the change - where a rule could hide behind a checksum
+          (a UDP length under 8, IPv6's zero checksum) the datagram is solved so its sum checks. 41 near misses the
+          kernel takes. Every prefix of a frame, and frames too short whose own lengths say they fit, against a guard
+          page. The fuzzer `xdp_frame` holds the parser to a C reference of its own and builds every frame it takes
+          back (14.4 million inputs in two minutes, no finding; 77 inputs kept). Coverage: every block and branch edge
+          (22 and 106). Mutation: 80 mutants (the sum's steps, tails and carries, the fold, every address rule, every
+          length and protocol check, the view's fields, every header field the builder writes), 78 caught by
+          `XdpFrameTests` alone; the two left are equivalent - the view's last qword (the payload's place and length)
+          is written only once a frame is taken, so neither its clear at the start nor its wipe at a refusal can be
+          missed - and the code says so beside both.
+        - **Measured** (`quic/xdp_frame_*`, a 1,200-octet payload, one core, 41 rounds; benchmarks/README.md): a read
+          60 ns in either family (20 octets a ns: the sum over the datagram is nearly all of it), a build 88.5 ns over
+          IPv4 and 78.8 over IPv6 - its checksums read back as qwords the header fields it has just stored as dwords
+          and words, which the store buffer cannot forward (three such loads over IPv4, one over IPv6).
    12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18
        stacks in both roles; h3spec; Chromium and Firefox; curl; OpenSSL 3.5's QUIC; the fuzzing
        campaign; the benchmarks against quiche, ngtcp2, msquic, OpenSSL, nginx and h2o. Then the

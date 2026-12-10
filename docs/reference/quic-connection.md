@@ -2,7 +2,7 @@
 
 The QUIC connection (M4 step 4a-2): RFC 9000's transport over TLS 1.3's QUIC mode, sans-I/O as the TLS engine is - the caller reads datagrams and hands each to httpasm\_quic\_receive (opened in place), asks httpasm\_quic\_send for packets to send, and calls httpasm\_quic\_expire when httpasm\_quic\_deadline's time comes. Memory, randomness and time are the caller's: a connection's memory is sized by its configuration (config-\>memory) and never grows; times are microseconds on one monotonic clock. Versions 1 and 2 (RFC 9369) with compatible negotiation between them (RFC 9368), Retry, Version Negotiation, stateless resets, the greased QUIC bit (RFC 9287); (4b) streams with flow control and priorities (RFC 9000 2-4), DATAGRAM frames (RFC 9221); (4c) connection IDs, paths, migration and DPLPMTUD (RFC 9000 5.1, 8.2, 9, 14; RFC 8899); (4d) the idle timeout and key updates (RFC 9000 10.1, RFC 9001 6); (5a) loss recovery (RFC 9002 5-6): a packet is lost three numbers past the largest acknowledged or 9/8 of an RTT after it was sent, the probe timeout covers the rest - and what a lost packet carried is sent again frame by frame (RFC 9000 13.3), stream data before new data, a DATAGRAM never. (5b) Congestion control (RFC 9002 7): a controller chosen by config.cc ((5c) CUBIC - RFC 9438 -, (5e) the default: measured the best across a network simulator's grid of rates, round trips, losses, queues and competition; or NewReno) holds the octets in flight to its congestion window and (5e) to config.flight packets - only acknowledgments, PTO probes and a close go past it - and a pacer spreads them at 1.25 windows per smoothed RTT, in bursts no larger than the initial window (7.7), so a call may send less than is due and name the time the rest may go (httpasm\_quic\_deadline). Losses and the peer's ECN-CE counts start recovery periods that cut the window (NewReno halves it; CUBIC keeps 0.7 of it and climbs back along its cubic curve, Reno's pace at least); persistent congestion takes it to its minimum (7.6); acknowledgments grow it while the application keeps it full (7.8). (5c) The slow start that opens a connection, config.slow\_start: RFC 9002's (every octet acknowledged) or HyStart++ (RFC 9406: left early on a rise in the round trip, through a slower Conservative Slow Start that a falling one undoes). ECN (RFC 9000 13.4): each path's first ten packets go marked ECT(0) (burst.ecn), and marking goes on only once the peer's ACK\_ECN counts proved the path and the peer carry it; the marks that come are counted and reported. (5d) Careful Resume (RFC 9959), a server's with HTTPASM\_QUIC\_CF\_RESUME: while it sends, it observes what one round trip delivers to the client and the least round trip, and its NEW\_TOKEN tokens carry the observation (sealed, bound to the client's address, the server's own address inside) - a new token whenever the observation moves by a quarter. The client's next connection that brings such a token, within config.resume\_lifetime, from the same address to the same server address, and the first such one at a time (config.resume\_claims), starts at the initial window as any does; once that first flight is acknowledged without congestion and the round trip still matches, the first time congestion control (the window or the pacer) holds data back it jumps to half the observation (paced at the window per round trip), validates the jump by its acknowledgments, and retreats below half of what was delivered at the first sign of congestion. The client needs nothing: it keeps the newest token, as for address validation. Connection IDs (4c): ours are drawn from the random source - with config.steer, the first four octets name config.worker to a classic BPF program on the server's SO\_REUSEPORT group ((6a) httpasm\_quic\_steer\_program makes it; f = M' x ((worker \<\< S) \| random) mod 2^32; (f x M) mod 2^32 \>\> S = worker), each connection's IDs unrelated to an observer without M - and issued once the handshake gives 1-RTT keys, up to config.ids and the peer's active\_connection\_id\_limit. A server's driver routes by them: each comes as a NEW\_ID event before any frame gives it to the peer (sequence 0, the handshake's, is httpasm\_quic\_scid's; until CONNECTED the client also addresses its original Destination ID, which the driver routed the first datagram by), and goes as a RETIRED\_ID event when the peer retires it. The peer's IDs are held as RFC 9000 19.15 says, a new one per path (9.5). Paths (4c): each datagram names the path it came on (httpasm\_quic\_receive's path: the local address it arrived at - family 0 when unknown, which matches any - and the address it came from); each burst names the path it goes on. One path carries the connection at a time (no multipath); others are validated (PATH\_CHALLENGE / PATH\_RESPONSE) or answered alongside. A server follows a client that moves or whose NAT rebinds (MIGRATED with EF\_PEER), validating the new address, and goes back when it does not answer (EF\_REVERTED); it offers a preferred address of each family from config.params. A client probes and moves itself (httpasm\_quic\_probe, httpasm\_quic\_migrate) and, with HTTPASM\_QUIC\_CF\_PREFERRED, follows the server's preferred address. DPLPMTUD raises the active path's datagrams from 1,200 octets toward config.mtu's (httpasm\_quic\_max\_datagram) - its probes only in a call with nothing else to send - and (5e) a black hole brings them back: the second probe timeout in a row with the active path above 1,200 octets returns it to 1,200 and searches again below the size that vanished (RFC 8899 4.3). Streams (4b): what a stream writes stays in the caller's buffers - referenced, never copied - until an ACKED event says the peer has it; what comes is handed over inside the datagram as STREAM events, in order, a frame's new octets at a time (out-of-order data waits in the reassembly pool, config.reassembly; when that is full the packet is dropped, unacknowledged, for the peer to send again: RFC 9000 2.2, 13.1). Flow control opens as the caller reports octets consumed (httpasm\_quic\_stream\_consumed), not as they arrive: a slow reader holds back its own stream. Footgun: a stream the caller never consumes to its end, or never finishes writing (FIN or a reset), keeps its slot - and a slot of the peer's streams is a stream the peer may not open.
 
-**In this section:** [`httpasm_quic_address`](#httpasm_quic_address) · [`httpasm_quic_path`](#httpasm_quic_path) · [`httpasm_quic_config`](#httpasm_quic_config) · [`httpasm_quic_event`](#httpasm_quic_event) · [`httpasm_quic_burst`](#httpasm_quic_burst) · [`httpasm_quic_connection`](#httpasm_quic_connection) · [`httpasm_quic_config_init`](#httpasm_quic_config_init) · [`httpasm_quic_connect`](#httpasm_quic_connect) · [`httpasm_quic_accept`](#httpasm_quic_accept) · [`httpasm_quic_receive`](#httpasm_quic_receive) · [`httpasm_quic_send`](#httpasm_quic_send) · [`httpasm_quic_deadline`](#httpasm_quic_deadline) · [`httpasm_quic_expire`](#httpasm_quic_expire) · [`httpasm_quic_close`](#httpasm_quic_close) · [`httpasm_quic_state`](#httpasm_quic_state) · [`httpasm_quic_scid`](#httpasm_quic_scid) · [`httpasm_quic_session_save`](#httpasm_quic_session_save) · [`httpasm_quic_send_retry`](#httpasm_quic_send_retry) · [`httpasm_quic_set_token`](#httpasm_quic_set_token) · [`httpasm_quic_stream_open`](#httpasm_quic_stream_open) · [`httpasm_quic_stream_write`](#httpasm_quic_stream_write) · [`httpasm_quic_stream_consumed`](#httpasm_quic_stream_consumed) · [`httpasm_quic_stream_reset`](#httpasm_quic_stream_reset) · [`httpasm_quic_stream_stop`](#httpasm_quic_stream_stop) · [`httpasm_quic_stream_priority`](#httpasm_quic_stream_priority) · [`httpasm_quic_datagram_send`](#httpasm_quic_datagram_send) · [`httpasm_quic_probe`](#httpasm_quic_probe) · [`httpasm_quic_migrate`](#httpasm_quic_migrate) · [`httpasm_quic_max_datagram`](#httpasm_quic_max_datagram) · [`httpasm_quic_update_keys`](#httpasm_quic_update_keys) · [`httpasm_quic_ping`](#httpasm_quic_ping) · [`httpasm_quic_wipe`](#httpasm_quic_wipe)
+**In this section:** [`httpasm_quic_address`](#httpasm_quic_address) · [`httpasm_quic_path`](#httpasm_quic_path) · [`httpasm_xdp_frame_view`](#httpasm_xdp_frame_view) · [`httpasm_xdp_frame_parse`](#httpasm_xdp_frame_parse) · [`httpasm_xdp_frame_build`](#httpasm_xdp_frame_build) · [`httpasm_quic_config`](#httpasm_quic_config) · [`httpasm_quic_event`](#httpasm_quic_event) · [`httpasm_quic_burst`](#httpasm_quic_burst) · [`httpasm_quic_connection`](#httpasm_quic_connection) · [`httpasm_quic_config_init`](#httpasm_quic_config_init) · [`httpasm_quic_connect`](#httpasm_quic_connect) · [`httpasm_quic_accept`](#httpasm_quic_accept) · [`httpasm_quic_receive`](#httpasm_quic_receive) · [`httpasm_quic_send`](#httpasm_quic_send) · [`httpasm_quic_deadline`](#httpasm_quic_deadline) · [`httpasm_quic_expire`](#httpasm_quic_expire) · [`httpasm_quic_close`](#httpasm_quic_close) · [`httpasm_quic_state`](#httpasm_quic_state) · [`httpasm_quic_scid`](#httpasm_quic_scid) · [`httpasm_quic_session_save`](#httpasm_quic_session_save) · [`httpasm_quic_send_retry`](#httpasm_quic_send_retry) · [`httpasm_quic_set_token`](#httpasm_quic_set_token) · [`httpasm_quic_stream_open`](#httpasm_quic_stream_open) · [`httpasm_quic_stream_write`](#httpasm_quic_stream_write) · [`httpasm_quic_stream_consumed`](#httpasm_quic_stream_consumed) · [`httpasm_quic_stream_reset`](#httpasm_quic_stream_reset) · [`httpasm_quic_stream_stop`](#httpasm_quic_stream_stop) · [`httpasm_quic_stream_priority`](#httpasm_quic_stream_priority) · [`httpasm_quic_datagram_send`](#httpasm_quic_datagram_send) · [`httpasm_quic_probe`](#httpasm_quic_probe) · [`httpasm_quic_migrate`](#httpasm_quic_migrate) · [`httpasm_quic_max_datagram`](#httpasm_quic_max_datagram) · [`httpasm_quic_update_keys`](#httpasm_quic_update_keys) · [`httpasm_quic_ping`](#httpasm_quic_ping) · [`httpasm_quic_wipe`](#httpasm_quic_wipe)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -91,6 +91,84 @@ typedef struct httpasm_quic_path {
     httpasm_quic_address local;
     httpasm_quic_address remote;
 } httpasm_quic_path;
+```
+
+<a id="httpasm_xdp_frame_view"></a>
+
+### `httpasm_xdp_frame_view`
+
+```c
+/* (M4 step 11) AF_XDP's frames. An AF_XDP socket hands its program the
+ * frames the NIC received and sends the frames the program wrote, so the work of the kernel's IP and
+ * UDP layers - lengths, checksums, which addresses may come or go - is the program's. These two do it
+ * for an Ethernet frame carrying a UDP datagram over IPv4 or IPv6, sans-I/O: the server's AF_XDP
+ * datapath reads every frame it receives through httpasm_xdp_frame_parse and writes every datagram it
+ * sends through httpasm_xdp_frame_build.
+ *
+ * What httpasm_xdp_frame_parse read (72 octets): the path - local = the frame's destination address and
+ * port, remote = its source; ports in host order and scope_id 0, as any path's -, both MACs (local_mac
+ * the destination's: ours; remote_mac the source's: the peer's, or the last router's when the peer is
+ * not on the link - where its answers go), the IP header's ECN field (HTTPASM_QUIC_ECN_*, as
+ * httpasm_quic_receive's ecn takes it), and where the UDP payload lies in the frame. */
+typedef struct httpasm_xdp_frame_view {
+    httpasm_quic_path path;
+    uint8_t local_mac[6];
+    uint8_t remote_mac[6];
+    uint8_t ecn;
+    uint8_t reserved[3];
+    uint32_t payload;                   /* the UDP payload's offset in the frame */
+    uint32_t payload_length;            /* its octets: UDP's length less its 8-octet header */
+} httpasm_xdp_frame_view;
+```
+
+```c
+#define HTTPASM_XDP_IPV4_HEADERS     42      /* httpasm_xdp_frame_build's headers before an IPv4
+                                              * payload: Ethernet 14, IPv4 20 (no options), UDP 8 */
+#define HTTPASM_XDP_IPV6_HEADERS     62      /* before an IPv6 payload: Ethernet 14, IPv6 40, UDP 8 */
+```
+
+<a id="httpasm_xdp_frame_parse"></a>
+
+### `httpasm_xdp_frame_parse`
+
+```c
+/* Reads frame[0..length), an Ethernet frame, into view - what the kernel would deliver to a UDP socket,
+ * narrowed to what AF_XDP's datapath is handed (its XDP program leaves every other frame to the kernel).
+ * Taken: untagged Ethernet II carrying IPv4 without options (IHL 5) that is not a fragment
+ * (more-fragments clear, offset 0), its header checksum holding, or IPv6 whose next header is UDP (no
+ * extension header); unicast addresses both ways (refused: what the kernel drops as a martian - IPv4's
+ * 0/8, 127/8, a 224/4 or 255.255.255.255 source, IPv6's multicast source and ::1 - and what no server
+ * answers from or to: IPv4's multicast and broadcast destinations, IPv6's multicast destinations, :: and
+ * ::ffff:0:0/96 either way); UDP whose length is 8 or more and within the IP payload (shorter is
+ * allowed, as the kernel allows it: the surplus is ignored), its checksum holding over that length -
+ * always over IPv6 (RFC 8200 8.1 forbids 0), over IPv4 unless it is 0 (RFC 768: none computed). Every
+ * length is checked against length before it is read: nothing past the frame is read, and octets past
+ * the IP packet (Ethernet's padding to 60) are ignored. Returns 0, or -1 for anything else - view then
+ * all zero, so a caller that ignores the answer reads no stale path. A refused frame is the network's
+ * damage, a forgery, or not the datapath's: drop it. Footgun: a subnet's directed broadcast (10.0.0.255
+ * on a /24) looks like any unicast address here - check the destination is one of your own. */
+int httpasm_xdp_frame_parse(const uint8_t *frame, size_t length, httpasm_xdp_frame_view *view);
+```
+
+<a id="httpasm_xdp_frame_build"></a>
+
+### `httpasm_xdp_frame_build`
+
+```c
+/* Writes the headers of a frame into frame[0..h), h the answer, for payload_length octets of UDP
+ * payload already at frame + h (HTTPASM_XDP_IPV4_HEADERS or _IPV6_HEADERS, by the path's family): from
+ * path->local's address and port to path->remote's, from local_mac to remote_mac (the peer's, or the
+ * next router's), with ecn's low two bits (HTTPASM_QUIC_ECN_*) as the IP header's ECN field. Ethernet
+ * II, then IPv4 (no options, don't-fragment with identification 0 - RFC 6864 4.1's atomic datagram -,
+ * TTL 64) or IPv6 (hop limit 64, flow label 0), then UDP, both checksums computed (UDP's over IPv4 too;
+ * a computed 0 is sent as 0xFFFF, RFC 768). The path's scope_id is not the frame's: the interface is
+ * the caller's choice. Returns h, or -1 (nothing written) when the path's two families differ or are
+ * neither 2 (AF_INET) nor 10 (AF_INET6), or the payload is longer than its IP header can say (65,507
+ * octets over IPv4, 65,527 over IPv6). Footgun: nothing checks the frame holds h + payload_length
+ * octets - the caller's frame (an AF_XDP UMEM frame) bounds it. */
+int64_t httpasm_xdp_frame_build(uint8_t *frame, const httpasm_quic_path *path,
+                                const uint8_t local_mac[6], const uint8_t remote_mac[6],
+                                uint32_t payload_length, uint32_t ecn);
 ```
 
 <a id="httpasm_quic_config"></a>

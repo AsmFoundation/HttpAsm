@@ -33,7 +33,17 @@
  *                                      build keeps every other case);
  * for AES-128-GCM and ChaCha20-Poly1305, payloads of 50 octets (an ACK-sized packet) and 1,200
  * (a full one). The rival's output is checked once against ours before its row is timed (a seal
- * whose octets differ, or an open that fails, would time the wrong work).
+ * whose octets differ, or an open that fails, would time the wrong work). And (M4 step 11a)
+ * AF_XDP's frames, no rival (the kernel does this work inside its UDP path, where no call
+ * isolates it):
+ *   quic/xdp_frame_parse/<family>      a frame carrying a 1,200-octet payload read by
+ *                                      httpasm_xdp_frame_parse: every length and address, IPv4's
+ *                                      header checksum, and UDP's over the whole datagram - the sum
+ *                                      is its cost;
+ *   quic/xdp_frame_build/<family>      the same frame's headers written by httpasm_xdp_frame_build
+ *                                      before the payload in place: the same sum, and the headers;
+ * over IPv4 and IPv6 - the codec's share of the AF_XDP datapath's cost a datagram, which no
+ * zero-copy NIC here can measure whole. A build without the codec has no rows for them.
  *
  * The rival: OpenSSL's libcrypto.so.3 (the machine's, or HTTPASM_BENCH_OPENSSL's build through
  * bench.sh's library path), loaded with dlopen: no headers. A libcrypto without one of the calls
@@ -180,6 +190,82 @@ static void bench_quic_open_ct(const bench_build *b, const bench_case *c, long c
         b->api.httpasm_quic_unprotect_ct(k, qs_work, n, 1 + QS_DCID, 0x1200, &pn, &length);
         bench_sink += (size_t)b->api.httpasm_quic_open_ct(k, qs_work, n, 1 + QS_DCID, length, pn);
     }
+}
+
+/* ---- (M4 step 11a) AF_XDP's frames ------------------------------------------------------------ */
+
+/* One frame case: the family and the frame, built once by the first build (the parse case's input; the build case's
+ * payload). */
+typedef struct xq_case {
+    uint16_t family;                            /* 2 or 10 */
+    size_t length;                              /* the frame's octets: its headers and QS_PAYLOAD_MAX */
+    uint8_t frame[HTTPASM_XDP_IPV6_HEADERS + QS_PAYLOAD_MAX];
+} xq_case;
+
+/* The build case's frame: the payload copied in once a batch, the headers rewritten by every call. */
+static uint8_t xq_work[HTTPASM_XDP_IPV6_HEADERS + QS_PAYLOAD_MAX];
+
+/* The frames' MACs: the sender's (locally administered) and the receiver's. */
+static const uint8_t xq_mac_from[6] = { 0x02, 0x00, 0x5e, 0x00, 0x53, 0x01 };
+static const uint8_t xq_mac_to[6] = { 0x02, 0x00, 0x5e, 0x00, 0x53, 0x02 };
+
+/* xq_path: the path the frames go on - 192.0.2.1 or 2001:db8::1 port 443 to 198.51.100.7 or 2001:db8::7 port 50000
+ * (documentation addresses: RFC 5737, RFC 3849), as a server answering a client sends.
+ *   family  2 or 10; p  receives the path. */
+static void xq_path(uint16_t family, httpasm_quic_path *p)
+{
+    memset(p, 0, sizeof *p);
+    p->local.family = p->remote.family = family;
+    p->local.port = 443;
+    p->remote.port = 50000;
+    if (family == 2) {
+        memcpy(p->local.address, (const uint8_t[]){ 192, 0, 2, 1 }, 4);
+        memcpy(p->remote.address, (const uint8_t[]){ 198, 51, 100, 7 }, 4);
+    } else {
+        memcpy(p->local.address, (const uint8_t[]){ 0x20, 0x01, 0x0d, 0xb8, [15] = 1 }, 16);
+        memcpy(p->remote.address, (const uint8_t[]){ 0x20, 0x01, 0x0d, 0xb8, [15] = 7 }, 16);
+    }
+}
+
+/* xq_state: the frame cases' state - none to make, only a build without httpasm_xdp_frame_parse and _build (an A/B's
+ * older build) refused, so that build has no rows for them and keeps every other. Returns 0, or -1 for such a
+ * build. */
+static int xq_state(const bench_build *b, void *memory, size_t size)
+{
+    (void)memory;
+    (void)size;
+    if (b->api.httpasm_xdp_frame_parse == NULL || b->api.httpasm_xdp_frame_build == NULL) {
+        fprintf(stderr, "bench: build %s has no AF_XDP frame codec: no xdp_frame rows\n", b->name);
+        return -1;
+    }
+    return 0;
+}
+
+/* bench_xdp_parse: the case's frame read `calls` times (it is never written: a parse reads only). */
+static void bench_xdp_parse(const bench_build *b, const bench_case *c, long calls)
+{
+    const xq_case *x = c->state;
+    if (bench_state(b, (const void *)xq_state, 8, xq_state) == NULL)
+        return;
+    httpasm_xdp_frame_view view;
+    for (long i = 0; i < calls; i++) {
+        b->api.httpasm_xdp_frame_parse(x->frame, x->length, &view);
+        bench_sink += view.payload_length;
+    }
+}
+
+/* bench_xdp_build: the case's frame's headers written `calls` times before its payload, copied in once (a build
+ * reads the payload for UDP's checksum and writes only the headers, so every call does the same work). */
+static void bench_xdp_build(const bench_build *b, const bench_case *c, long calls)
+{
+    const xq_case *x = c->state;
+    if (bench_state(b, (const void *)xq_state, 8, xq_state) == NULL)
+        return;
+    httpasm_quic_path path;
+    xq_path(x->family, &path);
+    memcpy(xq_work, x->frame, x->length);
+    for (long i = 0; i < calls; i++)
+        bench_sink += (size_t)b->api.httpasm_xdp_frame_build(xq_work, &path, xq_mac_from, xq_mac_to, QS_PAYLOAD_MAX, 2);
 }
 
 /* ---- OpenSSL's libcrypto, through dlopen ----------------------------------------------------- */
@@ -443,5 +529,33 @@ void bench_suite_quic(void)
             bench_add(&oc);
             made++;
         }
+    }
+
+    /* (M4 step 11a) AF_XDP's frames: each family's frame built once by the first build, which must have the codec
+     * (the parse case needs a frame that checks, and only the codec makes one here); without it, no rows. */
+    static xq_case frames[2];
+    static const char *const frame_labels[2] = { "1200-octet payload, IPv4", "1200-octet payload, IPv6" };
+    for (int f = 0; f < 2; f++) {
+        xq_case *x = &frames[f];
+        x->family = f == 0 ? 2 : 10;
+        size_t h = f == 0 ? HTTPASM_XDP_IPV4_HEADERS : HTTPASM_XDP_IPV6_HEADERS;
+        x->length = h + QS_PAYLOAD_MAX;
+        for (size_t i = 0; i < QS_PAYLOAD_MAX; i++)
+            x->frame[h + i] = (uint8_t)(i * 7 + 3);
+        httpasm_quic_path path;
+        xq_path(x->family, &path);
+        if (first == NULL || first->api.httpasm_xdp_frame_build == NULL ||
+            first->api.httpasm_xdp_frame_build(x->frame, &path, xq_mac_from, xq_mac_to, QS_PAYLOAD_MAX, 2) != (int64_t)h) {
+            fprintf(stderr, "bench: quic: the first build has no AF_XDP frame codec: no xdp_frame rows\n");
+            return;
+        }
+        bench_case p = { .suite = "quic", .name = "xdp_frame_parse", .input = frame_labels[f], .data = x->frame,
+                         .length = x->length, .octets = QS_PAYLOAD_MAX, .state = x, .ours = bench_xdp_parse,
+                         .tiers = BENCH_TIERS_BEST_V1 };
+        bench_add(&p);
+        bench_case w = p;
+        w.name = "xdp_frame_build";
+        w.ours = bench_xdp_build;
+        bench_add(&w);
     }
 }

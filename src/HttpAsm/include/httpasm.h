@@ -328,7 +328,7 @@ uint32_t httpasm_abi_version(void);
  * 87 httpasm_quic_address, 88 httpasm_quic_path, 89 httpasm_quic_config, 90 httpasm_quic_event,
  * 91 httpasm_quic_burst, 92 httpasm_quic_connection (HTTPASM_QUIC_CONNECTION_SIZE),
  * 93 httpasm_h3_event, 94 httpasm_h3_setting, 95 httpasm_h3_reader (HTTPASM_H3_READER_SIZE),
- * 96 httpasm_quic_seal_item; 0 for any other value. */
+ * 96 httpasm_quic_seal_item, 97 httpasm_xdp_frame_view; 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
 /* ------------------------------------------------------------------------------------------
@@ -7253,6 +7253,64 @@ typedef struct httpasm_quic_path {
     httpasm_quic_address local;
     httpasm_quic_address remote;
 } httpasm_quic_path;
+
+/* (M4 step 11) AF_XDP's frames. An AF_XDP socket hands its program the
+ * frames the NIC received and sends the frames the program wrote, so the work of the kernel's IP and
+ * UDP layers - lengths, checksums, which addresses may come or go - is the program's. These two do it
+ * for an Ethernet frame carrying a UDP datagram over IPv4 or IPv6, sans-I/O: the server's AF_XDP
+ * datapath reads every frame it receives through httpasm_xdp_frame_parse and writes every datagram it
+ * sends through httpasm_xdp_frame_build.
+ *
+ * What httpasm_xdp_frame_parse read (72 octets): the path - local = the frame's destination address and
+ * port, remote = its source; ports in host order and scope_id 0, as any path's -, both MACs (local_mac
+ * the destination's: ours; remote_mac the source's: the peer's, or the last router's when the peer is
+ * not on the link - where its answers go), the IP header's ECN field (HTTPASM_QUIC_ECN_*, as
+ * httpasm_quic_receive's ecn takes it), and where the UDP payload lies in the frame. */
+typedef struct httpasm_xdp_frame_view {
+    httpasm_quic_path path;
+    uint8_t local_mac[6];
+    uint8_t remote_mac[6];
+    uint8_t ecn;
+    uint8_t reserved[3];
+    uint32_t payload;                   /* the UDP payload's offset in the frame */
+    uint32_t payload_length;            /* its octets: UDP's length less its 8-octet header */
+} httpasm_xdp_frame_view;
+
+#define HTTPASM_XDP_IPV4_HEADERS     42      /* httpasm_xdp_frame_build's headers before an IPv4
+                                              * payload: Ethernet 14, IPv4 20 (no options), UDP 8 */
+#define HTTPASM_XDP_IPV6_HEADERS     62      /* before an IPv6 payload: Ethernet 14, IPv6 40, UDP 8 */
+
+/* Reads frame[0..length), an Ethernet frame, into view - what the kernel would deliver to a UDP socket,
+ * narrowed to what AF_XDP's datapath is handed (its XDP program leaves every other frame to the kernel).
+ * Taken: untagged Ethernet II carrying IPv4 without options (IHL 5) that is not a fragment
+ * (more-fragments clear, offset 0), its header checksum holding, or IPv6 whose next header is UDP (no
+ * extension header); unicast addresses both ways (refused: what the kernel drops as a martian - IPv4's
+ * 0/8, 127/8, a 224/4 or 255.255.255.255 source, IPv6's multicast source and ::1 - and what no server
+ * answers from or to: IPv4's multicast and broadcast destinations, IPv6's multicast destinations, :: and
+ * ::ffff:0:0/96 either way); UDP whose length is 8 or more and within the IP payload (shorter is
+ * allowed, as the kernel allows it: the surplus is ignored), its checksum holding over that length -
+ * always over IPv6 (RFC 8200 8.1 forbids 0), over IPv4 unless it is 0 (RFC 768: none computed). Every
+ * length is checked against length before it is read: nothing past the frame is read, and octets past
+ * the IP packet (Ethernet's padding to 60) are ignored. Returns 0, or -1 for anything else - view then
+ * all zero, so a caller that ignores the answer reads no stale path. A refused frame is the network's
+ * damage, a forgery, or not the datapath's: drop it. Footgun: a subnet's directed broadcast (10.0.0.255
+ * on a /24) looks like any unicast address here - check the destination is one of your own. */
+int httpasm_xdp_frame_parse(const uint8_t *frame, size_t length, httpasm_xdp_frame_view *view);
+
+/* Writes the headers of a frame into frame[0..h), h the answer, for payload_length octets of UDP
+ * payload already at frame + h (HTTPASM_XDP_IPV4_HEADERS or _IPV6_HEADERS, by the path's family): from
+ * path->local's address and port to path->remote's, from local_mac to remote_mac (the peer's, or the
+ * next router's), with ecn's low two bits (HTTPASM_QUIC_ECN_*) as the IP header's ECN field. Ethernet
+ * II, then IPv4 (no options, don't-fragment with identification 0 - RFC 6864 4.1's atomic datagram -,
+ * TTL 64) or IPv6 (hop limit 64, flow label 0), then UDP, both checksums computed (UDP's over IPv4 too;
+ * a computed 0 is sent as 0xFFFF, RFC 768). The path's scope_id is not the frame's: the interface is
+ * the caller's choice. Returns h, or -1 (nothing written) when the path's two families differ or are
+ * neither 2 (AF_INET) nor 10 (AF_INET6), or the payload is longer than its IP header can say (65,507
+ * octets over IPv4, 65,527 over IPv6). Footgun: nothing checks the frame holds h + payload_length
+ * octets - the caller's frame (an AF_XDP UMEM frame) bounds it. */
+int64_t httpasm_xdp_frame_build(uint8_t *frame, const httpasm_quic_path *path,
+                                const uint8_t local_mac[6], const uint8_t remote_mac[6],
+                                uint32_t payload_length, uint32_t ecn);
 
 /* A configuration, shared by every connection made from it and kept by pointer while they live. */
 typedef struct httpasm_quic_config {

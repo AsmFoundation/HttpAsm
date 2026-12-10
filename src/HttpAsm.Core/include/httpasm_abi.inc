@@ -2037,6 +2037,23 @@ struc httpasm_quic_path
     .remote:            resb httpasm_quic_address_size
 endstruc
 
+; (M4 step 11) An Ethernet frame carrying a UDP datagram over IPv4 or IPv6, as httpasm_xdp_frame_parse
+; reads it (AF_XDP's datapath, src/HttpAsm/xdp.asm): its path - local = the frame's destination
+; address and port, remote = its source; ports in host order, as every path's - both MACs, the IP
+; header's ECN bits, and where the UDP payload lies in the frame. 72 octets.
+struc httpasm_xdp_frame_view
+    .path:              resb httpasm_quic_path_size
+    .local_mac:         resb 6      ; the frame's destination MAC (ours)
+    .remote_mac:        resb 6      ; its source MAC: the peer's, or the last router's
+    .ecn:               resb 1      ; 0-3: the IPv4 TOS's or IPv6 traffic class's low two bits
+    .reserved:          resb 3
+    .payload:           resd 1      ; the UDP payload's offset in the frame
+    .payload_length:    resd 1      ; its octets (the UDP length less 8)
+endstruc
+HTTPASM_XDP_IPV4_HEADERS        equ 42      ; Ethernet 14, IPv4 20 (no options), UDP 8: what
+                                            ; httpasm_xdp_frame_build writes before an IPv4 payload
+HTTPASM_XDP_IPV6_HEADERS        equ 62      ; Ethernet 14, IPv6 40, UDP 8
+
 ; A connection's configuration, shared by every connection made from it (kept by pointer while
 ; they live). httpasm_quic_config_init checks it and fills .memory.
 struc httpasm_quic_config

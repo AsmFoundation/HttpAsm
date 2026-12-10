@@ -120,6 +120,10 @@
     <!-- Chrome's CT log list as of 2026-12-03 (all_logs_list.json v3, version 99.0, every log and tiled log with its
          key, operator, state and interval: M3 step 8a), which CtTests judges the public chains' SCTs against. -->
     <None Include="data/ct/*.tsv" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Frames Linux's own UDP stack built for datagrams its sockets sent (M4 step 11a: data/xdp/make-frames.sh, run
+         on VM 920 with Linux 6.12.121), which XdpFrameTests reads with httpasm_xdp_frame_parse and builds again with
+         httpasm_xdp_frame_build: IP's and UDP's headers and checksums from an implementation independent of ours. -->
+    <None Include="data/xdp/*.tsv" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
