@@ -1,0 +1,150 @@
+- name: Overview
+  href: index.md
+- name: Principles
+  href: principles.md
+- name: Sharing between the HTTP versions
+  href: sharing.md
+- name: CPU tiers
+  href: cpu-tiers.md
+- name: Memory and threads
+  href: memory-and-threads.md
+- name: Code conventions
+  href: conventions.md
+- name: Decisions
+  href: decisions.md
+- name: HTTP
+  items:
+  - name: Semantics
+    href: http/semantics.md
+  - name: HTTP/1.1
+    href: http/http1.md
+  - name: HTTP/2
+    href: http/http2.md
+  - name: HPACK
+    href: http/hpack.md
+  - name: HTTP/3
+    href: http/http3.md
+  - name: QPACK
+    href: http/qpack.md
+  - name: Server push
+    href: http/push.md
+  - name: Alt-Svc
+    href: http/alt-svc.md
+  - name: Limits, floods and timeouts
+    href: http/limits.md
+- name: QUIC
+  items:
+  - name: QUIC in HttpAsm
+    href: quic/index.md
+  - name: Packets and frames
+    href: quic/packets-and-frames.md
+  - name: The handshake
+    href: quic/handshake.md
+  - name: Streams and flow control
+    href: quic/streams.md
+  - name: Connection IDs, paths and migration
+    href: quic/paths.md
+  - name: Loss recovery
+    href: quic/loss-recovery.md
+  - name: Congestion control
+    href: quic/congestion-control.md
+  - name: Packet protection
+    href: quic/packet-protection.md
+  - name: Closing, idling and key updates
+    href: quic/lifetime.md
+  - name: The datapath
+    href: quic/datapath.md
+  - name: Versions
+    href: quic/versions.md
+- name: TLS
+  items:
+  - name: TLS in HttpAsm
+    href: tls/index.md
+  - name: Configurations, server names and ALPN
+    href: tls/configuration.md
+  - name: The record layer
+    href: tls/records.md
+  - name: TLS 1.3
+    href: tls/tls13.md
+  - name: Resumption and 0-RTT
+    href: tls/resumption.md
+  - name: TLS 1.2
+    href: tls/tls12.md
+  - name: QUIC's mode
+    href: tls/quic-mode.md
+  - name: Encrypted Client Hello
+    href: tls/ech.md
+  - name: Certificate compression
+    href: tls/certificate-compression.md
+  - name: Delegated credentials
+    href: tls/delegated-credentials.md
+  - name: The key log
+    href: tls/key-log.md
+- name: Certificates
+  items:
+  - name: Certificates in HttpAsm
+    href: certificates/index.md
+  - name: Encodings and keys
+    href: certificates/encodings.md
+  - name: X.509
+    href: certificates/x509.md
+  - name: Signatures
+    href: certificates/signatures.md
+  - name: Trust stores
+    href: certificates/trust-stores.md
+  - name: Path building and validation
+    href: certificates/validation.md
+  - name: Server identity
+    href: certificates/identity.md
+  - name: Revocation
+    href: certificates/revocation.md
+  - name: Fetching and online verification
+    href: certificates/online.md
+  - name: Certificate Transparency
+    href: certificates/transparency.md
+  - name: PKCS #12
+    href: certificates/pkcs12.md
+- name: Crypto
+  items:
+  - name: Cryptography in HttpAsm
+    href: crypto/index.md
+  - name: Hashes
+    href: crypto/hashes.md
+  - name: MACs and key derivation
+    href: crypto/kdf.md
+  - name: AES and AES-GCM
+    href: crypto/aes-gcm.md
+  - name: ChaCha20-Poly1305
+    href: crypto/chacha20-poly1305.md
+  - name: Elliptic curves
+    href: crypto/curves.md
+  - name: RSA
+    href: crypto/rsa.md
+  - name: ML-KEM
+    href: crypto/ml-kem.md
+  - name: FFDHE and HPKE
+    href: crypto/ffdhe-and-hpke.md
+  - name: Randomness
+    href: crypto/randomness.md
+- name: Codecs
+  items:
+  - name: Codecs in HttpAsm
+    href: codecs/index.md
+  - name: DEFLATE and zlib
+    href: codecs/deflate.md
+  - name: Brotli
+    href: codecs/brotli.md
+  - name: Zstandard
+    href: codecs/zstd.md
+- name: Engine
+  items:
+  - name: The engine
+    href: engine/index.md
+  - name: Workers
+    href: engine/workers.md
+  - name: epoll and io_uring
+    href: engine/backends.md
+  - name: Timers and timeouts
+    href: engine/timers.md
+  - name: The client
+    href: engine/client.md

@@ -1,0 +1,73 @@
+# Memory and threads
+
+## Who allocates
+
+- **The core allocates nothing.** Every codec and engine works in memory its caller provides: a TLS
+  connection in the configuration's memory, a QUIC connection in `config.memory`, an HPACK or QPACK table
+  in the caller's buffer, a parsed request in the caller's `httpasm_request` and field array, with pointers
+  into the caller's own octets. Those pointers are valid while that buffer is.
+- **The library allocates for what it owns.** A server allocates its workers when created and each
+  connection when it is accepted; an answer given from another thread is serialized into one allocation
+  and posted to the worker. A client allocates its connection's buffers. A trust or CRL store is built in
+  the caller's room (`httpasm_trust_store_init`, sized by `httpasm_trust_store_room`), or loaded from files
+  into memory the library allocates (`httpasm_trust_store_load`, freed by `httpasm_trust_store_free`). The
+  online verifier (`httpasm_online_create`) allocates its caches.
+- **The sizes are the options'.** An HTTPS connection holds its TLS configuration's memory and about 34 KiB
+  of records besides; a QUIC connection holds `quic->memory` and about 9 KiB; a server holds
+  `quic_connections` QUIC connections per worker at most (1,024 by default), and drops a client's first
+  datagram past that (the client tries again).
+
+An allocation that fails is an error the call returns (`-ENOMEM`, or the record's error), never a crash:
+the fault-injection suite fails every allocation of a server's whole life in turn and checks each one (see
+[Faults](../proof/faults.md)).
+
+## Threads
+
+| What | Which threads |
+|---|---|
+| A server's workers | One per CPU the process may run on (`options.workers` to choose), each with its own sockets, connections, timers and memory. Not pinned: the kernel schedules them. glibc's default thread stack |
+| A handler | Runs on the worker that read the request. It must not block for long: every connection of that worker waits meanwhile |
+| A deferred exchange | Answered from any thread, once. The answer is serialized on that thread and posted to the worker, which is woken if it sleeps |
+| A ring | One thread per worker takes from it (`httpasm_ring_take`): the ring has one consumer |
+| A TLS server configuration's callbacks | Random, time, server name, tickets, key log: called on every worker at once, so they must be thread-safe (`httpasm_tls_random` and `httpasm_tls_time` are) |
+| A client | One thread at a time per client, which drives its connection |
+| Trust and CRL stores | Searches and validations from any threads at once (each writes only its own query); additions exclusive of everything |
+| Ticket keys | One writer at a time (the caller's lock); readers on other threads are never stopped, so keys rotate under load |
+| The 0-RTT replay filter | Shared by a server's threads: thread-safe |
+| The online verifier | A reader-writer lock: validations read its cache, additions write it |
+| `httpasm_cpu_limit` | Any thread, at any time: every tier computes the same results |
+
+A worker never waits for another thread: answers posted from other threads reach it through a lock-free
+stack (a compare-and-swap) and a wake-up of its event descriptor, and a ring's taker sleeps on a futex
+that the worker wakes when it publishes.
+
+## Stacks
+
+HttpAsm's routines run on the caller's stack. Most need little; a few need a lot, because they keep their
+working state there rather than allocate it:
+
+| Routine | Stack, at most |
+|---|---|
+| RSA signing | about 56 KiB (a private key's setup 56,592 octets; a signature 49,792) |
+| RSA verification | about 13 KiB (a key's setup 12,944 octets; a verification 7,304) |
+| ML-KEM | about 27 KiB (27,232 octets: ML-KEM-1024 with AVX2, which holds its whole matrix; 11 KiB without AVX2) |
+| Loading a private key | about 90 KiB |
+| A PKCS #12 file | about 125 KiB |
+| A TLS client's handshake | as deep as its engine goes: about 50 KiB for an FFDHE group or RSA signing, about 60 KiB for Brotli-compressed certificates |
+| A TLS configuration with certificate compression | about 88 KiB at init (the encoders run once) |
+
+Every large frame is touched a page at a time on the way down, so a thread with too little stack faults on
+its guard page instead of writing past it into other memory - no stack clash. `tests/native/stack` measures
+every large frame's depth on a painted stack, then runs each routine on stacks 64 octets to 1 KiB too small
+and checks that it faults inside the guard page with the memory below intact. The figures above are its
+measurements, and each function's own comment in `httpasm.h` carries them.
+
+## Secrets
+
+- **Frames that held secrets are wiped before they return:** RSA signing's, ML-KEM's (all but its public
+  matrix), for example.
+- **State that held secrets is wiped by a call:** `httpasm_tls13_wipe`, `httpasm_quic_wipe` and
+  `httpasm_hpke_wipe` leave their objects closed and zeroed. A server and a client wipe each connection's
+  TLS or QUIC state before they free its memory, and a QUIC client wipes the session it resumed from.
+- `tests/native/stack` also checks that no octet of a key is left on the stack after its use (see
+  [Memory safety](../proof/memory.md)).
