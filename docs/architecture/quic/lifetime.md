@@ -25,6 +25,19 @@ silently - nothing is sent - with a CLOSED event flagged idle.
 peer must acknowledge, which restarts both sides' timers - never by calling more often. Send it well within the
 timeout: a PING sent near its end may arrive after the peer's timer ran out.
 
+A sender that flow control holds keeps its connection by itself (RFC 9000 4.1): while nothing it sent is in
+flight, half the idle timeout after the timer's start it sends its STREAM_DATA_BLOCKED or DATA_BLOCKED again,
+at the limit it still waits at, and the peer's acknowledgment restarts both timers. Once nothing waits at a
+limit, the frames stop. With no idle timeout at all (neither side announced one) nothing ends the connection,
+and nothing is said again.
+
+## The last packet number
+
+A packet number space never sends 2^62 - 1 (RFC 9000 12.3): a connection that reaches it drains at once -
+nothing more is sent, no CONNECTION_CLOSE either - its CLOSED event reporting INTERNAL_ERROR, and is closed
+three probe timeouts later. A connection closing already when its numbers run out only drains: its own error
+and its closing period stay, and a close the application asked for reports no CLOSED event, as always.
+
 ## Stateless resets
 
 A server that lost a connection answers a packet for it with a stateless reset (RFC 9000 10.3), whose token

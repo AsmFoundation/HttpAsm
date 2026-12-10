@@ -254,3 +254,98 @@ RFC9114-8.1-3			option	not taken: H3_NO_ERROR is sent as itself; reserved values
 RFC9114-10.5-7#1			design	the engines hold limits on what a peer may make them keep: max_head and max_body per stream, the streams QUIC lets it open, QPACK's table and blocked streams, HA_H3_PUSHES, the field section limit
 RFC9114-10.5-7#2			option	not taken as a connection error: a field section past the client's limits is that request's error with H3_EXCESSIVE_LOAD (H3ClientRulesTests.RefusesFieldSectionsPastItsLimits), and the server answers 431
 RFC9114-10.5.1-2			option	not taken: a request or answer past the peer's SETTINGS_MAX_FIELD_SECTION_SIZE is refused before anything is sent (the client: H3ClientRulesTests.TakesTheServersOwnStreams; the server: RFC9114-4.2.2-2)
+# ---- RFC 9000 (QUIC): steps 4a-5 and 10-11 built it (both roles), the server driver step 6; what a test does not show
+# is the library's choice among options, met by construction, the caller's, or addressed to specification authors
+RFC9000-2.2-3			option	not taken: a stream's octets reach the caller in order - STREAM events from the delivered offset on, what comes early waiting in the reassembly pool (quic_stream.asm, httpasm.h's Streams)
+RFC9000-2.2-4#2			option	not taken: octets that overlap what was told already are freed untold, never compared (quic_stream.asm's receive)
+RFC9000-3.5-4#2			option	not taken: a STOP_SENDING resets the stream at once whatever is in flight (quic_stream.asm's ha_quic_stop_in), its recovery window emptied, so nothing of it goes again (3.5-4#3: QuicRecoveryTests.AnswersAStopSendingWithAResetNotItsLostData)
+RFC9000-4-3			design	the cryptographic protocol is this library's own TLS engine: QUIC holds a level's CRYPTO octets within the room TLS's reassembly has (the configuration's CRYPTO room, at least TLS's largest message: QuicConnFrameTests.HoldsTheClientHelloWithinItsRoom), so no interface between two stacks is needed
+RFC9000-5.1-8			design	our connection IDs are never zero-length: config.cid_length is 1-20 octets (0 means 8)
+RFC9000-5.1.1-6#2			option	not taken: our IDs are issued once the handshake is confirmed, up to the peer's limit, and again as the peer retires them (QuicIdTests), never for a packet to an unused one
+RFC9000-5.1.1-6#3			option	not taken: no total - a retired ID is replaced for the connection's life (QuicIdTests.KeepsIssuingAsThePeerRetires)
+RFC9000-5.1.2-4#2			option	never arises: our NEW_CONNECTION_ID frames carry Retire Prior To 0 (quic_cid.asm's ha_quic_ids_out), so we never ask the peer to retire an ID of ours
+RFC9000-5.2.2-6#1			option	not taken: a 0-RTT packet for no connection is dropped (quic_driver.asm: a datagram for no connection is answered or starts one only as its first packet's kind says, else dropped)
+RFC9000-5.2.3-*			app	a deployment's load balancing: a server process routes every ID of its connections itself (quic_driver.asm's table, config.steer across its workers); one behind a balancer that cannot keep a client's packets on it after a move sends disable_active_migration (config.params), and instances that share a static reset key never reset each other's connections (21.11)
+RFC9000-6.3-2#2			option	not taken: the client sends packets in versions it supports alone; reserved versions appear only in Version Negotiation lists (6.3-2#1: QuicPacketTests.AnswersAnUnknownVersionWithVersionNegotiation)
+RFC9000-7-2			design	the handshake is TLS 1.3 as RFC 9001 carries it, which gives each property: authenticated key exchange, the transport parameters authenticated in it, the application protocol negotiated (ALPN)
+RFC9000-7.4.1-3			spec	addressed to the definitions of new transport parameters
+RFC9000-7.4.1-4#*			design	a client offering 0-RTT takes from the remembered parameters its limits alone - flow control, stream counts and max_datagram_frame_size (quic_flow.asm's ha_quic_early_limits); every other value it uses is the server's new one, read when the handshake completes, and the default until then (quic_ack.asm: ack_delay_exponent 3)
+RFC9000-7.4.1-8			app	a server's transport parameters are its caller's (config.params): an application that takes 0-RTT gives the limits its 0-RTT data needs values other than 0
+RFC9000-7.4.1-12#2			design	a client's 0-RTT packets go under the remembered limits alone: the server's parameters are read when the handshake completes (quic_conn.asm's ha_quic_connected), when the client's 1-RTT write key is in place and its 0-RTT key discarded (RFC 9001 4.9.3-2: QuicConnRulesTests.DiscardsTheZeroRttKeysOnce1RttRuns), so no 0-RTT packet goes after them
+RFC9000-7.4.1-12#3			option	not taken: a server takes 0-RTT only under parameters equal to those it remembered (any change refuses it: QuicConnRulesTests.RefusesEarlyDataUnderOtherParameters), and holds 0-RTT data to them as any data (FLOW_CONTROL_ERROR, STREAM_LIMIT_ERROR)
+RFC9000-7.5-4#1			option	not taken: CRYPTO data past the room after the handshake closes the connection (7.5-4#2's way: QuicStreamEdgeTests.ClosesOnCryptoDataPastItsRoomOnceConnected)
+RFC9000-7.5-4#3			design	no CRYPTO frame is discarded after the handshake: one past the room closes the connection (7.5-4#2), one within it is taken
+RFC9000-8.1-2			option	not taken: a server validates a client's address by a Handshake packet (8.1-5), a Retry's token or a NEW_TOKEN's (8.1.3), never by the ID it addresses
+RFC9000-8.1.3-2#2			design	a client keeps a Retry's token for that connection attempt alone (its Initials carry it: quic_recv.asm's ha_quic_retry_in); only NEW_TOKEN frames' tokens are told (the NEW_TOKEN event) for later connections
+RFC9000-8.1.3-2#3			option	not taken: an Initial without the token the server wants is answered with a Retry (HTTPASM_SERVER_QUIC_RETRY, quic_retry_above), and one whose NEW_TOKEN token does not hold is served unvalidated (8.1.3-10#2)
+RFC9000-8.1.3-4#1			design	a NEW_TOKEN token is the server's sealed box (httpasm_quic_token_seal: AES-GCM under the token key, a nonce of 12 random octets, the client's address as associated data): nothing in it an observer can read or link to the connection that got it
+RFC9000-8.1.3-4#2			design	each NEW_TOKEN frame carries a token sealed fresh under a nonce of 12 random octets (quic_conn.asm's token): no two alike, and a lost one is replaced by a new one (RFC 9000 13.3)
+RFC9000-8.1.3-4#3			option	not taken: whether a token is a Retry's or a NEW_TOKEN's is in its sealed content (its kind), which the server alone reads
+RFC9000-8.1.3-6#*			app	which token goes to which server is the caller's (httpasm_quic_set_token): a client keeps a server's NEW_TOKEN token for that server and gives it to a later connection there
+RFC9000-8.1.3-7			design	a Retry's token rides in that attempt's Initials alone (quic_recv.asm's ha_quic_retry_in: QuicConnTests.TakesARetry) and is never told to the caller, so no later attempt has it
+RFC9000-8.1.3-8			app	the caller gives each NEW_TOKEN token to the connection attempts it chooses (httpasm_quic_set_token)
+RFC9000-8.1.3-13			app	the caller's choice of token (httpasm_quic_set_token); a token holds only in the version it came from (RFC 9369 5-2)
+RFC9000-8.1.4-5#4			option	not taken: a token carries its kind, version and time and a Retry's IDs, bound to the client's address; nothing more narrows it
+RFC9000-9-5#2			app	when a new path is available is the caller's knowledge: the connection waits for it until its idle timeout, and the caller moves it there (httpasm_quic_probe, httpasm_quic_migrate)
+RFC9000-9.2-3			option	not taken: a server validates a path the client probes at once (9.6.3-4: QuicMigrationTests.MovesOnlyOnTheHighestNonProbingPacket)
+RFC9000-9.3-4#3			design	taken for the way back: a move back to the last validated path, kept through a migration, starts no validation (quic_path.asm's ha_quic_path_switch: only a path not validated in full is validated); any other address is validated
+RFC9000-9.5-8			app	a client moves when its caller says (httpasm_quic_migrate)
+RFC9000-9.6.2-5			design	the IDs a server's preferred_address gives belong to that connection alone: each connection's IDs are its own, and a resumed one starts with new ones
+RFC9000-9.6.3-3			design	a packet at the server's preferred address from any client address makes a new path (another local address of ours), validated before the server moves there (9.6.2-2: QuicPathEdgeTests.MovesToItsPreferredAddressOnceValidated) and held to three times what came on it until then (9.3.1)
+RFC9000-9.6.3-6			design	taken: a client's IDs of the server's form one pool every path takes an unused one from (quic_cid.asm's ha_quic_peer_take) - the preferred address's (sequence 1) among them, unless HTTPASM_QUIC_CF_PREFERRED keeps it for the preferred address's own path
+RFC9000-10.1.2-3			spec	addressed to application protocols' specifications (HTTP/3's: RFC 9114 5.1)
+RFC9000-10.2.1-4#1			option	not taken: a closing connection keeps its state whole until its closing period ends
+RFC9000-10.2.1-5#1			option	not taken: a closing connection keeps its keys and answers only packets that open, at 10.2.1-3's falling rate (QuicCloseTests.AnswersAnUnvalidatedAddressWithinThreeTimesWhatCameWhileClosing)
+RFC9000-10.2.1-5#2			design	addressed to an endpoint that drops its keys while closing (10.2.1-5#1), which ours does not; before the address is validated its answers stay within three times what came all the same (10.2.1-7: QuicCloseTests.AnswersAnUnvalidatedAddressWithinThreeTimesWhatCameWhileClosing)
+RFC9000-10.2.2-2#1			option	not taken: a peer's CONNECTION_CLOSE drains the connection at once, nothing sent (QuicConnRulesTests.ReportsThePeersCloseAndDrains)
+RFC9000-10.2.3-5			option	not taken: a frame error in an Initial packet that opened closes the connection as any does (QuicConnRulesTests.ClosesOnAFrameAnInitialMayNotCarry); a packet that does not open is dropped
+RFC9000-10.3-16			option	not taken: stateless resets answer short headers alone (quic_driver.asm); a long header for no connection gets a Version Negotiation, starts a connection or is dropped
+RFC9000-10.3.2-4			design	a server's connections take their IDs at its configuration's length (config.cid_length), so a stateless reset's token comes from an ID whose length the configuration fixes
+RFC9000-10.3.2-5#*			design	every ID a server draws is random (8 octets unless config.cid_length says more) and distinct from every ID its worker routes (quic_driver.asm's table refuses a duplicate), so an ID and the static key serve one connection; the key's life and who shares it are the caller's (config.reset_key)
+RFC9000-11-2#2			option	not taken as a habit: each error closes with the code its rule names (QuicConnRulesTests.ClosesOnAFrameAnInitialMayNotCarry), PROTOCOL_VIOLATION where a rule offers it as one of two (12.4-18#2), INTERNAL_ERROR for the library's own failures (a random source that fails)
+RFC9000-11-3			design	a stateless reset goes only for a datagram that routes to no connection of the worker (quic_driver.asm); a connection with state ends with CONNECTION_CLOSE (10.3-2: QuicCloseTests.TellsAFatalErrorInAConnectionClose)
+RFC9000-11.2-2			design	the core resets a stream only on its caller's word (httpasm_quic_stream_reset) or when the peer's STOP_SENDING asks (3.5-4#1); HTTP/3's resets are h3.asm's, the application protocol's
+RFC9000-11.2-4			spec	addressed to application protocols (HTTP/3's: RFC 9114 4.1.1, 8)
+RFC9000-12.3-10#3			design	taken by the driver: once a connection is gone, a short header to its IDs gets a stateless reset (QuicServerTests.DropsOrAnswersDatagramsForNoConnection)
+RFC9000-13-2#*			option	not taken: nothing is held back for more frames - each send carries what is due (the driver sends at the end of each turn, after every datagram the turn took)
+RFC9000-13.2.1-5#2			option	not taken: an ACK goes with outgoing frames whenever a packet came since the last one (quic_send.asm's SF_NEW), eliciting or not
+RFC9000-13.2.3-4			option	not taken: an ACK frame carries as many ranges as the packet's room holds (32 at most), none held back for other frames
+RFC9000-13.4.2-6			option	not taken: ECN as RFC 9000 13.4 alone (ECT(0) marks, validated by the ACK_ECN counts)
+RFC9000-13.4.2.2-2			option	not taken: a path whose ECN validation failed sends unmarked for its life; a new path tests again (13.4.2: QuicCongestionTests.Ecn)
+RFC9000-14-2			design	a path that cannot carry 1,200-octet datagrams never completes a handshake: every Initial datagram (14.1) and every path validation (8.2.1-5) is 1,200 octets at least, and a path that loses BASE_PLPMTU ends at the idle timeout (quic_path.asm's DPLPMTUD)
+RFC9000-14-7#*			design	the sockets the library opens set IP_PMTUDISC_PROBE / IPV6_PMTUDISC_PROBE (udp.asm, client_quic.asm): every datagram goes with Don't Fragment set, never fragmented locally; a caller's own socket is the caller's
+RFC9000-14.1-3			option	not taken: Initial datagrams are 1,200 octets (BASE_PLPMTU, which DPLPMTUD raises only once the handshake completes)
+RFC9000-14.1-4#2			option	not taken: a server discards an Initial in a datagram under 1,200 octets (14.1-4#1: QuicConnRulesTests.ServerDiscardsInitialsInSmallDatagrams)
+RFC9000-14.2-2#2			design	no datagram over 1,200 octets goes before DPLPMTUD's probe of that size is acknowledged (RFC 8899 as RFC 9000 14.3 adapts it: QuicPmtuTests)
+RFC9000-14.2-4#1			design	no ICMP message is read (14.2.1), so the library never learns of a PMTU under 1,200 octets; a path that stops carrying them sends nothing but probes (DPLPMTUD's and the PTO's) at 1,200 until the idle timeout ends the connection (quic_path.asm)
+RFC9000-14.2-4#2			option	taken as the idle timeout: a connection whose path carries nothing ends when its idle timeout runs out (10.1)
+RFC9000-14.2-6			app	the link MTU DPLPMTUD searches up to is the caller's (config.mtu): one that knows of a tunnel's overhead sets it lower
+RFC9000-14.2.1-*			design	no ICMP message is read: path MTU discovery is DPLPMTUD alone (RFC 9000 14.3, quic_path.asm), so nothing an ICMP message says raises, lowers or validates anything
+RFC9000-15-7#1			option	not taken: the client starts in a version it supports
+RFC9000-17.2.3-7#2			design	an ACK frame goes only in a packet of its own space (quic_send.asm): the Application space's in 1-RTT packets, never in 0-RTT ones (12.4: 0-RTT takes no ACK)
+RFC9000-17.2.3-8			design	a server takes 0-RTT only under parameters equal to those it remembered (any change refuses it: QuicConnRulesTests.RefusesEarlyDataUnderOtherParameters) and holds 0-RTT data to its limits as any data: FLOW_CONTROL_ERROR, STREAM_LIMIT_ERROR
+RFC9000-17.2.5.1-3#2			design	a server answers a datagram with one Retry at most: the driver reads its first packet alone and sends one reply (quic_driver.asm's qd_start_connection)
+RFC9000-17.2.5.3-2#2			option	not taken: a Retry keeps no state (8.1.2), so the Initial that follows starts the connection whatever its ClientHello
+RFC9000-17.2.5.3-4#2			option	not taken: nothing of the attempt before the Retry is kept to compare with (8.1.2)
+RFC9000-17.4-3#1			option	not taken: no latency spin bit
+RFC9000-17.4-4#*			design	the spin bit is never enabled (17.4-3#1 not taken): it is disabled on every path and every connection
+RFC9000-18.2-4.28.1			app	max_ack_delay is the caller's (config.params): the library's own acknowledgment deadline is exact - it runs at the caller's next httpasm_quic_expire - so the caller adds its timers' lateness
+RFC9000-18.2-4.32.1			app	a server's preferred_address is its caller's (config.params): one family's address and port all zero offer none of it
+RFC9000-19.7-7#1			design	only a server owes NEW_TOKEN (quic_conn.asm's QF_TOKEN_OWED is set on a server alone)
+RFC9000-19.15-6#1			design	our connection IDs are never zero-length (config.cid_length 1-20)
+RFC9000-19.16-9			design	our connection IDs are never zero-length (config.cid_length 1-20)
+RFC9000-19.18-4			option	not taken: a PATH_RESPONSE with other data is ignored - a late answer to an older challenge is no attack (quic_path.asm)
+RFC9000-19.20-4#1			design	a server owes HANDSHAKE_DONE when TLS's handshake completes (quic_conn.asm's ha_quic_connected: QF_DONE_OWED), never before
+RFC9000-19.21-2			design	the one extension frame the library sends, DATAGRAM (RFC 9221), goes only to a peer that advertised max_datagram_frame_size (httpasm_quic_datagram_send refuses otherwise)
+RFC9000-19.21-3			spec	addressed to extension authors
+RFC9000-21.4-1			option	not taken: packet numbers are sent in order, none skipped
+RFC9000-21.5-7			app	a deployment's network
+RFC9000-21.5-8			spec	addressed to future extensions
+RFC9000-21.5.6-3			design	a client refuses no address on its own but a server's preferred address of another family (9.6.3-5) or a loopback one (21.5.6-2: QuicPathEdgeTests.RefusesALoopbackPreferredAddress)
+RFC9000-21.5.6-4			option	not taken: a client's Initials carry the NEW_TOKEN token its caller gave (httpasm_quic_set_token), and its first packets are not limited to probing frames
+RFC9000-21.5.6-5#*			option	not taken: no port or ID pattern is judged
+RFC9000-21.6-2			app	a deployment's mitigations: the driver gives its own - a connection cap per worker (quic_connections), Retry past quic_retry_above handshakes, the idle timeout - and a deployment adds the rest
+RFC9000-21.7-4			design	stream fragmentation is bounded: out-of-order octets wait in the reassembly pool (config.reassembly), and a packet whose data finds it full is dropped unacknowledged (quic_stream.asm)
+RFC9000-21.11-*			app	a deployment that shares a static reset key routes each ID's packets to the instance that holds its connection (within a server the driver's steering does: config.steer)
+RFC9000-21.12-1			spec	addressed to future versions
+RFC9000-22.*			spec	IANA's registries and the rules for registering in them

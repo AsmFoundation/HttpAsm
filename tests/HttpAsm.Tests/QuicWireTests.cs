@@ -176,9 +176,11 @@ public sealed unsafe partial class QuicWireTests
     /// bits and 0xace8fe 24 - and "more than twice as large a range" in general
     /// (RFC9000-17.1-4#1): for differences around every power of two, the octets give a range
     /// 2^(8n) above twice the difference, and the octet fewer would not.
+    /// (M4 step 12a) Large enough for a packet that arrives after later ones (RFC 9000 17.1-4#2).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-17.1-4#1")]
+    [Requirement("RFC9000-17.1-4#2")]
     public void TakesMoreThanTwiceTheUnacknowledgedRange()
     {
         Platform.RequireLinuxX64();

@@ -55,6 +55,75 @@ public sealed unsafe partial class QuicRecoveryTests
         link.Client.Receive(QuicPaths.ToClient(link, pn, payload), link.Now);
 
     /// <summary>
+    /// (M4 step 12a) Once the peer acknowledges a packet of ours that carried an ACK frame, what that frame named is not named
+    /// again (RFC 9000 13.2.3-3; 13.2.4's way: every packet at or below its Largest Acknowledged). The forged server's PINGs,
+    /// each answered by a packet of the client's with data and an ACK frame: p (carrier 0, Largest p); p + 2, a gap at p + 1
+    /// (carrier 1, Largest p + 2), then a packet of data alone (no ACK frame: nothing came since); p + 3 and p + 4 (carrier 2,
+    /// naming all four). The server acknowledges carrier 1 and the packet after it beside a PING p + 5 - the largest named
+    /// among them carrier 1's, though the later packet named nothing - the ranges at or below p + 2 go, the one past it
+    /// cut: the client's next ACK names p + 3 to p + 5 alone;
+    /// then carrier 2 beside p + 6 - the next names p + 5 and p + 6; then carrier 0, an older frame's largest below what went
+    /// already, beside p + 7 - nothing more goes: p + 5 to p + 7. A packet at p + 1 that comes last is a duplicate now (below
+    /// the floor the trims raised: 13.2.3-5) - never acknowledged.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-13.2.3-3")]
+    public void StopsNamingWhatAnAcknowledgedAckNamed()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world);
+        using (server)
+        using (client)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            Assert.Equal(0, c.OpenStream());
+            ulong p = QuicPaths.LargestReceived(c) + 1;
+
+            // The ACK frame of the client's next packet, which carries one more octet of stream 0 (so it elicits an
+            // acknowledgment of its own), and that packet's number.
+            (QuicModel.Frame Ack, ulong Pn) Carrier()
+            {
+                Assert.Equal(0, c.Write(0, [7]));
+                QuicWire.Packet carrying = Opened(link, Drain(link)).Single(x => x.Header.Type == 3
+                    && x.Frames.Any(f => f.Type is >= 0x08 and <= 0x0f) && x.Frames.Any(f => f.Type is 0x02 or 0x03));
+                return (carrying.Frames.Single(f => f.Type is 0x02 or 0x03), carrying.Pn);
+            }
+
+            ForgeAt(link, p, [0x01]);
+            (QuicModel.Frame zeroth, ulong carrier0) = Carrier();
+            Assert.Equal(p, zeroth.V1);
+            ForgeAt(link, p + 2, [0x01]);
+            (QuicModel.Frame first, ulong carrier1) = Carrier();
+            Assert.Equal(p + 2, first.V1);
+            Assert.Contains(p, AcknowledgedBy(first));
+            // A packet after carrier 1 with no ACK frame (nothing came since: 13.2.1), acknowledged with it below - the
+            // largest named among what one acknowledgment shows the peer holds is carrier 1's, whichever comes last.
+            Assert.Equal(0, c.Write(0, [9]));
+            QuicWire.Packet bare = Opened(link, Drain(link)).Single(x => x.Header.Type == 3);
+            Assert.DoesNotContain(bare.Frames, f => f.Type is 0x02 or 0x03);
+            ForgeAt(link, p + 3, [0x01]);
+            ForgeAt(link, p + 4, [0x01]);
+            (QuicModel.Frame second, ulong carrier2) = Carrier();
+            Assert.True(AcknowledgedBy(second).IsSupersetOf([p, p + 2, p + 3, p + 4]));
+            ForgeAt(link, p + 5, [.. Ack(carrier1, bare.Pn), 0x01]);
+            (QuicModel.Frame third, _) = Carrier();
+            Assert.Equal(new ulong[] { p + 3, p + 4, p + 5 }, AcknowledgedBy(third));
+            ForgeAt(link, p + 6, [.. Ack(carrier2), 0x01]);
+            (QuicModel.Frame fourth, _) = Carrier();
+            Assert.Equal(new ulong[] { p + 5, p + 6 }, AcknowledgedBy(fourth));
+            ForgeAt(link, p + 7, [.. Ack(carrier0), 0x01]);
+            (QuicModel.Frame fifth, _) = Carrier();
+            Assert.Equal(new ulong[] { p + 5, p + 6, p + 7 }, AcknowledgedBy(fifth));
+            ForgeAt(link, p + 1, [0x01]);
+            Assert.Equal(0, c.Write(0, [8]));
+            Assert.DoesNotContain(Opened(link, Drain(link)).SelectMany(x => x.Frames).Where(f => f.Type is 0x02 or 0x03),
+                f => AcknowledgedBy(f).Contains(p + 1));
+        }
+    }
+
+    /// <summary>
     /// An ack-eliciting packet that came in order is acknowledged within our max_ack_delay (RFC 9000 13.2.1-1#2, 13.2.1-2):
     /// the forged server's PING, numbered on from its last, leaves the client nothing to send at once and its deadline
     /// max_ack_delay on; at that deadline one packet goes - an ACK naming the PING, its ACK Delay the time the client held
@@ -197,9 +266,11 @@ public sealed unsafe partial class QuicRecoveryTests
     /// An acknowledgment owed goes with other frames when there are some (RFC 9000 13.2.1-5#1): the forged server's PING
     /// in order leaves an ACK owed for later; the client's data written meanwhile goes at once, the ACK in its packet - and
     /// at the deadline the ACK had, nothing more goes.
+    /// (M4 step 12a) The ACK and the data in one packet, not two packets of one level (RFC 9000 12.2-3).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-13.2.1-5#1")]
+    [Requirement("RFC9000-12.2-3")]
     public void SendsAnOwedAcknowledgmentWithData()
     {
         Platform.RequireLinuxX64();

@@ -865,6 +865,52 @@ ql_reclaim:
     ret
 
 ; -----------------------------------------------------------------------------
+; ha_quic_loss_requeue - (M4 step 12a) the Application space's packets, which will never be acknowledged,
+; their content owed again: a client's 0-RTT packets that went before a Retry - the server that sent it
+; kept nothing of them (RFC 9000 8.1.2), and the client SHOULD send that data again in 0-RTT packets after
+; its new Initial (17.2.3-5#1: quic_recv.asm's ha_quic_retry_in). Each record not released is declared
+; lost (ha_quic_record_lost: released, its frames owed again - stream data back to its recovery window, a
+; DATAGRAM never) with no signal to the controller; then the space's recovery state is forgotten
+; (ha_quic_loss_forget: the ring emptied, its timers and probes gone, the timer armed again - RFC 9002 6.3:
+; a Retry starts recovery over) and the frame records' ring with it: every frame record is an Application
+; packet's, and every one of those just left (as ha_quic_early_rejected empties it).
+;   In: rbx the connection. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_loss_requeue:function hidden (ha_quic_loss_requeue.end - ha_quic_loss_requeue)
+align 16
+ha_quic_loss_requeue:
+    push    r12
+    push    r15
+    sub     rsp, 8
+    lea     r12, [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size]
+    xor     r15d, r15d                      ; the next record's position from the oldest
+.record:
+    cmp     r15d, [r12 + ha_quic_space.sent_count]
+    jae     .requeued
+    mov     eax, [r12 + ha_quic_space.sent_head]
+    add     eax, r15d
+    xor     edx, edx
+    div     dword [r12 + ha_quic_space.sent_capacity]
+    mov     r8, rdx
+    shl     r8, HA_QUIC_RECORD_SHIFT
+    add     r8, [r12 + ha_quic_space.sent]
+    inc     r15d
+    mov     esi, QS_APPLICATION
+    call    ha_quic_record_lost             ; (one released already: nothing)
+    jmp     .record
+.requeued:
+    mov     esi, QS_APPLICATION
+    call    ha_quic_loss_forget
+    xor     eax, eax
+    mov     [rbx + ha_quic_conn.sframe_head], eax
+    mov     [rbx + ha_quic_conn.sframe_count], eax
+    add     rsp, 8
+    pop     r15
+    pop     r12
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_quic_loss_forget - a space's recovery state discarded (RFC 9002 6.4, A.11's
 ; OnPacketNumberSpaceDiscarded): each record not released taken out of the bytes in flight and the
 ; counts, the ring emptied, the space's loss time, PTO base, probes and CRYPTO window gone, the backoff
@@ -872,8 +918,9 @@ ql_reclaim:
 ; Handshake keys discarded (quic_crypto.asm); a client's Initial space when a Retry or a Version
 ; Negotiation starts its first flight again (6.3: those packets will never be acknowledged, and recovery
 ; starts over); the Application space when the server refused 0-RTT (6.4-1#2: the 0-RTT packets leave
-; the bytes in flight). The Application ring's frame records are its caller's to drop
-; (ha_quic_early_rejected empties their ring right after).
+; the bytes in flight), and (M4 step 12a) when a Retry came after them, their content owed again first
+; (ha_quic_loss_requeue). The Application ring's frame records are its caller's to drop
+; (ha_quic_early_rejected and ha_quic_loss_requeue empty their ring right after).
 ;   In: rbx the connection, esi the space. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_loss_forget:function hidden (ha_quic_loss_forget.end - ha_quic_loss_forget)

@@ -2023,7 +2023,9 @@ ha_quic_pmtu_black_hole:
 ; -----------------------------------------------------------------------------
 ; ha_quic_preferred_start - a client's move toward the server's preferred address, once the handshake
 ; is confirmed (9.6.1-3), when the configuration asks (HTTPASM_QUIC_CF_PREFERRED) and the server gave
-; one for the active path's family (an all-zero address and port is none: 18.2-4.32.1; 9.6.3-5): a
+; one for the active path's family (an all-zero address and port is none: 18.2-4.32.1; 9.6.3-5) that is
+; no loopback address ((M4 step 12a) RFC 9000 21.5.6-2: a preferred_address - a server's, or one an
+; attacker forged into its parameters - could aim the client at a service on its own host): a
 ; path from our local address to it, sending with the ID the parameter gave (sequence 1: 9.6.1),
 ; validated; it becomes active when it answers (ha_quic_path_validated). Its one caller is a client's
 ; HANDSHAKE_DONE that confirms the handshake (quic_recv.asm: a repeat confirms nothing, so this runs
@@ -2071,6 +2073,10 @@ ha_quic_preferred_start:
     or      rax, [r13 + httpasm_quic_address.address + 8]
     or      rax, rcx
     jz      .none
+    mov     rdi, r13
+    call    qp_loopback
+    test    eax, eax
+    jnz     .none                           ; (M4 step 12a) the client's own host: refused (21.5.6-2)
     call    ha_quic_path_slot
     cmp     eax, HA_QUIC_NONE
     je      .none
@@ -2113,6 +2119,39 @@ ha_quic_preferred_start:
     pop     r12
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; qp_loopback - (M4 step 12a) whether an address is one of a host's own loopback addresses: IPv4's
+; 127.0.0.0/8; IPv6's ::1, or an IPv4-mapped one of 127.0.0.0/8 (::ffff:127.0.0.0/104, which a dual-stack
+; socket sends to 127.0.0.0/8). Family 2 is IPv4 and any other IPv6 (as the rest of this file reads
+; them); the IPv6 test is branch-free - one answer from three comparisons.
+;   In: rdi the address (httpasm_quic_address). Out: eax 1 or 0. A leaf: clobbers rcx, rdx, r8.
+; -----------------------------------------------------------------------------
+align 16
+qp_loopback:
+    xor     eax, eax
+    cmp     word [rdi + httpasm_quic_address.family], 2
+    jne     .six
+    cmp     byte [rdi + httpasm_quic_address.address], 127
+    sete    al
+    ret
+.six:
+    ; Octets 8-15 as a little-endian qword: ::1 is 0x01 << 56; ::ffff:127.x.y.z has octets 8-12 at
+    ; 00 00 ff ff 7f, its low 40 bits 0x7fffff0000 - with octets 0-7 zero for both.
+    mov     rcx, [rdi + httpasm_quic_address.address + 8]
+    mov     rdx, 0x0100000000000000
+    cmp     rcx, rdx
+    sete    al                              ; ::1
+    mov     rdx, 0xffffffffff
+    and     rcx, rdx
+    mov     rdx, 0x7fffff0000
+    cmp     rcx, rdx
+    sete    r8b                             ; ::ffff:127.0.0.0/104
+    or      al, r8b
+    xor     ecx, ecx
+    cmp     qword [rdi + httpasm_quic_address.address], 0
+    cmovne  eax, ecx                        ; (octets 0-7 not all zero: neither)
+    ret
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_call_path - httpasm_quic_probe's and _migrate's common checks and slot (the file's header):
@@ -2285,6 +2324,9 @@ httpasm_quic_migrate:
                                             ; new path challenging or validated no draw: it cannot
                                             ; fail)
     call    ha_quic_path_switch
+    ; (M4 step 12a) A validation of the server's preferred address under way goes on from here (RFC
+    ; 9000 9.6.3-1).
+    call    qp_preferred_follows
 .moved:
     xor     eax, eax
 .out:
@@ -2296,6 +2338,83 @@ httpasm_quic_migrate:
     mov     eax, -1
     jmp     .out
 .end:
+
+; -----------------------------------------------------------------------------
+; qp_preferred_follows - (M4 step 12a) the client moved (httpasm_quic_migrate) while its validation of the
+; server's preferred address (HTTPASM_QUIC_CF_PREFERRED's path: PF_PREFERRED, challenging, not validated)
+; runs from another local address: that path is made again from the active path's local address - the
+; same preferred address, the same ID of the server's (sequence 1) - and validated afresh, so both the
+; original address (the move's own validation) and the preferred one are validated from the new address
+; at once (RFC 9000 9.6.3-1). Answered, the preferred path is moved to and the move's path, validated or
+; not, is left - a validated path needs no way back (ha_quic_path_switch): 9.6.3-2#1's abandon and migrate.
+; Unanswered, the client stays where it moved (9.6.3-2#2's MAY). The fresh challenge's data is new: a late
+; answer to one from the address left validates nothing. A random draw that fails gives the preferred
+; address up - the slot freed, its ID retired (its first challenges carried it from the address left, so
+; no later path may: 9.5-3) - as when it never answers (ha_quic_path_failed retires it too).
+; A path of the preferred address made from where the client now is - this very move to it, or none
+; pending - changes nothing.
+;   In: rbx the connection. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qp_preferred_follows:
+    push    r12
+    push    r13
+    sub     rsp, httpasm_quic_path_size + 8         ; the path (48), 16-aligned with two pushes
+    xor     r12d, r12d
+.find:
+    cmp     r12d, HTTPASM_QUIC_PATHS
+    jae     .out
+    QSLOT   r13, r12
+    mov     eax, [r13 + ha_quic_pth.flags]
+    ; (Mutation testing: leaving PF_VALIDATED out of the mask survives as equivalent - a preferred path's
+    ; validation ends its challenge, and the client moves there at once: no validated preferred path is
+    ; challenged again while the client is elsewhere.)
+    and     eax, PF_PREFERRED | PF_CHALLENGING | PF_VALIDATED
+    cmp     eax, PF_PREFERRED | PF_CHALLENGING
+    je      .found
+    inc     r12d
+    jmp     .find
+.found:
+    QPATH   rsi
+    lea     rsi, [rsi + ha_quic_pth.addr + httpasm_quic_path.local]
+    lea     rdi, [r13 + ha_quic_pth.addr + httpasm_quic_path.local]
+    call    ha_quic_address_equal
+    je      .out                            ; validated from here already
+    ; The path: our active local address, the preferred address.
+    QPATH   rsi
+    lea     rsi, [rsi + ha_quic_pth.addr + httpasm_quic_path.local]
+    mov     rdi, rsp
+    mov     ecx, httpasm_quic_address_size
+    rep     movsb
+    lea     rsi, [r13 + ha_quic_pth.addr + httpasm_quic_path.remote]
+    lea     rdi, [rsp + httpasm_quic_path.remote]
+    mov     ecx, httpasm_quic_address_size
+    rep     movsb
+    movzx   eax, byte [r13 + ha_quic_pth.peer_id]
+    mov     [rsp + httpasm_quic_path_size], eax     ; (its ID, in the frame's spare octets: init zeroes it)
+    mov     rdi, r13
+    mov     rsi, rsp
+    mov     edx, PF_PREFERRED
+    call    ha_quic_path_init
+    mov     eax, [rsp + httpasm_quic_path_size]
+    mov     [r13 + ha_quic_pth.peer_id], al
+    mov     rdi, r13
+    call    ha_quic_path_validate
+    test    eax, eax
+    jz      .out
+    ; The draw failed: the preferred address given up. Its ID went with the first validation's challenges, from
+    ; the address the client left, so no other path may carry it (9.5-3): retired (5.1.2-3: no other path holds
+    ; it) - never untaken for another path to take - and the slot freed.
+    movzx   eax, byte [r13 + ha_quic_pth.peer_id]
+    mov     edx, r12d
+    call    ha_quic_peer_release            ; (rax, rcx, r8)
+    mov     dword [r13 + ha_quic_pth.flags], 0
+    mov     byte [r13 + ha_quic_pth.peer_id], 0
+.out:
+    add     rsp, httpasm_quic_path_size + 8
+    pop     r13
+    pop     r12
+    ret
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_path_unmake - a slot httpasm_quic_probe or _migrate made, given back when its validation's

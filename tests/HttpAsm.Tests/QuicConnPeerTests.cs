@@ -144,6 +144,7 @@ public sealed unsafe class QuicConnPeerTests
     /// retry_source_connection_id with no Retry too (7.3-5); a parameter past its bounds (max_udp_payload_size under
     /// 1,200: 18.2) likewise; and with them right the client connects (with no stateless_reset_token, no reset is ever
     /// matched).
+    /// (M4 step 12a) RFC 9000 7.3-3#2: the IDs received checked against the parameters received.
     /// </summary>
     /// <param name="what">The fault, or "right".</param>
     [Theory]
@@ -158,6 +159,7 @@ public sealed unsafe class QuicConnPeerTests
     [InlineData("retry scid without retry")]
     [InlineData("udp payload 1199")]
     [Requirement("RFC9000-7.3-4", "RFC9000-7.3-5")]
+    [Requirement("RFC9000-7.3-3#2")]
     public void JudgesTheServersConnectionIds(string what)
     {
         Platform.RequireLinuxX64();

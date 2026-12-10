@@ -19,7 +19,8 @@
 ; KS_INITIAL_OLD_RX lasts (RFC9369-4.1-7#2); a cleared QUIC bit unless we advertised
 ; grease_quic_bit (17.2-3.4.1; RFC9287-3-2); a 0-RTT packet at a client; a server's Initial with a
 ; token (17.2.2-4.2.1#2: discarded); a long header from the server whose Source ID is not the one
-; its first Initial gave (7.2-7); a discarded space. (Keys not there yet: held, above.)
+; its first Initial gave (7.2-7), and (M4 step 12a) a client's Initial whose Source ID is not its first
+; Initial's (7.2-8#3); a discarded space. (Keys not there yet: held, above.)
 ; After opening: reserved bits set are PROTOCOL_VIOLATION (17.2-8.2.1#2, 17.3.1-4.8.1#2); a
 ; duplicate is dropped (12.3-11, judged only now).
 ;
@@ -72,6 +73,7 @@ extern ha_quic_received
 extern ha_quic_discard
 extern ha_quic_early_discard                ; (M4 step 12a) a server's first 1-RTT packet ends 0-RTT
 extern ha_quic_loss_forget
+extern ha_quic_loss_requeue              ; (M4 step 12a) quic_loss.asm: a Retry's 0-RTT owed again
 extern ha_quic_loss_timer
 extern ha_quic_fail
 extern ha_quic_drain
@@ -460,7 +462,7 @@ ha_quic_packet:
 .version_ok:
     ; Rules by role and kind.
     test    dword [rbx + ha_quic_conn.flags], QF_SERVER
-    jnz     .key_chosen
+    jnz     .client_initial
     cmp     r14d, HTTPASM_QUIC_EARLY
     je      .dropped                        ; a client takes no 0-RTT
     test    r14d, r14d
@@ -472,6 +474,22 @@ ha_quic_packet:
     ; long header must carry the same (7.2-7).
     test    dword [rbx + ha_quic_conn.flags], QF_RECEIVED
     jz      .key_chosen
+    movzx   ecx, byte [r13 + httpasm_quic_header_view.scid_length]
+    cmp     cl, [rbx + ha_quic_conn.iscid_length]
+    jne     .dropped
+    mov     rsi, [r13 + httpasm_quic_header_view.scid]
+    lea     rdi, [rbx + ha_quic_conn.iscid]
+    repe    cmpsb
+    jne     .dropped
+    jmp     .key_chosen
+.client_initial:
+    ; (M4 step 12a) A server: the client's Initials after its first carry that one's Source ID - the ID
+    ; the server addresses (7.2-8#2) - or are discarded (7.2-8#3: it changes only by NEW_CONNECTION_ID).
+    ; The rule names Initials alone, so the other long headers are not judged. (Mutation testing: a
+    ; mutant that judges them too is equivalent - a client's 0-RTT and Handshake packets carry its one
+    ; Source ID, and only their keys' holder can make another's.)
+    test    r14d, r14d
+    jnz     .key_chosen
     movzx   ecx, byte [r13 + httpasm_quic_header_view.scid_length]
     cmp     cl, [rbx + ha_quic_conn.iscid_length]
     jne     .dropped
@@ -1245,7 +1263,8 @@ ha_quic_frames:
 ; made again from that ID (RFC 9001 5.2), and our Initial stream sent again from its start - the
 ; same ClientHello (17.2.5.3-2#1) - with packet numbers going on (17.2.5.3-4#1); (5a) recovery starts
 ; over in the Initial space (RFC 9002 6.3: the packets the Retry answered will never be acknowledged,
-; and their timers go).
+; and their timers go) - and (M4 step 12a) in the Application space, whose 0-RTT packets' data is owed
+; again (17.2.3-5#1: ha_quic_loss_requeue).
 ;   In: rbx the connection, rdi the packet (the datagram's rest), rsi its header view. Clobbers the
 ;   caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1310,6 +1329,10 @@ ha_quic_retry_in:
     mov     qword [rbx + ha_quic_conn.crypto + QS_INITIAL * ha_quic_crypto_size + ha_quic_crypto.send_next], 0
     mov     esi, QS_INITIAL
     call    ha_quic_loss_forget
+    ; (M4 step 12a) The 0-RTT packets that went before it never reached a connection: their data owed again,
+    ; sent in 0-RTT packets after the new Initial (RFC 9000 17.2.3-5#1), to the Retry's ID (17.2.5.3-3), with
+    ; numbers going on (17.2.3-5#2).
+    call    ha_quic_loss_requeue
 .discarded:
     add     rsp, 8
     pop     r13

@@ -27,7 +27,8 @@ secrets, so a 0-RTT packet that comes after is dropped unopened.
 padded to 1,200 octets. With a saved session (`httpasm_quic_session_save` wrote it) the handshake resumes,
 and with a ticket that allows early data the client may send 0-RTT at once. A server that refuses the early
 data resets every stream the client opened in it (RFC 9001 4.6.2): the CONNECTED event says so, and the
-buffers are the caller's again.
+buffers are the caller's again. A Retry keeps no state, so the 0-RTT packets that went before it reached no
+connection: their data goes again in 0-RTT packets after the new Initial (RFC 9000 17.2.3).
 
 ## A server
 
@@ -42,7 +43,14 @@ shorter one.
   request, or once a worker's handshakes in progress pass a number the caller sets - so a flood of spoofed
   Initials costs no state.
 - **NEW_TOKEN tokens** let a returning client skip the Retry, and carry Careful Resume's observation (see
-  [Congestion control](congestion-control.md)).
+  [Congestion control](congestion-control.md)). Each is bound to its client's address and valid for a day by
+  default; with a claims register (`token_claims`, a replay filter of the caller's) each validates once (RFC
+  9000 8.1.4).
+- **A refused connection is told so:** a client's first Initial that the server will not take - past a
+  worker's connection cap, while it stops, with no memory for it - gets an Initial carrying CONNECTION_CLOSE
+  with CONNECTION_REFUSED (`httpasm_quic_send_refusal`, RFC 9000 5.2.2), so the client ends at once instead
+  of sending its Initial again into silence. A later Initial from another Source ID than the first one's is
+  discarded (RFC 9000 7.2).
 - **0-RTT** is accepted only under a ticket issued with the same early-data context: the server's transport
   parameters, its versions, and the application's own settings (HTTP/3's), so early data shaped by settings
   that changed is refused.

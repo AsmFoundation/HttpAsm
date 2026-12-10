@@ -106,6 +106,7 @@ extern ha_quic_path_label
 extern ha_quic_pmtu_due
 extern ha_quic_pmtu_sent
 extern ha_quic_ku_limit
+extern ha_quic_numbers_spent             ; (M4 step 12a) quic_conn.asm: a space at 2^62 - 1
 extern ha_quic_loss_timer
 extern ha_quic_cc_gate
 extern ha_quic_cc_paced
@@ -140,7 +141,8 @@ PO_FRAMES           equ 96          ; (4b) its frame records: the first's index,
 PO_MODE             equ 104         ; (4c) its path slot and mode (PM_*)
 PO_DCID             equ 112         ; (4c) the Destination ID it carries (the slot's)
 PO_DCID_LENGTH      equ 120         ; and its octets
-PO_TOKEN            equ 128         ; a NEW_TOKEN's token (QT_TOKEN_MAX octets)
+PO_ACKED            equ 128         ; (M4 step 12a) its ACK frame's Largest Acknowledged + 1 (0: none)
+PO_TOKEN            equ 144         ; a NEW_TOKEN's token (QT_TOKEN_MAX octets)
 PO_FRAME            equ PO_TOKEN + ((QT_TOKEN_MAX + 15) & -16)
 
 ; (4c) ha_quic_packet_out's mode (r8d): the path slot in bits 0-7, and
@@ -908,6 +910,7 @@ ha_quic_packet_out:
     mov     [rsp + PO_MODE], rax
     xor     eax, eax
     mov     [rsp + PO_FLAGS], rax
+    mov     [rsp + PO_ACKED], rax
     mov     [rsp + PO_CRYPTO_OFFSET], rax
     mov     [rsp + PO_CRYPTO_LENGTH], rax
     mov     [rsp + PO_FRAMES], rax
@@ -929,8 +932,13 @@ ha_quic_packet_out:
     mov     ebp, HTTPASM_QUIC_EARLY         ; (4b) a client's 0-RTT packet (ha_quic_wants chose it)
     or      qword [rsp + PO_FLAGS], QR_EARLY
 .leveled:
-    ; The packet number and its octets (17.1: enough for twice the span unacknowledged).
+    ; The packet number and its octets (17.1: enough for twice the span unacknowledged). (M4 step 12a)
+    ; 2^62 - 1 is never sent (RFC 9000 12.3-10#2): a space that reaches it ends the connection, silently
+    ; (ha_quic_numbers_spent), and nothing of this packet is written.
     mov     rdi, [r14 + ha_quic_space.next_pn]
+    mov     rax, HA_QUIC_PN_END
+    cmp     rdi, rax
+    jae     .numbers_spent
     mov     [rsp + PO_PN], rdi
     mov     rsi, [r14 + ha_quic_space.largest_acked]
     call    httpasm_quic_pn_length
@@ -1018,15 +1026,15 @@ ha_quic_packet_out:
     add     rdi, 2
     jmp     .number
 .short:
-    ; The QUIC Bit (greased below), the Spin bit 0, (4d) the Key Phase of the write generation in
-    ; use (RFC 9000 17.3.1, RFC 9001 6: the bit, header-protected, is what tells the peer an update
-    ; happened), the number's length.
+    ; The QUIC Bit (greased below), (M4 step 12a) the Spin bit at random (.short_bits), (4d) the Key
+    ; Phase of the write generation in use (RFC 9000 17.3.1, RFC 9001 6: the bit, header-protected, is
+    ; what tells the peer an update happened), the number's length.
     movzx   eax, byte [rbx + ha_quic_conn.tx_phase]
     shl     eax, 2
     or      eax, 0x40
     mov     rcx, [rsp + PO_PN_LENGTH]
     lea     eax, [rax + rcx - 1]
-    call    .grease
+    call    .short_bits
     mov     [rdi], al
     inc     rdi
     mov     rcx, [rsp + PO_DCID_LENGTH]
@@ -1060,6 +1068,13 @@ ha_quic_packet_out:
     jz      .acked
     mov     rsi, [rsp + PO_SPACE]
     call    ha_quic_ack_write               ; (CF: no range, or no room: then none)
+    jc      .acked
+    ; (M4 step 12a) What it named: the highest range's largest, kept in the packet's record - its
+    ; acknowledgment lets the space stop naming what this frame named (ha_quic_ack_trim).
+    mov     rax, [r14 + ha_quic_space.ranges]
+    mov     rax, [rax + 8]
+    inc     rax
+    mov     [rsp + PO_ACKED], rax
 .acked:
     test    dword [rsp + PO_MODE], PM_ACKS
     jnz     .padding                        ; (5b) the window or the pacer holds the rest
@@ -1401,6 +1416,7 @@ ha_quic_packet_out:
     mov     r9, [rsp + PO_CRYPTO_OFFSET]
     mov     r10, [rsp + PO_CRYPTO_LENGTH]
     mov     r11, [rsp + PO_FRAMES]
+    mov     rdi, [rsp + PO_ACKED]
     call    ha_quic_sent
     inc     qword [r14 + ha_quic_space.next_pn]
     cmp     byte [rbx + ha_quic_conn.tx_ecn], HTTPASM_QUIC_ECN_ECT0
@@ -1460,6 +1476,8 @@ ha_quic_packet_out:
 .sent:
     mov     rax, [rsp + PO_SIZE]
     jmp     .out
+.numbers_spent:
+    call    ha_quic_numbers_spent
 .nothing:
     xor     eax, eax
 .out:
@@ -1493,4 +1511,33 @@ ha_quic_packet_out:
     and     edx, 0x40
     or      al, dl
 .greased:
+    ret
+
+; .short_bits: al a short header's first octet, its QUIC bit set and its Spin bit clear. (M4 step 12a) One
+; step of the connection's xorshift64 state per packet draws its Spin bit: the latency spin bit is never
+; enabled (RFC 9000 17.4-3#1 not taken), and a disabled one is best set at random, here for each packet
+; (17.4-5#3's RECOMMENDED value; the receive path never reads the bit, 17.4-5#2) - and, when the QUIC Bit
+; is greased (.grease's rule), that bit too, from another bit of the same draw. Clobbers rcx, rdx.
+.short_bits:
+    mov     rdx, [rbx + ha_quic_conn.grease_state]
+    mov     rcx, rdx
+    shl     rcx, 13
+    xor     rdx, rcx
+    mov     rcx, rdx
+    shr     rcx, 7
+    xor     rdx, rcx
+    mov     rcx, rdx
+    shl     rcx, 17
+    xor     rdx, rcx
+    mov     [rbx + ha_quic_conn.grease_state], rdx
+    shr     rdx, 32                         ; (the state's high half: xorshift's better bits)
+    mov     ecx, edx
+    and     ecx, 0x20
+    or      al, cl                          ; the Spin bit
+    test    dword [rbx + ha_quic_conn.flags], QF_GREASE
+    jz      .short_bits_done
+    and     al, ~0x40
+    and     edx, 0x40
+    or      al, dl                          ; the greased QUIC Bit
+.short_bits_done:
     ret

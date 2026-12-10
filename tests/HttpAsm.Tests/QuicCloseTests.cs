@@ -177,9 +177,11 @@ public sealed unsafe class QuicCloseTests
     /// and what it sent stays within three times what it took, so the later answers are held back or cut short. (The
     /// other way 10.2.1-7 allows - discarding what comes from an unvalidated address - is what a closing server does with
     /// a new address: QuicPathEdgeTests.TakesNoNewPathWhileClosing.)
+    /// (M4 step 12a) The close goes again as packets keep coming (RFC 9000 11.1-3).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-10.2.1-7")]
+    [Requirement("RFC9000-11.1-3")]
     public void AnswersAnUnvalidatedAddressWithinThreeTimesWhatCameWhileClosing()
     {
         Platform.RequireLinuxX64();

@@ -509,9 +509,11 @@ public sealed unsafe class QuicConnPathTests
     /// free slot - the Handshake ACK then acknowledges exactly the packets that were held and taken; a held 1-RTT packet in the slot before a
     /// held Handshake packet is taken on a second pass - the Handshake packet's Finished brings its key; and a datagram
     /// that drains the client leaves its held packets unopened.
+    /// (M4 step 12a) Those it cannot hold are dropped: RFC 9000 5.2.1-2#1's other way.
     /// </summary>
     [Fact]
     [Requirement("RFC9001-4.1.4-3#1")]
+    [Requirement("RFC9000-5.2.1-2#1")]
     public void HoldsWithinItsSlotsAndReleasesInPasses()
     {
         Platform.RequireLinuxX64();
@@ -733,9 +735,12 @@ public sealed unsafe class QuicConnPathTests
     /// <summary>
     /// After a server's first Initial, a client takes long headers from that Source ID alone (RFC 9000 7.2-7): an Initial
     /// from an ID of the same length but other octets, carrying a CONNECTION_CLOSE, is dropped unread.
+    /// (M4 step 12a) The client's Destination ID followed the server's first Initial alone (RFC 9000 7.2-8#1); a later
+    /// Initial with another Source ID is discarded (7.2-8#3).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-7.2-7")]
+    [Requirement("RFC9000-7.2-8#1", "RFC9000-7.2-8#3")]
     public void DropsAnInitialFromAnotherIdOfItsLength()
     {
         Platform.RequireLinuxX64();

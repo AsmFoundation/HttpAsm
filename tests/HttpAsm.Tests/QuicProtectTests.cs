@@ -1224,10 +1224,12 @@ public sealed unsafe class QuicProtectTests
     /// guess (RFC9000-8.1.4-1) and covered by integrity protection (RFC9000-8.1.4-2): it opens
     /// from its own address only, and any octet altered, another key or another address fails
     /// with the content left zeros; too small a buffer writes nothing.
+    /// (M4 step 12a) So a NEW_TOKEN token proves the client's address unchanged (RFC 9000 8.1.4-4#1).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-8.1.4-1")]
     [Requirement("RFC9000-8.1.4-2")]
+    [Requirement("RFC9000-8.1.4-4#1")]
     public void SealsAddressTokensOnlyTheirAddressOpens()
     {
         Platform.RequireLinuxX64();

@@ -27,7 +27,8 @@ paths at once, validated or being validated.
   preferred address of each family.
 - **A client probes and moves itself** (`httpasm_quic_probe`, `httpasm_quic_migrate`) once the handshake is
   confirmed, unless the server disabled active migration; with `HTTPASM_QUIC_CF_PREFERRED` it follows the
-  server's preferred address.
+  server's preferred address - never a loopback one (RFC 9000 21.5.6) - and a client that moves while it still
+  validates that address validates it again from where it moved (9.6.3), moving there when it answers.
 - **The RTT estimate starts again** on a new path (RFC 9000 9.4), and so does congestion control.
 - **IPv6 flow labels** are keyed per connection over the path's peer ID (RFC 9000 9.7), so a new path's label
   is unrelated to the last.

@@ -364,8 +364,10 @@ public sealed unsafe class QuicConnEdgeTests
     /// <summary>
     /// A server's Initial CRYPTO ring holds a whole ClientHello (the hello is read whole before TLS takes it): with a CRYPTO
     /// room larger than TLS's largest message the room is kept as it is; the handshake completes either way.
+    /// (M4 step 12a) A room past 4,096 octets is RFC 9000 7.5-2#2's MAY: the caller's to take.
     /// </summary>
     [Fact]
+    [Requirement("RFC9000-7.5-2#2")]
     public void SizesTheServersHelloRingFromTheRoomOrTheLargestMessage()
     {
         Platform.RequireLinuxX64();
@@ -539,14 +541,17 @@ public sealed unsafe class QuicConnEdgeTests
     /// <summary>The client's address as a server's tokens bind it: the family, then (a Retry's) the port, then its 16
     /// octets - host-order words, as ha_quic_token_address lays them out.</summary>
     /// <param name="withPort">A Retry's (with the port).</param>
+    /// <param name="portShift">(M4 step 12a) Added to the port bound (0: the client's own) - a token bound to another port
+    /// of the client's address.</param>
     /// <returns>18 or 20 octets.</returns>
-    private static byte[] TokenAddress(bool withPort)
+    private static byte[] TokenAddress(bool withPort, ushort portShift = 0)
     {
         QuicAddress remote = QuicLink.ServerPath.Remote;
         List<byte> a = [(byte)remote.Family, (byte)(remote.Family >> 8)];
         if (withPort)
         {
-            a.AddRange([(byte)remote.Port, (byte)(remote.Port >> 8)]);
+            ushort port = (ushort)(remote.Port + portShift);
+            a.AddRange([(byte)port, (byte)(port >> 8)]);
         }
 
         for (int i = 0; i < 16; i++)
@@ -562,11 +567,12 @@ public sealed unsafe class QuicConnEdgeTests
     /// <param name="server">The server's side (its token key).</param>
     /// <param name="content">The content: kind, version (little-endian), time (little-endian), a Retry's IDs.</param>
     /// <param name="withPort">Bound to the address with its port (a Retry's) or without (a NEW_TOKEN's).</param>
+    /// <param name="portShift">(M4 step 12a) Added to the port bound (0: the client's own port).</param>
     /// <returns>The token.</returns>
-    private static byte[] Seal(QuicSide server, byte[] content, bool withPort)
+    private static byte[] Seal(QuicSide server, byte[] content, bool withPort, ushort portShift = 0)
     {
         byte[] nonce = System.Security.Cryptography.RandomNumberGenerator.GetBytes(12);
-        byte[] address = TokenAddress(withPort);
+        byte[] address = TokenAddress(withPort, portShift);
         byte[] output = new byte[256];
         fixed (byte* n = nonce, a = address, c = content, o = output)
         {
@@ -618,6 +624,10 @@ public sealed unsafe class QuicConnEdgeTests
     /// carries the version (RFC 9369 4.1's MAY, taken): a client that switched versions after a Retry presents one of
     /// another version, and its connection ends with INVALID_TOKEN - 8.1.2-5's answer to a Retry token that does not hold,
     /// where 4.1 would have the packet dropped: the client takes no second Retry, so it would only wait.
+    /// (M4 step 12a) The kind tells the server how it gave each token (RFC 9000 8.1.1-1); lifetimes - a day, a Retry's
+    /// 10 seconds - bound each (8.1.3-3) and so its replay (8.1.4-5#1, 21.3-2). A Retry token bound to another port of the
+    /// client's address opens to nothing - the port is bound in (8.1.4-3: the source port held constant) - and leaves the
+    /// client unvalidated, as any token not ours.
     /// </summary>
     /// <param name="what">The token's case.</param>
     /// <param name="expected">"validated", "unvalidated" or "invalid".</param>
@@ -636,6 +646,7 @@ public sealed unsafe class QuicConnEdgeTests
     [InlineData("not ours", "unvalidated")]
     [InlineData("too long", "unvalidated")]
     [InlineData("retry kind without port", "unvalidated")]
+    [InlineData("retry, other port", "unvalidated")]
     [InlineData("retry", "validated")]
     [InlineData("retry, life set", "validated")]
     [InlineData("retry, other version", "invalid")]
@@ -647,6 +658,7 @@ public sealed unsafe class QuicConnEdgeTests
     [InlineData("retry, other length", "invalid")]
     [InlineData("retry, other id", "invalid")]
     [Requirement("RFC9000-8.1.3-10#1", "RFC9000-8.1.3-10#2", "RFC9000-8.1.2-5", "RFC9000-8.1.4-4#2", "RFC9369-5-2", "RFC9369-4.1-2#3")]
+    [Requirement("RFC9000-8.1.1-1", "RFC9000-8.1.3-3", "RFC9000-8.1.4-5#1", "RFC9000-21.3-2", "RFC9000-8.1.4-3")]
     public void JudgesAClientsTokenByEveryRule(string what, string expected)
     {
         Platform.RequireLinuxX64();
@@ -688,6 +700,7 @@ public sealed unsafe class QuicConnEdgeTests
             "not ours" => Seal(other, Content(2, QuicApi.V1, now - 1000), false),
             "too long" => [.. Seal(server, Content(2, QuicApi.V1, now - 1000), false), .. new byte[60]],
             "retry kind without port" => Seal(server, Content(1, QuicApi.V1, now - 1000, odcid, dcid), false),
+            "retry, other port" => Seal(server, Content(1, QuicApi.V1, now - 1000, odcid, dcid), true, portShift: 1),
             "retry" or "retry, life set" => Seal(server, Content(1, QuicApi.V1, now - 1_000_000, odcid, dcid), true),
             "retry, other version" => Seal(server, Content(1, QuicApi.V2, now - 1000, odcid, dcid), true),
             "retry, future" => Seal(server, Content(1, QuicApi.V1, now + 1_000_000, odcid, dcid), true),
@@ -788,6 +801,120 @@ public sealed unsafe class QuicConnEdgeTests
         byte[] shortId = QuicWire.Long(0, QuicApi.V1, [1, 2, 3, 4, 5, 6, 7], link.Client.Scid, [], 0, new byte[32],
             QuicProtectTests.Aes128, new byte[32]);
         Assert.Equal(-1, Retry(server, shortId));
+    }
+
+    /// <summary>
+    /// (M4 step 12a) A NEW_TOKEN token validates once with a claims register (config.token_claims; RFC 9000 8.1.4-5#3: such
+    /// tokens SHOULD NOT be accepted multiple times): a token of the server's, made an hour ago, validates its client's
+    /// address - the server's first flight, past three times what came, goes out whole - and the same token on a second
+    /// connection leaves that client unvalidated (exactly three times). Without a register the same token validates both
+    /// connections (bound to its client's address and its lifetime alone).
+    /// </summary>
+    /// <param name="register">The server keeps a claims register.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [Requirement("RFC9000-8.1.4-5#3")]
+    public void TakesANewTokenTokenOnceWithAClaimsRegister(bool register)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var claims = new ResumeClaims(tolerance: 86_400_000);
+        byte[] leaf = QuicWorld.P256.Certificate;
+        using var server = new QuicSide(world, true, chain: Enumerable.Repeat(leaf, (9000 / leaf.Length) + 1).ToArray(),
+            configure: c => c->TokenClaims = register ? claims.Filter : null);
+        // (a clock past the register's first generation - two tolerances, two days here, from its start at 0 - which
+        // refuses every claim)
+        const ulong now = 200_000_000_000UL;
+        // (an hour: its age in the register's milliseconds well inside the day, in microseconds well past it)
+        byte[] token = Seal(server, Content(2, QuicApi.V1, now - 3_600_000_000), false);
+
+        // One connection presenting the token: whether the server's first flight passed three times what came.
+        bool Validated()
+        {
+            using var client = new QuicSide(world, false);
+            using var link = new QuicLink(client, server, now: now);
+            Assert.Equal(0, link.Client.SetToken(token));
+            List<byte[]> flight = link.Client.Send(link.Now);
+            foreach (byte[] d in flight)
+            {
+                link.Cross(true, d);
+            }
+
+            int received = flight.Sum(d => d.Length);
+            int sent = link.Server!.Send(link.Now).Sum(d => d.Length);
+            Assert.True(sent >= 3 * received, $"{sent} of {received}");
+            return sent > 3 * received;
+        }
+
+        Assert.True(Validated());
+        Assert.Equal(!register, Validated());
+    }
+
+    /// <summary>
+    /// (M4 step 12a) A server's stateless refusal of a new connection (httpasm_quic_send_refusal; RFC 9000 5.2.2-5): for a
+    /// client's first datagram, in version 1 and in version 2, an Initial to the client's Source ID carrying
+    /// CONNECTION_CLOSE with CONNECTION_REFUSED - 31 to 71 octets, far smaller than the 1,200-octet datagram it answers,
+    /// taking exactly its room - which the client takes and ends with at once: CLOSED with CONNECTION_REFUSED and no frame
+    /// type, draining. Refused (-1): a client's configuration, a packet that is no Initial, a Destination ID under 8
+    /// octets or past 20 (a view no parse makes: RFC 9000 17.2's limit), a version whose Initial keys the library cannot
+    /// make, a room one octet short, a random source that fails.
+    /// </summary>
+    /// <param name="version">The client's version (the server's too).</param>
+    [Theory]
+    [InlineData(QuicApi.V1)]
+    [InlineData(QuicApi.V2)]
+    [Requirement("RFC9000-5.2.2-5")]
+    public void RefusesANewConnectionStatelessly(uint version)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, versions: [version]);
+        using var broken = new QuicSide(world, true, versions: [version], random: new RandomScript { Broken = true });
+        using var client = new QuicSide(world, false, versions: [version], version: version);
+        using var link = new QuicLink(client, server);
+        byte[] first = link.Client.Send(link.Now)[0];
+        Assert.True(first.Length >= QuicApi.MinDatagram);
+        byte[] refusal = [];                                        // (the last refusal made)
+        long Refuse(QuicSide side, byte[] datagram, int room = 512, Func<QuicHeaderView, QuicHeaderView>? edit = null)
+        {
+            fixed (byte* d = datagram)
+            {
+                QuicHeaderView view;
+                Assert.Equal(0, Native.QuicHeader(d, (nuint)datagram.Length, 8, &view));
+                if (edit is not null)
+                {
+                    view = edit(view);
+                }
+
+                byte[] out_ = new byte[512];
+                fixed (byte* o = out_)
+                {
+                    long n = Native.QuicSendRefusal(side.Config, &view, o, (nuint)room);
+                    refusal = n > 0 ? out_[..(int)n] : [];
+                    return n;
+                }
+            }
+        }
+
+        long n = Refuse(server, first);
+        Assert.True(n is >= 31 and <= 71, $"{n} octets");
+        byte[] made = refusal;
+        Assert.Equal(n, Refuse(server, first, room: (int)n));
+        Assert.Equal(-1, Refuse(server, first, room: (int)n - 1));
+        Assert.Equal(-1, Refuse(client, first));
+        Assert.Equal(-1, Refuse(broken, first));
+        Assert.Equal(-1, Refuse(server, first, edit: v => { v.Type = 2; return v; }));
+        Assert.Equal(-1, Refuse(server, first, edit: v => { v.DcidLength = 7; return v; }));
+        Assert.Equal(-1, Refuse(server, first, edit: v => { v.DcidLength = 21; return v; }));   // (the view's octets past
+                                                                                                // the ID are the datagram's)
+        Assert.Equal(-1, Refuse(server, first, edit: v => { v.Version = 0xff00001d; return v; }));
+        QuicModel.Header h = QuicModel.ReadHeader(made, 8)!;
+        Assert.Equal((0, version, Convert.ToHexString(link.Client.Scid)), (h.Type, h.Version, Convert.ToHexString(h.Dcid)));
+        link.Client.Receive(made, link.Now);
+        QuicSeen closed = Assert.Single(link.Client.Events, e => e.Kind == QuicApi.EventClosed);
+        Assert.Equal((0x02UL, 0UL), (closed.A, closed.B));
+        Assert.Equal(QuicApi.StateDraining, link.Client.State);
     }
 
     /// <summary>

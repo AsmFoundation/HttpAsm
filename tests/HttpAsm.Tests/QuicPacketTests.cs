@@ -217,10 +217,12 @@ public sealed unsafe class QuicPacketTests
     /// to a server offering version 2 alone is answered too. Refused: for a Version Negotiation (6.1-1), for a version
     /// offered, for a packet that starts no connection (a Handshake packet), for a datagram under 1,200 octets
     /// (5.2.2-1#3), with no version or more than 256, without room.
+    /// (M4 step 12a) The reserved version listed is RFC 9000 15-6's and 15-7#2's MAY, taken.
     /// </summary>
     [Fact]
     [Requirement("RFC9000-17.2.1-5#2", "RFC9000-17.2.1-6", "RFC9000-17.2.1-7#1", "RFC9000-17.2.1-7#2", "RFC8999-6-7#1", "RFC8999-6-7#2",
         "RFC9368-2.1-1#1", "RFC9368-2.1-1#2", "RFC9000-6.3-2#1", "RFC9000-6.1-1", "RFC9000-5.2.2-1#1", "RFC9000-5.2.2-1#3")]
+    [Requirement("RFC9000-15-6", "RFC9000-15-7#2")]
     public void AnswersAnUnknownVersionWithVersionNegotiation()
     {
         Platform.RequireLinuxX64();

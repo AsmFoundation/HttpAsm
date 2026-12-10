@@ -22,8 +22,10 @@
 ; Initial (1,200 octets at least) starts a connection - or, under HTTPASM_SERVER_QUIC_RETRY or past quic_retry_above
 ; handshakes, without a token, gets a Retry first (RFC 9000 8.1.2); a short header whose ID could be ours gets a
 ; stateless reset (RFC 9000 10.3: the token from the ID under the configuration's static key, the reset smaller than
-; what it answers). Version Negotiations and resets come from a bucket of QD_REPLY_BURST, refilled at QD_REPLY_RATE a
-; second: a flood of spoofed datagrams gets no more answers than that, so the server is no amplifier. A Retry is
+; what it answers). (M4 step 12a) A client's Initial the worker will not take - past its connection cap, while it stops,
+; with no memory for one - gets CONNECTION_REFUSED in an Initial (RFC 9000 5.2.2-5: httpasm_quic_send_refusal). Version
+; Negotiations, refusals and resets come from a bucket of QD_REPLY_BURST, refilled at QD_REPLY_RATE a second: a flood of
+; spoofed datagrams gets no more answers than that, so the server is no amplifier. A Retry is
 ; smaller than the Initial that asked for it and needs no bucket. Anything else is dropped.
 ;
 ; A connection's calls. Each datagram goes to httpasm_quic_receive; each timer that came due to httpasm_quic_expire;
@@ -919,7 +921,7 @@ ha_qd_now:
 
 ; -----------------------------------------------------------------------------
 ; qd_reply_allowed: takes a token from the worker's stateless reply bucket (refilled at QD_REPLY_RATE a second up to
-; QD_REPLY_BURST) - a Version Negotiation or a stateless reset goes only with one.
+; QD_REPLY_BURST) - a Version Negotiation, (M4 step 12a) a refusal or a stateless reset goes only with one.
 ;   In: r12 = the quicw. Out: eax 1 (send it), 0 (the bucket is empty: drop the datagram). Clobbers rcx, rdx.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1342,8 +1344,10 @@ qd_new:
     ret
 
 ; -----------------------------------------------------------------------------
-; qd_start_connection: a client's first Initial (of a version the configuration accepts). Refused silently while the
-; worker stops or holds its cap of connections (the client tries again); answered with a Retry when the server asks
+; qd_start_connection: a client's first Initial (of a version the configuration accepts). (M4 step 12a) Refused while the
+; worker stops, holds its cap of connections or has no memory for one - with an Initial carrying CONNECTION_CLOSE,
+; CONNECTION_REFUSED (RFC 9000 5.2.2-5: httpasm_quic_send_refusal), when the stateless reply bucket allows, so its
+; client ends at once rather than sending its Initial again into silence; answered with a Retry when the server asks
 ; every client for one (HTTPASM_SERVER_QUIC_RETRY) or holds quic_retry_above handshakes, and the Initial carries no
 ; token (a token is a Retry's or a NEW_TOKEN's: httpasm_quic_accept validates it); else a connection
 ; (httpasm_quic_accept), routed by its handshake ID and the client's original Destination ID.
@@ -1369,11 +1373,11 @@ qd_start_connection:
     mov     [rsp + SC_PATH], rcx
     mov     [rsp + SC_ECN], r8d
     cmp     dword [rbx + worker.stopping], 0
-    jne     .out                            ; a stopping worker starts nothing
+    jne     .refuse                         ; a stopping worker starts nothing
     mov     rax, [rbx + worker.server]
     mov     ecx, [r12 + quicw.conns]
     cmp     ecx, [rax + server.quic_connections]
-    jae     .out                            ; at the cap: dropped, the client's Initial comes again
+    jae     .refuse                         ; at the cap
     ; A Retry first?
     test    dword [rax + server.flags], HTTPASM_SERVER_QUIC_RETRY
     jnz     .retry_asked
@@ -1394,6 +1398,8 @@ qd_start_connection:
     mov     r8, rax
     mov     r9d, QD_SEND_ROOM
     call    httpasm_quic_send_retry
+.reply:
+    ; A stateless reply (a Retry, or a refusal): one datagram, Not-ECT, back the way the Initial came.
     test    rax, rax
     jle     .out
     mov     [rsp + SC_BURST + httpasm_quic_burst.size], rax
@@ -1409,7 +1415,9 @@ qd_start_connection:
 .accept:
     call    qd_new
     test    rax, rax
-    jz      .out                            ; no memory: dropped, as at the cap
+    ; (Mutation testing: a survivor - no test can fail this allocation; tests/native/faults.c's sweep does, and
+    ; requires only that every child ends: dropped instead of refused, the client's next Initial is served.)
+    jz      .refuse                         ; no memory: refused, as at the cap
     mov     r13, rax
     sub     rsp, 32                         ; the 7th to 9th arguments (path, ecn, now), rsp kept aligned
     mov     rax, [rsp + 32 + SC_PATH]
@@ -1503,6 +1511,21 @@ qd_start_connection:
     ; connection's pointers (qd_new clears only the driver's header), as the QUIC fuzzer found in its first minutes.
     mov     rdi, r13
     call    free wrt ..plt
+    jmp     .out
+.refuse:
+    ; (M4 step 12a) Refused: CONNECTION_REFUSED in an Initial of ours (RFC 9000 5.2.2-5), when the stateless reply
+    ; bucket allows - a flood of spoofed Initials earns no more replies than the bucket, each far smaller than what it
+    ; answers.
+    call    qd_reply_allowed
+    test    eax, eax
+    jz      .out
+    call    ha_udp_slot
+    lea     rdi, [r12 + quicw.config]
+    mov     rsi, [rsp + SC_VIEW]
+    mov     rdx, rax
+    mov     ecx, QD_SEND_ROOM
+    call    httpasm_quic_send_refusal
+    jmp     .reply
 .out:
     add     rsp, SC_FRAME
     pop     r13

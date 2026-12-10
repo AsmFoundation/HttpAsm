@@ -2,7 +2,7 @@
 
 The QUIC connection (M4 step 4a-2): RFC 9000's transport over TLS 1.3's QUIC mode, sans-I/O as the TLS engine is - the caller reads datagrams and hands each to httpasm\_quic\_receive (opened in place), asks httpasm\_quic\_send for packets to send, and calls httpasm\_quic\_expire when httpasm\_quic\_deadline's time comes. Memory, randomness and time are the caller's: a connection's memory is sized by its configuration (config-\>memory) and never grows; times are microseconds on one monotonic clock. Versions 1 and 2 (RFC 9369) with compatible negotiation between them (RFC 9368), Retry, Version Negotiation, stateless resets, the greased QUIC bit (RFC 9287); (4b) streams with flow control and priorities (RFC 9000 2-4), DATAGRAM frames (RFC 9221); (4c) connection IDs, paths, migration and DPLPMTUD (RFC 9000 5.1, 8.2, 9, 14; RFC 8899); (4d) the idle timeout and key updates (RFC 9000 10.1, RFC 9001 6); (5a) loss recovery (RFC 9002 5-6): a packet is lost three numbers past the largest acknowledged or 9/8 of an RTT after it was sent, the probe timeout covers the rest - and what a lost packet carried is sent again frame by frame (RFC 9000 13.3), stream data before new data, a DATAGRAM never. (5b) Congestion control (RFC 9002 7): a controller chosen by config.cc ((5c) CUBIC - RFC 9438 -, (5e) the default: measured the best across a network simulator's grid of rates, round trips, losses, queues and competition; or NewReno) holds the octets in flight to its congestion window and (5e) to config.flight packets - only acknowledgments, PTO probes and a close go past it - and a pacer spreads them at 1.25 windows per smoothed RTT, in bursts no larger than the initial window (7.7), so a call may send less than is due and name the time the rest may go (httpasm\_quic\_deadline). Losses and the peer's ECN-CE counts start recovery periods that cut the window (NewReno halves it; CUBIC keeps 0.7 of it and climbs back along its cubic curve, Reno's pace at least); persistent congestion takes it to its minimum (7.6); acknowledgments grow it while the application keeps it full (7.8). (5c) The slow start that opens a connection, config.slow\_start: RFC 9002's (every octet acknowledged) or HyStart++ (RFC 9406: left early on a rise in the round trip, through a slower Conservative Slow Start that a falling one undoes). ECN (RFC 9000 13.4): each path's first ten packets go marked ECT(0) (burst.ecn), and marking goes on only once the peer's ACK\_ECN counts proved the path and the peer carry it; the marks that come are counted and reported. (5d) Careful Resume (RFC 9959), a server's with HTTPASM\_QUIC\_CF\_RESUME: while it sends, it observes what one round trip delivers to the client and the least round trip, and its NEW\_TOKEN tokens carry the observation (sealed, bound to the client's address, the server's own address inside) - a new token whenever the observation moves by a quarter. The client's next connection that brings such a token, within config.resume\_lifetime, from the same address to the same server address, and the first such one at a time (config.resume\_claims), starts at the initial window as any does; once that first flight is acknowledged without congestion and the round trip still matches, the first time congestion control (the window or the pacer) holds data back it jumps to half the observation (paced at the window per round trip), validates the jump by its acknowledgments, and retreats below half of what was delivered at the first sign of congestion. The client needs nothing: it keeps the newest token, as for address validation. Connection IDs (4c): ours are drawn from the random source - with config.steer, the first four octets name config.worker to a classic BPF program on the server's SO\_REUSEPORT group ((6a) httpasm\_quic\_steer\_program makes it; f = M' x ((worker \<\< S) \| random) mod 2^32; (f x M) mod 2^32 \>\> S = worker), each connection's IDs unrelated to an observer without M - and issued once the handshake gives 1-RTT keys, up to config.ids and the peer's active\_connection\_id\_limit. A server's driver routes by them: each comes as a NEW\_ID event before any frame gives it to the peer (sequence 0, the handshake's, is httpasm\_quic\_scid's; until CONNECTED the client also addresses its original Destination ID, which the driver routed the first datagram by), and goes as a RETIRED\_ID event when the peer retires it. The peer's IDs are held as RFC 9000 19.15 says, a new one per path (9.5). Paths (4c): each datagram names the path it came on (httpasm\_quic\_receive's path: the local address it arrived at - family 0 when unknown, which matches any - and the address it came from); each burst names the path it goes on. One path carries the connection at a time (no multipath); others are validated (PATH\_CHALLENGE / PATH\_RESPONSE) or answered alongside. A server follows a client that moves or whose NAT rebinds (MIGRATED with EF\_PEER), validating the new address, and goes back when it does not answer (EF\_REVERTED); it offers a preferred address of each family from config.params. A client probes and moves itself (httpasm\_quic\_probe, httpasm\_quic\_migrate) and, with HTTPASM\_QUIC\_CF\_PREFERRED, follows the server's preferred address. DPLPMTUD raises the active path's datagrams from 1,200 octets toward config.mtu's (httpasm\_quic\_max\_datagram) - its probes only in a call with nothing else to send - and (5e) a black hole brings them back: the second probe timeout in a row with the active path above 1,200 octets returns it to 1,200 and searches again below the size that vanished (RFC 8899 4.3). Streams (4b): what a stream writes stays in the caller's buffers - referenced, never copied - until an ACKED event says the peer has it; what comes is handed over inside the datagram as STREAM events, in order, a frame's new octets at a time (out-of-order data waits in the reassembly pool, config.reassembly; when that is full the packet is dropped, unacknowledged, for the peer to send again: RFC 9000 2.2, 13.1). Flow control opens as the caller reports octets consumed (httpasm\_quic\_stream\_consumed), not as they arrive: a slow reader holds back its own stream. Footgun: a stream the caller never consumes to its end, or never finishes writing (FIN or a reset), keeps its slot - and a slot of the peer's streams is a stream the peer may not open.
 
-**In this section:** [`httpasm_quic_address`](#httpasm_quic_address) · [`httpasm_quic_path`](#httpasm_quic_path) · [`httpasm_xdp_frame_view`](#httpasm_xdp_frame_view) · [`httpasm_xdp_frame_parse`](#httpasm_xdp_frame_parse) · [`httpasm_xdp_frame_build`](#httpasm_xdp_frame_build) · [`httpasm_xdp_program`](#httpasm_xdp_program) · [`httpasm_quic_config`](#httpasm_quic_config) · [`httpasm_quic_event`](#httpasm_quic_event) · [`httpasm_quic_burst`](#httpasm_quic_burst) · [`httpasm_quic_connection`](#httpasm_quic_connection) · [`httpasm_quic_config_init`](#httpasm_quic_config_init) · [`httpasm_quic_connect`](#httpasm_quic_connect) · [`httpasm_quic_accept`](#httpasm_quic_accept) · [`httpasm_quic_receive`](#httpasm_quic_receive) · [`httpasm_quic_send`](#httpasm_quic_send) · [`httpasm_quic_deadline`](#httpasm_quic_deadline) · [`httpasm_quic_expire`](#httpasm_quic_expire) · [`httpasm_quic_close`](#httpasm_quic_close) · [`httpasm_quic_state`](#httpasm_quic_state) · [`httpasm_quic_scid`](#httpasm_quic_scid) · [`httpasm_quic_session_save`](#httpasm_quic_session_save) · [`httpasm_quic_send_retry`](#httpasm_quic_send_retry) · [`httpasm_quic_set_token`](#httpasm_quic_set_token) · [`httpasm_quic_stream_open`](#httpasm_quic_stream_open) · [`httpasm_quic_stream_write`](#httpasm_quic_stream_write) · [`httpasm_quic_stream_consumed`](#httpasm_quic_stream_consumed) · [`httpasm_quic_stream_reset`](#httpasm_quic_stream_reset) · [`httpasm_quic_stream_stop`](#httpasm_quic_stream_stop) · [`httpasm_quic_stream_priority`](#httpasm_quic_stream_priority) · [`httpasm_quic_datagram_send`](#httpasm_quic_datagram_send) · [`httpasm_quic_probe`](#httpasm_quic_probe) · [`httpasm_quic_migrate`](#httpasm_quic_migrate) · [`httpasm_quic_max_datagram`](#httpasm_quic_max_datagram) · [`httpasm_quic_update_keys`](#httpasm_quic_update_keys) · [`httpasm_quic_ping`](#httpasm_quic_ping) · [`httpasm_quic_wipe`](#httpasm_quic_wipe)
+**In this section:** [`httpasm_quic_address`](#httpasm_quic_address) · [`httpasm_quic_path`](#httpasm_quic_path) · [`httpasm_xdp_frame_view`](#httpasm_xdp_frame_view) · [`httpasm_xdp_frame_parse`](#httpasm_xdp_frame_parse) · [`httpasm_xdp_frame_build`](#httpasm_xdp_frame_build) · [`httpasm_xdp_program`](#httpasm_xdp_program) · [`httpasm_quic_config`](#httpasm_quic_config) · [`httpasm_quic_event`](#httpasm_quic_event) · [`httpasm_quic_burst`](#httpasm_quic_burst) · [`httpasm_quic_connection`](#httpasm_quic_connection) · [`httpasm_quic_config_init`](#httpasm_quic_config_init) · [`httpasm_quic_connect`](#httpasm_quic_connect) · [`httpasm_quic_accept`](#httpasm_quic_accept) · [`httpasm_quic_receive`](#httpasm_quic_receive) · [`httpasm_quic_send`](#httpasm_quic_send) · [`httpasm_quic_deadline`](#httpasm_quic_deadline) · [`httpasm_quic_expire`](#httpasm_quic_expire) · [`httpasm_quic_close`](#httpasm_quic_close) · [`httpasm_quic_state`](#httpasm_quic_state) · [`httpasm_quic_scid`](#httpasm_quic_scid) · [`httpasm_quic_session_save`](#httpasm_quic_session_save) · [`httpasm_quic_send_retry`](#httpasm_quic_send_retry) · [`httpasm_quic_send_refusal`](#httpasm_quic_send_refusal) · [`httpasm_quic_set_token`](#httpasm_quic_set_token) · [`httpasm_quic_stream_open`](#httpasm_quic_stream_open) · [`httpasm_quic_stream_write`](#httpasm_quic_stream_write) · [`httpasm_quic_stream_consumed`](#httpasm_quic_stream_consumed) · [`httpasm_quic_stream_reset`](#httpasm_quic_stream_reset) · [`httpasm_quic_stream_stop`](#httpasm_quic_stream_stop) · [`httpasm_quic_stream_priority`](#httpasm_quic_stream_priority) · [`httpasm_quic_datagram_send`](#httpasm_quic_datagram_send) · [`httpasm_quic_probe`](#httpasm_quic_probe) · [`httpasm_quic_migrate`](#httpasm_quic_migrate) · [`httpasm_quic_max_datagram`](#httpasm_quic_max_datagram) · [`httpasm_quic_update_keys`](#httpasm_quic_update_keys) · [`httpasm_quic_ping`](#httpasm_quic_ping) · [`httpasm_quic_wipe`](#httpasm_quic_wipe)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -304,6 +304,20 @@ typedef struct httpasm_quic_config {
     uint32_t context_length;            /* (7c) its octets: 0 none, HTTPASM_QUIC_CONTEXT_MAX at most,
                                            and taken from the parameters' room (config_init) */
     uint32_t reserved0;                 /* zero (unread) */
+    httpasm_tls13_replay *token_claims; /* (M4 step 12a) a server's, optional: NEW_TOKEN tokens taken
+                                           once (RFC 9000 8.1.4-5#3) - a filter of the caller's
+                                           (httpasm_tls13_replay_init, its clock the connections' now
+                                           in milliseconds) where each token that validates an address
+                                           is claimed as of the time it was made; a second
+                                           presentation within the filter's memory leaves its client
+                                           unvalidated, as a token that does not hold. NULL: a token
+                                           validates within its token_lifetime however often it comes
+                                           (bound to its client's address alone). Footgun: a claim
+                                           holds two to four tolerances and the filter refuses all
+                                           in its first two after init, so give it a tolerance of
+                                           token_lifetime at least - and expect tokens refused for
+                                           two of them after a restart: a short token_lifetime suits
+                                           a register of tokens taken once */
 } httpasm_quic_config;
 ```
 
@@ -576,7 +590,10 @@ int64_t httpasm_quic_receive(httpasm_quic_connection *c, uint8_t *datagram, size
  * acknowledgments that come let go - and within the pacer's allowance, whose time
  * httpasm_quic_deadline names while it holds something back; past both go a datagram of ACK frames
  * alone (RFC 9002 7, 7.7-4), PTO probes (7.5), a close, and the one datagram a recovery period's
- * start lets past the window (B.6). A DPLPMTUD probe is held to both like data. */
+ * start lets past the window (B.6). A DPLPMTUD probe is held to both like data. (M4 step 12a) A packet
+ * number space never sends 2^62 - 1 (RFC 9000 12.3-10#2): reaching it, the connection drains at once,
+ * nothing more sent - no CONNECTION_CLOSE either - and its CLOSED (INTERNAL_ERROR, no flags) comes
+ * with the next call, as the AEAD limit's close's. */
 int64_t httpasm_quic_send(httpasm_quic_connection *c, uint8_t *out, size_t capacity, uint64_t now,
                           httpasm_quic_burst *burst);
 ```
@@ -587,7 +604,8 @@ int64_t httpasm_quic_send(httpasm_quic_connection *c, uint8_t *out, size_t capac
 
 ```c
 /* The time the connection next needs httpasm_quic_expire (an ACK owed, (4c) a path's validation or
- * DPLPMTUD timer, (4d) the idle timeout's end or the previous key generation's, (5a) the loss
+ * DPLPMTUD timer, (4d) the idle timeout's end or the previous key generation's, (M4 step 12a) a sender
+ * held by flow control saying so again - half the idle timeout on, nothing in flight -, (5a) the loss
  * detection timer - a loss by time, or the probe timeout -, the close's end), 0 while events wait
  * that an earlier call's array had no room for, or UINT64_MAX for none. An ACK an expire made due is
  * no timer: the next httpasm_quic_send takes it (and while the active path waits for an ID of the
@@ -609,7 +627,10 @@ uint64_t httpasm_quic_deadline(const httpasm_quic_connection *c);
  * never under three PTOs (10.1-4), counted from the last packet taken or the first ack-eliciting
  * packet sent after it (10.1-2); when it runs out the connection ends at once and silently - nothing
  * is sent - with CLOSED and HTTPASM_QUIC_EF_IDLE, and is closed (wipe it). Footgun: an idle
- * application keeps a connection only by sending (httpasm_quic_ping), never by calling more often.
+ * application keeps a connection only by sending (httpasm_quic_ping), never by calling more often -
+ * though (M4 step 12a) a sender that flow control holds keeps it by itself: with nothing in flight,
+ * half the idle timeout after the timer's start its STREAM_DATA_BLOCKED or DATA_BLOCKED goes again at
+ * the limit it waits at (RFC 9000 4.1-10#2), and the peer's acknowledgment restarts both timers.
  * (5a) The loss detection timer (RFC 9002 6): packets declared lost by time are sent again; a probe
  * timeout owes probes - two in the space whose timeout ran out, one in each other space with packets
  * in flight, each carrying the oldest unacknowledged packets' content - and doubles the next period,
@@ -690,6 +711,28 @@ int64_t httpasm_quic_send_retry(const httpasm_quic_config *config,
                                 const httpasm_quic_header_view *received,
                                 const httpasm_quic_path *path, uint64_t now, uint8_t *out,
                                 size_t capacity);
+```
+
+<a id="httpasm_quic_send_refusal"></a>
+
+### `httpasm_quic_send_refusal`
+
+```c
+/* (M4 step 12a) A server's stateless refusal of a new connection (RFC 9000 5.2.2-5: "If a server
+ * refuses to accept a new connection, it SHOULD send an Initial packet containing a
+ * CONNECTION_CLOSE frame with error code CONNECTION_REFUSED") for a client's first datagram whose
+ * header is `received`: an Initial to the client's Source ID from a fresh ID of config->cid_length
+ * octets, in the received version, under the server's Initial key of the client's Destination ID,
+ * carrying CONNECTION_CLOSE 0x1c with CONNECTION_REFUSED - its client ends at once (CLOSED with
+ * that error) rather than sending its Initial again into silence. It elicits nothing, so it goes
+ * as it is, 31 to 71 octets: far smaller than the Initial it answers, no amplifier; still, a server
+ * answering floods sends it within a budget (the driver's stateless reply bucket). Returns its
+ * octets, or -1 (send nothing): a client's configuration, not an Initial, a Destination ID under 8
+ * octets or past 20, a version whose Initial keys the library cannot make, a random source that
+ * fails, or no room. */
+int64_t httpasm_quic_send_refusal(const httpasm_quic_config *config,
+                                  const httpasm_quic_header_view *received, uint8_t *out,
+                                  size_t capacity);
 ```
 
 <a id="httpasm_quic_set_token"></a>

@@ -335,6 +335,7 @@ ha_quic_flow_out:
     lea     rax, [rbp + 1]
     mov     [rbx + ha_quic_conn.data_blocked_at], rax
     and     dword [rbx + ha_quic_conn.conn_owed], ~CO_DATA_BLOCKED
+    or      dword [rbx + ha_quic_conn.flags], QF_BLOCKED_TOLD    ; (M4 step 12a: said again while it waits)
     xor     esi, esi
     mov     rdx, rbp
     mov     r8d, SK_DATA_BLOCKED
@@ -479,6 +480,7 @@ ha_quic_flow_out:
     jc      .done
     lea     rax, [rbp + 1]
     mov     [r12 + ha_quic_stream.blocked_at], rax
+    or      dword [rbx + ha_quic_conn.flags], QF_BLOCKED_TOLD    ; (M4 step 12a: said again while it waits)
     mov     rsi, [r12 + ha_quic_stream.id]
     mov     rdx, rbp
     mov     r8d, SK_STREAM_BLOCKED
@@ -1831,6 +1833,66 @@ ha_quic_remembered:
 .none:
     mov     eax, -1
     ret
+
+; -----------------------------------------------------------------------------
+; ha_quic_blocked_again - (M4 step 12a) a sender blocked by flow control says so again (RFC 9000 4.1-10#2:
+; "periodically ... when it has no ack-eliciting packets in flight", so the connection does not end at
+; its idle timeout while the peer gives no credit): quic_conn.asm's ha_quic_blocked_at came due. Each
+; stream still waiting at its limit - octets written past what it sent (a reset stream has none: its
+; end is what it sent), its next octet at that limit - owes STREAM_DATA_BLOCKED again, its once-per-limit
+; mark (.blocked_at) as it was; the connection at its limit, with octets waiting on any stream, owes
+; DATA_BLOCKED again. Whether a frame was told at that very limit is not asked: one not told yet is owed
+; already - a stream's from the write that found it at its limit - or by the next send - the connection's,
+; when that send finds its credit gone (the sendable checks' once-per-limit rule) - so owing it here too
+; changes nothing: its writer judges it at that send, the same frame either way. The frames go with the
+; next send - their writers judge them again - and the packet restarts both sides' idle timers (10.1-2).
+; QF_BLOCKED_TOLD goes first, whatever is owed: each frame owed again sets it once more as its writer
+; tells it (the writers' own rule), and one its writer finds moot - credit came meanwhile - leaves no
+; timer behind, nothing being blocked. A free slot never has octets waiting (a stream leaves its slot
+; with every octet sent and acknowledged, or reset).
+;   In: rbx the connection. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_blocked_again:function hidden (ha_quic_blocked_again.end - ha_quic_blocked_again)
+align 16
+ha_quic_blocked_again:
+    push    r12
+    push    r14
+    push    r15                             ; (three pushes: rsp 16-aligned for the calls)
+    and     dword [rbx + ha_quic_conn.flags], ~QF_BLOCKED_TOLD
+    xor     r14d, r14d                      ; 1 once any stream has octets waiting
+    mov     r12, [rbx + ha_quic_conn.streams]
+    mov     r15d, [rbx + ha_quic_conn.slot_count]
+.slot:
+    test    r15d, r15d
+    jz      .connection
+    mov     rax, [r12 + ha_quic_stream.send_next]
+    cmp     rax, [r12 + ha_quic_stream.send_end]
+    jae     .next                           ; nothing waits (a reset stream neither: ha_quic_reset_out
+                                            ; ends it at what was sent)
+    mov     r14d, 1
+    ; (Mutation testing: the two limit checks below are equivalent mutants - a frame owed under its limit is found
+    ; moot by its writer and dropped, nothing sent; they spare the send that pass.)
+    cmp     rax, [r12 + ha_quic_stream.send_limit]
+    jb      .next                           ; its own limit leaves room: not blocked by it
+    mov     al, SO_BLOCKED
+    call    ha_quic_owe                     ; (rcx, rdx)
+.next:
+    add     r12, 1 << HF_SHIFT_STREAM
+    dec     r15d
+    jmp     .slot
+.connection:
+    test    r14d, r14d
+    jz      .out
+    mov     rax, [rbx + ha_quic_conn.send_total]
+    cmp     rax, [rbx + ha_quic_conn.send_limit]
+    jb      .out                            ; its limit leaves room: the streams' own limits hold them
+    or      dword [rbx + ha_quic_conn.conn_owed], CO_DATA_BLOCKED
+.out:
+    pop     r15
+    pop     r14
+    pop     r12
+    ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_early_limits - a client offering 0-RTT: the remembered parameters as its limits until

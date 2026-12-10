@@ -310,9 +310,11 @@ public sealed unsafe class QuicStreamRulesTests
     /// A stream the client stopped (RFC 9000 3.5): the server's stream 21 told 10 octets, then stopped with error 4 - what
     /// comes after is discarded, no event; its FIN then ends it quietly (no STREAM_RESET, no STREAM). Stopping stream 25,
     /// whose final size is known already (a FIN past a gap), ends its receiving part at once.
+    /// (M4 step 12a) Both stops come in states RFC 9000 3.3-4 allows a STOP_SENDING in: Recv, and Size Known.
     /// </summary>
     [Fact]
     [Requirement("RFC9000-3.5-2")]
+    [Requirement("RFC9000-3.3-4")]
     public void DiscardsWhatAStoppedStreamStillSends()
     {
         Platform.RequireLinuxX64();

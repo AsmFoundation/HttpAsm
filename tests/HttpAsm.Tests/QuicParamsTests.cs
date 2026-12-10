@@ -14,9 +14,12 @@ public sealed unsafe class QuicParamsTests
     /// <summary>
     /// Every parameter a server may send, then every one a client may, written by the library and read back: the same
     /// values, the same present bits, the defaults left where nothing came; the model reads the library's octets the same.
+    /// (M4 step 12a) The reader refuses a parameter given twice (7.4-7#2), so what the writer wrote holds each once
+    /// (RFC 9000 7.4-7#1).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-18.2-4.6.1#2", "RFC9221-3-4")]
+    [Requirement("RFC9000-7.4-7#1")]
     public void WritesAndReadsBackEveryParameter()
     {
         Platform.RequireLinuxX64();
@@ -113,10 +116,12 @@ public sealed unsafe class QuicParamsTests
     /// an octet after it); connection IDs of 20 octets read, 21 refused; a reset token of 15 or 17 octets;
     /// disable_active_migration and grease_quic_bit with a value (RFC9287-3-1); preferred_address with an ID of 0 or 21
     /// octets or not exactly its fields (18.2-4.38.1#3). The writer refuses the same values.
+    /// (M4 step 12a) A stream count past 2^60 in a transport parameter is RFC 9000 4.6-2's TRANSPORT_PARAMETER_ERROR.
     /// </summary>
     [Fact]
     [Requirement("RFC9000-7.4-6", "RFC9000-18.2-6.2.1#1", "RFC9000-18.2-6.2.1#2", "RFC9000-18.2-4.38.1#2", "RFC9000-18.2-4.38.1#3",
         "RFC9287-3-1")]
+    [Requirement("RFC9000-4.6-2")]
     public void RefusesInvalidValues()
     {
         Platform.RequireLinuxX64();

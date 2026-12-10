@@ -26,7 +26,12 @@ not as they were; a DATAGRAM never. A space's records are forgotten when its key
   this: acknowledging every tenth packet instead, as Chrome does, measured nothing on HttpAsm's flagship
   (1.008 and 0.983 against the A/A control's spread), since a receiver that reads a GSO train whole already
   acknowledges once a read.
-- **ACK frames name what came,** with ranges, the delay, and the ECN counts when there are any.
+- **ACK frames name what came,** with ranges, the delay, and the ECN counts when there are any. The delay
+  counts from when the largest packet came: a packet held until its keys came has the time it waited counted
+  (RFC 9000 13.2.5), so the peer takes it out of its sample.
+- **What an acknowledged ACK frame named is not named again** (RFC 9000 13.2.4): once the peer acknowledges a
+  packet of ours that carried an ACK frame, the ranges at or below that frame's Largest Acknowledged are
+  dropped, and a packet at or below it that comes later is taken for a duplicate.
 
 ## Round-trip time
 

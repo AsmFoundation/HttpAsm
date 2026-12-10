@@ -528,6 +528,16 @@ internal static unsafe partial class Native
     internal static partial long QuicSendRetry(QuicConfig* config, QuicHeaderView* received, QuicPath* path, ulong now,
         byte* output, nuint capacity);
 
+    /// <summary>(M4 step 12a) int64_t httpasm_quic_send_refusal(config, received, out, capacity): a server's stateless
+    /// refusal of a new connection - an Initial with CONNECTION_CLOSE, CONNECTION_REFUSED (RFC 9000 5.2.2-5).</summary>
+    /// <param name="config">A server's initialized configuration.</param>
+    /// <param name="received">The client's first packet's header.</param>
+    /// <param name="output">Receives the refusal.</param>
+    /// <param name="capacity">The room.</param>
+    /// <returns>Its octets, or -1 (send nothing).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_send_refusal")]
+    internal static partial long QuicSendRefusal(QuicConfig* config, QuicHeaderView* received, byte* output, nuint capacity);
+
     /// <summary>int httpasm_quic_set_token(c, token, length).</summary>
     /// <param name="connection">A client's connection that has not sent yet.</param>
     /// <param name="token">A NEW_TOKEN's token.</param>
@@ -665,8 +675,9 @@ internal struct QuicPath
     public QuicAddress Remote;
 }
 
-/// <summary>httpasm_quic_config (httpasm.h, M4 step 4a-2; 4b's stream fields; 4c's IDs, MTU and steering), 416 octets:
-/// what a role's connections share, kept by pointer while they live.</summary>
+/// <summary>httpasm_quic_config (httpasm.h, M4 step 4a-2; 4b's stream fields; 4c's IDs, MTU and steering; 5d's Careful
+/// Resume, 7c's application context, M4 step 12a's NEW_TOKEN claims register), 472 octets: what a role's connections
+/// share, kept by pointer while they live.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct QuicConfig
 {
@@ -780,6 +791,11 @@ internal unsafe struct QuicConfig
 
     /// <summary>Zero (unread: the struct's 8-octet alignment).</summary>
     public uint Reserved0;
+
+    /// <summary>(M4 step 12a) A server's NEW_TOKEN claims register (optional): an httpasm_tls13_replay filter, its clock the
+    /// connections' now in milliseconds - each token that validates is claimed as of its making, so it validates once (RFC
+    /// 9000 8.1.4-5#3); null: no register.</summary>
+    public Replay* TokenClaims;
 }
 
 /// <summary>httpasm_quic_event (httpasm.h, M4 step 4a-2), 40 octets.</summary>

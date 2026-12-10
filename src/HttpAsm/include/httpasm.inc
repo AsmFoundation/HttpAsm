@@ -467,6 +467,7 @@ extern httpasm_quic_state           ; int (c): HTTPASM_QUIC_STATE_*
 extern httpasm_quic_scid            ; size_t (c, const uint8_t **cid): its octets
 extern httpasm_quic_session_save    ; int64_t (c, index, out, capacity): octets, -1
 extern httpasm_quic_send_retry      ; int64_t (config, received, path, now, out, capacity): octets, -1
+extern httpasm_quic_send_refusal    ; int64_t (config, received, out, capacity): octets, -1 (M4 step 12a)
 extern httpasm_quic_set_token       ; int (c, token, length): 0, -1
 extern httpasm_quic_stream_open     ; int64_t (c, unidirectional): the stream's ID, -1 (6b: from here on the
                                     ; whole connection API is declared - hq-interop writes its streams)

@@ -288,9 +288,12 @@ public sealed unsafe partial class QuicStreamEdgeTests
     /// <summary>
     /// Octets that come after their stream's RESET_STREAM are discarded (RFC 9000 3.2: "Reset Recvd"): the forged
     /// server's RESET_STREAM of stream 1 (error 9, final size 50) and, in the same packet, 30 of its octets - the reset is
-    /// told, the octets are not, and the connection stays open (they are within the final size).
+    /// told, the octets are not, and the connection stays open (they are within the final size). (M4 step 12a) Nor may
+    /// the client stop a stream its peer reset (RFC 9000 3.5-6: STOP_SENDING only for a stream not reset by the peer):
+    /// httpasm_quic_stream_stop refuses it, and nothing goes for it.
     /// </summary>
     [Fact]
+    [Requirement("RFC9000-3.5-6")]
     public void DiscardsDataThatComesAfterItsReset()
     {
         Platform.RequireLinuxX64();
@@ -303,6 +306,59 @@ public sealed unsafe partial class QuicStreamEdgeTests
         Assert.Equal((1UL, 9UL, 50UL), (reset.A, reset.B, reset.Length));
         Assert.DoesNotContain(told, e => e.Kind == QuicApi.EventStream);
         Assert.Equal(QuicApi.StateConnected, link.Client.State);
+        Assert.Equal(-1, link.Client.StopStream(1, 4));
+        Assert.DoesNotContain(Frames(link, Drain(link)), f => f.Type == 0x05);
+    }
+
+    /// <summary>
+    /// (M4 step 12a) Nothing goes on a sending part in a terminal state (RFC 9000 3.3-2#1): the client's stream 0 sent "ping"
+    /// with its FIN and the server acknowledged every octet ("Data Recvd"), its answer not written - so the stream keeps its
+    /// slot for its receiving part. A forged STOP_SENDING for it then draws no RESET_STREAM and no event; the caller's
+    /// reset and write are refused; and the packet the client sends next - a PING asked for, so one goes - carries no frame
+    /// of the stream.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-3.3-2#1")]
+    public void SendsNothingOnASendingPartThatEnded()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true);
+        using var client = new QuicSide(world, false);
+        using QuicLink link = Connected(server, client);
+        Assert.Equal(0, link.Client.OpenStream());
+        Assert.Equal(0, link.Client.Write(0, "ping"u8.ToArray(), fin: true));
+        link.Run();
+        Assert.Contains(link.Client.Events, e => e.Kind == QuicApi.EventAcked && e.A == 0 && (e.Flags & QuicApi.EfFin) != 0);
+        List<QuicSeen> told = Forge(link, [0x05, 0x00, 0x09]);            // STOP_SENDING: stream 0, error 9
+        Assert.DoesNotContain(told, e => e.A == 0 && e.Kind is QuicApi.EventStopSending or QuicApi.EventStreamReset);
+        Assert.Equal(-1, link.Client.ResetStream(0, 1));
+        Assert.Equal(-1, link.Client.Write(0, [1]));
+        Assert.Equal(0, link.Client.Ping());
+        List<QuicModel.Frame> frames = Frames(link, Drain(link));
+        Assert.Contains(frames, f => f.Type == 0x01);
+        Assert.DoesNotContain(frames, f => f.Type is 0x04 or 0x15 or (>= 0x08 and <= 0x0f) && f.V1 == 0);
+        Assert.Equal(QuicApi.StateConnected, link.Client.State);
+    }
+
+    /// <summary>
+    /// (M4 step 12a) CRYPTO data past the room after the handshake closes the connection with CRYPTO_BUFFER_EXCEEDED (RFC
+    /// 9000 7.5-4#2's MAY, taken - never 7.5-4#1's discard, so no CRYPTO frame is ever dropped while its packet is
+    /// acknowledged): a forged 1-RTT CRYPTO frame at an offset of 1 MiB, one octet, far past the tickets' room, closes the
+    /// client naming the CRYPTO frame.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-7.5-4#2")]
+    public void ClosesOnCryptoDataPastItsRoomOnceConnected()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true);
+        using var client = new QuicSide(world, false);
+        using QuicLink link = Connected(server, client);
+        List<QuicSeen> told = Forge(link, [0x06, 0x80, 0x10, 0x00, 0x00, 0x01, 0xaa]);   // CRYPTO: offset 2^20, 1 octet
+        QuicSeen closed = Assert.Single(told, e => e.Kind == QuicApi.EventClosed);
+        Assert.Equal((0x0dUL, 0x06UL), (closed.A, closed.B));
     }
 
     /// <summary>

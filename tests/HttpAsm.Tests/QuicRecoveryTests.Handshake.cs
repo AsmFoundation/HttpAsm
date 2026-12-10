@@ -97,9 +97,11 @@ public sealed unsafe partial class QuicRecoveryTests
     /// (6.2.2.1-3#2). That datagram reaches the server and lifts its limit (a Handshake packet validates the client's
     /// address), the server's PTO is armed again (A.6: judged from the limit the datagram came under), and the handshake
     /// completes.
+    /// (M4 step 12a) RFC 9000 8.1-6: a packet on the PTO, a Handshake packet once the client has Handshake keys.
     /// </summary>
     [Fact]
     [Requirement("RFC9002-6.2.2.1-1", "RFC9002-6.2.2.1-3#1", "RFC9002-6.2.2.1-3#2")]
+    [Requirement("RFC9000-8.1-6#1", "RFC9000-8.1-6#2")]
     public void BreaksTheDeadlockWithAHandshakeProbe()
     {
         Platform.RequireLinuxX64();
@@ -174,9 +176,12 @@ public sealed unsafe partial class QuicRecoveryTests
     /// period the acknowledgment's sample gives. At expiry it sends an Initial packet, ack-eliciting (a PING), in a datagram
     /// of 1,200 octets at least - to earn the server more of its amplification allowance - so the padding it sends to do
     /// so never goes without a frame that elicits an acknowledgment (RFC 9000 13.2.7-1).
+    /// (M4 step 12a) RFC 9000 8.1-6: a packet on the PTO, an Initial in a datagram of 1,200 octets without Handshake
+    /// keys.
     /// </summary>
     [Fact]
     [Requirement("RFC9002-6.2.2.1-3#1", "RFC9002-6.2.2.1-3#3", "RFC9000-13.2.7-1")]
+    [Requirement("RFC9000-8.1-6#1", "RFC9000-8.1-6#2")]
     public void BreaksTheDeadlockWithAPaddedInitial()
     {
         Platform.RequireLinuxX64();
@@ -363,6 +368,99 @@ public sealed unsafe partial class QuicRecoveryTests
         Assert.Equal(302_500UL, QuicPaths.SmoothedRtt(c));
     }
 
+    /// <summary>
+    /// (M4 step 12a) The acknowledgment of a packet held for its keys counts the time it was held in its ACK Delay (RFC
+    /// 9000 13.2.5-2#2: a delay of keys not there yet is large and unlikely to repeat - the peer takes it out of its RTT
+    /// sample, as 5.3-8 has us take it out of ours): as above, a resuming client's 0-RTT data on a link of 20 ms delays, the
+    /// server's flight - here with 0.5-RTT data, its answer on the stream, in its 1-RTT packet - and that packet reaching the
+    /// client 40 ms after the client's flight left, held 300 ms until the late Initial and Handshake packets complete the
+    /// handshake. The client's acknowledgment of the held packet, sent as the handshake completes, reports an ACK Delay of
+    /// exactly those 300 ms; counted from when it was taken instead, it reported 0.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-13.2.5-2#2")]
+    public void ReportsTheTimeAPacketWasHeldInItsAckDelay()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, maxEarlyData: 16384);
+        using var client = new QuicSide(world, false);
+        byte[] session;
+        ulong later;
+        using (var first = new QuicLink(client, server))
+        {
+            first.Run();
+            Assert.True(first.Client.State == QuicApi.StateConnected, first.Describe());
+            session = first.Client.SaveSession(0)!;
+            world.Tickets.Server.Now += 1000;
+            world.Tickets.Client.Now += 1000;
+            later = first.Now + 1_000_000;
+        }
+
+        using var link = new QuicLink(client, server, now: later, session: session, early: true) { Delay = 20_000 };
+        QuicEndpoint c = link.Client;
+        Assert.Equal(0, c.OpenStream());
+        Assert.Equal(0, c.Write(0, "request"u8.ToArray(), fin: true));
+        foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+        {
+            link.Cross(true, d, p);                                 // the ClientHello and the 0-RTT request
+        }
+
+        Assert.Equal(0, link.Server!.Write(0, "answer"u8.ToArray(), fin: true));    // 0.5-RTT: in the 1-RTT packet
+        link.Now += link.Delay;
+        List<(byte[] Octets, QuicPath Path)> ahead = [], behind = [];
+        foreach ((byte[] d, QuicPath p) in link.Server.SendAll(link.Now))
+        {
+            int at = ShortHeaderAt(d);
+            if (at > 0)
+            {
+                behind.Add((d[..at], p));
+            }
+
+            if (at < d.Length)
+            {
+                ahead.Add((d[at..], p));
+            }
+        }
+
+        Assert.NotEmpty(ahead);
+        ulong arrived = link.Now + link.Delay;
+        foreach ((byte[] d, QuicPath p) in ahead)
+        {
+            link.Cross(false, d, p);                                // at the client at 40 ms: held
+        }
+
+        Assert.NotEqual(QuicApi.StateConnected, c.State);
+        link.Now += 300_000;
+        foreach ((byte[] d, QuicPath p) in behind)
+        {
+            link.Cross(false, d, p);                                // at 340 ms: the handshake completes
+        }
+
+        Assert.Equal(QuicApi.StateConnected, c.State);
+        Assert.Equal("answer"u8.ToArray(), c.Delivered(0).Data);
+        ulong exponent = client.Config->Params.AckDelayExponent;
+        // The handshake's last flight goes at once; the 1-RTT acknowledgment at its deadline (within max_ack_delay of
+        // the packet's taking): its ACK Delay counts from the packet's arrival, the 300 ms held among it.
+        link.Capture();                                             // (the reader's keys: nothing crossed through it)
+        ulong when = link.Now + link.Delay;
+        QuicModel.Frame? ack = null;
+        for (int i = 0; i < 4 && ack is null; i++)
+        {
+            c.Expire(when);
+            ack = Opened(link, c.SendAll(when).Select(x => x.Datagram)).Where(p => p.Header.Type == 3).SelectMany(p => p.Frames)
+                .FirstOrDefault(f => f.Type is 0x02 or 0x03);
+            if (ack is null)
+            {
+                when = Math.Max(when + 1, c.Deadline());
+            }
+        }
+
+        Assert.NotNull(ack);
+        Assert.True(when - arrived >= 300_000, $"{when - arrived} us");
+        Assert.Equal((when - arrived) >> (int)exponent, ack!.V2);
+    }
+
     /// <summary>Where a datagram's first short-header packet starts: past its coalesced long-header packets, each walked by
     /// its Length (no key needed) - the datagram's length when every packet in it has a long header.</summary>
     /// <param name="d">The datagram.</param>
@@ -446,6 +544,7 @@ public sealed unsafe partial class QuicRecoveryTests
     /// server's, the client's Finished, the server's HANDSHAKE_DONE - sent again until acknowledged (13.3-3.16). In each case
     /// the handshake completes and is confirmed (the client's Handshake space forgotten: HANDSHAKE_DONE came), and a stream
     /// carries data both ways after.
+    /// (M4 step 12a) The server's Initial sent again is RFC 9000 17.2.2-7's MAY, taken.
     /// </summary>
     /// <param name="what">The flight lost.</param>
     [Theory]
@@ -454,6 +553,7 @@ public sealed unsafe partial class QuicRecoveryTests
     [InlineData("the client's Finished")]
     [InlineData("HANDSHAKE_DONE")]
     [Requirement("RFC9000-13.3-3.16")]
+    [Requirement("RFC9000-17.2.2-7")]
     public void RecoversEveryLostFlightOfTheHandshake(string what)
     {
         Platform.RequireLinuxX64();
@@ -507,6 +607,8 @@ public sealed unsafe partial class QuicRecoveryTests
     /// A whole connection over a lossy link (RFC 9002 6; RFC 9000 13.3): every datagram either way lost at a rate, by a seed -
     /// the handshake, then 64 KB each way on a stream of each side with the FIN - completes with every octet delivered in
     /// order and nothing more; at the end, both sides' counts agree with their records.
+    /// (M4 step 12a) The octets sent again are the octets first sent - read from the caller's buffers, which stay
+    /// unchanged until acknowledged - so every stream arrives equal to what was written (RFC 9000 2.2-4#1).
     /// </summary>
     /// <param name="seed">The loss pattern's seed.</param>
     /// <param name="percent">The loss rate, percent of datagrams.</param>
@@ -516,6 +618,7 @@ public sealed unsafe partial class QuicRecoveryTests
     [InlineData(3, 20)]
     [InlineData(4, 30)]
     [InlineData(5, 40)]
+    [Requirement("RFC9000-2.2-4#1")]
     public void CompletesOverALossyLink(int seed, int percent)
     {
         Platform.RequireLinuxX64();

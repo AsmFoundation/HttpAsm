@@ -398,12 +398,73 @@ public sealed unsafe class QuicStreamTests
     }
 
     /// <summary>
+    /// (M4 step 12a) A stream reset before its first octet went (RFC 9000 3.1-10's MAY, taken): the client opens stream 0
+    /// and resets it with error 5 at once - RESET_STREAM is the first frame that names it, its final size 0, and no STREAM
+    /// frame of it ever goes; the server's first and only event of the stream is its STREAM_RESET (error 5, final size 0).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-3.1-10")]
+    public void ResetsAStreamBeforeItsFirstOctet()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true);
+        using var client = new QuicSide(world, false);
+        using QuicLink link = Connected(server, client);
+        Assert.Equal(0, link.Client.OpenStream());
+        Assert.Equal(0, link.Client.ResetStream(0, 5));
+        link.Run();
+        QuicSeen told = Assert.Single(link.Server!.Events, e => e.A == 0 && e.Kind is QuicApi.EventStreamReset or QuicApi.EventStream);
+        Assert.Equal((QuicApi.EventStreamReset, 5UL, 0UL), (told.Kind, told.B, told.Length));
+        List<QuicModel.Frame> sent = Audit(link)[true];
+        QuicModel.Frame first = sent.First(f => f.Type is 0x04 or (>= 0x08 and <= 0x0f) && f.V1 == 0);
+        Assert.Equal((0x04UL, 5UL, 0UL), (first.Type, first.V2, first.V3));
+        Assert.DoesNotContain(sent, f => f.Type is >= 0x08 and <= 0x0f && f.V1 == 0);
+    }
+
+    /// <summary>
+    /// (M4 step 12a) Flow control holds for the direction still open once the other ended (RFC 9000 4.4-3): the client's
+    /// stream windows are 4,000 octets, its connection's 8,000; it writes "hello" with the FIN on stream 0, which the
+    /// server takes whole - the client's sending part ends once acknowledged - and the server answers 60,000 octets with the
+    /// FIN on the same stream. The client consumes as data comes: its MAX_STREAM_DATA frames for stream 0 keep coming after
+    /// its own direction ended, the server never sends past what they allow (the wire audit), and every octet arrives.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-4.4-3")]
+    public void KeepsFlowControlForTheDirectionStillOpen()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        QuicParams narrow = QuicSide.DefaultParams();
+        narrow.InitialMaxStreamDataBidiLocal = 4000;
+        narrow.InitialMaxData = 8000;
+        using var server = new QuicSide(world, true);
+        using var client = new QuicSide(world, false, parameters: narrow);
+        using QuicLink link = Connected(server, client);
+        Assert.Equal(0, link.Client.OpenStream());
+        Assert.Equal(0, link.Client.Write(0, "hello"u8.ToArray(), fin: true));
+        link.Run();
+        Assert.Contains(link.Client.Events, e => e.Kind == QuicApi.EventAcked && e.A == 0 && (e.Flags & QuicApi.EfFin) != 0);
+        byte[] answer = Pattern(60_000, 9);
+        Assert.Equal(0, link.Server!.Write(0, answer, fin: true));
+        link.Run(rounds: 400);
+        AssertDelivered(link.Client, 0, answer);
+        // (every MAX_STREAM_DATA of stream 0 follows the client's own direction's end: the client raises it only as it
+        // consumes the answer, which began after; the audit holds the server to each)
+        Dictionary<bool, List<QuicModel.Frame>> frames = Audit(link);
+        Assert.True(frames[true].Count(f => f.Type == 0x11 && f.V1 == 0) >= 10, link.Describe());
+    }
+
+    /// <summary>
     /// STOP_SENDING (RFC 9000 3.5, 19.5): the server stops the client's stream 0 with error 9 after its first data; the
     /// client hears STOP_SENDING (9) and its side is reset with that code (3.5-4#1, 3.5-5#1: RESET_STREAM 9 on the wire);
     /// the server, which asked, hears no STREAM_RESET - the stream ends quietly. The client's later write is refused.
+    /// (M4 step 12a) RFC 9000 3.5-5#2's MAY, taken: the RESET_STREAM that answers our STOP_SENDING is not told, its
+    /// error code ignored.
     /// </summary>
     [Fact]
     [Requirement("RFC9000-3.5-4#1", "RFC9000-3.5-5#1")]
+    [Requirement("RFC9000-3.5-5#2")]
     public void StopsAStreamAndTheSenderResetsIt()
     {
         Platform.RequireLinuxX64();
@@ -468,9 +529,11 @@ public sealed unsafe class QuicStreamTests
     /// (M4 step 12a) A packet of DATAGRAM frames alone is acknowledged as any ack-eliciting packet is, which RFC 9221 5.2
     /// asks receivers to support delaying: one such packet, on an idle connection, draws no ACK from the server at once -
     /// its send is empty - and one within the server's max_ack_delay (25 ms) of its arrival.
+    /// (M4 step 12a) An extension frame causes an ACK frame to be sent (RFC 9000 19.21-4#2).
     /// </summary>
     [Fact]
     [Requirement("RFC9221-5.2-1")]
+    [Requirement("RFC9000-19.21-4#2")]
     public void DelaysTheAcknowledgmentOfDatagramsAlone()
     {
         Platform.RequireLinuxX64();
@@ -534,9 +597,11 @@ public sealed unsafe class QuicStreamTests
     /// (M4 step 12a) DATAGRAM frames wait for the congestion window like data (RFC 9221 5.4): the client fills its window
     /// with a stream's data, none of it acknowledged, and queues a datagram - its next send holds it, and the datagram
     /// goes only once the server's acknowledgments open the window, arriving after all.
+    /// (M4 step 12a) An extension frame is congestion controlled (RFC 9000 19.21-4#1).
     /// </summary>
     [Fact]
     [Requirement("RFC9221-5.4-1#1")]
+    [Requirement("RFC9000-19.21-4#1")]
     public void HoldsDatagramsForTheCongestionWindow()
     {
         Platform.RequireLinuxX64();

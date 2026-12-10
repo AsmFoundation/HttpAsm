@@ -30,7 +30,10 @@ public sealed unsafe class QuicConnTests
     /// datagram with an Initial and a server's with an ack-eliciting one are 1,200 octets at least (RFC9000-14.1-1);
     /// before a client's Handshake packet validates its address, the server sends at most three times what it received
     /// (RFC9000-8.1-4#1); no Initial follows a client's first Handshake packet nor the server's processing of one
-    /// (RFC9001-4.9.1-2); no Handshake packet follows a side's confirmation (RFC9001-4.9.2-1).
+    /// (RFC9001-4.9.1-2); no Handshake packet follows a side's confirmation (RFC9001-4.9.2-1). (M4 step 12a) Every packet
+    /// holds a frame at least (RFC9000-12.4-3#1); a server's Initial carries no token (RFC9000-17.2.2-4.2.1#1); and on a
+    /// wire that starts with the client's first Initial, every long header the client sends before the server's first
+    /// datagram carries one Destination ID (RFC9000-7.2-3#2) - a wire captured later starts past that rule's reach.
     /// </summary>
     /// <param name="link">The link whose wire is judged.</param>
     /// <param name="greased">The QUIC bit may be 0 (both sides grease it).</param>
@@ -45,12 +48,18 @@ public sealed unsafe class QuicConnTests
         bool clientHandshakeSent = false, serverHandshakeTaken = false, serverConfirmed = false, clientConfirmed = false;
         List<Seen> seen = [];
         string wire = link.Describe();
+        // (M4 step 12a) 7.2-3#2's Destination ID: judged only on a wire that begins with the client's first Initial (a
+        // capture taken later may begin with the client's Handshake packets, rightly to the server's own ID by then).
+        byte[]? clientFirstDcid = null;
+        bool serverSpoke = link.Wire.Count == 0 || !link.Wire[0].FromClient
+            || QuicModel.ReadHeader(link.Wire[0].Datagram, (int)link.ServerSide.Config->CidLength)?.Type != 0;
         foreach ((bool fromClient, byte[] d) in link.Wire)
         {
             int cidLength = (int)(fromClient ? link.ServerSide.Config->CidLength : link.ClientSide.Config->CidLength);
             int ownLength = (int)(fromClient ? link.ClientSide.Config->CidLength : link.ServerSide.Config->CidLength);
             QuicModel.Header? first = QuicModel.ReadHeader(d, cidLength);
             Assert.True(first is not null, wire);
+            serverSpoke |= !fromClient;     // (a Retry or a Version Negotiation is the server's first packet too)
             if (first!.Type > 3)
             {
                 seen.Add(new Seen(fromClient, d, []));
@@ -64,6 +73,14 @@ public sealed unsafe class QuicConnTests
             {
                 Assert.True(p.Pn != ulong.MaxValue, $"a packet does not open\n{wire}");
                 Assert.True(p.Whole, $"a packet's frames do not read whole\n{wire}");
+                Assert.True(p.Frames.Any(), $"a packet without a frame\n{wire}");
+                Assert.True(fromClient || p.Header.Type != 0 || p.Header.Token is not { Length: > 0 }, $"a server's Initial with a token\n{wire}");
+                if (fromClient && !serverSpoke && p.Header.Type is 0 or 1 or 2)
+                {
+                    clientFirstDcid ??= p.Header.Dcid;
+                    Assert.True(p.Header.Dcid.AsSpan().SequenceEqual(clientFirstDcid), $"the client changed its Destination ID unanswered\n{wire}");
+                }
+
                 Assert.True(p.Header.Dcid.AsSpan().SequenceEqual(packets[0].Header.Dcid), $"two Destination IDs in a datagram\n{wire}");
                 Assert.True((p.First & (p.Header.Type == 3 ? 0x18 : 0x0C)) == 0, $"reserved bits set\n{wire}");
                 Assert.True(greased || (p.First & 0x40) != 0, $"the QUIC bit cleared\n{wire}");
@@ -200,7 +217,8 @@ public sealed unsafe class QuicConnTests
     }
 
     /// <summary>The structures 4a-2 adds have the sizes the C header gives them, and the bindings' copies match: 87
-    /// httpasm_quic_address, 88 httpasm_quic_path, 89 httpasm_quic_config (464 octets since 7c's application context, 448 with 5d's Careful Resume fields), 90
+    /// httpasm_quic_address, 88 httpasm_quic_path, 89 httpasm_quic_config (472 octets since M4 step 12a's NEW_TOKEN claims register, 464 with 7c's application
+    /// context, 448 with 5d's Careful Resume fields), 90
     /// httpasm_quic_event, 91 httpasm_quic_burst, 92 the opaque connection (HTTPASM_QUIC_CONNECTION_SIZE, which the core's
     /// build checks against its layout).</summary>
     [Fact]
@@ -211,7 +229,7 @@ public sealed unsafe class QuicConnTests
         Assert.Equal((uint)sizeof(QuicAddress), Native.StructSize(87));
         Assert.Equal(48u, Native.StructSize(88));
         Assert.Equal((uint)sizeof(QuicPath), Native.StructSize(88));
-        Assert.Equal(464u, Native.StructSize(89));
+        Assert.Equal(472u, Native.StructSize(89));
         Assert.Equal((uint)sizeof(QuicConfig), Native.StructSize(89));
         Assert.Equal(40u, Native.StructSize(90));
         Assert.Equal((uint)sizeof(QuicEvent), Native.StructSize(90));
@@ -227,11 +245,19 @@ public sealed unsafe class QuicConnTests
     /// the tickets; each side's Handshake keys are gone (its TLS no longer gives the secrets: RFC9001-4.9.2-1); and every
     /// datagram keeps the wire's rules - (M4 step 12a) among them RFC 9001 9.3-2's: the ClientHello's packets go in
     /// datagrams padded to 1,200 octets (RFC 9000 14.1).
+    /// (M4 step 12a) The client's first datagrams are 1,200 octets, the larger minimum of its two versions (RFC 9000
+    /// 6-2: the same for both); until the server's first packet every client packet carries one Destination ID
+    /// (7.2-3#2), and the server's carry the Source ID of the client's first Initial (7.2-8#2); each side's IDs are
+    /// what its transport parameters name, which the other checks (7.3-3#1); packet numbers grow by one at least and
+    /// never repeat (12.3-8, 12.3-10#1); every packet holds a frame (12.4-3#1); reserved bits are 0 (17.2-8.2.1#1); and
+    /// a server's Initial carries no token (17.2.2-4.2.1#1).
     /// </summary>
     [Fact]
     [Requirement("RFC9001-4.1.2-1", "RFC9001-4.9.1-2#1", "RFC9001-4.9.1-2#2", "RFC9001-4.9.1-2#3", "RFC9001-4.9.2-1", "RFC9001-9.3-2")]
     [Requirement("RFC9000-14.1-1#1", "RFC9000-14.1-1#2", "RFC9000-12.2-2", "RFC9000-12.2-4#2", "RFC9000-12.2-5#1")]
     [Requirement("RFC9000-8.1-4#1", "RFC9000-8.1-5", "RFC9001-4.1.4-3#1")]
+    [Requirement("RFC9000-6-2", "RFC9000-7.2-3#2", "RFC9000-7.2-8#2", "RFC9000-7.3-3#1", "RFC9000-12.3-8",
+        "RFC9000-12.3-10#1", "RFC9000-12.4-3#1", "RFC9000-17.2-8.2.1#1", "RFC9000-17.2.2-4.2.1#1")]
     public void CompletesAHandshake()
     {
         Platform.RequireLinuxX64();
@@ -595,6 +621,7 @@ public sealed unsafe class QuicConnTests
     /// builder drew them, all 0 (the QUIC bit too), all 1 - the client acts on it the same: it looks for a version of its
     /// own in the list (RFC 9368 2.1-3#1) and sends a new first flight in it (2.1-3#3), the negotiation of version 2 by
     /// RFC 9368's own mechanism, version_information checked (8-1#2).
+    /// (M4 step 12a) The unused bits ignored are RFC 9000 17.2.1-5#1's.
     /// </summary>
     /// <param name="first">The Version Negotiation's first octet as sent: 0 keeps the builder's.</param>
     [Theory]
@@ -602,6 +629,7 @@ public sealed unsafe class QuicConnTests
     [InlineData(0x80)]
     [InlineData(0xff)]
     [Requirement("RFC9368-4-9#1", "RFC8999-6-4", "RFC9368-2.1-3#1", "RFC9368-2.1-3#3", "RFC9368-8-1#2")]
+    [Requirement("RFC9000-17.2.1-5#1")]
     public void FollowsVersionNegotiation(int first)
     {
         Platform.RequireLinuxX64();
@@ -653,9 +681,12 @@ public sealed unsafe class QuicConnTests
     /// client sends its Initial again to the Retry's ID with the token - the same ClientHello, its packet numbers going
     /// on (17.2.5.3) - and the server, its address validated, completes the handshake; the client checks the server's
     /// retry_source_connection_id against the Retry's ID (RFC 9000 7.3).
+    /// (M4 step 12a) A Retry is the other packet a client's Destination ID follows (RFC 9000 7.2-8#1); the server's
+    /// parameters name its IDs (7.3-3#1); every packet after the Retry takes a new number (17.2.3-5#2).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-8.1.2-1", "RFC9000-17.2.5.1-2#3", "RFC9000-17.2.5.3-2#1", "RFC9000-17.2.5.3-4#1", "RFC9000-17.2.5.2-4")]
+    [Requirement("RFC9000-7.2-8#1", "RFC9000-7.3-3#1", "RFC9000-17.2.3-5#2")]
     public void TakesARetry()
     {
         Platform.RequireLinuxX64();
@@ -691,6 +722,76 @@ public sealed unsafe class QuicConnTests
     }
 
     /// <summary>
+    /// (M4 step 12a) 0-RTT data goes again after a Retry (RFC 9000 17.2.3-5#1; 17.2.5.3-3's MAY, taken: 0-RTT goes on to the
+    /// ID the Retry gave): a resuming client sends its ClientHello and 0-RTT data with it to a server that asks every client
+    /// for a Retry - and keeps no state, so the 0-RTT packets reach no connection. After the Retry the client sends its
+    /// Initial again with the token and, in 0-RTT packets to the Retry's ID numbered on past the first ones (17.2.3-5#2), its
+    /// data again from the stream's start; the server takes the 0-RTT (RESUMED, EARLY) and the data arrives whole - and a
+    /// stream after it carries its octets whole too, every one acknowledged.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-17.2.3-5#1", "RFC9000-17.2.5.3-3")]
+    public void SendsItsZeroRttDataAgainAfterARetry()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, maxEarlyData: 16384);
+        // (a client of flight 16: its frame records' ring holds 32, so one the Retry left behind would fill it within the
+        // stream after - every record of the forgotten packets must go with them)
+        using var client = new QuicSide(world, false, configure: c => c->Flight = 16);
+        byte[] session;
+        ulong later;
+        using (var first = new QuicLink(client, server))
+        {
+            first.Run();
+            Assert.True(first.Client.State == QuicApi.StateConnected, first.Describe());
+            session = first.Client.SaveSession(0)!;
+            world.Tickets.Server.Now += 1000;
+            world.Tickets.Client.Now += 1000;
+            later = first.Now + 1_000_000;
+        }
+
+        using var link = new QuicLink(client, server, now: later, session: session, early: true);
+        link.Gate = d => RetryGate(link, d);
+        Assert.Equal(0, link.Client.OpenStream());
+        byte[] data = "sent before the Retry, and again after it"u8.ToArray();
+        Assert.Equal(0, link.Client.Write(0, data, fin: true));
+        link.Run();
+        Assert.True(link.Server is not null && link.Client.State == QuicApi.StateConnected
+            && link.Server.State == QuicApi.StateConnected, link.Describe());
+        Assert.Equal(QuicApi.EfResumed | QuicApi.EfEarly, Assert.Single(link.Server.Events, e => e.Kind == QuicApi.EventConnected).Flags);
+        Assert.Equal(data, link.Server.Delivered(0).Data);
+        List<Seen> wire = Judge(link, validated: true);
+        int retry = wire.FindIndex(d => !d.FromClient && QuicModel.ReadHeader(d.Datagram, 8)!.Type == 4);
+        Assert.True(retry > 0, link.Describe());
+        QuicModel.Header r = QuicModel.ReadHeader(wire[retry].Datagram, 8)!;
+        static bool Carries(QuicWire.Packet p) => p.Header.Type == 1 && p.Frames.Any(f => f.Type is >= 0x08 and <= 0x0f && f.V1 == 0);
+        List<QuicWire.Packet> before = [.. wire.Take(retry).Where(d => d.FromClient).SelectMany(d => d.Packets).Where(Carries)];
+        List<QuicWire.Packet> again = [.. wire.Skip(retry + 1).Where(d => d.FromClient).SelectMany(d => d.Packets).Where(Carries)];
+        Assert.NotEmpty(before);
+        Assert.NotEmpty(again);
+        Assert.All(again, p => Assert.Equal(r.Scid, p.Header.Dcid));
+        Assert.True(again.Min(p => p.Pn) > before.Max(p => p.Pn));
+        Assert.Contains(again.SelectMany(p => p.Frames), f => f.Type is >= 0x08 and <= 0x0f && f.V1 == 0 && f.V2 == 0);
+
+        // What came before the Retry left nothing behind: a stream after it carries 30,000 octets, every one acknowledged
+        // (the frame records the forgotten 0-RTT packets held went with them: the ring of 32 is used many times over), and
+        // recovery's counts agree with the records.
+        long next = link.Client.OpenStream();
+        Assert.True(next > 0, $"stream {next}");
+        byte[] more = new byte[30_000];
+        new Random(30).NextBytes(more);
+        Assert.Equal(0, link.Client.Write((ulong)next, more, fin: true));
+        link.Run(rounds: 200);
+        Assert.Equal(more, link.Server.Delivered((ulong)next).Data);
+        QuicSeen acked = link.Client.Events.Last(e => e.Kind == QuicApi.EventAcked && e.A == (ulong)next);
+        Assert.Equal((30_000UL, true), (acked.B, (acked.Flags & QuicApi.EfFin) != 0));
+        QuicLoss.AssertCounts(link.Client);
+        Assert.Equal(0u, QuicLoss.ElicitingCount(link.Client, QuicLoss.Application));  // every packet acknowledged -
+        Assert.Equal(0u, QuicLoss.FrameRecords(link.Client));                          // so no frame record held
+    }
+
+    /// <summary>
     /// (M4 step 12a) A Retry, then a compatible switch (RFC 9369 4.1): the server prefers version 2, the client starts in
     /// version 1 offering 2 too. The Retry comes in version 1, the client's Initial goes again in version 1 with its token,
     /// and the server switches to version 2 - and still names the Retry and the original IDs in its transport parameters
@@ -722,9 +823,11 @@ public sealed unsafe class QuicConnTests
     /// (httpasm_quic_set_token), rides in its Initials and validates its address at once: the server's first flight,
     /// larger than three times the client's first datagrams (a long chain), goes out whole without waiting for the
     /// client.
+    /// (M4 step 12a) RFC 9000 8.1.3-1's MAY, taken.
     /// </summary>
     [Fact]
     [Requirement("RFC9000-8.1.3-2#1", "RFC9000-8.1.3-6#1", "RFC9000-8.1.3-10#1", "RFC9000-8.1.3-10#3")]
+    [Requirement("RFC9000-8.1.3-1")]
     public void ValidatesTheAddressWithATokenFromAnEarlierConnection()
     {
         Platform.RequireLinuxX64();
@@ -768,9 +871,11 @@ public sealed unsafe class QuicConnTests
     /// datagrams (a long chain) sends exactly that much until the client's next datagrams arrive - the client's padded
     /// acknowledgments raising the limit - and the handshake completes; <see cref="Judge"/> checks the limit at every
     /// datagram.
+    /// (M4 step 12a) RFC 9000 8-2's limit, at every datagram.
     /// </summary>
     [Fact]
     [Requirement("RFC9000-8.1-4#1", "RFC9000-8.1-4#2", "RFC9000-14.1-5")]
+    [Requirement("RFC9000-8-2")]
     public void KeepsTheAmplificationLimit()
     {
         Platform.RequireLinuxX64();
@@ -803,9 +908,11 @@ public sealed unsafe class QuicConnTests
     /// the ServerHello completes - the handshake ends without any retransmission. (M4 step 12a) While they wait, the
     /// packets that can be opened are taken as they come (4.1.4-3#2): the ServerHello's Initial behind them, which
     /// brings their key.
+    /// (M4 step 12a) Holding them is RFC 9000 5.2.1-2#2's MAY and 12.2-5#2's buffering, taken.
     /// </summary>
     [Fact]
     [Requirement("RFC9001-4.1.4-3#1", "RFC9000-12.2-5#3", "RFC9001-4.1.4-3#2")]
+    [Requirement("RFC9000-5.2.1-2#2", "RFC9000-12.2-5#2")]
     public void HoldsPacketsUntilTheirKeysCome()
     {
         Platform.RequireLinuxX64();

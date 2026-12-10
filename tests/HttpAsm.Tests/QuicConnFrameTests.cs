@@ -468,9 +468,12 @@ public sealed unsafe class QuicConnFrameTests
     /// (not ours: the whole datagram), one cut inside its second packet's header (the walk stops: the first is taken), a
     /// server's long header from another Source ID once its first Initial set it (7.2-7), and a long header in another
     /// version than the connection's (5.2.1).
+    /// (M4 step 12a) The first packet decides for the whole datagram (RFC 9000 12.2-4#1's MAY, taken); a client
+    /// discards a packet in another version than the one it took (5.2.1-3).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-7.2-7")]
+    [Requirement("RFC9000-5.2.1-3", "RFC9000-12.2-4#1")]
     public void DropsPacketsNotItsOwn()
     {
         Platform.RequireLinuxX64();

@@ -828,10 +828,14 @@ public sealed class QuicServerTests
     /// <returns>True for a Retry.</returns>
     private static bool IsRetry(byte[] datagram) => (datagram[0] & 0xF0) == 0xF0;
 
-    /// <summary>options.quic_connections caps a worker's connections: past it a client's first datagram is dropped (the
-    /// client hears nothing and tries again), and it connects once a connection has gone.</summary>
+    /// <summary>options.quic_connections caps a worker's connections: past it a client's first Initial is refused at once -
+    /// (M4 step 12a) an Initial of the server's with CONNECTION_CLOSE, CONNECTION_REFUSED (RFC 9000 5.2.2-5), where it was
+    /// dropped before and the client sent it again into silence - so the client ends with the server's error; once a
+    /// connection has gone, a new client connects and is served (the gone one's slot frees when its closing period has run:
+    /// a client that comes before is refused in turn, and the next tries).</summary>
     [Fact]
-    public void DropsFirstDatagramsPastTheConnectionCap()
+    [Requirement("RFC9000-5.2.2-5")]
+    public void RefusesFirstDatagramsPastTheConnectionCap()
     {
         Platform.RequireLinuxX64();
         using var quic = new QuicServerConfig();
@@ -840,15 +844,43 @@ public sealed class QuicServerTests
         using var held = new QuicUdpClient(world, server.Port);
         Assert.True(held.Connect());
         using var refused = new QuicUdpClient(world, server.Port);
-        Assert.Throws<TimeoutException>(() => refused.Pump(() => refused.Received.Count > 0, timeoutMs: 700));
+        refused.Pump(() => refused.Closed is not null, timeoutMs: 5000, what: "the refusal");
+        Assert.Equal((0x02UL, QuicApi.EfPeer), (refused.Closed!.A, refused.Closed.Flags & QuicApi.EfPeer));
         held.Close();
-        Assert.True(refused.Connect(timeoutMs: 10000));
-        Assert.Equal("ok", Encoding.ASCII.GetString(refused.Get("/").Body));
+        List<QuicUdpClient> clients = [];
+        try
+        {
+            QuicUdpClient? later = null;
+            for (int i = 0; i < 40 && later is null; i++)
+            {
+                var next = new QuicUdpClient(world, server.Port);
+                clients.Add(next);
+                if (next.Connect(timeoutMs: 2000))
+                {
+                    later = next;
+                }
+                else
+                {
+                    Assert.Equal(0x02UL, next.Closed!.A);           // refused while the slot is still held
+                    held.TakeFor(100);
+                }
+            }
+
+            Assert.NotNull(later);
+            Assert.Equal("ok", Encoding.ASCII.GetString(later!.Get("/").Body));
+        }
+        finally
+        {
+            clients.ForEach(c => c.Dispose());
+        }
     }
 
     /// <summary>A long header of a version the server does not accept, in a datagram of 1,200 octets, gets a Version
-    /// Negotiation: version 0, the IDs swapped, the server's versions listed; a shorter one gets nothing (RFC 9000 6.1).</summary>
+    /// Negotiation: version 0, the IDs swapped, the server's versions listed; a shorter one gets nothing (RFC 9000 6.1).
+    /// (M4 step 12a) RFC 9000 5.2.2-2: answered when the datagram is long enough.
+    /// </summary>
     [Fact]
+    [Requirement("RFC9000-5.2.2-2")]
     public void NegotiatesAnUnknownVersion()
     {
         Platform.RequireLinuxX64();
@@ -930,12 +962,15 @@ public sealed class QuicServerTests
 
     /// <summary>Stateless replies come from a bucket (QD_REPLY_BURST, refilled at QD_REPLY_RATE a second): a flood of
     /// datagrams that each would get a Version Negotiation gets no more than the bucket and its refill allow, so a
-    /// spoofed flood makes the server no amplifier.</summary>
+    /// spoofed flood makes the server no amplifier.
+    /// (M4 step 12a) The bucket is RFC 9000 5.2.2-1#2's and 6.1-3's limit on the Version Negotiation packets sent.
+    /// </summary>
     /// <remarks>(M4 step 9d's suite) A flood proves the bucket only once it outran it: more datagrams than the burst and
     /// its refill over the flood's own time can answer. Each flood here goes on until that holds by a margin of 100
     /// (<see cref="Outran"/>), 150 datagrams at least: a fixed 150 took 100 ms on a loaded machine, in which time the
     /// bucket earned enough to answer every one of them, and the test failed with the server right.</remarks>
     [Fact]
+    [Requirement("RFC9000-5.2.2-1#2", "RFC9000-6.1-3")]
     public void LimitsStatelessRepliesToTheBucket()
     {
         Platform.RequireLinuxX64();
@@ -996,14 +1031,76 @@ public sealed class QuicServerTests
     private static bool Outran(int sent, Stopwatch clock) =>
         sent >= 20_000 || (sent >= 150 && sent > 64 + clock.ElapsedMilliseconds + 100);
 
+    /// <summary>
+    /// (M4 step 12a) Refusals come from the same bucket as every stateless reply (QD_REPLY_BURST, refilled at QD_REPLY_RATE
+    /// a second): past the connection cap - one connection held, the cap one - a flood of client first Initials, each of
+    /// which would be refused with CONNECTION_REFUSED (RFC 9000 5.2.2-5), gets no more refusals than the bucket and its
+    /// refill over the flood's time allow, so a spoofed flood at a full server makes it no amplifier either. Each refusal
+    /// is an Initial of the server's in version 1 (a long header, type Initial). The flood's Initials need no keys: the
+    /// cap refuses a first Initial before anything is opened, and the refusal's keys come from its Destination ID alone.
+    /// </summary>
+    /// <remarks>The flood goes on until it outran the bucket (<see cref="Outran"/>), as
+    /// <see cref="LimitsStatelessRepliesToTheBucket"/>'s do.</remarks>
+    [Fact]
+    [Requirement("RFC9000-5.2.2-5")]
+    public void LimitsRefusalsToTheBucket()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig();
+        using var server = new TestServer(x => x.Respond(200, "ok"), workers: 1, edit: quic.Options(connections: 1));
+        using var world = HqWorld();
+        using var held = new QuicUdpClient(world, server.Port);
+        Assert.True(held.Connect());
+        using var raw = new RawUdp(server.Port);
+        var clock = Stopwatch.StartNew();
+        int sent = 0;
+        for (; !Outran(sent, clock); sent++)
+        {
+            raw.Send(FirstInitial([0xF1, (byte)sent, (byte)(sent >> 8), 4, 5, 6, 7, 8]));
+        }
+
+        long sending = clock.ElapsedMilliseconds;
+        List<byte[]> refusals = raw.Receive(500);
+        Assert.InRange(refusals.Count, 1, 64 + (int)sending + 50);
+        Assert.True(refusals.Count < sent, $"{refusals.Count} refusals of {sent} Initials in {sending} ms");
+        Assert.All(refusals, r => Assert.Equal((0xC0, QuicApi.V1), (r[0] & 0xF0, (uint)(r[1] << 24 | r[2] << 16 | r[3] << 8 | r[4]))));
+    }
+
+    /// <summary>A client's first Initial in version 1 as a refusal reads it - a long header of type Initial, this Destination
+    /// ID, an 8-octet Source ID, no token, a Length that ends the packet at the datagram's end - in a datagram of 1,200
+    /// octets, its payload zeros (never opened: past the cap the header alone is read).</summary>
+    /// <param name="dcid">The Destination Connection ID (8 octets at least: a client's first, RFC 9000 7.2-3#1).</param>
+    /// <returns>The datagram.</returns>
+    private static byte[] FirstInitial(byte[] dcid)
+    {
+        byte[] d = new byte[1200];
+        d[0] = 0xC3;
+        d[4] = 0x01;
+        d[5] = (byte)dcid.Length;
+        dcid.CopyTo(d, 6);
+        int at = 6 + dcid.Length;
+        d[at] = 8;
+        new byte[] { 0x5C, 1, 2, 3, 4, 5, 6, 7 }.CopyTo(d, at + 1);
+        at += 9;
+        d[at] = 0;                                                      // no token
+        int length = d.Length - (at + 3);
+        d[at + 1] = (byte)(0x40 | (length >> 8));                       // the Length, a 2-octet variable-length integer
+        d[at + 2] = (byte)length;
+        return d;
+    }
+
     /// <summary>A stop closes an idle QUIC connection at once: the client hears CONNECTION_CLOSE with NO_ERROR, and the stop
     /// returns without waiting out the grace - nor the connection's closing period, which a stopping server never waits
-    /// out (the client's max_ack_delay of 8 s makes that period about half a minute: 3 PTOs).</summary>
+    /// out (the client's max_ack_delay of 8 s makes that period about half a minute: 3 PTOs).
+    /// (M4 step 12a) A stopping server closes its sockets, so it ends the closing period early (RFC 9000 10.2-6#1's
+    /// MAY, taken).
+    /// </summary>
     /// <remarks>The connection is idle only once its answer is acknowledged (a stop lets an answer still unacknowledged
     /// finish), and the same max_ack_delay lets the client hold the acknowledgment of a lone ack-eliciting packet that
     /// long: so the client sends a PING first, whose packet carries the acknowledgment at once.</remarks>
     /// <returns>A task.</returns>
     [Fact]
+    [Requirement("RFC9000-10.2-6#1")]
     public async Task ClosesAnIdleConnectionWhenStopping()
     {
         Platform.RequireLinuxX64();
@@ -1028,8 +1125,9 @@ public sealed class QuicServerTests
     }
 
     /// <summary>A stop lets an exchange in progress finish: the deferred answer that comes during the grace is written, then
-    /// the connection is closed (NO_ERROR) and the stop returns. A client that comes during the grace hears nothing: a
-    /// stopping worker starts no connection.</summary>
+    /// the connection is closed (NO_ERROR) and the stop returns. A client that comes during the grace is refused: a
+    /// stopping worker starts no connection - (M4 step 12a) and says so, CONNECTION_REFUSED in an Initial (RFC 9000
+    /// 5.2.2-5), where the newcomer heard nothing before.</summary>
     /// <returns>A task.</returns>
     [Fact]
     public async Task LetsAnExchangeInProgressFinishWhenStopping()
@@ -1054,8 +1152,9 @@ public sealed class QuicServerTests
         Assert.False(stop.IsCompleted);
         using (var late = new QuicUdpClient(world, server.Port))
         {
-            // a stopping worker starts no connection: the newcomer's Initial is dropped, its socket still read
-            Assert.Throws<TimeoutException>(() => late.Pump(() => late.Received.Count > 0, timeoutMs: 400));
+            // a stopping worker starts no connection: the newcomer is refused at once
+            late.Pump(() => late.Closed is not null, timeoutMs: 2000, what: "the refusal");
+            Assert.Equal(0x02UL, late.Closed!.A);
         }
 
         Exchange held = await deferred.Task;
@@ -1659,8 +1758,12 @@ public sealed class QuicServerTests
     /// (an index past the group) - 60 random IDs land on both kinds, sent in UDP_SEGMENT trains so that most reach a worker
     /// their IDs do not name, which hands them to the one they do: a datagram handed over is answered there as that
     /// worker's own, never handed on again.
+    /// (M4 step 12a) The Handshake packets are ignored (RFC 9000 5.2.2-6#2) and nothing else of no kind answered goes
+    /// on (5.2.2-7); the version decides the Version Negotiation, never the ID's length (17.2.1-8); the resets answer
+    /// packets of connections the server no longer holds (9.3.2-3#2, 10.2-7#2's MAY, taken).
     /// </summary>
     [Fact]
+    [Requirement("RFC9000-5.2.2-6#2", "RFC9000-5.2.2-7", "RFC9000-17.2.1-8", "RFC9000-9.3.2-3#2", "RFC9000-10.2-7#2")]
     public void DropsOrAnswersDatagramsForNoConnection()
     {
         Platform.RequireLinuxX64();
@@ -1726,8 +1829,11 @@ public sealed class QuicServerTests
     /// <summary>A client whose first Initial is version 2, offering version 1 too, reaches a server that accepts version 1
     /// alone: the server answers with a Version Negotiation listing version 1 (RFC 9000 6.1) - one for each datagram of
     /// the client's first flight, which its ClientHello may fill two of -, and the client connects in version 1 and is
-    /// served.</summary>
+    /// served.
+    /// (M4 step 12a) One Version Negotiation a datagram, never more (RFC 9000 17.2.1-12).
+    /// </summary>
     [Fact]
+    [Requirement("RFC9000-17.2.1-12")]
     public unsafe void NegotiatesAVersion2ClientDownToVersion1()
     {
         Platform.RequireLinuxX64();
@@ -1801,8 +1907,11 @@ public sealed class QuicServerTests
 
     /// <summary>A client whose ALPN names no protocol the server offers is closed with TLS's no_application_protocol
     /// (CRYPTO_ERROR 0x178, RFC 9001 8.1): the TLS layer lets the handshake complete with no protocol agreed, and the
-    /// driver, finding none to run at CONNECTED, closes it at once; the server serves the next client.</summary>
+    /// driver, finding none to run at CONNECTED, closes it at once; the server serves the next client.
+    /// (M4 step 12a) RFC 9000 7-8: a protocol is negotiated explicitly, or the connection ends.
+    /// </summary>
     [Fact]
+    [Requirement("RFC9000-7-8")]
     public void RefusesAClientWithNoCommonProtocol()
     {
         Platform.RequireLinuxX64();

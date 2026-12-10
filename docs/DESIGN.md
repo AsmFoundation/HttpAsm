@@ -9051,7 +9051,10 @@ and the approved architecture review of that day, section 1):
           - *RFC 9368 8-1#1* (version 1 without version_information): after a Version Negotiation the server's
             version_information must come (4-7#2) - but a new attempt in version 1 goes on as if the server named
             version 1 alone, for servers of RFC 9000 alone; ours closed every such attempt with
-            VERSION_NEGOTIATION_ERROR. `QuicConnPeerTests.JudgesTheServersVersionInformation`'s new case connects.
+            VERSION_NEGOTIATION_ERROR. `QuicConnPeerTests.JudgesTheServersVersionInformation`'s new case connects, and
+            so does the interop case of OpenSSL 3.5.9's QUIC server (which sends no version_information) after its
+            Version Negotiation - the case expected the refusal until part four, and CI's interop step failed on
+            parts two and three until it was changed.
           - *RFC 9001 4.9.3* (discarding 0-RTT keys): a server MUST discard its 0-RTT keys within a short time of the
             client's first 1-RTT packet (3#3), a client SHOULD once it installs 1-RTT keys (4.9.3-2); ours kept both
             for the connection's life, the server opening any 0-RTT packet that came. `ha_quic_early_discard` wipes
@@ -9086,6 +9089,71 @@ and the approved architecture review of that day, section 1):
           MAX_PUSH_ID), so the rows of pushes received, connection pools, other origins, Alt-Svc and TCP fallback are the
           full client's (M5) or options not taken. One test case added: a reset with an error code HTTP/3 does not
           define is taken as one with H3_NO_ERROR (RFC 9114 8-5) - the request's end alone, the connection going on.
+        - **The fourth part** (RFC 9000 accounted for: 943 rows proven, 442 deferred, 1 open - RFC 9001 9.5-2, kept for
+          its measured decision). RFC 9000's 239 open rows: 131 deferred with their reasons (the options not taken, what
+          is met by construction, the caller's, and what addresses specification authors or IANA), about 80 named on
+          the tests that already showed them, nine shown by tests or test cases written for them - a reset before a
+          stream's first octet (3.1-10), nothing sent from a terminal state (3.3-2#1), a STOP_SENDING answered with
+          RESET_STREAM and never the lost data (3.5-4#3), no STOP_SENDING after the peer's reset (3.5-6), flow control
+          kept for the direction still open (4.4-3), 0-RTT refused under any changed parameter (7.4.1-6#1, 7.4.1-10),
+          CRYPTO past the room closing a connected client (7.5-4#2), a Retry token from another port (8.1.4-3), one
+          Retry an attempt (17.2.5.2-1#1), and three wire rules every exchange the connection tests judge now holds
+          to (7.2-3#2, 12.4-3#1, 17.2.2-4.2.1#1) - and eleven departures, fixed, each with a test that fails without
+          it:
+          - *4.1-10#2* (a sender blocked by flow control says so periodically, to keep the connection from its idle
+            timeout): ours said it once per limit, so a peer that gave no credit let the connection idle out. Now a
+            told BLOCKED frame (QF_BLOCKED_TOLD) arms a timer half the idle timeout after the timer's start while
+            nothing ack-eliciting is in flight (`ha_quic_blocked_at`, in `httpasm_quic_deadline` and `_expire`; none
+            with no idle timeout); it clears the flag and owes the frames again wherever the sender still waits at a
+            limit (`ha_quic_blocked_again`, a walk of the slots only then) - each frame's writer sets the flag again as
+            it tells it. `QuicIdleTests.KeepsABlockedConnectionWithItsBlockedFrames`: a minute past six idle timeouts,
+            open.
+          - *5.2.2-5* (a server refusing a new connection SHOULD say CONNECTION_REFUSED in an Initial): the driver
+            dropped a first Initial past its cap, while stopping or with no memory, and the client sent it again into
+            silence. `httpasm_quic_send_refusal` (a stateless Initial, 31 to 71 octets, under the client's Initial keys)
+            now answers it from the stateless reply bucket.
+          - *7.2-8#3* (later Initials from another Source ID discarded): the client held to it, the server did not;
+            now the server drops a client Initial whose Source ID is not its first Initial's.
+          - *8.1.4-5#3* (NEW_TOKEN tokens not accepted more than once): a token validated within its life however
+            often it came. `config.token_claims`, an optional replay filter of the caller's, now claims each token's
+            tag as of its making - a second use leaves its client unvalidated (`httpasm_quic_config` grows to 472
+            octets).
+          - *9.6.3-1* (a client that moves before it reached the preferred address validates both from the new
+            address): our preferred validation went on from the address left, and its answer moved the client back
+            there. `qp_preferred_follows` now makes that path again from where the client moved; answered, the client
+            moves to the preferred address from there (9.6.3-2#1), unanswered it stays (9.6.3-2#2). A draw that fails
+            gives the preferred address up and retires its ID, which the first challenges carried from the address
+            left (9.5-3: no later path may carry it) - the mutation round found the first form untaking it instead,
+            free for another path to take.
+          - *12.3-10#2* (2^62 - 1 never sent; the connection closes silently): no check existed. A packet number space
+            that reaches it now drains the connection, nothing sent, its CLOSED owed with INTERNAL_ERROR
+            (`ha_quic_numbers_spent`) - or, closing already, only drains, its own error and closing period kept.
+          - *13.2.3-3* (an acknowledged ACK frame's ranges no longer tracked): ranges stayed until the 32-range room
+            pushed them out. Each packet's record now keeps its ACK frame's Largest Acknowledged (`.ack_named`, in the
+            record's reserved octets), and its acknowledgment trims the space's ranges at or below it and raises the
+            floor (`ha_quic_ack_trim`; 13.2.4's way).
+          - *13.2.5-2#2* (ACK Delay counts a packet's wait for its keys): the delay ran from the packet's taking; it
+            runs from its arrival now (`.rx_held`, part two's, taken off), the counterpart of 5.3-8's fix.
+          - *17.2.3-5#1* (0-RTT data sent again after a Retry): the 0-RTT packets that went before a Retry reached no
+            connection, and their data waited for loss recovery - in 1-RTT, after the handshake. A Retry now declares
+            them lost without a congestion signal (`ha_quic_loss_requeue`), so the data goes again in 0-RTT packets to
+            the Retry's ID (17.2.5.3-3), numbered on.
+          - *17.4-5#3* (a disabled spin bit at random): ours was 0. Each short header's Spin bit is now one bit of the
+            connection's xorshift state, a step a packet.
+          - *21.5.6-2#2* (no migration to a loopback address offered from elsewhere): a loopback preferred address -
+            127.0.0.0/8, ::1, ::ffff:127.0.0.0/104 - is never followed now (`qp_loopback`).
+
+          The fixes of all four parts went through one mutation round (99 mutants, the classes holding each fix's tests
+          as judges): 89 caught - after tests the survivors asked for: the keep-alive waits for nothing in flight and
+          stops when nothing waits; an acknowledgment's largest named is the max, a later packet with no ACK frame
+          naming 0; a closing period's end set; a token's age in the register's milliseconds; a frame record of the
+          packets a Retry forgot never held; the preferred address's slot given back - 9 equivalent or out of a
+          test's reach, each said so in the source (a check its writer repeats, a guard against no idle timeout, a
+          malloc failure, Initials alone judged, any 16 octets of a sealed token, a validated preferred path never
+          challenged again, a draining connection's debts, the 1-RTT read key made beside the write key), and one
+          showed a check another routine makes (the refusal's 20-octet ID: the Initial secrets refuse it), removed.
+          The coverage preview removed three guards no state reaches (the numbers' end in draining, the keep-alive's
+          state and its told-at-this-limit test).
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built

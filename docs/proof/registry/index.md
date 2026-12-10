@@ -2,7 +2,7 @@
 
 Each document HttpAsm implements is pinned by its SHA-256, and every MUST, SHOULD and MAY in its text, with each grammar block, is a row of the requirement registry. A row is proven by a test that names it, deferred by a rule that gives its reason, or open. These pages are written by `specs/pages.cs` from the registry, the tests' names and the deferral rules, and change only when those do.
 
-**In all:** 92 documents, 5,481 rows: 2,973 proven, 1,849 deferred, 659 open. 10 documents give no rows: test data proves them.
+**In all:** 92 documents, 5,481 rows: 3,081 proven, 1,849 deferred, 551 open. 10 documents give no rows: test data proves them.
 
 ## Milestone 1: HTTP/1.1 and HTTP/2
 
@@ -98,7 +98,7 @@ Each document HttpAsm implements is pinned by its SHA-256, and every MUST, SHOUL
 
 | Document | Title | Rows | Proven | Deferred | Open |
 |---|---|---:|---:|---:|---:|
-| [RFC 9000](rfc9000.md) | QUIC: A UDP-Based Multiplexed and Secure Transport | 545 | 306 | 0 | 239 |
+| [RFC 9000](rfc9000.md) | QUIC: A UDP-Based Multiplexed and Secure Transport | 545 | 414 | 0 | 131 |
 | [RFC 9001](rfc9001.md) | Using TLS to Secure QUIC | 127 | 99 | 0 | 28 |
 | [RFC 9002](rfc9002.md) | QUIC Loss Detection and Congestion Control | 85 | 65 | 0 | 20 |
 | [RFC 9114](rfc9114.md) | HTTP/3 | 260 | 146 | 0 | 114 |
@@ -117,7 +117,7 @@ Each document HttpAsm implements is pinned by its SHA-256, and every MUST, SHOUL
 | [RFC 5756](rfc5756.md) | Updates for RSAES-OAEP and RSASSA-PSS Algorithm Parameters | 17 | 1 | 0 | 16 |
 | [RFC 8813](rfc8813.md) | Clarifications for Elliptic Curve Cryptography Subject Public Key Information | 2 | 0 | 0 | 2 |
 | [RFC 9295](rfc9295.md) | Clarifications for Ed25519, Ed448, X25519, and X448 Algorithm Identifiers | 10 | 0 | 0 | 10 |
-| **All** | | **1,386** | **835** | **0** | **551** |
+| **All** | | **1,386** | **943** | **0** | **443** |
 
 ## Not taken by a milestone yet
 

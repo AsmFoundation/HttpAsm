@@ -2125,6 +2125,9 @@ struc httpasm_quic_config
     .context_length:    resd 1      ; in (7c): its octets (0: none; HTTPASM_QUIC_CONTEXT_MAX at most,
                                     ; and with the parameters' encoding within the context's room)
     .reserved0:         resd 1      ; zero (unread: the struct's 8-octet alignment)
+    .token_claims:      resq 1      ; in (M4 step 12a, a server's, optional): an httpasm_tls13_replay
+                                    ; filter where each NEW_TOKEN token that validates is claimed, so
+                                    ; it validates once (RFC 9000 8.1.4-5#3; 0: no register)
 endstruc
 
 ; An event httpasm_quic_receive (and _expire) reports (40 octets).

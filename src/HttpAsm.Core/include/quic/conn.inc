@@ -66,6 +66,11 @@ QF_VERSION_SET      equ 0x02000000  ; (M4 step 9d) a client: the version is sett
                                     ; may switch it, however many packets came first: an acknowledgment alone
                                     ; (a server's of the first datagram of a two-datagram first flight, sent
                                     ; before the rest came and so before it could choose) settles nothing
+QF_BLOCKED_TOLD     equ 0x04000000  ; (M4 step 12a) a DATA_BLOCKED or STREAM_DATA_BLOCKED went: while nothing
+                                    ; ack-eliciting is in flight, half the idle timeout on the sender says so
+                                    ; again where it still waits (RFC 9000 4.1-10#2: quic_conn.asm's
+                                    ; ha_quic_blocked_at, quic_flow.asm's ha_quic_blocked_again, which clears
+                                    ; it once nothing waits at a limit it told)
 
 ; Packet number spaces (.spaces[]): Initial, Handshake, Application (0-RTT and 1-RTT share it).
 QS_INITIAL          equ 0
@@ -87,7 +92,8 @@ struc ha_quic_space
     .largest_acked:     resq 1      ; the largest of ours the peer acknowledged; -1 none
     .largest_sent:      resq 1      ; the largest we sent; -1 none
     .largest_received:  resq 1      ; the largest we opened; -1 none
-    .received_time:     resq 1      ; when .largest_received came (us): ACK Delay's base
+    .received_time:     resq 1      ; when .largest_received came (us): ACK Delay's base - a held
+                                    ; packet's arrival, not its taking (M4 step 12a: RFC 9000 13.2.5-2#2)
     .ranges:            resq 1      ; the ranges received: [smallest, largest] pairs, the
                                     ; highest first, in the caller's memory
     .range_count:       resd 1
@@ -159,7 +165,11 @@ struc ha_quic_record
                                     ; then (bits 2-7: ha_quic_pth.epoch), so an acknowledgment that
                                     ; comes after the slot was taken for another path is told apart
     .pad:               resb 7
-    .reserved2:         resq 2      ; (step 5's: kept zero)
+    .ack_named:         resq 1      ; (M4 step 12a) its ACK frame's Largest Acknowledged + 1 (0: none): once
+                                    ; the peer acknowledges the packet it holds that frame, and the space's
+                                    ; ranges at or below it need not be named again (RFC 9000 13.2.3-3,
+                                    ; 13.2.4: quic_ack.asm's ha_quic_ack_trim)
+    .reserved2:         resq 1      ; (step 5's: kept zero)
 endstruc
 
 ; ---- 4b: streams, flow control, datagrams (quic/quic_stream.asm, quic/quic_flow.asm) ----
@@ -361,6 +371,8 @@ HA_QUIC_TICKET_ROOM equ HTTPASM_TLS_TICKETS_MAX * (4 + 4 + 4 + 2 + 2 + HTTPASM_T
                                     ; header, lifetime, age_add, one-octet nonce, a ticket store's
                                     ; 1,024-octet identity, early_data - so no store's tickets overflow
                                     ; it (4,096 did: INTERNAL_ERROR after the handshake)
+HA_QUIC_PN_END      equ (1 << 62) - 1 ; (M4 step 12a) a packet number never sent: a space that reaches it
+                                    ; ends the connection silently (RFC 9000 12.3-10#2; quic_send.asm)
 HA_QUIC_HELD        equ 4           ; packets held for keys not there yet (RFC 9001 4.1.4: SHOULD
                                     ; buffer): a Handshake packet behind a ServerHello a large key
                                     ; share split across datagrams, 1-RTT before the handshake ends
@@ -586,7 +598,8 @@ struc ha_quic_conn
     .failed_frame:      resd 1      ; the frame type a receive failure came from (its close's)
     .held_count:        resd 1      ; packets held (HA_QUIC_HELD at most)
     .grease_state:      resq 1      ; xorshift64 state (seeded from the random source): the greased
-                                    ; QUIC bit's unpredictable value per packet (RFC9287-3.1-1)
+                                    ; QUIC bit's unpredictable value per packet (RFC9287-3.1-1) and (M4
+                                    ; step 12a) every short header's Spin bit (RFC 9000 17.4-5#3)
     .close_deadline:    resq 1      ; closing / draining ends (3 PTOs, 10.2)
     .alpn:              resq 1      ; the protocol TLS agreed (into TLS's memory)
     .alpn_length:       resq 1
@@ -858,7 +871,8 @@ struc ha_quic_conn
     .rx_held:           resd 1      ; the packet being taken: how long it waited in a held slot for its keys,
                                     ; microseconds (UINT32_MAX at most: 71 minutes); 0 for one taken as it came.
                                     ; Its RTT sample leaves that time out (RFC 9002 5.3-8: a local delay, not
-                                    ; the path's - quic_ack.asm); ha_quic_release sets it around each held
+                                    ; the path's - quic_ack.asm), while its acknowledgment's ACK Delay counts
+                                    ; it (13.2.5-2#2: ha_quic_received); ha_quic_release sets it around each held
                                     ; packet it takes and puts it back to 0 after
 endstruc
 

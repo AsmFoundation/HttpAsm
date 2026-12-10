@@ -77,6 +77,43 @@ public sealed unsafe partial class QuicRecoveryTests
     }
 
     /// <summary>
+    /// (M4 step 12a) A STOP_SENDING that finds data in flight is answered with RESET_STREAM, and the lost data never goes
+    /// again (RFC 9000 3.5-4#3): the client writes 3,000 octets on a stream, of which only the burst's first datagram crosses;
+    /// the server, which saw the stream's start, stops it with error 9. The client resets the stream at once (3.5-4#2's
+    /// deferral not taken) - error 9, its final size the 3,000 octets sent - and once its lost packets are declared lost,
+    /// none of their octets goes again: after the stop, no STREAM frame of the stream leaves the client, and its counts
+    /// agree with its records.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-3.5-4#3")]
+    public void AnswersAStopSendingWithAResetNotItsLostData()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world);
+        using (server)
+        using (client)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            long s = c.OpenStream();
+            Assert.Equal(0, c.Write((ulong)s, new byte[3000]));
+            List<(byte[] Datagram, QuicPath Path)> burst = [.. c.SendAll(link.Now)];
+            Assert.True(burst.Count >= 2, link.Describe());
+            link.Cross(true, burst[0].Datagram, burst[0].Path);        // the rest of the burst is lost
+            Assert.Equal(0, link.Server!.StopStream((ulong)s, 9));
+            int mark = link.Wire.Count;
+            QuicPaths.Drive(link);
+            List<QuicModel.Frame> resets = [.. QuicPaths.FramesOf(link, true, 0x04, mark).Select(f => f.Frame)];
+            Assert.Contains(resets, r => r.V1 == (ulong)s && r.V2 == 9 && r.V3 == 3000);
+            Assert.DoesNotContain(QuicPaths.Packets(link, mark), p => p.FromClient
+                && p.Packet.Frames.Any(f => f.Type is >= 0x08 and <= 0x0f && f.V1 == (ulong)s));
+            Assert.Equal(0u, QuicLoss.ElicitingCount(c, QuicLoss.Application));
+            QuicLoss.AssertCounts(c);
+        }
+    }
+
+    /// <summary>
     /// The newest credit goes again (RFC 9000 13.3: a lost MAX_STREAM_DATA or MAX_DATA is sent again with the value it
     /// should carry now, never the old one; 13.3-3.8: none once the stream's size is known): the client's stream window is
     /// 4,000 octets and its connection's 8,000, the server writes 40,000 on a stream, and the client consumes as data comes -
@@ -130,13 +167,16 @@ public sealed unsafe partial class QuicRecoveryTests
     /// take 3,000 octets, of which the client writes 5,000 (STREAM_DATA_BLOCKED at 3,000); a connection allowed 3,000 octets,
     /// the same write (DATA_BLOCKED at 3,000); one bidirectional stream allowed, a second asked for (STREAMS_BLOCKED at 1).
     /// The packet that first tells it is lost; the frame goes again at the same limit, the client still blocked - and stops
-    /// once it is acknowledged.
+    /// once it is acknowledged: nothing more in the ten seconds after. (M4 step 12a) Flow control's two frames are said again
+    /// only as RFC 9000 4.1-10#2 asks, half the idle timeout (30 seconds here) after the idle timer's start with nothing in
+    /// flight - at the same limit; STREAMS_BLOCKED, a stream count's and no flow control's, never.
     /// </summary>
     /// <param name="scope">"stream", "connection" or "streams".</param>
     [Theory]
     [InlineData("stream")]
     [InlineData("connection")]
     [InlineData("streams")]
+    [Requirement("RFC9000-4.1-10#2")]
     public void SendsABlockedFrameAgainWhileBlocked(string scope)
     {
         Platform.RequireLinuxX64();
@@ -182,11 +222,28 @@ public sealed unsafe partial class QuicRecoveryTests
         List<QuicModel.Frame> blocked = [.. QuicPaths.FramesOf(link, true, type, mark).Select(f => f.Frame)];
         Assert.True(blocked.Count >= 2, link.Describe());
         Assert.All(blocked, b => Assert.Equal(limit, type == 0x15 ? b.V2 : b.V1));
+        // (LoseFirst drives on to its horizon, the keep-alive's frames among what it sends: the cycle it stopped in ends
+        // first - every frame acknowledged - and the count starts after)
+        QuicPaths.Drive(link, horizon: 1_000_000);
         int settled = link.Wire.Count;
         link.Now += 10_000_000;
-        QuicPaths.Drive(link);
+        QuicPaths.Drive(link, horizon: 1_000_000);                 // (short of the half idle timeout's keep-alive)
         Assert.Empty(QuicPaths.FramesOf(link, true, type, settled));
         QuicLoss.AssertCounts(link.Client);
+        link.Now = QuicKeys.IdleFrom(link.Client) + 15_000_000;
+        QuicPaths.Drive(link, horizon: 1_000_000);
+        List<QuicModel.Frame> again = [.. QuicPaths.FramesOf(link, true, type, settled).Select(f => f.Frame)];
+        if (scope == "streams")
+        {
+            Assert.Empty(again);
+        }
+        else
+        {
+            Assert.NotEmpty(again);
+            Assert.All(again, b => Assert.Equal(limit, type == 0x15 ? b.V2 : b.V1));
+        }
+
+        Assert.Equal(QuicApi.StateConnected, link.Client.State);
     }
 
     /// <summary>

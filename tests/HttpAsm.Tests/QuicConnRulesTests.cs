@@ -91,6 +91,8 @@ public sealed unsafe class QuicConnRulesTests
     /// PROTOCOL_VIOLATION (12.4-18#2's choice); (M4 step 10e) a two-octet type cut short at the payload's end - 31
     /// octets of PADDING, then 0x40 alone - with FRAME_ENCODING_ERROR naming frame type 0 (RFC 9000 19.19: an unknown
     /// type's; it was the stack's contents before); and its next datagram carries that close in an Initial.
+    /// (M4 step 12a) An error found while processing an Initial's contents is a connection error (RFC 9000 5.2-6#2),
+    /// told to the peer (11-1) with the code its rule names (11-2#1), in a CONNECTION_CLOSE (11.1-1).
     /// </summary>
     /// <param name="frame">The frame's octets, in hex.</param>
     /// <param name="error">The error expected.</param>
@@ -104,6 +106,7 @@ public sealed unsafe class QuicConnRulesTests
     [InlineData("4000", ProtocolViolation, 0x00UL)]
     [InlineData("0000000000000000000000000000000000000000000000000000000000000040", FrameEncodingError, 0x00UL)]
     [Requirement("RFC9000-12.4-12", "RFC9000-12.4-16")]
+    [Requirement("RFC9000-5.2-6#2", "RFC9000-11-1", "RFC9000-11-2#1", "RFC9000-11.1-1")]
     public void ClosesOnAFrameAnInitialMayNotCarry(string frame, ulong error, ulong type)
     {
         Platform.RequireLinuxX64();
@@ -149,12 +152,14 @@ public sealed unsafe class QuicConnRulesTests
     /// The QUIC bit at 0 is taken only from a peer we told we accept it (RFC 9287 3: an endpoint that advertises
     /// grease_quic_bit MUST accept it; RFC 9000 17.2: otherwise the packet is discarded): a forged server Initial carrying a
     /// CONNECTION_CLOSE with the bit cleared drains a client that advertised it, and is dropped by one that did not.
+    /// (M4 step 12a) The drop is RFC 9000 17.2-3.4.1's discard.
     /// </summary>
     /// <param name="advertised">The client advertised grease_quic_bit.</param>
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
     [Requirement("RFC9287-3-2")]
+    [Requirement("RFC9000-17.2-3.4.1")]
     public void TakesAClearedQuicBitOnlyWhenItAdvertisedIt(bool advertised)
     {
         Platform.RequireLinuxX64();
@@ -220,6 +225,98 @@ public sealed unsafe class QuicConnRulesTests
             secret, bits: 0x40), link.Now);
         Assert.Equal(advertised ? "bit"u8.ToArray() : Array.Empty<byte>(), s.Delivered(0).Data);
         Assert.Equal(QuicApi.StateConnected, s.State);
+    }
+
+    /// <summary>
+    /// (M4 step 12a) The latency spin bit is not taken (RFC 9000 17.4-3#1), so it is disabled (17.4-3#2) as 17.4-5 lets it
+    /// be: each short header's Spin bit is drawn at random for each packet (17.4-5#3's RECOMMENDED value, one 17.4-5#1
+    /// permits), and whatever the peer's says is ignored (17.4-5#2) - over a connection that carries 100,000 octets each
+    /// way, each side's short headers, 64 at least, carry both values (one value alone by chance: 2^-63), and each side takes
+    /// every one of the other's: both streams arrive whole.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-17.4-3#2", "RFC9000-17.4-5#1", "RFC9000-17.4-5#2", "RFC9000-17.4-5#3")]
+    public void SetsTheSpinBitAtRandomAndIgnoresIt()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.Side(world, true);
+        using QuicSide client = QuicPaths.Side(world, false);
+        using QuicLink link = QuicPaths.Connected(client, server);
+        byte[] up = new byte[100_000], down = new byte[100_000];
+        new Random(17).NextBytes(up);
+        new Random(18).NextBytes(down);
+        long mine = link.Client.OpenStream(), theirs = link.Server!.OpenStream();
+        Assert.Equal(0, link.Client.Write((ulong)mine, up, fin: true));
+        Assert.Equal(0, link.Server.Write((ulong)theirs, down, fin: true));
+        QuicPaths.Drive(link);
+        Assert.Equal(up, link.Server.Delivered((ulong)mine).Data);
+        Assert.Equal(down, link.Client.Delivered((ulong)theirs).Data);
+        foreach (bool fromClient in new[] { true, false })
+        {
+            List<byte> spins = [.. QuicPaths.Packets(link).Where(p => p.FromClient == fromClient && p.Packet.Header.Type == 3)
+                .Select(p => (byte)(p.Packet.First & 0x20))];
+            Assert.True(spins.Count >= 64, $"{spins.Count} short headers");
+            Assert.Contains((byte)0, spins);
+            Assert.Contains((byte)0x20, spins);
+        }
+    }
+
+    /// <summary>
+    /// (M4 step 12a) 2^62 - 1 is never sent (RFC 9000 12.3-10#2): the client's Application space set white-box to its last
+    /// usable number, 2^62 - 2, a PING goes in it - one packet - and the next send, a PING owed again, sends nothing: the
+    /// connection drains (no CONNECTION_CLOSE, no other packet), its CLOSED - INTERNAL_ERROR, no frame type, no flag - due at
+    /// once and told by the next call, and three PTOs on it is closed. A connection the application closed meanwhile -
+    /// its CONNECTION_CLOSE the packet that finds the numbers spent - only drains: no packet, its closing period's end
+    /// kept, no CLOSED event (the application's own close gets none), its error not replaced.
+    /// </summary>
+    /// <param name="closing">Whether the application closes the connection before the send that finds them spent.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Requirement("RFC9000-12.3-10#2")]
+    public void EndsSilentlyAtItsLastPacketNumber(bool closing)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.Side(world, true);
+        using QuicSide client = QuicPaths.Side(world, false);
+        using QuicLink link = QuicPaths.Connected(client, server);
+        QuicEndpoint c = link.Client;
+        QuicPaths.SetNextPn(c, (1UL << 62) - 2);
+        Assert.Equal(0, c.Ping());
+        Assert.NotEmpty(c.SendAll(link.Now));
+        Assert.Equal((1UL << 62) - 1, QuicPaths.NextPn(c));
+        if (closing)
+        {
+            Assert.Equal(0, c.Close(0x10, application: true));
+            ulong end = c.Deadline();
+            Assert.True(end > link.Now && end != ulong.MaxValue, $"{end} at {link.Now}");
+            Assert.Empty(c.SendAll(link.Now));
+            Assert.Equal(QuicApi.StateDraining, c.State);
+            Assert.Equal(end, c.Deadline());
+            Assert.DoesNotContain(c.Expire(link.Now), e => e.Kind == QuicApi.EventClosed);
+            Assert.Empty(c.SendAll(link.Now));
+            link.Now = end;
+            Assert.DoesNotContain(c.Expire(link.Now), e => e.Kind == QuicApi.EventClosed);
+            Assert.Equal(QuicApi.StateClosed, c.State);
+            return;
+        }
+
+        Assert.Equal(0, c.Ping());
+        Assert.Empty(c.SendAll(link.Now));
+        Assert.Equal(QuicApi.StateDraining, c.State);
+        Assert.Equal(0UL, c.Deadline());
+        QuicSeen closed = Assert.Single(c.Expire(link.Now), e => e.Kind == QuicApi.EventClosed);
+        Assert.Equal((1UL, 0UL, 0u), (closed.A, closed.B, closed.Flags));
+        Assert.Empty(c.SendAll(link.Now));
+        ulong drained = c.Deadline();                                  // the draining period's end: three PTOs on
+        Assert.True(drained > link.Now && drained != ulong.MaxValue, $"{drained} at {link.Now}");
+        c.Expire(drained - 1);
+        Assert.Equal(QuicApi.StateDraining, c.State);
+        link.Now = drained;
+        c.Expire(link.Now);
+        Assert.Equal(QuicApi.StateClosed, c.State);
     }
 
     /// <summary>A server's Initial carries no token (RFC 9000 17.2.2: a client MUST discard one that does, or close):
@@ -308,9 +405,11 @@ public sealed unsafe class QuicConnRulesTests
     /// A server takes no Initial carried in a datagram under 1,200 octets (RFC 9000 14.1-4#1): a client's forged Initial
     /// with a CONNECTION_CLOSE, in a 600-octet datagram, leaves the accepted server as it was; padded to 1,200 octets the
     /// same packet drains it.
+    /// (M4 step 12a) The small datagram is discarded and the connection goes on (RFC 9000 14-8).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-14.1-4#1")]
+    [Requirement("RFC9000-14-8#1", "RFC9000-14-8#2")]
     public void ServerDiscardsInitialsInSmallDatagrams()
     {
         Platform.RequireLinuxX64();
@@ -330,6 +429,40 @@ public sealed unsafe class QuicConnRulesTests
         link.Server.Receive(Close(600), link.Now);
         Assert.Equal(QuicApi.StateHandshake, link.Server.State);
         link.Server.Receive(Close(1200), link.Now);
+        Assert.Equal(QuicApi.StateDraining, link.Server.State);
+    }
+
+    /// <summary>
+    /// (M4 step 12a) A server keeps the client's first Initial's Source ID: a later client Initial from another Source ID
+    /// is discarded (RFC 9000 7.2-8#3; the server addresses the first one's, 7.2-8#2) - a forged one carrying a
+    /// CONNECTION_CLOSE, its Source ID the client's but for its last octet (or a shorter one), padded to 1,200 octets, leaves
+    /// the accepted server in its handshake; the same packet from the client's own Source ID drains it.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-7.2-8#2", "RFC9000-7.2-8#3")]
+    public void ServerDiscardsInitialsFromAnotherSourceId()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true);
+        using var client = new QuicSide(world, false);
+        using var link = new QuicLink(client, server);
+        foreach (byte[] d in link.Client.Send(link.Now))
+        {
+            link.Cross(true, d);
+        }
+
+        Assert.Equal(QuicApi.StateHandshake, link.Server!.State);
+        byte[] clientInitial = QuicWire.InitialSecrets(QuicApi.V1, link.OriginalDcid).Client;
+        byte[] Close(byte[] scid) => QuicWire.Long(0, QuicApi.V1, link.OriginalDcid, scid, [], 41, Padded(0x1c, 0x0a, 0x00, 0x00),
+            QuicProtectTests.Aes128, clientInitial) is { } p ? [.. p, .. new byte[Math.Max(0, 1200 - p.Length)]] : [];
+        byte[] other = [.. link.Client.Scid];
+        other[^1] ^= 1;
+        link.Server.Receive(Close(other), link.Now);
+        Assert.Equal(QuicApi.StateHandshake, link.Server.State);
+        link.Server.Receive(Close(link.Client.Scid[..^1]), link.Now);
+        Assert.Equal(QuicApi.StateHandshake, link.Server.State);
+        link.Server.Receive(Close(link.Client.Scid), link.Now);
         Assert.Equal(QuicApi.StateDraining, link.Server.State);
     }
 
@@ -363,9 +496,12 @@ public sealed unsafe class QuicConnRulesTests
     /// A coalesced packet that fails to open does not stop the datagram (RFC 9000 12.2-5#3: the receiver MUST attempt to
     /// process the remaining packets): a garbage Initial (its tag broken) followed by a valid one with a CONNECTION_CLOSE
     /// drains the client.
+    /// (M4 step 12a) The broken Initial is discarded with no error (RFC 9000 5.2-6#1 and 11.1-5's MAY, taken;
+    /// 12.2-5#2's discard).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-12.2-5#3")]
+    [Requirement("RFC9000-5.2-6#1", "RFC9000-11.1-5", "RFC9000-12.2-5#2")]
     public void ProcessesThePacketsAfterOneThatDoesNotOpen()
     {
         Platform.RequireLinuxX64();
@@ -386,9 +522,11 @@ public sealed unsafe class QuicConnRulesTests
     /// <summary>
     /// A duplicate packet is not taken again (RFC 9000 12.3-11: judged only after it opened): the same forged Initial
     /// with a CRYPTO frame delivered twice leaves the client as once - and no error from the repeated CRYPTO.
+    /// (M4 step 12a) RFC 9000 12.3-11#2: judged once the packet's protection is off.
     /// </summary>
     [Fact]
     [Requirement("RFC9000-12.3-11#1")]
+    [Requirement("RFC9000-12.3-11#2")]
     public void DropsADuplicatePacket()
     {
         Platform.RequireLinuxX64();
@@ -638,12 +776,74 @@ public sealed unsafe class QuicConnRulesTests
     }
 
     /// <summary>
+    /// (M4 step 12a) A client takes one Retry an attempt (RFC 9000 17.2.5.2-1#1): a valid Retry - Source ID 71 01 ..., token
+    /// 1, 2, 3 - is taken, and the client's Initials go again to that ID with that token; a second valid Retry after it, to
+    /// another ID with another token, changes nothing - no Initial goes again for it, and the probe the client's next PTO
+    /// sends still goes to the first Retry's ID with the first token.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-17.2.5.2-1#1")]
+    public void TakesOneRetryAnAttempt()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true);
+        using var client = new QuicSide(world, false);
+        using var link = new QuicLink(client, server);
+        List<byte[]> flight = link.Client.Send(link.Now);
+        link.Wire.AddRange(flight.Select(d => (true, d)));          // (the link learns the original ID from its wire)
+        byte[] Retry(byte[] scid, byte[] token)
+        {
+            byte[] body = [0xFF, 0, 0, 0, 1, (byte)link.Client.Scid.Length, .. link.Client.Scid, (byte)scid.Length, .. scid, .. token];
+            byte[] tag = new byte[16];
+            fixed (byte* odcid = link.OriginalDcid)
+            fixed (byte* b = body)
+            fixed (byte* t = tag)
+            {
+                Assert.Equal(0, Native.QuicRetryTag(QuicApi.V1, odcid, (nuint)link.OriginalDcid.Length, b, (nuint)body.Length, t));
+            }
+
+            return [.. body, .. tag];
+        }
+
+        // Every Initial of a send to the first Retry's ID, with its token.
+        byte[] firstId = [0x71, 1, 2, 3, 4, 5, 6, 7];
+        void AssertSentToTheFirst(List<byte[]> datagrams)
+        {
+            Assert.NotEmpty(datagrams);
+            foreach (byte[] d in datagrams)
+            {
+                QuicModel.Header h = QuicModel.ReadHeader(d, 8)!;
+                Assert.Equal((0, Convert.ToHexString(firstId), "010203"), (h.Type, Convert.ToHexString(h.Dcid), Convert.ToHexString(h.Token)));
+            }
+        }
+
+        link.Client.Receive(Retry(firstId, [1, 2, 3]), link.Now);
+        AssertSentToTheFirst(link.Client.Send(link.Now));
+        link.Client.Receive(Retry([0x72, 1, 2, 3, 4, 5, 6, 7], [4, 5, 6]), link.Now);
+        Assert.Empty(link.Client.Send(link.Now));                  // not taken: nothing goes again for it
+        Assert.Equal(QuicApi.StateHandshake, link.Client.State);
+        // the timers until the PTO's probe goes (its deadline the first that sends anything)
+        List<byte[]> probe = [];
+        for (int i = 0; i < 4 && probe.Count == 0; i++)
+        {
+            link.Now = Math.Max(link.Now + 1, link.Client.Deadline());
+            link.Client.Expire(link.Now);
+            probe = link.Client.Send(link.Now);
+        }
+
+        AssertSentToTheFirst(probe);
+    }
+
+    /// <summary>
     /// A Retry token that no longer holds closes the server's new connection with INVALID_TOKEN (RFC 9000 8.1.2-5: the
     /// client takes no second Retry): the client's Initial with the token arrives past the server's Retry lifetime (10
     /// seconds), and the client reports the server's close.
+    /// (M4 step 12a) A token's expiry (RFC 9000 8.1.3-3), which limits its replay (8.1.4-5#1).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-8.1.2-5", "RFC9000-8.1.4-5#2")]
+    [Requirement("RFC9000-8.1.3-3", "RFC9000-8.1.4-5#1")]
     public void ClosesOnARetryTokenPastItsLife()
     {
         Platform.RequireLinuxX64();
@@ -681,6 +881,69 @@ public sealed unsafe class QuicConnRulesTests
         QuicEndpoint accepted = Assert.Single(link.Accepted);
         Assert.Equal(-2, accepted.StartAnswer);
         Assert.Equal(InvalidToken, Closed(link.Client, link).A);
+    }
+
+    /// <summary>
+    /// (M4 step 12a) A server takes 0-RTT only under the transport parameters its ticket was issued with (the early-data
+    /// context holds them: httpasm_tls13_quic_server_init): a session from a server of the default parameters resumes at a
+    /// server of the same ones with its 0-RTT (RESUMED, EARLY), and at one whose initial_max_data is a single octet lower,
+    /// whose max_idle_timeout is shorter, whose max_udp_payload_size is smaller, or that sends disable_active_migration,
+    /// without it (RESUMED, REJECTED): no 0-RTT data is ever taken under limits lower than those the client may have used
+    /// (RFC 9000 7.4.1-6#1), and the three values 7.4.1-10 names are among those remembered (its MAY, taken - and wider:
+    /// any change refuses 0-RTT).
+    /// </summary>
+    /// <param name="what">"same", or the parameter the second server changes.</param>
+    [Theory]
+    [InlineData("same")]
+    [InlineData("initial_max_data")]
+    [InlineData("max_idle_timeout")]
+    [InlineData("max_udp_payload_size")]
+    [InlineData("disable_active_migration")]
+    [Requirement("RFC9000-7.4.1-6#1", "RFC9000-7.4.1-10")]
+    public void RefusesEarlyDataUnderOtherParameters(string what)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, maxEarlyData: 16384);
+        using var client = new QuicSide(world, false);
+        byte[] session;
+        ulong later;
+        using (var first = new QuicLink(client, server))
+        {
+            first.Run();
+            Assert.True(first.Client.State == QuicApi.StateConnected, first.Describe());
+            session = first.Client.SaveSession(0)!;
+            world.Tickets.Server.Now += 1000;
+            world.Tickets.Client.Now += 1000;
+            later = first.Now + 1_000_000;
+        }
+
+        QuicParams changed = QuicSide.DefaultParams();
+        switch (what)
+        {
+            case "initial_max_data":
+                changed.InitialMaxData -= 1;
+                break;
+            case "max_idle_timeout":
+                changed.MaxIdleTimeout = 20_000;
+                break;
+            case "max_udp_payload_size":
+                changed.MaxUdpPayloadSize = 1300;
+                changed.Present |= 1UL << 0x03;
+                break;
+            case "disable_active_migration":
+                changed.Present |= 1UL << 0x0c;
+                break;
+        }
+
+        using var other = new QuicSide(world, true, maxEarlyData: 16384, parameters: changed);
+        using var link = new QuicLink(client, other, now: later, session: session, early: true);
+        Assert.Equal(0, link.Client.OpenStream());
+        Assert.Equal(0, link.Client.Write(0, "early"u8.ToArray(), fin: true));
+        link.Run();
+        Assert.True(link.Client.State == QuicApi.StateConnected, link.Describe());
+        uint expected = QuicApi.EfResumed | (what == "same" ? QuicApi.EfEarly : QuicApi.EfRejected);
+        Assert.Equal(expected, Assert.Single(link.Client.Events, e => e.Kind == QuicApi.EventConnected).Flags);
     }
 
     /// <summary>
@@ -803,9 +1066,12 @@ public sealed unsafe class QuicConnRulesTests
     /// earliest). The held 0-RTT packet, delivered then, is dropped unopened: the server's next acknowledgment - of a PING
     /// the client sends after it - names the PING and not the held packet's number. And no packet of the server's is a 0-RTT
     /// one (5.6-8#1): its 0-RTT key only ever read, its acknowledgments of 0-RTT packets in 1-RTT ones.
+    /// (M4 step 12a) A client sends no 0-RTT packet once it takes 1-RTT packets: its 0-RTT key is gone by then (RFC
+    /// 9000 17.2.3-7#1).
     /// </summary>
     [Fact]
     [Requirement("RFC9001-4.9.3-2", "RFC9001-4.9.3-3#1", "RFC9001-4.9.3-3#3", "RFC9001-4.9.3-3#4", "RFC9001-5.6-8#1")]
+    [Requirement("RFC9000-17.2.3-7#1")]
     public void DiscardsTheZeroRttKeysOnce1RttRuns()
     {
         Platform.RequireLinuxX64();
@@ -1386,6 +1652,7 @@ public sealed unsafe class QuicConnRulesTests
     /// the packet's Source ID (7.3-5), none (7.3-4), or a parameter only a server sends (18.2-8#2) closes the server with
     /// TRANSPORT_PARAMETER_ERROR - accept's -2, its CONNECTION_CLOSE in an Initial - and the right one starts the
     /// handshake.
+    /// (M4 step 12a) RFC 9000 7.3-3#2: the IDs received checked against the parameters received.
     /// </summary>
     /// <param name="what">The parameters' fault, or "right".</param>
     [Theory]
@@ -1394,6 +1661,7 @@ public sealed unsafe class QuicConnRulesTests
     [InlineData("server only")]
     [InlineData("right")]
     [Requirement("RFC9000-7.3-4", "RFC9000-7.3-5", "RFC9000-18.2-8#2")]
+    [Requirement("RFC9000-7.3-3#2")]
     public void ServerChecksTheClientsTransportParameters(string what)
     {
         Platform.RequireLinuxX64();

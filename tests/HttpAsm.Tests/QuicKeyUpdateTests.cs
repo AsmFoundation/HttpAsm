@@ -379,9 +379,12 @@ public sealed unsafe class QuicKeyUpdateTests
     /// The integrity limit across every key (RFC 9001 6.6-6): the connection counts each packet that fails to open,
     /// whichever key it was tried with; at exactly 2^52 forgeries under AES-128-GCM the connection stays open - the limit
     /// itself is allowed -, and the next forgery closes it with AEAD_LIMIT_REACHED.
+    /// (M4 step 12a) Packets that fail to open are progress for no one: counted, and past the limit a connection error
+    /// (RFC 9000 21.9-4).
     /// </summary>
     [Fact]
     [Requirement("RFC9001-6.6-6#1", "RFC9001-6.6-6#2", "RFC9001-6.6-10#2")]
+    [Requirement("RFC9000-21.9-4#1", "RFC9000-21.9-4#2")]
     public void ClosesPastTheAesGcmIntegrityLimit()
     {
         Platform.RequireLinuxX64();

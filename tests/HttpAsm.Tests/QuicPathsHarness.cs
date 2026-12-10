@@ -450,6 +450,14 @@ internal static unsafe class QuicPaths
     /// <returns>The number.</returns>
     public static ulong NextPn(QuicEndpoint e) => *(ulong*)(e.Connection + ApplicationNextPnAt);
 
+    /// <summary>(M4 step 12a) Sets the Application space's next packet number white-box - how a test reaches the space's
+    /// end (RFC 9000 12.3-10#2) without sending 2^62 packets. Footgun: the peer, which saw small numbers, decodes the
+    /// truncated numbers that follow wrongly and cannot open them; a test reads what the side sends, never delivers it.
+    /// </summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="value">The next number.</param>
+    public static void SetNextPn(QuicEndpoint e, ulong value) => *(ulong*)(e.Connection + ApplicationNextPnAt) = value;
+
     /// <summary>
     /// (M4 step 5a) The Application space's largest packet number taken (conn.inc's ha_quic_space.largest_received, the
     /// space's fourth quadword): what tells a packet dropped unseen from one taken without visible effect - a test that once

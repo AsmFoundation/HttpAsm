@@ -107,6 +107,8 @@ public sealed unsafe class QuicMigrationTests
     /// its next datagram (8.2.2-1#2), echoing it (8.2.2-1#1), expanded (8.2.2-3#1), with a PING (9.3.3-5); the validated
     /// address gets a new token (9.3-7). With disable_active_migration sent (the client cannot stop its NAT), the server
     /// validates and follows all the same (9-3#2).
+    /// (M4 step 12a) The client answers the challenge that came in a datagram under 1,200 octets: it is not discarded
+    /// (RFC 9000 8.2.1-7).
     /// </summary>
     /// <param name="disabled">The server sent disable_active_migration.</param>
     [Theory]
@@ -116,6 +118,7 @@ public sealed unsafe class QuicMigrationTests
         "RFC9000-9.3.3-5", "RFC9000-9.4-2#2", "RFC9000-9.5-4#2", "RFC9000-8.1-4#1", "RFC9000-8.2.1-5", "RFC9000-8.2.1-6",
         "RFC9000-8.2.3-2", "RFC9000-8.2.1-4", "RFC9000-8.2.2-1#1", "RFC9000-8.2.2-1#2", "RFC9000-8.2.2-3#1", "RFC9000-8.2.2-4",
         "RFC9000-9.3-7", "RFC9000-9-3#2")]
+    [Requirement("RFC9000-8.2.1-7")]
     public void FollowsANatRebinding(bool disabled)
     {
         Platform.RequireLinuxX64();
@@ -301,10 +304,12 @@ public sealed unsafe class QuicMigrationTests
     /// (9.3.3-4), which the client answers from there, on the path the challenge came on (8.2.2-2#1, 8.2.2-1#1), probing
     /// frames alone, with that path's ID, though it already let the path go. Each side retires the ID the path it left used
     /// (5.1.2-3); the stream arrives; the server's new token is bound to the new address, not the old one (9.3-7).
+    /// (M4 step 12a) A NEW_TOKEN token holds only from the client's address it was made for (RFC 9000 8.1.4-4#1).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-9.4-2#1", "RFC9000-9.5-3", "RFC9000-9.5-4#1", "RFC9000-9-4", "RFC9000-9.3-2#1", "RFC9000-5.1.2-3",
         "RFC9000-9.3.3-4", "RFC9000-8.2.2-1#1", "RFC9000-8.2.2-2#1", "RFC9000-9.3-7", "RFC9000-9.5-2")]
+    [Requirement("RFC9000-8.1.4-4#1")]
     public void FollowsAClientThatMigrates()
     {
         Platform.RequireLinuxX64();
@@ -374,9 +379,11 @@ public sealed unsafe class QuicMigrationTests
     /// server challenges the attacker's address (nobody answers) and the client's (9.3.3-4), and the client answers on its
     /// active path with a PING beside (9.3.3-5) - a non-probing packet with a new largest number from the old address, which
     /// moves the server back (MIGRATED, EF_PEER) and drops the attacker's path with its timers: nothing fails later.
+    /// (M4 step 12a) The PING beside the answer is RFC 9000 8.2-6's MAY, taken.
     /// </summary>
     [Fact]
     [Requirement("RFC9000-9.3.3-4", "RFC9000-9.3.3-5", "RFC9000-9.3-2#1")]
+    [Requirement("RFC9000-8.2-6")]
     public void GoesBackWhenTheOldAddressSpeaksAgain()
     {
         Platform.RequireLinuxX64();
@@ -452,10 +459,13 @@ public sealed unsafe class QuicMigrationTests
     /// PTO after it began (8.2.4-2#1, #2: the estimate was reset by the move, so 3 x 1,024 ms), and goes back to the last
     /// validated address (9.3.2-2): MIGRATED with EF_REVERTED, the failed path's PATH_VALIDATED with EF_FAILED. The poke of
     /// the old path, unanswered too, changes nothing: what the server sends next goes to the client.
+    /// (M4 step 12a) The challenge's timer is RFC 9002 6.2.1's PTO for a path whose round trip is unknown, never sooner
+    /// (RFC 9000 9.4-5).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-9.3.2-2", "RFC9000-8.2.4-2#1", "RFC9000-8.2.4-2#2", "RFC9000-8.2.1-2#1", "RFC9000-8.2.1-3",
         "RFC9000-8.2.1-4")]
+    [Requirement("RFC9000-9.4-5#1", "RFC9000-9.4-5#2")]
     public void GoesBackWhenTheNewAddressNeverAnswers()
     {
         Platform.RequireLinuxX64();
@@ -521,9 +531,11 @@ public sealed unsafe class QuicMigrationTests
     /// first move keeps the validated path it left, and nothing frees it while the active path validates), made here by
     /// clearing the way back's mark in the connection - the server ends the connection silently (RFC 9000 9.3.2-3#1): CLOSED
     /// with NO_VIABLE_PATH (8.2.4-5's code), draining, no CONNECTION_CLOSE sent.
+    /// (M4 step 12a) RFC 9000 10-3's MAY, taken: no validated path left, the state goes.
     /// </summary>
     [Fact]
     [Requirement("RFC9000-9.3.2-3#1", "RFC9000-8.2.4-5", "RFC9000-9-5#1")]
+    [Requirement("RFC9000-10-3")]
     public void EndsSilentlyWithNoPathToGoBackTo()
     {
         Platform.RequireLinuxX64();
@@ -1071,6 +1083,123 @@ public sealed unsafe class QuicMigrationTests
     }
 
     /// <summary>
+    /// (M4 step 12a) A client that moves while it still validates the server's preferred address validates it from where it
+    /// moved, beside the original address (RFC 9000 9.6.3-1): the network carries nothing to the preferred address while
+    /// the handshake runs and the client's first challenges go there; the client then migrates to another port - and its
+    /// challenges to the preferred address go from that port, new ones. Answered (the network carries them now), the client
+    /// moves to the preferred address from its new port and the original address's path is left (9.6.3-2#1: MIGRATED with
+    /// EF_PREFERRED, its path the new port's); unanswered, it stays where it moved, toward the original address (9.6.3-2#2's
+    /// MAY: the preferred validation fails, its PATH_VALIDATED with EF_FAILED). And when the draw for the fresh challenge
+    /// fails (the migration to a path the client had probed draws nothing itself), the preferred address is given up:
+    /// nothing goes there after the move, the ID its first challenges carried is retired (RFC 9000 9.5-3: no later path
+    /// may carry it), and a later move makes no path to it. A move to the preferred address's own path - validated from
+    /// where the client is already - changes nothing of its validation: the move draws no challenge of its own, and
+    /// answered, the client is there.
+    /// </summary>
+    /// <param name="what">"answered", "unanswered", "draw fails", or "moves there itself".</param>
+    [Theory]
+    [InlineData("answered")]
+    [InlineData("unanswered")]
+    [InlineData("draw fails")]
+    [InlineData("moves there itself")]
+    [Requirement("RFC9000-9.6.3-1", "RFC9000-9.6.3-2#1", "RFC9000-9.6.3-2#2", "RFC9000-9.5-3")]
+    public void ValidatesThePreferredAddressFromWhereItMoved(string what)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.PreferringServer(world, QuicPaths.ServerPreferred);
+        using QuicSide client = QuicPaths.Side(world, false, flags: QuicApi.CfPreferred);
+        using var link = new QuicLink(client, server);
+        QuicAddress preferred = QuicPaths.ServerPreferred, original = QuicPaths.ServerAddress;
+        bool open = false;
+        bool Deliver(bool fromClient, byte[] d, QuicPath p) => open || !(fromClient && QuicPaths.Same(p.Remote, preferred));
+        QuicPaths.Drive(link, horizon: 200_000, deliver: Deliver);
+        QuicEndpoint c = link.Client;
+        Assert.Equal(QuicApi.StateConnected, c.State);
+        Assert.Contains(QuicPaths.SentBy(link, true, 0), p => QuicPaths.Same(p.Path.Remote, preferred)
+            && QuicPaths.Same(p.Path.Local, QuicLink.ClientPath.Local));
+        Assert.DoesNotContain(QuicPaths.News(c, 0), v => v.Kind == QuicApi.EventMigrated);
+        QuicAddress from = what == "moves there itself" ? QuicLink.ClientPath.Local : QuicPaths.ClientOtherPort;
+        QuicPath moved = QuicPaths.Path(from, what == "moves there itself" ? preferred : original);
+        if (what == "draw fails")
+        {
+            Assert.Equal(0, c.Probe(moved, link.Now));
+            QuicPaths.Drive(link, horizon: 200_000, deliver: Deliver);
+            client.Random.Broken = true;
+        }
+
+        int mark = link.Wire.Count;
+        Assert.Equal(0, c.Migrate(moved, link.Now));
+        client.Random.Broken = false;
+        open = what is "answered" or "moves there itself";
+        if (what == "moves there itself")
+        {
+            // the validation under way goes on as it was: the move draws no challenge of its own - what goes at once
+            // carries none (the next goes when the path's timer sends one again)
+            QuicPaths.Drive(link, rounds: 1, horizon: 0, deliver: Deliver);
+            Assert.DoesNotContain(QuicPaths.SentBy(link, true, mark), p => QuicPaths.Has(p.Packet, 0x1a));
+        }
+
+        QuicPaths.Drive(link, deliver: Deliver);
+        List<(QuicPath Path, int Datagram, int Size, QuicWire.Packet Packet)> challenged =
+            [.. QuicPaths.SentBy(link, true, mark).Where(p => QuicPaths.Same(p.Path.Remote, preferred) && QuicPaths.Has(p.Packet, 0x1a))];
+        List<QuicSeen> news = QuicPaths.News(c, 0);
+        if (what == "draw fails")
+        {
+            Assert.Empty(challenged);
+            Assert.DoesNotContain(news, v => v.Kind == QuicApi.EventMigrated && v.Flags == QuicApi.EfPreferred);
+            // no slot keeps the preferred address: its path given back whole
+            Assert.DoesNotContain(Enumerable.Range(0, QuicApi.Paths), i => QuicPaths.PathFlags(c, i) != 0
+                && QuicPaths.Same(QuicPaths.SlotPath(c, i).Remote, preferred));
+        }
+        else
+        {
+            Assert.NotEmpty(challenged);
+            Assert.All(challenged, p => Assert.True(QuicPaths.Same(p.Path.Local, from)));
+        }
+
+        if (what == "answered")
+        {
+            QuicSeen followed = Assert.Single(news, v => v.Kind == QuicApi.EventMigrated && v.Flags == QuicApi.EfPreferred);
+            QuicPath to = QuicPaths.PathOf(followed);
+            Assert.True(QuicPaths.Same(to.Local, QuicPaths.ClientOtherPort) && QuicPaths.Same(to.Remote, preferred));
+        }
+        else if (what == "moves there itself")
+        {
+            QuicSeen own = Assert.Single(news, v => v.Kind == QuicApi.EventMigrated);
+            QuicPath to = QuicPaths.PathOf(own);
+            Assert.True(QuicPaths.Same(to.Local, from) && QuicPaths.Same(to.Remote, preferred));
+        }
+        else if (what == "unanswered")
+        {
+            Assert.Contains(news, v => v.Kind == QuicApi.EventPathValidated && (v.Flags & QuicApi.EfFailed) != 0
+                && QuicPaths.Same(QuicPaths.PathOf(v).Remote, preferred));
+            Assert.DoesNotContain(news, v => v.Kind == QuicApi.EventMigrated && v.Flags == QuicApi.EfPreferred);
+        }
+
+        // Where the client sends from here on.
+        int data = link.Wire.Count;
+        long stream = c.OpenStream();
+        Assert.Equal(0, c.Write((ulong)stream, "after the move"u8.ToArray(), fin: true));
+        QuicPaths.Drive(link, deliver: Deliver);
+        QuicAddress server_ = what is "answered" or "moves there itself" ? preferred : original;
+        Assert.All(QuicPaths.SentBy(link, true, data).Where(p => !QuicPaths.IsProbing(p.Packet)),
+            p => Assert.True(QuicPaths.Same(p.Path.Local, from) && QuicPaths.Same(p.Path.Remote, server_)));
+        Assert.Equal("after the move"u8.ToArray(), link.Server!.Delivered((ulong)stream).Data);
+        if (what == "draw fails")
+        {
+            // Given up for good: the ID its first challenges carried retired (the server tells RETIRED_ID for sequence 1:
+            // 9.5-3 - no later path may carry it), and a later move makes no path to the preferred address.
+            Assert.Contains(link.Server.Events, v => v.Kind == QuicApi.EventRetiredId && v.A == 1);
+            int later = link.Wire.Count;
+            Assert.Equal(0, c.Migrate(QuicPaths.Path(QuicPaths.ClientElsewhere, original), link.Now));
+            QuicPaths.Drive(link, deliver: Deliver);
+            Assert.NotEmpty(QuicPaths.SentBy(link, true, later));
+            Assert.DoesNotContain(QuicPaths.SentBy(link, true, later), p => QuicPaths.Same(p.Path.Remote, preferred));
+        }
+    }
+
+    /// <summary>
     /// A preferred address that never answers leaves the client where it is (RFC 9000 9.6.1-4#2): its validation fails
     /// (PATH_VALIDATED with EF_FAILED, no MIGRATED), the client keeps sending to the original address, and the ID the
     /// parameter gave is retired (5.1.2-3) - the server tells RETIRED_ID for its sequence 1.
@@ -1133,9 +1262,12 @@ public sealed unsafe class QuicMigrationTests
     /// and twice that (8.2.1-3), each with new data (8.2.1-4), then tells PATH_VALIDATED with EF_FAILED three times the larger
     /// of the PTO and an unknown path's PTO after it began (8.2.4-2#2), and retires the server ID it took for it (5.1.2-3):
     /// the server tells RETIRED_ID for it.
+    /// (M4 step 12a) The challenge's timer is RFC 9002 6.2.1's PTO for a path whose round trip is unknown, never sooner
+    /// (RFC 9000 9.4-5).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-8.2.4-2#1", "RFC9000-8.2.4-2#2", "RFC9000-8.2.1-3", "RFC9000-8.2.1-4", "RFC9000-5.1.2-3")]
+    [Requirement("RFC9000-9.4-5#1", "RFC9000-9.4-5#2")]
     public void AbandonsAProbeNobodyAnswers()
     {
         Platform.RequireLinuxX64();

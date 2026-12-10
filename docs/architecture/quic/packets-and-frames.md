@@ -22,7 +22,8 @@ frame parser checks. The writer always writes the shortest encoding, and nothing
 ## Packets
 
 The codec reads every header form: long headers (Initial, 0-RTT, Handshake, Retry, Version Negotiation) and
-short (1-RTT), with a datagram's packets one after another. The three packets a server sends without a
+short (1-RTT), with a datagram's packets one after another. The latency spin bit is not used: a short header's
+Spin bit is drawn at random for each packet, and ignored on receipt (RFC 9000 17.4). The three packets a server sends without a
 connection have writers of their own: Version Negotiation (RFC 9000 17.2.1, RFC 9368), Retry (17.2.5, its
 integrity tag by RFC 9001 5.8 under each version's key) and Stateless Reset (10.3, its token derived from
 the connection ID under the server's static key, so any instance holding the key can make it again).

@@ -101,10 +101,14 @@ public sealed unsafe class QuicIdTests
     /// which carries the same ID, Retire Prior To 0 and the server's HMAC token for it (10.3.2); every ID differs from
     /// every other (5.1-4#2) and every token too (10.3.2-6#1). No NEW_CONNECTION_ID goes before confirmation (the server's
     /// first packets, which spend the amplification limit, carry none).
+    /// (M4 step 12a) So the peer holds as many IDs as it allows before any move can come (RFC 9000 5.1.1-7, 9.5-9:
+    /// issued at confirmation, before which 9-2 allows no move); Retire Prior To 0 is never above a frame's number
+    /// (19.15-9#1) and never raised (5.1.2-7).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-5.1.1-2", "RFC9000-5.1.1-4#1", "RFC9000-5.1.1-4#2", "RFC9000-5.1-4#2", "RFC9000-10.3.2-6#1",
         "RFC9000-5.1.1-3")]
+    [Requirement("RFC9000-5.1.1-7", "RFC9000-9.5-9", "RFC9000-19.15-9#1", "RFC9000-5.1.2-7")]
     public void IssuesIdsUpToThePeersLimitOnceConfirmed()
     {
         Platform.RequireLinuxX64();
@@ -149,6 +153,7 @@ public sealed unsafe class QuicIdTests
     /// <summary>
     /// The IDs issued are capped by the peer's limit (5.1.1-4#2: never more, the handshake's counted): a client allowing
     /// the default 2 gets one more from a server of 8; a server issuing 2 gives one more to a client allowing 8.
+    /// (M4 step 12a) config.ids is RFC 9000 5.1.1-6#4's limit, taken: fewer IDs issued, fewer paths the peer can make.
     /// </summary>
     /// <param name="serverIds">The server's config.ids.</param>
     /// <param name="clientLimit">The client's active_connection_id_limit.</param>
@@ -157,6 +162,7 @@ public sealed unsafe class QuicIdTests
     [InlineData(2u, 8UL)]
     [InlineData(1u, 8UL)]
     [Requirement("RFC9000-5.1.1-4#2")]
+    [Requirement("RFC9000-5.1.1-6#4")]
     public void IssuesNoMoreThanEitherLimitAllows(uint serverIds, ulong clientLimit)
     {
         Platform.RequireLinuxX64();

@@ -86,7 +86,10 @@ ha_quic_seen:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_received - a packet opened and taken: its number into the space's ranges, the largest
-; and its time kept, and the ACK it owes scheduled (13.2.1).
+; and its time kept - (M4 step 12a) the time it came: a packet held for its keys has the time it waited
+; (.rx_held) taken off, so the ACK Delay of its acknowledgment counts that wait (RFC 9000 13.2.5-2#2:
+; a delay of keys not there yet is large and unlikely to repeat, and the peer takes it out of its RTT
+; sample) - and the ACK it owes scheduled (13.2.1).
 ;   In: rbx the connection, esi the space, rdx the packet number (new: ha_quic_seen answered 0),
 ;   ecx 1 when it was ack-eliciting. The ranges merge where they touch; when full, the lowest range
 ;   is dropped and the floor raised past it. (5b) Its datagram's ECN mark (.rx_ecn) is counted in the
@@ -128,6 +131,8 @@ ha_quic_received:
     jle     .ranges                         ; (signed: -1 is "none")
     mov     [r12 + ha_quic_space.largest_received], r13
     mov     rax, [rbx + ha_quic_conn.now]
+    mov     ecx, [rbx + ha_quic_conn.rx_held]   ; (0 for a packet taken as it came; never more than
+    sub     rax, rcx                            ; now - its arrival: ha_quic_release's cap)
     mov     [r12 + ha_quic_space.received_time], rax
 .ranges:
     mov     r8, [r12 + ha_quic_space.ranges]
@@ -271,6 +276,50 @@ ha_quic_received:
     jbe     .dropped
     mov     [r12 + ha_quic_space.floor], rax
 .dropped:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_ack_trim - (M4 step 12a) an ACK frame of ours was acknowledged: the space stops naming what it
+; named (RFC 9000 13.2.3-3: "After receiving acknowledgments for an ACK frame, the receiver SHOULD stop
+; tracking those acknowledged ACK Ranges"; 13.2.4's way: every packet at or below its Largest
+; Acknowledged). The ranges wholly at or below it are dropped - those it carried the peer holds, and the
+; few it may not have carried (a packet's room cut the frame short, or they came after it was written)
+; the peer has taken for lost by now, its newer packets acknowledged - and the one it cuts keeps what
+; lies above; the floor rises past it, so a packet at or below it that comes late is taken for a
+; duplicate (13.2.3-5: a range goes only when such packets are refused). The largest received stays
+; (13.2.3-6: kept apart from the ranges). An older frame's largest, below the floor already, changes
+; nothing.
+;   In: r12 the space, rdx the largest it named. Clobbers rax, rcx, r8, r9.
+; -----------------------------------------------------------------------------
+global ha_quic_ack_trim:function hidden (ha_quic_ack_trim.end - ha_quic_ack_trim)
+align 16
+ha_quic_ack_trim:
+    mov     r8, [r12 + ha_quic_space.ranges]
+    mov     ecx, [r12 + ha_quic_space.range_count]
+.lowest:
+    ; The ranges are the highest first: the lowest is the last.
+    test    ecx, ecx
+    jz      .counted
+    lea     eax, [rcx - 1]
+    shl     rax, 4                          ; (its offset)
+    cmp     [r8 + rax + 8], rdx
+    ja      .cut                            ; its largest above: it stays, perhaps cut
+    dec     ecx                             ; wholly at or below: dropped
+    jmp     .lowest
+.cut:
+    ; Its smallest past the largest named, when it reached that low.
+    lea     r9, [rdx + 1]
+    cmp     [r8 + rax], r9
+    jae     .counted
+    mov     [r8 + rax], r9
+.counted:
+    mov     [r12 + ha_quic_space.range_count], ecx
+    lea     rax, [rdx + 1]
+    cmp     rax, [r12 + ha_quic_space.floor]
+    jbe     .done
+    mov     [r12 + ha_quic_space.floor], rax
+.done:
     ret
 .end:
 
@@ -489,7 +538,7 @@ ha_quic_ack_in:
     push    r14
     push    r15
     push    rbp
-    sub     rsp, 64                         ; [rsp] (5a) 1 once a record was newly acknowledged; (5b)
+    sub     rsp, 80                         ; [rsp] (5a) 1 once a record was newly acknowledged; (5b)
                                             ; [rsp+8] the octets newly acknowledged that may grow the
                                             ; window, sent after the recovery period's start; [rsp+16]
                                             ; the same whatever their send time; [rsp+24] the marked
@@ -497,9 +546,12 @@ ha_quic_ack_in:
                                             ; send time of those newly acknowledged; [rsp+40] 1 when
                                             ; the frame moved the largest acknowledged; [rsp+48] the
                                             ; recovery period's start before the frame's losses; (5c)
-                                            ; [rsp+56] 1 when the frame took an RTT sample (HyStart++'s)
+                                            ; [rsp+56] 1 when the frame took an RTT sample (HyStart++'s);
+                                            ; (M4 step 12a) [rsp+64] the largest .ack_named of the
+                                            ; records it newly acknowledged (0: none)
     xor     eax, eax
     mov     [rsp], rax
+    mov     [rsp + 64], rax
     mov     [rsp + 8], rax
     mov     [rsp + 16], rax
     mov     [rsp + 24], rax
@@ -619,6 +671,14 @@ ha_quic_ack_in:
     jbe     .counted
     add     [rsp + 8], rax
 .counted:
+    ; (M4 step 12a) The newest of our ACK frames it shows the peer holds (the largest named: ranges
+    ; only grow upward, so it names the most) - the max, not the last record's: a packet that carried
+    ; no ACK frame names 0, and one may come after a carrier in the same acknowledgment.
+    mov     rax, [r8 + ha_quic_record.ack_named]
+    mov     rcx, [rsp + 64]
+    cmp     rax, rcx
+    cmovb   rax, rcx
+    mov     [rsp + 64], rax
     ; (5a) Released: out of the bytes in flight and its space's ack-eliciting count; the frame newly
     ; acknowledged something, so recovery runs after the walk. A HANDSHAKE_DONE acknowledged is owed
     ; no more, whatever copy of it a loss or a PTO queued meanwhile (RFC 9000 13.3-3.16).
@@ -654,6 +714,13 @@ ha_quic_ack_in:
     inc     r15d
     jmp     .record
 .recovery:
+    ; (M4 step 12a) What our acknowledged ACK frames named need not be named again (RFC 9000 13.2.3-3).
+    mov     rdx, [rsp + 64]
+    test    rdx, rdx
+    jz      .untrimmed
+    dec     rdx
+    call    ha_quic_ack_trim
+.untrimmed:
     ; (5a) The rest of RFC 9002 A.7's OnAckReceived, when something was newly acknowledged (A.7 returns
     ; early otherwise): (5b) the ECN counts when the frame moved the largest acknowledged (B.7), then
     ; losses, the backoff, the timer (quic/quic_loss.asm, its congestion events B.8's), then (5b) the
@@ -757,7 +824,7 @@ ha_quic_ack_in:
 .ok:
     xor     eax, eax
 .out:
-    add     rsp, 64
+    add     rsp, 80
     pop     rbp
     pop     r15
     pop     r14
@@ -954,7 +1021,8 @@ ha_quic_rtt:
 ;   In: rbx the connection, esi the space, rdx the packet number, ecx its octets, r8d its QR_*
 ;   flags in the low 16 bits and (4c) its path slot in bits 16-23, r9 its CRYPTO octets' offset
 ;   (QR_CRYPTO), r10d their count, r11 (4b, QR_FRAMES) its first frame record's index in the low
-;   half and their count in the high half. Also moves .largest_sent up; (4c) the record keeps the
+;   half and their count in the high half, (M4 step 12a) rdi its ACK frame's Largest Acknowledged + 1
+;   (0: none - kept as .ack_named). Also moves .largest_sent up; (4c) the record keeps the
 ;   path generation it went under. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_sent:function hidden (ha_quic_sent.end - ha_quic_sent)
@@ -966,11 +1034,13 @@ ha_quic_sent:
     push    r15
     sub     rsp, 40                         ; the inputs a loss in the full ring would clobber: [rsp]
                                             ; the frame records, [rsp+8] the CRYPTO octets' offset,
-                                            ; [rsp+16] their count, [rsp+24] the flags and slot
+                                            ; [rsp+16] their count, [rsp+24] the flags and slot, (M4
+                                            ; step 12a) [rsp+32] what its ACK frame named
     mov     [rsp], r11
     mov     [rsp + 8], r9
     mov     [rsp + 16], r10
     mov     [rsp + 24], r8
+    mov     [rsp + 32], rdi
     mov     r15d, esi                       ; the space
     imul    eax, esi, ha_quic_space_size
     lea     r12, [rbx + ha_quic_conn.spaces + rax]
@@ -1021,7 +1091,8 @@ ha_quic_sent:
     xor     eax, eax
     mov     [r11 + ha_quic_record.slot], rax    ; (.slot and .pad's seven octets)
     mov     [r11 + ha_quic_record.reserved2], rax
-    mov     [r11 + ha_quic_record.reserved2 + 8], rax
+    mov     rax, [rsp + 32]
+    mov     [r11 + ha_quic_record.ack_named], rax
     mov     rax, [rsp + 24]
     shr     eax, 16
     mov     [r11 + ha_quic_record.slot], al

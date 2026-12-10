@@ -1079,12 +1079,14 @@ int main(void)
     their_client("quicossl: OpenSSL 3.5.9's QUIC client to our server, which answers with a Retry", 1);
     their_server("quicossl: our client to OpenSSL 3.5.9's QUIC server (which validates the address with a Retry)", &client_config,
                  HTTPASM_QUIC_V1, 0);
-    /* OpenSSL 3.5.9 sends no version_information (its parameters stop at 0x10), and RFC 9368 4-7#2 forbids a client
-     * that acted on a Version Negotiation to complete without it: ours follows the Version Negotiation to version 1,
-     * then OpenSSL's Retry, then refuses the server's parameters */
+    /* OpenSSL 3.5.9 sends no version_information (its parameters stop at 0x10). RFC 9368 4-7#2 forbids a client that
+     * acted on a Version Negotiation to complete without it - but for a new attempt in version 1, whose servers of RFC
+     * 9000 alone may not send it (8-1#1): (M4 step 12a) ours follows the Version Negotiation to version 1, then
+     * OpenSSL's Retry, and completes as if the server had named version 1 alone. (Until 12a it refused the server's
+     * parameters with VERSION_NEGOTIATION_ERROR, which this case expected.) */
     their_server("quicossl: our client offering version 2 first to OpenSSL 3.5.9's QUIC server follows its Version "
-                 "Negotiation, then refuses its parameters without version_information (RFC 9368 4-7#2)",
-                 &client_v2_config, HTTPASM_QUIC_V1, HTTPASM_QUIC_VERSION_NEGOTIATION_ERROR);
+                 "Negotiation and completes in version 1 without version_information (RFC 9368 8-1#1)",
+                 &client_v2_config, HTTPASM_QUIC_V1, 0);
     their_client_stream("quicossl: OpenSSL 3.5.9's QUIC client sends 3 MiB on a stream to our server, which echoes them", 0, 0,
                         &server_config, 0, NULL, 0);
     their_server_stream("quicossl: our client sends 3 MiB on a stream to OpenSSL 3.5.9's QUIC server, which echoes them", 0, 0,

@@ -143,10 +143,13 @@ public sealed unsafe class QuicFrameTests
     /// take PADDING, PING, ACK, CRYPTO and CONNECTION_CLOSE 0x1c alone (0x1d only in 0-RTT and 1-RTT); 0-RTT refuses ACK,
     /// CRYPTO, NEW_TOKEN, PATH_RESPONSE, HANDSHAKE_DONE and, by 12.5's MAY, RETIRE_CONNECTION_ID; DATAGRAM only in 0-RTT and
     /// 1-RTT. A level outside 0-3 permits nothing.
+    /// (M4 step 12a) Handshake packets take CONNECTION_CLOSE 0x1c (RFC 9000 17.2.4-6#1) and refuse every other frame
+    /// but theirs (17.2.4-6#2).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-12.4-12", "RFC9000-12.5-2.1", "RFC9000-12.5-2.2#1", "RFC9000-12.5-2.2#2", "RFC9000-12.5-2.3",
         "RFC9000-12.5-2.4", "RFC9000-12.5-3", "RFC9221-5-3", "RFC9221-6-1")]
+    [Requirement("RFC9000-17.2.4-6#1", "RFC9000-17.2.4-6#2")]
     public void RefusesFramesTheirPacketTypeDoesNotTake()
     {
         Platform.RequireLinuxX64();
@@ -364,9 +367,12 @@ public sealed unsafe class QuicFrameTests
     }
 
     /// <summary>MAX_STREAMS and STREAMS_BLOCKED, both directions: 2^60 read, 2^60 + 1 FRAME_ENCODING_ERROR
-    /// (RFC9000-19.11-5.2.1, 19.14-6.2.1: the library's choice of that row's two codes).</summary>
+    /// (RFC9000-19.11-5.2.1, 19.14-6.2.1: the library's choice of that row's two codes).
+    /// (M4 step 12a) In a frame such a count is RFC 9000 4.6-2's FRAME_ENCODING_ERROR.
+    /// </summary>
     [Fact]
     [Requirement("RFC9000-19.11-5.2.1", "RFC9000-19.14-6.2.1")]
+    [Requirement("RFC9000-4.6-2")]
     public void BoundsStreamCountsAt2To60()
     {
         Platform.RequireLinuxX64();

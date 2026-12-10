@@ -32,6 +32,10 @@ extern httpasm_quic_params_write
 extern httpasm_quic_params_read
 extern httpasm_quic_header
 extern httpasm_quic_retry
+extern httpasm_tls13_replay_check       ; (M4 step 12a) NEW_TOKEN tokens claimed once
+extern httpasm_quic_initial_secrets      ; (M4 step 12a) the stateless refusal's keys
+extern httpasm_quic_key_init
+extern httpasm_quic_seal
 extern httpasm_quic_reset_token
 extern httpasm_quic_token_seal
 extern httpasm_quic_token_open
@@ -69,6 +73,7 @@ extern ha_quic_pmtu_start
 extern ha_quic_pto
 extern ha_quic_ku_deadline
 extern ha_quic_ku_expire
+extern ha_quic_blocked_again             ; (M4 step 12a) quic_flow.asm: BLOCKED frames owed again
 extern ha_quic_cr_arm
 extern ha_quic_cr_token
 
@@ -1379,7 +1384,8 @@ httpasm_quic_accept:
 ; one with an observation that validated the address goes on to Careful Resume (quic_resume.asm's
 ; ha_quic_cr_arm: armed when the configuration resumes and the set holds).
 ;   In: rbx the connection (its .odcid set from the packet), rdi the packet's header view. Out: eax
-;   0, or -HTTPASM_QUIC_INVALID_TOKEN. Clobbers the caller-saved registers.
+;   0, or -HTTPASM_QUIC_INVALID_TOKEN. Clobbers the caller-saved registers. (M4 step 12a) With a
+;   claims register (config.token_claims) a NEW_TOKEN token validates once (8.1.4-5#3).
 ; -----------------------------------------------------------------------------
 align 16
 ha_quic_token_in:
@@ -1462,6 +1468,36 @@ ha_quic_token_in:
 .life:
     cmp     rdx, rcx
     ja      .unknown                        ; too old: as without a token
+    ; (M4 step 12a) Taken once with a claims register (config.token_claims; RFC 9000 8.1.4-5#3): the token's
+    ; tag - verified, so only its sealing made it - claimed as of the time the token was made, both times in
+    ; the filter's milliseconds; one seen before, or one the filter cannot judge (stale, a full line, its
+    ; first generation), leaves the client unvalidated, as a token that does not hold.
+    mov     rdi, [r13 + httpasm_quic_config.token_claims]
+    test    rdi, rdi
+    jz      .claimed
+    push    rax                             ; the content's octets (the observation's test below)
+    push    r8                              ; the content (Careful Resume's arming)
+    mov     rax, [rbx + ha_quic_conn.now]
+    xor     edx, edx
+    mov     ecx, 1000
+    div     rcx
+    push    rax                             ; now, ms
+    mov     rax, [r8 + 5]
+    xor     edx, edx
+    div     rcx
+    mov     rcx, rax                        ; when it was made, ms
+    pop     r8                              ; now, ms
+    ; (Mutation testing: any other 16 octets of the sealed copy survive as an equivalent key - each seal's
+    ; octets differ wherever they are read; the tag is taken because only the token key can make it.)
+    lea     rsi, [rsp + r14 + 16 + 32 - 16] ; the tag: the copy's last 16 octets (two pushes above it)
+    mov     edx, 16
+    call    httpasm_tls13_replay_check
+    pop     r8
+    pop     rcx
+    test    eax, eax
+    jnz     .unknown                        ; seen before (or not to be judged): as without a token
+    mov     rax, rcx
+.claimed:
     or      dword [rbx + ha_quic_conn.paths + ha_quic_pth.flags], PF_VALIDATED  ; (slot 0: the first path)
     ; (5d) Only an observation's content goes on to the arming: a plain one's 13 octets stop here - past them lie
     ; its tag and the frame's stale octets, which ha_quic_cr_arm would read as a set. (Mutation testing's X9 drops
@@ -1739,6 +1775,119 @@ httpasm_quic_send_retry:
 .end:
 
 ; -----------------------------------------------------------------------------
+; int64_t httpasm_quic_send_refusal(const httpasm_quic_config *config,
+;                                   const httpasm_quic_header_view *received, uint8_t *out,
+;                                   size_t capacity)
+;   (M4 step 12a) A server's stateless refusal of a new connection (httpasm.h; RFC 9000 5.2.2-5): an
+;   Initial packet to the client's Source ID from a fresh ID of ours (config->cid_length, drawn as every
+;   ID of ours is), in the received packet's version, sealed under the server's Initial key of the
+;   client's Destination ID (RFC 9001 5.2: anyone's to make - nothing here is a secret), carrying
+;   CONNECTION_CLOSE (0x1c) with CONNECTION_REFUSED, no frame type and no reason. It elicits nothing,
+;   so it is not expanded to 1,200 octets (14.1-1 asks that of ack-eliciting Initials alone): 31 to 71
+;   octets against the 1,200 at least of the Initial it answers - never an amplifier. Returns its octets,
+;   or -1: a client configuration, a received packet that is no Initial, a Destination ID under 8
+;   octets (7.2-3#1: no client's first Initial) or past 20, a version whose Initial keys we cannot make
+;   (neither 1 nor 2), a random source that fails, or no room.
+; -----------------------------------------------------------------------------
+QR_SECRETS          equ 0                   ; client_initial_secret, server_initial_secret (32 each)
+QR_ID               equ 64                  ; our fresh ID (20 at most)
+QR_KEY              equ 96                  ; the server's Initial key: 16-aligned (the AEAD's key in it)
+QR_FRAME            equ ((QR_KEY + httpasm_quic_key_size + 15) & ~15) + 8   ; six pushes and this: aligned
+global httpasm_quic_send_refusal:function (httpasm_quic_send_refusal.end - httpasm_quic_send_refusal)
+align 16
+httpasm_quic_send_refusal:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    rbp
+    sub     rsp, QR_FRAME
+    mov     r12, rdi                        ; config
+    mov     r13, rsi                        ; received
+    mov     rbp, rdx                        ; out
+    mov     r14, rcx                        ; capacity
+    test    dword [r12 + httpasm_quic_config.flags], HTTPASM_QUIC_CF_SERVER
+    jz      .refused
+    cmp     byte [r13 + httpasm_quic_header_view.type], HTTPASM_QUIC_PACKET_INITIAL
+    jne     .refused
+    movzx   eax, byte [r13 + httpasm_quic_header_view.dcid_length]
+    cmp     eax, 8
+    jb      .refused                        ; no client's first Initial (7.2-3#1) - one past 20 octets
+                                            ; (17.2) the Initial secrets refuse below
+    ; The room: 11 octets of header with the IDs (first octet, version, two lengths, the empty token's
+    ; length, the 2-octet Length, the 1-octet number), the 4-octet CONNECTION_CLOSE, the 16-octet tag.
+    movzx   r15d, byte [r13 + httpasm_quic_header_view.scid_length]
+    add     r15d, [r12 + httpasm_quic_config.cid_length]
+    add     r15d, 11                        ; the header's octets
+    lea     eax, [r15 + 4 + 16]
+    cmp     rax, r14
+    ja      .refused
+    ; The keys: the server's Initial secret (RFC 9001 5.2) in the received version - 1 or 2 alone.
+    mov     edi, [r13 + httpasm_quic_header_view.version]
+    mov     rsi, [r13 + httpasm_quic_header_view.dcid]
+    movzx   edx, byte [r13 + httpasm_quic_header_view.dcid_length]
+    lea     rcx, [rsp + QR_SECRETS]
+    lea     r8, [rsp + QR_SECRETS + 32]
+    call    httpasm_quic_initial_secrets
+    test    eax, eax
+    jnz     .refused
+    lea     rdi, [rsp + QR_KEY]
+    mov     esi, [r13 + httpasm_quic_header_view.version]
+    mov     edx, HTTPASM_TLS_AES_128_GCM_SHA256
+    lea     rcx, [rsp + QR_SECRETS + 32]
+    call    httpasm_quic_key_init           ; (no failure: its version passed the secrets' check, its suite known)
+    ; Our ID, drawn as the connection's would be (steered to this worker when the configuration asks).
+    mov     rdi, r12
+    lea     rsi, [rsp + QR_ID]
+    call    ha_quic_cid_draw
+    test    eax, eax
+    jnz     .refused
+    ; The header: long, Initial (v1's type bits 0b00, v2's 0b01: RFC 9369 3.2), a 1-octet number.
+    mov     byte [rbp], 0xC0
+    cmp     dword [r13 + httpasm_quic_header_view.version], HTTPASM_QUIC_V2
+    jne     .typed
+    mov     byte [rbp], 0xD0
+.typed:
+    mov     eax, [r13 + httpasm_quic_header_view.version]
+    bswap   eax
+    mov     [rbp + 1], eax
+    lea     rdi, [rbp + 5]
+    movzx   ecx, byte [r13 + httpasm_quic_header_view.scid_length]
+    mov     [rdi], cl                       ; the client's Source ID, our Destination
+    inc     rdi
+    mov     rsi, [r13 + httpasm_quic_header_view.scid]
+    rep     movsb
+    mov     ecx, [r12 + httpasm_quic_config.cid_length]
+    mov     [rdi], cl                       ; our fresh ID
+    inc     rdi
+    lea     rsi, [rsp + QR_ID]
+    rep     movsb
+    mov     dword [rdi], 0x00154000         ; the token's length 0; Length 0x4015 (2 octets: the number's 1,
+                                            ; the frame's 4 and the tag's 16); the number, 0
+    ; CONNECTION_CLOSE 0x1c: CONNECTION_REFUSED, frame type 0, no reason.
+    mov     dword [rdi + 4], (HTTPASM_QUIC_CONNECTION_REFUSED << 8) | 0x1c
+    lea     rdi, [rsp + QR_KEY]
+    mov     rsi, rbp
+    mov     edx, r15d
+    mov     ecx, 4
+    xor     r8d, r8d
+    call    httpasm_quic_seal               ; (no failure: the number's and the frame's 5 octets give the
+    jmp     .done                           ; sample, and a fresh key has sealed nothing) - the packet's octets
+.refused:
+    mov     rax, -1
+.done:
+    add     rsp, QR_FRAME
+    pop     rbp
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_quic_event - an event into the current call's array. A call gives each kind once at most: a
 ; connection is CONNECTED and CLOSED once, and a later SESSION (its count the latest) or NEW_TOKEN
 ; (the client keeps the latest token) replaces the call's earlier one - so the four kinds fit
@@ -1843,6 +1992,42 @@ ha_quic_closed_told:
     ret
 .full:
     stc
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_numbers_spent - (M4 step 12a) a packet number space whose next number is 2^62 - 1
+; (HA_QUIC_PN_END): RFC 9000 12.3-10#2 has the connection close without a CONNECTION_CLOSE or any other
+; packet. It drains - nothing more is sent, the CONNECTION_CLOSE an earlier failure owes included; what
+; comes is dropped - for three PTOs, then is closed. The CLOSED event (INTERNAL_ERROR, no frame type, no
+; flags, no reason) is owed to the next call's report pass, as ha_quic_fail's in a call with no events
+; array: its one caller, ha_quic_packet_out, runs inside httpasm_quic_send. A connection closing already
+; keeps its own error and its closing period's end - a failure of ours has its CLOSED told or owed, the
+; application's httpasm_quic_close gets none - and only drains: its CONNECTION_CLOSE is the packet that
+; found the numbers spent.
+;   In: rbx the connection, neither draining nor closed: every caller of ha_quic_packet_out asks for a
+;   packet only before that (httpasm_quic_send sends nothing once draining; within its pass,
+;   ha_quic_wants, ha_quic_alternate_out and the probe's send refuse a connection closing or past it,
+;   the CONNECTION_CLOSE it owes aside - which this clears). Clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+global ha_quic_numbers_spent:function hidden (ha_quic_numbers_spent.end - ha_quic_numbers_spent)
+align 16
+ha_quic_numbers_spent:
+    mov     eax, [rbx + ha_quic_conn.state]
+    mov     dword [rbx + ha_quic_conn.state], QC_DRAINING
+    ; (Mutation testing: an equivalent mutant drops the debts' clear - a draining connection sends nothing,
+    ; whatever it owes; they go so that no flag claims a debt that will never be paid.)
+    and     dword [rbx + ha_quic_conn.flags], ~(QF_CLOSE_OWED | QF_PING_OWED)
+    cmp     eax, QC_CLOSING
+    je      .done                           ; (closing already: its error and its deadline stay)
+    mov     qword [rbx + ha_quic_conn.error], HTTPASM_QUIC_INTERNAL_ERROR
+    xor     eax, eax
+    mov     [rbx + ha_quic_conn.error_frame], rax
+    mov     [rbx + ha_quic_conn.error_flags], eax
+    mov     [rbx + ha_quic_conn.reason_length], rax
+    or      dword [rbx + ha_quic_conn.flags], QF_CLOSED_OWED
+    jmp     ha_quic_close_deadline          ; (rax, rcx)
+.done:
     ret
 .end:
 
@@ -2489,7 +2674,8 @@ httpasm_quic_set_token:
 ;   is none: the next send takes it), (4c) a path's timer -
 ;   a PATH_CHALLENGE to send again, a validation's end, a DPLPMTUD probe's PROBE_TIMER or the
 ;   PMTU_RAISE_TIMER -, (4d) the idle timeout's end and the previous read generation's (the key
-;   update's), (5a) the loss detection timer (a loss by time or the PTO: quic_loss.asm), (5b) the
+;   update's), (M4 step 12a) a flow-control-blocked sender's BLOCKED frames said again (half the idle
+;   timeout: ha_quic_blocked_at), (5a) the loss detection timer (a loss by time or the PTO: quic_loss.asm), (5b) the
 ;   pacer's time while it holds something back, the closing or draining state's end; 0 (4b) while
 ;   events wait to be told; UINT64_MAX for none (or closed).
 ; -----------------------------------------------------------------------------
@@ -2520,6 +2706,12 @@ httpasm_quic_deadline:
     push    rax
     mov     rbx, rdi
     call    ha_quic_idle_end
+    pop     rcx
+    cmp     rax, rcx
+    cmova   rax, rcx                        ; the earlier
+    ; (M4 step 12a) A sender blocked by flow control saying so again (ha_quic_blocked_at).
+    push    rax
+    call    ha_quic_blocked_at
     pop     rcx
     cmp     rax, rcx
     cmova   rax, rcx                        ; the earlier
@@ -2559,7 +2751,8 @@ httpasm_quic_deadline:
 ;   The timers due at now: (4d) the idle timeout's end first - the connection ends silently,
 ;   CLOSED told with EF_IDLE (RFC 9000 10.1) -, (4d) the previous read generation wiped after its
 ;   three PTOs, (5a) the loss detection timer (losses declared by time, or the PTO's probes owed:
-;   quic_loss.asm's ha_quic_loss_expire), an owed ACK becomes due at once (httpasm_quic_send sends
+;   quic_loss.asm's ha_quic_loss_expire), (M4 step 12a) a flow-control-blocked sender's BLOCKED frames
+;   owed again (ha_quic_blocked_at), an owed ACK becomes due at once (httpasm_quic_send sends
 ;   it); (4c) the paths' timers (ha_quic_paths_expire); a closing or draining state that has run its
 ;   three PTOs ends,
 ;   CLOSED (its event given when a close we made has not told it - a peer's close told it already);
@@ -2605,6 +2798,14 @@ httpasm_quic_expire:
     call    ha_quic_loss_expire
     mov     rsi, [rbx + ha_quic_conn.now]   ; (the time again: the run clobbered it)
 .acks:
+    ; (M4 step 12a) A sender blocked by flow control says so again when nothing it sent is in flight
+    ; (RFC 9000 4.1-10#2: quic_flow.asm's ha_quic_blocked_again owes the frames; the send takes them).
+    call    ha_quic_blocked_at              ; (rcx)
+    cmp     rsi, rax
+    jb      .unblocked
+    call    ha_quic_blocked_again
+    mov     rsi, [rbx + ha_quic_conn.now]   ; (the time again: the walk clobbered it)
+.unblocked:
     lea     rcx, [rbx + ha_quic_conn.spaces + QS_APPLICATION * ha_quic_space_size]
     mov     rax, [rcx + ha_quic_space.ack_deadline]
     test    rax, rax
@@ -2669,6 +2870,41 @@ ha_quic_idle_end:
     ret
 .none:
     mov     rax, -1
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_blocked_at - (M4 step 12a) when a sender blocked by flow control says so again (RFC 9000
+; 4.1-10#2): half the idle timeout - as ha_quic_idle_end has it, three PTOs at least - after the idle
+; timer's start, while a BLOCKED frame went (QF_BLOCKED_TOLD) and nothing ack-eliciting is in flight in
+; any space: the peer hears from us, and its acknowledgment restarts our timer, well before either side's
+; idle timeout. UINT64_MAX otherwise - nothing told, something in flight (its acknowledgment or loss
+; recovery keeps the connection), or no idle timeout at all (nothing to keep it from). The state is not
+; asked: its two callers ask only before closing (httpasm_quic_deadline and httpasm_quic_expire take a
+; closing connection's end alone), and before the handshake completes a BLOCKED frame told always leaves
+; something in flight - a client's 0-RTT packets until 1-RTT ones acknowledge them, after the handshake;
+; a server's 1-RTT packets until the client's Finished lets it read their acknowledgments (RFC 9001 5.7).
+;   In: rbx the connection. Out: rax the time. Clobbers rcx.
+; -----------------------------------------------------------------------------
+global ha_quic_blocked_at:function hidden (ha_quic_blocked_at.end - ha_quic_blocked_at)
+align 16
+ha_quic_blocked_at:
+    mov     rax, -1
+    test    dword [rbx + ha_quic_conn.flags], QF_BLOCKED_TOLD
+    jz      .out
+    mov     ecx, [rbx + ha_quic_conn.eliciting_count]
+    or      ecx, [rbx + ha_quic_conn.eliciting_count + 4]
+    or      ecx, [rbx + ha_quic_conn.eliciting_count + 8]
+    jnz     .out
+    call    ha_quic_idle_end                ; (rcx)
+    ; (Mutation testing: an equivalent mutant in practice drops the next check - the time made from UINT64_MAX is
+    ; then about 2^63 microseconds, 292,000 years on, which no deadline reaches; the check keeps "none" exact.)
+    cmp     rax, -1
+    je      .out                            ; (no idle timeout: nothing ends the connection)
+    sub     rax, [rbx + ha_quic_conn.idle_from]
+    shr     rax, 1
+    add     rax, [rbx + ha_quic_conn.idle_from]
+.out:
     ret
 .end:
 

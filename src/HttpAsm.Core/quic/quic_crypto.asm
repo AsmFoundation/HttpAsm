@@ -261,6 +261,8 @@ ha_quic_pump:
     ; (M4 step 12a) A client's 1-RTT write key installed: its 0-RTT key has no use from here (RFC 9001
     ; 4.9.3-2 - what its 0-RTT packets carried goes again in 1-RTT packets if lost), discarded with
     ; TLS's secret, so this loop's 0-RTT row finds nothing to make again.
+    ; (Mutation testing: discarding at the 1-RTT read key too survives as equivalent - a client makes its
+    ; two 1-RTT keys in the same pump, from the same Finished, and sends nothing between them.)
     test    r15d, r15d
     jz      .next_row
     test    dword [rbx + ha_quic_conn.flags], QF_SERVER

@@ -66,13 +66,14 @@ slot - with linear probing and no tombstones, sized to twice the IDs the connect
 A datagram for no connection:
 
 - **a client's Initial** (1,200 octets at least) starts one - or gets a Retry first when the server asks every
-  client for one, or past the handshakes in progress the caller set;
+  client for one, or past the handshakes in progress the caller set; past the worker's connection cap, while it
+  stops, or with no memory for one, it gets CONNECTION_REFUSED in an Initial (RFC 9000 5.2.2);
 - **a long header of an unaccepted version** gets a Version Negotiation, from a datagram of 1,200 octets or
   more;
 - **a short header whose ID could be ours** gets a stateless reset, smaller than what it answers.
 
-Version Negotiations and resets come from a bucket of 64, refilled at 1,000 a second: a flood of spoofed
-datagrams gets no more answers than that, so the server is no amplifier. A Retry is smaller than the Initial
+Version Negotiations, refusals and resets come from a bucket of 64, refilled at 1,000 a second: a flood of
+spoofed datagrams gets no more answers than that, so the server is no amplifier. A Retry is smaller than the Initial
 that asked for it and needs no bucket.
 
 ## The flagship goal

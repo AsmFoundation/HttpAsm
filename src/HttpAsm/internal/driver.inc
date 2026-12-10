@@ -867,7 +867,7 @@ QD_CONTROL          equ 96      ; a message's control room: GRO/GSO, TOS/TCLASS,
 QD_NAME             equ 32      ; a message's address room (sockaddr_in6: 28)
 QD_RECEIVE_BUDGET   equ 8       ; recvmmsg calls a socket's readiness takes before the turn goes on
 QD_STRAYS           equ 1024    ; datagrams handed to a worker at once at most (more are dropped)
-QD_REPLY_BURST      equ 64      ; stateless replies (VN, reset) a worker sends at once at most...
+QD_REPLY_BURST      equ 64      ; stateless replies (VN, (M4 step 12a) refusal, reset) a worker sends at once at most...
 QD_REPLY_RATE       equ 1000    ; ...refilled at this many a second
 
 ; mmsghdr (64 octets): a msghdr (56) and the octets the call moved.

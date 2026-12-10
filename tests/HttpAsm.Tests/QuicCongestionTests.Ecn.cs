@@ -281,9 +281,11 @@ public sealed unsafe partial class QuicCongestionTests
     /// sent at or before its start); an ACK_ECN frame for it and two more with CE grown again changes nothing. The rest
     /// acknowledged (CE unchanged), five datagrams go a millisecond later - after the period began - and the first one's
     /// acknowledgment with CE grown starts another period.
+    /// (M4 step 12a) RFC 9000 19.3-1#2: the ECN section's counts manage the congestion state.
     /// </summary>
     [Fact]
     [Requirement("RFC9002-7.3.1-3")]
+    [Requirement("RFC9000-19.3-1#2")]
     public void TakesAGrownCongestionCountForACongestionEvent()
     {
         Platform.RequireLinuxX64();

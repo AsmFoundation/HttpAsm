@@ -327,8 +327,11 @@ public sealed unsafe partial class QuicStreamEdgeTests
     /// Credit opens at exactly half a window consumed (RFC 9000 4.2): stream windows of 1,000 and a connection window of
     /// 4,000; 999 octets on each of streams 1, 5 and 9; 499 consumed of stream 1 owe nothing, the 500th owes
     /// MAX_STREAM_DATA of 1,500; 1,999 consumed in all owe no MAX_DATA, the 2,000th owes MAX_DATA of 6,000.
+    /// (M4 step 12a) Credit sent at half a window is RFC 9000 4.2-2's MAY, taken: early enough for a lost frame to be
+    /// recovered before the sender waits on it.
     /// </summary>
     [Fact]
+    [Requirement("RFC9000-4.2-2")]
     public void OpensItsWindowsAtExactlyHalfAWindow()
     {
         Platform.RequireLinuxX64();

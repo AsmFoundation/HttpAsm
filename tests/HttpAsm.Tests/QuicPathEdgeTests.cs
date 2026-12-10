@@ -1106,9 +1106,12 @@ public sealed unsafe class QuicPathEdgeTests
     /// <summary>
     /// More challenges than the answers' queue holds (four) in one packet: the newest four are answered, each once (RFC
     /// 9000 8.2.2-4), the oldest gives way.
+    /// (M4 step 12a) Each answer carries its challenge's data (RFC 9000 19.17-7); a flood of challenges costs four
+    /// answers at most (21.9-4#1).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-8.2.2-4")]
+    [Requirement("RFC9000-19.17-7", "RFC9000-21.9-4#1")]
     public void AnswersTheNewestFourChallenges()
     {
         Platform.RequireLinuxX64();
@@ -1347,6 +1350,56 @@ public sealed unsafe class QuicPathEdgeTests
         Assert.Equal((QuicApi.EventMigrated, QuicApi.EfPreferred), (moved.Kind, moved.Flags));
         Assert.True(QuicPaths.Same(QuicPaths.PathOf(moved).Remote, preferred));
         Assert.DoesNotContain(QuicPaths.SentBy(link, true, 0), p => QuicPaths.Same(p.Path.Remote, QuicPaths.ServerPreferred));
+    }
+
+    /// <summary>
+    /// (M4 step 12a) A loopback preferred address is never followed (RFC 9000 21.5.6-2: a server - or an attacker who forged
+    /// its transport parameters - could aim the client at a service on its own host; #1's MAY, taken for the preferred
+    /// address, which holds #2's SHOULD NOT): an IPv4 client given 127.0.0.1 or another address of 127.0.0.0/8, an IPv6
+    /// client given ::1 or the IPv4-mapped ::ffff:127.0.0.1 - each a server reached at 198.51.100.7 or 2001:db8::7 -
+    /// makes no path, tells nothing, and sends nothing anywhere but the server's address. The IPv6 client given another
+    /// IPv4-mapped address follows it (the mapping alone is no loopback), and so it does 2001:db8::1 (::1's last octets
+    /// behind other first ones: no loopback either).
+    /// </summary>
+    /// <param name="which">The preferred address's case.</param>
+    [Theory]
+    [InlineData("127.0.0.1")]
+    [InlineData("127.8.9.10")]
+    [InlineData("::1")]
+    [InlineData("::ffff:127.0.0.1")]
+    [InlineData("::ffff:198.51.100.8")]
+    [InlineData("2001:db8::1")]
+    [Requirement("RFC9000-21.5.6-2#1", "RFC9000-21.5.6-2#2")]
+    public void RefusesALoopbackPreferredAddress(string which)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        bool six = which.Contains(':');
+        QuicAddress preferred = which switch
+        {
+            "127.0.0.1" => QuicPaths.V4(127, 0, 0, 1, 443),
+            "127.8.9.10" => QuicPaths.V4(127, 8, 9, 10, 443),
+            "::1" => QuicPaths.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 443),
+            "::ffff:127.0.0.1" => QuicPaths.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1], 443),
+            "2001:db8::1" => QuicPaths.V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 443),
+            _ => QuicPaths.V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 198, 51, 100, 8], 443),
+        };
+        using QuicSide server = six ? QuicPaths.PreferringServer(world, null, preferred) : QuicPaths.PreferringServer(world, preferred);
+        using QuicSide client = QuicPaths.Side(world, false, flags: QuicApi.CfPreferred);
+        using QuicLink link = six
+            ? QuicPaths.Connected(client, server, QuicPaths.Path(QuicPaths.ClientV6, QuicPaths.ServerV6))
+            : QuicPaths.Connected(client, server);
+        QuicAddress reached = six ? QuicPaths.ServerV6 : QuicPaths.ServerAddress;
+        if (which is "::ffff:198.51.100.8" or "2001:db8::1")
+        {
+            // the control: not a loopback address, so the client validates a path to it (the network carries none there)
+            Assert.Contains(QuicPaths.SentBy(link, true, 0), p => QuicPaths.Same(p.Path.Remote, preferred));
+            return;
+        }
+
+        QuicPaths.Drive(link);
+        Assert.Empty(QuicPaths.News(link.Client, 0));
+        Assert.All(QuicPaths.SentBy(link, true, 0), p => Assert.True(QuicPaths.Same(p.Path.Remote, reached)));
     }
 
     /// <summary>
