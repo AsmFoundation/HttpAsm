@@ -801,6 +801,44 @@ public sealed unsafe class QuicIdTests
     }
 
     /// <summary>
+    /// (M4 step 10) An ID numbered below the Retire Prior To already taken is retired at once (RFC 9000 19.15-11) when it
+    /// comes with nothing else owed: the frame that raised Retire Prior To, and the retirements it caused, went out first
+    /// - the connection then owes no ID frame, and the send that found none cleared conn.inc's .ids_owed - so the lower
+    /// ID's RETIRE_CONNECTION_ID is owed by its own site alone, and it goes in the next packets, alone. (Mutation
+    /// testing's I2: without the hint set beside that retirement, the frame waited for another ID frame to be owed;
+    /// <see cref="TakesIdsInAnyOrderAndOfAnyNumber"/> takes its frames before any send, so the earlier hint carried it.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-19.15-11")]
+    public void RetiresAtOnceAnIdBelowRetirePriorToWhenNothingElseIsOwed()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.Side(world, true, ids: 1, limit: 2);
+        using QuicSide client = QuicPaths.Side(world, false, ids: 1, limit: 4);
+        using QuicLink link = QuicPaths.Connected(client, server);
+        QuicEndpoint c = link.Client;
+        ulong pn = 300;
+
+        void Take(byte[] frame)
+        {
+            c.Receive(ToClient(link, pn++, frame), link.Now);
+            Assert.Equal(QuicApi.StateConnected, c.State);
+        }
+
+        int mark = link.Wire.Count;
+        Take(Ncid(3, 0, Id(0x53)));
+        Take(Ncid(100, 99, Id(0x60)));                                      // retires 0 and 3
+        Record(link);
+        Assert.Equal(new ulong[] { 0, 3 }, QuicPaths.FramesOf(link, true, 0x19, mark).Select(f => f.Frame.V1).Order());
+        Record(link);                                                       // nothing more is owed
+        mark = link.Wire.Count;
+        Take(Ncid(98, 0, Id(0x61)));                                        // below 99: retired at once
+        Record(link);
+        Assert.Equal(new ulong[] { 98 }, QuicPaths.FramesOf(link, true, 0x19, mark).Select(f => f.Frame.V1));
+    }
+
+    /// <summary>
     /// The peer retiring an ID of ours whose NEW_ID still waits for room (it numbers it before any frame gave it out): the
     /// ID goes quietly - never told as NEW_ID nor as RETIRED_ID, never given in a frame - and the next ones are issued.
     /// </summary>

@@ -8565,6 +8565,15 @@ and the approved architecture review of that day, section 1):
         `QuicCongestionTests.MasksEveryPacketOfACallPastItsListsLength` (a call of more than 64 packets: the list masked
         mid-call and at its end, every packet opened); `tests/native/tiers.c` (bursts of 0 to 70 at every tier),
         `ct.c` (a burst of secret payloads), `stack.c` (66 packets: two passes).
+      - *Mutation testing of 10a-c* (27 mutants, on 0ee1be11 in a worktree of its own: the hint's six sites and both
+        its early exits, the control frames' exit, the gate's branch, boundary, cap, floor and both callers, the
+        batched seal's checks, limit, count, gather and pass size, the send call's list, flush and its end): 26 caught,
+        1 equivalent (S1: a 1-RTT packet sealed whole as well - the same octets; said beside its code). Two needed a
+        test written for them: I2 (the hint beside an ID retired as it arrives, below the Retire Prior To taken -
+        `QuicIdTests.RetiresAtOnceAnIdBelowRetirePriorToWhenNothingElseIsOwed`: its frame alone, nothing else owed) and
+        B5 (the gate's floor of the initial window - `QuicCongestionTests.KeepsTheInitialWindowAsTheBucketsLeastOnAFastPath`:
+        a two-datagram window on a 900 us path, where 1 ms of the rate is under the initial window); I4 and I5 (an ID
+        frame owed again after a loss) were caught by `QuicRecoveryTests` once it judged them.
    11. **AF_XDP:** the opt-in path, measured on the worker's NIC.
    12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18
        stacks in both roles; h3spec; Chromium and Firefox; curl; OpenSSL 3.5's QUIC; the fuzzing

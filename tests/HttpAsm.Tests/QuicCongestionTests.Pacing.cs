@@ -242,6 +242,38 @@ public sealed unsafe partial class QuicCongestionTests
     }
 
     /// <summary>
+    /// (M4 step 10) Under 1 ms of smoothed RTT the bucket is never less than the initial window: at a window of two
+    /// datagrams and a 900 us round trip, 1 ms of the rate is 1.25 x 2,400 x 1,000 / 900 = 3,333 octets - under the
+    /// initial window - and the bucket filled through a quiet second holds the initial window all the same (qc_bucket's
+    /// floor), so once the window opens wide (white-box, within the same microsecond: no fill between) ten datagrams go at
+    /// once, not the two 3,333 octets would hold. (Mutation testing's B5: the floor removed, two went.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9002-7.7-2#2", "RFC9002-7.7-2#3")]
+    public void KeepsTheInitialWindowAsTheBucketsLeastOnAFastPath()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world, delay: 400);
+        using (server)
+        using (client)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            Assert.Equal(0, c.OpenStream());
+            Assert.Equal(0, c.Write(0, new byte[100_000]));
+            QuicPaths.SetSmoothedRtt(c, 900);
+            QuicCc.SetWindow(c, 2 * Mds);
+            QuicCc.SetTokens(c, 0, link.Now);
+            link.Now += 1_000_000;
+            Assert.Equal(2, Drain(link).Count);                                 // (the window's two: the bucket filled)
+            Assert.Equal(Initial - (2 * Mds), QuicCc.Tokens(c));                // the initial window, less what went
+            QuicCc.SetWindow(c, Plenty);
+            Assert.Equal(8, Drain(link).Count);                                 // the rest of the initial window, at once
+        }
+    }
+
+    /// <summary>
     /// (M4 step 10) Every 1-RTT packet a send call writes gets its header protection, however many there are: the call
     /// lists each one sealed but for it (ha_quic_seal_aead) and masks the list when it is full - 64 packets - and at its
     /// end (ha_quic_hp_flush). With the bucket and the window opened wide white-box, one call into a 160,000-octet room

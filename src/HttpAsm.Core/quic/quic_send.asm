@@ -1357,6 +1357,8 @@ ha_quic_packet_out:
     ; recorded below is its number and frames, and the datagrams leave the call whole. (This routine runs only inside
     ; httpasm_quic_send - its three callers, ha_quic_datagram_out, ha_quic_alternate_out and ha_quic_probe_out, are that
     ; call's - which sets .hp_batch before any of them: a caller outside it would write through a null list and fault.)
+    ; (Mutation testing's S1 - a 1-RTT packet sealed whole as well - is equivalent: the same octets, its mask made
+    ; alone rather than in the pass; only the time tells them apart, which sealbench measured: 4.8% of a seal against 1.)
     cmp     ebp, HTTPASM_QUIC_APPLICATION
     jne     .seal_whole
     call    ha_quic_seal_aead
