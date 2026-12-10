@@ -91,6 +91,7 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-10 | **A send call's 1-RTT packets get their header protection a burst at a time** (M4 step 10; the transport's approved shape, "header protection and the AEADs a burst at a time", whose masks routine step 2 built but the send path never used): `ha_quic_packet_out` seals each 1-RTT packet's AEAD (`ha_quic_seal_aead`) and lists it on `httpasm_quic_send`'s frame; the call's end - or a full list of 64 - masks them all in passes of eight samples side by side (`ha_quic_hp_apply`). Measured on its own (`sealbench.c`): a mask a packet is 4.8% of a 1,445-octet seal, the batched masks 1% (bursts of 10 and of 44 alike). `httpasm_quic_seals` gives callers the same (struct id 96, `httpasm_quic_seal_item`); the connection grew 16 octets to 8,976 for the list's place and count. |
 | 2026-12-10 | **QUIC's receive path opens length-obliviously: two passes, the tag first, then the decryption** (M4 step 10e; RFC9001-9.5-1 is a MUST, so the question was only how): `httpasm_quic_unprotect_ct` keeps the packet number's length secret, and `httpasm_quic_open_ct` moves the ciphertext to the longest number's place, checks the tag with every count the longest number's and the uncertain blocks chosen by mask, and decrypts after the verdict over the region's public length. The other shape - a length-oblivious variant of each stitched AEAD driver, decrypting while it hashes and zeroing on a mismatch as `httpasm_quic_open` does - was weighed by measurement of the parts: the drivers TLS shares stay untouched, no unauthenticated plaintext is ever written, and with each pass made fast (GHASH in YMM pairs, GCM's counter mode alone, ChaCha20's one-time key beside block 1, the move two blocks a step) the pair costs AES-128-GCM 302 ns against the step-by-step 249 at 1,200 octets and 133 against 118 at 50 (`bench.sh`, v3, one core; OpenSSL 3.5.9's open 378 and 173). ChaCha20-Poly1305's 1,466 against 1,149 (OpenSSL 1,415) was Poly1305's latency-bound pass, which the verifier cannot hide under ChaCha20's rounds: four blocks a step in AVX2 (`cp_blocks_avx2`, v3, from 12 blocks by measurement) made it 1,267 against 1,144 (OpenSSL 1,412; `bench.sh ab`, three processes, 1.148-1.158x) - the length-oblivious open now beats OpenSSL's open in both suites (step 10e's record). |
 | 2026-12-10 | **AF_XDP is built in M4 and measured in a VM of its own on worker2** (M4 step 11; the owner's pick of three shown as pages - a VM on worker2, a VM on worker1, deferring it past M4): the 2026-12-05 decision's "measured on the worker's NIC" met three facts - this PC's WSL2 kernel (5.15.153) has no AF_XDP (`CONFIG_XDP_SOCKETS` unset); worker1's four Broadcom BCM5719 ports (`tg3`) take generic XDP only, and the one cabled is its uplink; worker2's Mellanox (`mlx5`: native XDP, zero-copy) is on `nic0`, its only live port - its internet and its link home, with no console. So XDP attaches inside a Debian 13 VM on worker2 (its virtio-net NIC: native XDP), the server and the load in two namespaces over veth as the loopback flagship measures, and worker2's `nic0` is never touched; CI tests it on a veth pair (GitHub's runners: a stock kernel and sudo). |
+| 2026-12-10 | **AF_XDP is built whole, opt-in, for zero-copy NICs only** (M4 step 11; the owner's pick of three shown as pages after the prototype's measure - measured and not built, receive only, all for zero-copy NICs): in VM 920 AF_XDP could run in copy mode only (veth and virtio-net refuse `XDP_ZEROCOPY`), where its sends cost 5.5x the kernel UDP's CPU an octet (GSO's trains lost) and its receives 10% less (step 11's record). So the datapath refuses a NIC without zero-copy (a test-only switch lets the tests run it in copy mode), and its speed stays unmeasured - nothing claimed - until a zero-copy NIC on a spare port exists. |
 | 2026-12-07 | **Teardown is tested under glibc's checked allocator** (M4 step 6b): `tests/run-linux.sh`'s `run_heap` runs the tests tagged `Heap=checked` - answers and zombie connections left to a stop, a restart or a destroy - again on both backends with `libc_malloc_debug.so` and `MALLOC_CHECK_=3`, where a double free aborts instead of corrupting the heap quietly. It was found by `drain_queues` freeing an HTTP/2 zombie at the first of its two queued answers, which the plain allocator let pass with the suite green. |
 | 2026-12-07 | **The server listens on IPv6** (M4 step 6a; the architecture's "IPv6 for both listeners"): the options' IPv4-only `bind_address` became `address4` beside `address6` and `scope_id`, a hard break. **Which families listen**: the flags `HTTPASM_SERVER_IPV4` / `_IPV6` when either is set; else each family whose address is set; else both on their unspecified addresses, IPv6 left out only where the kernel has none - so a server told 127.0.0.1 never listens on every IPv6 interface, and one told nothing serves both. An unknown flag fails create. |
 
@@ -8788,9 +8789,27 @@ and the approved architecture review of that day, section 1):
         bookkeeping a 1,445-octet packet, 10d's profile, and an AEAD call's 39 ns where TLS pays it a 16 KiB record).
         Small answers are at parity per request on four workers and 1.22x on one. Step 11's AF_XDP is the system
         half's lever; 10d's measured bulk path, the user half's.
-   11. **AF_XDP:** the opt-in path - measured in a VM of its own on worker2 (the decision log's 2026-12-10 row, the
-       owner's pick: no worker has a spare port with native XDP, and this PC's WSL2 kernel has no AF_XDP), tested in CI
+   11. **AF_XDP:** the opt-in path - measured in a VM of its own on worker2 (the decision log's 2026-12-10 rows, the
+       owner's picks: no worker has a spare port with native XDP, and this PC's WSL2 kernel has no AF_XDP), tested in CI
        on a veth pair.
+      - **Measured before it was written** (2026-12-10, VM 920; a C prototype, scratch `xdpbench.c`, between two
+        namespaces over veth, 8 s a run, two rounds): veth and the VM's virtio-net both refuse `XDP_ZEROCOPY`
+        (EOPNOTSUPP), so AF_XDP ran in copy mode - a kernel buffer for every frame.
+
+        | | the kernel's UDP | AF_XDP, copy mode | |
+        |---|---:|---:|---|
+        | send 1,400-octet datagrams: the sender's CPU an octet | 0.22 ns (GSO trains) | 1.22 ns | 5.5x |
+        | send: the machine's CPU an octet (sender and sink) | 0.31 ns | 1.97 ns | 6.3x |
+        | send rate, one core | 4,390-4,470 MB/s | 810-820 MB/s | 0.18x |
+        | receive 64-octet datagrams: the receiver's CPU each | 1.21 us (GRO or not) | 1.09-1.10 us | -10% |
+        | receive: the machine's CPU each | 3.24-3.30 us | 2.94-2.97 us | -9% |
+
+        GSO's trains are the send side's win, and copy mode loses them; zero-copy needs a driver that has it (`mlx5`,
+        `ice`, `i40e`) on a spare port with a peer, which no machine here has.
+      - **The owner's pick, shown these numbers as pages** (measured and not built; receive only; all of it for
+        zero-copy NICs): "All, for zero-copy NICs" - the whole datapath, opt-in, refusing a NIC without zero-copy;
+        tested here in copy mode behind a test-only switch; its speed unmeasured until a zero-copy NIC exists, and
+        nothing claimed for it.
    12. **Proof:** the registry gate (`specs/deferred-m4.tsv`); the QUIC interop runner's 18
        stacks in both roles; h3spec; Chromium and Firefox; curl; OpenSSL 3.5's QUIC; the fuzzing
        campaign; the benchmarks against quiche, ngtcp2, msquic, OpenSSL, nginx and h2o. Then the
