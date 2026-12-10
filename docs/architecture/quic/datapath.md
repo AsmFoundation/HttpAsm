@@ -1,0 +1,88 @@
+# The datapath
+
+The server's QUIC runs on the kernel's UDP, batched. Each worker has a UDP socket per address family beside its
+TCP listener, on the same port, in the port's SO_REUSEPORT group.
+
+## The sockets
+
+| Option | Why |
+|---|---|
+| SO_REUSEPORT, with the steering program | every worker's socket in the port's group; datagrams reach the worker that owns their connection |
+| IPV6_V6ONLY | as the TCP listeners: IPv4 never reaches the IPv6 socket as a mapped address |
+| UDP_GRO | one flow's datagrams come as one message, their size in a control message |
+| IP_RECVTOS / IPV6_RECVTCLASS | each datagram's ECN mark (RFC 9000 13.4) |
+| IP_PKTINFO / IPV6_RECVPKTINFO | the local address a datagram came to, so a wildcard socket answers from the address the client used |
+| IP_MTU_DISCOVER = PROBE | the don't-fragment bit set and the kernel's path-MTU cache not consulted: the transport's DPLPMTUD sizes datagrams |
+
+## Receiving and sending
+
+- **Receiving:** `recvmmsg` takes up to 32 messages at a time, each a GRO batch of up to 64 KiB, and every
+  datagram goes to its connection with its path and ECN mark. A socket's readiness takes at most 8 such calls
+  before the turn goes on, so a flood on one family cannot starve the other or the TCP side.
+- **Sending:** each burst a connection writes - equal-sized datagrams on one path - goes straight into the
+  worker's send area and becomes one message with a UDP_SEGMENT control message (GSO: the kernel cuts the
+  train), its ECN mark and its source address. Up to 16 connections' bursts leave in one `sendmmsg`.
+- **What a full socket buffer refuses is dropped,** as a network drops what its queue cannot hold: the
+  connection's recovery sends it again, and the pacer keeps bursts to what the path carries. A route that
+  cannot take UDP_SEGMENT (no checksum offload) gets the train again one datagram at a time, and GSO is off
+  for the rest of the start.
+
+## Steering datagrams to their worker
+
+Without help the kernel picks a socket in the group by a hash of the 4-tuple. That is right for a client's first
+datagrams - its Initial, retransmissions and 0-RTT share a 4-tuple and reach one worker - and wrong after a
+client migrates or its NAT rebinds. So the server's connection IDs name their worker, and a **classic BPF
+program** of 11 instructions, attached to the group, maps each datagram back:
+
+```nasm
+    ldb  [0]               ; the first octet
+    jset #0x80, 4, 2       ; the header form: long (to 4), short (to 2)
+    ld   [1]               ; a short header: our ID starts at octet 1 (its length is ours, 8)
+    ja   7
+    ldb  [5]               ; a long header: the Destination ID's length
+    jeq  #8, 6, 10         ; only an 8-octet ID can be ours
+    ld   [6]               ; its first four octets
+    mul  #M                ; this start's secret odd multiplier
+    rsh  #S                ; S = 32 - b: b bits name the workers
+    ret  a                 ; an index past the group: the kernel's hash
+    ret  #0xffffffff       ; any other length: the kernel's hash
+```
+
+Classic BPF needs no privilege (an eBPF program, which could decrypt QUIC-LB's encrypted IDs, needs
+CAP_BPF). It hides the worker behind M, which an observer never sees and which changes at every start, so a
+connection's IDs stay unlinkable (RFC 9000 9.5).
+
+**Strays:** a datagram that still reaches another worker - coalesced by GRO with another connection's, or a
+group a restart reordered - is handed to its owner through a lock-free stack per worker (1,024 at once at most),
+and the owner is woken as answers wake it.
+
+## Routing within a worker
+
+Each worker keeps an ID table of every ID of every connection it holds: the handshake's, each one issued, and
+the client's original Destination ID until the handshake completes. The table is keyed by SipHash-1-3 under a
+key drawn at each start - a client chooses its original ID, and an unkeyed hash would let it pile them on one
+slot - with linear probing and no tombstones, sized to twice the IDs the connection cap can hold.
+
+A datagram for no connection:
+
+- **a client's Initial** (1,200 octets at least) starts one - or gets a Retry first when the server asks every
+  client for one, or past the handshakes in progress the caller set;
+- **a long header of an unaccepted version** gets a Version Negotiation, from a datagram of 1,200 octets or
+  more;
+- **a short header whose ID could be ours** gets a stateless reset, smaller than what it answers.
+
+Version Negotiations and resets come from a bucket of 64, refilled at 1,000 a second: a flood of spoofed
+datagrams gets no more answers than that, so the server is no amplifier. A Retry is smaller than the Initial
+that asked for it and needs no bucket.
+
+## The flagship goal
+
+HTTP/3 at or below HTTP/2 over TLS's server CPU per octet. A 2024 study ("QUIC is not Quick Enough over Fast
+Internet", WWW '24) found HTTP/3 up to 45.2% below HTTP/2's throughput on fast links. On loopback with 1 MiB
+answers (2026-12-10), HttpAsm's HTTP/3 cost 1.70 to 2.06 times HTTP/2's server CPU per octet, from 3.72 to
+3.93 before milestone 4's step 10 (see [Benchmarks](../../benchmarks/quic.md)). The goal is not reached yet.
+
+## Not built
+
+AF_XDP, decided as milestone 4's last step: an opt-in path that needs root, to be measured on the worker
+machine's network card.

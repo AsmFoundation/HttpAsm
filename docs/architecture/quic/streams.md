@@ -1,0 +1,59 @@
+# Streams and flow control
+
+## Writing
+
+What a stream writes stays in the caller's buffers - referenced, never copied - until an ACKED event says the
+peer has it; then the buffers below the acknowledged offset are the caller's again. A stream keeps up to
+`config.segments` writes outstanding (8 by default); a write past them is refused until an acknowledgment
+frees one. The FIN is a write's flag; a reset (`httpasm_quic_stream_reset`) abandons the stream's side.
+
+**Footgun:** the buffers must stay as they are until acknowledged: the connection reads them again for every
+retransmission.
+
+## Reading
+
+What comes is handed over inside the datagram as STREAM events, in order, a frame's new octets at a time.
+Data that arrives out of order waits in the reassembly pool (`config.reassembly`, 32,768 octets by default,
+in blocks of 256). When the pool is full, the packet is dropped unacknowledged, for the peer to send again
+(RFC 9000 2.2, 13.1).
+
+**Flow control opens as the caller consumes,** not as data arrives (`httpasm_quic_stream_consumed`): a slow
+reader holds back its own stream, never the connection's memory. MAX_DATA and MAX_STREAM_DATA follow
+consumption.
+
+## Stream limits
+
+A connection holds stream slots for the peer's streams (its transport parameters' `initial_max_streams_bidi`
+and `_uni`) and its own (`config.streams`, 16 by default), 65,536 at most in all. A slot of the peer's is raised
+again (MAX_STREAMS) only as one of its streams ends.
+
+**Footgun:** a stream never consumed to its end, or never finished (FIN or reset), keeps its slot - and a slot
+of the peer's is a stream the peer may not open.
+
+## Priorities
+
+Each stream has an urgency, RFC 9218's scale from 0 (first) to 7 (last), 3 by default. Packets carry the most
+urgent streams with something to send, round-robin among equals. DATAGRAM frames have an urgency too, and at
+equal urgency go before streams.
+
+## Datagrams
+
+DATAGRAM frames (RFC 9221) are sent once and never again: lost with their packet. They are copied into a
+queue (`config.datagram_room`) and must fit a 1-RTT packet of the active path. **Footgun:** a datagram queued
+for a larger path that the connection then left (a migration starts the new path at 1,200 octets) is dropped
+unsent, as RFC 9221 5 lets a sender.
+
+## Stopping and resetting
+
+STOP_SENDING from the peer resets our side with its code at once (RFC 9000 3.5), and the stream's buffers are
+the caller's again. RESET_STREAM from the peer ends its side; data held for it is dropped.
+
+## The head of line under loss
+
+A receiver whose reassembly pool is full drops every packet past a gap, and a probe timeout's probes carry the
+oldest packets in flight. When the gap's retransmission was lost too, every original after it went into the
+full pool and was dropped, no acknowledgment came, and each probe timeout reclaimed the next oldest originals
+past the gap: the stream stalled for good. So **from the second probe timeout in a row, a probe carries each
+stream's head of line** - its first unacknowledged octets, 1,200 at most - which a receiver takes whatever its
+pool holds; its acknowledgment restarts loss detection, and the rest follows (see
+[The HTTP/3 upload stall](../../articles/upload-stall.md)).
