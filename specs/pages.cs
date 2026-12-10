@@ -17,7 +17,8 @@
 // Inputs: specs/documents.json, specs/requirements.tsv, the three deferral files, the gates' document
 // lists read out of tests/HttpAsm.Tests/RegistryTests.cs (a gate added or renamed there makes this tool
 // fail rather than guess), and every tests/HttpAsm.Tests/*.cs for the [Requirement] names and the test
-// method each belongs to. The pages name no other .md file (the knowledge base's rule).
+// method each belongs to. The pages name no other .md file (the knowledge base's rule): a deferral reason's pointer to
+// one - "(docs/DESIGN.md section 1)" - is left out of the page, and a page that would still name one fails the tool.
 //
 // Exit status: 0 success; 1 a check failed or an input is missing or malformed; 2 wrong usage.
 // =============================================================================
@@ -387,6 +388,21 @@ internal static class Pages
 
         pages["index.md"] = IndexPage(summary);
         pages["toc.yml"] = Menu(registry.Documents);
+
+        // The knowledge base names no .md file but its own: any "name.md" a page holds must be one of these pages (the
+        // index's links). Another - a deferral reason's pointer Reason did not recognize - fails the tool, so the rule
+        // cannot be broken silently by a new deferral.
+        foreach ((string name, string content) in pages)
+        {
+            foreach (Match m in Regex.Matches(content, @"[\w/-]+\.md\b"))
+            {
+                if (!pages.ContainsKey(m.Value))
+                {
+                    throw new InvalidDataException($"{name} would name \"{m.Value}\" (a reason's pointer to another .md file: extend Reason)");
+                }
+            }
+        }
+
         return pages;
     }
 
@@ -599,8 +615,20 @@ internal static class Pages
             return status.Tests.Count > 3 ? $"Proven: {tests} and {status.Tests.Count - 3} more" : $"Proven: {tests}";
         }
 
-        return status.Rule is { } rule ? $"Deferred ({Cell(rule.Kind)}): {Cell(rule.Reason)}" : $"Open: {OpenWhy(document)}";
+        return status.Rule is { } rule ? $"Deferred ({Cell(rule.Kind)}): {Cell(Reason(rule.Reason))}" : $"Open: {OpenWhy(document)}";
     }
+
+    /// <summary>
+    /// A parenthesis in a deferral's reason that points the reader at another of the repository's .md files - "(docs/
+    /// DESIGN.md section 1)", "(benchmarks/README.md)" - with the space before it: the knowledge base names no .md file
+    /// but its own (the owner's rule), and the reason reads whole without the pointer.
+    /// </summary>
+    private static readonly Regex MdPointer = new(@"\s*\((?:docs|benchmarks)/[^()]*?\.md\b[^()]*\)", RegexOptions.Compiled);
+
+    /// <summary>A deferral's reason as a page shows it: <see cref="MdPointer"/>'s parentheses left out.</summary>
+    /// <param name="reason">The rule's reason, as the deferral file writes it.</param>
+    /// <returns>The reason without them.</returns>
+    private static string Reason(string reason) => MdPointer.Replace(reason, "");
 
     /// <summary>A row's requirement for its cell: a grammar block as code, a sentence escaped.</summary>
     /// <param name="row">The row.</param>

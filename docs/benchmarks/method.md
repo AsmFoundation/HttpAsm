@@ -1,0 +1,68 @@
+# Method
+
+## Microbenchmarks: `benchmarks/bench.sh`
+
+A case is one routine on one input. Every contender of a case runs once per round, round after round, in one process
+pinned to one core, in a new random order each round. The suites:
+
+- **`tiers`:** each multi-version routine at every CPU tier, on inputs around the vector widths;
+- **`parsers`:** the library's whole routines on realistic inputs, at the best tier and at v1;
+- **`rivals`:** HttpAsm beside other libraries doing the same work - picohttpparser and llhttp (request and response
+  heads), nghttp2 (HPACK), OpenSSL's libcrypto (every primitive, AEADs both ways), OpenSSL's X.509 (validation, path
+  building, revocation, OCSP, x509-limbo's cases), mlkem-native (ML-KEM) - each rival's output checked against
+  HttpAsm's before its row is timed;
+- **`tls`, `quic`:** whole TLS handshakes and records through memory, QUIC packet protection and QUIC-mode handshakes,
+  against the pinned OpenSSL 3.5.9 and the machine's 3.0.13.
+
+The rivals are built from pinned sources with their best flags (`-O3 -march=native`).
+
+### Reading a verdict
+
+Each row gives the contender's fastest and median time per call, and its **paired ratio**: in each round, the first
+row's time over this row's, both measured within milliseconds of each other; the row shows the median of the ratios
+with its bootstrap 95% interval. The verdict is *faster* when the whole interval lies above both 1 and an A/A twin's
+interval (the same code measured twice), *slower* when it lies below both, and *noise* otherwise.
+
+Why pairing, measured on 2026-11-26 over one 41-round run judged three ways:
+
+| Rule | What it did |
+|---|---|
+| The fastest sample | called identical code faster four times and slower once |
+| Unpaired medians | right verdicts, but an A/A interval of ±10%: a real 8% gain read as noise |
+| **Paired rounds** | right verdicts, with an A/A interval of about ±2%: the host's drift hits both sides of a round alike |
+
+### Two builds: `bench.sh ab COMMIT`
+
+COMMIT's library is built in a worktree and loaded beside the tree's own, both interleaved at every tier. **A change is
+proven only when three processes give the same verdict:** identical code at another address can run up to 12% faster
+or slower in one process, through branch-predictor and cache-set aliasing, and every process loads the builds at new
+random addresses. Against an identical copy, one process erred in 6 of 220 comparisons; three agreeing, in none.
+
+### Instruction counts and loop analysis
+
+- **`icount`:** Intel SDE counts the instructions each contender executes per call, exactly, the same on every run.
+- **`mca`:** llvm-mca's simulated cycles for each version's loops - a guide for a loop's design, never a proof. It is
+  kept only while its predictions agree with measurements (2.00x predicted against 1.99-2.10x measured, for the
+  first loop checked).
+
+AVX-512 is not timed on a machine without it; `tests/native/tiers` still proves its versions equal to v1 under SDE.
+
+## Whole servers: `run.sh`, `ab.sh`, `tls.sh`, `quic.sh`, `flagship.sh`
+
+A whole server runs with its workers pinned, the load generator (wrk, h2load, or HttpAsm's own QUIC load) on other
+cores, in rounds of 10 seconds, and the measure is **the server's CPU time per request** (or per octet), from the
+kernel's accounting: throughput alone misleads where the load generator and the loopback are as much in charge as the
+server - the same build ran at 1.02 and 0.91 million requests a second in one run, 12% apart.
+
+- **`run.sh`:** HttpAsm, an A/A twin, the HTTP/1.1-only build, nginx and h2o, cleartext.
+- **`ab.sh`:** two builds of HttpAsm interleaved, with an A/A twin.
+- **`tls.sh`:** HTTPS, one worker each: full handshakes, keep-alive HTTP/1.1, HTTP/2, 1 MiB answers.
+- **`quic.sh`:** QUIC's backends, small and large answers, the load sleeping or spinning.
+- **`flagship.sh`, `flagship-ab.sh`:** HTTP/3's CPU per octet against HTTP/2 over TLS's, with large answers.
+
+## Conditions
+
+- **The development machine is shared** with other work; each record notes the host's load when it mattered, and
+  every A/A control's spread. A run whose controls drift is repeated.
+- **Confine and pin:** microbenchmarks pin one thread to one performance core.
+- **Results from different runs are not compared:** each comparison is within one run.
