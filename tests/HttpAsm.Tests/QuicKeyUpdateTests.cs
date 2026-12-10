@@ -219,10 +219,12 @@ public sealed unsafe class QuicKeyUpdateTests
     /// (6.4-2: protected with older keys than a lower number was, it is never opened); once the previous generation's three
     /// PTOs ran, an old packet below 100 no longer opens either - it is tried under the next generation's keys all the same,
     /// one open as every packet gets whatever its bits say (6.3-1: no drop that skips the open and times apart), and counts
-    /// as a forgery too.
+    /// as a forgery too. (M4 step 12a) The old phase's packet numbered past 100 is RFC 9001 5.5-1#1's: a higher number than
+    /// one received, which neither its key nor the next can unprotect - discarded.
     /// </summary>
     [Fact]
-    [Requirement("RFC9001-6.2-2#1", "RFC9001-6.4-2#1", "RFC9001-6.4-2#2", "RFC9001-6.1-8#1", "RFC9001-6.5-5#1", "RFC9001-6.5-7#2")]
+    [Requirement("RFC9001-6.2-2#1", "RFC9001-6.4-2#1", "RFC9001-6.4-2#2", "RFC9001-6.1-8#1", "RFC9001-6.5-5#1", "RFC9001-6.5-7#2",
+        "RFC9001-5.5-1#1")]
     public void FollowsThePeersUpdateAndReadsAroundIt()
     {
         Platform.RequireLinuxX64();
@@ -605,10 +607,11 @@ public sealed unsafe class QuicKeyUpdateTests
     /// <summary>
     /// AES-GCM's confidentiality limit (RFC 9001 6.6-4): 65,536 packets before the key's 2^23 the connection updates by
     /// itself as it next sends - the MUST of 6.6-4#3, ahead of 6.5-6's wait, a previous read generation still kept dropped
-    /// first - its next packet of the next generation; one packet fewer under the key, it does not.
+    /// first - its next packet of the next generation; one packet fewer under the key, it does not. (M4 step 12a) RFC 9001
+    /// 5.3-9's MUST likewise: the key update before any limit of the AEAD is passed.
     /// </summary>
     [Fact]
-    [Requirement("RFC9001-6.6-4#3", "RFC9001-6.6-4#1")]
+    [Requirement("RFC9001-6.6-4#3", "RFC9001-6.6-4#1", "RFC9001-5.3-9")]
     public void UpdatesBeforeTheConfidentialityLimit()
     {
         Platform.RequireLinuxX64();
@@ -791,10 +794,11 @@ public sealed unsafe class QuicKeyUpdateTests
     /// <summary>
     /// The next read keys are made ahead and kept (RFC 9001 6.3-1, 6.3-4, 9.5-3): a packet whose phase bit is flipped but
     /// whose keys are no generation's - a forgery - is tried with the next keys, fails, and changes nothing: the next
-    /// generation's own packet opens after it as if it never came.
+    /// generation's own packet opens after it as if it never came. (M4 step 12a) The forgery is RFC 9001 5.5-1#2's packet
+    /// that appears to start a key update but cannot be unprotected: discarded.
     /// </summary>
     [Fact]
-    [Requirement("RFC9001-6.3-1", "RFC9001-6.3-4", "RFC9001-9.5-3")]
+    [Requirement("RFC9001-6.3-1", "RFC9001-6.3-4", "RFC9001-9.5-3", "RFC9001-5.5-1#2")]
     public void KeepsTheNextKeysPastAForgedPhase()
     {
         Platform.RequireLinuxX64();

@@ -692,6 +692,67 @@ public sealed unsafe class TlsQuicTests
     }
 
     /// <summary>
+    /// (M4 step 12a) A level moved past takes no octet beyond what its flow brought (RFC 9001 4.1.3-10.2#1): the client
+    /// takes the server's ServerHello at Initial - its Handshake level installed - and an octet more at Initial in a later
+    /// call, past the end of that flow, is PROTOCOL_VIOLATION (10.2#2); the server likewise once the client's Finished
+    /// moved it to 1-RTT, an octet more at Handshake.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9001-4.1.3-10.2#1")]
+    public void RefusesNewOctetsAtALevelItMovedPast()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using (TlsServerHarness server = world.Server())
+        using (TlsClientHarness client = world.Client())
+        {
+            byte[] hello = client.QuicTake().Single(c => c.Level == Initial).Octets;
+            Assert.Equal(hello.Length, server.QuicReceive(Initial, hello).Answer);
+            byte[] serverHello = server.QuicTake().Single(c => c.Level == Initial).Octets;
+            Assert.Equal(serverHello.Length, client.QuicReceive(Initial, serverHello).Answer);
+            Assert.True(client.QuicSecret(Handshake, 0).Answer > 0);                   // the Handshake level installed
+            TlsServerHarness.Received r = client.QuicReceive(Initial, [2]);
+            Assert.Equal((-1L, TlsEngine.EventFailed, TlsEngine.QuicProtocolViolation), (r.Answer, r.Event.Kind, r.Event.Alert));
+        }
+
+        using (TlsServerHarness server = world.Server())
+        using (TlsClientHarness client = world.Client())
+        {
+            QuicPump.Seen seen = QuicPump.Run(client, server);
+            Assert.True(seen.ClientConnected == 0 && seen.ServerConnected == 0, seen.Why);
+            TlsServerHarness.Received r = server.QuicReceive(Handshake, [20]);
+            Assert.Equal((-1L, TlsEngine.EventFailed, TlsEngine.QuicProtocolViolation), (r.Answer, r.Event.Kind, r.Event.Alert));
+        }
+    }
+
+    /// <summary>
+    /// (M4 step 12a) A ClientHello is not refused for a suite the server does not take (RFC 9001 5.3-3): the client's hello
+    /// with TLS_AES_128_CCM_8_SHA256 - which QUIC never takes - and a GREASE suite put first is taken whole, and the server
+    /// answers with a ServerHello naming one of the TLS 1.3 suites it does take. (The client's own transcript differs from
+    /// the hello the server read, so the handshake stops there.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9001-5.3-3")]
+    public void PassesOverSuitesItDoesNotTake()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using TlsServerHarness server = world.Server();
+        using TlsClientHarness client = world.Client();
+        QuicHello hello = QuicHello.Read(client.QuicTake().Single(c => c.Level == Initial).Octets);
+        byte[] suites = [0x13, 0x05, 0xEA, 0xEA, .. hello.Suites[2..]];
+        byte[] changed = (hello with { Suites = [(byte)(suites.Length >> 8), (byte)suites.Length, .. suites] }).Write();
+        TlsServerHarness.Received r = server.QuicReceive(Initial, changed);
+        Assert.Equal((long)changed.Length, r.Answer);
+        byte[] serverHello = server.QuicTake().Single(c => c.Level == Initial).Octets;
+        Assert.Equal(2, serverHello[0]);                                               // a ServerHello
+        int at = 4 + 2 + 32;                                                           // its legacy_session_id_echo
+        at += 1 + serverHello[at];
+        ushort suite = BinaryPrimitives.ReadUInt16BigEndian(serverHello.AsSpan(at));
+        Assert.InRange(suite, (ushort)0x1301, (ushort)0x1303);
+    }
+
+    /// <summary>
     /// No compatibility mode over QUIC (RFC 9001 8.4): a ClientHello with a legacy_session_id fails the server
     /// PROTOCOL_VIOLATION - the SHOULD taken as a MUST, QUIC clients sending none - with nothing queued.
     /// </summary>

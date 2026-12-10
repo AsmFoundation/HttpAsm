@@ -249,6 +249,51 @@ public sealed unsafe class QuicMigrationTests
     }
 
     /// <summary>
+    /// (M4 step 12a) A path validation's round trip is no RTT sample (RFC 9002 6.2.2-2#2): a move to another address starts
+    /// the server's estimate again, and its PATH_CHALLENGE to the new address is answered 30 ms on by a PATH_RESPONSE in a
+    /// packet that acknowledges nothing - the path validated, the estimate still empty: the new path's PTO still counts from
+    /// kInitialRtt (6.2.2-2#1's MAY, the challenge's delay as the initial RTT, is not taken). The first acknowledgment of a
+    /// packet sent after the move then samples it.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9002-6.2.2-2#2")]
+    public void TakesNoSampleFromAPathValidation()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.Side(world, true);
+        using QuicSide client = QuicPaths.Side(world, false);
+        using QuicLink link = QuicPaths.Connected(client, server);
+        QuicEndpoint s = link.Server!;
+        Assert.NotEqual(0UL, QuicPaths.RttFlags(s));
+        link.Now += 50_000;
+        QuicPath elsewhere = QuicPaths.Path(QuicPaths.ServerAddress, QuicPaths.ClientElsewhere);
+        // a PING padded so the amplification limit lets the server's challenge go expanded to 1,200 octets at once (8.2.1-5):
+        // one validation, of the address and the size together
+        s.Receive(QuicPaths.ToServer(link, 400, [0x01, .. new byte[400]]), link.Now, elsewhere);
+        Assert.Contains(s.Events, v => v.Kind == QuicApi.EventMigrated && v.Flags == QuicApi.EfPeer);
+        Assert.Equal(0UL, QuicPaths.RttFlags(s));
+        int mark = link.Wire.Count, told = s.Events.Count;
+        foreach ((byte[] d, QuicPath p) in s.SendAll(link.Now))
+        {
+            QuicPaths.Lose(link, false, d, p);
+        }
+
+        // the packet that carried the challenge to the new address (ack-eliciting: its acknowledgment would sample)
+        QuicWire.Packet probe = Assert.Single(QuicPaths.SentBy(link, false, mark),
+            p => QuicPaths.Same(p.Path.Remote, QuicPaths.ClientElsewhere) && QuicPaths.Has(p.Packet, 0x1a)).Packet;
+        byte[] challenge = probe.Frames.First(f => f.Type == 0x1a).Data!;
+        s.Receive(QuicPaths.ToServer(link, 401, [0x1b, .. challenge, .. new byte[1200]]), link.Now + 30_000, elsewhere);
+        Assert.Contains(QuicPaths.News(s, told), v => v.Kind == QuicApi.EventPathValidated && v.Flags == 0);
+        Assert.Equal(0UL, QuicPaths.RttFlags(s));
+        Assert.Equal(0UL, QuicPaths.SmoothedRtt(s));
+
+        s.Receive(QuicPaths.ToServer(link, 402, QuicPaths.Ack(probe.Pn)), link.Now + 40_000, elsewhere);
+        Assert.NotEqual(0UL, QuicPaths.RttFlags(s));
+        Assert.Equal(40_000UL, QuicPaths.SmoothedRtt(s));
+    }
+
+    /// <summary>
     /// A client moves itself (httpasm_quic_migrate, RFC 9000 9.2): MIGRATED with no flag by the next call, its estimate
     /// started again (9.4-2#1), its packets from the new address to an ID of the server's never used before (9.5-3). The
     /// server follows (MIGRATED, EF_PEER; another host, so its estimate starts again too), validates the address (9-4,

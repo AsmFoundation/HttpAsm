@@ -51,3 +51,120 @@ RFC9221-5.4-1#2			option	not taken: a datagram held by the congestion window wai
 # ---- RFC 9287 (greasing the QUIC bit)
 RFC9287-3.1-3#1			option	not taken: a client keeps the QUIC bit 1 until it has the server's parameters in this connection, whatever token it holds
 RFC9287-3.2-2			spec	addressed to the authors of extensions that give the bit a meaning; none is implemented
+# ---- RFC 7838 (HTTP alternative services): the server's advertisement is M4 step 7d's (AltSvcTests); the client's side
+# - a cache of alternatives that moves requests to them - is the full client's: "M4's client is what the interop runner
+# and h3spec need; the full client - pools, redirects, retries - stays M5's" (M4 step 9). M4's client connects where its
+# caller says, HTTP/3 by httpasm_client_connect_quic.
+RFC7838-2.4-p1			option	not taken in M4: the client uses no alternative service (the full client's, M5, may)
+RFC7838-2-p10			M5	a client's that uses alternative services (the full client's)
+RFC7838-2-p12			M5	a client's that uses alternative services (the full client's)
+RFC7838-2.1-*			M5	a client's assurance that an alternative is the origin's (the full client's)
+RFC7838-2.2-p5			M5	a client's cache of alternatives (the full client's)
+RFC7838-2.3-p1			M5	a client's that uses TLS-based alternative services (the full client's)
+RFC7838-2.4-*			M5	a client's use of alternatives, its proxies and its fallback (the full client's)
+RFC7838-3-p5#*			design	the library's advertisement names "h3" alone, token octets with nothing to percent-encode (AltSvcTests: 3-p7); a handler's own Alt-Svc goes as the handler wrote it, checked as any field value
+RFC7838-3-p8			design	the library's advertisement percent-encodes nothing (3-p5#*'s reason); a handler's own Alt-Svc is the handler's
+RFC7838-3-p23			option	deviated from, M4 step 7d's decision: HTTP/2's answers carry the field, not an ALTSVC frame - every client of RFC 7838 reads the field, and curl reads nothing else (docs/DESIGN.md, 7d)
+RFC7838-3-p25#*			M5	a recipient's reading of Alt-Svc values (the full client's parser)
+RFC7838-3-p27			M5	a recipient's reading of Alt-Svc values (the full client's parser)
+RFC7838-3.1-p17			M5	a recipient's reading of persist (the full client's cache)
+RFC7838-4-p4			M5	a client's reading of ALTSVC frames (the full client's, with HTTP/2)
+RFC7838-4-p10			option	no ALTSVC frame is sent (3-p23) and a received one is ignored (4-p13: Http2FrameTests.IgnoresAltSvcFrames), so its Origin field is never written or read
+RFC7838-4-p15			design	the library relays no frame: its HTTP/2 server ignores ALTSVC frames (4-p13) and writes frames of its own alone
+RFC7838-5-p4			M5	a client's that uses alternative services: Alt-Used (the full client's)
+RFC7838-6-*			M5	a client's handling of 421 from an alternative (the full client's cache and retries)
+RFC7838-7.3.1-p1			spec	addressed to the registrations of new Alt-Svc parameters
+RFC7838-8-p1			design	the library's advertisement names no host (h3=":PORT": AltSvcTests, 3-p10), so no domain name appears in it; a handler's own Alt-Svc is the handler's
+RFC7838-9.2-p6			M5	a client's that uses alternative services (the full client's): it validates an alternative's certificate as the origin's
+RFC7838-9.4-p3			M5	a user agent's cache of alternatives (the full client's)
+# ---- RFC 8899 (DPLPMTUD, as RFC 9000 14.3 adapts it to QUIC: quic_path.asm)
+RFC8899-1.3-2			spec	the UDP Usage Guidelines (BCP 145) quoted in the introduction; QUIC runs DPLPMTUD itself (RFC 9000 14.3)
+RFC8899-1.3-4			spec	DCCP's requirement, quoted in the introduction
+RFC8899-2-3.22.1#*			spec	RFC 4821's requirement on links, quoted: every link enforces its MTU
+RFC8899-3-3.2#2			design	every UDP socket asks IP_MTU_DISCOVER / IPV6_MTU_DISCOVER = PROBE (udp.asm, client_quic.asm): the Don't Fragment bit set, never fragmented at the IP layer; AF_XDP's own IPv4 frames carry DF (xdp_frame.asm)
+RFC8899-3-3.4#2			design	a probe carries no user data - PING and PADDING alone (3-3.4#1: QuicPmtuTests.FindsTheLinkMtu) - so nothing in it needs a retransmission
+RFC8899-3-3.6#*			option	no PTB message is used: the library reads no ICMP (4.6.1-2.1's MAY), so none is validated, raises anything or triggers a probe
+RFC8899-3-3.7#6			design	the congestion window counts octets (RFC 9002 7), never packets of a fixed size
+RFC8899-3-3.8			design	a probe's PING and PADDING are no stream data: no flow control counts them (RFC 9000 4)
+RFC8899-3-3.9#*			option	not taken: each connection searches its own active path (quic_path.asm); nothing is shared with other connections or the IP layer's cache
+RFC8899-3-5.1#1			design	stream data is cut into packets of the path's PLPMTU (RFC 9000 2, 13), whatever size the application writes
+RFC8899-3-5.1#2			design	streams take any size from the application while the search runs (cut to BASE_PLPMTU's datagrams until it ends); a DATAGRAM frame's limit is the PLPMTU found so far (httpasm_quic_max_datagram)
+RFC8899-4.1-2			design	a probe's padding is PADDING frames, which the receiver's frame reader knows and passes by (RFC 9000 19.1)
+RFC8899-4.4-3			design	stream data is cut into packets of the path's PLPMTU (RFC 9000 2, 13), whatever size the application writes
+RFC8899-4.5-1			design	the sockets' PMTU mode is PROBE (udp.asm, client_quic.asm): the kernel's path-MTU cache neither limits nor refuses a datagram, and DPLPMTUD alone sizes them
+RFC8899-4.6.1-2.1			design	taken: the library reads no ICMP, so no PTB message reaches DPLPMTUD
+RFC8899-4.6.1-*			option	no PTB message is used (4.6.1-2.1): nothing to validate
+RFC8899-4.6.2-*			option	no PTB message is used (4.6.1-2.1): neither a PLPMTU set from one nor an error state entered on one
+RFC8899-5-2#1			design	QUIC's DPLPMTUD is the only one between the endpoints: the sockets leave path MTU to it (4.5-1's PROBE mode)
+RFC8899-5.1.1-2.2.1#2			option	deviated from, M4 step 4c's choice: the PROBE_TIMER is the larger of 1 second (5.1.1's MUST) and three PTOs - a QUIC probe is acknowledged within a PTO as any packet is (RFC 9002 6.2), and fifteen seconds a failure would stretch a search over minutes
+RFC8899-5.1.1-2.6.1			design	no CONFIRMATION_TIMER: QUIC is an acknowledged packetization layer, its acknowledgments confirming the path
+RFC8899-5.1.2-2.6			app	the caller's: config.mtu bounds MAX_PLPMTU (the link MTU less the IP and UDP headers: ha_quic_pmtu_max)
+RFC8899-5.2-6.8.2			design	in SEARCH_COMPLETE no probe is due until the PMTU_RAISE_TIMER starts another search (ha_quic_pmtu_due: SEARCHING alone)
+RFC8899-5.3.1-2			app	the caller's: config.mtu bounds MAX_PLPMTU (ha_quic_pmtu_max)
+RFC8899-6.1-*			spec	addressed to applications that run DPLPMTUD over UDP themselves; QUIC is the packetization layer here (RFC 9000 14.3)
+RFC8899-6.1.*			spec	addressed to applications that run DPLPMTUD over UDP themselves; QUIC is the packetization layer here (RFC 9000 14.3)
+RFC8899-6.2-*			spec	addressed to SCTP
+RFC8899-6.2.*			spec	addressed to SCTP
+RFC8899-8-4			option	no PTB message is used (4.6.1-2.1): nothing to validate
+RFC8899-8-6			option	no PTB message is processed (4.6.1-2.1)
+RFC8899-8-8			design	the PLPMTU moves on acknowledged probes and black holes alone - no PTB message, no IP-layer cache -, and a completed search runs again after the PMTU_RAISE_TIMER
+# ---- RFC 9001 (TLS for QUIC)
+RFC9001-4.1.2-2			option	not taken: a client's handshake is confirmed by HANDSHAKE_DONE alone (4.1.2-1: QuicConnTests.CompletesAHandshake)
+RFC9001-4.5-4			app	the caller's: a client resumes with the session it is given (httpasm_client_connect_quic, httpasm_quic_connect's options) and saves the newest ticket as each comes (httpasm_client_session), so a caller that offers the latest session offers each ticket once
+RFC9001-4.6.2-4			option	not taken as such: a Version Negotiation's new attempt offers no session at all (quic_recv.asm's ha_quic_restart: RFC 9368 6-4), so no 0-RTT; a Retry keeps the attempt's 0-RTT key, and what its 0-RTT packets carried goes again only as recovery finds them lost
+RFC9001-4.7-1			design	addresses are validated by Retry (QuicServerTests.AsksEveryClientForARetryWhenTold, HTTPASM_SERVER_QUIC_RETRY) or a NEW_TOKEN's token; the TLS server's HelloRetryRequest carries no cookie (tls/server.asm: it keeps its own state)
+RFC9001-4.8-4			option	not taken: a TLS alert closes with its own CRYPTO_ERROR, 0x100 + the alert (4.8-3: QuicConnFrameTests.ClosesWithTlsAlertsAsCryptoErrors)
+RFC9001-4.9.3-3#2			option	not taken: a server's 0-RTT key goes at the client's first 1-RTT packet (4.9.3-3#1: QuicConnRulesTests.DiscardsTheZeroRttKeysOnce1RttRuns); a 0-RTT packet reordered past it is dropped, and the client sends its frames again in 1-RTT as its recovery finds them lost
+RFC9001-4.9.3-3#5			option	the key goes at the client's first 1-RTT packet already (4.9.3-3#1): no earlier moment to find by tracking 0-RTT's missing numbers
+RFC9001-5.1-5			spec	addressed to other versions of TLS; QUIC here runs over TLS 1.3 alone (RFC 9001 4.2)
+RFC9001-5.2-7			spec	addressed to the designers of future QUIC versions (version 2's own salt: RFC 9369 3.3.1, QuicProtectTests)
+RFC9001-5.6-3			spec	addressed to application protocols: HTTP/3's profile is RFC 9114 10.9 (with RFC 8470), which the HTTP/3 client follows (H3ClientTests.SendsSafeRequestsIn0Rtt) and the server reports to its handler (HTTPASM_REQUEST_EARLY_DATA)
+RFC9001-6.3-2			option	not taken: the next generation's read keys are made ahead, never while a packet is processed (6.3-1, 9.5-3: QuicKeyUpdateTests.KeepsTheNextKeysPastAForgedPhase)
+RFC9001-6.3-3			option	not taken: the next generation's read keys are made at once (6.3-1), the previous ones kept beside them for three PTOs (6.5-7)
+RFC9001-6.5-5#2			option	not taken: three generations of read keys are kept - previous, current and next - rather than two swapped; the next is made at once (6.3-1), the previous wiped three PTOs on (6.5-7: QuicKeyUpdateTests.FollowsThePeersUpdateAndReadsAroundIt)
+RFC9001-6.6-8			option	not taken: the confidentiality and integrity limits are 6.6's own whatever a packet's size (QuicKeyUpdateTests.UpdatesBeforeTheConfidentialityLimit)
+RFC9001-6.6-9			spec	addressed to future analyses and specifications
+RFC9001-6.6-10#1			spec	addressed to the specifications of TLS cipher suites for QUIC (the limits of the suites here are 6.6's own)
+RFC9001-7-2			design	what a peer's Initial packets carry outside TLS's messages decides nothing lasting before TLS authenticates it: the transport parameters are acted on once the handshake authenticated them (quic_conn.asm's ha_quic_connected, ha_quic_peer_params; RFC 9001 4.1.3), version_information checked against the version in use (RFC 9368 4)
+RFC9001-8.1-3#1			spec	addressed to application protocols (HTTP/3 runs over versions 1 and 2 alike: RFC 9369 3)
+RFC9001-8.1-3#2			design	the server's protocols (h3, hq-interop) are each defined for versions 1 and 2 alike, so whichever the client selected, the one TLS agrees fits it
+RFC9001-9.2-4#1			design	a server's tickets and tokens carry what its own handshakes need - transport parameters, the 0-RTT context's hash, a Careful Resume observation, the address proof - sealed for itself, and nothing an application reads
+RFC9001-9.2-4#2			design	a client keeps tickets (TLS's session) and tokens as octets and sends them back as they came, never reading inside them (QuicConnTests.TakesARetry: the Retry's token echoed whole)
+RFC9001-9.2-6			spec	addressed to application protocols: HTTP/3's is RFC 9114 10.9 with RFC 8470
+RFC9001-9.2-8#*			spec	addressed to the authors of QUIC extensions and application protocols
+RFC9001-9.4-4			spec	addressed to future header protection variants
+RFC9001-9.6-*			spec	addressed to the designers of new QUIC versions (version 2's labels and salt: RFC 9369 3.3)
+# ---- RFC 9368 (compatible version negotiation)
+RFC9368-1.2-2.5			app	the Maximum Segment Lifetime times a server deployment's steps (RFC 9368 5), an operator's: the library keeps no MSL
+RFC9368-2.2-4			design	the library speaks versions 1 and 2 alone (config_init refuses any other), which RFC 9369 4 makes compatible both ways: no other pair exists to assume anything of
+RFC9368-2.3-3			design	the first flight converts from version 1 to 2 or back by new Initial keys alone (RFC 9369 4.1: the same ClientHello), which fails on an internal error only - and that ends the connection like any (quic_conn.asm's switch)
+RFC9368-2.3-4#*			spec	addressed to documents that make versions compatible: RFC 9369 4 does it for versions 1 and 2
+RFC9368-2.3-5			design	versions 1 and 2 validate the same (RFC 9369 3: constants alone differ), and the converted first flight is taken by the same code after the switch
+RFC9368-3-1			spec	addressed to the definitions of QUIC versions: versions 1 and 2 exchange version_information in their transport parameters, authenticated by TLS (QuicParamsTests.ReadsVersionInformationAsRfc9368Says)
+RFC9368-4-4			spec	addressed to the definitions of QUIC versions: versions 1 and 2 close with VERSION_NEGOTIATION_ERROR (0x11), which the library sends (QuicConnPeerTests.JudgesTheServersVersionInformation)
+RFC9368-5-5			app	a server operator's process for adding or removing a version, over the configurations it deploys (config.versions)
+RFC9368-6-2			design	h3 is used over version 2, which meets every condition: RFC 9369 keeps version 1's transport features and its ALPN (3), and makes the two compatible (4)
+RFC9368-6-4			design	a new attempt after a Version Negotiation starts TLS again with a new ClientHello (quic_recv.asm's ha_quic_restart: its first hello forgotten), its ALPN offer the configuration's, which no version changes
+RFC9368-7-1			spec	addressed to the designers of future QUIC versions
+RFC9368-7.1-2			spec	addressed to documents that make versions with Retry compatible: RFC 9369 4.1 does it for versions 1 and 2 (QuicConnTests.SwitchesVersionAfterARetry)
+RFC9368-7.2-1			spec	addressed to the designers of new versions that use TLS 1.3
+RFC9368-7.3-1			spec	addressed to documents that make versions with 0-RTT compatible: RFC 9369 4.1 does it for versions 1 and 2 (QuicConnRulesTests.KeepsZeroRttInTheOriginalVersion)
+# ---- RFC 9002 (loss detection and congestion control)
+RFC9002-5.2-6#1			option	min_rtt is set again only after persistent congestion (5.2-5: QuicCongestionTests.DeclaresPersistentCongestionPastThePeriod) and on a new path (RFC 9000 9.4: QuicMigrationTests.StartsItsEstimateAgainWhenTheAddressChanges), never on low traffic
+RFC9002-5.3-4			option	not taken: a sample its ACK Delay would take below min_rtt is used unadjusted (5.3-7.4: QuicConnFrameTests.TakesRttSamplesWithTheirAckDelay), before confirmation as after
+RFC9002-5.3-7.1			option	not taken: an Initial ACK's delay is subtracted as any other's, when that leaves at least min_rtt (5.3-7.4), uncapped before confirmation (5.3-7.2)
+RFC9002-6.1-5			option	no adaptive thresholds: kPacketThreshold 3 and kTimeThreshold 9/8 throughout (QuicRecoveryTests.DeclaresALossAtThreeNumbersPast, DeclaresALossNineEighthsOfAnRttOn)
+RFC9002-6.1.2-8			option	no experiment: the time threshold is 9/8 of the larger of the latest and the smoothed RTT, kGranularity at least (6.1.2-1#1: QuicRecoveryTests.DeclaresALossNineEighthsOfAnRttOn)
+RFC9002-6.2.2-1#1			option	not taken: a resumed connection starts from kInitialRtt, 333 ms, as any does - a session keeps no RTT (a server's Careful Resume token keeps the least RTT it observed for its own jump alone, RFC 9959 3.1)
+RFC9002-6.2.2-2#1			option	not taken: a move to another address starts the estimate again from kInitialRtt (a port's change alone keeps it), the validation's round trip no sample (QuicMigrationTests.TakesNoSampleFromAPathValidation)
+RFC9002-6.2.3-2			option	not taken: CRYPTO octets go again only once declared lost or reclaimed by a PTO (RFC 9000 13.3-4's recovery window: quic_loss.asm), not on a duplicate's or a reordering's hint
+RFC9002-6.2.4-4#1			option	6.2.4-4#3's alternative instead: the probes carry the oldest unacknowledged packets' content first - what they ask the peer to acknowledge -, new data only after it (QuicRecoveryTests.ProbesWithNewDataOnceWhatTheyReclaimedIsSent, ReclaimsTheOldestPacketsNotReclaimedYet)
+RFC9002-6.2.4-6			option	not taken: a PTO sends probes and declares nothing lost (6.2-3: QuicRecoveryTests.DoublesTheProbeTimeoutAtEachExpiry)
+RFC9002-6.3-3#*			option	not taken: a client's estimate stays kInitialRtt after a Retry or a Version Negotiation, whose first flight's recovery starts over (quic_loss.asm's ha_quic_loss_forget)
+RFC9002-7-4			option	not taken: ACK-only packets are not in flight, and their loss changes neither the controller nor how acknowledgments are sent
+RFC9002-7.2-2#1			option	not taken for a live window: RFC 8899 3-3.7#5's MUST NOT (no PLPMTU update raises the congestion window) outranks it (QuicCongestionTests.NeverRaisesTheWindowWithThePlpmtu); the initial window is sized from the active path's PLPMTU whenever a controller starts (a new path's), the minimum window whenever it is used
+RFC9002-7.2-2#2			design	the handshake's datagrams are BASE_PLPMTU's 1,200 octets (DPLPMTUD searches from its completion: quic_path.asm's ha_quic_pmtu_start), so no decrease can complete one
+RFC9002-7.4-1#1			option	not taken: every loss counts (QuicCongestionTests.HalvesTheWindowOnceARecoveryPeriod)
+RFC9002-7.6.2-5#2			option	every space's records count while its ring holds them (7.6.2-5#1: QuicCongestionTests.LooksAcrossSpacesForAnAcknowledgedPacket); a record a ring already dropped counts as neither acknowledged nor lost - this MAY's state for the acknowledged space alone (quic_loss.asm's ql_acked_between)
+RFC9002-7.8-3			option	not taken: a window the application leaves unused does not grow (7.8-1, 7.8-2: QuicCongestionTests.GrowsNothingWhileTheApplicationLeavesTheWindowUnused) and CUBIC leaves that time out of its curve (RFC9438-4.2-12); no RFC 7661 validation
+RFC9002-9.2#*			spec	words of RFC 6298's abstract, which RFC 9002's XML carries in its informative reference to it (9.2): that document's change to TCP's retransmission timer requirement, nothing QUIC must do (RFC 9002 6.2's PTO replaces the RTO)

@@ -258,6 +258,14 @@ ha_quic_pump:
     call    ha_quic_ku_install
     test    eax, eax
     jnz     .internal
+    ; (M4 step 12a) A client's 1-RTT write key installed: its 0-RTT key has no use from here (RFC 9001
+    ; 4.9.3-2 - what its 0-RTT packets carried goes again in 1-RTT packets if lost), discarded with
+    ; TLS's secret, so this loop's 0-RTT row finds nothing to make again.
+    test    r15d, r15d
+    jz      .next_row
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
+    jnz     .next_row
+    call    ha_quic_early_discard
 .next_row:
     inc     r13d
     jmp     .row
@@ -606,5 +614,38 @@ ha_quic_discard:
     mov     ecx, httpasm_quic_key_size
     rep     stosb
 .wiped:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_early_discard - (M4 step 12a) the 0-RTT keys discarded (RFC 9001 4.9.3): KS_EARLY - a
+; client's to write, a server's to read - wiped and forgotten both ways, and TLS told to forget its
+; 0-RTT secrets (httpasm_tls13_quic_discard), so the pump makes no key again and a 0-RTT packet that
+; comes after is dropped unopened (ha_quic_packet's .hold: the hello taken, no key can come). A
+; client's once it installs its 1-RTT write key (4.9.3-2: no use after that moment); a server's at
+; its first 1-RTT packet (4.9.3-3#1's MAY, which holds 3#3's MUST - within three PTOs - to its
+; earliest moment: a 0-RTT packet reordered past that packet is not opened, its frames sent again in
+; 1-RTT by the client's recovery - 3#2's MAY to keep the key a while not taken). Nothing when no
+; 0-RTT key is installed (none was made, or it went already).
+;   In: rbx the connection. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_quic_early_discard:function hidden (ha_quic_early_discard.end - ha_quic_early_discard)
+align 16
+ha_quic_early_discard:
+    sub     rsp, 8                          ; (16-aligned for the call)
+    mov     rax, [rbx + ha_quic_conn.keys_rx + HTTPASM_QUIC_EARLY * 8]
+    or      rax, [rbx + ha_quic_conn.keys_tx + HTTPASM_QUIC_EARLY * 8]
+    jz      .done                           ; none installed: nothing to wipe or tell
+    QKEY    rdi, KS_EARLY
+    xor     eax, eax
+    mov     ecx, httpasm_quic_key_size
+    rep     stosb
+    mov     qword [rbx + ha_quic_conn.keys_rx + HTTPASM_QUIC_EARLY * 8], 0
+    mov     qword [rbx + ha_quic_conn.keys_tx + HTTPASM_QUIC_EARLY * 8], 0
+    lea     rdi, [rbx + ha_quic_conn.tls]
+    mov     esi, HTTPASM_QUIC_EARLY
+    call    httpasm_tls13_quic_discard
+.done:
+    add     rsp, 8
     ret
 .end:

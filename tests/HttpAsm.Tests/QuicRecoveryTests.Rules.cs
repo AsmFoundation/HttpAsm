@@ -84,6 +84,49 @@ public sealed unsafe partial class QuicRecoveryTests
     }
 
     /// <summary>
+    /// (M4 step 12a) Probes carry what they reclaimed first, new data only after it - RFC 9002 6.2.4-4#3's alternative to
+    /// 6.2.4-4#1's new data first: the oldest packet's content, whose acknowledgment the probes are for, goes ahead. A
+    /// stream's 100 octets are lost on the way, then 3,000 more are written that a full congestion window holds back (set
+    /// white-box to the octets in flight). At the PTO the two probes pass the window (7.5-1#1): the first carries the 100
+    /// octets again - alone, a datagram of 130 octets: a stream writes one frame a pass of a packet (quic_flow.asm's round of
+    /// each urgency's list), and its recovery window's was it -, the second the new octets from 100 on, a full datagram, and
+    /// no PING (a probe gets one only when nothing waits: <see cref="DoublesTheProbeTimeoutAtEachExpiry"/>).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9002-6.2.4-4#3")]
+    public void ProbesWithNewDataOnceWhatTheyReclaimedIsSent()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide server, QuicSide client) = Connected(world);
+        using (server)
+        using (client)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            Assert.Equal(0, c.OpenStream());
+            Assert.Equal(0, c.Write(0, new byte[100]));
+            Assert.Equal([(0UL, 100UL)], Spans(Carried(link, Drain(link), 0)));        // lost
+            QuicCc.SetWindow(c, QuicLoss.BytesInFlight(c));
+            Assert.Equal(0, c.Write(0, new byte[3000]));
+            Assert.Empty(Drain(link));                                              // the window holds it back
+            link.Now = QuicLoss.Timer(c);
+            c.Expire(link.Now);
+            List<byte[]> probes = Drain(link);
+            Assert.Equal(2, probes.Count);
+            Assert.Equal([(0UL, 100UL)], Spans(Carried(link, [probes[0]], 0)));    // the reclaimed octets alone
+            Assert.Equal(130, probes[0].Length);
+            List<(ulong Offset, ulong End)> fresh = Spans(Carried(link, [probes[1]], 0));
+            Assert.Single(fresh);
+            Assert.Equal(100UL, fresh[0].Offset);                                   // then new octets
+            Assert.True(fresh[0].End > 1000, $"{fresh[0].End}");
+            Assert.Equal((int)QuicPaths.Pmtu(c, QuicPaths.ActiveSlot(c)).Mtu, probes[1].Length);
+            Assert.DoesNotContain(Opened(link, [probes[1]]).SelectMany(p => p.Frames), f => f.Type == 0x01);
+            QuicLoss.AssertCounts(c);
+        }
+    }
+
+    /// <summary>
     /// (M4 step 9d, the HTTP/3 upload stall: CI runs 48148525124, 48320160478) From the second probe timeout in a row, the
     /// probes carry each stream's head of line too (quic_flow.asm's ha_quic_flow_heads): a stream's first packet is lost
     /// and the three after it acknowledged, so the first is lost by the packet threshold and its octets go again - and

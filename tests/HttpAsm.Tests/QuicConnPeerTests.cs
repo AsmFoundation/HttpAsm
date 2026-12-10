@@ -83,12 +83,13 @@ public sealed unsafe class QuicConnPeerTests
     /// <param name="versions">The client's versions (null: version 1 alone).</param>
     /// <param name="negotiate">Answer the first flight with a Version Negotiation listing this version first (0: none).</param>
     /// <param name="retry">Answer the first flight with a Retry to <see cref="RetryId"/>.</param>
+    /// <param name="first">(M4 step 12a) The client's first flight's version (0: the library's version 1).</param>
     /// <returns>The client's events and state.</returns>
     private static (List<QuicSeen> Events, int State) Against(Func<byte[], byte[]> parameters, uint[]? versions = null,
-        uint negotiate = 0, bool retry = false)
+        uint negotiate = 0, bool retry = false, uint first = 0)
     {
         using var world = new QuicWorld();
-        using var client = new QuicSide(world, false, versions: versions);
+        using var client = new QuicSide(world, false, versions: versions, version: first);
         using var endpoint = QuicEndpoint.Connect(client, 1_000_000);
         Assert.Equal(0, endpoint.StartAnswer);
         List<byte[]> flight = endpoint.Send(1_000_000);
@@ -219,7 +220,12 @@ public sealed unsafe class QuicConnPeerTests
     /// VERSION_NEGOTIATION_ERROR), its absence taken (4-7#3: a client that did not react to a Version Negotiation MAY go
     /// on); after a Version Negotiation it must be there (4-8#2) and its Available Versions must lead to the version the
     /// client took (4-9): none listed, or none of the client's, closes with VERSION_NEGOTIATION_ERROR; the version taken
-    /// listed alone passes.
+    /// listed alone passes. (M4 step 12a) A Chosen Version the client never offered closes it the same (4-8#1: "chosen
+    /// other" names version 2 to a client of version 1 alone - not the version in use either, 4-13#2); missing after a
+    /// Version Negotiation it closes it (4-7#2: the handshake does not complete) - unless that Version Negotiation led
+    /// to version 1: a client that started in version 2 goes on in version 1 as if the server had named version 1
+    /// alone, its Chosen Version and its one Available Version (8-1#1: a server of RFC 9000 alone sends none), and
+    /// connects.
     /// </summary>
     /// <param name="what">The case.</param>
     [Theory]
@@ -230,21 +236,25 @@ public sealed unsafe class QuicConnPeerTests
     [InlineData("after vn: none available")]
     [InlineData("after vn: none of ours")]
     [InlineData("after vn: ours alone")]
-    [Requirement("RFC9368-4-13#1", "RFC9368-4-7#3", "RFC9368-4-8#2", "RFC9368-4-9#1", "RFC9368-4-9#3")]
+    [InlineData("after vn to 1: absent")]
+    [Requirement("RFC9368-4-13#1", "RFC9368-4-7#3", "RFC9368-4-8#2", "RFC9368-4-9#1", "RFC9368-4-9#3", "RFC9368-4-8#1",
+        "RFC9368-4-13#2", "RFC9368-4-7#2", "RFC9368-8-1#1")]
     public void JudgesTheServersVersionInformation(string what)
     {
         Platform.RequireLinuxX64();
-        bool negotiated = what.StartsWith("after vn", StringComparison.Ordinal);
+        bool toOne = what == "after vn to 1: absent";
+        bool negotiated = !toOne && what.StartsWith("after vn", StringComparison.Ordinal);
         (List<QuicSeen> events, int state) = Against(odcid => what switch
         {
-            "absent" or "after vn: absent" => ServerParams(odcid, ForgedServer.Id),
+            "absent" or "after vn: absent" or "after vn to 1: absent" => ServerParams(odcid, ForgedServer.Id),
             "chosen right" => ServerParams(odcid, ForgedServer.Id, (0x11, VersionInformation(QuicApi.V1, QuicApi.V1))),
             "chosen other" => ServerParams(odcid, ForgedServer.Id, (0x11, VersionInformation(QuicApi.V2, QuicApi.V2, QuicApi.V1))),
             "after vn: none available" => ServerParams(odcid, ForgedServer.Id, (0x11, VersionInformation(QuicApi.V2))),
             "after vn: none of ours" => ServerParams(odcid, ForgedServer.Id, (0x11, VersionInformation(QuicApi.V2, 0x1a2a3a4a))),
             _ => ServerParams(odcid, ForgedServer.Id, (0x11, VersionInformation(QuicApi.V2, QuicApi.V2))),
-        }, versions: negotiated ? [QuicApi.V1, QuicApi.V2] : null, negotiate: negotiated ? QuicApi.V2 : 0);
-        if (what is "absent" or "chosen right" or "after vn: ours alone")
+        }, versions: toOne ? [QuicApi.V2, QuicApi.V1] : negotiated ? [QuicApi.V1, QuicApi.V2] : null,
+            negotiate: toOne ? QuicApi.V1 : negotiated ? QuicApi.V2 : 0, first: toOne ? QuicApi.V2 : 0);
+        if (what is "absent" or "chosen right" or "after vn: ours alone" or "after vn to 1: absent")
         {
             Assert.Equal(QuicApi.StateConnected, state);
             return;

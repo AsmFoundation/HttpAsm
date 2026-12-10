@@ -8084,8 +8084,10 @@ and the approved architecture review of that day, section 1):
           octets, or NULL with a length: refused, or read back once on a final response whose caller gave none;
           177,311 inputs in 60 s, no finding), and interop: curl 8.5 (built with alt-svc) records the h3 alternative
           from an HTTP/1.1 answer and from an HTTP/2 answer of httpasm-serve (`--h3 on`: HTTP/3 beside TCP).
-        - *Client side, step 9's:* the Alt-Svc parser and cache (3-p24 to 3-p27, 3.1, 2.2 to 2.4, 6), Alt-Used (5),
-          ALTSVC frames received (4-p4, 4-p14), 421 - the client speaks HTTP/1.1 alone today.
+        - *Client side:* the Alt-Svc parser and cache (3-p25 to 3-p27, 3.1, 2.1 to 2.4, 6), Alt-Used (5), ALTSVC frames
+          received (4-p4), 421 - the full client's, M5's: step 9 kept M4's client to what the interop runner and h3spec
+          need (it connects where its caller says, HTTP/3 by `httpasm_client_connect_quic`), and step 12a's gate defers
+          these rows there (`specs/deferred-m4.tsv`).
         - *For step 10 (the flagship):* HPACK's encoder compares names and values with `repe cmpsb` (dynamic table and
           static entries alike): every HTTP/2 answer's indexed fields pay it (the date's 29 octets each second's
           answers) - a vector compare is a measured candidate there. *Done at step 10f:* eight octets a compare
@@ -9037,6 +9039,45 @@ and the approved architecture review of that day, section 1):
             forwarded through QPACK and HPACK keeping a literal form (RFC 9204 4.5.4, 7.1.3); a DATAGRAM-only packet's
             acknowledgment delayed (RFC 9221 5.2), DATAGRAM frames past the event array dropped (5.3) and held by the
             congestion window (5.4); a lowered max_datagram_frame_size refusing 0-RTT (3-6#2).
+        - **The second part** (RFC 9002, 9368, 7838 accounted for; RFC 9001 but for one row: 810 rows proven, 143
+          deferred, 433 open - RFC 9000, 9114, 8899 and RFC 9001 9.5-2 left). Three departures, fixed:
+          - *RFC 9002 5.3-8* (local delays left out of an RTT sample): a packet held for its keys (RFC 9001 4.1.4) gave
+            its ACK frame's sample from when it was taken, not when it came - a client's 1-RTT packet that acknowledges
+            its 0-RTT data waits for the handshake, and the wait went into the RTT. A held packet's slot keeps the time
+            it came (its header 16 octets now, 1,520 for the packet), `ha_quic_release` sets the connection's
+            `.rx_held` (in step 10's padding: the connection stays 8,976 octets) while it takes one, and the sample
+            leaves that out. `QuicRecoveryTests.LeavesTheTimeAPacketWasHeldOutOfItsSample`: 40 ms, where 340 counted
+            the wait.
+          - *RFC 9368 8-1#1* (version 1 without version_information): after a Version Negotiation the server's
+            version_information must come (4-7#2) - but a new attempt in version 1 goes on as if the server named
+            version 1 alone, for servers of RFC 9000 alone; ours closed every such attempt with
+            VERSION_NEGOTIATION_ERROR. `QuicConnPeerTests.JudgesTheServersVersionInformation`'s new case connects.
+          - *RFC 9001 4.9.3* (discarding 0-RTT keys): a server MUST discard its 0-RTT keys within a short time of the
+            client's first 1-RTT packet (3#3), a client SHOULD once it installs 1-RTT keys (4.9.3-2); ours kept both
+            for the connection's life, the server opening any 0-RTT packet that came. `ha_quic_early_discard` wipes
+            the key and TLS's secrets: a client's as its 1-RTT write key is installed, a server's at the first 1-RTT
+            packet (3#1's MAY, which holds 3#3 to its earliest - a 0-RTT packet reordered past it costs its client a
+            retransmission in 1-RTT). `QuicConnRulesTests.DiscardsTheZeroRttKeysOnce1RttRuns`: a 0-RTT packet held
+            back until the handshake completed is dropped unopened, never acknowledged. The one window left for a 0-RTT
+            packet to open - a server's completed handshake before the first 1-RTT packet - keeps the drop of a packet
+            that opens on a new path but is no 1-RTT one reachable: `DropsAZeroRttPacketFromANewAddress`.
+          - *Open, for a measured decision:* RFC 9001 9.5-2 asks that sending reveal neither the packet number nor
+            its encoded size through side channels. Header protection already masks four octets whatever the length
+            (`httpasm_quic_seal`), but the AEAD's associated data and payload split where the number ends, so a seal's
+            time can follow the number's length at the AEAD's 16-octet block granularity - the residual the receive
+            path had until step 10e. Two shapes to measure: every packet number sent in four octets (nothing left to
+            reveal; up to three octets a packet), or a length-oblivious seal.
+          - *Found, not changed:* a stream writes one frame a pass of a packet, so its recovery window's frame ends its
+            turn: a probe that reclaims 100 octets goes as a datagram of 130, the new data behind it in the next
+            (`QuicRecoveryTests.ProbesWithNewDataOnceWhatTheyReclaimedIsSent`). Correct - RFC 9002 6.2.4-4#3's
+            alternative to new data first - and a candidate for the benchmarks' attention.
+          - *Tests written for rows no test showed:* a path validation's round trip taken as no RTT sample (RFC 9002
+            6.2.2-2#2); a client's Version Negotiation for its new attempt ignored (RFC 9368 4-2#2); Version
+            Negotiation sent and taken one way alone (2.1-5); version 1 as the Original Version whatever the client
+            prefers (2.5-1); octets at a level TLS moved past refused (RFC 9001 4.1.3-10.2#1); a ClientHello offering
+            suites the server does not take answered all the same (5.3-3); 0-RTT used only when the application asks
+            (5.6-2); and the rows RFC 7838 addresses to clients deferred to M5's full client, which M4's client - one
+            the caller points at HTTP/3 itself - does not need.
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built

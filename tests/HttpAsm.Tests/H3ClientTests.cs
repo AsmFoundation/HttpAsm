@@ -70,10 +70,11 @@ public sealed class H3ClientTests
     /// data: RFC 8470's advice, which RFC 9114 10.9 makes HTTP/3's). The same session offered to a server of the same
     /// ticket keys that allows no early data - the resumption stands, its 0-RTT is refused - has its 0-RTT request sent
     /// over in 1-RTT (RFC 9001 4.6.2: the client starts its streams, and HTTP/3 on them, over): answered, unmarked, and
-    /// the connection serves the next request.
+    /// the connection serves the next request. (M4 step 12a) Holding the POST back is RFC 9001 5.6-5's MAY, taken: the
+    /// client restricts what it sends before the handshake completes.
     /// </summary>
     [Fact]
-    [Requirement("RFC9001-4.6.2-3")]
+    [Requirement("RFC9001-4.6.2-3", "RFC9001-5.6-5")]
     [Requirement("RFC9114-10.9-1")]
     public unsafe void SendsSafeRequestsIn0Rtt()
     {

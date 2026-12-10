@@ -1140,8 +1140,11 @@ public sealed unsafe class QuicProtectTests
         }
     }
 
-    /// <summary>Unknown versions and suites are refused, the key left all zeros; so are CIDs over 20 octets.</summary>
+    /// <summary>Unknown versions and suites are refused, the key left all zeros; so are CIDs over 20 octets. (M4 step 12a)
+    /// A suite whose AEAD has no header protection here - CCM's, CCM_8's - makes no QUIC key (RFC 9001 5.4.1-8: a suite is
+    /// used with QUIC only once a header protection algorithm is specified for its AEAD).</summary>
     [Fact]
+    [Requirement("RFC9001-5.4.1-8")]
     public void RefusesUnknownVersionsAndSuites()
     {
         Platform.RequireLinuxX64();

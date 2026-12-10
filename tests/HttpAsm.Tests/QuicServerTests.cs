@@ -741,8 +741,11 @@ public sealed class QuicServerTests
 
     /// <summary>HTTPASM_SERVER_QUIC_RETRY: every new connection is sent a Retry first (a long header of type 3 as the
     /// server's first datagram), then connects with its token and is served. An Initial whose Destination ID is under 8
-    /// octets - no client's first (RFC 9000 7.2) - gets no Retry (httpasm_quic_send_retry refuses it) and nothing else.</summary>
+    /// octets - no client's first (RFC 9000 7.2) - gets no Retry (httpasm_quic_send_retry refuses it) and nothing else.
+    /// (M4 step 12a) RFC 9001 4.3-1's MAY, taken: such a server makes no connection - holds no partial ClientHello - for an
+    /// address a Retry has not validated.</summary>
     [Fact]
+    [Requirement("RFC9001-4.3-1")]
     public void AsksEveryClientForARetryWhenTold()
     {
         Platform.RequireLinuxX64();

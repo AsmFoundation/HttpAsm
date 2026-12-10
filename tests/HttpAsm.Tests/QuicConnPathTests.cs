@@ -469,10 +469,12 @@ public sealed unsafe class QuicConnPathTests
     /// <summary>
     /// 0-RTT at a server (RFC 9001 4.1.4, 5.7): a 0-RTT packet that comes before the ClientHello is whole is held; once
     /// TLS took the hello without accepting early data the held one is freed unopened, and a later 0-RTT packet is
-    /// dropped at once; a client drops any 0-RTT packet (it takes none).
+    /// dropped at once; a client drops any 0-RTT packet (it takes none). (M4 step 12a) Holding the early packet is RFC 9001
+    /// 5.7-7's MAY, taken (retained in anticipation of the ClientHello); the client's drop is 5.6-8#2 and #3's (no 0-RTT
+    /// packet decrypted, every one discarded).
     /// </summary>
     [Fact]
-    [Requirement("RFC9001-4.1.4-3#1")]
+    [Requirement("RFC9001-4.1.4-3#1", "RFC9001-5.7-7", "RFC9001-5.6-8#2", "RFC9001-5.6-8#3")]
     public void HoldsAndFreesEarlyDataItCannotOpen()
     {
         Platform.RequireLinuxX64();

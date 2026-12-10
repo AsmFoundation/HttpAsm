@@ -8,7 +8,8 @@
 ; an unknown version ignored, and a frame-carrying packet checked, opened in place and taken
 ; (ha_quic_packet). A packet that cannot be opened is dropped and the walk goes on (12.2-5#3);
 ; one whose key is not there yet is held (RFC 9001 4.1.4: SHOULD buffer; HA_QUIC_HELD slots) and
-; taken after a later datagram brings the key (ha_quic_release); when no packet of the datagram
+; taken after a later datagram brings the key (ha_quic_release) - (M4 step 12a) an RTT sample it
+; gives then leaves out the time it waited (RFC 9002 5.3-8); when no packet of the datagram
 ; opened, its last 16 octets are compared with the peer's stateless reset token, in constant time
 ; (10.3.1).
 ;
@@ -69,6 +70,7 @@ extern ha_quic_ack_in
 extern ha_quic_seen
 extern ha_quic_received
 extern ha_quic_discard
+extern ha_quic_early_discard                ; (M4 step 12a) a server's first 1-RTT packet ends 0-RTT
 extern ha_quic_loss_forget
 extern ha_quic_loss_timer
 extern ha_quic_fail
@@ -662,6 +664,17 @@ ha_quic_packet:
     test    eax, eax
     js      .out
 .frames:
+    ; (M4 step 12a) A server's first 1-RTT packet ends 0-RTT: its key is discarded at once (RFC 9001
+    ; 4.9.3-3#1; quic_crypto.asm's ha_quic_early_discard), so a 0-RTT packet that comes after it is
+    ; dropped unopened. (A 1-RTT packet is taken only once the handshake completed: RFC 9001 5.7.)
+    cmp     r14d, HTTPASM_QUIC_APPLICATION
+    jne     .early_kept
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
+    jz      .early_kept
+    cmp     qword [rbx + ha_quic_conn.keys_rx + HTTPASM_QUIC_EARLY * 8], 0
+    je      .early_kept                     ; none made, or gone already
+    call    ha_quic_early_discard
+.early_kept:
     mov     rdi, [r13 + httpasm_quic_header_view.pn_offset]
     lea     rdi, [r12 + rdi + 4]            ; the payload: where httpasm_quic_open_ct leaves it
     mov     rsi, rbp
@@ -753,7 +766,7 @@ ha_quic_packet:
     jnz     .dropped
 .hold_room:
     mov     rcx, [r13 + httpasm_quic_header_view.length]
-    cmp     rcx, HA_QUIC_HELD_SLOT - 8
+    cmp     rcx, HA_QUIC_HELD_SLOT - HA_QUIC_HELD_HEAD
     ja      .dropped
     cmp     dword [rbx + ha_quic_conn.held_count], HA_QUIC_HELD
     jae     .dropped
@@ -770,7 +783,12 @@ ha_quic_packet:
     shl     rax, 32
     or      rax, rcx
     mov     [rdi], rax
-    add     rdi, 8
+    ; (M4 step 12a) And when it came: the time it waits here for its key is a delay of ours, not the
+    ; path's, which an RTT sample its ACK frame gives leaves out when it is taken (RFC 9002 5.3-8: a client
+    ; holds the 1-RTT packet that acknowledges its 0-RTT ones until its handshake completes).
+    mov     rax, [rbx + ha_quic_conn.now]
+    mov     [rdi + 8], rax
+    add     rdi, HA_QUIC_HELD_HEAD
     mov     rsi, r12
     rep     movsb
     inc     dword [rbx + ha_quic_conn.held_count]
@@ -810,7 +828,9 @@ ha_quic_packet:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_release - the held packets whose keys came (RFC 9001 4.1.4; ha_quic_packet's .hold):
-; each taken as if it arrived now and its slot freed, whatever ha_quic_packet answers; the passes
+; each taken as if it arrived now - but for (M4 step 12a) an RTT sample its ACK frame gives, which
+; leaves out the time it waited (RFC 9002 5.3-8: .rx_held) - and its slot freed, whatever
+; ha_quic_packet answers; the passes
 ; repeat while one is taken, since a held Handshake packet's CRYPTO can bring the 1-RTT key a held
 ; 1-RTT packet waits for. One whose key can no longer come is freed unopened: its space discarded,
 ; or 0-RTT a server's TLS declined (it took the hello and gave no early key).
@@ -837,7 +857,7 @@ ha_quic_release:
     test    r14, r14
     jz      .next
     mov     r14d, r14d                      ; (the octets alone: the mark is read again at .take)
-    lea     rdi, [r12 + 8]
+    lea     rdi, [r12 + HA_QUIC_HELD_HEAD]
     mov     rsi, r14
     mov     rax, [rbx + ha_quic_conn.config]
     mov     edx, [rax + httpasm_quic_config.cid_length]
@@ -879,9 +899,24 @@ ha_quic_release:
     movzx   ebp, byte [rbx + ha_quic_conn.rx_ecn]
     mov     eax, [r12 + 4]
     mov     [rbx + ha_quic_conn.rx_ecn], al
-    lea     rdi, [r12 + 8]
+    ; (M4 step 12a) The time it waited here - from when it came (kept at .hold_free) to now - is a local
+    ; delay its ACK frame's RTT sample leaves out (RFC 9002 5.3-8; quic_ack.asm reads .rx_held). Held to
+    ; UINT32_MAX microseconds (71 minutes: no key is waited for that long, the idle timeout ends a
+    ; handshake first unless both sides turned it off); a clock that went back counts none.
+    mov     rax, [rbx + ha_quic_conn.now]
+    xor     edx, edx
+    sub     rax, [r12 + 8]
+    cmovb   rax, rdx                        ; (a clock that went back: none. Branch-free: the caller's clock is
+                                            ; monotonic by contract, so this is a guard, not a path to run)
+    mov     ecx, 0xFFFFFFFF
+    cmp     rax, rcx
+    cmova   rax, rcx
+    mov     [rbx + ha_quic_conn.rx_held], eax
+    lea     rdi, [r12 + HA_QUIC_HELD_HEAD]
     mov     rsi, rsp
     call    ha_quic_packet                  ; (with its key there it is never held again)
+    ; Every packet after it is taken as it comes (or, held too, sets its own here first).
+    mov     dword [rbx + ha_quic_conn.rx_held], 0
     ; (Mutation testing: held packets are taken after the datagram's own (.walked), each setting its own
     ; mark first, so nothing reads the mark put back here before the next datagram sets its own: kept for
     ; a caller that takes held packets mid-datagram - an equivalent mutant drops it.)

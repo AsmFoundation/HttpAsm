@@ -196,7 +196,8 @@ public sealed unsafe class QuicConnHelloTests
     /// CRYPTO frame); no version_information at all keeps the Initials' version (4-7#1: a server MAY go on); the server's
     /// first version missing from the client's and its second there keeps it too, the server's preference walked past
     /// what the client lacks. (A walk that ends without a version is not possible: the Chosen Version is the Initials',
-    /// which accept took only from the server's list, and it must be among the client's.)
+    /// which accept took only from the server's list, and it must be among the client's.) (M4 step 12a) The second case
+    /// is RFC 9368 4-6's own: version_information over version 1 naming a Chosen Version other than 1.
     /// </summary>
     /// <param name="what">The case.</param>
     [Theory]
@@ -205,7 +206,7 @@ public sealed unsafe class QuicConnHelloTests
     [InlineData("chosen missing from available")]
     [InlineData("no version information")]
     [InlineData("ours second")]
-    [Requirement("RFC9368-4-5#1", "RFC9368-4-5#2", "RFC9368-4-7#1", "RFC9001-8.2-5#2", "RFC9368-4-3#5")]
+    [Requirement("RFC9368-4-5#1", "RFC9368-4-5#2", "RFC9368-4-7#1", "RFC9001-8.2-5#2", "RFC9368-4-3#5", "RFC9368-4-6")]
     public void ReadsTheHellosVersionInformation(string what)
     {
         Platform.RequireLinuxX64();

@@ -27,7 +27,12 @@ server that prefers version 2 switches a version-1 client that offers it.
 A client's datagram in a version the server does not accept gets a Version Negotiation packet listing the
 server's versions (RFC 9000 17.2.1, 6), sent only for a datagram of 1,200 octets or more and from the
 rate-limited bucket of stateless replies. A client that receives one and shares no version with it fails
-its connect.
+its connect; one that shares a version starts again in it, and ignores any other Version Negotiation that
+comes for that new attempt. The server it then reaches must confirm, in its `version_information`, that it
+would have chosen that version too - else a forged Version Negotiation took the client somewhere the server
+never meant, and the connection closes with VERSION_NEGOTIATION_ERROR. A server that sends no
+`version_information` passes only when the new attempt is in version 1: RFC 9368 8 takes such a server as
+one of version 1 alone, written before version negotiation was.
 
 ## Greasing the QUIC bit
 

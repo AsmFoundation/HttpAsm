@@ -152,13 +152,16 @@ public sealed unsafe partial class QuicCongestionTests
     /// the cut; no earlier W_max, so no fast convergence), the recovery period begun at the frame, the one datagram past the
     /// window its start allows owed (RFC 9002 B.6's MaybeSendOnePacket, CUBIC's as NewReno's), no stage - the next
     /// acknowledgment that may grow the window begins it (one sent after the period began). The 0.7 is CUBIC's own: the same
-    /// loss under NewReno halves the window (RFC 9002 7.3.2).
+    /// loss under NewReno halves the window (RFC 9002 7.3.2). (M4 step 12a) CUBIC is the controller other than RFC 9002's
+    /// that RFC 9002 7-3 holds to RFC 8085 3.1's guidelines - a window-based, TCP-like congestion control that backs off
+    /// when the network signals congestion (this cut) and grows at least at the pace of Reno's AIMD where that is the faster
+    /// (<see cref="TakesRenosPaceInTheRenoFriendlyRegion"/>).
     /// </summary>
     /// <param name="cubic">The client runs CUBIC (else NewReno).</param>
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    [Requirement("RFC9438-4.6-1#1", "RFC9438-4.6-1#2")]
+    [Requirement("RFC9438-4.6-1#1", "RFC9438-4.6-1#2", "RFC9002-7-3")]
     public void CutsTheWindowAtOnceOnALoss(bool cubic)
     {
         Platform.RequireLinuxX64();
@@ -497,10 +500,13 @@ public sealed unsafe partial class QuicCongestionTests
     /// cwnd_prior, then 1 (4.3-11: Reno's own pace). A stage set white-box just past its start - the curve near its 8,400
     /// low for most of two seconds (K 1.957 s), W_est 11,500 against a cwnd_prior of 12,000 - and acknowledgments of the whole
     /// window a millisecond apart: W_est passes the curve at once and the window follows it, a datagram's 9/17 a window
-    /// until 12,000, then a whole datagram a window - <see cref="CubicModel"/>'s, field for field.
+    /// until 12,000, then a whole datagram a window - <see cref="CubicModel"/>'s, field for field. (M4 step 12a) With the
+    /// cut on a loss (<see cref="CutsTheWindowAtOnceOnALoss"/>), what holds CUBIC to RFC 8085 3.1's guidelines, as RFC 9002
+    /// 7-3 requires of a controller other than its own: alpha_cubic 9/17 with beta_cubic 0.7 is the AIMD whose average
+    /// window is Reno's (RFC 9438 4.3) - a TCP-friendly pace.
     /// </summary>
     [Fact]
-    [Requirement("RFC9438-4.3-8", "RFC9438-4.3-11")]
+    [Requirement("RFC9438-4.3-8", "RFC9438-4.3-11", "RFC9002-7-3")]
     public void TakesRenosPaceInTheRenoFriendlyRegion()
     {
         Platform.RequireLinuxX64();

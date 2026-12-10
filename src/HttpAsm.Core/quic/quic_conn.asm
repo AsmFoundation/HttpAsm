@@ -2194,8 +2194,10 @@ ha_quic_hello_extension:
 ; and the client's first Destination ID; retry_source_connection_id present exactly when a Retry
 ; came, and its ID (7.3-5: TRANSPORT_PARAMETER_ERROR); version_information (a server's, read by a
 ; client: its Chosen Version the version in use and among what the client offered - RFC9368-4-8,
-; 4-13 -, VERSION_NEGOTIATION_ERROR; missing after a Version Negotiation, the same, 4-8#2; after
-; one, its Available Versions leading to the version taken, 4-9); the server's stateless reset token
+; 4-13 -, VERSION_NEGOTIATION_ERROR; missing after a Version Negotiation, the same, 4-8#2 - (M4
+; step 12a) unless that led to version 1, whose servers may not send it: then as if it named version 1
+; alone, 8-1#1; after one, its Available Versions leading to the version taken, 4-9); the server's
+; stateless reset token
 ; kept with its sequence 0 and (4c) its preferred address's ID as sequence 1; grease_quic_bit and
 ; (4c) disable_active_migration noted.
 ;   In: rbx the connection. Out: eax 0 or -error. Clobbers the caller-saved registers.
@@ -2265,7 +2267,14 @@ ha_quic_peer_params:
     test    qword [r12 + httpasm_quic_params.present], 1 << HTTPASM_QUIC_TP_VERSION_INFORMATION
     jnz     .version_given
     test    dword [rbx + ha_quic_conn.flags], QF_NEGOTIATED
-    jnz     .negotiation_error              ; after a Version Negotiation it must come
+    jz      .token
+    ; After a Version Negotiation it must come (RFC9368-4-7#2) - but for version 1, which a server of RFC
+    ; 9000 alone speaks without it: (M4 step 12a) a new attempt in version 1 goes on as if the server
+    ; named version 1 its Chosen Version and its one Available Version (RFC9368-8-1#1), which passes
+    ; every check below - version 1 is the version in use, one we offered (ha_quic_vn_in took it from
+    ; our list), and the first of ours among those Available Versions.
+    cmp     dword [rbx + ha_quic_conn.version], HTTPASM_QUIC_V1
+    jne     .negotiation_error
     jmp     .token
 .version_given:
     mov     eax, [r12 + httpasm_quic_params.chosen_version]

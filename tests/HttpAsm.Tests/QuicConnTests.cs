@@ -225,10 +225,11 @@ public sealed unsafe class QuicConnTests
     /// A client and a server of the library complete a handshake in version 1: both end CONNECTED with "h3"; the server
     /// sends HANDSHAKE_DONE once (RFC9001-4.1.2-1), a NEW_TOKEN and its tickets in 1-RTT; the client reports the token and
     /// the tickets; each side's Handshake keys are gone (its TLS no longer gives the secrets: RFC9001-4.9.2-1); and every
-    /// datagram keeps the wire's rules.
+    /// datagram keeps the wire's rules - (M4 step 12a) among them RFC 9001 9.3-2's: the ClientHello's packets go in
+    /// datagrams padded to 1,200 octets (RFC 9000 14.1).
     /// </summary>
     [Fact]
-    [Requirement("RFC9001-4.1.2-1", "RFC9001-4.9.1-2#1", "RFC9001-4.9.1-2#2", "RFC9001-4.9.1-2#3", "RFC9001-4.9.2-1")]
+    [Requirement("RFC9001-4.1.2-1", "RFC9001-4.9.1-2#1", "RFC9001-4.9.1-2#2", "RFC9001-4.9.1-2#3", "RFC9001-4.9.2-1", "RFC9001-9.3-2")]
     [Requirement("RFC9000-14.1-1#1", "RFC9000-14.1-1#2", "RFC9000-12.2-2", "RFC9000-12.2-4#2", "RFC9000-12.2-5#1")]
     [Requirement("RFC9000-8.1-4#1", "RFC9000-8.1-5", "RFC9001-4.1.4-3#1")]
     public void CompletesAHandshake()
@@ -297,10 +298,13 @@ public sealed unsafe class QuicConnTests
     /// Compatible version negotiation (RFC 9368 2.3, RFC 9369 4): a client whose first flight is version 1, offering 2
     /// too, meets a server preferring 2. The server answers in version 2 at once - its Initials under version 2's keys
     /// from the client's original ID - the client follows, and both report version 2; the client's first Initials are
-    /// version 1's and its Handshake packets version 2's.
+    /// version 1's and its Handshake packets version 2's. (M4 step 12a) The server parsed the client's Chosen Version and
+    /// established the connection in another compatible version (RFC 9368 2-4's MAY), by its own preference - the client's
+    /// Available Versions put 1 first (3-7.2.1#2: a client's preference is advisory).
     /// </summary>
     [Fact]
-    [Requirement("RFC9368-2.3-2", "RFC9369-4.1-4", "RFC9369-4.1-7#1", "RFC9369-4.1-8#1", "RFC9369-4-3")]
+    [Requirement("RFC9368-2.3-2", "RFC9369-4.1-4", "RFC9369-4.1-7#1", "RFC9369-4.1-8#1", "RFC9369-4-3", "RFC9368-2-4",
+        "RFC9368-3-7.2.1#2")]
     public void SwitchesToTheServersPreferredVersion()
     {
         Platform.RequireLinuxX64();
@@ -557,18 +561,47 @@ public sealed unsafe class QuicConnTests
     }
 
     /// <summary>
+    /// (M4 step 12a) A client's Original Version is version 1 unless its configuration names another (config.version 0),
+    /// whatever its preference (RFC 9368 2.5): one that prefers 2 starts in 1, which every server parses and which is
+    /// compatible with 2 (2.5-1#2's two conditions). A server of version 1 alone connects it with no Version Negotiation
+    /// (2.5-1#1: no round trip lost), and one that prefers 2 switches it to 2 within the handshake, with none either.
+    /// </summary>
+    /// <param name="serverPrefersTwo">The server prefers version 2 (else it speaks version 1 alone).</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Requirement("RFC9368-2.5-1#1", "RFC9368-2.5-1#2")]
+    public void StartsInVersion1WhateverItPrefers(bool serverPrefersTwo)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, versions: serverPrefersTwo ? [QuicApi.V2, QuicApi.V1] : [QuicApi.V1]);
+        using var client = new QuicSide(world, false, versions: [QuicApi.V2, QuicApi.V1]);
+        using var link = new QuicLink(client, server);
+        link.Run();
+        Assert.True(link.Server is not null && link.Client.State == QuicApi.StateConnected, link.Describe());
+        uint expected = serverPrefersTwo ? QuicApi.V2 : QuicApi.V1;
+        Assert.Equal(expected, Assert.Single(link.Client.Events, e => e.Kind == QuicApi.EventConnected).A);
+        List<Seen> wire = Judge(link);
+        Assert.Equal(QuicApi.V1, wire[0].Packets[0].Header.Version);
+        Assert.DoesNotContain(wire, d => !d.FromClient && QuicModel.ReadHeader(d.Datagram, 8)!.Type == 5);
+    }
+
+    /// <summary>
     /// Incompatible version negotiation (RFC 9000 6, RFC 9368 4): a server that speaks version 2 alone answers a version 1
     /// Initial with Version Negotiation; the client, which offered 2 too, starts again in version 2 and connects, its
     /// check of the server's version_information passing (RFC 9368 4: the server's Available Versions lead to 2).
     /// (M4 step 12a) Whatever the Version Negotiation's seven unused bits hold (RFC 8999 6: ignored on receipt) - as the
-    /// builder drew them, all 0 (the QUIC bit too), all 1 - the client acts on it the same.
+    /// builder drew them, all 0 (the QUIC bit too), all 1 - the client acts on it the same: it looks for a version of its
+    /// own in the list (RFC 9368 2.1-3#1) and sends a new first flight in it (2.1-3#3), the negotiation of version 2 by
+    /// RFC 9368's own mechanism, version_information checked (8-1#2).
     /// </summary>
     /// <param name="first">The Version Negotiation's first octet as sent: 0 keeps the builder's.</param>
     [Theory]
     [InlineData(0)]
     [InlineData(0x80)]
     [InlineData(0xff)]
-    [Requirement("RFC9368-4-9#1", "RFC8999-6-4")]
+    [Requirement("RFC9368-4-9#1", "RFC8999-6-4", "RFC9368-2.1-3#1", "RFC9368-2.1-3#3", "RFC9368-8-1#2")]
     public void FollowsVersionNegotiation(int first)
     {
         Platform.RequireLinuxX64();
@@ -595,9 +628,10 @@ public sealed unsafe class QuicConnTests
     }
 
     /// <summary>A client that offers version 1 alone gives up on a Version Negotiation listing version 2 alone: CLOSED
-    /// with REFUSED, nothing more sent (RFC 9000 6.2).</summary>
+    /// with REFUSED, nothing more sent (RFC 9000 6.2; (M4 step 12a) RFC 9368 2.1-3#2: no version of its own in the list,
+    /// the attempt aborted).</summary>
     [Fact]
-    [Requirement("RFC9000-6.2-2#1")]
+    [Requirement("RFC9000-6.2-2#1", "RFC9368-2.1-3#2")]
     public void GivesUpWithoutACommonVersion()
     {
         Platform.RequireLinuxX64();
@@ -766,10 +800,12 @@ public sealed unsafe class QuicConnTests
     /// <summary>
     /// Packets whose keys are not there yet are held (RFC 9001 4.1.4): with the server's first datagrams delivered in
     /// reverse order, the client gets the Handshake packets before the ServerHello's end, holds them, and takes them when
-    /// the ServerHello completes - the handshake ends without any retransmission.
+    /// the ServerHello completes - the handshake ends without any retransmission. (M4 step 12a) While they wait, the
+    /// packets that can be opened are taken as they come (4.1.4-3#2): the ServerHello's Initial behind them, which
+    /// brings their key.
     /// </summary>
     [Fact]
-    [Requirement("RFC9001-4.1.4-3#1", "RFC9000-12.2-5#3")]
+    [Requirement("RFC9001-4.1.4-3#1", "RFC9000-12.2-5#3", "RFC9001-4.1.4-3#2")]
     public void HoldsPacketsUntilTheirKeysCome()
     {
         Platform.RequireLinuxX64();

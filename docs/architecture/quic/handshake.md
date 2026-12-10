@@ -17,7 +17,9 @@ post-handshake authentication, alerts.
 
 Each level's keys are installed as TLS releases its secrets, and each level's packet number space has its own
 acknowledgments and loss recovery. The Initial and Handshake keys are discarded as RFC 9001 4.9 says, and
-what was in flight under them is forgotten (RFC 9002 6.4).
+what was in flight under them is forgotten (RFC 9002 6.4). The 0-RTT keys go as soon as 1-RTT runs (RFC 9001
+4.9.3): a client's when it installs its 1-RTT keys, a server's at the client's first 1-RTT packet - with TLS's
+secrets, so a 0-RTT packet that comes after is dropped unopened.
 
 ## A client
 

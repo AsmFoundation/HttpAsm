@@ -337,7 +337,9 @@ endstruc
 ; The key slots carved per connection (.key_slots, httpasm_quic_key each), by use:
 KS_INITIAL_RX       equ 0
 KS_INITIAL_TX       equ 1
-KS_EARLY            equ 2           ; 0-RTT: a client's to write, a server's to read
+KS_EARLY            equ 2           ; 0-RTT: a client's to write, a server's to read - (M4 step 12a)
+                                    ; wiped by ha_quic_early_discard: a client's at its 1-RTT write
+                                    ; key, a server's at its first 1-RTT packet (RFC 9001 4.9.3)
 KS_HANDSHAKE_RX     equ 3
 KS_HANDSHAKE_TX     equ 4
 KS_APP_RX           equ 5
@@ -362,8 +364,11 @@ HA_QUIC_TICKET_ROOM equ HTTPASM_TLS_TICKETS_MAX * (4 + 4 + 4 + 2 + 2 + HTTPASM_T
 HA_QUIC_HELD        equ 4           ; packets held for keys not there yet (RFC 9001 4.1.4: SHOULD
                                     ; buffer): a Handshake packet behind a ServerHello a large key
                                     ; share split across datagrams, 1-RTT before the handshake ends
-HA_QUIC_HELD_SLOT   equ 1536        ; a held packet's slot: its octets (8; 0: free), then the packet
-                                    ; (1,528 octets at most: a longer one is not held)
+HA_QUIC_HELD_SLOT   equ 1536        ; a held packet's slot: its octets with its datagram's ECN mark
+                                    ; above them (8; 0: free), (M4 step 12a) the time it came (8: its
+                                    ; RTT sample leaves out the time it waited, RFC 9002 5.3-8), then
+                                    ; the packet (1,520 octets at most: a longer one is not held)
+HA_QUIC_HELD_HEAD   equ 16          ; the slot's octets before the packet
 QC_REASON_MAX       equ 512         ; a close's reason kept, octets at most (httpasm_quic_close)
 
 ; The address validation tokens a server mints (quic_conn.asm's ha_quic_token_make and
@@ -849,7 +854,12 @@ struc ha_quic_conn
                                     ; ha_quic_hp_flush); 0 outside a send call, where no packet is written
                                     ; (ha_quic_packet_out runs only inside one)
     .hp_count:          resd 1      ; packets in it, waiting for their masks
-    .pad10a:            resd 1      ; (the size a multiple of 8: httpasm.h's opaque array of uint64_t)
+    ; ---- (M4 step 12a) a held packet's local delay (in step 10's padding: the connection stays 8,976)
+    .rx_held:           resd 1      ; the packet being taken: how long it waited in a held slot for its keys,
+                                    ; microseconds (UINT32_MAX at most: 71 minutes); 0 for one taken as it came.
+                                    ; Its RTT sample leaves that time out (RFC 9002 5.3-8: a local delay, not
+                                    ; the path's - quic_ack.asm); ha_quic_release sets it around each held
+                                    ; packet it takes and puts it back to 0 after
 endstruc
 
 ; (M4 step 10) The send call's list of 1-RTT packets waiting for their header protection (.hp_batch): its places,

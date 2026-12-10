@@ -450,6 +450,97 @@ public sealed unsafe class QuicConnRulesTests
     }
 
     /// <summary>
+    /// (M4 step 12a) A client that started again on a Version Negotiation's word ignores any Version Negotiation that answers
+    /// the new attempt (RFC 9368 4-2#2): its version 1 Initial is answered by one listing version 2, its version 2 Initial
+    /// by one listing no version of the client's at all - which, acted on, would end the attempt (RFC 9368 2.1-3#2:
+    /// CLOSED, REFUSED). The client keeps waiting instead; its Initial sent again at its probe timeout reaches the server,
+    /// which speaks version 2 alone, and both connect in version 2 - the server's two Version Negotiations on the wire.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9368-4-2#2")]
+    public void IgnoresVersionNegotiationForItsNewAttempt()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, versions: [QuicApi.V2]);
+        using var client = new QuicSide(world, false, versions: [QuicApi.V1, QuicApi.V2], version: QuicApi.V1);
+        using var link = new QuicLink(client, server);
+        bool answered = false;
+        link.Gate = d =>
+        {
+            if (QuicModel.ReadHeader(d, 8)!.Version == QuicApi.V1)
+            {
+                return QuicConnTests.VersionGate(d, QuicApi.V2);                // the first attempt's: listing 2
+            }
+
+            if (answered)
+            {
+                return null;                                                // the new attempt's Initial again: accepted
+            }
+
+            answered = true;
+            return QuicConnTests.VersionGate(d, 0xff00001d);                // the new attempt's first: none of ours
+        };
+        link.Run();
+        Assert.True(answered, link.Describe());
+        Assert.DoesNotContain(link.Client.Events, e => e.Kind == QuicApi.EventClosed);
+        Assert.True(link.Server is not null && link.Client.State == QuicApi.StateConnected
+            && link.Server.State == QuicApi.StateConnected, link.Describe());
+        Assert.Equal(QuicApi.V2, Assert.Single(link.Client.Events, e => e.Kind == QuicApi.EventConnected).A);
+        // the Version Negotiations on the wire: each of the first attempt's datagrams answered (listing 2), and the new
+        // attempt's first (listing none of the client's) - the one the client ignored
+        static uint[] Listed(byte[] vn)
+        {
+            int at = 5 + 1 + vn[5];
+            at += 1 + vn[at];
+            return [.. Enumerable.Range(0, (vn.Length - at) / 4).Select(i => BinaryPrimitives.ReadUInt32BigEndian(vn.AsSpan(at + (4 * i))))];
+        }
+
+        List<uint[]> lists = [.. link.Wire.Where(w => !w.FromClient && QuicModel.ReadHeader(w.Datagram, 8)!.Type == 5).Select(w => Listed(w.Datagram))];
+        Assert.Single(lists, l => l.Contains(0xff00001du) && !l.Contains(QuicApi.V1) && !l.Contains(QuicApi.V2));
+        Assert.All(lists.Where(l => !l.Contains(0xff00001du)), l => Assert.Contains(QuicApi.V2, l));
+    }
+
+    /// <summary>
+    /// (M4 step 12a) Version Negotiation goes one way alone (RFC 9368 2.1-5): a server's connection ignores one - a Version
+    /// Negotiation addressed to its ID in the handshake, listing version 1, changes nothing, no event, nothing to send -
+    /// and a client answers a packet of a version it does not know with nothing, never a Version Negotiation of its own
+    /// (the library's writer of them, httpasm_quic_version_negotiation, is a server driver's stateless answer). The
+    /// handshake then completes.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9368-2.1-5#1", "RFC9368-2.1-5#2")]
+    public void SendsVersionNegotiationOneWayAlone()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true);
+        using var client = new QuicSide(world, false);
+        using var link = new QuicLink(client, server);
+        foreach (byte[] d in link.Client.Send(link.Now))
+        {
+            link.Cross(true, d);
+        }
+
+        QuicEndpoint s = link.Server!;
+        byte[] vn = [0xC5, 0, 0, 0, 0, (byte)s.Scid.Length, .. s.Scid, (byte)link.Client.Scid.Length, .. link.Client.Scid, 0, 0, 0, 1];
+        int told = s.Events.Count;
+        s.Receive(vn, link.Now);
+        Assert.Equal(QuicApi.StateHandshake, s.State);
+        Assert.Equal(told, s.Events.Count);
+
+        // a long header of a version nobody speaks, to the client's ID: dropped, unanswered
+        byte[] unknown = [0xC0, 0x1a, 0x2a, 0x3a, 0x4a, (byte)link.Client.Scid.Length, .. link.Client.Scid, 8, .. new byte[8],
+            .. new byte[1200]];
+        told = link.Client.Events.Count;
+        link.Client.Receive(unknown, link.Now);
+        Assert.Equal(told, link.Client.Events.Count);
+        Assert.Empty(link.Client.Send(link.Now));
+        link.Run();
+        Assert.True(link.Client.State == QuicApi.StateConnected && s.State == QuicApi.StateConnected, link.Describe());
+    }
+
+    /// <summary>
     /// A forged Version Negotiation that leaves out a version both sides speak (RFC 9368 4: a downgrade) is caught: the
     /// client, which prefers 1, is sent to version 2 by a Version Negotiation listing 2 alone; the server it then reaches
     /// speaks both (preferring 2, so it keeps 2) and lists both in its version_information - from that list the client
@@ -701,6 +792,234 @@ public sealed unsafe class QuicConnRulesTests
 
         Assert.True(zeroRtt.Count > 0, $"no 0-RTT packet among the client's: {string.Join(" ", seen)}; {resumed.Describe()}");
         Assert.All(zeroRtt, v => Assert.Equal(QuicApi.V1, v));
+    }
+
+    /// <summary>
+    /// (M4 step 12a) 0-RTT's keys go once 1-RTT runs (RFC 9001 4.9.3): a resuming client sends 0-RTT data with its first
+    /// flight, and more in a 0-RTT packet of its own while the handshake runs - which is held back; the server's flight
+    /// acknowledges the first 0-RTT packet (its 0-RTT key opened it). Once the handshake completes, the client has discarded
+    /// its 0-RTT key with TLS's secret as it installed its 1-RTT write key (4.9.3-2), and the server its own at the
+    /// client's first 1-RTT packet (4.9.3-3#1: at once, which holds 3#3's "within a short time" - three PTOs, 3#4 - to its
+    /// earliest). The held 0-RTT packet, delivered then, is dropped unopened: the server's next acknowledgment - of a PING
+    /// the client sends after it - names the PING and not the held packet's number. And no packet of the server's is a 0-RTT
+    /// one (5.6-8#1): its 0-RTT key only ever read, its acknowledgments of 0-RTT packets in 1-RTT ones.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9001-4.9.3-2", "RFC9001-4.9.3-3#1", "RFC9001-4.9.3-3#3", "RFC9001-4.9.3-3#4", "RFC9001-5.6-8#1")]
+    public void DiscardsTheZeroRttKeysOnce1RttRuns()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, maxEarlyData: 16384);
+        using var client = new QuicSide(world, false);
+        byte[] session;
+        ulong later;
+        using (var first = new QuicLink(client, server))
+        {
+            first.Run();
+            Assert.True(first.Client.State == QuicApi.StateConnected, first.Describe());
+            session = first.Client.Sessions[0];
+            later = first.Now + 1_000_000;
+        }
+
+        world.Tickets.Server.Now += 1000;
+        world.Tickets.Client.Now += 1000;
+        using var link = new QuicLink(client, server, now: later, session: session, early: true);
+        QuicEndpoint c = link.Client;
+        Assert.Equal(0, c.OpenStream());
+        Assert.Equal(0, c.Write(0, new byte[100]));
+        foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+        {
+            link.Cross(true, d, p);
+        }
+
+        Assert.Equal(0, c.Write(0, new byte[100], fin: true));
+        (byte[] held, QuicPath _) = Assert.Single(c.SendAll(link.Now));
+        Assert.Equal(1, QuicModel.ReadHeader(held, 8)!.Type);                // a 0-RTT packet alone
+        ulong heldPn = QuicPaths.NextPn(c) - 1;
+        link.Run();
+        Assert.True(c.State == QuicApi.StateConnected && link.Server!.State == QuicApi.StateConnected, link.Describe());
+        QuicEndpoint s = link.Server;
+        static bool Acknowledges(QuicModel.Frame ack, ulong pn) => QuicWire.AckRanges(ack).Any(r => r.Low <= pn && pn <= r.High);
+        // the server's acknowledgments in 1-RTT packets: the Application space's, 0-RTT's numbers among them
+        List<QuicModel.Frame> AppAcks(int from) => [.. QuicPaths.Packets(link, from).Where(x => !x.FromClient && x.Packet.Header.Type == 3)
+            .SelectMany(x => x.Packet.Frames.Where(f => f.Type is 0x02 or 0x03))];
+        List<QuicModel.Frame> acks = AppAcks(0);
+        Assert.Contains(acks, a => Acknowledges(a, 0));                       // the first 0-RTT packet: opened
+        Assert.DoesNotContain(acks, a => Acknowledges(a, heldPn));
+        Assert.Null(c.Secret(1, true));
+        Assert.Null(s.Secret(1, false));
+
+        s.Receive(held, link.Now);
+        int mark = link.Wire.Count;
+        Assert.Equal(0, c.Ping());
+        foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+        {
+            link.Cross(true, d, p);
+        }
+
+        link.Now += 50_000;                                                  // past the server's max_ack_delay
+        s.Expire(link.Now);
+        foreach ((byte[] d, QuicPath p) in s.SendAll(link.Now))
+        {
+            QuicPaths.Lose(link, false, d, p);
+        }
+
+        ulong ping = QuicPaths.Packets(link, mark).Last(x => x.FromClient).Packet.Pn;
+        List<QuicModel.Frame> after = AppAcks(mark);
+        Assert.Contains(after, a => Acknowledges(a, ping));
+        Assert.DoesNotContain(after, a => Acknowledges(a, heldPn));          // the late 0-RTT packet: never opened
+        // and the server's 0-RTT key was a read key alone: none of its packets is a 0-RTT one (RFC 9001 5.6-8#1 - it
+        // acknowledged the client's 0-RTT packets in 1-RTT ones, above)
+        Assert.DoesNotContain(link.Wire, w => !w.FromClient && LongTypes(w.Datagram).Contains(1));
+    }
+
+    /// <summary>
+    /// (M4 step 12a) 0-RTT carries application data only when the application asks (RFC 9001 5.6-2): a session whose ticket
+    /// allows early data, resumed without HTTPASM_TLS_RESUME_EARLY_DATA: no stream opens before the handshake (only 0-RTT's
+    /// remembered limits would allow one: RFC 9000 7.4.1), both sides report the resumption without EARLY, the stream
+    /// opened after it carries its octets in 1-RTT, and no 0-RTT packet ever leaves the client.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9001-5.6-2")]
+    public void SendsZeroRttOnlyWhenAsked()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, maxEarlyData: 16384);
+        using var client = new QuicSide(world, false);
+        byte[] session;
+        ulong later;
+        using (var first = new QuicLink(client, server))
+        {
+            first.Run();
+            Assert.True(first.Client.State == QuicApi.StateConnected, first.Describe());
+            session = first.Client.Sessions[0];
+            later = first.Now + 1_000_000;
+        }
+
+        world.Tickets.Server.Now += 1000;
+        world.Tickets.Client.Now += 1000;
+        using var link = new QuicLink(client, server, now: later, session: session);
+        Assert.Equal(-1, link.Client.OpenStream());          // no stream before the handshake: 0-RTT's limits alone allow one
+        link.Run();
+        Assert.True(link.Client.State == QuicApi.StateConnected && link.Server!.State == QuicApi.StateConnected, link.Describe());
+        Assert.Equal(QuicApi.EfResumed, Assert.Single(link.Client.Events, e => e.Kind == QuicApi.EventConnected).Flags);
+        Assert.Equal(QuicApi.EfResumed, Assert.Single(link.Server.Events, e => e.Kind == QuicApi.EventConnected).Flags);
+        Assert.Equal(0, link.Client.OpenStream());
+        Assert.Equal(0, link.Client.Write(0, "asked for nothing"u8.ToArray(), fin: true));
+        link.Run();
+        Assert.DoesNotContain(link.Wire, w => w.FromClient && LongTypes(w.Datagram).Contains(1));
+        (byte[] data, bool fin) = link.Server.Delivered(0);
+        Assert.Equal("asked for nothing"u8.ToArray(), data);
+        Assert.True(fin);
+    }
+
+    /// <summary>
+    /// (M4 step 12a) A packet that opens on a path the connection does not know moves it only when it is a 1-RTT one - the
+    /// handshake runs on the path it began on (quic_recv.asm: the new path's slot is taken for 1-RTT alone). A server whose
+    /// handshake completed - the client's Finished taken, no 1-RTT packet of the client's yet, so its 0-RTT key is still
+    /// there (4.9.3-3#1: it goes at the first) - is sent one of the client's 0-RTT packets, held back until then, from
+    /// another address: it opens, and is dropped there - its stream data never delivered, no path made, no move.
+    /// </summary>
+    [Fact]
+    public void DropsAZeroRttPacketFromANewAddress()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, maxEarlyData: 16384);
+        using var client = new QuicSide(world, false);
+        byte[] session;
+        ulong later;
+        using (var first = new QuicLink(client, server))
+        {
+            first.Run();
+            Assert.True(first.Client.State == QuicApi.StateConnected, first.Describe());
+            session = first.Client.Sessions[0];
+            later = first.Now + 1_000_000;
+        }
+
+        world.Tickets.Server.Now += 1000;
+        world.Tickets.Client.Now += 1000;
+        using var link = new QuicLink(client, server, now: later, session: session, early: true);
+        QuicEndpoint c = link.Client;
+        Assert.Equal(0, c.OpenStream());
+        Assert.Equal(0, c.Write(0, new byte[100]));
+        foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+        {
+            link.Cross(true, d, p);                                         // the ClientHello and 0-RTT
+        }
+
+        Assert.Equal(0, c.Write(0, new byte[100], fin: true));
+        (byte[] held, QuicPath _) = Assert.Single(c.SendAll(link.Now));
+        Assert.Equal(1, QuicModel.ReadHeader(held, 8)!.Type);                // a 0-RTT packet alone, held back
+        link.Now += link.Delay;
+        QuicEndpoint s = link.Server!;
+        foreach ((byte[] d, QuicPath p) in s.SendAll(link.Now))
+        {
+            link.Cross(false, d, p);                                        // the server's flight
+        }
+
+        link.Now += link.Delay;
+        foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+        {
+            int cut = LongPart(d);
+            if (cut > 0)
+            {
+                link.Cross(true, d[..cut], p);                              // the client's Finished: long headers alone
+            }
+        }
+
+        Assert.Equal(QuicApi.StateConnected, s.State);
+        Assert.NotNull(s.Secret(1, false));                                 // no 1-RTT packet yet: the 0-RTT key stays
+        QuicPath home = QuicPaths.SlotPath(s, QuicPaths.ActiveSlot(s));
+        int told = s.Events.Count;
+        s.Receive(held, link.Now, QuicPaths.Path(QuicPaths.ServerAddress, QuicPaths.ClientElsewhere));
+        Assert.DoesNotContain(s.Events.Skip(told), e => e.Kind is QuicApi.EventStream or QuicApi.EventMigrated);
+        Assert.True(QuicPaths.Same(home.Remote, QuicPaths.SlotPath(s, QuicPaths.ActiveSlot(s)).Remote));
+        Assert.Equal(-1, QuicPaths.SlotOf(s, QuicPaths.Path(QuicPaths.ServerAddress, QuicPaths.ClientElsewhere)));
+    }
+
+    /// <summary>Where a datagram's long-header packets end: the octets of all of them, each walked by its Length (no key
+    /// needed) - the datagram's length when no short header follows.</summary>
+    /// <param name="d">The datagram.</param>
+    /// <returns>The offset.</returns>
+    private static int LongPart(byte[] d)
+    {
+        fixed (byte* p = d)
+        {
+            nuint at = 0;
+            QuicHeaderView view;
+            while (at < (nuint)d.Length && (p[at] & 0x80) != 0 && Native.QuicHeader(p + at, (nuint)d.Length - at, 8, &view) == 0
+                && view.Type <= 2)
+            {
+                at += (nuint)view.Length;
+            }
+
+            return (int)at;
+        }
+    }
+
+    /// <summary>The types of a datagram's long-header packets, each walked by its Length (no key needed): 0 Initial, 1
+    /// 0-RTT, 2 Handshake; a short header ends the walk.</summary>
+    /// <param name="d">The datagram.</param>
+    /// <returns>The types, in order.</returns>
+    private static List<int> LongTypes(byte[] d)
+    {
+        List<int> types = [];
+        fixed (byte* p = d)
+        {
+            nuint at = 0;
+            QuicHeaderView view;
+            while (at < (nuint)d.Length && (p[at] & 0x80) != 0 && Native.QuicHeader(p + at, (nuint)d.Length - at, 8, &view) == 0
+                && view.Type <= 2)
+            {
+                types.Add(view.Type);
+                at += (nuint)view.Length;
+            }
+        }
+
+        return types;
     }
 
     /// <summary>

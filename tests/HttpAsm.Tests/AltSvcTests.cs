@@ -124,11 +124,13 @@ public sealed class AltSvcTests
     /// A handler's own Alt-Svc goes alone (its "clear" never meets the advertisement in one list, which RFC 7838 3 makes
     /// invalid), and on a connection's first answer it takes the advertisement's place. A 1xx a handler answers with
     /// (HTTP/1.1's exchange lets one through, on the worker or deferred) carries none and leaves the advertisement to the
-    /// connection's first final answer. HTTP/3's answers carry none.
+    /// connection's first final answer. HTTP/3's answers carry none. (M4 step 12a) The value takes two of RFC 7838 3's
+    /// optional parts: its alt-authority leaves out the host (3-p10: the alternative is on the origin's own host) and one
+    /// parameter follows the alt-value (3-p24: ma).
     /// </summary>
     /// <returns>A task.</returns>
     [Fact]
-    [Requirement("RFC9114-3.1-5", "RFC7838-2-p18", "RFC7838-3-p18", "RFC7838-3-p7")]
+    [Requirement("RFC9114-3.1-5", "RFC7838-2-p18", "RFC7838-3-p18", "RFC7838-3-p7", "RFC7838-3-p10", "RFC7838-3-p24")]
     public async Task AdvertisesHttp3OnEachHttpsConnectionsFirstAnswer()
     {
         Platform.RequireLinuxX64();

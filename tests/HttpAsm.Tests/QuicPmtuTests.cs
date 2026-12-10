@@ -146,11 +146,12 @@ public sealed unsafe class QuicPmtuTests
     /// RFC 8899 5.1.2-2.8): one probe each - a datagram of its own, PING and PADDING alone, no data to resend (8899
     /// 3-3.4#1) - whose acknowledgment (3-3.3, 4.2-2) raises the PLPMTU there and ends the search with no raise timer left,
     /// nothing being above. The MPS primitive (httpasm_quic_max_datagram: 8899 4.4-4, 3-5.2) says 1,472 then, and data goes
-    /// in datagrams of that size (RFC 9000 14.2-3).
+    /// in datagrams of that size (RFC 9000 14.2-3). (M4 step 12a) A probe is padded one way alone - PADDING frames (RFC 8899
+    /// 4.1-6's MAY, taken).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-14.2-2#1", "RFC9000-14.3-2", "RFC9000-14.2-3", "RFC8899-5.1.2-2.8", "RFC8899-3-3.3", "RFC8899-3-3.4#1",
-        "RFC8899-4.4-4", "RFC8899-3-5.2", "RFC8899-3-3.5#1", "RFC8899-4.2-2", "RFC8899-3-3.2#1", "RFC8899-4.1-7")]
+        "RFC8899-4.4-4", "RFC8899-3-5.2", "RFC8899-3-3.5#1", "RFC8899-4.2-2", "RFC8899-3-3.2#1", "RFC8899-4.1-7", "RFC8899-4.1-6")]
     public void FindsTheLinkMtu()
     {
         Platform.RequireLinuxX64();
@@ -1080,10 +1081,12 @@ public sealed unsafe class QuicPmtuTests
     /// path for a black hole: the PLPMTU returns to BASE_PLPMTU (8899 5.2; 4.6.2-6.6.1.1: "to avoid unnecessary packet loss
     /// when a black hole is encountered") before the probes owed are built, the search starts again with its top under the
     /// size that vanished (1,471), its first probe a PROBE_TIMER away. The probes then go in 1,200-octet datagrams, the
-    /// server answers, and the 20,000 octets arrive; the search, run in the idle time after, ends under 1,280.
+    /// server answers, and the 20,000 octets arrive; the search, run in the idle time after, ends under 1,280. (M4 step 12a)
+    /// The black hole is found by loss alone - no PTB message is read at all (RFC 8899 4.3-4.1: never PTB's alone) - and
+    /// the lost octets go again in datagrams of the new size (4.4-5's MAY, taken).
     /// </summary>
     [Fact]
-    [Requirement("RFC8899-3-5.3")]
+    [Requirement("RFC8899-3-5.3", "RFC8899-4.6.2-6.6.1.1", "RFC8899-4.3-4.1", "RFC8899-4.4-5")]
     public void FallsToBaseInABlackHole()
     {
         Platform.RequireLinuxX64();

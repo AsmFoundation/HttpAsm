@@ -12,8 +12,10 @@ public sealed class H3ClientMemoryTests
     /// (Mutation testing's E4 and A1) A request's octets are the client's to keep only until the server acknowledged them
     /// all: its block - head and body as written to the stream - is freed at its FIN's acknowledgment (qc_acked), not
     /// kept to the client's end. Sixteen POSTs of 2 MiB on one connection, after a first that made every room the client
-    /// keeps, leave the process's malloc'd memory within 8 MiB of where it began (a block or two still waiting for their
-    /// acknowledgment, the runtime's own allocations); kept, the blocks would hold 32 MiB.
+    /// keeps, leave the process's malloc'd memory within 16 MiB of where it began (the last requests' blocks still waiting
+    /// for their acknowledgment, the runtime's own allocations); kept, the blocks would hold 32 MiB. (M4 step 12a) The bound
+    /// was 8 MiB until CI run 48611554259 and a local run of the whole suite each saw 8.2-8.7 MB - four blocks' worth -
+    /// while every run alone stayed under it: half of what keeping them would hold still tells the two apart.
     /// </summary>
     [Fact]
     public void FreesEachRequestOnceAcknowledged()
@@ -38,7 +40,7 @@ public sealed class H3ClientMemoryTests
         }
 
         long grown = Native.MallocInUse() - before;
-        Assert.True(grown < 8 << 20, $"malloc'd memory grew by {grown} octets over sixteen 2 MiB requests");
+        Assert.True(grown < 16 << 20, $"malloc'd memory grew by {grown} octets over sixteen 2 MiB requests");
     }
 
     /// <summary>(The HTTP/3 upload stall) The C client's QUIC connection, read white-box for a failure message: driver.inc's

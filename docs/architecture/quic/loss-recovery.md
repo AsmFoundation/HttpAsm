@@ -32,7 +32,10 @@ not as they were; a DATAGRAM never. A space's records are forgotten when its key
 
 RFC 9002 5's estimate: the latest, the minimum, the smoothed RTT and its variation, the peer's acknowledgment
 delay subtracted within its `max_ack_delay`. An ACK frame gives a sample when its own Largest Acknowledged is
-newly acknowledged and at least one newly acknowledged packet was ack-eliciting (RFC 9002 5.1).
+newly acknowledged and at least one newly acknowledged packet was ack-eliciting (RFC 9002 5.1). The sample runs
+to when the frame's packet arrived: a packet held until its keys came - a client's 1-RTT packet that acknowledges
+its 0-RTT data, waiting for the handshake to complete - leaves the time it waited out (RFC 9002 5.3), a delay of
+the receiver's own and not the path's.
 
 > [!NOTE]
 > A defect mutation testing led to: an ACK frame that arrived reordered - its Largest Acknowledged below one

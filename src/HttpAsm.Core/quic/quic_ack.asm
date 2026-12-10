@@ -572,10 +572,16 @@ ha_quic_ack_in:
     mov     eax, [rbx + ha_quic_conn.path_gen]
     cmp     ax, [r8 + ha_quic_record.gen]
     jne     .released
+    ; (M4 step 12a) From when the packet that carries this frame came: now, unless it waited in a held
+    ; slot for its keys - that time a delay of ours, not the path's, left out (RFC 9002 5.3-8: a client
+    ; takes the 1-RTT packet that acknowledges its 0-RTT ones only once its handshake completes).
     mov     rax, [rbx + ha_quic_conn.now]
+    mov     ecx, [rbx + ha_quic_conn.rx_held]
+    sub     rax, rcx                        ; (never below 0: ha_quic_release set .rx_held to now less the
+                                            ; arrival, or less, in this same call)
     sub     rax, [r8 + ha_quic_record.time]
     jae     .sample
-    xor     eax, eax
+    xor     eax, eax                        ; (a clock that went back: a sample of 0)
 .sample:
     mov     rdx, [r13 + httpasm_quic_frame.v2]     ; the peer's ACK Delay (its units)
     push    r8
@@ -855,7 +861,9 @@ ha_quic_ack_in:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_rtt - an RTT sample (RFC 9002 5.1-5.3): latest_rtt the time since the newly acknowledged
-; largest was sent; min_rtt its least; smoothed_rtt and rttvar from it - the first sample sets
+; largest was sent, to when the ACK's packet came ((M4 step 12a) the caller's figure: a packet held for
+; its keys counts from its arrival, RFC 9002 5.3-8); min_rtt its least; smoothed_rtt and rttvar from
+; it - the first sample sets
 ; them (5.3: smoothed = latest, rttvar = latest / 2), later ones blend in the latest less the
 ; peer's ACK Delay when that leaves at least min_rtt (the delay capped at its max_ack_delay once
 ; the handshake is confirmed), 7/8 and 3/4 weights. (5b) The first sample's time is kept (persistent

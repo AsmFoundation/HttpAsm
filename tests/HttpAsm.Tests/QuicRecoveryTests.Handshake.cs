@@ -39,10 +39,12 @@ public sealed unsafe partial class QuicRecoveryTests
     /// (6.2.2-1#2: 333 + 4 x 166.5 = 999 ms); the timer is the earlier of the two spaces' (6.2.1-6), the Application
     /// space's - nothing in it - out of it. At expiry the Initial space, whose PTO it was, owes two probes and the
     /// Handshake space one (6.2.4-2: ack-eliciting packets from the other spaces with packets in flight), each carrying its
-    /// space's CRYPTO octets again from offset 0; the backoff is 1. Delivered, the probes complete the handshake.
+    /// space's CRYPTO octets again from offset 0; the backoff is 1. Delivered, the probes complete the handshake. (M4 step
+    /// 12a) CRYPTO data goes again at its own level (RFC 9001 4.9-2), and an Initial probe - a level the server has moved
+    /// past - carries PADDING beside it, its datagram's 1,200 octets (4.9-4#2).
     /// </summary>
     [Fact]
-    [Requirement("RFC9002-6.2.1-6", "RFC9002-6.2.4-2", "RFC9002-6.2.2-1#2")]
+    [Requirement("RFC9002-6.2.1-6", "RFC9002-6.2.4-2", "RFC9002-6.2.2-1#2", "RFC9001-4.9-2", "RFC9001-4.9-4#2")]
     public void ProbesEverySpaceWithPacketsInFlight()
     {
         Platform.RequireLinuxX64();
@@ -70,6 +72,7 @@ public sealed unsafe partial class QuicRecoveryTests
         List<QuicWire.Packet> packets = Read(link, false, probes.Select(x => x.Datagram));
         Assert.Contains(packets, p => p.Header.Type == 0 && p.Frames.Any(f => f.Type == 0x06 && f.V1 == 0));
         Assert.Contains(packets, p => p.Header.Type == 2 && p.Frames.Any(f => f.Type == 0x06 && f.V1 == 0));
+        Assert.Contains(packets, p => p.Header.Type == 0 && p.Frames.Any(f => f.Type == 0x06) && p.Frames.Any(f => f.Type == 0x00));
         Assert.Equal((0, 0), (QuicLoss.Probes(s, QuicLoss.Initial), QuicLoss.Probes(s, QuicLoss.Handshake)));
         foreach ((byte[] d, QuicPath p) in probes)
         {
@@ -271,6 +274,113 @@ public sealed unsafe partial class QuicRecoveryTests
         Assert.True(QuicLoss.ElicitingTime(c, QuicLoss.Application) + Period(c, QuicLoss.Application, mad)
             < finished + Period(c, QuicLoss.Handshake, 0));
         Assert.Equal(finished + Period(c, QuicLoss.Handshake, 0), QuicLoss.Timer(c));
+    }
+
+    /// <summary>
+    /// (M4 step 12a) A packet held for its keys gives an RTT sample to its arrival, not to when it was taken (RFC 9002 5.3-8:
+    /// the time it waited is a delay of the receiver's, not the path's): a resuming client sends its ClientHello, then 0-RTT
+    /// data in two packets, on a link of 20 ms delays; the server's flight acknowledges both at once (RFC 9000 13.2.2-4) in
+    /// a 1-RTT packet, which reaches the client 40 ms after they went - ahead of the flight's Initial and Handshake packets,
+    /// which a reordering holds back 300 ms more. The client holds the 1-RTT packet (RFC 9001 5.7-8: none is taken before
+    /// the handshake completes) and takes it once the late packets complete the handshake: the Initial's acknowledgment
+    /// samples the 340 ms its ClientHello waited, the held packet's the 40 ms to its arrival - the latest RTT, and the least.
+    /// Counting the 300 ms it was held made that sample 340 ms too. The 1-RTT packet held until the handshake completed is
+    /// RFC 9001 5.7-1's and 5.7-8's rule: no 1-RTT packet is decrypted, or taken, before then.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9002-5.3-8", "RFC9001-5.7-1", "RFC9001-5.7-8")]
+    public void LeavesTheTimeAPacketWasHeldOutOfItsSample()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, maxEarlyData: 16384);
+        using var client = new QuicSide(world, false);
+        byte[] session;
+        ulong later;
+        using (var first = new QuicLink(client, server))
+        {
+            first.Run();
+            Assert.True(first.Client.State == QuicApi.StateConnected, first.Describe());
+            session = first.Client.SaveSession(0)!;
+            world.Tickets.Server.Now += 1000;
+            world.Tickets.Client.Now += 1000;
+            later = first.Now + 1_000_000;
+        }
+
+        using var link = new QuicLink(client, server, now: later, session: session, early: true) { Delay = 20_000 };
+        QuicEndpoint c = link.Client;
+        ulong sent = link.Now;
+        foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+        {
+            link.Cross(true, d, p);                                 // the ClientHello
+        }
+
+        Assert.Equal(0, c.OpenStream());
+        Assert.Equal(0, c.Write(0, new byte[2000], fin: true));     // two 0-RTT packets: acknowledged at once
+        foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+        {
+            link.Cross(true, d, p);
+        }
+
+        Assert.Equal(2u, QuicLoss.ElicitingCount(c, QuicLoss.Application));
+        Assert.Equal(sent, QuicLoss.ElicitingTime(c, QuicLoss.Application));   // sent with the ClientHello, at the start
+        link.Now += link.Delay;
+        List<(byte[] Octets, QuicPath Path)> ahead = [], behind = [];
+        foreach ((byte[] d, QuicPath p) in link.Server!.SendAll(link.Now))
+        {
+            int at = ShortHeaderAt(d);
+            if (at > 0)
+            {
+                behind.Add((d[..at], p));                           // the Initial and Handshake packets
+            }
+
+            if (at < d.Length)
+            {
+                ahead.Add((d[at..], p));                            // the 1-RTT packets after them
+            }
+        }
+
+        Assert.NotEmpty(ahead);
+        foreach ((byte[] d, QuicPath p) in ahead)
+        {
+            link.Cross(false, d, p);                                // at the client: sent + 40 ms
+        }
+
+        Assert.NotEqual(QuicApi.StateConnected, c.State);
+        Assert.Equal(0UL, QuicPaths.RttFlags(c));                   // held: nothing taken from it yet
+        link.Now += 300_000;
+        foreach ((byte[] d, QuicPath p) in behind)
+        {
+            link.Cross(false, d, p);                                // sent + 340 ms
+        }
+
+        Assert.Equal(QuicApi.StateConnected, c.State);
+        Assert.Equal(0u, QuicLoss.ElicitingCount(c, QuicLoss.Application));     // the held packet acknowledged both
+        Assert.Equal(2 * link.Delay, QuicLoss.LatestRtt(c));
+        Assert.Equal(2 * link.Delay, QuicCc.MinRtt(c));
+        // the Initial's sample first (340 ms: smoothed_rtt set to it), then the held packet's (40 ms: an eighth of it
+        // blended in; the server's ACK Delay 0 both times, nothing sent later than it came): (7 x 340 + 40) / 8 ms
+        Assert.Equal(302_500UL, QuicPaths.SmoothedRtt(c));
+    }
+
+    /// <summary>Where a datagram's first short-header packet starts: past its coalesced long-header packets, each walked by
+    /// its Length (no key needed) - the datagram's length when every packet in it has a long header.</summary>
+    /// <param name="d">The datagram.</param>
+    /// <returns>The offset.</returns>
+    private static int ShortHeaderAt(byte[] d)
+    {
+        fixed (byte* p = d)
+        {
+            nuint at = 0;
+            QuicHeaderView view;
+            while (at < (nuint)d.Length && (p[at] & 0x80) != 0)
+            {
+                Assert.Equal(0, Native.QuicHeader(p + at, (nuint)d.Length - at, 8, &view));
+                at += (nuint)view.Length;
+            }
+
+            return (int)at;
+        }
     }
 
     /// <summary>
