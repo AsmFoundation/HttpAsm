@@ -33,6 +33,22 @@ public sealed unsafe partial class QuicRecoveryTests
         return [.. datagrams.SelectMany(d => QuicWire.Read(d, fromClient, link, link.InitialIds, cidLength, track))];
     }
 
+    /// <summary>(M4 step 12c) Datagrams as an assertion's message tells them: each one's octets, then each packet's type,
+    /// number and frames (CRYPTO with its offset and octets, PADDING runs counted) - what a layout assertion failed on.</summary>
+    /// <param name="link">The link (its secrets: <see cref="Read"/>'s).</param>
+    /// <param name="fromClient">The client sent them.</param>
+    /// <param name="datagrams">The datagrams.</param>
+    /// <returns>One line per datagram.</returns>
+    private static string Layout(QuicLink link, bool fromClient, IEnumerable<byte[]> datagrams)
+    {
+        link.Capture();
+        var track = new QuicWire.Track();
+        return string.Join(" | ", datagrams.Select(d => $"{d.Length}: " + string.Join("; ",
+            QuicWire.Read(d, fromClient, link, link.InitialIds, 8, track).Select(p => $"type {p.Header.Type} pn {p.Pn} [" +
+                string.Join(",", p.Frames.Where(f => f.Type != 0x00).Select(f => f.Type == 0x06 ? $"CRYPTO {f.V1}+{f.Data?.Length ?? 0}" : $"{f.Type:x}"))
+                + $"{(p.Frames.Any(f => f.Type == 0x00) ? ",PADDING" : "")}]"))));
+    }
+
     /// <summary>
     /// The PTO across spaces (RFC 9002 6.2.1, 6.2.4): the server's first flight, an Initial and a Handshake packet sent
     /// together, is lost. With no RTT sample yet its period comes from kInitialRtt, 333 ms, and half that as its variance
@@ -40,8 +56,14 @@ public sealed unsafe partial class QuicRecoveryTests
     /// space's - nothing in it - out of it. At expiry the Initial space, whose PTO it was, owes two probes and the
     /// Handshake space one (6.2.4-2: ack-eliciting packets from the other spaces with packets in flight), each carrying its
     /// space's CRYPTO octets again from offset 0; the backoff is 1. Delivered, the probes complete the handshake. (M4 step
-    /// 12a) CRYPTO data goes again at its own level (RFC 9001 4.9-2), and an Initial probe - a level the server has moved
-    /// past - carries PADDING beside it, its datagram's 1,200 octets (4.9-4#2).
+    /// 12a) CRYPTO data goes again at its own level (RFC 9001 4.9-2), and a probe of a level the server has moved past
+    /// carries PADDING beside it, its datagram's 1,200 octets (4.9-4#2). (M4 step 12c) Since the rule of a flight before
+    /// the packets that need it (quic_send.asm's header): the ServerHello - the hybrid share's, 1,178 octets - fills the
+    /// first probe datagram's Initial packet and ends in the second's, and only then does the Handshake probe follow, in
+    /// that second datagram; it is the datagram's last packet, so the padding is its own - Handshake a level the server has
+    /// moved past too, holding the 1-RTT keys since its flight. (Before, the first datagram's Initial packet left the
+    /// Handshake probe 96 octets the client could not open before the second datagram, and the second's Initial packet,
+    /// last, took the padding.)
     /// </summary>
     [Fact]
     [Requirement("RFC9002-6.2.1-6", "RFC9002-6.2.4-2", "RFC9002-6.2.2-1#2", "RFC9001-4.9-2", "RFC9001-4.9-4#2")]
@@ -70,9 +92,12 @@ public sealed unsafe partial class QuicRecoveryTests
             QuicLoss.Probes(s, QuicLoss.Application)));
         List<(byte[] Datagram, QuicPath Path)> probes = s.SendAll(link.Now);
         List<QuicWire.Packet> packets = Read(link, false, probes.Select(x => x.Datagram));
-        Assert.Contains(packets, p => p.Header.Type == 0 && p.Frames.Any(f => f.Type == 0x06 && f.V1 == 0));
-        Assert.Contains(packets, p => p.Header.Type == 2 && p.Frames.Any(f => f.Type == 0x06 && f.V1 == 0));
-        Assert.Contains(packets, p => p.Header.Type == 0 && p.Frames.Any(f => f.Type == 0x06) && p.Frames.Any(f => f.Type == 0x00));
+        string layout = Layout(link, false, probes.Select(x => x.Datagram));
+        Assert.True(packets.Any(p => p.Header.Type == 0 && p.Frames.Any(f => f.Type == 0x06 && f.V1 == 0)), layout);
+        Assert.True(packets.Any(p => p.Header.Type == 2 && p.Frames.Any(f => f.Type == 0x06 && f.V1 == 0)
+            && p.Frames.Any(f => f.Type == 0x00)), layout);
+        Assert.True(QuicWire.FlightBeforeLaterPackets(packets) is null, $"{QuicWire.FlightBeforeLaterPackets(packets)}: {layout}");
+        Assert.True(probes.Count == 2 && probes.All(x => x.Datagram.Length == QuicApi.MinDatagram), layout);
         Assert.Equal((0, 0), (QuicLoss.Probes(s, QuicLoss.Initial), QuicLoss.Probes(s, QuicLoss.Handshake)));
         foreach ((byte[] d, QuicPath p) in probes)
         {

@@ -733,7 +733,8 @@ public sealed unsafe class QuicConnTests
     /// Initial again with the token and, in 0-RTT packets to the Retry's ID numbered on past the first ones (17.2.3-5#2), its
     /// data again from the stream's start; the server takes the 0-RTT (RESUMED, EARLY) and the data arrives whole - and a
     /// stream after it carries its octets whole too, every one acknowledged. Its wire is judged: every packet, 0-RTT's
-    /// too, carries its number in four octets (RFC 9001 9.5-2).
+    /// too, carries its number in four octets (RFC 9001 9.5-2). (M4 step 12c) Before the Retry and after it, every 0-RTT
+    /// packet comes after the ClientHello's last octet: the server derives the 0-RTT key from the whole ClientHello.
     /// </summary>
     [Fact]
     [Requirement("RFC9000-17.2.3-5#1", "RFC9000-17.2.5.3-3", "RFC9001-9.5-2")]
@@ -772,8 +773,16 @@ public sealed unsafe class QuicConnTests
         Assert.True(retry > 0, link.Describe());
         QuicModel.Header r = QuicModel.ReadHeader(wire[retry].Datagram, 8)!;
         static bool Carries(QuicWire.Packet p) => p.Header.Type == 1 && p.Frames.Any(f => f.Type is >= 0x08 and <= 0x0f && f.V1 == 0);
-        List<QuicWire.Packet> before = [.. wire.Take(retry).Where(d => d.FromClient).SelectMany(d => d.Packets).Where(Carries)];
-        List<QuicWire.Packet> again = [.. wire.Skip(retry + 1).Where(d => d.FromClient).SelectMany(d => d.Packets).Where(Carries)];
+        // (M4 step 12c) Before and after the Retry by the Destination ID each packet carries, not by the wire's order: the
+        // hybrid ClientHello (1,300 octets and more) ends in the first flight's second datagram, the 0-RTT packets behind it
+        // there (quic_send.asm's rule of a flight before the packets that need it), and that datagram may cross after the
+        // Retry. On each side of the Retry the client's packets come after the ClientHello's last octet.
+        List<QuicWire.Packet> sent = [.. wire.Where(d => d.FromClient).SelectMany(d => d.Packets)];
+        List<QuicWire.Packet> unretried = [.. sent.Where(p => p.Header.Type != 3 && p.Header.Dcid.AsSpan().SequenceEqual(link.OriginalDcid))];
+        Assert.Null(QuicWire.FlightBeforeLaterPackets(unretried));
+        Assert.Null(QuicWire.FlightBeforeLaterPackets([.. sent.Except(unretried)]));
+        List<QuicWire.Packet> before = [.. unretried.Where(Carries)];
+        List<QuicWire.Packet> again = [.. sent.Except(unretried).Where(Carries)];
         Assert.NotEmpty(before);
         Assert.NotEmpty(again);
         Assert.All(again, p => Assert.Equal(r.Scid, p.Header.Dcid));

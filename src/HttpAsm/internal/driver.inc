@@ -1024,6 +1024,8 @@ HQS_FIN_RECEIVED    equ 0x0010  ; the request's side ended
 HQS_DONE_SENDING    equ 0x0020  ; our side's FIN acknowledged, or our side reset
 HQS_CANCELLED       equ 0x0040  ; detached while deferred (reset, stopped, or the connection gone)
 HQS_REFUSED         equ 0x0080  ; the request was refused unread (a bad line): nothing to dispatch
+HQS_EARLY           equ 0x0100  ; (M4 step 12c) octets of the request line came in 0-RTT: the request is replayable,
+                                ; and hq_dispatch marks it HTTPASM_REQUEST_EARLY_DATA (RFC 8470), as HTTP/3's
 
 ; HTTP/3 (h3.asm, M4 step 7c): a connection's state, the peer's unidirectional streams, each request's stream, and our
 ; QPACK decoder stream's writes.

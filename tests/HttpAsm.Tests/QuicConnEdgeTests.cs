@@ -521,6 +521,77 @@ public sealed unsafe class QuicConnEdgeTests
     }
 
     /// <summary>
+    /// (M4 step 12c) The Handshake flight before the 1-RTT packets at every end of an amplification allowance (RFC 9000
+    /// 8.1; quic_send.asm's rule of a flight before the packets that need it): a server whose flight - a long chain -
+    /// passes three times what came, with 0.5-RTT data owed (its application wrote on a stream of its own as the client's
+    /// flight came), the client's datagram longer by 0 to 100 octets, so the allowance's last datagram has 0 to 300 octets
+    /// after three full ones. Whatever its size, the Handshake packet takes it all - a room the 96 octets reserved for the
+    /// later packet overdraw (96 and less), a room under the reserve too small for the Handshake header, its octet and its
+    /// tag (46 octets: under 142), one that holds those but not a CRYPTO frame's fields and an octet (144), or a room the
+    /// flight overflows (the rest); a last datagram of 48 octets holds the header but no frame, and goes unwritten - so
+    /// no 1-RTT packet goes before the flight's last octet, which lies past the allowance: there is none in the
+    /// allowance at all. Every octet of it a Handshake
+    /// packet can use goes (all but a last datagram under 51 octets - the header's 29, a CRYPTO frame's 5 fields, an
+    /// octet of data, the tag - which carries nothing), and delivered, the handshake completes and the client reads the
+    /// stream. (Before, a last datagram of 142 octets or more left the 1-RTT packet its 96, and a smaller one went to it
+    /// whole.)
+    /// </summary>
+    /// <param name="extra">Octets past the client's 1,200: the last datagram's room is three times as many.</param>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(10)]
+    [InlineData(15)]
+    [InlineData(16)]
+    [InlineData(20)]
+    [InlineData(32)]
+    [InlineData(40)]
+    [InlineData(47)]
+    [InlineData(48)]
+    [InlineData(50)]
+    [InlineData(64)]
+    [InlineData(65)]
+    [InlineData(100)]
+    [Requirement("RFC9000-8.1-4#1")]
+    public void SendsItsHandshakeFlightFirstAtEveryAllowance(int extra)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        byte[] leaf = QuicWorld.P256.Certificate;
+        using var server = new QuicSide(world, true, chain: Enumerable.Repeat(leaf, (9000 / leaf.Length) + 1).ToArray());
+        using var client = new QuicSide(world, false, clientTls: c =>
+        {
+            c->Groups[0] = TlsEngine.X25519;
+            c->GroupCount = 1;
+            c->ShareCount = 1;
+        });
+        using var link = new QuicLink(client, server);
+        List<byte[]> flight = link.Client.Send(link.Now);
+        Assert.Single(flight);                                      // (an X25519 ClientHello: one datagram)
+        link.Cross(true, [.. flight[0], .. new byte[extra]]);
+        long received = flight[0].Length + extra;
+        long id = link.Server!.OpenStream(unidirectional: true);
+        Assert.True(id >= 0, $"stream {id}");
+        Assert.Equal(0, link.Server.Write((ulong)id, "an answer at 0.5-RTT"u8.ToArray(), fin: true));
+        List<byte[]> sent = link.Server.Send(link.Now);
+        long full = 3L * QuicApi.MinDatagram;
+        long tail = (3 * received) - full;
+        Assert.Equal(full + (tail >= 51 ? tail : 0), sent.Sum(d => (long)d.Length));
+        link.Capture();
+        var track = new QuicWire.Track();
+        List<QuicWire.Packet> packets = [.. sent.SelectMany(d => QuicWire.Read(d, false, link, link.InitialIds, link.Client.Scid.Length, track))];
+        Assert.DoesNotContain(packets, p => p.Header.Type == 3);
+        Assert.Null(QuicWire.FlightBeforeLaterPackets(packets));
+        foreach (byte[] d in sent)
+        {
+            link.Cross(false, d);
+        }
+
+        link.Run();
+        Assert.True(link.Client.State == QuicApi.StateConnected && link.Server.State == QuicApi.StateConnected, link.Describe());
+        Assert.Equal("an answer at 0.5-RTT"u8.ToArray(), link.Client.Delivered((ulong)id).Data);
+    }
+
+    /// <summary>
     /// A server without a token key issues no NEW_TOKEN and cannot tell any token (8.1.3): the handshake completes with no
     /// NEW_TOKEN event, and a client's token is taken as no token at all.
     /// </summary>

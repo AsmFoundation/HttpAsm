@@ -3270,6 +3270,14 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_client_send_many")]
     internal static partial int ClientSendMany(nint client, HttpRequest* requests, nuint count, ClientResponse* responses);
 
+    /// <summary>(M4 step 12c) int httpasm_client_update_keys(client): a QUIC client's key update, its next packets under
+    /// the next generation (the call waits, running the connection, while the core refuses one: the handshake not
+    /// confirmed, an earlier update settling).</summary>
+    /// <param name="client">A QUIC client (0: -EINVAL; a client over TCP: -EOPNOTSUPP).</param>
+    /// <returns>0, or -ENOTCONN, the connection's end, -ETIMEDOUT, poll's -errno.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_update_keys")]
+    internal static partial int ClientUpdateKeys(nint client);
+
     /// <summary>httpasm_server *httpasm_server_create(options, int *error).</summary>
     /// <param name="options">The options.</param>
     /// <param name="error">Receives -errno on failure.</param>

@@ -8089,7 +8089,8 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * reset (both rate-limited), each connection's timers in the worker's microsecond timer heap.
  * The application is chosen by ALPN. "hq-interop" (HTTP/0.9 over QUIC, the QUIC interop runner's):
  * each request a client's bidirectional stream carrying "GET /path\r\n", which reaches the handler
- * as a request of version 9 (HTTP/0.9: method GET, the path, no fields, no body) - deferred and
+ * as a request of version 9 (HTTP/0.9: method GET, the path, no fields, no body; (M4 step 12c)
+ * HTTPASM_REQUEST_EARLY_DATA when its line came in 0-RTT, as HTTP/3's) - deferred and
  * ring delivery included - and whose answer's body goes back on the stream with its FIN (HTTP/0.9
  * has no status or fields: a status other than 2xx resets the stream with the status as its error).
  * (M4 step 7c) "h3" (HTTP/3, RFC 9114, its fields in QPACK, RFC 9204): the server opens its control
@@ -8422,7 +8423,15 @@ void httpasm_client_limit(httpasm_client *client, size_t max_response, uint32_t 
  * tls: initialized by httpasm_tls13_client_config_init with HTTPASM_TLS_QUIC and ALPN offering
  * "h3" - kept by pointer, it outlives the client; a server choosing another protocol the
  * configuration offered is closed with no_application_protocol (0x0178, RFC 9001 8.1) and the
- * connect fails with -EPROTO. server_name (NUL-terminated, NULL: none): TLS's server_name, the
+ * connect fails with -EPROTO. (M4 step 12c) A configuration offering "hq-interop" alone makes the
+ * client speak HTTP/0.9 over QUIC instead - the QUIC interop runner's protocol: no control or
+ * QPACK stream, none of the server's unidirectional streams allowed (initial_max_streams_uni 0);
+ * each request "GET target CRLF" on a stream of its own with the FIN, its answer the stream's
+ * octets up to the FIN, given as status 200, version 9, no fields (a reset fails it as an HTTP/3
+ * request's). What that line cannot carry is refused unsent: another method, a field, a body or
+ * HTTPASM_REQUEST_EXPECT_CONTINUE -EOPNOTSUPP; a target that is no absolute path of visible ASCII
+ * -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_TARGET). Its 0-RTT is HTTP/3's. A configuration offering
+ * both speaks HTTP/3 (a server choosing hq-interop then fails the connect, -EPROTO). server_name (NUL-terminated, NULL: none): TLS's server_name, the
  * reference identity of a validating configuration (6f's rules, as httpasm_client_connect_tls's
  * options.server_name), and every request's :authority unless the request names its own.
  * session (NULL: none): httpasm_client_session's from an earlier QUIC client of this server,
@@ -8472,6 +8481,22 @@ httpasm_client *httpasm_client_connect_quic(const httpasm_quic_address *address,
  * -EOPNOTSUPP for an HTTP/1.1 client (no streams: httpasm_client_send, one at a time). */
 int httpasm_client_send_many(httpasm_client *client, const httpasm_request *requests,
                              size_t count, httpasm_client_response *responses);
+
+/* (M4 step 12c) A QUIC client's key update (RFC 9001 6): from its next packet on the connection
+ * sends under the next generation of 1-RTT keys, its Key Phase bit flipped, and the server answers
+ * in kind (the connection also updates by itself before AES-GCM's limit, and follows the server's
+ * updates: a call is for a caller that wants fresh keys sooner - the QUIC interop runner's keyupdate
+ * case does, early in a transfer). The core refuses an update until the handshake is confirmed (the
+ * server's HANDSHAKE_DONE, a round trip after the connect returned) and while an earlier one settles
+ * (httpasm_quic_update_keys): meanwhile the call runs the connection in 10 ms rounds - taking what
+ * comes, sending what is owed, nothing of its own - for up to the connect's timeout_ms (1 s when
+ * that was 0). The update sends nothing itself: the next call's packets carry it. Returns 0;
+ * -EINVAL for NULL; -EOPNOTSUPP for a client over TCP (TLS 1.3's KeyUpdate is not this call's);
+ * -ENOTCONN once the connection is over; the connection's end when it came while waiting (later
+ * calls then -ENOTCONN); -ETIMEDOUT when no update was possible in time - footgun: a second update
+ * with nothing sent since the first stays refused (its generation has no acknowledged packet yet),
+ * so send between updates; or poll's -errno. */
+int httpasm_client_update_keys(httpasm_client *client);
 
 /* HTTPS (M2 step 5): httpasm_client_connect, then a TLS 1.3 handshake - or (M3 step 9d) a TLS
  * 1.2 one with a server that speaks no more (the hello offers 1.2 beside 1.3 unless config is

@@ -204,6 +204,23 @@ internal static unsafe class QuicCc
     /// <returns>The state.</returns>
     public static int EcnState(QuicEndpoint e) => e.Connection[EcnStateAt];
 
+    /// <summary>(M4 step 12c) The ECN state (EC_*) of a connection known by its memory alone - the C client's, inside its
+    /// QUIC block (HqClientTests' ECN case). Read after the owner's call returned, so nothing runs in it meanwhile.</summary>
+    /// <param name="connection">The connection's first octet.</param>
+    /// <returns>The state.</returns>
+    public static int EcnState(byte* connection) => connection[EcnStateAt];
+
+    /// <summary>(M4 step 12c) A space's counts of the marks that came, for a connection known by its memory alone (as
+    /// <see cref="EcnState(byte*)"/>).</summary>
+    /// <param name="connection">The connection's first octet.</param>
+    /// <param name="space">The space.</param>
+    /// <returns>ECT(0), ECT(1), CE.</returns>
+    public static (ulong Ect0, ulong Ect1, ulong Ce) Received(byte* connection, int space)
+    {
+        ulong* c = (ulong*)(connection + EcnReceivedAt) + (space * 3);
+        return (c[0], c[1], c[2]);
+    }
+
     /// <summary>A space's counts of the marks that came (what its ACK_ECN frames report).</summary>
     /// <param name="e">The connection.</param>
     /// <param name="space">The space.</param>

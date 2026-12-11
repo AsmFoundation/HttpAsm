@@ -824,23 +824,96 @@ public sealed unsafe class QuicConnPathTests
     }
 
     /// <summary>
-    /// A server's first datagram coalesces its Initial and Handshake packets (RFC 9000 12.2): the Initial carrying the
-    /// ServerHello (a hybrid share's, over 1,100 octets) leaves the 96 octets a later packet needs, so the flight's first
-    /// Handshake packet goes in the same datagram.
+    /// A server coalesces its Initial and Handshake packets (RFC 9000 12.2; RFC 9001 4-3), each Handshake packet after
+    /// the ServerHello's last octet (M4 step 12c: the client opens no Handshake packet before the whole ServerHello -
+    /// quic_send.asm's header): an X25519 share's ServerHello, 90 octets, ends in the first datagram's Initial packet, and
+    /// the whole Handshake flight follows it there; a hybrid share's, 1,178 octets, fills the first datagram's Initial
+    /// packet alone and ends in the second's, which the Handshake flight follows. (Before 12c the hybrid's first datagram
+    /// left a Handshake packet 96 octets behind part of the ServerHello: the client could only hold it until the second
+    /// came, and a capture's decoder - the QUIC interop runner's - could not open it.) Over every datagram of the
+    /// server's, no Handshake or 1-RTT packet comes before a flight it needs.
     /// </summary>
-    [Fact]
+    /// <param name="group">The client's one group, and its share's.</param>
+    /// <param name="layout">The packet types of the server's first flight's datagrams (the server's datagrams before the
+    /// client's next), "/" between datagrams.</param>
+    [Theory]
+    [InlineData(TlsEngine.X25519, "0,2")]
+    [InlineData(TlsEngine.X25519MlKem768, "0/0,2")]
     [Requirement("RFC9001-4-3")]
-    public void CoalescesItsFirstFlight()
+    public void CoalescesItsFirstFlight(ushort group, string layout)
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
         using var server = new QuicSide(world, true);
-        using var client = new QuicSide(world, false);
+        using var client = new QuicSide(world, false, clientTls: c =>
+        {
+            c->Groups[0] = group;
+            c->GroupCount = 1;
+            c->ShareCount = 1;
+        });
         using var link = new QuicLink(client, server);
         link.Run();
         Assert.True(link.Client.State == QuicApi.StateConnected, link.Describe());
-        byte[] first = link.Wire.First(w => !w.FromClient).Datagram;
-        Assert.Equal([0, 2], Packets(first, link.Client.Scid.Length).Select(x => x.Header.Type));
+        List<byte[]> served = [.. link.Wire.Where(w => !w.FromClient).Select(w => w.Datagram)];
+        List<byte[]> flight = [.. link.Wire.SkipWhile(w => w.FromClient).TakeWhile(w => !w.FromClient).Select(w => w.Datagram)];
+        Assert.Equal(layout, string.Join("/", flight.Select(d =>
+            string.Join(",", Packets(d, link.Client.Scid.Length).Select(x => x.Header.Type)))));
+        link.Capture();
+        var track = new QuicWire.Track();
+        List<QuicWire.Packet> packets = [.. served.SelectMany(d => QuicWire.Read(d, false, link, link.InitialIds, link.Client.Scid.Length, track))];
+        Assert.Null(QuicWire.FlightBeforeLaterPackets(packets));
+        // The packet that took a datagram's rest filled it with its flight: no PADDING in the hybrid's first Initial packet
+        // (its CRYPTO frame measured again to the rest's end, not left at the reserve's).
+        Assert.DoesNotContain(packets[0].Frames, f => f.Type == 0x00);
+    }
+
+    /// <summary>
+    /// (M4 step 12c) A server's 0.5-RTT data waits for its Handshake flight's last octet (quic_send.asm's rule of a flight
+    /// before the packets that need it: the client opens no 1-RTT packet before the server's Finished - RFC 8446 7.1's key
+    /// schedule): with an X25519 share (a ServerHello of 90 octets) and a leaf with two certificates after it, the
+    /// Handshake flight overflows the first datagram's room after the Initial packet, so that datagram's Handshake packet
+    /// takes the datagram's rest; the 1-RTT packet - the server's application wrote on a stream of its own as the client's
+    /// flight came - goes in the second datagram, behind the flight's end. (Before, the first datagram's Handshake packet
+    /// left a 1-RTT packet 96 octets the client could only hold until the second came.) Delivered, the handshake completes
+    /// and the client reads the stream.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9001-4-3")]
+    public void SendsOneRttPacketsAfterItsHandshakeFlight()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        byte[] leaf = QuicWorld.P256.Certificate;
+        using var server = new QuicSide(world, true, chain: [leaf, leaf]);
+        using var client = new QuicSide(world, false, clientTls: c =>
+        {
+            c->Groups[0] = TlsEngine.X25519;
+            c->GroupCount = 1;
+            c->ShareCount = 1;
+        });
+        using var link = new QuicLink(client, server);
+        foreach (byte[] d in link.Client.Send(link.Now))
+        {
+            link.Cross(true, d);
+        }
+
+        long id = link.Server!.OpenStream(unidirectional: true);
+        Assert.True(id >= 0, $"stream {id}");
+        Assert.Equal(0, link.Server.Write((ulong)id, "an answer at 0.5-RTT"u8.ToArray(), fin: true));
+        List<byte[]> flight = link.Server.Send(link.Now);
+        link.Capture();
+        var track = new QuicWire.Track();
+        List<List<QuicWire.Packet>> read = [.. flight.Select(d => QuicWire.Read(d, false, link, link.InitialIds, link.Client.Scid.Length, track))];
+        Assert.Equal("0,2/2,3", string.Join("/", read.Select(ps => string.Join(",", ps.Select(p => p.Header.Type)))));
+        Assert.Null(QuicWire.FlightBeforeLaterPackets([.. read.SelectMany(x => x)]));
+        foreach (byte[] d in flight)
+        {
+            link.Cross(false, d);
+        }
+
+        link.Run();
+        Assert.True(link.Client.State == QuicApi.StateConnected, link.Describe());
+        Assert.Equal("an answer at 0.5-RTT"u8.ToArray(), link.Client.Delivered((ulong)id).Data);
     }
 
     /// <summary>

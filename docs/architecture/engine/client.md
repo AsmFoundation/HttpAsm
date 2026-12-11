@@ -52,6 +52,29 @@ opens no QPACK streams.
   1-RTT. **Footgun:** with 0-RTT, the handshake's failures - the server's certificate, its protocol - fail
   that next call, not the connect.
 - **Bounds fail the request alone:** its stream is cancelled, and the connection goes on.
+- **ECN:** each datagram leaves with the codepoint the connection asks for (ECT(0) while it tests the path
+  or found it capable), and each datagram's mark from the server is read and counted, so the
+  acknowledgments report it (RFC 9000 13.4).
+- **Key updates on request:** `httpasm_client_update_keys` moves the connection's next packets to the next
+  generation of keys (RFC 9001 6). The connection refuses an update until the handshake is confirmed, a
+  round trip after the connect, and while an earlier update settles; the call runs the connection
+  meanwhile, for up to the connect's timeout. **Footgun:** a second update with nothing sent since the
+  first stays refused, so send between updates.
+
+## HTTP/0.9 over QUIC
+
+A TLS configuration offering `hq-interop` alone makes the same client speak HTTP/0.9 over QUIC, the
+protocol the QUIC interop runner tests transports with:
+
+- **The request** is `GET`, its target and CRLF on a stream of its own, ended with the stream's FIN. What
+  that line cannot carry is refused before anything is sent: another method, a field, a body or an
+  expectation (`-EOPNOTSUPP`), and a target that is not an absolute path of visible ASCII.
+- **The answer** is the stream's octets up to its FIN, given as status 200, version 9, with no fields. A
+  server's reset fails the request, as for HTTP/3.
+- **No other stream:** no control or QPACK stream opens, and the server may open no unidirectional stream.
+- **0-RTT** works as for HTTP/3: GET is safe, so the first call's requests go in 0-RTT.
+
+A configuration offering `h3` too speaks HTTP/3.
 
 ## Who the server is
 
@@ -63,5 +86,6 @@ not see.
 
 ## Not built
 
-The client speaks HTTP/1.1 and HTTP/3; an HTTP/2 client is not built, and the HTTP/1.1 client connects to
-IPv4 addresses only. An `HttpClient` handler for .NET is planned.
+The client speaks HTTP/1.1, HTTP/3 and HTTP/0.9 over QUIC; an HTTP/2 client is not built, and the
+HTTP/1.1 client connects to IPv4 addresses only. The QUIC client does not move to a server's preferred
+address: its socket is connected to the address it was given. An `HttpClient` handler for .NET is planned.

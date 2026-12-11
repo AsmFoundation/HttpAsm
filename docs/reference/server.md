@@ -246,7 +246,8 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * reset (both rate-limited), each connection's timers in the worker's microsecond timer heap.
  * The application is chosen by ALPN. "hq-interop" (HTTP/0.9 over QUIC, the QUIC interop runner's):
  * each request a client's bidirectional stream carrying "GET /path\r\n", which reaches the handler
- * as a request of version 9 (HTTP/0.9: method GET, the path, no fields, no body) - deferred and
+ * as a request of version 9 (HTTP/0.9: method GET, the path, no fields, no body; (M4 step 12c)
+ * HTTPASM_REQUEST_EARLY_DATA when its line came in 0-RTT, as HTTP/3's) - deferred and
  * ring delivery included - and whose answer's body goes back on the stream with its FIN (HTTP/0.9
  * has no status or fields: a status other than 2xx resets the stream with the status as its error).
  * (M4 step 7c) "h3" (HTTP/3, RFC 9114, its fields in QPACK, RFC 9204): the server opens its control

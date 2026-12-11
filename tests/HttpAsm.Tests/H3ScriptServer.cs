@@ -402,6 +402,19 @@ internal sealed unsafe class H3ScriptServer : IDisposable
         }
     }
 
+    /// <summary>(M4 step 12c) The octets a client's request stream carried so far, exactly as they came - what an
+    /// hq-interop client wrote (its request line, which <see cref="Parse"/> does not read: it is no HTTP/3 frame), for a
+    /// test to hold to the octet.</summary>
+    /// <param name="stream">The request's stream.</param>
+    /// <returns>A copy of its octets (empty when nothing came on it).</returns>
+    public byte[] RawRequest(ulong stream)
+    {
+        lock (gate)
+        {
+            return requests.TryGetValue(stream, out List<byte>? octets) ? [.. octets] : [];
+        }
+    }
+
     /// <summary>The events not handled yet: the handshake's end opens the control stream; a request stream's octets are
     /// gathered, and its FIN hands the request to the script.</summary>
     private void Handle()

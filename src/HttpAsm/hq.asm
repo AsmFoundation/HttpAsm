@@ -20,7 +20,9 @@
 ;   - octets after the line until the FIN are consumed and ignored (HTTP/0.9 has no request body); every octet a
 ;     STREAM event brings is reported consumed at once, so flow control never waits on a request;
 ;   - the request reaches the handler as httpasm_request version 9 (HTTP/0.9), method GET, the target, no fields, no
-;     authority or scheme; under ring delivery it is deferred and published as every request is (ha_collect);
+;     authority or scheme - (M4 step 12c) marked HTTPASM_REQUEST_EARLY_DATA when octets of its line came in 0-RTT
+;     (replayable, RFC 8470: a handler answers 425 unless acting twice is harmless), as HTTP/3's; under ring delivery it
+;     is deferred and published as every request is (ha_collect);
 ;   - the answer: a 2xx's body, copied, written to the stream with its FIN (the copy freed once the FIN is
 ;     acknowledged, or the stream reset); any other status resets the stream with the status as its error code - HTTP/0.9
 ;     has no status line to carry it; fields are never sent;
@@ -272,6 +274,13 @@ ha_hq_event:
 .no_fin:
     test    dword [r14 + hqstream.flags], HQS_DISPATCHED | HQS_REFUSED
     jnz     .after_line                     ; the line was read: what follows is ignored
+    ; (M4 step 12c) Octets of the line that came in 0-RTT make the request replayable (RFC 8470): the handler is told
+    ; (hq_dispatch), as HTTP/3's handler is of a head that came so. Only the line's octets count: past it the test
+    ; above has left already.
+    test    dword [r12 + httpasm_quic_event.flags], HTTPASM_QUIC_EF_EARLY
+    jz      .gather_line
+    or      dword [r14 + hqstream.flags], HQS_EARLY
+.gather_line:
     ; Append the octets to the line, growing its room when needed (up to HQ_LINE_MAX: a longer line is refused).
     mov     rcx, [r12 + httpasm_quic_event.length]
     mov     eax, [r14 + hqstream.line_length]
@@ -411,6 +420,10 @@ hq_dispatch:
     mov     [r14 + hqstream.request + httpasm_request.target_length], edx
     mov     byte [r14 + hqstream.request + httpasm_request.target_form], HTTPASM_TARGET_ORIGIN
     mov     byte [r14 + hqstream.request + httpasm_request.version], 9
+    test    dword [r14 + hqstream.flags], HQS_EARLY
+    jz      .not_early
+    or      dword [r14 + hqstream.request + httpasm_request.flags], HTTPASM_REQUEST_EARLY_DATA   ; (12c)
+.not_early:
     lea     rax, [rel hq_empty]
     mov     [r14 + hqstream.request + httpasm_request.fields], rax
     lea     r15, [r14 + hqstream.exchange]

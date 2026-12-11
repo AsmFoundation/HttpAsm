@@ -43,6 +43,17 @@
 ; out) - so concurrent answers never share one; every pointer the caller gets points into them and stays valid until
 ; the next call on the client, which frees them (qc_release).
 ;
+; (M4 step 12c) hq-interop: a TLS configuration offering "hq-interop" alone makes the client speak HTTP/0.9 over QUIC,
+; the QUIC interop runner's protocol for every test case but its HTTP/3 one (QC_HQ, set at the connect, so a 0-RTT
+; connect knows what its first flight carries; any other offer is HTTP/3's, as before - a configuration offering both
+; still speaks HTTP/3 and refuses a server choosing hq-interop). No control or QPACK stream opens, and the server may
+; open no unidirectional stream (initial_max_streams_uni 0). A request is "GET " + its target + CRLF on a stream of its
+; own with the FIN (qc_open_hq) - what HTTP/0.9's line cannot carry (another method, a field, a body, an expectation, a
+; target that is no absolute path of visible ASCII) is refused unsent - and its answer is the stream's octets up to the
+; FIN, given as status 200, version 9 (HTTP/0.9 has no head); a reset fails it as an HTTP/3 request's. 0-RTT works as
+; HTTP/3's: the connect opens the first request's stream instead of a control stream to learn whether the session's
+; limits allow it (qclient.hq_stream), and GET is safe, so the first call's requests go in 0-RTT.
+;
 ; Time: a QUIC connection's clock is CLOCK_MONOTONIC in microseconds (qc_clock_us). The connect's timeout_ms bounds
 ; the handshake, then each wait for the server - the time without a datagram from it, as SO_RCVTIMEO bounds a TCP
 ; client's reads; httpasm_client_limit's total_ms bounds a send as a whole. Footgun: between calls nothing runs the
@@ -64,6 +75,11 @@ extern ha_client_free                       ; client.asm: (rdi = client) the soc
 SYS_connect         equ 42
 SYS_poll            equ 7
 SYS_clock_gettime   equ 228
+SYS_recvmsg         equ 47              ; (12c) a datagram with its ECN mark (qc_run's .drain)
+CMSG_LEVEL          equ 8               ; (12c) struct cmsghdr, as udp.asm reads it: cmsg_len (8), cmsg_level, cmsg_type,
+CMSG_TYPE           equ 12              ;   then the data
+CMSG_DATA           equ 16
+QC_CMSG             equ 64              ; (12c) the control room: one IP_TOS or IPV6_TCLASS message (24 octets) and room
 POLLIN              equ 1
 ENOTCONN            equ 107
 ECONNRESET          equ 104
@@ -111,6 +127,8 @@ QC_PROGRESS         equ 0x0010      ; a request settled, or a stream may open no
 QC_REFUSED          equ 0x0040      ; the socket reported an ICMP error (ECONNREFUSED) since qc_run last looked
 QC_REJECTED         equ 0x0080      ; (9c) the server refused our 0-RTT: every stream was reset, and the exchange in
                                     ; flight opens its requests again in 1-RTT (qc_rejected, qc_exchange)
+QC_HQ               equ 0x0100      ; (M4 step 12c) hq-interop, not HTTP/3: the configuration offered it alone (this
+                                    ; file's header) - set at the connect, never changed
 QC_OVER             equ QC_ENDED | QC_FAILED    ; what ends every wait: no more comes on the connection
 
 ; A response's reading (qcslot.state).
@@ -194,12 +212,17 @@ struc qclient
                                     ; TLS reads it again for a HelloRetryRequest's second hello, which may come after a
                                     ; 0-RTT connect returned
     .resume_length:     resq 1
+    .hq_stream:         resq 1      ; (12c) hq-interop's 0-RTT probe: the first request's stream, opened by the connect
+                                    ; and not used yet (-1: none - a full handshake's, or once a request took it)
     .name_length:       resd 1
     .enc_tail_length:   resd 1
     .dec_tail_length:   resd 1
     .flags:             resd 1      ; QC_*
     .error:             resd 1      ; the connection's end as the client's -errno (0 while it lives)
     .opening_length:    resd 1      ; our control stream's octets (0 until made: qc_open_control)
+    .ecn_sent:          resd 1      ; (12c) the ECN codepoint the socket's IP_TOS / IPV6_TCLASS carries now (0: Not-ECT,
+                                    ; the kernel's own default): qc_flush sets the burst's when it differs
+    .cmsg:              resb QC_CMSG    ; (12c) a received datagram's control messages (its ECN mark)
     alignb 64
     .in:                resb QC_DATAGRAM    ; a datagram read (the core opens its packets in place)
     .out:               resb QC_OUT         ; a burst written; a session saved (qc_save_session's scratch)
@@ -211,6 +234,12 @@ endstruc
     times (qclient.conn == 0) - 1 resb 1
 __SECT__
 
+; (12c) qc_request_data's hq-interop answer zeroes the caller's response head eight octets at a time: its size must be
+; a multiple of 8 (checked as above).
+[absolute 0]
+    times (httpasm_response_head_size % 8 == 0) - 1 resb 1
+__SECT__
+
 section .rodata
 s_method:           db ":method"
 s_scheme:           db ":scheme"
@@ -220,6 +249,7 @@ s_https:            db "https"
 s_content_length:   db "content-length"
 s_expect:           db "expect"
 s_100_continue:     db "100-continue"
+s_hq_alpn:          db 10, "hq-interop" ; (12c) the ALPN list that selects HTTP/0.9: its one protocol, length first
 align 8
 qc_empty:           dq 0            ; an empty body's valid pointer (a response with no DATA)
 
@@ -236,7 +266,8 @@ section .text
 ;   A client speaking HTTP/3 to the server at address (IPv4 or IPv6, its port in host order), over QUIC: the handshake
 ;   complete, ALPN "h3", our control stream written, before it returns (this file's header). tls: initialized by
 ;   httpasm_tls13_client_config_init with HTTPASM_TLS_QUIC and ALPN offering "h3" - kept by pointer: it outlives the
-;   client. server_name: the server's DNS name, NUL-terminated (NULL: none): TLS's server_name, the identity a
+;   client; (M4 step 12c) or offering "hq-interop" alone: HTTP/0.9 over QUIC, the interop runner's (this file's
+;   header). server_name: the server's DNS name, NUL-terminated (NULL: none): TLS's server_name, the identity a
 ;   validating configuration holds the server to, and every request's :authority unless it names its own. session: a
 ;   session httpasm_client_session gave an earlier QUIC client of this server (NULL: none) - one the engine cannot
 ;   offer (expired, made for another name) is dropped and the handshake goes on in full. timeout_ms bounds the
@@ -347,6 +378,20 @@ httpasm_client_connect_quic:
     mov     [r12 + qclient.peer_decoder], rax
     mov     [r12 + qclient.peer_field_limit], rax   ; unlimited until the server's SETTINGS say (RFC 9114 7.2.4.1)
     mov     [r12 + qclient.goaway], rax             ; no GOAWAY: every stream may still be processed
+    mov     [r12 + qclient.hq_stream], rax          ; (12c) no probe stream yet
+    ; (M4 step 12c) hq-interop when the configuration offers it alone - exactly its one-protocol list: QC_HQ from the
+    ; start, so a 0-RTT connect knows what its first flight carries (a list offering more speaks HTTP/3, as before).
+    cmp     dword [r15 + httpasm_tls13_client_config.alpn_length], 11
+    jne     .protocol_known
+    mov     rax, [r15 + httpasm_tls13_client_config.alpn]
+    mov     rcx, [rax]
+    cmp     rcx, [rel s_hq_alpn]
+    jne     .protocol_known
+    mov     ecx, [rax + 7]                  ; (octets 7-10: the last four, overlapping the first eight's end)
+    cmp     ecx, [rel s_hq_alpn + 7]
+    jne     .protocol_known
+    or      dword [r12 + qclient.flags], QC_HQ
+.protocol_known:
     ; The client's scratch: wbuf for a request's field list, then for a section's decoded names and values; fields for
     ; its records (each request's own blocks keep what it answers: qc_section_done). rbuf stays 0: every response's
     ; body has a buffer of its own (qcslot.body).
@@ -388,6 +433,23 @@ httpasm_client_connect_quic:
     syscall
     test    eax, eax
     js      .failed_rax
+    ; (M4 step 12c) Each datagram's ECN mark handed over with it (IP_RECVTOS / IPV6_RECVTCLASS: qc_run reads it), so the
+    ; acknowledgments count the marks (RFC 9000 13.4.1) and the server's ECN validation can pass. A kernel that refuses
+    ; the option leaves every datagram Not-ECT to us: the server's validation then fails and it stops marking - ECN off,
+    ; nothing else changed - so the refusal is not the connect's failure.
+    mov     dword [rsp + CQ_OPTION], 1
+    mov     edi, [rbx + client.fd]
+    mov     esi, IPPROTO_IP
+    mov     edx, IP_RECVTOS
+    cmp     word [r13 + httpasm_quic_address.family], AF_INET6
+    jne     .recv_ecn
+    mov     esi, IPPROTO_IPV6
+    mov     edx, IPV6_RECVTCLASS
+.recv_ecn:
+    lea     r10, [rsp + CQ_OPTION]
+    mov     r8d, 4
+    mov     eax, SYS_setsockopt
+    syscall
     ; The server's socket address.
     movzx   eax, word [r13 + httpasm_quic_address.port]
     xchg    al, ah                          ; network order
@@ -465,6 +527,11 @@ httpasm_client_connect_quic:
     mov     qword [rdi + httpasm_quic_params.initial_max_stream_data_bidi_local], QC_STREAM_WINDOW
     mov     qword [rdi + httpasm_quic_params.initial_max_stream_data_uni], QC_UNI_WINDOW
     mov     qword [rdi + httpasm_quic_params.initial_max_streams_uni], QC_UNIS
+    test    dword [r12 + qclient.flags], QC_HQ
+    jz      .uni_streams
+    ; (12c) hq-interop has no unidirectional stream: the server may open none (one it tries is STREAM_LIMIT_ERROR).
+    mov     qword [rdi + httpasm_quic_params.initial_max_streams_uni], 0
+.uni_streams:
     mov     qword [rdi + httpasm_quic_params.present], QC_PARAMS_PRESENT
     lea     rdi, [r12 + qclient.config]
     call    httpasm_quic_config_init
@@ -578,6 +645,8 @@ httpasm_client_connect_quic:
     jmp     .start
 .started:
     or      dword [r12 + qclient.flags], QC_STARTED
+    test    dword [r12 + qclient.flags], QC_HQ
+    jnz     .hq_probe
     ; (9c) 0-RTT: our control stream opens at once when the connection knows stream limits before its handshake - the
     ; ones a 0-RTT session remembers (RFC 9000 7.4.1; a full handshake knows none yet). Then the connect returns now,
     ; its first flight and the control stream's 0-RTT packet sent: the first call's safe requests go in 0-RTT too, and
@@ -585,10 +654,23 @@ httpasm_client_connect_quic:
     call    qc_open_control
     test    eax, eax
     jnz     .full
+.early:
     call    qc_flush
     mov     dword [rbx + client.open], 1
     mov     rax, rbx
     jmp     .out
+.hq_probe:
+    ; (M4 step 12c) hq-interop has no control stream to learn the limits by: the first request's own stream is opened
+    ; instead - again only within a 0-RTT session's remembered limits - and kept for that request (qc_open_hq takes it).
+    ; Opened, the connect returns now as HTTP/3's does (nothing of the stream is sent until the request is written);
+    ; not, the handshake first.
+    lea     rdi, [r12 + qclient.conn]
+    xor     esi, esi
+    call    httpasm_quic_stream_open
+    test    rax, rax
+    js      .full
+    mov     [r12 + qclient.hq_stream], rax
+    jmp     .early
 .full:
     ; The handshake within timeout_ms (0: QUIC's idle timeout alone bounds it).
     mov     rsi, -1
@@ -759,6 +841,13 @@ qc_flush:
     jle     .out                            ; nothing due (0), or closed (-1)
     mov     r13, rax                        ; the burst's octets
     xor     r14d, r14d                      ; the next datagram's offset
+    ; (M4 step 12c) The burst's ECN codepoint on every datagram of it (ECT(0) while the core tests the path or found it
+    ; capable, Not-ECT otherwise: RFC 9000 13.4.2) - the socket's IP_TOS / IPV6_TCLASS, set only when it changes, which
+    ; is rare: once ECT(0) at the start, Not-ECT if validation fails.
+    mov     eax, [r12 + qclient.burst + httpasm_quic_burst.ecn]
+    cmp     eax, [r12 + qclient.ecn_sent]
+    je      .datagram
+    call    qc_set_ecn
 .datagram:
     mov     r15, r13
     sub     r15, r14
@@ -792,6 +881,39 @@ qc_flush:
     ret
 
 ; -----------------------------------------------------------------------------
+; qc_set_ecn: (M4 step 12c) the socket's ECN codepoint made eax's (HTTPASM_QUIC_ECN_*: IP_TOS's low bits over IPv4, its
+;   DSCP 0; IPV6_TCLASS over IPv6) - qclient.ecn_sent then says it. A kernel that refuses it leaves the old codepoint
+;   and ecn_sent as it was: the datagrams go as they did, and should that be Not-ECT where the core asked ECT(0), the
+;   server's counts fail the core's ECN test and it asks for Not-ECT itself (RFC 9000 13.4.2: "a caller that cannot set
+;   it sends Not-ECT", httpasm.h) - nothing is lost but ECN.
+;   In: rbx, r12, eax = the codepoint; called with rsp 8 below a 16-aligned boundary (a call from an aligned frame).
+;   A leaf but for the system call: clobbers rax, rcx, rdx, rsi, rdi, r8, r10, r11.
+; -----------------------------------------------------------------------------
+align 16
+qc_set_ecn:
+    sub     rsp, 8
+    mov     [rsp], eax                      ; the option's int
+    mov     edi, [rbx + client.fd]
+    mov     esi, IPPROTO_IP
+    mov     edx, IP_TOS
+    cmp     word [r12 + qclient.path + httpasm_quic_path.remote + httpasm_quic_address.family], AF_INET6
+    jne     .set
+    mov     esi, IPPROTO_IPV6
+    mov     edx, IPV6_TCLASS
+.set:
+    mov     r10, rsp
+    mov     r8d, 4
+    mov     eax, SYS_setsockopt
+    syscall
+    test    eax, eax
+    jnz     .out                            ; refused: the old codepoint stays (the header says why that is safe)
+    mov     eax, [rsp]
+    mov     [r12 + qclient.ecn_sent], eax
+.out:
+    add     rsp, 8
+    ret
+
+; -----------------------------------------------------------------------------
 ; qc_run: drives the connection until a flag of edi's is set - or QC_ENDED or QC_FAILED, which end every wait: its
 ;   bursts sent (qc_flush), the server's datagrams taken as they come (up to QC_DRAIN in a row before what is owed for
 ;   them goes out), its timers run when due (httpasm_quic_expire; a deadline of 0 is events that waited), each call's
@@ -812,7 +934,17 @@ RN_DEADLINE         equ 8       ; the caller's end (us)
 RN_IDLE             equ 16      ; the per-wait timeout's end: timeout_ms after the last datagram (us; -1: none)
 RN_BUDGET           equ 24      ; datagrams left to take in a row
 RN_POLLFD           equ 32      ; struct pollfd (8)
-RN_FRAME            equ 48      ; three pushes + 48 + the return address: aligned
+RN_IOV              equ 48      ; (12c) struct iovec (16): the receive room
+RN_MSG              equ 64      ; (12c) struct msghdr (56): recvmsg's, its control the block's .cmsg
+RN_FRAME            equ 128     ; three pushes + 128 + the return address: aligned
+    times -(RN_FRAME % 16 != 0) db 0    ; (24 + 8 + RN_FRAME a multiple of 16: the calls aligned)
+MH_NAME             equ 0       ; struct msghdr's members (x86-64)
+MH_NAMELEN          equ 8
+MH_IOV              equ 16
+MH_IOVLEN           equ 24
+MH_CONTROL          equ 32
+MH_CONTROLLEN       equ 40
+MH_FLAGS            equ 48
 
 align 16
 qc_run:
@@ -899,13 +1031,26 @@ qc_run:
     jz      .top                            ; the time: the top runs what is due, or ends the wait
     mov     dword [rsp + RN_BUDGET], QC_DRAIN
 .drain:
+    ; (M4 step 12c) recvmsg, not recvfrom: the datagram and its control messages, its ECN mark among them (IP_TOS /
+    ; IPV6_TCLASS, asked for at the connect). The message header is made again for each read: the kernel shortens
+    ; msg_controllen to what it wrote.
+    lea     rax, [r12 + qclient.in]
+    mov     [rsp + RN_IOV], rax
+    mov     qword [rsp + RN_IOV + 8], QC_DATAGRAM
+    xor     eax, eax
+    mov     [rsp + RN_MSG + MH_NAME], rax   ; (connected: no address wanted)
+    mov     [rsp + RN_MSG + MH_NAMELEN], rax
+    lea     rcx, [rsp + RN_IOV]
+    mov     [rsp + RN_MSG + MH_IOV], rcx
+    mov     qword [rsp + RN_MSG + MH_IOVLEN], 1
+    lea     rcx, [r12 + qclient.cmsg]
+    mov     [rsp + RN_MSG + MH_CONTROL], rcx
+    mov     qword [rsp + RN_MSG + MH_CONTROLLEN], QC_CMSG
+    mov     [rsp + RN_MSG + MH_FLAGS], rax
     mov     edi, [rbx + client.fd]
-    lea     rsi, [r12 + qclient.in]
-    mov     edx, QC_DATAGRAM
-    mov     r10d, MSG_DONTWAIT
-    xor     r8d, r8d
-    xor     r9d, r9d
-    mov     eax, SYS_recvfrom
+    lea     rsi, [rsp + RN_MSG]
+    mov     edx, MSG_DONTWAIT
+    mov     eax, SYS_recvmsg
     syscall
     cmp     rax, -EINTR
     je      .drain
@@ -919,6 +1064,45 @@ qc_run:
     js      .socket_failed
     jz      .next                           ; an empty datagram: no packet in it
     mov     r14, rax                        ; its octets
+    ; (12c) Its ECN mark: the first IP_TOS (one octet) or IPV6_TCLASS (an int) among the control messages, its low two
+    ; bits; none (a kernel that did not take the option) is Not-ECT. The walk stops at the control's end or at a header
+    ; that claims less than itself (the kernel writes none such).
+    xor     r15d, r15d
+    lea     rsi, [r12 + qclient.cmsg]
+    mov     rdx, [rsp + RN_MSG + MH_CONTROLLEN]
+    add     rdx, rsi                        ; the control's end
+.cmsg:
+    lea     rax, [rsi + CMSG_DATA]
+    cmp     rax, rdx
+    ja      .marked                         ; no room for another header
+    mov     rcx, [rsi]                      ; cmsg_len
+    cmp     rcx, CMSG_DATA
+    jb      .marked
+    cmp     dword [rsi + CMSG_LEVEL], IPPROTO_IP
+    jne     .mark6
+    cmp     dword [rsi + CMSG_TYPE], IP_TOS
+    jne     .next_cmsg
+    movzx   r15d, byte [rsi + CMSG_DATA]    ; a received IP_TOS is one octet
+    and     r15d, 3
+    jmp     .marked
+.mark6:
+    cmp     dword [rsi + CMSG_LEVEL], IPPROTO_IPV6
+    jne     .next_cmsg
+    cmp     dword [rsi + CMSG_TYPE], IPV6_TCLASS
+    jne     .next_cmsg
+    mov     r15d, [rsi + CMSG_DATA]         ; an int
+    and     r15d, 3
+    jmp     .marked
+.next_cmsg:
+    ; (Never run, and mutation testing's E9 - the step without CMSG_ALIGN's rounding - equivalent: the socket asks for
+    ; one receive option, IP_RECVTOS or IPV6_RECVTCLASS by its family, so the kernel writes one control message, the one
+    ; sought, and the walk ends at it. Kept as CMSG_NXTHDR walks, for a kernel that adds one unasked: the coverage
+    ; list's entries for this walk say so.)
+    add     rcx, 7
+    and     rcx, -8                         ; CMSG_ALIGN
+    add     rsi, rcx
+    jmp     .cmsg
+.marked:
     call    qc_clock_us
     mov     r13, rax
     call    .idle_from                      ; the server is there: the per-wait timeout starts again
@@ -926,7 +1110,7 @@ qc_run:
     lea     rsi, [r12 + qclient.in]
     mov     rdx, r14
     xor     ecx, ecx                        ; the path: the active one's (the socket is connected to it)
-    xor     r8d, r8d                        ; its ECN mark: not read (nothing is counted)
+    mov     r8d, r15d                       ; (12c) its ECN mark: counted, and echoed in our acknowledgments
     mov     r9, r13
     push    QC_EVENTS                       ; the eighth argument: the array's room
     lea     rax, [r12 + qclient.events]
@@ -1096,7 +1280,8 @@ qc_events:
 ;   accepted 0-RTT (EF_EARLY) needs nothing more and a refused one (EF_REJECTED: the core reset every stream, RFC 9001
 ;   4.6.2) starts HTTP/3 over (qc_rejected). A server that allows us no unidirectional stream leaves HTTP/3 no control
 ;   stream (RFC 9114 6.2.1): H3_GENERAL_PROTOCOL_ERROR, as the server's engine answers a client that does the same
-;   (h3.asm's ha_h3_open).
+;   (h3.asm's ha_h3_open). (M4 step 12c) An hq-interop client (QC_HQ) takes "hq-interop" alone - the one protocol it
+;   offered - and opens nothing: its refused 0-RTT starts the requests over (qc_rejected), as HTTP/3's.
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
@@ -1104,6 +1289,8 @@ align 16
 qc_connected:
     sub     rsp, 8
     or      dword [r12 + qclient.flags], QC_CONNECTED | QC_PROGRESS
+    test    dword [r12 + qclient.flags], QC_HQ
+    jnz     .hq
     cmp     qword [r15 + httpasm_quic_event.length], 2
     jne     .not_h3
     mov     rax, [r15 + httpasm_quic_event.data]
@@ -1120,6 +1307,22 @@ qc_connected:
     jz      .out
     mov     edi, HTTPASM_H3_GENERAL_PROTOCOL_ERROR
     call    qc_fail
+    jmp     .out
+.hq:
+    ; (12c) "hq-interop", ten octets (TLS holds the server to the protocols offered, so nothing else can come; checked
+    ; all the same, as the h3 case is).
+    cmp     qword [r15 + httpasm_quic_event.length], 10
+    jne     .not_h3
+    mov     rax, [r15 + httpasm_quic_event.data]
+    mov     rcx, [rax]
+    cmp     rcx, [rel s_hq_alpn + 1]
+    jne     .not_h3
+    movzx   ecx, word [rax + 8]
+    cmp     cx, [rel s_hq_alpn + 9]
+    jne     .not_h3
+    test    dword [r15 + httpasm_quic_event.flags], HTTPASM_QUIC_EF_REJECTED
+    jz      .out
+    call    qc_rejected                     ; the requests sent in 0-RTT open again in 1-RTT
     jmp     .out
 .not_h3:
     mov     edi, -EPROTO
@@ -1224,6 +1427,7 @@ qc_rejected:
     mov     [r12 + qclient.peer_control], rax
     mov     [r12 + qclient.peer_encoder], rax
     mov     [r12 + qclient.peer_decoder], rax
+    mov     [r12 + qclient.hq_stream], rax          ; (12c) the probe stream was reset with the others
     or      dword [r12 + qclient.flags], QC_REJECTED | QC_PROGRESS
     add     rsp, 8
     ret
@@ -1839,6 +2043,91 @@ httpasm_client_send_many:
 .end:
 
 ; -----------------------------------------------------------------------------
+; int httpasm_client_update_keys(httpasm_client *client)
+;   (M4 step 12c) A QUIC client's key update (RFC 9001 6): from its next packet on the connection sends under the next
+;   generation of 1-RTT keys, its Key Phase bit flipped, and the server answers in kind - what the QUIC interop runner's
+;   keyupdate case asks of a client early in its transfer. The core refuses an update until the handshake is confirmed
+;   (the server's HANDSHAKE_DONE, a round trip after the connect returned) and while an earlier update settles (no
+;   packet of its generation acknowledged yet, or within three PTOs of the one that was: httpasm_quic_update_keys);
+;   meanwhile the call runs the connection in rounds of UK_ROUND_US - taking what comes and sending what is owed,
+;   nothing of its own - for up to the connect's timeout_ms (UK_DEFAULT_MS when that was 0). The update itself sends
+;   nothing: the next call's packets carry it.
+;   In: rdi = the client. Out: eax = 0; -EINVAL (NULL); -EOPNOTSUPP (not a QUIC client: TLS 1.3's KeyUpdate over TCP
+;   is not this call's); -ENOTCONN (the connection was over before the call); the connection's end, as the client's
+;   -errno (it ended while waiting: later calls then answer -ENOTCONN); -ETIMEDOUT (no update possible in time - a
+;   second update with nothing sent since the first stays refused); poll's own -errno. Keeps rbx, rbp, r12-r15.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+UK_ROUND_US         equ 10000       ; a round's wait (10 ms): a loopback's round trip is far less, a WAN's a few rounds
+UK_DEFAULT_MS       equ 1000        ; the wait at most when the connect's timeout_ms was 0
+
+global httpasm_client_update_keys:function (httpasm_client_update_keys.end - httpasm_client_update_keys)
+align 16
+httpasm_client_update_keys:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     eax, -EINVAL
+    test    rdi, rdi
+    jz      .out
+    mov     rbx, rdi
+    mov     eax, -EOPNOTSUPP
+    mov     r12, [rbx + client.quic]
+    test    r12, r12
+    jz      .out
+    mov     eax, -ENOTCONN
+    cmp     dword [rbx + client.open], 0
+    je      .out
+    ; The end: timeout_ms from now (UK_DEFAULT_MS without one).
+    call    qc_clock_us
+    mov     ecx, [rbx + client.timeout]
+    test    ecx, ecx
+    jnz     .bounded
+    mov     ecx, UK_DEFAULT_MS
+.bounded:
+    imul    rcx, rcx, 1000
+    lea     r13, [rax + rcx]
+.try:
+    call    qc_clock_us
+    lea     rdi, [r12 + qclient.conn]
+    mov     rsi, rax
+    call    httpasm_quic_update_keys
+    test    eax, eax
+    jz      .out                            ; updated: the next packets carry it
+    ; Refused - timing, not failure: a round of the connection, then the update again, until the end.
+    call    qc_clock_us
+    cmp     rax, r13
+    jae     .timed_out
+    lea     rsi, [rax + UK_ROUND_US]
+    cmp     rsi, r13
+    cmova   rsi, r13                        ; (a round never runs past the end)
+    xor     edi, edi                        ; no flag of ours ends it early: its time does (or the connection's end)
+    call    qc_run
+    cmp     eax, -ETIMEDOUT
+    je      .round_done
+    test    eax, eax
+    jnz     .out                            ; poll's own failure
+.round_done:
+    test    dword [r12 + qclient.flags], QC_OVER
+    jz      .try
+    ; The connection ended meanwhile: the client takes no more (as an exchange's end leaves it), and the end is the
+    ; answer.
+    mov     dword [rbx + client.open], 0
+    mov     eax, [r12 + qclient.error]
+    test    eax, eax
+    jnz     .out
+    mov     eax, -ENOTCONN
+    jmp     .out
+.timed_out:
+    mov     eax, -ETIMEDOUT
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; qc_exchange: count requests on the connection, each opened on a stream of its own (qc_open, in order: the call's k-th
 ;   stream is slot k) as the server's limits and ours allow, each response read as it comes (qc_events' handlers), until
 ;   every request settled. First the last exchange's answers go (qc_release: their pointers were valid until this call),
@@ -1933,7 +2222,13 @@ qc_exchange:
     add     rdx, [rsp + EX_RESPONSES]
     mov     rcx, r14
     mov     r8, r15
+    test    dword [r12 + qclient.flags], QC_HQ
+    jnz     .open_hq
     call    qc_open
+    jmp     .opened
+.open_hq:
+    call    qc_open_hq                      ; (12c) HTTP/0.9's one line (the same answers as qc_open's)
+.opened:
     test    eax, eax
     js      .wait                           ; no stream now: progress first
     inc     qword [rsp + EX_NEXT]
@@ -2453,6 +2748,149 @@ qc_open:
     ret
 
 ; -----------------------------------------------------------------------------
+; qc_open_hq: (M4 step 12c) one request of an exchange opened over hq-interop (QC_HQ: HTTP/0.9 over QUIC, the QUIC
+;   interop runner's protocol) - "GET ", the target, CRLF, on a stream of its own with the FIN: the whole of an HTTP/0.9
+;   request (RFC 1945 4.1's Simple-Request, the line the interop runner's servers read). What that line cannot carry is
+;   refused unsent, never dropped silently: a method other than GET, a field, a body or an expectation (-EOPNOTSUPP:
+;   HTTP/0.9 has no place for them), a target that is no absolute path of visible ASCII - a space would end it, a CR or
+;   LF the line, a control octet nothing reads (-(HTTPASM_ERROR_RULE + HTTPASM_ERROR_TARGET)). The request's scheme and
+;   authority go nowhere: HTTP/0.9 names neither. The stream is the connect's 0-RTT probe while one waits unused
+;   (qclient.hq_stream: stream next_request, so the slot arithmetic holds), else a new one; GET is safe, so before the
+;   handshake completes it goes in 0-RTT. The slot, its block and the failures after the stream opened are qc_open's:
+;   the block is listed until its FIN is acknowledged, a block with no memory settles -ENOMEM with its stream reset.
+;   In: rbx, r12, rsi = the request, rdx = its response, rcx = the body (0: none), r8 = its length; called with rsp
+;   16-aligned. Out: eax = 0 (opened, or settled), -1 (no stream now - the server's MAX_STREAMS, or our slots: nothing
+;   done). Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qc_open_hq:
+    push    rbp
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8                          ; four pushes + 8 + the return address: aligned for the calls
+    mov     r13, rsi                        ; the request
+    mov     r14, rdx                        ; its response
+    ; What HTTP/0.9's one line cannot carry is refused before anything opens.
+    mov     eax, -EOPNOTSUPP
+    test    r8, r8
+    jnz     .unsent                         ; a body
+    cmp     dword [r13 + httpasm_request.field_count], 0
+    jne     .unsent                         ; fields
+    test    dword [r13 + httpasm_request.flags], HTTPASM_REQUEST_EXPECT_CONTINUE
+    jnz     .unsent                         ; an expectation (it is a field: expect)
+    mov     rdi, [r13 + httpasm_request.method]
+    mov     esi, [r13 + httpasm_request.method_length]
+    call    ha_method_lookup
+    cmp     ax, HTTPASM_METHOD_GET
+    mov     eax, -EOPNOTSUPP                ; (mov keeps the flags)
+    jne     .unsent
+    ; The target: an absolute path of visible ASCII (0x21-0x7E), the one form the line has room for.
+    mov     rsi, [r13 + httpasm_request.target]
+    mov     ecx, [r13 + httpasm_request.target_length]
+    mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_TARGET)
+    test    ecx, ecx
+    jz      .unsent
+    cmp     byte [rsi], '/'
+    jne     .unsent
+.octet:
+    movzx   edx, byte [rsi]
+    sub     edx, 0x21
+    cmp     edx, 0x7E - 0x21
+    ja      .unsent                         ; (unsigned: below 0x21 wraps high)
+    inc     rsi
+    dec     ecx
+    jnz     .octet
+    ; The stream: the connect's probe while it waits (taken once), else a new one - none now leaves everything as it
+    ; was, and the exchange waits for one.
+    mov     rax, [r12 + qclient.hq_stream]
+    test    rax, rax
+    jns     .probe
+    lea     rdi, [r12 + qclient.conn]
+    xor     esi, esi
+    call    httpasm_quic_stream_open
+    test    rax, rax
+    js      .no_stream
+    jmp     .opened
+.probe:
+    mov     qword [r12 + qclient.hq_stream], -1
+.opened:
+    lea     rcx, [rax + 4]
+    mov     [r12 + qclient.next_request], rcx
+    ; Slot k: stream first_stream + 4k (the core's order), taken now whatever follows, as qc_open's.
+    mov     rbp, [r12 + qclient.slot_count]
+    imul    rbp, rbp, qcslot_size
+    add     rbp, [r12 + qclient.slots]
+    inc     qword [r12 + qclient.slot_count]
+    inc     qword [r12 + qclient.unsettled]
+    mov     [rbp + qcslot.stream], rax
+    mov     [rbp + qcslot.response], r14
+    mov     dword [r14 + httpasm_client_response.result], 0
+    mov     dword [rbp + qcslot.method_id], HTTPASM_METHOD_GET
+    ; The block: its link and stream, then "GET ", the target and CRLF - written once with the FIN.
+    mov     edi, [r13 + httpasm_request.target_length]
+    add     rdi, QB_DATA + 6
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .no_memory_opened
+    mov     r15, rax
+    mov     dword [r15 + QB_DATA], 'GET '
+    lea     rdi, [r15 + QB_DATA + 4]
+    mov     rsi, [r13 + httpasm_request.target]
+    mov     ecx, [r13 + httpasm_request.target_length]
+    rep     movsb
+    mov     word [rdi], 0x0A0D              ; CR LF
+    lea     rdi, [r12 + qclient.conn]
+    mov     rsi, [rbp + qcslot.stream]
+    lea     rdx, [r15 + QB_DATA]
+    mov     ecx, [r13 + httpasm_request.target_length]
+    add     rcx, 6
+    mov     r8d, 1                          ; the FIN with it
+    call    httpasm_quic_stream_write
+    test    eax, eax
+    jnz     .write_refused
+    mov     rcx, [rbp + qcslot.stream]
+    mov     [r15 + QB_STREAM], rcx
+    mov     rcx, [r12 + qclient.blocks]
+    mov     [r15 + QB_NEXT], rcx
+    mov     [r12 + qclient.blocks], r15
+    xor     eax, eax
+    jmp     .out
+.write_refused:
+    ; (As qc_open's: the core refuses a fresh stream's first write only on a connection closing or closed, which the
+    ; exchange's rounds find over first - a guard for a case that cannot come.) The block goes, the request fails as the
+    ; connection's end would fail it.
+    mov     rdi, r15
+    call    free wrt ..plt
+    mov     rdi, rbp
+    mov     esi, -ECONNRESET
+    mov     edx, HTTPASM_H3_REQUEST_CANCELLED
+    call    qc_slot_fail
+    xor     eax, eax
+    jmp     .out
+.no_memory_opened:
+    ; Opened, nothing written: our side reset frees the stream.
+    mov     rdi, rbp
+    mov     esi, -ENOMEM
+    mov     edx, HTTPASM_H3_REQUEST_CANCELLED
+    call    qc_slot_fail
+    xor     eax, eax
+    jmp     .out
+.no_stream:
+    mov     eax, -1
+    jmp     .out
+.unsent:
+    mov     [r14 + httpasm_client_response.result], eax
+    xor     eax, eax
+.out:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     rbp
+    ret
+
+; -----------------------------------------------------------------------------
 ; qc_slot_find: the slot of an exchange's stream, or 0 (a stream of an earlier exchange, or of none). Slot k is stream
 ;   first_stream + 4k; the slot's own stream is checked too, so no arithmetic ever names a slot that is not the stream's.
 ;   In: r12, rdi = the stream. Out: rax. A leaf: clobbers rcx, rdx.
@@ -2763,6 +3201,8 @@ qc_request_data:
     jne     .out
     mov     r14, [r15 + httpasm_quic_event.data]
     mov     rbp, [r15 + httpasm_quic_event.length]
+    test    dword [r12 + qclient.flags], QC_HQ
+    jnz     .hq                             ; (12c) no frames: the octets are the body
 .read:
     lea     rdi, [r13 + qcslot.reader]
     mov     rsi, r14
@@ -2902,6 +3342,37 @@ qc_request_data:
 .unexpected:
     mov     edi, HTTPASM_H3_FRAME_UNEXPECTED
     call    qc_fail
+    jmp     .out
+.hq:
+    ; (M4 step 12c) hq-interop: HTTP/0.9's answer has no head - the stream's octets are the body, whole at the FIN (a
+    ; reset fails the request instead: qc_request_reset). Each chunk counts against max_response as it comes, as a
+    ; frame's payload does.
+    mov     rdx, rbp
+    call    .count
+    jc      .out
+    test    rbp, rbp
+    jz      .hq_end
+    mov     rdi, r13
+    mov     rsi, r14
+    mov     rcx, rbp
+    call    qc_body_append
+    test    eax, eax
+    jnz     .no_memory
+.hq_end:
+    test    dword [r15 + httpasm_quic_event.flags], HTTPASM_QUIC_EF_FIN
+    jz      .out
+    ; The caller's head, as HTTP/0.9 has one: status 200 (the server answered: a refusal is a reset), version 9, no
+    ; reason, no fields, no flags - every other member zero.
+    mov     rax, [r13 + qcslot.response]
+    lea     rdi, [rax + httpasm_client_response.head]
+    xor     eax, eax
+    mov     ecx, httpasm_response_head_size / 8
+    rep     stosq
+    mov     rax, [r13 + qcslot.response]
+    mov     word [rax + httpasm_client_response.head + httpasm_response_head.status], 200
+    mov     byte [rax + httpasm_client_response.head + httpasm_response_head.version], 9
+    mov     rdi, r13
+    call    qc_answered
     jmp     .out
 .connection_error:
     neg     eax                             ; the reader's -code: the code

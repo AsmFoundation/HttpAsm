@@ -178,6 +178,10 @@ public sealed unsafe class QuicCloseTests
     /// other way 10.2.1-7 allows - discarding what comes from an unvalidated address - is what a closing server does with
     /// a new address: QuicPathEdgeTests.TakesNoNewPathWhileClosing.)
     /// (M4 step 12a) The close goes again as packets keep coming (RFC 9000 11.1-3).
+    /// (M4 step 12c) Every answer holds its spaces' closes as a tail of Initial, Handshake, 1-RTT: an allowance too small
+    /// for all three drops the earlier ones (the reserves an earlier packet leaves its later ones), never the later - the
+    /// server's flight never went, yet closing keeps the reserves (quic_send.asm: no CRYPTO frame goes while closing, so
+    /// no packet takes the datagram's rest for its flight).
     /// </summary>
     [Fact]
     [Requirement("RFC9000-10.2.1-7")]
@@ -216,6 +220,16 @@ public sealed unsafe class QuicCloseTests
             {
                 sent += d.Length;
                 answers.Add((i, d.Length));
+                List<int> types = [];
+                for (int at = 0; at < d.Length;)
+                {
+                    QuicModel.Header h = QuicModel.ReadHeader(d[at..], link.Client.Scid.Length)!;
+                    types.Add(h.Type);
+                    at += h.Length;
+                }
+
+                string spaces = string.Join(",", types);
+                Assert.True(spaces is "0,2,3" or "2,3" or "3", $"answer {answers.Count} ({d.Length} octets): {spaces}");
             }
 
             Assert.True(sent <= 3 * received, $"{sent} octets sent for {received} taken: {string.Join(", ", answers)}");
@@ -227,6 +241,70 @@ public sealed unsafe class QuicCloseTests
         // the schedule's answers (its first close, then datagrams 1, 2, 4 ... 64: eight), each whole, would pass the limit
         Assert.True(8 * (long)answers[0].Octets > 3 * received, story);
         Assert.True(sent > 3 * received - answers[0].Octets, story);   // and the limit, not the schedule, held it
+    }
+
+    /// <summary>
+    /// (M4 step 12c) A closing server keeps the reserves for its closes even with its flight owed: its first flight - a
+    /// long chain - spends the whole amplification allowance of the client's one datagram (RFC 9000 8.1), its Handshake
+    /// flight's end still owed, and it closes; one-octet datagrams keep coming, each lending three octets more, so its
+    /// closes go in datagrams of a few dozen octets to a few hundred (10.2.1-3's schedule, held back by the limit). Every
+    /// answer holds its levels' closes as a tail of Initial, Handshake, 1-RTT - a room short for all three drops the
+    /// earlier ones - and some answer holds the 1-RTT close alone. The Handshake level's owed flight changes nothing:
+    /// closing writes no CRYPTO frame, so no packet takes the datagram's rest for a flight (quic_send.asm), which would
+    /// have sent a Handshake close alone, or nothing, where the 1-RTT close fits.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-10.2.1-7")]
+    public void KeepsItsClosesReservesWithItsFlightOwed()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        byte[] leaf = QuicWorld.P256.Certificate;
+        using var server = new QuicSide(world, true, chain: Enumerable.Repeat(leaf, (9000 / leaf.Length) + 1).ToArray());
+        using var client = new QuicSide(world, false, clientTls: c =>
+        {
+            c->Groups[0] = TlsEngine.X25519;
+            c->GroupCount = 1;
+            c->ShareCount = 1;
+        });
+        using var link = new QuicLink(client, server);
+        foreach (byte[] d in link.Client.Send(link.Now))
+        {
+            link.Cross(true, d, link.Client.LastPath);
+        }
+
+        QuicEndpoint s = link.Server!;
+        long received = link.Wire.Where(w => w.FromClient).Sum(w => (long)w.Datagram.Length);
+        long sent = s.SendAll(link.Now).Sum(x => (long)x.Datagram.Length);
+        Assert.Equal(3 * received, sent);                                   // the flight took the whole allowance
+        Assert.Equal(0, s.Close(0x99, true, []));
+        List<string> answers = [];
+        for (int i = 1; i <= 160; i++)
+        {
+            s.Receive([0x40], link.Now, QuicLink.ServerPath);               // counted as come from the address; opens nothing
+            received++;
+            foreach ((byte[] d, QuicPath p) in s.SendAll(link.Now))
+            {
+                sent += d.Length;
+                List<int> types = [];
+                for (int at = 0; at < d.Length;)
+                {
+                    QuicModel.Header h = QuicModel.ReadHeader(d[at..], link.Client.Scid.Length)!;
+                    types.Add(h.Type);
+                    at += h.Length;
+                }
+
+                answers.Add($"{i}: {d.Length} {string.Join(",", types)}");
+                Assert.True(types.SequenceEqual([0, 2, 3]) || types.SequenceEqual([2, 3]) || types.SequenceEqual([3]),
+                    string.Join("; ", answers));
+            }
+
+            Assert.True(sent <= 3 * received, $"{sent} octets sent for {received} taken: {string.Join("; ", answers)}");
+        }
+
+        Assert.Equal(QuicApi.StateClosing, s.State);
+        Assert.Contains(answers, a => a.EndsWith(" 3", StringComparison.Ordinal));
+        Assert.Contains(answers, a => a.EndsWith(" 0,2,3", StringComparison.Ordinal));
     }
 
     /// <summary>

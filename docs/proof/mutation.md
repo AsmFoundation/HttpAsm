@@ -49,6 +49,8 @@ where the code could be wrong and the suite would stay green.
 | The registry gate's fixes | The departures milestone 4's rows showed, fixed: the blocked sender's keep-alive, the refusal of a connection, a client's later Initials from another Source ID, tokens used once, the preferred address followed from where the client moved, the last packet number, acknowledged ACK ranges, the ACK Delay, 0-RTT after a Retry, the spin bit, loopback addresses, and the first parts' fixes | 99 | 89 caught, several by tests the survivors asked for; 9 equivalent or out of a test's reach; 1 retired with a check another routine already makes |
 | Every packet number in four octets | `quic_send.asm`'s header writer | 7 | 6 caught, 1 equivalent |
 | h3spec's two fixes | A malformed request head reset with H3_MESSAGE_ERROR, an early answer's stop code, and a one-value frame's Length past 8 refused at its header; judged by the HTTP/3 classes, then h3spec itself | 6 | All caught by the classes |
+| The interop runner's client | `client_quic.asm`'s HTTP/0.9 over QUIC, ECN and key update; the server's 0-RTT mark over HTTP/0.9 | 48 | 42 caught at once, 5 by cases written for them, 1 equivalent |
+| A flight before the packets that need it | `quic_send.asm`'s datagram loop and packet writer: which packet takes a datagram's rest, and when | 32 | 19 caught at once, 1 by a test written for it, 4 equivalent, 5 rare; 3 retired with the dead stores they mutated |
 
 ## What the mutants found
 

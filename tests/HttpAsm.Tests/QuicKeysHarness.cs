@@ -64,6 +64,18 @@ internal static unsafe class QuicKeys
     /// <returns>The phase.</returns>
     public static int ReadPhase(QuicEndpoint e) => e.Connection[RxPhaseAt];
 
+    /// <summary>(M4 step 12c) The write generation's key phase of a connection known by its memory alone - the C
+    /// client's, inside its QUIC block (HqClientTests' key update cases). Read after the owner's call returned.</summary>
+    /// <param name="connection">The connection's first octet.</param>
+    /// <returns>The phase.</returns>
+    public static int WritePhase(byte* connection) => connection[TxPhaseAt];
+
+    /// <summary>(M4 step 12c) The read generation's key phase of a connection known by its memory alone (as
+    /// <see cref="WritePhase(byte*)"/>).</summary>
+    /// <param name="connection">The connection's first octet.</param>
+    /// <returns>The phase.</returns>
+    public static int ReadPhase(byte* connection) => connection[RxPhaseAt];
+
     /// <summary>The key update's flags (<see cref="Previous"/>, <see cref="TxAcked"/>).</summary>
     /// <param name="e">The connection.</param>
     /// <returns>The flags.</returns>

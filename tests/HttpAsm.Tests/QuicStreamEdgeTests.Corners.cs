@@ -658,7 +658,10 @@ public sealed unsafe partial class QuicStreamEdgeTests
                 break;
             }
 
-            Assert.All(packets, p => Assert.True(p.Whole, $"packet {p.Pn} ends inside a frame"));
+            // (M4 step 12c) A packet that does not read whole is told with what did read - its frames - and its payload's
+            // octets in hex, so the failing input can be read from the message alone.
+            Assert.All(packets, p => Assert.True(p.Whole, $"packet {p.Pn} ends inside a frame: {p.Payload.Length} octets, frames "
+                + string.Join("; ", p.Frames.Where(f => f.Type != 0x00)) + " - payload " + Convert.ToHexString(p.Payload)));
             frames.AddRange(packets.SelectMany(p => p.Frames));
             Forge(link, Ack([.. packets.Select(p => p.Pn)]));
         }
@@ -696,7 +699,12 @@ public sealed unsafe partial class QuicStreamEdgeTests
     }
 
     /// <summary>The seeds of <see cref="RollsBackAFrameThePacketCannotHold"/>: enough plans that the packets' ends fall
-    /// inside every field of every control frame the client sends.</summary>
+    /// inside every field of every control frame the client sends. (M4 step 12c) Since M4 step 12a's four-octet packet numbers
+    /// moved every packet's end, these 24 no longer put one at a per-stream frame's first octet: seeds 25 to 200 do (two
+    /// more of ha_quic_flow_out's edges, jbe .no_room and jae .done, measured under the instrumented library range against
+    /// range; 2,800 more seeds reached nothing more), at about 4 ms a seed. They stay out until the instrumented builds'
+    /// corruption of a packet now and then is found (the design's step 12c record): this test catches it in about one seed
+    /// run in 700 there, and the coverage job runs the suite six times.</summary>
     public static TheoryData<int> Seeds => [.. Enumerable.Range(1, 24)];
 
     /// <summary>

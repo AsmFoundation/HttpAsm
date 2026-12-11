@@ -1900,6 +1900,76 @@ internal static class QuicWire
     }
 
     /// <summary>
+    /// (M4 step 12c) One sender's packets, in the order it sent them, held to quic_send.asm's rule of a flight before the
+    /// packets that need it: a 0-RTT or Handshake packet only after the Initial CRYPTO flight's last octet went (a
+    /// server's 0-RTT key and a client's Handshake keys come from the whole ClientHello and ServerHello), a 1-RTT packet
+    /// only after the Initial and Handshake flights' last octets (the 1-RTT keys come from the server's Finished) - a
+    /// flight's end being the furthest CRYPTO octet of its level anywhere in the list, and "went" an octet run from 0 to
+    /// it covered by the CRYPTO frames before the packet (sent again or not). The packets must have opened (a test's link
+    /// captured the secrets): an unopened one carries no frames to count.
+    /// </summary>
+    /// <param name="packets">The packets, in the sender's order (one connection's: a Retry's restart is the caller's to
+    /// split at).</param>
+    /// <returns>Null when every packet came after the flights it needs; else the first that did not, described.</returns>
+    internal static string? FlightBeforeLaterPackets(IReadOnlyList<Packet> packets)
+    {
+        var end = new Dictionary<int, ulong>();
+        foreach (Packet p in packets)
+        {
+            foreach (QuicModel.Frame f in p.Frames.Where(f => f.Type == 0x06))
+            {
+                ulong last = f.V1 + (ulong)(f.Data?.Length ?? 0);
+                end[p.Header.Type] = Math.Max(end.GetValueOrDefault(p.Header.Type), last);
+            }
+        }
+
+        var runs = new Dictionary<int, List<(ulong From, ulong To)>>();
+        for (int i = 0; i < packets.Count; i++)
+        {
+            Packet p = packets[i];
+            int[] needs = p.Header.Type switch { 1 or 2 => [0], 3 => [0, 2], _ => [] };
+            foreach (int level in needs)
+            {
+                ulong flight = end.GetValueOrDefault(level);
+                ulong went = Covered(runs.GetValueOrDefault(level) ?? []);
+                if (went < flight)
+                {
+                    return $"packet {i} (type {p.Header.Type}, pn {p.Pn}) went before type {level}'s flight ended: {went} of its {flight} octets sent";
+                }
+            }
+
+            foreach (QuicModel.Frame f in p.Frames.Where(f => f.Type == 0x06))
+            {
+                if (!runs.TryGetValue(p.Header.Type, out List<(ulong From, ulong To)>? list))
+                {
+                    runs[p.Header.Type] = list = [];
+                }
+
+                list.Add((f.V1, f.V1 + (ulong)(f.Data?.Length ?? 0)));
+            }
+        }
+
+        return null;
+
+        // How far from octet 0 the runs cover without a gap.
+        static ulong Covered(List<(ulong From, ulong To)> list)
+        {
+            ulong reach = 0;
+            foreach ((ulong from, ulong to) in list.OrderBy(r => r.From))
+            {
+                if (from > reach)
+                {
+                    break;
+                }
+
+                reach = Math.Max(reach, to);
+            }
+
+            return reach;
+        }
+    }
+
+    /// <summary>
     /// Reads a datagram's coalesced packets and opens each with the secret its kind and the sender pick: Initial ones
     /// under the Initial secrets of each candidate ID in turn (the AEAD tells which one), the others under the link's
     /// secrets. A packet that does not open is returned with an empty payload and no frames (its Pn ulong.MaxValue), so a

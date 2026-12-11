@@ -511,6 +511,7 @@ extern httpasm_client_session       ; int64_t (client, session, capacity): the n
 extern httpasm_client_connect_quic  ; httpasm_client * (const httpasm_quic_address *, timeout_ms, tls, server_name,
                                     ;  session, session_length, int *error): HTTP/3 over QUIC (M4 step 9)
 extern httpasm_client_send_many     ; int (client, requests, count, responses): HTTP/3's requests at once (M4 step 9b)
+extern httpasm_client_update_keys   ; int (client): a QUIC client's key update, from its next packet (M4 step 12c)
 
 ; -----------------------------------------------------------------------------
 ; Fetching what certificates name (M3 step 7d, fetch.asm; httpasm.h has the rules)

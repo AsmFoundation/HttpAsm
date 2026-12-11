@@ -80,6 +80,21 @@
 ; unvalidated past a smoothed RTT ends (ha_quic_cr_tick); a call that ends with data the gate held back tells it
 ; (ha_quic_cr_held) - an observing round used its allowance, and a confirmed Reconnaissance that the window or
 ; the pacer held jumps there, the loop going on under the jump's window.
+;
+; (M4 step 12c) A flight before the packets that need it: a packet of a later space goes in a datagram only behind
+; its earlier spaces' CRYPTO flights ended - a space whose flight this datagram's packet of it cannot carry to its
+; last octet is the datagram's last packet, taking the reserves left for the later ones (and the padding), and the
+; later spaces wait for the next datagram. The peer can open a later space's packet only once it read the flight
+; before it whole: the Handshake keys come from the whole ServerHello, the 1-RTT keys from the server's Finished
+; (RFC 8446 7.1), a server's 0-RTT key from the whole ClientHello - so a Handshake packet behind part of a
+; ServerHello (X25519MLKEM768's, 1,100 octets and more, never ends in a first datagram's Initial packet), a 1-RTT
+; packet behind part of a Handshake flight, or a 0-RTT packet behind part of a ClientHello reaches a peer that can
+; only buffer it or drop it (RFC 9001 5.7) - and a capture's decoder cannot open it either: the QUIC interop
+; runner's resumption check found no Certificate in our server's first handshake that way (quic-go's client,
+; 2026-12-11), the packet that began it unreadable. The space's packet decides it as it measures its header, then
+; its CRYPTO frame (PM_REST: the flight's end in the frame, or not) - a room the amplification limit left under the
+; reserves too small for the header taking the rest as well. Closing - every space's CONNECTION_CLOSE in the
+; datagram - and a datagram of acknowledgments alone (DM_ACKS) carry no CRYPTO frame, and keep the reserves.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -142,6 +157,8 @@ PO_MODE             equ 104         ; (4c) its path slot and mode (PM_*)
 PO_DCID             equ 112         ; (4c) the Destination ID it carries (the slot's)
 PO_DCID_LENGTH      equ 120         ; and its octets
 PO_ACKED            equ 128         ; (M4 step 12a) its ACK frame's Largest Acknowledged + 1 (0: none)
+PO_REST             equ 136         ; (M4 step 12c) under PM_REST: the datagram's rest (low dword) and the
+                                    ; fill it reaches as the datagram's last packet (high dword)
 PO_TOKEN            equ 144         ; a NEW_TOKEN's token (QT_TOKEN_MAX octets)
 PO_FRAME            equ PO_TOKEN + ((QT_TOKEN_MAX + 15) & -16)
 
@@ -150,6 +167,11 @@ PM_EXPANDED         equ 1 << 8      ; the datagram reaches 1,200 octets (a chall
 PM_ALTERNATE        equ 1 << 9      ; a path other than the active one: its path frames alone (9.1)
 PM_PROBE            equ 1 << 10     ; a DPLPMTUD probe: PING and PADDING alone (14.4)
 PM_ACKS             equ 1 << 11     ; (5b) its ACK frame alone: the window or the pacer holds the datagram
+PM_REST             equ 1 << 12     ; (M4 step 12c) later packets follow it in the datagram, and its space's
+                                    ; CRYPTO flight is owed: when the flight would not end in this packet, the
+                                    ; packet takes the datagram's rest (r9: PO_REST) and is its last
+PM_TOOK_BIT         equ 13          ; (M4 step 12c) set by ha_quic_packet_out as it takes the rest (PM_REST's):
+PM_TOOK             equ 1 << PM_TOOK_BIT    ; its answer's edx
 
 ; (5b) ha_quic_datagram_out's mode (edx in) and answer (edx out).
 DM_ACKS             equ 1           ; the window or the pacer holds the datagram: ACK frames alone
@@ -726,6 +748,9 @@ ha_quic_wants:
 ; (5b) Under DM_ACKS - the window or the pacer holds the datagram - a packet for each space whose ACK is
 ; due, its ACK frame alone (PM_ACKS) and nothing padded: a client's Initial, which would be padded to
 ; 1,200 octets and so be in flight, waits; and DM_HELD answers that something more was due.
+; (M4 step 12c) A space whose CRYPTO flight its packet here cannot carry to the end is the datagram's
+; last packet (the file's header): its packet decides (PM_REST, the rest and its fill in r9; a room the
+; reserves overdraw given as 0, which no header fits), and the later spaces wait.
 ;   In: rbx the connection, rdi where it goes, esi its octets at most, edx (5b) DM_ACKS or 0. Out: rax
 ;   its octets (0: nothing due, or no room for what is), edx (5b) DM_HELD when DM_ACKS held back more
 ;   than ACK frames, else 0. Clobbers the caller-saved registers.
@@ -831,9 +856,46 @@ ha_quic_datagram_out:
     shr     eax, cl                         ; the later spaces' bits
     popcnt  eax, eax
     imul    eax, eax, HA_QUIC_PACKET_RESERVE
+    ; (M4 step 12c) A packet with later ones behind it, of a space whose CRYPTO flight is owed - neither
+    ; closing (every space's CONNECTION_CLOSE goes in the datagram, the reserves kept for them) nor held
+    ; to acknowledgments (DM_ACKS: no CRYPTO frame) -: the flight must end in it before the later spaces
+    ; may follow (the file's header). PM_REST lets its packet take the datagram's rest when the flight
+    ; would not end in its room - and a room the reserves overdraw (what the amplification limit leaves)
+    ; is given as none, which its header cannot fit: the packet takes the rest at once, the flight's
+    ; octets the datagram's first need (the later packets could not be opened before the flight anyway).
+    ; (Mutation testing: without the first test - F8 - nothing changes, an equivalent mutant: the last packet's room is
+    ; the rest already and its fill the one a take would give, and it has no later spaces to clear. Without the third
+    ; - F2 - a rare one: a datagram of acknowledgments alone has no CRYPTO frame, but its packet could still take the
+    ; rest at its header, were the room under the reserves too small for one - the window or the pacer holding a
+    ; datagram that the amplification limit cut short at once, its space's flight owed: before the address is
+    ; validated, the client's datagrams having lent more than the window holds in flight (ten datagrams), the
+    ; allowance then nearly spent. No test provokes it. QuicCloseTests' KeepsItsClosesReservesWithItsFlightOwed
+    ; catches the second's, F1.)
+    xor     r10d, r10d                      ; (the mode's PM_REST: none yet)
+    test    eax, eax
+    jz      .reserved                       ; the last packet: the rest is its room already
+    cmp     dword [rsp + 8], 0
+    jne     .reserved                       ; closing
+    test    dword [rsp + 12], DM_ACKS
+    jnz     .reserved
+    mov     rcx, [rbx + ha_quic_conn.crypto_rec_next + r15 * 8]
+    cmp     rcx, [rbx + ha_quic_conn.crypto_rec_end + r15 * 8]
+    jb      .flight_owed                    ; octets to send again
+    imul    ecx, r15d, ha_quic_crypto_size
+    mov     r9, [rbx + ha_quic_conn.crypto + rcx + ha_quic_crypto.send_next]
+    cmp     r9, [rbx + ha_quic_conn.crypto + rcx + ha_quic_crypto.send_length]
+    jae     .reserved                       ; no flight owed: the reserves as ever
+.flight_owed:
+    mov     r10d, PM_REST
+    sub     edx, eax
+    jg      .filled                         ; (mutation testing's F7, jge, is equivalent: a room of 0 is the 0
+    xor     edx, edx                        ; given here) overdrawn: no room under the reserves
+    jmp     .filled
+.reserved:
     sub     edx, eax
     jbe     .space_next                     ; (a room the amplification limit squeezed: the later
                                             ; packets take it)
+.filled:
     xor     ecx, ecx                        ; the fill: none, but for the last packet of a padded
     cmp     r15d, [rsp]                     ; datagram, which reaches 1,200 with the rest
     jne     .packet
@@ -853,10 +915,38 @@ ha_quic_datagram_out:
     jz      .moded
     or      r8d, PM_ACKS
 .moded:
+    ; (M4 step 12c) Under PM_REST, r9 the datagram's rest (low dword) and the fill the packet reaches
+    ; should it take the rest (high dword: a padded datagram's 1,200 octets less those before it, else 0).
+    ; (Mutation testing: the fill left out - F9 - or not less the octets before it - F11 - survives as rare: a
+    ; packet that takes the rest fills it with its flight in every case a test makes, since it takes the rest
+    ; because the flight overflows it; the fill pads it only where its CRYPTO frame ends short of the rest in a
+    ; padded datagram - octets sent again, fewer than the rest, with new ones behind them (an amplification limit
+    ; cut the flight, then a loss reclaimed part of it), or a whole flight smaller than a rest whose room under
+    ; the reserves could not hold the header.)
+    or      r8d, r10d
+    mov     r9d, r13d
+    sub     r9d, r14d                       ; the rest (a 32-bit write: the high dword cleared)
+    cmp     dword [rsp + 4], 0
+    je      .rest_set
+    mov     eax, HTTPASM_QUIC_MIN_DATAGRAM
+    sub     eax, r14d
+    shl     rax, 32
+    or      r9, rax
+.rest_set:
     mov     esi, r15d
     lea     rdi, [r12 + r14]
     call    ha_quic_packet_out
     add     r14, rax
+    ; (M4 step 12c) Its packet took the rest (PM_TOOK): it is the datagram's last, the later spaces wait -
+    ; their bits cleared, so no later packet reads [rsp], the last space that sends, which keeps the one
+    ; chosen before.
+    test    edx, edx
+    jz      .space_next
+    lea     ecx, [r15 + 1]
+    mov     eax, 1
+    shl     eax, cl
+    dec     eax
+    and     ebp, eax
 .space_next:
     inc     r15d
     cmp     r15d, QS_COUNT
@@ -888,10 +978,18 @@ ha_quic_datagram_out:
 ;   In: rbx the connection, esi the space, rdi where it goes, edx its octets at most, ecx the
 ;   octets it must reach at least (0: none), r8d (4c) the path slot it goes on and its mode (PM_*:
 ;   PM_ALTERNATE a 1-RTT packet of that path's frames alone, PM_PROBE a DPLPMTUD probe of PING and
-;   PADDING, PM_EXPANDED the datagram reaches 1,200 octets, (5b) PM_ACKS its ACK frame alone). (5b) In
-;   a burst marked ECT(0) (.tx_ecn) it is recorded QR_ECT0 and counted. Out: rax its octets; 0 when nothing was
-;   written - no room for its header, the sample's octets and the tag, or nothing due after all -
-;   and then no state moved. Clobbers the caller-saved registers.
+;   PADDING, PM_EXPANDED the datagram reaches 1,200 octets, (5b) PM_ACKS its ACK frame alone, (M4 step
+;   12c) PM_REST later packets follow it, and r9 the datagram's rest (low dword) with the fill it reaches
+;   as the datagram's last packet (high dword): when its space's CRYPTO flight would not end in this
+;   packet's room - its header not fitting the room (0 for one the reserves overdraw), its CRYPTO frame
+;   cut, not one octet of it fitting, or octets sent again with new ones behind them (one CRYPTO frame a
+;   packet) - the packet's room becomes the rest and its fill that one, decided as the header, then the
+;   frame, is measured (the header and an ACK were written under the room given, which only grows).
+;   (5b) In a burst marked ECT(0) (.tx_ecn) it is recorded QR_ECT0 and counted. Out: rax its
+;   octets; 0 when nothing was written - no room for its header, the sample's octets and the tag, or
+;   nothing due after all - and then no state moved; edx (M4 step 12c) 1 when it took the datagram's
+;   rest (PM_TOOK: the caller's later spaces wait - even when not even the rest held its header, so
+;   nothing was written), else 0. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 ha_quic_packet_out:
@@ -908,6 +1006,7 @@ ha_quic_packet_out:
     mov     [rsp + PO_FILL], rax
     mov     eax, r8d
     mov     [rsp + PO_MODE], rax
+    mov     [rsp + PO_REST], r9             ; (M4 step 12c) read only under PM_REST
     xor     eax, eax
     mov     [rsp + PO_FLAGS], rax
     mov     [rsp + PO_ACKED], rax
@@ -971,7 +1070,8 @@ ha_quic_packet_out:
     ; empty packet, never meets such a room: every earlier packet leaves HA_QUIC_PACKET_RESERVE.)
     lea     rax, [rcx + 1 + HTTPASM_QUIC_TAG]
     cmp     rax, r15
-    ja      .nothing                        ; (nothing written, nothing moved)
+    ja      .header_room                    ; (nothing written, nothing moved)
+.roomed:
     lea     rax, [r12 + r15 - HTTPASM_QUIC_TAG]
     mov     [rsp + PO_END], rax
     ; The header.
@@ -1153,6 +1253,37 @@ ha_quic_packet_out:
     jbe     .offset_sized
     sub     rdx, 4                          ; (an offset past 2^30: eight octets)
 .offset_sized:
+    ; (M4 step 12c) Later packets follow this one (PM_REST): they may, only once the space's flight ends
+    ; in this frame - every octet owed fitting (rcx within rdx), and none new behind octets sent again;
+    ; else the packet takes the datagram's rest, its fill the datagram's last packet's, and the frame is
+    ; measured again to that end (the decision once: PM_REST cleared).
+    test    dword [rsp + PO_MODE], PM_REST
+    jz      .rest_judged
+    and     dword [rsp + PO_MODE], ~PM_REST
+    test    rdx, rdx
+    jle     .take_rest                      ; not one octet fits under the reserves
+    cmp     rcx, rdx
+    ja      .take_rest                      ; the frame would be cut: the flight's end past it
+    cmp     rax, [r8 + ha_quic_crypto.send_next]
+    jae     .rest_judged                    ; new octets, all of them in the frame: the flight ends here
+    mov     r9, [r8 + ha_quic_crypto.send_next]
+    cmp     r9, [r8 + ha_quic_crypto.send_length]
+    jae     .rest_judged                    ; octets sent again, nothing new behind them
+.take_rest:
+    ; The frame's end moves to the rest's (r13 alone from here: nothing reads PO_END again in an Initial or
+    ; Handshake packet, the only ones that take). (Mutation testing: the fill left out - P13 - or PM_TOOK
+    ; left unset - P14 - survives as rare, as the fill's own entries in ha_quic_datagram_out say: the packet
+    ; fills the rest with its flight, so no padding is due and no later packet finds room, but where its
+    ; CRYPTO frame ends short of the rest - octets sent again, fewer than the rest, with new ones behind
+    ; them - where a later packet would then follow a flight not ended.)
+    mov     r9, [rsp + PO_REST]
+    mov     r10d, r9d                       ; the rest
+    lea     r13, [r12 + r10 - HTTPASM_QUIC_TAG]
+    shr     r9, 32
+    mov     [rsp + PO_FILL], r9             ; the fill of the datagram's last packet
+    or      dword [rsp + PO_MODE], PM_TOOK
+    jmp     .crypto_room
+.rest_judged:
     test    rdx, rdx
     jle     .flow                           ; not one octet of data fits
     cmp     rcx, rdx
@@ -1458,11 +1589,38 @@ ha_quic_packet_out:
 .sent:
     mov     rax, [rsp + PO_SIZE]
     jmp     .out
+.header_room:
+    ; (M4 step 12c) No room for the header under the reserves: a packet that may take the datagram's rest
+    ; (PM_REST: its space's flight owed, later packets behind it) takes it now - the flight cannot end in
+    ; a packet that cannot be written - and is measured against the rest; any other writes nothing.
+    ; Its fill stays the one given, 0: this take comes only in a datagram not padded - a padded one has 1,200
+    ; octets at least, its first packet 1,008 of them under the reserves, and every earlier packet leaves
+    ; each later one 96, which hold any later header (a Handshake one's 53 at most) with an octet and the tag.
+    ; (Mutation testing: PM_REST left set here - P3 - is equivalent: the CRYPTO frame's judgment then sees the
+    ; rest as the room, and a take there sets the same end and fill again.)
+    test    dword [rsp + PO_MODE], PM_REST
+    jz      .nothing
+    and     dword [rsp + PO_MODE], ~PM_REST
+    or      dword [rsp + PO_MODE], PM_TOOK
+    mov     r15d, [rsp + PO_REST]           ; the rest (rax: the header, an octet and the tag, still)
+    cmp     rax, r15
+    jbe     .roomed
+    jmp     .nothing                        ; (not even the rest holds it: nothing written - and the later
+                                            ; spaces wait all the same, PM_TOOK: they would follow no flight)
+    ; (Mutation testing: without that check - P5 - the packet goes on into a room smaller than its header and ends
+    ; at .nothing all the same, no frame fitting and no fill asked, having written its header's octets past the
+    ; rest: never past the caller's room, since a call given less than a datagram's 1,200 octets writes nothing at
+    ; all, so a rest this small is the amplification limit's, inside a room that holds the header - equivalent.
+    ; Kept: nothing is written past the room a packet is given, the file's rule.)
 .numbers_spent:
     call    ha_quic_numbers_spent
 .nothing:
     xor     eax, eax
 .out:
+    ; (M4 step 12c) Whether it took the datagram's rest (PM_TOOK): the caller's later spaces wait.
+    xor     edx, edx
+    bt      dword [rsp + PO_MODE], PM_TOOK_BIT
+    setc    dl
     add     rsp, PO_FRAME
     pop     rbp
     pop     r15

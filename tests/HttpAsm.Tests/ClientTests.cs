@@ -21,6 +21,10 @@ namespace HttpAsm.Tests;
 /// <param name="Flags">HTTPASM_RESPONSE_HEAD_*.</param>
 internal sealed record ClientResult(int Result, int Status, IReadOnlyList<ParsedField> Fields, byte[] Body, IReadOnlyList<ParsedField> Trailers, uint Flags)
 {
+    /// <summary>(M4 step 12c) The head's version: 30 for HTTP/3, 9 for hq-interop's HTTP/0.9 (httpasm_response_head's
+    /// version; 0 when the call failed).</summary>
+    public byte Version { get; init; }
+
     /// <summary>The body as UTF-8 text.</summary>
     public string Text => Encoding.UTF8.GetString(Body);
 
@@ -211,7 +215,10 @@ internal sealed unsafe class AsmClient : IDisposable
                     trailers.Add(Copy(response.Trailers[i]));
                 }
 
-                return new ClientResult(0, response.Head.Status, head, new ReadOnlySpan<byte>(response.Body, (int)response.BodyLength).ToArray(), trailers, response.Head.Flags);
+                return new ClientResult(0, response.Head.Status, head, new ReadOnlySpan<byte>(response.Body, (int)response.BodyLength).ToArray(), trailers, response.Head.Flags)
+                {
+                    Version = response.Head.Version,
+                };
             }
             finally
             {
@@ -291,7 +298,10 @@ internal sealed unsafe class AsmClient : IDisposable
                 }
 
                 copied[i] = new ClientResult(0, response.Head.Status, head,
-                    new ReadOnlySpan<byte>(response.Body, (int)response.BodyLength).ToArray(), trailers, response.Head.Flags);
+                    new ReadOnlySpan<byte>(response.Body, (int)response.BodyLength).ToArray(), trailers, response.Head.Flags)
+                {
+                    Version = response.Head.Version,
+                };
             }
 
             return (result, copied);
@@ -309,6 +319,11 @@ internal sealed unsafe class AsmClient : IDisposable
     /// <param name="maxResponse">The octets of input, at most (0: no bound).</param>
     /// <param name="totalMs">Each send's milliseconds (0: none).</param>
     public void Limit(nuint maxResponse, uint totalMs) => Native.ClientLimit(client, maxResponse, totalMs);
+
+    /// <summary>(M4 step 12c) httpasm_client_update_keys: a QUIC client's key update, its next packets under the next
+    /// generation of keys.</summary>
+    /// <returns>0, or the call's -errno.</returns>
+    public int UpdateKeys() => Native.ClientUpdateKeys(client);
 
     /// <summary>
     /// Closes the client - once no call is in it (<see cref="calls"/>): a test that failed while a send of its own was

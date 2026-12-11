@@ -296,10 +296,23 @@ static httpasm_quic_params params(void)
     return p;
 }
 
-/* One run's observations, hashed (FNV-1a) for the tiers' comparison. */
+/* (M4 step 12c) HTTPASM_FUZZ_TRACE set (read once, by LLVMFuzzerTestOneInput): every observation mix() hashes is
+ * written to stderr as one line - its octet count, then its octets in hex - after a "tier N" line for each tier's run,
+ * so a "tier N observed otherwise than tier 0" finding is read by diffing the two runs' lines: the first line that
+ * differs is the observation that did, and the lines before it say where in the input it came. Off, it costs a test
+ * of this flag per observation. */
+static int trace = -1;
+
+/* One run's observations, hashed (FNV-1a) for the tiers' comparison (traced as above). */
 static uint64_t mix(uint64_t h, const void *p, size_t n)
 {
     const uint8_t *b = p;
+    if (trace > 0) {
+        fprintf(stderr, "%zu:", n);
+        for (size_t i = 0; i < n; i++)
+            fprintf(stderr, "%02x", b[i]);
+        fputc('\n', stderr);
+    }
     for (size_t i = 0; i < n; i++)
         h = (h ^ b[i]) * 0x100000001b3ull;
     return h;
@@ -1305,6 +1318,19 @@ static uint64_t run(const uint8_t *data, size_t size)
     return l.hash;
 }
 
+/* (M4 step 12c) poison_stack: the 64 KiB of stack below the caller's frame written with a pattern of the tier's own
+ * before each tier's run, so an octet the library reads before writing it - a stack slot an earlier call left there -
+ * differs from tier to tier, and the comparison fails on that input at once, wherever it runs. Without it such a read
+ * fails the comparison only when the process's history happens to leave different octets there for two tiers: the
+ * finding of 2026-12-11 (tier 3 against tier 0, an input of 191 octets) that no replay reproduced, alone or after the
+ * whole working corpus, nor valgrind's memcheck (a stale slot is not an uninitialised one to it). */
+static __attribute__((noinline)) void poison_stack(uint8_t pattern)
+{
+    volatile uint8_t region[65536];
+    for (size_t i = 0; i < sizeof region; i++)
+        region[i] = pattern;
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     static int ready;
@@ -1314,9 +1340,19 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     }
     if (size == 0 || size > FUZZ_MAX)
         return 0;
+    if (trace < 0)
+        trace = getenv("HTTPASM_FUZZ_TRACE") != NULL;
     uint64_t first = 0;
     for (size_t t = 0; t < FUZZ_TIERS; t++) {
         httpasm_cpu_limit(fuzz_caps[t]);
+        if (trace > 0)
+            fprintf(stderr, "tier %zu\n", t);
+        /* (12c) each tier its own pattern - 0x69, 0x3C, 0xC3, 0x96 - over the stack below, the connection's memory and
+         * the sends' room: what the library reads there before writing it differs from tier to tier at once */
+        uint8_t pattern = (uint8_t)(0x5A ^ (0x33 * (t + 1)));
+        poison_stack(pattern);
+        memset(memory_room, pattern, room_size);
+        memset(out, pattern, OUT_ROOM);
         uint64_t h = run(data, size);
         if (t == 0)
             first = h;

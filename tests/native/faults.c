@@ -851,7 +851,8 @@ static int scenario_https_first;
 
 /* scenario_h3_client_first: (M4 step 9d) 1 runs the HTTP/3 client's step (h3_client_steps) right after the cleartext
  * server started, before its other steps (a sweep entry's choice, as scenario_https_first: the client's own system calls
- * - its socket's, its poll's, its datagrams' recvfrom and sendto - come late in a whole scenario, past a call's first
+ * - its socket's, its poll's, its datagrams' recvmsg ((M4 step 12c) recvfrom before: recvmsg brings each datagram's
+ * ECN mark) and sendto - come late in a whole scenario, past a call's first
  * SWEEP_LIMIT, which then hold them). Its step's place in the order is the only change: the step after the others runs
  * as before. */
 static int scenario_h3_client_first;
@@ -2743,17 +2744,20 @@ static const struct sweep_entry sweep_entries[] = {
     { SYS_getdents64, EIO, 1, 0, "getdents64 EIO (trust stores first)", 0, 1, 0, 0 },
     /* (M4 step 9d) The HTTP/3 client's own calls (client_quic.asm), its step first: its socket's opening (socket,
      * setsockopt's don't-fragment, connect, getsockname: each a connect's failure, -errno), its waits (poll EINTR made
-     * again; ENOMEM ends the wait with its error), its datagrams' reads (recvfrom EINTR read again; ENOMEM gives the
+     * again; ENOMEM ends the wait with its error), its datagrams' reads (recvmsg EINTR read again; ENOMEM gives the
      * connection up: the socket would stay readable) and sends (sendto EINTR sent again; ENOBUFS a datagram lost, which
-     * QUIC sends again). The transient ones must leave its step answered (quic 1). */
+     * QUIC sends again). The transient ones must leave its step answered (quic 1). (M4 step 12c: the reads are recvmsg,
+     * which brings each datagram's ECN mark - recvfrom's entries here met nothing of the client's after that change, and
+     * only the coverage gate's unrun .drain and .socket_failed told; no other code of the library calls recvmsg, and
+     * the harness's own recv() is recvfrom.) */
     { SYS_socket, EMFILE, 1, 0, "socket EMFILE (the HTTP/3 client first)", 0, 0, 0, 1 },
     { SYS_setsockopt, ENOMEM, 1, 0, "setsockopt ENOMEM (the HTTP/3 client first)", 0, 0, 0, 1 },
     { SYS_connect, ENETUNREACH, 1, 0, "connect ENETUNREACH (the HTTP/3 client first)", 0, 0, 0, 1 },
     { SYS_getsockname, ENOBUFS, 1, 0, "getsockname ENOBUFS (the HTTP/3 client first)", 0, 0, 0, 1 },
     { SYS_poll, EINTR, 1, 0, "poll EINTR (the HTTP/3 client first)", 0, 0, 1, 1 },
     { SYS_poll, ENOMEM, 1, 0, "poll ENOMEM (the HTTP/3 client first)", 0, 0, 0, 1 },
-    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR (the HTTP/3 client first)", 0, 0, 1, 1 },
-    { SYS_recvfrom, ENOMEM, 1, 0, "recvfrom ENOMEM (the HTTP/3 client first)", 0, 0, 0, 1 },
+    { SYS_recvmsg, EINTR, 1, 0, "recvmsg EINTR (the HTTP/3 client first)", 0, 0, 1, 1 },
+    { SYS_recvmsg, ENOMEM, 1, 0, "recvmsg ENOMEM (the HTTP/3 client first)", 0, 0, 0, 1 },
     { SYS_sendto, EINTR, 1, 0, "sendto EINTR (the HTTP/3 client first)", 0, 0, 1, 1 },
     { SYS_sendto, ENOBUFS, 1, 0, "sendto ENOBUFS (the HTTP/3 client first)", 0, 0, 1, 1 },
 };
@@ -2795,11 +2799,12 @@ static const struct lasting_call lasting_calls[] = {
     { SYS_epoll_pwait2, ENOSYS, "epoll_pwait2 ENOSYS", 1, 0, 0 },
     { SYS_recvmmsg, ENOMEM, "recvmmsg ENOMEM (io_uring)", 0, HTTPASM_SERVER_URING, 0 },
     /* (M4 step 9d part 2, mutation testing's R4) The HTTP/3 client's own calls, its step first: a datagram it can
-     * never take (recvfrom ENOMEM: the socket stays readable, so polling again would spin - it must give the
-     * connection up, qc_run's .socket_failed), a poll that always fails, sends the kernel always refuses (each loss
-     * to QUIC: the client's timers end the connect). The client's step unanswered is no failure here (quic 0):
+     * never take (recvmsg ENOMEM - (M4 step 12c) recvfrom before -: the socket stays readable, so polling again would
+     * spin - it must give the connection up, qc_run's .socket_failed), a poll that always fails, sends the kernel
+     * always refuses (each loss to QUIC: the client's timers end the connect). The client's step unanswered is no
+     * failure here (quic 0):
      * that it ended, within the child's CPU limit, is what each must show. */
-    { SYS_recvfrom, ENOMEM, "recvfrom ENOMEM (the HTTP/3 client first)", 0, 0, 1 },
+    { SYS_recvmsg, ENOMEM, "recvmsg ENOMEM (the HTTP/3 client first)", 0, 0, 1 },
     { SYS_poll, ENOMEM, "poll ENOMEM (the HTTP/3 client first)", 0, 0, 1 },
     { SYS_sendto, ENOBUFS, "sendto ENOBUFS (the HTTP/3 client first)", 0, 0, 1 },
 };

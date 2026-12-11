@@ -9229,6 +9229,114 @@ and the approved architecture review of that day, section 1):
         classes. The coverage preview (the instrumented library, h3spec at v1, v2 and v3, H3FrameTests and
         H3ServerTests at v3): no entry of `tests/coverage/unreachable.tsv` reached, so h3spec makes none stale, and every
         block and edge of `h3_frame.asm` run (77 blocks, 174 edges).
+      - **12c, the QUIC interop runner** (begun 2026-12-11): quic-interop-runner at 6eefc1cd (2026-11-27), its 18
+        implementations (15 in both roles, nginx and haproxy servers only, Chrome a client only) and 22 QUIC test cases,
+        with HttpAsm as the implementation "httpasm":
+        - *The endpoint* (`tests/interop/qns/`): `endpoint.c` (httpasm-qns) runs either role from the runner's
+          environment - the server is the library's own, offering hq-interop and h3, serving `/www`, a Retry under
+          `retry`, ChaCha20 alone under `chacha20`, version 2 preferred under `v2`, every ticket allowing 0-RTT; the
+          client is the C client (`httpasm_client_connect_quic`), its downloads saved under `/downloads`, the runner's
+          CA its one anchor. `Dockerfile` builds it on the runner's endpoint image, pinned by digest (Ubuntu 24.04,
+          glibc 2.39, built 2026-11-25), compiling the program there and copying the library in; `build.sh` makes
+          `httpasm-qns:latest`; `run.sh` runs the runner at its commit, our implementation added to its list, one role
+          against every implementation of the other, with the images' digests written beside the results. Host: VM 920
+          on worker2 (Debian 13), Docker 29.10.2 from Docker's own repository - the runner's compose file names its
+          interfaces (`interface_name`), which Debian's Compose 2.26 refuses - with `"allow-direct-routing": true`:
+          with the kernel's bridge netfilter on, Docker 28+'s direct-routing protection drops, in iptables' raw table,
+          a client's datagrams for the server bridged to the simulator, and every case failed with nothing captured
+          (quic-go against quic-go too) until it was set; and `"default-ulimits"` raising a container's open files:
+          containerd 2.x (Docker 29's) gives a container a soft RLIMIT_NOFILE of 1,024, where the runner's CI (Docker
+          28) gives far more, and the multiplexing case's clients keep a file open for each of their 1,999 downloads -
+          quiche's and mvfst's stopped at 1,024 against our server ("Too many open files"), mvfst's connection then
+          idling out and its next packet answered by a stateless reset. `run.sh` refuses both hosts.
+        - *What the client lacked, which the runner needs* ("M4's client is what the interop runner and h3spec need"):
+          hq-interop - every case but `http3` speaks it - selected by a configuration offering `hq-interop` alone
+          (`QC_HQ`: no control or QPACK stream, the server allowed no unidirectional stream, each request `GET target
+          CRLF` with the FIN, its answer the stream's octets as status 200 version 9, what the line cannot carry refused
+          unsent, 0-RTT through the first request's own stream opened as the connect's probe); ECN in its datapath (the
+          `ecn` case): its datagrams sent with the burst's codepoint (`qc_set_ecn`, the socket's IP_TOS / IPV6_TCLASS
+          when it changes) and each received datagram's mark read (recvmsg with IP_RECVTOS / IPV6_RECVTCLASS) and given
+          to the core - before, it sent Not-ECT and counted nothing, so its ECN test always failed; and
+          `httpasm_client_update_keys` (the `keyupdate` case: the client must start a key update early in its
+          transfer), which waits out the core's refusals - the handshake not yet confirmed, an earlier update settling -
+          by running the connection in 10 ms rounds up to the connect's timeout. `HqClientTests`: 32 cases. 48
+          mutants (hq-interop's choice, refusals, line and answer; ECN's options, marks and control-message walk; the
+          update's waits; the server's early mark), judged by `HqClientTests` (and the HTTP/3 client's classes where
+          the code is shared): 47 caught - 42 at once, five by the cases written for the first round's survivors (an
+          ALPN list one octet off "hq-interop" either end, a 0-RTT probe stream, the request line's exact octets, a
+          connect without a timeout) - and one equivalent: the control-message walk's CMSG_ALIGN step, never run
+          because the client's socket asks for one receive option and the kernel writes one message. The fault
+          sweep (`tests/native/faults.c`) injected the client's datagram reads as `recvfrom`, which 12c's ECN turned
+          into `recvmsg`, so its EINTR and ENOMEM entries met nothing of the client's; they inject `recvmsg` now.
+        - *Found on the way:* our server's hq-interop never marked a request that came in 0-RTT
+          (HTTPASM_REQUEST_EARLY_DATA, which HTTP/3's handler gets): `hq.asm` now does (HQS_EARLY), so a handler can
+          answer 425 to a replayable request over either protocol.
+        - *Found by the runner - a flight before the packets that need it* (`quic_send.asm`): quic-go's client failed
+          the `resumption` case against our server ("Didn't find a Certificate message in the first handshake"): under
+          its hybrid key share the server's first datagram coalesced an Initial packet with the ServerHello's first
+          1,150 octets (of 1,178) and a Handshake packet of 96 octets - the reserve an earlier packet leaves a later
+          one - which nobody can open before the whole ServerHello: the runner's capture decoder could not, so the
+          Handshake stream it read began past the Certificate, and a client can only hold such a packet or drop it (RFC
+          9001 5.7). The same shape: a 1-RTT packet behind part of a Handshake flight (the client's 1-RTT keys need the
+          server's Finished), a 0-RTT packet behind part of a ClientHello (the server's 0-RTT key needs it whole). The
+          rule now: a packet of a level whose CRYPTO flight is owed, with later packets behind it, takes the datagram's
+          rest when the flight would not end in it (PM_REST) - judged at its header (a room under the reserves too
+          small for it, 0 when the amplification limit overdrew them) and at its CRYPTO frame (cut, not one octet
+          fitting, or octets sent again with new ones behind them, one CRYPTO frame a packet) - and the later levels
+          wait for the next datagram (PM_TOOK); closing and acknowledgment-only datagrams keep the reserves. Tests:
+          `CoalescesItsFirstFlight` per share (X25519's whole flight in one datagram; the hybrid's Initial alone in
+          the first, filling it, then the ServerHello's end and the Handshake flight), a server's 0.5-RTT data behind a
+          Handshake flight longer than a datagram, an amplification allowance whose last datagram has every size
+          from 0 to 300 octets around the reserve and the header, probes after a lost flight (the Handshake probe now
+          the padded one), 0-RTT before and after a Retry, and closes under the limit (each answer's closes a tail of
+          Initial, Handshake, 1-RTT); each reads the datagrams back through `QuicWire.FlightBeforeLaterPackets`.
+          32 mutants, judged by the six in-process classes that hold the rule: 19 caught at once, 1 by the test written
+          for it (the closing exemption removed: a server closing with its Handshake flight owed, its closes in
+          datagrams the limit keeps short, now sent a Handshake close alone where the 1-RTT close fit -
+          `KeepsItsClosesReservesWithItsFlightOwed`), 3 retired with the dead stores they mutated (the last space's
+          index after a take, the header-stage fill - a header-stage take comes only in an unpadded datagram, every
+          later packet of a padded one having 96 octets, which hold any later header - and the frame's end saved
+          after a take, which nothing reads again), 4 equivalent and 5 rare, each said beside its code (the rare ones
+          need a taker whose CRYPTO frame ends short of the rest in a padded datagram, or the window holding a datagram
+          the amplification limit cut short at once).
+        - *Our server against the runner's 16 clients* (2026-12-11; the failures run again on the image with the rule and
+          the raised file limit, the timing-dependent ones three times more): every case passes against every client that
+          takes it but four, the clients' own - mvfst's zerortt (no key log), handshakeloss and handshakecorruption (one
+          connection where 50 are expected; it fails the same three against quic-go's server), and quinn's v2 (its client
+          offers no version 2: no version_information, so no server can move it). connectionmigration: declined (one
+          port, no preferred address). rebind-addr's "PATH_CHALLENGE without a PATH_RESPONSE" (neqo, quiche, xquic, mvfst
+          once each): the first challenge on the new path, 243 octets or fewer under that path's amplification limit,
+          dropped by the simulator's 25-packet queue while slow start filled it; the server's second challenge a second
+          later is answered, but the runner judges the first; the same clients pass on other runs. s2n-quic's rebinds:
+          the rebinding came 40 ms into its handshake, our HANDSHAKE_DONE went to the old port, and its client then sent
+          only Handshake probes, which a server that discarded its Handshake keys on confirmation (RFC 9001 4.9.2)
+          cannot read (a 1-RTT probe beside them, RFC 9002 6.2.4's SHOULD, would have shown the new address); ngtcp2's
+          server fails the same two, quic-go's passes them, and ours passed both on the rerun.
+        - *The QUIC fuzz campaign on the rule* (quic_conn, quic_server, quic_client, 40 minutes each, then quic_conn 20 more):
+          quic_server and quic_client clean; the corpora merged (quic_conn 542 -> 553 inputs, quic_server 291 -> 310,
+          quic_client 256 -> 282). quic_conn reported once that tier 3 observed otherwise than tier 0 on a 191-octet
+          input (mode 4, a raw datagram of junk) that no replay reproduces - alone, after its whole working corpus in one
+          process, under valgrind's memcheck. The harness now writes each tier's own pattern over the stack below it, the
+          connection's memory and the sends' room before each tier's run (a stale read then fails at once wherever it
+          runs), and HTTPASM_FUZZ_TRACE prints every observation it hashes, tier by tier, for a finding's diff; 257,000
+          inputs on it found nothing more. The likeliest cause is the next item.
+        - *Open: the instrumented builds corrupt a packet now and then.* RollsBackAFrameThePacketCannotHold over seeds
+          201-3000 fails 0 to 25 times a run under the Coverage build's library - a STREAM frame's 2-octet Length sent
+          as 00 xx instead of 40 xx, the frame's other octets right, the packet sealed with it (the AEAD opens it) - and
+          never under Release's (11,200 seed runs, and 19,200 with the sends' room at each of 64 offsets). Release's
+          tests over the instrumented library fail; the instrumented tests over Release's library do not. Not the seeds'
+          randomness (seeded, the failing seeds still move run to run), not the room's alignment, not the tier. The
+          markers write only their own octets (ids 0 to count - 1 in a region of count) and change no flag, and the
+          instrumented length write reads as the source's. Not found yet; the Fuzz configuration carries the same
+          markers, so quic_conn's unreproduced finding above is likely this. The test keeps its 24 seeds meanwhile: seeds
+          25-200 reach the two of ha_quic_flow_out's edges the four-octet packet numbers took from the first 24, but at
+          the rate measured (about one seed run in 700) the coverage job's six runs of 200 would likely meet it.
+        - *Not built:* the client does not follow a server's preferred address (the `connectionmigration` case's
+          client side, which the runner gives "transfer" and expects to migrate on its own): its socket is connected to
+          the server's address, so the kernel drops what comes from any other - following it needs an unconnected
+          socket (which loses the connect's ICMP "nothing listens" answer) or a second socket on the same local port,
+          and either would change every client's behaviour; and our server listens on one port, so it cannot offer a
+          preferred address of its own (that case's server side answers "unsupported").
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built
