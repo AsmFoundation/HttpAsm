@@ -11,6 +11,9 @@
 # the runner's results must say which endpoint they judged.
 #
 # Usage: tests/interop/qns/build.sh [LIBRARY]   (default: src/HttpAsm/bin/Release/libc/linux-x64/libhttpasm.so)
+# QNS_GROUPS=LIST in the environment builds a measurement's image instead, its client offering those key shares'
+# groups (endpoint.c's header) - tagged httpasm-qns:latest all the same, as the runner knows that tag alone: build the
+# runner's own image again after such a measurement.
 # Prints the image's ID. Exit status: docker build's, or 2 when the library is missing.
 # =============================================================================
 set -euo pipefail
@@ -27,4 +30,4 @@ trap 'rm -rf "${context:?}"' EXIT
 cp "$here/src/HttpAsm/include/httpasm.h" "$here/src/HttpAsm/include/httpasm_fields.h" "$here/tests/interop/qns/endpoint.c" \
    "$here/tests/interop/qns/run_endpoint.sh" "$here/tests/interop/qns/Dockerfile" "$context/"
 cp "$library" "$context/libhttpasm.so"
-docker build -q --build-arg BASE="$base" -t httpasm-qns:latest "$context"
+docker build -q --build-arg BASE="$base" --build-arg QNS_GROUPS="${QNS_GROUPS:-}" -t httpasm-qns:latest "$context"

@@ -9,37 +9,49 @@ This file is the single plan: the decisions, the architecture and the milestones
 decisions are made. Evidence (measurements, test reports) lives next to the code that produced
 it.
 
-**Status (2026-12-05):** in development. M1 is complete, and so are phase H (M1's code hardened
+**Status (2026-12-11):** in development. M1 is complete, and so are phase H (M1's code hardened
 and accelerated), M2 (crypto and TLS 1.3: the engine both ways, HTTPS on both backends, and
 its proof - the registry gate, RFC 8448's traces, BoGo, tlsfuzzer, interop, the fuzzing
-campaign, the benchmarks against OpenSSL, nginx and h2o) and M3 (TLS 1.2 and certificates;
-section 7). M4 (QUIC, HTTP/3, QPACK and server push) is in progress since 2026-12-05, to full
-completion and then a pause, as M3 ran (section 7, M4). The ASP.NET Core server that
+campaign, the benchmarks against OpenSSL, nginx and h2o), M3 (TLS 1.2 and certificates) and M4
+(QUIC, HTTP/3, QPACK and server push, and its proof - the registry gate, h3spec, the QUIC interop
+runner in both roles, browsers and curl over HTTP/3, the fuzzing campaign, the benchmarks against
+nginx, h2o, quiche, ngtcp2, OpenSSL and msquic; section 7). By the owner's order the work pauses
+after M4, as it did after M3. The ASP.NET Core server that
 replaces Kestrel (`HttpAsm.AspNetCore.Kestrel`, M5's server) has its P0 done (section 7, "M5's
 server, pulled forward"): built for whole bodies, measured on one core (Inlined and
 SinglethreadDecoupled's rings 2.7-3.2x cheaper than Kestrel on HTTP/1.1), the owner's pick kept.
 Working on Linux x64:
-- the server: HTTP/1.1 and HTTP/2 (h2c with prior knowledge, h2spec 146/146) on one port,
-  per-core workers on epoll (io_uring on request; epoll measured as cheap or cheaper),
-  handlers that answer at once or later from any thread;
-- the client: one blocking HTTP/1.1 connection;
+- the server: HTTP/1.1 and HTTP/2 (h2c with prior knowledge, h2spec 146/146) on one port, and
+  HTTP/3 over QUIC on the same port's UDP (h3spec: 83 of its 86 cases run, none failing),
+  per-core workers on epoll (io_uring on request; epoll measured as cheap or cheaper; AF_XDP for
+  QUIC on request, on NICs with zero-copy), handlers that answer at once or later from any
+  thread, server push on HTTP/2 and HTTP/3;
+- the client: one blocking HTTP/1.1 connection, or one HTTP/3 connection over QUIC with many
+  requests at once, sessions and 0-RTT;
 - TLS 1.3 (M2) on our own cryptography: the engine as server and client (sans-I/O: the
   caller's memory, random source and clock), HTTPS in the server on both backends and in the
   client, resumption and 0-RTT, post-handshake authentication, ECH, certificate compression,
   delegated credentials, the post-quantum hybrid groups; whether a certificate is to be trusted
-  is the caller's, or - M3 so far - the engines' with a trust store in the configuration (path
+  is the caller's, or (M3) the engines' with a trust store in the configuration (path
   building, RFC 5280's validation and, on request, its profile, RFC 9525's identity: M3 steps 6f
   and 6g; revocation by the configuration's CRLs: 7a);
-- M3 so far (section 7): TLS 1.2's PRF, 3DES and RC2 (PKCS #12's legacy files), the DER and PEM writers,
+- M3 (section 7): TLS 1.2's PRF, 3DES and RC2 (PKCS #12's legacy files), the DER and PEM writers,
   certificates' names and extensions, CRLs, PKCS #12 files, signatures under X.509's algorithms,
   trust stores, path validation and building, service identity, the engines validating,
   x509-limbo's 9,807 cases with the differential against OpenSSL's verdicts, CRL stores with
   RFC 5280 6.3's revocation in path validation (7a), and OCSP - responses read and judged in path
   validation before the CRLs, requests written (RFC 6960, 9654, 9919: 7b);
+- M4 (section 7): QUIC versions 1 and 2 (RFC 9000, 9001, 9002, 9368, 9369) as server and client -
+  streams, flow control and DATAGRAM frames, connection IDs, migration and DPLPMTUD, loss
+  recovery, congestion control (CUBIC with HyStart++ by default, NewReno, Careful Resume for a
+  server's sending), ECN, key updates, 0-RTT, greasing the QUIC bit, and RFC 9001 9.5's
+  length-oblivious open; HTTP/3 (RFC 9114) and QPACK (RFC 9204) both ways, and Alt-Svc
+  advertising HTTP/3 on HTTPS connections;
 - the codecs: HTTP/1.1 both ways, chunked bodies, HPACK, HTTP/2's request rules;
 - `specs/` with the requirement registry and the tables generated from the RFC files;
-- the C ABI and the .NET tests that trace requirements, with M1's registry gate passing (every
-  row of its documents proven or deferred with a reason); benchmarks against nginx and h2o.
+- the C ABI and the .NET tests that trace requirements, with the registry gates of M1 to M4
+  passing (every row of their documents proven or deferred with a reason); benchmarks against
+  nginx and h2o, and over HTTP/3 against quiche, ngtcp2, OpenSSL and msquic too.
 
 Nothing is released.
 
@@ -91,6 +103,8 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-10 | **A send call's 1-RTT packets get their header protection a burst at a time** (M4 step 10; the transport's approved shape, "header protection and the AEADs a burst at a time", whose masks routine step 2 built but the send path never used): `ha_quic_packet_out` seals each 1-RTT packet's AEAD (`ha_quic_seal_aead`) and lists it on `httpasm_quic_send`'s frame; the call's end - or a full list of 64 - masks them all in passes of eight samples side by side (`ha_quic_hp_apply`). Measured on its own (`sealbench.c`): a mask a packet is 4.8% of a 1,445-octet seal, the batched masks 1% (bursts of 10 and of 44 alike). `httpasm_quic_seals` gives callers the same (struct id 96, `httpasm_quic_seal_item`); the connection grew 16 octets to 8,976 for the list's place and count. |
 | 2026-12-10 | **QUIC's receive path opens length-obliviously: two passes, the tag first, then the decryption** (M4 step 10e; RFC9001-9.5-1 is a MUST, so the question was only how): `httpasm_quic_unprotect_ct` keeps the packet number's length secret, and `httpasm_quic_open_ct` moves the ciphertext to the longest number's place, checks the tag with every count the longest number's and the uncertain blocks chosen by mask, and decrypts after the verdict over the region's public length. The other shape - a length-oblivious variant of each stitched AEAD driver, decrypting while it hashes and zeroing on a mismatch as `httpasm_quic_open` does - was weighed by measurement of the parts: the drivers TLS shares stay untouched, no unauthenticated plaintext is ever written, and with each pass made fast (GHASH in YMM pairs, GCM's counter mode alone, ChaCha20's one-time key beside block 1, the move two blocks a step) the pair costs AES-128-GCM 302 ns against the step-by-step 249 at 1,200 octets and 133 against 118 at 50 (`bench.sh`, v3, one core; OpenSSL 3.5.9's open 378 and 173). ChaCha20-Poly1305's 1,466 against 1,149 (OpenSSL 1,415) was Poly1305's latency-bound pass, which the verifier cannot hide under ChaCha20's rounds: four blocks a step in AVX2 (`cp_blocks_avx2`, v3, from 12 blocks by measurement) made it 1,267 against 1,144 (OpenSSL 1,412; `bench.sh ab`, three processes, 1.148-1.158x) - the length-oblivious open now beats OpenSSL's open in both suites (step 10e's record). |
 | 2026-12-10 | **AF_XDP is built in M4 and measured in a VM of its own on worker2** (M4 step 11; the owner's pick of three shown as pages - a VM on worker2, a VM on worker1, deferring it past M4): the 2026-12-05 decision's "measured on the worker's NIC" met three facts - this PC's WSL2 kernel (5.15.153) has no AF_XDP (`CONFIG_XDP_SOCKETS` unset); worker1's four Broadcom BCM5719 ports (`tg3`) take generic XDP only, and the one cabled is its uplink; worker2's Mellanox (`mlx5`: native XDP, zero-copy) is on `nic0`, its only live port - its internet and its link home, with no console. So XDP attaches inside a Debian 13 VM on worker2 (its virtio-net NIC: native XDP), the server and the load in two namespaces over veth as the loopback flagship measures, and worker2's `nic0` is never touched; CI tests it on a veth pair (GitHub's runners: a stock kernel and sudo). |
+| 2026-12-11 | **The QUIC client keeps preferring version 1** (M4 step 12c; the owner's pick of three shown as pages - keep it, a caller setting to prefer version 2, version 2 by default): the client starts in version 1 and offers version 2, listing [1, 2] (RFC 9368 3: descending preference). The interop runner's `v2` case fails against aioquic, picoquic, haproxy and kwik, which follow the client's preference; ngtcp2's interop client, set to prefer version 2 there, passes. Recorded as this choice, nothing changed. |
+| 2026-12-11 | **The interop image keeps the library's hybrid key share, and X25519 alone is measured beside it** (M4 step 12c; the owner's pick of three - keep the hybrid default, X25519 alone in the image, measure X25519 beside it): the runner judges what HttpAsm ships, a two-datagram ClientHello (X25519MLKEM768 and X25519); a one-off image offering X25519 alone runs the handshake loss, corruption and 0-RTT cases that failed, so the hybrid hello's cost under loss is measured, not argued. Measured the same day (section 7, M4 step 12c, "The owner's two choices"): under loss and corruption X25519 alone left 11 of 500 handshakes timed out against the hybrid's 82 (5 cases of 10 passing against 4), and in 0-RTT it passed against haproxy and msquic, the hybrid against none of the three. |
 | 2026-12-10 | **AF_XDP is built whole, opt-in, for zero-copy NICs only** (M4 step 11; the owner's pick of three shown as pages after the prototype's measure - measured and not built, receive only, all for zero-copy NICs): in VM 920 AF_XDP could run in copy mode only (veth and virtio-net refuse `XDP_ZEROCOPY`), where its sends cost 5.5x the kernel UDP's CPU an octet (GSO's trains lost) and its receives 10% less (step 11's record). So the datapath refuses a NIC without zero-copy (a test-only switch lets the tests run it in copy mode), and its speed stays unmeasured - nothing claimed - until a zero-copy NIC on a spare port exists. |
 | 2026-12-07 | **Teardown is tested under glibc's checked allocator** (M4 step 6b): `tests/run-linux.sh`'s `run_heap` runs the tests tagged `Heap=checked` - answers and zombie connections left to a stop, a restart or a destroy - again on both backends with `libc_malloc_debug.so` and `MALLOC_CHECK_=3`, where a double free aborts instead of corrupting the heap quietly. It was found by `drain_queues` freeing an HTTP/2 zombie at the first of its two queued answers, which the plain allocator let pass with the suite green. |
 | 2026-12-07 | **The server listens on IPv6** (M4 step 6a; the architecture's "IPv6 for both listeners"): the options' IPv4-only `bind_address` became `address4` beside `address6` and `scope_id`, a hard break. **Which families listen**: the flags `HTTPASM_SERVER_IPV4` / `_IPV6` when either is set; else each family whose address is set; else both on their unspecified addresses, IPv6 left out only where the kernel has none - so a server told 127.0.0.1 never listens on every IPv6 interface, and one told nothing serves both. An unknown flag fails create. |
@@ -6293,8 +6307,8 @@ differences, each OpenSSL's own deviation from limbo or one of the library's doc
 Every step of CI passes on it before main moves (the project's rule: ci-tiers first). By the
 owner's order the work pauses here; M4 (QUIC, HTTP/3, QPACK) is next when they decide.
 
-**M4: QUIC + HTTP/3 + QPACK, and server push** (in progress since 2026-12-05; the owner's picks
-and the approved architecture review of that day, section 1):
+**M4: QUIC + HTTP/3 + QPACK, and server push** (complete, 2026-12-11; begun 2026-12-05 on the owner's
+picks and the approved architecture review of that day, section 1):
 1. *Documents:*
    - QUIC: RFC 9000, 9001 and 9002 (pinned since M1), RFC 8999 (the version-independent
      properties, as updated by RFC 9368), QUIC version 2 (RFC 9369) with compatible version
@@ -9410,8 +9424,69 @@ and the approved architecture review of that day, section 1):
             doubles from a second (RFC 9002 6.2.1), and in the first run's capture no datagram of lsquic's reached the
             client in 16 of its failed connections.
           - *Unexplained:* mvfst's transfer, as above.
-          Not changed, each a choice for the owner: a setting for the client to prefer version 2, and the interop image
-          offering X25519 alone (a one-datagram ClientHello).
+          Not changed, each put to the owner: a setting for the client to prefer version 2, and the interop image
+          offering X25519 alone (a one-datagram ClientHello) - the owner's choices are the next bullet but one.
+        - *Our server against the runner's 16 clients again, with the fix* (14:39-17:38 UTC; the half-ring rule is the
+          server's too, so every case again, and both measurements, a first in this role): handshake, transfer, long
+          round trip, multiplexing, blackhole, the amplification limit, transfer loss and corruption, IPv6 15 of 15;
+          ChaCha20 and key update 11 of 11; Retry and resumption 13 of 13; 0-RTT 12 of 13; HTTP/3 14 of 14; ECN 7 of 7;
+          handshake loss and corruption 13 of 14 each; v2 8 of 9; address rebinding 14 of 15, port rebinding 13 of 15;
+          connectionmigration declined (16). Goodput 9.2 to 9.4 Mbit/s against the 15 taking it; beside competing TCP
+          3.0 to 6.8 against 13. mvfst's three and quinn's v2 fail as before; the rest:
+          - *aioquic's two rebinds - a rebinding inside the handshake:* aioquic's client starts about 1 s into the
+            simulation, when the simulator's first rebinding comes. rebind-addr: the ClientHello's two datagrams came
+            from 193.167.0.100:57365 (1.028 s on the server's capture), the client's acknowledgment, Finished and
+            request 33 ms later from 193.167.0.224:59022. rebind-port: the server's answer to the ClientHello (1.0014
+            s) met the simulator's NAT after the rebinding ("unknown binding ... dropping packet"), and the client sent
+            its ClientHello again from the new port. ha_quic_path_rx drops a server's datagram from a new address while
+            the handshake is unconfirmed, so neither handshake could complete: in rebind-addr the server's probes went
+            to the old address until the amplification limit (three times the hello's 2,400 octets) stopped them, and
+            the client idled out at 30 s; in rebind-port the first connection idled out and the client's ClientHello at
+            51 s began a new one, whose 10 MiB the case's 60 s did not leave room for. msquic's server does the same
+            (`QuicConnGetPathForPacket`: "Ignore packets on any other paths until connected/confirmed"), and so does
+            ngtcp2's (`ngtcp2_conn_read_pkt` in SERVER_INITIAL and SERVER_WAIT_HANDSHAKE: "ignore packet from unknown
+            path during handshake"). Kept as designed: RFC 9000 9 builds the handshake on a stable address, and
+            following one mid-handshake would send the handshake's replies to an address nothing has validated.
+            Controls (18:25-18:33 UTC, both cases twice): our server failed all four runs again (the handshake
+            stalled: aioquic's handshake retransmitted 8 times, "took longer than 60s", "Missing files", "only a single
+            client IP address"); ngtcp2's server three of four the same way (rebind-port twice and rebind-addr once
+            "took longer than 60s" after 8 retransmissions; the other rebind-addr passed, its rebinding after the
+            handshake); msquic's server four of four, the file downloaded but "Expected exactly 1 handshake. Got: 2".
+            The first full run (01:32) had passed both against ours: whether the rebinding lands in aioquic's
+            handshake is the start's timing.
+          - *neqo's port rebinding:* "PATH_CHALLENGE without a PATH_RESPONSE", the first challenge on a new path lost as
+            in the first run (above): RFC 9000 13.3 gives every PATH_CHALLENGE sent a new payload, and the runner counts
+            only the first one on each path.
+          - *crosstraffic against xquic and msquic - the clients' own time limits:* the case downloads 25 MiB
+            (26,214,400 octets) beside an iperf TCP flow. xquic's endpoint runs its client with `-K 30`: the run ended
+            at 30 s (conn_persist 29,999,169 µs, no error) with 10,724,120 octets, 2.9 Mbit/s. msquic's runs its
+            client with `-timeout:50000`: "Request closed incomplete" at 49,944 ms with 23,499,726 octets, 3.8 Mbit/s.
+            Within those limits, 25 MiB needs 7.0 and 4.2 Mbit/s. Controls (18:15-18:24 UTC, the same clients against
+            quic-go's and ngtcp2's servers): xquic's client failed against both alike (12,165,657 and 16,821,905 octets
+            at its 30 s: 3.2 and 4.5 Mbit/s); msquic's client passed twice against quic-go's server (46.6 and 48.3 s:
+            4.5 and 4.3 Mbit/s) and failed its third run ("Request closed incomplete" at 49,946 ms), and passed five of
+            five against ngtcp2's at 5.4 Mbit/s (± 0.2). A server's share beside the TCP flow is its congestion
+            controller's (ours CUBIC with HyStart++, the default 5e measured): recorded, not chased.
+        - *The owner's two choices* (2026-12-11, each of three options shown as pages; the decision rows of section 1):
+          the client keeps preferring version 1 - a caller setting to prefer version 2 was offered and not taken -, and
+          the interop image keeps the library's hybrid key share, X25519 alone measured beside it. The measurement
+          (17:39-18:14 UTC, VM 920): `endpoint.c`'s QNS_GROUPS names the client's groups in order, from the image's
+          environment (`build.sh` passes it as a build argument: the runner gives its endpoints no environment of their
+          own); an image built with 0x001d alone (X25519, a one-datagram ClientHello) ran handshakeloss and
+          handshakecorruption against quiche, lsquic, kwik, msquic and neqo, and zerortt against haproxy, rama and
+          msquic; the default image then ran the same, and was built again for the runner. Handshakes timed out of 50,
+          loss / corruption: X25519 alone quiche 1/0, lsquic 0/1, kwik 1/0, msquic 4/4, neqo 0/0 - 11 of 500, 5 of the
+          10 cases passing; the hybrid 0/0, 17/14, 5/3, 22/21, 0/0 - 82 of 500, 4 passing (one timeout fails a case).
+          msquic's eight under X25519 have the hybrid's cause through another door: in each, the first datagram of the
+          client's to reach msquic was the second of a probe timeout's pair - after a lost one-datagram hello the
+          client's probes are the hello and a PING (ql_reclaim finds one record to send again, and a probe with nothing
+          left to carry is a PING, RFC 9002 6.2.4-5) - and msquic acknowledged the PING under the client's original
+          Destination ID, then answered the hello under its own, which RFC9000-7.2-7 makes the client discard. Not
+          changed, a candidate for the owner: a pair carrying the hello twice (6.2.4-4#2: previously sent data MAY be
+          sent) would close that door and give each round two chances under loss; the hybrid's pair already carries its
+          two halves. 0-RTT, the 1-RTT octets of the 5,000 allowed: X25519 alone 4,874 (haproxy), 3,016 (msquic), 5,675
+          (rama); the hybrid 5,904, 5,688, 5,699 - X25519 alone passes against haproxy and msquic, neither image
+          against rama.
       - **12d, browsers and curl over HTTP/3** (2026-12-11; `tests/interop/run.sh`'s peers `browsers_h3` and `curl_h3`,
         in CI's interop step): the server's HTTP/3 against the clients people run, each verifying the chain as it
         would any site's. 35 cases, every one passing at its first run once the cases themselves were right - no
@@ -9558,9 +9633,20 @@ and the approved architecture review of that day, section 1):
           does not reach - with datagrams ten times an Ethernet's, which HttpAsm's configured MTU (config.mtu, 1,500 by
           default) does not send: recorded, not chased (a caller may raise config.mtu on such a path).
 
+**M4 is complete (2026-12-11):** its proof (step 12 above) holds. The registry gate for M4's documents (12a: 1,386
+rows of 19 documents, 943 proven by the tests that name them and 443 deferred, each with its reason, none open -
+RegistryTests.AccountsForEveryM4Row); h3spec 0.1.15, required in CI (12b: 83 of its 86 cases run, none failing, 4
+pending by its own verdict, 3 skipped as other readings of the RFCs); the QUIC interop runner in both roles (12c: our
+server against its 16 clients and our client against its 17 servers, every failure's cause found - the peer's own,
+the simulator's timing, or a choice the owner made - and the one defect it showed in each role fixed); Chromium,
+Firefox and curl over HTTP/3 (12d: 35 cases); the fuzzing campaign (12e: all 13 of M4's fuzzers two hours each, no
+finding in the library); and the benchmarks against nginx, h2o, quiche, ngtcp2, OpenSSL and msquic (12f: HttpAsm
+costs less in every pair and scenario but nginx's bulk path, a tie). Every step of CI passes on it before main moves.
+By the owner's order the work pauses here; M5 (the .NET interfaces) is next when they decide.
+
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built
-  once for HTTP/2 and HTTP/3 with the stream logic they share (section 4): in progress, above.
+  once for HTTP/2 and HTTP/3 with the stream logic they share (section 4): complete, above.
 - **M5:** the .NET standard interfaces (ASP.NET Core `IServer`, an `HttpClient` handler). The
   handler is the full client: HTTP/2, redirects, credentials, retries, pipelining; M1's C ABI
   client is one blocking HTTP/1.1 connection.

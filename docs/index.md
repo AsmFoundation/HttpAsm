@@ -10,8 +10,8 @@ builds it.
 
 > [!NOTE]
 > **Not released yet.** HttpAsm is in development: nothing is published as a package, and its C ABI may
-> still change. Milestones 1 to 3 are complete; milestone 4 (QUIC and HTTP/3) is in its last steps. It
-> builds and runs on Linux x64 only.
+> still change. Milestones 1 to 4 are complete, QUIC and HTTP/3 the fourth; the next is the .NET interfaces.
+> It builds and runs on Linux x64 only.
 
 ## What it implements
 

@@ -27,7 +27,8 @@ and calls it through one C ABI.
 - **Streaming bodies:** a server reads a request's body whole before its handler runs, within `max_body`.
 - **A host's own event loop driving HttpAsm's** through one waitable descriptor: designed, not built.
 - **An `HttpClient` handler for .NET:** planned.
-- **Multipath QUIC, HTTP/3's extensions** (priorities, WebSocket, datagrams): not in this milestone.
+- **Multipath QUIC, HTTP/3's extensions** (priorities, WebSocket, datagrams): not built, and not in milestone 4,
+  which brought QUIC and HTTP/3.
 
 ## Where to go
 

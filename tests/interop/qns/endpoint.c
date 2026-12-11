@@ -39,7 +39,11 @@
  * Environment: ROLE, TESTCASE, REQUESTS (the client's), SSLKEYLOGFILE (both: the TLS secrets as SSLKEYLOGFILE lines,
  * which the runner's capture decryption needs - NEVER in production), and for runs outside the runner's containers
  * QNS_WWW, QNS_DOWNLOADS, QNS_CERTS and QNS_PORT. QNS_HOST (the client's) replaces every URL's host for the address,
- * not the name - a test on one machine's loopback.
+ * not the name - a test on one machine's loopback. QNS_GROUPS (the client's; unset in the image the runner judges)
+ * names the key shares' groups instead of the library's order: NamedGroup numbers, comma-separated, as C reads them
+ * (0x001d alone: X25519, a one-datagram ClientHello) - the measurement of 2026-12-11 that set the library's default
+ * hybrid hello (two datagrams) beside X25519 alone in the runner's loss and 0-RTT cases (build.sh's QNS_GROUPS makes
+ * such an image).
  * Exit status: 0 the role succeeded (the server: stopped by SIGTERM or SIGINT); 1 it failed; 2 a setup or usage error;
  * 127 the test case is not supported (the runner's convention).
  */
@@ -626,6 +630,23 @@ static int run_client(const char *testcase)
     if (chacha20) {
         tls.suites[0] = 0x1303;
         tls.suite_count = 1;
+    }
+    /* QNS_GROUPS (the header's): the groups in their order, a key share for each of the first (the library shares the
+       first two at most by default), else the library's order - X25519MLKEM768 and X25519, a two-datagram hello. A
+       number that is not one, or more than the configuration holds, is a setup error, not a silent default. */
+    const char *groups = getenv("QNS_GROUPS");
+    if (groups != NULL && groups[0] != '\0') {
+        const char *p = groups;
+        while (*p != '\0') {
+            char *end;
+            unsigned long group = strtoul(p, &end, 0);
+            if (end == p || group == 0 || group > 0xFFFF || tls.group_count == HTTPASM_TLS_GROUPS_MAX
+                || (*end != ',' && *end != '\0'))
+                fail_setup("QNS_GROUPS is not a list of NamedGroup numbers (e.g. 0x001d)");
+            tls.groups[tls.group_count++] = (uint16_t)group;
+            p = *end == ',' ? end + 1 : end;
+        }
+        fprintf(stderr, "%s: the key shares' groups from QNS_GROUPS: %s\n", self, groups);
     }
     char ca[4200];
     snprintf(ca, sizeof ca, "%s/ca.pem", certs);

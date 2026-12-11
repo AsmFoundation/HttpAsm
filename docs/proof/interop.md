@@ -82,33 +82,54 @@ run script refuses a host without them:
 
 ### Our server against the runner's clients
 
-Run on 2026-12-11 against the 16 clients of the pinned list, every case each. A case a client does not take
-is its "unsupported", and Chrome takes only the HTTP/3 case.
+Run on 2026-12-11 against the 16 clients of the pinned list, every case and both measurements each, on the
+library with the fix the client's run found (below). A case a client does not take is its "unsupported", and
+Chrome takes only the HTTP/3 case.
 
 | Case | Passed | Failed | The client does not take it |
 |---|---:|---:|---:|
-| handshake, transfer, long round trip, multiplexing, blackhole, amplification limit, transfer loss and corruption, IPv6, port and address rebinding | 15 each | 0 | 1 |
-| ChaCha20 | 11 | 0 | 5 |
+| handshake, transfer, long round trip, multiplexing, blackhole, amplification limit, transfer loss and corruption, IPv6 | 15 each | 0 | 1 |
+| ChaCha20, key update | 11 each | 0 | 5 |
 | Retry, resumption | 13 each | 0 | 3 |
 | 0-RTT | 12 | 1 | 3 |
 | HTTP/3 | 14 | 0 | 2 |
-| key update | 11 | 0 | 5 |
 | ECN | 7 | 0 | 9 |
 | handshake loss, handshake corruption | 13 each | 1 each | 2 |
 | version 2 | 8 | 1 | 7 |
+| address rebinding | 14 | 1 | 1 |
+| port rebinding | 13 | 2 | 1 |
 | connection migration | 0 | 0 | 16 |
+
+The goodput measurement passed against the 15 clients that take it: 9.2 to 9.4 Mbit/s over the 10 Mbit/s link.
+Beside a competing TCP flow it passed against 13 of them, at 3.0 to 6.8 Mbit/s.
 
 - **Connection migration** is declined by our server: it listens on one port, so it has no preferred
   address to offer.
-- **The four failures are the clients' own.** mvfst's client keeps one connection where the handshake loss
+- **Four failures are the clients' own.** mvfst's client keeps one connection where the handshake loss
   and corruption cases expect 50, and writes no key log under 0-RTT. It fails the same three cases against
   quic-go's server. quinn's client offers no version 2 (RFC 9368's version information), so no server can
   move it to version 2.
-- **The address and port rebinding cases depend on the simulator's losses.** When the client's address
-  changes, our server sends a PATH_CHALLENGE on the new path in its first packet there, and validates the
-  old path as RFC 9000 9.3.3 requires. While slow start fills the simulator's 25-packet queue, that first
-  challenge is sometimes dropped. The server sends it again a second later and the client answers, but
-  the runner judges the first one. The same clients pass on another run.
+- **A rebinding inside the handshake** failed both of aioquic's rebinding cases. aioquic's client starts
+  about a second into the run, just when the simulator's first rebinding comes. In the address case the
+  client's address changed after its ClientHello, so its Finished came from the new address. In the port
+  case it changed before the server's answer arrived, so the client sent its ClientHello again from the new
+  port. Until the handshake is confirmed, our server takes nothing from a new address: QUIC relies on a
+  stable address for the whole handshake (RFC 9000 9), and msquic's and ngtcp2's servers do the same. So
+  neither handshake could complete. In the port case, a ClientHello 51 seconds in, after the first connection
+  had timed out, began a new one, too late for the case's 60 seconds. Run twice more, both cases failed again
+  against our server. As controls, aioquic's client failed three of the same four runs against ngtcp2's server,
+  its handshake stalled the same way, and all four against msquic's, where the runner counted two handshakes.
+- **A lost challenge** failed neqo's port rebinding. When the client's address changes after the handshake,
+  our server sends a PATH_CHALLENGE on the new path in its first packet there, and validates the old path as
+  RFC 9000 9.3.3 requires. While slow start fills the simulator's 25-packet queue, that first challenge is
+  sometimes dropped. The server sends another a second later, with new data (RFC 9000 13.3), and the client
+  answers it, but the runner judges only the first. The same clients pass on another run.
+- **Cross traffic against xquic and msquic** outlasted the clients' own time limits. The case downloads 25
+  MiB while a TCP flow shares the link. xquic's client stops after 30 seconds, which would need 7 Mbit/s,
+  and msquic's after 50, which would need 4.2. Our server gave them 2.9 and 3.8 Mbit/s. As controls, xquic's client
+  failed the case against quic-go's and ngtcp2's servers too, at 3.2 and 4.5 Mbit/s. msquic's client passed twice
+  against quic-go's server, at 4.5 and 4.3 Mbit/s, and failed the third run there; against ngtcp2's it passed all
+  five runs, at 5.4 Mbit/s.
 
 > [!NOTE]
 > The runner found a defect in the server's first run: under a hybrid key share, a Handshake packet was
@@ -160,7 +181,8 @@ The runner's two measurements passed against every server: the goodput of a down
   within it.
 - **Version 2:** the client starts in version 1 and offers version 2 (RFC 9368), preferring version 1. aioquic,
   picoquic, haproxy and kwik follow the client's preference and stay in version 1. ngtcp2's client, set to prefer
-  version 2 in this case, passes; ours has no such setting.
+  version 2 in this case, passes. A setting for ours to do the same was offered and not taken: version 1 stays
+  preferred (see [Decisions](../architecture/decisions.md)).
 - **The amplification limit:** mvfst's server sends past it, and quic-go's and ngtcp2's clients fail the same. Against
   msquic, its Source Connection ID changes as under handshake loss.
 - **Port and address rebinding** fail against nginx, haproxy and go-x-net, as quic-go's and ngtcp2's clients do.
@@ -175,6 +197,32 @@ The runner's two measurements passed against every server: the goodput of a down
 > never acknowledge a packet of acknowledgments alone, quic-go and ngtcp2 among them. Such packets filled every record
 > the client keeps of its sent packets, and with no record free it could not send the stream credit the server waited
 > for. See [Loss recovery](../architecture/quic/loss-recovery.md), "Acknowledging".
+
+### The key share, measured
+
+The client's default key shares, X25519MLKEM768 beside X25519, make a ClientHello of two datagrams. The runner
+judges what HttpAsm ships, so the image keeps them, and an image whose client offers X25519 alone, a ClientHello of
+one datagram, was measured beside it (see [Decisions](../architecture/decisions.md)). On 2026-12-11 each image in
+turn ran the handshake loss and corruption cases against the five servers our client had failed them against, and
+the 0-RTT case against its three. Handshakes that ran out of their 10 seconds, of 50 in each case:
+
+| Server | Loss: X25519 alone | Loss: hybrid | Corruption: X25519 alone | Corruption: hybrid |
+|---|---:|---:|---:|---:|
+| quiche | 1 | 0 | 0 | 0 |
+| lsquic | 0 | 17 | 1 | 14 |
+| kwik | 1 | 5 | 0 | 3 |
+| msquic | 4 | 22 | 4 | 21 |
+| neqo | 0 | 0 | 0 | 0 |
+
+- **Under loss,** X25519 alone left 11 of the 500 handshakes timed out, and the hybrid 82. A case passes only when
+  all 50 succeed, so the cases passed went from 4 of the 10 to 5.
+- **msquic's eight under X25519 alone** have the hybrid's cause: msquic acknowledged an Initial under the
+  connection ID the client first chose, then answered under its own. Each time, the first datagram of the client's
+  to reach msquic was a probe's PING. After a lost one-datagram hello, the client's probe is two datagrams, the
+  hello again and a PING, and the PING arrived alone.
+- **0-RTT:** of the 5,000 octets the runner allows in 1-RTT, the client sent 4,874 against haproxy, 3,016 against
+  msquic and 5,675 against rama with X25519 alone, and 5,904, 5,688 and 5,699 with the hybrid. So X25519 alone
+  passed against haproxy and msquic, and neither image passed against rama.
 
 ## Browsers and curl over HTTP/3
 

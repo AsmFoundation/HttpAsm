@@ -19,4 +19,8 @@ RUN cd /build && gcc -O2 -std=c11 -Wall -Wextra -Werror -I /build endpoint.c -L 
 FROM ${BASE}
 COPY --from=builder /build/httpasm-qns /build/libhttpasm.so /httpasm/
 COPY --chmod=755 run_endpoint.sh /httpasm/run_endpoint.sh
+# QNS_GROUPS (endpoint.c's header): empty in the image the runner judges - the library's key shares; build.sh sets it
+# for a measurement's image only (the runner passes its endpoints no environment of their own, so the image carries it).
+ARG QNS_GROUPS=
+ENV QNS_GROUPS=${QNS_GROUPS}
 ENTRYPOINT [ "/httpasm/run_endpoint.sh" ]
