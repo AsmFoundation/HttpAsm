@@ -116,6 +116,43 @@ is its "unsupported", and Chrome takes only the HTTP/3 case.
 > neqo's and rama's resumption cases failed on it, and so did three clients' multiplexing cases. See
 > [The handshake](../architecture/quic/handshake.md), "Flights in datagrams".
 
+## Browsers and curl over HTTP/3
+
+`tests/interop/run.sh` also runs the server's HTTP/3 against the clients people use. Each verifies the
+server's certificate chain as it would any site's:
+
+| Client | Its QUIC and HTTP/3 | How it reaches HTTP/3 |
+|---|---|---|
+| Chromium, through Playwright | Its own network stack's (Google's QUICHE), on BoringSSL | QUIC from its first request to the server's origin |
+| Firefox, through Playwright | neqo, on NSS | The first page loads over HTTP/2, and its `Alt-Svc` header leads to HTTP/3 |
+| curl 8.23.0 | ngtcp2 1.26.0 and nghttp3 1.19.0, on OpenSSL 3.5.9 | HTTP/3 alone, and from an HTTP/1.1 answer's `Alt-Svc` |
+
+- **The browsers** each load the page, download a megabyte, POST 300 KB and get it back, and make 200
+  requests at once, past the 128 streams the server allows at a time. Each exchange is checked from both
+  ends: the server's page says the request came over HTTP/3, and the browser's own timing says `h3`.
+- **curl** downloads 16 MiB, POSTs 5 MB, and makes 200 requests on one connection, past the server's
+  first credit of 128 streams. It resumes a saved session and sends its request in 0-RTT. Offered a ticket
+  that was already spent, the server refuses it, since its tickets are single-use: the handshake is full
+  and the request is answered all the same.
+- **curl's TLS choices:** every suite, and 13 groups. Among them are the three post-quantum hybrids and
+  FFDHE up to 8,192 bits, whose key shares make ClientHellos of two packets. The server's ECDSA, RSA and
+  Ed25519 chains each sign with their own scheme.
+
+**Why the browsers trust the test CA:** neither browser's QUIC skips a certificate check that a test asks
+it to skip. Chromium closes the handshake itself and Firefox drops the session. So each browser gets an
+NSS database that trusts the test CA, and checks the chain in full. Three more of their rules shape the
+cases:
+
+- Chromium sent its QUIC for `localhost` to `::1` alone, where the test server does not listen, so its
+  cases name `127.0.0.1`.
+- Chromium takes HTTP/3 from an `Alt-Svc` header only for a chain under a root it ships, so its cases
+  force QUIC for the server's origin.
+- Firefox turns HTTP/3 off once any root has been added to its store, as the test CA is, unless a
+  preference allows it.
+
+**curl's build:** neither Ubuntu 24.04's curl nor CI's speaks HTTP/3, so `tests/interop/curl/build.sh`
+builds one from pinned releases.
+
 ## Not yet run
 
-Chromium's and Firefox's HTTP/3, and curl over HTTP/3, are part of milestone 4's last step.
+Our client against the runner's servers is part of milestone 4's last step.

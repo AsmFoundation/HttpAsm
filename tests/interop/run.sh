@@ -114,9 +114,23 @@
 # -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_CONTENT_LENGTH) to the caller: a HEAD's answer has no content, as nghttp2 holds
 # it). TLS 1.3 alone, as quictls.
 #
+# And (M4 step 12d) the server's HTTP/3 against the clients people run. The peer "browsers_h3": Chromium (its network
+# stack's own QUIC and HTTP/3, Google's QUICHE, on BoringSSL) and Firefox (neqo on NSS) through Playwright
+# (tests/interop/browser_h3.py) against httpasm-serve --h3 on, each trusting the test CA through an NSS database made for
+# the run (nss_trusting: certutil, Debian's libnss3-tools) - neither engine's QUIC takes Playwright's ignoring of
+# certificate errors, so the chain is verified as a browser verifies any: Chromium on QUIC from its first request
+# (--origin-to-force-quic-on), Firefox learning HTTP/3 from the first load's Alt-Svc; then the page, a download, an
+# upload echoed and 200 requests at once, each seen over HTTP/3 from both ends. The peer "curl_h3": curl 8.23.0 on
+# ngtcp2 1.26.0 (QUIC, its crypto on OpenSSL 3.5.9's QUIC interface) and nghttp3 1.19.0, built here by
+# tests/interop/curl/build.sh from tests/tools.sh's pins - the HTTP/3 curl most people run; neither the system's curl nor
+# CI's speaks HTTP/3 - verifying the chain (--cacert): the page, 16 MiB, 5 MB echoed, 200 requests on one connection 50
+# at a time, HTTP/3 learned from an HTTP/1.1 answer's Alt-Svc, resumption, 0-RTT and a spent ticket's refusal, every
+# suite, every group OpenSSL 3.5.9 and the server share (the hybrids and the largest FFDHE ones among them, ClientHellos
+# of two Initial packets) and each key kind's scheme. TLS 1.3 alone, as quictls.
+#
 # Usage: tests/interop/run.sh [Release|Debug] [PEER...]   (PEER: curl openssl gnutls bssl rustls
-#   browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic aioquic_server ossl_server, default all; and
-#   schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
+#   browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic aioquic_server ossl_server browsers_h3 curl_h3,
+#   default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
 #   10c) names the versions whose cases run: "1.3 1.2" (default), "1.3" (each peer's peer_*
 #   function) or "1.2" (its tls12_*). HTTPASM_DOTNET_EXE: the schannel cases' dotnet.exe (default
 #   /mnt/c/Program Files/dotnet/dotnet.exe). Output: ~/.cache/httpasm/interop/ (the programs, the
@@ -139,7 +153,7 @@ if [ "${1:-}" = "Release" ] || [ "${1:-}" = "Debug" ]; then
 fi
 peers=("$@")
 [ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic
-                                   aioquic_server ossl_server)
+                                   aioquic_server ossl_server browsers_h3 curl_h3)
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cache="${HTTPASM_CACHE:-$HOME/.cache/httpasm}"
 work="$cache/interop"
@@ -2159,10 +2173,222 @@ peer_ossl_server() {
 # tls12_ossl_server: (M4 step 9d) nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
 tls12_ossl_server() { :; }
 
+# ===== (M4 step 12d) the server's HTTP/3 against the clients people run: the browsers' engines and curl
+
+# case_lines LOG STATUS WHAT: the verdicts a program printed into LOG - each "case NAME ok" or "case NAME fail WHY"
+# line a case's result - and, when it printed none or ended by more than a failing case (STATUS above 1: its own error,
+# a timeout's 124, a kill's 137), a failure of WHAT saying how it ended: a program that dies before its cases must not
+# pass by printing nothing. (browser_h3.py's lines; the QUIC programs above read theirs in place, among lines of their
+# own kinds.)
+case_lines() {
+  local log="$1" status="$2" what="$3" line rest seen=0
+  while IFS= read -r line; do
+    case "$line" in "case "*) ;; *) continue ;; esac
+    seen=$((seen + 1))
+    rest="${line#case }"
+    if [ "${rest% ok}" != "$rest" ]; then
+      result "${rest% ok}" 0
+    else
+      result "${rest%% fail *}" 1 "${rest#* fail }"
+    fi
+  done < "$log"
+  if [ "$seen" -eq 0 ] || [ "$status" -gt 1 ]; then
+    result "$what: the program ran its cases" 1 "exit $status: $(tail -c 300 "$log" | tr '\n' ' ')"
+  fi
+}
+
+# nss_trusting DIR: a fresh NSS database in DIR - cert9.db and key4.db, the sql format both browsers read - trusting
+# the test CA to identify servers (trust "C,,": a CA for TLS servers, for neither mail nor code), its password empty.
+# Fails as certutil does (Debian's libnss3-tools: CI installs it).
+nss_trusting() {
+  rm -rf "${1:?}" && mkdir -p "$1" \
+    && certutil -N -d "sql:$1" --empty-password \
+    && certutil -A -d "sql:$1" -n "HttpAsm interop CA" -t "C,," -i "$pki/ca.crt"
+}
+
+# peer_browsers_h3: httpasm-serve with HTTP/3 (the ECDSA chain, as the browsers' TCP cases) and
+# tests/interop/browser_h3.py per engine, each given a fresh NSS database trusting the test CA - Chromium's under the
+# HOME it runs with (.pki/nssdb), Firefox's its profile - its "case" lines the verdicts. Neither engine's QUIC takes
+# Playwright's ignoring of certificate errors, so without the database neither would speak HTTP/3 to the server at
+# all (browser_h3.py's header). Skipped when Playwright cannot be installed or certutil is missing.
+peer_browsers_h3() {
+  playwright_ready "browsers over HTTP/3" || return
+  command -v certutil >/dev/null || { skip "browsers over HTTP/3" "certutil is not installed (libnss3-tools)"; return; }
+  local venv="$cache/playwright-venv" browser dir log status
+  start_serve --cert "$pki/ecdsa.crt" --key "$pki/ecdsa.key" --h3 on
+  [ -n "$serve_port" ] || { result "browsers over HTTP/3: httpasm-serve started with HTTP/3" 1; return; }
+  for browser in chromium firefox; do
+    dir="$work/nss-$browser"
+    log="$(logname "nss-$browser")"
+    # (Chromium's HOME is all fresh too: nothing an earlier run's Chromium left there - its own NSS state included -
+    # carries into this one; Firefox's profile is the database's own folder, made fresh by nss_trusting)
+    if [ "$browser" = chromium ]; then
+      rm -rf "${dir:?}"
+      nss_trusting "$dir/.pki/nssdb" > "$log" 2>&1
+    else
+      nss_trusting "$dir" > "$log" 2>&1
+    fi || {
+      result "browsers: $browser over HTTP/3 - an NSS database trusting the test CA" 1 "$(head -c 300 "$log" | tr '\n' ' ')"
+      continue
+    }
+    log="$(logname "browser-h3-$browser")"
+    timeout 240 "$venv/bin/python" "$here/tests/interop/browser_h3.py" "$browser" "$serve_port" "$dir" > "$log" 2>&1
+    status=$?
+    case_lines "$log" "$status" "browsers: $browser over HTTP/3"
+  done
+  stop_serve
+}
+
+# tls12_browsers_h3: nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
+tls12_browsers_h3() { :; }
+
+# curl_h3: the path of tests/interop/curl/build.sh's curl, set by peer_curl_h3.
+curl_h3=""
+
+# curl3 ARGS...: the built curl over HTTP/3 alone (--http3-only: no fallback to TCP can pass a case), IPv4 alone (-4:
+# for "localhost" curl tries ::1 first, where httpasm-serve does not listen, so every run would begin with a QUIC
+# attempt the kernel refuses - a step no case is about, kept out of the sessions and 0-RTT cases' runs), quiet but for
+# errors, the chain verified against the test CA (--cacert: never -k).
+curl3() { "$curl_h3" -4 -sS --http3-only --cacert "$pki/ca.crt" "$@"; }
+
+# curl3_page NAME TEXT CURL-ARGS...: one request of curl3's whose page must hold TEXT (a grep pattern), the page and
+# curl's errors in NAME's log - the last page removed first, as curl_page does, so an earlier case's page cannot pass
+# this one.
+curl3_page() {
+  local name="$1" text="$2" out="$work/curl3.out" log
+  shift 2
+  log="$(logname "$name")"
+  rm -f "$out"
+  curl3 "$@" -o "$out" 2> "$log"
+  [ -f "$out" ] && cat "$out" >> "$log"
+  page_has "$name" "$text" "$log"
+}
+
+# peer_curl_h3: curl over HTTP/3 against httpasm-serve --h3 on (its ECDSA chain, then RSA's and Ed25519's) - the curl
+# built first by tests/interop/curl/build.sh into the cache (once: its stamp keeps the build while the pins and OpenSSL's
+# build are unchanged; minutes when it is not). Skipped when OpenSSL 3.5.9 is not built or an archive is missing (the
+# build's exit 2); a build that fails otherwise is a failure.
+peer_curl_h3() {
+  local log status url i args=() bad connects versions page
+  log="$(logname curl_h3-build)"
+  curl_h3="$(bash "$here/tests/interop/curl/build.sh" "$cache/curl-8.23.0" "$cache/openssl-3.5.9" 2> "$log")"
+  status=$?
+  if [ "$status" -eq 2 ]; then
+    skip "curl over HTTP/3" "$(head -c 200 "$log" | tr '\n' ' ')"
+    return
+  elif [ "$status" -ne 0 ] || [ ! -x "$curl_h3" ]; then
+    result "curl over HTTP/3: curl 8.23.0 builds (tests/interop/curl/build.sh)" 1 "$(tail -c 300 "$log" | tr '\n' ' ')"
+    return
+  fi
+  # (--early-data: tickets allowing 0-RTT, on the single-use store; --tickets 1: one ticket a full handshake, so the
+  # replay case below offers the very ticket the 0-RTT case spent - the saved file holds no other)
+  start_serve --cert "$pki/ecdsa.crt" --key "$pki/ecdsa.key" --h3 on --early-data 16384 --tickets 1
+  [ -n "$serve_port" ] || { result "curl over HTTP/3: httpasm-serve started with HTTP/3" 1; return; }
+  url="https://localhost:$serve_port"
+  curl3_page "curl: HTTP/3 - the page, the chain verified" "HTTP/3 over TLS 1.3" "$url/"
+
+  # 16 MiB on one stream, every octet ('x', /bytes/'s pattern) compared
+  head -c 16777216 /dev/zero | tr '\0' x > "$work/x16m"
+  rm -f "$work/curl3.big"
+  curl3 "$url/bytes/16777216" -o "$work/curl3.big" 2> "$(logname "curl: HTTP/3 - 16 MiB")"
+  cmp -s "$work/x16m" "$work/curl3.big"
+  result "curl: HTTP/3 - 16 MiB downloaded, every octet" $? "got $(stat -c %s "$work/curl3.big" 2>/dev/null || echo no) octets"
+
+  # 5 MB of random octets POSTed and echoed back whole
+  head -c 5000000 /dev/urandom > "$work/body5m.bin"
+  rm -f "$work/echo5m.bin"
+  curl3 --data-binary @"$work/body5m.bin" "$url/echo" -o "$work/echo5m.bin" 2> "$(logname "curl: HTTP/3 - 5 MB POST")"
+  cmp -s "$work/body5m.bin" "$work/echo5m.bin"
+  result "curl: HTTP/3 - a 5 MB POST echoed whole" $? "got $(stat -c %s "$work/echo5m.bin" 2>/dev/null || echo no) octets"
+
+  # 200 requests on one connection, 50 at a time: past the 128 bidirectional streams httpasm-serve's transport
+  # parameters allow - a stream limit counts every stream ever opened (RFC 9000 4.6), so streams 129 to 200 open only
+  # on the MAX_STREAMS the server sends as earlier ones end, and a server that sent it late or never would show as a
+  # second connection or a stall; each answer its own size, all of them 'x', the transfers reporting one connection
+  # between them (num_connects: 1 for the transfer that opened it, 0 for each that reused it) and HTTP/3 each. (All
+  # 200 at once is no test of it: curl opens a second connection for what a full one cannot take - 2026-12-11.)
+  rm -rf "$work/par3"
+  mkdir -p "$work/par3"
+  args=()
+  for i in $(seq 1 200); do args+=("$url/bytes/$((100 * i + i))" -o "$work/par3/$i"); done
+  curl3 --parallel --parallel-max 50 "${args[@]}" -w '%{num_connects} %{http_version}\n' > "$work/par3.w" \
+    2> "$(logname "curl: HTTP/3 - 200 requests")"
+  bad=0
+  for i in $(seq 1 200); do [ "$(stat -c %s "$work/par3/$i" 2>/dev/null)" = "$((100 * i + i))" ] || bad=$((bad + 1)); done
+  [ "$(cat "$work"/par3/* 2>/dev/null | tr -d x | wc -c)" -eq 0 ] || bad=$((bad + 1))
+  connects="$(awk '{s += $1} END {print s + 0}' "$work/par3.w")"
+  versions="$(awk '{print $2}' "$work/par3.w" | sort -u | tr '\n' ' ')"
+  [ "$bad" -eq 0 ] && [ "$connects" -eq 1 ] && [ "$versions" = "3 " ] && [ "$(wc -l < "$work/par3.w")" -eq 200 ]
+  result "curl: HTTP/3 - 200 requests on one connection, 50 at a time, past the first 128 streams' credit" $? \
+    "$bad answers wrong, $connects connections, versions $versions"
+
+  # HTTP/3 as curl learns it: a request over HTTP/1.1 (this curl has no HTTP/2) records the answer's Alt-Svc in the
+  # alt-svc cache, and the next request with the same cache - no version asked for - goes over HTTP/3
+  rm -f "$work/altsvc3" "$work/curl3.alt1" "$work/curl3.out"
+  log="$(logname "curl: HTTP/3 - learned from an HTTP/1.1 answer's Alt-Svc")"
+  "$curl_h3" -4 -sS --http1.1 --alt-svc "$work/altsvc3" --cacert "$pki/ca.crt" "$url/" -o "$work/curl3.alt1" 2> "$log"
+  "$curl_h3" -4 -sS --alt-svc "$work/altsvc3" --cacert "$pki/ca.crt" "$url/" -o "$work/curl3.out" 2>> "$log"
+  cat "$work/curl3.alt1" "$work/curl3.out" >> "$log" 2>/dev/null
+  grep -q "HTTP/1.1 over TLS 1.3" "$work/curl3.alt1" 2>/dev/null && grep -q "HTTP/3 over TLS 1.3" "$work/curl3.out" 2>/dev/null
+  result "curl: HTTP/3 - learned from an HTTP/1.1 answer's Alt-Svc (that request over HTTP/1.1)" $? \
+    "$(tr '\n' ' ' < "$log" | head -c 300)"
+
+  # resumption: a session saved by one run (--ssl-sessions: this build's --enable-ssls-export) resumed by the next
+  rm -f "$work/sessions3"
+  curl3 --ssl-sessions "$work/sessions3" "$url/" -o /dev/null 2> "$(logname "curl: HTTP/3 - a session saved")"
+  curl3_page "curl: HTTP/3 - the next run resumed the session" ", resumed\.<" --ssl-sessions "$work/sessions3" "$url/"
+
+  # 0-RTT: curl keys the sessions it saves by its options, --tls-earlydata among them, so a session saved without it is
+  # never offered with it (2026-12-11) - both runs ask for early data, and the first makes the full handshake. The
+  # file is copied before the second run spends its one ticket.
+  rm -f "$work/sessions3e"
+  curl3 --tls-earlydata --ssl-sessions "$work/sessions3e" "$url/" -o /dev/null \
+    2> "$(logname "curl: HTTP/3 - a session saved for 0-RTT")"
+  cp "$work/sessions3e" "$work/sessions3e.spent" 2>/dev/null
+  curl3_page "curl: HTTP/3 - the next run resumed, its request in 0-RTT" ", resumed, this request in 0-RTT\.<" \
+    --tls-earlydata --ssl-sessions "$work/sessions3e" "$url/"
+  # a replay: the ticket the 0-RTT case spent, offered again (curl says it reuses the session) - the single-use store
+  # holds it no more (RFC 9846 8.1), so the handshake is full, neither resumed nor 0-RTT, and the request curl sent in
+  # 0-RTT is answered all the same (RFC 9001 4.6.2: a client sends again what rejected 0-RTT carried)
+  log="$(logname "curl: HTTP/3 - the spent ticket offered again")"
+  rm -f "$work/curl3.out"
+  curl3 -v --tls-earlydata --ssl-sessions "$work/sessions3e.spent" "$url/" -o "$work/curl3.out" 2> "$log"
+  page="$(cat "$work/curl3.out" 2>/dev/null)"
+  printf '%s\n' "$page" >> "$log"
+  grep -q "reusing session" "$log" && grep -q "HTTP/3 over TLS 1.3: .*scheme 0x0403\.<" "$work/curl3.out" 2>/dev/null
+  result "curl: HTTP/3 - a spent ticket offered again: no resumption, no 0-RTT, the request answered" $? \
+    "$(printf '%s' "$page" | head -c 300)"
+
+  # every suite (QUIC's packet protection and header protection under each), every group OpenSSL 3.5.9 and the
+  # server share - the hybrids' and the largest FFDHE shares make ClientHellos of two Initial packets
+  local suite group kind
+  for suite in TLS_AES_128_GCM_SHA256:0x1301 TLS_AES_256_GCM_SHA384:0x1302 TLS_CHACHA20_POLY1305_SHA256:0x1303; do
+    curl3_page "curl: HTTP/3 - suite ${suite%%:*}" "suite ${suite#*:}," --tls13-ciphers "${suite%%:*}" "$url/"
+  done
+  for group in X25519:0x001d X448:0x001e P-256:0x0017 P-384:0x0018 P-521:0x0019 ffdhe2048:0x0100 ffdhe3072:0x0101 \
+               ffdhe4096:0x0102 ffdhe6144:0x0103 ffdhe8192:0x0104 X25519MLKEM768:0x11ec SecP256r1MLKEM768:0x11eb \
+               SecP384r1MLKEM1024:0x11ed; do
+    curl3_page "curl: HTTP/3 - group ${group%%:*}" "group ${group#*:}," --curves "${group%%:*}" "$url/"
+  done
+  stop_serve
+
+  # the other key kinds' chains, each verified, each signing with its scheme (rsa_pss_rsae_sha256, ed25519)
+  for kind in rsa:0x0804 ed25519:0x0807; do
+    start_serve --cert "$pki/${kind%%:*}.crt" --key "$pki/${kind%%:*}.key" --h3 on
+    [ -n "$serve_port" ] || { result "curl: HTTP/3 - httpasm-serve started with HTTP/3 (${kind%%:*})" 1; continue; }
+    curl3_page "curl: HTTP/3 - the ${kind%%:*} chain verified (scheme ${kind#*:})" "scheme ${kind#*:}\." \
+      "https://localhost:$serve_port/"
+    stop_serve
+  done
+}
+
+# tls12_curl_h3: nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
+tls12_curl_h3() { :; }
+
 for p in "${peers[@]}"; do
   case "$p" in
     curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|hqossl|h3ossl|nghttp|aioquic|aioquic_server) ;;
-    ossl_server|schannel) ;;
+    ossl_server|schannel|browsers_h3|curl_h3) ;;
     *) echo "run.sh: unknown peer $p" >&2; exit 2 ;;
   esac
   # (10c) each peer's TLS 1.3 cases, then its TLS 1.2 cases, as HTTPASM_INTEROP_TLS names them -

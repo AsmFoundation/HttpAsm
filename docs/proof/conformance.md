@@ -127,6 +127,7 @@ quinn) wrote from the same header lists - Facebook's and NetBSD's page loads - a
 `QpackInteropTests` decodes each file and must give back every header list exactly, in order, with
 nothing left blocked and no octet of the encoder stream left untaken.
 
-## Not yet run
+## The QUIC interop runner
 
-The QUIC interop runner is part of milestone 4's last step.
+The QUIC community's shared matrix runs HttpAsm against other implementations, judging each case by the
+capture, rather than running a suite against HttpAsm, so its results are on [Interop](interop.md).

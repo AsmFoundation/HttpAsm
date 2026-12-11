@@ -82,7 +82,9 @@
  *                      on the port's UDP side too, under the same key and chain (a configuration of its own:
  *                      QUIC's TLS offers "h3" alone); the HTTPS answers of HTTP/1.1 and HTTP/2 then advertise it
  *                      (Alt-Svc: h3=":PORT"; ma=86400, httpasm.h) - how curl's alt-svc cache and the browsers
- *                      learn of it - and the page names HTTP/3 when it came over it
+ *                      learn of it - and the page names HTTP/3 when it came over it; (M4 step 12d) --tickets and
+ *                      --early-data hold for QUIC too (its tickets allowing 0-RTT when --early-data is not 0:
+ *                      QUIC's allowance is 0xFFFFFFFF whatever its value, RFC 9001 4.6.1)
  *   --alt-svc off      (M4 step 7d, with --h3 on) no advertisement (HTTPASM_SERVER_NO_ALT_SVC): what it costs is
  *                      measured against the same build with it
  *   --xdp IFNAME       (M4 step 11c, with --h3 on; root) HTTP/3's datagrams on IFNAME's own rings through AF_XDP
@@ -882,6 +884,24 @@ int main(int argc, char **argv)
         quic_tls.flags = HTTPASM_TLS_QUIC;
         quic_tls.alpn = h3_alpn;
         quic_tls.alpn_length = sizeof h3_alpn;
+        /* (M4 step 12d) Resumption and 0-RTT over QUIC as over TCP: --tickets tickets after each handshake, sealed
+         * under the TCP side's keys - or, with --early-data, kept on the same single-use store (RFC 9846 8.1, the
+         * defense against replays the engine then relies on), each allowing 0-RTT. QUIC's allowance is 0xFFFFFFFF
+         * whatever --early-data says: RFC 9001 4.6.1 requires that value of a QUIC server, its 0-RTT being bounded by
+         * the transport's flow control instead. Sharing the keys and the store with TCP is safe: a ticket issued over
+         * QUIC says so (HTTPASM_TLS_TICKET_QUIC), and neither transport takes 0-RTT with the other's - only
+         * resumption crosses (httpasm.h). Before this QUIC's side sent no ticket, so no browser or curl could show the
+         * page's "resumed" or "this request in 0-RTT" over HTTP/3. */
+        if (opt.tickets > 0) {
+            quic_tls.tickets = (uint8_t)opt.tickets;
+            if (opt.early_data > 0) {
+                quic_tls.ticket_store = store_put;
+                quic_tls.ticket_take = store_take;
+                quic_tls.max_early_data = 0xFFFFFFFF;
+            } else {
+                quic_tls.ticket_keys = &keys;
+            }
+        }
         size_t chain_length;
         uint8_t *chain_text = read_file(opt.cert, &chain_length);
         size_t capacity = 0, count = 0;

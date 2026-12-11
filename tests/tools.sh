@@ -116,6 +116,20 @@ fetch nghttp2-1.71.0.tar.xz \
 fetch nghttp3-1.19.0.tar.xz \
   https://github.com/ngtcp2/nghttp3/releases/download/v1.19.0/nghttp3-1.19.0.tar.xz \
   228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155
+#   ngtcp2 1.26.0 (2026-11-02), the release tarball (the hash its checksums.txt asset publishes), and
+#   curl 8.23.0 (2026-10-14; its release tarball, whose detached signature verified on 2026-12-11
+#   against Daniel Stenberg's release key 27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2 - curl
+#   publishes no checksum file - and the hash taken then): curl over HTTP/3 (M4 step 12d), built by
+#   tests/interop/curl/build.sh with nghttp3 above and ngtcp2's crypto on OpenSSL 3.5.9's QUIC
+#   interface - the HTTP/3 curl most people run (ngtcp2 is curl's HTTP/3 backend that is not
+#   experimental); neither the WSL image's curl nor CI's speaks HTTP/3. (curl 8.24.0, 2026-12-09, was
+#   two days old when this was pinned: too new to trust.)
+fetch ngtcp2-1.26.0.tar.xz \
+  https://github.com/ngtcp2/ngtcp2/releases/download/v1.26.0/ngtcp2-1.26.0.tar.xz \
+  7804aa0fa1c39942ba322a90805824c37231f7675b08d0c3cc4332858a7b085e
+fetch curl-8.23.0.tar.xz \
+  https://github.com/curl/curl/releases/download/curl-8_23_0/curl-8.23.0.tar.xz \
+  8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
 #   QPACK's interop corpus (github.com/qpackers/qifs, MIT) at commit da52cd9 (2021-01-27, its last): the QIFs and
 #   the files six encoders wrote from them, which QpackInteropTests decodes (M4 step 7a). Its 1,140 files are too many
 #   to fetch one by one, so the commit's archive is pinned instead: GitHub builds it on demand and does not promise its

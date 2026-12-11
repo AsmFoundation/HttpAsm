@@ -9328,15 +9328,61 @@ and the approved architecture review of that day, section 1):
           randomness (seeded, the failing seeds still move run to run), not the room's alignment, not the tier. The
           markers write only their own octets (ids 0 to count - 1 in a region of count) and change no flag, and the
           instrumented length write reads as the source's. Not found yet; the Fuzz configuration carries the same
-          markers, so quic_conn's unreproduced finding above is likely this. The test keeps its 24 seeds meanwhile: seeds
-          25-200 reach the two of ha_quic_flow_out's edges the four-octet packet numbers took from the first 24, but at
-          the rate measured (about one seed run in 700) the coverage job's six runs of 200 would likely meet it.
+          markers, so quic_conn's unreproduced finding above is likely this. Every failure came while WSL held a process
+          in uninterruptible sleep (the second fuzz run, stuck in its log's 9p write, ~03:50-06:00 UTC); once it was
+          killed, the instrumented library failed none of 32 runs of seeds 201-3000 (89,600 seed runs: 26 quiet, 6
+          beside 16 busy loops), so it may be that environment's rather than the instrumentation's - not settled. A
+          bisection by source (the instrumenter limited to a pattern) found nothing to bisect: with every source
+          instrumented it no longer failed. The test keeps its 24 seeds meanwhile: seeds 25-200 reach the two of
+          ha_quic_flow_out's edges the four-octet packet numbers took from the first 24, but at the rate measured (about
+          one seed run in 700) the coverage job's six runs of 200 would likely meet it.
         - *Not built:* the client does not follow a server's preferred address (the `connectionmigration` case's
           client side, which the runner gives "transfer" and expects to migrate on its own): its socket is connected to
           the server's address, so the kernel drops what comes from any other - following it needs an unconnected
           socket (which loses the connect's ICMP "nothing listens" answer) or a second socket on the same local port,
           and either would change every client's behaviour; and our server listens on one port, so it cannot offer a
           preferred address of its own (that case's server side answers "unsupported").
+      - **12d, browsers and curl over HTTP/3** (2026-12-11; `tests/interop/run.sh`'s peers `browsers_h3` and `curl_h3`,
+        in CI's interop step): the server's HTTP/3 against the clients people run, each verifying the chain as it
+        would any site's. 35 cases, every one passing at its first run once the cases themselves were right - no
+        departure of ours found.
+        - *Chromium and Firefox* (`tests/interop/browser_h3.py`; Playwright 1.56.0's Chromium 141 and Firefox 142): the
+          page, 1,000,000 octets, a 300,000-octet POST echoed and 200 requests at once (past the 128 streams
+          httpasm-serve allows at a time), each over HTTP/3 by the server's page and by the browser's own
+          nextHopProtocol ("h3"); both chose X25519MLKEM768. What reaching it took:
+          - Neither engine's QUIC takes Playwright's ignore_https_errors: Chromium closed its handshake itself with
+            "certificate unknown" (ERR_CERT_AUTHORITY_INVALID in its net log), Firefox its session with
+            SEC_ERROR_UNKNOWN_ISSUER - while both took the same chain over TCP. Each now trusts the test CA through an
+            NSS database made for the run (`nss_trusting`: certutil, libnss3-tools in CI) - Chromium's under the HOME
+            it runs with, Firefox's its profile - so the chain is verified in full.
+          - Chromium sent its QUIC for "localhost" to ::1 alone (its net log: UDP_CONNECT [::1]:PORT, the write refused,
+            ERR_QUIC_HANDSHAKE_FAILED), where httpasm-serve does not listen, so its URL names 127.0.0.1; and it takes
+            HTTP/3 from an Alt-Svc only for a chain under a root it ships (is_issued_by_known_root), so QUIC is forced
+            for the origin (--origin-to-force-quic-on, which lifts that check for it too).
+          - Firefox learns HTTP/3 from the first load's Alt-Svc (that load over HTTP/2, the next over HTTP/3), but only
+            with network.http.http3.disable_when_third_party_roots_found off: on, its default, a root the user added -
+            the test CA - turns its HTTP/3 off altogether (four loads stayed on HTTP/2). Its
+            alt-svc-mapping-for-testing preference was not taken.
+        - *curl 8.23.0* (`tests/interop/curl/build.sh`: ngtcp2 1.26.0's QUIC, its crypto on OpenSSL 3.5.9's QUIC
+          interface, and nghttp3 1.19.0, every library static - curl's HTTP/3 that is not experimental; neither
+          Ubuntu 24.04's curl nor CI's speaks HTTP/3. `tests/tools.sh` pins ngtcp2's tarball by its checksums.txt and
+          curl's by the hash taken once its signature verified against Daniel Stenberg's release key; 8.24.0 was two
+          days old): 26 cases - the page, 16 MiB, 5 MB echoed, 200 requests on one connection 50 at a time (a stream
+          limit counts every stream ever opened, so MAX_STREAMS is what lets 129 to 200 open; all 200 at once is no
+          test of it - curl opens a second connection for what a full one cannot take), HTTP/3 learned from an
+          HTTP/1.1 answer's Alt-Svc, a saved session resumed, 0-RTT, a spent ticket offered again (the single-use
+          store refuses it: a full handshake, the request answered all the same), every suite, 13 groups (the three
+          hybrids and FFDHE up to 8,192 bits, whose shares make ClientHellos of two Initial packets) and the RSA and
+          Ed25519 chains' schemes. curl keys the sessions it saves by its options, --tls-earlydata among them, so a
+          session saved without it is never offered with it: the 0-RTT case's two runs both ask for early data.
+        - *httpasm-serve's QUIC side gives tickets* (`tests/interop/serve.c`): --tickets and --early-data held for
+          TCP alone, so no client could resume over HTTP/3 against it. QUIC's TLS configuration now takes the same
+          ticket keys, or with --early-data the same single-use store, its 0-RTT allowance 0xFFFFFFFF (RFC 9001
+          4.6.1) - safe to share: a ticket says it came over QUIC (HTTPASM_TLS_TICKET_QUIC), and neither transport
+          takes 0-RTT with the other's.
+        - *The coverage gate names lines* (`tests/coverage/report.cs`): an unlisted key's line now lists the lines of
+          its markers that did not run. One key's text is often several instructions' (ha_quic_flow_out has 15
+          `jc .done`), and a CI log shows only those lines.
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built

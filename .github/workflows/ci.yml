@@ -81,6 +81,10 @@
 #      both ways - each peer held to TLS 1.2, and our server held to it against the 1.3-capable
 #      clients: every case must pass, and with HTTPASM_REQUIRE_INTEROP=1 a peer that is missing
 #      fails the run too. (Its schannel peer, Windows' SChannel, runs only from WSL on Windows.)
+#      (M4 step 12d) And the server's HTTP/3 against the clients people run: Chromium and Firefox
+#      (their own QUIC stacks, each verifying the chain through an NSS database trusting the
+#      test CA: libnss3-tools' certutil) and curl 8.23.0 on ngtcp2 and nghttp3 over OpenSSL
+#      3.5.9 (tests/interop/curl/build.sh from tests/tools.sh's pins, its work dir cached).
 #   4. tests/coverage/run.sh: the Coverage build (every block and branch edge marked by
 #      tests/coverage/instrument.cs), the same runs as step 3 against it, the report, and the
 #      gate: every marker of libhttpasm.so runs under the tests or is listed, with its reason,
@@ -243,10 +247,13 @@ jobs:
         # over the sixteen server configurations: a script that fails fails the step
         run: bash tests/tlsfuzzer/run.sh Release
 
-      - name: Interop peers - the system's (GnuTLS, nginx, h2o, nghttp; ninja for BoringSSL's bssl)
+      - name: Interop peers - the system's (GnuTLS, nginx, h2o, nghttp; ninja for BoringSSL's bssl; NSS's certutil for the browsers' HTTP/3)
         # (installing nginx and h2o starts their services on ports 80 and 443; the cases run their
-        # own instances on free ports; (M4 step 8) nghttp2-client's nghttp takes HTTP/2 pushes)
-        run: sudo apt-get update -q && sudo apt-get install -y -q gnutls-bin nginx h2o ninja-build nghttp2-client
+        # own instances on free ports; (M4 step 8) nghttp2-client's nghttp takes HTTP/2 pushes;
+        # (M4 step 12d) libnss3-tools' certutil makes the NSS databases through which Chromium and
+        # Firefox trust the test CA - neither engine's QUIC takes Playwright's ignoring of
+        # certificate errors, so without it neither speaks HTTP/3 to the server at all)
+        run: sudo apt-get update -q && sudo apt-get install -y -q gnutls-bin nginx h2o ninja-build nghttp2-client libnss3-tools
 
       - name: Interop peers' builds (BoringSSL's bssl, rustls's examples, Playwright's browsers), cached by their pins
         # tests/interop/run.sh builds each only when its output is missing; the cache keeps them,
@@ -261,7 +268,16 @@ jobs:
             ~/.cache/ms-playwright
           key: interop-${{ hashFiles('tests/interop/run.sh', 'tests/bogo/run.sh') }}
 
-      - name: Interop - our server and client against curl, OpenSSL, GnuTLS, BoringSSL, rustls, nginx, h2o, Chromium and Firefox, over TLS 1.3 and 1.2 (every case passes; a missing peer fails)
+      - name: The HTTP/3 curl interop peer's build (curl 8.23.0 on ngtcp2 1.26.0 and nghttp3 1.19.0, over OpenSSL 3.5.9), cached by its pins
+        # (M4 step 12d) tests/interop/run.sh's curl_h3 peer runs tests/interop/curl/build.sh, which reuses a work dir
+        # whose stamp names the pinned archives' hashes and OpenSSL 3.5.9's own stamp; the cache keeps that dir between
+        # runs (three configure-and-make builds: minutes on a runner), keyed by the scripts that pin and build them
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/httpasm/curl-8.23.0
+          key: curl-8.23.0-${{ hashFiles('tests/tools.sh', 'tests/interop/curl/build.sh', 'tests/interop/openssl/build.sh') }}
+
+      - name: Interop - our server and client against curl, OpenSSL, GnuTLS, BoringSSL, rustls, nginx, h2o, Chromium and Firefox, over TLS 1.3 and 1.2, and (M4 step 12d) HTTP/3 from Chromium, Firefox and curl (every case passes; a missing peer fails)
         env:
           HTTPASM_REQUIRE_INTEROP: "1"
         run: bash tests/interop/run.sh Release

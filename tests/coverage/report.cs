@@ -222,10 +222,16 @@ internal static partial class Coverage
         Console.WriteLine();
         Console.WriteLine($"Gate: {notRun.Count} markers did not run; {unlisted.Sum(p => p.Value - Allowed(p.Key))} of them are not in tests/coverage/unreachable.tsv; {stale.Count} listed entries ran or no longer exist; {hidden} sources with code are not instrumented.");
         // Each failing key by name, under the gate's line: the end of a CI log is all a failure
-        // shows, and the "Not run" list above mixes the listed markers with the rest.
+        // shows, and the "Not run" list above mixes the listed markers with the rest. (M4 step
+        // 12c) With the lines of every marker of the key that did not run: one key's text is
+        // often shared by several instructions of a function (a "jc .done" after each frame's
+        // room check), so the count alone sent the reader of a CI log - which shows only these
+        // lines, the "Not run" list having scrolled past its end - to the source to guess which;
+        // the new one is among those lines, and the listed ones are the rest.
         foreach (var (key, count) in unlisted)
         {
-            Console.WriteLine($"- unlisted: {key.Replace('\t', ' ')} ({count - Allowed(key)} more than listed)");
+            string lines = string.Join(", ", notRun.Where(m => m.Key == key).Select(m => m.Line).Order());
+            Console.WriteLine($"- unlisted: {key.Replace('\t', ' ')} ({count - Allowed(key)} more than listed; not run at lines {lines})");
         }
 
         foreach (var (key, _) in stale)
