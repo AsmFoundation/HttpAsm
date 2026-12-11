@@ -281,30 +281,73 @@ public sealed class ListenerTests
     /// A server left to choose its families (neither flag nor address) leaves IPv6 out only where the kernel has no
     /// IPv6 at all (tests/native/fallback): an IPv6 port another socket holds ([::]:port, IPV6_V6ONLY, so IPv4's
     /// 0.0.0.0:port stays free and the server's IPv4 listener binds it first) fails the start with -EADDRINUSE - never
-    /// a server quietly serving IPv4 alone - and leaves nothing listening on IPv4 either.
+    /// a server quietly serving IPv4 alone - and leaves nothing listening on IPv4 either: a connection to 127.0.0.1:port
+    /// is refused. (M4 step 12c) That IPv4 port stays free for any socket of the process meanwhile, and the suite's other
+    /// classes start servers on ports the kernel picks in parallel: CI run 48805866484 met one listening there, which
+    /// answered 500 - not this server, which never listened. An answer is therefore another listener's, and the trial
+    /// runs again on a new port (five at most); a refusal is the proof, and a connection that is accepted but never
+    /// answered - what a listener this failed start left open would do - still fails.
     /// </summary>
     [Fact]
     public unsafe void FailsWhenItsIpv6PortIsTaken()
     {
         Platform.RequireLinuxX64();
-        using var holder = new Socket(AddressFamily.InterNetworkV6, SocketType.Stream, ProtocolType.Tcp) { DualMode = false };
-        holder.Bind(new IPEndPoint(IPAddress.IPv6Any, 0));
-        holder.Listen();
-        int port = ((IPEndPoint)holder.LocalEndPoint!).Port;
-        var options = new ServerOptions { Handler = 1, Workers = 2, Port = (ushort)port };
-        int error = 0;
-        nint server = Native.ServerCreate(&options, &error);
-        Assert.NotEqual(0, server);
+        for (int trial = 0; trial < 5; trial++)
+        {
+            using var holder = new Socket(AddressFamily.InterNetworkV6, SocketType.Stream, ProtocolType.Tcp) { DualMode = false };
+            holder.Bind(new IPEndPoint(IPAddress.IPv6Any, 0));
+            holder.Listen();
+            int port = ((IPEndPoint)holder.LocalEndPoint!).Port;
+            var options = new ServerOptions { Handler = 1, Workers = 2, Port = (ushort)port };
+            int error = 0;
+            nint server = Native.ServerCreate(&options, &error);
+            Assert.NotEqual(0, server);
+            try
+            {
+                Assert.Equal(-98, Native.ServerStart(server));          // -EADDRINUSE
+                Assert.Equal(0u, Native.ServerListening(server));
+                if (Reach(IPAddress.Loopback, port) is null)
+                {
+                    return;                                             // refused: the failed start's IPv4 listener is gone
+                }
+            }
+            finally
+            {
+                Native.ServerDestroy(server);
+            }
+        }
+
+        Assert.Fail("five ports in a row were taken on IPv4 by other listeners before the check");
+    }
+
+    /// <summary>One HTTP/1.1 request over a new connection, its whole answer read, whatever answers it; or a refusal.</summary>
+    /// <param name="address">127.0.0.1 or ::1.</param>
+    /// <param name="port">The port.</param>
+    /// <returns>The answer as Latin-1 text, or null when the connection was refused (nothing listens there).</returns>
+    /// <exception cref="SocketException">Anything but a refusal - an accepted connection never answered within 10 s among
+    /// them (a receive timeout), which is what a listener with nothing behind it does.</exception>
+    private static string? Reach(IPAddress address, int port)
+    {
+        using var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { ReceiveTimeout = 10_000 };
         try
         {
-            Assert.Equal(-98, Native.ServerStart(server));          // -EADDRINUSE
-            Assert.Equal(0u, Native.ServerListening(server));
-            Assert.False(Answers(IPAddress.Loopback, port));        // the failed start's IPv4 listener is gone
+            socket.Connect(address, port);
         }
-        finally
+        catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionRefused)
         {
-            Native.ServerDestroy(server);
+            return null;
         }
+
+        socket.Send("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"u8);
+        var answer = new MemoryStream();
+        byte[] buffer = new byte[4096];
+        int n;
+        while ((n = socket.Receive(buffer)) > 0)
+        {
+            answer.Write(buffer, 0, n);
+        }
+
+        return Encoding.Latin1.GetString(answer.ToArray());
     }
 
     /// <summary>
