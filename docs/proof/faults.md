@@ -17,7 +17,8 @@ One run of the scenario is a whole life, through the public API as any caller dr
   pushes promised in a handler and from a thread.
 - **The client:** its own requests over HTTP/1.1 (one whose 64 KB head outgrows its input, one whose 5 KB
   head outgrows its output), then over HTTP/3: a POST echoed, three requests in one call, a request
-  whose 4,100 fields outgrow its room.
+  whose 4,100 fields outgrow its room. Then over HTTP/0.9 on QUIC (hq-interop): a key update made while
+  the core still refuses it, a 256 KiB answer, two requests in one call.
 - **The stop and the destroy.**
 - **HTTPS:** a second server under a TLS configuration that issues tickets; the client's requests over
   TLS with the sessions they give; HTTP/2 over TLS; a cleartext request on the TLS port, answered with an
@@ -68,3 +69,8 @@ the requests must still be served.
 - **A partial load is a failure.** While only allocations fail, a store loaded from a directory must hold
   every entry its files hold or report the failure: a CRL store that quietly passed over a file would read
   "unknown" where it should read "revoked".
+- **A clock that cannot be read must still move.** When `clock_gettime` fails, the client's clock reads 0.
+  A wait that only the clock ends then never ends: on 2026-12-11 the client's key update, which waits in
+  rounds until the core takes it, hung for good under a lasting `clock_gettime` failure. Each wait that
+  times out now moves the client's clock to at least that wait's end, so every deadline ends in about its
+  time whether the kernel answers or not.

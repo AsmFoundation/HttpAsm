@@ -9381,8 +9381,57 @@ and the approved architecture review of that day, section 1):
           4.6.1) - safe to share: a ticket says it came over QUIC (HTTPASM_TLS_TICKET_QUIC), and neither transport
           takes 0-RTT with the other's.
         - *The coverage gate names lines* (`tests/coverage/report.cs`): an unlisted key's line now lists the lines of
-          its markers that did not run. One key's text is often several instructions' (ha_quic_flow_out has 15
-          `jc .done`), and a CI log shows only those lines.
+          its markers that did not run, and a stale key's its listed count and the lines still unrun. One key's text is
+          often several instructions' (ha_quic_flow_out has 15 `jc .done`), and a CI log shows only those lines.
+        - *The coverage gate, whole again* (CI 12a5, 12b and 12c1 failed it, the rest of each run green). 12a5's
+          four-octet packet numbers had moved every packet's end, so eight room edges the tests met by chance went
+          unrun; 12c's merged corpora reached all but two of them again, and 12c1's gate named 20 markers more - 12c's
+          own code - and three entries stale. Settled:
+          - *By tests:* `HoldsControlFramesTheTicketsLeaveNoRoomFor` (above: the room before ha_quic_flow_out's frames
+            set octet by octet by a server's tickets, so `.single`'s and `.pair`'s no-room edges, MAX_STREAMS' stop and
+            RESET_STREAM's type check run by construction); `ClosesWithATlsAlertOnHeldCryptoData` (TLS's failure on CRYPTO
+            data that waited in the ring: ha_quic_crypto_in's drain); `KeepsTheEarlyMarkOnHeld0RttData` corrected - it
+            swapped the first flight's second and third datagrams, and under a hybrid key share the second now carries
+            the ClientHello's end, so the third's 0-RTT came before any 0-RTT key and was lost and sent again, no octet
+            ever waiting (the pool's 0-RTT mark unrun): it now swaps the first two datagrams of 0-RTT alone after the
+            hello's last; `HqClientTests.WaitsForTheServersStreamCredit` (qc_open_hq finding no stream); the fault sweep's
+            hq-interop half (`tests/native/faults.c`'s hq_client_steps, in HTTP/3's step: a key update whose rounds poll,
+            a 256 KiB answer, two requests in one send_many - every allocation and system call failed in turn).
+          - *By entries* (`tests/coverage/unreachable.tsv`, each with its reason): 11 unreachable - the client's
+            control-message walk (one receive option asked, one control message written), its hq-interop protocol
+            checks (TLS holds the server to the one protocol offered), qc_open_hq's refused first write (as qc_open's), and
+            httpasm_client_update_keys' end with no error (every way a connection ends names one) - and 2 rare, the flight
+            rule's F2 and its resend of part of a flight with later packets behind it.
+          - *Dropped as stale:* the three 12c's allowance sweep runs, MAX_DATA's no-room stop (the tickets' test), and
+            ha_quic_ack_write's Largest Acknowledged not fitting (the corpora).
+          - *Found by the fault sweep's hq-interop half - a key update that never ended* (`client_quic.asm`): under a
+            lasting clock_gettime failure (the sweep's "clock_gettime EINVAL", every call refused) the child hung in the
+            client's step, the connect done and httpasm_client_update_keys never returning. qc_clock_us reads 0 when the
+            kernel refuses - zeroed first, as the TCP client's ha_clock_ms, which relies on each wait's own poll timeout to
+            end it - but the QUIC client's waits end by the clock alone: qc_run, after a poll that timed out, read the
+            clock again, found the end not reached, and polled again; HTTP/3's exchanges had passed the same failure only
+            because their answers came, ending each wait by a flag, and the update's rounds wait for no flag (nor would
+            the core take the update while its own time stood still). Now the block keeps a floor (`clock_floor`):
+            qc_clock_us never reads less, and a poll that timed out raises it to that wait's end (now + its timeout) - a
+            clock that moves is past it already, since poll waited that long at least, so nothing changes where the
+            kernel answers. Under the lasting failure the step now ends by itself, every call of it succeeding: the
+            update, the 256 KiB answer, the two requests. Mutation testing, 4 mutants of the floor - not applied, never
+            raised, raised by its milliseconds taken as microseconds, the smaller of clock and floor - all caught by
+            `faults lasting "clock_gettime EINVAL"`; the third only once that entry's hq-interop half gained a wait only
+            time ends (a second key update after the 256 KiB answer, refused until three PTOs after the first settled:
+            `scenario_clock_wait`, that entry's alone, as everywhere else it would lengthen each of the sweep's thousands
+            of children), every other wait there being ended by traffic. The whole sweep then: every allocation and
+            system call failed in turn, lastingly and one call at a time, no child hung (227 s).
+      - **12e, the fuzzing campaign** (begun 2026-12-11): each of M4's 13 fuzzers - QUIC's codec, protection,
+        connection, both roles' datapaths, tables and heap, TLS's QUIC mode, HTTP/3's frames and requests, QPACK and its
+        differential against nghttp3, AF_XDP's frames - for two hours at once in WSL, where CI gives each 30 s a tier;
+        the corpora merged after.
+        - *Found in its first minute:* h3_frame's reference model disagreed with the reader on a GOAWAY whose Length
+          passes 8 - the reader refuses it at its header with H3_FRAME_ERROR since 12b (the h3spec case "MUST NOT buffer
+          an over-long frame"), the model still read the varint first and, the payload absent, ended the stream as cut.
+          The library was right; the model is now (`tests/fuzz/h3_frame.c`), and the 16-octet input a seed
+          (`tests/fuzz/seeds/h3_frame/refuse-value-length-past-8`: the old model fails on it, the new one passes all 218
+          inputs). CI never saw it: its fuzzing step comes after the coverage gate, which failed in every run since 12b.
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built

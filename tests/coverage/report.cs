@@ -234,9 +234,14 @@ internal static partial class Coverage
             Console.WriteLine($"- unlisted: {key.Replace('\t', ' ')} ({count - Allowed(key)} more than listed; not run at lines {lines})");
         }
 
-        foreach (var (key, _) in stale)
+        // A stale key names its listed count and the lines of its markers that still did not run (none:
+        // the key's markers all ran, or no longer exist): which listed entry ran is the rest - the
+        // reason to read again, or the entry to drop - which the key's text alone does not say when
+        // several instructions share it.
+        foreach (var (key, count) in stale)
         {
-            Console.WriteLine($"- stale: {key.Replace('\t', ' ')}");
+            string lines = string.Join(", ", notRun.Where(m => m.Key == key).Select(m => m.Line).Order());
+            Console.WriteLine($"- stale: {key.Replace('\t', ' ')} (listed {count}; not run at lines {(lines.Length == 0 ? "none" : lines)})");
         }
 
         return reportOnly || (unlisted.Count == 0 && stale.Count == 0 && hidden == 0) ? 0 : 1;

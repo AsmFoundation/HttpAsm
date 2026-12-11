@@ -1,8 +1,11 @@
+using System.Buffers.Binary;
+
 namespace HttpAsm.Tests;
 
 /// <summary>
 /// The QUIC connection's streams in their corners (M4 step 4b's coverage run): frames owed while the frame records are
-/// full, a packet's end falling inside a frame of every kind, the reassembly pool's runs of blocks, data told behind data
+/// full, a packet's end falling inside a frame of every kind (and, M4 step 12c, a server's tickets leaving its control
+/// frames every room from none up), the reassembly pool's runs of blocks, data told behind data
 /// that waited, the events array too small for news, the stream index under churn, 0-RTT without remembered parameters
 /// and with a server's larger ones, and 0-RTT data held out of order on a server. The forged-server helpers are the
 /// other part's (<see cref="Forge"/>, <see cref="Ack"/>, <see cref="Frames"/>).
@@ -702,10 +705,144 @@ public sealed unsafe partial class QuicStreamEdgeTests
     /// inside every field of every control frame the client sends. (M4 step 12c) Since M4 step 12a's four-octet packet numbers
     /// moved every packet's end, these 24 no longer put one at a per-stream frame's first octet: seeds 25 to 200 do (two
     /// more of ha_quic_flow_out's edges, jbe .no_room and jae .done, measured under the instrumented library range against
-    /// range; 2,800 more seeds reached nothing more), at about 4 ms a seed. They stay out until the instrumented builds'
-    /// corruption of a packet now and then is found (the design's step 12c record): this test catches it in about one seed
-    /// run in 700 there, and the coverage job runs the suite six times.</summary>
+    /// range; 2,800 more seeds reached nothing more), at about 4 ms a seed. They stay out: those two edges are
+    /// <see cref="HoldsControlFramesTheTicketsLeaveNoRoomFor"/>'s now, reached by construction rather than by where a
+    /// seed's plan happens to end a packet - and this test catches the instrumented builds' corruption of a packet now and
+    /// then (the design's step 12c record, unfound) in about one seed run in 700 there, which 176 more seeds in each of
+    /// the coverage job's six runs would likely meet.</summary>
     public static TheoryData<int> Seeds => [.. Enumerable.Range(1, 24)];
+
+    /// <summary>The datagrams' full size on the tests' paths (QuicSide's configuration: the smallest link MTU, no
+    /// DPLPMTUD search unless a test asks for one): what a short datagram's unused octets are counted from, in
+    /// <see cref="HoldsControlFramesTheTicketsLeaveNoRoomFor"/>.</summary>
+    private const int FullDatagram = 1200;
+
+    /// <summary>
+    /// (M4 step 12c's coverage) Control frames that meet a packet's last octets wait whole for the next packet, never cut
+    /// (RFC 9000 12.4: a frame ends in its packet) - the connection's as well as a stream's. A server's first 1-RTT packet
+    /// after its handshake carries its NewSessionTickets' CRYPTO data before every frame of ha_quic_flow_out's, so the
+    /// tickets' length sets the room those frames meet: two tickets, one named by 512 octets and one by 520 to 600 (each
+    /// length one octet more of CRYPTO data, as long as it fits). At that moment the server owes MAX_DATA (the client's 60
+    /// octets consumed on a window of 100), MAX_STREAMS for unidirectional streams (the client's one, ended), RESET_STREAM
+    /// (a stream of its own, reset before it sent) and MAX_STREAM_DATA (40 octets of a stream's window of 64 consumed) -
+    /// 13 octets of frames, the client's octets and FIN having come with its Finished. Across the lengths the room runs
+    /// from more than all of them through every octet of each down to none, and then the tickets' own frame is cut at the
+    /// packet's end (the rest in the next packet). Each length: every packet reads whole, the tickets arrive once and
+    /// whole, and each frame owed arrives exactly once with its values. The rooms met - a full packet's octets after the
+    /// tickets' frame - are checked to cover 0 to 13, so a layout that moves the packet's end out of this range fails
+    /// here rather than leave the edges unrun: since M4 step 12a's four-octet packet numbers no other test met them (the
+    /// coverage gate's .single and .pair finding no room or no room for their integer, MAX_STREAMS' stop after it, and
+    /// RESET_STREAM's check of its type). A frame that does not fit ends its datagram short, and with it the burst: it goes
+    /// with the server's next httpasm_quic_send, so the room is the octets after the tickets' frame plus what the
+    /// datagram left of a full one.
+    /// </summary>
+    [Fact]
+    public void HoldsControlFramesTheTicketsLeaveNoRoomFor()
+    {
+        Platform.RequireLinuxX64();
+        var rooms = new SortedSet<int>();
+        for (int length = 520; length <= 600; length++)
+        {
+            using var world = new QuicWorld();
+            using var store = new TicketStore { Naming = i => Enumerable.Repeat((byte)('a' + i), i == 0 ? 512 : length).ToArray() };
+            QuicParams limits = QuicSide.DefaultParams();
+            limits.InitialMaxData = 100;
+            limits.InitialMaxStreamsUni = 1;
+            limits.InitialMaxStreamDataBidiRemote = 64;
+            using var server = new QuicSide(world, true, parameters: limits, serverTls: c =>
+            {
+                // the store names both tickets (no sealed ones), so their identities' lengths are the test's
+                c->TicketKeys = null;
+                c->Tickets = 2;
+                store.Settings(c);
+            });
+            using var client = new QuicSide(world, false);
+            using var link = new QuicLink(client, server) { ServerConsumes = true };
+            // The client's Initial, then the server's flight: the client holds its 1-RTT keys and the server's
+            // parameters; the server has sent nothing of what follows yet.
+            link.Run(rounds: 1);
+            long uni = link.Client.OpenStream(unidirectional: true);
+            long bidi = link.Client.OpenStream();
+            long own = link.Server!.OpenStream(unidirectional: true);
+            Assert.True(uni >= 0 && bidi >= 0 && own >= 0, $"the streams opened: {uni}, {bidi}, {own}");
+            Assert.Equal(0, link.Client.Write((ulong)uni, new byte[20], fin: true));
+            Assert.Equal(0, link.Client.Write((ulong)bidi, new byte[40]));
+            Assert.Equal(0, link.Server.Write((ulong)own, new byte[10]));
+            Assert.Equal(0, link.Server.ResetStream((ulong)own, 7));
+            int from = link.Wire.Count;
+            // The client's Finished with its streams' octets; then the server's answer: the tickets, then what it owes.
+            link.Run(rounds: 1);
+            int answered = link.Wire.Count;
+            // Then on until nothing is due: a frame that did not fit ended its datagram short, so its burst, and goes with
+            // the server's next httpasm_quic_send (the caller's to make until it answers 0) - the next round's here.
+            link.Run();
+            var track = new QuicWire.Track();
+            List<QuicModel.Frame> frames = [];
+            for (int w = from; w < link.Wire.Count; w++)
+            {
+                (bool fromClient, byte[] datagram) = link.Wire[w];
+                if (fromClient)
+                {
+                    continue;
+                }
+
+                foreach (QuicWire.Packet p in QuicWire.Read(datagram, false, link, link.InitialIds, link.Client.Scid.Length, track))
+                {
+                    string what = $"identity {length}: packet {p.Pn} of {p.Payload.Length} octets, frames "
+                        + string.Join("; ", p.Frames.Where(f => f.Type != 0x00)) + " - payload " + Convert.ToHexString(p.Payload);
+                    Assert.True(p.Whole, what);
+                    frames.AddRange(p.Frames);
+                    // The room ha_quic_flow_out met in a packet of the answer that carries the tickets: the octets after
+                    // their frame (its frames that fit, then any padding) and what the datagram left of a full one (a
+                    // short datagram ends its burst - the tests' paths keep 1,200-octet datagrams, QuicSide's note).
+                    QuicModel.Frame? crypto = p.Frames.LastOrDefault(f => f.Type == 0x06);
+                    if (crypto is not null && w < answered)
+                    {
+                        int at = p.Payload.AsSpan().IndexOf(crypto.Data);
+                        Assert.True(at >= 0, what);
+                        rooms.Add(FullDatagram - datagram.Length + p.Payload.Length - at - crypto.Data!.Length);
+                    }
+                }
+            }
+
+            string all = $"identity {length}: " + string.Join("; ", frames.Where(f => f.Type != 0x00));
+            // The tickets' CRYPTO data once and whole: contiguous from 0, two NewSessionTickets naming 512 and `length`
+            // octets.
+            List<QuicModel.Frame> crypto1 = [.. frames.Where(f => f.Type == 0x06).OrderBy(f => f.V1)];
+            byte[] tickets = [.. crypto1.SelectMany(f => f.Data!)];
+            ulong offset = 0;
+            foreach (QuicModel.Frame f in crypto1)
+            {
+                Assert.True(f.V1 == offset, all);
+                offset += (ulong)f.Data!.Length;
+            }
+
+            List<int> identities = [];
+            for (int at = 0; at < tickets.Length;)
+            {
+                Assert.True(tickets[at] == 4, all);                                // new_session_ticket
+                int size = (tickets[at + 1] << 16) | (tickets[at + 2] << 8) | tickets[at + 3];
+                int nonce = tickets[at + 4 + 8];                                    // past lifetime and age_add
+                identities.Add(BinaryPrimitives.ReadUInt16BigEndian(tickets.AsSpan(at + 4 + 8 + 1 + nonce)));
+                at += 4 + size;
+            }
+
+            Assert.True(identities.SequenceEqual([512, length]), all);
+            // Each frame owed exactly once, with its values: MAX_DATA consumed + window, MAX_STREAMS the retired stream
+            // plus the one slot, RESET_STREAM's code and its final size (nothing sent), MAX_STREAM_DATA 40 + 64.
+            Assert.True(frames.Count(f => f.Type == 0x10) == 1 && frames.Single(f => f.Type == 0x10).V1 == 160, all);
+            Assert.True(frames.Count(f => f.Type == 0x13) == 1 && frames.Single(f => f.Type == 0x13).V1 == 2, all);
+            Assert.True(frames.Count(f => f.Type == 0x04) == 1, all);
+            QuicModel.Frame reset = frames.Single(f => f.Type == 0x04);
+            Assert.True(reset.V1 == (ulong)own && reset.V2 == 7 && reset.V3 == 0, all);
+            Assert.True(frames.Count(f => f.Type == 0x11) == 1, all);
+            QuicModel.Frame window = frames.Single(f => f.Type == 0x11);
+            Assert.True(window.V1 == (ulong)bidi && window.V2 == 40 + 64, all);
+            Assert.DoesNotContain(frames, f => f.Type is 0x12 or 0x14 or 0x15 or 0x16 or 0x17);
+        }
+
+        Assert.True(Enumerable.Range(0, 14).All(rooms.Contains), $"the rooms met after the tickets: {string.Join(", ", rooms)}");
+    }
 
     /// <summary>
     /// STREAM frames packed to a packet's last octet (RFC 9000 19.8): two unidirectional streams at a time, the first
@@ -862,10 +999,14 @@ public sealed unsafe partial class QuicStreamEdgeTests
 
     /// <summary>
     /// 0-RTT octets that wait in a server's pool keep their 0-RTT mark (an application must know which octets could be
-    /// replayed, RFC 9001 4.6.1 / RFC 8446 8): the client resumes with 0-RTT and writes 3,000 octets with the FIN on
-    /// stream 0 - three datagrams or more of its first flight - and the server gets its third datagram before its second,
-    /// so that one's octets wait past a gap; every STREAM event the server tells for the stream carries EF_EARLY, those
-    /// told from the pool too, and every octet arrives once, in order.
+    /// replayed, RFC 9001 4.6.1 / RFC 8446 8): the client resumes with 0-RTT and writes 6,000 octets with the FIN on
+    /// stream 0 - datagrams of 0-RTT alone after the ones that carry its ClientHello - and the server gets every datagram
+    /// up to the one that ends the ClientHello in order (its 0-RTT key comes with the whole hello), then the second
+    /// datagram of 0-RTT alone before the first, so that one's octets wait past a gap; every STREAM event the server tells
+    /// for the stream carries EF_EARLY, those told from the pool too, and every octet arrives once, in order. (M4 step
+    /// 12c) Until the flight-before-later-packets rule this swapped the flight's second and third datagrams; under a
+    /// hybrid key share the second now carries the hello's end, so the third's 0-RTT came before any 0-RTT key, was lost
+    /// and sent again - no octet ever waited, and the coverage gate found the pool's 0-RTT mark unrun.
     /// </summary>
     [Fact]
     public void KeepsTheEarlyMarkOnHeld0RttData()
@@ -877,14 +1018,24 @@ public sealed unsafe partial class QuicStreamEdgeTests
         (byte[] session, ulong later, _) = EarlySession(world, server, client);
         using var link = new QuicLink(client, server, now: later, session: session, early: true);
         Assert.Equal(0, link.Client.OpenStream());
-        byte[] data = Pattern(3000, 4);
+        byte[] data = Pattern(6000, 4);
         Assert.Equal(0, link.Client.Write(0, data, fin: true));
         List<byte[]> flight = link.Client.Send(link.Now);
-        Assert.True(flight.Count >= 3, $"{flight.Count} datagrams");
-        link.Cross(true, flight[0]);
-        link.Cross(true, flight[2]);
-        link.Cross(true, flight[1]);
-        foreach (byte[] d in flight.Skip(3))
+        // The last datagram that holds an Initial packet ends the ClientHello (each datagram's first packet: a long
+        // header's type bits, 0 for Initial in version 1); the ones after it hold 0-RTT alone.
+        int hello = flight.FindLastIndex(d => (d[0] & 0x80) != 0 && (d[0] & 0x30) == 0x00);
+        Assert.True(hello >= 0 && flight.Count >= hello + 3, $"{flight.Count} datagrams, the hello's last at {hello}");
+        // (header protection masks a long header's low four bits alone: the form and type bits read as sent)
+        Assert.All(flight.Skip(hello + 1), d => Assert.True((d[0] & 0x80) != 0 && (d[0] & 0x30) == 0x10,
+            $"a datagram after the hello's last begins with {d[0]:x2}, not a 0-RTT packet"));
+        foreach (byte[] d in flight.Take(hello + 1))
+        {
+            link.Cross(true, d);
+        }
+
+        link.Cross(true, flight[hello + 2]);
+        link.Cross(true, flight[hello + 1]);
+        foreach (byte[] d in flight.Skip(hello + 3))
         {
             link.Cross(true, d);
         }

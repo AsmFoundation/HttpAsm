@@ -326,6 +326,35 @@ public sealed class HqClientTests
     }
 
     /// <summary>
+    /// (M4 step 12c's coverage) A server that lets one request stream open at a time (initial_max_streams_bidi 1), as
+    /// HTTP/3's WaitsForTheServersStreamCredit: each hq-interop request after the first finds no stream to open (the core
+    /// refuses past the limit, and qc_open_hq leaves everything as it was) and waits for the credit the server gives as
+    /// the one before ends (its MAX_STREAMS: the client's STREAMS event), within its time, and is answered - one call at a
+    /// time, and five in one httpasm_client_send_many, which opens each as the one before frees its stream.
+    /// </summary>
+    [Fact]
+    public unsafe void WaitsForTheServersStreamCredit()
+    {
+        Platform.RequireLinuxX64();
+        using var quic = new QuicServerConfig(protocols: Hq, configure: c => c->Params.InitialMaxStreamsBidi = 1);
+        using var server = new TestServer(Answer, workers: 1, edit: quic.Options());
+        using HttpsClientConfig config = H3ClientTests.ClientConfig(Hq);
+        using AsmClient client = H3ClientTests.Connect(server.Port, config);
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.Equal($"hello /{i}", client.Send("GET", $"/{i}").Text);
+        }
+
+        (string, string)[] none = [];
+        (int result, ClientResult[] answers) = client.SendMany([.. Enumerable.Range(0, 5).Select(i => ("GET", $"/many{i}", 0u, none))]);
+        Assert.Equal(0, result);
+        for (int i = 0; i < 5; i++)
+        {
+            Assert.Equal((0, 200, $"hello /many{i}"), (answers[i].Result, answers[i].Status, answers[i].Text));
+        }
+    }
+
+    /// <summary>
     /// hq-interop has no unidirectional stream, so the client allows the server none (initial_max_streams_uni 0): a
     /// server that tries to open one after the handshake cannot - the stream limit it was given is 0 - while the same
     /// server facing an HTTP/3 client could (its control and QPACK streams need three).

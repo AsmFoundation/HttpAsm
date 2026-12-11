@@ -298,6 +298,40 @@ public sealed unsafe class QuicConnFrameTests
     }
 
     /// <summary>
+    /// (M4 step 12c's coverage) TLS's failure on CRYPTO data that waited in the ring closes with CRYPTO_ERROR as on data
+    /// that came in order (RFC 9001 4.8): a forged server's ServerHello in two CRYPTO frames, the second half first - every
+    /// octet of it 0xff, so the extensions' lengths it holds run past the message - then the first half: given to TLS,
+    /// the ring is drained after it, and TLS refuses the whole message only then. The connection closes with a TLS alert
+    /// as its CRYPTO_ERROR (0x100 + the alert), and nothing of the handshake goes on.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9001-4.8-3")]
+    public void ClosesWithATlsAlertOnHeldCryptoData()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var client = new QuicSide(world, false);
+        using var endpoint = QuicEndpoint.Connect(client, 1_000_000);
+        List<byte[]> flight = endpoint.Send(1_000_000);
+        byte[] odcid = QuicModel.ReadHeader(flight[0], 8)!.Dcid;
+        using var fake = new ForgedServer(world, TlsQuic.Parameters((0x00, odcid), (0x0f, ForgedServer.Id)));
+        fake.Answer(flight, odcid, endpoint.Scid);
+        (byte[] hello, _, _, _, _) = fake.Last;
+        byte[] initial = QuicWire.InitialSecrets(QuicApi.V1, odcid).Server;
+        int half = hello.Length / 2;
+        byte[] broken = Enumerable.Repeat((byte)0xff, hello.Length - half).ToArray();
+        byte[] Crypto(int offset, byte[] data) => [0x06, .. TlsQuic.Varint((ulong)offset), .. TlsQuic.Varint((ulong)data.Length), .. data];
+        byte[] Initial(ulong pn, byte[] payload) => QuicWire.Long(0, QuicApi.V1, endpoint.Scid, ForgedServer.Id, [], pn, payload,
+            QuicProtectTests.Aes128, initial);
+        endpoint.Receive(Initial(0, Crypto(half, broken)), 1_010_000);
+        Assert.DoesNotContain(endpoint.Events, e => e.Kind == QuicApi.EventClosed);
+        endpoint.Receive(Initial(1, Crypto(0, hello[..half])), 1_010_000);
+        ulong? error = endpoint.Events.FirstOrDefault(e => e.Kind == QuicApi.EventClosed)?.A;
+        Assert.True(error is >= 0x100 and <= 0x1ff, $"{error:x}");
+        Assert.NotEqual(QuicApi.StateConnected, endpoint.State);
+    }
+
+    /// <summary>
     /// TLS's own failure on a broken message in CRYPTO data closes with CRYPTO_ERROR (RFC 9001 4.8: 0x100 + the alert): a
     /// forged server Initial whose CRYPTO frame carries a ServerHello of garbage.
     /// </summary>

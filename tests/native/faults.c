@@ -27,7 +27,8 @@
  * input, a 256 KiB one, and one whose own 5 KB head outgrows its output), (M4 step 9d) the same
  * client over HTTP/3 (h3_client_steps: httpasm_client_connect_quic, a POST echoed, three requests in
  * one httpasm_client_send_many, a request whose 4,100 fields outgrow its list's room; outcome 15 when
- * it went unanswered), the stop and the destroy. Then HTTPS (M2 step 5): a second server under a TLS configuration (tickets issued),
+ * it went unanswered) and, in the same step, (M4 step 12c) over hq-interop (hq_client_steps: a key
+ * update whose rounds poll, a 256 KiB answer, two requests in one send_many), the stop and the destroy. Then HTTPS (M2 step 5): a second server under a TLS configuration (tickets issued),
  * the httpasm client's same four requests over TLS (httpasm_client_connect_tls: the handshake,
  * the records both ways, the sessions its tickets give), an HTTP/2 request over TLS through the
  * engine as a client of its own (ALPN h2), an HTTP/1.1 request in the clear on the HTTPS port
@@ -857,6 +858,14 @@ static int scenario_https_first;
  * as before. */
 static int scenario_h3_client_first;
 
+/* scenario_clock_wait: (M4 step 12e) 1 adds to hq_client_steps a wait only time can end - a second key update after
+ * the 256 KiB answer, which the core refuses until three PTOs after the first settled, so its rounds must move the
+ * client's clock by their own timeouts (qc_run's floor). Set for the lasting clock_gettime failure alone: there the
+ * clock reads 0 and moves only by the floor, so a floor raised too slowly (mutation testing's M3: its milliseconds
+ * taken as microseconds) hangs here, where every other wait of the scenario is ended by traffic; elsewhere the update
+ * would only lengthen each of the sweep's thousands of children by its three PTOs. */
+static int scenario_clock_wait;
+
 /* build_tls: the key loaded, the ticket key added, the three configurations initialized.
  * Returns 0, or -1 when the library refused one (the program cannot test HTTPS then). */
 static int build_tls(void)
@@ -1179,6 +1188,52 @@ static int h3_client_steps(uint16_t port)
     return whole ? 0 : 15;
 }
 
+/* hq_client_steps: (M4 step 12c) the httpasm client over hq-interop - httpasm_client_connect_quic with quic_peer.h's
+ * client configuration, which offers "hq-interop" alone, so the client speaks HTTP/0.9 over QUIC (QC_HQ) - against the
+ * same server's UDP side, run after h3_client_steps in the same scenario step (a step of its own would renumber every
+ * later step's sites, and the tables have no row to spare): a key update right after the connect
+ * (httpasm_client_update_keys - the handshake not confirmed yet, so the core refuses it at first and its rounds run,
+ * whose polls the system-call sweep fails), GET /big (256 KiB: the body grown from nothing by qc_request_data's
+ * appends), under the lasting clock failure alone a second key update (scenario_clock_wait: a wait only time ends), two
+ * requests in one httpasm_client_send_many (each its own stream and block: qc_open_hq), the close. Every
+ * allocation on the way (the client, its QUIC state and scratch, the slots, each request's block, the body's growth)
+ * and every system call failed in turn by the sweeps: each must fail the call that met it, never the process - the
+ * client's hq-interop paths having none of HTTP/3's on the way (no control stream, no QPACK).
+ *   port  the server's (its UDP side: QUIC beside TCP).
+ * Returns 0 when every answer was the one a healthy run gives, else 15 (a failure, an acceptable outcome under
+ * injection). */
+static int hq_client_steps(uint16_t port)
+{
+    httpasm_quic_address address;
+    memset(&address, 0, sizeof address);
+    address.family = AF_INET;
+    address.port = port;
+    uint32_t loopback = htonl(INADDR_LOOPBACK);
+    memcpy(address.address, &loopback, 4);
+    int error = 0;
+    httpasm_client *c = httpasm_client_connect_quic(&address, QUIC_STEP_MS, &qp_tls_client, "fuzz", NULL, 0, &error);
+    if (c == NULL)
+        return 15;
+    httpasm_client_limit(c, 0, QUIC_STEP_MS);
+    int whole = 1;
+    /* (right after the connect the handshake is not confirmed yet - the server's HANDSHAKE_DONE answers the client's
+       Finished, which the connect's return leaves to go - so the core refuses the update at first and its rounds run,
+       polling, until it takes it) */
+    whole &= httpasm_client_update_keys(c) == 0;
+    httpasm_client_response response;
+    httpasm_request big = h3_request("GET", "/big");
+    whole &= httpasm_client_send(c, &big, NULL, 0, &response) == 0 && response.body_length == sizeof big_body;
+    /* (the clock's own failure alone: a second update, refused until three PTOs after the first settled - a wait only
+       time ends, scenario_clock_wait says why) */
+    if (scenario_clock_wait)
+        whole &= httpasm_client_update_keys(c) == 0;
+    httpasm_request two[2] = { h3_request("GET", "/"), h3_request("GET", "/big") };
+    httpasm_client_response answers[2];
+    whole &= httpasm_client_send_many(c, two, 2, answers) == 0 && answers[1].body_length == sizeof big_body;
+    httpasm_client_close(c);
+    return whole ? 0 : 15;
+}
+
 /* cleartext_steps: the scenario's first half, a cleartext server's whole life (this file's
  * header lists its steps). Returns how far it got: 0 all of it, 1-4 the step that reported a
  * failure (an API's failure, which is an acceptable outcome under injection). The raw
@@ -1227,8 +1282,10 @@ static int cleartext_steps(void)
      * calls then among each one's first SWEEP_LIMIT; its answer is reported where the step after the others reports it */
     int h3_client_first = 0;
     if (scenario_h3_client_first) {
-        step_enter("HTTP/3: the client's requests, first (httpasm_client_connect_quic)");
+        step_enter("HTTP/3 and hq-interop: the client's requests, first (httpasm_client_connect_quic)");
+        /* (two statements: the HTTP/3 half before the hq-interop one, an order `|` would leave to the compiler) */
         h3_client_first = h3_client_steps(port);
+        h3_client_first |= hq_client_steps(port);
     }
     step_enter("HTTP/1.1 GET /");
     exchange_raw(port, h1, sizeof h1 - 1);
@@ -1329,8 +1386,13 @@ static int cleartext_steps(void)
     /* (M4 step 9d) The client over HTTP/3 (h3_client_steps), only when QUIC served the steps above: under a failure that
      * keeps QUIC from serving, its connect would wait its whole QUIC_STEP_MS within the child's 20 s. Outcome 15 when it
      * went unanswered, reported after the TCP side's outcomes as QUIC's 14 is. */
-    step_enter("HTTP/3: the client's requests (httpasm_client_connect_quic)");
-    int h3_client = scenario_h3_client_first ? h3_client_first : quic_result == 0 ? h3_client_steps(port) : 0;
+    step_enter("HTTP/3 and hq-interop: the client's requests (httpasm_client_connect_quic)");
+    int h3_client = scenario_h3_client_first ? h3_client_first : 0;
+    if (!scenario_h3_client_first && quic_result == 0) {
+        /* (the HTTP/3 half, then the hq-interop one: an order `|` would leave to the compiler) */
+        h3_client = h3_client_steps(port);
+        h3_client |= hq_client_steps(port);
+    }
     step_enter("the fetches");
     if (fetch_steps(port) != 0 && result == 0)
         result = 12;
@@ -2775,38 +2837,40 @@ struct lasting_call {
     uint16_t flags;
     int h3client; /* (M4 step 9d part 2) 1: the HTTP/3 client's step first (scenario_h3_client_first), so its own
                    * calls are the ones the failure meets: the scenario's earlier steps would otherwise end it first */
+    int clock;    /* (M4 step 12e) 1: the hq-interop half adds a wait only time can end (scenario_clock_wait) - for the
+                   * clock's own failure, the one entry where that wait proves something */
 };
 
 /* lasting_calls: part 2's list, at file scope so "faults lasting NAME" can run one alone. */
 static const struct lasting_call lasting_calls[] = {
-    { SYS_socket, EMFILE, "socket EMFILE", 0, 0, 0 },         { SYS_bind, EADDRINUSE, "bind EADDRINUSE", 0, 0, 0 },
-    { SYS_listen, ENOBUFS, "listen ENOBUFS", 0, 0, 0 },       { SYS_setsockopt, ENOMEM, "setsockopt ENOMEM", 0, 0, 0 },
-    { SYS_epoll_create1, EMFILE, "epoll_create1 EMFILE", 0, 0, 0 }, { SYS_epoll_ctl, ENOMEM, "epoll_ctl ENOMEM", 0, 0, 0 },
-    { SYS_eventfd2, EMFILE, "eventfd2 EMFILE", 0, 0, 0 },     { SYS_accept4, EMFILE, "accept4 EMFILE", 0, 0, 0 },
-    { SYS_recvfrom, ENOMEM, "recvfrom ENOMEM", 0, 0, 0 },     { SYS_sendto, ENOBUFS, "sendto ENOBUFS", 0, 0, 0 },
-    { SYS_sendmsg, ENOBUFS, "sendmsg ENOBUFS", 0, 0, 0 },     { SYS_connect, ECONNREFUSED, "connect ECONNREFUSED", 0, 0, 0 },
-    { SYS_clone3, EAGAIN, "clone3 EAGAIN", 0, 0, 0 },         { SYS_clone, EAGAIN, "clone EAGAIN", 0, 0, 0 },
-    { SYS_shutdown, ENOTCONN, "shutdown ENOTCONN", 0, 0, 0 }, { SYS_timerfd_create, EMFILE, "timerfd_create EMFILE", 0, 0, 0 },
-    { SYS_poll, ENOMEM, "poll ENOMEM", 0, 0, 0 },             { SYS_clock_gettime, EINVAL, "clock_gettime EINVAL", 0, 0, 0 },
-    { SYS_getrandom, ENOSYS, "getrandom ENOSYS (no TLS handshake can draw)", 0, 0, 0 },
-    { SYS_openat, EACCES, "openat EACCES (no trust store reads)", 0, 0, 0 },
-    { SYS_getdents64, EIO, "getdents64 EIO (no directory lists)", 0, 0, 0 },
+    { SYS_socket, EMFILE, "socket EMFILE", 0, 0, 0, 0 },         { SYS_bind, EADDRINUSE, "bind EADDRINUSE", 0, 0, 0, 0 },
+    { SYS_listen, ENOBUFS, "listen ENOBUFS", 0, 0, 0, 0 },       { SYS_setsockopt, ENOMEM, "setsockopt ENOMEM", 0, 0, 0, 0 },
+    { SYS_epoll_create1, EMFILE, "epoll_create1 EMFILE", 0, 0, 0, 0 }, { SYS_epoll_ctl, ENOMEM, "epoll_ctl ENOMEM", 0, 0, 0, 0 },
+    { SYS_eventfd2, EMFILE, "eventfd2 EMFILE", 0, 0, 0, 0 },     { SYS_accept4, EMFILE, "accept4 EMFILE", 0, 0, 0, 0 },
+    { SYS_recvfrom, ENOMEM, "recvfrom ENOMEM", 0, 0, 0, 0 },     { SYS_sendto, ENOBUFS, "sendto ENOBUFS", 0, 0, 0, 0 },
+    { SYS_sendmsg, ENOBUFS, "sendmsg ENOBUFS", 0, 0, 0, 0 },     { SYS_connect, ECONNREFUSED, "connect ECONNREFUSED", 0, 0, 0, 0 },
+    { SYS_clone3, EAGAIN, "clone3 EAGAIN", 0, 0, 0, 0 },         { SYS_clone, EAGAIN, "clone EAGAIN", 0, 0, 0, 0 },
+    { SYS_shutdown, ENOTCONN, "shutdown ENOTCONN", 0, 0, 0, 0 }, { SYS_timerfd_create, EMFILE, "timerfd_create EMFILE", 0, 0, 0, 0 },
+    { SYS_poll, ENOMEM, "poll ENOMEM", 0, 0, 0, 0 },             { SYS_clock_gettime, EINVAL, "clock_gettime EINVAL", 0, 0, 0, 1 },
+    { SYS_getrandom, ENOSYS, "getrandom ENOSYS (no TLS handshake can draw)", 0, 0, 0, 0 },
+    { SYS_openat, EACCES, "openat EACCES (no trust store reads)", 0, 0, 0, 0 },
+    { SYS_getdents64, EIO, "getdents64 EIO (no directory lists)", 0, 0, 0, 0 },
     /* (M4 step 6b) QUIC's: no datagram ever read, none ever sent (both end the QUIC steps unserved), and no
      * microsecond wait - epoll_wait in milliseconds instead, under which QUIC must still be served. The reads
      * again under io_uring, whose polls a resting socket must not arm (worker_main's .uring_udp): one armed
      * at once would complete at once, its read fail at once, a core spun for the whole scenario */
-    { SYS_recvmmsg, ENOMEM, "recvmmsg ENOMEM", 0, 0, 0 },     { SYS_sendmmsg, ENOBUFS, "sendmmsg ENOBUFS", 0, 0, 0 },
-    { SYS_epoll_pwait2, ENOSYS, "epoll_pwait2 ENOSYS", 1, 0, 0 },
-    { SYS_recvmmsg, ENOMEM, "recvmmsg ENOMEM (io_uring)", 0, HTTPASM_SERVER_URING, 0 },
+    { SYS_recvmmsg, ENOMEM, "recvmmsg ENOMEM", 0, 0, 0, 0 },     { SYS_sendmmsg, ENOBUFS, "sendmmsg ENOBUFS", 0, 0, 0, 0 },
+    { SYS_epoll_pwait2, ENOSYS, "epoll_pwait2 ENOSYS", 1, 0, 0, 0 },
+    { SYS_recvmmsg, ENOMEM, "recvmmsg ENOMEM (io_uring)", 0, HTTPASM_SERVER_URING, 0, 0 },
     /* (M4 step 9d part 2, mutation testing's R4) The HTTP/3 client's own calls, its step first: a datagram it can
      * never take (recvmsg ENOMEM - (M4 step 12c) recvfrom before -: the socket stays readable, so polling again would
      * spin - it must give the connection up, qc_run's .socket_failed), a poll that always fails, sends the kernel
      * always refuses (each loss to QUIC: the client's timers end the connect). The client's step unanswered is no
      * failure here (quic 0):
      * that it ended, within the child's CPU limit, is what each must show. */
-    { SYS_recvmsg, ENOMEM, "recvmsg ENOMEM (the HTTP/3 client first)", 0, 0, 1 },
-    { SYS_poll, ENOMEM, "poll ENOMEM (the HTTP/3 client first)", 0, 0, 1 },
-    { SYS_sendto, ENOBUFS, "sendto ENOBUFS (the HTTP/3 client first)", 0, 0, 1 },
+    { SYS_recvmsg, ENOMEM, "recvmsg ENOMEM (the HTTP/3 client first)", 0, 0, 1, 0 },
+    { SYS_poll, ENOMEM, "poll ENOMEM (the HTTP/3 client first)", 0, 0, 1, 0 },
+    { SYS_sendto, ENOBUFS, "sendto ENOBUFS (the HTTP/3 client first)", 0, 0, 1, 0 },
 };
 
 /* exhaustion_all: part 3 (this file's header) whole - the exhaustion on both backends, with the default and a
@@ -3079,8 +3143,10 @@ int main(int argc, char **argv)
         quic_must_serve = call->quic;
         scenario_flags = call->flags;
         scenario_h3_client_first = call->h3client;
+        scenario_clock_wait = call->clock;
         int r = in_child(set_syscall, (long)call->nr << 16 | call->err, how, sizeof how);
         scenario_h3_client_first = 0;
+        scenario_clock_wait = 0;
         int outcome = -1;
         for (int k = 0; k <= 100; k++)
             if (outcomes[k] != 0)
@@ -3134,6 +3200,7 @@ int main(int argc, char **argv)
         quic_must_serve = lasting_calls[i].quic;
         scenario_flags = lasting_calls[i].flags;
         scenario_h3_client_first = lasting_calls[i].h3client;
+        scenario_clock_wait = lasting_calls[i].clock;
         if (in_child(set_syscall, (long)lasting_calls[i].nr << 16 | lasting_calls[i].err, how, sizeof how) != 0) {
             fprintf(stderr, "faults: %s: %s\n", lasting_calls[i].name, how);
             syscall_failures++;
@@ -3141,6 +3208,7 @@ int main(int argc, char **argv)
     }
     quic_must_serve = 0;
     scenario_flags = 0;
+    scenario_clock_wait = 0;
     scenario_h3_client_first = 0;
     printf("faults: %zu system calls failed in turn: %d children did not end by themselves\n",
            sizeof lasting_calls / sizeof lasting_calls[0], syscall_failures);

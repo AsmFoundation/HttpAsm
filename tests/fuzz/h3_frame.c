@@ -13,7 +13,8 @@
  *   - the reference's verdict: the events (a run of PAYLOAD events merged into one), the connection error (or none)
  *     and what httpasm_h3_reader_end says after the last octet, exactly as ref_read derives them from RFC 9114 - its
  *     placement of each frame type by stream and side (7.2, Table 1), SETTINGS first on a control stream and once,
- *     HTTP/2's reserved frame types and settings refused, a one-value frame exactly its varint, a server's GOAWAY a
+ *     HTTP/2's reserved frame types and settings refused, a one-value frame exactly its varint (one whose Length passes
+ *     8 refused at its header, M4 step 12b), a server's GOAWAY a
  *     client-initiated bidirectional stream, a push stream only from a server, a QPACK stream's octets handed over, an
  *     unknown stream type dropped, and each stream's end;
  *   - every call keeps the API's promises: it takes no more than it is given; NONE only once every octet was taken; a
@@ -221,6 +222,14 @@ static void ref_read(const uint8_t *s, size_t n, int kind, outcome_t *o)
             continue;
         }
         if (action == A_VALUE || action == A_PROMISE) {
+            /* (M4 step 12e) A one-value frame's Length past 8 - the longest varint - can only carry octets after its
+             * value (7.1-5#2's FRAME_ERROR): refused at its header, whether or not its payload has come, as the reader
+             * does since M4 step 12b (h3_frame.asm's .value_frame, which no longer waits for the varint a 2^30-octet
+             * GOAWAY claims). This model went on reading the varint first - so the payload's absence ended the stream
+             * as cut - until step 12's fuzzing campaign found the two apart in its first minute (CI's fuzzing step had
+             * not run since 12b: its coverage gate failed before it). */
+            if (action == A_VALUE && length > 8)
+                REF_FAIL(HTTPASM_H3_FRAME_ERROR);
             /* One varint at the payload's start: the whole payload for a one-value frame (7.1-5), the push ID before
              * PUSH_PROMISE's field section; a payload ending inside it is a FRAME_ERROR once it has ended. */
             if (!ref_run(s, pos, limit, 1, v)) {

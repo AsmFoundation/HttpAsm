@@ -214,6 +214,8 @@ struc qclient
     .resume_length:     resq 1
     .hq_stream:         resq 1      ; (12c) hq-interop's 0-RTT probe: the first request's stream, opened by the connect
                                     ; and not used yet (-1: none - a full handshake's, or once a request took it)
+    .clock_floor:       resq 1      ; (12e) what qc_clock_us reads at least (us): the end of the last wait that ran out
+                                    ; (qc_run) - how a clock the kernel will not read still moves (0: none yet)
     .name_length:       resd 1
     .enc_tail_length:   resd 1
     .dec_tail_length:   resd 1
@@ -792,8 +794,13 @@ ha_qc_free:
 ; -----------------------------------------------------------------------------
 ; qc_clock_us: rax = CLOCK_MONOTONIC in microseconds - the connection's clock (every receive, send and expire is given
 ;   it). The system call itself, as ha_clock_ms's (client.asm): no call, so any stack alignment will do; zeroed first, so
-;   a call the kernel refuses (a seccomp filter) reads 0 rather than the stack's leftovers. Clobbers rcx, rdx, rsi, rdi,
-;   r11 and the flags.
+;   a call the kernel refuses (a seccomp filter) reads 0 rather than the stack's leftovers. (M4 step 12e) Never less
+;   than the block's clock_floor - the end of the last of qc_run's waits that ran out: a clock that moves is past it
+;   already (poll waited that long at least), and one the kernel will not read still moves by the waits that ran out,
+;   so every deadline of the client's - each wait's, an exchange's, a key update's - ends in about its time. Without it
+;   the fault sweep's lasting clock_gettime failure hung httpasm_client_update_keys for good: nothing but the clock ends
+;   its rounds, nor qc_run under them, and a clock that reads 0 every time never gets there.
+;   In: r12 = the client's block. Clobbers rcx, rdx, rsi, rdi, r11 and the flags.
 ; -----------------------------------------------------------------------------
 align 16
 qc_clock_us:
@@ -811,6 +818,8 @@ qc_clock_us:
     mov     esi, 1000
     div     rsi
     add     rax, rcx
+    cmp     rax, [r12 + qclient.clock_floor]
+    cmovb   rax, [r12 + qclient.clock_floor]    ; (12e) never before the last wait that ran out
     add     rsp, 24
     ret
 
@@ -1028,7 +1037,17 @@ qc_run:
     je      .top                            ; a signal: the time left is measured again
     test    rax, rax
     js      .out                            ; poll's own failure: the wait ends with it
-    jz      .top                            ; the time: the top runs what is due, or ends the wait
+    jnz     .readable
+    ; The time: the top runs what is due, or ends the wait. (M4 step 12e) First the clock's floor moves to this wait's
+    ; end - now (r13) and the timeout poll waited out (edx: the system call keeps it) - so a clock the kernel will not
+    ; read reaches the end all the same (qc_clock_us says why); a clock that moves is past it already.
+    imul    rax, rdx, 1000                  ; (edx zero-extended by the mov above: rdx is the timeout in ms)
+    add     rax, r13
+    cmp     rax, [r12 + qclient.clock_floor]
+    jbe     .top
+    mov     [r12 + qclient.clock_floor], rax
+    jmp     .top
+.readable:
     mov     dword [rsp + RN_BUDGET], QC_DRAIN
 .drain:
     ; (M4 step 12c) recvmsg, not recvfrom: the datagram and its control messages, its ECN mark among them (IP_TOS /
