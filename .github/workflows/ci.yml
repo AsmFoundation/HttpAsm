@@ -148,7 +148,11 @@ jobs:
     # coverage 15, interop 21 s); M3 step 10 adds the uri fuzzer (30 s a tier) and TLS 1.2 to
     # interop (its cases about doubled; the peers' cache rebuilt once, its key being run.sh): 120
     # keeps the margin.
-    timeout-minutes: 120
+    # 2026-12-11: M4 used that margin up. 12a4's green run took 113 minutes (tests 30.6, tlsfuzzer
+    # 12.9, coverage 27.9, fuzzing 35.6 with M4's 13 fuzzers), and 12c2's ran out of its 120 in the
+    # fuzzing step, every step before it green: step 12d added the browsers and curl over HTTP/3 to
+    # interop and its tests to every suite run. 180 holds the next steps with the same margin.
+    timeout-minutes: 180
     env:
       HTTPASM_REQUIRE_LINUX: "1"
       # (M4 step 11c) tests/native/xdp.sh (run by tests/run-linux.sh, so in the tests and the coverage run) may not
