@@ -28,7 +28,9 @@
  *       the server's HTTP/3 engine adds to a request is then the difference against the same load over hq-interop.
  *       With QUICBENCH_GRO=1 (M4 step 10) the load's sockets take UDP_GRO: the server's GSO trains arrive whole, one
  *       buffer and one wake-up each, and the load cuts them into datagrams (gro_mode's comment says why the server's
- *       measured cost depends on it).
+ *       measured cost depends on it). With QUICBENCH_TARGET=PATH (M4 step 12f) each request asks for PATH instead of
+ *       "/" (256 octets at most): a rival's file server - msquic's quicinteropserver, measured by benchmarks/h3.sh -
+ *       answers a file's path.
  *
  * Exit status: 0; 1 on a failure (printed: a connection that could not start or ended, a request reset); 2 on a usage
  * error. Linux only (epoll, UDP on loopback); built by benchmarks/quic.sh against a tree's libhttpasm.so.
@@ -189,8 +191,11 @@ typedef struct load_thread {
 /* Every thread waits here until all are connected, so the window starts for all at once. */
 static pthread_barrier_t connected_barrier;
 
-/* The request every stream carries, with the stream's FIN. */
-static const char request_line[] = "GET /\r\n";
+/* The request every stream carries, with the stream's FIN: "GET " QUICBENCH_TARGET (M4 step 12f; "/" without it) CRLF,
+ * made once by load() before any thread starts and read by all, as h3_request. A target is 256 octets at most (past
+ * that the load refuses to start: a silently cut target would ask a rival's file server for another file). */
+static char request_line[256 + 7];
+static size_t request_line_length;
 
 /* (M4 step 8c) QUICBENCH_H3=1: the load speaks HTTP/3 (this file's header) - h3_request is its request, GET / as one
  * HEADERS frame, made once by load() before any thread starts and read by all (the library reads written octets until
@@ -241,7 +246,7 @@ static int load_request(load_conn *k)
     if (s < 0)
         return -1;
     const uint8_t *octets = h3_mode ? h3_request : (const uint8_t *)request_line;
-    size_t length = h3_mode ? h3_request_length : sizeof request_line - 1;
+    size_t length = h3_mode ? h3_request_length : request_line_length;
     if (httpasm_quic_stream_write(k->c, (uint64_t)s, octets, length, 1) != 0)
         return -1;
     k->dirty = 1;
@@ -489,8 +494,18 @@ static int load(char **argv)
     const char *gro = getenv("QUICBENCH_GRO");
     h3_mode = h3 != NULL && strcmp(h3, "1") == 0;
     gro_mode = gro != NULL && strcmp(gro, "1") == 0;
+    /* (M4 step 12f) The target: QUICBENCH_TARGET, "/" without it - a rival's file server (msquic's quicinteropserver)
+       answers a file's path, where quicbench's own server answers any; refused past 256 octets rather than cut. */
+    const char *target = getenv("QUICBENCH_TARGET");
+    if (target == NULL || target[0] == '\0')
+        target = "/";
+    if (strlen(target) > 256) {
+        fprintf(stderr, "quicbench: QUICBENCH_TARGET is longer than 256 octets\n");
+        return 2;
+    }
+    request_line_length = (size_t)snprintf(request_line, sizeof request_line, "GET %s\r\n", target);
     if (h3_mode)
-        h3_request_length = qp_h3_head(h3_request, "/", 0);   /* (before any thread: they share it, read-only) */
+        h3_request_length = qp_h3_head(h3_request, target, 0);   /* (before any thread: they share it, read-only) */
     for (long i = 0; i < threads; i++) {
         t[i].port = (uint16_t)port;
         t[i].spin = spin != NULL && strcmp(spin, "1") == 0;

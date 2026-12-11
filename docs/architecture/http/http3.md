@@ -73,4 +73,4 @@ once, the response held to HTTP/3's response rules (`httpasm_h3_response`).
 The registry's rows of RFC 9114, the HTTP/3 fuzzers, the server against nghttp3 over OpenSSL 3.5.9's QUIC
 client and its pushes against aioquic's client, the client against OpenSSL's demo HTTP/3 server and aioquic's
 (see [Interop](../../proof/interop.md)), h3spec's conformance cases (see [Conformance](../../proof/conformance.md)),
-and the QUIC interop runner as milestone 4's last step.
+and the QUIC interop runner's HTTP/3 case, our server against its clients and our client against its servers.

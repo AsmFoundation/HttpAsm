@@ -51,6 +51,8 @@ where the code could be wrong and the suite would stay green.
 | h3spec's two fixes | A malformed request head reset with H3_MESSAGE_ERROR, an early answer's stop code, and a one-value frame's Length past 8 refused at its header; judged by the HTTP/3 classes, then h3spec itself | 6 | All caught by the classes |
 | The interop runner's client | `client_quic.asm`'s HTTP/0.9 over QUIC, ECN and key update; the server's 0-RTT mark over HTTP/0.9 | 48 | 42 caught at once, 5 by cases written for them, 1 equivalent |
 | A flight before the packets that need it | `quic_send.asm`'s datagram loop and packet writer: which packet takes a datagram's rest, and when | 32 | 19 caught at once, 1 by a test written for it, 4 equivalent, 5 rare; 3 retired with the dead stores they mutated |
+| The client's clock floor | `client_quic.asm`'s clock, never below the end of the last wait that ran out, judged by the fault sweep's lasting `clock_gettime` failure | 4 | All caught, one once that entry gained a wait only time ends |
+| ACK-only packets' records | `quic_ack.asm`'s rule that a packet that elicits nothing takes at most half of the Application space's records | 7 | 6 caught by the test written for the defect, 1 equivalent |
 
 ## What the mutants found
 

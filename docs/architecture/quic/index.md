@@ -48,5 +48,6 @@ whole and writes the defaults it stands for, so a caller reads back what a zero 
 
 ## Not built
 
-Multipath QUIC (RFC 10069) is out of this milestone. The QUIC interop runner's cases run as part of
-milestone 4's last step; h3spec's already run on every CI run (see [Conformance](../../proof/conformance.md)).
+Multipath QUIC (RFC 10069) is out of this milestone. The client does not follow a server's preferred address: its
+socket is connected to the server's address (see [Interop](../../proof/interop.md), where the QUIC interop runner's
+connection migration case shows it).

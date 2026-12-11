@@ -70,6 +70,7 @@ Longer runs close a step's work, each input at every tier. Some of them, as reco
 | Milestone 3 | X.509's extensions, a 30-minute campaign | 159 million | Nothing; 355 inputs kept |
 | 2026-12-05 | Milestone 3's parsers: DER, X.509, PKCS #12, OCSP, CRLs | 1.36 billion | Nothing in the library; two harnesses' models brought up to date |
 | 2026-12-09 | `server` (HTTP/2 push) and `quic_server` (HTTP/3 push), two hours each | `server` 38.6 million | LeakSanitizer: HTTP/2 answering a stream it had answered early a second time - after a 413, 417 or 431 waiting on the client's window, more data past the head's limit drew another final HEADERS and leaked the first body's copy. Fixed; the input is a seed |
+| 2026-12-11 | Milestone 4's 13 fuzzers - QUIC's codec, protection, connection, both roles, tables and heap, TLS's QUIC mode, HTTP/3's frames and requests, QPACK and its differential against nghttp3, AF_XDP's frames - two hours each, all at once | 3.40 billion: `xdp_frame` 1.11 billion and `quic_codec` 1.07 billion, down to the whole-connection fuzzers, `quic_client` 105,000 and `quic_server` 27,000 | Nothing in the library. `h3_frame`'s reference model had not followed a rule added for h3spec (a frame whose length passes 8 refused at its header): the model was updated, the input made a seed, and `h3_frame` ran its two hours again. The corpora were merged: 13 fuzzers' 3,318 inputs before, 3,812 after |
 
 ## What fuzzing does not cover
 

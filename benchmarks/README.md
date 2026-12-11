@@ -317,6 +317,28 @@ QUICBENCH_GRO=1 SCENARIOS=large benchmarks/flagship.sh . 3 10                  #
 QUICBENCH_GRO=1 PAIRS=4 benchmarks/flagship-ab.sh ../before . 3 10             # a change, paired
 ```
 
+### HTTP/3 against the rivals: `h3.sh`
+
+HttpAsm's server against nginx, h2o, quiche, ngtcp2 and OpenSSL over HTTP/3, and against msquic over HTTP/0.9 on QUIC
+(msquic has no HTTP/3), each server on one CPU (M4 step 12f). The load is written apart from every server: h2load with
+HTTP/3 (nghttp2 1.71.0 on ngtcp2 1.26.0, nghttp3 1.19.0 and OpenSSL 3.5.9); msquic's pair runs quicbench's HTTP/0.9 load
+against both of its servers. `h3/build.sh` builds every rival and the load from pinned sources into
+`~/.cache/httpasm/h3rivals`. Rounds are paired, the order alternating; the figure is each server's CPU time (from
+/proc, its threads included) per request, per octet of the answers or per connection, and its CPU share of the run, and
+a pair's verdict is the geometric mean of its rounds' ratios. Scenarios: `small` (128-octet answers, 32 x 32 in
+flight), `large` (1 MiB answers, 4 x 2), `connect` (2,000 connections of one request at 500 a second) and `serial`
+(500 connections one after another, for OpenSSL's demo server, which holds one at a time). Every answer's octets are
+checked against the body asked for: an error page is no measurement.
+
+The runs take a network namespace whose loopback has an Ethernet's MTU (`MTU`, 1,500 by default; the script uses sudo
+for it): Linux's own loopback carries 64 KiB datagrams, and nginx, which takes its path's MTU from the kernel, sent
+1 MiB answers there in datagrams of 14,828 octets on average - no path between machines carries them.
+
+```bash
+benchmarks/h3/build.sh                     # the rivals and h2load (after tests/interop's OpenSSL and curl builds)
+benchmarks/h3.sh 5 8                       # 5 paired rounds of 8 s; RIVALS, SCENARIOS, MTU and more in its header
+```
+
 ### AF_XDP's copy mode: `xdp.sh`
 
 What the library's own AF_XDP datapath costs in copy mode against the kernel's UDP (M4 step 11d). Copy mode is the
