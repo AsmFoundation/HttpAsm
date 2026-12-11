@@ -1194,8 +1194,8 @@ H3Q_SECTION         equ 0x0400  ; a HEADERS frame's payload is being gathered in
 H3Q_EARLY           equ 0x0800  ; octets of the request's head came in 0-RTT (HTTPASM_REQUEST_EARLY_DATA)
 H3Q_DATA            equ 0x1000  ; a DATA frame began: the body has begun (100 Continue is moot then)
 H3Q_CONTINUE_SENT   equ 0x2000  ; 100 (Continue) went
-H3Q_MALFORMED       equ 0x4000  ; the head broke HTTP/3's rules: the 400 that answers it stops the request's
-                                ; reading with H3_MESSAGE_ERROR, not H3_NO_ERROR (RFC9114-4.1.2-4#2)
+                                ; (0x4000: free - (M4 step 12b) a malformed head is a stream error now, never an
+                                ; answer whose stop needs marking)
 H3Q_PUSHED          equ 0x8000  ; (M4 step 8b) a push stream: ours, its request the promised one, its answer led by
                                 ; the push stream's type and push ID
 H3Q_IN_HANDLER      equ 0x10000 ; (8b) a push stream the running handler promised (on h3conn.promises): never freed

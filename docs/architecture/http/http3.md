@@ -50,7 +50,7 @@ before the body begins.
 | What | The server's answer |
 |---|---|
 | An early answer (413, 417, 431) | the answer, then the request's reading stopped with H3_NO_ERROR |
-| A malformed head | 400, then its reading stopped with H3_MESSAGE_ERROR |
+| A malformed head | the stream reset with H3_MESSAGE_ERROR, and its reading stopped with it while the client still sends: no answer, the handler never sees it |
 | A malformed body or trailers, a field QPACK cannot decode | the stream reset with the error's code |
 | A stream that ends before a whole head | reset with H3_REQUEST_INCOMPLETE |
 | The client's reset of a request still being read | our reset with H3_REQUEST_REJECTED: nothing was processed |
@@ -72,4 +72,5 @@ once, the response held to HTTP/3's response rules (`httpasm_h3_response`).
 
 The registry's rows of RFC 9114, the HTTP/3 fuzzers, the server against nghttp3 over OpenSSL 3.5.9's QUIC
 client and its pushes against aioquic's client, the client against OpenSSL's demo HTTP/3 server and aioquic's
-(see [Interop](../../proof/interop.md)), and the QUIC interop runner and h3spec as milestone 4's last step.
+(see [Interop](../../proof/interop.md)), h3spec's conformance cases (see [Conformance](../../proof/conformance.md)),
+and the QUIC interop runner as milestone 4's last step.

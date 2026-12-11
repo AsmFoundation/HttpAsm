@@ -48,5 +48,5 @@ whole and writes the defaults it stands for, so a caller reads back what a zero 
 
 ## Not built
 
-Multipath QUIC (RFC 10069) is out of this milestone. The QUIC interop runner's cases and h3spec run as
-milestone 4's last step.
+Multipath QUIC (RFC 10069) is out of this milestone. The QUIC interop runner's cases run as part of
+milestone 4's last step; h3spec's already run on every CI run (see [Conformance](../../proof/conformance.md)).

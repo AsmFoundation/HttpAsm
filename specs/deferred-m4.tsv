@@ -181,6 +181,7 @@ RFC9114-3.3-2#2			M5	a connection reused for another origin is the full client's
 RFC9114-3.3-3#*			M5	a connection reused for another origin is the full client's pool
 RFC9114-3.3-4#*			M5	how many connections a client opens to a server is the full client's pool
 RFC9114-4.1.2-4#1			design	the library forwards no HTTP message: it is no intermediary
+RFC9114-4.1.2-5#1			option	not taken (M4 step 12b): a malformed request's stream is reset with H3_MESSAGE_ERROR at once, its reading stopped while the client still sends (4.1.2-4#2: H3ServerTests.ResetsAMalformedHead) - a response first would end the stream, and with the client's side ended too no error would reach the client (h3spec found it so); one sent before a reset may never be read: the reset drops what is not yet sent, and the receiver may discard what it has not consumed (RFC 9000 3.2)
 RFC9114-4.2-5			design	the library translates no HTTP/1.x message to HTTP/3: it is no intermediary
 RFC9114-4.2.1-2#1			option	not taken: a Cookie field goes as one field line; a received one split is joined (4.2.1-2#2: H3ServerTests.JoinsSplitCookies)
 RFC9114-4.3.1-2.12.1#1			design	the library translates no HTTP/1.1 request to HTTP/3: it is no intermediary

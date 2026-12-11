@@ -39,9 +39,12 @@
 ; fields and body copied) and written by the worker (ha_h3_completion).
 ;
 ; Refusals. The server's own early answers (413, 417, 431) stop the request's reading with H3_NO_ERROR once the answer
-; is complete (RFC9114-4.1-15); a malformed head (httpasm_h3_request refused it) gets 400 and its reading stopped with
-; H3_MESSAGE_ERROR (RFC9114-4.1.2-4#2, 4.1.2-5#1: a response before closing); a malformed body or trailers - and a
-; value QPACK cannot decode (RFC9204-7.4-3) - reset the stream and stop its reading with the stream error's code; a
+; is complete (RFC9114-4.1-15); a malformed head (httpasm_h3_request refused it), body or trailers - and a value QPACK
+; cannot decode (RFC9204-7.4-3) - reset the stream and stop its reading with the stream error's code, H3_MESSAGE_ERROR
+; for a malformed message (RFC9114-4.1.2-4#2: a stream error is a reset). (M4 step 12b) A head is not answered 400
+; first: RFC9114-4.1.2-5#1's MAY, a response before closing or resetting, not taken - one that ends the stream carries no
+; error at all once the request ended with its head (h3spec found it so: a stream error must reach the client), and one
+; followed by the reset could be dropped unsent with it (httpasm_quic_stream_reset gives the octets not sent back); a
 ; stream that ends before a whole head is reset with H3_REQUEST_INCOMPLETE (RFC9114-4.1-14#2). A client's reset of a
 ; request still being read gets ours with H3_REQUEST_REJECTED (nothing was processed: RFC9114-4.1.1-5#2); its
 ; STOP_SENDING abandons the request's reading too (H3_REQUEST_CANCELLED). A reading abandoned or reset always cancels
@@ -1114,7 +1117,8 @@ h3_request_frame:
 ; own, RFC 9114 4.2-4.3) and kept in the stream, the trailers by httpasm_h3_trailers. A section QPACK cannot decode is a
 ; connection error (QPACK_DECOMPRESSION_FAILED: the table no longer matches the encoder's), one holding a value too
 ; large to decode the stream's error alone (RFC9204-7.4-3); one past max_head or max_fields gets 431, an expectation
-; other than 100-continue 417, any other refusal of the head 400 (h3_bad_request), of the trailers H3_MESSAGE_ERROR.
+; other than 100-continue 417, any other refusal of the head or the trailers the stream error H3_MESSAGE_ERROR ((M4
+; step 12b) the head's no longer a 400 first: the file's header says why).
 ; A declared body past max_body gets 413 at once.
 ;   In: r12 = the state, r13 = the connection, r14 = the stream. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
 ;   registers.
@@ -1216,8 +1220,6 @@ h3_section_done:
     call    h3_refusal
     jmp     .out
 .bad_request:
-    call    h3_bad_request
-    jmp     .out
 .malformed:
     mov     edi, HTTPASM_H3_MESSAGE_ERROR
     call    h3_stream_fail
@@ -1377,21 +1379,17 @@ h3_stream_fail:
 
 ; -----------------------------------------------------------------------------
 ; h3_refusal: the server's own answer before the request ended - 413, 417 or 431 - and nothing dispatched; the answer
-; stops the request's reading (h3_answer). h3_bad_request: a head that broke HTTP/3's rules, answered 400, its reading
-; stopped with H3_MESSAGE_ERROR.
-;   In: r12 = the state, r13 = the connection, r14 = the stream; h3_refusal: esi = the status. Keeps rbx, rbp, r12-r15.
-;   Clobbers the caller-saved registers.
+; stops the request's reading (h3_answer).
+;   In: r12 = the state, r13 = the connection, r14 = the stream, esi = the status. Keeps rbx, rbp, r12-r15. Clobbers
+;   the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
-h3_bad_request:
-    or      dword [r14 + h3stream.flags], H3Q_MALFORMED
-    mov     esi, 400
 h3_refusal:
     or      dword [r14 + h3stream.flags], H3Q_REFUSED
     ; (falls into h3_error_response)
 
 ; -----------------------------------------------------------------------------
-; h3_error_response: the server's own answer (400, 413, 417, 431, 500), explaining itself in one line of text/plain:
+; h3_error_response: the server's own answer (413, 417, 431, 500), explaining itself in one line of text/plain:
 ; the status's reason phrase (RFC9110-15.5-1#1, 15.6-1#1; every status the engine answers with has one). One that
 ; cannot go (no memory) resets the stream instead (H3_INTERNAL_ERROR).
 ;   In: r12 = the state, r13 = the connection, r14 = the stream, esi = the status. Keeps rbx, rbp, r12-r15. Clobbers
@@ -1953,10 +1951,6 @@ h3_answer:
     test    dword [r14 + h3stream.flags], H3Q_FIN_RECEIVED
     jnz     .pend
     mov     edx, HTTPASM_H3_NO_ERROR
-    test    dword [r14 + h3stream.flags], H3Q_MALFORMED
-    jz      .stop
-    mov     edx, HTTPASM_H3_MESSAGE_ERROR
-.stop:
     call    h3_stop_reading
 .pend:
     mov     rdi, r13

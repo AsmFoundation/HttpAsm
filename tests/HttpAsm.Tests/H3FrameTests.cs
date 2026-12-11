@@ -459,7 +459,9 @@ public sealed unsafe class H3FrameTests
     }
 
     /// <summary>A one-value frame whose payload is not exactly its varint - empty, ending inside it, or holding octets
-    /// after it - is H3_FRAME_ERROR, decided as soon as the mismatch shows: a Length past the varint's fails once the
+    /// after it - is H3_FRAME_ERROR, decided as soon as the mismatch shows: a Length past 8, a varint's most, fails at the
+    /// frame's header with none of its payload awaited (M4 step 12b: h3spec's GOAWAY claims 2^30 octets and sends none -
+    /// the cases with no octets after the header fail only that way); a Length past the varint's own fails once the
     /// varint is read, not after the rest of the payload.</summary>
     /// <param name="length">The Length declared.</param>
     /// <param name="hex">The payload's octets that follow, in hex.</param>
@@ -475,6 +477,9 @@ public sealed unsafe class H3FrameTests
     [InlineData(9ul, "C00000000000000500")]
     [InlineData(0x3FFFFFFFFFFFFFFFul, "05")]
     [InlineData(16384ul, "4005")]
+    [InlineData(9ul, "")]
+    [InlineData(0x40000000ul, "")]
+    [InlineData(0x3FFFFFFFFFFFFFFFul, "")]
     [Requirement("RFC9114-7.1-5#2", "RFC9114-10.8-1")]
     public void RefusesAOneValueFrameThatIsNotExactlyItsValue(ulong length, string hex)
     {

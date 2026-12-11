@@ -80,7 +80,7 @@ The state today, from the gates' own inputs:
 | 1: HTTP/1.1 and HTTP/2 | 5 | 1,003 | 459 | 544 | 0 |
 | 2: TLS 1.3 and cryptography | 31 (5 without rows) | 1,289 | 845 | 444 | 0 |
 | 3: TLS 1.2 and certificates | 36 (5 without rows) | 1,695 | 834 | 861 | 0 |
-| 4: QUIC and HTTP/3 | 19 | 1,386 | 944 | 442 | 0 |
+| 4: QUIC and HTTP/3 | 19 | 1,386 | 943 | 443 | 0 |
 | Not taken yet (HTTP caching) | 1 | 108 | 0 | 0 | 108 |
 
 Milestone 4's gate passes: its rows were read in four parts, every departure they showed fixed and

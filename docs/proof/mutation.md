@@ -46,6 +46,9 @@ where the code could be wrong and the suite would stay green.
 | The frame builder's sums | Its checksums summed from the registers that write the headers | 32 | All caught |
 | IPv6's flow label | The builder's label argument | 7 | All caught |
 | AF_XDP's datapath | `xdp.asm`, `xdp_program.asm`, and the hooks in the driver, the UDP send path and the server, judged as root over veth | 147 | 126 caught at once, 8 by cases written for them, 6 equivalent, 7 rare; 1 retired with the code it mutated |
+| The registry gate's fixes | The departures milestone 4's rows showed, fixed: the blocked sender's keep-alive, the refusal of a connection, a client's later Initials from another Source ID, tokens used once, the preferred address followed from where the client moved, the last packet number, acknowledged ACK ranges, the ACK Delay, 0-RTT after a Retry, the spin bit, loopback addresses, and the first parts' fixes | 99 | 89 caught, several by tests the survivors asked for; 9 equivalent or out of a test's reach; 1 retired with a check another routine already makes |
+| Every packet number in four octets | `quic_send.asm`'s header writer | 7 | 6 caught, 1 equivalent |
+| h3spec's two fixes | A malformed request head reset with H3_MESSAGE_ERROR, an early answer's stop code, and a one-value frame's Length past 8 refused at its header; judged by the HTTP/3 classes, then h3spec itself | 6 | All caught by the classes |
 
 ## What the mutants found
 
@@ -61,6 +64,11 @@ Beyond the tests they asked for, rounds found defects the suite had not:
   second came. The client had taken any server packet as settling the version; RFC 9369 4 settles it
   only by a long header in another version, or by a CRYPTO frame in the original one. Fixed, with a test
   that fails without the fix.
+- **The registry gate's fixes:** one fix was itself wrong. When a client moves before reaching the server's
+  preferred address, the server validates that address again from where the client went. If drawing that
+  path failed, the fix gave the preferred address's connection ID back for another path to take, though the
+  first challenges had already carried it from the address the client left, and RFC 9000 9.5 lets no later
+  path carry it. The ID is retired now.
 
 Some rounds found what the tests could not see, though the code was right:
 

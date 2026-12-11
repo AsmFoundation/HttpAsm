@@ -11,7 +11,8 @@
 ;   DATA, HEADERS   request and push streams: FRAME (the payload's length), PAYLOAD spans in place, END - the field
 ;                   section is QPACK's to decode and the message's framing (4.1) the engine's.
 ;   CANCEL_PUSH,    the control stream: one varint, the whole payload (7.1-5: none short, none over -
-;   GOAWAY,         RFC9114-7.1-5#2, RFC9114-10.8-1): FRAME once whole, with the value. A server's GOAWAY names a
+;   GOAWAY,         RFC9114-7.1-5#2, RFC9114-10.8-1; (M4 step 12b) a length past 8 octets, a varint's most, is
+;                   refused at the header, nothing awaited): FRAME once whole, with the value. A server's GOAWAY names a
 ;   MAX_PUSH_ID     client-initiated bidirectional stream (RFC9114-7.2.6-3); a client never takes MAX_PUSH_ID
 ;                   (RFC9114-7.2.7-3#2). Whether a value may come (push IDs allowed, GOAWAY's IDs only falling,
 ;                   MAX_PUSH_ID's only rising) is the connection's state: the engine's.
@@ -345,6 +346,11 @@ httpasm_h3_read:
     mov     dword [rbx + h3rd.state], H3S_SKIP
     jmp     .skip
 .value_frame:
+    ; (M4 step 12b) CANCEL_PUSH's, GOAWAY's and MAX_PUSH_ID's payload is one varint, 8 octets at most: a longer length
+    ; can only hold octets after it (RFC9114-7.1-5#2), refused here, from the header - nothing held towards a length
+    ; the peer may never send (h3spec sends a GOAWAY of 2^30 octets and none of them).
+    cmp     qword [rbx + h3rd.left], 8
+    ja      .frame_error
     mov     dword [rbx + h3rd.state], H3S_VALUE
     jmp     .value
 .promise_frame:

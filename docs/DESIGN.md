@@ -7892,9 +7892,11 @@ and the approved architecture review of that day, section 1):
           then at the FIN the handler. Frames out of order are H3_FRAME_UNEXPECTED (4.1-7). Every octet is consumed at
           once: memory stays within max_head and max_body a stream.
         - *Refusals:* the server's own early answers (413, 417, 431) are whole answers, then the request's reading
-          stopped with H3_NO_ERROR (4.1-15); a malformed head gets 400 and its reading stopped with H3_MESSAGE_ERROR
-          (4.1.2-5#1: a response, then closing - a reset would discard the 400); a malformed body or trailers, and a
-          value QPACK cannot decode (RFC9204-7.4-3), reset the stream and stop its reading; a stream ending before its
+          stopped with H3_NO_ERROR (4.1-15); a malformed head got 400 and its reading stopped with H3_MESSAGE_ERROR
+          (4.1.2-5#1: a response, then closing - a reset would discard the 400) until step 12b, when h3spec showed that
+          a request ending with its head then got no error at all: since then a malformed head, like a malformed body
+          or trailers and a value QPACK cannot decode (RFC9204-7.4-3), resets the stream (H3_MESSAGE_ERROR for a
+          malformed message, 4.1.2-4#2) and stops its reading; a stream ending before its
           head is reset H3_REQUEST_INCOMPLETE (4.1-14#2). A client's reset of a request being read gets ours with
           H3_REQUEST_REJECTED (4.1.1-5#2); its STOP_SENDING abandons the request's reading (H3_REQUEST_CANCELLED).
           httpasm_exchange_refuse resets our side H3_REQUEST_REJECTED, posted as HTTP/2's REFUSED_STREAM is.
@@ -9187,6 +9189,46 @@ and the approved architecture review of that day, section 1):
           the tests now skip the numbers they forge (white-box) or lose the closing side's datagrams. 7 mutants: 6
           caught, 1 equivalent (no payload octet asked of the room: a room of a header and a tag alone takes no frame).
           Interop: every peer passes.
+      - **12b, h3spec** (2026-12-11): Kazu Yamamoto's conformance tester for QUIC and HTTP/3 servers - its own QUIC
+        stack sending what a server must refuse, each case judging the connection or stream error that comes back -
+        release 0.1.15 (2026-11-06, BSD-3-Clause), pinned in `tests/tools.sh` by its release asset's SHA-256 and run by
+        `H3ServerTests.PassesH3spec` against a server offering "h3" with 0-RTT; `tests/run-linux.sh` names it
+        (`HTTPASM_H3SPEC`, `HTTPASM_REQUIRE_H3SPEC=1`), so CI runs it at every tier on both backends, and a missing
+        binary fails. Its first run: 86 cases, 13 failures, 5 pending (0-RTT among them: the test's first server gave no
+        tickets for it). The failures:
+        - *Ten malformed requests* (a pseudo-field repeated, missing, unknown or after the fields; a request carrying
+          connection, keep-alive, proxy-connection, transfer-encoding, upgrade or a TE other than "trailers"): RFC 9114
+          4.1.2-4#2 makes each a stream error of type H3_MESSAGE_ERROR, and ours answered 400 with the FIN, stopping the
+          reading with H3_MESSAGE_ERROR only while the client still sent (4.1.2-5#1's MAY: a response before closing) -
+          so a request that ended with its head, as each of these did, got an answer and no error at all. A malformed
+          head is now the stream error alone: the stream reset with H3_MESSAGE_ERROR, its reading stopped with it while
+          the client sends (`h3_section_done`'s `.bad_request` falls into `.malformed`; `h3_bad_request` and
+          `H3Q_MALFORMED` are gone). The MAY is deferred as not taken (`specs/deferred-m4.tsv`): a 400 before a reset
+          could be dropped unsent with it (`httpasm_quic_stream_reset` gives the octets not sent back), and its client
+          may discard what it has not read (RFC 9000 3.2). `H3ServerTests.ResetsAMalformedHead` (was
+          `AnswersAMalformedHeadWith400`).
+        - *A GOAWAY claiming 2^30 octets and sending none* ("MUST NOT buffer an over-long frame"): our reader waited for
+          the varint the payload must hold, and the case timed out. CANCEL_PUSH's, GOAWAY's and MAX_PUSH_ID's payload is
+          one varint, 8 octets at most, so a longer Length can only carry octets after it (7.1-5#2's H3_FRAME_ERROR),
+          decided now at the frame's header (`h3_frame.asm`'s `.value_frame`). h3spec still counts that a failure - it
+          accepts H3_EXCESSIVE_LOAD alone - so the case is skipped, as are two more where h3spec reads the RFCs another
+          way:
+        - *KeyUpdate after the client's Finished in the same Handshake CRYPTO data:* h3spec wants CRYPTO_ERROR with
+          unexpected_message (RFC 9001 6-5#2); ours closes with PROTOCOL_VIOLATION first, 4.1.3-10.3's MUST - the
+          Finished gives TLS the next level's keys with Handshake data left unconsumed, decided before TLS reads it.
+        - *A repeated setting identifier the server does not know:* not a MUST (h3spec's own case); 7.2.4-6#2's MAY is
+          taken for every identifier the server knows, and the unknown ones are ignored without a record that would grow
+          with whatever a peer sends.
+
+        After: 83 of the 86 cases (`-s` for the three), none failing, 4 pending - a second control, encoder or decoder
+        stream and a client's push stream cannot be opened against a server that gives a client the three
+        unidirectional streams it needs and no more, which h3spec itself reports as pending. The test pins all three
+        counts with the binary, writes h3spec's whole report to its output, and keeps h3spec's 2-second case timeout
+        (h2spec's too: each pending case waits it out, so `-t 10000` made a run 13.7 s -> 45.7 s). 6 mutants (the two
+        fixes, and an early answer's stop code), judged by the H3 classes and then h3spec itself: all caught by the
+        classes. The coverage preview (the instrumented library, h3spec at v1, v2 and v3, H3FrameTests and
+        H3ServerTests at v3): no entry of `tests/coverage/unreachable.tsv` reached, so h3spec makes none stale, and every
+        block and edge of `h3_frame.asm` run (77 blocks, 174 edges).
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built

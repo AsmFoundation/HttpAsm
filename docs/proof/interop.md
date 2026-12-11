@@ -58,4 +58,4 @@ is the peer of RFC 8879's compressed certificates - an implementation of each co
 ## Not yet run
 
 The QUIC interop runner's stacks in both roles, Chromium's and Firefox's HTTP/3, and curl over HTTP/3 are
-milestone 4's last step.
+part of milestone 4's last step.

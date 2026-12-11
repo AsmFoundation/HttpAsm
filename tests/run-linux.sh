@@ -44,7 +44,8 @@
 #
 # External tools: tests/tools.sh fetches them (pinned by SHA-256) into tests/.tools/: h2spec
 # (HTTPASM_H2SPEC, with HTTPASM_REQUIRE_H2SPEC=1: Http2Tests.PassesH2spec must run its 146
-# cases), Intel SDE (unpacked into ~/.cache/httpasm/sde inside WSL), and the crypto's official
+# cases), h3spec (M4 step 12b: HTTPASM_H3SPEC, with HTTPASM_REQUIRE_H3SPEC=1:
+# H3ServerTests.PassesH3spec must run its cases), Intel SDE (unpacked into ~/.cache/httpasm/sde inside WSL), and the crypto's official
 # test vectors (HTTPASM_VECTORS = the tools directory, with HTTPASM_REQUIRE_VECTORS=1: a vector
 # test that finds no vectors fails instead of skipping). The ECH interop peer (4f5:
 # tests/interop/echpeer, Go's crypto/tls at the release its go.mod pins) is built here on the
@@ -146,7 +147,7 @@ run_suite() {
     native|wsl)
       local dotnet=dotnet
       if [ "$runner" = wsl ]; then dotnet='$HOME/.dotnet/dotnet'; fi
-      on_linux "$linux_env cd '$(lpath "$out")' && HTTPASM_CPU=$cpu HTTPASM_REQUIRE_LINUX=1 HTTPASM_H2SPEC='$(lpath "$tools")/h2spec' HTTPASM_REQUIRE_H2SPEC=1 HTTPASM_VECTORS='$(lpath "$tools")' HTTPASM_REQUIRE_VECTORS=1 HTTPASM_REQUIRE_URING=$require_uring HTTPASM_TEST_IO=$test_io $echpeer_env DOTNET_NOLOGO=1 $dotnet HttpAsm.Tests.dll $*"
+      on_linux "$linux_env cd '$(lpath "$out")' && HTTPASM_CPU=$cpu HTTPASM_REQUIRE_LINUX=1 HTTPASM_H2SPEC='$(lpath "$tools")/h2spec' HTTPASM_REQUIRE_H2SPEC=1 HTTPASM_H3SPEC='$(lpath "$tools")/h3spec' HTTPASM_REQUIRE_H3SPEC=1 HTTPASM_VECTORS='$(lpath "$tools")' HTTPASM_REQUIRE_VECTORS=1 HTTPASM_REQUIRE_URING=$require_uring HTTPASM_TEST_IO=$test_io $echpeer_env DOTNET_NOLOGO=1 $dotnet HttpAsm.Tests.dll $*"
       ;;
     docker)
       # Docker Desktop on Windows needs a Windows path; Git Bash's /k/... form means nothing to it.
@@ -157,6 +158,7 @@ run_suite() {
         -v "$dout:/t:ro" -w /t -v "$dtools:/tools:ro" \
         -e HTTPASM_CPU="$cpu" -e HTTPASM_REQUIRE_LINUX=1 -e DOTNET_NOLOGO=1 -e DOTNET_CLI_TELEMETRY_OPTOUT=1 \
         -e HTTPASM_H2SPEC=/tools/h2spec -e HTTPASM_REQUIRE_H2SPEC=1 \
+        -e HTTPASM_H3SPEC=/tools/h3spec -e HTTPASM_REQUIRE_H3SPEC=1 \
         -e HTTPASM_VECTORS=/tools -e HTTPASM_REQUIRE_VECTORS=1 \
         -e HTTPASM_REQUIRE_URING="$require_uring" -e HTTPASM_TEST_IO="$test_io" \
         mcr.microsoft.com/dotnet/aspnet:10.0 \

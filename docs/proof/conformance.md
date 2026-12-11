@@ -8,6 +8,35 @@ Suites written by others, run against HttpAsm unchanged. Each is pinned by versi
 h2spec 2.6.0's 146 cases run against HttpAsm's server in cleartext and over TLS, on both I/O backends
 (`Http2Tests.PassesH2spec`). CI requires all 146 to pass.
 
+## HTTP/3 and QUIC: h3spec
+
+h3spec is Kazu Yamamoto's conformance tester for QUIC and HTTP/3 servers. Its own QUIC stack sends what a
+server must refuse: packets with reserved bits set, malformed transport parameters, frames on the wrong
+streams, bad QPACK, malformed requests. Each case judges the connection or stream error that comes back.
+Release 0.1.15 runs against HttpAsm's server offering HTTP/3 with 0-RTT, on both I/O backends
+(`H3ServerTests.PassesH3spec`).
+
+- **83 of its 86 cases run, and none fails.** CI requires the run, and the test pins all three counts.
+- **Four cases are pending, by h3spec's own verdict.** A second control, encoder or decoder stream, or a
+  client's push stream, cannot be opened against a server that gives a client the three unidirectional
+  streams it needs and no more.
+- **Three cases are skipped, because h3spec reads the RFCs another way:**
+  - *A KeyUpdate message right after the client's Finished, in the same Handshake data.* h3spec wants
+    CRYPTO_ERROR with unexpected_message. HttpAsm closes with PROTOCOL_VIOLATION, as RFC 9001 4.1.3 requires
+    when TLS moves to the next keys with Handshake data left unread.
+  - *A setting identifier the server does not know, repeated.* No MUST covers it. HttpAsm refuses a repeated
+    identifier it knows (RFC 9114 7.2.4's MAY), and ignores unknown ones without keeping a record that would
+    grow with whatever a peer sends.
+  - *A GOAWAY that claims 2^30 octets and sends none.* h3spec accepts only H3_EXCESSIVE_LOAD. HttpAsm refuses
+    the frame at its header with H3_FRAME_ERROR: a GOAWAY holds one varint, at most 8 octets, so anything
+    longer has octets after its value (RFC 9114 7.1).
+- **Its first run found two departures, both fixed:**
+  - A malformed request was answered with a 400 that ended the stream. When the request had ended too, no
+    error reached the client, though RFC 9114 4.1.2 makes a malformed request a stream error. It is now reset
+    with H3_MESSAGE_ERROR, with no answer.
+  - A CANCEL_PUSH, GOAWAY or MAX_PUSH_ID frame longer than 8 octets was held open while its payload was
+    awaited. It is now refused at its header.
+
 ## TLS: BoGo
 
 BoGo is BoringSSL's own TLS test runner (`ssl/test/runner` at a pinned commit). It drives HttpAsm through
@@ -100,4 +129,4 @@ nothing left blocked and no octet of the encoder stream left untaken.
 
 ## Not yet run
 
-h3spec (HTTP/3's conformance suite) and the QUIC interop runner are milestone 4's last step.
+The QUIC interop runner is part of milestone 4's last step.

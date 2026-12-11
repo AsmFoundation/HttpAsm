@@ -5,6 +5,10 @@
 #
 #   h2spec 2.6.0 (linux amd64): HTTP/2 conformance, 146 cases. Http2Tests.PassesH2spec runs it
 #   when HTTPASM_H2SPEC names the binary; tests/run-linux.sh and CI set that.
+#   h3spec 0.1.15 (2026-11-06, linux x86_64; BSD-3-Clause): Kazu Yamamoto's conformance tester
+#   for QUIC and HTTP/3, its own QUIC stack sending what a server must refuse, 86 cases (M4 step
+#   12b). H3ServerTests.PassesH3spec runs it when HTTPASM_H3SPEC names the binary;
+#   tests/run-linux.sh and CI set that. One static binary: the release asset itself is pinned.
 #   Intel SDE 10.13.1 (2026-07-28, linux): Intel's Software Development Emulator, which runs a
 #   program as a CPU with newer instructions would (AVX-512 among them). tests/run-linux.sh
 #   runs the suite's v4 tier under it on a CPU without AVX-512, so the AVX-512 versions are
@@ -49,6 +53,13 @@ if [ ! -x "$tools/h2spec" ] || [ "$tools/h2spec_linux_amd64.tar.gz" -nt "$tools/
   chmod +x "$tools/h2spec"
   touch "$tools/h2spec"
 fi
+
+# (The binary is the download: fetch re-checks its hash on every run, and the execute bit is
+# set every time - a checkout on a file system that keeps none, or a copy, loses it.)
+fetch h3spec \
+  https://github.com/kazu-yamamoto/h3spec/releases/download/v0.1.15/h3spec-linux-x86_64 \
+  c3c5f497153f4ba81f82023791ba7f9a4bc46d4141211e614196f141c5996830
+chmod +x "$tools/h3spec"
 
 sde_archive=sde-external-10.13.1-2026-07-28-lin.tar.xz
 fetch "$sde_archive" \

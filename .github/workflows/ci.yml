@@ -52,8 +52,9 @@
 #        refusals (no zero-copy, an interface already held); HTTPASM_REQUIRE_XDP=1 makes a skip
 #        a failure.
 #      HTTPASM_REQUIRE_LINUX=1: a native test that would skip fails instead, so nothing passes
-#      by not running. h2spec and Intel SDE come from tests/tools.sh, pinned by version and
-#      SHA-256; h2spec's 146 cases are required. The interop peers too: Go's ECH peer, and
+#      by not running. h2spec, h3spec and Intel SDE come from tests/tools.sh, pinned by version
+#      and SHA-256; h2spec's 146 cases are required, and (M4 step 12b) h3spec's run with none
+#      failed. The interop peers too: Go's ECH peer, and
 #      (4g) OpenSSL 3.5.9 built with zlib, Brotli and zstd from tests/tools.sh's pinned archives
 #      (tests/interop/openssl/build.sh, its work dir cached by those pins: certificate
 #      compression against an implementation of its own). HTTPASM_REQUIRE_URING=1: the runner's kernel
