@@ -9381,6 +9381,37 @@ and the approved architecture review of that day, section 1):
           its log saying "Failed to unregister write callback during cleanup", while it was still sending it, nothing of
           the client's on that stream before it - and quic-go's and ngtcp2's clients pass it (their streams' windows
           512 KiB and 16 MiB, ours 4 MiB: not the window). Its cause in mvfst is not found.
+        - *Our client against the runner's 17 servers, the full run with the fix* (11:19-14:39 UTC; a 09:10 run died at
+          its ninth server, VM 920's 40 GB disk filled with the cases' captures - 1.3 GB a server - as its ssh session
+          ended: runs now start detached, a pruner beside them). Every case each server takes, 22 of them, and the two
+          measurements: handshake, long round trip, multiplexing, blackhole, key update, transfer loss and corruption,
+          IPv6 17 of 17; transfer 16 of 17; resumption 16 of the 16 taking it; ChaCha20, Retry and HTTP/3 15 of the 15
+          taking them; the amplification limit 15 of 17; port rebinding 14, address rebinding 13; 0-RTT 12 of 15;
+          handshake loss and corruption 11 of 16 each; ECN 7 of 7; version 2 5 of 9; connection migration 0 of 6.
+          Goodput over the 10 Mbit/s link 8.7 to 9.6 Mbit/s against every server, and beside competing TCP 3.1 to 8.6.
+          Each failure's cause, from its capture or the runner's own check, and control runs with quic-go's and ngtcp2's
+          clients where they decide:
+          - *The servers':* the rebinds against nginx, haproxy and go-x-net (the controls fail them alike); mvfst's
+            address rebinding, on the runner's check of the server (its first packet on the new path carried no
+            PATH_CHALLENGE; it passed at 08:29); the amplification limit against mvfst, which exceeds it (the controls
+            fail it alike); and against msquic, the amplification limit and 19 and 15 of the 50 handshakes under loss and
+            corruption: when a ClientHello's first datagram arrives alone, msquic acknowledges it under a Source
+            Connection ID (the client's original Destination ID) and answers the whole hello under another, and
+            RFC9000-7.2-7 makes the client discard every packet with the second - those handshakes never complete.
+          - *Our choices:* connection migration (not built, above); version 2 against aioquic, picoquic, haproxy and kwik,
+            which follow the client's preference, and the client prefers version 1 (`client_quic.asm`'s versions [1, 2];
+            RFC 9368 3: descending preference) - ngtcp2's interop client, set to prefer version 2 in that case, passes;
+            0-RTT against haproxy, msquic and rama, the runner allowing the client 1-RTT octets of half its requests'
+            size: the first flight's 12,000-octet window holds the two-datagram hybrid ClientHello and 8 datagrams of
+            0-RTT, the rest of the 40 requests (7 against haproxy) waiting for the handshake, and the client's DPLPMTUD
+            probes (1,472 octets) in its first idle moments - quic-go's and ngtcp2's clients pass all three; and the
+            handshakes under loss against quiche, kwik and neqo (one or two of 50 each) and lsquic (17 and 12), each a
+            connection silent 10 s - the two-datagram hello needs both of an attempt's datagrams through, the backoff
+            doubles from a second (RFC 9002 6.2.1), and in the first run's capture no datagram of lsquic's reached the
+            client in 16 of its failed connections.
+          - *Unexplained:* mvfst's transfer, as above.
+          Not changed, each a choice for the owner: a setting for the client to prefer version 2, and the interop image
+          offering X25519 alone (a one-datagram ClientHello).
       - **12d, browsers and curl over HTTP/3** (2026-12-11; `tests/interop/run.sh`'s peers `browsers_h3` and `curl_h3`,
         in CI's interop step): the server's HTTP/3 against the clients people run, each verifying the chain as it
         would any site's. 35 cases, every one passing at its first run once the cases themselves were right - no

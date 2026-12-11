@@ -116,6 +116,66 @@ is its "unsupported", and Chrome takes only the HTTP/3 case.
 > neqo's and rama's resumption cases failed on it, and so did three clients' multiplexing cases. See
 > [The handshake](../architecture/quic/handshake.md), "Flights in datagrams".
 
+### Our client against the runner's servers
+
+Run on 2026-12-11 against the 17 servers of the pinned list, every case each, with the client's fix below. A case a
+server does not take is its "unsupported".
+
+| Case | Passed | Failed | The server does not take it |
+|---|---:|---:|---:|
+| handshake, long round trip, multiplexing, blackhole, key update, transfer loss and corruption, IPv6 | 17 each | 0 | 0 |
+| transfer | 16 | 1 | 0 |
+| resumption | 16 | 0 | 1 |
+| ChaCha20, Retry, HTTP/3 | 15 each | 0 | 2 |
+| amplification limit | 15 | 2 | 0 |
+| port rebinding | 14 | 3 | 0 |
+| address rebinding | 13 | 4 | 0 |
+| 0-RTT | 12 | 3 | 2 |
+| handshake loss, handshake corruption | 11 each | 5 each | 1 |
+| ECN | 7 | 0 | 10 |
+| version 2 | 5 | 4 | 8 |
+| connection migration | 0 | 6 | 11 |
+
+The runner's two measurements passed against every server: the goodput of a download over its 10 Mbit/s link, 8.7 to
+9.6 Mbit/s, and the same beside a competing TCP flow, 3.1 to 8.6 Mbit/s.
+
+- **Connection migration** is not built in the client: its socket is connected to the server's address, so the
+  kernel drops what any other address sends, and it cannot follow a server's preferred address. The runner gives the
+  client its transfer case and expects it to move, so the case fails against every server that offers an address.
+- **Handshake loss and corruption** drop or corrupt 30% of the datagrams, in bursts, over 50 handshakes of 10 seconds
+  each. The client's ClientHello takes two datagrams, its hybrid post-quantum key share (X25519MLKEM768) being 1,216
+  octets, so both must arrive, and its probe timeout doubles from a second (RFC 9002 6.2.1: a client keeps its backoff
+  until the server has validated its address). Against quiche, kwik and neqo, one or two handshakes of the 50 ran out
+  of their 10 seconds. Against msquic, 19 and 15 did, msquic's own doing: when the hello's first datagram arrives
+  alone, msquic acknowledges it under a Source Connection ID it later changes, and RFC 9000 7.2 makes the client
+  discard every packet under the new one, so that handshake never completes. Against lsquic, 17 and 12 did: in the
+  first run's capture, no datagram of lsquic's reached the client in 16 of its failed connections, though each sent its
+  hello four times. In that first run, quic-go counted one handshake twice: it forgets a handshake that hears nothing
+  for 5 seconds, and the client's backoff had passed that.
+- **0-RTT** allows the client 1-RTT data of half its requests' size, across both of the case's connections. Two
+  things of ours spend it. The first flight's congestion window, 12,000 octets, holds the two-datagram ClientHello and 8
+  datagrams of 0-RTT, so where the handshake completes before the window frees, the last of the 40 requests go in
+  1-RTT (7 against haproxy). And the client sends DPLPMTUD probes, 1,472 octets each, in its first idle moments on each
+  connection. Against haproxy, msquic and rama the total passes the allowance; quic-go's and ngtcp2's clients stay
+  within it.
+- **Version 2:** the client starts in version 1 and offers version 2 (RFC 9368), preferring version 1. aioquic,
+  picoquic, haproxy and kwik follow the client's preference and stay in version 1. ngtcp2's client, set to prefer
+  version 2 in this case, passes; ours has no such setting.
+- **The amplification limit:** mvfst's server sends past it, and quic-go's and ngtcp2's clients fail the same. Against
+  msquic, its Source Connection ID changes as under handshake loss.
+- **Port and address rebinding** fail against nginx, haproxy and go-x-net, as quic-go's and ngtcp2's clients do.
+  Against mvfst, address rebinding failed on the runner's check of the server: mvfst's first packet on the new path
+  carried no PATH_CHALLENGE. It passed on another run.
+- **mvfst's transfer:** mvfst resets the 5 MiB file's stream about 5 seconds in, with nothing of the client's on that
+  stream before it. quic-go's and ngtcp2's clients pass, with stream windows of 512 KiB and 16 MiB against our 4 MiB.
+  The cause is not found.
+
+> [!NOTE]
+> The runner found a defect in the client's first run: a download stalled for good against the eleven servers that
+> never acknowledge a packet of acknowledgments alone, quic-go and ngtcp2 among them. Such packets filled every record
+> the client keeps of its sent packets, and with no record free it could not send the stream credit the server waited
+> for. See [Loss recovery](../architecture/quic/loss-recovery.md), "Acknowledging".
+
 ## Browsers and curl over HTTP/3
 
 `tests/interop/run.sh` also runs the server's HTTP/3 against the clients people use. Each verifies the
@@ -152,7 +212,3 @@ cases:
 
 **curl's build:** neither Ubuntu 24.04's curl nor CI's speaks HTTP/3, so `tests/interop/curl/build.sh`
 builds one from pinned releases.
-
-## Not yet run
-
-Our client against the runner's servers is part of milestone 4's last step.
