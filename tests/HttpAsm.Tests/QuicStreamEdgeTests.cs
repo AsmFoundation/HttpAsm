@@ -1130,4 +1130,50 @@ public sealed unsafe partial class QuicStreamEdgeTests
         Assert.Equal(0, link.Client.Write(0, new byte[100], fin: true));
         Assert.Contains(Frames(link, link.Client.Send(link.Now + 1_000_000)), f => f.Type is >= 0x08 and <= 0x0f);
     }
+
+    /// <summary>
+    /// (M4 step 12c) A receiver whose packets are acknowledgments alone still sends credit when its peer never acknowledges
+    /// them - as RFC 9000 13.2.1 lets a peer do (a packet that elicits nothing is owed no acknowledgment), and as quic-go,
+    /// ngtcp2 and nine more of the QUIC interop runner's servers do. The forged server's 300 packets of ten octets each on
+    /// its stream 1, each answered by the client's ACK alone and none acknowledged: the Application space's records (256)
+    /// hold exactly 128 of those ACK-only packets - half of them; the rest go unrecorded - so 2,000 octets consumed of the
+    /// stream's window of 4,000 send MAX_STREAM_DATA of 6,000 at once (RFC9000-4.2-5: never waiting on the sender's
+    /// STREAM_DATA_BLOCKED), its packet the 129th record. Until 12c's client matrix the ACK-only packets' records filled
+    /// the ring, which then let nothing ack-eliciting go - nothing would ever release them: no acknowledgment comes for
+    /// packets that elicit none - and the runner's transfer case stalled at its 5 MiB file's first 4 MiB against eleven
+    /// servers, the client's credit never sent.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-4.2-5")]
+    public void SendsCreditThoughItsAcknowledgmentsAreNeverAcknowledged()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        QuicParams windows = QuicSide.DefaultParams();
+        windows.InitialMaxStreamDataBidiRemote = 4000;
+        using var server = new QuicSide(world, true);
+        using var client = new QuicSide(world, false, parameters: windows);
+        using QuicLink link = Connected(server, client);
+        link.Client.AutoConsume = false;
+        var track = new QuicWire.Track();
+        uint capacity = QuicLoss.SentCapacity(link.Client, QuicLoss.Application);
+        Assert.Equal(256u, capacity);
+        int acks = 0;
+        for (int i = 0; i < 300; i++)
+        {
+            Forge(link, StreamFrame(1, (ulong)i * 10, new byte[10]));
+            link.Client.Expire(link.Now + 1_000_000);
+            List<QuicWire.Packet> answer = Drain(link, link.Now + 1_000_000, track);
+            Assert.All(answer.SelectMany(p => p.Frames), f => Assert.True(f.Type is 0x02 or 0x03, $"frame 0x{f.Type:x}"));
+            acks += answer.Count;
+        }
+
+        Assert.True(acks > (int)capacity, $"{acks} ACK-only packets");
+        Assert.Equal((int)capacity / 2, QuicLoss.Records(link.Client, QuicLoss.Application).Count);
+        Assert.Equal(0, link.Client.Consumed(1, 2000));
+        List<QuicModel.Frame> credit = [.. Drain(link, link.Now + 1_000_000, track).SelectMany(p => p.Frames)];
+        Assert.Single(credit, f => f.Type == 0x11 && f.V1 == 1 && f.V2 == 6000);
+        Assert.Equal(((int)capacity / 2) + 1, QuicLoss.Records(link.Client, QuicLoss.Application).Count);
+        QuicLoss.AssertCounts(link.Client);
+    }
 }

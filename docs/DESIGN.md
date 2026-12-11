@@ -9342,6 +9342,39 @@ and the approved architecture review of that day, section 1):
           socket (which loses the connect's ICMP "nothing listens" answer) or a second socket on the same local port,
           and either would change every client's behaviour; and our server listens on one port, so it cannot offer a
           preferred address of its own (that case's server side answers "unsupported").
+        - *Our client against the runner's 17 servers - the defect it found: a receiver's credit that could never go*
+          (`quic_ack.asm`'s ha_quic_sent). The first run (2026-12-11, 05:44) failed transfer against eleven servers,
+          blackhole against ten and the rebinds against nine, each the same way: the client stopped receiving at its
+          5 MiB file's first 4 MiB (the stream window) and timed out 10 s later (-ETIMEDOUT). quic-go's qlog showed its
+          STREAM_DATA_BLOCKED at 4,194,304 and no MAX_STREAM_DATA or MAX_DATA ever received; the client's decrypted
+          capture, no ack-eliciting frame after its NEW_CONNECTION_IDs 0.86 s in - not even the NEW_CONNECTION_ID
+          quic-go's RETIRE_CONNECTION_ID owed at 7.1 s. The six servers it passed against (quinn, picoquic, lsquic,
+          s2n-quic, rama, msquic) all acknowledge a client's ACK-only packets in their own ACK frames; the eleven never
+          do - RFC 9000 13.2.1 owes a packet that elicits nothing no acknowledgment. Every packet sent takes a record
+          in its space's ring until it is acknowledged or lost, and the Application ring, unlike Initial's and
+          Handshake's, never drops its oldest: its records point at frame records whose acknowledgment releases the
+          caller's buffers. So a downloading client's ACK-only packets filled all 256 records (config.flight), and
+          with the ring full ha_quic_flow_wants let nothing ack-eliciting go - the credit, the connection IDs - while
+          nothing would ever release those records: their compaction needs a later packet acknowledged, and the peer
+          acknowledges only what elicits it. Local runs never met it: our own server acknowledges ACK-only packets as
+          quinn does. Now a packet that elicits nothing takes an Application record only while fewer than half the
+          records are held; past that it goes unrecorded (as it did with the ring full), so the other half always
+          holds what must be acknowledged, and the first such packet's acknowledgment releases the rest. A
+          non-eliciting record serves the ACK frames' trimming (12a's `.ack_named`) and ECN's count, both fine with
+          fewer. `QuicStreamEdgeTests.SendsCreditThoughItsAcknowledgmentsAreNeverAcknowledged` (RFC9000-4.2-5: 300
+          forged packets each answered by an ACK alone, none acknowledged - the ring holds exactly 128 of them, and
+          half a window consumed sends MAX_STREAM_DATA at once, the 129th record) failed first (256 records) and
+          passes; the whole suite passes (6,920 tests). Mutation testing, 7 mutants of the rule - no half, the test's
+          sense inverted, one record more, a quarter, the Initial ring's path, the Application test inverted - 6 caught
+          by the test, 1 equivalent (QR_IN_FLIGHT in place of QR_ACK_ELICITING differs only for a 1-RTT ACK padded
+          behind a client's Initial, which goes before anything but 0-RTT records could hold half the ring; said
+          beside the code). Rerun with the fix (08:29) against the eleven: transfer, blackhole and both rebinds 37 of
+          44. Six of the seven left are the rebinds against nginx, haproxy and go-x-net, which quic-go's and ngtcp2's
+          clients fail the same (control runs): the servers'. The seventh, mvfst's transfer, failed the same way before
+          the fix (-ECONNRESET, not the stall): mvfst reset the 5 MiB file's stream about 5 s in, with error 2^62 - 1,
+          its log saying "Failed to unregister write callback during cleanup", while it was still sending it, nothing of
+          the client's on that stream before it - and quic-go's and ngtcp2's clients pass it (their streams' windows
+          512 KiB and 16 MiB, ours 4 MiB: not the window). Its cause in mvfst is not found.
       - **12d, browsers and curl over HTTP/3** (2026-12-11; `tests/interop/run.sh`'s peers `browsers_h3` and `curl_h3`,
         in CI's interop step): the server's HTTP/3 against the clients people run, each verifying the chain as it
         would any site's. 35 cases, every one passing at its first run once the cases themselves were right - no

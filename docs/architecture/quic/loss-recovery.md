@@ -32,6 +32,19 @@ not as they were; a DATAGRAM never. A space's records are forgotten when its key
 - **What an acknowledged ACK frame named is not named again** (RFC 9000 13.2.4): once the peer acknowledges a
   packet of ours that carried an ACK frame, the ranges at or below that frame's Largest Acknowledged are
   dropped, and a packet at or below it that comes later is taken for a duplicate.
+- **A packet of acknowledgments alone takes at most half of the records.** Every 1-RTT packet sent is
+  recorded until it is acknowledged or lost, and `config.flight` packets' records are all there are. The peer
+  owes no acknowledgment for a packet that elicits none (RFC 9000 13.2.1), and a receiver whose packets are
+  all acknowledgments - a client downloading, a server taking an upload - sends nothing that draws one until it
+  owes credit. So once half of the records are held, such a packet goes unrecorded. The other half stays for
+  the packets that must be acknowledged - credit, new connection IDs, a PING - and the acknowledgment of the
+  first of them lets the rest go.
+
+> [!NOTE]
+> A defect the QUIC interop runner found: before, packets of acknowledgments alone could take every record.
+> Downloading a 5 MiB file, the client then could not send the stream credit the server waited for, and the
+> transfer stopped at the stream's first 4 MiB. It failed so against the eleven servers that never acknowledge
+> a packet of acknowledgments alone, quic-go and ngtcp2 among them.
 
 ## Round-trip time
 

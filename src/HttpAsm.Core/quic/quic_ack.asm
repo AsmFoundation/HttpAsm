@@ -741,6 +741,10 @@ ha_quic_ack_in:
     ; at a doubling interval while the peer acknowledged each one, forever: OpenSSL 3.5.9's QUIC client in
     ; tests/interop/hqossl.c's key update case, its second update soon after its first, dropped one PTO of our
     ; packets (256: the whole ring) under keys it was not yet taking - CI run 48102622921 hung there 600 s.
+    ; (M4 step 12c) Since ha_quic_sent records a packet that elicits nothing only while the ring is less than half
+    ; full, such a packet - an ACK alone - may be the unrecorded one too: a peer that acknowledges our ACK-only packets
+    ; (quinn, picoquic, msquic do) can name those alone. The same run is right for it: the losses are judged by the
+    ; numbers as for any newly acknowledged packet, so the records below it lost by A.10's rules go as they would.
     ; What the packet cannot give stays untaken: no RTT sample (no send time), no octets for the window, no
     ; marked packet for ECN's count (its counts are judged by what is known: a CE grown at send time 0 is
     ; inside any recovery period, no event). The Initial and Handshake rings drop their oldest record when
@@ -1016,8 +1020,17 @@ ha_quic_rtt:
 ; neither acknowledged nor lost later); the Application ring never does - its records point at frame
 ; records whose acknowledgment releases the caller's buffers - so ha_quic_flow_wants sends nothing
 ; ack-eliciting there while it is full, and an ACK-only packet (nothing to release, nothing to resend)
-; goes unrecorded then, outside recovery's counts. (5a) A recorded packet enters recovery's counts and
-; may arm the loss detection timer (quic_loss.asm's ha_quic_loss_sent: RFC 9002 A.5).
+; goes unrecorded then, outside recovery's counts. (M4 step 12c) A packet that elicits nothing takes an
+; Application record only while fewer than half the ring's records are held, so such packets alone can
+; never fill it: their records leave only when a later packet is acknowledged (ha_quic_ack_in's
+; compaction), the peer owes them no acknowledgment (RFC 9000 13.2.1), and a receiver whose packets are
+; ACKs alone - a client downloading, a server taking an upload - sends nothing that elicits one until it
+; owes credit; with the ring full of them that credit could never go (MAX_STREAM_DATA, MAX_DATA, a
+; NEW_CONNECTION_ID: ha_quic_flow_wants), and nothing would ever release them - the QUIC interop runner's
+; transfer case stalled so at 4 MiB against eleven servers that acknowledge none of a client's ACK-only
+; packets. Half the ring stays for packets that elicit an acknowledgment, whose ACK then releases the
+; rest. (5a) A recorded packet enters recovery's counts and may arm the loss detection timer
+; (quic_loss.asm's ha_quic_loss_sent: RFC 9002 A.5).
 ;   In: rbx the connection, esi the space, rdx the packet number, ecx its octets, r8d its QR_*
 ;   flags in the low 16 bits and (4c) its path slot in bits 16-23, r9 its CRYPTO octets' offset
 ;   (QR_CRYPTO), r10d their count, r11 (4b, QR_FRAMES) its first frame record's index in the low
@@ -1048,10 +1061,25 @@ ha_quic_sent:
     mov     r13, rdx                        ; the packet number
     mov     r14d, ecx                       ; its octets
     mov     eax, [r12 + ha_quic_space.sent_count]
+    cmp     r15d, QS_APPLICATION
+    jne     .ring
+    ; The Application ring keeps every record it has: the room a packet may take is the whole ring for one that
+    ; elicits an acknowledgment, (M4 step 12c) half of it for one that elicits none (the header says why).
+    ; (Mutation testing's H4 - QR_IN_FLIGHT tested in place of QR_ACK_ELICITING - differs only for an Application
+    ; packet in flight that elicits nothing: a 1-RTT ACK padded behind a client's Initial (RFC 9000 14.1), which goes
+    ; before the handshake completes, when nothing but 0-RTT packets could hold the ring - more than half of it
+    ; unacknowledged at that moment would be needed to tell them apart, and the padded ACK then only recorded or not.)
+    mov     ecx, [r12 + ha_quic_space.sent_capacity]
+    test    dword [rsp + 24], QR_ACK_ELICITING
+    jnz     .application_room
+    shr     ecx, 1                          ; (config.flight is 16 at least: 8 records at least)
+.application_room:
+    cmp     eax, ecx
+    jb      .room
+    jmp     .unrecorded
+.ring:
     cmp     eax, [r12 + ha_quic_space.sent_capacity]
     jb      .room
-    cmp     r15d, QS_APPLICATION
-    je      .unrecorded                     ; the Application ring keeps every record it has
     ; Full: the oldest goes - (5a) taken for lost unless released already.
     mov     r8d, [r12 + ha_quic_space.sent_head]
     shl     r8, HA_QUIC_RECORD_SHIFT
