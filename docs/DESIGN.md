@@ -9642,7 +9642,11 @@ the simulator's timing, or a choice the owner made - and the one defect it showe
 Firefox and curl over HTTP/3 (12d: 35 cases); the fuzzing campaign (12e: all 13 of M4's fuzzers two hours each, no
 finding in the library); and the benchmarks against nginx, h2o, quiche, ngtcp2, OpenSSL and msquic (12f: HttpAsm
 costs less in every pair and scenario but nginx's bulk path, a tie). Every step of CI passes on it before main moves.
-By the owner's order the work pauses here; M5 (the .NET interfaces) is next when they decide.
+Two things stay open, each recorded in 12c: mvfst's reset of the transfer case's stream (its cause in mvfst not
+found), and the instrumented builds' rare STREAM Length written wrong (never under Release's library; not found).
+Two candidates wait for the owner, both measured in 12c: a probe pair carrying a one-datagram ClientHello twice, and
+the interop image's key share. By the owner's order the work pauses here; M5 (the .NET interfaces) is next when they
+decide.
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built
