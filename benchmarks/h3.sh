@@ -251,10 +251,13 @@ load() {
   local name="$1" port="$2" scenario="$3" target text
   target="$(path "$name" "$scenario")"
   if [ "$name" = msquic ] || [ "$name" = httpasm-hq ]; then
-    local c="$connections" s="$streams"
+    # quicbench opens THREADS x PER connections: no more threads than connections, so large's 4 stay 4 (8 threads
+    # of one connection each made 8, and twice the streams in flight that the octets' check allows for).
+    local c="$connections" s="$streams" qt="$threads"
     [ "$scenario" = large ] && { c="$large_connections"; s="$large_streams"; }
-    local per=$(( (c + threads - 1) / threads ))
-    QUICBENCH_TARGET="$target" taskset -c "$client_cpus" "$run_dir/quicbench" load "$port" "$threads" "$per" "$s" "$seconds" \
+    [ "$qt" -gt "$c" ] && qt="$c"
+    local per=$(( (c + qt - 1) / qt ))
+    QUICBENCH_TARGET="$target" taskset -c "$client_cpus" "$run_dir/quicbench" load "$port" "$qt" "$per" "$s" "$seconds" \
       2>/dev/null | awk '/^quicbench:/ { printf "%.0f %.0f 0\n", $2, $4; found = 1 } END { if (!found) print "0 0 1" }'
     return
   fi

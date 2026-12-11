@@ -355,6 +355,25 @@ sudo benchmarks/xdp.sh tests/native/bin 15        # BIN holds serve and h3get (t
 
 ## Results
 
+**2026-12-11: HTTP/3 against the rivals (M4 step 12f).** `h3.sh`, 5 paired rounds of 8 s, each server on one CPU of the
+i9-13900K (WSL2), h2load's HTTP/3 as the load (quicbench's HTTP/0.9 for msquic's pair), loopback at MTU 1,500 in a
+namespace. Each cell: HttpAsm's median cost against the rival's, and the pair's verdict - the geometric mean of the
+rounds' rival / HttpAsm (above 1: HttpAsm cheaper). `results/2026-12-11-1023-h3-rivals.md` has every round.
+
+| Rival | small (128 octets): µs a request | large (1 MiB): ns an octet | connect: µs a connection |
+|---|---|---|---|
+| nginx 1.30.8 | 0.86 against 3.57: **3.85x** | 0.489 against 0.512: **1.02x** (0.90-1.15) | 130 against 290: **2.30x** |
+| h2o d3e43fcf | 0.95 against 2.69: **2.89x** | 0.497 against 0.954: **1.91x** | 125 against 155: **1.25x** |
+| quiche 0.30.1 | 0.93 against 17.83: **18.3x** | 0.507 against 0.952: **1.86x** | 110 against 190: **1.74x** |
+| ngtcp2 1.26.0 | 0.98 against 1.99: **1.91x** | 0.465 against 0.656: **1.29x** (1.00-1.47) | 105 against 290: **2.54x** |
+| OpenSSL 3.5.9 | - | - | one at a time: 180 against 540: **2.93x** |
+| msquic v2.6.4, HTTP/0.9 | 0.56 against 4.84: **8.67x** | 0.637 against 1.426: **2.17x** | - |
+
+nginx's bulk path costs what HttpAsm's does at this MTU (rounds on both sides of 1); of the other pairs' 70 rounds, one
+is not above 1 (ngtcp2's large, 0.999). The rivals ran at 99-101% of their CPU but h2o in small (32-57%); HttpAsm at 37-100% in small and 82-99% in
+large under h2load - the load, not the server, the limit there. Over WSL's own loopback (MTU 65,536) nginx sent 1 MiB
+answers in datagrams of 14,828 octets on average, 0.36 ns an octet: not a path between machines, hence the namespace.
+
 **2026-12-10: AF_XDP's copy mode against the kernel's UDP (M4 step 11d).** `xdp.sh`, 15 paired rounds in VM 920
 (kernel 6.12, 16 vCPUs): 4 workers serving 8 HTTP/3 loads of 4 x 16,000,000 octets over veth. Nothing claimed: copy
 mode is the tests' alone.

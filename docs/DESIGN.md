@@ -9368,7 +9368,13 @@ and the approved architecture review of that day, section 1):
           sense inverted, one record more, a quarter, the Initial ring's path, the Application test inverted - 6 caught
           by the test, 1 equivalent (QR_IN_FLIGHT in place of QR_ACK_ELICITING differs only for a 1-RTT ACK padded
           behind a client's Initial, which goes before anything but 0-RTT records could hold half the ring; said
-          beside the code). Rerun with the fix (08:29) against the eleven: transfer, blackhole and both rebinds 37 of
+          beside the code). The rule runs for every packet sent (ha_quic_sent: a branch, and in the Application space a
+          flag test and a compare), so it was measured on the flagship (`flagship-ab.sh`, HTTP/3, LOADS=a, GRO on, 4
+          pairs of 4 rounds of 10 s against 2687ced0 in a worktree of its own): large 1.007 (pairs 1.034, 1.071, 0.997,
+          0.984; couples 1.052 and 0.991), small 1.023 (couples 1.028 and 1.009) - within the A/A's spread (1.014 and
+          1.023), the couples apart on large: no cost measurable. (A first run read large at 1.060; a probe of mine had
+          loaded the same CPUs meanwhile, so it was discarded and the A/B run again on a quiet machine.) Rerun with the
+          fix (08:29) against the eleven: transfer, blackhole and both rebinds 37 of
           44. Six of the seven left are the rebinds against nginx, haproxy and go-x-net, which quic-go's and ngtcp2's
           clients fail the same (control runs): the servers'. The seventh, mvfst's transfer, failed the same way before
           the fix (-ECONNRESET, not the stall): mvfst reset the 5 MiB file's stream about 5 s in, with error 2^62 - 1,
@@ -9465,6 +9471,61 @@ and the approved architecture review of that day, section 1):
           The library was right; the model is now (`tests/fuzz/h3_frame.c`), and the 16-octet input a seed
           (`tests/fuzz/seeds/h3_frame/refuse-value-length-past-8`: the old model fails on it, the new one passes all 218
           inputs). CI never saw it: its fuzzing step comes after the coverage gate, which failed in every run since 12b.
+        - *The campaign's result* (06:57-08:57 UTC; h3_frame again for two hours on its fixed model after): nothing
+          found in the library - 3.40 billion inputs in all, from xdp_frame's 1.11 billion and quic_codec's 1.07 billion
+          down to the whole-connection fuzzers, quic_client's 105,000 (14 a second) and quic_server's 27,000 (3 a
+          second), whose two hours are what CI's 30 s cannot reach. Its merge was skipped (fuzz-12e.sh merges only when
+          every fuzzer ended clean, and h3_frame's first run had not) and done by hand after: tests/fuzz/one.sh's merge
+          over the committed corpus, the working one and the seeds, fuzzer by fuzzer - 3,318 inputs before, 3,812 after
+          (qpack_nghttp3 873 -> 1,197, h3_frame 194 -> 237, quic_client 282 -> 321; quic_table 80 -> 78 and xdp_frame
+          77 -> 72, a smaller set reaching at least what the old one did). Committed apart (6e0ecb9b), as a corpus
+          refresh is.
+      - **12f, the rivals** (2026-12-11; `benchmarks/h3.sh`, its rivals built by `benchmarks/h3/build.sh` from pinned
+        sources): HttpAsm's server against nginx 1.30.8, h2o (master d3e43fcf), quiche 0.30.1, ngtcp2 1.26.0's
+        osslserver and OpenSSL 3.5.9's demo HTTP/3 server over HTTP/3, and against msquic v2.6.4 over hq-interop (msquic
+        has no HTTP/3), each server on one CPU (2), each a fresh process a run, rounds paired with the order alternating.
+        The load is written apart from every server: h2load (nghttp2 1.71.0) with HTTP/3 on ngtcp2 1.26.0, nghttp3 1.19.0
+        and OpenSSL 3.5.9, on CPUs 8-15; msquic's pair runs quicbench's hq-interop load against both of its servers. The
+        figure is the server's CPU time (/proc, its threads included) per request, per octet of the answers or per
+        connection, with its share of the run's wall time; every answer's octets are checked against the body asked
+        for. What the method took (smoke runs, each a finding of its own):
+        - *The path's MTU:* over WSL's loopback (MTU 65,536) nginx sent 1 MiB answers in UDP datagrams of 14,828 octets
+          on average (h2load: 5.6 GB in 378,294 datagrams), its per-packet costs spread over ten times the octets -
+          2.6 GB/s at 0.36 ns an octet - where HttpAsm's DPLPMTUD stops at its configured 1,500 (1,433 on average). No
+          path between machines carries such datagrams, so the runs take a network namespace whose loopback has an
+          Ethernet's MTU, 1,500 (`MTU`; the script uses sudo for it).
+        - *The load's size:* 4 load threads, 16 connections x 16 streams, drove httpasm-serve to 208,000 requests/s at a
+          third of its CPU and osslserver to 455,000 at all of it - the load was the limit, and a server that waits
+          batches less, so its cost a request is the dearer for it; 8 threads, 32 x 32 drove them to 618,000 and
+          470,000. Each run reports its server's CPU share, so a reader sees which side the load held.
+        - *Connections at a rate:* 200 at once (h2load -c 200 -n 200) took a second whatever the server - the burst of
+          two-datagram hybrid ClientHellos overflowed the server's socket and the lost ones waited out the client's
+          probe timeout. The connect scenario creates 2,000 at 500 a second (h2load -r).
+        - *nginx's keepalive_requests* (1,000 by default) ended each connection mid-run, and h2load counted the streams
+          it cut as failed: unlimited here. *OpenSSL's demo server* holds one connection at a time (a second arriving
+          closes the first): its pair runs 500 connections one after another. *msquic's quicinteropserver* returns at
+          its stdin's first character or end (a FIFO that never brings either), and binds dual-stack IPv6 sockets.
+        - *The run* (10:23 UTC, 5 rounds of 8 s each, MTU 1,500; `benchmarks/results/2026-12-11-1023-h3-rivals.md`):
+          rival / HttpAsm, the geometric mean of the rounds' ratios (HttpAsm's median cost against the rival's):
+
+          | Rival | small: us a request | large: ns an octet | connect: us a connection |
+          |---|---|---|---|
+          | nginx 1.30.8 | 3.85x (0.86 : 3.57) | 1.02x (0.489 : 0.512), rounds 0.90-1.15 | 2.30x (130 : 290) |
+          | h2o d3e43fcf | 2.89x (0.95 : 2.69) | 1.91x (0.497 : 0.954) | 1.25x (125 : 155) |
+          | quiche 0.30.1 | 18.3x (0.93 : 17.83) | 1.86x (0.507 : 0.952) | 1.74x (110 : 190) |
+          | ngtcp2 1.26.0 | 1.91x (0.98 : 1.99) | 1.29x (0.465 : 0.656), rounds 1.00-1.47 | 2.54x (105 : 290) |
+          | OpenSSL 3.5.9 | - | - | serial 2.93x (180 : 540) |
+          | msquic v2.6.4, HTTP/0.9 | 8.67x (0.56 : 4.84) | 2.17x (0.637 : 1.426) | - |
+
+          HttpAsm costs less in every pair and scenario but nginx's bulk path, a tie at this MTU (rounds on both sides of
+          1); of the other pairs' 70 rounds one is not above 1 (ngtcp2's large, 0.999). The load was the limit in places:
+          the rivals ran at 99-101% of their CPU but h2o's small (32-57%), HttpAsm at 37-100% in small and 82-99% in large
+          under h2load (98-101% under quicbench), so its costs there are those of a server that waits and batches less.
+          The msquic pair ran twice: the first run's large stopped on its octets' check, quicbench having opened 8
+          connections where large asks for 4 (a thread a connection at most now); the pair then ran again whole, its first
+          small at 8.80x. nginx's 0.36 ns an octet over the host's loopback is the one figure here that HttpAsm's bulk path
+          does not reach - with datagrams ten times an Ethernet's, which HttpAsm's configured MTU (config.mtu, 1,500 by
+          default) does not send: recorded, not chased (a caller may raise config.mtu on such a path).
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built

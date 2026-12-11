@@ -1,5 +1,31 @@
 # QUIC and HTTP/3
 
+## Against the rivals
+
+**2026-12-11** (`h3.sh`, milestone 4's last step): HttpAsm's server against five servers over HTTP/3, and against
+msquic over HTTP/0.9 on QUIC, since msquic has no HTTP/3. Each server ran on one CPU of the i9-13900K under the same
+load, h2load's HTTP/3, written apart from all of them; msquic's pair ran under quicbench's HTTP/0.9 load. The path was
+loopback at an Ethernet's MTU, 1,500. Five paired rounds of 8 s. Each cell gives HttpAsm's median cost against the
+rival's, and the pair's verdict: the geometric mean of the rounds' rival / HttpAsm, so above 1 HttpAsm costs less.
+
+| Rival | 128-octet answers: µs a request | 1 MiB answers: ns an octet | New connections: µs each |
+|---|---|---|---|
+| nginx 1.30.8 | 0.86 against 3.57: **3.85x** | 0.489 against 0.512: **1.02x** | 130 against 290: **2.30x** |
+| h2o | 0.95 against 2.69: **2.89x** | 0.497 against 0.954: **1.91x** | 125 against 155: **1.25x** |
+| quiche 0.30.1 | 0.93 against 17.83: **18.3x** | 0.507 against 0.952: **1.86x** | 110 against 190: **1.74x** |
+| ngtcp2 1.26.0 | 0.98 against 1.99: **1.91x** | 0.465 against 0.656: **1.29x** | 105 against 290: **2.54x** |
+| OpenSSL 3.5.9's demo server | - | - | one at a time: 180 against 540: **2.93x** |
+| msquic v2.6.4, HTTP/0.9 | 0.56 against 4.84: **8.67x** | 0.637 against 1.426: **2.17x** | - |
+
+- **nginx moves bulk data at HttpAsm's cost** per octet: its rounds fell on both sides of 1 (0.90 to 1.15). Of the
+  other pairs' 70 rounds, one was not above 1: ngtcp2's bulk, at 0.999.
+- **The load was the limit in places:** the rivals ran at 99-101% of their CPU, but h2o with small answers at 32-57%;
+  HttpAsm at 37-100% with small answers and 82-99% with large ones. A server that waits batches less, so its cost per
+  unit is the dearer for it.
+- **The MTU matters:** over the host's own loopback, whose MTU is 65,536, nginx sent 1 MiB answers in datagrams of
+  14,828 octets on average, and its cost fell to 0.36 ns an octet. No path between machines carries such datagrams.
+  HttpAsm's path MTU discovery stops at its configured 1,500.
+
 ## The flagship goal
 
 HTTP/3's server CPU per octet at or below HTTP/2 over TLS's, with large answers (`flagship.sh`: 4 workers on CPUs 0-3,
