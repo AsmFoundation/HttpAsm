@@ -40,6 +40,14 @@
 # thread; the others single-threaded by design, msquic's workers held to the one CPU by the affinity. One ECDSA P-256
 # chain for all (the interop's test PKI); h2load verifies nothing.
 #
+# Several cores (SERVER_WORKERS, default 1; the owner's "Measure four cores and suggest them", 2026-12-12): each server
+# held to SERVER_CPU's list - one CPU of each physical core, say 2,4,6,8, their hyperthread siblings left idle - with as
+# many workers: httpasm-serve's --workers, quicbench serve's workers (HttpAsm's side of msquic's pair), nginx's worker
+# processes under its master (their CPU summed with the master's: ticks reads the process and its children), h2o's
+# threads, msquic's workers by the affinity alone. quiche's, ngtcp2's and OpenSSL's servers are one-thread examples, so a
+# run with several workers refuses them in RIVALS. The load must grow with the server - more threads on more CPUs
+# (CLIENT_CPUS, THREADS, CONNECTIONS) - and the CPU% column tells whether it did.
+#
 # The path: a network namespace of its own (httpasm-h3) whose loopback has an Ethernet's MTU, 1,500 octets (MTU; 0
 # runs on the host's loopback as it is). Linux's loopback MTU is 65,536, and a server that takes its path's MTU from
 # the kernel then sends datagrams no real path carries: measured 2026-12-11, nginx answered 1 MiB bodies in UDP
@@ -51,9 +59,10 @@
 # Usage (on Linux, in WSL from Windows; the worktree's Release library and benchmarks/h3/build.sh's rivals built, and
 # tests/interop/run.sh run once for its PKI and its OpenSSL demo server - ossl_server):
 #   benchmarks/h3.sh [rounds] [seconds]   (default 5 rounds of 8 s; seconds are small's and large's)
-# Environment: RIVALS (default "nginx h2o quiche ngtcp2 openssl msquic"), SCENARIOS, SERVER_CPU (default 2), CLIENT_CPUS
-# (default 8-15), THREADS (load threads, default 8), CONNECTIONS (32), STREAMS (32), LARGE_CONNECTIONS (4), LARGE_STREAMS
-# (2), CONNECT_COUNT (2000), CONNECT_RATE (50 a tenth of a second: 500 connections/s), CONNECT_SERIAL (500), MTU (1500).
+# Environment: RIVALS (default "nginx h2o quiche ngtcp2 openssl msquic"), SCENARIOS, SERVER_CPU (default 2; a list for
+# several workers), SERVER_WORKERS (default 1), CLIENT_CPUS (default 8-15), THREADS (load threads, default 8), CONNECTIONS
+# (32), STREAMS (32), LARGE_CONNECTIONS (4), LARGE_STREAMS (2), CONNECT_COUNT (2000), CONNECT_RATE (50 a tenth of a second:
+# 500 connections/s), CONNECT_SERIAL (500), MTU (1500).
 # Nothing else may load the machine meanwhile: the runs share its cores and caches.
 # Output: markdown on stdout - every run, then each pair's verdict per scenario.
 # =============================================================================
@@ -66,18 +75,24 @@ if [ "$mtu" != 0 ] && [ -z "${H3_INSIDE:-}" ]; then
   sudo ip netns list | grep -qw httpasm-h3 || sudo ip netns add httpasm-h3
   sudo ip netns exec httpasm-h3 ip link set lo mtu "$mtu" up
   exec sudo ip netns exec httpasm-h3 sudo -u "$(id -un)" env H3_INSIDE=1 PATH="$PATH" HOME="$HOME" \
-    RIVALS="${RIVALS:-}" SCENARIOS="${SCENARIOS:-}" SERVER_CPU="${SERVER_CPU:-}" CLIENT_CPUS="${CLIENT_CPUS:-}" \
+    RIVALS="${RIVALS:-}" SCENARIOS="${SCENARIOS:-}" SERVER_CPU="${SERVER_CPU:-}" SERVER_WORKERS="${SERVER_WORKERS:-}" \
+    CLIENT_CPUS="${CLIENT_CPUS:-}" \
     THREADS="${THREADS:-}" CONNECTIONS="${CONNECTIONS:-}" STREAMS="${STREAMS:-}" LARGE_CONNECTIONS="${LARGE_CONNECTIONS:-}" \
     LARGE_STREAMS="${LARGE_STREAMS:-}" CONNECT_COUNT="${CONNECT_COUNT:-}" CONNECT_RATE="${CONNECT_RATE:-}" \
     CONNECT_SERIAL="${CONNECT_SERIAL:-}" MTU="$mtu" bash "${BASH_SOURCE[0]}" "$@"
 fi
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Open files: the soft limit raised to the hard one for every server and load this run starts. msquic's
+# quicinteropserver opens its file for each request it answers, and with four workers' worth of streams at once (128 x 32
+# on 2026-12-12) the usual 1,024 ran out: it answered 1,671,519 requests with 89,337,264 octets where 128 each were due.
+ulimit -n "$(ulimit -Hn)"
 rounds="${1:-5}"
 seconds="${2:-8}"
 rivals="${RIVALS:-nginx h2o quiche ngtcp2 openssl msquic}"
 scenarios="${SCENARIOS:-small large connect serial}"
 server_cpu="${SERVER_CPU:-2}"
+workers="${SERVER_WORKERS:-1}"
 client_cpus="${CLIENT_CPUS:-8-15}"
 threads="${THREADS:-8}"
 connections="${CONNECTIONS:-32}"
@@ -98,6 +113,14 @@ www="$run_dir/www"
 [ -f "$lib/libhttpasm.so" ] || { echo "h3.sh: $lib/libhttpasm.so is missing: build Release first" >&2; exit 2; }
 [ -x "$h2load" ] || { echo "h3.sh: h2load is not built: run benchmarks/h3/build.sh" >&2; exit 2; }
 [ -f "$pki/ecdsa.crt" ] || { echo "h3.sh: the test PKI is missing: run tests/interop/run.sh once" >&2; exit 2; }
+# Several workers: the one-thread examples would be measured at one core beside servers of several - no pair at all.
+if [ "$workers" -gt 1 ]; then
+  for r in $rivals; do
+    case "$r" in quiche|ngtcp2|openssl)
+      echo "h3.sh: $r's server runs one thread: leave it out of RIVALS with SERVER_WORKERS=$workers" >&2; exit 2 ;;
+    esac
+  done
+fi
 mkdir -p "$run_dir" "$www"
 # The hold FIFO, a server's stdin that never brings a character or its end: this shell keeps it open for reading and
 # writing (fd 9, never written; Linux opens a FIFO O_RDWR without waiting), so a server reading it (msquic's
@@ -155,14 +178,18 @@ start() {
   case "$name" in
     httpasm)
       taskset -c "$server_cpu" "$run_dir/serve" --port "$port" --cert "$pki/ecdsa.crt" --key "$pki/ecdsa.key" --h3 on \
-        --workers 1 > "$log" 2>&1 & ;;
+        --workers "$workers" > "$log" 2>&1 & ;;
     nginx)
       mkdir -p "$run_dir/nginx/logs" "$run_dir/nginx/tmp"
       conf="$run_dir/nginx/nginx.conf"
+      # One worker: nginx's one process does it all (no master). Several: a master and its worker processes, which
+      # ticks sums (the workers are the master's children); the master itself only waits.
+      local master="master_process off;"
+      [ "$workers" -gt 1 ] && master="master_process on;"
       cat > "$conf" <<CONF
 daemon off;
-master_process off;
-worker_processes 1;
+$master
+worker_processes $workers;
 pid $run_dir/nginx/nginx.pid;
 error_log $run_dir/nginx/error.log warn;
 events { worker_connections 8192; }
@@ -188,7 +215,7 @@ CONF
     h2o)
       conf="$run_dir/h2o.conf"
       cat > "$conf" <<CONF
-num-threads: 1
+num-threads: $workers
 listen: &tcp
   host: 127.0.0.1
   port: $port
@@ -223,7 +250,7 @@ CONF
     httpasm-hq)
       local answer=128
       [ "$scenario" = large ] && answer=1048576
-      taskset -c "$server_cpu" "$run_dir/quicbench" serve "$port" 1 epoll "$answer" > "$log" 2>&1 & ;;
+      taskset -c "$server_cpu" "$run_dir/quicbench" serve "$port" "$workers" epoll "$answer" > "$log" 2>&1 & ;;
     *) echo "h3.sh: no server named $name" >&2; exit 2 ;;
   esac
   pid=$!
@@ -241,8 +268,15 @@ path() {
 }
 
 tick="$(getconf CLK_TCK)"
-# ticks PID: "utime stime" of the process (its threads included), in clock ticks (fields 14 and 15).
-ticks() { sed -E 's/^[0-9]+ \(.*\) //' "/proc/$1/stat" | awk '{print $12, $13}'; }
+# ticks PID: "utime stime" of the process (its threads included) and of its children (nginx's worker processes under its
+# master), in clock ticks (fields 14 and 15), summed. A child that is gone counts nothing: every server's workers live
+# through the load run, read before and after it.
+ticks() {
+  local p
+  for p in "$1" $(cat /proc/"$1"/task/*/children 2>/dev/null); do
+    sed -E 's/^[0-9]+ \(.*\) //' "/proc/$p/stat" 2>/dev/null | awk '{print $12, $13}'
+  done | awk '{ u += $1; s += $2 } END { print u + 0, s + 0 }'
+}
 
 # load NAME PORT SCENARIO: one load run against the server NAME; prints "units octets failed" - what the run completed
 # (requests, or for connect and serial the connections), the answers' body octets, and the requests that failed
@@ -333,7 +367,7 @@ rate_unit() { case "$1" in large) echo "MB/s" ;; connect|serial) echo "connectio
 
 echo "# h3.sh, $(date '+%F %H:%M')"
 echo "- tree: $repo ($(git -c safe.directory='*' -C "$repo" describe --always --dirty 2>/dev/null || echo '?')); $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"
-echo "- servers on CPU $server_cpu, the load on $client_cpus ($threads threads); $rounds rounds of $seconds s; $("$h2load" --version 2>&1 | head -1)"
+echo "- servers on CPU $server_cpu ($workers worker$([ "$workers" -gt 1 ] && echo s) each), the load on $client_cpus ($threads threads); $rounds rounds of $seconds s; $("$h2load" --version 2>&1 | head -1)"
 echo "- the path: loopback, MTU $(cat /sys/class/net/lo/mtu)$([ -n "${H3_INSIDE:-}" ] && echo ", in the network namespace httpasm-h3")"
 echo "- small: $connections x $streams streams; large: $large_connections x $large_streams; connect: $connect_count connections, $connect_rate a tenth of a second; serial: $connect_serial connections"
 echo

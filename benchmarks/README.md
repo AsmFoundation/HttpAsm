@@ -334,9 +334,22 @@ The runs take a network namespace whose loopback has an Ethernet's MTU (`MTU`, 1
 for it): Linux's own loopback carries 64 KiB datagrams, and nginx, which takes its path's MTU from the kernel, sent
 1 MiB answers there in datagrams of 14,828 octets on average - no path between machines carries them.
 
+Several cores: `SERVER_WORKERS` (default 1) gives each server that many workers on `SERVER_CPU`'s list - httpasm-serve's
+and quicbench's workers, nginx's worker processes under its master (their CPU summed with the master's), h2o's threads,
+msquic's workers by the affinity alone. quiche's, ngtcp2's and OpenSSL's servers run one thread, so the script refuses
+them in `RIVALS` then. The load must grow with the servers (`CLIENT_CPUS`, `THREADS`, `CONNECTIONS`), and the CPU
+column tells whether it did. The script raises its open-files limit to the hard one: msquic's interop server opens the
+file asked for on every request, and 4,096 streams at once ran it out of 1,024. Four workers and a load of 20 threads
+take 24 of a 32-thread machine: on Windows, nothing outside WSL may run meanwhile, which WSL cannot see - check the
+host's own load (2026-12-12: a first four-core run met another job's eight busy processes and an emulator, and every
+server cost more a unit than on one core - HttpAsm's 128-octet request 2.16 µs against 0.86, nginx's 6.51 against
+3.57; it was thrown away).
+
 ```bash
 benchmarks/h3/build.sh                     # the rivals and h2load (after tests/interop's OpenSSL and curl builds)
 benchmarks/h3.sh 5 8                       # 5 paired rounds of 8 s; RIVALS, SCENARIOS, MTU and more in its header
+SERVER_CPU=2,4,6,8 SERVER_WORKERS=4 CLIENT_CPUS=10-31 THREADS=20 CONNECTIONS=128 LARGE_CONNECTIONS=16 \
+  CONNECT_COUNT=4000 CONNECT_RATE=100 RIVALS="nginx h2o msquic" benchmarks/h3.sh 5 8   # four workers a server
 ```
 
 ### AF_XDP's copy mode: `xdp.sh`
