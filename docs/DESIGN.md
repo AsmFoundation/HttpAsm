@@ -107,6 +107,8 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-11 | **The interop image keeps the library's hybrid key share, and X25519 alone is measured beside it** (M4 step 12c; the owner's pick of three - keep the hybrid default, X25519 alone in the image, measure X25519 beside it): the runner judges what HttpAsm ships, a two-datagram ClientHello (X25519MLKEM768 and X25519); a one-off image offering X25519 alone runs the handshake loss, corruption and 0-RTT cases that failed, so the hybrid hello's cost under loss is measured, not argued. Measured the same day (section 7, M4 step 12c, "The owner's two choices"): under loss and corruption X25519 alone left 11 of 500 handshakes timed out against the hybrid's 82 (5 cases of 10 passing against 4), and in 0-RTT it passed against haproxy and msquic, the hybrid against none of the three. |
 | 2026-12-12 | **After M4: the open findings, then M5** (the owner's follow-up round, two AskUserHtmlQuestion rounds of options shown as pages: "The two open findings", "And then M5"): mvfst's transfer reset and the instrumented builds' rare wrong STREAM Length are chased first (section 7, "After M4"); M5, the .NET interfaces, follows. The key share stays the hybrid everywhere ("Keep the hybrid everywhere", the measured numbers shown). |
 | 2026-12-12 | **A client's Initial probe pair carries a one-datagram ClientHello twice** (the owner's "Repeat the hello", of two - keep the PING): where a PTO's first Initial probe takes the whole recovery window (X25519 alone), the second carries it again instead of a PING (RFC 9002 6.2.4-4#2's MAY), at no extra octet; the measurement that showed the PING's cost (msquic acknowledging it under the client's own ID, then changing its Source ID) is in section 7, M4 step 12c. A server keeps the PING. Measured after it was built (section 7, "After M4"): with X25519 alone under the runner's loss and corruption, 3 of 1,000 handshakes timed out against 22 before, msquic's none against 11. |
+| 2026-12-12 | **M5 is built whole in one session, the client first** (the owner's pick of three shown as pages - the client here and the server in the session that built P0, all here with the server first, all here with the client first): the `HttpClient` handler first (section 7, "M5's client"), then the owner's request of 2026-12-07 for the server - Kestrel's C# API gone over, its support fixed, much C# coverage - then P1 to P4. |
+| 2026-12-12 | **The client handler: options of its own, three engines measured, all but callbacks in assembly, HTTP/1.1 whole first** (the owner's first round for the client, four questions shown as pages; section 7, "M5's client"): HttpAsm's own options object rather than `SocketsHttpHandler`'s 34 settings mirrored (the names shown as guesses on request, all open); C0 measures `SocketsHttpHandler`'s share of a request and three engines against it, the fastest the default and any other kept where it wins ("If any benefit to keeping others in addition to best that is default"); everything but the caller's callbacks, NTLM and Negotiate, and proxy selection in assembly - cookies, Basic and Digest, gzip, deflate, Brotli and Zstandard included, each measured against .NET's own; the phases C0 to C6, HTTP/1.1 made whole before HTTP/2 and HTTP/3. |
 | 2026-12-10 | **AF_XDP is built whole, opt-in, for zero-copy NICs only** (M4 step 11; the owner's pick of three shown as pages after the prototype's measure - measured and not built, receive only, all for zero-copy NICs): in VM 920 AF_XDP could run in copy mode only (veth and virtio-net refuse `XDP_ZEROCOPY`), where its sends cost 5.5x the kernel UDP's CPU an octet (GSO's trains lost) and its receives 10% less (step 11's record). So the datapath refuses a NIC without zero-copy (a test-only switch lets the tests run it in copy mode), and its speed stays unmeasured - nothing claimed - until a zero-copy NIC on a spare port exists. |
 | 2026-12-07 | **Teardown is tested under glibc's checked allocator** (M4 step 6b): `tests/run-linux.sh`'s `run_heap` runs the tests tagged `Heap=checked` - answers and zombie connections left to a stop, a restart or a destroy - again on both backends with `libc_malloc_debug.so` and `MALLOC_CHECK_=3`, where a double free aborts instead of corrupting the heap quietly. It was found by `drain_queues` freeing an HTTP/2 zombie at the first of its two queued answers, which the plain allocator let pass with the suite green. |
 | 2026-12-07 | **The server listens on IPv6** (M4 step 6a; the architecture's "IPv6 for both listeners"): the options' IPv4-only `bind_address` became `address4` beside `address6` and `scope_id`, a hard break. **Which families listen**: the flags `HTTPASM_SERVER_IPV4` / `_IPV6` when either is set; else each family whose address is set; else both on their unspecified addresses, IPv6 left out only where the kernel has none - so a server told 127.0.0.1 never listens on every IPv6 interface, and one told nothing serves both. An unknown flag fails create. |
@@ -9732,7 +9734,8 @@ decide.
   once for HTTP/2 and HTTP/3 with the stream logic they share (section 4): complete, above.
 - **M5:** the .NET standard interfaces (ASP.NET Core `IServer`, an `HttpClient` handler). The
   handler is the full client: HTTP/2, redirects, credentials, retries, pipelining; M1's C ABI
-  client is one blocking HTTP/1.1 connection.
+  client is one blocking HTTP/1.1 connection. (2026-12-12: built whole in one session, the client
+  first - "M5's client", below the server's section - then the server.)
 - **M6:** the extensions and roles that "complete" is decided to include.
 
 Other platforms (Windows, macOS, ARM64), Python's ASGI and the benchmarking suite follow once
@@ -9900,3 +9903,63 @@ HttpAsm keeps refusing bare LF line endings for now (RFC 9112 2.2 allows either;
 and counts them), to revisit in P4. Open: the alias package's name; the .NET target frameworks;
 whether the C ABI's .NET bindings get a package of their own (M5's `HttpClient` handler needs them
 too).
+
+**M5's client: the `HttpClient` handler** (designed 2026-12-12 with the owner, one round of four
+questions shown as pages, after the owner's "All of M5 here, client first"; built before the
+server's next phases). A `System.Net.Http.HttpMessageHandler` whose connections, TLS, QUIC and
+protocols are HttpAsm's, for any `HttpClient` and for `IHttpClientFactory`.
+
+1. **Options of its own** (the owner's pick of three - `SocketsHttpHandler`'s settings mirrored and
+   refused where not served, mirrored with a fallback to .NET's own handler, options of its own):
+   not .NET's 34 names; code written for `SocketsHttpHandler` moves to HttpAsm's. Where HttpAsm
+   cannot serve - another OS or CPU than Linux x64, a setting not built yet - the first request
+   fails with an exception naming the fix. The names, shown as guesses when the owner asked ("Show
+   me the guesses of the names"), all open: the package, project and namespace `HttpAsm.Net.Http`;
+   `HttpAsmHandler : HttpMessageHandler` built from an `HttpAsmClientOptions` of about a dozen
+   (`ConnectTimeout`, `IdleTimeout`, `ConnectionLifetime`, `MaxConnectionsPerOrigin`, `Tls`,
+   `MaxRedirects`, `Decompression`, `Cookies`, `Credentials`, `Workers`, `IoBackend`,
+   `MaxPipelinedRequests`); `UseHttpAsm` on `IHttpClientBuilder`. What callers set on
+   `SocketsHttpHandler` today is read from the runtime itself, never from memory:
+   `specs/httpclient/settings.cs` lists .NET 11.0.0's 34 settings with their defaults (and
+   `HttpClientHandler`'s, `HttpClient`'s and `HttpRequestMessage`'s), each the ground an option is
+   mapped from or a gap is named against.
+2. **The engine is measured, the fastest the default** (the owner's pick of three - measure three
+   and keep the fastest, HttpAsm's workers without measuring, blocking clients on the thread pool -
+   with "If any benefit to keeping others in addition to best that is default"): C0 measures
+   `SocketsHttpHandler`'s share of a request, then three engines built behind the handler against
+   it, one core first, paired rounds, CPU per request, outputs verified, as P0 measured the server:
+   - HttpAsm's own workers: event loops the handler starts, a request handed to a worker through a
+     ring (the server's winner) and its answer handed back; phase G's asynchronous client (the
+     branch `gateway`: pooled, kept-alive connections per worker, inside a server's workers, plain
+     HTTP/1.1) is its start;
+   - .NET's sockets with HttpAsm's protocols: .NET's `Socket` does the I/O on its thread pool,
+     HttpAsm's code frames, parses, encrypts and decrypts each buffer;
+   - blocking clients on the thread pool: the library's client of today (one blocking HTTP/1.1
+     connection, or one HTTP/3 connection driven by its calling thread), one per request in flight.
+   The fastest becomes the default; another stays selectable where it wins a case.
+3. **All but callbacks in assembly** (the owner's pick of three - the wire alone, the wire with
+   redirects and gzip/deflate, all but callbacks): connections, pooling, TLS, QUIC, HTTP/1.1, /2
+   and /3, timeouts, keep-alive pings, 100-continue, redirects, cookies, Basic and Digest
+   authentication, and gzip, deflate, Brotli and Zstandard decompression in assembly, each measured
+   against .NET's own as every rival is; the caller's callbacks (certificate validation, a
+   connection callback), NTLM and Negotiate (.NET's `NegotiateAuthentication`) and proxy selection
+   (`IWebProxy`, `HttpClient.DefaultProxy`) stay .NET's.
+4. **HTTP/1.1 whole, then each protocol** (the owner's pick of three - this, every protocol first
+   with whole bodies, an application's everyday client first):
+   - **C0, measure:** `SocketsHttpHandler`'s share of a request; the three engines.
+   - **C1, HTTP/1.1 and TLS, whole bodies:** pooling, the options, timeouts.
+   - **C2, streaming:** bodies both ways as they go, `Expect: 100-continue`, cancellation,
+     draining an answer not read.
+   - **C3, HTTP/2:** a client of its own in assembly (the library has none), multiplexing, pings,
+     windows.
+   - **C4, HTTP/3:** the library's QUIC client under the handler, Alt-Svc, the version policies
+     (`HttpVersionPolicy`).
+   - **C5, above the wire:** redirects, credentials, cookies, decompression, proxies (CONNECT,
+     SOCKS).
+   - **C6, parity:** telemetry (whether under .NET's own names - the `System.Net.Http` meter, its
+     EventSource and Activity - is a question for then), the callbacks, header encodings.
+
+What there is to build on: the library's client (one blocking HTTP/1.1 connection in the clear or
+over TLS 1.3 or 1.2; one HTTP/3 connection over QUIC, M4 step 9); no HTTP/2 client; phase G's
+upstream client, asynchronous but tied to a server's exchanges (`httpasm_exchange_send`) and plain
+HTTP/1.1, not merged.

@@ -1,0 +1,87 @@
+runtime 11.0.0, .NET 11.0.0
+
+## SocketsHttpHandler (11.0.0.0)
+ActivityHeadersPropagator	DistributedContextPropagator	get; set;	System.Diagnostics.W3CPropagator
+AllowAutoRedirect	Boolean	get; set;	True
+AutomaticDecompression	DecompressionMethods	get; set;	None
+ConnectCallback	Func`3	get; set;	null
+ConnectTimeout	TimeSpan	get; set;	Infinite
+CookieContainer	CookieContainer	get; set;	System.Net.CookieContainer
+Credentials	ICredentials	get; set;	null
+DefaultProxyCredentials	ICredentials	get; set;	null
+EnableMultipleHttp2Connections	Boolean	get; set;	False
+EnableMultipleHttp3Connections	Boolean	get; set;	False
+Expect100ContinueTimeout	TimeSpan	get; set;	00:00:01
+InitialHttp2MaxConcurrentStreams	Int32	get; set;	100
+InitialHttp2StreamWindowSize	Int32	get; set;	65535
+KeepAlivePingDelay	TimeSpan	get; set;	Infinite
+KeepAlivePingPolicy	HttpKeepAlivePingPolicy	get; set;	Always
+KeepAlivePingTimeout	TimeSpan	get; set;	00:00:20
+MaxAutomaticRedirections	Int32	get; set;	50
+MaxConnectionsPerServer	Int32	get; set;	2147483647
+MaxResponseDrainSize	Int32	get; set;	1048576
+MaxResponseHeadersLength	Int32	get; set;	64
+MeterFactory	IMeterFactory	get; set;	null
+PlaintextStreamFilter	Func`3	get; set;	null
+PooledConnectionIdleTimeout	TimeSpan	get; set;	00:01:00
+PooledConnectionLifetime	TimeSpan	get; set;	Infinite
+PreAuthenticate	Boolean	get; set;	False
+Properties	IDictionary`2	get;	Dictionary`2[0]
+Proxy	IWebProxy	get; set;	null
+RequestHeaderEncodingSelector	HeaderEncodingSelector`1	get; set;	null
+ResponseDrainTimeout	TimeSpan	get; set;	00:00:02
+ResponseHeaderEncodingSelector	HeaderEncodingSelector`1	get; set;	null
+ShouldEvictConnection	Func`3	get; set;	null
+SslOptions	SslClientAuthenticationOptions	get; set;	System.Net.Security.SslClientAuthenticationOptions
+UseCookies	Boolean	get; set;	True
+UseProxy	Boolean	get; set;	True
+
+## HttpClientHandler (11.0.0.0)
+AllowAutoRedirect	Boolean	get; set;	True
+AutomaticDecompression	DecompressionMethods	get; set;	None
+CheckCertificateRevocationList	Boolean	get; set;	False
+ClientCertificateOptions	ClientCertificateOption	get; set;	Manual
+ClientCertificates	X509CertificateCollection	get;	X509CertificateCollection[0]
+CookieContainer	CookieContainer	get; set;	System.Net.CookieContainer
+Credentials	ICredentials	get; set;	null
+DefaultProxyCredentials	ICredentials	get; set;	null
+MaxAutomaticRedirections	Int32	get; set;	50
+MaxConnectionsPerServer	Int32	get; set;	2147483647
+MaxRequestContentBufferSize	Int64	get; set;	0
+MaxResponseHeadersLength	Int32	get; set;	64
+MeterFactory	IMeterFactory	get; set;	null
+PreAuthenticate	Boolean	get; set;	False
+Properties	IDictionary`2	get;	Dictionary`2[0]
+Proxy	IWebProxy	get; set;	null
+ServerCertificateCustomValidationCallback	Func`5	get; set;	null
+SslProtocols	SslProtocols	get; set;	None
+SupportsAutomaticDecompression	Boolean	get;	True
+SupportsProxy	Boolean	get;	True
+SupportsRedirectConfiguration	Boolean	get;	True
+UseCookies	Boolean	get; set;	True
+UseDefaultCredentials	Boolean	get; set;	False
+UseProxy	Boolean	get; set;	True
+
+## HttpClient (11.0.0.0)
+BaseAddress	Uri	get; set;	null
+DefaultRequestHeaders	HttpRequestHeaders	get;	
+DefaultRequestVersion	Version	get; set;	1.1
+DefaultVersionPolicy	HttpVersionPolicy	get; set;	RequestVersionOrLower
+MaxResponseContentBufferSize	Int64	get; set;	2147483647
+Timeout	TimeSpan	get; set;	00:01:40
+
+## HttpRequestMessage (11.0.0.0)
+ConnectionId	Nullable`1	get; set;	null
+Content	HttpContent	get; set;	null
+Headers	HttpRequestHeaders	get;	
+Method	HttpMethod	get; set;	GET
+Options	HttpRequestOptions	get;	System.Net.Http.HttpRequestOptions
+Properties	IDictionary`2	get;	System.Net.Http.HttpRequestOptions
+RequestUri	Uri	get; set;	null
+Version	Version	get; set;	1.1
+VersionPolicy	HttpVersionPolicy	get; set;	RequestVersionOrLower
+
+## SocketsHttpHandler.IsSupported: True
+## HttpVersionPolicy: RequestVersionOrLower, RequestVersionOrHigher, RequestVersionExact
+## HttpKeepAlivePingPolicy: WithActiveRequests, Always
+## DecompressionMethods: None, GZip, Deflate, Brotli, Zstandard, All
