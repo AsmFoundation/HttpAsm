@@ -87,10 +87,14 @@ for round in $(seq "$rounds"); do
   for scenario in $scenarios; do
     read -r path inflight expected < <(scenario_args "$scenario")
     for kind in $order; do
-      line="$(taskset -c "$client_cpu" "$dotnet" "$bench" "$kind" "http://127.0.0.1:$port$path" "$inflight" "$seconds" "$expected" 2> "$work/err")"
+      # The bench's exit status is read here, not left to set -e: an assignment from a failing command substitution
+      # would end the script at once - silently, before the message below and with the bench's stderr deleted by the
+      # EXIT trap (2026-12-13: the first C0 run stopped so at the blocking kind with no word of why).
+      code=0
+      line="$(taskset -c "$client_cpu" "$dotnet" "$bench" "$kind" "http://127.0.0.1:$port$path" "$inflight" "$seconds" "$expected" 2> "$work/err")" || code=$?
       read -r _ requests octets failures cpu wall <<< "$line"
-      if [ "${failures:-1}" != 0 ] || [ "${requests:-0}" = 0 ]; then
-        echo "httpclient.sh: $kind failed in $scenario (round $round): $line" >&2
+      if [ "$code" != 0 ] || [ "${failures:-1}" != 0 ] || [ "${requests:-0}" = 0 ]; then
+        echo "httpclient.sh: $kind failed in $scenario (round $round, exit $code): $line" >&2
         cat "$work/err" >&2
         exit 1
       fi
