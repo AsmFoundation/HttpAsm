@@ -23,9 +23,7 @@ rounds, the client's CPU time per request from the process itself.
 | `raw` | No `HttpClient`: raw .NET sockets writing a fixed request and reading Content-Length answers - the floor of .NET's socket I/O for the same exchange. |
 | `blocking` | `HttpAsmHandler`'s blocking engine: the library's blocking HTTP/1.1 client, one per connection, each exchange one call on .NET's thread pool. |
 | `netsockets` | `HttpAsmHandler`'s sockets engine: .NET's sockets do the I/O asynchronously, HttpAsm's HTTP/1.1 writer and parser frame each buffer. |
-
-The third engine the owner's pick names - HttpAsm's own workers, requests handed to them through rings - joins when
-it is built.
+| `workers` | `HttpAsmHandler`'s workers engine: a server that never listens runs one worker (on the process's one CPU); each request is posted to it from the caller's thread (`httpasm_upstream_post`) and sent over its pooled connections (phase G's upstream client), its answer built on the worker. |
 
 ## Running it
 

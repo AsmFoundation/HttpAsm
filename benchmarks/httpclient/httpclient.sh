@@ -10,7 +10,7 @@
 #   dotnet build benchmarks/httpclient/Client -c Release -p:DisableTransitiveProjectReferences=true
 #   benchmarks/httpclient/httpclient.sh [seconds per run, default 8]
 # Environment: ROUNDS (default 5), CLIENT_CPU (default 2: one CPU, "1 core everywhere"), SERVER_CPUS
-# (default 8-11), SERVER_WORKERS (default 4), KINDS (default "sockets alone raw blocking netsockets"),
+# (default 8-11), SERVER_WORKERS (default 4), KINDS (default "sockets alone raw blocking netsockets workers"),
 # SCENARIOS (default "small large serial"), DOTNET (default $HOME/.dotnet/dotnet).
 #
 # The scenarios: small, GET /bytes/128 with 32 requests in flight; large, GET /bytes/1048576 with 4;
@@ -35,7 +35,7 @@ rounds="${ROUNDS:-5}"
 client_cpu="${CLIENT_CPU:-2}"
 server_cpus="${SERVER_CPUS:-8-11}"
 server_workers="${SERVER_WORKERS:-4}"
-kinds="${KINDS:-sockets alone raw blocking netsockets}"
+kinds="${KINDS:-sockets alone raw blocking netsockets workers}"
 scenarios="${SCENARIOS:-small large serial}"
 dotnet="${DOTNET:-$HOME/.dotnet/dotnet}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

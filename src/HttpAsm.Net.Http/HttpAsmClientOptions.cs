@@ -49,6 +49,22 @@ public sealed class HttpAsmClientOptions
     }
 
     /// <summary>
+    /// The event loops the workers engine runs - each with its own pooled connections to every origin it serves - when
+    /// that engine carries the requests; 0 (the default) gives one per CPU the process may run on, as HttpAsm's server
+    /// does. More workers than the cores the process may use only share those cores.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Set below 0 or past 1,024.</exception>
+    public int Workers
+    {
+        get => _workers;
+        set => _workers = value is >= 0 and <= 1024
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, "0 (one per CPU) to 1,024");
+    }
+
+    private int _workers;
+
+    /// <summary>
     /// (C0, internal) The engine that carries requests: what phase C0 measures (docs/DESIGN.md, "M5's client", 2). The
     /// measurement's winner becomes the default and this switch is replaced by the public choice the owner's pick
     /// allows ("If any benefit to keeping others in addition to best that is default").
@@ -61,6 +77,7 @@ public sealed class HttpAsmClientOptions
     {
         _maxConnectionsPerOrigin = _maxConnectionsPerOrigin,
         _connectTimeout = _connectTimeout,
+        _workers = _workers,
         Engine = Engine,
     };
 }
@@ -75,4 +92,8 @@ internal enum ClientEngineKind
     /// <summary>.NET's sockets doing the I/O asynchronously, HttpAsm's HTTP/1.1 writer and parser framing each
     /// buffer.</summary>
     Sockets,
+
+    /// <summary>HttpAsm's own workers: a server that never listens runs the event loops, each request posted to one of
+    /// them and sent over its pooled connections (phase G's upstream client), answered on the worker.</summary>
+    Workers,
 }

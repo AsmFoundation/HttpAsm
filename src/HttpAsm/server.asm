@@ -190,8 +190,22 @@ httpasm_server_create:
     test    edx, r8d
     jnz     .fail
 .no_ring:
+    ; (M5's client, C0) A server that never listens (HTTPASM_SERVER_NO_LISTEN) serves nothing: no
+    ; way of delivering requests may be given, nor TLS or QUIC to serve them with - each a caller's
+    ; mistake, refused rather than ignored.
+    test    word [r12 + httpasm_server_options.flags], HTTPASM_SERVER_NO_LISTEN
+    jz      .delivery_one
+    test    ecx, ecx
+    jnz     .fail
+    cmp     qword [r12 + httpasm_server_options.tls], 0
+    jne     .fail
+    cmp     qword [r12 + httpasm_server_options.quic], 0
+    jne     .fail
+    jmp     .delivery_checked
+.delivery_one:
     cmp     ecx, 1
     jne     .fail
+.delivery_checked:
     ; A full ring's answer: 0 (503) or a client or server error the caller picked (429, ...).
     ; Anything else would tell the client the request succeeded or moved, unanswered.
     movzx   ecx, word [r12 + httpasm_server_options.refusal_status]
@@ -294,6 +308,15 @@ httpasm_server_create:
     mov     [rbx + server.port], eax
     movzx   eax, word [r12 + httpasm_server_options.flags]
     mov     [rbx + server.flags], eax
+    ; (M5's client, C0) No listener: no family listens, whatever the addresses (httpasm.h); each start
+    ; then opens the workers' waits alone. The options' port is not read either: nothing binds it, so
+    ; httpasm_server_port answers 0 rather than a port no socket holds.
+    test    eax, HTTPASM_SERVER_NO_LISTEN
+    jz      .families_rule
+    mov     dword [rbx + server.port], 0
+    xor     eax, eax
+    jmp     .families_set
+.families_rule:
     ; (M4 step 6a) The families that listen (httpasm.h, HTTPASM_SERVER_IPV4's rule): the flags when
     ; any is set; else each family whose address is set - so a server told an IPv4 loopback never
     ; listens on every IPv6 interface; else both on their unspecified addresses, IPv6 optional
@@ -383,6 +406,10 @@ httpasm_server_create:
     ; machine without an RTC, just booted): that second's responses carried .date's 29 zero
     ; octets as their Date (tests/native/dates.c, 2026-11-26).
     mov     qword [rax + worker.date_second], -1
+    ; (M5's client, C0) No thread takes this worker's posts before a start opens its stack
+    ; (httpasm_upstream_post refuses a closed one): a post that raced past the not-started check
+    ; finds it closed rather than waiting on a stack nothing would ever take.
+    mov     qword [rax + worker.up_posted], HA_POSTS_CLOSED
     add     rax, worker_size
     dec     ecx
     jnz     .worker
@@ -1268,6 +1295,11 @@ httpasm_server_start:
     jae     .started
     imul    rcx, r14, worker_size
     add     rcx, r12                        ; the worker: worker_main's argument
+    ; (M5's client, C0) Its posts' stack opens now, before its thread exists: started is set only
+    ; once every thread is made, so a caller that sees the server started finds every stack open,
+    ; and the thread takes whatever lands on it from its first turn (pthread_create orders this
+    ; store before the thread's first instruction).
+    mov     qword [rcx + worker.up_posted], 0
     lea     rdi, [rcx + worker.thread]
     xor     esi, esi
     lea     rdx, [rel worker_main]
@@ -1279,6 +1311,14 @@ httpasm_server_start:
 .thread_failed:
     neg     eax                             ; pthread_create returns the error number itself
     mov     r15d, eax
+    ; (M5's client, C0) This worker's stack was opened for a thread that never came: closed again,
+    ; and anything a post left on it meanwhile - only a post that passed its started check in an
+    ; earlier run and was held up across that run's stop and this start - ends with -ECANCELED here,
+    ; on this thread, since no worker of this start will run (ha_up_cancel_posts). The workers whose
+    ; threads did start close their own stacks as they exit (ha_up_free).
+    imul    rdi, r14, worker_size
+    add     rdi, r12
+    call    ha_up_cancel_posts
     ; Stop the threads already running, then close every worker.
     mov     dword [rbx + server.stop], 1
     mov     r13d, r14d                      ; only these started
@@ -2324,6 +2364,11 @@ handle_completions:
     push    r13
     push    r14
     push    r15                             ; three pushes: rsp is 16-byte aligned for the calls
+    ; (M5's client, C0) Requests posted to this worker from other threads (httpasm_upstream_post)
+    ; ride the same wake as posted answers: taken here, so every call - a wake, a busy turn's end, the
+    ; exit - starts them too (ha_up_posted: each to its pool, or failed when the worker's upstream
+    ; side has closed).
+    call    ha_up_posted
     xor     eax, eax
     xchg    rax, [rbx + worker.queue]       ; take the whole stack at once (xchg is atomic)
     ; The stack is newest first: reverse it.
@@ -2822,8 +2867,11 @@ worker_main:
     ; once (its poster may have seen the flag clear and rung nothing); the turn's end takes it.
     mov     eax, 1
     xchg    eax, [rbx + worker.sleeping]
-    cmp     qword [rbx + worker.queue], 0
-    je      .sleep
+    ; (M5's client, C0) Requests posted to this worker (worker.up_posted) follow the same protocol:
+    ; either stack non-empty makes the wait a poll.
+    mov     rcx, [rbx + worker.queue]
+    or      rcx, [rbx + worker.up_posted]
+    jz      .sleep
     xor     edx, edx
 .sleep:
     cmp     qword [rbx + worker.quic], 0
@@ -3173,9 +3221,11 @@ worker_main:
     call    ha_deliver
 .delivered:
     ; Answers posted while this worker was busy: their posters rang nothing (ha_notify_worker
-    ; saw the worker awake), so every turn takes the queue here.
-    cmp     qword [rbx + worker.queue], 0
-    je      .answers_taken
+    ; saw the worker awake), so every turn takes the queue here - (M5's client, C0) and the
+    ; requests posted to it (worker.up_posted), which handle_completions takes first.
+    mov     rax, [rbx + worker.queue]
+    or      rax, [rbx + worker.up_posted]
+    jz      .answers_taken
     call    handle_completions
     ; The answers resumed their connections, and requests pipelined behind them (HTTP/1.1) were
     ; parsed and collected meanwhile: those go in this turn too. (The worker's exit needs no

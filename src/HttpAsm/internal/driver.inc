@@ -210,6 +210,9 @@ struc server
     ; (httpasm_tls_select_fn), asked by ha_tls_open as each connection is accepted; 0: .tls for all
     .tls_select:        resq 1
     .tls_select_context: resq 1
+    ; (M5's client, C0) The next worker a post goes to (httpasm_upstream_post): a counter every
+    ; poster increments with lock xadd, taken modulo the workers - requests spread over them in turn.
+    .post_next:         resq 1
 endstruc
 
 HA_DELIVER_HANDLER  equ 0       ; options.handler, once per request (M1's contract)
@@ -514,6 +517,15 @@ struc worker
     .in_send:           resd 1  ; > 0 while httpasm_exchange_send runs on this worker
     .up_closed:         resd 1  ; 1 once ha_up_free ran: no request may start (send: -ECANCELED)
     .up_pad:            resd 1
+    ; (M5's client, C0) Requests posted to this worker from other threads (httpasm_upstream_post): a
+    ; lock-free stack of usend records, newest first - pushed with lock cmpxchg as answers are onto
+    ; .queue, the worker rung only when it sleeps (ha_notify_worker), taken whole with an xchg by
+    ; ha_up_posted (in handle_completions: on a wake, at a busy turn's end, at the exit). It holds
+    ; HA_POSTS_CLOSED whenever no thread of this worker will take it - from create, and again from
+    ; the worker's end (ha_up_free closes it with the same xchg that takes it) until the next start
+    ; opens it just before the thread is made: a post that finds it closed is refused, so none is
+    ; ever pushed where nothing takes it.
+    .up_posted:         resq 1
     .date:              resb 32 ; IMF-fixdate, 29 octets
     .events:            resb HA_EVENTS * EPOLL_EVENT_SIZE
     .pad:               resd 1
@@ -1393,6 +1405,11 @@ struc usend
                                 ; a retry finds its window closed
     .attempts:          resd 1  ; connections it was tried on and lost: a retry (> 0) starts no new
                                 ; dial once try_ms passed since .started (Caddy's lb_try_duration)
+    ; (M5's client, C0) A request posted from any thread (httpasm_upstream_post) has no exchange
+    ; (.exchange 0): its worker is named here, and its upstream rides along, with the post's own
+    ; reference, until the worker has its pool (ha_up_posted).
+    .upstream:          resq 1  ; the posted request's upstream (0 once the worker took it)
+    .worker:            resq 1  ; the posted request's worker; 0 for an exchange's (its conn's worker)
 endstruc
 ; What follows a C_UPSTREAM conn in its block (UPX: its offset).
 struc upx
@@ -1440,12 +1457,18 @@ HA_UP_TRY_MS        equ 5000
 HA_UP_MAX_CONNS     equ 64
 HA_UP_MAX_RESPONSE  equ 64 * 1024 * 1024    ; the owner: past 8 MiB, grow rather than fail
 HA_UP_HEAP_INITIAL  equ 64      ; timer slots to start with; the heap doubles as it needs
+; (M5's client, C0) worker.up_posted's value while no thread of the worker takes its posts: never a
+; record's address (malloc's are 16-aligned), and above 0 (an open, empty stack), so "anything to
+; take" is one unsigned compare (above HA_POSTS_CLOSED).
+HA_POSTS_CLOSED     equ 1
 extern ha_up_event          ; (rdi = conn, esi = events): an upstream connection's readiness
 extern ha_up_mask           ; (rdi = conn) -> esi: the events its state waits for; keeps the rest
 extern ha_up_deadline       ; (rdi = worker) -> rax: the earliest upstream timer (-1: none)
 extern ha_up_expire         ; (rdi = worker): runs every upstream timer that is due
 extern ha_up_stop           ; (rdi = worker): a stop begins: idle upstream connections close
 extern ha_up_free           ; (rdi = worker): the worker ends: every upstream connection and pool goes
+extern ha_up_posted         ; (rbx = worker): (M5's client) takes the requests posted to it and starts each
+extern ha_up_cancel_posts   ; (rdi = worker): (M5's client) closes its posts' stack; what it held hears -ECANCELED
 extern ha_completion_apply  ; (rdi = completion, esi = 1 drive now / 0 the caller drives): an answer applied on the worker
 extern ha_up_retain         ; (rdi = upstream): one more owner (a proxy table routes to it; G2)
 ; (and httpasm_upstream_destroy releases an owner: the creator's, or a proxy table's)

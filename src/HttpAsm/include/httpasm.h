@@ -8164,6 +8164,13 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
 /* (M4 step 11b) AF_XDP in copy mode where the NIC refuses zero-copy: for tests only (options.xdp_ifindex says
  * why - copy mode costs more than the kernel's own UDP). Without xdp_ifindex, create refuses it (-EINVAL). */
 #define HTTPASM_SERVER_XDP_COPY     0x0020
+
+/* (M5's client, phase C0) A server that opens no listener: its workers run their loops for the requests
+ * httpasm_upstream_post hands them from any thread, sent over each worker's pooled upstream connections - an
+ * asynchronous client engine. Create refuses it (-EINVAL) beside a handler, ring_slots, tls or quic: it serves
+ * nothing, so nothing to serve with may be given. The address and port are not read; httpasm_server_port answers 0
+ * and httpasm_server_listening no family. */
+#define HTTPASM_SERVER_NO_LISTEN    0x0040
 #define HTTPASM_SERVER_IO_NONE      0   /* httpasm_server_io: not running */
 #define HTTPASM_SERVER_IO_EPOLL     1   /* every worker on epoll */
 #define HTTPASM_SERVER_IO_URING     2   /* every worker on its own io_uring */
@@ -9030,6 +9037,26 @@ typedef void (*httpasm_upstream_done)(void *context, httpasm_exchange *exchange,
 int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream,
                           const httpasm_request *request, const uint8_t *body, size_t length,
                           httpasm_upstream_done done, void *context);
+
+/* (M5's client, phase C0) Posts a request to one of a server's workers from any thread - usually a server that never
+ * listens (HTTPASM_SERVER_NO_LISTEN), whose workers exist for this: an asynchronous client engine. The request is
+ * framed and copied here as httpasm_exchange_send frames it (the caller's request and body may go when this returns),
+ * handed to the next worker in turn (each keeps its own connections to every upstream), which wakes only if it
+ * sleeps, sends it over its pooled connections and calls done(context, NULL, response, error) on itself - the
+ * exchange argument NULL, the response's pointers valid until done returns; never before this returns, never on the
+ * caller's thread. The upstream gains a reference for the post: the caller may release it at once. done is called
+ * exactly once for every post that returned 0: a stop lets requests already on their way finish within its grace and
+ * ends the rest - and any posted while it runs, which the worker takes and ends - with -ECANCELED in done; a post that
+ * races a stop either lands before the worker's end (and hears -ECANCELED in done) or is refused here. Returns 0;
+ * -EINVAL (a NULL argument, a body pointer missing for a length); -ECANCELED (the server is not running - never
+ * started, or stopped - or the worker in turn already ended: nothing posted, done never called); -HTTPASM_ERROR_* (the
+ * writer refused the request: nothing posted, done never called); -ENOMEM.
+ * Footgun: httpasm_server_destroy frees the workers - a post that may run during or after it reads freed memory;
+ * stop the server, and let every posting thread finish its call, before destroying it. Only on a worker that ends
+ * through a failed start does done run on another thread: the one that called httpasm_server_start (only a post held
+ * up across a stop and that start can be there). */
+int httpasm_upstream_post(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
+                          const uint8_t *body, size_t length, httpasm_upstream_done done, void *context);
 
 /* ------------------------------------------------------------------------------------------
  * The proxy (phase G2): an httpasm_handler that routes each request by its host to an upstream

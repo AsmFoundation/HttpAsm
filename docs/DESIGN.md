@@ -10185,4 +10185,30 @@ protocols are HttpAsm's, for any `HttpClient` and for `IHttpClientFactory`.
 What there is to build on: the library's client (one blocking HTTP/1.1 connection in the clear or
 over TLS 1.3 or 1.2; one HTTP/3 connection over QUIC, M4 step 9); no HTTP/2 client; phase G's
 upstream client, asynchronous but tied to a server's exchanges (`httpasm_exchange_send`) and plain
-HTTP/1.1, not merged.
+HTTP/1.1 - merged into M5's branch on 2026-12-12 (section 7, phase G), so C0's first engine stands
+on it.
+
+**C0 so far** (2026-12-12; not measured yet). The harness, `benchmarks/httpclient/` (`httpclient.sh`
+and its client program), times one `HttpClient` against a local origin in paired rounds: .NET's own
+`SocketsHttpHandler` (`sockets`), the pipeline alone with a handler that answers from memory
+(`alone`: `HttpClient`'s share), .NET's raw sockets writing and reading the same octets (`raw`:
+the socket layer's share), and the three engines behind `HttpAsmHandler` (`blocking`, `netsockets`,
+`workers`). The engines, in `src/HttpAsm.Net.Http/Internal/`:
+
+- **`workers`** - HttpAsm's own event loops. A server that never listens
+  (`HTTPASM_SERVER_NO_LISTEN`: no handler, ring, TLS or QUIC may come with it; no family listens;
+  its port reads 0) runs the workers; `httpasm_upstream_post`, callable from any thread, frames and
+  serializes the request once - the very code `httpasm_exchange_send` uses (`up_prepare`, moved out
+  of it unchanged) - and pushes it onto the next worker's lock-free stack (`worker.up_posted`, the
+  posted answers' protocol: a worker rung only when it sleeps, a busy one taking the stack at its
+  turn's end). The worker sends it over its own pool for the upstream and calls `done` on itself
+  with no exchange; .NET builds the response there and completes the task, its continuations on
+  the thread pool. Nothing is ever lost to a stop: a worker's stack holds a "closed" mark
+  (`HA_POSTS_CLOSED`) whenever no thread of it will take it - from create, and from the worker's
+  end, closed by the same `xchg` that takes what is left - and a push compares against the head it
+  read, so a post either lands while the worker can still take it (and hears `-ECANCELED` in `done`
+  if a stop came first) or is refused at once. A start opens each stack before that worker's thread
+  exists, so a caller that sees the server started never meets a closed one.
+- **`netsockets`** - .NET's `Socket` for the I/O, HttpAsm's writer and parser for the octets.
+- **`blocking`** - the library's blocking client, one connection per request in flight, on the
+  thread pool.

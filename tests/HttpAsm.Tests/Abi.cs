@@ -871,6 +871,12 @@ internal static class ServerIo
     /// for tests only; create refuses it without <see cref="ServerOptions.XdpIfindex"/>.
     /// </summary>
     public const ushort XdpCopy = 0x0020;
+
+    /// <summary>
+    /// (M5's client, C0) HTTPASM_SERVER_NO_LISTEN: a server that opens no listener - its workers carry the requests
+    /// posted to them (httpasm_upstream_post) alone; create refuses it beside a handler, ring slots, TLS or QUIC.
+    /// </summary>
+    public const ushort NoListen = 0x0040;
 }
 
 /// <summary>httpasm_server_options (httpasm.h): 136 octets since phase G's two pointers joined after M4 step 11b's

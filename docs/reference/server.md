@@ -329,6 +329,15 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
 /* (M4 step 11b) AF_XDP in copy mode where the NIC refuses zero-copy: for tests only (options.xdp_ifindex says
  * why - copy mode costs more than the kernel's own UDP). Without xdp_ifindex, create refuses it (-EINVAL). */
 #define HTTPASM_SERVER_XDP_COPY     0x0020
+```
+
+```c
+/* (M5's client, phase C0) A server that opens no listener: its workers run their loops for the requests
+ * httpasm_upstream_post hands them from any thread, sent over each worker's pooled upstream connections - an
+ * asynchronous client engine. Create refuses it (-EINVAL) beside a handler, ring_slots, tls or quic: it serves
+ * nothing, so nothing to serve with may be given. The address and port are not read; httpasm_server_port answers 0
+ * and httpasm_server_listening no family. */
+#define HTTPASM_SERVER_NO_LISTEN    0x0040
 #define HTTPASM_SERVER_IO_NONE      0   /* httpasm_server_io: not running */
 #define HTTPASM_SERVER_IO_EPOLL     1   /* every worker on epoll */
 #define HTTPASM_SERVER_IO_URING     2   /* every worker on its own io_uring */

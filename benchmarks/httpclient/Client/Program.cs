@@ -10,6 +10,8 @@
 //               .NET's socket I/O for the exchange, no HTTP library at all.
 //   blocking    HttpClient over HttpAsmHandler, the library's blocking client on the thread pool (C0 engine).
 //   netsockets  HttpClient over HttpAsmHandler, .NET's sockets with HttpAsm's HTTP/1.1 codec (C0 engine).
+//   workers     HttpClient over HttpAsmHandler, HttpAsm's own worker (one, on the process's one CPU) carrying each
+//               request posted to it over its pooled connections, answered on the worker (C0 engine).
 // Every answer is checked: status 200 and exactly the expected octets; anything else counts as a failure, and a run
 // with failures is no measurement (httpclient.sh refuses it).
 using System.Diagnostics;
@@ -47,6 +49,10 @@ switch (kind)
         break;
     case "netsockets":
         client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = ClientEngineKind.Sockets }));
+        break;
+    case "workers":
+        // One worker: the process is held to one CPU ("1 core everywhere"), so a second loop would only share it.
+        client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = ClientEngineKind.Workers, Workers = 1 }));
         break;
     case "raw":
         break;

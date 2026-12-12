@@ -57,7 +57,8 @@ HTTPASM_SERVER_IPV6         equ 0x0004  ; listen on address6 (IPV6_V6ONLY)
 HTTPASM_SERVER_QUIC_RETRY   equ 0x0008  ; (6b) every new QUIC connection proves its address with a Retry first
 HTTPASM_SERVER_NO_ALT_SVC   equ 0x0010  ; (7d) no Alt-Svc advertisement of HTTP/3 on HTTPS answers (httpasm.h)
 HTTPASM_SERVER_XDP_COPY     equ 0x0020  ; (11b) AF_XDP in copy mode where zero-copy is refused: for tests (httpasm.h)
-HTTPASM_SERVER_FLAGS        equ HTTPASM_SERVER_URING | HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6 | HTTPASM_SERVER_QUIC_RETRY | HTTPASM_SERVER_NO_ALT_SVC | HTTPASM_SERVER_XDP_COPY ; every flag known
+HTTPASM_SERVER_NO_LISTEN    equ 0x0040  ; (M5's client, C0) no listener: the workers carry posted upstream requests alone
+HTTPASM_SERVER_FLAGS        equ HTTPASM_SERVER_URING | HTTPASM_SERVER_IPV4 | HTTPASM_SERVER_IPV6 | HTTPASM_SERVER_QUIC_RETRY | HTTPASM_SERVER_NO_ALT_SVC | HTTPASM_SERVER_XDP_COPY | HTTPASM_SERVER_NO_LISTEN ; every flag known
 ; (M4 step 11b) httpasm_server_xdp_stats's answer: the AF_XDP datapath's counts since the start, every worker's summed.
 struc httpasm_xdp_stats
     .received:          resq 1  ; frames taken from the NIC's rings and handed to QUIC
@@ -665,6 +666,7 @@ endstruc
 extern httpasm_upstream_create      ; httpasm_upstream * (const httpasm_upstream_options *, int *error)
 extern httpasm_upstream_destroy     ; void (upstream): releases the caller's reference (freed once no proxy or worker holds it)
 extern httpasm_exchange_send        ; int (exchange, upstream, request, body, length, done, context)
+extern httpasm_upstream_post        ; int (server, upstream, request, body, length, done, context): from any thread (M5's client)
 
 ; -----------------------------------------------------------------------------
 ; The proxy (phase G2, httpasm.h "The proxy"): an httpasm_handler that routes each request by its

@@ -181,6 +181,7 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             IClientEngine engine = _options.Engine switch
             {
                 ClientEngineKind.Sockets => new SocketsEngine(_options),
+                ClientEngineKind.Workers => new WorkersEngine(_options),
                 _ => new BlockingEngine(_options),
             };
             Volatile.Write(ref _engine, engine);

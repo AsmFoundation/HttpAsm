@@ -2,7 +2,7 @@
 
 Upstreams (phase G): an asynchronous HTTP/1.1 client inside the server's own workers. A handler sends its exchange's request to an upstream (httpasm\_exchange\_send) and returns; the worker that read the request drives the upstream connection in its own loop and, when the answer is whole, calls the caller's done() on that same worker, where httpasm\_exchange\_respond answers the exchange at once: no other thread, no post, no wake. Connections to each member are kept alive and reused per worker; a member whose dial fails rests, and requests go to the others. Linux, like the server.
 
-**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send)
+**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -166,4 +166,30 @@ typedef void (*httpasm_upstream_done)(void *context, httpasm_exchange *exchange,
 int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream,
                           const httpasm_request *request, const uint8_t *body, size_t length,
                           httpasm_upstream_done done, void *context);
+```
+
+<a id="httpasm_upstream_post"></a>
+
+### `httpasm_upstream_post`
+
+```c
+/* (M5's client, phase C0) Posts a request to one of a server's workers from any thread - usually a server that never
+ * listens (HTTPASM_SERVER_NO_LISTEN), whose workers exist for this: an asynchronous client engine. The request is
+ * framed and copied here as httpasm_exchange_send frames it (the caller's request and body may go when this returns),
+ * handed to the next worker in turn (each keeps its own connections to every upstream), which wakes only if it
+ * sleeps, sends it over its pooled connections and calls done(context, NULL, response, error) on itself - the
+ * exchange argument NULL, the response's pointers valid until done returns; never before this returns, never on the
+ * caller's thread. The upstream gains a reference for the post: the caller may release it at once. done is called
+ * exactly once for every post that returned 0: a stop lets requests already on their way finish within its grace and
+ * ends the rest - and any posted while it runs, which the worker takes and ends - with -ECANCELED in done; a post that
+ * races a stop either lands before the worker's end (and hears -ECANCELED in done) or is refused here. Returns 0;
+ * -EINVAL (a NULL argument, a body pointer missing for a length); -ECANCELED (the server is not running - never
+ * started, or stopped - or the worker in turn already ended: nothing posted, done never called); -HTTPASM_ERROR_* (the
+ * writer refused the request: nothing posted, done never called); -ENOMEM.
+ * Footgun: httpasm_server_destroy frees the workers - a post that may run during or after it reads freed memory;
+ * stop the server, and let every posting thread finish its call, before destroying it. Only on a worker that ends
+ * through a failed start does done run on another thread: the one that called httpasm_server_start (only a post held
+ * up across a stop and that start can be there). */
+int httpasm_upstream_post(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
+                          const uint8_t *body, size_t length, httpasm_upstream_done done, void *context);
 ```

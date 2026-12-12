@@ -173,6 +173,104 @@ internal struct HttpAsmH1Chunked
 }
 
 /// <summary>
+/// The server's settings (httpasm_server_options, 136 octets), as the workers engine fills them: a server that never
+/// listens (HTTPASM_SERVER_NO_LISTEN) whose workers carry the handler's requests to upstreams. A zero field takes its
+/// default. The ASP.NET Core server's project mirrors the same structure for its own use.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct HttpAsmServerOptions
+{
+    /// <summary>The request handler; null for a server that never listens.</summary>
+    public nint Handler;
+    /// <summary>The handler's first argument; null here.</summary>
+    public nint Context;
+    /// <summary>Request bodies past this get 413; unused without listeners.</summary>
+    public ulong MaxBody;
+    /// <summary>Worker threads; default: the CPUs the process may run on.</summary>
+    public uint Workers;
+    /// <summary>The idle window in milliseconds; default 60000.</summary>
+    public uint IdleTimeoutMs;
+    /// <summary>The IPv4 listeners' address; unused without listeners.</summary>
+    public uint Address4;
+    /// <summary>The port; unused without listeners.</summary>
+    public ushort Port;
+    /// <summary>HTTPASM_SERVER_* flags: <see cref="Native.ServerNoListen"/>, <see cref="Native.ServerUring"/>.</summary>
+    public ushort Flags;
+    /// <summary>The heads' limits; unused without listeners.</summary>
+    public HttpAsmH1Limits Limits;
+    /// <summary>Octets a second a transfer must keep; unused without listeners.</summary>
+    public uint MinDataRate;
+    /// <summary>The IPv6 address's interface index; unused.</summary>
+    public uint ScopeId;
+    /// <summary>A TLS server configuration; null.</summary>
+    public nint Tls;
+    /// <summary>Ring delivery's slots; 0.</summary>
+    public uint RingSlots;
+    /// <summary>A full ring's status; 0.</summary>
+    public ushort RefusalStatus;
+    /// <summary>A full ring's Retry-After; 0.</summary>
+    public ushort RefusalRetryAfter;
+    /// <summary>The IPv6 listeners' address; unused.</summary>
+    public fixed byte Address6[16];
+    /// <summary>A QUIC configuration; null.</summary>
+    public nint Quic;
+    /// <summary>QUIC's connection limit; 0.</summary>
+    public uint QuicConnections;
+    /// <summary>QUIC's Retry threshold; 0.</summary>
+    public uint QuicRetryAbove;
+    /// <summary>AF_XDP's interface; 0. The 4 octets after it are C's padding.</summary>
+    public uint XdpIfindex;
+    /// <summary>A TLS configuration chooser; null.</summary>
+    public nint TlsSelect;
+    /// <summary>Its context; null.</summary>
+    public nint TlsSelectContext;
+}
+
+/// <summary>One server an upstream's requests may go to (httpasm_upstream_member, 16 octets).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct HttpAsmUpstreamMember
+{
+    /// <summary>IPv4, network byte order.</summary>
+    public uint Address;
+    /// <summary>Host byte order.</summary>
+    public ushort Port;
+    /// <summary>Zero.</summary>
+    public ushort Reserved0;
+    /// <summary>HTTPASM_UPSTREAM_MEMBER_PLAIN (0): HTTP/1.1 in the clear.</summary>
+    public uint Flags;
+    /// <summary>Zero.</summary>
+    public uint Reserved1;
+}
+
+/// <summary>An upstream's settings (httpasm_upstream_options, 56 octets); a zero field takes its default.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct HttpAsmUpstreamOptions
+{
+    /// <summary>The members, copied by create.</summary>
+    public HttpAsmUpstreamMember* Members;
+    /// <summary>1 to 64.</summary>
+    public uint MemberCount;
+    /// <summary>HTTPASM_UPSTREAM_FIRST (0).</summary>
+    public uint Policy;
+    /// <summary>A dial that takes longer fails; default 3000 ms.</summary>
+    public uint ConnectTimeoutMs;
+    /// <summary>The answer's head, and a body's next octets, within this; default 30000 ms.</summary>
+    public uint ResponseTimeoutMs;
+    /// <summary>An idle connection closes after this; default 5000 ms.</summary>
+    public uint KeepaliveMs;
+    /// <summary>A member whose dial failed rests this long; default 30000 ms.</summary>
+    public uint FailDurationMs;
+    /// <summary>While no member can take a request it is tried again for this long; default 5000 ms.</summary>
+    public uint TryDurationMs;
+    /// <summary>Connections per member and worker, idle ones included; default 64.</summary>
+    public uint MaxConnections;
+    /// <summary>The largest answer read whole, its body's octets; default 64 MiB.</summary>
+    public ulong MaxResponse;
+    /// <summary>Zero.</summary>
+    public ulong Reserved;
+}
+
+/// <summary>
 /// libhttpasm.so's C ABI, as far as the client uses it (httpasm.h). Every function here is documented there; the
 /// comments say only what matters to the managed side.
 /// </summary>
@@ -194,7 +292,15 @@ internal static unsafe partial class Native
 
     /// <summary>httpasm_struct_size's ids of the structures mirrored above (httpasm.h's list).</summary>
     internal const uint StructField = 1, StructRequest = 2, StructH1Limits = 3, StructResponseHead = 5,
-                        StructH1Chunked = 6, StructClientResponse = 9;
+                        StructH1Chunked = 6, StructServerOptions = 7, StructClientResponse = 9,
+                        StructUpstreamMember = 99, StructUpstreamOptions = 100;
+
+    /// <summary>HTTPASM_SERVER_URING: every worker on its own io_uring (epoll when the kernel refuses).</summary>
+    internal const ushort ServerUring = 0x0001;
+
+    /// <summary>HTTPASM_SERVER_NO_LISTEN: a server that opens no listener - its workers carry posted upstream requests
+    /// alone (httpasm_upstream_post); M5's client engine.</summary>
+    internal const ushort ServerNoListen = 0x0040;
 
     /// <summary>HTTPASM_METHOD_* ids the writer and the response parser take (HEAD and CONNECT decide a response's
     /// framing).</summary>
@@ -302,6 +408,68 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_client_close")]
     internal static partial void ClientClose(nint client);
 
+    /// <summary>A server with these options, not started.</summary>
+    /// <param name="options">The options; copied.</param>
+    /// <param name="error">-errno on failure.</param>
+    /// <returns>The server, or 0.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_server_create")]
+    internal static partial nint ServerCreate(HttpAsmServerOptions* options, int* error);
+
+    /// <summary>Starts the workers (and, for a listening server, opens the listeners).</summary>
+    /// <param name="server">The server.</param>
+    /// <returns>0, or -errno.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_server_start")]
+    internal static partial int ServerStart(nint server);
+
+    /// <summary>
+    /// Stops the workers and returns once every one has exited: requests on their way finish within the stop's grace
+    /// (5 s), the rest end with -ECANCELED in their done(), and a post racing the stop is either refused (-ECANCELED,
+    /// nothing posted) or ends in done() - never lost. The server stays allocated, so a post that comes later is
+    /// refused rather than reading freed memory: the step a client takes before waiting for its posters to leave and
+    /// destroying the server.
+    /// </summary>
+    /// <param name="server">The server; a server not running is left as it is.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_server_stop")]
+    internal static partial void ServerStop(nint server);
+
+    /// <summary>Stops and frees the server: requests in flight end (an upstream request still waiting gets
+    /// -ECANCELED in its done()). No call may use the server during or after it.</summary>
+    /// <param name="server">The server; 0 does nothing.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_server_destroy")]
+    internal static partial void ServerDestroy(nint server);
+
+    /// <summary>An upstream with these settings, shared by every worker.</summary>
+    /// <param name="options">The members and settings.</param>
+    /// <param name="error">-EINVAL or -ENOMEM on failure.</param>
+    /// <returns>The upstream, or 0.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_create")]
+    internal static partial nint UpstreamCreate(HttpAsmUpstreamOptions* options, int* error);
+
+    /// <summary>Releases the caller's reference to an upstream; it goes once no worker holds it.</summary>
+    /// <param name="upstream">The upstream; 0 does nothing.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_destroy")]
+    internal static partial void UpstreamDestroy(nint upstream);
+
+    /// <summary>
+    /// Posts a request to one of a server's workers from any thread: serialized and copied before this returns (the
+    /// request and body may go), sent by the worker over its pooled connections to the upstream, and answered by done
+    /// on that worker - (context, NULL exchange, the response or NULL, the error). Normal transition: it allocates and
+    /// may wake a worker.
+    /// </summary>
+    /// <param name="server">A started server.</param>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="request">The request (the writer's framing: Content-Length from the body).</param>
+    /// <param name="body">The body's octets, or null.</param>
+    /// <param name="length">Their count.</param>
+    /// <param name="done">void (*)(void *context, httpasm_exchange *exchange, const httpasm_client_response *, int).</param>
+    /// <param name="context">done's first argument.</param>
+    /// <returns>0 (done() will be called exactly once); -EINVAL; -ECANCELED (the server is not running, or the worker
+    /// in turn has ended: nothing posted); -HTTPASM_ERROR_* (the writer refused the request: nothing posted); -ENOMEM.
+    /// Every refusal leaves done() uncalled.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_post")]
+    internal static partial int UpstreamPost(nint server, nint upstream, HttpAsmRequest* request, byte* body, nuint length,
+                                             nint done, nint context);
+
     /// <summary>Whether this process may call the library at all: Linux on x64, the only build there is.</summary>
     internal static bool IsSupported => OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.X64;
 
@@ -320,6 +488,9 @@ internal static unsafe partial class Native
         Check(StructResponseHead, sizeof(HttpAsmResponseHead), nameof(HttpAsmResponseHead));
         Check(StructH1Chunked, sizeof(HttpAsmH1Chunked), nameof(HttpAsmH1Chunked));
         Check(StructClientResponse, sizeof(HttpAsmClientResponse), nameof(HttpAsmClientResponse));
+        Check(StructServerOptions, sizeof(HttpAsmServerOptions), nameof(HttpAsmServerOptions));
+        Check(StructUpstreamMember, sizeof(HttpAsmUpstreamMember), nameof(HttpAsmUpstreamMember));
+        Check(StructUpstreamOptions, sizeof(HttpAsmUpstreamOptions), nameof(HttpAsmUpstreamOptions));
 
         // One structure's mirror against the library's own size for it.
         static void Check(uint id, int managed, string name)

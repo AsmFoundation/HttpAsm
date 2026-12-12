@@ -3466,6 +3466,19 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_send")]
     internal static partial int ExchangeSend(nint exchange, nint upstream, HttpRequest* request, byte* body, nuint length, nint done, nint context);
 
+    /// <summary>int httpasm_upstream_post(server, upstream, request, body, length, done, context) (M5's client, C0): posts
+    /// a request to one of the server's workers from any thread; done runs later on that worker, its exchange NULL.</summary>
+    /// <param name="server">A started server (a no-listen one, usually).</param>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="request">The request (copied).</param>
+    /// <param name="body">The body (copied).</param>
+    /// <param name="length">Its length.</param>
+    /// <param name="done">void (*)(void *context, httpasm_exchange *, const httpasm_client_response *, int error).</param>
+    /// <param name="context">done's first argument.</param>
+    /// <returns>0, -EINVAL, -ECANCELED, -HTTPASM_ERROR_* or -ENOMEM.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_post")]
+    internal static partial int UpstreamPost(nint server, nint upstream, HttpRequest* request, byte* body, nuint length, nint done, nint context);
+
     /// <summary>const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange
     /// *exchange): HTTPS's state of the exchange's connection, or NULL on cleartext.</summary>
     /// <param name="exchange">The exchange.</param>
