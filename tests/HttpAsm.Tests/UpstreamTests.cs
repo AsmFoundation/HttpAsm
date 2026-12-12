@@ -80,6 +80,13 @@ public sealed unsafe class UpstreamTests
         members[0].Reserved1 = 1;
         Assert.Equal(Einval, Create(members, 1, o => o));
         members[0].Reserved1 = 0;
+        // (M5's merge of phase G, its coverage) a member count with no members, the member's first reserved field set;
+        // and a refusal with no error pointer, which create must not write through.
+        Assert.Equal(Einval, Create(null, 1, o => o));
+        members[0].Reserved0 = 1;
+        Assert.Equal(Einval, Create(members, 1, o => o));
+        members[0].Reserved0 = 0;
+        Assert.Equal(0, Native.UpstreamCreate(null, null));
         Assert.Equal(0, Create(members, 64, o => o with { Policy = UpstreamAbi.RoundRobin }));
     }
 
@@ -494,12 +501,17 @@ public sealed unsafe class UpstreamTests
         using var forwarder = new Forwarder([upstream.Port]);
         using var server = new TestServer(forwarder.Handle, workers: 1);
         using var c = new RawConnection(server.Port, timeoutMs: 20000);
+        // (M5's merge of phase G, its coverage) The done() that hears -ECANCELED sends the exchange on again: the
+        // worker's upstream side has ended (up_closed), so that send is refused at once, and done() answers instead.
+        forwarder.Mode = ForwarderDone.SendAgain;
+        forwarder.SecondUpstream = forwarder.Upstream;
 
         c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
         Assert.True(SpinWait.SpinUntil(() => !upstream.Requests.IsEmpty, TimeSpan.FromSeconds(10)));
         server.Stop();
 
         Assert.Equal([Ecanceled], forwarder.Errors);
+        Assert.Equal([Ecanceled], forwarder.SendsAgain);
     }
 
     /// <summary>
@@ -626,6 +638,31 @@ internal sealed record UpstreamRequest(int Connection, int Index, string Method,
 /// <param name="DelayMs">Wait this long before acting.</param>
 internal sealed record UpstreamReply(byte[]? Bytes, bool Close = false, bool Silent = false, int DelayMs = 0)
 {
+    /// <summary>
+    /// The octets in pieces, each sent alone, <see cref="GapMs"/> apart (in place of <see cref="Bytes"/>): an answer
+    /// that reaches the client in several reads, so its parser stops at each piece's end and resumes at the next -
+    /// in a head, a body, a chunk line or the trailers. (M5's merge of phase G: the paths only such answers reach.)
+    /// </summary>
+    public byte[][]? Pieces { get; init; }
+
+    /// <summary>The pause between two <see cref="Pieces"/>, long enough for each to arrive in a read of its own.</summary>
+    public int GapMs { get; init; }
+
+    /// <summary>With <see cref="UpstreamReply.Close"/>: wait this long after the octets before closing, so the client
+    /// sees the answer first and the close later (a connection that idles, then is closed by the upstream).</summary>
+    public int CloseAfterMs { get; init; }
+
+    /// <summary>With <see cref="UpstreamReply.Close"/>: close with a reset (SO_LINGER 0: an RST) rather than a FIN, so
+    /// the client's next read or write fails with ECONNRESET.</summary>
+    public bool Reset { get; init; }
+
+    /// <summary>The octets of each piece (Latin-1), sent <paramref name="gapMs"/> apart; the connection stays open.</summary>
+    /// <param name="gapMs">The pause between pieces.</param>
+    /// <param name="pieces">The pieces, in order.</param>
+    /// <returns>The reply.</returns>
+    public static UpstreamReply InPieces(int gapMs, params string[] pieces) =>
+        new(Bytes: null) { Pieces = [.. pieces.Select(p => Encoding.Latin1.GetBytes(p))], GapMs = gapMs };
+
     /// <summary>A hang-up: the connection closes, no octet of an answer sent.</summary>
     public static UpstreamReply Hangup => new(null, Close: true);
 
@@ -808,14 +845,32 @@ internal sealed class ScriptedUpstream : IDisposable
                     return;
                 }
 
-                if (reply.Bytes is { } octets)
+                if (reply.Pieces is { } pieces)
+                {
+                    for (int i = 0; i < pieces.Length; i++)
+                    {
+                        if (i > 0)
+                        {
+                            Pause.AtLeast(reply.GapMs);
+                        }
+
+                        socket.Send(pieces[i]);
+                    }
+                }
+                else if (reply.Bytes is { } octets)
                 {
                     socket.Send(octets);
                 }
 
                 if (reply.Close)
                 {
-                    return;
+                    Pause.AtLeast(reply.CloseAfterMs);
+                    if (reply.Reset)
+                    {
+                        socket.LingerState = new LingerOption(true, 0);     // the close below sends an RST
+                    }
+
+                    return;                                                 // (the finally closes it)
                 }
             }
         }
@@ -844,6 +899,21 @@ internal sealed class ScriptedUpstream : IDisposable
 
         return -1;
     }
+}
+
+/// <summary>What a <see cref="Forwarder"/>'s done() does with an outcome.</summary>
+internal enum ForwarderDone
+{
+    /// <summary>Relays the answer, or 502 naming the error (up_deliver: answered in done()).</summary>
+    Answer,
+
+    /// <summary>The first time, sends the exchange on to <see cref="Forwarder.SecondUpstream"/> instead (up_deliver: sent
+    /// on again, X_UPSTREAM); when that send is refused, answers as <see cref="Answer"/> does.</summary>
+    SendAgain,
+
+    /// <summary>Answers nothing: up_deliver leaves the exchange deferred (X_DEFERRED), for a test to answer from its
+    /// own thread (<see cref="Forwarder.LeftExchange"/>).</summary>
+    LeaveDeferred,
 }
 
 /// <summary>
@@ -913,11 +983,44 @@ internal sealed unsafe class Forwarder : IDisposable
     /// <summary>Each done()'s httpasm_exchange_respond result.</summary>
     public ConcurrentQueue<int> Responds { get; } = new();
 
+    /// <summary>
+    /// What done() does with an outcome (M5's merge of phase G: the paths of up_deliver a relaying done() never
+    /// takes). <see cref="ForwarderDone.Answer"/> by default.
+    /// </summary>
+    public ForwarderDone Mode { get; set; }
+
+    /// <summary>Where <see cref="ForwarderDone.SendAgain"/> sends its one more request.</summary>
+    public nint SecondUpstream { get; set; }
+
+    /// <summary>Each send done() made again (<see cref="ForwarderDone.SendAgain"/>), its result.</summary>
+    public ConcurrentQueue<int> SendsAgain { get; } = new();
+
+    /// <summary>The exchange a done() left unanswered (<see cref="ForwarderDone.LeaveDeferred"/>), or 0: a test answers
+    /// it from its own thread.</summary>
+    public nint LeftExchange { get; private set; }
+
+    /// <summary>
+    /// True: the handler first calls httpasm_exchange_send with each argument it refuses - a NULL exchange, upstream,
+    /// request or done, a body pointer missing for its length - and records each result (<see cref="Refusals"/>).
+    /// </summary>
+    public bool ProbeRefusals { get; set; }
+
+    /// <summary>What each refused send of <see cref="ProbeRefusals"/> returned, in order.</summary>
+    public ConcurrentQueue<int> Refusals { get; } = new();
+
+    /// <summary>1 once done() sent again (<see cref="ForwarderDone.SendAgain"/> sends once per forwarder).</summary>
+    private int sentAgain;
+
     /// <summary>The handler: forwards, or answers 500 naming send's refusal.</summary>
     /// <param name="x">The exchange.</param>
     public void Handle(Exchange x)
     {
         HandlerThreads.Enqueue(Environment.CurrentManagedThreadId);
+        if (ProbeRefusals)
+        {
+            Probe(x.Pointer);
+        }
+
         int sent = Send(x);
         if (sent != 0)
         {
@@ -993,6 +1096,54 @@ internal sealed unsafe class Forwarder : IDisposable
         }
     }
 
+    /// <summary>
+    /// Sends a GET of /again (Host "a", no body) for the exchange to an upstream, with this forwarder's done() - what
+    /// done() does under <see cref="ForwarderDone.SendAgain"/>. Inside a done(), the exchange is X_CALLBACK: send takes it
+    /// on again (X_UPSTREAM) unless the worker's upstream side has ended (-ECANCELED).
+    /// </summary>
+    /// <param name="exchange">The exchange (in its handler or a done() of its own).</param>
+    /// <param name="upstream">The upstream.</param>
+    /// <returns>httpasm_exchange_send's result.</returns>
+    public int SendGet(nint exchange, nint upstream)
+    {
+        byte[] text = Encoding.Latin1.GetBytes("GET/againa");
+        fixed (byte* t = text)
+        {
+            var request = new HttpRequest { Method = t, MethodLength = 3, Target = t + 3, TargetLength = 6, Authority = t + 9, AuthorityLength = 1 };
+            inSend = true;
+            try
+            {
+                return Native.ExchangeSend(exchange, upstream, &request, null, 0,
+                    (nint)(delegate* unmanaged[Cdecl]<nint, nint, ClientResponse*, int, void>)&OnDone, GCHandle.ToIntPtr(self));
+            }
+            finally
+            {
+                inSend = false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// <see cref="ProbeRefusals"/>' sends: one per argument httpasm_exchange_send refuses (-EINVAL), each recorded in
+    /// <see cref="Refusals"/>; none sends anything, so the exchange stays the handler's.
+    /// </summary>
+    /// <param name="exchange">The exchange (in its handler).</param>
+    private void Probe(nint exchange)
+    {
+        byte[] text = Encoding.Latin1.GetBytes("GET/a");
+        nint done = (nint)(delegate* unmanaged[Cdecl]<nint, nint, ClientResponse*, int, void>)&OnDone;
+        nint context = GCHandle.ToIntPtr(self);
+        fixed (byte* t = text)
+        {
+            var request = new HttpRequest { Method = t, MethodLength = 3, Target = t + 3, TargetLength = 1, Authority = t + 4, AuthorityLength = 1 };
+            Refusals.Enqueue(Native.ExchangeSend(0, Upstream, &request, null, 0, done, context));             // no exchange
+            Refusals.Enqueue(Native.ExchangeSend(exchange, 0, &request, null, 0, done, context));             // no upstream
+            Refusals.Enqueue(Native.ExchangeSend(exchange, Upstream, null, null, 0, done, context));          // no request
+            Refusals.Enqueue(Native.ExchangeSend(exchange, Upstream, &request, null, 0, 0, context));         // no done
+            Refusals.Enqueue(Native.ExchangeSend(exchange, Upstream, &request, null, 5, done, context));      // no body for 5
+        }
+    }
+
     /// <summary>Frees the upstream. Footgun: only after the server that used it stopped (declare the forwarder
     /// before the server: using-declarations dispose in reverse order).</summary>
     public void Dispose()
@@ -1018,6 +1169,22 @@ internal sealed unsafe class Forwarder : IDisposable
     {
         var forwarder = (Forwarder)GCHandle.FromIntPtr(context).Target!;
         forwarder.DoneCalls.Enqueue((Environment.CurrentManagedThreadId, inSend, error, response is null ? 0 : response->TrailerCount));
+        if (forwarder.Mode == ForwarderDone.SendAgain && Interlocked.Exchange(ref forwarder.sentAgain, 1) == 0)
+        {
+            int again = forwarder.SendGet(exchange, forwarder.SecondUpstream);
+            forwarder.SendsAgain.Enqueue(again);
+            if (again == 0)
+            {
+                return;                                     // the exchange went upstream again: its next done() answers
+            }
+        }
+
+        if (forwarder.Mode == ForwarderDone.LeaveDeferred)
+        {
+            forwarder.LeftExchange = exchange;              // unanswered: up_deliver leaves it X_DEFERRED
+            return;
+        }
+
         int result;
         if (response is null)
         {

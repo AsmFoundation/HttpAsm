@@ -2006,13 +2006,20 @@ up_deliver:
     mov     rbx, rdi
     mov     r12, rsi
     mov     r13d, edx
+    ; The worker: the exchange's (through its client connection), or (M5's client, C0) the one a
+    ; posted request names itself - no exchange. One check of in_send serves both: a failure found
+    ; inside a send waits for the turn's end either way.
     mov     r14, [rbx + usend.exchange]
+    mov     rax, [rbx + usend.worker]
     test    r14, r14
-    jz      .posted
+    jz      .worker_known
     mov     r15, [r14 + exchange.conn]      ; the client's connection (an HTTP/2 stream's too)
     mov     rax, [r15 + conn.worker]
+.worker_known:
     cmp     dword [rax + worker.in_send], 0
     jne     .later
+    test    r14, r14
+    jz      .posted
     mov     dword [rax + worker.cb_answered], 0
     mov     dword [r14 + exchange.state], X_CALLBACK
     mov     rdi, [rbx + usend.context]
@@ -2036,12 +2043,8 @@ up_deliver:
     mov     rax, r15
     jmp     .out
 .posted:
-    ; (M5's client, C0) A posted request: its own worker decides whether a send is running (a
-    ; failure found inside one waits for the turn's end, as an exchange's does); otherwise done()
-    ; hears the outcome with no exchange, and there is nothing to drive.
-    mov     rax, [rbx + usend.worker]
-    cmp     dword [rax + worker.in_send], 0
-    jne     .later
+    ; (M5's client, C0) A posted request: done() hears the outcome with no exchange, and there is
+    ; nothing to apply or drive.
     mov     rdi, [rbx + usend.context]
     xor     esi, esi                        ; no exchange
     mov     rdx, r12

@@ -201,8 +201,11 @@ static _Atomic long other_allocations;
  * its server's create and start, its ten raw connections, the client's, the fetches (M3 step
  * 7d), the online verification (7d's second part), its stop and destroy; the HTTPS server's
  * create and start, its client, its HTTP/2 and its cleartext connections, its stop and destroy;
- * the trust and CRL stores' loads. */
-#define STEPS 24
+ * the trust and CRL stores' loads. (M5's merge of phase G, 2026-12-12) The upstream client's five
+ * (upstream_steps) took it past 24, the room before - which had silently merged the last steps'
+ * sites into one row (the sites listing showed /forward's allocations under "the trust stores'
+ * loads"): 40 now - the scenario takes 34 -, room for more. */
+#define STEPS 40
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
  * server's threads are done with the step before: every step is one connection, and the next
@@ -564,6 +567,44 @@ static int target_is(const httpasm_request *r, const char *path)
  * connection's 16 KiB output (HTTP/1.1), and past one HTTP/2 frame (CONTINUATION follows). */
 static uint8_t large_value[64000];
 
+/* (M5's merge of phase G, 2026-12-12) /huge's answer: 2 MiB, past the upstream client's mapping threshold (1 MiB): the
+ * input that reads it moves into a mapping of its own and grows with mremap (upstream.asm's input_grow), and gives the
+ * mapping back when its connection idles (input_shrink) - the upstream steps' calls the sweeps fail in turn. */
+static uint8_t huge_body[2 << 20];
+
+/* The upstream /forward sends to (upstream_steps sets it around its /forward step; NULL otherwise: /forward is then
+ * answered as any other target). */
+static httpasm_upstream *forward_upstream;
+
+/* forward_done: /forward's done() (httpasm_exchange_send's), on the exchange's worker: relays the upstream's status and
+ * body, or answers 502 with no answer (a failure the sweeps made, or the upstream's). */
+static void forward_done(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
+{
+    (void)context;
+    (void)error;
+    if (response == NULL)
+        httpasm_exchange_respond(exchange, 502, NULL, 0, NULL, 0);
+    else
+        httpasm_exchange_respond(exchange, response->head.status, NULL, 0, response->body, response->body_length);
+}
+
+/* forward: /forward's handling - the exchange's request sent upstream as a GET of /big (its 256 KiB answer relayed by
+ * forward_done), every allocation of the send (the record and its block, the worker's pool and its arrays, the timer
+ * heap, the connection) failed in turn by the sweeps; a refused send is answered 502 at once, as a handler must. */
+static void forward(httpasm_exchange *exchange)
+{
+    httpasm_request request;
+    memset(&request, 0, sizeof request);
+    request.method = (const uint8_t *)"GET";
+    request.method_length = 3;
+    request.target = (const uint8_t *)"/big";
+    request.target_length = 4;
+    request.authority = (const uint8_t *)"a";
+    request.authority_length = 1;
+    if (httpasm_exchange_send(exchange, forward_upstream, &request, NULL, 0, forward_done, NULL) != 0)
+        httpasm_exchange_respond(exchange, 502, NULL, 0, NULL, 0);
+}
+
 /* The online verification's PKI (online_pki.h), made for the cleartext server's port once it
  * listens (cleartext_steps), served by handler; 0 before. Static: making it allocates nothing. */
 static on_pki online_pki;
@@ -588,6 +629,10 @@ static void handler(void *context, httpasm_exchange *exchange)
         httpasm_exchange_respond(exchange, 200, NULL, 0, body, length);
     } else if (target_is(r, "/big")) {
         httpasm_exchange_respond(exchange, 200, NULL, 0, big_body, sizeof big_body);
+    } else if (target_is(r, "/huge")) {
+        httpasm_exchange_respond(exchange, 200, NULL, 0, huge_body, sizeof huge_body);
+    } else if (target_is(r, "/forward") && forward_upstream != NULL) {
+        forward(exchange);
     } else if (target_is(r, "/large-head")) {
         static const httpasm_field large = { (const uint8_t *)"x-large", large_value, 7, sizeof large_value, 0, 0, 0 };
         httpasm_exchange_respond(exchange, 200, &large, 1, (const uint8_t *)"ok", 2);
@@ -1239,6 +1284,122 @@ static int hq_client_steps(uint16_t port)
  * failure (an API's failure, which is an acceptable outcome under injection). The raw
  * connections' own failures are not counted: they are this program's, and the steps after them
  * go on. */
+/* A posted request's outcome, filled by post_done on the worker and waited for by post_wait (on its stack: post_wait
+ * returns only once post_done has let go of the lock). */
+struct post_outcome {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int done;                   /* 1 once done() ran */
+    int error;                  /* its error (0: answered) */
+    int status;                 /* the answer's status, or 0 */
+    size_t length;              /* the answer's body length, or 0 */
+};
+
+/* post_done: a posted request's done() (httpasm_upstream_post's), on the worker that carried it: records the outcome
+ * and wakes post_wait. The answer's pointers live only during this call: only numbers are kept. */
+static void post_done(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
+{
+    (void)exchange;                                 /* NULL: a posted request has none */
+    struct post_outcome *o = context;
+    pthread_mutex_lock(&o->lock);
+    o->error = error;
+    o->status = response != NULL ? response->head.status : 0;
+    o->length = response != NULL ? response->body_length : 0;
+    o->done = 1;
+    pthread_cond_signal(&o->cond);
+    pthread_mutex_unlock(&o->lock);
+}
+
+/* post_wait: posts a GET of target (Host "a") to the server's worker and waits for its done() - with no time limit: a
+ * post that returned 0 must reach done() whatever fails (httpasm.h), so a lost one holds the child until its alarm,
+ * which the sweep reports. Returns 0 when the answer came whole (200, expected octets), or 16 (the step's outcome): the
+ * post refused, or done() heard an error - each a failure the sweeps made, reported as the API reported it. */
+static int post_wait(httpasm_server *server, httpasm_upstream *upstream, const char *target, size_t expected)
+{
+    struct post_outcome o = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
+    httpasm_request request;
+    memset(&request, 0, sizeof request);
+    request.method = (const uint8_t *)"GET";
+    request.method_length = 3;
+    request.target = (const uint8_t *)target;
+    request.target_length = (uint32_t)strlen(target);
+    request.authority = (const uint8_t *)"a";
+    request.authority_length = 1;
+    if (httpasm_upstream_post(server, upstream, &request, NULL, 0, post_done, &o) != 0)
+        return 16;
+    pthread_mutex_lock(&o.lock);
+    while (!o.done)
+        pthread_cond_wait(&o.cond, &o.lock);
+    pthread_mutex_unlock(&o.lock);
+    return o.error == 0 && o.status == 200 && o.length == expected ? 0 : 16;
+}
+
+/* upstream_steps: (M5's merge of phase G, 2026-12-12: the coverage gate's allocation and system-call paths of
+ * upstream.asm) phase G's upstream client, its origin this same cleartext server (port): an upstream (its three
+ * allocations; short windows, so a request a failure keeps from going out ends within the child's budget); a server
+ * that never listens (HTTPASM_SERVER_NO_LISTEN, M5's client engine) and requests posted to it - /huge, whose 2 MiB answer
+ * moves its input into a mapping that grows by mremap, then / on the same kept-alive connection, the mapping given back
+ * first; then /forward, which the cleartext server's own handler sends upstream (httpasm_exchange_send: the record, the
+ * exchange's worker's pool, its timer heap, the dial). Every allocation and system call on the way fails in turn under
+ * the sweeps. Each step is entered whether it runs or not, so the steps after keep their numbers; only run (run != 0)
+ * while the server answered every step before (as the fetches: under a failure that keeps it from answering, each wait
+ * would run its whole window). Returns 0, or 16 when an API refused or a request failed. */
+static int upstream_steps(uint16_t port, int run)
+{
+    static const char h1_forward[] = "GET /forward HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+    step_enter("the upstream client: an upstream, and a server that never listens");
+    httpasm_upstream *upstream = NULL;
+    httpasm_server *client = NULL;
+    int result = 0;
+    if (run) {
+        httpasm_upstream_member member;
+        memset(&member, 0, sizeof member);
+        member.address = htonl(INADDR_LOOPBACK);
+        member.port = port;
+        httpasm_upstream_options uo;
+        memset(&uo, 0, sizeof uo);
+        uo.members = &member;
+        uo.member_count = 1;
+        uo.connect_timeout_ms = 500;
+        uo.response_timeout_ms = 1000;
+        uo.try_duration_ms = 300;
+        int error = 0;
+        upstream = httpasm_upstream_create(&uo, &error);
+        httpasm_server_options o;
+        memset(&o, 0, sizeof o);
+        o.flags = HTTPASM_SERVER_NO_LISTEN | (scenario_flags & HTTPASM_SERVER_URING);
+        o.workers = 1;
+        client = upstream != NULL ? httpasm_server_create(&o, &error) : NULL;
+        if (client != NULL && httpasm_server_start(client) != 0) {
+            httpasm_server_destroy(client);
+            client = NULL;
+        }
+        if (client == NULL)
+            result = 16;
+    }
+    step_enter("the upstream client: a posted GET of /huge (2 MiB: a mapped input)");
+    if (client != NULL && result == 0)
+        result = post_wait(client, upstream, "/huge", sizeof huge_body);
+    step_enter("the upstream client: a posted GET of / on the kept connection");
+    if (client != NULL && result == 0)
+        result = post_wait(client, upstream, "/", 2);
+    step_enter("the upstream client: /forward, sent upstream by the server's handler");
+    if (upstream != NULL && result == 0) {
+        forward_upstream = upstream;
+        ssize_t n = exchange_raw(port, h1_forward, sizeof h1_forward - 1);
+        forward_upstream = NULL;
+        if (n < (ssize_t)sizeof big_body)
+            result = 16;                            /* no answer, or a 502 instead of /big's 256 KiB */
+    }
+    step_enter("the upstream client: its server's stop and destroy, the upstream released");
+    if (client != NULL) {
+        httpasm_server_stop(client);
+        httpasm_server_destroy(client);
+    }
+    httpasm_upstream_destroy(upstream);
+    return result;
+}
+
 static int cleartext_steps(void)
 {
     static const char h1[] = "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
@@ -1393,6 +1554,10 @@ static int cleartext_steps(void)
         h3_client = h3_client_steps(port);
         h3_client |= hq_client_steps(port);
     }
+    /* (M5's merge of phase G, 2026-12-12) Phase G's upstream client, this server its origin (upstream_steps): run only
+     * while the server answered every step before it, its steps entered either way. Outcome 16 when it failed, reported
+     * after the others as QUIC's 14 is. */
+    int upstream = upstream_steps(port, result == 0);
     step_enter("the fetches");
     if (fetch_steps(port) != 0 && result == 0)
         result = 12;
@@ -1407,7 +1572,7 @@ static int cleartext_steps(void)
     step_enter("the server's stop and destroy");
     httpasm_server_stop(s);
     httpasm_server_destroy(s);
-    return result != 0 ? result : quic_result != 0 ? quic_result : h3_client;
+    return result != 0 ? result : quic_result != 0 ? quic_result : h3_client != 0 ? h3_client : upstream;
 }
 
 /* https_steps: the scenario's HTTPS half (this file's header): a server under
@@ -1685,8 +1850,9 @@ static int fail_syscall(int nr, int err)
 /* outcomes[k]: how many children ended with scenario() returning k (0: the whole scenario,
  * 1-4: the cleartext step whose API reported the failure, 5-8: the HTTPS step's, 9-10: the trust
  * stores' load and load_system, 11: the CRL store's load, 12: a fetch, 13: an online
- * verification, 14: (M4 step 6b) a QUIC request, 15: (M4 step 9d) the HTTP/3 client's step, 100: the filter could not
- * be installed) - the evidence that the injected failures reach the library
+ * verification, 14: (M4 step 6b) a QUIC request, 15: (M4 step 9d) the HTTP/3 client's step, 16: (M5's merge of phase G)
+ * the upstream client's step, 100: the filter could not be installed) - the evidence that the injected failures reach
+ * the library
  * rather than passing unnoticed. SCENARIO_PARTIAL (99) is never counted: judge fails it. */
 static long outcomes[101];
 
@@ -3241,11 +3407,11 @@ int main(int argc, char **argv)
     printf("faults: the children's scenarios: %ld whole, %ld refused at create, %ld at start, %ld at the client's connect, "
            "%ld at its send; HTTPS: %ld at create, %ld at start, %ld at the client's TLS connect, %ld at its send; trust "
            "stores: %ld at load, %ld at load_system; CRL stores: %ld at load; fetches: %ld; online verifications: %ld; QUIC "
-           "requests: %ld; (M4 step 9d) the HTTP/3 client: %ld; %ld without a filter; the most CPU a child used: %.2f s (the "
-           "limit is %.1f s)\n",
+           "requests: %ld; (M4 step 9d) the HTTP/3 client: %ld; (M5's merge of phase G) the upstream client: %ld; %ld without "
+           "a filter; the most CPU a child used: %.2f s (the limit is %.1f s)\n",
            outcomes[0], outcomes[1], outcomes[2], outcomes[3], outcomes[4], outcomes[5], outcomes[6], outcomes[7], outcomes[8],
-           outcomes[9], outcomes[10], outcomes[11], outcomes[12], outcomes[13], outcomes[14], outcomes[15], outcomes[100],
-           child_cpu_most, CHILD_CPU_LIMIT);
+           outcomes[9], outcomes[10], outcomes[11], outcomes[12], outcomes[13], outcomes[14], outcomes[15], outcomes[16],
+           outcomes[100], child_cpu_most, CHILD_CPU_LIMIT);
 
     int exhausted = exhaustion_all();
     return failures + syscall_failures + sweep_failures + datapath_failures + exhausted == 0 ? 0 : 1;

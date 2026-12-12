@@ -275,7 +275,8 @@ public sealed class UpstreamPostTests
 
     /// <summary>
     /// A posted body leaves framed as an exchange's would (up_prepare, which httpasm_exchange_send shares): its
-    /// Content-Length from its length, its octets after the head; a POST without one says Content-Length: 0.
+    /// Content-Length from its length, its octets after the head; a POST, PUT or PATCH without one says
+    /// Content-Length: 0 (RFC 9110 8.6: methods that define content), a GET none.
     /// </summary>
     [Fact]
     public void FramesAPostedBodyAsAnExchangesWould()
@@ -291,10 +292,17 @@ public sealed class UpstreamPostTests
             Assert.Equal("posted body", engine.Wait(1)[0].Body);
             Assert.Equal(0, engine.Post(up, "POST", "/empty"));
             Assert.Equal(200, engine.Wait(1)[0].Status);
+            Assert.Equal(0, engine.Post(up, "PUT", "/put"));
+            Assert.Equal(0, engine.Post(up, "PATCH", "/patch"));
+            Assert.Equal(0, engine.Post(up, "GET", "/get"));
+            Assert.All(engine.Wait(3), d => Assert.Equal(200, d.Status));
             UpstreamRequest[] seen = [.. upstream.Requests];
             Assert.Equal("11", seen[0].Header("Content-Length"));
             Assert.Equal("0", seen[1].Header("Content-Length"));
             Assert.Empty(seen[1].Body);
+            Assert.Equal("0", seen.Single(r => r.Target == "/put").Header("Content-Length"));
+            Assert.Equal("0", seen.Single(r => r.Target == "/patch").Header("Content-Length"));
+            Assert.Null(seen.Single(r => r.Target == "/get").Header("Content-Length"));
         }
         finally
         {
@@ -303,9 +311,9 @@ public sealed class UpstreamPostTests
     }
 
     /// <summary>
-    /// What cannot be posted is refused at once with nothing posted and no done() call: a NULL argument, a body
-    /// pointer missing for its length (-EINVAL), a server not started (-ECANCELED), a request the writer refuses
-    /// (-HTTPASM_ERROR_*, a field value with a CR).
+    /// What cannot be posted is refused at once with nothing posted and no done() call: a NULL server, upstream,
+    /// request or done, a body pointer missing for its length (-EINVAL), a server not started (-ECANCELED), a request
+    /// the writer refuses (-HTTPASM_ERROR_*, a field value with a CR).
     /// </summary>
     [Fact]
     public unsafe void RefusesWhatCannotBePosted()
@@ -318,6 +326,15 @@ public sealed class UpstreamPostTests
             Assert.Equal(Einval, engine.PostRaw(0, up, "GET", "/", null, 0));
             Assert.Equal(Einval, engine.PostRaw(engine.Server, 0, "GET", "/", null, 0));
             Assert.Equal(Einval, engine.PostRaw(engine.Server, up, "POST", "/", null, 5));
+            // No request, and no done (a request in hand, so only the callback is missing).
+            byte[] text = "GET/"u8.ToArray();
+            fixed (byte* t = text)
+            {
+                var request = new HttpRequest { Method = t, MethodLength = 3, Target = t + 3, TargetLength = 1 };
+                Assert.Equal(Einval, Native.UpstreamPost(engine.Server, up, null, null, 0, 1, 0));
+                Assert.Equal(Einval, Native.UpstreamPost(engine.Server, up, &request, null, 0, 0, 0));
+            }
+
             Assert.True(engine.Post(up, "GET", "/", ("X-Bad", "a\rb")) < 0);
             using var idle = new PostEngine(workers: 1, start: false);
             Assert.Equal(Ecanceled, idle.Post(up, "GET", "/"));
@@ -426,6 +443,16 @@ internal sealed unsafe class PostEngine : IDisposable
     /// <summary>What each post again made from a done() returned, in order.</summary>
     public ConcurrentQueue<int> Reposts { get; } = new();
 
+    /// <summary>
+    /// Runs inside every done(), on the worker, after the outcome is recorded - a test's hold on the worker at that
+    /// moment (a pause, a post made there). An exception it throws is kept in <see cref="AfterDoneFailures"/>, never
+    /// let into the worker.
+    /// </summary>
+    public Action<Done>? AfterDone { get; set; }
+
+    /// <summary>Every exception <see cref="AfterDone"/> threw: a test asserts it empty.</summary>
+    public ConcurrentQueue<Exception> AfterDoneFailures { get; } = new();
+
     /// <summary>Posts a request: method, target, Host "post.test", the fields given, no body.</summary>
     /// <param name="upstream">The upstream.</param>
     /// <param name="method">The method.</param>
@@ -445,7 +472,30 @@ internal sealed unsafe class PostEngine : IDisposable
     /// <param name="fields">Extra fields.</param>
     /// <returns>httpasm_upstream_post's result.</returns>
     public int PostRaw(nint server, nint upstream, string method, string target, byte[]? body, nuint length,
-        params (string Name, string Value)[] fields)
+        params (string Name, string Value)[] fields) => PostCore(server, upstream, method, target, body, length, 0, fields);
+
+    /// <summary>Posts a bodyless request with the request flags given (HTTPASM_REQUEST_*: the writer keeps only
+    /// HTTPASM_REQUEST_CLOSE of a caller's).</summary>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="method">The method.</param>
+    /// <param name="target">The target.</param>
+    /// <param name="flags">The request's flags.</param>
+    /// <returns>httpasm_upstream_post's result.</returns>
+    public int PostFlagged(nint upstream, string method, string target, uint flags) =>
+        PostCore(Server, upstream, method, target, null, 0, flags, []);
+
+    /// <summary>Posts with every argument the caller's, the request's flags included.</summary>
+    /// <param name="server">The server (0 for a NULL).</param>
+    /// <param name="upstream">The upstream (0 for a NULL).</param>
+    /// <param name="method">The method.</param>
+    /// <param name="target">The target.</param>
+    /// <param name="body">The body, or null (with a length: a missing pointer).</param>
+    /// <param name="length">The body's length as given.</param>
+    /// <param name="flags">The request's flags (HTTPASM_REQUEST_*).</param>
+    /// <param name="fields">Extra fields.</param>
+    /// <returns>httpasm_upstream_post's result.</returns>
+    private int PostCore(nint server, nint upstream, string method, string target, byte[]? body, nuint length, uint flags,
+        (string Name, string Value)[] fields)
     {
         const string authority = "post.test";
         byte[] text = Encoding.Latin1.GetBytes(method + target + authority + string.Concat(fields.Select(f => f.Name + f.Value)));
@@ -459,7 +509,7 @@ internal sealed unsafe class PostEngine : IDisposable
                 Method = at, MethodLength = (uint)method.Length,
                 Target = at + method.Length, TargetLength = (uint)target.Length,
                 Authority = at + method.Length + target.Length, AuthorityLength = (uint)authority.Length,
-                Fields = records, FieldCount = (uint)fields.Length,
+                Fields = records, FieldCount = (uint)fields.Length, Flags = flags,
             };
             at += method.Length + target.Length + authority.Length;
             for (int i = 0; i < fields.Length; i++)
@@ -533,6 +583,15 @@ internal sealed unsafe class PostEngine : IDisposable
         }
 
         string body = response is null || response->BodyLength == 0 ? "" : Encoding.Latin1.GetString(response->Body, (int)response->BodyLength);
-        engine.Finished.Enqueue(new Done(Environment.CurrentManagedThreadId, wasInPost, error, response is null ? -1 : response->Head.Status, body, exchange == 0));
+        var done = new Done(Environment.CurrentManagedThreadId, wasInPost, error, response is null ? -1 : response->Head.Status, body, exchange == 0);
+        engine.Finished.Enqueue(done);
+        try
+        {
+            engine.AfterDone?.Invoke(done);
+        }
+        catch (Exception e)
+        {
+            engine.AfterDoneFailures.Enqueue(e);
+        }
     }
 }

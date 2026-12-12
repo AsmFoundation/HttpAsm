@@ -19,6 +19,12 @@ One run of the scenario is a whole life, through the public API as any caller dr
   head outgrows its output), then over HTTP/3: a POST echoed, three requests in one call, a request
   whose 4,100 fields outgrow its room. Then over HTTP/0.9 on QUIC (hq-interop): a key update made while
   the core still refuses it, a 256 KiB answer, two requests in one call.
+- **The upstream client,** with the cleartext server as its origin: an upstream; a server that never
+  listens and requests posted to it from the scenario's thread - a 2 MiB answer, whose input moves into a
+  mapping of its own and grows there, then a request on the same kept-alive connection, the mapping given
+  back first; and a request the server's own handler sends upstream. A posted request must reach its
+  callback whatever fails, so the step waits for each with no time limit: a lost one would hold the child
+  until its alarm.
 - **The stop and the destroy.**
 - **HTTPS:** a second server under a TLS configuration that issues tickets; the client's requests over
   TLS with the sessions they give; HTTP/2 over TLS; a cleartext request on the TLS port, answered with an
@@ -66,6 +72,10 @@ the requests must still be served.
   client's third allocation and the copy of an HTTP/2 answer were found missed that way.
 - **Fail every call one at a time, not only lastingly.** A filter that fails every call of a system call
   reaches only the first place that makes it; transient errors failed lastingly can only become a spin.
+- **Give every step a row of its own.** The worker threads' allocations are named by step, in tables with
+  room for a fixed number of steps; past the last, steps share its row and their sites are named alike.
+  The scenario had grown to 29 steps against room for 24 - found on 2026-12-12, when the upstream client's
+  steps listed their sites under "the trust stores' loads". The tables hold 40 now, for the scenario's 34.
 - **A partial load is a failure.** While only allocations fail, a store loaded from a directory must hold
   every entry its files hold or report the failure: a CRL store that quietly passed over a file would read
   "unknown" where it should read "revoked".

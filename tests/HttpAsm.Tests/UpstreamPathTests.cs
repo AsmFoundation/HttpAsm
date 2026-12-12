@@ -1,0 +1,832 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// (M5's merge of phase G, 2026-12-12: the coverage gate's gaps.) Phase G's upstream client (upstream.asm) on the paths
+/// its first tests never took - each driven by a posted request (httpasm_upstream_post: no listening server and no
+/// client connection, so one request steers one path): answers that arrive in pieces, malformed and oversized answers,
+/// connections the upstream closes or resets at each stage, a dial refused at once and one nobody answers, a request
+/// larger than the sockets' buffers, a kept-alive connection found dead, the round-robin policy's wrap, the order of
+/// the worker's timers, a pool whose upstream no one holds, and the worker's end with requests still waiting - and,
+/// through a server and its forwarder, the exchange's paths: the refusals of httpasm_exchange_send, a done() that sends
+/// on again or leaves its exchange unanswered, a 304 relayed. Every test runs on both backends (tests/run-linux.sh).
+/// </summary>
+public sealed unsafe class UpstreamPathTests
+{
+    /// <summary>-ECANCELED.</summary>
+    private const int Ecanceled = -125;
+
+    /// <summary>-ECONNREFUSED.</summary>
+    private const int Econnrefused = -111;
+
+    /// <summary>-ETIMEDOUT.</summary>
+    private const int Etimedout = -110;
+
+    /// <summary>-ECONNRESET.</summary>
+    private const int Econnreset = -104;
+
+    /// <summary>-EMSGSIZE: an answer past max_response.</summary>
+    private const int Emsgsize = -90;
+
+    /// <summary>-EPIPE: a write to a connection the peer reset (MSG_NOSIGNAL: no signal, the error).</summary>
+    private const int Epipe = -32;
+
+    /// <summary>-EINVAL.</summary>
+    private const int Einval = -22;
+
+    /// <summary>127.0.0.1 in network byte order.</summary>
+    private const uint Loopback = 0x0100007F;
+
+    /// <summary>224.0.0.1 (all systems, multicast) in network byte order: Linux refuses a TCP connect to it at once
+    /// (tcp_v4_connect: -ENETUNREACH for a multicast or broadcast route), before any packet leaves.</summary>
+    private const uint Multicast = 0x010000E0;
+
+    /// <summary>
+    /// Answers that arrive in pieces, each in a read of its own: the parser stops at each piece's end and resumes in
+    /// the state it reached - inside the head, inside a Content-Length body, inside a chunked body (a chunk's data,
+    /// its CRLF and the next size line cut apart) and its trailers, and inside a body the close delimits. Each comes
+    /// back whole.
+    /// </summary>
+    [Fact]
+    public void ResumesAnAnswerThatComesInPieces()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(r => r.Target switch
+        {
+            "/head" => UpstreamReply.InPieces(40, "HTTP/1.1 200 OK\r\nContent-Le", "ngth: 2\r\n\r\nok"),
+            "/length" => UpstreamReply.InPieces(40, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nab", "cd", "ef"),
+            "/chunked" => UpstreamReply.InPieces(40, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "3\r\nab", "c",
+                "\r\n4\r", "\nwxyz\r\n0\r\n", "X-T: 1\r\n", "\r\n"),
+            _ => UpstreamReply.InPieces(40, "HTTP/1.1 200 OK\r\n\r\nfirst ", "second") with { Close = true },
+        });
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(upstream.Port);
+        try
+        {
+            string[] targets = ["/head", "/length", "/chunked", "/close"];
+            string[] bodies = ["ok", "abcdef", "abcwxyz", "first second"];
+            for (int i = 0; i < targets.Length; i++)
+            {
+                Assert.Equal(0, engine.Post(up, "GET", targets[i]));
+                PostEngine.Done done = engine.Wait(1)[0];
+                Assert.Equal(0, done.Error);
+                Assert.Equal(bodies[i], done.Body);
+            }
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// Answers the client cannot take fail their request in done(), each with its reason: a malformed status-line
+    /// (the parser's rule), a malformed chunk size, a trailer line without its colon, a 2xx to CONNECT (a tunnel, never
+    /// carried here), and a chunked body and one the close delimits that grow past max_response (-EMSGSIZE). A status
+    /// below 100 is a final answer of its own (RFC 9110 15: an unrecognized code is treated as its class).
+    /// </summary>
+    [Fact]
+    public void RefusesAnswersItCannotTake()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(r => r.Target switch
+        {
+            "/status" => UpstreamReply.Raw("HTTP/1.1 2x0 OK\r\nContent-Length: 0\r\n\r\n"),
+            "/chunk" => UpstreamReply.Raw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"),
+            "/trailer" => UpstreamReply.Raw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nno colon\r\n\r\n"),
+            "a.test:443" => UpstreamReply.Raw("HTTP/1.1 200 Connection established\r\n\r\n"),
+            "/big-chunked" => UpstreamReply.Raw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n14\r\n01234567890123456789\r\n0\r\n\r\n"),
+            "/big-close" => UpstreamReply.Raw("HTTP/1.1 200 OK\r\n\r\n01234567890123456789", close: true),
+            _ => UpstreamReply.Raw("HTTP/1.1 099 Odd\r\nContent-Length: 2\r\n\r\nhm"),
+        });
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(upstream.Port, o => o with { MaxResponse = 10 });
+        try
+        {
+            (string Method, string Target)[] asks =
+                [("GET", "/status"), ("GET", "/chunk"), ("GET", "/trailer"), ("CONNECT", "a.test:443"), ("GET", "/big-chunked"),
+                 ("GET", "/big-close"), ("GET", "/odd")];
+            var outcomes = new List<PostEngine.Done>();
+            foreach ((string method, string target) in asks)
+            {
+                Assert.Equal(0, engine.Post(up, method, target));
+                outcomes.Add(engine.Wait(1)[0]);
+            }
+
+            Assert.True(outcomes[0].Error < 0, $"a malformed status-line: {outcomes[0].Error}");
+            Assert.Equal(-(int)ParseError.Chunk, outcomes[1].Error);
+            Assert.True(outcomes[2].Error < 0, $"a trailer without its colon: {outcomes[2].Error}");
+            Assert.Equal(-(int)ParseError.Status, outcomes[3].Error);
+            Assert.Equal(Emsgsize, outcomes[4].Error);
+            Assert.Equal(Emsgsize, outcomes[5].Error);
+            Assert.Equal(0, outcomes[6].Error);
+            Assert.Equal(99, outcomes[6].Status);
+            Assert.Equal("hm", outcomes[6].Body);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// The input grows for answers whose size the head does not give: a 200 KB chunked body (decoded in place as it
+    /// grows) and a 200 KB body the close delimits - each grown by doubling up to the answer's bound, unlike a
+    /// Content-Length body's, which stops at the message's end.
+    /// </summary>
+    [Fact]
+    public void GrowsTheInputForAnswersOfUnknownSize()
+    {
+        Platform.RequireLinuxX64();
+        string body = new('g', 200_000);
+        using var upstream = new ScriptedUpstream(r => r.Target == "/chunked"
+            ? UpstreamReply.Raw($"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body.Length:x}\r\n{body}\r\n0\r\n\r\n")
+            : UpstreamReply.Raw($"HTTP/1.1 200 OK\r\n\r\n{body}", close: true));
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(upstream.Port);
+        try
+        {
+            Assert.Equal(0, engine.Post(up, "GET", "/chunked"));
+            Assert.Equal(body, engine.Wait(1)[0].Body);
+            Assert.Equal(0, engine.Post(up, "GET", "/close"));
+            Assert.Equal(body, engine.Wait(1)[0].Body);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// A connection the upstream closes in the middle of an answer fails its request with -ECONNRESET, whatever state
+    /// the answer reached: a reset after part of the head (the read's error), a close after part of a Content-Length
+    /// body (the end of the stream where the body was not over). Neither is repeated: part of the answer came.
+    /// </summary>
+    [Fact]
+    public void FailsAnAnswerCutShort()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(r => r.Target switch
+        {
+            "/head" => new UpstreamReply(null, Close: true) { Pieces = [Encoding.Latin1.GetBytes("HTTP/1.1 200 OK\r\nContent-")], CloseAfterMs = 100, Reset = true },
+            _ => new UpstreamReply(null, Close: true) { Pieces = [Encoding.Latin1.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")], CloseAfterMs = 100 },
+        });
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(upstream.Port);
+        try
+        {
+            Assert.Equal(0, engine.Post(up, "GET", "/head"));
+            Assert.Equal(Econnreset, engine.Wait(1)[0].Error);
+            Assert.Equal(0, engine.Post(up, "GET", "/body"));
+            Assert.Equal(Econnreset, engine.Wait(1)[0].Error);
+            Assert.Equal(2, upstream.Requests.Count);                      // neither was sent again
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// A kept-alive connection the upstream closes while it idles is retired when the worker hears the close, and the
+    /// next request dials anew. With two idle connections to the member, the older one - not the idle list's head -
+    /// is the one closed and unlinked; the newer one carries the next request.
+    /// </summary>
+    [Fact]
+    public void RetiresAnIdleConnectionTheUpstreamClosed()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(r => r.Target switch
+        {
+            "/older" => UpstreamReply.Ok("older") with { Close = true, CloseAfterMs = 500 },
+            "/newer" => UpstreamReply.Ok("newer", delayMs: 150),
+            _ => UpstreamReply.Ok("next " + r.Connection),
+        });
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(upstream.Port, o => o with { KeepaliveMs = 60_000 });
+        try
+        {
+            // Both at once: two connections. /older is answered first and idles; /newer idles after it (the list's
+            // head); then the upstream closes /older's connection.
+            Assert.Equal(0, engine.Post(up, "GET", "/older"));
+            Assert.Equal(0, engine.Post(up, "GET", "/newer"));
+            Assert.All(engine.Wait(2), d => Assert.Equal(200, d.Status));
+            Assert.Equal(2, upstream.Connections);
+            int newer = upstream.Requests.Single(r => r.Target == "/newer").Connection;
+            Pause.AtLeast(900);                                             // /older's close came (500 ms) and was heard
+            Assert.Equal(0, engine.Post(up, "GET", "/next"));
+            Assert.Equal($"next {newer}", engine.Wait(1)[0].Body);
+            Assert.Equal(2, upstream.Connections);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// A kept-alive connection that closed while the worker was busy is found dead by the peek before reuse - the
+    /// close not yet reported by the wait - and closed; the request dials a new connection. The first request's done()
+    /// holds the worker 150 ms (the upstream's close arrives meanwhile) and posts the second, which the turn's end
+    /// places before the next wait.
+    /// </summary>
+    [Fact]
+    public void ClosesAKeptConnectionFoundDeadBeforeReuse()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(r => r.Target == "/first" ? UpstreamReply.Ok("1") with { Close = true } : UpstreamReply.Ok("2"));
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(upstream.Port);
+        try
+        {
+            int posted = 0;
+            engine.AfterDone = d =>
+            {
+                if (d.Body == "1" && Interlocked.Exchange(ref posted, 1) == 0)
+                {
+                    Pause.AtLeast(150);
+                    Assert.Equal(0, engine.Post(up, "GET", "/second"));
+                }
+            };
+            Assert.Equal(0, engine.Post(up, "GET", "/first"));
+            PostEngine.Done[] done = engine.Wait(2);
+            Assert.Equal(["1", "2"], done.Select(d => d.Body));
+            Assert.Empty(engine.AfterDoneFailures);
+            Assert.Equal(2, upstream.Connections);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// A request that asked to close (HTTPASM_REQUEST_CLOSE) closes its connection after the answer, though the answer
+    /// would keep it: the upstream hears the close, and the next request dials anew.
+    /// </summary>
+    [Fact]
+    public void ClosesTheConnectionARequestAskedToClose()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(_ => UpstreamReply.Ok("ok"));
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(upstream.Port);
+        try
+        {
+            Assert.Equal(0, engine.PostFlagged(up, "GET", "/close", Abi.RequestClose));
+            Assert.Equal(200, engine.Wait(1)[0].Status);
+            Assert.True(SpinWait.SpinUntil(() => upstream.PeerCloses == 1, 10_000));
+            Assert.Equal("close", upstream.Requests.Single().Header("Connection"));
+            Assert.Equal(0, engine.Post(up, "GET", "/next"));
+            Assert.Equal(200, engine.Wait(1)[0].Status);
+            Assert.Equal(2, upstream.Connections);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// An answer past the input's mapping threshold (1 MiB) that closes its connection: the input, a mapping of its
+    /// own by then, is unmapped as the connection is freed (not given back first, as an idling connection's is).
+    /// </summary>
+    [Fact]
+    public void FreesTheMappedInputOfAConnectionThatCloses()
+    {
+        Platform.RequireLinuxX64();
+        string big = new('m', 2 * 1024 * 1024);
+        using var upstream = new ScriptedUpstream(_ => UpstreamReply.Ok(big, "Connection: close"));
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(upstream.Port);
+        try
+        {
+            Assert.Equal(0, engine.Post(up, "GET", "/big"));
+            PostEngine.Done done = engine.Wait(1)[0];
+            Assert.Equal(200, done.Status);
+            Assert.Equal(big.Length, done.Body.Length);
+            Assert.True(SpinWait.SpinUntil(() => upstream.PeerCloses == 1, 10_000));
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// A member whose dial is refused at once - connect(2) fails before any packet leaves, as it does for a multicast
+    /// address - rests, and the request goes on to the next member, which answers.
+    /// </summary>
+    [Fact]
+    public void DialsPastAMemberRefusedAtOnce()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(_ => UpstreamReply.Ok("second member"));
+        using var engine = new PostEngine(workers: 1);
+        nint up = Upstream([(Multicast, 80), (Loopback, upstream.Port)]);
+        try
+        {
+            Assert.Equal(0, engine.Post(up, "GET", "/"));
+            Assert.Equal("second member", engine.Wait(1)[0].Body);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// Round robin starts each pick at the next member in turn and wraps past the last: with the second member resting
+    /// (its dial refused), a pick that starts there wraps to the first. Every request is answered by the first member.
+    /// </summary>
+    [Fact]
+    public void RoundRobinWrapsPastARestingMember()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(_ => UpstreamReply.Ok("first member"));
+        using var engine = new PostEngine(workers: 1);
+        nint up = Upstream([(Loopback, upstream.Port), (Loopback, ScriptedUpstream.ClosedPort())], o => o with { Policy = UpstreamAbi.RoundRobin });
+        try
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                Assert.Equal(0, engine.Post(up, "GET", $"/{i}"));
+                Assert.Equal("first member", engine.Wait(1)[0].Body);
+            }
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// A dial nobody answers - the member's listener has its accept queue full, so the kernel drops the SYN - ends at
+    /// connect_timeout_ms as the member's fault: it rests, and with no other member the request fails with the
+    /// dial's -ETIMEDOUT once its try window passed.
+    /// </summary>
+    [Fact]
+    public void TimesOutADialNobodyAnswers()
+    {
+        Platform.RequireLinuxX64();
+        using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listener.Listen(0);                                                 // an accept queue of one, never accepted
+        using var filler = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        filler.Connect(listener.LocalEndPoint!);                            // it fills the queue: later SYNs are dropped
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(((IPEndPoint)listener.LocalEndPoint!).Port, o => o with { ConnectTimeoutMs = 200, TryDurationMs = 300 });
+        try
+        {
+            Assert.Equal(0, engine.Post(up, "GET", "/"));
+            Assert.Equal(Etimedout, engine.Wait(1)[0].Error);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// A request larger than the sockets' buffers, to an upstream that reads nothing for 300 ms: the write fills the
+    /// socket (EAGAIN), the connection waits for room, and the rest leaves as the upstream reads - every octet arrives.
+    /// </summary>
+    [Fact]
+    public void WritesARequestLargerThanTheSocketsBuffers()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            Pause.AtLeast(300);
+            (string head, List<byte> rest) = RawUpstream.ReadHead(socket);
+            long length = RawUpstream.ContentLength(head);
+            RawUpstream.Drain(socket, rest, length);
+            string text = length.ToString(CultureInfo.InvariantCulture);
+            socket.Send(Encoding.Latin1.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {text.Length}\r\n\r\n{text}"));
+            RawUpstream.WaitForClose(socket);
+        });
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(upstream.Port);
+        try
+        {
+            byte[] body = new byte[16 * 1024 * 1024];
+            Assert.Equal(0, engine.PostRaw(engine.Server, up, "POST", "/big", body, (nuint)body.Length));
+            PostEngine.Done done = engine.Wait(1)[0];
+            Assert.Equal(0, done.Error);
+            Assert.Equal(body.Length.ToString(CultureInfo.InvariantCulture), done.Body);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// An upstream that resets the connection while a large request is still leaving: a POST on a new connection
+    /// fails with the write's error (part of it left, and a POST is never repeated); a PUT on a reused connection is
+    /// sent again on another (RFC 9112 9.3.1: an idempotent request on a reused connection), and answered there.
+    /// </summary>
+    [Fact]
+    public void FailsOrRepeatsARequestResetWhileLeaving()
+    {
+        Platform.RequireLinuxX64();
+        int resets = 0;
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            while (RawUpstream.TryReadHead(socket, out string head, out List<byte> rest))
+            {
+                string target = head.Split(' ')[1];
+                if (target.StartsWith("/reset", StringComparison.Ordinal) && Interlocked.Increment(ref resets) is 1 or 2)
+                {
+                    socket.LingerState = new LingerOption(true, 0);         // an RST, the body still coming
+                    return;
+                }
+
+                RawUpstream.Drain(socket, rest, RawUpstream.ContentLength(head));
+                string text = target.StartsWith("/reset", StringComparison.Ordinal) ? "repeated" : "warm";
+                socket.Send(Encoding.Latin1.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {text.Length}\r\n\r\n{text}"));
+            }
+        });
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(upstream.Port);
+        try
+        {
+            byte[] body = new byte[16 * 1024 * 1024];
+            Assert.Equal(0, engine.PostRaw(engine.Server, up, "POST", "/reset-post", body, (nuint)body.Length));
+            int error = engine.Wait(1)[0].Error;
+            Assert.True(error is Econnreset or Epipe, $"the POST's error: {error}");
+
+            Assert.Equal(0, engine.Post(up, "GET", "/warm"));
+            Assert.Equal("warm", engine.Wait(1)[0].Body);
+            Assert.Equal(0, engine.PostRaw(engine.Server, up, "PUT", "/reset-put", body, (nuint)body.Length));
+            PostEngine.Done put = engine.Wait(1)[0];
+            Assert.Equal(0, put.Error);
+            Assert.Equal("repeated", put.Body);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// The worker sleeps until its earliest timer, whichever kind comes first: here a response timeout (100 ms) before
+    /// the tick of a request waiting for a resting member - the timeout fires first, the waiting request ends at its
+    /// try window.
+    /// </summary>
+    [Fact]
+    public void WakesForTheEarliestOfItsTimers()
+    {
+        Platform.RequireLinuxX64();
+        using var quiet = new ScriptedUpstream(_ => UpstreamReply.Quiet);
+        using var engine = new PostEngine(workers: 1);
+        nint refusing = TestProxy.Upstream(ScriptedUpstream.ClosedPort(), o => o with { TryDurationMs = 600, FailDurationMs = 10_000 });
+        nint silent = TestProxy.Upstream(quiet.Port, o => o with { ResponseTimeoutMs = 100 });
+        try
+        {
+            Assert.Equal(0, engine.Post(refusing, "GET", "/waits"));
+            Assert.Equal(0, engine.Post(silent, "GET", "/times-out"));
+            PostEngine.Done[] done = engine.Wait(2);
+            Assert.Equal(Etimedout, done[0].Error);                         // the response timeout, first
+            Assert.Equal(Econnrefused, done[1].Error);                      // the waiting one, at its window's end
+        }
+        finally
+        {
+            Native.UpstreamDestroy(refusing);
+            Native.UpstreamDestroy(silent);
+        }
+    }
+
+    /// <summary>
+    /// An upstream released while one of its requests still waits for a member: the worker's pool for it stays until the
+    /// request ends (it fails at its try window, in done()), and goes then.
+    /// </summary>
+    [Fact]
+    public void FinishesTheWaitingRequestsOfAnUpstreamNoOneHolds()
+    {
+        Platform.RequireLinuxX64();
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(ScriptedUpstream.ClosedPort(), o => o with { TryDurationMs = 500, FailDurationMs = 10_000 });
+        Assert.Equal(0, engine.Post(up, "GET", "/"));
+        Native.UpstreamDestroy(up);                                         // no owner left: only the worker's pool
+        Assert.Equal(Econnrefused, engine.Wait(1)[0].Error);
+    }
+
+    /// <summary>
+    /// A request still waiting for a member when the worker ends - nothing in flight holds the stop - ends with
+    /// -ECANCELED in done(), and the stop does not wait for its try window.
+    /// </summary>
+    [Fact]
+    public void CancelsTheRequestsStillWaitingWhenTheWorkerEnds()
+    {
+        Platform.RequireLinuxX64();
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(ScriptedUpstream.ClosedPort(), o => o with { TryDurationMs = 30_000, FailDurationMs = 60_000 });
+        try
+        {
+            Assert.Equal(0, engine.Post(up, "GET", "/"));
+            Pause.AtLeast(200);                                             // refused, resting, waiting
+            long start = Environment.TickCount64;
+            Native.ServerStop(engine.Server);
+            Assert.True(Environment.TickCount64 - start < 3000, "the stop waited for the try window");
+            Assert.Equal(Ecanceled, engine.Wait(1)[0].Error);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// httpasm_exchange_send refuses (-EINVAL) what it cannot send - a NULL exchange, upstream, request or done, a body
+    /// pointer missing for its length - and touches nothing: the handler then forwards the same exchange, answered.
+    /// </summary>
+    [Fact]
+    public void SendRefusesWhatItCannotSend()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(_ => UpstreamReply.Ok("still forwarded"));
+        using var forwarder = new Forwarder([upstream.Port]) { ProbeRefusals = true };
+        using var server = new TestServer(forwarder.Handle, workers: 1);
+        using var c = new RawConnection(server.Port);
+
+        c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        Assert.Equal("still forwarded", c.ReadResponse().Text);
+        Assert.Equal([Einval, Einval, Einval, Einval, Einval], forwarder.Refusals);
+    }
+
+    /// <summary>
+    /// A done() may send its exchange on again instead of answering: the exchange goes upstream once more (to another
+    /// upstream here), and the next done() answers it with the second upstream's answer.
+    /// </summary>
+    [Fact]
+    public void DoneSendsItsExchangeOnAgain()
+    {
+        Platform.RequireLinuxX64();
+        using var first = new ScriptedUpstream(_ => UpstreamReply.Ok("first"));
+        using var second = new ScriptedUpstream(_ => UpstreamReply.Ok("second"));
+        nint secondUp = TestProxy.Upstream(second.Port);
+        try
+        {
+            using var forwarder = new Forwarder([first.Port]) { Mode = ForwarderDone.SendAgain, SecondUpstream = secondUp };
+            using var server = new TestServer(forwarder.Handle, workers: 1);
+            using var c = new RawConnection(server.Port);
+
+            c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+            Assert.Equal("second", c.ReadResponse().Text);
+            Assert.Equal([0], forwarder.SendsAgain);
+            Assert.Equal([0, 0], forwarder.Errors);
+            Assert.Equal("/again", second.Requests.Single().Target);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(secondUp);
+        }
+    }
+
+    /// <summary>
+    /// A done() that neither answers nor sends on leaves its exchange deferred: the client waits, and the answer may come
+    /// later from any thread - here the test's own.
+    /// </summary>
+    [Fact]
+    public void DoneMayLeaveItsExchangeForLater()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(_ => UpstreamReply.Ok("unused"));
+        using var forwarder = new Forwarder([upstream.Port]) { Mode = ForwarderDone.LeaveDeferred };
+        using var server = new TestServer(forwarder.Handle, workers: 1);
+        using var c = new RawConnection(server.Port);
+
+        c.Send("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        Assert.True(SpinWait.SpinUntil(() => forwarder.LeftExchange != 0, 10_000));
+        byte[] text = Encoding.Latin1.GetBytes("answered later");
+        fixed (byte* t = text)
+        {
+            Assert.Equal(0, Native.ExchangeRespond(forwarder.LeftExchange, 201, null, 0, t, (nuint)text.Length));
+        }
+
+        RawResponse response = c.ReadResponse();
+        Assert.Equal(201, response.Status);
+        Assert.Equal("answered later", response.Text);
+    }
+
+    /// <summary>
+    /// A 304 relayed from the upstream: the answer sends no body (RFC 9110 15.4.5), whatever octets the relay offers -
+    /// httpasm_exchange_respond decides so for 304 as it does for 204, 1xx and a HEAD's answer.
+    /// </summary>
+    [Fact]
+    public void RelaysANotModifiedWithoutABody()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(_ => UpstreamReply.Raw("HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n"));
+        using var forwarder = new Forwarder([upstream.Port]);
+        using var server = new TestServer(forwarder.Handle, workers: 1);
+        using var c = new RawConnection(server.Port);
+
+        c.Send("GET / HTTP/1.1\r\nHost: t\r\nIf-None-Match: \"v1\"\r\n\r\n");
+        RawResponse response = c.ReadResponse(head: true);
+        Assert.Equal(304, response.Status);
+        Assert.Equal("\"v1\"", response.Field("ETag"));
+        c.Send("GET / HTTP/1.1\r\nHost: t\r\nIf-None-Match: \"v1\"\r\n\r\n");     // the connection is still in step
+        Assert.Equal(304, c.ReadResponse(head: true).Status);
+    }
+
+    /// <summary>An upstream with these members (address in network byte order, port) and settings.</summary>
+    /// <param name="members">The members, in order.</param>
+    /// <param name="change">Returns the options with settings changed (null: every default).</param>
+    /// <returns>The upstream (the caller destroys it).</returns>
+    /// <exception cref="InvalidOperationException">httpasm_upstream_create refused.</exception>
+    private static nint Upstream((uint Address, int Port)[] members, Func<UpstreamOptions, UpstreamOptions>? change = null)
+    {
+        UpstreamMember* records = stackalloc UpstreamMember[members.Length];
+        for (int i = 0; i < members.Length; i++)
+        {
+            records[i] = new UpstreamMember { Address = members[i].Address, Port = (ushort)members[i].Port };
+        }
+
+        var options = new UpstreamOptions { Members = records, MemberCount = (uint)members.Length };
+        if (change is not null)
+        {
+            options = change(options);
+        }
+
+        int error = 0;
+        nint upstream = Native.UpstreamCreate(&options, &error);
+        return upstream != 0 ? upstream : throw new InvalidOperationException($"httpasm_upstream_create: {error}");
+    }
+}
+
+/// <summary>
+/// An upstream on 127.0.0.1 whose every connection a test serves by hand, for what <see cref="ScriptedUpstream"/>
+/// cannot do: read nothing for a while (so a large request fills the sockets' buffers), or reset a connection while a
+/// request is still arriving. Each connection runs the test's code on a thread of its own and is closed when it
+/// returns (a reset when it set a zero linger).
+/// </summary>
+internal sealed class RawUpstream : IDisposable
+{
+    /// <summary>The listener.</summary>
+    private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+
+    /// <summary>Every accepted socket, closed by Dispose.</summary>
+    private readonly ConcurrentBag<Socket> sockets = [];
+
+    /// <summary>The test's code for one connection: the socket, and its number (1 for the first).</summary>
+    private readonly Action<Socket, int> serve;
+
+    /// <summary>Connections accepted so far.</summary>
+    private int connections;
+
+    /// <summary>Starts listening and accepting.</summary>
+    /// <param name="serve">Serves one connection (on its own thread); a socket error or a disposed socket ends it quietly.</param>
+    public RawUpstream(Action<Socket, int> serve)
+    {
+        this.serve = serve;
+        listener.Start();
+        Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        Task.Factory.StartNew(Accept, TaskCreationOptions.LongRunning);
+    }
+
+    /// <summary>The port it listens on.</summary>
+    public int Port { get; }
+
+    /// <summary>How many connections it accepted.</summary>
+    public int Connections => Volatile.Read(ref connections);
+
+    /// <summary>Reads one request's head (through its CRLF CRLF).</summary>
+    /// <param name="socket">The connection.</param>
+    /// <returns>The head (without the blank line) and the octets read past it.</returns>
+    /// <exception cref="IOException">The connection ended first.</exception>
+    public static (string Head, List<byte> Remainder) ReadHead(Socket socket) =>
+        TryReadHead(socket, out string head, out List<byte> rest) ? (head, rest) : throw new IOException("the connection ended before a head");
+
+    /// <summary>Reads one request's head, or learns that the connection ended first.</summary>
+    /// <param name="socket">The connection.</param>
+    /// <param name="head">The head (without the blank line).</param>
+    /// <param name="rest">The octets read past it.</param>
+    /// <returns>False when the connection ended before a whole head.</returns>
+    public static bool TryReadHead(Socket socket, out string head, out List<byte> rest)
+    {
+        var input = new List<byte>();
+        byte[] buffer = new byte[65536];
+        while (true)
+        {
+            for (int i = 0; i + 3 < input.Count; i++)
+            {
+                if (input[i] == '\r' && input[i + 1] == '\n' && input[i + 2] == '\r' && input[i + 3] == '\n')
+                {
+                    head = Encoding.Latin1.GetString(input.GetRange(0, i).ToArray());
+                    rest = input.GetRange(i + 4, input.Count - i - 4);
+                    return true;
+                }
+            }
+
+            int n = socket.Receive(buffer);
+            if (n == 0)
+            {
+                head = "";
+                rest = [];
+                return false;
+            }
+
+            input.AddRange(buffer.AsSpan(0, n).ToArray());
+        }
+    }
+
+    /// <summary>A head's Content-Length, or 0 without one.</summary>
+    /// <param name="head">The head.</param>
+    /// <returns>The length.</returns>
+    public static long ContentLength(string head)
+    {
+        foreach (string line in head.Split("\r\n").Skip(1))
+        {
+            int colon = line.IndexOf(':', StringComparison.Ordinal);
+            if (colon > 0 && string.Equals(line[..colon].Trim(), "Content-Length", StringComparison.OrdinalIgnoreCase))
+            {
+                return long.Parse(line[(colon + 1)..].Trim(), CultureInfo.InvariantCulture);
+            }
+        }
+
+        return 0;
+    }
+
+    /// <summary>Reads and drops a body: the octets already read count first.</summary>
+    /// <param name="socket">The connection.</param>
+    /// <param name="rest">The octets read past the head.</param>
+    /// <param name="length">The body's length.</param>
+    /// <exception cref="IOException">The connection ended first.</exception>
+    public static void Drain(Socket socket, List<byte> rest, long length)
+    {
+        long left = length - rest.Count;
+        byte[] buffer = new byte[1 << 20];
+        while (left > 0)
+        {
+            int n = socket.Receive(buffer, (int)Math.Min(buffer.Length, left), SocketFlags.None);
+            if (n == 0)
+            {
+                throw new IOException("the connection ended inside the body");
+            }
+
+            left -= n;
+        }
+    }
+
+    /// <summary>Waits until the other side closes (or the upstream is disposed).</summary>
+    /// <param name="socket">The connection.</param>
+    public static void WaitForClose(Socket socket)
+    {
+        byte[] buffer = new byte[4096];
+        while (socket.Receive(buffer) > 0)
+        {
+        }
+    }
+
+    /// <summary>Stops listening and closes every connection.</summary>
+    public void Dispose()
+    {
+        listener.Stop();
+        foreach (Socket socket in sockets)
+        {
+            socket.Dispose();
+        }
+    }
+
+    /// <summary>Accepts until disposed, serving each connection on its own thread.</summary>
+    private void Accept()
+    {
+        while (true)
+        {
+            Socket socket;
+            try
+            {
+                socket = listener.AcceptSocket();
+            }
+            catch (Exception e) when (e is InvalidOperationException or SocketException or ObjectDisposedException)
+            {
+                return;                                                 // stopped
+            }
+
+            int index = Interlocked.Increment(ref connections);
+            sockets.Add(socket);
+            Task.Factory.StartNew(() =>
+            {
+                try
+                {
+                    serve(socket, index);
+                }
+                catch (Exception e) when (e is SocketException or ObjectDisposedException or IOException)
+                {
+                    // The client closed, or the test ended: nothing more to serve.
+                }
+                finally
+                {
+                    socket.Dispose();
+                }
+            }, TaskCreationOptions.LongRunning);
+        }
+    }
+}
