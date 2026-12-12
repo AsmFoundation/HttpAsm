@@ -9951,6 +9951,16 @@ below). Phase G was written on M3's tree, before M4; what the two met at, and wh
   `.ForwardsAnIpv6ClientWithoutXForwardedFor`, `.AnswersHttp3With501`;
   `UpstreamTests.RefusesAnExchangeOverQuic` - both backends; the knowledge base's reference gained
   "Upstreams" and "The proxy" (`docs/reference.cs`'s sections).
+- **Main's coverage gate**, which phase G's branch never ran: its first run after the merge found
+  135 markers no test reached and no entry listed - 114 in `upstream.asm`, phase G's own error
+  paths - and `proxy.asm` not instrumented at all (an `%if` over equ values, which the coverage
+  build cannot preprocess alone: now an assembly-time check, `times -(the condition) nop`). Answered
+  by twenty tests that each steer one path with a posted request (`UpstreamPathTests`: answers in
+  pieces, malformed and oversized answers, connections cut or reset at each stage, a dial refused
+  at once and one nobody answers, a request larger than the sockets' buffers, a kept connection
+  found dead, the round robin's wrap, the timers' order, an orphaned pool, the worker's end), a
+  step of `tests/native/faults.c` that fails every allocation and system call of the upstream
+  client in turn, and 22 entries with their proofs (`tests/coverage/unreachable.tsv`).
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built
