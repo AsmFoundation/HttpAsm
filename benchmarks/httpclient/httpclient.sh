@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# =============================================================================
+# httpclient.sh - phase C0's measurements (docs/DESIGN.md, section 7, "M5's client";
+# benchmarks/httpclient/README.md): what .NET's own SocketsHttpHandler costs a request, against the
+# client's own cost with no network (an in-memory handler) and the floor of .NET's socket I/O for the
+# same exchange (raw sockets, no HTTP library), and what each of HttpAsmHandler's engines costs for the
+# same requests.
+#
+# Usage (on Linux, from the repository root; WSL on the owner's PC):
+#   dotnet build benchmarks/httpclient/Client -c Release -p:DisableTransitiveProjectReferences=true
+#   benchmarks/httpclient/httpclient.sh [seconds per run, default 8]
+# Environment: ROUNDS (default 5), CLIENT_CPU (default 2: one CPU, "1 core everywhere"), SERVER_CPUS
+# (default 8-11), SERVER_WORKERS (default 4), KINDS (default "sockets alone raw blocking netsockets"),
+# SCENARIOS (default "small large serial"), DOTNET (default $HOME/.dotnet/dotnet).
+#
+# The scenarios: small, GET /bytes/128 with 32 requests in flight; large, GET /bytes/1048576 with 4;
+# serial, GET /bytes/128 one at a time (each exchange's whole round trip on the client's CPU).
+# The server: httpasm-serve (tests/interop/serve.c) in the clear, built here against the worktree's
+# Release library, its workers on SERVER_CPUS: four CPUs against the client's one, so it is never the
+# limit.
+# The figures: the client process's CPU time per request (us), and per octet for large (ns), over each
+# run's timed window after its warm-up; requests and octets as the client counted them, every answer
+# checked (status 200, exactly the octets asked for) - a run with any failure stops the script. Each
+# round runs every kind once, the order reversed every other round; a kind's verdict is the geometric
+# mean over the rounds of SocketsHttpHandler's cost over its own (above 1: it costs less).
+# Nothing else may load the machine meanwhile. On Windows' WSL that includes Windows itself, which no
+# tool inside WSL sees: check its load first (typeperf's Processor(_Total) less vmmemWSL's share).
+#
+# Output: benchmarks/results/<date>-<hhmm>-httpclient.md (also printed).
+# =============================================================================
+set -euo pipefail
+
+seconds="${1:-8}"
+rounds="${ROUNDS:-5}"
+client_cpu="${CLIENT_CPU:-2}"
+server_cpus="${SERVER_CPUS:-8-11}"
+server_workers="${SERVER_WORKERS:-4}"
+kinds="${KINDS:-sockets alone raw blocking netsockets}"
+scenarios="${SCENARIOS:-small large serial}"
+dotnet="${DOTNET:-$HOME/.dotnet/dotnet}"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+measured="$(git -c safe.directory='*' -C "$repo" -c core.autocrlf=input describe --always --dirty 2>/dev/null || echo '?')"
+lib="$repo/src/HttpAsm/bin/Release/libc/linux-x64"
+bench="$repo/benchmarks/httpclient/Client/bin/Release/net10.0/httpclient-bench.dll"
+for f in "$lib/libhttpasm.so" "$bench" "$dotnet"; do
+  [ -e "$f" ] || { echo "httpclient.sh: $f is missing (see Usage)" >&2; exit 2; }
+done
+work="$(mktemp -d)"
+mkdir -p "$repo/benchmarks/results"
+report="$repo/benchmarks/results/$(date +%F-%H%M)-httpclient.md"
+# The JIT promotes hot methods at once instead of after its default delay: on one core under load the default
+# leaves .NET running unoptimized code for seconds (this repository's CRC-32C lesson); the same for every kind.
+export DOTNET_TC_CallCountingDelayMs=0 DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1
+
+# The server: httpasm-serve against the worktree's Release library, in the clear (no certificate: HTTP/1.1 and h2c).
+cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$repo/src/HttpAsm/include" "$repo/tests/interop/serve.c" \
+  -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -lpthread -o "$work/serve"
+port=$(( 20000 + RANDOM % 20000 ))
+taskset -c "$server_cpus" "$work/serve" --port "$port" --workers "$server_workers" > "$work/serve.log" 2>&1 &
+serve_pid=$!
+# Stop the server whatever ends the script.
+trap 'kill "$serve_pid" 2>/dev/null; wait "$serve_pid" 2>/dev/null; rm -rf "$work"' EXIT
+for _ in $(seq 100); do
+  curl -sf "http://127.0.0.1:$port/bytes/1" > /dev/null 2>&1 && break
+  kill -0 "$serve_pid" 2>/dev/null || { echo "httpclient.sh: the server did not start" >&2; cat "$work/serve.log" >&2; exit 1; }
+  sleep 0.1
+done
+
+# scenario_args NAME: "<path> <in flight> <expected octets>".
+scenario_args() {
+  case "$1" in
+    small) echo "/bytes/128 32 128" ;;
+    large) echo "/bytes/1048576 4 1048576" ;;
+    serial) echo "/bytes/128 1 128" ;;
+    *) echo "httpclient.sh: no scenario named $1" >&2; exit 2 ;;
+  esac
+}
+
+raw="$work/runs.tsv"
+: > "$raw"
+for round in $(seq "$rounds"); do
+  order="$kinds"
+  # Every other round runs the kinds in reverse, so a drift over the round hits each kind from both sides.
+  [ $(( round % 2 )) -eq 0 ] && order="$(echo "$kinds" | tr ' ' '\n' | tac | tr '\n' ' ')"
+  for scenario in $scenarios; do
+    read -r path inflight expected < <(scenario_args "$scenario")
+    for kind in $order; do
+      line="$(taskset -c "$client_cpu" "$dotnet" "$bench" "$kind" "http://127.0.0.1:$port$path" "$inflight" "$seconds" "$expected" 2> "$work/err")"
+      read -r _ requests octets failures cpu wall <<< "$line"
+      if [ "${failures:-1}" != 0 ] || [ "${requests:-0}" = 0 ]; then
+        echo "httpclient.sh: $kind failed in $scenario (round $round): $line" >&2
+        cat "$work/err" >&2
+        exit 1
+      fi
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$round" "$scenario" "$kind" "$requests" "$octets" "$cpu" "$wall" >> "$raw"
+      echo "round $round $scenario $kind: $requests requests, $cpu s CPU" >&2
+    done
+  done
+done
+
+{
+  echo "# httpclient.sh, $(date '+%F %H:%M')"
+  echo "- tree: $repo ($measured); $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"
+  echo "- the client on CPU $client_cpu, httpasm-serve's $server_workers workers on $server_cpus; $rounds rounds of $seconds s after a 2 s warm-up; $("$dotnet" --list-runtimes | grep -m1 'Microsoft.NETCore.App 10\.' | cut -d' ' -f1-2) (the bench's net10.0)"
+  echo
+  for scenario in $scenarios; do
+    unit="us/request"; scale=1000000; per=requests
+    [ "$scenario" = large ] && { unit="ns/octet"; scale=1000000000; per=octets; }
+    echo "## $scenario ($unit of the client's CPU)"
+    echo
+    echo "| round | kind | requests/s | cost | ratio (sockets / kind) |"
+    echo "|---:|---|---:|---:|---:|"
+    awk -F'\t' -v s="$scenario" -v scale="$scale" -v per="$per" '
+      $2 == s { c = $6 * scale / (per == "octets" ? $5 : $4); cost[$1, $3] = c; rate[$1, $3] = $4 / $7; seen[$1]; kinds[$3] }
+      END {
+        for (r in seen) for (k in kinds) if ((r, k) in cost)
+          printf "| %s | %s | %.0f | %.3f | %.3f |\n", r, k, rate[r, k], cost[r, k], cost[r, "sockets"] / cost[r, k]
+      }' "$raw" | sort -t'|' -k2,2n -k3,3
+    echo
+    awk -F'\t' -v s="$scenario" -v scale="$scale" -v per="$per" '
+      $2 == s { c = $6 * scale / (per == "octets" ? $5 : $4); cost[$1, $3] = c; seen[$1]; kinds[$3] }
+      END {
+        for (k in kinds) {
+          n = 0; logsum = 0; lo = 1e300; hi = 0
+          for (r in seen) if ((r, k) in cost && (r, "sockets") in cost) {
+            q = cost[r, "sockets"] / cost[r, k]; logsum += log(q); n++
+            if (q < lo) lo = q; if (q > hi) hi = q
+          }
+          if (n) printf "**%s, %s: %.3f** (geometric mean of %d rounds of sockets / %s, %.3f to %.3f)\n\n", k, s, exp(logsum / n), n, k, lo, hi
+        }
+      }' "$raw" | sort
+  done
+} | tee "$report"
+echo "httpclient.sh: report written to $report" >&2

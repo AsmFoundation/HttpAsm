@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    HttpAsm.Net.Http: an HttpClient handler (System.Net.Http.HttpMessageHandler) whose connections,
+    TLS and protocols are HttpAsm's (docs/DESIGN.md, section 7, "M5's client"). Options of its own,
+    not SocketsHttpHandler's mirrored (the owner's pick, 2026-12-12). Linux x64 only, like
+    libhttpasm.so: elsewhere the first request fails, naming the fix.
+    Phase C0 (now): the engines measured against SocketsHttpHandler; the fastest becomes the
+    default. Not released: no package is pushed until the owner decides.
+  -->
+  <PropertyGroup>
+    <!-- net10.0: what CI installs and what WSL's ~/.dotnet holds, as the server's project. -->
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- The engines hand pointers into pinned buffers to libhttpasm.so's codecs and clients. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>HttpAsm.Net.Http</RootNamespace>
+    <!-- Every public member documented: with TreatWarningsAsErrors (Directory.Build.props), a
+         missing comment fails the build. -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PackageId>HttpAsm.Net.Http</PackageId>
+    <Description>An HttpClient handler whose HTTP/1.1, TLS and connections are x86-64 assembly (HttpAsm), Linux x64.</Description>
+    <PackageTags>httpclient;http;tls;assembly</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- libhttpasm.so, delivered by AsmFoundation.Sdk to runtimes/linux-x64/native/. -->
+    <ProjectReference Include="../HttpAsm/HttpAsm.asmproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- C0's measurements pick the engine through an internal member, as P0 picked the server's
+         hand-offs. -->
+    <InternalsVisibleTo Include="httpclient-bench" />
+    <InternalsVisibleTo Include="HttpAsm.Tests" />
+  </ItemGroup>
+</Project>

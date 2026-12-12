@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    httpclient-bench: phase C0's load program (benchmarks/httpclient/README.md; docs/DESIGN.md,
+    section 7, "M5's client"). One process runs one client kind against a URL - .NET's own
+    SocketsHttpHandler, an in-memory handler (the client's own cost), raw sockets (the floor of
+    .NET's socket I/O), or one of HttpAsmHandler's engines - and reports what it completed and the
+    CPU it took. httpclient.sh runs it, pinned to one CPU, round after round.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- The name HttpAsm.Net.Http's InternalsVisibleTo grants: C0 picks the engine through an
+         internal option. -->
+    <AssemblyName>httpclient-bench</AssemblyName>
+    <RootNamespace>HttpAsm.Benchmarks.HttpClient</RootNamespace>
+    <!-- Server GC off: one core, one heap; the workstation collector is what a client app on one
+         core runs, and it is the same for every kind. -->
+    <ServerGarbageCollector>false</ServerGarbageCollector>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../src/HttpAsm.Net.Http/HttpAsm.Net.Http.csproj" />
+  </ItemGroup>
+</Project>
