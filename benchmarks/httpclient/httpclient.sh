@@ -11,7 +11,9 @@
 #   benchmarks/httpclient/httpclient.sh [seconds per run, default 8]
 # Environment: ROUNDS (default 5), CLIENT_CPU (default 2: one CPU, "1 core everywhere"), SERVER_CPUS
 # (default 8-11), SERVER_WORKERS (default 4), KINDS (default "sockets alone raw blocking netsockets workers"),
-# SCENARIOS (default "small large serial"), DOTNET (default $HOME/.dotnet/dotnet).
+# SCENARIOS (default "small large serial"), DOTNET (default $HOME/.dotnet/dotnet), MEASURED (the commit the report
+# names; default git describe's - which fails in WSL inside a git worktree made on Windows, whose .git file holds a
+# Windows path: pass the commit from Windows' git then, or the report says "?").
 #
 # The scenarios: small, GET /bytes/128 with 32 requests in flight; large, GET /bytes/1048576 with 4;
 # serial, GET /bytes/128 one at a time (each exchange's whole round trip on the client's CPU).
@@ -39,7 +41,7 @@ kinds="${KINDS:-sockets alone raw blocking netsockets workers}"
 scenarios="${SCENARIOS:-small large serial}"
 dotnet="${DOTNET:-$HOME/.dotnet/dotnet}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-measured="$(git -c safe.directory='*' -C "$repo" -c core.autocrlf=input describe --always --dirty 2>/dev/null || echo '?')"
+measured="${MEASURED:-$(git -c safe.directory='*' -C "$repo" -c core.autocrlf=input describe --always --dirty 2>/dev/null || echo '?')}"
 lib="$repo/src/HttpAsm/bin/Release/libc/linux-x64"
 bench="$repo/benchmarks/httpclient/Client/bin/Release/net10.0/httpclient-bench.dll"
 for f in "$lib/libhttpasm.so" "$bench" "$dotnet"; do
