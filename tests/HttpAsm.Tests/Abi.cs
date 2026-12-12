@@ -873,8 +873,9 @@ internal static class ServerIo
     public const ushort XdpCopy = 0x0020;
 }
 
-/// <summary>httpasm_server_options (httpasm.h): 120 octets since M4 step 11b's xdp_ifindex (112 from 6b's QUIC
-/// fields); zero fields take their defaults.</summary>
+/// <summary>httpasm_server_options (httpasm.h): 136 octets since phase G's two pointers joined after M4 step 11b's
+/// xdp_ifindex and its padding (120 then, 112 from 6b's QUIC fields; the merge into M5's branch, 2026-12-12); zero
+/// fields take their defaults.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct ServerOptions
 {
@@ -951,8 +952,16 @@ internal unsafe struct ServerOptions
 
     /// <summary>(M4 step 11b) The interface whose NIC's rings carry QUIC's datagrams through AF_XDP (0: none). Needs
     /// <see cref="Quic"/> and root; <see cref="ServerIo.XdpCopy"/> lets a NIC without zero-copy run in copy mode (tests
-    /// only). The struct's last 4 octets after it are C's padding (120 octets in all).</summary>
+    /// only). The 4 octets after it are C's padding, before the pointers that follow.</summary>
     public uint XdpIfindex;
+
+    /// <summary>(Phase G) httpasm_tls_select_fn: a connection's TLS configuration by its client's address,
+    /// asked as each connection is accepted (its 0: <see cref="Tls"/>); 0 for none. Only with <see cref="Tls"/>.
+    /// An IPv6 client (no IPv4 address to give it) is never asked: the server's own configuration serves it.</summary>
+    public nint TlsSelect;
+
+    /// <summary>(Phase G) <see cref="TlsSelect"/>'s first argument.</summary>
+    public nint TlsSelectContext;
 }
 
 /// <summary>The constants of httpasm.h that the tests use.</summary>
@@ -4217,4 +4226,174 @@ internal unsafe struct X509CrlExtensions
 
     /// <summary>Their count.</summary>
     public nuint AuthorityInfoAccessLength;
+}
+
+/// <summary>httpasm_upstream_member (httpasm.h, phase G): one server an upstream's requests may go
+/// to, 16 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct UpstreamMember
+{
+    /// <summary>IPv4, network byte order.</summary>
+    public uint Address;
+
+    /// <summary>The port, host byte order.</summary>
+    public ushort Port;
+
+    /// <summary>Zero.</summary>
+    public ushort Reserved0;
+
+    /// <summary>httpasm_upstream_member_flags: <see cref="UpstreamAbi.MemberPlain"/> (0), the only kind.</summary>
+    public uint Flags;
+
+    /// <summary>Zero.</summary>
+    public uint Reserved1;
+}
+
+/// <summary>httpasm_upstream_options (httpasm.h, phase G): an upstream's settings, 56 octets; a zero
+/// setting takes its default.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct UpstreamOptions
+{
+    /// <summary>The members (copied by create).</summary>
+    public UpstreamMember* Members;
+
+    /// <summary>1 to 64.</summary>
+    public uint MemberCount;
+
+    /// <summary>httpasm_upstream_policy: <see cref="UpstreamAbi.First"/> or <see cref="UpstreamAbi.RoundRobin"/>.</summary>
+    public uint Policy;
+
+    /// <summary>A dial that takes longer fails, its member resting (default 3000).</summary>
+    public uint ConnectTimeoutMs;
+
+    /// <summary>The head must come, and a body move, within this (default 30000).</summary>
+    public uint ResponseTimeoutMs;
+
+    /// <summary>An idle connection closes after this (default 5000).</summary>
+    public uint KeepaliveMs;
+
+    /// <summary>A member whose dial failed rests this long (default 30000).</summary>
+    public uint FailDurationMs;
+
+    /// <summary>While no member can take a request it is tried again for this long (default 5000).</summary>
+    public uint TryDurationMs;
+
+    /// <summary>Per member and worker, idle ones included (default 64).</summary>
+    public uint MaxConnections;
+
+    /// <summary>The largest answer read whole (default 64 MiB).</summary>
+    public ulong MaxResponse;
+
+    /// <summary>Zero.</summary>
+    public ulong Reserved;
+}
+
+/// <summary>Phase G's constants (httpasm.h, "Upstreams").</summary>
+internal static class UpstreamAbi
+{
+    /// <summary>HTTPASM_UPSTREAM_FIRST: the first member that is not resting.</summary>
+    public const uint First = 0;
+
+    /// <summary>HTTPASM_UPSTREAM_ROUND_ROBIN: each request starts one member further.</summary>
+    public const uint RoundRobin = 1;
+
+    /// <summary>HTTPASM_UPSTREAM_MEMBER_PLAIN: HTTP/1.1 in the clear.</summary>
+    public const uint MemberPlain = 0;
+
+    /// <summary>httpasm_struct_size's index of httpasm_upstream_member.</summary>
+    public const uint MemberStruct = 99;
+
+    /// <summary>httpasm_struct_size's index of httpasm_upstream_options.</summary>
+    public const uint OptionsStruct = 100;
+}
+
+/// <summary>httpasm_proxy_route (httpasm.h, phase G2): one route, 32 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct ProxyRoute
+{
+    /// <summary>The host (compared without case and without the request's port), or null for the default route.</summary>
+    public byte* Host;
+
+    /// <summary>Its octets: 1 to 255, 0 with no host.</summary>
+    public uint HostLength;
+
+    /// <summary>Zero.</summary>
+    public uint Flags;
+
+    /// <summary>The upstream (the proxy takes a reference of its own).</summary>
+    public nint Upstream;
+
+    /// <summary>Zero.</summary>
+    public ulong Reserved;
+}
+
+/// <summary>httpasm_access_rule (httpasm.h, phase G2): one access rule, 16 octets.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct AccessRule
+{
+    /// <summary>IPv4, network byte order, no bit set past the prefix.</summary>
+    public uint Network;
+
+    /// <summary>The prefix length, 0 to 32.</summary>
+    public uint Prefix;
+
+    /// <summary>httpasm_access: <see cref="ProxyAbi.Allow"/>, <see cref="ProxyAbi.Deny"/> or <see cref="ProxyAbi.Certificate"/>.</summary>
+    public uint Access;
+
+    /// <summary>Zero.</summary>
+    public uint Reserved;
+}
+
+/// <summary>httpasm_proxy_options (httpasm.h, phase G2): a proxy's settings, 56 octets, copied by create and update.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct ProxyOptions
+{
+    /// <summary>The routes.</summary>
+    public ProxyRoute* Routes;
+
+    /// <summary>1 to 1024.</summary>
+    public uint RouteCount;
+
+    /// <summary>0 to 256.</summary>
+    public uint RuleCount;
+
+    /// <summary>The access rules, in order (the first that holds the client decides).</summary>
+    public AccessRule* Rules;
+
+    /// <summary>The SHA-256 of each listed client leaf certificate, 32 octets each.</summary>
+    public byte* Fingerprints;
+
+    /// <summary>0 to 65536.</summary>
+    public uint FingerprintCount;
+
+    /// <summary>Zero.</summary>
+    public uint Flags;
+
+    /// <summary>httpasm_proxy_tls_select's configuration for clients a CERTIFICATE rule covers, or 0.</summary>
+    public nint CertificateTls;
+
+    /// <summary>Zero.</summary>
+    public ulong Reserved;
+}
+
+/// <summary>Phase G2's constants (httpasm.h, "The proxy").</summary>
+internal static class ProxyAbi
+{
+    /// <summary>HTTPASM_ACCESS_ALLOW: served.</summary>
+    public const uint Allow = 0;
+
+    /// <summary>HTTPASM_ACCESS_DENY: answered 403.</summary>
+    public const uint Deny = 1;
+
+    /// <summary>HTTPASM_ACCESS_CERTIFICATE: served over TLS with a listed client certificate, 403 otherwise.</summary>
+    public const uint Certificate = 2;
+
+    /// <summary>httpasm_struct_size's index of httpasm_proxy_route.</summary>
+    public const uint RouteStruct = 101;
+
+    /// <summary>httpasm_struct_size's index of httpasm_access_rule.</summary>
+    public const uint RuleStruct = 102;
+
+    /// <summary>httpasm_struct_size's index of httpasm_proxy_options.</summary>
+    public const uint OptionsStruct = 103;
 }

@@ -40,7 +40,11 @@ AF_INET6            equ 10      ; (M4 step 6a) the IPv6 listeners'
 IPPROTO_IPV6        equ 41
 IPV6_V6ONLY         equ 26      ; an IPv6 socket takes IPv6 alone: IPv4 has its own socket (and group)
 SOCKADDR_IN6_SIZE   equ 28      ; family, port, flow info, the 16 octets, the scope
-EAFNOSUPPORT        equ 97      ; socket(AF_INET6) on a kernel without IPv6
+EAFNOSUPPORT        equ 97      ; socket(AF_INET6) on a kernel without IPv6; (phase G, merged) an IPv6 client's
+                                ; address asked of httpasm_exchange_peer's IPv4-only form
+EOPNOTSUPP_DRIVER   equ 95      ; (phase G, merged into M5's branch) a phase G call on an exchange over QUIC,
+                                ; which phase G - written before M4 - does not serve yet (EOPNOTSUPP; named
+                                ; apart from client_quic.asm's own EOPNOTSUPP, which includes this file)
 SOCK_STREAM         equ 1
 SOCK_NONBLOCK       equ 0x800
 SOCK_CLOEXEC        equ 0x80000
@@ -202,6 +206,10 @@ struc server
     .xdp_copy:          resd 1  ; 1: some socket runs in copy mode (HTTPASM_SERVER_XDP_COPY allowed it)
     .xdp_mac:           resb 8  ; the interface's MAC (6 octets): every frame's source
     .xdp_neigh:         resq 1  ; the neighbour table (XDP_NEIGH_SLOTS xneigh records), or 0
+    ; Phase G: the options' choice of a TLS configuration by the client's address
+    ; (httpasm_tls_select_fn), asked by ha_tls_open as each connection is accepted; 0: .tls for all
+    .tls_select:        resq 1
+    .tls_select_context: resq 1
 endstruc
 
 HA_DELIVER_HANDLER  equ 0       ; options.handler, once per request (M1's contract)
@@ -282,6 +290,18 @@ X_PUSHING           equ 5       ; (M4 step 8) deferred, and a push from another 
                                 ; answer posted before the promise could end and free the stream the promise
                                 ; names. A handler that deferred its exchange may return while another thread
                                 ; pushes: its dispatcher takes this state for deferred.
+; Phase G (upstream.asm): an exchange sent to an upstream by httpasm_exchange_send. The worker that
+; owns it calls the caller's done() when the upstream answers; meanwhile it is deferred for every
+; purpose of the connection (the handler's return treats it as X_DEFERRED), but no other thread may
+; answer it: httpasm_exchange_respond refuses X_UPSTREAM, so the worker's done() and a stray answer
+; can never race for it. (6 and 7 since the merge of phase G into M5's branch, 2026-12-12: phase G
+; had numbered them 5 and 6 before M4's X_PUSHING took 5; every test of a state is an equality, so
+; the numbers carry no order.)
+X_UPSTREAM          equ 6
+; Inside done(), on the owning worker: httpasm_exchange_respond applies the answer at once
+; (ha_completion_apply), with no post and no eventfd; httpasm_exchange_send may chain another
+; upstream call. A done() that answers nothing leaves the exchange X_DEFERRED afterwards.
+X_CALLBACK          equ 7
 
 ; -----------------------------------------------------------------------------
 ; A connection.
@@ -330,6 +350,15 @@ struc conn
                                 ; With it the socket's octets are records: reads land in tlsc.tin
                                 ; and sends leave from tlsc.tout, while rbuf and wbuf keep the
                                 ; plaintext the HTTP layers parse and write, as on cleartext
+    ; Phase G: the client's address as accept4 gave it (httpasm_exchange_peer; the server's
+    ; tls_select, before the handshake). 0, 0 and 0 on an upstream connection (it has a member).
+    ; (The merge into M5's branch, 2026-12-12: M4's IPv6 listener can give an IPv6 client, whose
+    ; address phase G's IPv4-only interfaces cannot hold: .peer_family says which it was - the
+    ; port's dword split in two, the layout unchanged.)
+    .peer_address:      resd 1  ; IPv4, network byte order; 0 for an IPv6 client (the IPv6 listener is
+                                ; IPV6_V6ONLY: no IPv4 client comes through it mapped)
+    .peer_port:         resw 1  ; host byte order
+    .peer_family:       resw 1  ; 2 (AF_INET: .peer_address holds it) or 10 (AF_INET6: it does not)
     .chunked:           resb httpasm_h1_chunked_size
     .request:           resb httpasm_request_size
     .exchange:          resb exchange_size
@@ -375,6 +404,13 @@ C_SEND_QUEUED       equ 0x0400
 ; this as the end read closed the connection over those unread requests, a reset that could
 ; cost the client the answer already sent (RFC 9112 9.6), until 2026-11-26.
 C_FIN_SEEN          equ 0x0800
+; Phase G (upstream.asm): this connection is one the worker opened to an upstream, not one it
+; accepted. Its block is a conn followed by a upx (struc upx, below); conn.state holds its US_*
+; state, conn.deadline its timer (the worker's upstream heap, not the deadline list: its
+; timeouts are the upstream's, not the server's idle one), conn.fields the response's records.
+; The dispatchers send its events to ha_up_event, and ha_interest_mask gives its events from its
+; state; the generic close, reap and free apply to it unchanged.
+C_UPSTREAM          equ 0x1000
 
 ; conn.uflags (io_uring only)
 U_PENDING           equ 0x01    ; on the worker's pending list
@@ -465,6 +501,19 @@ struc worker
     .accept_resume:     resq 1  ; monotonic ms when a resting listener is watched again (accept4
                                 ; ran out of descriptors or memory: pause_accept); 0: watched
     .quic:              resq 1  ; (M4 step 6b) the worker's QUIC state (struc quicw), or 0 without QUIC
+    ; Phase G (upstream.asm): the upstreams this worker has called, and its upstream timers.
+    .pools:             resq 1  ; upool list (upool.next), one per upstream this worker has used
+    .uheap:             resq 1  ; conn *[uheap_cap]: a min-heap by conn.deadline (upstream timers)
+    .uheap_count:       resq 1
+    .uheap_cap:         resq 1
+    .up_later:          resq 1  ; requests whose failure was found inside httpasm_exchange_send:
+                                ; done() never runs inside send, so they are delivered at the
+                                ; end of the worker's turn (ha_up_expire), chained by usend.next
+    .cb_answered:       resd 1  ; set by httpasm_exchange_respond inside a done(): the exchange
+                                ; was answered there (and may be freed: HTTP/2 streams are)
+    .in_send:           resd 1  ; > 0 while httpasm_exchange_send runs on this worker
+    .up_closed:         resd 1  ; 1 once ha_up_free ran: no request may start (send: -ECANCELED)
+    .up_pad:            resd 1
     .date:              resb 32 ; IMF-fixdate, 29 octets
     .events:            resb HA_EVENTS * EPOLL_EVENT_SIZE
     .pad:               resd 1
@@ -1276,6 +1325,130 @@ HA_CHECK_RESPONSE       equ 0
 HA_CHECK_REQUEST        equ 1       ; (M4 step 9) a client's request fields: HTTP/3's client holds them to HTTP/1.1's
                                     ; writer's rules (the client's own fields - Host, Expect, the framing - refused)
 HA_CHECK_H2_RESPONSE    equ 3
+
+; -----------------------------------------------------------------------------
+; Phase G (upstream.asm): the asynchronous upstream client. Every worker drives the connections
+; it opened to upstreams in its own loop, beside the ones it accepted (DESIGN.md, phase G).
+; -----------------------------------------------------------------------------
+; An upstream (httpasm_upstream *): its members and limits, copied from the options at create and
+; read-only after, shared by every worker of every server that uses it. The mutable parts are
+; each member's rest (.down_until): written by whichever worker saw the dial fail, read by all; a
+; stale read costs one more dial to a resting member, never a wrong answer, so plain 8-octet
+; stores and loads suffice (they are atomic on x86-64) - and its references (.refs).
+;
+; References (phase G2, for live swaps): .refs holds two counts in one atomic qword, its owners
+; in the high half (the creator until httpasm_upstream_destroy, and each proxy table that routes
+; to it) and its pools in the low half (one per worker that has one: a pool exists while that
+; worker may still touch the upstream). The upstream is freed by whoever takes the qword to 0, so
+; neither count can reach 0 alone while the other holds it. A worker frees its pool of an upstream
+; with no owner left once the pool is empty, at the end of a turn (ha_up_expire), closing its idle
+; connections first: nothing can send to such an upstream any more, by the API's contract.
+UP_OWNER            equ 1 << 32 ; one owner's share of upstream.refs (a pool's is 1)
+struc upstream
+    .members:           resq 1  ; httpasm_upstream_member[member_count], a copy
+    .down_until:        resq 1  ; uint64_t[member_count]: monotonic ms its rest ends (0: none)
+    .max_response:      resq 1  ; the largest response read whole, octets
+    .refs:              resq 1  ; owners << 32 | pools (lock add / lock xadd only)
+    .member_count:      resd 1
+    .policy:            resd 1  ; HTTPASM_UPSTREAM_FIRST or _ROUND_ROBIN
+    .connect_ms:        resd 1
+    .response_ms:       resd 1
+    .keepalive_ms:      resd 1
+    .fail_ms:           resd 1
+    .try_ms:            resd 1
+    .max_conns:         resd 1  ; per member and worker, idle ones included
+    .rr:                resd 1  ; round-robin's next member (lock xadd: shared by the workers)
+    .pad:               resd 1
+endstruc
+; One worker's dealings with one upstream (found by worker.pools on first use; freed with the
+; worker, or once its upstream has no owner and it is empty): its idle connections, the requests
+; waiting for one, the connections open per member. It holds one of the upstream's references.
+struc upool
+    .next:              resq 1  ; the worker's list
+    .upstream:          resq 1
+    .worker:            resq 1  ; the worker it belongs to
+    .idle:              resq 1  ; conn *[member_count]: each member's idle connections, newest
+                                ; first (chained by upx.next_idle). Per member, so the policy picks
+                                ; the member before a connection: a kept-alive connection to a
+                                ; standby is never used while the first member is up (FIRST), and
+                                ; ROUND_ROBIN alternates per request, not per new connection
+    .waiting:           resq 1  ; requests waiting for a connection, oldest first (usend.next)
+    .waiting_tail:      resq 1
+    .open:              resq 1  ; uint32_t[member_count]: connections open to each member
+    .retry_at:          resq 1  ; monotonic ms the waiting requests are tried again (0: none waits)
+endstruc
+; One request on its way (httpasm_exchange_send): serialized once, so a retry on another
+; connection sends the very same octets, and the caller's request may live on its stack.
+struc usend
+    .next:              resq 1  ; upool.waiting's chain
+    .exchange:          resq 1
+    .done:              resq 1  ; void (*)(void *context, httpasm_exchange *, const httpasm_client_response *, int)
+    .context:           resq 1
+    .bytes:             resq 1  ; the request: its head, then its body (malloc'd)
+    .length:            resq 1
+    .started:           resq 1  ; monotonic ms of its first attempt: try_ms counts from here
+    .method:            resd 1  ; HTTPASM_METHOD_* (HEAD and CONNECT decide the response's framing)
+    .close:             resd 1  ; 1: the request asked to close, so the connection closes after
+    .error:             resd 1  ; its last failure (-errno): delivered from worker.up_later, or when
+                                ; a retry finds its window closed
+    .attempts:          resd 1  ; connections it was tried on and lost: a retry (> 0) starts no new
+                                ; dial once try_ms passed since .started (Caddy's lb_try_duration)
+endstruc
+; What follows a C_UPSTREAM conn in its block (UPX: its offset).
+struc upx
+    .pool:              resq 1
+    .send:              resq 1  ; the request in flight, or 0 while idle
+    .next_idle:         resq 1  ; the pool's idle list (both ways: a timer may close any of them)
+    .prev_idle:         resq 1
+    .written:           resq 1  ; octets of send.bytes written; 0: provably never left
+    .scan_from:         resq 1  ; the head's (or the trailers') parser resume point
+    .head_length:       resq 1  ; the final response head's length, once parsed
+    .body_end:          resq 1  ; chunked: the decoded body's end; Content-Length: the message's
+    .consumed:          resq 1  ; the whole message's octets, once complete (more: stray octets)
+    .base:              resq 1  ; rbuf when the head was parsed: a moved input re-parses it
+    .heap_index:        resq 1  ; the conn's slot in worker.uheap, -1 when it has no timer
+    .member:            resd 1  ; the member it is connected to
+    .reused:            resd 1  ; 1: taken idle for this request (a failure before any octet
+                                ; written is then the upstream's close, and retried)
+    .mapped:            resd 1  ; 1: conn.rbuf is a mapping of its own (mmap), grown by mremap and
+                                ; freed by munmap (ha_conn_free), not a heap block (input_grow)
+    .upad:              resd 1
+    .response:          resb httpasm_client_response_size
+endstruc
+; An answer whose input passes this moves once into a mapping of its own, which then grows with
+; mremap: the kernel moves page tables, not octets, so a 64 MiB answer is never copied as it grows
+; (the owner's note on answers past 8 MiB). glibc's realloc does so only above its dynamic mmap
+; threshold, which rises as large blocks are freed, so it cannot be counted on.
+HA_UP_MAP_THRESHOLD equ 1024 * 1024
+UPX                 equ (conn_size + 15) & ~15      ; the extension's offset in the block
+; conn.state for C_UPSTREAM connections
+US_CONNECTING       equ 1       ; the connect is in progress: waiting for OUT (SO_ERROR then)
+US_SENDING          equ 2       ; the request's octets are leaving: OUT
+US_HEAD             equ 3       ; waiting for the response head (1xx skipped): IN
+US_LENGTH           equ 4       ; a Content-Length body: IN
+US_CHUNKED          equ 5       ; a chunked body, decoded in place: IN
+US_TRAILERS         equ 6       ; the chunked body's trailer section: IN
+US_UNTIL_CLOSE      equ 7       ; a body delimited by the close: IN until the end of the stream
+US_IDLE             equ 8       ; kept alive between requests: IN (a close or stray octets end it)
+; Defaults of httpasm_upstream_options (DESIGN.md, phase G: Caddy's settings for the homelab's
+; applications, which fastrun's activators depend on)
+HA_UP_CONNECT_MS    equ 3000
+HA_UP_RESPONSE_MS   equ 30000
+HA_UP_KEEPALIVE_MS  equ 5000    ; fastrun stops an idle app only once its connections close
+HA_UP_FAIL_MS       equ 30000
+HA_UP_TRY_MS        equ 5000
+HA_UP_MAX_CONNS     equ 64
+HA_UP_MAX_RESPONSE  equ 64 * 1024 * 1024    ; the owner: past 8 MiB, grow rather than fail
+HA_UP_HEAP_INITIAL  equ 64      ; timer slots to start with; the heap doubles as it needs
+extern ha_up_event          ; (rdi = conn, esi = events): an upstream connection's readiness
+extern ha_up_mask           ; (rdi = conn) -> esi: the events its state waits for; keeps the rest
+extern ha_up_deadline       ; (rdi = worker) -> rax: the earliest upstream timer (-1: none)
+extern ha_up_expire         ; (rdi = worker): runs every upstream timer that is due
+extern ha_up_stop           ; (rdi = worker): a stop begins: idle upstream connections close
+extern ha_up_free           ; (rdi = worker): the worker ends: every upstream connection and pool goes
+extern ha_completion_apply  ; (rdi = completion, esi = 1 drive now / 0 the caller drives): an answer applied on the worker
+extern ha_up_retain         ; (rdi = upstream): one more owner (a proxy table routes to it; G2)
+; (and httpasm_upstream_destroy releases an owner: the creator's, or a proxy table's)
 
 ; ---- the C library ----
 extern malloc

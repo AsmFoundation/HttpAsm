@@ -37,14 +37,16 @@ extern httpasm_tls13_alpn                ; (the rest of the engine's: httpasm.in
 section .text
 
 ; -----------------------------------------------------------------------------
-; ha_tls_open: an accepted connection's TLS layer, under the server's configuration: one
-;   allocation (TLSC_SIZE, the configuration's memory, TLS_IN_SIZE, TLS_OUT_SIZE; TLS_ALIGN-
-;   aligned), the engine started on it (httpasm_tls13_server_init), conn.tls set. Nothing goes
-;   out yet: the server waits for the ClientHello.
+; ha_tls_open: an accepted connection's TLS layer, under the server's configuration - or, with
+;   the options' tls_select (phase G), the one it chose by the client's address (conn.peer_*,
+;   which accept_all filled first; its NULL keeps the server's): one allocation (TLSC_SIZE, the
+;   configuration's memory, TLS_IN_SIZE, TLS_OUT_SIZE; TLS_ALIGN-aligned), sized by the chosen
+;   configuration, the engine started on it (httpasm_tls13_server_init), conn.tls set. Nothing
+;   goes out yet: the server waits for the ClientHello.
 ;   In: rdi = conn (its worker's server has .tls). Out: eax = 0; -ENOMEM; or -EINVAL when the
-;   engine refused the configuration (edited since httpasm_server_create checked it: the
-;   connection must close, nothing said). Clobbers the caller-saved registers. Keeps rbx, rbp,
-;   r12-r15.
+;   engine refused the configuration (edited since httpasm_server_create checked it, or one
+;   tls_select returned that init never filled: the connection must close, nothing said).
+;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_tls_open:function hidden (ha_tls_open.end - ha_tls_open)
 align 16
@@ -57,6 +59,24 @@ ha_tls_open:
     mov     rax, [rbx + conn.worker]
     mov     rax, [rax + worker.server]
     mov     r12, [rax + server.tls]         ; the configuration
+    ; (Phase G) The program's choice by the client's address, before anything is allocated: the
+    ; chosen configuration's memory sizes the block. A call into the program's code on the
+    ; worker: it is documented to be quick and thread-safe (httpasm_tls_select_fn).
+    mov     rcx, [rax + server.tls_select]
+    test    rcx, rcx
+    jz      .chosen
+    ; (Merged into M5's branch, 2026-12-12) An IPv6 client - M4's IPv6 listener - has no address
+    ; the function's IPv4 form can hold: it is not asked (rather than told 0.0.0.0), and the
+    ; server's own configuration serves the connection.
+    cmp     word [rbx + conn.peer_family], 10   ; AF_INET6
+    je      .chosen
+    mov     rdi, [rax + server.tls_select_context]
+    mov     esi, [rbx + conn.peer_address]
+    movzx   edx, word [rbx + conn.peer_port] ; (a uint16_t: the upper half zero, as C passes it)
+    call    rcx
+    test    rax, rax
+    cmovnz  r12, rax                        ; NULL: the server's own
+.chosen:
     mov     rdx, [r12 + httpasm_tls13_server_config.memory]
     add     rdx, TLSC_SIZE + TLS_IN_SIZE + TLS_OUT_SIZE
     mov     rdi, rsp

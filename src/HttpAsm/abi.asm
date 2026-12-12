@@ -56,6 +56,9 @@ httpasm_abi_version:
 ;   the core checks against its layout) (M4 step 4a-2), 93 httpasm_h3_event, 94 httpasm_h3_setting,
 ;   95 httpasm_h3_reader (opaque: HTTPASM_H3_READER_SIZE, checked the same way) (M4 step 7b),
 ;   96 httpasm_quic_seal_item (M4 step 10), 97 httpasm_xdp_frame_view (M4 step 11), 98 httpasm_xdp_stats (11b);
+;   99 httpasm_upstream_member, 100 httpasm_upstream_options (phase G); 101 httpasm_proxy_route,
+;   102 httpasm_access_rule, 103 httpasm_proxy_options (phase G2) - phase G numbered them 44 to 48 on its own
+;   branch, merged into M5's on 2026-12-12 after M3 and M4 had taken 44 to 98;
 ;   0 for anything else.
 ;   In: edi. Out: eax. Clobbers rcx and the flags.
 ; -----------------------------------------------------------------------------
@@ -161,6 +164,11 @@ struct_sizes:
     dd httpasm_quic_seal_item_size                  ; 96: a burst's packets sealed in one call (M4 step 10)
     dd httpasm_xdp_frame_view_size                  ; 97: an AF_XDP frame as read (M4 step 11)
     dd httpasm_xdp_stats_size                       ; 98: AF_XDP's counts (M4 step 11b)
+    dd httpasm_upstream_member_size                 ; 99-100: upstreams (phase G: upstream.asm)
+    dd httpasm_upstream_options_size
+    dd httpasm_proxy_route_size                     ; 101-103: the proxy module (phase G2: proxy.asm)
+    dd httpasm_access_rule_size
+    dd httpasm_proxy_options_size
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

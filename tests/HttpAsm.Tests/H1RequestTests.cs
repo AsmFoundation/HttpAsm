@@ -22,7 +22,9 @@ public sealed class H1RequestTests
         Assert.Equal((uint)Unsafe.SizeOf<H1Limits>(), Native.StructSize(3));
         Assert.Equal(32, Unsafe.SizeOf<HttpField>());
         Assert.Equal(96, Unsafe.SizeOf<HttpRequest>());
-        Assert.Equal(0u, Native.StructSize(99));
+        // The table's end: phase G's five ids (99-103, renumbered past M4's at their merge into M5's branch,
+        // 2026-12-12) are UpstreamTests' and ProxyTests' to check, so the first id past them answers 0.
+        Assert.Equal(0u, Native.StructSize(104));
     }
 
     /// <summary>A plain GET: every part reported, pointers into the buffer, fields with their ids.</summary>

@@ -249,8 +249,9 @@ public sealed unsafe class XdpProgramTests
     }
 
     /// <summary>
-    /// The ABI: httpasm_xdp_stats registered as struct id 98 (48 octets, the C# mirror's size), the table's last: id 99
-    /// answers 0.
+    /// The ABI: httpasm_xdp_stats registered as struct id 98 (48 octets, the C# mirror's size), M4's last; phase G's
+    /// five follow it (99-103, renumbered at their merge into M5's branch, 2026-12-12: UpstreamTests' and ProxyTests'
+    /// to check), so the table's end is id 104, which answers 0.
     /// </summary>
     [Fact]
     public void StatsMatchTheLibrary()
@@ -258,7 +259,7 @@ public sealed unsafe class XdpProgramTests
         Platform.RequireLinuxX64();
         Assert.Equal(48u, Native.StructSize(98));
         Assert.Equal((uint)sizeof(XdpStats), Native.StructSize(98));
-        Assert.Equal(0u, Native.StructSize(99));
+        Assert.Equal(0u, Native.StructSize(104));
     }
 
     /// <summary>

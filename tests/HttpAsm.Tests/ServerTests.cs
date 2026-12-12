@@ -21,7 +21,7 @@ public sealed class ServerTests
     public void OptionsMatchTheLibrary()
     {
         Platform.RequireLinuxX64();
-        Assert.Equal(120, Unsafe.SizeOf<ServerOptions>());         // (6a: address6; 6b: quic and its limits; 11b: xdp_ifindex)
+        Assert.Equal(136, Unsafe.SizeOf<ServerOptions>());         // (6a: address6; 6b: quic and its limits; 11b: xdp_ifindex; phase G: tls_select and its context)
         Assert.Equal((uint)Unsafe.SizeOf<ServerOptions>(), Native.StructSize(7));
     }
 

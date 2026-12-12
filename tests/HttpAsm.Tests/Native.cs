@@ -3396,12 +3396,91 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_push")]
     internal static partial nint ExchangePush(nint exchange, HttpRequest* promised);
 
+    /// <summary>httpasm_upstream *httpasm_upstream_create(options, int *error) (phase G): an upstream
+    /// shared by every worker of every server that uses it.</summary>
+    /// <param name="options">The members and settings (a zero setting takes its default).</param>
+    /// <param name="error">Receives -EINVAL or -ENOMEM on failure (may be null).</param>
+    /// <returns>The upstream, or 0.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_create")]
+    internal static partial nint UpstreamCreate(UpstreamOptions* options, int* error);
+
+    /// <summary>void httpasm_upstream_destroy(upstream) (phase G, references since G2): releases the
+    /// caller's reference; the upstream goes once no proxy and no worker holds it. 0 does nothing.</summary>
+    /// <param name="upstream">The upstream.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_destroy")]
+    internal static partial void UpstreamDestroy(nint upstream);
+
+    /// <summary>httpasm_proxy *httpasm_proxy_create(options, int *error) (phase G2).</summary>
+    /// <param name="options">The routes, rules and fingerprints (copied).</param>
+    /// <param name="error">Receives -EINVAL or -ENOMEM on failure (may be null).</param>
+    /// <returns>The proxy, or 0.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_proxy_create")]
+    internal static partial nint ProxyCreate(ProxyOptions* options, int* error);
+
+    /// <summary>int httpasm_proxy_update(proxy, options) (phase G2): a live swap of the routes, rules,
+    /// fingerprints and certificate_tls.</summary>
+    /// <param name="proxy">The proxy.</param>
+    /// <param name="options">The new set (copied).</param>
+    /// <returns>0, -EINVAL (the proxy unchanged) or -ENOMEM.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_proxy_update")]
+    internal static partial int ProxyUpdate(nint proxy, ProxyOptions* options);
+
+    /// <summary>void httpasm_proxy_destroy(proxy) (phase G2): only after every server that runs it stopped.</summary>
+    /// <param name="proxy">The proxy (0 does nothing).</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_proxy_destroy")]
+    internal static partial void ProxyDestroy(nint proxy);
+
+    /// <summary>const httpasm_tls13_server_config *httpasm_proxy_tls_select(context, address, port)
+    /// (phase G2), called directly: the configuration a client of that address would start under.</summary>
+    /// <param name="proxy">The proxy.</param>
+    /// <param name="address">IPv4, network byte order.</param>
+    /// <param name="port">Host byte order (unused by the proxy).</param>
+    /// <returns>The options' certificate_tls, or 0.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_proxy_tls_select")]
+    internal static partial nint ProxyTlsSelect(nint proxy, uint address, ushort port);
+
+    /// <summary>The address of httpasm_proxy_handler, for httpasm_server_options.handler.</summary>
+    internal static nint ProxyHandlerFunction => Export("httpasm_proxy_handler");
+
+    /// <summary>The address of httpasm_proxy_tls_select, for httpasm_server_options.tls_select.</summary>
+    internal static nint ProxyTlsSelectFunction => Export("httpasm_proxy_tls_select");
+
+    /// <summary>An exported function's address in the loaded library.</summary>
+    /// <param name="name">Its name.</param>
+    /// <returns>Its address.</returns>
+    /// <exception cref="EntryPointNotFoundException">The library does not export it.</exception>
+    private static nint Export(string name) =>
+        NativeLibrary.GetExport(NativeLibrary.Load(Library, typeof(Native).Assembly, null), name);
+
+    /// <summary>int httpasm_exchange_send(exchange, upstream, request, body, length, done, context)
+    /// (phase G): sends the request for this exchange to the upstream and returns at once; done
+    /// runs later on the exchange's own worker.</summary>
+    /// <param name="exchange">The exchange (in its handler, or in a done of its own).</param>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="request">The request (copied: it may live on the caller's stack).</param>
+    /// <param name="body">The body (copied).</param>
+    /// <param name="length">Its length.</param>
+    /// <param name="done">void (*)(void *context, httpasm_exchange *, const httpasm_client_response *, int error).</param>
+    /// <param name="context">done's first argument.</param>
+    /// <returns>0, -EINVAL, -ECANCELED, -HTTPASM_ERROR_* or -ENOMEM.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_send")]
+    internal static partial int ExchangeSend(nint exchange, nint upstream, HttpRequest* request, byte* body, nuint length, nint done, nint context);
+
     /// <summary>const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange
     /// *exchange): HTTPS's state of the exchange's connection, or NULL on cleartext.</summary>
     /// <param name="exchange">The exchange.</param>
     /// <returns>The engine's connection (read only), or 0.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_tls")]
     internal static partial nint ExchangeTls(nint exchange);
+
+    /// <summary>int httpasm_exchange_peer(const httpasm_exchange *exchange, uint32_t *address, uint16_t
+    /// *port) (phase G): the client the exchange's connection came from, as accept saw it.</summary>
+    /// <param name="exchange">The exchange (0 is refused).</param>
+    /// <param name="address">Its IPv4 address, network byte order (null: not wanted).</param>
+    /// <param name="port">Its port, host byte order (null: not wanted).</param>
+    /// <returns>0, or -EINVAL for a null exchange.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_exchange_peer")]
+    internal static partial int ExchangePeer(nint exchange, uint* address, ushort* port);
 
     /// <summary>void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset).</summary>
     /// <param name="addr">A placement hint; zero lets the kernel choose.</param>

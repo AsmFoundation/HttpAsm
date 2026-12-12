@@ -89,8 +89,9 @@ internal struct HttpAsmH1Limits
     public uint Reserved;
 }
 
-/// <summary>The server's settings (httpasm_server_options, 120 octets since M4 step 11b's xdp_ifindex; 112 from 6b's
-/// QUIC fields); a zero field takes its default.</summary>
+/// <summary>The server's settings (httpasm_server_options, 136 octets since phase G's two pointers joined after M4 step
+/// 11b's xdp_ifindex at their merge into M5's branch, 2026-12-12; 120 then, 112 from 6b's QUIC fields); a zero field
+/// takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct NativeServerOptions
 {
@@ -142,8 +143,15 @@ internal unsafe struct NativeServerOptions
     /// first; 0: never. Unused while <see cref="Quic"/> is null.</summary>
     public uint QuicRetryAbove;
     /// <summary>(M4 step 11b) The interface for AF_XDP's datapath (QUIC's datagrams on the NIC's rings); 0: none. This
-    /// server leaves it 0 (it has no QUIC yet). The 4 octets after it are C's padding: 120 octets in all.</summary>
+    /// server leaves it 0 (it has no QUIC yet). The 4 octets after it are C's padding, before the pointers that
+    /// follow.</summary>
     public uint XdpIfindex;
+    /// <summary>(Phase G) An httpasm_tls_select_fn choosing each connection's TLS configuration by its client's
+    /// address, or null: the options' TLS configuration for every connection. This server leaves it null (Kestrel's
+    /// per-connection choice is its own SNI and callbacks, P4).</summary>
+    public void* TlsSelect;
+    /// <summary>(Phase G) <see cref="TlsSelect"/>'s first argument; null here.</summary>
+    public void* TlsSelectContext;
 }
 
 /// <summary>

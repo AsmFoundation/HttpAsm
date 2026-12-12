@@ -63,6 +63,8 @@ ha_interest_mask:
     mov     ecx, [rdi + conn.flags]
     test    ecx, C_ZOMBIE | C_CLOSED
     jnz     .out
+    test    ecx, C_UPSTREAM
+    jnz     .upstream
     test    ecx, C_WANT_WRITE
     jnz     .writing
     test    ecx, C_PEER_DONE
@@ -77,6 +79,15 @@ ha_interest_mask:
     jmp     .out
 .writing:
     mov     esi, EPOLLOUT                   ; the socket's room alone (see above)
+    jmp     .out
+.upstream:
+    ; A connection this worker opened to an upstream (upstream.asm): its state alone decides.
+    ; OUT while it dials or sends (US_CONNECTING, US_SENDING); IN and RDHUP while an answer comes
+    ; or it idles (an idle one that wakes is done: the upstream closed it, or sent stray octets).
+    mov     esi, EPOLLOUT
+    cmp     dword [rdi + conn.state], US_SENDING
+    jbe     .out
+    mov     esi, EPOLLIN | EPOLLRDHUP
 .out:
     ret
 .end:
@@ -428,8 +439,21 @@ ha_conn_free:
     push    rbx
     mov     rbx, rdi
     call    ha_tls_free                     ; (nothing without one)
+    ; An upstream connection's input past HA_UP_MAP_THRESHOLD is a mapping (upstream.asm's
+    ; input_grow), which munmap frees; every other input is a heap block.
+    test    dword [rbx + conn.flags], C_UPSTREAM
+    jz      .heap_input
+    cmp     dword [rbx + UPX + upx.mapped], 0
+    je      .heap_input
+    mov     rdi, [rbx + conn.rbuf]
+    mov     rsi, [rbx + conn.rcap]
+    mov     eax, 11                         ; SYS_munmap
+    syscall
+    jmp     .input_freed
+.heap_input:
     mov     rdi, [rbx + conn.rbuf]
     call    free wrt ..plt
+.input_freed:
     mov     rdi, [rbx + conn.wbuf]
     call    free wrt ..plt
     mov     rdi, [rbx + conn.fields]
@@ -1361,6 +1385,9 @@ ha_conn_process:
     ; Deferred and already answered: another thread responded before the handler returned. The
     ; response waits on the worker's queue (its eventfd rang), so this is still a deferral.
     cmp     eax, X_POSTED
+    je      .deferred
+    ; Sent to an upstream (httpasm_exchange_send): this worker answers it later, in done().
+    cmp     eax, X_UPSTREAM
     je      .deferred
     cmp     eax, X_RESPONDED
     je      .answered

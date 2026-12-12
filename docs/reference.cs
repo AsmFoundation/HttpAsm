@@ -134,6 +134,10 @@ internal sealed class Header
         new("(M4 step 7b) HTTP/3's frames", "http3", "HTTP/3", "HTTP"),
         new("The server (Linux)", "server", "The server", "Server and client"),
         new("The client (Linux)", "client", "The client", "Server and client"),
+        // Phase G (the gateway's library parts), merged into M5's branch on 2026-12-12: the asynchronous client
+        // inside the server's workers, and the proxy handler built on it.
+        new("Upstreams (phase G)", "upstreams", "Upstreams", "Server and client"),
+        new("The proxy (phase G2)", "proxy", "The proxy", "Server and client"),
         new("QUIC's integers and packet protection", "quic-protection", "QUIC: integers and packet protection", "QUIC"),
         new("QUIC's codecs", "quic-codecs", "QUIC: codecs", "QUIC"),
         new("The QUIC connection", "quic-connection", "QUIC: the connection", "QUIC"),

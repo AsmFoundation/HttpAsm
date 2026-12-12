@@ -1,0 +1,169 @@
+# Upstreams
+
+Upstreams (phase G): an asynchronous HTTP/1.1 client inside the server's own workers. A handler sends its exchange's request to an upstream (httpasm\_exchange\_send) and returns; the worker that read the request drives the upstream connection in its own loop and, when the answer is whole, calls the caller's done() on that same worker, where httpasm\_exchange\_respond answers the exchange at once: no other thread, no post, no wake. Connections to each member are kept alive and reused per worker; a member whose dial fails rests, and requests go to the others. Linux, like the server.
+
+**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send)
+
+> [!NOTE]
+> The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
+> development step that added what follows it.
+
+<a id="httpasm_upstream"></a>
+
+### `httpasm_upstream`
+
+```c
+typedef struct httpasm_upstream httpasm_upstream;   /* opaque; read-only once created */
+```
+
+<a id="httpasm_upstream_policy"></a>
+
+### `httpasm_upstream_policy`
+
+```c
+/* How a request picks a member. */
+typedef enum httpasm_upstream_policy {
+    HTTPASM_UPSTREAM_FIRST = 0,         /* the first member that is not resting, in the options'
+                                           order (Caddy's lb_policy first): the others are
+                                           standbys */
+    HTTPASM_UPSTREAM_ROUND_ROBIN = 1    /* each request starts one member further */
+} httpasm_upstream_policy;
+```
+
+<a id="httpasm_upstream_member_flags"></a>
+
+### `httpasm_upstream_member_flags`
+
+```c
+/* What a member speaks. */
+typedef enum httpasm_upstream_member_flags {
+    HTTPASM_UPSTREAM_MEMBER_PLAIN = 0   /* HTTP/1.1 in the clear: the only kind so far */
+} httpasm_upstream_member_flags;
+```
+
+<a id="httpasm_upstream_member"></a>
+
+### `httpasm_upstream_member`
+
+```c
+/* One server an upstream's requests may go to (16 octets). */
+typedef struct httpasm_upstream_member {
+    uint32_t address;                   /* IPv4, network byte order */
+    uint16_t port;                      /* host byte order, as httpasm_client_connect takes it */
+    uint16_t reserved0;                 /* zero */
+    httpasm_upstream_member_flags flags;
+    uint32_t reserved1;                 /* zero */
+} httpasm_upstream_member;
+```
+
+<a id="httpasm_upstream_options"></a>
+
+### `httpasm_upstream_options`
+
+```c
+/* An upstream's settings (56 octets). A zero field takes its default. */
+typedef struct httpasm_upstream_options {
+    const httpasm_upstream_member *members;  /* copied by create */
+    uint32_t member_count;              /* 1 to 64 */
+    httpasm_upstream_policy policy;
+    uint32_t connect_timeout_ms;        /* a dial that takes longer fails (the member rests);
+                                           default 3000 */
+    uint32_t response_timeout_ms;       /* the response head must come within this of the request
+                                           leaving, and a body must keep moving within it;
+                                           default 30000 */
+    uint32_t keepalive_ms;              /* an idle connection closes after this; default 5000.
+                                           Footgun: an activator that stops an idle application
+                                           only once its connections close (fastrun's) is kept
+                                           running by a longer one */
+    uint32_t fail_duration_ms;          /* a member whose dial failed rests this long: no request
+                                           tries it meanwhile, on any worker; default 30000 */
+    uint32_t try_duration_ms;           /* while no member can take a request, it is tried again
+                                           every 250 ms for this long, then fails with
+                                           -ECONNREFUSED; default 5000 */
+    uint32_t max_connections;           /* per member and worker, idle ones included: past it,
+                                           requests wait for one (and fail with -ETIMEDOUT after
+                                           response_timeout_ms); default 64 */
+    uint64_t max_response;              /* the largest answer read whole, its body's octets: past
+                                           it, done() gets -EMSGSIZE. The input grows by doubling;
+                                           past 1 MiB it moves once into a mapping of its own,
+                                           which then grows with mremap (no further copy), and is
+                                           given back when the connection idles; default 64 MiB */
+    uint64_t reserved;                  /* zero */
+} httpasm_upstream_options;
+```
+
+<a id="httpasm_upstream_create"></a>
+
+### `httpasm_upstream_create`
+
+```c
+/* An upstream with these settings, shared by every worker of every server that uses it. NULL
+ * on failure with *error = -EINVAL (no members, more than 64, a port of 0, a policy or a
+ * reserved field not known) or -ENOMEM; error may be NULL. */
+httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *options, int *error);
+```
+
+<a id="httpasm_upstream_destroy"></a>
+
+### `httpasm_upstream_destroy`
+
+```c
+/* Releases the caller's reference to an upstream (create gave one). It is freed once nothing
+ * holds it: no proxy routes to it (a proxy holds its own reference: httpasm_proxy_create and
+ * _update), and no worker of a running server still has requests or connections on it - those
+ * finish as usual, idle connections close at the end of their worker's turn, and the last
+ * worker's release frees it (at the latest when the server stops). So a program may release an
+ * upstream it handed to a proxy at once, or one a live swap replaced. Footgun: do not send to it
+ * after this call (httpasm_exchange_send on a released upstream may use freed memory). NULL does
+ * nothing. */
+void httpasm_upstream_destroy(httpasm_upstream *upstream);
+```
+
+<a id="httpasm_upstream_done"></a>
+
+### `httpasm_upstream_done`
+
+```c
+/* The answer to httpasm_exchange_send, on the exchange's own worker. response: the whole
+ * answer (1xx skipped; the body decoded, a chunked body's trailers apart), its pointers valid
+ * only until done() returns; or NULL with error < 0:
+ *   -ECONNREFUSED  no member could take the request within try_duration_ms
+ *   -ETIMEDOUT     the response head, or a body's next octets, did not come in time (or the
+ *                  request waited past response_timeout_ms for a connection)
+ *   -ECONNRESET    the upstream closed or reset the connection before the answer was whole
+ *   -EMSGSIZE      the answer is larger than max_response
+ *   -HTTPASM_ERROR_* an invalid answer (its framing, its head, an interim 101)
+ *   -ENOMEM, -ECANCELED (the server stopped first)
+ * The exchange may be answered here (httpasm_exchange_respond applies at once) or sent on again
+ * (httpasm_exchange_send). A done() that does neither leaves it deferred, to be answered later
+ * from any thread as httpasm_exchange_defer's are. Footgun: an exchange whose client is gone
+ * (a closed connection, a reset stream) still comes to done(), and its memory stays until it is
+ * answered: always answer. After answering, the exchange may already be freed: do not touch
+ * it again. */
+typedef void (*httpasm_upstream_done)(void *context, httpasm_exchange *exchange,
+                                      const httpasm_client_response *response, int error);
+```
+
+<a id="httpasm_exchange_send"></a>
+
+### `httpasm_exchange_send`
+
+```c
+/* Sends a request to the upstream for this exchange and returns at once: inside the exchange's
+ * handler, or inside a done() of its own (to try another upstream). The request is written by
+ * httpasm_h1_write_request (method, target, authority as Host, fields; Content-Length set by
+ * this call from length, or 0 for POST, PUT and PATCH; HTTPASM_REQUEST_CLOSE kept) and copied
+ * with body[0..length): the caller's request and body may be freed when this returns. From then
+ * on the exchange is deferred for its connection and answerable only in done(): another
+ * thread's httpasm_exchange_respond gets -EINVAL. done() never runs before this returns.
+ * Requests are retried on another connection only when they provably never left (the dial
+ * failed, or a kept-alive connection was found closed first), or when an idempotent request
+ * (RFC 9110 9.2.2) was sent on a reused connection that closed before any octet of the answer
+ * came (RFC 9112 9.3.1). Returns 0; -EINVAL (not in its handler or done(), a NULL argument);
+ * -EOPNOTSUPP (an exchange over QUIC - HTTP/3, hq-interop - not served yet: nothing sent, the
+ * exchange unchanged); -HTTPASM_ERROR_* (the request writer refused it: nothing sent, the
+ * exchange unchanged); -ENOMEM. */
+int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream,
+                          const httpasm_request *request, const uint8_t *body, size_t length,
+                          httpasm_upstream_done done, void *context);
+```

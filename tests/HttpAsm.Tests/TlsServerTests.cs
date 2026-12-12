@@ -49,7 +49,8 @@ public sealed unsafe class TlsServerTests
         Assert.Equal((uint)sizeof(TlsEchKey), Native.StructSize(42));
         Assert.Equal(80, sizeof(TlsEchConfigParams));
         Assert.Equal((uint)sizeof(TlsEchConfigParams), Native.StructSize(43));
-        // (40, 41: HpkeTests'; 44, 45 and the table's end: Sha1Tests' and HmacSha1Tests', M3 step 2)
+        // (40, 41: HpkeTests'; 44, 45: Sha1Tests' and HmacSha1Tests', M3 step 2; 99, 100: UpstreamTests'; 101-103:
+        // ProxyTests' - phase G's, renumbered at its merge into M5's branch, 2026-12-12; the table's end: H1RequestTests')
     }
 
     /// <summary>One section of RFC 8448 as a server sees it.</summary>

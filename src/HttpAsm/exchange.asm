@@ -62,6 +62,49 @@ httpasm_exchange_tls:
 .end:
 
 ; -----------------------------------------------------------------------------
+; int httpasm_exchange_peer(const httpasm_exchange *exchange, uint32_t *address, uint16_t *port)
+;   (Phase G) The client the exchange's connection came from, as accept4 reported it when the
+;   connection was accepted (accept_all keeps it in conn.peer_*): the same for every request of
+;   the connection, HTTP/2's streams included, and valid while the exchange is (a zombie
+;   connection's memory stays until its answer).
+;   (The merge of phase G into M5's branch, 2026-12-12: phase G was written before M4.) An IPv6
+;   client - M4's IPv6 listener, IPV6_V6ONLY - has no address this IPv4
+;   form can hold: *address gets 0, *port its port, and the answer is -EAFNOSUPPORT, so a caller
+;   deciding by address never mistakes it for 0.0.0.0. An exchange over QUIC (exchange.kind EK_QUIC
+;   or EK_H3: its .conn a qconn, not a conn) is not served yet: -EOPNOTSUPP, nothing written.
+;   In: rdi = exchange, rsi = address out (or NULL), rdx = port out (or NULL).
+;   Out: eax = 0; -EAFNOSUPPORT (an IPv6 client: address 0, the port written); -EOPNOTSUPP (over
+;   QUIC); -EINVAL for a NULL exchange (nothing written).
+; -----------------------------------------------------------------------------
+global httpasm_exchange_peer:function (httpasm_exchange_peer.end - httpasm_exchange_peer)
+align 16
+httpasm_exchange_peer:
+    mov     eax, -EINVAL
+    test    rdi, rdi
+    jz      .out
+    mov     eax, -EOPNOTSUPP_DRIVER
+    cmp     dword [rdi + exchange.kind], EK_QUIC
+    jae     .out                            ; a qconn's layout is not a conn's: nothing read
+    mov     rcx, [rdi + exchange.conn]
+    test    rsi, rsi
+    jz      .port
+    mov     eax, [rcx + conn.peer_address]  ; 0 for an IPv6 client (accept_all)
+    mov     [rsi], eax
+.port:
+    test    rdx, rdx
+    jz      .done
+    movzx   eax, word [rcx + conn.peer_port]
+    mov     [rdx], ax
+.done:
+    xor     eax, eax
+    mov     r8d, -EAFNOSUPPORT              ; (rcx still the conn: the error in a register of its own)
+    cmp     word [rcx + conn.peer_family], 10   ; AF_INET6: the address above was no address
+    cmove   eax, r8d
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; const uint8_t *httpasm_exchange_body(const httpasm_exchange *exchange, size_t *length)
 ;   The request's body, decoded (chunked framing removed), and its length in *length; valid
 ;   until the exchange is answered. An empty body is a valid pointer with length 0.
@@ -119,16 +162,26 @@ httpasm_exchange_defer:
 ;                              const httpasm_field *fields, uint32_t count,
 ;                              const uint8_t *body, size_t length)
 ;   Answers the exchange: the status, the caller's fields (the library adds Date, the framing
-;   and Connection), and the body (none for HEAD, 1xx, 204, 304). Inside the handler, or after
-;   httpasm_exchange_defer from any thread; once.
+;   and Connection), and the body (none for HEAD, 1xx, 204, 304: such a body is never read, and
+;   may be NULL; HEAD's length is its Content-Length, what GET would send - phase G, so a proxy
+;   relays an upstream's HEAD answer without octets it never had). Inside the handler, or after
+;   httpasm_exchange_defer from any thread; once. Inside an upstream done() (phase G: the
+;   exchange is X_CALLBACK, on its own worker) the answer is built as a deferred one is and
+;   applied at once (ha_completion_apply), not posted; the caller of done() drives it out.
 ;   Returns 0; -(HTTPASM_ERROR_RULE + the rule's HTTPASM_ERROR_*) when the writer refused the
 ;   status or a field (nothing is sent, and the exchange may be answered again), STATUS's also
 ;   for a 2xx to CONNECT (a tunnel, not carried before M6); -EINVAL when it was already
-;   answered, or never deferred outside its handler; -ENOMEM. The rules alone (1 to 37) were
-;   errno's numbers too until M3 step 7d: -12 was FIELD_VALUE and ENOMEM, -22 TE_UNKNOWN and
-;   EINVAL.
+;   answered, never deferred outside its handler, or sent to an upstream and not in its done()
+;   (X_UPSTREAM); -ENOMEM. The rules alone (1 to 37) were errno's numbers too until M3 step 7d:
+;   -12 was FIELD_VALUE and ENOMEM, -22 TE_UNKNOWN and EINVAL.
 ;   The fields and body are copied before this returns: the caller may free them.
 ; -----------------------------------------------------------------------------
+; The frame's last 8 octets (after the response record and the Date): 1 when the answer is applied
+; on the worker inside an upstream done() rather than posted (phase G, upstream.asm); then 1 when
+; the answer sends its body, 0 when it sends none (HEAD, 1xx, 204, 304): the deferred paths then
+; neither copy the body nor make room for it.
+RESPOND_APPLY       equ httpasm_response_size + 32
+RESPOND_BODY        equ httpasm_response_size + 36
 global httpasm_exchange_respond:function (httpasm_exchange_respond.end - httpasm_exchange_respond)
 align 16
 httpasm_exchange_respond:
@@ -150,7 +203,9 @@ httpasm_exchange_respond:
     je      .answerable
     cmp     eax, X_DEFERRED
     je      .answerable
-    mov     eax, -EINVAL
+    cmp     eax, X_CALLBACK                 ; inside an upstream done(), on its own worker
+    je      .answerable
+    mov     eax, -EINVAL                    ; (X_UPSTREAM too: only its done() may answer it)
     jmp     .out
 
 .answerable:
@@ -210,6 +265,16 @@ httpasm_exchange_respond:
     jmp     .out
 
 .later:
+    ; Inside an upstream done() (X_CALLBACK): the exchange's own worker, alone with it, claims it
+    ; without a race and applies the answer itself instead of posting it (RESPOND_APPLY: the
+    ; post sites below, and the refusals, which give the exchange back to done()).
+    mov     dword [rsp + RESPOND_APPLY], 0
+    cmp     dword [rbx + exchange.state], X_CALLBACK
+    jne     .claim
+    mov     dword [rbx + exchange.state], X_POSTED
+    mov     dword [rsp + RESPOND_APPLY], 1
+    jmp     .claimed
+.claim:
     ; Any thread. Claim the exchange first, so two calls cannot both post.
     mov     eax, X_DEFERRED
     mov     ecx, X_POSTED
@@ -218,6 +283,23 @@ httpasm_exchange_respond:
     mov     eax, -EINVAL
     jmp     .out
 .claimed:
+    ; (Phase G) Whether the answer sends its body: not for HEAD (its length is the Content-Length,
+    ; what GET would send), 1xx, 204 or 304 (RFC 9110 6.4.1, 9.3.2). Such a body is neither copied
+    ; nor given room below, so it may be NULL, or shorter than length: a proxy answers an
+    ; upstream's HEAD with its declared length and no octets. (The writers leave the body out in
+    ; these cases and more - a 2xx to CONNECT, refused above - so nothing they send is missing.)
+    mov     dword [rsp + RESPOND_BODY], 0
+    mov     rax, [rbx + exchange.request]
+    cmp     word [rax + httpasm_request.method_id], HTTPASM_METHOD_HEAD
+    je      .body_decided
+    cmp     r12d, 200
+    jb      .body_decided
+    cmp     r12d, 204
+    je      .body_decided
+    cmp     r12d, 304
+    je      .body_decided
+    mov     dword [rsp + RESPOND_BODY], 1
+.body_decided:
     cmp     qword [rbx + exchange.stream], 0
     jne     .later_h2
     ; The response record. The Date is formatted on this thread: the worker's cached value
@@ -264,7 +346,10 @@ httpasm_exchange_respond:
     ; not known before writing it: start with 1 KiB and double until it fits.
     mov     r12d, 1024                      ; the room for the head (the status is in the record now)
 .allocate:
-    lea     rdi, [r12 + rbp + completion_size]
+    xor     eax, eax
+    cmp     dword [rsp + RESPOND_BODY], 0
+    cmovne  rax, rbp                        ; the body's room: none when it is not sent
+    lea     rdi, [r12 + rax + completion_size]
     call    malloc wrt ..plt
     test    rax, rax
     jz      .no_memory
@@ -309,6 +394,8 @@ httpasm_exchange_respond:
     test    dword [rsp + httpasm_response.flags], HTTPASM_RESPONSE_CLOSE
     setnz   cl
     mov     [r13 + completion.close], ecx
+    cmp     dword [rsp + RESPOND_APPLY], 0  ; (phase G) inside an upstream done(): applied, not posted
+    jne     .apply
     ; Post it: push onto the worker's lock-free stack, then ring the worker if it sleeps (the
     ; locked push orders the flag's load after it: ha_notify_worker says why that loses no wake).
     mov     rdi, [rax + conn.worker]
@@ -320,12 +407,25 @@ httpasm_exchange_respond:
     call    ha_notify_worker
     xor     eax, eax
     jmp     .out
+.apply:
+    ; Inside an upstream done(), on the exchange's own worker: applied now, with no post and no
+    ; eventfd (ha_completion_apply), and not driven: the caller of done() drives the connection
+    ; once done() returned (upstream.asm). worker.cb_answered tells it so; the exchange is not
+    ; read again after this, since an HTTP/2 stream's answer may free its stream.
+    mov     rax, [rbx + exchange.conn]
+    mov     rax, [rax + conn.worker]
+    mov     dword [rax + worker.cb_answered], 1
+    mov     rdi, r13
+    xor     esi, esi
+    call    ha_completion_apply
+    xor     eax, eax
+    jmp     .out
 .refused:
     sub     rax, HTTPASM_ERROR_RULE         ; the writer's -rule as the rule's code, apart from errno's
     mov     r12, rax
     mov     rdi, r13
     call    free wrt ..plt
-    mov     dword [rbx + exchange.state], X_DEFERRED   ; the caller may answer again, correctly
+    call    .give_back                      ; the caller may answer again, correctly
     mov     rax, r12
     jmp     .out
 
@@ -348,10 +448,13 @@ httpasm_exchange_respond:
     neg     eax
     jmp     .h2_refused
 .h2_checked:
-    ; One block: the completion, the records, their strings, the body.
+    ; One block: the completion, the records, their strings, the body (when it is sent).
+    xor     ecx, ecx
+    cmp     dword [rsp + RESPOND_BODY], 0
+    cmovne  rcx, rbp
     mov     eax, r14d
     shl     rax, 5
-    lea     rdi, [rax + rbp + completion_size]
+    lea     rdi, [rax + rcx + completion_size]
     mov     ecx, r14d
     mov     rdx, r13
 .h2_strings:
@@ -416,12 +519,16 @@ httpasm_exchange_respond:
 .h2_body:
     mov     rdx, [rsp + httpasm_response_size]
     mov     [rdx + completion.body], r8
-    mov     [rdx + completion.body_length], rbp
-    mov     rdi, r8
+    mov     [rdx + completion.body_length], rbp     ; declared: HEAD's content-length too
+    xor     ecx, ecx
+    cmp     dword [rsp + RESPOND_BODY], 0
+    cmovne  rcx, rbp                        ; copied: nothing when it is not sent (the worker's
+    mov     rdi, r8                         ; ha_h2_respond never reads it then)
     mov     rsi, r15
-    mov     rcx, rbp
-    rep     movsb
+    COPY_OCTETS
     mov     r13, rdx                        ; post it, as HTTP/1.1's completions are
+    cmp     dword [rsp + RESPOND_APPLY], 0
+    jne     .apply                          ; (or apply it: inside an upstream done())
     mov     rax, [rbx + exchange.conn]
     mov     rdi, [rax + conn.worker]
 .h2_push:
@@ -433,7 +540,9 @@ httpasm_exchange_respond:
     xor     eax, eax
     jmp     .out
 .h2_refused:
-    mov     dword [rbx + exchange.state], X_DEFERRED   ; the caller may answer again, correctly
+    mov     r12, rax
+    call    .give_back                      ; the caller may answer again, correctly
+    mov     rax, r12
     jmp     .out
 
 .quic:
@@ -514,8 +623,20 @@ httpasm_exchange_respond:
     jmp     .out
 
 .no_memory:
-    mov     dword [rbx + exchange.state], X_DEFERRED
+    call    .give_back
     mov     eax, -ENOMEM
+    jmp     .out
+
+.give_back:
+    ; A refused or failed answer gives the exchange back as it was: deferred, or inside its
+    ; upstream done() (RESPOND_APPLY) - so the caller may answer again, correctly. A local call
+    ; (one return address): the frame's slots sit 8 octets higher here.
+    mov     ecx, X_DEFERRED
+    mov     edx, X_CALLBACK
+    cmp     dword [rsp + 8 + RESPOND_APPLY], 0
+    cmovne  ecx, edx
+    mov     [rbx + exchange.state], ecx
+    ret
 .out:
     add     rsp, httpasm_response_size + 40
     pop     r15

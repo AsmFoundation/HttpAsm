@@ -149,14 +149,14 @@ cpu_count:
 ;   A server with these options, not started. NULL on failure with *error = -errno (EINVAL: not
 ;   exactly one of handler and ring_slots, ring_slots not a power of two from 16 to 65536,
 ;   refusal_status neither 0 nor 400-599, or a TLS configuration init has not filled - its memory
-;   0; (M4 step 6b) or a QUIC configuration the server cannot run - not a server's, no TLS
-;   configuration, IDs other than 8 octets, steering already set, a Retry asked for (the flag or
-;   quic_retry_above) without a token key, or one httpasm_quic_config_init refuses -, or QUIC's
-;   options (HTTPASM_SERVER_QUIC_RETRY, quic_connections, quic_retry_above) without one; (M4 step
-;   11b) xdp_ifindex without a QUIC configuration or with a family listening on its unspecified address (0.0.0.0,
-;   ::), or HTTPASM_SERVER_XDP_COPY without xdp_ifindex; ENOMEM;
-;   EMFILE/ENFILE: no descriptor for a worker's eventfd). error may be NULL. See httpasm.h for the
-;   options' defaults.
+;   0; (phase G) a tls_select on a cleartext server; (M4 step 6b) or a QUIC configuration the
+;   server cannot run - not a server's, no TLS configuration, IDs other than 8 octets, steering
+;   already set, a Retry asked for (the flag or quic_retry_above) without a token key, or one
+;   httpasm_quic_config_init refuses -, or QUIC's options (HTTPASM_SERVER_QUIC_RETRY,
+;   quic_connections, quic_retry_above) without one; (M4 step 11b) xdp_ifindex without a QUIC
+;   configuration or with a family listening on its unspecified address (0.0.0.0, ::), or
+;   HTTPASM_SERVER_XDP_COPY without xdp_ifindex; ENOMEM; EMFILE/ENFILE: no descriptor for a
+;   worker's eventfd). error may be NULL. See httpasm.h for the options' defaults.
 ; -----------------------------------------------------------------------------
 global httpasm_server_create:function (httpasm_server_create.end - httpasm_server_create)
 align 16
@@ -245,9 +245,16 @@ httpasm_server_create:
     ; memory; each connection's httpasm_tls13_server_init checks the rest against it again)
     mov     rcx, [r12 + httpasm_server_options.tls]
     test    rcx, rcx
-    jz      .options_checked
+    jz      .cleartext_options
     cmp     qword [rcx + httpasm_tls13_server_config.memory], 0
     je      .fail
+    jmp     .options_checked
+.cleartext_options:
+    ; (Phase G) A choice of TLS configurations by address without TLS would never be asked: a
+    ; program that meant to gate its clients by certificate would serve them all in the clear.
+    ; Refused rather than ignored.
+    cmp     qword [r12 + httpasm_server_options.tls_select], 0
+    jne     .fail
 .options_checked:
     mov     edi, 1
     mov     esi, server_size
@@ -334,6 +341,10 @@ httpasm_server_create:
     mov     [rbx + server.refusal_status], eax
     movzx   eax, word [r12 + httpasm_server_options.refusal_retry_after]
     mov     [rbx + server.refusal_retry], eax
+    mov     rax, [r12 + httpasm_server_options.tls_select]
+    mov     [rbx + server.tls_select], rax  ; (phase G) asked per accepted connection (ha_tls_open)
+    mov     rax, [r12 + httpasm_server_options.tls_select_context]
+    mov     [rbx + server.tls_select_context], rax
     mov     eax, [r12 + httpasm_server_options.workers]
     test    eax, eax
     jnz     .count_set
@@ -2013,23 +2024,37 @@ arm_listener:
 ; -----------------------------------------------------------------------------
 ; accept_all: accepts every pending connection of one listener (a new connection per accept4 until
 ; EAGAIN). When accept4 runs out of descriptors or memory, the worker's listeners rest
-; (pause_accept).
+; (pause_accept). Each connection keeps its client's address (phase G: httpasm_exchange_peer, and
+; the options' tls_select before its handshake): accept4 writes it as part of the call, the kernel
+; copying octets it holds anyway, so there is no getpeername later. (Phase G merged into M5's
+; branch, 2026-12-12: M4's IPv6 listener gives a sockaddr_in6, so the room is 28 octets and the
+; family is kept beside the port; an IPv6 client - never an IPv4-mapped one, the listener being
+; IPV6_V6ONLY - has no address phase G's IPv4-only interfaces can hold, and they fail closed for it:
+; httpasm_exchange_peer answers -EAFNOSUPPORT, tls_select is not asked (the server's own
+; configuration serves it), and a proxy with access rules refuses it (proxy.asm).)
 ;   In: rbx = worker, r12 = server, edi = the listener ((M4 step 6a) either family's: a connection
 ;   is the same whatever its family). Keeps rbx, rbp, r12-r15 (r13, r14 saved here). Clobbers the
 ;   caller-saved registers.
 ; -----------------------------------------------------------------------------
-AA_LISTENER equ 20      ; accept_all's frame: the listener (an epoll_event at 0, an option value at 16)
-
+AA_EVENT    equ 0       ; an epoll_event (12 octets)
+AA_ADDRESS  equ 16      ; a sockaddr_in6 (28): either family's address as accept4 writes it
+AA_LENGTH   equ 44      ; its socklen_t, in and out
+AA_OPTION   equ 48      ; an option value (TCP_NODELAY's)
+AA_LISTENER equ 52      ; the listener
+AA_FRAME    equ 56      ; two pushes + 56: rsp aligned for the calls (56 = 8 mod 16)
+AF_INET_FAMILY  equ 2   ; sockaddr_in's family, and conn.peer_family for an IPv4 client
+AF_INET6_FAMILY equ 10  ; sockaddr_in6's family, and conn.peer_family for an IPv6 one
 align 16
 accept_all:
     push    r13
     push    r14
-    sub     rsp, 24                         ; an epoll_event / an option value / the listener; aligned
+    sub     rsp, AA_FRAME
     mov     [rsp + AA_LISTENER], edi
 .next:
+    mov     dword [rsp + AA_LENGTH], 28     ; the room (a sockaddr_in6), again for every call
     mov     edi, [rsp + AA_LISTENER]
-    xor     esi, esi
-    xor     edx, edx
+    lea     rsi, [rsp + AA_ADDRESS]
+    lea     rdx, [rsp + AA_LENGTH]
     mov     r10d, SOCK_NONBLOCK | SOCK_CLOEXEC
     mov     eax, SYS_accept4
     syscall
@@ -2048,6 +2073,23 @@ accept_all:
     mov     r14, rax
     mov     [r14 + conn.fd], r13d
     mov     [r14 + conn.worker], rbx
+    ; The client's address before anything can ask for it (ha_tls_open's tls_select, below): its
+    ; port, and an IPv4 listener's client's address. The IPv6 listener is IPV6_V6ONLY (listen_on),
+    ; so no IPv4 client comes through it as an IPv4-mapped address: an AF_INET6 peer is an IPv6
+    ; client, with no address phase G's IPv4-only interfaces can hold - address 0, family AF_INET6,
+    ; which they refuse (above).
+    movzx   eax, word [rsp + AA_ADDRESS + 2]  ; the port: at offset 2 in both families
+    xchg    al, ah                          ; network to host byte order
+    mov     [r14 + conn.peer_port], ax
+    cmp     word [rsp + AA_ADDRESS], AF_INET6_FAMILY
+    jne     .ipv4
+    mov     word [r14 + conn.peer_family], AF_INET6_FAMILY  ; (conn.peer_address stays 0: calloc)
+    jmp     .addressed
+.ipv4:
+    mov     eax, [rsp + AA_ADDRESS + 4]     ; sockaddr_in: the address at 4, network order
+    mov     [r14 + conn.peer_address], eax
+    mov     word [r14 + conn.peer_family], AF_INET_FAMILY
+.addressed:
     mov     edi, HA_BUFFER_INITIAL
     call    malloc wrt ..plt
     mov     [r14 + conn.rbuf], rax
@@ -2080,11 +2122,11 @@ accept_all:
     jnz     .free_conn
 .cleartext:
     ; TCP_NODELAY: responses leave as soon as they are written (each flush is one whole batch).
-    mov     dword [rsp + 16], 1
+    mov     dword [rsp + AA_OPTION], 1
     mov     edi, r13d
     mov     esi, IPPROTO_TCP
     mov     edx, TCP_NODELAY
-    lea     r10, [rsp + 16]
+    lea     r10, [rsp + AA_OPTION]
     mov     r8d, 4
     mov     eax, SYS_setsockopt
     syscall
@@ -2092,12 +2134,12 @@ accept_all:
     ; submission (it is pending; its counts belong to this ring).
     cmp     dword [rbx + worker.uring], 0
     jne     .ring
-    mov     dword [rsp], EPOLLIN | EPOLLRDHUP
-    mov     [rsp + 4], r14
+    mov     dword [rsp + AA_EVENT], EPOLLIN | EPOLLRDHUP
+    mov     [rsp + AA_EVENT + 4], r14
     mov     edi, [rbx + worker.epfd]
     mov     esi, EPOLL_CTL_ADD
     mov     edx, r13d
-    mov     r10, rsp
+    lea     r10, [rsp + AA_EVENT]
     mov     eax, SYS_epoll_ctl
     syscall
     test    eax, eax
@@ -2138,7 +2180,7 @@ accept_all:
 .pause:
     call    pause_accept
 .done:
-    add     rsp, 24
+    add     rsp, AA_FRAME
     pop     r14
     pop     r13
     ret
@@ -2271,7 +2313,9 @@ read_ready:
 ; handle_completions: takes every response other threads posted for deferred exchanges, in
 ; posting order, and answers with each - (M4 step 8) and every HTTP/2 promise they posted
 ; (EK_H2_PROMISE: ha_h2_promised), (8b) every HTTP/3 one (EK_H3_PROMISE: ha_h3_promised), in that
-; same order, so a promise goes before any answer posted after it.
+; same order, so a promise goes before any answer posted after it. A TCP exchange's answer (EK_TCP:
+; HTTP/1.1's, or an HTTP/2 stream's) goes through ha_completion_apply (phase G, merged into M5's
+; branch on 2026-12-12), whose steps an answer given inside an upstream done() shares.
 ;   In: rbx = worker. Keeps rbx, rbp, r12-r15 (r13-r15 saved here). Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
@@ -2309,63 +2353,10 @@ handle_completions:
     je      .promise
     cmp     dword [r15 + completion.kind], EK_H3_PROMISE
     je      .h3_promise
-    mov     r13, [r15 + completion.conn]
-    dec     dword [r13 + conn.deferred]     ; one answer fewer outstanding on its connection
-    cmp     qword [r15 + completion.stream], 0
-    jne     .h2
-    test    dword [r13 + conn.flags], C_ZOMBIE
-    jz      .live
-    mov     rdi, r15                        ; its client is gone: drop the response, and the
-    call    free wrt ..plt                  ; connection after this batch
-.zombie_answered:
-    cmp     dword [r13 + conn.deferred], 0
-    jne     .reversed                       ; HTTP/2: other streams' answers still to come
-    dec     qword [rbx + worker.zombies]
-    mov     rdi, r13
-    call    ha_conn_release
-    jmp     .reversed
-.h2:
-    ; An HTTP/2 stream's answer: the worker encodes and frames it (a stream detached meanwhile
-    ; is freed and the answer dropped), then the output goes.
-    mov     rdi, r13
-    mov     rsi, r15
-    call    ha_h2_completion
+    ; A TCP exchange's answer: ha_completion_apply's steps, driving its connection now.
     mov     rdi, r15
-    call    free wrt ..plt
-    test    dword [r13 + conn.flags], C_ZOMBIE
-    jnz     .zombie_answered
-    mov     rdi, r13
-    call    ha_conn_drive
-    jmp     .reversed
-.live:
-    and     dword [r13 + conn.flags], ~C_DEFERRED
-    mov     dword [r13 + conn.exchange + exchange.state], X_RESPONDED
-    mov     rdi, r13
-    lea     rsi, [r15 + completion_size]
-    mov     rdx, [r15 + completion.length]
-    call    ha_conn_append
-    test    eax, eax
-    jnz     .append_failed
-    cmp     dword [r15 + completion.close], 0
-    je      .appended
-    or      dword [r13 + conn.flags], C_CLOSE_AFTER
-.appended:
-    mov     rdi, r15
-    call    free wrt ..plt
-    mov     rdi, r13
-    call    ha_conn_finish
-    mov     rdi, r13
-    call    ha_set_interest                 ; reading resumes
-    mov     rdi, r13
-    call    ha_conn_drive                   ; the answer, and pipelined requests already here
-    jmp     .reversed
-.append_failed:
-    ; No memory for the response: the client can never get it, so the connection closes
-    ; rather than leave it waiting (no longer deferred: closed outright, not a zombie).
-    mov     rdi, r15
-    call    free wrt ..plt
-    mov     rdi, r13
-    call    ha_conn_close
+    mov     esi, 1                          ; drive its connection now
+    call    ha_completion_apply
     jmp     .reversed
 .quic:
     mov     rdi, r15
@@ -2410,6 +2401,105 @@ handle_completions:
     pop     r14
     pop     r13
     ret
+
+; -----------------------------------------------------------------------------
+; ha_completion_apply: one deferred exchange's answer reaches its connection, on the connection's
+; worker. Posted by another thread (handle_completions), or built on the worker itself by
+; httpasm_exchange_respond inside an upstream done() (upstream.asm), which needs no post: the
+; steps are the same.
+;   - Its client gone (a zombie): the answer is dropped, and the connection released once no
+;     answer is outstanding on it any more.
+;   - HTTP/2: the worker encodes and frames it on its stream (ha_h2_completion; a stream detached
+;     meanwhile is freed and the answer dropped).
+;   - HTTP/1.1: the serialized response goes after the output, the message leaves the input, and
+;     reading resumes. No memory for it: the connection closes outright (not a zombie: no answer
+;     is outstanding any more), since its client could never get the answer.
+;   Then the connection is driven (the answer goes out, and pipelined requests already read are
+;   handled), unless the caller drives it itself: an upstream done() is followed by its drive,
+;   so that no handler runs nested inside another's callback.
+;   In: rdi = the completion (freed here), esi = 1 to drive now, 0 when the caller drives.
+;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_completion_apply:function hidden (ha_completion_apply.end - ha_completion_apply)
+align 16
+ha_completion_apply:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15                             ; five pushes: aligned for the calls
+    mov     r15, rdi                        ; the completion
+    mov     r12d, esi                       ; drive now?
+    mov     r13, [r15 + completion.conn]
+    mov     rbx, [r13 + conn.worker]
+    dec     dword [r13 + conn.deferred]     ; one answer fewer outstanding on its connection
+    cmp     qword [r15 + completion.stream], 0
+    jne     .h2
+    test    dword [r13 + conn.flags], C_ZOMBIE
+    jz      .live
+    mov     rdi, r15                        ; its client is gone: drop the response, and the
+    call    free wrt ..plt                  ; connection after this batch
+.zombie_answered:
+    cmp     dword [r13 + conn.deferred], 0
+    jne     .out                            ; HTTP/2: other streams' answers still to come
+    dec     qword [rbx + worker.zombies]
+    mov     rdi, r13
+    call    ha_conn_release
+    jmp     .out
+.h2:
+    ; An HTTP/2 stream's answer: the worker encodes and frames it (a stream detached meanwhile
+    ; is freed and the answer dropped), then the output goes.
+    mov     rdi, r13
+    mov     rsi, r15
+    call    ha_h2_completion
+    mov     rdi, r15
+    call    free wrt ..plt
+    test    dword [r13 + conn.flags], C_ZOMBIE
+    jnz     .zombie_answered
+    test    r12d, r12d
+    jz      .out
+    mov     rdi, r13
+    call    ha_conn_drive
+    jmp     .out
+.live:
+    and     dword [r13 + conn.flags], ~C_DEFERRED
+    mov     dword [r13 + conn.exchange + exchange.state], X_RESPONDED
+    mov     rdi, r13
+    lea     rsi, [r15 + completion_size]
+    mov     rdx, [r15 + completion.length]
+    call    ha_conn_append
+    test    eax, eax
+    jnz     .append_failed
+    cmp     dword [r15 + completion.close], 0
+    je      .appended
+    or      dword [r13 + conn.flags], C_CLOSE_AFTER
+.appended:
+    mov     rdi, r15
+    call    free wrt ..plt
+    mov     rdi, r13
+    call    ha_conn_finish
+    mov     rdi, r13
+    call    ha_set_interest                 ; reading resumes
+    test    r12d, r12d
+    jz      .out
+    mov     rdi, r13
+    call    ha_conn_drive                   ; the answer, and pipelined requests already here
+    jmp     .out
+.append_failed:
+    ; No memory for the response: the client can never get it, so the connection closes
+    ; rather than leave it waiting (no longer deferred: closed outright, not a zombie).
+    mov     rdi, r15
+    call    free wrt ..plt
+    mov     rdi, r13
+    call    ha_conn_close
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; refresh_clock: the worker's monotonic now, and its Date value when the second changed; (M4 step
@@ -2521,6 +2611,8 @@ begin_stop:
     STOP_LISTENER worker.listen_fd
     STOP_LISTENER worker.listen6_fd
     call    close_idle
+    mov     rdi, rbx                        ; (phase G) idle upstream connections close too (upstream.asm)
+    call    ha_up_stop
     ; (M4 step 6b) QUIC: no connection starts from now on (quic_driver.asm reads worker.stopping),
     ; and every connection with nothing in progress closes (CONNECTION_CLOSE with NO_ERROR, sent in
     ; this turn's output); the others close as their exchanges end (worker_main's .expired) or at
@@ -2605,6 +2697,7 @@ worker_main:
     sub     rsp, 8
     mov     rbx, rdi
     mov     r12, [rbx + worker.server]
+    mov     dword [rbx + worker.up_closed], 0   ; a start again after a stop: upstream calls may start
     call    refresh_clock
     cmp     dword [rbx + worker.uring], 0
     je      .wait
@@ -2645,16 +2738,31 @@ worker_main:
     call    arm_listener
 
 .wait:
-    ; The timeout: the earliest deadline, or none at all; a resting listener's return
-    ; (pause_accept); while stopping, the grace's end too.
+    ; The timeout: the earliest deadline - of the list, or of the upstream timers and ticks
+    ; (upstream.asm: they keep their own heap, their timeouts not being the server's idle one) -
+    ; or none at all; a resting listener's return (pause_accept); while stopping, the grace's
+    ; end too.
+    mov     rdi, rbx
+    call    ha_up_deadline                  ; rax = monotonic ms, or -1 (keeps rbx, rbp, r12-r15)
     mov     rdx, -1
+    cmp     rax, -1
+    je      .list
+    mov     rdx, rax
+    sub     rdx, [rbx + worker.now_ms]
+    jns     .list
+    xor     edx, edx
+.list:
     mov     rax, [rbx + worker.lru_head]
     test    rax, rax
     jz      .no_deadline
-    mov     rdx, [rax + conn.deadline]
-    sub     rdx, [rbx + worker.now_ms]
-    jns     .no_deadline
-    xor     edx, edx
+    mov     rax, [rax + conn.deadline]
+    sub     rax, [rbx + worker.now_ms]
+    jns     .list_left
+    xor     eax, eax
+.list_left:
+    cmp     rax, rdx
+    jae     .no_deadline                    ; (unsigned: none, -1, is later than any)
+    mov     rdx, rax
 .no_deadline:
     mov     rax, [rbx + worker.accept_resume]
     test    rax, rax
@@ -2756,6 +2864,8 @@ worker_main:
     ; A connection closed earlier in this batch (its memory waits for the reap): skip it.
     test    dword [rdi + conn.flags], C_CLOSED | C_ZOMBIE
     jnz     .event
+    test    dword [rdi + conn.flags], C_UPSTREAM
+    jnz     .upstream                       ; one this worker opened (upstream.asm)
     test    eax, EPOLLERR | EPOLLHUP
     jnz     .error_event
     test    eax, EPOLLOUT
@@ -2806,6 +2916,11 @@ worker_main:
     ; (M4 step 11b) The AF_XDP socket's receive ring has frames: to the QUIC driver (xdp.asm, up to its budget;
     ; epoll's level-triggered interest reports what is left at the next wait).
     call    ha_xdp_receive
+    jmp     .event
+.upstream:
+    ; (Phase G) A connection this worker opened to an upstream (upstream.asm).
+    mov     esi, eax                        ; the events: its state decides (ERR and HUP included)
+    call    ha_up_event
     jmp     .event
 .listener:
     mov     edi, [rbx + worker.listen_fd]
@@ -3110,6 +3225,10 @@ worker_main:
     call    ha_conn_close
     jmp     .expire
 .expired:
+    ; The upstream side's turn (upstream.asm): failures found inside httpasm_exchange_send, the
+    ; timers that are due, and the pools whose tick came.
+    mov     rdi, rbx
+    call    ha_up_expire
     cmp     dword [rbx + worker.stopping], 0
     je      .reap
     call    close_idle
@@ -3157,6 +3276,8 @@ worker_main:
     ; the polls still armed, no completion can name a connection after that, and the reap
     ; frees every closed connection whatever its counts (worker.uring is 0 then).
     call    handle_completions
+    mov     rdi, rbx                        ; upstream connections close and their requests end
+    call    ha_up_free                      ; (-ECANCELED); its pools and timers go
     mov     rdi, rbx
     call    ha_uring_close                  ; nothing under epoll
     mov     rdi, rbx

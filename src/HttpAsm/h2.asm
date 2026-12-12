@@ -2453,6 +2453,8 @@ h2_dispatch:
     je      .deferred
     cmp     eax, X_PUSHING                  ; (M4 step 8) deferred, and another thread is pushing
     je      .deferred                       ; on it as the handler returns (a race: X_PUSHING's own)
+    cmp     eax, X_UPSTREAM                 ; (phase G) sent to an upstream: answered in its done()
+    je      .deferred
     cmp     eax, X_RESPONDED
     je      .answered
     ; No answer: 500, for this stream only. HSF_IN_HANDLER is still set, so a stream this

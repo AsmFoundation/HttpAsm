@@ -2,7 +2,7 @@
 
 The server (Linux): one worker thread per core, each with its own listening socket (SO\_REUSEPORT), io\_uring ring (or epoll, where io\_uring is refused or not wanted), and connections. Handlers run on the worker that read the request.
 
-**In this section:** [`httpasm_server`](#httpasm_server) · [`httpasm_exchange`](#httpasm_exchange) · [`httpasm_handler`](#httpasm_handler) · [`httpasm_server_options`](#httpasm_server_options) · [`httpasm_ring_take`](#httpasm_ring_take) · [`httpasm_server_workers`](#httpasm_server_workers) · [`httpasm_server_create`](#httpasm_server_create) · [`httpasm_server_start`](#httpasm_server_start) · [`httpasm_server_port`](#httpasm_server_port) · [`httpasm_server_io`](#httpasm_server_io) · [`httpasm_server_listening`](#httpasm_server_listening) · [`httpasm_xdp_stats`](#httpasm_xdp_stats) · [`httpasm_server_xdp_stats`](#httpasm_server_xdp_stats) · [`httpasm_server_stop`](#httpasm_server_stop) · [`httpasm_server_destroy`](#httpasm_server_destroy) · [`httpasm_exchange_request`](#httpasm_exchange_request) · [`httpasm_exchange_body`](#httpasm_exchange_body) · [`httpasm_exchange_trailers`](#httpasm_exchange_trailers) · [`httpasm_exchange_defer`](#httpasm_exchange_defer) · [`httpasm_exchange_respond`](#httpasm_exchange_respond) · [`httpasm_exchange_refuse`](#httpasm_exchange_refuse) · [`httpasm_exchange_push`](#httpasm_exchange_push) · [`httpasm_exchange_tls`](#httpasm_exchange_tls)
+**In this section:** [`httpasm_server`](#httpasm_server) · [`httpasm_exchange`](#httpasm_exchange) · [`httpasm_handler`](#httpasm_handler) · [`httpasm_tls_select_fn`](#httpasm_tls_select_fn) · [`httpasm_server_options`](#httpasm_server_options) · [`httpasm_ring_take`](#httpasm_ring_take) · [`httpasm_server_workers`](#httpasm_server_workers) · [`httpasm_server_create`](#httpasm_server_create) · [`httpasm_server_start`](#httpasm_server_start) · [`httpasm_server_port`](#httpasm_server_port) · [`httpasm_server_io`](#httpasm_server_io) · [`httpasm_server_listening`](#httpasm_server_listening) · [`httpasm_xdp_stats`](#httpasm_xdp_stats) · [`httpasm_server_xdp_stats`](#httpasm_server_xdp_stats) · [`httpasm_server_stop`](#httpasm_server_stop) · [`httpasm_server_destroy`](#httpasm_server_destroy) · [`httpasm_exchange_request`](#httpasm_exchange_request) · [`httpasm_exchange_body`](#httpasm_exchange_body) · [`httpasm_exchange_trailers`](#httpasm_exchange_trailers) · [`httpasm_exchange_defer`](#httpasm_exchange_defer) · [`httpasm_exchange_respond`](#httpasm_exchange_respond) · [`httpasm_exchange_refuse`](#httpasm_exchange_refuse) · [`httpasm_exchange_push`](#httpasm_exchange_push) · [`httpasm_exchange_tls`](#httpasm_exchange_tls) · [`httpasm_exchange_peer`](#httpasm_exchange_peer)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -31,14 +31,40 @@ typedef struct httpasm_exchange httpasm_exchange;   /* one request and its respo
 typedef void (*httpasm_handler)(void *context, httpasm_exchange *exchange);
 ```
 
+<a id="httpasm_tls_select_fn"></a>
+
+### `httpasm_tls_select_fn`
+
+```c
+/* (Phase G) Chooses the TLS configuration a new connection's handshake starts under, by its
+ * client's address: address is IPv4 in network byte order and port in host byte order, as
+ * httpasm_exchange_peer reports them later. Return a configuration httpasm_tls13_server_config_init
+ * filled, or NULL for the options' tls. Called once per accepted IPv4 connection, on its worker
+ * (an IPv6 client, whose address this IPv4 form cannot hold, is never asked: the options' tls
+ * serves it), before any octet of it is read, so it must be quick (that worker's other connections wait)
+ * and thread-safe (every worker calls it). The chosen configuration serves the connection as
+ * the options' tls would: its memory sizes the connection's (no fit with the options' tls is
+ * needed), and its own SNI callback may still switch, under that callback's rules. What it is
+ * for: asking only some networks for a client certificate - a configuration with
+ * HTTPASM_TLS_CLIENT_AUTH_REQUEST for the VPN's address, none for the LAN (httpasm_proxy_tls_select
+ * decides it from a proxy's access rules).
+ * Footgun: every configuration returned must outlive the connections that started under it (the
+ * engine reads it live); a program that swaps configurations keeps each replaced one until those
+ * connections closed - simplest, until the server stopped. */
+typedef const httpasm_tls13_server_config *(*httpasm_tls_select_fn)(void *context, uint32_t address,
+                                                                    uint16_t port);
+```
+
 <a id="httpasm_server_options"></a>
 
 ### `httpasm_server_options`
 
 ```c
-/* The server's settings (112 octets). A zero field takes its default. (M4 step 6a: the IPv4-only
- * bind_address became address4 beside address6 and scope_id - which families listen is
- * HTTPASM_SERVER_IPV4's rule, below; 6b: quic and its two limits.) */
+/* The server's settings (136 octets: 120 through M4's xdp_ifindex and its padding, phase G's two
+ * pointers after). A zero field takes its default. (M4 step 6a: the IPv4-only bind_address became
+ * address4 beside address6 and scope_id - which families listen is HTTPASM_SERVER_IPV4's rule,
+ * below; 6b: quic and its two limits; 11b: xdp_ifindex; phase G's tls_select and its context last,
+ * since the merge of 2026-12-12.) */
 typedef struct httpasm_server_options {
     httpasm_handler handler;    /* one of handler and ring_slots, exactly */
     void *context;              /* passed to the handler */
@@ -150,6 +176,12 @@ typedef struct httpasm_server_options {
      * still holds the interface takes it over when that one stops within the second; held past it, the start
      * fails with -EBUSY. */
     uint32_t xdp_ifindex;
+    /* (Phase G) A connection's configuration by its client's address (httpasm_tls_select_fn),
+     * asked as each connection is accepted; NULL: tls serves every connection. Only with tls:
+     * create refuses it on a cleartext server (-EINVAL). After M4's fields since the merge of
+     * 2026-12-12 (the 4 octets of padding after xdp_ifindex keep it 8-aligned). */
+    httpasm_tls_select_fn tls_select;
+    void *tls_select_context;   /* its first argument */
 } httpasm_server_options;
 ```
 
@@ -310,10 +342,11 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
 ```c
 /* A server with these options, not started. NULL on failure, with *error = -EINVAL (not exactly one
  * of handler and ring_slots, ring_slots not a power of two from 16 to 65536, a refusal_status that is
- * neither 0 nor 400-599, a TLS configuration init has not filled, (6a) a flag this library does
- * not know, or (6b) a QUIC configuration options.quic says create refuses - (7c) one offering "h3"
- * with too few unidirectional streams or too little credit for them among it), -ENOMEM, or
- * -EMFILE/-ENFILE (no descriptor left for a worker's eventfd); error may be NULL. */
+ * neither 0 nor 400-599, a TLS configuration init has not filled, (phase G) a tls_select without tls,
+ * (6a) a flag this library does not know, or (6b) a QUIC configuration options.quic says create
+ * refuses - (7c) one offering "h3" with too few unidirectional streams or too little credit for them
+ * among it), -ENOMEM, or -EMFILE/-ENFILE (no descriptor left for a worker's eventfd); error may be
+ * NULL. */
 httpasm_server *httpasm_server_create(const httpasm_server_options *options, int *error);
 ```
 
@@ -472,7 +505,9 @@ int httpasm_exchange_defer(httpasm_exchange *exchange);
 
 ```c
 /* Answers the exchange: status, the caller's fields (the library adds Date, Content-Length or
- * chunked, Connection), and the body (left out for HEAD, 1xx, 204, 304). In the handler, or
+ * chunked, Connection), and the body (left out for HEAD, 1xx, 204, 304 - and then never read, so
+ * body may be NULL; for HEAD, length is still the Content-Length sent: what GET would send, as a
+ * proxy relays an upstream's HEAD answer). In the handler, or
  * after httpasm_exchange_defer from any thread; once. The fields and body are copied before it
  * returns. 0; -(HTTPASM_ERROR_RULE + the rule's HTTPASM_ERROR_*) when the status or a field is
  * refused (nothing sent: answer again); -EINVAL when already answered; -ENOMEM - apart since M3
@@ -572,4 +607,23 @@ httpasm_exchange *httpasm_exchange_push(httpasm_exchange *exchange, const httpas
  * too). Footgun: read only - a handler that sends, receives, updates keys or wipes through it
  * breaks the connection's records under the server. */
 const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange *exchange);
+```
+
+<a id="httpasm_exchange_peer"></a>
+
+### `httpasm_exchange_peer`
+
+```c
+/* (Phase G) The client the exchange's connection came from, as accept saw it: *address its IPv4
+ * address (network byte order), *port its port (host byte order); either pointer may be NULL.
+ * Every request of a connection (each HTTP/2 stream's too) gives the same. Valid for the
+ * exchange's whole life, a deferred one's too. Returns 0, or -EINVAL for a NULL exchange;
+ * -EAFNOSUPPORT for an IPv6 client (the server's IPv6 listener: this IPv4 form cannot hold its
+ * address, so *address is 0 and *port its port - a caller deciding by address must not read the
+ * 0 as 0.0.0.0); -EOPNOTSUPP for an exchange over QUIC (HTTP/3, hq-interop), nothing written -
+ * not served yet.
+ * Footgun: behind a NAT or another proxy this is that hop's address, not the browser's (the VPN's
+ * gateway, for every VPN client): a decision by address trusts the network that address stands
+ * for. */
+int httpasm_exchange_peer(const httpasm_exchange *exchange, uint32_t *address, uint16_t *port);
 ```

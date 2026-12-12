@@ -34,6 +34,10 @@
     href: server.md
   - name: The client
     href: client.md
+  - name: Upstreams
+    href: upstreams.md
+  - name: The proxy
+    href: proxy.md
 - name: QUIC
   items:
   - name: "QUIC: integers and packet protection"
