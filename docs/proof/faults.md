@@ -22,7 +22,8 @@ One run of the scenario is a whole life, through the public API as any caller dr
 - **The upstream client,** with the cleartext server as its origin: an upstream; a server that never
   listens and requests posted to it from the scenario's thread - a 2 MiB answer, whose input moves into a
   mapping of its own and grows there, then a request on the same kept-alive connection, the mapping given
-  back first; and a request the server's own handler sends upstream. A posted request must reach its
+  back first; a request the server's own handler sends upstream; and the proxy - its create, a request whose
+  4 KB cookie needs the handler's heap area, a live update. A posted request must reach its
   callback whatever fails, so the step waits for each with no time limit: a lost one would hold the child
   until its alarm.
 - **The stop and the destroy.**
@@ -56,9 +57,9 @@ One run of the scenario is a whole life, through the public API as any caller dr
 5. **The datapath's own rules,** under the conditions they answer: a route that cannot segment (every
    send asking for GSO refused with `EIO`, as the kernel does), and the like.
 
-The sweep table holds 74 system-call failures over 29 system calls, among them `socket`, `bind`,
+The sweep table holds 75 system-call failures over 31 system calls, among them `socket`, `bind`,
 `listen`, `accept4`, `epoll_ctl`, `epoll_wait`, `epoll_pwait2`, `io_uring_setup`, `recvmmsg`, `sendmmsg`,
-`clone3`, `clock_gettime` and `sched_getaffinity`.
+`mremap`, `clone3`, `clock_gettime` and `sched_getaffinity`.
 
 **Every child must end by itself** - the scenario succeeding, or an API call reporting the failure - never
 by a signal, within 20 seconds, and without spinning past a CPU limit. A child's exit status says how far
@@ -75,7 +76,7 @@ the requests must still be served.
 - **Give every step a row of its own.** The worker threads' allocations are named by step, in tables with
   room for a fixed number of steps; past the last, steps share its row and their sites are named alike.
   The scenario had grown to 29 steps against room for 24 - found on 2026-12-12, when the upstream client's
-  steps listed their sites under "the trust stores' loads". The tables hold 40 now, for the scenario's 34.
+  steps listed their sites under "the trust stores' loads". The tables hold 40 now, for the scenario's 37.
 - **A partial load is a failure.** While only allocations fail, a store loaded from a directory must hold
   every entry its files hold or report the failure: a CRL store that quietly passed over a file would read
   "unknown" where it should read "revoked".

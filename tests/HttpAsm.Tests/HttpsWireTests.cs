@@ -227,7 +227,7 @@ public sealed class HttpsWireTests
     /// and a configuration that takes 0-RTT under it.</summary>
     /// <param name="protocols">The protocols the server offers.</param>
     /// <returns>Both (dispose the configuration, then the world, after the server).</returns>
-    private static (TlsTickets World, HttpsConfig Config) EarlyConfig(IReadOnlyList<string> protocols)
+    internal static (TlsTickets World, HttpsConfig Config) EarlyConfig(IReadOnlyList<string> protocols)
     {
         var world = new TlsTickets();
         world.UseRealTime();
@@ -240,7 +240,7 @@ public sealed class HttpsWireTests
     /// <param name="world">The tickets' world (the client's clock).</param>
     /// <param name="protocols">The protocols offered.</param>
     /// <returns>The first session.</returns>
-    private static byte[] FirstSession(int port, TlsTickets world, IReadOnlyList<string> protocols)
+    internal static byte[] FirstSession(int port, TlsTickets world, IReadOnlyList<string> protocols)
     {
         using var first = new HttpsWire(port, protocols, world);
         Assert.True(first.Handshake());

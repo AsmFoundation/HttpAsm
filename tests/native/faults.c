@@ -204,7 +204,7 @@ static _Atomic long other_allocations;
  * the trust and CRL stores' loads. (M5's merge of phase G, 2026-12-12) The upstream client's five
  * (upstream_steps) took it past 24, the room before - which had silently merged the last steps'
  * sites into one row (the sites listing showed /forward's allocations under "the trust stores'
- * loads"): 40 now - the scenario takes 34 -, room for more. */
+ * loads"): 40 now - the scenario takes 37 -, room for more. */
 #define STEPS 40
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
@@ -1340,8 +1340,9 @@ static int post_wait(httpasm_server *server, httpasm_upstream *upstream, const c
  * that never listens (HTTPASM_SERVER_NO_LISTEN, M5's client engine) and requests posted to it - /huge, whose 2 MiB answer
  * moves its input into a mapping that grows by mremap, then / on the same kept-alive connection, the mapping given back
  * first; then /forward, which the cleartext server's own handler sends upstream (httpasm_exchange_send: the record, the
- * exchange's worker's pool, its timer heap, the dial). Every allocation and system call on the way fails in turn under
- * the sweeps. Each step is entered whether it runs or not, so the steps after keep their numbers; only run (run != 0)
+ * exchange's worker's pool, its timer heap, the dial); then G2's proxy, its default route the same upstream, run by a
+ * server of its own - its create, a request needing the handler's heap area, a live update. Every allocation and
+ * system call on the way fails in turn under the sweeps. Each step is entered whether it runs or not, so the steps after keep their numbers; only run (run != 0)
  * while the server answered every step before (as the fetches: under a failure that keeps it from answering, each wait
  * would run its whole window). Returns 0, or 16 when an API refused or a request failed. */
 static int upstream_steps(uint16_t port, int run)
@@ -1391,7 +1392,60 @@ static int upstream_steps(uint16_t port, int run)
         if (n < (ssize_t)sizeof big_body)
             result = 16;                            /* no answer, or a 502 instead of /big's 256 KiB */
     }
-    step_enter("the upstream client: its server's stop and destroy, the upstream released");
+    /* (G2's proxy, made instrumentable by the merge) A proxy whose default route is the same upstream, run by a server
+     * of its own: create (the table's block, the proxy's aligned block), a request whose 4,100-octet cookie needs the
+     * handler's heap area for the upstream request's records and strings, and a live update (a second table) - each
+     * allocation failed in turn, the answer relayed or the failure answered (502, 503) whatever fails. */
+    step_enter("the upstream client: a proxy (httpasm_proxy_create) and a server that runs it");
+    httpasm_proxy_route route;
+    memset(&route, 0, sizeof route);
+    route.upstream = upstream;                      /* host NULL: the default route, every host */
+    httpasm_proxy_options po;
+    memset(&po, 0, sizeof po);
+    po.routes = &route;
+    po.route_count = 1;
+    httpasm_proxy *proxy = NULL;
+    httpasm_server *front = NULL;
+    if (upstream != NULL && result == 0) {
+        int error = 0;
+        proxy = httpasm_proxy_create(&po, &error);
+        if (proxy != NULL) {
+            httpasm_server_options fo;
+            memset(&fo, 0, sizeof fo);
+            fo.handler = httpasm_proxy_handler;
+            fo.context = proxy;
+            fo.workers = 1;
+            fo.flags = scenario_flags & HTTPASM_SERVER_URING;
+            fo.address4 = htonl(INADDR_LOOPBACK);
+            front = httpasm_server_create(&fo, &error);
+            if (front != NULL && httpasm_server_start(front) != 0) {
+                httpasm_server_destroy(front);
+                front = NULL;
+            }
+        }
+        if (front == NULL)
+            result = 16;
+    }
+    step_enter("the upstream client: /big through the proxy (a 4,100-octet cookie: the handler's heap area)");
+    if (front != NULL && result == 0) {
+        static char proxied[4300];
+        if (proxied[0] == 0) {
+            int n = snprintf(proxied, sizeof proxied, "GET /big HTTP/1.1\r\nHost: a\r\nConnection: close\r\nCookie: c=");
+            memset(proxied + n, 'c', 4096);
+            memcpy(proxied + n + 4096, "\r\n\r\n", 5);
+        }
+        if (exchange_raw(httpasm_server_port(front), proxied, strlen(proxied)) < (ssize_t)sizeof big_body)
+            result = 16;                            /* no answer, or the proxy's own instead of /big's 256 KiB */
+    }
+    step_enter("the upstream client: the proxy's live update (httpasm_proxy_update: a new table)");
+    if (proxy != NULL && result == 0 && httpasm_proxy_update(proxy, &po) != 0)
+        result = 16;
+    step_enter("the upstream client: the servers' stop and destroy, the proxy and the upstream released");
+    if (front != NULL) {
+        httpasm_server_stop(front);
+        httpasm_server_destroy(front);
+    }
+    httpasm_proxy_destroy(proxy);
     if (client != NULL) {
         httpasm_server_stop(client);
         httpasm_server_destroy(client);
@@ -2933,6 +2987,10 @@ static const struct sweep_entry sweep_entries[] = {
     { SYS_io_uring_setup, ENOMEM, 1, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM", 0, 0, 0, 0 },
     { SYS_io_uring_setup, ENOMEM, 2, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM (two workers: one on epoll)", 0, 0, 0, 0 },
     { SYS_mmap, ENOMEM, 1, HTTPASM_SERVER_URING, "mmap ENOMEM (io_uring)", 0, 0, 0, 0 },
+    /* (M5's merge of phase G, 2026-12-12) the upstream client's mapped input growing (upstream.asm's input_grow: /huge's
+     * 2 MiB answer, upstream_steps) - the one mremap the scenario makes itself; glibc's realloc may make others for its
+     * own mapped blocks, whose failure it answers by moving the block */
+    { SYS_mremap, ENOMEM, 1, 0, "mremap ENOMEM (the upstream client's mapped input)", 0, 0, 0, 0 },
     /* (M4 step 6b) QUIC's datapath: the UDP sockets' batched receives and sends (udp.asm: EINTR retried, EAGAIN the
      * socket drained or full, ENOBUFS a full queue dropped, EIO a route without GSO - its message sent again datagram
      * by datagram and segmentation off for the start -, EMSGSIZE one message dropped), the workers' microsecond waits
