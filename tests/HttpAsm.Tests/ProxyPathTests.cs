@@ -84,6 +84,10 @@ public sealed unsafe class ProxyPathTests
         UpstreamRequest seen = Assert.Single(a.Requests);
         Assert.Equal(["a=1; b=2"], seen.All("Cookie"));
         Assert.Equal(["1"], seen.All("Early-Data"));
+        // An empty cookie line among them joins as nothing between its separators (a value of no octets copied).
+        c.Send("GET /e HTTP/1.1\r\nHost: a.test\r\nCookie: a=1\r\nCookie:\r\nCookie: b=2\r\n\r\n");
+        Assert.Equal(200, c.ReadResponse().Status);
+        Assert.Equal(["a=1; ; b=2"], a.Requests.Single(r => r.Target == "/e").All("Cookie"));
     }
 
     /// <summary>
