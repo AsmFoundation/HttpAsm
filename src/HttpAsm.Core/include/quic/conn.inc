@@ -771,7 +771,24 @@ struc ha_quic_conn
                                     ; in the space whose PTO ran out, one in each other space with
                                     ; ack-eliciting packets in flight - 6.2.4-2 -, one for a client's
                                     ; anti-deadlock PTO - 6.2.2.1)
-    .pad5a:             resb 5
+    .hello_again:       resb 1      ; (the owner's "Repeat the hello", after M4) a client's Initial space: 1
+                                    ; while the probe pair of its PTO owes the ClientHello once more - written
+                                    ; by quic_loss.asm's ha_quic_loss_expire at every PTO (1 for a client's
+                                    ; Initial PTO whose recovery window holds octets), taken by quic_send.asm's
+                                    ; .initial_hello for a probe that would else be a PING: the pair's second
+                                    ; when its first took the whole window (a one-datagram ClientHello, X25519
+                                    ; alone; the hybrid share's two-datagram one goes as its two halves).
+                                    ; Either datagram of the pair then brings the whole hello (RFC 9002
+                                    ; 6.2.4-4#2: previously sent data MAY be sent), at no extra octet (an
+                                    ; Initial datagram pads to 1,200 either way), and no server meets an
+                                    ; Initial of ours without it - msquic acknowledged such a PING under the
+                                    ; client's own Destination ID and changed its Source ID after, which RFC
+                                    ; 9000 7.2-7 makes the client discard. 0 otherwise, and 0 once taken;
+                                    ; nothing clears it elsewhere - only a PTO owes probes, and it is written
+                                    ; whenever one does, the anti-deadlock PTO writing 0 (its probe a PING)
+    .hello_len:         resd 1      ; the octets that probe repeats: the Initial recovery window's length as
+                                    ; the PTO left it, re-armed below the window's end once the first probe
+                                    ; emptied it (a ClientHello: far below 2^32)
     ; ---- (5b) congestion control (quic/quic_cc.asm; RFC 9002 7 and B), pacing (7.7), ECN (RFC 9000
     ; 13.4): one controller and one ECN state for the active path - a move that starts the RTT estimate
     ; again starts them again (RFC 9000 9.4-2#1, 13.4.2).

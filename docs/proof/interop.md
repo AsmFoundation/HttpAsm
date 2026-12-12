@@ -188,9 +188,13 @@ The runner's two measurements passed against every server: the goodput of a down
 - **Port and address rebinding** fail against nginx, haproxy and go-x-net, as quic-go's and ngtcp2's clients do.
   Against mvfst, address rebinding failed on the runner's check of the server: mvfst's first packet on the new path
   carried no PATH_CHALLENGE. It passed on another run.
-- **mvfst's transfer:** mvfst resets the 5 MiB file's stream about 5 seconds in, with nothing of the client's on that
-  stream before it. quic-go's and ngtcp2's clients pass, with stream windows of 512 KiB and 16 MiB against our 4 MiB.
-  The cause is not found.
+- **mvfst's transfer:** mvfst's interop server is proxygen's HQ sample, whose transactions time out after 5 seconds
+  without progress. The case downloads files of 2, 3 and 5 MiB at once, and our client gives each stream a 4 MiB
+  window, raised once half of it is read. So the 5 MiB answer filled its window at once, and its last megabyte waited
+  for our credit. At a third of the 10 Mbit/s link, reading the first 2 MiB took about 5 seconds, and the transaction
+  timed out first: mvfst reset the stream 5.0 seconds after the request, with nothing of ours on that stream before
+  it. quic-go's client raises its 512 KiB windows three times a second, and ngtcp2's 16 MiB window holds the whole
+  file; both pass.
 
 > [!NOTE]
 > The runner found a defect in the client's first run: a download stalled for good against the eleven servers that
@@ -216,10 +220,29 @@ the 0-RTT case against its three. Handshakes that ran out of their 10 seconds, o
 
 - **Under loss,** X25519 alone left 11 of the 500 handshakes timed out, and the hybrid 82. A case passes only when
   all 50 succeed, so the cases passed went from 4 of the 10 to 5.
-- **msquic's eight under X25519 alone** have the hybrid's cause: msquic acknowledged an Initial under the
+- **msquic's eight under X25519 alone** had the hybrid's cause: msquic acknowledged an Initial under the
   connection ID the client first chose, then answered under its own. Each time, the first datagram of the client's
-  to reach msquic was a probe's PING. After a lost one-datagram hello, the client's probe is two datagrams, the
-  hello again and a PING, and the PING arrived alone.
+  to reach msquic was a probe's PING: after a lost one-datagram hello, the client's probe was two datagrams, the
+  hello again and a PING, and the PING arrived alone. Since 2026-12-12 both datagrams carry the hello (see
+  [Decisions](../architecture/decisions.md)).
+
+**The hello in both probes, measured** (2026-12-12): the X25519-alone image built from the library with the change
+and from the one before it, in turn, twice, each time the same two cases against the same five servers. Handshakes
+that ran out of their 10 seconds, loss and corruption together, of 100 a server:
+
+| Server | With the change: run 1 | Run 2 | Before it: run 1 | Run 2 |
+|---|---:|---:|---:|---:|
+| quiche | 2 | 1 | 3 | 1 |
+| lsquic | 0 | 0 | 2 | 2 |
+| kwik | 0 | 0 | 2 | 1 |
+| msquic | 0 | 0 | 6 | 5 |
+| neqo | 0 | 0 | 0 | 0 |
+| **All, of 500** | **2** | **1** | **13** | **9** |
+
+- **msquic's timeouts are gone,** and lsquic's and kwik's with them: with either datagram of a probe bringing the
+  hello, fewer handshakes wait out the doubled timeouts. The cases passed went from 4 of the 10 in both runs to 8
+  and 9.
+- **quiche's few came with both libraries,** so they are not this change's.
 - **0-RTT:** of the 5,000 octets the runner allows in 1-RTT, the client sent 4,874 against haproxy, 3,016 against
   msquic and 5,675 against rama with X25519 alone, and 5,904, 5,688 and 5,699 with the hybrid. So X25519 alone
   passed against haproxy and msquic, and neither image passed against rama.

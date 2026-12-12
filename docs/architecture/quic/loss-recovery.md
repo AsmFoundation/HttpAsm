@@ -12,6 +12,10 @@ RFC 9002's loss recovery, both roles, each packet number space on its own.
   client keeps the doubling until it knows the server validated its address.
 - **From the second PTO in a row,** a probe also carries each stream's head of line, which a receiver whose
   reassembly pool is full still takes (see [Streams](streams.md)).
+- **A client's ClientHello goes in both probes** when it fits one datagram, as an X25519 share alone does:
+  rather than the hello and a PING, the pair carries the hello twice, at no extra octet, since an Initial
+  datagram is padded to 1,200 either way. Either datagram then lets the server answer, where a PING alone tells
+  it nothing. The hybrid share's two-datagram hello goes as its two halves, one in each probe.
 
 ## Sending again
 

@@ -105,6 +105,8 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-10 | **AF_XDP is built in M4 and measured in a VM of its own on worker2** (M4 step 11; the owner's pick of three shown as pages - a VM on worker2, a VM on worker1, deferring it past M4): the 2026-12-05 decision's "measured on the worker's NIC" met three facts - this PC's WSL2 kernel (5.15.153) has no AF_XDP (`CONFIG_XDP_SOCKETS` unset); worker1's four Broadcom BCM5719 ports (`tg3`) take generic XDP only, and the one cabled is its uplink; worker2's Mellanox (`mlx5`: native XDP, zero-copy) is on `nic0`, its only live port - its internet and its link home, with no console. So XDP attaches inside a Debian 13 VM on worker2 (its virtio-net NIC: native XDP), the server and the load in two namespaces over veth as the loopback flagship measures, and worker2's `nic0` is never touched; CI tests it on a veth pair (GitHub's runners: a stock kernel and sudo). |
 | 2026-12-11 | **The QUIC client keeps preferring version 1** (M4 step 12c; the owner's pick of three shown as pages - keep it, a caller setting to prefer version 2, version 2 by default): the client starts in version 1 and offers version 2, listing [1, 2] (RFC 9368 3: descending preference). The interop runner's `v2` case fails against aioquic, picoquic, haproxy and kwik, which follow the client's preference; ngtcp2's interop client, set to prefer version 2 there, passes. Recorded as this choice, nothing changed. |
 | 2026-12-11 | **The interop image keeps the library's hybrid key share, and X25519 alone is measured beside it** (M4 step 12c; the owner's pick of three - keep the hybrid default, X25519 alone in the image, measure X25519 beside it): the runner judges what HttpAsm ships, a two-datagram ClientHello (X25519MLKEM768 and X25519); a one-off image offering X25519 alone runs the handshake loss, corruption and 0-RTT cases that failed, so the hybrid hello's cost under loss is measured, not argued. Measured the same day (section 7, M4 step 12c, "The owner's two choices"): under loss and corruption X25519 alone left 11 of 500 handshakes timed out against the hybrid's 82 (5 cases of 10 passing against 4), and in 0-RTT it passed against haproxy and msquic, the hybrid against none of the three. |
+| 2026-12-12 | **After M4: the open findings, then M5** (the owner's follow-up round, two AskUserHtmlQuestion rounds of options shown as pages: "The two open findings", "And then M5"): mvfst's transfer reset and the instrumented builds' rare wrong STREAM Length are chased first (section 7, "After M4"); M5, the .NET interfaces, follows. The key share stays the hybrid everywhere ("Keep the hybrid everywhere", the measured numbers shown). |
+| 2026-12-12 | **A client's Initial probe pair carries a one-datagram ClientHello twice** (the owner's "Repeat the hello", of two - keep the PING): where a PTO's first Initial probe takes the whole recovery window (X25519 alone), the second carries it again instead of a PING (RFC 9002 6.2.4-4#2's MAY), at no extra octet; the measurement that showed the PING's cost (msquic acknowledging it under the client's own ID, then changing its Source ID) is in section 7, M4 step 12c. A server keeps the PING. Measured after it was built (section 7, "After M4"): with X25519 alone under the runner's loss and corruption, 3 of 1,000 handshakes timed out against 22 before, msquic's none against 11. |
 | 2026-12-10 | **AF_XDP is built whole, opt-in, for zero-copy NICs only** (M4 step 11; the owner's pick of three shown as pages after the prototype's measure - measured and not built, receive only, all for zero-copy NICs): in VM 920 AF_XDP could run in copy mode only (veth and virtio-net refuse `XDP_ZEROCOPY`), where its sends cost 5.5x the kernel UDP's CPU an octet (GSO's trains lost) and its receives 10% less (step 11's record). So the datapath refuses a NIC without zero-copy (a test-only switch lets the tests run it in copy mode), and its speed stays unmeasured - nothing claimed - until a zero-copy NIC on a spare port exists. |
 | 2026-12-07 | **Teardown is tested under glibc's checked allocator** (M4 step 6b): `tests/run-linux.sh`'s `run_heap` runs the tests tagged `Heap=checked` - answers and zombie connections left to a stop, a restart or a destroy - again on both backends with `libc_malloc_debug.so` and `MALLOC_CHECK_=3`, where a double free aborts instead of corrupting the heap quietly. It was found by `drain_queues` freeing an HTTP/2 zombie at the first of its two queued answers, which the plain allocator let pass with the suite green. |
 | 2026-12-07 | **The server listens on IPv6** (M4 step 6a; the architecture's "IPv6 for both listeners"): the options' IPv4-only `bind_address` became `address4` beside `address6` and `scope_id`, a hard break. **Which families listen**: the flags `HTTPASM_SERVER_IPV4` / `_IPV6` when either is set; else each family whose address is set; else both on their unspecified addresses, IPv6 left out only where the kernel has none - so a server told 127.0.0.1 never listens on every IPv6 interface, and one told nothing serves both. An unknown flag fails create. |
@@ -9394,7 +9396,8 @@ picks and the approved architecture review of that day, section 1):
           the fix (-ECONNRESET, not the stall): mvfst reset the 5 MiB file's stream about 5 s in, with error 2^62 - 1,
           its log saying "Failed to unregister write callback during cleanup", while it was still sending it, nothing of
           the client's on that stream before it - and quic-go's and ngtcp2's clients pass it (their streams' windows
-          512 KiB and 16 MiB, ours 4 MiB: not the window). Its cause in mvfst is not found.
+          512 KiB and 16 MiB, ours 4 MiB). (2026-12-12: found - the window after all, through proxygen's 5-second
+          transaction timeout; "mvfst's transfer, explained" below.)
         - *Our client against the runner's 17 servers, the full run with the fix* (11:19-14:39 UTC; a 09:10 run died at
           its ninth server, VM 920's 40 GB disk filled with the cases' captures - 1.3 GB a server - as its ssh session
           ended: runs now start detached, a pruner beside them). Every case each server takes, 22 of them, and the two
@@ -9423,7 +9426,7 @@ picks and the approved architecture review of that day, section 1):
             connection silent 10 s - the two-datagram hello needs both of an attempt's datagrams through, the backoff
             doubles from a second (RFC 9002 6.2.1), and in the first run's capture no datagram of lsquic's reached the
             client in 16 of its failed connections.
-          - *Unexplained:* mvfst's transfer, as above.
+          - *Unexplained then:* mvfst's transfer, as above (explained on 2026-12-12, below).
           Not changed, each put to the owner: a setting for the client to prefer version 2, and the interop image
           offering X25519 alone (a one-datagram ClientHello) - the owner's choices are the next bullet but one.
         - *Our server against the runner's 16 clients again, with the fix* (14:39-17:38 UTC; the half-ring rule is the
@@ -9647,6 +9650,82 @@ found), and the instrumented builds' rare STREAM Length written wrong (never und
 Two candidates wait for the owner, both measured in 12c: a probe pair carrying a one-datagram ClientHello twice, and
 the interop image's key share. By the owner's order the work pauses here; M5 (the .NET interfaces) is next when they
 decide.
+
+**After M4: the owner's follow-ups** (2026-12-12; two rounds of options shown as pages, AskUserHtmlQuestion):
+- *The picks:* next, "The two open findings", "And then M5"; the probe after a lost one-datagram ClientHello, "Repeat the
+  hello"; the key share, "Keep the hybrid everywhere"; the reports, the nghttp3 and OpenSSL-demo drafts, "Dont mention
+  HttpAsm in any shape or form" (msquic's not posted); the website, "Ratio charts, one core", "Measure four cores and
+  suggest them".
+- *mvfst's transfer, explained.* Three runs of our client against mvfst's server in the transfer case (VM 920, the
+  runner's own image) failed alike, each with mvfst's qlog and log kept: the case downloads 2, 3 and 5 MiB at once; mvfst
+  sent the three streams round-robin, about 400 KB/s each; at 5,056 ms from its first event it sent RESET_STREAM on
+  stream 8, the 5 MiB file, error 2^62 - 1 (mvfst's GenericApplicationErrorCode::UNKNOWN), final size 1,959,645 - the
+  highest offset sent -, while nothing of ours had come on that stream since the request (34 ms) but acknowledgments; its
+  log: "Failed to unregister write callback during cleanup", from QuicStreamAsyncTransport::closeNowImpl, which proxygen's
+  session reaches by closeNow or closeWithReset. mvfst's interop server is proxygen's HQ sample, whose HQParams sets
+  `txnTimeout{std::chrono::seconds(5)}`: a transaction without progress for 5 s is aborted. Our client gives each stream
+  4 MiB (client_quic.asm's QC_STREAM_WINDOW) and sends MAX_STREAM_DATA once half is read (quic_flow.asm); so the 5 MiB
+  answer's first 4 MiB went into mvfst's transport at once and its last megabyte waited for our credit, which came only
+  after 2 MiB were read - about 5 s at a third of the link - and the transaction timed out first. Controls, the same
+  server and case: quic-go's client (512 KiB windows, MAX_STREAM_DATA every ~330 ms; its 5 MiB stream lived 8.8 s) and
+  ngtcp2's (a 16 MiB window, the whole file within it; no MAX_STREAM_DATA before 8,157 ms, its 5 MiB stream ~9 s) pass.
+  Only the stream larger than our window was ever reset, in every run since 2026-12-11. Not changed: our credit policy is
+  RFC 9000 4.2's (never waiting for a BLOCKED frame, the sender never blocked at the transport), and a window sized for
+  one sample server's timeout is no reason of its own; recorded.
+- *The instrumented builds' rare wrong STREAM Length: not reproduced.* 94c718a1's Coverage library under its Release
+  tests (RollsBackAFrameThePacketCannotHold with the seeds 201-3000 the failures came in, a temporary edit of its Seeds
+  not committed), in conditions not tried after the WSL D-state period: 383 runs of the 2,800 seeds with 8 processes at
+  once on a quiet machine (1,072,400 seed runs) and 264 beside 16 busy loops and 12 GB of memory touched in a loop
+  (739,200): all 1,811,600 passed, where the rate of 2026-12-11 (about one seed run in 700) predicts some 2,600 failures.
+  The writer cannot produce 00 xx: quic_flow.asm sets the length's 0x4000 right before its 2-octet store, and the
+  instrumentation's markers are RIP-relative byte stores into their own region, touching no register or flag (read in the
+  instrumented source). Every failure came while WSL held a process in uninterruptible sleep (~03:50-06:00 UTC); closed as
+  that environment's, the test kept as its detector at its 24 seeds.
+- *Repeat the hello, built* (quic_loss.asm, quic_send.asm, conn.inc's .hello_again/.hello_len in .probes' padding - the
+  connection's size unchanged): ha_quic_loss_expire writes the repeat at every PTO, after every space's probes are owed
+  and reclaimed - 1 for a client's Initial PTO whose recovery window holds octets, else 0, the anti-deadlock PTO 0 (its
+  probe a padded PING, 6.2.2.1-3) - branch-free (seta/setz and two ANDs: no edge to cover), with the window's length;
+  quic_send.asm's .initial_hello, out of line on the Initial branch alone (every other level's path as it was), arms the
+  window again below its end for an Initial packet that carries nothing ack-eliciting while a probe is owed, and the
+  CRYPTO frame goes as any window's. The rule follows the window, not the records: at a second PTO the one-datagram
+  hello's two copies are two records of one range, which a count of records would take for enough to fill the pair.
+  `QuicRecoveryTests.RepeatsAOneDatagramClientHelloInBothProbes` (X25519 alone: both probes carry the hello whole, at
+  backoffs 1 and 2, and the last pair's second datagram alone completes the handshake; the hybrid share: its two halves,
+  one a probe, as before), `KeepsThePingInAServersSecondInitialProbe` (a server's X25519 flight: the second Initial probe
+  still a PING), and `BreaksTheDeadlockWithAPaddedInitial` extended (the anti-deadlock probe lost, the next PTO's two
+  probes PINGs, no CRYPTO frame). Mutation testing, 13 mutants of the change (`mut-hello`): 11 caught - the empty window
+  counted, servers repeating, the length unstored, the anti-deadlock clear or the repeat's store left out, the eliciting
+  test, the clear on taking, the window armed empty or one octet short, the branch to .initial_hello, the test inverted -
+  and 2 equivalent, each said beside its code (the PTO's space untested: a client's Initial space is gone before another
+  space's PTO; the count ANDed without setnz: only the pair's second probe, its count 1, reaches the repeat).
+  *Measured* on VM 920 (17:06-17:48 UTC, the runner's own setup): the X25519-alone image (QNS_GROUPS=0x001d) built from
+  this library and from 94c718a1's, in turn, twice - new, old, new, old, so drift hits both alike -, each run the
+  handshake loss and corruption cases against quiche, lsquic, kwik, msquic and neqo, 50 handshakes a case, 500 a run.
+  Handshakes not done within the client's 10 s: 2 and 1 of 500 with the change against 13 and 9 without - msquic 0 and
+  0 against 6 and 5, lsquic 0 and 0 against 2 and 2, kwik 0 and 0 against 2 and 1, quiche 2 and 1 against 3 and 1,
+  neqo none -, so 3 of 1,000 against 22; cases passed 8 and 9 of 10 against 4 and 4. Beyond msquic's trap, the pair
+  brings the hello to any server with either datagram - by the cases' 30% a datagram, through 91% of the time against
+  70% (arithmetic, not measured) -, so fewer handshakes run into the doubled timeouts. quiche's few come with both
+  libraries: not this change's, not looked into further. The default image (the hybrid share) rebuilt from the new
+  library afterwards.
+- *The reports:* openssl/openssl#34387 (as Nucs; reproduced with curl 8.23.0's HTTP/3 alone on master's demo source -
+  HEAD answered with 1,000 octets of content, curl's (56) ERR_CLOSING; a second request on one connection aborting the
+  server in set_id_status's assert(0); the one-connection-at-a-time item dropped, the demo saying so of itself). nghttp3's
+  not posted: fixed upstream by a0d859c9e4a6 (2026-11-13, "Fix QPACK encoder field section prefix" - max_ents from
+  decoder_max_dtable_capacity, where 1.19.0 took ctx.hard_max_dtable_capacity), after 1.19.0 and not yet released.
+- *The website:* the two one-core ratio charts on the Benchmarks page (AsmFoundation ad2250a). For four cores, `h3.sh`
+  learned SERVER_WORKERS - each server's workers on SERVER_CPU's list; nginx's master and worker processes summed through
+  /proc's children; quiche's, ngtcp2's and OpenSSL's one-thread examples refused, leaving nginx, h2o and msquic - and
+  raises its open-files limit to the hard one (msquic's quicinteropserver opens the file asked for on every request, its
+  InteropServer.cpp, and under 4,096 streams at once ran out of 1,024: 1,671,519 answers carried 89,337,264 octets where
+  128 each were due). The first four-core run (19:12 and 19:21 local; four workers on CPUs 2, 4, 6, 8, 20 load threads
+  on 10-31, 5 rounds of 8 s) is thrown away: Windows was 55-100% busy outside WSL all through it - another session's
+  eight Python workers since 17:42, an Android emulator on 5-6 logical processors since 17:55, a game - which nothing
+  inside WSL shows, and every server cost more a unit than on one core (HttpAsm's 128-octet request 2.16 µs against
+  0.86, nginx's 6.51 against 3.57, msquic's 37.39 against 4.84). Its ratios are not published. It runs again once the PC
+  is quiet - under 2 busy logical processors outside WSL and 0.5 inside, three minutes running - after a one-core
+  control (nginx's pair, 3 rounds: HttpAsm's cost should be the one-core run's again), the host's load sampled every 2 s
+  throughout; then the charts go to the owner.
 
 **After M3, in order:**
 - **M4:** QUIC + HTTP/3 + QPACK (RFC 9000, 9001, 9002, 9114, 9204), and server push, built

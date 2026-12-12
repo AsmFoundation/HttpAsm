@@ -111,6 +111,145 @@ public sealed unsafe partial class QuicRecoveryTests
     }
 
     /// <summary>
+    /// (The owner's "Repeat the hello", after M4) A client's first flight lost, the probe pair of its Initial PTO (RFC 9002
+    /// 6.2.4-1#2: two probes in the space whose PTO ran out) carries its ClientHello as it went: a one-datagram hello - X25519
+    /// alone - goes whole in both probes, each a CRYPTO frame from offset 0 (6.2.4-4#2: previously sent data MAY be sent),
+    /// so either datagram alone lets a server answer; the hybrid share's two-datagram hello goes as its two halves, one a
+    /// probe, as before. Neither pair holds a packet of a PING alone (6.2.4-1#3: each probe ack-eliciting all the same), and
+    /// the next PTO (backoff 2: both earlier copies of the one-datagram hello unacknowledged, one range between them) repeats
+    /// it the same way. Then the last pair's second datagram alone reaches the server - where a PING alone once met msquic,
+    /// which acknowledged it under the client's own Destination ID and changed its Source ID after (RFC 9000 7.2-7 makes the
+    /// client discard that) - and the handshake completes from it; the hybrid hello needs both of its pair's.
+    /// </summary>
+    /// <param name="x25519">The client offers X25519 alone (a one-datagram ClientHello), else the library's hybrid share.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [Requirement("RFC9002-6.2.4-4#2", "RFC9002-6.2.4-1#2", "RFC9002-6.2.4-1#3")]
+    public void RepeatsAOneDatagramClientHelloInBothProbes(bool x25519)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true);
+        using QuicSide client = x25519
+            ? new QuicSide(world, false, clientTls: c =>
+            {
+                c->Groups[0] = TlsEngine.X25519;
+                c->GroupCount = 1;
+                c->ShareCount = 1;
+            })
+            : new QuicSide(world, false);
+        using var link = new QuicLink(client, server);
+        QuicEndpoint c = link.Client;
+        List<byte[]> flight = c.Send(link.Now);                     // lost
+        Assert.Equal(x25519 ? 1 : 2, flight.Count);
+
+        // Nothing has crossed the link yet, so the Initial keys' ID - the client's first Destination ID - comes from the
+        // flight itself rather than the link's wire (QuicLink.InitialIds); each datagram is opened on its own.
+        List<byte[]> ids = [QuicModel.ReadHeader(flight[0], 0)!.Dcid];
+        List<QuicWire.Packet> Open(byte[] datagram)
+        {
+            link.Capture();
+            return QuicWire.Read(datagram, true, link, ids, 8, new QuicWire.Track());
+        }
+
+        string Frames(IEnumerable<byte[]> datagrams) => string.Join(" | ", datagrams.Select(d => $"{d.Length}: " + string.Join("; ",
+            Open(d).Select(p => $"type {p.Header.Type} pn {p.Pn} [" + string.Join(",", p.Frames.Where(f => f.Type != 0x00)
+                .Select(f => f.Type == 0x06 ? $"CRYPTO {f.V1}+{f.Data?.Length ?? 0}" : $"{f.Type:x}")) + "]"))));
+
+        int hello = flight.SelectMany(Open).SelectMany(p => p.Frames).Where(f => f.Type == 0x06).Sum(f => f.Data!.Length);
+        Assert.True(hello > 0, Frames(flight));
+        List<byte[]> pair = [];
+        for (uint backoff = 1; backoff <= 2; backoff++)
+        {
+            link.Now = QuicLoss.Timer(c);
+            c.Expire(link.Now);
+            Assert.Equal((backoff, 2), (QuicLoss.PtoCount(c), QuicLoss.Probes(c, QuicLoss.Initial)));
+            Assert.Equal(1, QuicLoss.HelloAgain(c));                // owed, taken only where a probe would carry nothing
+            pair = c.Send(link.Now);
+            string layout = Frames(pair);
+            Assert.True(pair.Count == 2 && pair.All(d => d.Length >= QuicApi.MinDatagram), layout);
+            List<List<QuicWire.Packet>> each = [.. pair.Select(Open)];
+            Assert.All(each, packets => Assert.DoesNotContain(packets, p => p.Frames.Any(f => f.Type == 0x01)));
+            List<(ulong Offset, int Length)>[] crypto = [.. each.Select(packets => packets.SelectMany(p => p.Frames)
+                .Where(f => f.Type == 0x06).Select(f => (f.V1, f.Data!.Length)).ToList())];
+            if (x25519)
+            {
+                Assert.All(crypto, frames => Assert.Equal([(0UL, hello)], frames));
+            }
+            else
+            {
+                Assert.True(crypto.All(frames => frames.Count == 1) && crypto[0][0].Offset == 0
+                    && crypto[1][0].Offset == (ulong)crypto[0][0].Length && crypto[0][0].Length + crypto[1][0].Length == hello, layout);
+            }
+
+            Assert.Equal(0, QuicLoss.Probes(c, QuicLoss.Initial));
+            QuicLoss.AssertCounts(c);
+        }
+
+        // The one-datagram hello's taken repeat is spent; the hybrid pair never reached it (its window is not empty at the
+        // second probe), and nothing reads it without a probe owed.
+        Assert.Equal(x25519 ? 0 : 1, QuicLoss.HelloAgain(c));
+        if (!x25519)
+        {
+            link.Cross(true, pair[0]);
+        }
+
+        link.Cross(true, pair[1]);
+        link.Run();
+        Assert.True(c.State == QuicApi.StateConnected && link.Server!.State == QuicApi.StateConnected, link.Describe());
+        QuicLoss.AssertCounts(c);
+    }
+
+    /// <summary>
+    /// (The owner's "Repeat the hello", after M4) The repeat is a client's alone: a server's first flight lost under the
+    /// X25519 share - its ServerHello one Initial packet's CRYPTO - its PTO owes two Initial probes and one Handshake probe
+    /// (RFC 9002 6.2.4-2), and the second Initial probe, with nothing left in the window after the first took it, still
+    /// goes as a PING (6.2.4-5): the server's amplification limit would pay for a second copy of its flight. No repeat is
+    /// owed on the server's side at all; the probes, delivered, complete the handshake.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9002-6.2.4-5")]
+    public void KeepsThePingInAServersSecondInitialProbe()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true);
+        using var client = new QuicSide(world, false, clientTls: c =>
+        {
+            c->Groups[0] = TlsEngine.X25519;
+            c->GroupCount = 1;
+            c->ShareCount = 1;
+        });
+        using var link = new QuicLink(client, server);
+        foreach (byte[] d in link.Client.Send(link.Now))
+        {
+            link.Cross(true, d);
+        }
+
+        QuicEndpoint s = link.Server!;
+        Assert.NotEmpty(s.Send(link.Now));                            // the flight, lost
+        link.Now = QuicLoss.Timer(s);
+        s.Expire(link.Now);
+        Assert.Equal((2, 1), (QuicLoss.Probes(s, QuicLoss.Initial), QuicLoss.Probes(s, QuicLoss.Handshake)));
+        Assert.Equal(0, QuicLoss.HelloAgain(s));
+        List<byte[]> probes = s.Send(link.Now);
+        string layout = Layout(link, false, probes);
+        List<QuicWire.Packet> initials = [.. Read(link, false, probes).Where(p => p.Header.Type == 0)];
+        Assert.True(initials.Count == 2, layout);
+        Assert.True(initials[0].Frames.Any(f => f.Type == 0x06 && f.V1 == 0), layout);
+        Assert.True(initials[1].Frames.Any(f => f.Type == 0x01) && !initials[1].Frames.Any(f => f.Type == 0x06), layout);
+        Assert.Equal(0, QuicLoss.Probes(s, QuicLoss.Initial));
+        foreach (byte[] d in probes)
+        {
+            link.Cross(false, d);
+        }
+
+        link.Run();
+        Assert.True(link.Client.State == QuicApi.StateConnected && s.State == QuicApi.StateConnected, link.Describe());
+    }
+
+    /// <summary>
     /// The client's anti-deadlock PTO with Handshake keys (RFC 9002 6.2.2.1): the client's first flight is lost once, so its
     /// PTO runs out (backoff 1) and its probe brings the ClientHello again; the server's flight - a long chain - passes three
     /// times what came, so it sends exactly that much and stops, and arms no PTO while it can send nothing (6.2.2.1-1). Only
@@ -239,6 +378,16 @@ public sealed unsafe partial class QuicRecoveryTests
         QuicWire.Packet initial = Assert.Single(QuicWire.Read(datagram, true, null, [odcid], 8, track));
         Assert.Equal(0, initial.Header.Type);
         Assert.Contains(initial.Frames, f => f.Type == 0x01);
+
+        // (The owner's "Repeat the hello", after M4) That probe lost too, the next timeout runs out with it in flight - an
+        // Initial PTO whose only record is a PING's, no CRYPTO octet to reclaim: the window stays empty, so no repeat of the
+        // hello is owed, and both probes go as PINGs - no CRYPTO frame, empty or not.
+        ulong again = QuicLoss.Timer(c);
+        c.Expire(again);
+        Assert.Equal((3u, 2, 0), (QuicLoss.PtoCount(c), QuicLoss.Probes(c, QuicLoss.Initial), QuicLoss.HelloAgain(c)));
+        List<QuicWire.Packet> pings = [.. c.Send(again).SelectMany(d => QuicWire.Read(d, true, null, [odcid], 8, track))];
+        Assert.Equal(2, pings.Count);
+        Assert.All(pings, p => Assert.True(p.Frames.Any(f => f.Type == 0x01) && !p.Frames.Any(f => f.Type == 0x06)));
     }
 
     /// <summary>

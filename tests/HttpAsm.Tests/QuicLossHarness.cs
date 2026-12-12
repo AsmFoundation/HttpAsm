@@ -49,6 +49,14 @@ internal static unsafe class QuicLoss
     /// <summary>.probes[3]: per space, probe packets a PTO owes.</summary>
     private const int ProbesAt = 8480;
 
+    /// <summary>(The owner's "Repeat the hello", after M4) .hello_again, in what was .probes' padding: 1 while a client's
+    /// Initial probe pair owes its ClientHello once more (quic_loss.asm writes it at every PTO, quic_send.asm's
+    /// .initial_hello takes it).</summary>
+    private const int HelloAgainAt = 8483;
+
+    /// <summary>.hello_len: the octets that repeat carries - the Initial recovery window's length as the PTO left it.</summary>
+    private const int HelloLengthAt = 8484;
+
     /// <summary>.latest_rtt (4a-2), right before .smoothed_rtt.</summary>
     private const int LatestRttAt = 4760;
 
@@ -349,6 +357,18 @@ internal static unsafe class QuicLoss
     /// <param name="space">The space.</param>
     /// <returns>The count.</returns>
     public static int Probes(QuicEndpoint e, int space) => e.Connection[ProbesAt + space];
+
+    /// <summary>(The owner's "Repeat the hello", after M4) Whether a client's Initial probe pair still owes its ClientHello once
+    /// more: what the next probe that would carry nothing carries instead of a PING.</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>1 when owed, else 0.</returns>
+    public static int HelloAgain(QuicEndpoint e) => e.Connection[HelloAgainAt];
+
+    /// <summary>The octets the owed repeat carries: the Initial recovery window's length as the last PTO left it (meaningful
+    /// while <see cref="HelloAgain"/> is 1).</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>The length.</returns>
+    public static uint HelloLength(QuicEndpoint e) => *(uint*)(e.Connection + HelloLengthAt);
 
     /// <summary>Whether a space's keys were discarded (SF_DISCARDED: nothing is sent or taken in it any more). A client
     /// keeps its Initial keys until it sends its first Handshake packet (RFC 9001 4.9.1) - past its handshake's completion,

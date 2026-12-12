@@ -27,7 +27,10 @@
 ;     backoff doubles, and probes are owed - two in the space whose PTO ran out, one in each other
 ;     space with ack-eliciting packets in flight - each carrying what the space's oldest unreleased
 ;     packets carried, queued again without declaring them lost (6.2-3); quic_send.asm turns a probe
-;     owed with nothing to carry into a PING.
+;     owed with nothing to carry into a PING - but for a client's Initial space (the owner's "Repeat the
+;     hello", after M4): when its PTO's first probe takes the whole recovery window - a one-datagram
+;     ClientHello - the second repeats it (conn.inc's .hello_again), so either datagram brings the whole
+;     hello (6.2.4-4#2) and no server meets an Initial of ours without it.
 ;
 ; Retransmission is by frame (RFC 9000 13.3), never by packet: a lost or reclaimed record's CRYPTO
 ; octets join its space's recovery window (conn.inc's .crypto_rec_next/_end, sent before new CRYPTO
@@ -732,7 +735,11 @@ ha_quic_loss_timer:
 ; 6.2-3) - and (M4 step 9d) from the second PTO in a row, in the Application space, each stream's head of
 ; line too, its first octets not acknowledged (quic_flow.asm's ha_quic_flow_heads: what a receiver with a
 ; full reassembly pool still takes) -; a probe left with nothing to carry is a PING (quic_send.asm:
-; 6.2.4-5). Then the backoff
+; 6.2.4-5) - but (the owner's "Repeat the hello", after M4) a client's Initial space whose own PTO ran
+; out owes its ClientHello once more where the first probe empties the recovery window (a one-datagram
+; hello) and the second would carry nothing: .hello_again and .hello_len, the window's length as the
+; reclaims left it, for quic_send.asm's .initial_hello (6.2.4-4#2); the anti-deadlock probe keeps its
+; PING. Then the backoff
 ; doubles (6.2.1-9) and the timer is armed again. Probes are owed as counts (.probes): quic_send.asm
 ; sends them before anything else of their space and counts each ack-eliciting packet off.
 ;   In: rbx the connection. Clobbers the caller-saved registers.
@@ -760,6 +767,9 @@ ha_quic_loss_expire:
     mov     esi, QS_INITIAL
 .deadlock:
     mov     byte [rbx + ha_quic_conn.probes + rsi], 1
+    ; (The owner's "Repeat the hello") The anti-deadlock probe stays a PING - padded, in an Initial
+    ; (6.2.2.1-3#2, #3) - whatever an earlier timeout left: the hello was acknowledged, nothing is in flight.
+    mov     byte [rbx + ha_quic_conn.hello_again], 0
     jmp     .backoff
 .probes:
     call    ha_quic_pto_time
@@ -795,6 +805,32 @@ ha_quic_loss_expire:
     inc     r13d
     cmp     r13d, QS_COUNT
     jb      .space
+    ; (The owner's "Repeat the hello", after M4) Once every space's probes are owed and their content
+    ; reclaimed: a client whose Initial space's own PTO ran out (two probes there) owes its ClientHello once
+    ; more when the first probe empties the Initial recovery window and the second would carry nothing - a
+    ; one-datagram hello (X25519 alone), whose records hold one range however many copies went before. So
+    ; .hello_again is 1 for a client, the Initial PTO and a window that holds octets (seta: an empty one - the
+    ; records a PING's - owes nothing, and no CRYPTO frame of no octets may follow); .hello_len is the window's
+    ; length, which quic_send.asm's .initial_hello arms again below the window's end. A window too long for the
+    ; first probe - the hybrid share's two-datagram hello - is taken by the pair as its two halves and never
+    ; reaches that repeat. Written at every PTO, without a branch (every case one path: none to cover, all of
+    ; it judged by its tests' mutants); a server keeps 6.2.4-5's PING, its amplification limit paying for any
+    ; second copy of its flight, and another space's PTO leaves the Initial probes as they were. (Mutation
+    ; testing's L2 - the PTO's space not tested - is equivalent, the test stated for the rule: a client's PTO
+    ; runs out in another space only once its Initial space is gone - its Handshake packets go only after it
+    ; discarded its Initial keys (RFC 9001 4.9.1), and the Application space has no PTO before confirmation
+    ; (RFC 9002 6.2.1-7) - and ha_quic_loss_forget left that window empty.)
+    mov     rcx, [rbx + ha_quic_conn.crypto_rec_end + QS_INITIAL * 8]
+    sub     rcx, [rbx + ha_quic_conn.crypto_rec_next + QS_INITIAL * 8]
+    seta    al                              ; the Initial window holds octets
+    mov     [rbx + ha_quic_conn.hello_len], ecx
+    test    r12d, r12d
+    setz    dl                              ; the Initial space's own PTO (QS_INITIAL 0)
+    and     al, dl
+    test    dword [rbx + ha_quic_conn.flags], QF_SERVER
+    setz    dl                              ; a client's
+    and     al, dl
+    mov     [rbx + ha_quic_conn.hello_again], al
 .backoff:
     inc     dword [rbx + ha_quic_conn.pto_count]
     ; (5e) The second timeout in a row on a path above BASE_PLPMTU: a black hole - the PLPMTU falls to
@@ -956,6 +992,8 @@ ha_quic_loss_forget:
     mov     [rbx + ha_quic_conn.crypto_rec_next + r13 * 8], rax
     mov     [rbx + ha_quic_conn.crypto_rec_end + r13 * 8], rax
     mov     [rbx + ha_quic_conn.probes + r13], al
+    ; (.hello_again, the owner's "Repeat the hello", needs no clearing here: only a PTO owes probes, and
+    ; ha_quic_loss_expire writes it on both of its paths whenever it does; nothing reads it without one owed.)
     mov     [rbx + ha_quic_conn.pto_count], eax
     pop     r15
     pop     r13

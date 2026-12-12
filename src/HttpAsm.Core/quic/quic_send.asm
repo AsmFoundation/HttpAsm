@@ -57,7 +57,10 @@
 ; (RFC 9002 6.2.4) has something due, and a packet of it that carries nothing ack-eliciting otherwise
 ; gets a PING (6.2.4-5), every probe being ack-eliciting (6.2.4-1#3); each ack-eliciting packet a space
 ; sends counts one of its probes off. Probes are owed by a count, not built here: what they carry is
-; what the space has due, the reclaimed content first.
+; what the space has due, the reclaimed content first - and (the owner's "Repeat the hello", after M4) a
+; client's Initial probe that would carry nothing, the pair's first having taken the whole recovery
+; window (a one-datagram ClientHello), carries that hello once more instead of a PING (.initial_hello;
+; 6.2.4-4#2).
 ;
 ; (5b) Congestion control (quic/quic_cc.asm): before each datagram of the active path the window and the
 ; pacer are asked (ha_quic_cc_gate: RFC 9002 7-7, 7.7) - a close, and a space owing PTO probes, pass
@@ -1327,7 +1330,7 @@ ha_quic_packet_out:
     cmp     ebp, HTTPASM_QUIC_HANDSHAKE
     je      .pto_ping
     cmp     ebp, HTTPASM_QUIC_INITIAL
-    je      .pto_ping
+    je      .initial_hello
     call    ha_quic_flow_out                ; (rdi the cursor, r13 the end: rdi moves on)
     test    eax, eax
     jz      .pto_ping
@@ -1354,6 +1357,32 @@ ha_quic_packet_out:
     inc     rdi
     or      qword [rsp + PO_FLAGS], QR_ACK_ELICITING | QR_IN_FLIGHT
     jmp     .padding
+.initial_hello:
+    ; (The owner's "Repeat the hello", after M4) An Initial packet that carries nothing ack-eliciting yet -
+    ; the recovery window empty, nothing new - while a probe is owed and the PTO left the hello owed once
+    ; more (quic_loss.asm's ha_quic_loss_expire: a client's Initial PTO, its window holding octets): the
+    ; pair's first took the whole window - a one-datagram ClientHello - so this is its second, which would
+    ; else be a PING. The window is armed again with the octets the first probe took - its last .hello_len,
+    ; below its end, which that probe's taking left in place - and the CRYPTO frame goes as any window's
+    ; does (RFC 9002 6.2.4-4#2), so this probe brings the whole hello too. A packet that elicits already
+    ; took the window itself (the pair's first: the repeat waits for the next packet); probes owed and the
+    ; repeat are tested together, one branch (the count only says whether any is owed). Out of line, and
+    ; only Initial packets come here: every other level's path is as it was. (Mutation testing's S2 - the
+    ; count ANDed as it stands, no setnz - is equivalent: only the pair's second probe reaches the repeat, its
+    ; count then 1, the first having taken the window; setnz keeps the test the count's truth whatever it is.)
+    test    qword [rsp + PO_FLAGS], QR_ACK_ELICITING
+    jnz     .pto_ping
+    movzx   eax, byte [rbx + ha_quic_conn.probes + QS_INITIAL]
+    test    eax, eax
+    setnz   al
+    and     al, [rbx + ha_quic_conn.hello_again]
+    jz      .pto_ping
+    mov     byte [rbx + ha_quic_conn.hello_again], 0
+    mov     ecx, [rbx + ha_quic_conn.hello_len]
+    mov     rax, [rbx + ha_quic_conn.crypto_rec_end + QS_INITIAL * 8]
+    sub     rax, rcx                        ; the window's start again: [end - length, end)
+    mov     [rbx + ha_quic_conn.crypto_rec_next + QS_INITIAL * 8], rax
+    jmp     .crypto_room                    ; (rax the offset, rcx the octets, r8 the Initial CRYPTO stream's)
 .probe:
     ; (4c) A DPLPMTUD probe: PING and PADDING to its size alone (14.4: what a larger packet carries is
     ; likelier lost), ack-eliciting so its acknowledgment tells the size holds.

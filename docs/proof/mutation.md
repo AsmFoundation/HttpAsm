@@ -53,6 +53,7 @@ where the code could be wrong and the suite would stay green.
 | A flight before the packets that need it | `quic_send.asm`'s datagram loop and packet writer: which packet takes a datagram's rest, and when | 32 | 19 caught at once, 1 by a test written for it, 4 equivalent, 5 rare; 3 retired with the dead stores they mutated |
 | The client's clock floor | `client_quic.asm`'s clock, never below the end of the last wait that ran out, judged by the fault sweep's lasting `clock_gettime` failure | 4 | All caught, one once that entry gained a wait only time ends |
 | ACK-only packets' records | `quic_ack.asm`'s rule that a packet that elicits nothing takes at most half of the Application space's records | 7 | 6 caught by the test written for the defect, 1 equivalent |
+| The ClientHello in both probes | `quic_loss.asm`'s repeat, written at every probe timeout, and `quic_send.asm`'s, which arms the window again for a probe that would carry nothing | 13 | 11 caught, one by a case written for it; 2 equivalent |
 
 ## What the mutants found
 
