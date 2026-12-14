@@ -20,7 +20,8 @@ namespace HttpAsm.Net.Http.Internal;
 /// (<see cref="TaskCreationOptions.RunContinuationsAsynchronously"/>), never on the worker - a caller's code never
 /// holds a worker. C0 measured what that costs: the cheapest engine with requests in flight, but one request at a
 /// time it pays two thread wake-ups against the others' one, and a large answer's copy lands in fresh memory every
-/// time (C1's first study). Not an unsafe class: its SendAsync awaits, and an unsafe context may hold no await; the
+/// time - C1's buffer study, which made both go (the input kept, the body pooled). Not an unsafe class: its SendAsync
+/// awaits, and an unsafe context may hold no await; the
 /// pointer work is in the members marked unsafe one by one.
 /// </remarks>
 internal sealed class WorkersEngine : IClientEngine
@@ -204,8 +205,10 @@ internal sealed class WorkersEngine : IClientEngine
                 pending.Completion.TrySetException(new HttpRequestException($"HttpAsm's client engine failed the request: {Errors.Describe(error)}."));
                 return;
             }
-            var body = response->BodyLength == 0 ? Array.Empty<byte>() : new ReadOnlySpan<byte>(response->Body, checked((int)response->BodyLength)).ToArray();
-            pending.Completion.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, body));
+            // The body leaves the worker's input now (its pointers die with this call): a large one into a pooled
+            // array the response's content gives back once read (ResponseBuilder.Content).
+            var content = ResponseBuilder.Content(new ReadOnlySpan<byte>(response->Body, checked((int)response->BodyLength)));
+            pending.Completion.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, content));
         }
         catch (Exception e)
         {

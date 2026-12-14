@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -188,12 +189,289 @@ internal sealed class RequestScratch
 }
 
 /// <summary>
+/// A response body in an array rented from <see cref="ArrayPool{T}.Shared"/>, read once, as a network body is: the
+/// array goes back to the pool when the stream read from the content is disposed - what
+/// <see cref="HttpClient.GetByteArrayAsync(Uri)"/>, GetStringAsync and a GetStreamAsync caller's <c>using</c> do - or
+/// when the content itself is disposed (an <see cref="HttpResponseMessage"/>'s disposal), whichever comes first. The
+/// answers' arrays are reused instead of allocated, so a large body lands in pages already touched rather than the
+/// large object heap's fresh ones (C1's buffer study, 2026-12-14: C0 counted 250-562 page faults a 1 MiB answer;
+/// with the pooled body and the upstream's kept input, the workers engine's large answers cost less CPU than
+/// SocketsHttpHandler's).
+/// </summary>
+/// <remarks>
+/// <para>
+/// Why the stream's disposal: .NET 10's HttpClient does not dispose the response in GetByteArrayAsync, GetStringAsync
+/// or GetStreamAsync (checked on 10.0.3, 2026-12-14), so an array given back only at the content's disposal was never
+/// given back on those paths and every answer allocated a new one (the study's first try measured exactly as many
+/// octets allocated as a plain copy: 2,050 KiB a 1 MiB answer, against 1,026 with the stream giving it back).
+/// </para>
+/// <para>
+/// Footgun: the octets live only until the first of those disposals. After it, every read - the stream's, the
+/// content's ReadAsByteArrayAsync, a second stream - throws <see cref="ObjectDisposedException"/> rather than return
+/// another response's octets from the reused array, as SocketsHttpHandler's network body cannot be read twice
+/// either. A caller that disposes nothing only leaves the array to the collector, as a plain array would be.
+/// </para>
+/// </remarks>
+internal sealed class PooledBodyContent : HttpContent
+{
+    /// <summary>The rented array, null once given back (<see cref="Release"/>).</summary>
+    private byte[]? _array;
+
+    /// <summary>The body's octets: the array's first this many (a rented array may be longer).</summary>
+    private readonly int _length;
+
+    /// <summary>A content over a rented array that now belongs to it.</summary>
+    /// <param name="array">The array, from <see cref="ArrayPool{T}.Shared"/> (or empty for no body).</param>
+    /// <param name="length">The body's octets at its start.</param>
+    internal PooledBodyContent(byte[] array, int length)
+    {
+        _array = array;
+        _length = length;
+    }
+
+    /// <summary>The body's octets, or a refusal once given back.</summary>
+    /// <returns>The array's body octets.</returns>
+    /// <exception cref="ObjectDisposedException">The body's stream or the content was disposed, and its array given
+    /// back.</exception>
+    internal ReadOnlyMemory<byte> Body() =>
+        Volatile.Read(ref _array) is { } array
+            ? array.AsMemory(0, _length)
+            : throw new ObjectDisposedException(nameof(PooledBodyContent), "The response's body was read and its stream disposed, or the response disposed: its pooled array was given back.");
+
+    /// <summary>Gives the array back to the pool, once: the first caller - the stream's disposal or the content's -
+    /// takes it, every later one finds it gone.</summary>
+    private void Release()
+    {
+        if (Interlocked.Exchange(ref _array, null) is { Length: > 0 } array)
+            ArrayPool<byte>.Shared.Return(array);
+    }
+
+    /// <summary>Writes the body to a stream.</summary>
+    /// <param name="stream">The target.</param>
+    /// <param name="context">Unused.</param>
+    /// <returns>When written.</returns>
+    /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
+    protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+        stream.WriteAsync(Body()).AsTask();
+
+    /// <summary>Writes the body to a stream.</summary>
+    /// <param name="stream">The target.</param>
+    /// <param name="context">Unused.</param>
+    /// <param name="cancellationToken">Cancels the write.</param>
+    /// <returns>When written.</returns>
+    /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
+    protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken) =>
+        stream.WriteAsync(Body(), cancellationToken).AsTask();
+
+    /// <summary>Writes the body to a stream, synchronously.</summary>
+    /// <param name="stream">The target.</param>
+    /// <param name="context">Unused.</param>
+    /// <param name="cancellationToken">Unused: the write does not wait on the network.</param>
+    /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
+    protected override void SerializeToStream(Stream stream, TransportContext? context, CancellationToken cancellationToken) =>
+        stream.Write(Body().Span);
+
+    /// <summary>The body's length, always known.</summary>
+    /// <param name="length">The octets.</param>
+    /// <returns>True.</returns>
+    protected override bool TryComputeLength(out long length)
+    {
+        length = _length;
+        return true;
+    }
+
+    /// <summary>A read-only stream over the body, valid until the content is disposed.</summary>
+    /// <returns>The stream.</returns>
+    protected override Task<Stream> CreateContentReadStreamAsync() => Task.FromResult<Stream>(new BodyStream(this));
+
+    /// <summary>A read-only stream over the body, valid until the content is disposed.</summary>
+    /// <param name="cancellationToken">Unused.</param>
+    /// <returns>The stream.</returns>
+    protected override Stream CreateContentReadStream(CancellationToken cancellationToken) => new BodyStream(this);
+
+    /// <summary>Gives the array back to the pool unless the body's stream already did.</summary>
+    /// <param name="disposing">True from <see cref="IDisposable.Dispose"/>.</param>
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            Release();
+        base.Dispose(disposing);
+    }
+
+    /// <summary>
+    /// The body as a read-only, seekable stream that asks the content for the array at every read, so a read after
+    /// the array went back throws instead of reading a reused array. CopyTo writes the rest in one call. Disposing it
+    /// gives the array back: the body has been read once.
+    /// </summary>
+    /// <param name="content">The content read.</param>
+    private sealed class BodyStream(PooledBodyContent content) : Stream
+    {
+        /// <summary>Gives the content's array back to the pool: the caller is done with the body (GetByteArrayAsync
+        /// disposes the stream once it copied the body out, and never the response).</summary>
+        /// <param name="disposing">True from <see cref="IDisposable.Dispose"/>.</param>
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                content.Release();
+            base.Dispose(disposing);
+        }
+
+        /// <summary>The next octet's offset in the body.</summary>
+        private long _position;
+
+        /// <summary>Always true: the body is read.</summary>
+        public override bool CanRead => true;
+
+        /// <summary>Always true: the body is in memory, so any position is cheap.</summary>
+        public override bool CanSeek => true;
+
+        /// <summary>Always false: a response's body is not written.</summary>
+        public override bool CanWrite => false;
+
+        /// <summary>The body's octets.</summary>
+        public override long Length => content._length;
+
+        /// <summary>The next octet's offset; past the end, reads return 0.</summary>
+        /// <exception cref="ArgumentOutOfRangeException">Set below 0.</exception>
+        public override long Position
+        {
+            get => _position;
+            set => _position = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value));
+        }
+
+        /// <summary>Copies up to buffer's room from the position on.</summary>
+        /// <param name="buffer">Where the octets go.</param>
+        /// <returns>The octets copied; 0 at the end.</returns>
+        /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
+        public override int Read(Span<byte> buffer)
+        {
+            var body = content.Body().Span;
+            if (_position >= body.Length)
+                return 0;
+            var n = Math.Min(buffer.Length, body.Length - (int)_position);
+            body.Slice((int)_position, n).CopyTo(buffer);
+            _position += n;
+            return n;
+        }
+
+        /// <summary>Copies up to count octets from the position on.</summary>
+        /// <param name="buffer">Where the octets go.</param>
+        /// <param name="offset">Where in it.</param>
+        /// <param name="count">The room there.</param>
+        /// <returns>The octets copied; 0 at the end.</returns>
+        /// <exception cref="ArgumentOutOfRangeException">offset and count lie outside buffer.</exception>
+        /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        /// <summary>Copies up to buffer's room from the position on, at once: nothing waits.</summary>
+        /// <param name="buffer">Where the octets go.</param>
+        /// <param name="cancellationToken">A token already cancelled ends the read before it starts.</param>
+        /// <returns>The octets copied; 0 at the end.</returns>
+        /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
+        /// <exception cref="OperationCanceledException">The token was cancelled (in the returned task).</exception>
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            cancellationToken.IsCancellationRequested ? ValueTask.FromCanceled<int>(cancellationToken) : new(Read(buffer.Span));
+
+        /// <summary>Copies up to count octets from the position on, at once.</summary>
+        /// <param name="buffer">Where the octets go.</param>
+        /// <param name="offset">Where in it.</param>
+        /// <param name="count">The room there.</param>
+        /// <param name="cancellationToken">A token already cancelled ends the read before it starts.</param>
+        /// <returns>The octets copied; 0 at the end.</returns>
+        /// <exception cref="ArgumentOutOfRangeException">offset and count lie outside buffer.</exception>
+        /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
+        /// <exception cref="OperationCanceledException">The token was cancelled (in the returned task).</exception>
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        /// <summary>Writes everything from the position on in one call - the whole body, for GetByteArrayAsync.</summary>
+        /// <param name="destination">The target.</param>
+        /// <param name="bufferSize">Unused: the octets are in memory already.</param>
+        /// <param name="cancellationToken">Cancels the write.</param>
+        /// <returns>When written.</returns>
+        /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
+        public override async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+        {
+            var rest = content.Body()[(int)Math.Min(_position, content._length)..];
+            _position = content._length;
+            await destination.WriteAsync(rest, cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>Writes everything from the position on in one call.</summary>
+        /// <param name="destination">The target.</param>
+        /// <param name="bufferSize">Unused.</param>
+        /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
+        public override void CopyTo(Stream destination, int bufferSize)
+        {
+            var rest = content.Body()[(int)Math.Min(_position, content._length)..];
+            _position = content._length;
+            destination.Write(rest.Span);
+        }
+
+        /// <summary>Moves the position.</summary>
+        /// <param name="offset">The distance from origin.</param>
+        /// <param name="origin">The body's start, the position, or the body's end.</param>
+        /// <returns>The new position.</returns>
+        /// <exception cref="ArgumentOutOfRangeException">The result is below 0, or origin is not a SeekOrigin.</exception>
+        public override long Seek(long offset, SeekOrigin origin) => Position = origin switch
+        {
+            SeekOrigin.Begin => offset,
+            SeekOrigin.Current => _position + offset,
+            SeekOrigin.End => content._length + offset,
+            _ => throw new ArgumentOutOfRangeException(nameof(origin)),
+        };
+
+        /// <summary>Nothing to do: nothing is written.</summary>
+        public override void Flush()
+        {
+        }
+
+        /// <summary>Refused: the body's length is the answer's.</summary>
+        /// <param name="value">Unused.</param>
+        /// <exception cref="NotSupportedException">Always.</exception>
+        public override void SetLength(long value) => throw new NotSupportedException("The body is read-only.");
+
+        /// <summary>Refused: a response's body is not written.</summary>
+        /// <param name="buffer">Unused.</param>
+        /// <param name="offset">Unused.</param>
+        /// <param name="count">Unused.</param>
+        /// <exception cref="NotSupportedException">Always.</exception>
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException("The body is read-only.");
+    }
+}
+
+/// <summary>
 /// Builds an <see cref="HttpResponseMessage"/> from a parsed head and a body copied out of native memory: the status,
 /// the version, each field into the response's or its content's headers (as .NET sorts them), the body as the
 /// content.
 /// </summary>
 internal static class ResponseBuilder
 {
+    /// <summary>
+    /// Bodies this large and larger go into a pooled array (<see cref="PooledBodyContent"/>); smaller ones into a plain
+    /// array of their own (<see cref="ByteArrayContent"/>, read as often as a caller likes). 85,000 octets is the
+    /// collector's large object threshold: a plain array below it is a gen0 allocation, collected cheaply in place,
+    /// while one above it takes fresh large-object pages and drives full collections - what pooling saves. C1's
+    /// buffer study measured pooling every body against this: the same cost for 128-octet answers, within the
+    /// rounds' spread, so the small ones keep the simpler content.
+    /// </summary>
+    internal const int PoolThreshold = 85_000;
+
+    /// <summary>
+    /// The body copied out of native memory as the response's content: into a pooled array when it is at least
+    /// <see cref="PoolThreshold"/> octets, no new large array per answer; into a plain array below it.
+    /// </summary>
+    /// <param name="body">The body's octets, valid for this call.</param>
+    /// <returns>The content, owning its array.</returns>
+    internal static HttpContent Content(ReadOnlySpan<byte> body)
+    {
+        if (body.Length < PoolThreshold)
+            return new ByteArrayContent(body.ToArray());
+        var array = ArrayPool<byte>.Shared.Rent(body.Length);
+        body.CopyTo(array);
+        return new PooledBodyContent(array, body.Length);
+    }
+
     /// <summary>Field names by the library's field id (httpasm_fields.h), decoded once each: a known field's name is
     /// one string for the process, not one per response.</summary>
     private static readonly string?[] s_names = new string?[1024];
@@ -211,16 +489,16 @@ internal static class ResponseBuilder
     /// </summary>
     /// <param name="request">The request answered (set as the response's <see cref="HttpResponseMessage.RequestMessage"/>).</param>
     /// <param name="head">The parsed head; its fields valid for this call.</param>
-    /// <param name="body">The body's octets, owned by the response from now on.</param>
+    /// <param name="content">The body as content, owned by the response from now on (its headers get the content
+    /// fields).</param>
     /// <returns>The response.</returns>
-    internal static unsafe HttpResponseMessage Build(HttpRequestMessage request, HttpAsmResponseHead* head, byte[] body)
+    internal static unsafe HttpResponseMessage Build(HttpRequestMessage request, HttpAsmResponseHead* head, HttpContent content)
     {
         var response = new HttpResponseMessage((HttpStatusCode)head->Status)
         {
             RequestMessage = request,
             Version = head->Version == 10 ? HttpVersion.Version10 : HttpVersion.Version11,
         };
-        var content = new ByteArrayContent(body);
         response.Content = content;
         for (var i = 0; i < head->FieldCount; i++)
         {

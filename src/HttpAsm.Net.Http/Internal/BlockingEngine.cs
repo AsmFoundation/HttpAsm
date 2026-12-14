@@ -101,7 +101,8 @@ internal sealed class BlockingEngine : IClientEngine
             {
                 // The response's pointers are into the client's buffer: copy the body and build the message before
                 // the client goes back to the pool, where another thread may use it at once.
-                var copy = answer.BodyLength == 0 ? Array.Empty<byte>() : new ReadOnlySpan<byte>(answer.Body, checked((int)answer.BodyLength)).ToArray();
+                // A large body into a pooled array its content gives back once read (ResponseBuilder.Content).
+                var copy = ResponseBuilder.Content(new ReadOnlySpan<byte>(answer.Body, checked((int)answer.BodyLength)));
                 var response = ResponseBuilder.Build(request, &answer.Head, copy);
                 if ((answer.Head.Flags & Native.HeadKeepAlive) != 0)
                     pool.Return(client);

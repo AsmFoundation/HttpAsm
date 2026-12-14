@@ -38,6 +38,9 @@
     <!-- The ASP.NET Core server (AspNetCoreServerTests); its internals are visible here, so the tests
          can run every hand-off rival. -->
     <ProjectReference Include="../../src/HttpAsm.AspNetCore.Kestrel/HttpAsm.AspNetCore.Kestrel.csproj" />
+    <!-- The HttpClient handler (HttpClientBodyTests); its internals are visible here too, so the tests
+         reach the response body's content as the engines build it. -->
+    <ProjectReference Include="../../src/HttpAsm.Net.Http/HttpAsm.Net.Http.csproj" />
   </ItemGroup>
 
   <ItemGroup>

@@ -1546,13 +1546,16 @@ input_grow:
     mov     eax, -EMSGSIZE
     cmp     [rbx + conn.rcap], r12
     jae     .out
+    ; (C1's buffer study, rival V2) A Content-Length body's message end is known: the input grows
+    ; once, straight to it - one allocation, one copy of what came so far at most, and every read
+    ; after it as large as the socket allows - instead of doubling there from 16 KiB (a 1 MiB body
+    ; copied about 1 MiB in steps on the way). Without a known end (the head, a chunked body, one
+    ; delimited by the close) it still doubles.
+    mov     r13, [rbx + UPX + upx.body_end]
+    cmp     dword [rbx + conn.state], US_LENGTH
+    je      .capped
     mov     r13, [rbx + conn.rcap]
     shl     r13, 1
-    cmp     dword [rbx + conn.state], US_LENGTH
-    jne     .capped
-    cmp     r13, [rbx + UPX + upx.body_end]
-    jbe     .capped
-    mov     r13, [rbx + UPX + upx.body_end] ; no more than the message needs
 .capped:
     cmp     r13, r12
     cmova   r13, r12
@@ -1613,8 +1616,12 @@ input_grow:
     ret
 
 ; -----------------------------------------------------------------------------
-; input_shrink: a connection going idle gives a mapped input back (an idle connection must not hold
-; megabytes) for a fresh heap block of HA_BUFFER_INITIAL octets; a heap input stays as it is.
+; input_shrink: a connection going idle keeps its input for the next answer while the input is in
+; use - an answer within the last HA_UP_KEEP_MS needed more than a quarter of it (upx.kept_ms, set
+; by up_complete) - and no larger than HA_UP_KEEP_INPUT; otherwise, and always past that cap, the
+; input goes back, a mapping (munmap) or a heap block (free), for a fresh heap block of
+; HA_BUFFER_INITIAL octets (C1's buffer study, rival N3: the owner's "the buffer size automatically
+; increases and over time shrinks"). An input of HA_BUFFER_INITIAL octets or fewer stays.
 ;   In: rdi = conn (its input empty). Out: eax = 0, or -ENOMEM (the input is gone: the caller
 ;   closes the connection, whose free then finds rbuf 0 and nothing mapped). Clobbers the
 ;   caller-saved registers.
@@ -1622,15 +1629,32 @@ input_grow:
 align 16
 input_shrink:
     xor     eax, eax
-    cmp     dword [rdi + UPX + upx.mapped], 0
-    je      .out
+    mov     rcx, [rdi + conn.rcap]
+    cmp     rcx, HA_BUFFER_INITIAL
+    jbe     .out                            ; the smallest already: nothing to give back
+    cmp     rcx, HA_UP_KEEP_INPUT
+    ja      .give_back                      ; past the cap: an idle connection never holds more
+    mov     rdx, [rdi + conn.worker]
+    mov     rdx, [rdx + worker.now_ms]
+    sub     rdx, [rdi + UPX + upx.kept_ms]
+    cmp     rdx, HA_UP_KEEP_MS
+    jb      .out                            ; in use lately: kept, its pages ready for the next answer
+.give_back:
     push    rbx
     mov     rbx, rdi
     mov     rdi, [rbx + conn.rbuf]
+    cmp     dword [rbx + UPX + upx.mapped], 0
+    je      .heap
     mov     rsi, [rbx + conn.rcap]
     mov     eax, SYS_munmap
     syscall
     mov     dword [rbx + UPX + upx.mapped], 0
+    jmp     .fresh
+.heap:
+    ; Its octets are not needed (the input is empty), so free and a new block rather than a
+    ; realloc that might copy them.
+    call    free wrt ..plt
+.fresh:
     mov     qword [rbx + conn.rbuf], 0
     mov     qword [rbx + conn.rcap], 0
     mov     edi, HA_BUFFER_INITIAL
@@ -1947,7 +1971,18 @@ up_complete:
     mov     r15, rax
     test    r14d, r14d
     jz      .close
-    mov     rdi, rbx                        ; a mapped input goes back to a small one first
+    ; (C1 N3) An answer that needed more than a quarter of the input marks it in use, so the
+    ; connection keeps it HA_UP_KEEP_MS for the next answers; input_shrink gives back one that no
+    ; answer has needed that much lately.
+    mov     rax, [rbx + conn.rcap]
+    shr     rax, 2
+    cmp     [rbx + UPX + upx.consumed], rax
+    jbe     .light
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.now_ms]
+    mov     [rbx + UPX + upx.kept_ms], rax
+.light:
+    mov     rdi, rbx                        ; an input not in use lately goes back to a small one
     call    input_shrink
     test    eax, eax
     jnz     .close                          ; no memory for it: the connection is not kept
