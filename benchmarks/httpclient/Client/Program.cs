@@ -10,6 +10,10 @@
 // <url> may list several targets, comma-separated - an absolute URL, then paths on the same origin - which each loop
 // cycles through, request after request (C1's mixed scenario: one large answer among small ones). A target's expected
 // octets are its /bytes/N's N; a target of another shape expects <expected octets>.
+// HTTPCLIENT_BENCH_UPLOAD=N (C1's write side, 2026-12-14): every request is a POST of N octets instead - a
+// ByteArrayContent over one shared array, as a caller posts a buffer it holds - whose answer must be N in decimal
+// (httpasm-serve's POST /sink counts what came); the octets counted are the uploaded ones, so a per-octet cost is the
+// request's side.
 // Kinds:
 //   sockets     HttpClient over .NET's own SocketsHttpHandler, its defaults (the rival).
 //   alone       HttpClient over an in-memory handler answering at once: the client's own cost with no network.
@@ -40,7 +44,10 @@ var concurrency = int.Parse(args[2]);
 var seconds = double.Parse(args[3], System.Globalization.CultureInfo.InvariantCulture);
 var expected = long.Parse(args[4]);
 var warmup = args.Length > 5 ? double.Parse(args[5], System.Globalization.CultureInfo.InvariantCulture) : 2.0;
-var targets = Target.Parse(args[1], expected);
+var upload = long.TryParse(Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_UPLOAD"), out var u) && u > 0 ? u : 0;
+var targets = Target.Parse(args[1], expected, upload);
+// The one array every upload sends (its octets are 'u': the server only counts them).
+var uploadBody = upload > 0 ? Enumerable.Repeat((byte)'u', checked((int)upload)).ToArray() : [];
 
 long requests = 0, octets = 0, failures = 0;
 using var stop = new CancellationTokenSource();
@@ -71,7 +78,8 @@ switch (kind)
 if (client is not null)
 {
     // GetByteArrayAsync: the everyday way to read an answer whole, one copy of the body for every handler (it
-    // reads the content's stream into an array of the announced length).
+    // reads the content's stream into an array of the announced length). An upload is PostAsync with the shared
+    // array, its answer read the same way and compared with the count it must give.
     loop = async (start, token) =>
     {
         for (var next = start; !token.IsCancellationRequested; next++)
@@ -79,11 +87,18 @@ if (client is not null)
             var target = targets[next % targets.Length];
             try
             {
-                var body = await client.GetByteArrayAsync(target.Uri, token);
-                if (body.Length == target.Expected)
+                byte[] body;
+                if (upload > 0)
+                {
+                    using var response = await client.PostAsync(target.Uri, new ByteArrayContent(uploadBody), token);
+                    body = response.StatusCode == HttpStatusCode.OK ? await response.Content.ReadAsByteArrayAsync(token) : [];
+                }
+                else
+                    body = await client.GetByteArrayAsync(target.Uri, token);
+                if (target.Answer is { } answer ? body.AsSpan().SequenceEqual(answer) : body.Length == target.Expected)
                 {
                     Interlocked.Increment(ref requests);
-                    Interlocked.Add(ref octets, body.Length);
+                    Interlocked.Add(ref octets, upload > 0 ? upload : body.Length);
                 }
                 else
                     Interlocked.Increment(ref failures);
@@ -105,7 +120,7 @@ else
     loop = (start, token) => RawLoopAsync(targets, start, token, length =>
     {
         Interlocked.Increment(ref requests);
-        Interlocked.Add(ref octets, length);
+        Interlocked.Add(ref octets, upload > 0 ? upload : length);
     }, () => Interlocked.Increment(ref failures));
 }
 
@@ -185,7 +200,9 @@ static async Task RawLoopAsync(Target[] targets, int start, CancellationToken to
                     throw new IOException("closed");
                 filled += n;
             }
-            if (head.StartsWith("HTTP/1.1 200") && length == expected && filled == total)
+            var answered = targets[next % targets.Length].Answer is not { } text
+                           || buffer.AsSpan(headEnd + 4, (int)length).SequenceEqual(text);
+            if (head.StartsWith("HTTP/1.1 200") && length == expected && filled == total && answered)
                 ok(length);
             else
                 failed();
@@ -262,6 +279,13 @@ internal sealed class AloneHandler(int length) : HttpMessageHandler
     /// <returns>A completed task holding the answer.</returns>
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
+        // An upload is answered as httpasm-serve's /sink answers it: the content's length in decimal (the content is
+        // not read - its length is the client's own share of the cost, its octets the network's).
+        if (request.Content is { } content)
+        {
+            var count = Encoding.ASCII.GetBytes((content.Headers.ContentLength ?? 0).ToString(System.Globalization.CultureInfo.InvariantCulture));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request, Content = new ByteArrayContent(count) });
+        }
         var size = (int)Target.ExpectedOf(request.RequestUri!, length);
         var body = _bodies.GetOrAdd(size, static n => Enumerable.Repeat((byte)'x', n).ToArray());
         return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request, Content = new ByteArrayContent(body) });
@@ -273,22 +297,36 @@ internal sealed class AloneHandler(int length) : HttpMessageHandler
 /// </summary>
 /// <param name="Uri">The absolute URL.</param>
 /// <param name="Expected">The answer's octets: /bytes/N's N, or the run's expected octets for any other path.</param>
-/// <param name="Request">The raw kind's request octets (GET, the path, Host).</param>
-internal sealed record Target(Uri Uri, long Expected, byte[] Request)
+/// <param name="Request">The raw kind's request octets (GET, the path, Host; for an upload a POST with its body).</param>
+/// <param name="Answer">For an upload, the answer's exact octets (the count in decimal); null: only its length is
+/// checked.</param>
+internal sealed record Target(Uri Uri, long Expected, byte[] Request, byte[]? Answer = null)
 {
     /// <summary>The targets of a URL argument: an absolute URL, then optionally more paths on its origin,
     /// comma-separated.</summary>
     /// <param name="list">The argument.</param>
     /// <param name="expected">The run's expected octets, for a path that is not /bytes/N.</param>
+    /// <param name="upload">The octets every request uploads (a POST), or 0 for GETs.</param>
     /// <returns>The targets, in their order.</returns>
     /// <exception cref="UriFormatException">The first is not an absolute URL, or a path does not make one with it.</exception>
-    internal static Target[] Parse(string list, long expected)
+    internal static Target[] Parse(string list, long expected, long upload = 0)
     {
         var parts = list.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var first = new Uri(parts[0]);
         return parts.Select(part =>
         {
             var uri = part == parts[0] ? first : new Uri(first, part);
+            if (upload > 0)
+            {
+                // The server answers the count it received: the answer's octets are known exactly.
+                byte[] answer = Encoding.ASCII.GetBytes(upload.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                byte[] head = Encoding.ASCII.GetBytes(
+                    $"POST {uri.PathAndQuery} HTTP/1.1\r\nHost: {uri.Authority}\r\nContent-Length: {upload}\r\n\r\n");
+                byte[] whole = new byte[head.Length + upload];
+                head.CopyTo(whole, 0);
+                whole.AsSpan(head.Length).Fill((byte)'u');
+                return new Target(uri, answer.Length, whole, answer);
+            }
             var request = Encoding.ASCII.GetBytes($"GET {uri.PathAndQuery} HTTP/1.1\r\nHost: {uri.Authority}\r\n\r\n");
             return new Target(uri, ExpectedOf(uri, expected), request);
         }).ToArray();

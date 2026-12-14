@@ -26,7 +26,8 @@
 # the blocking engine holds a thread-pool thread for each request in flight, which none of the other scenarios
 # asks of it). Not in the default list: mixed, 8 in flight cycling through one GET /bytes/1048576 and seven
 # GET /bytes/128 - a buffer kept for the large answer, or given back and grown again, shows its cost there (C1's
-# buffer study, 2026-12-14).
+# buffer study, 2026-12-14); upload, 4 in flight each POSTing 1 MiB to /sink (httpasm-serve counts the octets and
+# answers the count, checked by the bench) - the request's side, its cost per uploaded octet.
 # The server: httpasm-serve (tests/interop/serve.c) in the clear, built here against the worktree's
 # Release library, its workers on SERVER_CPUS: four CPUs against the client's one, so it is never the
 # limit.
@@ -91,7 +92,8 @@ for _ in $(seq 100); do
   sleep 0.1
 done
 
-# scenario_args NAME: "<path> <in flight> <expected octets>".
+# scenario_args NAME: "<path> <in flight> <expected octets> [<octets each request uploads>]" (the last: 0, a GET, when
+# absent).
 scenario_args() {
   case "$1" in
     small) echo "/bytes/128 32 128" ;;
@@ -101,6 +103,9 @@ scenario_args() {
     # One 1 MiB answer among seven of 128 octets, each loop cycling through the eight from its own place: a buffer
     # that grows for the large answer and is kept, or given back and grown again, shows its cost here.
     mixed) echo "/bytes/1048576,/bytes/128,/bytes/128,/bytes/128,/bytes/128,/bytes/128,/bytes/128,/bytes/128 8 128" ;;
+    # (C1's write side) 1 MiB POSTed to /sink, which answers the count in decimal ("1048576": 7 octets): the request's
+    # side alone, its cost per uploaded octet.
+    upload) echo "/sink 4 7 1048576" ;;
     *) echo "httpclient.sh: no scenario named $1" >&2; exit 2 ;;
   esac
 }
@@ -112,7 +117,7 @@ for round in $(seq "$rounds"); do
   # Every other round runs the kinds in reverse, so a drift over the round hits each kind from both sides.
   [ $(( round % 2 )) -eq 0 ] && order="$(echo "$kinds" | tr ' ' '\n' | tac | tr '\n' ' ')"
   for scenario in $scenarios; do
-    read -r path inflight expected < <(scenario_args "$scenario")
+    read -r path inflight expected upload < <(scenario_args "$scenario")
     for token in $order; do
       # A kind may name a build of its own - LABEL:KIND@DIR runs KIND from DIR/httpclient-bench.dll, a whole bench
       # output with its own HttpAsm.Net.Http and libhttpasm.so beside it, and reports it as LABEL - so rival builds
@@ -127,7 +132,8 @@ for round in $(seq "$rounds"); do
       # would end the script at once - silently, before the message below and with the bench's stderr deleted by the
       # EXIT trap (2026-12-13: the first C0 run stopped so at the blocking kind with no word of why).
       code=0
-      line="$(taskset -c "$client_cpu" "$dotnet" "$dll" "$kind" "http://127.0.0.1:$port$path" "$inflight" "$seconds" "$expected" 2> "$work/err")" || code=$?
+      line="$(HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" taskset -c "$client_cpu" "$dotnet" "$dll" "$kind" "http://127.0.0.1:$port$path" \
+        "$inflight" "$seconds" "$expected" 2> "$work/err")" || code=$?
       read -r _ requests octets failures cpu wall user sys minflt nvcsw nivcsw alloc gen0 gen1 gen2 <<< "$line"
       # A line without the usage and heap fields is a bench older than this script (built before 2026-12-14): its run
       # is no use to the report's usage table, so it stops here rather than print zeros there.
@@ -150,7 +156,7 @@ done
   echo
   for scenario in $scenarios; do
     unit="us/request"; scale=1000000; per=requests
-    [ "$scenario" = large ] && { unit="ns/octet"; scale=1000000000; per=octets; }
+    case "$scenario" in large|upload) unit="ns/octet"; scale=1000000000; per=octets ;; esac
     echo "## $scenario ($unit of the client's CPU)"
     echo
     echo "| round | kind | requests/s | cost | ratio (sockets / kind) |"

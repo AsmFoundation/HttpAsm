@@ -10,6 +10,9 @@
  *                     came in 0-RTT): what a person in a browser checks;
  *   GET /bytes/N      N octets of 'x' (16 MiB at most): throughput;
  *   POST /echo        the body back;
+ *   POST /sink        (M5's C1, 2026-12-14) the body's length in decimal: an upload's octets all counted, a few
+ *                     octets back - what benchmarks/httpclient's upload scenario sends to, so its cost is the
+ *                     request's side alone;
  *   GET /push         (M4 step 8) server push: /pushed.css promised first (HTTP/2 and HTTP/3; nothing
  *                     where the version has no push or the client refuses it) and answered with
  *                     "body{}", then a line saying whether it was;
@@ -423,6 +426,16 @@ static void handler(void *context, httpasm_exchange *exchange)
         size_t length = 0;
         const uint8_t *body = httpasm_exchange_body(exchange, &length);
         httpasm_exchange_respond(exchange, 200, NULL, 0, body, length);
+        return;
+    }
+    if (target_starts(r, "/sink", &n) && r->target_length == n) {
+        /* (M5's C1) the body counted, not returned: its length in decimal, so the client checks every octet
+           arrived while the answer stays a few octets (the upload scenario measures the request's side alone) */
+        size_t length = 0;
+        (void)httpasm_exchange_body(exchange, &length);
+        char digits[24];
+        int count = snprintf(digits, sizeof digits, "%zu", length);
+        httpasm_exchange_respond(exchange, 200, NULL, 0, (const uint8_t *)digits, (size_t)count);
         return;
     }
     if (target_starts(r, "/push", &n) && r->target_length == n) {
