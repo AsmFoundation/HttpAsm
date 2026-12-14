@@ -1424,7 +1424,7 @@ struc upx
     .consumed:          resq 1  ; the whole message's octets, once complete (more: stray octets)
     .base:              resq 1  ; rbuf when the head was parsed: a moved input re-parses it
     .heap_index:        resq 1  ; the conn's slot in worker.uheap, -1 when it has no timer
-    .kept_ms:           resq 1  ; (C1 N3) worker.now_ms when an answer last needed more than a
+    .kept_ms:           resq 1  ; worker.now_ms when an answer last needed more than a
                                 ; quarter of the input: input_shrink keeps it HA_UP_KEEP_MS after
     .member:            resd 1  ; the member it is connected to
     .reused:            resd 1  ; 1: taken idle for this request (a failure before any octet
@@ -1439,16 +1439,19 @@ endstruc
 ; (the owner's note on answers past 8 MiB). glibc's realloc does so only above its dynamic mmap
 ; threshold, which rises as large blocks are freed, so it cannot be counted on.
 HA_UP_MAP_THRESHOLD equ 1024 * 1024
-; (C1's buffer study, rival V1) A connection going idle keeps an input of at most this many octets -
-; a mapping too - for its next answer instead of giving it back: an answer no larger than the last
-; then needs no growth, no copy and no fresh page (the owner's note of 2026-12-14: "dynamic buffer
-; that increases up to 16MB ... and over time shrinks"). A larger input goes back as before, and an
-; idle connection's input goes with it at the keep-alive's end.
+; A connection going idle keeps an input of at most this many octets - a mapping too - for its next
+; answer while the input is in use (HA_UP_KEEP_MS): an answer no larger than the last then needs no
+; growth, no copy and no fresh page (the owner's note of 2026-12-14: "dynamic buffer that increases
+; up to 16MB ... and over time shrinks"; M5's C1 buffer study measured it: with the handler's pooled
+; body, the workers engine's 1 MiB answers went from 0.44-0.48 of SocketsHttpHandler's cost to
+; 0.96-1.09). A larger input always goes back, and an idle connection's goes with it at the
+; keep-alive's end.
 HA_UP_KEEP_INPUT    equ 16 * 1024 * 1024
-; (C1's buffer study, rival N3: "and over time shrinks") An input is kept only while in use: some
-; answer within the last this many milliseconds needed more than a quarter of it (upx.kept_ms).
-; Otherwise the connection, going idle, gives it back for HA_BUFFER_INITIAL octets - a heap input
-; too, which before N3 stayed at its largest for the connection's life.
+; ("and over time shrinks") An input is kept only while in use: some answer within the last this many
+; milliseconds needed more than a quarter of it (upx.kept_ms). Otherwise the connection, going idle,
+; gives it back for HA_BUFFER_INITIAL octets - a heap input too, which until 2026-12-14 stayed at its
+; largest for the connection's life. Measured beside keeping it until the cap: no cost a run of
+; 1 MiB answers or one large answer in eight could tell from a build measured against itself.
 HA_UP_KEEP_MS       equ 1000
 UPX                 equ (conn_size + 15) & ~15      ; the extension's offset in the block
 ; conn.state for C_UPSTREAM connections

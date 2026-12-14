@@ -1546,11 +1546,11 @@ input_grow:
     mov     eax, -EMSGSIZE
     cmp     [rbx + conn.rcap], r12
     jae     .out
-    ; (C1's buffer study, rival V2) A Content-Length body's message end is known: the input grows
-    ; once, straight to it - one allocation, one copy of what came so far at most, and every read
-    ; after it as large as the socket allows - instead of doubling there from 16 KiB (a 1 MiB body
-    ; copied about 1 MiB in steps on the way). Without a known end (the head, a chunked body, one
-    ; delimited by the close) it still doubles.
+    ; A Content-Length body's message end is known: the input grows once, straight to it - one
+    ; allocation, one copy of what came so far at most, and every read after it as large as the
+    ; socket allows - instead of doubling there from 16 KiB (a 1 MiB body copied about 1 MiB in
+    ; steps on the way; M5's C1 buffer study, 2026-12-14). Without a known end (the head, a chunked
+    ; body, one delimited by the close) it still doubles.
     mov     r13, [rbx + UPX + upx.body_end]
     cmp     dword [rbx + conn.state], US_LENGTH
     je      .capped
@@ -1620,8 +1620,9 @@ input_grow:
 ; use - an answer within the last HA_UP_KEEP_MS needed more than a quarter of it (upx.kept_ms, set
 ; by up_complete) - and no larger than HA_UP_KEEP_INPUT; otherwise, and always past that cap, the
 ; input goes back, a mapping (munmap) or a heap block (free), for a fresh heap block of
-; HA_BUFFER_INITIAL octets (C1's buffer study, rival N3: the owner's "the buffer size automatically
-; increases and over time shrinks"). An input of HA_BUFFER_INITIAL octets or fewer stays.
+; HA_BUFFER_INITIAL octets (M5's C1 buffer study, 2026-12-14: the owner's "the buffer size
+; automatically increases and over time shrinks"). An input of HA_BUFFER_INITIAL octets or fewer
+; stays.
 ;   In: rdi = conn (its input empty). Out: eax = 0, or -ENOMEM (the input is gone: the caller
 ;   closes the connection, whose free then finds rbuf 0 and nothing mapped). Clobbers the
 ;   caller-saved registers.
@@ -1971,7 +1972,7 @@ up_complete:
     mov     r15, rax
     test    r14d, r14d
     jz      .close
-    ; (C1 N3) An answer that needed more than a quarter of the input marks it in use, so the
+    ; An answer that needed more than a quarter of the input marks it in use, so the
     ; connection keeps it HA_UP_KEEP_MS for the next answers; input_shrink gives back one that no
     ; answer has needed that much lately.
     mov     rax, [rbx + conn.rcap]

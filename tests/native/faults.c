@@ -204,7 +204,7 @@ static _Atomic long other_allocations;
  * the trust and CRL stores' loads. (M5's merge of phase G, 2026-12-12) The upstream client's five
  * (upstream_steps) took it past 24, the room before - which had silently merged the last steps'
  * sites into one row (the sites listing showed /forward's allocations under "the trust stores'
- * loads"): 40 now - the scenario takes 37 -, room for more. */
+ * loads"): 40 now - the scenario takes 38 since /vast's step (2026-12-14) -, room for more. */
 #define STEPS 40
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
@@ -568,9 +568,18 @@ static int target_is(const httpasm_request *r, const char *path)
 static uint8_t large_value[64000];
 
 /* (M5's merge of phase G, 2026-12-12) /huge's answer: 2 MiB, past the upstream client's mapping threshold (1 MiB): the
- * input that reads it moves into a mapping of its own and grows with mremap (upstream.asm's input_grow), and gives the
- * mapping back when its connection idles (input_shrink) - the upstream steps' calls the sweeps fail in turn. */
+ * input that reads it grows once, straight to the message, into a mapping of its own (upstream.asm's input_grow; since
+ * 2026-12-14 a Content-Length body's input is made its size at once), which the connection keeps for its next answer
+ * while it is in use (input_shrink) - the upstream steps' calls the sweeps fail in turn. */
 static uint8_t huge_body[2 << 20];
+
+/* (M5's C1 buffer study, 2026-12-14) /vast's answer: 17 MiB, past HA_UP_KEEP_INPUT (16 MiB). Asked right after /huge on
+ * the same kept connection, its input is /huge's kept mapping, grown by mremap - the scenario's one mremap of an
+ * upstream input, now that a Content-Length body's own input never grows in steps - and given back the moment the
+ * answer is done (munmap and a fresh 16 KiB block: no idle connection holds more than 16 MiB). Under the allocation
+ * sweep that block's failure closes the connection, and the next request dials again. Static, as /huge's: zeroed, its
+ * length all the step checks. */
+static uint8_t vast_body[17 << 20];
 
 /* The upstream /forward sends to (upstream_steps sets it around its /forward step; NULL otherwise: /forward is then
  * answered as any other target). */
@@ -631,6 +640,8 @@ static void handler(void *context, httpasm_exchange *exchange)
         httpasm_exchange_respond(exchange, 200, NULL, 0, big_body, sizeof big_body);
     } else if (target_is(r, "/huge")) {
         httpasm_exchange_respond(exchange, 200, NULL, 0, huge_body, sizeof huge_body);
+    } else if (target_is(r, "/vast")) {
+        httpasm_exchange_respond(exchange, 200, NULL, 0, vast_body, sizeof vast_body);
     } else if (target_is(r, "/forward") && forward_upstream != NULL) {
         forward(exchange);
     } else if (target_is(r, "/large-head")) {
@@ -1338,8 +1349,9 @@ static int post_wait(httpasm_server *server, httpasm_upstream *upstream, const c
  * upstream.asm) phase G's upstream client, its origin this same cleartext server (port): an upstream (its three
  * allocations; short windows, so a request a failure keeps from going out ends within the child's budget); a server
  * that never listens (HTTPASM_SERVER_NO_LISTEN, M5's client engine) and requests posted to it - /huge, whose 2 MiB answer
- * moves its input into a mapping that grows by mremap, then / on the same kept-alive connection, the mapping given back
- * first; then /forward, which the cleartext server's own handler sends upstream (httpasm_exchange_send: the record, the
+ * grows its input once into a mapping, kept (in use); /vast on the same connection, 17 MiB, the kept mapping grown by
+ * mremap and given back at once past 16 MiB (its fresh block's failure closes the connection); then / (on the kept
+ * connection, or a new dial after that failure); then /forward, which the cleartext server's own handler sends upstream (httpasm_exchange_send: the record, the
  * exchange's worker's pool, its timer heap, the dial); then G2's proxy, its default route the same upstream, run by a
  * server of its own - its create, a request needing the handler's heap area, a live update. Every allocation and
  * system call on the way fails in turn under the sweeps. Each step is entered whether it runs or not, so the steps after keep their numbers; only run (run != 0)
@@ -1381,6 +1393,9 @@ static int upstream_steps(uint16_t port, int run)
     step_enter("the upstream client: a posted GET of /huge (2 MiB: a mapped input)");
     if (client != NULL && result == 0)
         result = post_wait(client, upstream, "/huge", sizeof huge_body);
+    step_enter("the upstream client: a posted GET of /vast (17 MiB: the kept mapping grown by mremap, then given back)");
+    if (client != NULL && result == 0)
+        result = post_wait(client, upstream, "/vast", sizeof vast_body);
     step_enter("the upstream client: a posted GET of / on the kept connection");
     if (client != NULL && result == 0)
         result = post_wait(client, upstream, "/", 2);
@@ -2987,9 +3002,10 @@ static const struct sweep_entry sweep_entries[] = {
     { SYS_io_uring_setup, ENOMEM, 1, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM", 0, 0, 0, 0 },
     { SYS_io_uring_setup, ENOMEM, 2, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM (two workers: one on epoll)", 0, 0, 0, 0 },
     { SYS_mmap, ENOMEM, 1, HTTPASM_SERVER_URING, "mmap ENOMEM (io_uring)", 0, 0, 0, 0 },
-    /* (M5's merge of phase G, 2026-12-12) the upstream client's mapped input growing (upstream.asm's input_grow: /huge's
-     * 2 MiB answer, upstream_steps) - the one mremap the scenario makes itself; glibc's realloc may make others for its
-     * own mapped blocks, whose failure it answers by moving the block */
+    /* (M5's merge of phase G, 2026-12-12) the upstream client's mapped input growing (upstream.asm's input_grow: since
+     * 2026-12-14 /vast's 17 MiB answer growing /huge's kept 2 MiB mapping, upstream_steps) - the one mremap the scenario
+     * makes itself; glibc's realloc may make others for its own mapped blocks, whose failure it answers by moving the
+     * block */
     { SYS_mremap, ENOMEM, 1, 0, "mremap ENOMEM (the upstream client's mapped input)", 0, 0, 0, 0 },
     /* (M4 step 6b) QUIC's datapath: the UDP sockets' batched receives and sends (udp.asm: EINTR retried, EAGAIN the
      * socket drained or full, ENOBUFS a full queue dropped, EIO a route without GSO - its message sent again datagram

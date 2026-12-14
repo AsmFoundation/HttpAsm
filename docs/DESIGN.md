@@ -110,6 +110,7 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-12 | **M5 is built whole in one session, the client first** (the owner's pick of three shown as pages - the client here and the server in the session that built P0, all here with the server first, all here with the client first): the `HttpClient` handler first (section 7, "M5's client"), then the owner's request of 2026-12-07 for the server - Kestrel's C# API gone over, its support fixed, much C# coverage - then P1 to P4. |
 | 2026-12-12 | **The client handler: options of its own, three engines measured, all but callbacks in assembly, HTTP/1.1 whole first** (the owner's first round for the client, four questions shown as pages; section 7, "M5's client"): HttpAsm's own options object rather than `SocketsHttpHandler`'s 34 settings mirrored (the names shown as guesses on request, all open); C0 measures `SocketsHttpHandler`'s share of a request and three engines against it, the fastest the default and any other kept where it wins ("If any benefit to keeping others in addition to best that is default"); everything but the caller's callbacks, NTLM and Negotiate, and proxy selection in assembly - cookies, Basic and Digest, gzip, deflate, Brotli and Zstandard included, each measured against .NET's own; the phases C0 to C6, HTTP/1.1 made whole before HTTP/2 and HTTP/3. |
 | 2026-12-14 | **The client handler's default engine is HttpAsm's workers; the blocking engine stays, opt-in; the sockets engine goes** (C0, measured on worker1 - section 7, "C0 measured"; the owner's pick of four shown as pages - workers with blocking kept, workers alone, blocking with workers kept, fixing the bodies and measuring again first): `workers` is the cheapest with requests in flight (1.21x SocketsHttpHandler with 32, 1.05x with 256 waiting on a slow origin, at its full rate) and keeps connections and pooling in assembly; `blocking`, the cheapest one request at a time (1.33x), stays selectable for that case - HTTP/1.1 over TLS as the library's blocking client has it, its footgun named (with 256 waiting it completes 143 a second of the origin's 5,120: a thread-pool thread per request in flight); `netsockets` beat SocketsHttpHandler in no scenario. With the pick, the owner's note: "measure the idea: what if we have dynamic buffer that increases up to 16MB buffer size to one-shot reads/writes to maximize performance and speed. the buffer size automatically increases and over time shrinks. hyperoptimize to figure whats fastest and most winning algorithm/function. With hopes that large bodies today will be very fast." - C1 begins with that study of the workers engine's body path (section 7, "C1"). |
+| 2026-12-14 | **The workers engine's body path: the upstream client keeps its input while in use, the handler pools large bodies** (C1's first study, the owner's note with the engine pick - "measure the idea: what if we have dynamic buffer that increases up to 16MB buffer size to one-shot reads/writes ... over time shrinks. hyperoptimize to figure whats fastest and most winning algorithm/function" - measured on worker1, section 7, "C1's first study"): a Content-Length body's input grows once, to the message; an input of up to 16 MiB is kept while an answer in the last second needed a quarter of it, and given back for 16 KiB otherwise, a heap input too; a body of 85,000 octets or more is copied into an array from .NET's shared pool, given back when its stream or its content is disposed (.NET 10's GetByteArrayAsync never disposes the response). Large answers went from 0.44-0.48 of SocketsHttpHandler's cost to 0.96-1.10, a mixed load to 1.10-1.26; small, serial and slow unchanged; shrinking measured as free against a same-build control. |
 | 2026-12-10 | **AF_XDP is built whole, opt-in, for zero-copy NICs only** (M4 step 11; the owner's pick of three shown as pages after the prototype's measure - measured and not built, receive only, all for zero-copy NICs): in VM 920 AF_XDP could run in copy mode only (veth and virtio-net refuse `XDP_ZEROCOPY`), where its sends cost 5.5x the kernel UDP's CPU an octet (GSO's trains lost) and its receives 10% less (step 11's record). So the datapath refuses a NIC without zero-copy (a test-only switch lets the tests run it in copy mode), and its speed stays unmeasured - nothing claimed - until a zero-copy NIC on a spare port exists. |
 | 2026-12-07 | **Teardown is tested under glibc's checked allocator** (M4 step 6b): `tests/run-linux.sh`'s `run_heap` runs the tests tagged `Heap=checked` - answers and zombie connections left to a stop, a restart or a destroy - again on both backends with `libc_malloc_debug.so` and `MALLOC_CHECK_=3`, where a double free aborts instead of corrupting the heap quietly. It was found by `drain_queues` freeing an HTTP/2 zombie at the first of its two queued answers, which the plain allocator let pass with the suite green. |
 | 2026-12-07 | **The server listens on IPv6** (M4 step 6a; the architecture's "IPv6 for both listeners"): the options' IPv4-only `bind_address` became `address4` beside `address6` and `scope_id`, a hard break. **Which families listen**: the flags `HTTPASM_SERVER_IPV4` / `_IPV6` when either is set; else each family whose address is set; else both on their unspecified addresses, IPv6 left out only where the kernel has none - so a server told 127.0.0.1 never listens on every IPv6 interface, and one told nothing serves both. An unknown flag fails create. |
@@ -10275,3 +10276,56 @@ geometric mean of five rounds:
   with it.
 
 **The owner's pick** (2026-12-14, of four options shown as pages with these numbers; the decision log's row of that day): `workers` is the default; `blocking` stays as an opt-in engine for one request at a time, HTTP/1.1 over TLS only, with its footgun named; `netsockets` goes. With it came the owner's note to measure a dynamic buffer for large bodies - grown up to 16 MiB so a body is read and written in one go, shrunk again over time - and to search for the fastest algorithm: C1's first study.
+
+**C1's first study: the body path** (2026-12-14, worker1 as C0; `benchmarks/results/2026-12-14-0738-`,
+`-0748-`, `-0755-`, `-0811-` and `-0819-httpclient.md`, each naming its rivals' builds). C0 had lost
+large answers to fresh memory, so the rivals changed one half of the body path or the other, each a
+whole build (handler and library) run beside the others in the same rounds (`LABEL:KIND@DIR` kinds):
+
+- **The library's half, the upstream client's input.** Today's grew by doubling from 16 KiB, moved
+  into a mapping past 1 MiB and gave the mapping back whenever the connection went idle - every 1 MiB
+  answer a realloc chain, a fresh mapping and 256 fresh pages. Rivals: keep it while idle, up to
+  16 MiB (the owner's 16 MB); grow a Content-Length body's input once, straight to the message, so
+  every read is as large as the socket allows (the owner's "one-shot reads"); and give an input back
+  once no answer has needed a quarter of it for a second, a heap input too (the owner's "over time
+  shrinks").
+- **The handler's half, the body in .NET.** Today's copied it into a new array per answer, which the
+  large object heap fills with fresh pages and turns into full collections. The rival rents the array
+  from the shared pool and gives it back - first only when the response is disposed, which bought
+  nothing: .NET 10's `GetByteArrayAsync`, `GetStringAsync` and `GetStreamAsync` never dispose the
+  response (checked on 10.0.3), so the array never came back and every answer allocated a new one
+  (2,050 KiB an answer, as before). Given back when the body's stream is disposed as well - the body
+  reads once, as a network body does - allocations fell to SocketsHttpHandler's own 1,026 KiB, the
+  final array `GetByteArrayAsync` makes for any handler.
+
+What each did to `workers` against SocketsHttpHandler (its cost over the rival's, geometric means):
+
+| Rival | large (1 MiB) | mixed (1 large in 8) | faults a 1 MiB answer |
+|---|---:|---:|---:|
+| today's input and body | 0.440-0.476 | 0.546 | 557-569 |
+| the input kept (and grown once) | 0.628-0.659 | - | 313-322 |
+| the body pooled alone | 0.652 | - | 370 |
+| **both** | **0.961-1.098** | **1.097-1.257** | 93-140 |
+| both, the input shrinking after a second unused | 0.850-1.080 | 1.104-1.171 | 100-160 |
+
+- **Both halves are needed:** either alone leaves 0.65; together they put `workers` level with or
+  ahead of SocketsHttpHandler on large answers, and ahead on the mixed load.
+- **Shrinking costs nothing measurable.** A ten-round A/B with a control - one build run twice under
+  two labels - put V7 (kept until the cap) over V8 (shrinking after a second) at 1.124 in large and
+  0.994 in mixed, and V7 over itself at 1.142 and 0.988: the difference is inside the measurement's
+  own spread, which SocketsHttpHandler's large cost swings with (0.56-0.82 ns an octet across the
+  study's rounds).
+- **Small, serial and slow are unchanged** by the pooled body, measured beside it (`-0755-`): every
+  verdict within the others' round-to-round spread. Pooling every body and pooling only bodies of
+  85,000 octets and more (the large object threshold) measured alike; the threshold keeps small bodies
+  in plain arrays a caller can read twice.
+- **The blocking engine** gains the same from the pooled body (large 0.644 to 1.086).
+
+**Built** (the study's winner, on `m5`): the upstream client grows a Content-Length body's input once
+to the message, keeps an input of up to 16 MiB while an answer in the last second needed a quarter of
+it (`HA_UP_KEEP_INPUT`, `HA_UP_KEEP_MS`), and gives it back for 16 KiB otherwise; the handler copies a
+body of 85,000 octets or more into a pooled array (`PooledBodyContent`), given back when its stream or
+its content is disposed, whichever comes first, a smaller one into a plain array. Not yet: the
+request's side ("one-shot writes": the body is copied into the post today, and no scenario uploads
+yet), and the copy that remains on the answer's side - the worker's input into the pooled array - which
+lending the input to .NET would save, and which C2's streaming reshapes anyway.

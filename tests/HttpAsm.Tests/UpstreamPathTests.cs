@@ -137,16 +137,29 @@ public sealed unsafe class UpstreamPathTests
     /// <summary>
     /// The input grows for answers whose size the head does not give: a 200 KB chunked body (decoded in place as it
     /// grows) and a 200 KB body the close delimits - each grown by doubling up to the answer's bound, unlike a
-    /// Content-Length body's, which stops at the message's end.
+    /// Content-Length body's, which grows once to the message's end - and both again at 3 MiB, which pass the mapping
+    /// threshold on the way: doubled on the heap to 1 MiB, moved once into a mapping of 2 MiB, then grown by mremap
+    /// (since 2026-12-14 the only answers that reach mremap: a Content-Length body's input is made its size at once).
     /// </summary>
     [Fact]
     public void GrowsTheInputForAnswersOfUnknownSize()
     {
         Platform.RequireLinuxX64();
         string body = new('g', 200_000);
-        using var upstream = new ScriptedUpstream(r => r.Target == "/chunked"
-            ? UpstreamReply.Raw($"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body.Length:x}\r\n{body}\r\n0\r\n\r\n")
-            : UpstreamReply.Raw($"HTTP/1.1 200 OK\r\n\r\n{body}", close: true));
+        string large = string.Create(3 << 20, 0, static (span, _) =>
+        {
+            for (int i = 0; i < span.Length; i++)
+            {
+                span[i] = (char)('a' + i % 26);
+            }
+        });
+        using var upstream = new ScriptedUpstream(r => r.Target switch
+        {
+            "/chunked" => UpstreamReply.Raw($"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body.Length:x}\r\n{body}\r\n0\r\n\r\n"),
+            "/chunked-large" => UpstreamReply.Raw($"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{large.Length:x}\r\n{large}\r\n0\r\n\r\n"),
+            "/close-large" => UpstreamReply.Raw($"HTTP/1.1 200 OK\r\n\r\n{large}", close: true),
+            _ => UpstreamReply.Raw($"HTTP/1.1 200 OK\r\n\r\n{body}", close: true),
+        });
         using var engine = new PostEngine(workers: 1);
         nint up = TestProxy.Upstream(upstream.Port);
         try
@@ -155,6 +168,68 @@ public sealed unsafe class UpstreamPathTests
             Assert.Equal(body, engine.Wait(1)[0].Body);
             Assert.Equal(0, engine.Post(up, "GET", "/close"));
             Assert.Equal(body, engine.Wait(1)[0].Body);
+            Assert.Equal(0, engine.Post(up, "GET", "/chunked-large"));
+            Assert.True(engine.Wait(1)[0].Body == large, "the 3 MiB chunked body's octets");
+            Assert.Equal(0, engine.Post(up, "GET", "/close-large"));
+            Assert.True(engine.Wait(1)[0].Body == large, "the 3 MiB body the close delimits");
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// (M5's C1 buffer study, 2026-12-14: the owner's "dynamic buffer that increases up to 16MB ... and over time
+    /// shrinks") The input a kept connection holds between answers, every branch of it on one connection: a
+    /// Content-Length answer's input grows once, straight to the message (2 MiB: a mapping); an answer that used it in
+    /// earnest keeps it for the next, which reuses its pages, and so does a small answer within the second after; a
+    /// small answer more than a second later finds it unused and gives it back for 16 KiB - a mapping, and then a heap
+    /// block (100 KB) the same way; an input past 16 MiB (17 MiB) goes back at once; a 16 KiB input stays. Every answer
+    /// comes back whole, octet for octet, whatever the input did before it, and all of them over the one connection.
+    /// </summary>
+    [Fact]
+    public void KeepsTheInputWhileItIsInUseAndGivesItBackAfter()
+    {
+        Platform.RequireLinuxX64();
+        // Octet i of a body is i mod 251 (a prime: no power of two lines it up), so a body read into a reused or a
+        // moved input shows any octet out of place.
+        static string Body(int n) => string.Create(n, 0, static (span, _) =>
+        {
+            for (int i = 0; i < span.Length; i++)
+            {
+                span[i] = (char)(i % 251);
+            }
+        });
+        using var upstream = new ScriptedUpstream(r =>
+        {
+            int n = int.Parse(r.Target.AsSpan(1), CultureInfo.InvariantCulture);
+            return UpstreamReply.Raw($"HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n{Body(n)}");
+        });
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(upstream.Port);
+        try
+        {
+            void Get(int n)
+            {
+                Assert.Equal(0, engine.Post(up, "GET", $"/{n}"));
+                PostEngine.Done done = engine.Wait(1)[0];
+                Assert.Equal(0, done.Error);
+                Assert.Equal(n, done.Body.Length);
+                Assert.True(done.Body == Body(n), $"the {n}-octet answer's octets");
+            }
+
+            Get(2 << 20);           // grows once to the message, a mapping; used in earnest: kept
+            Get(2 << 20);           // the kept input carries it, no growth
+            Get(8);                 // a small answer within the second: the input stays
+            Thread.Sleep(1100);
+            Get(8);                 // more than a second unused: the mapping goes back for 16 KiB
+            Get(100_000);           // grows once, a heap block this time; kept
+            Thread.Sleep(1100);
+            Get(8);                 // unused for a second: the heap block goes back too
+            Get(17 << 20);          // past 16 MiB: back at once, used or not
+            Get(8);                 // a 16 KiB input stays as it is
+            Assert.Equal(1, upstream.Connections);
         }
         finally
         {
