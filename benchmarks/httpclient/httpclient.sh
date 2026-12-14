@@ -149,9 +149,12 @@ done
             q = cost[r, "sockets"] / cost[r, k]; logsum += log(q); n++
             if (q < lo) lo = q; if (q > hi) hi = q
           }
-          if (n) printf "**%s, %s: %.3f** (geometric mean of %d rounds of sockets / %s, %.3f to %.3f)\n\n", k, s, exp(logsum / n), n, k, lo, hi
+          if (n) printf "- **%s, %s: %.3f** (geometric mean of %d rounds of sockets / %s, %.3f to %.3f)\n", k, s, exp(logsum / n), n, k, lo, hi
         }
       }' "$raw" | sort
+    # The verdicts are a list, one a line, sorted by kind: printed with a blank line after each, as they were until
+    # 2026-12-14, the sort gathered the blank lines above them and left the verdicts as one Markdown paragraph.
+    echo
     # Where the CPU went, each kind's rounds summed: the counters are summed before dividing, so a round with more
     # requests weighs more, as it did on the CPU.
     echo "| kind | busy (CPU / wall) | kernel's share | minor faults / request | voluntary switches / request | involuntary / request |"
