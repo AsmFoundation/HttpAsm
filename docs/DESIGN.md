@@ -111,6 +111,8 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-12 | **The client handler: options of its own, three engines measured, all but callbacks in assembly, HTTP/1.1 whole first** (the owner's first round for the client, four questions shown as pages; section 7, "M5's client"): HttpAsm's own options object rather than `SocketsHttpHandler`'s 34 settings mirrored (the names shown as guesses on request, all open); C0 measures `SocketsHttpHandler`'s share of a request and three engines against it, the fastest the default and any other kept where it wins ("If any benefit to keeping others in addition to best that is default"); everything but the caller's callbacks, NTLM and Negotiate, and proxy selection in assembly - cookies, Basic and Digest, gzip, deflate, Brotli and Zstandard included, each measured against .NET's own; the phases C0 to C6, HTTP/1.1 made whole before HTTP/2 and HTTP/3. |
 | 2026-12-14 | **The client handler's default engine is HttpAsm's workers; the blocking engine stays, opt-in; the sockets engine goes** (C0, measured on worker1 - section 7, "C0 measured"; the owner's pick of four shown as pages - workers with blocking kept, workers alone, blocking with workers kept, fixing the bodies and measuring again first): `workers` is the cheapest with requests in flight (1.21x SocketsHttpHandler with 32, 1.05x with 256 waiting on a slow origin, at its full rate) and keeps connections and pooling in assembly; `blocking`, the cheapest one request at a time (1.33x), stays selectable for that case - HTTP/1.1 over TLS as the library's blocking client has it, its footgun named (with 256 waiting it completes 143 a second of the origin's 5,120: a thread-pool thread per request in flight); `netsockets` beat SocketsHttpHandler in no scenario. With the pick, the owner's note: "measure the idea: what if we have dynamic buffer that increases up to 16MB buffer size to one-shot reads/writes to maximize performance and speed. the buffer size automatically increases and over time shrinks. hyperoptimize to figure whats fastest and most winning algorithm/function. With hopes that large bodies today will be very fast." - C1 begins with that study of the workers engine's body path (section 7, "C1"). |
 | 2026-12-14 | **The workers engine's body path: the upstream client keeps its input while in use, the handler pools large bodies** (C1's first study, the owner's note with the engine pick - "measure the idea: what if we have dynamic buffer that increases up to 16MB buffer size to one-shot reads/writes ... over time shrinks. hyperoptimize to figure whats fastest and most winning algorithm/function" - measured on worker1, section 7, "C1's first study"): a Content-Length body's input grows once, to the message; an input of up to 16 MiB is kept while an answer in the last second needed a quarter of it, and given back for 16 KiB otherwise, a heap input too; a body of 85,000 octets or more is copied into an array from .NET's shared pool, given back when its stream or its content is disposed (.NET 10's GetByteArrayAsync never disposes the response). Large answers went from 0.44-0.48 of SocketsHttpHandler's cost to 0.96-1.10, a mixed load to 1.10-1.26; small, serial and slow unchanged; shrinking measured as free against a same-build control. |
+| 2026-12-14 | **A request's body is lent to the worker, through a post of its own** (C1's write side, measured on worker1 - section 7, "C1's second study"; the owner's pick of three shown as pages - a post of its own, a flag on the request, lent by default): `httpasm_upstream_post_borrowed` takes the same arguments as `httpasm_upstream_post`, which keeps copying, and sends head and body with one `sendmsg` from the caller's memory, the body the caller's again at done(). The handler lends every body - the content's own memory for `ByteArrayContent`, `StringContent`, `FormUrlEncodedContent` and `ReadOnlyMemoryContent`, a pooled copy of any other - and the blocking engine sends from the same: 1 MiB uploads from 0.349 (workers) and 0.427 (blocking) of SocketsHttpHandler's cost to 1.026 and 1.034, every size level or ahead, GETs unchanged. |
+| 2026-12-14 | **A posted request is cancelled in the worker, from C1 on** (the owner's pick of two - cancel in the worker now, or wait for done() and cancel in C2 as planned): `httpasm_upstream_cancel(server, context)` ends a posted request wherever it is - its wait for a connection, a dial, a send, the wait for its answer - closing its connection and calling done() with -ECANCELED; the handler registers the caller's token to it, so a cancel and `HttpClient.Timeout` end any request at once and free its connection, and a lent body is never left in the worker's hands. C2 keeps the rest of streaming. |
 | 2026-12-10 | **AF_XDP is built whole, opt-in, for zero-copy NICs only** (M4 step 11; the owner's pick of three shown as pages after the prototype's measure - measured and not built, receive only, all for zero-copy NICs): in VM 920 AF_XDP could run in copy mode only (veth and virtio-net refuse `XDP_ZEROCOPY`), where its sends cost 5.5x the kernel UDP's CPU an octet (GSO's trains lost) and its receives 10% less (step 11's record). So the datapath refuses a NIC without zero-copy (a test-only switch lets the tests run it in copy mode), and its speed stays unmeasured - nothing claimed - until a zero-copy NIC on a spare port exists. |
 | 2026-12-07 | **Teardown is tested under glibc's checked allocator** (M4 step 6b): `tests/run-linux.sh`'s `run_heap` runs the tests tagged `Heap=checked` - answers and zombie connections left to a stop, a restart or a destroy - again on both backends with `libc_malloc_debug.so` and `MALLOC_CHECK_=3`, where a double free aborts instead of corrupting the heap quietly. It was found by `drain_queues` freeing an HTTP/2 zombie at the first of its two queued answers, which the plain allocator let pass with the suite green. |
 | 2026-12-07 | **The server listens on IPv6** (M4 step 6a; the architecture's "IPv6 for both listeners"): the options' IPv4-only `bind_address` became `address4` beside `address6` and `scope_id`, a hard break. **Which families listen**: the flags `HTTPASM_SERVER_IPV4` / `_IPV6` when either is set; else each family whose address is set; else both on their unspecified addresses, IPv6 left out only where the kernel has none - so a server told 127.0.0.1 never listens on every IPv6 interface, and one told nothing serves both. An unknown flag fails create. |
@@ -10183,8 +10185,9 @@ protocols are HttpAsm's, for any `HttpClient` and for `IHttpClientFactory`.
    with whole bodies, an application's everyday client first):
    - **C0, measure:** `SocketsHttpHandler`'s share of a request; the three engines.
    - **C1, HTTP/1.1 and TLS, whole bodies:** pooling, the options, timeouts.
-   - **C2, streaming:** bodies both ways as they go, `Expect: 100-continue`, cancellation,
-     draining an answer not read.
+   - **C2, streaming:** bodies both ways as they go, `Expect: 100-continue`, draining an answer
+     not read. (A posted request's cancellation came into C1: the owner's pick of 2026-12-14, with
+     the request's body lent to the worker.)
    - **C3, HTTP/2:** a client of its own in assembly (the library has none), multiplexing, pings,
      windows.
    - **C4, HTTP/3:** the library's QUIC client under the handler, Alt-Svc, the version policies
@@ -10329,3 +10332,92 @@ its content is disposed, whichever comes first, a smaller one into a plain array
 request's side ("one-shot writes": the body is copied into the post today, and no scenario uploads
 yet), and the copy that remains on the answer's side - the worker's input into the pooled array - which
 lending the input to .NET would save, and which C2's streaming reshapes anyway.
+
+**C1's second study: the request's side** (2026-12-14, worker1 as before; `benchmarks/results/2026-12-14-1832-`,
+`-1906-`, `-1916-` and `-1934-httpclient.md`, each naming its rivals' builds). The owner's note asked for one-shot
+writes as well. New scenarios upload: `upload` POSTs 1 MiB to httpasm-serve's `/sink`, which answers the octets'
+count, 4 in flight; `small-upload` 1 KiB, an API's everyday body, 32 in flight; `upload-4k`, `-16k` and `-64k` the
+sizes between, 16 in flight. A 1 MiB upload was copied three times before the kernel's own copy:
+`ReadAsByteArrayAsync` buffers the content and copies it into a new array (2 MiB of fresh large-object pages an
+upload), and `httpasm_upstream_post` copied it into the request's block. The rivals, each a whole build run beside
+the others:
+
+- **W1:** the body captured into an array from .NET's shared pool (`RequestBody`), which the post still copies.
+- **W2c:** the pooled array lent to the worker - `httpasm_upstream_post_borrowed` serializes the head alone and sends
+  head and body with one `sendmsg` from where the previous send left off, nothing copied.
+- **W2:** the content's own memory lent, the request sent from inside the content's write when that write holds the
+  whole declared body.
+- **W3:** the content's own memory kept for exactly `ByteArrayContent`, `StringContent`, `FormUrlEncodedContent` and
+  `ReadOnlyMemoryContent` - their serialization writes an immutable buffer of their own, which the request holds
+  until the send ends - every other content copied into the pooled array; every write completes at once, and the
+  request is posted once the content is done. **W4:** W3, but bodies under 32 KiB copied by the post.
+- **The blocking engine:** its client already sends head and body from the caller's memory in one `sendmsg`; B1, B2
+  and B3 give it W1's, W2's and W3's body, B4 W3's with one async level and the body pinned by `fixed` inside the
+  exchange.
+
+SocketsHttpHandler's cost over each rival's (above 1: the rival costs less), geometric means of five rounds. The 1 MiB
+upload across the runs (each rival from the run that set it beside the rivals it is judged against):
+
+| Rival | upload (1 MiB) | small-upload (1 KiB) |
+|---|---:|---:|
+| `workers` today (W0) | 0.349 | 1.265 |
+| W1: pooled, copied by the library | 0.521 | 1.282 |
+| W2c: pooled, lent | 0.842 | 1.207 |
+| W2: the content's memory, sent from its write | 1.013 | 1.245 |
+| W3: the content's memory, kept | 1.017 | 1.235 |
+| `blocking` today (B0) | 0.427 | 1.163 |
+| B1 / B2 / B3 | 0.840 / 1.017 / 1.017 | 1.213 / 1.099 / 1.133 |
+
+And every size (`-1934-`): copy against lend in the workers engine (W4 copies the first three sizes, W3 lends them;
+both lend the last two), and the blocking engine's three:
+
+| Body | W1 | W3 | W4 | B1 | B3 | B4 |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 KiB | 1.249 | 1.222 | 1.237 | 1.181 | 1.144 | **1.210** |
+| 4 KiB | 1.549 | 1.534 | 1.533 | 1.738 | 1.687 | **1.749** |
+| 16 KiB | 1.360 | 1.398 | 1.383 | 1.564 | 1.588 | **1.642** |
+| 64 KiB | 1.011 | 1.248 | 1.261 | 1.169 | 1.259 | **1.295** |
+| 1 MiB | 0.524 | 1.026 | 1.028 | 0.849 | 1.027 | **1.034** |
+
+- **Lending is what pays.** The library's copy (W1 against W2c, both from the pooled array) cost the workers engine
+  about 1.7x on large uploads, .NET's copy (W2c against W2) about 1.2x more. Lent, a 1 MiB upload leaves with one
+  `sendmsg` (0.93 calls an upload under strace: Linux's auto-tuned send buffer, up to 4 MiB, takes it whole) - the
+  owner's one-shot write, with no buffer of the library's at all - and costs 0.58 voluntary and 0.60 involuntary
+  context switches and 0.02 page faults (today's: 2.33, 2.18 and 117), 96% of its CPU the kernel's copy into the
+  socket.
+- **No size is worth copying in the workers engine:** lent and copied bodies are level from 1 to 16 KiB (W3 against
+  W4, inside each other's rounds) and lending wins from 64 KiB. Every body is lent.
+- **Sending from inside the content's write costs small bodies more than it saves** (B2 at 1 KiB
+  1.099 against B1's 1.213, the rounds' ranges apart in three runs): the content's own asynchronous chain stays
+  open across the exchange. W3 keeps the zero-copy without it; in the blocking engine its separate async level and
+  `Memory.Pin` (a GC handle a request) still cost 1 KiB uploads against B1's copy, which B4 removes - best or level
+  at every size.
+- **GETs are unchanged** (`-1832-`): small 1.230-1.253 and serial 0.846-0.867 across today's handler (measured twice),
+  W1c, W1 and W2, the borrowed post's library included; W1 against W1c (one handler on the two libraries) shows the
+  library's copy path unchanged.
+- **One cost the engine cannot remove itself, seen in WSL only.** On the owner's PC, under WSL's kernel and one CPU,
+  .NET's idle pool threads spin with `sched_yield` while the worker sends: 24 yields an upload, and W2 sent 30% more
+  with the spin off (`DOTNET_ThreadPool_UnfairSemaphoreSpinLimit=0`, the application's setting). On worker1's kernel
+  the effect is absent (0.60 involuntary switches an upload), so nothing is built for it.
+
+**The owner's picks** (2026-12-14, shown these numbers as pages; the decision log's rows of that day): the C API takes
+a lent body through **a post of its own** - `httpasm_upstream_post_borrowed`, the same arguments as
+`httpasm_upstream_post`, which keeps copying (rather than a request flag or lending by default) - and a lent body's
+cancellation is **cancelled in the worker, now**: C2's cancellation pulled into C1 as `httpasm_upstream_cancel`.
+
+**Built:** W3's body for the workers engine, every body lent; B4 for the blocking engine; a content that writes other
+than its declared length refused before anything is sent (SocketsHttpHandler's rule).
+`httpasm_upstream_cancel(server, context)` posts a record to every worker - the caller does not know which took its
+request - on the same lock-free stack as posts, so each worker takes it after the posts made before it; the worker
+holding the request drops it from its pool's wait (with no request left, the pool's tick goes too) or closes the
+connection it is on - dialing, sending, or awaiting its answer: the upstream sees it cut short - with no retry and
+no member rested, kicks the pool so a waiting request takes the place, and calls done() with -ECANCELED; a request
+it does not hold, or a server exchange's, is left as it is. The handler registers the caller's token to it, so a
+cancel and `HttpClient.Timeout` end any request in the worker's next turn, its connection freed; done() alone ends
+the task, and the request's GC handle - done()'s context and the cancel's key - is freed only once done() ran and the
+registration is gone, so no cancel can reach a request that reused the handle. Tests: every content shape through
+both engines by SHA-256, the content's own memory kept only for the four types, the lent body through EAGAIN, a
+reset and a repeat on another connection, and a head grown past its first block; the cancel in each place a request
+can be (waiting first, middle or last; dialing; sending a lent body into a full socket; awaiting its answer), what it
+must leave alone, its refusals, and the handler's cancel and timeout ending a stuck GET and a stuck upload at once;
+the faults program's cancel to a server of two workers (both records allocated before either is pushed).

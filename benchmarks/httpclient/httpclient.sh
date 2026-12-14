@@ -27,7 +27,9 @@
 # asks of it). Not in the default list: mixed, 8 in flight cycling through one GET /bytes/1048576 and seven
 # GET /bytes/128 - a buffer kept for the large answer, or given back and grown again, shows its cost there (C1's
 # buffer study, 2026-12-14); upload, 4 in flight each POSTing 1 MiB to /sink (httpasm-serve counts the octets and
-# answers the count, checked by the bench) - the request's side, its cost per uploaded octet.
+# answers the count, checked by the bench) - the request's side, its cost per uploaded octet; small-upload, 32 in
+# flight each POSTing 1 KiB there - an API's typical body, its cost per request; upload-4k, upload-16k and upload-64k,
+# 16 in flight each, the sizes between, per request.
 # The server: httpasm-serve (tests/interop/serve.c) in the clear, built here against the worktree's
 # Release library, its workers on SERVER_CPUS: four CPUs against the client's one, so it is never the
 # limit.
@@ -106,6 +108,14 @@ scenario_args() {
     # (C1's write side) 1 MiB POSTed to /sink, which answers the count in decimal ("1048576": 7 octets): the request's
     # side alone, its cost per uploaded octet.
     upload) echo "/sink 4 7 1048576" ;;
+    # (C1's write side) 1 KiB POSTed to /sink ("1024": 4 octets), 32 in flight as small's GETs: an API's typical
+    # request body, where a copy costs little and a body lent rather than copied must not cost more.
+    small-upload) echo "/sink 32 4 1024" ;;
+    # (C1's write side) The sizes between: where lending a body to the worker starts to cost less than copying it -
+    # 4, 16 and 64 KiB POSTed to /sink, 16 in flight (answers "4096", "16384", "65536").
+    upload-4k) echo "/sink 16 4 4096" ;;
+    upload-16k) echo "/sink 16 5 16384" ;;
+    upload-64k) echo "/sink 16 5 65536" ;;
     *) echo "httpclient.sh: no scenario named $1" >&2; exit 2 ;;
   esac
 }
