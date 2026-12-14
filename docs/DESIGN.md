@@ -10237,7 +10237,7 @@ geometric mean of five rounds:
 | small: 128 octets, 32 requests in flight | **1.211** | 1.182 | 0.951 | 1.585 |
 | large: 1 MiB answers, 4 in flight | 0.480 | 0.665 | **0.831** | 3.996 |
 | serial: 128 octets, one at a time | 0.834 | **1.330** | 0.963 | 1.242 |
-| slow: 256 in flight, each answered after 50 ms (`-0647-`) | **1.046** | 0.877 at 141 a second | 0.992 | 1.148 |
+| slow: 256 in flight, each answered after 50 ms (`-0647-`) | **1.046** | 0.877 at 143 a second | 0.992 | 1.148 |
 
 - **No engine wins everywhere.** `workers` is the cheapest with many requests in flight, `blocking`
   one request at a time (and second with many), `netsockets` costs more than SocketsHttpHandler in all
@@ -10257,8 +10257,10 @@ geometric mean of five rounds:
   one - the request goes from the caller's thread to the worker and the answer back. Every
   asynchronous kind keeps the one CPU busy the whole window there (CPU time equals wall time; blocking:
   83%): .NET's thread pool spins while it waits. With the spin turned off (`-0633-`) they are busy
-  84-94%, but each costs more CPU a request (SocketsHttpHandler 49.4 us against 46.9, `workers` 58.6
-  against 54.3): sleeping and being woken costs more than the spin, so serial's figures stand.
+  84-94%, but each costs more CPU a request (the means of their rounds: SocketsHttpHandler 49.4 us
+  against the run of record's 46.4, `workers` 58.6 against 55.6), while `blocking`, which never
+  waited in the pool, costs less (31.9 against 34.9): for the kinds that spin, sleeping and being
+  woken costs more than the spin, so serial's figures stand.
 - **Large is lost to fresh memory, not to the I/O:** minor page faults a 1 MiB answer - `workers`
   562, `blocking` 314, `netsockets` 250, SocketsHttpHandler 165, raw sockets 0.12. Each engine puts
   the body in a new 1 MiB array for the response's `ByteArrayContent` (`workers` and `blocking` copy
