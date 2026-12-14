@@ -230,6 +230,33 @@ public sealed unsafe class UpstreamPathTests
     }
 
     /// <summary>
+    /// A kept-alive connection idle past keepalive_ms is closed by its own timer (the upstream sees the close), and the
+    /// next request dials anew. (CI's coverage run of ci-m5-c0 never met this timer: every other test ends before an
+    /// idle connection's default 5 s.)
+    /// </summary>
+    [Fact]
+    public void ClosesAnIdleConnectionAtItsKeepAlive()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(_ => UpstreamReply.Ok("ok"));
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(upstream.Port, o => o with { KeepaliveMs = 100 });
+        try
+        {
+            Assert.Equal(0, engine.Post(up, "GET", "/first"));
+            Assert.Equal(200, engine.Wait(1)[0].Status);
+            Assert.True(SpinWait.SpinUntil(() => upstream.PeerCloses == 1, 10_000), "the idle connection never closed");
+            Assert.Equal(0, engine.Post(up, "GET", "/second"));
+            Assert.Equal(200, engine.Wait(1)[0].Status);
+            Assert.Equal(2, upstream.Connections);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
     /// A kept-alive connection that closed while the worker was busy is found dead by the peek before reuse - the
     /// close not yet reported by the wait - and closed; the request dials a new connection. The first request's done()
     /// holds the worker 150 ms (the upstream's close arrives meanwhile) and posts the second, which the turn's end
