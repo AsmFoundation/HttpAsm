@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Net.Http;
 using System.Runtime.CompilerServices;
@@ -26,6 +27,9 @@ namespace HttpAsm.Net.Http.Internal;
 /// </remarks>
 internal sealed class WorkersEngine : IClientEngine
 {
+    /// <summary>-ECANCELED: done()'s error for a request a cancel or a stop ended.</summary>
+    private const int Ecanceled = -125;
+
     /// <summary>The server whose workers carry the requests (no listener). Freed only by <see cref="Dispose"/>, once no
     /// thread is between its look at <see cref="_disposed"/> and its post's return (<see cref="_posting"/>).</summary>
     private nint _server;
@@ -108,10 +112,59 @@ internal sealed class WorkersEngine : IClientEngine
     /// <exception cref="ObjectDisposedException">The engine was disposed before the request was posted.</exception>
     /// <exception cref="HttpRequestException">The library refused the request (nothing posted), or done() failed it.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled while the request was on its way.</exception>
-    public async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, CancellationToken cancellationToken)
+    public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, CancellationToken cancellationToken) =>
+        // (C1's write side) A request with content is sent with its body lent to the worker
+        // (httpasm_upstream_post_borrowed), whatever its size: C1's write side measured a lent body level with a copied
+        // one from 1 to 16 KiB and ahead from 64 KiB (1.25x at 64 KiB, 2x at 1 MiB), so no size is copied. A request
+        // without content posts as before, with no extra async level.
+        request.Content is { } content
+            ? SendWithBodyAsync(request, origin, content, cancellationToken)
+            : PostAsync(request, origin, null, cancellationToken);
+
+    /// <summary>Reads a request's body whole - the content's own memory for the types that keep it, else a pooled copy
+    /// (<see cref="RequestBody.ReadAsync"/>) - and posts the request with it lent, the body given back only once done()
+    /// has run.</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="origin">Its origin.</param>
+    /// <param name="content">Its content.</param>
+    /// <param name="cancellationToken">Cancels the content's serialization, and the wait (as <see cref="PostAsync"/>
+    /// says).</param>
+    /// <returns>The response.</returns>
+    /// <exception cref="ObjectDisposedException">The engine was disposed before the request was posted.</exception>
+    /// <exception cref="HttpRequestException">The content failed or broke its declared length, the library refused the
+    /// request, or done() failed it.</exception>
+    /// <exception cref="OperationCanceledException">The token was canceled.</exception>
+    private async Task<HttpResponseMessage> SendWithBodyAsync(HttpRequestMessage request, Origin origin, HttpContent content,
+        CancellationToken cancellationToken)
     {
-        var body = request.Content is null ? null : await request.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
-        var pending = new Pending(request);
+        using var body = await RequestBody.ReadAsync(content, cancellationToken).ConfigureAwait(false);
+        return await PostAsync(request, origin, body.Memory, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Posts a request to a worker and waits for its done().</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="origin">Its origin.</param>
+    /// <param name="body">Its whole body, lent to the worker until done() (pinned here until then); null for a request
+    /// without content.</param>
+    /// <param name="cancellationToken">Ends the request: the worker that holds it is told (httpasm_upstream_cancel), drops
+    /// it or closes its connection, and its done() - -ECANCELED - ends the wait; a request that ended first keeps its
+    /// outcome.</param>
+    /// <returns>The response.</returns>
+    /// <exception cref="ObjectDisposedException">The engine was disposed before the request was posted.</exception>
+    /// <exception cref="HttpRequestException">The library refused the request (nothing posted), or done() failed it.</exception>
+    /// <exception cref="OperationCanceledException">The token was canceled while the request was on its way.</exception>
+    /// <remarks>
+    /// The request's GC handle is done()'s context and the cancel's key: it is freed only here, once done() has run and
+    /// the token's registration is disposed (which waits for a cancel under way to return) - so no cancel of this
+    /// request can still be on its way to a worker when another request takes the same handle value, and every worker
+    /// takes a cancel after the posts made before it. A lent body stays pinned until then too.
+    /// </remarks>
+    private async Task<HttpResponseMessage> PostAsync(HttpRequestMessage request, Origin origin, ReadOnlyMemory<byte>? body,
+        CancellationToken cancellationToken)
+    {
+        // A lent body stays pinned until done() has run: the worker reads it from this address, a retry included.
+        using var pin = body is { } lent ? lent.Pin() : default;
+        var pending = new Pending(this, request, cancellationToken);
         var handle = GCHandle.Alloc(pending);
         var result = -1;                            // stays non-zero unless the post took the request
         // The server and the origin's upstream are read only inside this guard (no await in it): Dispose frees them
@@ -122,7 +175,7 @@ internal sealed class WorkersEngine : IClientEngine
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(HttpAsmHandler));
             var upstream = _upstreams.GetOrAdd(origin, static (o, self) => self.CreateUpstream(o), this);
-            result = Post(request, origin, body, upstream, GCHandle.ToIntPtr(handle));
+            result = Post(request, origin, body, pin, upstream, GCHandle.ToIntPtr(handle));
         }
         finally
         {
@@ -134,32 +187,68 @@ internal sealed class WorkersEngine : IClientEngine
         }
         if (result != 0)
             throw new HttpRequestException($"HttpAsm's client engine refused the request: {Errors.Describe(result)}.");
-        // A cancellation ends the wait; the worker's request runs on, and its done finds the task already over.
-        using (cancellationToken.UnsafeRegister(static (state, token) => ((Pending)state!).Completion.TrySetCanceled(token), pending))
-            return await pending.Completion.Task.ConfigureAwait(false);
+        pending.Context = GCHandle.ToIntPtr(handle);
+        try
+        {
+            // Only done() completes the task: a cancellation asks the worker to end the request (Pending.Cancel), whose
+            // done() then hears -ECANCELED - the lent body is never left in the worker's hands, and the connection is
+            // closed rather than kept busy until the answer. (Registered after the post returned: the cancel is pushed
+            // after it, and every worker takes it after the post.)
+            using (cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending))
+                return await pending.Completion.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            // done() has run (the task is complete) and the registration is disposed (a cancel under way returned):
+            // the handle value may now go to another request.
+            handle.Free();
+        }
     }
 
-    /// <summary>Encodes the request and posts it to a worker.</summary>
+    /// <summary>Asks the workers to end a posted request (httpasm_upstream_cancel); a request that ended first is left as
+    /// it is. Inside the same guard as a post: the server is read only while Dispose cannot free it.</summary>
+    /// <param name="context">The request's done() context, its GC handle.</param>
+    private void Cancel(nint context)
+    {
+        Interlocked.Increment(ref _posting);
+        try
+        {
+            // A disposed engine's stop ends every request itself (done() hears -ECANCELED); a refusal (-ENOMEM) leaves
+            // the request to its own end - the wait goes on, the answer or the response timeout ends it.
+            if (Volatile.Read(ref _disposed) == 0)
+                Native.UpstreamCancel(_server, context);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _posting);
+        }
+    }
+
+    /// <summary>Encodes the request and posts it to a worker: with its body lent (httpasm_upstream_post_borrowed) when
+    /// it has one, else without (httpasm_upstream_post).</summary>
     /// <param name="request">The request.</param>
     /// <param name="origin">Its origin.</param>
-    /// <param name="body">Its body, or null.</param>
+    /// <param name="body">Its whole body, or null for a request without content.</param>
+    /// <param name="pin">The body's pin (its address); default without a body.</param>
     /// <param name="upstream">The origin's upstream.</param>
     /// <param name="context">The pending request's GCHandle, done's context.</param>
-    /// <returns>httpasm_upstream_post's result: 0, or what it refused with.</returns>
-    private unsafe int Post(HttpRequestMessage request, Origin origin, byte[]? body, nint upstream, nint context)
+    /// <returns>The post's result: 0, or what it refused with.</returns>
+    private unsafe int Post(HttpRequestMessage request, Origin origin, ReadOnlyMemory<byte>? body, in MemoryHandle pin,
+        nint upstream, nint context)
     {
         var scratch = t_scratch ??= new RequestScratch();
-        scratch.Encode(request, origin, body);
+        scratch.Encode(request, origin, body?.Length);
         var fieldCount = scratch.FieldCount;
         Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
         HttpAsmRequest native;
+        var done = (nint)(delegate* unmanaged[Cdecl]<nint, nint, HttpAsmClientResponse*, int, void>)&OnDone;
         fixed (byte* text = scratch.Text)
         fixed (HttpAsmField* f = fields)
-        fixed (byte* b = body)
         {
             scratch.Fill(&native, f, text, close: false);
-            return Native.UpstreamPost(_server, upstream, &native, b, (nuint)(body?.Length ?? 0),
-                (nint)(delegate* unmanaged[Cdecl]<nint, nint, HttpAsmClientResponse*, int, void>)&OnDone, context);
+            return body is { } lent
+                ? Native.UpstreamPostBorrowed(_server, upstream, &native, (byte*)pin.Pointer, (nuint)lent.Length, done, context)
+                : Native.UpstreamPost(_server, upstream, &native, null, 0, done, context);
         }
     }
 
@@ -185,24 +274,29 @@ internal sealed class WorkersEngine : IClientEngine
 
     /// <summary>
     /// done(), on the worker that carried the request: builds the response from the answer (its pointers live only
-    /// during this call, so the body is copied) and completes the task, or fails it with the error. Never throws: an
-    /// exception escaping into the worker would end the process.
+    /// during this call, so the body is copied) and completes the task, or fails it with the error - a -ECANCELED the
+    /// request's token asked for (httpasm_upstream_cancel) as a cancellation, as .NET's own handler ends a canceled
+    /// request. Never throws: an exception escaping into the worker would end the process.
     /// </summary>
-    /// <param name="context">The pending request's GCHandle (freed here).</param>
+    /// <param name="context">The pending request's GCHandle (freed by PostAsync, once this ran and the token's
+    /// registration is gone: the cancel's key must not go to another request sooner).</param>
     /// <param name="exchange">Null: a posted request has no exchange.</param>
     /// <param name="response">The answer, or null with an error.</param>
     /// <param name="error">0, or the failure (-errno, -HTTPASM_ERROR_*).</param>
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe void OnDone(nint context, nint exchange, HttpAsmClientResponse* response, int error)
     {
-        var handle = GCHandle.FromIntPtr(context);
-        var pending = (Pending)handle.Target!;
-        handle.Free();
+        var pending = (Pending)GCHandle.FromIntPtr(context).Target!;
         try
         {
             if (response is null)
             {
-                pending.Completion.TrySetException(new HttpRequestException($"HttpAsm's client engine failed the request: {Errors.Describe(error)}."));
+                // The cancel the token asked for - or a stop that raced it - ends as a cancellation; any other failure,
+                // a stop's -ECANCELED included, as the library's error.
+                if (error == Ecanceled && pending.Token.IsCancellationRequested)
+                    pending.Completion.TrySetCanceled(pending.Token);
+                else
+                    pending.Completion.TrySetException(new HttpRequestException($"HttpAsm's client engine failed the request: {Errors.Describe(error)}."));
                 return;
             }
             // The body leaves the worker's input now (its pointers die with this call): a large one into a pooled
@@ -247,14 +341,27 @@ internal sealed class WorkersEngine : IClientEngine
         _upstreams.Clear();
     }
 
-    /// <summary>A request on its way: the message it answers, and the task the caller awaits.</summary>
+    /// <summary>A request on its way: the message it answers, the task the caller awaits, and how to end it early.</summary>
+    /// <param name="engine">The engine that posted it (whose server a cancel goes to).</param>
     /// <param name="request">The request.</param>
-    private sealed class Pending(HttpRequestMessage request)
+    /// <param name="token">The caller's token: a -ECANCELED it asked for ends the task as canceled.</param>
+    private sealed class Pending(WorkersEngine engine, HttpRequestMessage request, CancellationToken token)
     {
         /// <summary>The request, set as its response's RequestMessage.</summary>
         internal HttpRequestMessage Request { get; } = request;
 
-        /// <summary>Completed by done on the worker; its continuations run on .NET's pool, never on the worker.</summary>
+        /// <summary>The caller's token.</summary>
+        internal CancellationToken Token { get; } = token;
+
+        /// <summary>done()'s context, the request's GC handle - the cancel's key; set once the post took the
+        /// request, before the token is registered.</summary>
+        internal nint Context { get; set; }
+
+        /// <summary>Completed by done on the worker, only; its continuations run on .NET's pool, never on the
+        /// worker.</summary>
         internal TaskCompletionSource<HttpResponseMessage> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>The token's callback: asks the workers to end the request; its done() then ends the task.</summary>
+        internal void Cancel() => engine.Cancel(Context);
     }
 }

@@ -51,13 +51,22 @@ internal sealed class BlockingEngine : IClientEngine
     /// <inheritdoc/>
     public async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, CancellationToken cancellationToken)
     {
-        // The body is read before a connection is taken: a slow content stream must not hold a connection.
-        var body = request.Content is null ? null : await request.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        // (C1's write side) A request with content is sent from the content's own memory for the types that keep it,
+        // else from a pooled copy (RequestBody.ReadAsync) - either way the body is read whole before a connection is
+        // taken (a slow content stream must not hold a connection), and the client sends it with its own sendmsg of
+        // head and body: no copy in the library. The body is given back once the exchange returned. (Rival B4: one
+        // async level, as before C1, and the body pinned by `fixed` inside the synchronous exchange - B3's separate
+        // ExchangeAsync and its Memory.Pin, a GC handle a request, cost 1 KiB uploads 7% against a copy.)
+        using var body = request.Content is { } content
+            ? await RequestBody.ReadAsync(content, cancellationToken).ConfigureAwait(false)
+            : null;
         var pool = _pools.GetOrAdd(origin, static (o, options) => new ClientPool(o, options), _options);
         await pool.WaitForRoomAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            // The exchange blocks: it runs on a pool thread so the caller's thread is never the one held.
+            // The exchange blocks: it runs on a pool thread so the caller's thread is never the one held. Its token
+            // only keeps a task that has not started from starting: one that started runs to its end, and this await
+            // with it - so the body is never given back while the client reads it.
             return await Task.Run(() => Exchange(request, origin, pool, body), cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -72,14 +81,16 @@ internal sealed class BlockingEngine : IClientEngine
     /// <param name="request">The request.</param>
     /// <param name="origin">Its origin.</param>
     /// <param name="pool">The origin's pool, with room taken for this request.</param>
-    /// <param name="body">The body's octets, or null.</param>
+    /// <param name="body">The whole body, read: the content's own memory or a pooled copy; null for a request without
+    /// content. Pinned by <c>fixed</c> around each send, which returns before this does.</param>
     /// <returns>The response.</returns>
     /// <exception cref="HttpRequestException">The connect failed, the request was refused by the writer, or the
     /// exchange failed (its -errno or rule named).</exception>
-    private static unsafe HttpResponseMessage Exchange(HttpRequestMessage request, Origin origin, ClientPool pool, byte[]? body)
+    private static unsafe HttpResponseMessage Exchange(HttpRequestMessage request, Origin origin, ClientPool pool, RequestBody? body)
     {
         var scratch = t_scratch ??= new RequestScratch();
-        scratch.Encode(request, origin, body);
+        scratch.Encode(request, origin, body?.BodyLength);
+        var octets = body is null ? default : body.Memory.Span;
         var fieldCount = scratch.FieldCount;
         // The field records live on this thread's stack for the call alone; a request with more fields than a
         // stack can sensibly hold takes the heap.
@@ -92,10 +103,10 @@ internal sealed class BlockingEngine : IClientEngine
             int result;
             fixed (byte* text = scratch.Text)
             fixed (HttpAsmField* f = fields)
-            fixed (byte* b = body)
+            fixed (byte* b = octets)
             {
                 scratch.Fill(&native, f, text, close: false);
-                result = Native.ClientSend(client, &native, b, (nuint)(body?.Length ?? 0), &answer);
+                result = Native.ClientSend(client, &native, b, (nuint)octets.Length, &answer);
             }
             if (result == 0)
             {

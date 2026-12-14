@@ -47,20 +47,22 @@ internal sealed class RequestScratch
     /// needs it, since HEAD and CONNECT decide a response's framing.</summary>
     internal ushort MethodId { get; private set; }
 
-    /// <summary>The request's body, read whole (C0 and C1 carry whole bodies); null for none.</summary>
-    internal byte[]? Body { get; private set; }
+    /// <summary>The octets of the request's body, read whole (C0 and C1 carry whole bodies), which the writer frames
+    /// with Content-Length; null for a request without content (no framing at all).</summary>
+    internal long? BodyLength { get; private set; }
 
     /// <summary>
     /// Encodes a request: its method, its URI's path and query as the target, the origin's authority, its headers
     /// and its content's headers as fields (Host and Content-Length left to the writer, which takes them from the
-    /// authority and the body), and the body read whole.
+    /// authority and the body's length).
     /// </summary>
     /// <param name="request">The request; its <see cref="HttpRequestMessage.RequestUri"/> absolute.</param>
     /// <param name="origin">Where it goes.</param>
-    /// <param name="body">The content's octets, already read; null for none.</param>
+    /// <param name="bodyLength">The octets of the content's body, already read whole (the engine holds them); null
+    /// for a request without content.</param>
     /// <exception cref="HttpRequestException">A header name or value is not ASCII - .NET's own handler refuses the
     /// same.</exception>
-    internal void Encode(HttpRequestMessage request, in Origin origin, byte[]? body)
+    internal void Encode(HttpRequestMessage request, in Origin origin, long? bodyLength)
     {
         _used = 0;
         FieldCount = 0;
@@ -87,7 +89,7 @@ internal sealed class RequestScratch
                 AddField(header.Key, header.Value, ", ");
             }
         }
-        Body = body;
+        BodyLength = bodyLength;
     }
 
     /// <summary>
@@ -123,10 +125,10 @@ internal sealed class RequestScratch
         request->FieldCount = (uint)FieldCount;
         // A body, even an empty one, is framed by its length; a request without content sends none (the writer then
         // writes Content-Length: 0 only for the methods that define a body, RFC 9110 8.6).
-        if (Body is not null)
+        if (BodyLength is { } length)
         {
             request->Flags |= Native.RequestContentLength;
-            request->ContentLength = (ulong)Body.Length;
+            request->ContentLength = (ulong)length;
         }
         if (close)
             request->Flags |= Native.RequestClose;
