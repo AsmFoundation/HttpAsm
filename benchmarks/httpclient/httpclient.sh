@@ -57,15 +57,17 @@ export DOTNET_TC_CallCountingDelayMs=0 DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTO
 
 # The server: httpasm-serve against the worktree's Release library, in the clear (no certificate: HTTP/1.1 and h2c) -
 # built here, or given prebuilt (SERVE: for a measuring host without a C compiler, one that is not the build host; it
-# must link the same library, its rpath at a copy of it).
+# must link the same library, its rpath at a copy of it). A prebuilt one runs where it is: an rpath of $ORIGIN finds
+# the library beside it only there (copied into the work folder, it found none - the first try on worker1).
 if [ -n "${SERVE:-}" ]; then
-  cp "$SERVE" "$work/serve"
+  serve="$SERVE"
 else
+  serve="$work/serve"
   cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$repo/src/HttpAsm/include" "$repo/tests/interop/serve.c" \
-    -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -lpthread -o "$work/serve"
+    -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -lpthread -o "$serve"
 fi
 port=$(( 20000 + RANDOM % 20000 ))
-taskset -c "$server_cpus" "$work/serve" --port "$port" --workers "$server_workers" > "$work/serve.log" 2>&1 &
+taskset -c "$server_cpus" "$serve" --port "$port" --workers "$server_workers" > "$work/serve.log" 2>&1 &
 serve_pid=$!
 # Stop the server whatever ends the script.
 trap 'kill "$serve_pid" 2>/dev/null; wait "$serve_pid" 2>/dev/null; rm -rf "$work"' EXIT
