@@ -10237,10 +10237,17 @@ geometric mean of five rounds:
 | small: 128 octets, 32 requests in flight | **1.211** | 1.182 | 0.951 | 1.585 |
 | large: 1 MiB answers, 4 in flight | 0.480 | 0.665 | **0.831** | 3.996 |
 | serial: 128 octets, one at a time | 0.834 | **1.330** | 0.963 | 1.242 |
+| slow: 256 in flight, each answered after 50 ms (`-0647-`) | **1.046** | 0.877 at 141 a second | 0.992 | 1.148 |
 
 - **No engine wins everywhere.** `workers` is the cheapest with many requests in flight, `blocking`
   one request at a time (and second with many), `netsockets` costs more than SocketsHttpHandler in all
-  three - the least of the three only in large, where every engine loses.
+  of small, large and serial - the least of the three only in large, where every engine loses.
+- **`blocking` cannot keep many requests waiting** (slow, added after the first runs since none of the
+  others asks it: 54a30e6d, which also made `workers` honour `MaxConnectionsPerOrigin` - it had used the
+  upstream's 64 a worker). The origin allows 5,120 requests a second; every asynchronous kind completes
+  5,088-5,111, `blocking` 126-156 with its CPU 1% busy - about 7 requests in flight, not 256, since each
+  holds a thread-pool thread for its whole exchange and the pool of a one-CPU process starts from one
+  thread and grows slowly while its queue waits.
 - **The kernel is most of a request** in small and serial: 61-81% of the CPU of every kind that uses
   the network is system time (system calls, the loopback's TCP) - raw sockets, .NET's floor, spend
   81% in small. `workers` wins small by
