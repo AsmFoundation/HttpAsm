@@ -7,6 +7,9 @@
 // say where a kind's CPU went - its own code or the kernel's, fresh pages touched, threads that slept and woke - which
 // the cost alone cannot (the first C0 run, 2026-12-14 on worker1, left two of its results unexplained without them).
 // Usage: httpclient-bench <kind> <url> <concurrency> <seconds> <expected octets> [warm-up seconds, default 2]
+// <url> may list several targets, comma-separated - an absolute URL, then paths on the same origin - which each loop
+// cycles through, request after request (C1's mixed scenario: one large answer among small ones). A target's expected
+// octets are its /bytes/N's N; a target of another shape expects <expected octets>.
 // Kinds:
 //   sockets     HttpClient over .NET's own SocketsHttpHandler, its defaults (the rival).
 //   alone       HttpClient over an in-memory handler answering at once: the client's own cost with no network.
@@ -33,15 +36,16 @@ if (args.Length < 5)
     return 2;
 }
 var kind = args[0];
-var url = new Uri(args[1]);
 var concurrency = int.Parse(args[2]);
 var seconds = double.Parse(args[3], System.Globalization.CultureInfo.InvariantCulture);
 var expected = long.Parse(args[4]);
 var warmup = args.Length > 5 ? double.Parse(args[5], System.Globalization.CultureInfo.InvariantCulture) : 2.0;
+var targets = Target.Parse(args[1], expected);
 
 long requests = 0, octets = 0, failures = 0;
 using var stop = new CancellationTokenSource();
-Func<CancellationToken, Task> loop;
+// A loop is given its own number: it starts at that target, so several loops spread over a mixed list at once.
+Func<int, CancellationToken, Task> loop;
 HttpClient? client = null;
 switch (kind)
 {
@@ -68,14 +72,15 @@ if (client is not null)
 {
     // GetByteArrayAsync: the everyday way to read an answer whole, one copy of the body for every handler (it
     // reads the content's stream into an array of the announced length).
-    loop = async token =>
+    loop = async (start, token) =>
     {
-        while (!token.IsCancellationRequested)
+        for (var next = start; !token.IsCancellationRequested; next++)
         {
+            var target = targets[next % targets.Length];
             try
             {
-                var body = await client.GetByteArrayAsync(url, token);
-                if (body.Length == expected)
+                var body = await client.GetByteArrayAsync(target.Uri, token);
+                if (body.Length == target.Expected)
                 {
                     Interlocked.Increment(ref requests);
                     Interlocked.Add(ref octets, body.Length);
@@ -97,15 +102,14 @@ if (client is not null)
 }
 else
 {
-    var request = Encoding.ASCII.GetBytes($"GET {url.PathAndQuery} HTTP/1.1\r\nHost: {url.Authority}\r\n\r\n");
-    loop = token => RawLoopAsync(url, request, expected, token, () =>
+    loop = (start, token) => RawLoopAsync(targets, start, token, length =>
     {
         Interlocked.Increment(ref requests);
-        Interlocked.Add(ref octets, expected);
+        Interlocked.Add(ref octets, length);
     }, () => Interlocked.Increment(ref failures));
 }
 
-var tasks = Enumerable.Range(0, concurrency).Select(_ => Task.Run(() => loop(stop.Token))).ToArray();
+var tasks = Enumerable.Range(0, concurrency).Select(i => Task.Run(() => loop(i, stop.Token))).ToArray();
 // The warm-up runs the same load: the JIT's tiers settle and the pools fill before anything is counted.
 await Task.Delay(TimeSpan.FromSeconds(warmup));
 var process = Process.GetCurrentProcess();
@@ -146,15 +150,18 @@ Console.WriteLine(string.Create(System.Globalization.CultureInfo.InvariantCultur
 client?.Dispose();
 return 0;
 
-// One raw connection's loop: the fixed request written, the answer's head read up to its blank line, its
-// Content-Length found by a plain ASCII scan, the body read. No pooling, no parsing beyond that: the floor.
-static async Task RawLoopAsync(Uri url, byte[] request, long expected, CancellationToken token, Action ok, Action failed)
+// One raw connection's loop: each target's fixed request written in turn (from the start'th), the answer's head read
+// up to its blank line, its Content-Length found by a plain ASCII scan, the body read. No pooling, no parsing beyond
+// that: the floor. ok hears each good answer's body length.
+static async Task RawLoopAsync(Target[] targets, int start, CancellationToken token, Action<long> ok, Action failed)
 {
+    var url = targets[0].Uri;
     using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
     await socket.ConnectAsync(new IPEndPoint(IPAddress.Parse(url.Host), url.Port), token);
-    var buffer = new byte[Math.Max(65536, expected + 4096)];
-    while (!token.IsCancellationRequested)
+    var buffer = new byte[Math.Max(65536, targets.Max(t => t.Expected) + 4096)];
+    for (var next = start; !token.IsCancellationRequested; next++)
     {
+        var (request, expected) = (targets[next % targets.Length].Request, targets[next % targets.Length].Expected);
         try
         {
             await socket.SendAsync(request, SocketFlags.None, token);
@@ -179,7 +186,7 @@ static async Task RawLoopAsync(Uri url, byte[] request, long expected, Cancellat
                 filled += n;
             }
             if (head.StartsWith("HTTP/1.1 200") && length == expected && filled == total)
-                ok();
+                ok(length);
             else
                 failed();
         }
@@ -245,13 +252,54 @@ internal readonly record struct Usage(double User, double System, long MinorFaul
 /// <param name="length">The answer's octets.</param>
 internal sealed class AloneHandler(int length) : HttpMessageHandler
 {
-    /// <summary>One shared body: the handler's own cost stays a response object and its content wrapper.</summary>
-    private readonly byte[] _body = Enumerable.Repeat((byte)'x', length).ToArray();
+    /// <summary>One shared body per answer size: the handler's own cost stays a response object and its content
+    /// wrapper. A request for /bytes/N gets N octets (a mixed list's targets), any other the length given.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, byte[]> _bodies = new();
 
     /// <summary>Answers a request at once.</summary>
     /// <param name="request">The request.</param>
     /// <param name="cancellationToken">Unused: nothing waits.</param>
     /// <returns>A completed task holding the answer.</returns>
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-        => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request, Content = new ByteArrayContent(_body) });
+    {
+        var size = (int)Target.ExpectedOf(request.RequestUri!, length);
+        var body = _bodies.GetOrAdd(size, static n => Enumerable.Repeat((byte)'x', n).ToArray());
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request, Content = new ByteArrayContent(body) });
+    }
+}
+
+/// <summary>
+/// One target a loop asks for: its URL, the octets its answer must have, and the raw kind's request for it.
+/// </summary>
+/// <param name="Uri">The absolute URL.</param>
+/// <param name="Expected">The answer's octets: /bytes/N's N, or the run's expected octets for any other path.</param>
+/// <param name="Request">The raw kind's request octets (GET, the path, Host).</param>
+internal sealed record Target(Uri Uri, long Expected, byte[] Request)
+{
+    /// <summary>The targets of a URL argument: an absolute URL, then optionally more paths on its origin,
+    /// comma-separated.</summary>
+    /// <param name="list">The argument.</param>
+    /// <param name="expected">The run's expected octets, for a path that is not /bytes/N.</param>
+    /// <returns>The targets, in their order.</returns>
+    /// <exception cref="UriFormatException">The first is not an absolute URL, or a path does not make one with it.</exception>
+    internal static Target[] Parse(string list, long expected)
+    {
+        var parts = list.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var first = new Uri(parts[0]);
+        return parts.Select(part =>
+        {
+            var uri = part == parts[0] ? first : new Uri(first, part);
+            var request = Encoding.ASCII.GetBytes($"GET {uri.PathAndQuery} HTTP/1.1\r\nHost: {uri.Authority}\r\n\r\n");
+            return new Target(uri, ExpectedOf(uri, expected), request);
+        }).ToArray();
+    }
+
+    /// <summary>A URL's expected octets: /bytes/N's N, else the fallback.</summary>
+    /// <param name="uri">The URL.</param>
+    /// <param name="fallback">The octets for any other path.</param>
+    /// <returns>The octets its answer must have.</returns>
+    internal static long ExpectedOf(Uri uri, long fallback) =>
+        uri.AbsolutePath.StartsWith("/bytes/", StringComparison.Ordinal) && long.TryParse(uri.AbsolutePath.AsSpan(7), out var n)
+            ? n
+            : fallback;
 }

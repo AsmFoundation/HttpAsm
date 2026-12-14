@@ -24,7 +24,9 @@
 # origin allows 256 / 0.05 s = 5,120 requests a second, and a kind that cannot keep 256 requests waiting at once
 # falls short of it: there the requests/s column says more than the cost (added 2026-12-14, after the first C0 runs:
 # the blocking engine holds a thread-pool thread for each request in flight, which none of the other scenarios
-# asks of it).
+# asks of it). Not in the default list: mixed, 8 in flight cycling through one GET /bytes/1048576 and seven
+# GET /bytes/128 - a buffer kept for the large answer, or given back and grown again, shows its cost there (C1's
+# buffer study, 2026-12-14).
 # The server: httpasm-serve (tests/interop/serve.c) in the clear, built here against the worktree's
 # Release library, its workers on SERVER_CPUS: four CPUs against the client's one, so it is never the
 # limit.
@@ -96,6 +98,9 @@ scenario_args() {
     large) echo "/bytes/1048576 4 1048576" ;;
     serial) echo "/bytes/128 1 128" ;;
     slow) echo "/later/50 256 5" ;;             # httpasm-serve's /later/MS answers "later" MS ms after the request
+    # One 1 MiB answer among seven of 128 octets, each loop cycling through the eight from its own place: a buffer
+    # that grows for the large answer and is kept, or given back and grown again, shows its cost here.
+    mixed) echo "/bytes/1048576,/bytes/128,/bytes/128,/bytes/128,/bytes/128,/bytes/128,/bytes/128,/bytes/128 8 128" ;;
     *) echo "httpclient.sh: no scenario named $1" >&2; exit 2 ;;
   esac
 }
