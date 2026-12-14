@@ -10,7 +10,8 @@
 #   dotnet build benchmarks/httpclient/Client -c Release -p:DisableTransitiveProjectReferences=true
 #   benchmarks/httpclient/httpclient.sh [seconds per run, default 8]
 # Environment: ROUNDS (default 5), CLIENT_CPU (default 2: one CPU, "1 core everywhere"), SERVER_CPUS
-# (default 8-11), SERVER_WORKERS (default 4), KINDS (default "sockets alone raw blocking netsockets workers"),
+# (default 8-11), SERVER_WORKERS (default 4), KINDS (default "sockets alone raw blocking netsockets workers"), SERVE (a
+# prebuilt httpasm-serve, for a host without a C compiler; default: built here from tests/interop/serve.c),
 # SCENARIOS (default "small large serial"), DOTNET (default $HOME/.dotnet/dotnet), MEASURED (the commit the report
 # names; default git describe's - which fails in WSL inside a git worktree made on Windows, whose .git file holds a
 # Windows path: pass the commit from Windows' git then, or the report says "?").
@@ -54,9 +55,15 @@ report="$repo/benchmarks/results/$(date +%F-%H%M)-httpclient.md"
 # leaves .NET running unoptimized code for seconds (this repository's CRC-32C lesson); the same for every kind.
 export DOTNET_TC_CallCountingDelayMs=0 DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1
 
-# The server: httpasm-serve against the worktree's Release library, in the clear (no certificate: HTTP/1.1 and h2c).
-cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$repo/src/HttpAsm/include" "$repo/tests/interop/serve.c" \
-  -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -lpthread -o "$work/serve"
+# The server: httpasm-serve against the worktree's Release library, in the clear (no certificate: HTTP/1.1 and h2c) -
+# built here, or given prebuilt (SERVE: for a measuring host without a C compiler, one that is not the build host; it
+# must link the same library, its rpath at a copy of it).
+if [ -n "${SERVE:-}" ]; then
+  cp "$SERVE" "$work/serve"
+else
+  cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$repo/src/HttpAsm/include" "$repo/tests/interop/serve.c" \
+    -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -lpthread -o "$work/serve"
+fi
 port=$(( 20000 + RANDOM % 20000 ))
 taskset -c "$server_cpus" "$work/serve" --port "$port" --workers "$server_workers" > "$work/serve.log" 2>&1 &
 serve_pid=$!
