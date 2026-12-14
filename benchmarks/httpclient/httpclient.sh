@@ -123,16 +123,16 @@ for round in $(seq "$rounds"); do
       # EXIT trap (2026-12-13: the first C0 run stopped so at the blocking kind with no word of why).
       code=0
       line="$(taskset -c "$client_cpu" "$dotnet" "$dll" "$kind" "http://127.0.0.1:$port$path" "$inflight" "$seconds" "$expected" 2> "$work/err")" || code=$?
-      read -r _ requests octets failures cpu wall user sys minflt nvcsw nivcsw <<< "$line"
-      # A line without the usage fields is a bench older than this script (built before 2026-12-14): its run is no
-      # use to the report's usage table, so it stops here rather than print zeros there.
-      if [ "$code" != 0 ] || [ "${failures:-1}" != 0 ] || [ "${requests:-0}" = 0 ] || [ -z "${nivcsw:-}" ]; then
+      read -r _ requests octets failures cpu wall user sys minflt nvcsw nivcsw alloc gen0 gen1 gen2 <<< "$line"
+      # A line without the usage and heap fields is a bench older than this script (built before 2026-12-14): its run
+      # is no use to the report's usage table, so it stops here rather than print zeros there.
+      if [ "$code" != 0 ] || [ "${failures:-1}" != 0 ] || [ "${requests:-0}" = 0 ] || [ -z "${gen2:-}" ]; then
         echo "httpclient.sh: $label failed in $scenario (round $round, exit $code): $line" >&2
         cat "$work/err" >&2
         exit 1
       fi
-      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$round" "$scenario" "$label" "$requests" "$octets" "$cpu" \
-        "$wall" "$user" "$sys" "$minflt" "$nvcsw" "$nivcsw" >> "$raw"
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$round" "$scenario" "$label" "$requests" \
+        "$octets" "$cpu" "$wall" "$user" "$sys" "$minflt" "$nvcsw" "$nivcsw" "$alloc" "$gen0" "$gen1" "$gen2" >> "$raw"
       echo "round $round $scenario $label: $requests requests, $cpu s CPU" >&2
     done
   done
@@ -174,15 +174,19 @@ done
     echo
     # Where the CPU went, each kind's rounds summed: the counters are summed before dividing, so a round with more
     # requests weighs more, as it did on the CPU.
-    echo "| kind | busy (CPU / wall) | kernel's share | minor faults / request | voluntary switches / request | involuntary / request |"
-    echo "|---|---:|---:|---:|---:|---:|"
+    # The managed heap's columns (since 2026-12-14, C1's buffer study): what a request allocated, and the collections
+    # of each generation per 1,000 requests - a kind's faults turned out to be the collector freeing and recommitting
+    # large-object memory, which these attribute.
+    echo "| kind | busy (CPU / wall) | kernel's share | minor faults / request | voluntary switches / request | involuntary / request | KiB allocated / request | GCs per 1,000 requests (gen0/1/2) |"
+    echo "|---|---:|---:|---:|---:|---:|---:|---:|"
     awk -F'\t' -v s="$scenario" '
       $2 == s { k = $3; kinds[k]; req[k] += $4; cpu[k] += $6; wall[k] += $7; user[k] += $8; sys[k] += $9
-                flt[k] += $10; vol[k] += $11; inv[k] += $12 }
+                flt[k] += $10; vol[k] += $11; inv[k] += $12; al[k] += $13; g0[k] += $14; g1[k] += $15; g2[k] += $16 }
       END {
         for (k in kinds)
-          printf "| %s | %.2f | %.2f | %.2f | %.2f | %.2f |\n", k, cpu[k] / wall[k], \
-            (user[k] + sys[k] > 0 ? sys[k] / (user[k] + sys[k]) : 0), flt[k] / req[k], vol[k] / req[k], inv[k] / req[k]
+          printf "| %s | %.2f | %.2f | %.2f | %.2f | %.2f | %.1f | %.1f / %.1f / %.1f |\n", k, cpu[k] / wall[k], \
+            (user[k] + sys[k] > 0 ? sys[k] / (user[k] + sys[k]) : 0), flt[k] / req[k], vol[k] / req[k], inv[k] / req[k], \
+            al[k] / req[k] / 1024, 1000 * g0[k] / req[k], 1000 * g1[k] / req[k], 1000 * g2[k] / req[k]
       }' "$raw" | sort
     echo
   done

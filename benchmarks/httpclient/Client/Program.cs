@@ -2,7 +2,7 @@
 // `concurrency` requests in flight for a warm-up, then a timed window; prints what the window completed and the CPU
 // the whole process took in it, on one line, for httpclient.sh:
 //   <kind> <requests> <octets> <failures> <cpu seconds> <wall seconds> <user seconds> <system seconds>
-//   <minor faults> <voluntary switches> <involuntary switches>
+//   <minor faults> <voluntary switches> <involuntary switches> <allocated octets> <gen0 GCs> <gen1 GCs> <gen2 GCs>
 // The last five are the window's from getrusage (every thread of the process, those that ended in it included): they
 // say where a kind's CPU went - its own code or the kernel's, fresh pages touched, threads that slept and woke - which
 // the cost alone cannot (the first C0 run, 2026-12-14 on worker1, left two of its results unexplained without them).
@@ -112,12 +112,19 @@ var process = Process.GetCurrentProcess();
 process.Refresh();
 var cpu0 = process.TotalProcessorTime;
 var usage0 = Usage.Read();
+// The managed heap's share of the window: what was allocated, and how many collections of each generation it
+// cost - C1's buffer study found a kind's page faults to be the collector freeing and recommitting large-object
+// memory, so these say whose allocations drive it.
+long allocated0 = GC.GetTotalAllocatedBytes(precise: false);
+int gen0Collections0 = GC.CollectionCount(0), gen1Collections0 = GC.CollectionCount(1), gen2Collections0 = GC.CollectionCount(2);
 long r0 = Interlocked.Read(ref requests), o0 = Interlocked.Read(ref octets);
 var wall = Stopwatch.StartNew();
 await Task.Delay(TimeSpan.FromSeconds(seconds));
 process.Refresh();
 var cpu1 = process.TotalProcessorTime;
 var usage1 = Usage.Read();
+long allocated1 = GC.GetTotalAllocatedBytes(precise: false);
+int gen0Collections1 = GC.CollectionCount(0), gen1Collections1 = GC.CollectionCount(1), gen2Collections1 = GC.CollectionCount(2);
 long r1 = Interlocked.Read(ref requests), o1 = Interlocked.Read(ref octets), f1 = Interlocked.Read(ref failures);
 var elapsed = wall.Elapsed.TotalSeconds;
 stop.Cancel();
@@ -134,7 +141,8 @@ catch (TimeoutException)
 Console.WriteLine(string.Create(System.Globalization.CultureInfo.InvariantCulture,
     $"{kind} {r1 - r0} {o1 - o0} {f1} {(cpu1 - cpu0).TotalSeconds:F4} {elapsed:F4} " +
     $"{usage1.User - usage0.User:F4} {usage1.System - usage0.System:F4} {usage1.MinorFaults - usage0.MinorFaults} " +
-    $"{usage1.VoluntarySwitches - usage0.VoluntarySwitches} {usage1.InvoluntarySwitches - usage0.InvoluntarySwitches}"));
+    $"{usage1.VoluntarySwitches - usage0.VoluntarySwitches} {usage1.InvoluntarySwitches - usage0.InvoluntarySwitches} " +
+    $"{allocated1 - allocated0} {gen0Collections1 - gen0Collections0} {gen1Collections1 - gen1Collections0} {gen2Collections1 - gen2Collections0}"));
 client?.Dispose();
 return 0;
 
