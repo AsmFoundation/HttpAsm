@@ -26,6 +26,11 @@
 # checked (status 200, exactly the octets asked for) - a run with any failure stops the script. Each
 # round runs every kind once, the order reversed every other round; a kind's verdict is the geometric
 # mean over the rounds of SocketsHttpHandler's cost over its own (above 1: it costs less).
+# Beside the verdict, where each kind's CPU went, over all its rounds (getrusage, every thread): how busy
+# the client's one CPU was (CPU over wall time: 1.00 means it never idled - a kind that spins while it
+# waits shows it, so in serial, where the client waits on every round trip, a busy kind's cost is its
+# round trip rather than its work), the kernel's share of that CPU, and per request the minor page
+# faults and the context switches, voluntary (a thread that blocked) and involuntary.
 # Nothing else may load the machine meanwhile. On Windows' WSL that includes Windows itself, which no
 # tool inside WSL sees: check its load first (typeperf's Processor(_Total) less vmmemWSL's share).
 #
@@ -101,13 +106,16 @@ for round in $(seq "$rounds"); do
       # EXIT trap (2026-12-13: the first C0 run stopped so at the blocking kind with no word of why).
       code=0
       line="$(taskset -c "$client_cpu" "$dotnet" "$bench" "$kind" "http://127.0.0.1:$port$path" "$inflight" "$seconds" "$expected" 2> "$work/err")" || code=$?
-      read -r _ requests octets failures cpu wall <<< "$line"
-      if [ "$code" != 0 ] || [ "${failures:-1}" != 0 ] || [ "${requests:-0}" = 0 ]; then
+      read -r _ requests octets failures cpu wall user sys minflt nvcsw nivcsw <<< "$line"
+      # A line without the usage fields is a bench older than this script (built before 2026-12-14): its run is no
+      # use to the report's usage table, so it stops here rather than print zeros there.
+      if [ "$code" != 0 ] || [ "${failures:-1}" != 0 ] || [ "${requests:-0}" = 0 ] || [ -z "${nivcsw:-}" ]; then
         echo "httpclient.sh: $kind failed in $scenario (round $round, exit $code): $line" >&2
         cat "$work/err" >&2
         exit 1
       fi
-      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$round" "$scenario" "$kind" "$requests" "$octets" "$cpu" "$wall" >> "$raw"
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$round" "$scenario" "$kind" "$requests" "$octets" "$cpu" \
+        "$wall" "$user" "$sys" "$minflt" "$nvcsw" "$nivcsw" >> "$raw"
       echo "round $round $scenario $kind: $requests requests, $cpu s CPU" >&2
     done
   done
@@ -144,6 +152,19 @@ done
           if (n) printf "**%s, %s: %.3f** (geometric mean of %d rounds of sockets / %s, %.3f to %.3f)\n\n", k, s, exp(logsum / n), n, k, lo, hi
         }
       }' "$raw" | sort
+    # Where the CPU went, each kind's rounds summed: the counters are summed before dividing, so a round with more
+    # requests weighs more, as it did on the CPU.
+    echo "| kind | busy (CPU / wall) | kernel's share | minor faults / request | voluntary switches / request | involuntary / request |"
+    echo "|---|---:|---:|---:|---:|---:|"
+    awk -F'\t' -v s="$scenario" '
+      $2 == s { k = $3; kinds[k]; req[k] += $4; cpu[k] += $6; wall[k] += $7; user[k] += $8; sys[k] += $9
+                flt[k] += $10; vol[k] += $11; inv[k] += $12 }
+      END {
+        for (k in kinds)
+          printf "| %s | %.2f | %.2f | %.2f | %.2f | %.2f |\n", k, cpu[k] / wall[k], \
+            (user[k] + sys[k] > 0 ? sys[k] / (user[k] + sys[k]) : 0), flt[k] / req[k], vol[k] / req[k], inv[k] / req[k]
+      }' "$raw" | sort
+    echo
   done
 } | tee "$report"
 echo "httpclient.sh: report written to $report" >&2

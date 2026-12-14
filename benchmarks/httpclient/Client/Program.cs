@@ -1,7 +1,11 @@
 // httpclient-bench - phase C0's load program (benchmarks/httpclient/README.md): one client kind against one URL,
 // `concurrency` requests in flight for a warm-up, then a timed window; prints what the window completed and the CPU
 // the whole process took in it, on one line, for httpclient.sh:
-//   <kind> <requests> <octets> <failures> <cpu seconds> <wall seconds>
+//   <kind> <requests> <octets> <failures> <cpu seconds> <wall seconds> <user seconds> <system seconds>
+//   <minor faults> <voluntary switches> <involuntary switches>
+// The last five are the window's from getrusage (every thread of the process, those that ended in it included): they
+// say where a kind's CPU went - its own code or the kernel's, fresh pages touched, threads that slept and woke - which
+// the cost alone cannot (the first C0 run, 2026-12-14 on worker1, left two of its results unexplained without them).
 // Usage: httpclient-bench <kind> <url> <concurrency> <seconds> <expected octets> [warm-up seconds, default 2]
 // Kinds:
 //   sockets     HttpClient over .NET's own SocketsHttpHandler, its defaults (the rival).
@@ -107,11 +111,13 @@ await Task.Delay(TimeSpan.FromSeconds(warmup));
 var process = Process.GetCurrentProcess();
 process.Refresh();
 var cpu0 = process.TotalProcessorTime;
+var usage0 = Usage.Read();
 long r0 = Interlocked.Read(ref requests), o0 = Interlocked.Read(ref octets);
 var wall = Stopwatch.StartNew();
 await Task.Delay(TimeSpan.FromSeconds(seconds));
 process.Refresh();
 var cpu1 = process.TotalProcessorTime;
+var usage1 = Usage.Read();
 long r1 = Interlocked.Read(ref requests), o1 = Interlocked.Read(ref octets), f1 = Interlocked.Read(ref failures);
 var elapsed = wall.Elapsed.TotalSeconds;
 stop.Cancel();
@@ -126,7 +132,9 @@ catch (TimeoutException)
 // Requests, octets and CPU are the window's; failures are the whole run's, the warm-up's included: one failure
 // anywhere makes the run no measurement, so none may hide before the window.
 Console.WriteLine(string.Create(System.Globalization.CultureInfo.InvariantCulture,
-    $"{kind} {r1 - r0} {o1 - o0} {f1} {(cpu1 - cpu0).TotalSeconds:F4} {elapsed:F4}"));
+    $"{kind} {r1 - r0} {o1 - o0} {f1} {(cpu1 - cpu0).TotalSeconds:F4} {elapsed:F4} " +
+    $"{usage1.User - usage0.User:F4} {usage1.System - usage0.System:F4} {usage1.MinorFaults - usage0.MinorFaults} " +
+    $"{usage1.VoluntarySwitches - usage0.VoluntarySwitches} {usage1.InvoluntarySwitches - usage0.InvoluntarySwitches}"));
 client?.Dispose();
 return 0;
 
@@ -177,6 +185,49 @@ static async Task RawLoopAsync(Uri url, byte[] request, long expected, Cancellat
             return;
         }
     }
+}
+
+/// <summary>
+/// The process's resource use so far, from getrusage(RUSAGE_SELF): CPU split into the process's own code and the
+/// kernel's on its behalf, minor page faults (a fresh page's first touch: a buffer mapped, grown or given back and
+/// mapped again), and context switches - voluntary (a thread that blocked: a wait, a read with nothing to read) and
+/// involuntary (a thread the scheduler took off the CPU). Every thread of the process is counted, ended ones too, so
+/// the difference of two readings is the whole process's, whatever threads came and went between them.
+/// </summary>
+/// <param name="User">CPU seconds in the process's own code.</param>
+/// <param name="System">CPU seconds in the kernel on its behalf (system calls, faults).</param>
+/// <param name="MinorFaults">Page faults served without I/O.</param>
+/// <param name="VoluntarySwitches">Times a thread gave up the CPU to wait.</param>
+/// <param name="InvoluntarySwitches">Times the scheduler took the CPU from a runnable thread.</param>
+internal readonly record struct Usage(double User, double System, long MinorFaults, long VoluntarySwitches, long InvoluntarySwitches)
+{
+    /// <summary>getrusage's RUSAGE_SELF: the calling process, all its threads.</summary>
+    private const int RusageSelf = 0;
+
+    /// <summary>
+    /// Reads the process's usage now.
+    /// </summary>
+    /// <returns>The reading.</returns>
+    /// <exception cref="InvalidOperationException">getrusage failed (it does not, for RUSAGE_SELF and a valid buffer,
+    /// on any Linux; the check keeps a broken reading from passing as zeros).</exception>
+    /// <exception cref="DllNotFoundException">Not on Linux with glibc: the bench runs only there (httpclient.sh).</exception>
+    internal static Usage Read()
+    {
+        // struct rusage on x86-64 Linux: two timevals (seconds, microseconds), then fourteen longs - ru_minflt is the
+        // fifth of them, ru_nvcsw and ru_nivcsw the last two. 18 longs, 144 octets.
+        var r = new long[18];
+        if (GetRusage(RusageSelf, r) != 0)
+            throw new InvalidOperationException("getrusage failed");
+        return new Usage(r[0] + r[1] / 1e6, r[2] + r[3] / 1e6, r[8], r[16], r[17]);
+    }
+
+    /// <summary>getrusage(2), from glibc by its soname: the bare name "libc" needs the development package's link
+    /// (libc.so), which a measuring host without a compiler lacks (worker1).</summary>
+    /// <param name="who">RUSAGE_SELF.</param>
+    /// <param name="usage">The 18 longs of struct rusage, filled.</param>
+    /// <returns>0, or -1 with errno set.</returns>
+    [System.Runtime.InteropServices.DllImport("libc.so.6", EntryPoint = "getrusage")]
+    private static extern int GetRusage(int who, [System.Runtime.InteropServices.Out] long[] usage);
 }
 
 /// <summary>
