@@ -10,7 +10,9 @@
 #   dotnet build benchmarks/httpclient/Client -c Release -p:DisableTransitiveProjectReferences=true
 #   benchmarks/httpclient/httpclient.sh [seconds per run, default 8]
 # Environment: ROUNDS (default 5), CLIENT_CPU (default 2: one CPU, "1 core everywhere"), SERVER_CPUS
-# (default 8-11), SERVER_WORKERS (default 4), KINDS (default "sockets alone raw blocking workers"), SERVE (a
+# (default 8-11), SERVER_WORKERS (default 4), KINDS (default "sockets alone raw blocking workers"; a kind written
+# LABEL:KIND@DIR runs KIND from the bench output in DIR, with that build's handler and library, reported as LABEL - rival
+# builds in the same rounds; sockets must stay among the kinds, as every ratio's baseline), SERVE (a
 # prebuilt httpasm-serve, for a host without a C compiler; default: built here from tests/interop/serve.c),
 # SCENARIOS (default "small large serial slow"), DOTNET (default $HOME/.dotnet/dotnet), MEASURED (the commit the report
 # names; default git describe's - which fails in WSL inside a git worktree made on Windows, whose .git file holds a
@@ -106,23 +108,32 @@ for round in $(seq "$rounds"); do
   [ $(( round % 2 )) -eq 0 ] && order="$(echo "$kinds" | tr ' ' '\n' | tac | tr '\n' ' ')"
   for scenario in $scenarios; do
     read -r path inflight expected < <(scenario_args "$scenario")
-    for kind in $order; do
+    for token in $order; do
+      # A kind may name a build of its own - LABEL:KIND@DIR runs KIND from DIR/httpclient-bench.dll, a whole bench
+      # output with its own HttpAsm.Net.Http and libhttpasm.so beside it, and reports it as LABEL - so rival builds
+      # of the handler and the library run side by side in the same rounds (C1's buffer study, 2026-12-14). A plain
+      # token is a kind of the default bench, reported by its own name.
+      kind="$token"; label="$token"; dll="$bench"
+      case "$token" in
+        *:*@*) label="${token%%:*}"; rest="${token#*:}"; kind="${rest%%@*}"; dll="${rest#*@}/httpclient-bench.dll" ;;
+      esac
+      [ -e "$dll" ] || { echo "httpclient.sh: $dll is missing (kind $token)" >&2; exit 2; }
       # The bench's exit status is read here, not left to set -e: an assignment from a failing command substitution
       # would end the script at once - silently, before the message below and with the bench's stderr deleted by the
       # EXIT trap (2026-12-13: the first C0 run stopped so at the blocking kind with no word of why).
       code=0
-      line="$(taskset -c "$client_cpu" "$dotnet" "$bench" "$kind" "http://127.0.0.1:$port$path" "$inflight" "$seconds" "$expected" 2> "$work/err")" || code=$?
+      line="$(taskset -c "$client_cpu" "$dotnet" "$dll" "$kind" "http://127.0.0.1:$port$path" "$inflight" "$seconds" "$expected" 2> "$work/err")" || code=$?
       read -r _ requests octets failures cpu wall user sys minflt nvcsw nivcsw <<< "$line"
       # A line without the usage fields is a bench older than this script (built before 2026-12-14): its run is no
       # use to the report's usage table, so it stops here rather than print zeros there.
       if [ "$code" != 0 ] || [ "${failures:-1}" != 0 ] || [ "${requests:-0}" = 0 ] || [ -z "${nivcsw:-}" ]; then
-        echo "httpclient.sh: $kind failed in $scenario (round $round, exit $code): $line" >&2
+        echo "httpclient.sh: $label failed in $scenario (round $round, exit $code): $line" >&2
         cat "$work/err" >&2
         exit 1
       fi
-      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$round" "$scenario" "$kind" "$requests" "$octets" "$cpu" \
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$round" "$scenario" "$label" "$requests" "$octets" "$cpu" \
         "$wall" "$user" "$sys" "$minflt" "$nvcsw" "$nivcsw" >> "$raw"
-      echo "round $round $scenario $kind: $requests requests, $cpu s CPU" >&2
+      echo "round $round $scenario $label: $requests requests, $cpu s CPU" >&2
     done
   done
 done
