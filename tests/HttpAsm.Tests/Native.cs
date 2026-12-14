@@ -3479,6 +3479,27 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_post")]
     internal static partial int UpstreamPost(nint server, nint upstream, HttpRequest* request, byte* body, nuint length, nint done, nint context);
 
+    /// <summary>int httpasm_upstream_post_borrowed(server, upstream, request, body, length, done, context) (C1's write
+    /// side): httpasm_upstream_post with the body lent - sent from this memory, which stays unchanged until done().</summary>
+    /// <param name="server">A started server (a no-listen one, usually).</param>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="request">The request (its head serialized here: it may go on return).</param>
+    /// <param name="body">The body (lent until done()).</param>
+    /// <param name="length">Its length.</param>
+    /// <param name="done">void (*)(void *context, httpasm_exchange *, const httpasm_client_response *, int error).</param>
+    /// <param name="context">done's first argument.</param>
+    /// <returns>0, -EINVAL, -ECANCELED, -HTTPASM_ERROR_* or -ENOMEM.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_post_borrowed")]
+    internal static partial int UpstreamPostBorrowed(nint server, nint upstream, HttpRequest* request, byte* body, nuint length, nint done, nint context);
+
+    /// <summary>int httpasm_upstream_cancel(server, context) (C1): ends the posted request whose done() would get this
+    /// context - dropped from its wait or its connection closed - done() hearing -ECANCELED.</summary>
+    /// <param name="server">The server it was posted to.</param>
+    /// <param name="context">Its done() context.</param>
+    /// <returns>0, -EINVAL, -ECANCELED (the server is not running) or -ENOMEM.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_cancel")]
+    internal static partial int UpstreamCancel(nint server, nint context);
+
     /// <summary>const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange
     /// *exchange): HTTPS's state of the exchange's connection, or NULL on cleartext.</summary>
     /// <param name="exchange">The exchange.</param>

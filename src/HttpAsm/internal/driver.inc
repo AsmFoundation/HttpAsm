@@ -1410,6 +1410,11 @@ struc usend
     ; reference, until the worker has its pool (ha_up_posted).
     .upstream:          resq 1  ; the posted request's upstream (0 once the worker took it)
     .worker:            resq 1  ; the posted request's worker; 0 for an exchange's (its conn's worker)
+    ; (C1's write side) A body the caller lends until done() (httpasm_upstream_post_borrowed): .bytes
+    ; and .length are then the head alone, and up_write sends both pieces with one sendmsg - the
+    ; body never copied. 0 and 0 for a body copied into .bytes (every other request).
+    .body:              resq 1  ; the borrowed body, or 0
+    .body_length:       resq 1  ; its octets, or 0
 endstruc
 ; What follows a C_UPSTREAM conn in its block (UPX: its offset).
 struc upx

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace HttpAsm.Tests;
@@ -576,6 +577,138 @@ public sealed unsafe class UpstreamPathTests
         }
     }
 
+    /// <summary>A pinned array of n octets that tells one place from another (octet i is i mod 251): a body to lend,
+    /// which stays where it is until the test drops it.</summary>
+    /// <param name="n">Its length.</param>
+    /// <returns>The pinned array.</returns>
+    private static byte[] LentPattern(int n)
+    {
+        byte[] body = GC.AllocateArray<byte>(n, pinned: true);
+        for (int i = 0; i < n; i++)
+        {
+            body[i] = (byte)(i % 251);
+        }
+
+        return body;
+    }
+
+    /// <summary>
+    /// (C1's write side) A lent body larger than the sockets' buffers (httpasm_upstream_post_borrowed), to an upstream
+    /// that reads nothing for 300 ms: the head's block and the body leave in one sendmsg until the socket is full
+    /// (EAGAIN), and the rest of the body from the lent memory as the upstream reads - the body's own octets, checked
+    /// by their SHA-256 at the upstream.
+    /// </summary>
+    [Fact]
+    public void WritesALentBodyLargerThanTheSocketsBuffers()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            Pause.AtLeast(300);
+            (string head, List<byte> rest) = RawUpstream.ReadHead(socket);
+            string digest = RawUpstream.Digest(socket, rest, RawUpstream.ContentLength(head));
+            socket.Send(Encoding.Latin1.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {digest.Length}\r\n\r\n{digest}"));
+            RawUpstream.WaitForClose(socket);
+        });
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(upstream.Port);
+        try
+        {
+            byte[] body = LentPattern(16 * 1024 * 1024);
+            Assert.Equal(0, engine.PostLent(up, "POST", "/big", body));
+            PostEngine.Done done = engine.Wait(1)[0];
+            Assert.Equal(0, done.Error);
+            Assert.Equal(Convert.ToHexString(SHA256.HashData(body)), done.Body);
+            GC.KeepAlive(body);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// (C1's write side) FailsOrRepeatsARequestResetWhileLeaving with the bodies lent: the POST cut off while leaving
+    /// fails with the write's error, and the PUT on a reused connection is sent again on another from the lent memory's
+    /// start - its head and its whole body again, checked by the body's SHA-256 where it is answered.
+    /// </summary>
+    [Fact]
+    public void FailsOrRepeatsALentRequestResetWhileLeaving()
+    {
+        Platform.RequireLinuxX64();
+        int resets = 0;
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            while (RawUpstream.TryReadHead(socket, out string head, out List<byte> rest))
+            {
+                string target = head.Split(' ')[1];
+                if (target.StartsWith("/reset", StringComparison.Ordinal) && Interlocked.Increment(ref resets) is 1 or 2)
+                {
+                    socket.LingerState = new LingerOption(true, 0);         // an RST, the body still coming
+                    return;
+                }
+
+                string digest = RawUpstream.Digest(socket, rest, RawUpstream.ContentLength(head));
+                string text = target.StartsWith("/reset", StringComparison.Ordinal) ? "repeated " + digest : "warm";
+                socket.Send(Encoding.Latin1.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {text.Length}\r\n\r\n{text}"));
+            }
+        });
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(upstream.Port);
+        try
+        {
+            byte[] body = LentPattern(16 * 1024 * 1024);
+            Assert.Equal(0, engine.PostLent(up, "POST", "/reset-post", body));
+            int error = engine.Wait(1)[0].Error;
+            Assert.True(error is Econnreset or Epipe, $"the POST's error: {error}");
+
+            Assert.Equal(0, engine.Post(up, "GET", "/warm"));
+            Assert.Equal("warm", engine.Wait(1)[0].Body);
+            Assert.Equal(0, engine.PostLent(up, "PUT", "/reset-put", body));
+            PostEngine.Done put = engine.Wait(1)[0];
+            Assert.Equal(0, put.Error);
+            Assert.Equal("repeated " + Convert.ToHexString(SHA256.HashData(body)), put.Body);
+            GC.KeepAlive(body);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// (C1's write side) A lent post's head is serialized alone into a block of its own, which grows like any head's
+    /// past its first 1 KiB guess (a 3,000-octet field here) with no room kept for the body; a lent post of no body
+    /// (null, length 0) is framed as any POST without one (Content-Length: 0).
+    /// </summary>
+    [Fact]
+    public void SerializesALentPostsHeadAlone()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(r =>
+            UpstreamReply.Ok($"{(r.Header("X-Long") ?? "").Length} {r.Header("Content-Length")} {Encoding.Latin1.GetString(r.Body)}"));
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(upstream.Port);
+        try
+        {
+            byte[] body = LentPattern(5);
+            Assert.Equal(0, engine.PostLent(up, "POST", "/long", body, ("X-Long", new string('v', 3000))));
+            PostEngine.Done done = engine.Wait(1)[0];
+            Assert.Equal(0, done.Error);
+            Assert.Equal("3000 5 " + Encoding.Latin1.GetString(body), done.Body);
+
+            Assert.Equal(0, engine.PostLent(up, "POST", "/empty", null));
+            done = engine.Wait(1)[0];
+            Assert.Equal(0, done.Error);
+            Assert.Equal("0 0 ", done.Body);
+            GC.KeepAlive(body);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
     /// <summary>
     /// The worker sleeps until its earliest timer, whichever kind comes first: here a response timeout (100 ms) before
     /// the tick of a request waiting for a resting member - the timeout fires first, the waiting request ends at its
@@ -854,6 +987,34 @@ internal sealed class RawUpstream : IDisposable
         }
 
         return 0;
+    }
+
+    /// <summary>(C1's write side) Reads a body and gives its SHA-256 (hex): the octets already read count first - so a
+    /// lent body is checked octet for octet without holding it.</summary>
+    /// <param name="socket">The connection.</param>
+    /// <param name="rest">The octets read past the head.</param>
+    /// <param name="length">The body's length.</param>
+    /// <returns>Its SHA-256, upper-case hex.</returns>
+    /// <exception cref="IOException">The connection ended first.</exception>
+    public static string Digest(Socket socket, List<byte> rest, long length)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(rest.ToArray());
+        long left = length - rest.Count;
+        byte[] buffer = new byte[1 << 20];
+        while (left > 0)
+        {
+            int n = socket.Receive(buffer, (int)Math.Min(buffer.Length, left), SocketFlags.None);
+            if (n == 0)
+            {
+                throw new IOException("the connection ended inside the body");
+            }
+
+            hash.AppendData(buffer, 0, n);
+            left -= n;
+        }
+
+        return Convert.ToHexString(hash.GetHashAndReset());
     }
 
     /// <summary>Reads and drops a body: the octets already read count first.</summary>

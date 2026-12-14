@@ -2,7 +2,7 @@
 
 Upstreams (phase G): an asynchronous HTTP/1.1 client inside the server's own workers. A handler sends its exchange's request to an upstream (httpasm\_exchange\_send) and returns; the worker that read the request drives the upstream connection in its own loop and, when the answer is whole, calls the caller's done() on that same worker, where httpasm\_exchange\_respond answers the exchange at once: no other thread, no post, no wake. Connections to each member are kept alive and reused per worker; a member whose dial fails rests, and requests go to the others. Linux, like the server.
 
-**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post)
+**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post) · [`httpasm_upstream_post_borrowed`](#httpasm_upstream_post_borrowed) · [`httpasm_upstream_cancel`](#httpasm_upstream_cancel)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -196,4 +196,38 @@ int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream
  * up across a stop and that start can be there). */
 int httpasm_upstream_post(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
                           const uint8_t *body, size_t length, httpasm_upstream_done done, void *context);
+```
+
+<a id="httpasm_upstream_post_borrowed"></a>
+
+### `httpasm_upstream_post_borrowed`
+
+```c
+/* (M5's client, C1) httpasm_upstream_post with the body lent rather than copied: the request's head is serialized
+ * here (the request may go when this returns), and the worker sends head and body with one sendmsg from the caller's
+ * memory - no copy of the body anywhere before the kernel's. The body must stay allocated and unchanged until done()
+ * runs: every attempt reads it from there, a retry on another connection included. Measured on a 1 MiB upload, a
+ * lent body cost half a copied one's CPU; a body of a few KiB costs about what its copy does. The same arguments,
+ * results and refusals as httpasm_upstream_post; a refused post leaves the body unread.
+ * Footgun: a body freed or changed before done() is sent freed or changed - lend only what nothing else writes. */
+int httpasm_upstream_post_borrowed(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
+                                   const uint8_t *body, size_t length, httpasm_upstream_done done, void *context);
+```
+
+<a id="httpasm_upstream_cancel"></a>
+
+### `httpasm_upstream_cancel`
+
+```c
+/* (M5's client, C1) Ends a posted request early, from any thread: the worker that holds the request whose done()
+ * would get this context drops it from its pool's wait for a connection, or closes the connection it is on - dialing,
+ * sending, or awaiting its answer: the upstream sees the request cut short - and calls done(context, NULL, NULL,
+ * -ECANCELED) on itself; a lent body is the caller's again from then. The cancel is posted to every worker, as a
+ * request is posted, and each takes it after the posts that came before it - so a cancel made after its post returned
+ * always finds the request unless it ended first; a request already answered or failed is left as it is, done() as
+ * it came. Returns 0; -EINVAL (a NULL argument); -ECANCELED (the server is not running: a stop ends every request
+ * itself); -ENOMEM (nothing done: the request goes on to its own end).
+ * Footgun: the context is the request's key - reuse one only once its done() ran and its last cancel returned, or a
+ * cancel may end the request that has it next; the server must outlive the call, as for a post. */
+int httpasm_upstream_cancel(httpasm_server *server, void *context);
 ```

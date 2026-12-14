@@ -667,6 +667,8 @@ extern httpasm_upstream_create      ; httpasm_upstream * (const httpasm_upstream
 extern httpasm_upstream_destroy     ; void (upstream): releases the caller's reference (freed once no proxy or worker holds it)
 extern httpasm_exchange_send        ; int (exchange, upstream, request, body, length, done, context)
 extern httpasm_upstream_post        ; int (server, upstream, request, body, length, done, context): from any thread (M5's client)
+extern httpasm_upstream_post_borrowed ; int (server, upstream, request, body, length, done, context): the body lent until done() (M5's client, C1)
+extern httpasm_upstream_cancel      ; int (server, context): ends a posted request early, done() hears -ECANCELED (M5's client, C1)
 
 ; -----------------------------------------------------------------------------
 ; The proxy (phase G2, httpasm.h "The proxy"): an httpasm_handler that routes each request by its

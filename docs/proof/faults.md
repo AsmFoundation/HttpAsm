@@ -24,7 +24,9 @@ One run of the scenario is a whole life, through the public API as any caller dr
   a mapping of its own, kept for the connection's next answer (in use); a 17 MiB answer on the same
   connection, which grows that kept mapping with `mremap` and gives it back the moment it is done (no idle
   connection holds more than 16 MiB); a request on the connection again, or on a new one when giving the
-  input back failed; a request the server's own handler sends upstream; and the proxy - its create, a request whose
+  input back failed; a cancel to a server of two workers, whose two records are both allocated before either is
+  pushed (so a lack of memory leaves no worker with half a cancel); a request the server's own handler sends
+  upstream; and the proxy - its create, a request whose
   4 KB cookie needs the handler's heap area, a live update. A posted request must reach its
   callback whatever fails, so the step waits for each with no time limit: a lost one would hold the child
   until its alarm.
@@ -78,7 +80,7 @@ the requests must still be served.
 - **Give every step a row of its own.** The worker threads' allocations are named by step, in tables with
   room for a fixed number of steps; past the last, steps share its row and their sites are named alike.
   The scenario had grown to 29 steps against room for 24 - found on 2026-12-12, when the upstream client's
-  steps listed their sites under "the trust stores' loads". The tables hold 40 now, for the scenario's 38.
+  steps listed their sites under "the trust stores' loads". The tables hold 40 now, for the scenario's 39.
 - **A partial load is a failure.** While only allocations fail, a store loaded from a directory must hold
   every entry its files hold or report the failure: a CRL store that quietly passed over a file would read
   "unknown" where it should read "revoked".

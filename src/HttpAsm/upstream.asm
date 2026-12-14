@@ -362,6 +362,7 @@ httpasm_exchange_send:
     mov     rdi, r12
     mov     rsi, r13
     mov     rdx, r14
+    xor     ecx, ecx                        ; the body copied: the caller's may go on return
     call    up_prepare
     test    rax, rax
     js      .out                            ; -HTTPASM_ERROR_* (nothing sent) or -ENOMEM: eax holds it
@@ -418,12 +419,16 @@ httpasm_exchange_send:
 ;   (Content-Length from length, or 0 for POST, PUT and PATCH; only HTTPASM_REQUEST_CLOSE kept of
 ;   the caller's flags) and written with its body into one block, so the caller's request and body
 ;   may go once this returns, and a retry on another connection sends the very same octets.
+;   (C1's write side) A borrowed body (ecx = 1: httpasm_upstream_post_borrowed) is not copied: the
+;   block holds the head alone, and the record names the caller's body, which the caller keeps
+;   unchanged until done() - up_write sends the two pieces with one sendmsg.
 ;   In: rdi = request, rsi = body (the caller checked it: not NULL when length is not 0),
-;       rdx = length.
-;   Out: rax = the record - .bytes, .length, .method and .close set; .next, .error, .attempts,
-;   .upstream and .worker 0; .exchange, .done, .context and .started left for the caller - or a
-;   negative rax: -HTTPASM_ERROR_* (the writer refused the request) or -ENOMEM, with nothing left
-;   allocated. (rax is tested whole: every caller returns eax, which holds the same error.)
+;       rdx = length, ecx = 1 to borrow the body, 0 to copy it.
+;   Out: rax = the record - .bytes, .length, .method, .close, .body and .body_length set; .next,
+;   .error, .attempts, .upstream and .worker 0; .exchange, .done, .context and .started left for
+;   the caller - or a negative rax: -HTTPASM_ERROR_* (the writer refused the request) or -ENOMEM,
+;   with nothing left allocated. (rax is tested whole: every caller returns eax, which holds the
+;   same error.)
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 PRE_REQUEST equ 0       ; httpasm_request: the caller's, with this client's framing
@@ -445,12 +450,20 @@ up_prepare:
     mov     r12, rdi                        ; request
     mov     r13, rsi                        ; body
     mov     r14, rdx                        ; length
+    mov     ebx, ecx                        ; borrow (1) or copy (0): rbx is the record only at the end
 
     ; The request with this client's framing (as httpasm_client_send frames it).
     lea     rdi, [rsp + PRE_REQUEST]
     mov     rsi, r12
     mov     ecx, httpasm_request_size
     rep     movsb
+    ; (C1's write side) The body's room in the block, from here in r12 (the request was copied):
+    ; all of it when copied, none when borrowed.
+    mov     r12, r14
+    test    ebx, ebx
+    jz      .room
+    xor     r12d, r12d
+.room:
     mov     rdi, [rsp + PRE_REQUEST + httpasm_request.method]
     mov     esi, [rsp + PRE_REQUEST + httpasm_request.method_length]
     call    ha_method_lookup
@@ -469,9 +482,10 @@ up_prepare:
     mov     [rsp + PRE_REQUEST + httpasm_request.content_length], r14
 .framed:
 
-    ; Serialized once, head then body in one block. The head's size is not known before writing
-    ; it: its room starts at HA_UP_HEAD_ROOM and doubles until it fits.
-    lea     rax, [r14 + HA_UP_HEAD_ROOM]
+    ; Serialized once, head then body in one block (a borrowed body: the head alone). The head's
+    ; size is not known before writing it: its room starts at HA_UP_HEAD_ROOM and doubles until it
+    ; fits.
+    lea     rax, [r12 + HA_UP_HEAD_ROOM]
     mov     [rsp + PRE_CAP], rax
 .allocate:
     mov     rdi, [rsp + PRE_CAP]
@@ -481,7 +495,7 @@ up_prepare:
     mov     [rsp + PRE_BYTES], rax
     mov     rdi, rax
     mov     rsi, [rsp + PRE_CAP]
-    sub     rsi, r14                        ; the head's room: the rest is the body's
+    sub     rsi, r12                        ; the head's room: the rest is the body's
     lea     rdx, [rsp + PRE_REQUEST]
     call    httpasm_h1_write_request
     test    rax, rax
@@ -489,9 +503,9 @@ up_prepare:
     mov     rdi, [rsp + PRE_BYTES]          ; too small: twice the head's room
     call    free wrt ..plt
     mov     rax, [rsp + PRE_CAP]
-    sub     rax, r14
+    sub     rax, r12
     shl     rax, 1
-    add     rax, r14
+    add     rax, r12
     mov     [rsp + PRE_CAP], rax
     jmp     .allocate
 .written:
@@ -499,9 +513,9 @@ up_prepare:
     mov     rdi, [rsp + PRE_BYTES]
     add     rdi, rax
     mov     rsi, r13
-    mov     rcx, r14
-    rep     movsb                           ; the body after the head (nothing for no body)
-    add     rax, r14
+    mov     rcx, r12
+    rep     movsb                           ; the body after the head (nothing for none, or borrowed)
+    add     rax, r12
     mov     [rsp + PRE_TOTAL], rax
 
     ; Its record.
@@ -525,6 +539,15 @@ up_prepare:
     mov     [rbx + usend.error], rax        ; (and .attempts: its first try)
     mov     [rbx + usend.upstream], rax     ; (M5's client: a post's two fields, set by the post)
     mov     [rbx + usend.worker], rax
+    ; (C1's write side) The borrowed body - the length less the room the block gave it: all of it
+    ; when borrowed, nothing when copied, and then no pointer kept either.
+    mov     rax, r14
+    sub     rax, r12
+    mov     [rbx + usend.body_length], rax
+    mov     rcx, r13
+    test    rax, rax
+    cmovz   rcx, rax
+    mov     [rbx + usend.body], rcx
     mov     rax, rbx
     jmp     .out
 
@@ -580,10 +603,34 @@ up_prepare:
 ;   reads and pushes onto (httpasm.h: stop, let every poster return, then destroy).
 ; -----------------------------------------------------------------------------
 PST_FRAME   equ 8       ; six pushes + 8: aligned for the calls
+PST_MODE    equ 0       ; (C1's write side) the frame's one slot: 1 the body borrowed, 0 copied
 PST_CONTEXT equ PST_FRAME + 56      ; the 7th argument, past the pushes and the return address
+
+; -----------------------------------------------------------------------------
+; int httpasm_upstream_post_borrowed(httpasm_server *server, httpasm_upstream *upstream,
+;                                    const httpasm_request *request, const uint8_t *body,
+;                                    size_t length, httpasm_upstream_done done, void *context)
+;   (M5's client, C1's write side; the owner's pick of 2026-12-14, "A post of its own") httpasm_upstream_post
+;   with the body lent rather than copied: the worker sends it from the caller's memory (up_write: one
+;   sendmsg of the head's block and the body), so the caller must keep it allocated and unchanged until
+;   done() - every attempt, a retry on another connection included, sends it again from there. The
+;   request itself may still go on return (its head is serialized here). Same arguments, results and
+;   refusals as httpasm_upstream_post, whose code this enters with eax = 1. Measured (C1's write side,
+;   worker1): a lent 1 MiB upload cost half a copied one's CPU, level with .NET's own handler.
+;   Footgun: a body changed or freed before done() is sent changed, or read after its free.
+; -----------------------------------------------------------------------------
+global httpasm_upstream_post_borrowed:function (httpasm_upstream_post_borrowed.end - httpasm_upstream_post_borrowed)
+align 16
+httpasm_upstream_post_borrowed:
+    mov     eax, 1                          ; the body lent until done()
+    jmp     httpasm_upstream_post.entry
+.end:
+
 global httpasm_upstream_post:function (httpasm_upstream_post.end - httpasm_upstream_post)
 align 16
 httpasm_upstream_post:
+    xor     eax, eax                        ; the body copied: the caller's may go on return
+.entry:
     push    rbx
     push    rbp
     push    r12
@@ -591,6 +638,7 @@ httpasm_upstream_post:
     push    r14
     push    r15
     sub     rsp, PST_FRAME
+    mov     [rsp + PST_MODE], eax
     mov     rbx, rdi                        ; server
     mov     rbp, rsi                        ; upstream
     mov     r12, rdx                        ; request
@@ -620,6 +668,7 @@ httpasm_upstream_post:
     mov     rdi, r12
     mov     rsi, r13
     mov     rdx, r14
+    mov     ecx, [rsp + PST_MODE]           ; borrowed (httpasm_upstream_post_borrowed) or copied
     call    up_prepare
     test    rax, rax
     js      .out                            ; -HTTPASM_ERROR_* or -ENOMEM: eax holds it
@@ -680,6 +729,116 @@ httpasm_upstream_post:
 .end:
 
 ; -----------------------------------------------------------------------------
+; int httpasm_upstream_cancel(httpasm_server *server, void *context)
+;   (C1, the owner's pick of 2026-12-14: "Cancel in the worker, now") Ends a posted request early, from any
+;   thread (httpasm.h). The caller does not know which worker took its request, so a record naming the
+;   context - a usend whose done is 0, which no post ever has - is pushed onto every worker's posts'
+;   stack, exactly as a post is pushed (the same lock cmpxchg, the same wake when the worker sleeps).
+;   Each worker takes it in posting order, after every post pushed before it - the request's own among
+;   them, since a caller cancels only after its post returned - and ends the request with that context
+;   if it holds it (up_cancel): one worker does, the others find nothing. Every record is allocated
+;   before any is pushed, so a lack of memory leaves no worker with half a cancel.
+;   In: rdi = server, rsi = context.
+;   Out: eax = 0 (pushed to every worker still taking posts; done() then hears -ECANCELED unless the
+;   request ended first, its answer or failure delivered as it is); -EINVAL (a NULL argument);
+;   -ECANCELED (the server is not running: a stop ends every request itself); -ENOMEM (nothing
+;   pushed: the request goes on to its own end).
+;   Footgun: the context is the key. A caller reuses one only once its request's done() ran and its
+;   last cancel returned - a context reused sooner could end the request that has it next; two
+;   requests in flight with one context are the caller's bug (the first found ends). The server must
+;   outlive the call, as for a post (httpasm_server_destroy frees the workers this pushes onto).
+; -----------------------------------------------------------------------------
+global httpasm_upstream_cancel:function (httpasm_upstream_cancel.end - httpasm_upstream_cancel)
+align 16
+httpasm_upstream_cancel:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15                             ; five pushes: aligned for the calls
+    mov     rbx, rdi                        ; server
+    mov     r12, rsi                        ; context
+    mov     eax, -EINVAL
+    test    rbx, rbx
+    jz      .out
+    test    r12, r12
+    jz      .out
+    ; Not running - never started, or stopped -: nothing to cancel, the stop ends every request. A
+    ; cancel racing a stop passes this check; each worker's stack then decides, as for a post.
+    mov     eax, -ECANCELED
+    cmp     dword [rbx + server.started], 0
+    je      .out
+
+    ; One record a worker, every one allocated first (chained by usend.next until pushed).
+    xor     r13d, r13d                      ; the records
+    xor     r14d, r14d                      ; how many
+.allocate:
+    cmp     r14d, [rbx + server.worker_count]
+    jae     .push_all
+    mov     edi, 1
+    mov     esi, usend_size
+    call    calloc wrt ..plt                ; zeroed: .done 0 marks a cancel; .bytes and .upstream 0
+    test    rax, rax
+    jz      .no_memory
+    mov     [rax + usend.context], r12
+    mov     [rax + usend.next], r13
+    mov     r13, rax
+    inc     r14d
+    jmp     .allocate
+.no_memory:
+    test    r13, r13                        ; the records so far go back: none was pushed
+    jz      .refused
+    mov     rdi, r13
+    mov     r13, [r13 + usend.next]
+    call    free wrt ..plt
+    jmp     .no_memory
+.refused:
+    mov     eax, -ENOMEM
+    jmp     .out
+
+.push_all:
+    xor     r14d, r14d                      ; the worker's index
+.worker:
+    cmp     r14d, [rbx + server.worker_count]
+    jae     .pushed
+    mov     r15, r13                        ; this worker's record
+    mov     r13, [r13 + usend.next]
+    mov     eax, r14d
+    imul    rax, rax, worker_size
+    add     rax, [rbx + server.workers]
+    mov     rdx, rax                        ; the worker
+    ; Pushed as httpasm_upstream_post pushes (its comment says why nothing is lost): against the
+    ; head this read, a closed stack seen.
+    mov     rax, [rdx + worker.up_posted]
+.push:
+    cmp     rax, HA_POSTS_CLOSED
+    je      .closed
+    mov     [r15 + usend.next], rax
+    lock cmpxchg [rdx + worker.up_posted], r15
+    jne     .push                           ; another post came first: rax holds the new head
+    mov     rdi, rdx
+    call    ha_notify_worker
+    jmp     .next_worker
+.closed:
+    ; This worker takes no more posts - ended, or not yet opened by a start -: none of its requests
+    ; is left to end.
+    mov     rdi, r15
+    call    free wrt ..plt
+.next_worker:
+    inc     r14d
+    jmp     .worker
+.pushed:
+    xor     eax, eax
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_up_posted: (M5's client, C0) the requests other threads posted to this worker
 ;   (httpasm_upstream_post), taken whole with an xchg and started in posting order: each goes to the
 ;   worker's pool for its upstream (pool_find), whose reference replaces the post's own, and is
@@ -689,6 +848,8 @@ httpasm_upstream_post:
 ;   runs after the exit's last take, and closes the stack itself.) No memory for a pool: done()
 ;   hears -ENOMEM. done() may run in here, for a failure found at once - on this worker and after
 ;   the post returned, as always; it may post again (to this worker too: the turn's end takes it).
+;   (C1) A cancel's record (httpasm_upstream_cancel: done 0) comes in the same order: the request it
+;   names, if this worker holds it, ends with -ECANCELED (up_cancel), and the record is freed.
 ;   In: rbx = worker (handle_completions' register). Keeps rbx, rbp, r12-r15. Clobbers the
 ;   caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -719,6 +880,8 @@ ha_up_posted:
     mov     r13, r12
     mov     r12, [r13 + usend.next]
     mov     qword [r13 + usend.next], 0     ; (a waiting list chains it anew: up_dispatch)
+    cmp     qword [r13 + usend.done], 0
+    je      .cancel_record                  ; (C1) a cancel, not a request
     cmp     dword [rbx + worker.stopping], 0
     jne     .cancel
     mov     rax, [rbx + worker.now_ms]
@@ -744,6 +907,15 @@ ha_up_posted:
 .cancel:
     mov     rdi, r13
     call    post_cancel
+    jmp     .each
+.cancel_record:
+    ; Ended here even while stopping: a request still on its way finishes within the grace, and a
+    ; cancel shortens that.
+    mov     rdi, rbx
+    mov     rsi, [r13 + usend.context]
+    call    up_cancel
+    mov     rdi, r13
+    call    free wrt ..plt
     jmp     .each
 .done:
     pop     r14
@@ -796,11 +968,14 @@ ha_up_cancel_posts:
 ;   ended, or a start failed before its thread -: the post's reference to the upstream goes (when it
 ;   still holds one), done() hears -ECANCELED with no exchange and no answer, and the block and the
 ;   record are freed. Never inside a send (worker.in_send is 0 wherever it runs), so done() is called
-;   directly, not queued as up_deliver would.
+;   directly, not queued as up_deliver would. (C1) A cancel's record (done 0: httpasm_upstream_cancel)
+;   has no done() and no upstream: it is only freed - the worker ending takes its requests with it.
 ;   In: rdi = usend. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
 post_cancel:
+    cmp     qword [rdi + usend.done], 0
+    je      .record
     push    rbx                             ; one push: aligned for the calls
     mov     rbx, rdi
     mov     rdi, [rbx + usend.upstream]
@@ -815,6 +990,110 @@ post_cancel:
     mov     rdi, rbx
     pop     rbx
     jmp     free wrt ..plt                  ; (a tail call: the record last)
+.record:
+    jmp     free wrt ..plt                  ; (rdi: the cancel's record)
+
+; -----------------------------------------------------------------------------
+; up_cancel: (C1) ends the posted request whose done() would get this context, if this worker holds
+;   it - httpasm_upstream_cancel's record, taken in posting order (ha_up_posted). A posted request is
+;   in one of two places here: its pool's wait for a connection (upool.waiting), or on a connection
+;   (upx.send) - dialing, sending, or awaiting or reading its answer - and every open upstream
+;   connection is on the worker's timer heap. Waiting, it leaves the wait (with no request left, the
+;   pool's tick goes too: pool_kick clears it only when it finds requests, and a stale one would wake
+;   the loop at once, forever). On a connection, the connection closes and the request fails with
+;   -ECANCELED, never sent again and no member rested (up_fail, UF_NONE) - the upstream sees it cut
+;   short, as an aborted .NET request shows it - and the pool is kicked, so a request waiting for
+;   room takes the closed one's place. Either way done() hears -ECANCELED, here and now (no send is
+;   under way: worker.in_send is 0), after which a lent body is the caller's again. A request this
+;   worker does not hold - answered already, another worker's, or a server exchange's (usend.exchange
+;   set: only posts are cancelled) - is left as it is.
+;   In: rdi = worker, rsi = context. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+up_cancel:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15                             ; five pushes: aligned for the calls
+    mov     rbx, rdi                        ; worker
+    mov     r12, rsi                        ; context
+
+    ; Waiting: each pool's list, the previous record kept for the unlink.
+    mov     r13, [rbx + worker.pools]
+.pool:
+    test    r13, r13
+    jz      .connections
+    xor     r14d, r14d                      ; the previous (0: the list's head)
+    mov     r15, [r13 + upool.waiting]
+.waiting:
+    test    r15, r15
+    jz      .next_pool
+    cmp     qword [r15 + usend.exchange], 0
+    jne     .next_waiting                   ; an exchange's request: not a post's
+    cmp     [r15 + usend.context], r12
+    je      .unlink
+.next_waiting:
+    mov     r14, r15
+    mov     r15, [r15 + usend.next]
+    jmp     .waiting
+.unlink:
+    mov     rax, [r15 + usend.next]
+    test    r14, r14
+    jz      .unlink_head
+    mov     [r14 + usend.next], rax
+    jmp     .unlinked
+.unlink_head:
+    mov     [r13 + upool.waiting], rax
+.unlinked:
+    cmp     [r13 + upool.waiting_tail], r15
+    jne     .tail_kept
+    mov     [r13 + upool.waiting_tail], r14 ; the previous is the tail now (0: none waits)
+.tail_kept:
+    cmp     qword [r13 + upool.waiting], 0
+    jne     .end_waiting
+    mov     qword [r13 + upool.retry_at], 0 ; none waits: no tick
+.end_waiting:
+    mov     rdi, r15
+    mov     esi, -ECANCELED
+    call    up_fail_request
+    jmp     .out
+.next_pool:
+    mov     r13, [r13 + upool.next]
+    jmp     .pool
+
+    ; On a connection: every open one is on the timer heap.
+.connections:
+    xor     r13d, r13d                      ; the heap's index
+.connection:
+    cmp     r13, [rbx + worker.uheap_count]
+    jae     .out
+    mov     rax, [rbx + worker.uheap]
+    mov     rdi, [rax + r13 * 8]
+    mov     rcx, [rdi + UPX + upx.send]
+    test    rcx, rcx
+    jz      .next_connection                ; idle
+    cmp     qword [rcx + usend.exchange], 0
+    jne     .next_connection                ; an exchange's request
+    cmp     [rcx + usend.context], r12
+    je      .end_connection
+.next_connection:
+    inc     r13
+    jmp     .connection
+.end_connection:
+    mov     r14, [rdi + UPX + upx.pool]
+    mov     esi, -ECANCELED
+    mov     edx, UF_NONE
+    call    up_fail                         ; closed (off the heap), done() hears -ECANCELED
+    mov     rdi, r14
+    call    pool_kick                       ; a request waiting for room takes the closed one's place
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
 
 ; -----------------------------------------------------------------------------
 ; pool_find: the worker's pool for an upstream, made on its first use, with its two per-member
@@ -1280,15 +1559,24 @@ up_assign:
 ; the response's turn (US_HEAD), with its timer. Full: OUT is waited for. A failure goes to
 ; up_fail: again elsewhere when nothing was written, or when the request may be repeated
 ; (may_repeat); otherwise the request fails with the error.
+;   (C1's write side) A borrowed body (usend.body_length not 0) goes with its head's block in one
+;   sendmsg of the two pieces, from where upx.written left off - the body read from the caller's
+;   memory, never copied here.
 ;   In: rdi = conn (US_SENDING, with a request). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
+UW_IOV      equ 0       ; (C1's write side) two iovecs: what is left of the head, then of the body
+UW_MSG      equ 32      ; the msghdr naming them (56 octets)
+UW_FRAME    equ 96      ; three pushes + 96: aligned for the calls
 align 16
 up_write:
     push    rbx
     push    r12
     push    r13
+    sub     rsp, UW_FRAME
     mov     rbx, rdi
     mov     r12, [rbx + UPX + upx.send]
+    cmp     qword [r12 + usend.body_length], 0
+    jne     .pieces
 .send:
     mov     edi, [rbx + conn.fd]
     mov     rsi, [r12 + usend.bytes]
@@ -1310,6 +1598,7 @@ up_write:
     mov     rax, [rbx + UPX + upx.written]
     cmp     rax, [r12 + usend.length]
     jb      .send
+.sent:
     ; All of it left: the response's turn.
     mov     dword [rbx + conn.state], US_HEAD
     mov     qword [rbx + UPX + upx.scan_from], 0
@@ -1318,6 +1607,61 @@ up_write:
     mov     rdi, rbx
     call    ha_set_interest                 ; IN and RDHUP
     jmp     .out
+.pieces:
+    ; (C1's write side) The head's block and the borrowed body: what is left of each, from
+    ; upx.written (which counts both).
+    mov     rax, [rbx + UPX + upx.written]
+    mov     rcx, [r12 + usend.length]       ; the head's octets
+    cmp     rax, rcx
+    jae     .body_only
+    mov     rdx, [r12 + usend.bytes]        ; the head's rest, then the whole body
+    add     rdx, rax
+    mov     [rsp + UW_IOV], rdx
+    sub     rcx, rax
+    mov     [rsp + UW_IOV + 8], rcx
+    mov     rdx, [r12 + usend.body]
+    mov     [rsp + UW_IOV + 16], rdx
+    mov     rdx, [r12 + usend.body_length]
+    mov     [rsp + UW_IOV + 24], rdx
+    mov     edx, 2
+    jmp     .message
+.body_only:
+    sub     rax, rcx                        ; the body's octets already sent
+    mov     rdx, [r12 + usend.body]
+    add     rdx, rax
+    mov     [rsp + UW_IOV], rdx
+    mov     rdx, [r12 + usend.body_length]
+    sub     rdx, rax
+    mov     [rsp + UW_IOV + 8], rdx
+    mov     edx, 1
+.message:
+    xor     eax, eax
+    mov     [rsp + UW_MSG], rax             ; msg_name
+    mov     [rsp + UW_MSG + 8], rax         ; msg_namelen (and padding)
+    lea     rcx, [rsp + UW_IOV]
+    mov     [rsp + UW_MSG + 16], rcx        ; msg_iov
+    mov     [rsp + UW_MSG + 24], rdx        ; msg_iovlen
+    mov     [rsp + UW_MSG + 32], rax        ; msg_control
+    mov     [rsp + UW_MSG + 40], rax        ; msg_controllen
+    mov     [rsp + UW_MSG + 48], rax        ; msg_flags
+.send_message:
+    mov     edi, [rbx + conn.fd]
+    lea     rsi, [rsp + UW_MSG]
+    mov     edx, MSG_NOSIGNAL | MSG_DONTWAIT
+    mov     eax, SYS_sendmsg
+    syscall
+    cmp     rax, -EINTR
+    je      .send_message
+    cmp     rax, -EAGAIN
+    je      .full
+    test    rax, rax
+    js      .failed
+    add     [rbx + UPX + upx.written], rax
+    mov     rax, [r12 + usend.length]
+    add     rax, [r12 + usend.body_length]
+    cmp     [rbx + UPX + upx.written], rax
+    jb      .pieces                         ; the socket took part of it: the rest, or EAGAIN
+    jmp     .sent
 .full:
     mov     rdi, rbx
     call    ha_set_interest                 ; OUT (US_SENDING)
@@ -1338,6 +1682,7 @@ up_write:
     mov     esi, r13d
     call    up_fail
 .out:
+    add     rsp, UW_FRAME
     pop     r13
     pop     r12
     pop     rbx

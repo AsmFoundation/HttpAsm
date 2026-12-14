@@ -204,7 +204,7 @@ static _Atomic long other_allocations;
  * the trust and CRL stores' loads. (M5's merge of phase G, 2026-12-12) The upstream client's five
  * (upstream_steps) took it past 24, the room before - which had silently merged the last steps'
  * sites into one row (the sites listing showed /forward's allocations under "the trust stores'
- * loads"): 40 now - the scenario takes 38 since /vast's step (2026-12-14) -, room for more. */
+ * loads"): 40 now - the scenario takes 39 since the cancel's step (2026-12-14) -, room for one more. */
 #define STEPS 40
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
@@ -1399,6 +1399,30 @@ static int upstream_steps(uint16_t port, int run)
     step_enter("the upstream client: a posted GET of / on the kept connection");
     if (client != NULL && result == 0)
         result = post_wait(client, upstream, "/", 2);
+    /* (M5's C1, 2026-12-14: the owner's "Cancel in the worker, now") httpasm_upstream_cancel to a server of two workers
+     * that never listens: one record a worker, both allocated before either is pushed - so the sweep fails the first
+     * (nothing to give back) and the second (the first given back), and the cancel answers -ENOMEM with nothing pushed;
+     * otherwise each worker takes its record and finds no request with the context. The server's own create, start and
+     * stop fail in turn too; a server that could not start is the step's failure, as the client's is above. */
+    step_enter("the upstream client: a cancel (httpasm_upstream_cancel) to a server of two workers");
+    if (run && result == 0) {
+        httpasm_server_options co;
+        memset(&co, 0, sizeof co);
+        co.flags = HTTPASM_SERVER_NO_LISTEN | (scenario_flags & HTTPASM_SERVER_URING);
+        co.workers = 2;
+        int error = 0;
+        httpasm_server *two = httpasm_server_create(&co, &error);
+        if (two != NULL && httpasm_server_start(two) == 0) {
+            int cancelled = httpasm_upstream_cancel(two, &error);   /* a context nothing was posted with */
+            if (cancelled != 0 && cancelled != -ENOMEM)
+                result = 16;
+            httpasm_server_stop(two);
+        } else {
+            result = 16;
+        }
+        if (two != NULL)
+            httpasm_server_destroy(two);
+    }
     step_enter("the upstream client: /forward, sent upstream by the server's handler");
     if (upstream != NULL && result == 0) {
         forward_upstream = upstream;

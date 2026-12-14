@@ -392,7 +392,19 @@ internal sealed unsafe class PostEngine : IDisposable
     /// <param name="Status">The answer's status, or -1 without an answer.</param>
     /// <param name="Body">The answer's body (Latin-1), or "".</param>
     /// <param name="NoExchange">True when its exchange argument was NULL (a posted request's).</param>
-    internal sealed record Done(int Thread, bool InPost, int Error, int Status, string Body, bool NoExchange);
+    /// <param name="Tag">The tag of a request posted with a context of its own (<see cref="PostTagged"/>), 0 for one
+    /// posted with the engine's.</param>
+    internal sealed record Done(int Thread, bool InPost, int Error, int Status, string Body, bool NoExchange, int Tag = 0);
+
+    /// <summary>(C1) A request's own done() context - what httpasm_upstream_cancel names - pointing back at the
+    /// engine.</summary>
+    /// <param name="Engine">The engine that posted it.</param>
+    /// <param name="Tag">The test's name for it, in its <see cref="Done"/>.</param>
+    private sealed record Tagged(PostEngine Engine, int Tag);
+
+    /// <summary>The contexts of <see cref="PostTagged"/>'s requests, freed at <see cref="Dispose"/> - never sooner, so a
+    /// test may cancel one after its done() ran (a context the library no longer holds).</summary>
+    private readonly List<GCHandle> tagged = [];
 
     /// <summary>Set while this thread is inside httpasm_upstream_post: done must never see it.</summary>
     [ThreadStatic]
@@ -474,6 +486,45 @@ internal sealed unsafe class PostEngine : IDisposable
     public int PostRaw(nint server, nint upstream, string method, string target, byte[]? body, nuint length,
         params (string Name, string Value)[] fields) => PostCore(server, upstream, method, target, body, length, 0, fields);
 
+    /// <summary>(C1) Posts with a done() context of the request's own - the key httpasm_upstream_cancel takes - lent
+    /// or copied.</summary>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="method">The method.</param>
+    /// <param name="target">The target.</param>
+    /// <param name="tag">The request's name in its <see cref="Done"/>.</param>
+    /// <param name="context">Its context, for <see cref="Cancel"/>.</param>
+    /// <param name="body">A body (pinned, when lent), or null.</param>
+    /// <param name="lent">True to lend the body (httpasm_upstream_post_borrowed).</param>
+    /// <returns>The post's result.</returns>
+    public int PostTagged(nint upstream, string method, string target, int tag, out nint context, byte[]? body = null, bool lent = false)
+    {
+        GCHandle handle = GCHandle.Alloc(new Tagged(this, tag));
+        lock (tagged)
+        {
+            tagged.Add(handle);
+        }
+
+        context = GCHandle.ToIntPtr(handle);
+        return PostCore(Server, upstream, method, target, body, (nuint)(body?.Length ?? 0), 0, [], lent, context);
+    }
+
+    /// <summary>(C1) httpasm_upstream_cancel on this engine's server.</summary>
+    /// <param name="context">The request's context (<see cref="PostTagged"/>'s), or any other.</param>
+    /// <returns>Its result.</returns>
+    public int Cancel(nint context) => Native.UpstreamCancel(Server, context);
+
+    /// <summary>(C1's write side) Posts with the body lent (httpasm_upstream_post_borrowed): the worker sends it from
+    /// the array itself, so the array must stay where it is and unchanged until done() - give a pinned one
+    /// (GC.AllocateArray with pinned) and keep it referenced until the outcome came.</summary>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="method">The method.</param>
+    /// <param name="target">The target.</param>
+    /// <param name="body">The body: a pinned array, or null with a length 0.</param>
+    /// <param name="fields">Extra fields.</param>
+    /// <returns>httpasm_upstream_post_borrowed's result.</returns>
+    public int PostLent(nint upstream, string method, string target, byte[]? body, params (string Name, string Value)[] fields) =>
+        PostCore(Server, upstream, method, target, body, (nuint)(body?.Length ?? 0), 0, fields, lent: true);
+
     /// <summary>Posts a bodyless request with the request flags given (HTTPASM_REQUEST_*: the writer keeps only
     /// HTTPASM_REQUEST_CLOSE of a caller's).</summary>
     /// <param name="upstream">The upstream.</param>
@@ -493,10 +544,17 @@ internal sealed unsafe class PostEngine : IDisposable
     /// <param name="length">The body's length as given.</param>
     /// <param name="flags">The request's flags (HTTPASM_REQUEST_*).</param>
     /// <param name="fields">Extra fields.</param>
-    /// <returns>httpasm_upstream_post's result.</returns>
+    /// <param name="lent">True to lend the body (httpasm_upstream_post_borrowed): the caller keeps it pinned until done().</param>
+    /// <param name="context">done()'s context: the engine's own (0), or a request's (<see cref="PostTagged"/>).</param>
+    /// <returns>The post's result.</returns>
     private int PostCore(nint server, nint upstream, string method, string target, byte[]? body, nuint length, uint flags,
-        (string Name, string Value)[] fields)
+        (string Name, string Value)[] fields, bool lent = false, nint context = 0)
     {
+        if (context == 0)
+        {
+            context = GCHandle.ToIntPtr(self);
+        }
+
         const string authority = "post.test";
         byte[] text = Encoding.Latin1.GetBytes(method + target + authority + string.Concat(fields.Select(f => f.Name + f.Value)));
         HttpField* records = stackalloc HttpField[Math.Max(fields.Length, 1)];
@@ -521,8 +579,10 @@ internal sealed unsafe class PostEngine : IDisposable
             inPost = true;
             try
             {
-                return Native.UpstreamPost(server, upstream, &request, b, length,
-                    (nint)(delegate* unmanaged[Cdecl]<nint, nint, ClientResponse*, int, void>)&OnDone, GCHandle.ToIntPtr(self));
+                var done = (nint)(delegate* unmanaged[Cdecl]<nint, nint, ClientResponse*, int, void>)&OnDone;
+                return lent
+                    ? Native.UpstreamPostBorrowed(server, upstream, &request, b, length, done, context)
+                    : Native.UpstreamPost(server, upstream, &request, b, length, done, context);
             }
             finally
             {
@@ -560,6 +620,13 @@ internal sealed unsafe class PostEngine : IDisposable
         {
             self.Free();
         }
+
+        foreach (GCHandle handle in tagged)
+        {
+            handle.Free();
+        }
+
+        tagged.Clear();
     }
 
     /// <summary>
@@ -575,7 +642,8 @@ internal sealed unsafe class PostEngine : IDisposable
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static void OnDone(nint context, nint exchange, ClientResponse* response, int error)
     {
-        var engine = (PostEngine)GCHandle.FromIntPtr(context).Target!;
+        object target = GCHandle.FromIntPtr(context).Target!;
+        (PostEngine engine, int tag) = target is Tagged t ? (t.Engine, t.Tag) : ((PostEngine)target, 0);
         bool wasInPost = inPost;                                    // read before a post again sets and clears it
         if (error == -125 && engine.RepostUpstream != 0 && Interlocked.Decrement(ref engine.RepostBudget) >= 0)
         {
@@ -583,7 +651,7 @@ internal sealed unsafe class PostEngine : IDisposable
         }
 
         string body = response is null || response->BodyLength == 0 ? "" : Encoding.Latin1.GetString(response->Body, (int)response->BodyLength);
-        var done = new Done(Environment.CurrentManagedThreadId, wasInPost, error, response is null ? -1 : response->Head.Status, body, exchange == 0);
+        var done = new Done(Environment.CurrentManagedThreadId, wasInPost, error, response is null ? -1 : response->Head.Status, body, exchange == 0, tag);
         engine.Finished.Enqueue(done);
         try
         {
