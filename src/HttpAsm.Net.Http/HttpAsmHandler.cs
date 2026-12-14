@@ -21,6 +21,10 @@ namespace HttpAsm.Net.Http;
 /// kept for the client).
 /// </para>
 /// <para>
+/// Two engines carry the requests (<see cref="HttpAsmClientOptions.Engine"/>): HttpAsm's own event loops by default,
+/// or the library's blocking client on the thread pool for a process that sends one request at a time.
+/// </para>
+/// <para>
 /// Linux x64 only, like the library: on any other OS or CPU the first request throws
 /// <see cref="PlatformNotSupportedException"/>, naming the fix. Building the handler never fails for that reason, so
 /// a configuration that only creates handlers runs everywhere.
@@ -178,11 +182,12 @@ public sealed class HttpAsmHandler : HttpMessageHandler
                 throw new PlatformNotSupportedException(
                     $"HttpAsmHandler runs on Linux x64 only (libhttpasm.so); this is {RuntimeInformation.OSDescription} on {RuntimeInformation.ProcessArchitecture}: use SocketsHttpHandler here.");
             Native.CheckLayouts();
+            // The options' setter admits only the enum's two values, so the last arm never runs.
             IClientEngine engine = _options.Engine switch
             {
-                ClientEngineKind.Sockets => new SocketsEngine(_options),
-                ClientEngineKind.Workers => new WorkersEngine(_options),
-                _ => new BlockingEngine(_options),
+                HttpAsmClientEngine.Workers => new WorkersEngine(_options),
+                HttpAsmClientEngine.Blocking => new BlockingEngine(_options),
+                _ => throw new System.Diagnostics.UnreachableException($"engine {_options.Engine}"),
             };
             Volatile.Write(ref _engine, engine);
             return engine;

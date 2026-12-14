@@ -5,8 +5,9 @@ using HttpAsm.Net.Http.Interop;
 namespace HttpAsm.Net.Http.Internal;
 
 /// <summary>
-/// What carries an <see cref="HttpAsmHandler"/>'s requests: C0 measures several behind this one shape and keeps the
-/// fastest (docs/DESIGN.md, section 7, "M5's client", 2).
+/// What carries an <see cref="HttpAsmHandler"/>'s requests: C0 measured three behind this one shape (docs/DESIGN.md,
+/// section 7, "C0 measured"); the owner kept two - <see cref="WorkersEngine"/>, the default, and
+/// <see cref="BlockingEngine"/> - chosen by <see cref="HttpAsmClientOptions.Engine"/>.
 /// </summary>
 internal interface IClientEngine : IDisposable
 {
@@ -19,15 +20,17 @@ internal interface IClientEngine : IDisposable
 }
 
 /// <summary>
-/// C0's blocking engine: the library's own blocking HTTP/1.1 client (httpasm_client_connect and _send), one per
-/// connection, pooled per origin; each request's whole exchange runs as one blocking call on a .NET thread-pool
-/// thread. The shortest way to a working handler, measured to see what blocking costs.
+/// The blocking engine (<see cref="HttpAsmClientEngine.Blocking"/>, opt-in): the library's own blocking HTTP/1.1
+/// client (httpasm_client_connect and _send), one per connection, pooled per origin; each request's whole exchange
+/// runs as one blocking call on a .NET thread-pool thread. Kept by the owner's pick after C0 for the case it won: one
+/// request at a time (1.33 times less CPU a request than SocketsHttpHandler on one CPU). HTTP/1.1 only.
 /// </summary>
 /// <remarks>
 /// Footgun, by design: every request in flight holds a pool thread blocked in the kernel for its whole exchange, so
-/// a burst of slow answers takes as many threads, and .NET's pool injects threads slowly. That is what C0 measures
-/// against the asynchronous engines. Not an unsafe class: its SendAsync awaits, and an unsafe context may hold no
-/// await; the pointer work is in the methods marked unsafe one by one (Exchange, ClientPool.Rent).
+/// a burst of slow answers takes as many threads, and .NET's pool injects threads slowly - C0's slow scenario (256
+/// requests waiting 50 ms each) completed 143 a second of the origin's 5,120 with it. Not an unsafe class: its
+/// SendAsync awaits, and an unsafe context may hold no await; the pointer work is in the methods marked unsafe one by
+/// one (Exchange, ClientPool.Rent).
 /// </remarks>
 internal sealed class BlockingEngine : IClientEngine
 {

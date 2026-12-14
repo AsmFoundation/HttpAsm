@@ -22,9 +22,12 @@ CPU time per request from the process itself.
 | `sockets` | `HttpClient` over .NET's own `SocketsHttpHandler`, its defaults: the rival. |
 | `alone` | `HttpClient` over an in-memory handler answering at once: the client's own cost with no network, the floor every handler adds to. |
 | `raw` | No `HttpClient`: raw .NET sockets writing a fixed request and reading Content-Length answers - the floor of .NET's socket I/O for the same exchange. |
-| `blocking` | `HttpAsmHandler`'s blocking engine: the library's blocking HTTP/1.1 client, one per connection, each exchange one call on .NET's thread pool. |
-| `netsockets` | `HttpAsmHandler`'s sockets engine: .NET's sockets do the I/O asynchronously, HttpAsm's HTTP/1.1 writer and parser frame each buffer. |
-| `workers` | `HttpAsmHandler`'s workers engine: a server that never listens runs one worker (on the process's one CPU); each request is posted to it from the caller's thread (`httpasm_upstream_post`) and sent over its pooled connections (phase G's upstream client), its answer built on the worker. |
+| `blocking` | `HttpAsmHandler`'s blocking engine (`HttpAsmClientEngine.Blocking`, opt-in): the library's blocking HTTP/1.1 client, one per connection, each exchange one call on .NET's thread pool. |
+| `workers` | `HttpAsmHandler`'s workers engine (`HttpAsmClientEngine.Workers`, the default): a server that never listens runs one worker (on the process's one CPU); each request is posted to it from the caller's thread (`httpasm_upstream_post`) and sent over its pooled connections (phase G's upstream client), its answer built on the worker. |
+
+C0's reports of 2026-12-14 also have `netsockets`, a third engine (.NET's sockets doing the I/O, HttpAsm's HTTP/1.1
+writer and parser framing each buffer), which cost more than `SocketsHttpHandler` in every scenario and was removed by
+the owner's pick that day.
 
 ## The scenarios
 
@@ -43,7 +46,7 @@ kernel's share, and per request the minor page faults and the context switches.
 ```sh
 dotnet build benchmarks/httpclient/Client -c Release -p:DisableTransitiveProjectReferences=true
 benchmarks/httpclient/httpclient.sh 8                    # on Linux: ROUNDS=5 by default
-KINDS="sockets netsockets" SCENARIOS=small benchmarks/httpclient/httpclient.sh 8   # a subset
+KINDS="sockets workers" SCENARIOS=small benchmarks/httpclient/httpclient.sh 8   # a subset
 ```
 
 On a measuring host without a C compiler or .NET of its own, `SERVE` names a prebuilt httpasm-serve (its library

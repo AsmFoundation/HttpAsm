@@ -10,7 +10,7 @@
 #   dotnet build benchmarks/httpclient/Client -c Release -p:DisableTransitiveProjectReferences=true
 #   benchmarks/httpclient/httpclient.sh [seconds per run, default 8]
 # Environment: ROUNDS (default 5), CLIENT_CPU (default 2: one CPU, "1 core everywhere"), SERVER_CPUS
-# (default 8-11), SERVER_WORKERS (default 4), KINDS (default "sockets alone raw blocking netsockets workers"), SERVE (a
+# (default 8-11), SERVER_WORKERS (default 4), KINDS (default "sockets alone raw blocking workers"), SERVE (a
 # prebuilt httpasm-serve, for a host without a C compiler; default: built here from tests/interop/serve.c),
 # SCENARIOS (default "small large serial slow"), DOTNET (default $HOME/.dotnet/dotnet), MEASURED (the commit the report
 # names; default git describe's - which fails in WSL inside a git worktree made on Windows, whose .git file holds a
@@ -48,7 +48,7 @@ rounds="${ROUNDS:-5}"
 client_cpu="${CLIENT_CPU:-2}"
 server_cpus="${SERVER_CPUS:-8-11}"
 server_workers="${SERVER_WORKERS:-4}"
-kinds="${KINDS:-sockets alone raw blocking netsockets workers}"
+kinds="${KINDS:-sockets alone raw blocking workers}"
 scenarios="${SCENARIOS:-small large serial slow}"
 dotnet="${DOTNET:-$HOME/.dotnet/dotnet}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

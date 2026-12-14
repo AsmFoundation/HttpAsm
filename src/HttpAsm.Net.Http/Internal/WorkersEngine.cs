@@ -7,19 +7,21 @@ using HttpAsm.Net.Http.Interop;
 namespace HttpAsm.Net.Http.Internal;
 
 /// <summary>
-/// C0's third engine, HttpAsm's own workers: a server that never listens (HTTPASM_SERVER_NO_LISTEN) runs the event
-/// loops; each request is posted to one of them from the caller's thread (httpasm_upstream_post: serialized and copied,
-/// pushed onto the worker's lock-free stack, the worker woken only when it sleeps), sent over that worker's pooled,
-/// kept-alive connections to the origin (phase G's upstream client), and answered on the worker, where
-/// <see cref="OnDone"/> builds the response and completes the request's task. Nothing of .NET's socket layer runs.
+/// The default engine (<see cref="HttpAsmClientEngine.Workers"/>; the owner's pick after C0), HttpAsm's own workers:
+/// a server that never listens (HTTPASM_SERVER_NO_LISTEN) runs the event loops; each request is posted to one of them
+/// from the caller's thread (httpasm_upstream_post: serialized and copied, pushed onto the worker's lock-free stack,
+/// the worker woken only when it sleeps), sent over that worker's pooled, kept-alive connections to the origin (phase
+/// G's upstream client), and answered on the worker, where <see cref="OnDone"/> builds the response and completes the
+/// request's task. Nothing of .NET's socket layer runs.
 /// </summary>
 /// <remarks>
 /// The hand-back is inline: the response message is built on the worker thread (copying the body out of the worker's
 /// buffer, as the answer's pointers live only during done), and the task's continuations run on .NET's pool
 /// (<see cref="TaskCreationOptions.RunContinuationsAsynchronously"/>), never on the worker - a caller's code never
-/// holds a worker. C0 measures this shape against the others; a ring and a taker thread, the server's winner, is the
-/// alternative hand-back if the worker's share proves heavy. Not an unsafe class: its SendAsync awaits, and an unsafe
-/// context may hold no await; the pointer work is in the members marked unsafe one by one.
+/// holds a worker. C0 measured what that costs: the cheapest engine with requests in flight, but one request at a
+/// time it pays two thread wake-ups against the others' one, and a large answer's copy lands in fresh memory every
+/// time (C1's first study). Not an unsafe class: its SendAsync awaits, and an unsafe context may hold no await; the
+/// pointer work is in the members marked unsafe one by one.
 /// </remarks>
 internal sealed class WorkersEngine : IClientEngine
 {

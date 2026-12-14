@@ -27,9 +27,9 @@
     <ProjectReference Include="../HttpAsm/HttpAsm.asmproj" />
   </ItemGroup>
   <ItemGroup>
-    <!-- C0's measurements pick the engine through an internal member, as P0 picked the server's
-         hand-offs. -->
-    <InternalsVisibleTo Include="httpclient-bench" />
+    <!-- For the tests, when C1 gives the handler its own (none reference it yet). The C0 bench needed it while the engine was an
+         internal switch; since the owner's pick (2026-12-14) it is the public HttpAsmClientOptions.Engine,
+         and the bench uses only the public API. -->
     <InternalsVisibleTo Include="HttpAsm.Tests" />
   </ItemGroup>
 </Project>

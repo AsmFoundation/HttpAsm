@@ -11,8 +11,8 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <!-- The name HttpAsm.Net.Http's InternalsVisibleTo grants: C0 picks the engine through an
-         internal option. -->
+    <!-- The program's name in httpclient.sh and the reports; it picks the engine through the public
+         HttpAsmClientOptions.Engine. -->
     <AssemblyName>httpclient-bench</AssemblyName>
     <RootNamespace>HttpAsm.Benchmarks.HttpClient</RootNamespace>
     <!-- Server GC off: one core, one heap; the workstation collector is what a client app on one

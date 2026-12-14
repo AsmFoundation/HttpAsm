@@ -6,10 +6,10 @@ namespace HttpAsm.Net.Http;
 /// them when it is built, so changing this object afterwards changes no handler.
 /// </summary>
 /// <remarks>
-/// Phase C0 (docs/DESIGN.md, section 7, "M5's client") honours <see cref="MaxConnectionsPerOrigin"/> and
-/// <see cref="ConnectTimeout"/>; the other options of the design's list (idle and lifetime limits, TLS, redirects,
-/// decompression, cookies, credentials, workers, pipelining) come with the phases that build them, each refused
-/// with the fix named until then rather than silently ignored.
+/// Phase C0 (docs/DESIGN.md, section 7, "M5's client") honours <see cref="MaxConnectionsPerOrigin"/>,
+/// <see cref="ConnectTimeout"/>, <see cref="Workers"/> and <see cref="Engine"/>; the other options of the design's list
+/// (idle and lifetime limits, TLS, redirects, decompression, cookies, credentials, pipelining) come with the phases
+/// that build them, each refused with the fix named until then rather than silently ignored.
 /// </remarks>
 public sealed class HttpAsmClientOptions
 {
@@ -69,11 +69,21 @@ public sealed class HttpAsmClientOptions
     private int _workers;
 
     /// <summary>
-    /// (C0, internal) The engine that carries requests: what phase C0 measures (docs/DESIGN.md, "M5's client", 2). The
-    /// measurement's winner becomes the default and this switch is replaced by the public choice the owner's pick
-    /// allows ("If any benefit to keeping others in addition to best that is default").
+    /// What carries the requests (the owner's pick after phase C0's measurement, 2026-12-14):
+    /// <see cref="HttpAsmClientEngine.Workers"/> by default, or <see cref="HttpAsmClientEngine.Blocking"/> for a process
+    /// that sends one request at a time - read the footgun on it first.
     /// </summary>
-    internal ClientEngineKind Engine { get; set; } = ClientEngineKind.Blocking;
+    /// <exception cref="ArgumentOutOfRangeException">Set to a value <see cref="HttpAsmClientEngine"/> does not
+    /// define.</exception>
+    public HttpAsmClientEngine Engine
+    {
+        get => _engine;
+        set => _engine = Enum.IsDefined(value)
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, "HttpAsmClientEngine.Workers or .Blocking");
+    }
+
+    private HttpAsmClientEngine _engine = HttpAsmClientEngine.Workers;
 
     /// <summary>A copy, so a handler holds values its caller can no longer change.</summary>
     /// <returns>A new options object with the same values.</returns>
@@ -82,22 +92,36 @@ public sealed class HttpAsmClientOptions
         _maxConnectionsPerOrigin = _maxConnectionsPerOrigin,
         _connectTimeout = _connectTimeout,
         _workers = _workers,
-        Engine = Engine,
+        _engine = _engine,
     };
 }
 
-/// <summary>(C0) The engines measured behind <see cref="HttpAsmHandler"/>; docs/DESIGN.md, "M5's client", 2.</summary>
-internal enum ClientEngineKind
+/// <summary>
+/// The engines an <see cref="HttpAsmHandler"/> can carry its requests with. Phase C0 measured three against .NET's
+/// own <see cref="System.Net.Http.SocketsHttpHandler"/> on one CPU (docs/DESIGN.md, section 7, "C0 measured"); the
+/// owner kept these two and removed the third (.NET's sockets with HttpAsm's HTTP/1.1 codec), which was cheaper than
+/// .NET's handler in none of the four scenarios.
+/// </summary>
+public enum HttpAsmClientEngine
 {
-    /// <summary>The library's blocking HTTP/1.1 client, one per connection, each request's call on .NET's thread
-    /// pool.</summary>
-    Blocking,
-
-    /// <summary>.NET's sockets doing the I/O asynchronously, HttpAsm's HTTP/1.1 writer and parser framing each
-    /// buffer.</summary>
-    Sockets,
-
-    /// <summary>HttpAsm's own workers: a server that never listens runs the event loops, each request posted to one of
-    /// them and sent over its pooled connections (phase G's upstream client), answered on the worker.</summary>
+    /// <summary>
+    /// HttpAsm's own event loops, the default: each request is handed from the caller's thread to one of the handler's
+    /// worker threads, which sends it over that worker's pooled connections and builds the answer there; the caller's
+    /// continuation then runs on .NET's thread pool. The cheapest with requests in flight - in C0, 1.21 times less CPU
+    /// a request than SocketsHttpHandler with 32 in flight, and 1.05 times less with 256 waiting on a slow origin, at
+    /// the origin's full rate. One request at a time it costs about 1.2 times SocketsHttpHandler's CPU, since each
+    /// request crosses to the worker and back (two thread wake-ups against one).
+    /// </summary>
     Workers,
+
+    /// <summary>
+    /// The library's blocking HTTP/1.1 client, one per connection, each request's whole exchange one call on a .NET
+    /// thread-pool thread: the cheapest when a process sends one request at a time - in C0, 1.33 times less CPU a
+    /// request than SocketsHttpHandler. HTTP/1.1 only (over TLS once phase C1 brings TLS); HTTP/2 and HTTP/3 come to
+    /// <see cref="Workers"/> alone.
+    /// </summary>
+    /// <remarks>Footgun: every request in flight holds a thread-pool thread for its whole exchange, and the pool adds
+    /// threads slowly - with 256 requests waiting 50 ms each on a slow origin, C0 measured 143 completed a second of
+    /// the 5,120 the origin allowed, the CPU 1% busy. Choose it only where requests go one at a time.</remarks>
+    Blocking,
 }
