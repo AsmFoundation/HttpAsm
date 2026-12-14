@@ -45,22 +45,48 @@ internal sealed class WorkersEngine : IClientEngine
     [ThreadStatic]
     private static RequestScratch? t_scratch;
 
+    /// <summary>
+    /// Each origin's upstream may hold this many connections on each worker (httpasm_upstream_options.max_connections
+    /// counts per member and worker): <see cref="HttpAsmClientOptions.MaxConnectionsPerOrigin"/> shared equally among
+    /// the workers, at least one each - so with fewer connections allowed than workers, each worker still gets one and
+    /// the total is the worker count.
+    /// </summary>
+    /// <remarks>Until 2026-12-14 the engine left the upstream's own default here, 64 a worker, whatever the option
+    /// said: C0's slow scenario (256 requests in flight) would have queued three in four of them behind it.</remarks>
+    private readonly uint _connectionsPerWorker;
+
+    /// <summary>A dial that takes longer fails (httpasm_upstream_options.connect_timeout_ms):
+    /// <see cref="HttpAsmClientOptions.ConnectTimeout"/>, its infinite value as the field's largest (49 days) - the
+    /// field's 0 would mean the upstream's own 3 seconds.</summary>
+    private readonly uint _connectTimeoutMs;
+
     /// <summary>The engine: its server created and started.</summary>
     /// <param name="options">The handler's copy of the options.</param>
     /// <exception cref="HttpRequestException">The server could not be created or started (its -errno named).</exception>
-    internal WorkersEngine(HttpAsmClientOptions options) => _server = StartServer(options);
+    internal WorkersEngine(HttpAsmClientOptions options)
+    {
+        // The worker count is settled here rather than left to the server's default (the CPUs the process may run
+        // on): the per-worker share of the connection limit needs it, and the server has no call that reports it.
+        // .NET's count is the affinity mask too, and a container's CPU limit besides.
+        var workers = options.Workers != 0 ? options.Workers : Environment.ProcessorCount;
+        _connectionsPerWorker = (uint)Math.Max(1, options.MaxConnectionsPerOrigin / workers);
+        _connectTimeoutMs = options.ConnectTimeout == Timeout.InfiniteTimeSpan
+            ? uint.MaxValue
+            : (uint)Math.Max(1, (long)options.ConnectTimeout.TotalMilliseconds);
+        _server = StartServer(workers);
+    }
 
-    /// <summary>Creates and starts the server that never listens: its workers' loops, the options' count of them.</summary>
-    /// <param name="options">The handler's copy of the options.</param>
+    /// <summary>Creates and starts the server that never listens: its workers' loops.</summary>
+    /// <param name="workers">How many (1 to 1,024: the options' range, or the processor count).</param>
     /// <returns>The started server.</returns>
     /// <exception cref="HttpRequestException">The server could not be created or started (its -errno named); a server
     /// created but not started is destroyed first.</exception>
-    private static unsafe nint StartServer(HttpAsmClientOptions options)
+    private static unsafe nint StartServer(int workers)
     {
         var o = new HttpAsmServerOptions
         {
             Flags = Native.ServerNoListen,
-            Workers = (uint)options.Workers,
+            Workers = (uint)workers,
         };
         int error;
         var server = Native.ServerCreate(&o, &error);
@@ -92,7 +118,7 @@ internal sealed class WorkersEngine : IClientEngine
         {
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(HttpAsmHandler));
-            var upstream = _upstreams.GetOrAdd(origin, static o => CreateUpstream(o));
+            var upstream = _upstreams.GetOrAdd(origin, static (o, self) => self.CreateUpstream(o), this);
             result = Post(request, origin, body, upstream, GCHandle.ToIntPtr(handle));
         }
         finally
@@ -134,14 +160,21 @@ internal sealed class WorkersEngine : IClientEngine
         }
     }
 
-    /// <summary>An upstream for one origin: its one member, the library's defaults for the rest.</summary>
+    /// <summary>An upstream for one origin: its one member, the handler's connection limit and dial timeout, the
+    /// library's defaults for the rest (a 30 s response timeout among them: C1 settles the timeouts).</summary>
     /// <param name="origin">The origin.</param>
     /// <returns>The upstream.</returns>
     /// <exception cref="HttpRequestException">httpasm_upstream_create refused.</exception>
-    private static unsafe nint CreateUpstream(Origin origin)
+    private unsafe nint CreateUpstream(Origin origin)
     {
         var member = new HttpAsmUpstreamMember { Address = origin.Address, Port = origin.Port };
-        var options = new HttpAsmUpstreamOptions { Members = &member, MemberCount = 1 };
+        var options = new HttpAsmUpstreamOptions
+        {
+            Members = &member,
+            MemberCount = 1,
+            MaxConnections = _connectionsPerWorker,
+            ConnectTimeoutMs = _connectTimeoutMs,
+        };
         int error;
         var upstream = Native.UpstreamCreate(&options, &error);
         return upstream != 0 ? upstream : throw new HttpRequestException($"HttpAsm's client engine: no upstream for {origin.Authority}: {Errors.Describe(error)}.");

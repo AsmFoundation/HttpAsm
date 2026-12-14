@@ -50,9 +50,13 @@ public sealed class HttpAsmClientOptions
 
     /// <summary>
     /// The event loops the workers engine runs - each with its own pooled connections to every origin it serves - when
-    /// that engine carries the requests; 0 (the default) gives one per CPU the process may run on, as HttpAsm's server
-    /// does. More workers than the cores the process may use only share those cores.
+    /// that engine carries the requests; 0 (the default) gives one per CPU .NET says the process may use
+    /// (<see cref="Environment.ProcessorCount"/>: its affinity mask, and a container's CPU limit besides). More workers
+    /// than the cores the process may use only share those cores.
     /// </summary>
+    /// <remarks><see cref="MaxConnectionsPerOrigin"/> is shared equally among the workers (each counts its own
+    /// connections to an origin), at least one each: a limit below the worker count still lets each worker one
+    /// connection.</remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below 0 or past 1,024.</exception>
     public int Workers
     {

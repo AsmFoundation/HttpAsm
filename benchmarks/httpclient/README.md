@@ -4,8 +4,9 @@ HttpAsm.Net.Http's `HttpAsmHandler` is an `HttpClient` handler whose connections
 (docs/DESIGN.md, section 7, "M5's client"). Before it is built further, phase C0 measures what there is to win
 against .NET's own `SocketsHttpHandler`, and which engine carries requests most cheaply (the owner's pick of
 2026-12-12: measure three, keep the fastest as the default, and keep another where it wins). Everything here runs on
-Linux (WSL on the owner's PC), one CPU for the client ("1 core everywhere"), the server on other CPUs, paired
-rounds, the client's CPU time per request from the process itself.
+Linux (WSL on the owner's PC, or a Linux machine of its own: C0's runs of 2026-12-14 were on a Xeon E5-2690 v2, the
+PC being busy), one CPU for the client ("1 core everywhere"), the server on other CPUs, paired rounds, the client's
+CPU time per request from the process itself.
 
 ## What is here
 
@@ -25,6 +26,18 @@ rounds, the client's CPU time per request from the process itself.
 | `netsockets` | `HttpAsmHandler`'s sockets engine: .NET's sockets do the I/O asynchronously, HttpAsm's HTTP/1.1 writer and parser frame each buffer. |
 | `workers` | `HttpAsmHandler`'s workers engine: a server that never listens runs one worker (on the process's one CPU); each request is posted to it from the caller's thread (`httpasm_upstream_post`) and sent over its pooled connections (phase G's upstream client), its answer built on the worker. |
 
+## The scenarios
+
+| Scenario | Request | In flight | What it shows |
+|---|---|---:|---|
+| `small` | `GET /bytes/128` | 32 | A request's cost when many are in flight: the client's one CPU is the limit. |
+| `large` | `GET /bytes/1048576` | 4 | A large body's cost, per octet. |
+| `serial` | `GET /bytes/128` | 1 | One request at a time: each round trip's whole cost lands on the client's CPU. |
+| `slow` | `GET /later/50` | 256 | Many requests waiting on a slow origin, which answers each 50 ms after it came (5,120 a second at most): whether a kind keeps them all waiting at once - its requests/s says it. |
+
+Each kind's figures come with where its CPU went (`getrusage` around the window): how busy the one CPU was, the
+kernel's share, and per request the minor page faults and the context switches.
+
 ## Running it
 
 ```sh
@@ -32,6 +45,9 @@ dotnet build benchmarks/httpclient/Client -c Release -p:DisableTransitiveProject
 benchmarks/httpclient/httpclient.sh 8                    # on Linux: ROUNDS=5 by default
 KINDS="sockets netsockets" SCENARIOS=small benchmarks/httpclient/httpclient.sh 8   # a subset
 ```
+
+On a measuring host without a C compiler or .NET of its own, `SERVE` names a prebuilt httpasm-serve (its library
+beside it) and `DOTNET` a .NET 10 muxer with its runtime, and `MEASURED` the commit the report names.
 
 Nothing may build while a run is going, and nothing else may load the machine: on Windows that includes Windows
 itself, which nothing inside WSL sees - check its own load first (`typeperf "\Processor(_Total)\% Processor Time"

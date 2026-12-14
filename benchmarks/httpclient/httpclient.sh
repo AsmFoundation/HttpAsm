@@ -12,12 +12,17 @@
 # Environment: ROUNDS (default 5), CLIENT_CPU (default 2: one CPU, "1 core everywhere"), SERVER_CPUS
 # (default 8-11), SERVER_WORKERS (default 4), KINDS (default "sockets alone raw blocking netsockets workers"), SERVE (a
 # prebuilt httpasm-serve, for a host without a C compiler; default: built here from tests/interop/serve.c),
-# SCENARIOS (default "small large serial"), DOTNET (default $HOME/.dotnet/dotnet), MEASURED (the commit the report
+# SCENARIOS (default "small large serial slow"), DOTNET (default $HOME/.dotnet/dotnet), MEASURED (the commit the report
 # names; default git describe's - which fails in WSL inside a git worktree made on Windows, whose .git file holds a
 # Windows path: pass the commit from Windows' git then, or the report says "?").
 #
 # The scenarios: small, GET /bytes/128 with 32 requests in flight; large, GET /bytes/1048576 with 4;
-# serial, GET /bytes/128 one at a time (each exchange's whole round trip on the client's CPU).
+# serial, GET /bytes/128 one at a time (each exchange's whole round trip on the client's CPU); slow, GET /later/50
+# with 256 in flight - httpasm-serve answers each 50 ms after it came (5 octets, from a thread of its own), so the
+# origin allows 256 / 0.05 s = 5,120 requests a second, and a kind that cannot keep 256 requests waiting at once
+# falls short of it: there the requests/s column says more than the cost (added 2026-12-14, after the first C0 runs:
+# the blocking engine holds a thread-pool thread for each request in flight, which none of the other scenarios
+# asks of it).
 # The server: httpasm-serve (tests/interop/serve.c) in the clear, built here against the worktree's
 # Release library, its workers on SERVER_CPUS: four CPUs against the client's one, so it is never the
 # limit.
@@ -44,7 +49,7 @@ client_cpu="${CLIENT_CPU:-2}"
 server_cpus="${SERVER_CPUS:-8-11}"
 server_workers="${SERVER_WORKERS:-4}"
 kinds="${KINDS:-sockets alone raw blocking netsockets workers}"
-scenarios="${SCENARIOS:-small large serial}"
+scenarios="${SCENARIOS:-small large serial slow}"
 dotnet="${DOTNET:-$HOME/.dotnet/dotnet}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 measured="${MEASURED:-$(git -c safe.directory='*' -C "$repo" -c core.autocrlf=input describe --always --dirty 2>/dev/null || echo '?')}"
@@ -88,6 +93,7 @@ scenario_args() {
     small) echo "/bytes/128 32 128" ;;
     large) echo "/bytes/1048576 4 1048576" ;;
     serial) echo "/bytes/128 1 128" ;;
+    slow) echo "/later/50 256 5" ;;             # httpasm-serve's /later/MS answers "later" MS ms after the request
     *) echo "httpclient.sh: no scenario named $1" >&2; exit 2 ;;
   esac
 }
