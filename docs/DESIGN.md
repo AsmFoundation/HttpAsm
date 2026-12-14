@@ -10222,3 +10222,46 @@ the socket layer's share), and the three engines behind `HttpAsmHandler` (`block
 - **`netsockets`** - .NET's `Socket` for the I/O, HttpAsm's writer and parser for the octets.
 - **`blocking`** - the library's blocking client, one connection per request in flight, on the
   thread pool.
+
+**C0 measured** (2026-12-14; `benchmarks/results/2026-12-14-0618-httpclient.md` is the run of record,
+`-0559-` the first run of the same engines, `-0633-` a test of its serial reading). Measured on worker1,
+the homelab's retiring Xeon E5-2690 v2 (one CPU for the client, four whole cores for httpasm-serve,
+the kernel's Meltdown mitigation on - so a system call or a page fault costs more than on the owner's
+i9), since the PC had been too busy to measure on for a day; the machine's other CPUs were 0.13 busy
+on average. The bench reads `getrusage` around each window (since 616503cc), so each verdict comes
+with where its CPU went. SocketsHttpHandler's cost over each engine's (above 1: the engine costs less), the
+geometric mean of five rounds:
+
+| Scenario | `workers` | `blocking` | `netsockets` | raw .NET sockets (the floor) |
+|---|---:|---:|---:|---:|
+| small: 128 octets, 32 requests in flight | **1.211** | 1.182 | 0.951 | 1.585 |
+| large: 1 MiB answers, 4 in flight | 0.480 | 0.665 | **0.831** | 3.996 |
+| serial: 128 octets, one at a time | 0.834 | **1.330** | 0.963 | 1.242 |
+
+- **No engine wins everywhere.** `workers` is the cheapest with many requests in flight, `blocking`
+  one request at a time (and second with many), `netsockets` costs more than SocketsHttpHandler in all
+  three - the least of the three only in large, where every engine loses.
+- **The kernel is most of a request** in small and serial: 61-81% of the CPU of every kind that uses
+  the network is system time (system calls, the loopback's TCP) - raw sockets, .NET's floor, spend
+  81% in small. `workers` wins small by
+  switching least: 0.52 voluntary context switches a request against SocketsHttpHandler's 0.97 (its
+  worker takes every ready connection from one `epoll_wait`).
+- **Serial costs `workers` its hand-off:** two voluntary switches a request against everyone else's
+  one - the request goes from the caller's thread to the worker and the answer back. Every
+  asynchronous kind keeps the one CPU busy the whole window there (CPU time equals wall time; blocking:
+  83%): .NET's thread pool spins while it waits. With the spin turned off (`-0633-`) they are busy
+  84-94%, but each costs more CPU a request (SocketsHttpHandler 49.4 us against 46.9, `workers` 58.6
+  against 54.3): sleeping and being woken costs more than the spin, so serial's figures stand.
+- **Large is lost to fresh memory, not to the I/O:** minor page faults a 1 MiB answer - `workers`
+  562, `blocking` 314, `netsockets` 250, SocketsHttpHandler 165, raw sockets 0.12. Each engine puts
+  the body in a new 1 MiB array for the response's `ByteArrayContent` (`workers` and `blocking` copy
+  it there from native memory, `netsockets` receives into it), which the collector's large object
+  heap gives fresh pages; `workers` also rebuilds its input every answer - phase G's upstream
+  client grows it by doubling from 16 KiB, moves it into a mapping past 1 MiB (`HA_UP_MAP_THRESHOLD`)
+  and gives the mapping back when the connection idles. Its own I/O is the leanest there: 1.64
+  voluntary and 3.99 involuntary switches an answer against SocketsHttpHandler's 10.35 and 10.03.
+  SocketsHttpHandler's own large cost moved from run to run (0.42 to 0.80 ns an octet across the two
+  runs' rounds; each engine's own stayed within 5% across both runs), and the large ratios move
+  with it.
+
+Which engine becomes the default, and which others stay, is the owner's pick from these numbers.
