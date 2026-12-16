@@ -10472,6 +10472,8 @@ with the library's own engine, inside the worker's loop like the rest of the exc
   | large (1 MiB, 4 in flight) | 1.548 (1.373-1.615) | 1.614 (1.503-1.768) |
   | serial (one at a time) | 1.161 (1.148-1.170) | 1.873 (1.836-1.953) |
   | slow (256 waiting 50 ms) | 1.563 (1.500-1.615), at the origin's rate | 1.350, at 125-154 a second of 5,120 |
+  | connect: a connection per request, 8 in flight (`-2314-`) - the full handshake each | 3.325 (3.228-3.380) | 3.395 (3.330-3.465) |
+  | connect in the clear (`-2316-`) | 1.691 (1.655-1.721) | 1.734 (1.716-1.748) |
 
   Against the cleartext runs of 2026-12-14 on the same machine (a comparison across runs), TLS adds to a small
   request 1.5 us in `workers` (26.8 -> 28.3) and 30.6 in `SocketsHttpHandler` (33.0 -> 63.6), to a serial one 5.0

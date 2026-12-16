@@ -12,11 +12,13 @@ ratios, `SocketsHttpHandler`'s CPU over the engine's. Above 1, HttpAsm's handler
 | large | 1 MiB answers, 4 in flight |
 | serial | 128-octet answers, one request at a time |
 | slow | 256 requests in flight, each answered 50 ms after it came: the server allows 5,120 a second |
+| connect | 128-octet answers, 8 in flight, each request on a connection of its own (`Connection: close`) |
 
 ## Over TLS
 
 **2026-12-16.** Every request over https to the server's P-256 certificate, http/1.1 over ALPN, each handler trusting
-the same private root alone; connections kept alive, so the windows time the records rather than the handshakes.
+the same private root alone. Connections are kept alive - but in connect - so those windows time the records rather
+than the handshakes; connect's time a whole connection each request.
 
 | Scenario | `Workers` (the default) | `Blocking` |
 |---|---:|---:|
@@ -24,6 +26,11 @@ the same private root alone; connections kept alive, so the windows time the rec
 | large | 1.548 (1.373-1.615) | **1.614** (1.503-1.768) |
 | serial | 1.161 (1.148-1.170) | **1.873** (1.836-1.953) |
 | slow | **1.563** (1.500-1.615), 5,091-5,104 a second | 1.350, but 125-154 a second |
+| connect: a full handshake each request | 3.325 (3.228-3.380) | **3.395** (3.330-3.465) |
+
+A connection's whole life over TLS - the handshake with the server's P-256 chain validated, one request, the
+close - costs the client 2,260-2,353 µs under `SocketsHttpHandler`, 687-700 under `Workers` and 678-679 under
+`Blocking`; in the clear, the same scenario measured 1.691 (`Workers`) and 1.734 (`Blocking`).
 
 Against the same machine's runs in the clear two days earlier, TLS adds about 1.5 µs to a small request under
 `Workers`, 2.2 under `Blocking`, and 30.6 under `SocketsHttpHandler` (33.0 µs to 63.6).
