@@ -473,6 +473,9 @@ internal static class Errors
         90 => "the response is too large (EMSGSIZE)",
         12 => "out of memory (ENOMEM)",
         22 => "invalid argument (EINVAL)",
+        // (C1) a dial's own failures, which a request now fails with at once (HTTPASM_UPSTREAM_FAIL_FAST)
+        101 => "the network is unreachable (ENETUNREACH)",
+        113 => "no route to the host (EHOSTUNREACH)",
         >= Native.ErrorTlsAlert and < Native.ErrorTlsAlert + 2 * Native.ErrorTlsPeer => TlsFailure(-code - Native.ErrorTlsAlert),
         >= Rule and < Rule + 0x1000 => $"an HTTP rule was broken (HTTPASM_ERROR {-code - Rule})",
         _ => $"error {code}",

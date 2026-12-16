@@ -46,6 +46,10 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     /// <summary>Guards the engine's creation and <see cref="_disposed"/>.</summary>
     private readonly Lock _gate = new();
 
+    /// <summary>(C1) The hosts' addresses, each kept a minute rather than looked up for every request (which cost the
+    /// workers engine 83 us a request: <see cref="HostResolver"/>'s remarks).</summary>
+    private readonly HostResolver _names = new();
+
     private bool _disposed;
 
     /// <summary>A handler with the default options.</summary>
@@ -85,7 +89,7 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     {
         ArgumentNullException.ThrowIfNull(request);
         var engine = Engine();
-        return SendCoreAsync(engine, request, cancellationToken);
+        return SendCoreAsync(engine, _names, request, cancellationToken);
     }
 
     /// <summary>Sends a request, blocking the calling thread until its response is whole.</summary>
@@ -104,12 +108,13 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         ArgumentNullException.ThrowIfNull(request);
         // C0's engines are asynchronous at heart (the blocking one too: its exchange runs on the pool); a synchronous
         // send waits for that. Footgun, as for any sync-over-async: never call it on a thread the response needs.
-        return SendCoreAsync(Engine(), request, cancellationToken).GetAwaiter().GetResult();
+        return SendCoreAsync(Engine(), _names, request, cancellationToken).GetAwaiter().GetResult();
     }
 
     /// <summary>Validates a request against what the handler serves so far, resolves its origin and hands it to the
     /// engine.</summary>
     /// <param name="engine">The engine.</param>
+    /// <param name="names">(C1) The handler's kept host addresses.</param>
     /// <param name="request">The request.</param>
     /// <param name="cancellationToken">Cancels it.</param>
     /// <returns>The response.</returns>
@@ -118,9 +123,11 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     /// <exception cref="NotSupportedException">A scheme other than http and https, a version above 1.1 that the
     /// policy does not let go lower, or a host with no IPv4 address: each names the phase that brings it.</exception>
     /// <exception cref="HttpRequestException">The name did not resolve, the system's trust anchors did not load (an
-    /// https request), or the engine's exchange failed - a TLS failure with its alert named.</exception>
+    /// https request), or the engine's exchange failed - a TLS failure with its alert named. (C1) A failure forgets the
+    /// host's kept address, so the next request looks the name up again.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    private static async Task<HttpResponseMessage> SendCoreAsync(IClientEngine engine, HttpRequestMessage request, CancellationToken cancellationToken)
+    private static async Task<HttpResponseMessage> SendCoreAsync(IClientEngine engine, HostResolver names, HttpRequestMessage request,
+        CancellationToken cancellationToken)
     {
         var uri = request.RequestUri ?? throw new InvalidOperationException("The request has no URI: set RequestUri, or the HttpClient's BaseAddress.");
         if (!uri.IsAbsoluteUri)
@@ -131,20 +138,30 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         // HTTP/1.1 is all C0 speaks: a request for a later version only when its policy allows going lower.
         if (request.Version.Major > 1 && request.VersionPolicy != HttpVersionPolicy.RequestVersionOrLower)
             throw new NotSupportedException($"HttpAsmHandler speaks HTTP/1.1 in phase C0; HTTP/{request.Version} with {request.VersionPolicy} comes with C3 (HTTP/2) and C4 (HTTP/3).");
-        var origin = await ResolveAsync(uri, cancellationToken).ConfigureAwait(false);
-        return await engine.SendAsync(request, origin, cancellationToken).ConfigureAwait(false);
+        var origin = await ResolveAsync(uri, names, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await engine.SendAsync(request, origin, cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRequestException) when (!origin.HostIsAddress)
+        {
+            // (C1) The kept address may be the cause (a server that moved): the next request resolves the name again.
+            names.Forget(origin.Host);
+            throw;
+        }
     }
 
     /// <summary>The request's origin: its host's IPv4 address (an address literal, or the first IPv4 address its name
     /// resolves to), its port, its Host field's value, and (C1) for https the host the server's certificate must name -
     /// the name as resolved (its A-labels), or the address literal itself.</summary>
     /// <param name="uri">The absolute URI.</param>
+    /// <param name="names">(C1) The handler's kept host addresses: a name is looked up once a minute, not per request.</param>
     /// <param name="cancellationToken">Cancels the lookup.</param>
     /// <returns>The origin.</returns>
     /// <exception cref="NotSupportedException">The host is an IPv6 literal, or resolves to no IPv4 address (IPv6 comes
     /// with C1).</exception>
     /// <exception cref="HttpRequestException">The name did not resolve.</exception>
-    private static async ValueTask<Origin> ResolveAsync(Uri uri, CancellationToken cancellationToken)
+    private static async ValueTask<Origin> ResolveAsync(Uri uri, HostResolver names, CancellationToken cancellationToken)
     {
         IPAddress? address;
         if (uri.HostNameType == UriHostNameType.IPv4)
@@ -152,19 +169,9 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         else if (uri.HostNameType == UriHostNameType.IPv6)
             throw new NotSupportedException($"HttpAsmHandler connects over IPv4 in phase C0; IPv6 ({uri.Host}) comes with C1.");
         else
-        {
-            IPAddress[] addresses;
-            try
-            {
-                addresses = await Dns.GetHostAddressesAsync(uri.IdnHost, AddressFamily.InterNetwork, cancellationToken).ConfigureAwait(false);
-            }
-            catch (SocketException e)
-            {
-                throw new HttpRequestException($"The name '{uri.IdnHost}' did not resolve: {e.Message}", e);
-            }
-            address = addresses.FirstOrDefault()
-                      ?? throw new NotSupportedException($"'{uri.IdnHost}' has no IPv4 address; IPv6 comes with C1.");
-        }
+            // (C1) Until 2026-12-16 every request looked its name up here (Dns.GetHostAddressesAsync): 83 us a request on
+            // worker1, 3.4 times SocketsHttpHandler's whole request - the cache keeps each answer a minute.
+            address = await names.ResolveAsync(uri.IdnHost, cancellationToken).ConfigureAwait(false);
         // The address in network byte order as the library takes it: the four octets in memory order.
         Span<byte> octets = stackalloc byte[4];
         address.TryWriteBytes(octets, out _);

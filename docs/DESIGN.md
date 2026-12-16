@@ -10506,3 +10506,11 @@ without a dial, even once the server was back. Now:
   retired past its lifetime and one whose lifetime ended during its request, a refused connect failing at once with
   ECONNREFUSED and the next request dialling again - answered once a server listens - and the workers engine on
   io_uring. `UpstreamTests`: create refuses an unknown flag.
+
+**C1's host names: resolved once a minute, not per request** (2026-12-16). A probe on worker1 (small's load, 32 in
+flight, in the clear; three alternations of 8 s) found the handler looking its host up for every request
+(`Dns.GetHostAddressesAsync`): with `localhost` the workers engine cost 110 us a request against 27 us with
+`127.0.0.1` - the lookup alone 83 us, 3.4 times `SocketsHttpHandler`'s whole request, which costs 32 us either way
+since .NET resolves only when it opens a connection. Every benchmark before used the address, and missed it. The
+handler now keeps each name's address a minute (`HostResolver`: libcurl's DNS cache keeps one a minute, Java 30 s) and
+forgets it when a request to it fails, so a server that moved is looked up again at the next request. After it, the same probe: `localhost` 27.0-27.6 us a request against 27.2-27.3 with the address (`SocketsHttpHandler` 32.0-32.6) - the lookup's cost gone. Tests: `HostResolverTests` (an answer kept a minute and looked up again after it, a forgotten name looked up at once, the first IPv4 address taken, the lookup's failures named, requests by name through the handler on one connection).
