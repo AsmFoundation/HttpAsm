@@ -80,5 +80,8 @@ The handler copies the options when it is built: changing them afterwards change
 - **`Blocking` with many requests waiting** starves (above).
 - **Bodies are read whole** until streaming comes: a response is held in memory entirely before `SendAsync` returns,
   `HttpCompletionOption.ResponseHeadersRead` included.
+- **`ExpectContinue` sends no expectation** until streaming comes: the body goes with the head, so a server that would
+  refuse the request reads its body first. (HTTP allows a client never to ask; the request is answered either way.)
+- **Redirects are returned, not followed**, until the phase that brings them: a 3xx answer is the response.
 
 What it costs against `SocketsHttpHandler`, measured: [the HttpClient handler's benchmarks](../benchmarks/httpclient.md).
