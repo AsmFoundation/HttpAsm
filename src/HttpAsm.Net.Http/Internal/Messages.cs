@@ -59,6 +59,11 @@ internal sealed class RequestScratch
     /// with Content-Length; null for a request without content (no framing at all).</summary>
     internal long? BodyLength { get; private set; }
 
+    /// <summary>(C1) Whether the request's own Connection field asked to close (HttpRequestHeaders.ConnectionClose): the
+    /// engines then send it with the writer's close (Fill's close) and never keep its connection - the library closes
+    /// the socket after the answer.</summary>
+    internal bool CloseRequested { get; private set; }
+
     /// <summary>
     /// Encodes a request: its method, its URI's path and query as the target, the origin's authority, its headers
     /// and its content's headers as fields (Host and Content-Length left to the writer, which takes them from the
@@ -81,9 +86,26 @@ internal sealed class RequestScratch
         (_authority, _authorityLength) = Append(origin.Authority);
         // Several values of one field go as one line, comma-separated (RFC 9110 5.3), but Cookie's, which RFC 6265
         // 5.4 joins with "; ".
+        CloseRequested = false;
         foreach (var header in request.Headers.NonValidated)
         {
             if (string.Equals(header.Key, "Host", StringComparison.OrdinalIgnoreCase))
+                continue;
+            // (C1) The writer owns Connection and Transfer-Encoding as it owns Host and Content-Length (it refuses a
+            // caller's: HTTPASM_ERROR_FRAMING_FIELD). Connection's "close" - HttpRequestHeaders.ConnectionClose - becomes
+            // the writer's own close (HTTPASM_REQUEST_CLOSE, see CloseRequested); its other tokens name hop-by-hop
+            // fields this client does not send, or an upgrade it does not make yet. Transfer-Encoding - chunked, from
+            // TransferEncodingChunked - goes: a body is read whole and framed by the writer from its octets. Until
+            // 2026-12-16 both were passed on, and the writer refused every such request.
+            if (string.Equals(header.Key, "Connection", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var value in header.Value)
+                    foreach (var token in value.Split(','))
+                        if (token.Trim().Equals("close", StringComparison.OrdinalIgnoreCase))
+                            CloseRequested = true;
+                continue;
+            }
+            if (string.Equals(header.Key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
                 continue;
             AddField(header.Key, header.Value, string.Equals(header.Key, "Cookie", StringComparison.OrdinalIgnoreCase) ? "; " : ", ");
         }

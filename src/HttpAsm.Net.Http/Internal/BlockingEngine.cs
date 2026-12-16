@@ -204,8 +204,9 @@ internal sealed class BlockingEngine : IClientEngine
             fixed (HttpAsmField* f = fields)
             fixed (byte* b = octets)
             {
-                // (C1) Without reuse (a zero idle timeout or lifetime) each request asks the server to close.
-                scratch.Fill(&native, f, text, close: !pool.Reuses);
+                // (C1) Without reuse (a zero idle timeout or lifetime) each request asks the server to close, as does
+                // a request whose own Connection field asked to (HttpRequestHeaders.ConnectionClose).
+                scratch.Fill(&native, f, text, close: !pool.Reuses || scratch.CloseRequested);
                 result = Native.ClientSend(client, &native, b, (nuint)octets.Length, &answer);
             }
             if (result == 0)
@@ -217,7 +218,7 @@ internal sealed class BlockingEngine : IClientEngine
                 var response = ResponseBuilder.Build(request, &answer.Head, copy);
                 // (C1) A request that asked to close (no reuse) leaves its client closed whatever the answer said: the
                 // library closes the socket after it, and a client kept would answer the next request -ENOTCONN.
-                if ((answer.Head.Flags & Native.HeadKeepAlive) != 0 && pool.Reuses)
+                if ((answer.Head.Flags & Native.HeadKeepAlive) != 0 && pool.Reuses && !scratch.CloseRequested)
                     pool.Return(lease);
                 else
                     pool.Discard(client);

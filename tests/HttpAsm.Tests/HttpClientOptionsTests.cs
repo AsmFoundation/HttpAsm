@@ -272,6 +272,71 @@ public sealed class HttpClientOptionsTests
         Assert.True(answer.AsSpan().SequenceEqual(body), "the answer's octets differ");
     }
 
+    /// <summary>
+    /// A request whose own headers ask to close (HttpRequestHeaders.ConnectionClose) is sent with the writer's
+    /// Connection: close - one line, the writer owning the field - and its connection is not kept: the next request
+    /// dials. (Until 2026-12-16 the field was passed on, and the writer refused every such request: rule 24.)
+    /// </summary>
+    /// <param name="engine">The engine.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task SendsTheRequestsOwnCloseAsTheWritersOwn(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        using var closes = new SemaphoreSlim(0);
+        var heads = new List<string>();
+        using var upstream = KeepAlive(closes, heads);
+        using var client = Client(engine, _ => { });
+        using var closing = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{upstream.Port}/closing");
+        closing.Headers.ConnectionClose = true;
+
+        using (var response = await client.SendAsync(closing, TestContext.Current.CancellationToken))
+            Assert.Equal("ok", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.True(await closes.WaitAsync(5_000, TestContext.Current.CancellationToken), "the connection was kept");
+        Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/next", TestContext.Current.CancellationToken));
+
+        Assert.Equal(2, upstream.Connections);
+        lock (heads)
+            Assert.Single(heads[0].Split("\r\n"), l => l.StartsWith("Connection:", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// A request whose headers ask for chunked framing (HttpRequestHeaders.TransferEncodingChunked) with a body of no
+    /// declared length: the body is read whole and framed by the writer with Content-Length - no Transfer-Encoding goes,
+    /// the writer owning the field - and answered.
+    /// </summary>
+    /// <param name="engine">The engine.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task FramesAChunkedRequestByItsLength(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        string? seen = null;
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            var (head, rest) = RawUpstream.ReadHead(socket);
+            seen = head;
+            RawUpstream.Drain(socket, rest, RawUpstream.ContentLength(head));
+            socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray());
+            RawUpstream.WaitForClose(socket);
+        });
+        using var client = Client(engine, _ => { });
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{upstream.Port}/chunked")
+        {
+            Content = new StreamContent(new MemoryStream(new byte[1000])),
+        };
+        request.Headers.TransferEncodingChunked = true;
+
+        using (var response = await client.SendAsync(request, TestContext.Current.CancellationToken))
+            Assert.Equal("ok", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+
+        Assert.NotNull(seen);
+        Assert.Contains("Content-Length: 1000", seen);
+        Assert.DoesNotContain("Transfer-Encoding", seen, StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>The workers engine on io_uring: a request answered, the connection kept for the next.</summary>
     [Fact]
     public async Task AnswersOnIoUring()

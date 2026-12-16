@@ -280,8 +280,9 @@ internal sealed class WorkersEngine : IClientEngine
         fixed (HttpAsmField* f = fields)
         {
             // (C1) Without reuse each request asks the server to close (Connection: close): the upstream then closes
-            // the connection after the answer rather than keeping it idle.
-            scratch.Fill(&native, f, text, close: !_reuse);
+            // the connection after the answer rather than keeping it idle - as for a request whose own Connection
+            // field asked to close (HttpRequestHeaders.ConnectionClose).
+            scratch.Fill(&native, f, text, close: !_reuse || scratch.CloseRequested);
             return body is { } lent
                 ? Native.UpstreamPostBorrowed(_server, upstream, &native, (byte*)pin.Pointer, (nuint)lent.Length, done, context)
                 : Native.UpstreamPost(_server, upstream, &native, null, 0, done, context);
