@@ -83,7 +83,9 @@ internal sealed class RequestScratch
         (_method, _methodLength) = Append(method);
         MethodId = MethodIdOf(request.Method);
         (_target, _targetLength) = Append(request.RequestUri!.PathAndQuery);
-        (_authority, _authorityLength) = Append(origin.Authority);
+        // (C1) The request's own Host header, when set (HttpRequestHeaders.Host: virtual hosting by address), is the Host
+        // field, as .NET's handler sends it; else the origin's authority. (Until 2026-12-16 the header was dropped.)
+        (_authority, _authorityLength) = Append(request.Headers.Host is { Length: > 0 } host ? host : origin.Authority);
         // Several values of one field go as one line, comma-separated (RFC 9110 5.3), but Cookie's, which RFC 6265
         // 5.4 joins with "; ".
         CloseRequested = false;
@@ -106,6 +108,12 @@ internal sealed class RequestScratch
                 continue;
             }
             if (string.Equals(header.Key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+                continue;
+            // (C1) Expect: 100-continue (HttpRequestHeaders.ExpectContinue) is the writer's too (its own flag writes it,
+            // and it refuses a caller's: rule 24). Until C2 waits for the interim answer, the body goes with the head
+            // and the expectation is not sent - RFC 9110 10.1.1 never obliges a client to send one (it only lets the
+            // server refuse before the body comes); an interim 100 the server sends anyway is skipped by the parsers.
+            if (string.Equals(header.Key, "Expect", StringComparison.OrdinalIgnoreCase))
                 continue;
             AddField(header.Key, header.Value, string.Equals(header.Key, "Cookie", StringComparison.OrdinalIgnoreCase) ? "; " : ", ");
         }

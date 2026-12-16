@@ -211,6 +211,30 @@ public sealed class HttpClientTlsTests
         Assert.Equal([""], origin.ServerNames);
     }
 
+    /// <summary>
+    /// A request to the address whose own Host header names the server (virtual hosting by address): the header's name
+    /// is sent as the server name and is what the certificate must carry, as .NET's handler takes it - the connection
+    /// still goes to the address.
+    /// </summary>
+    /// <param name="engine">The engine.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task NamesTheServerByTheRequestsHost(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki(addresses: []);                      // the certificate names localhost alone
+        using var origin = new TlsOrigin(pki.Server, c => ServeEach(c, (_, _) => "virtual"u8.ToArray()), alpn: Http11);
+        using var client = Client(engine, pki.Root);
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"https://127.0.0.1:{origin.Port}/");
+        request.Headers.Host = $"localhost:{origin.Port}";
+
+        using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+
+        Assert.Equal("virtual", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(["localhost"], origin.ServerNames);
+    }
+
     /// <summary>An origin that speaks TLS 1.2 alone, and takes no ALPN: answered over TLS 1.2.</summary>
     /// <param name="engine">The engine.</param>
     [Theory]

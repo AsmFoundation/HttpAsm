@@ -139,14 +139,25 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         if (request.Version.Major > 1 && request.VersionPolicy != HttpVersionPolicy.RequestVersionOrLower)
             throw new NotSupportedException($"HttpAsmHandler speaks HTTP/1.1 in phase C0; HTTP/{request.Version} with {request.VersionPolicy} comes with C3 (HTTP/2) and C4 (HTTP/3).");
         var origin = await ResolveAsync(uri, names, cancellationToken).ConfigureAwait(false);
+        // (C1) Over https, a request's own Host header names the server as .NET's handler takes it: the name sent
+        // (SNI) and the one the certificate must carry - the connection still goes to the URI's address. Its port, if
+        // any, is no part of the name; a header that does not read as a host leaves the URI's.
+        if (origin.Tls && request.Headers.Host is { Length: > 0 } hostHeader
+            && Uri.TryCreate("https://" + hostHeader, UriKind.Absolute, out var named))
+            origin = origin with
+            {
+                Host = named.IdnHost,
+                HostIsAddress = named.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6,
+            };
         try
         {
             return await engine.SendAsync(request, origin, cancellationToken).ConfigureAwait(false);
         }
-        catch (HttpRequestException) when (!origin.HostIsAddress)
+        catch (HttpRequestException) when (uri.HostNameType is not (UriHostNameType.IPv4 or UriHostNameType.IPv6))
         {
-            // (C1) The kept address may be the cause (a server that moved): the next request resolves the name again.
-            names.Forget(origin.Host);
+            // (C1) The kept address may be the cause (a server that moved): the next request resolves the name again -
+            // the URI's name, the one looked up (a Host header's names the server, not where it is).
+            names.Forget(uri.IdnHost);
             throw;
         }
     }
