@@ -986,23 +986,24 @@ public sealed class H3PushTests
     /// comes after them.</summary>
     [Fact]
     [Requirement("RFC9114-4.6-12")]
-    public void WritesPostedPromisesBeforeThePage()
+    public async Task WritesPostedPromisesBeforeThePage()
     {
         Platform.RequireLinuxX64();
         var ct = TestContext.Current.CancellationToken;
         using QuicServerConfig quic = PushConfig();
         Exchange? page = null;
+        var side = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var server = new TestServer(x =>
         {
             Assert.Equal(0, x.Defer());
             page = x;
-            _ = Task.Factory.StartNew(() =>
+            side.TrySetResult(Task.Factory.StartNew(() =>
             {
                 for (int i = 0; i < 3; i++)
                 {
                     x.Push("GET", "/p" + i)?.Respond(200, "pushed " + i);
                 }
-            }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default));
         }, workers: 1, edit: quic.Options());
         using H3Client client = PushClient(server.Port);
         Ready(client, 9);
@@ -1010,6 +1011,12 @@ public sealed class H3PushTests
         ulong stream = client.Send(H3Client.Request("GET", "/"));
         client.Quic.Pump(() => client.Promises(stream).Count == 3, what: "the three promises before the page");
         Assert.False(client.Answered(stream));
+        // (2026-12-16, CI 49904828647: -EINVAL here once in six tier runs) The third promise can reach the client while
+        // the side thread is still inside its last Push, which holds the page's exchange (a push claims a deferred one
+        // while it posts: one thread at a time on an exchange, httpasm_exchange_push's contract) - a Respond from this
+        // thread overlapping the claim is refused. The page is answered once the side thread ended.
+        Task pushing = await side.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await pushing.WaitAsync(TimeSpan.FromSeconds(5), ct);
         Assert.Equal(0, page!.Respond(200, "page"));
         H3Answer answer = client.Await(stream);
         Assert.Equal([H3.PushPromise, H3.PushPromise, H3.PushPromise, H3.Headers, H3.Data], answer.Frames);
