@@ -51,7 +51,8 @@ public sealed unsafe class UpstreamTests
 
     /// <summary>
     /// httpasm_upstream_create refuses with -EINVAL what it cannot use: no options, no members, more than 64, a
-    /// port of 0, an unknown policy or member kind, a reserved field set. A good set is accepted and freed.
+    /// port of 0, an unknown policy or member kind, a reserved field set, (M5's client, C1) a flag it does not know.
+    /// A good set is accepted and freed - (C1) with HTTPASM_UPSTREAM_FAIL_FAST and a lifetime too.
     /// </summary>
     [Fact]
     public void CreateRefusesWhatItCannotUse()
@@ -70,11 +71,12 @@ public sealed unsafe class UpstreamTests
         Assert.Equal(Einval, Create(members, 0, o => o));
         Assert.Equal(Einval, Create(members, 65, o => o));
         Assert.Equal(Einval, Create(members, 1, o => o with { Policy = 2 }));
-        Assert.Equal(Einval, Create(members, 1, o => o with { Reserved = 1 }));
+        Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 2 }));               // (C1) the word's old reserved check
+        Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 1u << 31 }));
         members[0].Port = 0;
         Assert.Equal(Einval, Create(members, 1, o => o));
         members[0].Port = 9;
-        members[0].Flags = 1;
+        members[0].Flags = 2;                                                               // (C1) 1 is TLS since C1
         Assert.Equal(Einval, Create(members, 1, o => o));
         members[0].Flags = 0;
         members[0].Reserved1 = 1;
@@ -88,6 +90,7 @@ public sealed unsafe class UpstreamTests
         members[0].Reserved0 = 0;
         Assert.Equal(0, Native.UpstreamCreate(null, null));
         Assert.Equal(0, Create(members, 64, o => o with { Policy = UpstreamAbi.RoundRobin }));
+        Assert.Equal(0, Create(members, 1, o => o with { Flags = UpstreamAbi.FailFast, LifetimeMs = 1000 }));
     }
 
     /// <summary>

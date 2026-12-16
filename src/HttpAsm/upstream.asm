@@ -114,8 +114,9 @@ httpasm_upstream_create:
     je      .fail
     cmp     dword [rbx + httpasm_upstream_options.policy], HTTPASM_UPSTREAM_ROUND_ROBIN
     ja      .fail                           ; (unsigned: every other value is unknown)
-    cmp     qword [rbx + httpasm_upstream_options.reserved], 0
-    jne     .fail
+    ; (C1) the last word: lifetime_ms (any value) and flags, only the ones this library knows
+    test    dword [rbx + httpasm_upstream_options.flags], ~HTTPASM_UPSTREAM_FAIL_FAST
+    jnz     .fail
     mov     rdx, [rbx + httpasm_upstream_options.members]
     mov     ecx, r14d
     xor     esi, esi                        ; (M5's client, C1) any member over TLS
@@ -211,6 +212,11 @@ httpasm_upstream_create:
     mov     [r13 + upstream.tls_config], rax
     mov     rax, [rbx + httpasm_upstream_options.tls_options]
     mov     [r13 + upstream.tls_options], rax
+    ; (C1) the lifetime (0: no limit, no default) and the flags, as given
+    mov     eax, [rbx + httpasm_upstream_options.lifetime_ms]
+    mov     [r13 + upstream.lifetime_ms], eax
+    mov     eax, [rbx + httpasm_upstream_options.flags]
+    mov     [r13 + upstream.flags], eax
     mov     rax, UP_OWNER                   ; the caller's reference: one owner, no pool yet
     mov     [r13 + upstream.refs], rax
     mov     rax, r13
@@ -1243,6 +1249,17 @@ up_dispatch:
     mov     rdi, r13
     call    idle_unlink
     mov     dword [r13 + conn.state], US_SENDING    ; off the idle list: up_close must not unlink it
+    ; (M5's client, C1) Past its lifetime (httpasm_upstream_options.lifetime_ms, from its dial): closed,
+    ; never reused - its idle timer ends at the lifetime's end, so only a request in the same turn meets it.
+    mov     rax, [rbx + upool.upstream]
+    mov     ecx, [rax + upstream.lifetime_ms]
+    test    ecx, ecx
+    jz      .alive
+    mov     rax, [r14 + worker.now_ms]
+    sub     rax, [r13 + UPX + upx.born_ms]
+    cmp     rax, rcx
+    jae     .done_with
+.alive:
     ; (M5's client, C1) Over TLS, records that are no answer may wait (a session ticket, a key
     ; update): taken, and the connection still good (utls_idle) - anything else ends it.
     cmp     qword [r13 + UPX + upx.tls], 0
@@ -1285,9 +1302,19 @@ up_dispatch:
     test    eax, eax
     jz      .out
     test    edx, edx
-    jnz     .pick                           ; the member rests now: another one
+    jnz     .member_fault                   ; the member's fault: (C1) the request fails, or another member
     mov     r15d, 1                         ; a local failure (no descriptor, no memory): it waits
     jmp     .wait                           ; for a tick, as when no member can take it
+.member_fault:
+    ; (C1) An upstream that fails fast fails the request with the dial's own error (up_open rested no
+    ; member); otherwise the member rests now, and another one is tried.
+    mov     rcx, [rbx + upool.upstream]
+    test    dword [rcx + upstream.flags], HTTPASM_UPSTREAM_FAIL_FAST
+    jz      .pick                           ; the member rests now: another one
+    mov     rdi, r12
+    mov     esi, eax
+    call    up_fail_request
+    jmp     .out
 .none:
     mov     r15d, edx                       ; 1: every member resting; 2: every one at max_conns
 .wait:
@@ -1499,13 +1526,18 @@ up_open:
     je      .dialling
     cmp     rax, -EINTR
     je      .dialling                       ; it goes on in the background (connect(2))
-    ; Refused at once: the member is at fault (an unreachable network, a refusing local port).
+    ; Refused at once: the member is at fault (an unreachable network, a refusing local port). (C1) An
+    ; upstream that fails fast rests no member: up_dispatch fails the request with this error.
     mov     r15, rax
     mov     rdi, r13
     call    free_unregistered
+    mov     rax, [rbx + upool.upstream]
+    test    dword [rax + upstream.flags], HTTPASM_UPSTREAM_FAIL_FAST
+    jnz     .refused
     mov     rdi, rbx
     mov     esi, r14d
     call    member_rest
+.refused:
     mov     eax, r15d
     mov     edx, 1
     jmp     .out
@@ -1540,7 +1572,9 @@ up_open:
     mov     rcx, [rbx + upool.upstream]
     mov     esi, [rcx + upstream.connect_ms]
     mov     rcx, [rbx + upool.worker]
-    add     rsi, [rcx + worker.now_ms]
+    mov     rax, [rcx + worker.now_ms]
+    mov     [r13 + UPX + upx.born_ms], rax  ; (C1) the lifetime counts from the dial
+    add     rsi, rax
     mov     rdi, r13
     call    heap_set
     xor     eax, eax
@@ -2947,6 +2981,16 @@ up_complete:
     mov     rax, [rbx + conn.worker]
     cmp     dword [rax + worker.stopping], 0
     jne     .decided
+    ; (C1) nor past its lifetime (httpasm_upstream_options.lifetime_ms, counted from its dial)
+    mov     rcx, [r13 + upool.upstream]
+    mov     ecx, [rcx + upstream.lifetime_ms]
+    test    ecx, ecx
+    jz      .keep
+    mov     rdx, [rax + worker.now_ms]
+    sub     rdx, [rbx + UPX + upx.born_ms]
+    cmp     rdx, rcx
+    jae     .decided
+.keep:
     mov     r14d, 1
 .decided:
     mov     rdi, rbx
@@ -2982,6 +3026,18 @@ up_complete:
     call    idle_push
     mov     rax, [r13 + upool.upstream]
     mov     esi, [rax + upstream.keepalive_ms]
+    ; (C1) The idle timer ends no later than the lifetime: what is left of it, when shorter (the
+    ; connection is younger than its lifetime here, or it would not have been kept).
+    mov     ecx, [rax + upstream.lifetime_ms]
+    test    ecx, ecx
+    jz      .idle_timer
+    mov     rax, [rbx + conn.worker]
+    mov     rdx, [rax + worker.now_ms]
+    sub     rdx, [rbx + UPX + upx.born_ms]
+    sub     rcx, rdx
+    cmp     rsi, rcx
+    cmova   rsi, rcx
+.idle_timer:
     mov     rax, [rbx + conn.worker]
     add     rsi, [rax + worker.now_ms]
     mov     rdi, rbx
@@ -3137,6 +3193,13 @@ up_fail:
     mov     qword [rbx + UPX + upx.send], 0
     cmp     r13d, UF_DIAL
     jne     .closing
+    ; (C1) HTTPASM_UPSTREAM_FAIL_FAST: the request fails with the dial's error, and no member rests
+    mov     rax, [r15 + upool.upstream]
+    test    dword [rax + upstream.flags], HTTPASM_UPSTREAM_FAIL_FAST
+    jz      .rest
+    xor     r13d, r13d                      ; UF_NONE
+    jmp     .closing
+.rest:
     mov     rdi, r15
     mov     esi, [rbx + UPX + upx.member]
     call    member_rest

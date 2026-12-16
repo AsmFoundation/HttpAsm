@@ -28,11 +28,30 @@
 // C0 (2026-12-14): the reports before then have it.
 // Every answer is checked: status 200 and exactly the expected octets; anything else counts as a failure, and a run
 // with failures is no measurement (httpclient.sh refuses it).
+// (C1's https, 2026-12-16) An https:// URL runs over TLS; HTTPCLIENT_BENCH_TRUST names the root every kind trusts
+// (makecert's ca.pem, below), raw excepted - it has no TLS.
 using System.Diagnostics;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using HttpAsm.Net.Http;
+
+// (C1's https, 2026-12-16) httpclient-bench makecert <dir>: the https runs' certificates, made where they run (the
+// measuring host has .NET but maybe no openssl): <dir>/ca.pem, the root the clients trust; <dir>/server.pem and
+// <dir>/server.key, the leaf httpasm-serve presents (P-256, naming localhost and 127.0.0.1, valid a day back and thirty
+// ahead). HTTPCLIENT_BENCH_TRUST=<dir>/ca.pem then makes every kind trust that root alone - SocketsHttpHandler through
+// its chain policy (CustomRootTrust, no revocation check), HttpAsmHandler through HttpAsmTlsOptions.TrustedRoots - so
+// both validate the same chain on every handshake.
+if (args is ["makecert", var certDir])
+{
+    MakeCertificates(certDir);
+    return 0;
+}
+var trustFile = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_TRUST");
+using var trustRoot = string.IsNullOrEmpty(trustFile) ? null : X509Certificate2.CreateFromPem(File.ReadAllText(trustFile));
 
 if (args.Length < 5)
 {
@@ -57,19 +76,40 @@ HttpClient? client = null;
 switch (kind)
 {
     case "sockets":
-        client = new HttpClient(new SocketsHttpHandler());
+        // (C1's https) With a trust file, the root alone is trusted, revocation not checked (a private root has no
+        // CRL): the same judgement HttpAsmHandler makes, so neither side skips work the other does.
+        client = new HttpClient(trustRoot is null
+            ? new SocketsHttpHandler()
+            : new SocketsHttpHandler
+            {
+                SslOptions = new SslClientAuthenticationOptions
+                {
+                    CertificateChainPolicy = new X509ChainPolicy
+                    {
+                        TrustMode = X509ChainTrustMode.CustomRootTrust,
+                        CustomTrustStore = { trustRoot },
+                        RevocationMode = X509RevocationMode.NoCheck,
+                    },
+                },
+            });
         break;
     case "alone":
         client = new HttpClient(new AloneHandler((int)expected));
         break;
     case "blocking":
-        client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = HttpAsmClientEngine.Blocking }));
+        client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = HttpAsmClientEngine.Blocking, Tls = Trust(trustRoot) }));
         break;
     case "workers":
         // One worker: the process is held to one CPU ("1 core everywhere"), so a second loop would only share it.
-        client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = HttpAsmClientEngine.Workers, Workers = 1 }));
+        client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = HttpAsmClientEngine.Workers, Workers = 1, Tls = Trust(trustRoot) }));
         break;
     case "raw":
+        // raw writes and reads octets on a plain socket: no TLS (httpclient.sh leaves it out of https runs)
+        if (trustRoot is not null)
+        {
+            Console.Error.WriteLine("httpclient-bench: raw has no TLS - leave it out of an https run");
+            return 2;
+        }
         break;
     default:
         Console.Error.WriteLine($"httpclient-bench: no kind named {kind}");
@@ -164,6 +204,41 @@ Console.WriteLine(string.Create(System.Globalization.CultureInfo.InvariantCultur
     $"{allocated1 - allocated0} {gen0Collections1 - gen0Collections0} {gen1Collections1 - gen1Collections0} {gen2Collections1 - gen2Collections0}"));
 client?.Dispose();
 return 0;
+
+// (C1's https) HttpAsmHandler's TLS options for a run: the trust file's root alone, or the defaults (the system's
+// anchors; an http run never reads them).
+static HttpAsmTlsOptions Trust(X509Certificate2? root) => new() { TrustedRoots = root is null ? null : [root] };
+
+// (C1's https) makecert's work: a P-256 root, and a P-256 leaf it signs for localhost and 127.0.0.1 (serverAuth),
+// written as PEM - ca.pem (the root), server.pem (the leaf), server.key (its PKCS#8 key, which httpasm-serve's --key
+// reads). Throws IOException when the directory cannot be written.
+static void MakeCertificates(string dir)
+{
+    Directory.CreateDirectory(dir);
+    var now = DateTimeOffset.UtcNow;
+    using var caKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    var caRequest = new CertificateRequest("CN=httpclient-bench root", caKey, HashAlgorithmName.SHA256);
+    caRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+    caRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+    caRequest.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(caRequest.PublicKey, false));
+    using var ca = caRequest.CreateSelfSigned(now.AddDays(-1), now.AddDays(30));
+    using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    var request = new CertificateRequest("CN=httpclient-bench server", key, HashAlgorithmName.SHA256);
+    request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+    request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+    request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([new Oid("1.3.6.1.5.5.7.3.1")], false));
+    var names = new SubjectAlternativeNameBuilder();
+    names.AddDnsName("localhost");
+    names.AddIpAddress(IPAddress.Loopback);
+    request.CertificateExtensions.Add(names.Build());
+    request.CertificateExtensions.Add(X509AuthorityKeyIdentifierExtension.CreateFromCertificate(ca, true, false));
+    var serial = RandomNumberGenerator.GetBytes(16);
+    serial[0] &= 0x7f;                                          // a positive INTEGER
+    using var leaf = request.Create(ca, now.AddDays(-1), now.AddDays(30), serial);
+    File.WriteAllText(Path.Combine(dir, "ca.pem"), ca.ExportCertificatePem());
+    File.WriteAllText(Path.Combine(dir, "server.pem"), leaf.ExportCertificatePem());
+    File.WriteAllText(Path.Combine(dir, "server.key"), key.ExportPkcs8PrivateKeyPem());
+}
 
 // One raw connection's loop: each target's fixed request written in turn (from the start'th), the answer's head read
 // up to its blank line, its Content-Length found by a plain ASCII scan, the body read. No pooling, no parsing beyond

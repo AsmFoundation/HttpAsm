@@ -265,8 +265,11 @@ internal unsafe struct HttpAsmUpstreamOptions
     /// <see cref="Tls"/>.
     /// </summary>
     public nint TlsOptions;
-    /// <summary>Zero.</summary>
-    public ulong Reserved;
+    /// <summary>(C1) A connection older than this from its dial closes once its request is answered, never reused;
+    /// 0: no limit.</summary>
+    public uint LifetimeMs;
+    /// <summary>(C1) HTTPASM_UPSTREAM_*: <see cref="Native.UpstreamFailFast"/>, the handler's always.</summary>
+    public uint Flags;
 }
 
 /// <summary>
@@ -460,6 +463,12 @@ internal static unsafe partial class Native
     /// <summary>(C1) HTTPASM_UPSTREAM_MEMBER_TLS: a member spoken to over TLS (the upstream's
     /// <see cref="HttpAsmUpstreamOptions.Tls"/> configuration).</summary>
     internal const uint UpstreamMemberTls = 1;
+
+    /// <summary>(C1) HTTPASM_UPSTREAM_FAIL_FAST: a failed dial - a connect refused or timed out, a TLS handshake cut
+    /// short or timed out - fails its request at once with its own error, and no member rests: a client's semantics
+    /// (as .NET's handler fails a request whose connect failed, and dials again for the next), where the upstream's
+    /// default is a proxy's (the member rests, the request waits for another).</summary>
+    internal const uint UpstreamFailFast = 1;
 
     /// <summary>(C1) HTTPASM_ERROR_TLS_ALERT: a TLS failure as an error code, -(this + the alert's description
     /// [+ <see cref="ErrorTlsPeer"/>]).</summary>

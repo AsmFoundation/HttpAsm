@@ -368,11 +368,156 @@ public sealed class HttpClientTlsTests
 
         await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"https://localhost:{upstream.Port}/", TestContext.Current.CancellationToken));
 
-        // The workers engine rests the member after a failed dial and tries for its try duration (5 s) before giving
-        // up; the blocking client fails at the timeout.
-        Assert.True(clock.ElapsedMilliseconds < 15_000, $"the request failed after {clock.ElapsedMilliseconds} ms");
+        // Both engines fail at the 500 ms timeout: the workers engine's upstream fails fast (HTTPASM_UPSTREAM_FAIL_FAST,
+        // C1's options - before them it rested the member and waited its 5 s try window), the blocking client's
+        // handshake runs under the same timeout.
+        Assert.True(clock.ElapsedMilliseconds < 4_000, $"the request failed after {clock.ElapsedMilliseconds} ms");
+        Assert.Contains("ETIMEDOUT", (await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"https://localhost:{upstream.Port}/again", TestContext.Current.CancellationToken))).Message);
         Assert.True(closed.Wait(10_000, TestContext.Current.CancellationToken), "the connection was never closed");
     }
+
+    /// <summary>
+    /// A server that reads the ClientHello and drops the connection - by a FIN, or by a reset - fails the request at
+    /// once (the workers engine's dial fails fast), the connection's end named (ECONNRESET).
+    /// </summary>
+    /// <param name="engine">The engine.</param>
+    /// <param name="reset">True: a reset (SO_LINGER 0); false: a FIN.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers, false)]
+    [InlineData(HttpAsmClientEngine.Workers, true)]
+    [InlineData(HttpAsmClientEngine.Blocking, false)]
+    [InlineData(HttpAsmClientEngine.Blocking, true)]
+    public async Task FailsAHandshakeTheServerCutsShort(HttpAsmClientEngine engine, bool reset)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            var hello = new byte[4096];
+            socket.Receive(hello);                                          // the ClientHello, answered by nothing
+            if (reset)
+                socket.LingerState = new LingerOption(true, 0);
+        });
+        using var client = Client(engine, pki.Root);
+        var clock = Stopwatch.StartNew();
+
+        var e = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"https://localhost:{upstream.Port}/", TestContext.Current.CancellationToken));
+
+        Assert.Contains("ECONNRESET", e.Message);
+        Assert.True(clock.ElapsedMilliseconds < 4_000, $"the request failed after {clock.ElapsedMilliseconds} ms");
+    }
+
+    /// <summary>
+    /// A server that answers the ClientHello with a close_notify alert (a plaintext alert record, as a TLS server that
+    /// declines to talk sends one): the handshake ends there and the request fails at once.
+    /// </summary>
+    /// <param name="engine">The engine.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task FailsAHandshakeTheServerClosesProperly(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            var hello = new byte[4096];
+            socket.Receive(hello);
+            socket.Send([0x15, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00]);       // alert: warning, close_notify
+            RawUpstream.WaitForClose(socket);
+        });
+        using var client = Client(engine, pki.Root);
+        var clock = Stopwatch.StartNew();
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"https://localhost:{upstream.Port}/", TestContext.Current.CancellationToken));
+
+        Assert.True(clock.ElapsedMilliseconds < 4_000, $"the request failed after {clock.ElapsedMilliseconds} ms");
+    }
+
+    /// <summary>
+    /// A record that does not open, in place of the answer (octets written under the TLS stream, straight to its
+    /// socket): the engine refuses it with bad_record_mac, the request fails naming it, and the connection is not kept.
+    /// </summary>
+    /// <param name="engine">The engine.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task FailsAnAnswerWhoseRecordDoesNotOpen(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        using var origin = new TlsOrigin(pki.Server, c =>
+        {
+            TlsOrigin.ReadHead(c.Stream);
+            c.Socket.Send(ForgedRecord());                                  // application data no key opens
+            RawUpstream.WaitForClose(c.Socket);
+        }, alpn: Http11);
+        using var client = Client(engine, pki.Root);
+
+        var e = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"https://localhost:{origin.Port}/", TestContext.Current.CancellationToken));
+
+        Assert.Contains("bad_record_mac (20)", e.Message);
+    }
+
+    /// <summary>
+    /// What an idle connection meets after its answer - application data no request asked for, a record that does not
+    /// open, or the server's FIN without close_notify - ends it: the next request is answered on a new connection.
+    /// </summary>
+    /// <param name="engine">The engine.</param>
+    /// <param name="what">"stray" (application data), "forged" (a record no key opens) or "fin" (the TCP connection
+    /// closed without close_notify).</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers, "stray")]
+    [InlineData(HttpAsmClientEngine.Workers, "forged")]
+    [InlineData(HttpAsmClientEngine.Workers, "fin")]
+    [InlineData(HttpAsmClientEngine.Blocking, "stray")]
+    [InlineData(HttpAsmClientEngine.Blocking, "forged")]
+    [InlineData(HttpAsmClientEngine.Blocking, "fin")]
+    public async Task EndsAnIdleConnectionOnWhatNoRequestAskedFor(HttpAsmClientEngine engine, string what)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        using var sent = new ManualResetEventSlim();
+        using var origin = new TlsOrigin(pki.Server, c =>
+        {
+            var head = TlsOrigin.ReadHead(c.Stream)!;
+            TlsOrigin.ReadBody(c.Stream, head);
+            TlsOrigin.Answer(c.Stream, Encoding.ASCII.GetBytes($"connection {c.Number}"));
+            if (c.Number == 1)
+            {
+                Thread.Sleep(100);                                          // the client idles the connection first
+                switch (what)
+                {
+                    case "stray":
+                        c.Stream.Write("unasked"u8);                        // a record of its own, after the answer
+                        c.Stream.Flush();
+                        break;
+                    case "forged":
+                        c.Socket.Send(ForgedRecord());
+                        break;
+                    default:
+                        c.Socket.Shutdown(SocketShutdown.Send);             // FIN, no close_notify
+                        break;
+                }
+                sent.Set();
+                RawUpstream.WaitForClose(c.Socket);
+                return;
+            }
+            ServeEach(c, (_, _) => [1]);
+        }, alpn: Http11);
+        using var client = Client(engine, pki.Root, connections: 1);
+
+        Assert.Equal("connection 1", await client.GetStringAsync($"https://localhost:{origin.Port}/a", TestContext.Current.CancellationToken));
+        Assert.True(sent.Wait(10_000, TestContext.Current.CancellationToken));
+        await Task.Delay(200, TestContext.Current.CancellationToken);       // the idle connection meets it
+        Assert.Equal("connection 2", await client.GetStringAsync($"https://localhost:{origin.Port}/b", TestContext.Current.CancellationToken));
+        Assert.Equal(2, origin.Connections);
+    }
+
+    /// <summary>A TLS 1.2/1.3 application_data record header and 32 random octets: no key the connection holds opens
+    /// it (its tag cannot verify).</summary>
+    /// <returns>The record's octets.</returns>
+    private static byte[] ForgedRecord() => [0x17, 0x03, 0x03, 0x00, 0x20, .. RandomNumberGenerator.GetBytes(32)];
 
     /// <summary>An empty collection of trusted roots is refused when the handler is built: nothing could be trusted.</summary>
     [Fact]

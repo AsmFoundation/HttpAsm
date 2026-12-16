@@ -68,9 +68,47 @@ internal sealed class BlockingEngine : IClientEngine
     /// <summary>(C1) 1 once <see cref="Retire"/> ran: it runs once, whoever comes last.</summary>
     private int _retired;
 
+    /// <summary>(C1) Closes idle clients past their windows (<see cref="HttpAsmClientOptions.IdleTimeout"/>,
+    /// <see cref="HttpAsmClientOptions.ConnectionLifetime"/>) every half window - between a quarter second and 30 s -
+    /// as .NET's pool scavenges its own; null when no window is finite or nothing is reused.</summary>
+    private readonly Timer? _scavenger;
+
     /// <summary>An engine with these options.</summary>
     /// <param name="options">The handler's copy.</param>
-    internal BlockingEngine(HttpAsmClientOptions options) => _options = options;
+    internal BlockingEngine(HttpAsmClientOptions options)
+    {
+        _options = options;
+        // (C1) The shortest finite window decides the scavenger's period; without one, idle clients wait for their
+        // next request or the engine's end.
+        var shortest = Timeout.InfiniteTimeSpan;
+        foreach (var window in (ReadOnlySpan<TimeSpan>)[options.IdleTimeout, options.ConnectionLifetime])
+            if (window != Timeout.InfiniteTimeSpan && (shortest == Timeout.InfiniteTimeSpan || window < shortest))
+                shortest = window;
+        if (options.ReusesConnections && shortest != Timeout.InfiniteTimeSpan)
+        {
+            var period = TimeSpan.FromTicks(Math.Clamp(shortest.Ticks / 2, TimeSpan.FromMilliseconds(250).Ticks, TimeSpan.FromSeconds(30).Ticks));
+            _scavenger = new Timer(static state => ((BlockingEngine)state!).Scavenge(), this, period, period);
+        }
+    }
+
+    /// <summary>(C1) The scavenger's turn: every pool's expired idle clients closed - inside the requests' guard, so
+    /// <see cref="Retire"/> never frees a pool or the TLS setup under it.</summary>
+    private void Scavenge()
+    {
+        Interlocked.Increment(ref _busy);
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return;
+            foreach (var pool in _pools.Values)
+                pool.Scavenge();
+        }
+        finally
+        {
+            if (Interlocked.Decrement(ref _busy) == 0 && Volatile.Read(ref _disposed) != 0)
+                Retire();
+        }
+    }
 
     /// <inheritdoc/>
     /// <exception cref="ObjectDisposedException">The engine was disposed before the request took a connection.</exception>
@@ -157,7 +195,8 @@ internal sealed class BlockingEngine : IClientEngine
         Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
         for (var attempt = 0; ; attempt++)
         {
-            var (client, reused) = pool.Rent();
+            var lease = pool.Rent();
+            var (client, reused) = (lease.Client, lease.Reused);
             HttpAsmRequest native;
             HttpAsmClientResponse answer;
             int result;
@@ -165,7 +204,8 @@ internal sealed class BlockingEngine : IClientEngine
             fixed (HttpAsmField* f = fields)
             fixed (byte* b = octets)
             {
-                scratch.Fill(&native, f, text, close: false);
+                // (C1) Without reuse (a zero idle timeout or lifetime) each request asks the server to close.
+                scratch.Fill(&native, f, text, close: !pool.Reuses);
                 result = Native.ClientSend(client, &native, b, (nuint)octets.Length, &answer);
             }
             if (result == 0)
@@ -175,8 +215,10 @@ internal sealed class BlockingEngine : IClientEngine
                 // A large body into a pooled array its content gives back once read (ResponseBuilder.Content).
                 var copy = ResponseBuilder.Content(new ReadOnlySpan<byte>(answer.Body, checked((int)answer.BodyLength)));
                 var response = ResponseBuilder.Build(request, &answer.Head, copy);
-                if ((answer.Head.Flags & Native.HeadKeepAlive) != 0)
-                    pool.Return(client);
+                // (C1) A request that asked to close (no reuse) leaves its client closed whatever the answer said: the
+                // library closes the socket after it, and a client kept would answer the next request -ENOTCONN.
+                if ((answer.Head.Flags & Native.HeadKeepAlive) != 0 && pool.Reuses)
+                    pool.Return(lease);
                 else
                     pool.Discard(client);
                 return response;
@@ -185,8 +227,11 @@ internal sealed class BlockingEngine : IClientEngine
             // A reused client found unusable may go again on a new connection: -EPROTO (71) is the library's
             // "octets came while idle", always found before anything is sent, so any request may; -ECONNRESET (104)
             // is its "the server closed the idle connection" but also a reset after the request left, which the
-            // code does not tell apart - so only an idempotent request goes again on it (RFC 9112 9.3.1).
-            if (reused && attempt == 0 && (result == -71 || (result == -104 && IsIdempotent(request.Method))))
+            // code does not tell apart - so only an idempotent request goes again on it (RFC 9112 9.3.1). (C1) A TLS
+            // failure is the same: the idle check's (a record that does not open, an alert, found before anything is
+            // sent) or the answer's (after) - so the same rule.
+            if (reused && attempt == 0
+                && (result == -71 || ((result == -104 || Errors.IsTlsFailure(result)) && IsIdempotent(request.Method))))
                 continue;
             throw new HttpRequestException($"HttpAsm's client failed the request: {Errors.Describe(result)}.");
         }
@@ -211,6 +256,8 @@ internal sealed class BlockingEngine : IClientEngine
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+        // (C1) No scavenger turn starts any more; one under way is inside the guard (Scavenge) and ends before Retire.
+        _scavenger?.Dispose();
         foreach (var pool in _pools.Values)
             pool.Close();
         if (Volatile.Read(ref _busy) == 0)
@@ -234,13 +281,25 @@ internal sealed class BlockingEngine : IClientEngine
         }
     }
 
+    /// <summary>(C1) A client rented for one exchange.</summary>
+    /// <param name="Client">The native client.</param>
+    /// <param name="Reused">Whether it came from the idle clients (only such a one may be found closed and retried).</param>
+    /// <param name="Born">Its dial's time (Environment.TickCount64): its lifetime's start, kept across its leases.</param>
+    private readonly record struct Lease(nint Client, bool Reused, long Born);
+
     /// <summary>
     /// One origin's connected clients: idle ones to reuse, and a count of open ones held under the options'
     /// <see cref="HttpAsmClientOptions.MaxConnectionsPerOrigin"/> by a semaphore each request waits on.
     /// </summary>
     private sealed class ClientPool : IDisposable
     {
-        private readonly ConcurrentBag<nint> _idle = new();
+        /// <summary>(C1) An idle client: when it was dialled and since when it idles (Environment.TickCount64).</summary>
+        /// <param name="Client">The native client.</param>
+        /// <param name="Born">Its dial's time.</param>
+        /// <param name="Since">When it was given back.</param>
+        private readonly record struct Idle(nint Client, long Born, long Since);
+
+        private readonly ConcurrentBag<Idle> _idle = new();
         private readonly SemaphoreSlim _room;
         private readonly Origin _origin;
         private readonly uint _connectTimeout;
@@ -250,6 +309,14 @@ internal sealed class BlockingEngine : IClientEngine
 
         /// <summary>(C1) 1 once the engine was disposed: a client given back is closed, not kept.</summary>
         private int _closed;
+
+        /// <summary>(C1) An idle client older than this since it was given back is closed, not reused; 0: no limit
+        /// (<see cref="HttpAsmClientOptions.IdleTimeout"/> infinite).</summary>
+        private readonly long _idleMs;
+
+        /// <summary>(C1) A client older than this since its dial is closed, not reused; 0: no limit
+        /// (<see cref="HttpAsmClientOptions.ConnectionLifetime"/> infinite).</summary>
+        private readonly long _lifetimeMs;
 
         /// <summary>A pool for one origin.</summary>
         /// <param name="origin">The origin.</param>
@@ -263,7 +330,14 @@ internal sealed class BlockingEngine : IClientEngine
             // The blocking client's timeout bounds its connect and every read and write alike (0: none), so the
             // connect timeout is the only one C0 can give it - over TLS, the handshake's bound too.
             _connectTimeout = options.ConnectTimeout == Timeout.InfiniteTimeSpan ? 0u : (uint)options.ConnectTimeout.TotalMilliseconds;
+            Reuses = options.ReusesConnections;
+            _idleMs = options.IdleTimeout == Timeout.InfiniteTimeSpan ? 0 : (long)options.IdleTimeout.TotalMilliseconds;
+            _lifetimeMs = options.ConnectionLifetime == Timeout.InfiniteTimeSpan ? 0 : (long)options.ConnectionLifetime.TotalMilliseconds;
         }
+
+        /// <summary>(C1) Whether a client may carry another request (no zero window): when not, each request asks the
+        /// server to close, and its client is closed after the answer.</summary>
+        internal bool Reuses { get; }
 
         /// <summary>Waits until a connection may be used: one per request in flight, at most the option's count.</summary>
         /// <param name="cancellationToken">Cancels the wait.</param>
@@ -274,15 +348,22 @@ internal sealed class BlockingEngine : IClientEngine
         internal void Release() => _room.Release();
 
         /// <summary>An idle client, or a new connection - (C1) over TLS for an https origin: the connect, then the whole
-        /// handshake, inside the connect timeout.</summary>
-        /// <returns>The client, and whether it was reused (only a reused one may be found closed and retried).</returns>
+        /// handshake, inside the connect timeout. (C1) An idle client past its windows is closed on the way.</summary>
+        /// <returns>The lease: the client, whether it was reused (only a reused one may be found closed and retried),
+        /// and its dial's time (its lifetime's start).</returns>
         /// <exception cref="HttpRequestException">The connect failed (a TLS failure with its alert named), or the
         /// system's trust anchors did not load.</exception>
         /// <exception cref="InvalidOperationException">A trusted root is no anchor the library can use.</exception>
-        internal unsafe (nint Client, bool Reused) Rent()
+        internal unsafe Lease Rent()
         {
-            if (_idle.TryTake(out var client))
-                return (client, true);
+            var now = Environment.TickCount64;
+            while (_idle.TryTake(out var idle))
+            {
+                if (!Expired(idle, now))
+                    return new Lease(idle.Client, true, idle.Born);
+                Native.ClientClose(idle.Client);
+            }
+            nint client;
             int error;
             if (_origin.Tls)
             {
@@ -293,17 +374,52 @@ internal sealed class BlockingEngine : IClientEngine
                 client = Native.ClientConnect(_origin.Address, _origin.Port, _connectTimeout, &error);
             if (client == 0)
                 throw new HttpRequestException($"HttpAsm's client could not connect to {_origin.Authority}: {Errors.Describe(error)}.");
-            return (client, false);
+            return new Lease(client, false, now);
         }
 
         /// <summary>Keeps a client whose connection stays open for the next request; (C1) once the engine was disposed,
-        /// closes it instead.</summary>
-        /// <param name="client">The client.</param>
-        internal void Return(nint client)
+        /// or when the client is past its lifetime, closes it instead.</summary>
+        /// <param name="lease">The client's lease, from <see cref="Rent"/>.</param>
+        internal void Return(in Lease lease)
         {
-            _idle.Add(client);
+            var now = Environment.TickCount64;
+            if (_lifetimeMs != 0 && now - lease.Born >= _lifetimeMs)
+            {
+                Native.ClientClose(lease.Client);
+                return;
+            }
+            _idle.Add(new Idle(lease.Client, lease.Born, now));
             // Added, then the flag read behind a full fence (Close sets it with one, then drains): either Close's drain
             // sees this client, or this sees the flag and drains it - never kept open by a disposed engine.
+            Interlocked.MemoryBarrier();
+            if (Volatile.Read(ref _closed) != 0)
+                CloseIdle();
+        }
+
+        /// <summary>(C1) Whether an idle client is past either window: idle longer than the idle timeout, or older than
+        /// the lifetime.</summary>
+        /// <param name="idle">The idle client.</param>
+        /// <param name="now">Environment.TickCount64 now.</param>
+        /// <returns>True when it must be closed rather than reused.</returns>
+        private bool Expired(in Idle idle, long now) =>
+            (_idleMs != 0 && now - idle.Since >= _idleMs) || (_lifetimeMs != 0 && now - idle.Born >= _lifetimeMs);
+
+        /// <summary>(C1) The scavenger's pass: every idle client past its windows closed, the rest kept. A request
+        /// renting meanwhile may find the bag empty for those microseconds and dial: never a client used twice.</summary>
+        internal void Scavenge()
+        {
+            var now = Environment.TickCount64;
+            var keep = new List<Idle>();
+            while (_idle.TryTake(out var idle))
+            {
+                if (Expired(idle, now))
+                    Native.ClientClose(idle.Client);
+                else
+                    keep.Add(idle);
+            }
+            foreach (var idle in keep)
+                _idle.Add(idle);
+            // As Return: a pool closed meanwhile closes what was put back.
             Interlocked.MemoryBarrier();
             if (Volatile.Read(ref _closed) != 0)
                 CloseIdle();
@@ -323,8 +439,8 @@ internal sealed class BlockingEngine : IClientEngine
         /// <summary>Closes every idle client (safe from several threads at once: each client is taken once).</summary>
         private void CloseIdle()
         {
-            while (_idle.TryTake(out var client))
-                Native.ClientClose(client);
+            while (_idle.TryTake(out var idle))
+                Native.ClientClose(idle.Client);
         }
 
         /// <summary>Closes every idle client and frees the semaphore - (C1) only once no request uses the pool (the
@@ -361,6 +477,12 @@ internal static class Errors
         >= Rule and < Rule + 0x1000 => $"an HTTP rule was broken (HTTPASM_ERROR {-code - Rule})",
         _ => $"error {code}",
     };
+
+    /// <summary>(C1) Whether a code is a TLS failure, -(HTTPASM_ERROR_TLS_ALERT + alert [+ HTTPASM_ERROR_TLS_PEER]): a
+    /// connection that failed so is closed, and a reused one's request may go again by the idempotent rule.</summary>
+    /// <param name="code">A negative code from the library.</param>
+    /// <returns>True for a TLS failure's code.</returns>
+    internal static bool IsTlsFailure(int code) => -code is >= Native.ErrorTlsAlert and < Native.ErrorTlsAlert + 2 * Native.ErrorTlsPeer;
 
     /// <summary>(C1) A TLS failure's code (HTTPASM_ERROR_TLS_ALERT taken off) as text: who sent the alert and which.
     /// Our engine's alert means it refused the server's (its certificate - unknown_ca, bad_certificate,

@@ -70,6 +70,19 @@ internal sealed class WorkersEngine : IClientEngine
     /// <summary>(C1) The handler's TLS options, for the setup made at the first https origin.</summary>
     private readonly HttpAsmTlsOptions _tlsOptions;
 
+    /// <summary>(C1) An idle connection closes after this (httpasm_upstream_options.keepalive_ms):
+    /// <see cref="HttpAsmClientOptions.IdleTimeout"/>, its infinite value as the field's largest (49 days) - the
+    /// field's 0 would mean the upstream's own 5 s.</summary>
+    private readonly uint _keepaliveMs;
+
+    /// <summary>(C1) A connection older than this is not reused (httpasm_upstream_options.lifetime_ms):
+    /// <see cref="HttpAsmClientOptions.ConnectionLifetime"/>, 0 for its infinite value (no limit).</summary>
+    private readonly uint _lifetimeMs;
+
+    /// <summary>(C1) Whether a connection may carry another request: false when either window is zero, and every
+    /// request then asks the server to close (Connection: close), the upstream closing after the answer.</summary>
+    private readonly bool _reuse;
+
     /// <summary>(C1) The https origins' shared TLS setup, made at the first one's upstream (<see cref="TlsSetup"/>) and
     /// freed last by <see cref="Dispose"/>, once the server and every upstream - which hold pointers into it - are gone.</summary>
     private TlsClient? _tls;
@@ -91,19 +104,29 @@ internal sealed class WorkersEngine : IClientEngine
         _connectTimeoutMs = options.ConnectTimeout == Timeout.InfiniteTimeSpan
             ? uint.MaxValue
             : (uint)Math.Max(1, (long)options.ConnectTimeout.TotalMilliseconds);
-        _server = StartServer(workers);
+        // (C1) The pool's windows: a zero one means no reuse at all (_reuse), which the requests themselves carry.
+        _reuse = options.ReusesConnections;
+        _keepaliveMs = options.IdleTimeout == Timeout.InfiniteTimeSpan
+            ? uint.MaxValue
+            : (uint)Math.Max(1, (long)options.IdleTimeout.TotalMilliseconds);
+        _lifetimeMs = options.ConnectionLifetime == Timeout.InfiniteTimeSpan
+            ? 0u
+            : (uint)Math.Max(1, (long)options.ConnectionLifetime.TotalMilliseconds);
+        _server = StartServer(workers, options.IoBackend);
     }
 
     /// <summary>Creates and starts the server that never listens: its workers' loops.</summary>
     /// <param name="workers">How many (1 to 1,024: the options' range, or the processor count).</param>
+    /// <param name="backend">(C1) The loops' interface: io_uring asks for HTTPASM_SERVER_URING (epoll where the kernel
+    /// refuses a ring).</param>
     /// <returns>The started server.</returns>
     /// <exception cref="HttpRequestException">The server could not be created or started (its -errno named); a server
     /// created but not started is destroyed first.</exception>
-    private static unsafe nint StartServer(int workers)
+    private static unsafe nint StartServer(int workers, HttpAsmIoBackend backend)
     {
         var o = new HttpAsmServerOptions
         {
-            Flags = Native.ServerNoListen,
+            Flags = (ushort)(Native.ServerNoListen | (backend == HttpAsmIoBackend.IoUring ? Native.ServerUring : 0)),
             Workers = (uint)workers,
         };
         int error;
@@ -256,22 +279,32 @@ internal sealed class WorkersEngine : IClientEngine
         fixed (byte* text = scratch.Text)
         fixed (HttpAsmField* f = fields)
         {
-            scratch.Fill(&native, f, text, close: false);
+            // (C1) Without reuse each request asks the server to close (Connection: close): the upstream then closes
+            // the connection after the answer rather than keeping it idle.
+            scratch.Fill(&native, f, text, close: !_reuse);
             return body is { } lent
                 ? Native.UpstreamPostBorrowed(_server, upstream, &native, (byte*)pin.Pointer, (nuint)lent.Length, done, context)
                 : Native.UpstreamPost(_server, upstream, &native, null, 0, done, context);
         }
     }
 
-    /// <summary>An upstream for one origin: its one member, the handler's connection limit and dial timeout, the
-    /// library's defaults for the rest (a 30 s response timeout among them: C1 settles the timeouts). (C1) An https
-    /// origin's member is a TLS one: its connections shake hands in the worker's loop, inside the dial timeout, under
-    /// the engine's TLS setup and the host's options.</summary>
+    /// <summary>
+    /// An upstream for one origin: its one member, the handler's connection limit, dial timeout and (C1) pool windows,
+    /// and a client's semantics where the upstream's defaults are a proxy's - a failed dial fails its request at once
+    /// with its own error and rests no member (HTTPASM_UPSTREAM_FAIL_FAST), and no response timeout of the upstream's
+    /// own (the field's largest, 49 days): as with .NET's handler, the caller's token and HttpClient.Timeout bound the
+    /// wait, and either ends the request in the worker at once. (C1) An https origin's member is a TLS one: its
+    /// connections shake hands in the worker's loop, inside the dial timeout, under the engine's TLS setup and the
+    /// host's options.
+    /// </summary>
     /// <param name="origin">The origin.</param>
     /// <returns>The upstream.</returns>
     /// <exception cref="HttpRequestException">httpasm_upstream_create refused, or (https) the system's trust anchors did
     /// not load.</exception>
     /// <exception cref="InvalidOperationException">(https) A trusted root is no anchor the library can use.</exception>
+    /// <remarks>Until C1 the upstream's own defaults held here: a 30 s response timeout (a long poll failed where .NET's
+    /// handler waits), a 5 s keep-alive, and a failed dial resting the member for 30 s - every request in that time
+    /// waiting 5 s, then failing with -ECONNREFUSED, without a dial even when the server was back.</remarks>
     private unsafe nint CreateUpstream(Origin origin)
     {
         var member = new HttpAsmUpstreamMember { Address = origin.Address, Port = origin.Port };
@@ -281,6 +314,10 @@ internal sealed class WorkersEngine : IClientEngine
             MemberCount = 1,
             MaxConnections = _connectionsPerWorker,
             ConnectTimeoutMs = _connectTimeoutMs,
+            ResponseTimeoutMs = uint.MaxValue,
+            KeepaliveMs = _keepaliveMs,
+            LifetimeMs = _lifetimeMs,
+            Flags = Native.UpstreamFailFast,
         };
         if (origin.Tls)
         {

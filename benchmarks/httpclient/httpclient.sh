@@ -30,6 +30,12 @@
 # answers the count, checked by the bench) - the request's side, its cost per uploaded octet; small-upload, 32 in
 # flight each POSTing 1 KiB there - an API's typical body, its cost per request; upload-4k, upload-16k and upload-64k,
 # 16 in flight each, the sizes between, per request.
+# TLS=on (C1's https, 2026-12-16): every scenario over https - the bench's makecert writes a P-256 root and a leaf for
+# localhost and 127.0.0.1 into the work folder, httpasm-serve presents the leaf (--cert/--key, ALPN http/1.1 alone),
+# and every kind trusts that root alone (HTTPCLIENT_BENCH_TRUST: SocketsHttpHandler through CustomRootTrust with no
+# revocation check, HttpAsmHandler through HttpAsmTlsOptions.TrustedRoots), so both validate the same chain. Kept-alive
+# connections make the steady state's records the cost, the handshakes falling in the warm-up; raw has no TLS and is
+# refused in an https run.
 # The server: httpasm-serve (tests/interop/serve.c) in the clear, built here against the worktree's
 # Release library, its workers on SERVER_CPUS: four CPUs against the client's one, so it is never the
 # limit.
@@ -56,6 +62,13 @@ client_cpu="${CLIENT_CPU:-2}"
 server_cpus="${SERVER_CPUS:-8-11}"
 server_workers="${SERVER_WORKERS:-4}"
 kinds="${KINDS:-sockets alone raw blocking workers}"
+tls="${TLS:-off}"
+case "$tls" in on|off) ;; *) echo "httpclient.sh: TLS is on or off, not $tls" >&2; exit 2 ;; esac
+if [ "$tls" = on ]; then
+  for k in $kinds; do
+    case "$k" in raw|*:raw@*) echo "httpclient.sh: raw has no TLS: leave it out of KINDS when TLS=on" >&2; exit 2 ;; esac
+  done
+fi
 scenarios="${SCENARIOS:-small large serial slow}"
 dotnet="${DOTNET:-$HOME/.dotnet/dotnet}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -84,12 +97,24 @@ else
     -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -lpthread -o "$serve"
 fi
 port=$(( 20000 + RANDOM % 20000 ))
-taskset -c "$server_cpus" "$serve" --port "$port" --workers "$server_workers" > "$work/serve.log" 2>&1 &
+# (C1's https) TLS=on: the certificates made by the bench itself (the measuring host may have no openssl), the server
+# presenting the leaf with http/1.1 alone over ALPN, the clients trusting the root (exported for every run below).
+scheme=http
+serve_tls=()
+curl_tls=()
+if [ "$tls" = on ]; then
+  "$dotnet" "$bench" makecert "$work/tls" || { echo "httpclient.sh: makecert failed" >&2; exit 1; }
+  scheme=https
+  serve_tls=(--cert "$work/tls/server.pem" --key "$work/tls/server.key" --alpn http/1.1)
+  curl_tls=(--cacert "$work/tls/ca.pem")
+  export HTTPCLIENT_BENCH_TRUST="$work/tls/ca.pem"
+fi
+taskset -c "$server_cpus" "$serve" --port "$port" --workers "$server_workers" "${serve_tls[@]}" > "$work/serve.log" 2>&1 &
 serve_pid=$!
 # Stop the server whatever ends the script.
 trap 'kill "$serve_pid" 2>/dev/null; wait "$serve_pid" 2>/dev/null; rm -rf "$work"' EXIT
 for _ in $(seq 100); do
-  curl -sf "http://127.0.0.1:$port/bytes/1" > /dev/null 2>&1 && break
+  curl -sf "${curl_tls[@]}" "$scheme://127.0.0.1:$port/bytes/1" > /dev/null 2>&1 && break
   kill -0 "$serve_pid" 2>/dev/null || { echo "httpclient.sh: the server did not start" >&2; cat "$work/serve.log" >&2; exit 1; }
   sleep 0.1
 done
@@ -142,7 +167,7 @@ for round in $(seq "$rounds"); do
       # would end the script at once - silently, before the message below and with the bench's stderr deleted by the
       # EXIT trap (2026-12-13: the first C0 run stopped so at the blocking kind with no word of why).
       code=0
-      line="$(HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" taskset -c "$client_cpu" "$dotnet" "$dll" "$kind" "http://127.0.0.1:$port$path" \
+      line="$(HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" taskset -c "$client_cpu" "$dotnet" "$dll" "$kind" "$scheme://127.0.0.1:$port$path" \
         "$inflight" "$seconds" "$expected" 2> "$work/err")" || code=$?
       read -r _ requests octets failures cpu wall user sys minflt nvcsw nivcsw alloc gen0 gen1 gen2 <<< "$line"
       # A line without the usage and heap fields is a bench older than this script (built before 2026-12-14): its run
@@ -161,6 +186,7 @@ done
 
 {
   echo "# httpclient.sh, $(date '+%F %H:%M')"
+  [ "$tls" = on ] && echo "- over TLS (TLS=on): https to httpasm-serve's P-256 leaf, http/1.1 over ALPN, every kind trusting the bench's root alone"
   echo "- tree: $repo ($measured); $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"
   echo "- the client on CPU $client_cpu, httpasm-serve's $server_workers workers on $server_cpus; $rounds rounds of $seconds s after a 2 s warm-up; $("$dotnet" --list-runtimes | grep -m1 'Microsoft.NETCore.App 10\.' | cut -d' ' -f1-2) (the bench's net10.0)"
   echo

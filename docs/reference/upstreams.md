@@ -2,7 +2,7 @@
 
 Upstreams (phase G): an asynchronous HTTP/1.1 client inside the server's own workers. A handler sends its exchange's request to an upstream (httpasm\_exchange\_send) and returns; the worker that read the request drives the upstream connection in its own loop and, when the answer is whole, calls the caller's done() on that same worker, where httpasm\_exchange\_respond answers the exchange at once: no other thread, no post, no wake. Connections to each member are kept alive and reused per worker; a member whose dial fails rests, and requests go to the others. Linux, like the server.
 
-**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post) · [`httpasm_upstream_post_borrowed`](#httpasm_upstream_post_borrowed) · [`httpasm_upstream_cancel`](#httpasm_upstream_cancel)
+**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_flags`](#httpasm_upstream_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post) · [`httpasm_upstream_post_borrowed`](#httpasm_upstream_post_borrowed) · [`httpasm_upstream_cancel`](#httpasm_upstream_cancel)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -45,6 +45,23 @@ typedef enum httpasm_upstream_member_flags {
                                            the server drops during it, rests the member as a failed
                                            dial does; a TLS alert fails the request with its code) */
 } httpasm_upstream_member_flags;
+```
+
+<a id="httpasm_upstream_flags"></a>
+
+### `httpasm_upstream_flags`
+
+```c
+/* (M5's client, C1) How an upstream treats its failures (httpasm_upstream_options.flags). */
+typedef enum httpasm_upstream_flags {
+    HTTPASM_UPSTREAM_FAIL_FAST = 1      /* a failed dial - a connect refused or timed out, a TLS
+                                           handshake cut short or timed out - fails its request at once
+                                           with its own error, and no member rests: a client's
+                                           semantics, one origin and a dial per request that needs one
+                                           (HttpAsmHandler's). Without it, a proxy's: the member rests
+                                           fail_duration_ms and the request is tried elsewhere for
+                                           try_duration_ms, then fails with -ECONNREFUSED */
+} httpasm_upstream_flags;
 ```
 
 <a id="httpasm_upstream_member"></a>
@@ -113,7 +130,13 @@ typedef struct httpasm_upstream_options {
                                            configuration with a trust store refuses to start:
                                            there is no name to judge the certificate by). No
                                            session is resumed: its session fields must be zero */
-    uint64_t reserved;                  /* zero */
+    uint32_t lifetime_ms;               /* (C1) a connection older than this from its dial closes once
+                                           its answer came, never reused - kept idle no longer than
+                                           its lifetime, and never taken from idle past it; 0: no
+                                           limit (no default). Spreads a long-lived client's requests
+                                           over the instances behind one address */
+    uint32_t flags;                     /* (C1) httpasm_upstream_flags; any other bit: create's
+                                           -EINVAL */
 } httpasm_upstream_options;
 ```
 
@@ -123,8 +146,8 @@ typedef struct httpasm_upstream_options {
 
 ```c
 /* An upstream with these settings, shared by every worker of every server that uses it. NULL
- * on failure with *error = -EINVAL (no members, more than 64, a port of 0, a policy or a
- * reserved field not known) or -ENOMEM; error may be NULL. */
+ * on failure with *error = -EINVAL (no members, more than 64, a port of 0, a policy, a member
+ * kind or a flag not known, (C1) TLS settings that do not agree) or -ENOMEM; error may be NULL. */
 httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *options, int *error);
 ```
 

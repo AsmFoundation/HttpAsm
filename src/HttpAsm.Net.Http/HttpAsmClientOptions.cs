@@ -7,10 +7,12 @@ namespace HttpAsm.Net.Http;
 /// </summary>
 /// <remarks>
 /// Phase C0 (docs/DESIGN.md, section 7, "M5's client") honours <see cref="MaxConnectionsPerOrigin"/>,
-/// <see cref="ConnectTimeout"/>, <see cref="Workers"/> and <see cref="Engine"/>, and C1 adds <see cref="Tls"/>; the
-/// other options of the design's list (idle and lifetime limits, redirects, decompression, cookies, credentials,
-/// pipelining) come with the phases that build them, each refused with the fix named until then rather than silently
-/// ignored.
+/// <see cref="ConnectTimeout"/>, <see cref="Workers"/> and <see cref="Engine"/>, and C1 adds <see cref="Tls"/>,
+/// <see cref="IdleTimeout"/>, <see cref="ConnectionLifetime"/> and <see cref="IoBackend"/>; the other options of the
+/// design's list (redirects, decompression, cookies, credentials, pipelining) come with the phases that build them,
+/// each refused with the fix named until then rather than silently ignored. Like .NET's own handler, no option bounds
+/// a response's wait: <see cref="System.Net.Http.HttpClient.Timeout"/> and the request's token do, and either ends the
+/// request at once.
 /// </remarks>
 public sealed class HttpAsmClientOptions
 {
@@ -100,6 +102,74 @@ public sealed class HttpAsmClientOptions
 
     private HttpAsmTlsOptions _tls = new();
 
+    /// <summary>
+    /// (C1) How long a connection may wait in the pool between requests before it is closed; default one minute, as
+    /// .NET's <c>SocketsHttpHandler.PooledConnectionIdleTimeout</c>. <see cref="TimeSpan.Zero"/>: no connection is
+    /// kept for another request (each request asks the server to close, <c>Connection: close</c>);
+    /// <see cref="Timeout.InfiniteTimeSpan"/>: kept until the server closes it or the handler is disposed.
+    /// </summary>
+    /// <remarks>A connection the server closed while it idled is found closed before a request is sent on it (the
+    /// request then goes on a new one), so a timeout longer than the server's own keep-alive costs a dial, never a
+    /// request.</remarks>
+    /// <exception cref="ArgumentOutOfRangeException">Set to a negative span other than
+    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    public TimeSpan IdleTimeout
+    {
+        get => _idleTimeout;
+        set => _idleTimeout = Window(value);
+    }
+
+    private TimeSpan _idleTimeout = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// (C1) How long a connection may be used from its dial: an older one is closed once its request is answered,
+    /// never reused; default <see cref="Timeout.InfiniteTimeSpan"/>, as .NET's
+    /// <c>SocketsHttpHandler.PooledConnectionLifetime</c>. Set it to spread a long-lived client's requests over the
+    /// instances behind one address (a load balancer's), which a kept connection would otherwise never leave.
+    /// <see cref="TimeSpan.Zero"/>: no connection is reused.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Set to a negative span other than
+    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    public TimeSpan ConnectionLifetime
+    {
+        get => _connectionLifetime;
+        set => _connectionLifetime = Window(value);
+    }
+
+    private TimeSpan _connectionLifetime = Timeout.InfiniteTimeSpan;
+
+    /// <summary>
+    /// (C1) The interface the workers engine's event loops wait on: <see cref="HttpAsmIoBackend.Epoll"/>, the default
+    /// (the library's own, chosen by measurement for its server in M1), or <see cref="HttpAsmIoBackend.IoUring"/>,
+    /// each worker on its own ring - epoll where the kernel refuses one. The blocking engine makes plain system calls
+    /// either way.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Set to a value <see cref="HttpAsmIoBackend"/> does not
+    /// define.</exception>
+    public HttpAsmIoBackend IoBackend
+    {
+        get => _ioBackend;
+        set => _ioBackend = Enum.IsDefined(value)
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, "HttpAsmIoBackend.Epoll or .IoUring");
+    }
+
+    private HttpAsmIoBackend _ioBackend = HttpAsmIoBackend.Epoll;
+
+    /// <summary>(C1) A window option's value checked: zero, infinite, or a positive span the library's millisecond
+    /// fields hold.</summary>
+    /// <param name="value">The span.</param>
+    /// <returns><paramref name="value"/>.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">Negative other than infinite, or past <see cref="int.MaxValue"/>
+    /// milliseconds.</exception>
+    private static TimeSpan Window(TimeSpan value) =>
+        value == Timeout.InfiniteTimeSpan || (value >= TimeSpan.Zero && value.TotalMilliseconds <= int.MaxValue)
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, "zero, positive, or Timeout.InfiniteTimeSpan");
+
+    /// <summary>(C1) Whether a connection may carry more than one request: not when either window is zero.</summary>
+    internal bool ReusesConnections => _idleTimeout != TimeSpan.Zero && _connectionLifetime != TimeSpan.Zero;
+
     /// <summary>A copy, so a handler holds values its caller can no longer change (the TLS roots' octets read now).</summary>
     /// <returns>A new options object with the same values.</returns>
     /// <exception cref="ArgumentException"><see cref="Tls"/>'s <see cref="HttpAsmTlsOptions.TrustedRoots"/> is an empty
@@ -112,7 +182,24 @@ public sealed class HttpAsmClientOptions
         _workers = _workers,
         _engine = _engine,
         _tls = _tls.Snapshot(),
+        _idleTimeout = _idleTimeout,
+        _connectionLifetime = _connectionLifetime,
+        _ioBackend = _ioBackend,
     };
+}
+
+/// <summary>
+/// (C1) The interfaces the workers engine's event loops can wait on (<see cref="HttpAsmClientOptions.IoBackend"/>):
+/// both the library's server backends, which its server chose between by measurement in M1.
+/// </summary>
+public enum HttpAsmIoBackend
+{
+    /// <summary>epoll, the default: one epoll instance per worker, readiness then non-blocking calls.</summary>
+    Epoll,
+
+    /// <summary>io_uring: each worker on its own ring (polls and calls submitted in batches); epoll where the kernel
+    /// refuses a ring (an old kernel, a container's seccomp profile).</summary>
+    IoUring,
 }
 
 /// <summary>

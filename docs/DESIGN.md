@@ -10464,5 +10464,29 @@ with the library's own engine, inside the worker's loop like the rest of the exc
 - **Open.** Not measured yet: https against `SocketsHttpHandler`'s, which comes before any claim. Each TLS
   connection holds the configuration's memory (with a trust store, the chain validation's room - 101,888 octets at the
   default chain length - beside the handshake's spans) and its input. A failed dial of a handler's single member
-  (a handshake that times out included) rests it, and the request then fails after the upstream's try duration (5 s)
-  with -ECONNREFUSED: C1's timeouts settle that with the other options (`IdleTimeout`, `ConnectionLifetime`).
+  (a handshake that times out included) used to rest it, the request failing after the upstream's try duration (5 s)
+  with -ECONNREFUSED: settled by C1's options, below (`HTTPASM_UPSTREAM_FAIL_FAST`).
+
+**C1's options and timeouts: .NET's semantics** (2026-12-16, the same four hours). Until now the workers engine's
+upstreams kept the library's proxy defaults, and three of them broke code written for `SocketsHttpHandler`: a 30 s
+response timeout (a long poll failed where .NET waits for `HttpClient.Timeout`), a 5 s keep-alive, and a failed dial
+that rested the member for 30 s - every request in that time waited the 5 s try window and failed with -ECONNREFUSED
+without a dial, even once the server was back. Now:
+
+- **The library** takes the options' last word, reserved until now, as two (the size stays 72):
+  `lifetime_ms` - a connection older than this from its dial closes once its answer came, never reused (kept idle no
+  longer than what is left of it, never taken from idle past it); 0, no limit - and `flags`, whose one bit
+  `HTTPASM_UPSTREAM_FAIL_FAST` gives an upstream a client's semantics: a failed dial (a connect refused or timed out, a
+  TLS handshake cut short or timed out) fails its request at once with its own error, and no member rests. Without it
+  the proxy's stay: the member rests and the request is tried elsewhere.
+- **The handler** sets, on every upstream, `HTTPASM_UPSTREAM_FAIL_FAST`, no response timeout of the upstream's own (the
+  token and `HttpClient.Timeout` end a request in the worker, as since the write side), and three options of its own:
+  `IdleTimeout` (default one minute, .NET's `PooledConnectionIdleTimeout`), `ConnectionLifetime` (default infinite, its
+  `PooledConnectionLifetime`) - either at zero reuses nothing, each request asking the server to close - and
+  `IoBackend`, the workers engine's epoll (default) or io_uring. The blocking engine honours both windows itself: each
+  client's dial and idle times, checked when it is taken and given back, and a scavenger timer, as .NET's pool has.
+- **Proof.** `HttpClientOptionsTests`, both engines: an idle connection closed after its timeout, one connection kept
+  within the windows, nothing reused with either window at zero (`Connection: close` on every request), a connection
+  retired past its lifetime and one whose lifetime ended during its request, a refused connect failing at once with
+  ECONNREFUSED and the next request dialling again - answered once a server listens - and the workers engine on
+  io_uring. `UpstreamTests`: create refuses an unknown flag.

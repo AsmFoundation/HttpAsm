@@ -115,6 +115,10 @@ public sealed unsafe class UpstreamTlsTests
             Assert.Equal(expected, done.Error);
             if (expected == 0)
                 Assert.Equal("spoken", done.Body);
+            // A refused protocol ends the client's side right after its Finished, before the origin's thread has
+            // recorded its own handshake's end (the coverage gate's slower build met that order): wait for the record.
+            Assert.True(SpinWait.SpinUntil(() => !origin.Protocols.IsEmpty || !origin.HandshakeFailures.IsEmpty, 10_000),
+                "the origin's handshake never ended");
             Assert.Equal([chosen], origin.Protocols);
         }
         finally

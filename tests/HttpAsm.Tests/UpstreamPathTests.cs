@@ -444,6 +444,39 @@ public sealed unsafe class UpstreamPathTests
     }
 
     /// <summary>
+    /// (M5's client, C1) HTTPASM_UPSTREAM_FAIL_FAST: a dial refused at once (a multicast address: connect(2) fails
+    /// before any packet leaves) and one refused later (a closed port: SO_ERROR after the wait) each fail their request
+    /// at once with their own error, and no member rests - a second request dials again and fails the same way, at
+    /// once, where without the flag it would wait the try window for a resting member and fail with -ECONNREFUSED.
+    /// </summary>
+    /// <param name="atOnce">True: the multicast member (refused at once); false: a closed loopback port.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FailsFastWithTheDialsOwnError(bool atOnce)
+    {
+        Platform.RequireLinuxX64();
+        using var engine = new PostEngine(workers: 1);
+        var member = atOnce ? (Multicast, 80) : (Loopback, ScriptedUpstream.ClosedPort());
+        nint up = Upstream([member], o => o with { Flags = UpstreamAbi.FailFast });
+        try
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                Assert.Equal(0, engine.Post(up, "GET", $"/{i}"));
+                var done = Assert.Single(engine.Wait(1));
+                Assert.Equal(atOnce ? -101 : -111, done.Error);              // -ENETUNREACH, -ECONNREFUSED
+                Assert.True(clock.ElapsedMilliseconds < 1_000, $"the failure took {clock.ElapsedMilliseconds} ms");
+            }
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
     /// Round robin starts each pick at the next member in turn and wraps past the last: with the second member resting
     /// (its dial refused), a pick that starts there wraps to the first. Every request is answered by the first member.
     /// </summary>

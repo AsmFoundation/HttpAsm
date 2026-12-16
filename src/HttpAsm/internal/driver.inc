@@ -1375,6 +1375,8 @@ struc upstream
     ; pointer (httpasm_upstream_options' tls and tls_options): 0 when no member is TLS.
     .tls_config:        resq 1
     .tls_options:       resq 1
+    .lifetime_ms:       resd 1  ; (C1) httpasm_upstream_options.lifetime_ms: 0, no limit
+    .flags:             resd 1  ; (C1) HTTPASM_UPSTREAM_FAIL_FAST
 endstruc
 ; One worker's dealings with one upstream (found by worker.pools on first use; freed with the
 ; worker, or once its upstream has no owner and it is empty): its idle connections, the requests
@@ -1438,6 +1440,8 @@ struc upx
     .tls:               resq 1  ; (M5's client, C1) a TLS member's connection: its block (struc
                                 ; tlsc: the engine's connection, its memory, tin), from the dial's
                                 ; end to the close (up_close wipes and frees it); 0 in the clear
+    .born_ms:           resq 1  ; (C1) worker.now_ms at its dial: its lifetime's start
+                                ; (httpasm_upstream_options.lifetime_ms)
     .member:            resd 1  ; the member it is connected to
     .reused:            resd 1  ; 1: taken idle for this request (a failure before any octet
                                 ; written is then the upstream's close, and retried)

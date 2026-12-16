@@ -1,0 +1,279 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using HttpAsm.Net.Http;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// (M5's client, C1) HttpAsmHandler's pool windows and its failures, against .NET's own handler's semantics, both
+/// engines: an idle connection closes after <see cref="HttpAsmClientOptions.IdleTimeout"/>, a connection past its
+/// <see cref="HttpAsmClientOptions.ConnectionLifetime"/> is not reused, a zero window reuses nothing; a refused connect
+/// fails its request at once with its own error and the next request dials again (the workers engine's upstream rests
+/// no member: HTTPASM_UPSTREAM_FAIL_FAST); the option setters' ranges; the io_uring backend.
+/// </summary>
+public sealed class HttpClientOptionsTests
+{
+    /// <summary>A client of one worker and the engine given, its options changed as asked.</summary>
+    /// <param name="engine">The engine.</param>
+    /// <param name="change">Sets the windows under test.</param>
+    /// <returns>The client (dispose it).</returns>
+    private static HttpClient Client(HttpAsmClientEngine engine, Action<HttpAsmClientOptions> change)
+    {
+        var options = new HttpAsmClientOptions { Engine = engine, Workers = 1, MaxConnectionsPerOrigin = 1 };
+        change(options);
+        return new HttpClient(new HttpAsmHandler(options));
+    }
+
+    /// <summary>An upstream answering every request on a connection with "ok", until the client closes it; each
+    /// connection's close is signalled.</summary>
+    /// <param name="closes">Released once per connection the client closed.</param>
+    /// <param name="heads">Every request head, in order.</param>
+    /// <returns>The upstream.</returns>
+    private static RawUpstream KeepAlive(SemaphoreSlim closes, List<string> heads) => new((socket, _) =>
+    {
+        while (RawUpstream.TryReadHead(socket, out var head, out List<byte> _rest))
+        {
+            lock (heads)
+                heads.Add(head);
+            socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray());
+        }
+        closes.Release();
+    });
+
+    /// <summary>A connection idle past the idle timeout is closed by the client (the upstream reads its end), and the
+    /// next request dials a new one.</summary>
+    /// <param name="engine">The engine.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task ClosesAConnectionIdlePastTheIdleTimeout(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        using var closes = new SemaphoreSlim(0);
+        var heads = new List<string>();
+        using var upstream = KeepAlive(closes, heads);
+        using var client = Client(engine, o => o.IdleTimeout = TimeSpan.FromMilliseconds(300));
+
+        Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/a", TestContext.Current.CancellationToken));
+        Assert.True(await closes.WaitAsync(5_000, TestContext.Current.CancellationToken), "the idle connection was never closed");
+        Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/b", TestContext.Current.CancellationToken));
+
+        Assert.Equal(2, upstream.Connections);
+    }
+
+    /// <summary>With the default windows (a minute idle, no lifetime) one connection carries every request in turn.</summary>
+    /// <param name="engine">The engine.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task KeepsAConnectionWithinItsWindows(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        using var closes = new SemaphoreSlim(0);
+        var heads = new List<string>();
+        using var upstream = KeepAlive(closes, heads);
+        using var client = Client(engine, _ => { });
+
+        for (var i = 0; i < 3; i++)
+            Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/{i}", TestContext.Current.CancellationToken));
+
+        Assert.Equal(1, upstream.Connections);
+        lock (heads)
+            Assert.DoesNotContain(heads, h => h.Contains("Connection: close", StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>A finite lifetime that has not passed keeps the connection for the next requests, as no lifetime does.</summary>
+    /// <param name="engine">The engine.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task KeepsAConnectionWithinItsLifetime(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        using var closes = new SemaphoreSlim(0);
+        var heads = new List<string>();
+        using var upstream = KeepAlive(closes, heads);
+        using var client = Client(engine, o => o.ConnectionLifetime = TimeSpan.FromSeconds(30));
+
+        for (var i = 0; i < 3; i++)
+            Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/{i}", TestContext.Current.CancellationToken));
+
+        Assert.Equal(1, upstream.Connections);
+    }
+
+    /// <summary>A zero idle timeout, or a zero lifetime, reuses nothing: each request asks the server to close and goes
+    /// on a connection of its own.</summary>
+    /// <param name="engine">The engine.</param>
+    /// <param name="zeroIdle">True: the idle timeout is zero; false: the lifetime is.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers, true)]
+    [InlineData(HttpAsmClientEngine.Workers, false)]
+    [InlineData(HttpAsmClientEngine.Blocking, true)]
+    [InlineData(HttpAsmClientEngine.Blocking, false)]
+    public async Task ReusesNothingWithAZeroWindow(HttpAsmClientEngine engine, bool zeroIdle)
+    {
+        Platform.RequireLinuxX64();
+        using var closes = new SemaphoreSlim(0);
+        var heads = new List<string>();
+        using var upstream = KeepAlive(closes, heads);
+        using var client = Client(engine, o =>
+        {
+            if (zeroIdle)
+                o.IdleTimeout = TimeSpan.Zero;
+            else
+                o.ConnectionLifetime = TimeSpan.Zero;
+        });
+
+        for (var i = 0; i < 2; i++)
+            Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/{i}", TestContext.Current.CancellationToken));
+
+        Assert.Equal(2, upstream.Connections);
+        lock (heads)
+            Assert.All(heads, h => Assert.Contains("Connection: close", h, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>A connection past its lifetime is not reused - though its idle timeout has not passed - and the next
+    /// request dials; the old one is closed.</summary>
+    /// <param name="engine">The engine.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task RetiresAConnectionPastItsLifetime(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        using var closes = new SemaphoreSlim(0);
+        var heads = new List<string>();
+        using var upstream = KeepAlive(closes, heads);
+        using var client = Client(engine, o =>
+        {
+            o.IdleTimeout = Timeout.InfiniteTimeSpan;
+            o.ConnectionLifetime = TimeSpan.FromMilliseconds(300);
+        });
+
+        Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/a", TestContext.Current.CancellationToken));
+        await Task.Delay(600, TestContext.Current.CancellationToken);
+        Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/b", TestContext.Current.CancellationToken));
+
+        Assert.Equal(2, upstream.Connections);
+        Assert.True(await closes.WaitAsync(5_000, TestContext.Current.CancellationToken), "the connection past its lifetime was never closed");
+    }
+
+    /// <summary>A connection whose lifetime ends while its request waits for the answer is closed after the answer,
+    /// not kept: the next request dials.</summary>
+    /// <param name="engine">The engine.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task ClosesAConnectionWhoseLifetimeEndsDuringItsRequest(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        using var closed = new SemaphoreSlim(0);
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            while (RawUpstream.TryReadHead(socket, out var head, out List<byte> _rest))
+            {
+                if (head.StartsWith("GET /slow", StringComparison.Ordinal))
+                    Thread.Sleep(600);                                      // past the connection's 300 ms
+                socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray());
+            }
+            closed.Release();
+        });
+        using var client = Client(engine, o =>
+        {
+            o.IdleTimeout = Timeout.InfiniteTimeSpan;
+            o.ConnectionLifetime = TimeSpan.FromMilliseconds(300);
+        });
+
+        Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/slow", TestContext.Current.CancellationToken));
+        Assert.True(await closed.WaitAsync(5_000, TestContext.Current.CancellationToken), "the connection past its lifetime was kept");
+        Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/next", TestContext.Current.CancellationToken));
+
+        Assert.Equal(2, upstream.Connections);
+    }
+
+    /// <summary>
+    /// A refused connect fails its request at once with its own error (ECONNREFUSED), the next request too - each one
+    /// dials, nothing waits for a member to rest - and once a server listens on the port, the next request is
+    /// answered: .NET's handler's semantics. (Before C1 the workers engine rested the member for 30 s: every request
+    /// then waited 5 s and failed without a dial, the listening server's included.)
+    /// </summary>
+    /// <param name="engine">The engine.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task FailsARefusedConnectAtOnceAndDialsAgain(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        // A port nothing listens on: bound, then let go (a listener that accepted nothing leaves no TIME_WAIT).
+        var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        using var client = Client(engine, _ => { });
+
+        for (var i = 0; i < 2; i++)
+        {
+            var clock = Stopwatch.StartNew();
+            var e = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"http://127.0.0.1:{port}/", TestContext.Current.CancellationToken));
+            Assert.Contains("ECONNREFUSED", e.Message);
+            Assert.True(clock.ElapsedMilliseconds < 2_000, $"the refusal took {clock.ElapsedMilliseconds} ms");
+        }
+
+        var listener = new TcpListener(IPAddress.Loopback, port);
+        listener.Start();
+        try
+        {
+            var serve = Task.Run(() =>
+            {
+                using var socket = listener.AcceptSocket();
+                RawUpstream.ReadHead(socket);
+                socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nback"u8.ToArray());
+                RawUpstream.WaitForClose(socket);
+            }, TestContext.Current.CancellationToken);
+            Assert.Equal("back", await client.GetStringAsync($"http://127.0.0.1:{port}/", TestContext.Current.CancellationToken));
+            client.Dispose();
+            await serve.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    /// <summary>The workers engine on io_uring: a request answered, the connection kept for the next.</summary>
+    [Fact]
+    public async Task AnswersOnIoUring()
+    {
+        Platform.RequireLinuxX64();
+        using var closes = new SemaphoreSlim(0);
+        var heads = new List<string>();
+        using var upstream = KeepAlive(closes, heads);
+        using var client = Client(HttpAsmClientEngine.Workers, o => o.IoBackend = HttpAsmIoBackend.IoUring);
+
+        for (var i = 0; i < 2; i++)
+            Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/{i}", TestContext.Current.CancellationToken));
+
+        Assert.Equal(1, upstream.Connections);
+    }
+
+    /// <summary>The windows' setters take zero, positive spans and infinity, and refuse the rest; the backend's takes
+    /// its two values.</summary>
+    [Fact]
+    public void ChecksTheWindowsAndTheBackend()
+    {
+        var options = new HttpAsmClientOptions();
+        Assert.Equal(TimeSpan.FromMinutes(1), options.IdleTimeout);
+        Assert.Equal(Timeout.InfiniteTimeSpan, options.ConnectionLifetime);
+        Assert.Equal(HttpAsmIoBackend.Epoll, options.IoBackend);
+
+        options.IdleTimeout = TimeSpan.Zero;
+        options.IdleTimeout = Timeout.InfiniteTimeSpan;
+        options.ConnectionLifetime = TimeSpan.FromSeconds(5);
+        options.IoBackend = HttpAsmIoBackend.IoUring;
+        Assert.Throws<ArgumentOutOfRangeException>(() => options.IdleTimeout = TimeSpan.FromMilliseconds(-2));
+        Assert.Throws<ArgumentOutOfRangeException>(() => options.ConnectionLifetime = TimeSpan.FromDays(30));
+        Assert.Throws<ArgumentOutOfRangeException>(() => options.IoBackend = (HttpAsmIoBackend)7);
+    }
+}

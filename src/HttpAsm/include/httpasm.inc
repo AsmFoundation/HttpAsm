@@ -639,6 +639,8 @@ HTTPASM_UPSTREAM_ROUND_ROBIN    equ 1   ; each request starts one member further
 ; httpasm_upstream_member_flags (an enum: 4 octets)
 HTTPASM_UPSTREAM_MEMBER_PLAIN   equ 0   ; HTTP/1.1 in the clear
 HTTPASM_UPSTREAM_MEMBER_TLS     equ 1   ; (M5's client, C1) HTTP/1.1 over TLS, under the options' tls and tls_options
+HTTPASM_UPSTREAM_FAIL_FAST      equ 1   ; (C1) httpasm_upstream_options.flags: a failed dial fails its request at once
+                                        ; with its own error, and no member rests
 
 ; httpasm_upstream_member (httpasm.h): 16 octets.
 struc httpasm_upstream_member
@@ -663,7 +665,8 @@ struc httpasm_upstream_options
     .max_response:          resq 1  ; the largest answer read whole, octets; default 64 MiB
     .tls:                   resq 1  ; (M5's client, C1) const httpasm_tls13_client_config *: the TLS members'
     .tls_options:           resq 1  ; const httpasm_tls13_client_options *: their server name, or NULL
-    .reserved:              resq 1  ; zero
+    .lifetime_ms:           resd 1  ; (C1) a connection older than this from its dial is not reused; 0: no limit
+    .flags:                 resd 1  ; (C1) HTTPASM_UPSTREAM_FAIL_FAST; other bits: create's -EINVAL
 endstruc
 
 extern httpasm_upstream_create      ; httpasm_upstream * (const httpasm_upstream_options *, int *error)

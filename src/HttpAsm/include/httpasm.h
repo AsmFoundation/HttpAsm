@@ -8953,6 +8953,17 @@ typedef enum httpasm_upstream_member_flags {
                                            dial does; a TLS alert fails the request with its code) */
 } httpasm_upstream_member_flags;
 
+/* (M5's client, C1) How an upstream treats its failures (httpasm_upstream_options.flags). */
+typedef enum httpasm_upstream_flags {
+    HTTPASM_UPSTREAM_FAIL_FAST = 1      /* a failed dial - a connect refused or timed out, a TLS
+                                           handshake cut short or timed out - fails its request at once
+                                           with its own error, and no member rests: a client's
+                                           semantics, one origin and a dial per request that needs one
+                                           (HttpAsmHandler's). Without it, a proxy's: the member rests
+                                           fail_duration_ms and the request is tried elsewhere for
+                                           try_duration_ms, then fails with -ECONNREFUSED */
+} httpasm_upstream_flags;
+
 /* One server an upstream's requests may go to (16 octets). */
 typedef struct httpasm_upstream_member {
     uint32_t address;                   /* IPv4, network byte order */
@@ -9008,12 +9019,18 @@ typedef struct httpasm_upstream_options {
                                            configuration with a trust store refuses to start:
                                            there is no name to judge the certificate by). No
                                            session is resumed: its session fields must be zero */
-    uint64_t reserved;                  /* zero */
+    uint32_t lifetime_ms;               /* (C1) a connection older than this from its dial closes once
+                                           its answer came, never reused - kept idle no longer than
+                                           its lifetime, and never taken from idle past it; 0: no
+                                           limit (no default). Spreads a long-lived client's requests
+                                           over the instances behind one address */
+    uint32_t flags;                     /* (C1) httpasm_upstream_flags; any other bit: create's
+                                           -EINVAL */
 } httpasm_upstream_options;
 
 /* An upstream with these settings, shared by every worker of every server that uses it. NULL
- * on failure with *error = -EINVAL (no members, more than 64, a port of 0, a policy or a
- * reserved field not known) or -ENOMEM; error may be NULL. */
+ * on failure with *error = -EINVAL (no members, more than 64, a port of 0, a policy, a member
+ * kind or a flag not known, (C1) TLS settings that do not agree) or -ENOMEM; error may be NULL. */
 httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *options, int *error);
 
 /* Releases the caller's reference to an upstream (create gave one). It is freed once nothing

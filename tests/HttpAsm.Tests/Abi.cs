@@ -4300,8 +4300,12 @@ internal unsafe struct UpstreamOptions
     /// early data (create refuses both); kept by pointer.</summary>
     public TlsClientOptions* TlsOptions;
 
-    /// <summary>Zero.</summary>
-    public ulong Reserved;
+    /// <summary>(C1) A connection older than this from its dial is not reused (closed once its answer came, its
+    /// idle timer ending no later); 0: no limit.</summary>
+    public uint LifetimeMs;
+
+    /// <summary>(C1) httpasm_upstream_flags: <see cref="UpstreamAbi.FailFast"/>; any other bit is refused.</summary>
+    public uint Flags;
 }
 
 /// <summary>Phase G's constants (httpasm.h, "Upstreams").</summary>
@@ -4319,6 +4323,10 @@ internal static class UpstreamAbi
     /// <summary>(M5's client, C1) HTTPASM_UPSTREAM_MEMBER_TLS: HTTP/1.1 over TLS, the handshake in the worker's
     /// loop after the dial, inside the connect timeout.</summary>
     public const uint MemberTls = 1;
+
+    /// <summary>(M5's client, C1) HTTPASM_UPSTREAM_FAIL_FAST (httpasm_upstream_options.flags): a failed dial fails
+    /// its request at once with its own error, and no member rests.</summary>
+    public const uint FailFast = 1;
 
     /// <summary>httpasm_struct_size's index of httpasm_upstream_member.</summary>
     public const uint MemberStruct = 99;

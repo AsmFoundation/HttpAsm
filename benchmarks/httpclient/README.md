@@ -51,7 +51,14 @@ kernel's share, and per request the minor page faults and the context switches.
 dotnet build benchmarks/httpclient/Client -c Release -p:DisableTransitiveProjectReferences=true
 benchmarks/httpclient/httpclient.sh 8                    # on Linux: ROUNDS=5 by default
 KINDS="sockets workers" SCENARIOS=small benchmarks/httpclient/httpclient.sh 8   # a subset
+TLS=on KINDS="sockets alone blocking workers" benchmarks/httpclient/httpclient.sh 8   # every scenario over https
 ```
+
+`TLS=on` (C1's https) runs every scenario over https: the bench writes a P-256 root and a leaf for localhost and
+127.0.0.1 (`httpclient-bench makecert <dir>`), httpasm-serve presents the leaf with http/1.1 alone over ALPN, and every
+kind trusts that root alone - `SocketsHttpHandler` through `CustomRootTrust` without revocation checks,
+`HttpAsmHandler` through `HttpAsmTlsOptions.TrustedRoots` - so both validate the same chain. `raw` has no TLS and is
+refused there.
 
 On a measuring host without a C compiler or .NET of its own, `SERVE` names a prebuilt httpasm-serve (its library
 beside it) and `DOTNET` a .NET 10 muxer with its runtime, and `MEASURED` the commit the report names.
