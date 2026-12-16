@@ -1,0 +1,84 @@
+# HttpClient
+
+`HttpAsm.Net.Http` is an `HttpMessageHandler` whose connections, TLS and HTTP/1.1 are HttpAsm's: give `HttpAsmHandler`
+to an `HttpClient` in place of .NET's `SocketsHttpHandler`, and the rest of the application stays as it is.
+
+> [!NOTE]
+> **Its first phases.** HTTP/1.1 in the clear and over TLS 1.3 or 1.2, to IPv4 addresses and to names that resolve to
+> one, bodies sent and read whole, connections pooled per origin. IPv6, streaming bodies, HTTP/2 and HTTP/3, redirects,
+> cookies, decompression, credentials and proxies come next; a request that needs one is refused with an exception
+> naming what is missing, never served some other way. Linux x64 only: elsewhere the first request throws
+> `PlatformNotSupportedException`, and building the handler still works everywhere.
+
+## Using it
+
+```csharp
+using var client = new HttpClient(new HttpAsmHandler());
+string page = await client.GetStringAsync("https://example.com/");
+```
+
+One handler for the application's life, as with .NET's own: its pools and its worker threads are its own, so a handler
+per request opens a connection - and starts workers - per request.
+
+## The engines
+
+| `Engine` | Each request | Choose it |
+|---|---|---|
+| `Workers` (the default) | is handed to one of HttpAsm's event loops, sent over that loop's pooled connections and answered there; the caller's code resumes on the thread pool | for requests in flight together - the cheapest there |
+| `Blocking` | runs whole as one blocking call of the library's client, on a thread-pool thread | for one request at a time - the cheapest there |
+
+Footgun: under `Blocking`, every request in flight holds a thread-pool thread for its whole exchange, and the pool adds
+threads slowly - 256 requests waiting on a slow server complete a few hundred a second, not thousands.
+
+## HTTPS
+
+Every server's certificate chain is validated by HttpAsm's engine: it must reach a trusted root, and the certificate
+must name the request's host - its DNS name, which is also sent as the server name, or its address for an address
+literal. By default the trusted roots are the system's: the distribution's bundle, or the files and directories the
+`SSL_CERT_FILE` and `SSL_CERT_DIR` environment variables name. `TrustedRoots` replaces them - it never adds to them:
+
+```csharp
+var options = new HttpAsmClientOptions
+{
+    Tls = new HttpAsmTlsOptions { TrustedRoots = [X509CertificateLoader.LoadCertificateFromFile("internal-root.cer")] },
+};
+using var client = new HttpClient(new HttpAsmHandler(options));
+```
+
+A refused server fails the request with the alert that ended the handshake in the message - `unknown_ca` for a chain
+no trusted root signs, `bad_certificate` for a certificate that names another host, `certificate_expired`. There is no
+option that accepts any certificate. [Validating certificates](certificates.md) has what the engine checks.
+
+## The options
+
+| `HttpAsmClientOptions` | Default | `SocketsHttpHandler`'s counterpart |
+|---|---|---|
+| `MaxConnectionsPerOrigin` | unlimited | `MaxConnectionsPerServer` |
+| `ConnectTimeout` | infinite (the caller's timeout bounds it) | `ConnectTimeout` |
+| `IdleTimeout` | one minute | `PooledConnectionIdleTimeout` |
+| `ConnectionLifetime` | infinite | `PooledConnectionLifetime` |
+| `Tls` | the system's trusted roots | `SslOptions` |
+| `Engine` | `Workers` | - |
+| `Workers` | one per CPU the process may use | - |
+| `IoBackend` | `Epoll` (or `IoUring`) | - |
+
+The handler copies the options when it is built: changing them afterwards changes no handler.
+
+- **No response timeout of its own**, as with .NET's handler: `HttpClient.Timeout` and the request's token end a
+  request at once - in the worker, its connection closed rather than kept busy.
+- **A connect that fails fails its request at once**, with its own error (`ECONNREFUSED`, `ETIMEDOUT`, the TLS alert);
+  the next request dials again.
+- **`IdleTimeout` or `ConnectionLifetime` at zero** reuses nothing: every request asks the server to close.
+- **Host names** are resolved once a minute rather than for every request; a request that fails makes the next one
+  resolve its name again.
+
+## Footguns
+
+- **A handler per request** opens a connection, and starts the workers engine's threads, per request.
+- **`TrustedRoots` replaces the system's roots**: a handler trusting a private root fails every public site
+  (`unknown_ca`). Use one handler per trust.
+- **`Blocking` with many requests waiting** starves (above).
+- **Bodies are read whole** until streaming comes: a response is held in memory entirely before `SendAsync` returns,
+  `HttpCompletionOption.ResponseHeadersRead` included.
+
+What it costs against `SocketsHttpHandler`, measured: [the HttpClient handler's benchmarks](../benchmarks/httpclient.md).
