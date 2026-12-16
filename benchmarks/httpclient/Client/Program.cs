@@ -115,6 +115,18 @@ switch (kind)
         Console.Error.WriteLine($"httpclient-bench: no kind named {kind}");
         return 2;
 }
+// (C1, 2026-12-16) HTTPCLIENT_BENCH_CLOSE=1: every request carries Connection: close, so each goes on a connection of
+// its own - over https, a full handshake and the chain's validation each - for httpclient.sh's connect scenario.
+// raw has no such mode (its fixed request keeps the connection).
+if (Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_CLOSE") == "1")
+{
+    if (client is null)
+    {
+        Console.Error.WriteLine("httpclient-bench: raw keeps its connection - leave it out of the connect scenario");
+        return 2;
+    }
+    client.DefaultRequestHeaders.ConnectionClose = true;
+}
 if (client is not null)
 {
     // GetByteArrayAsync: the everyday way to read an answer whole, one copy of the body for every handler (it

@@ -29,7 +29,8 @@
 # buffer study, 2026-12-14); upload, 4 in flight each POSTing 1 MiB to /sink (httpasm-serve counts the octets and
 # answers the count, checked by the bench) - the request's side, its cost per uploaded octet; small-upload, 32 in
 # flight each POSTing 1 KiB there - an API's typical body, its cost per request; upload-4k, upload-16k and upload-64k,
-# 16 in flight each, the sizes between, per request.
+# 16 in flight each, the sizes between, per request; connect (C1, 2026-12-16), 8 in flight each on a connection of
+# its own (Connection: close) - with TLS=on, a full handshake and the chain's validation a request - per request.
 # TLS=on (C1's https, 2026-12-16): every scenario over https - the bench's makecert writes a P-256 root and a leaf for
 # localhost and 127.0.0.1 into the work folder, httpasm-serve presents the leaf (--cert/--key, ALPN http/1.1 alone),
 # and every kind trusts that root alone (HTTPCLIENT_BENCH_TRUST: SocketsHttpHandler through CustomRootTrust with no
@@ -141,6 +142,9 @@ scenario_args() {
     upload-4k) echo "/sink 16 4 4096" ;;
     upload-16k) echo "/sink 16 5 16384" ;;
     upload-64k) echo "/sink 16 5 65536" ;;
+    # (C1, 2026-12-16) Every request on a connection of its own (Connection: close), 8 in flight: a connection's
+    # whole life a request - with TLS=on, a full handshake and the chain's validation each. raw has no such mode.
+    connect) echo "/bytes/128 8 128 0 close" ;;
     *) echo "httpclient.sh: no scenario named $1" >&2; exit 2 ;;
   esac
 }
@@ -152,7 +156,7 @@ for round in $(seq "$rounds"); do
   # Every other round runs the kinds in reverse, so a drift over the round hits each kind from both sides.
   [ $(( round % 2 )) -eq 0 ] && order="$(echo "$kinds" | tr ' ' '\n' | tac | tr '\n' ' ')"
   for scenario in $scenarios; do
-    read -r path inflight expected upload < <(scenario_args "$scenario")
+    read -r path inflight expected upload close < <(scenario_args "$scenario")
     for token in $order; do
       # A kind may name a build of its own - LABEL:KIND@DIR runs KIND from DIR/httpclient-bench.dll, a whole bench
       # output with its own HttpAsm.Net.Http and libhttpasm.so beside it, and reports it as LABEL - so rival builds
@@ -167,7 +171,7 @@ for round in $(seq "$rounds"); do
       # would end the script at once - silently, before the message below and with the bench's stderr deleted by the
       # EXIT trap (2026-12-13: the first C0 run stopped so at the blocking kind with no word of why).
       code=0
-      line="$(HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" taskset -c "$client_cpu" "$dotnet" "$dll" "$kind" "$scheme://127.0.0.1:$port$path" \
+      line="$(HTTPCLIENT_BENCH_CLOSE="${close:+1}" HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" taskset -c "$client_cpu" "$dotnet" "$dll" "$kind" "$scheme://127.0.0.1:$port$path" \
         "$inflight" "$seconds" "$expected" 2> "$work/err")" || code=$?
       read -r _ requests octets failures cpu wall user sys minflt nvcsw nivcsw alloc gen0 gen1 gen2 <<< "$line"
       # A line without the usage and heap fields is a bench older than this script (built before 2026-12-14): its run
