@@ -152,7 +152,8 @@ internal sealed class TlsOrigin : IDisposable
             {
                 socket = listener.AcceptSocket();
             }
-            catch (Exception e) when (e is SocketException or ObjectDisposedException or InvalidOperationException)
+            // (a Stop between AcceptSocket's check that the listener is active and its read of the socket: an NRE)
+            catch (Exception e) when (e is SocketException or ObjectDisposedException or InvalidOperationException or NullReferenceException)
             {
                 return;
             }

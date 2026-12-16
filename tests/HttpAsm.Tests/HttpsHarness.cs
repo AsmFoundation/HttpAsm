@@ -234,7 +234,12 @@ internal sealed class EngineTlsServer : IDisposable
                 {
                     accepted = listener.AcceptSocket();
                 }
-                catch (Exception e) when (e is SocketException or ObjectDisposedException or InvalidOperationException)
+                catch (Exception e) when (e is SocketException or ObjectDisposedException or InvalidOperationException
+                                              // (2026-12-16) TcpListener.Stop racing AcceptSocket: AcceptSocket checks
+                                              // the listener is active, then reads its socket, which a Stop between
+                                              // the two has nulled - an NRE the coverage gate met once
+                                              // (BoundsTlsReadsInOctetsAndTime's Dispose)
+                                              or NullReferenceException)
                 {
                     return;                     // stopped (an accept after Stop: "not listening")
                 }

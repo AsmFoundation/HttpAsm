@@ -1101,7 +1101,9 @@ internal sealed class RawUpstream : IDisposable
             {
                 socket = listener.AcceptSocket();
             }
-            catch (Exception e) when (e is InvalidOperationException or SocketException or ObjectDisposedException)
+            // (2026-12-16) a Stop between AcceptSocket's check that the listener is active and its read of the socket,
+            // which the Stop has nulled: an NRE, as HttpsHarness's EngineTlsServer met once
+            catch (Exception e) when (e is InvalidOperationException or SocketException or ObjectDisposedException or NullReferenceException)
             {
                 return;                                                 // stopped
             }

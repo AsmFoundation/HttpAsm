@@ -318,6 +318,11 @@ internal sealed class WorkersEngine : IClientEngine
             KeepaliveMs = _keepaliveMs,
             LifetimeMs = _lifetimeMs,
             Flags = Native.UpstreamFailFast,
+            // (C1) An answer read whole may be as large as the managed array it is copied into (HttpClient buffers up
+            // to MaxResponseContentBufferSize, int.MaxValue by default) - not the upstream's own 64 MiB, a proxy's
+            // bound, which failed a 100 MiB download with -EMSGSIZE where .NET's handler reads it. The blocking client
+            // has no bound by default; C2's streaming makes a body's size no matter at all.
+            MaxResponse = int.MaxValue,
         };
         if (origin.Tls)
         {

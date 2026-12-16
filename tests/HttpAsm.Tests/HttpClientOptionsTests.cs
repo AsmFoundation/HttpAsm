@@ -242,6 +242,36 @@ public sealed class HttpClientOptionsTests
         }
     }
 
+    /// <summary>
+    /// An answer past the upstream's own 64 MiB bound (a proxy's) is read whole, as .NET's handler reads it: the
+    /// handler's upstreams take answers up to the managed array's size. 70 MiB, its octets checked.
+    /// </summary>
+    /// <param name="engine">The engine.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task ReadsAnAnswerPastTheUpstreamsOwnBound(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        const int size = 70 << 20;
+        var body = new byte[size];
+        for (var i = 0; i < size; i += 4096)
+            body[i] = (byte)(i >> 12);
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            RawUpstream.ReadHead(socket);
+            socket.Send(System.Text.Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n"));
+            socket.Send(body);
+            RawUpstream.WaitForClose(socket);
+        });
+        using var client = Client(engine, _ => { });
+
+        var answer = await client.GetByteArrayAsync($"http://127.0.0.1:{upstream.Port}/large", TestContext.Current.CancellationToken);
+
+        Assert.Equal(size, answer.Length);
+        Assert.True(answer.AsSpan().SequenceEqual(body), "the answer's octets differ");
+    }
+
     /// <summary>The workers engine on io_uring: a request answered, the connection kept for the next.</summary>
     [Fact]
     public async Task AnswersOnIoUring()
