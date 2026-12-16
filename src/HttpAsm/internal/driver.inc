@@ -1371,6 +1371,10 @@ struc upstream
     .max_conns:         resd 1  ; per member and worker, idle ones included
     .rr:                resd 1  ; round-robin's next member (lock xadd: shared by the workers)
     .pad:               resd 1
+    ; (M5's client, C1) The TLS members' configuration and connection options, the caller's by
+    ; pointer (httpasm_upstream_options' tls and tls_options): 0 when no member is TLS.
+    .tls_config:        resq 1
+    .tls_options:       resq 1
 endstruc
 ; One worker's dealings with one upstream (found by worker.pools on first use; freed with the
 ; worker, or once its upstream has no owner and it is empty): its idle connections, the requests
@@ -1431,6 +1435,9 @@ struc upx
     .heap_index:        resq 1  ; the conn's slot in worker.uheap, -1 when it has no timer
     .kept_ms:           resq 1  ; worker.now_ms when an answer last needed more than a
                                 ; quarter of the input: input_shrink keeps it HA_UP_KEEP_MS after
+    .tls:               resq 1  ; (M5's client, C1) a TLS member's connection: its block (struc
+                                ; tlsc: the engine's connection, its memory, tin), from the dial's
+                                ; end to the close (up_close wipes and frees it); 0 in the clear
     .member:            resd 1  ; the member it is connected to
     .reused:            resd 1  ; 1: taken idle for this request (a failure before any octet
                                 ; written is then the upstream's close, and retried)
@@ -1468,6 +1475,9 @@ US_CHUNKED          equ 5       ; a chunked body, decoded in place: IN
 US_TRAILERS         equ 6       ; the chunked body's trailer section: IN
 US_UNTIL_CLOSE      equ 7       ; a body delimited by the close: IN until the end of the stream
 US_IDLE             equ 8       ; kept alive between requests: IN (a close or stray octets end it)
+US_HANDSHAKE        equ 9       ; (M5's client, C1) a TLS member's handshake waits for the server's
+                                ; records: IN
+US_HS_SEND          equ 10      ; the handshake's flight is leaving (the socket was full): OUT
 ; Defaults of httpasm_upstream_options (DESIGN.md, phase G: Caddy's settings for the homelab's
 ; applications, which fastrun's activators depend on)
 HA_UP_CONNECT_MS    equ 3000

@@ -48,6 +48,7 @@ default rel
 %include "internal/driver.inc"
 extern ha_method_lookup
 extern ha_notify_worker                     ; server.asm: (rdi = worker) (M5's client, C0) a post's wake, only when it sleeps
+extern httpasm_tls13_alpn                   ; (M5's client, C1) the protocol a TLS member chose (the rest of the engine's: httpasm.inc)
 
 SYS_connect         equ 42
 SYS_getsockopt      equ 55
@@ -65,6 +66,9 @@ EINPROGRESS         equ 115
 ETIMEDOUT           equ 110
 ECONNREFUSED        equ 111
 ECONNRESET          equ 104
+ENOTCONN            equ 107         ; (M5's client, C1) a TLS member's engine takes no data any more
+EPROTO              equ 71          ; (C1) a TLS member's server chose a protocol other than http/1.1, or
+                                    ; sent application data inside the handshake
 ; (EMSGSIZE and ECANCELED come from driver.inc since phase G's merge into M5's branch, 2026-12-12: M4
 ; defined them there, and the assembler refuses a second definition, even an identical one.)
 HA_UP_MAX_MEMBERS   equ 64
@@ -114,18 +118,46 @@ httpasm_upstream_create:
     jne     .fail
     mov     rdx, [rbx + httpasm_upstream_options.members]
     mov     ecx, r14d
+    xor     esi, esi                        ; (M5's client, C1) any member over TLS
 .check:
     cmp     word [rdx + httpasm_upstream_member.port], 0
     je      .fail
     cmp     word [rdx + httpasm_upstream_member.reserved0], 0
     jne     .fail
-    cmp     dword [rdx + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_PLAIN
-    jne     .fail
+    mov     eax, [rdx + httpasm_upstream_member.flags]
+    cmp     eax, HTTPASM_UPSTREAM_MEMBER_TLS
+    ja      .fail                           ; (unsigned: only PLAIN and TLS are known)
+    or      esi, eax
     cmp     dword [rdx + httpasm_upstream_member.reserved1], 0
     jne     .fail
     add     rdx, httpasm_upstream_member_size
     dec     ecx
     jnz     .check
+    ; (C1) TLS members need the configuration, its memory set by httpasm_tls13_client_config_init;
+    ; without one, no configuration (one no member uses is a caller's mistake). The connection
+    ; options resume no session and send no early data: each connection shakes hands in full and
+    ; sends its request after (a pool's connections are not one client's to resume).
+    mov     rax, [rbx + httpasm_upstream_options.tls]
+    test    esi, esi
+    jz      .plain_only
+    test    rax, rax
+    jz      .fail
+    cmp     qword [rax + httpasm_tls13_client_config.memory], 0
+    je      .fail
+    mov     rax, [rbx + httpasm_upstream_options.tls_options]
+    test    rax, rax
+    jz      .checked
+    cmp     qword [rax + httpasm_tls13_client_options.session], 0
+    jne     .fail
+    test    dword [rax + httpasm_tls13_client_options.flags], HTTPASM_TLS_RESUME_EARLY_DATA
+    jnz     .fail
+    jmp     .checked
+.plain_only:
+    test    rax, rax
+    jnz     .fail
+    cmp     qword [rbx + httpasm_upstream_options.tls_options], 0
+    jne     .fail
+.checked:
 
     mov     r15d, -ENOMEM
     mov     edi, 1
@@ -174,6 +206,11 @@ httpasm_upstream_create:
     test    rax, rax
     cmovz   rax, rcx
     mov     [r13 + upstream.max_response], rax
+    ; (C1) The TLS members' configuration and options, the caller's by pointer.
+    mov     rax, [rbx + httpasm_upstream_options.tls]
+    mov     [r13 + upstream.tls_config], rax
+    mov     rax, [rbx + httpasm_upstream_options.tls_options]
+    mov     [r13 + upstream.tls_options], rax
     mov     rax, UP_OWNER                   ; the caller's reference: one owner, no pool yet
     mov     [r13 + upstream.refs], rax
     mov     rax, r13
@@ -1206,6 +1243,10 @@ up_dispatch:
     mov     rdi, r13
     call    idle_unlink
     mov     dword [r13 + conn.state], US_SENDING    ; off the idle list: up_close must not unlink it
+    ; (M5's client, C1) Over TLS, records that are no answer may wait (a session ticket, a key
+    ; update): taken, and the connection still good (utls_idle) - anything else ends it.
+    cmp     qword [r13 + UPX + upx.tls], 0
+    jne     .tls_check
     ; Still open? One non-blocking peek, as httpasm_client_send looks before it sends: EAGAIN is
     ; the usual answer. The end of the stream (the upstream closed it), octets no request asked
     ; for (RFC9112-9.2-3), or an error: the connection is done, and the next one is tried.
@@ -1221,9 +1262,15 @@ up_dispatch:
     je      .take
     cmp     rax, -EINTR
     je      .take                           ; a signal, not the socket: nothing learned
+.done_with:
     mov     rdi, r13
     call    up_close
     jmp     .pick                           ; the member may have another, or room for a new one
+.tls_check:
+    mov     rdi, r13
+    call    utls_idle                       ; eax = 0: still good
+    test    eax, eax
+    jnz     .done_with
 .take:
     mov     rdi, r13
     mov     rsi, r12
@@ -1575,6 +1622,8 @@ up_write:
     sub     rsp, UW_FRAME
     mov     rbx, rdi
     mov     r12, [rbx + UPX + upx.send]
+    cmp     qword [rbx + UPX + upx.tls], 0
+    jne     .tls                            ; (M5's client, C1) sealed into records
     cmp     qword [r12 + usend.body_length], 0
     jne     .pieces
 .send:
@@ -1662,6 +1711,45 @@ up_write:
     cmp     [rbx + UPX + upx.written], rax
     jb      .pieces                         ; the socket took part of it: the rest, or EAGAIN
     jmp     .sent
+.tls:
+    ; (M5's client, C1) A TLS member's request: the records sealed so far go first (utls_flush);
+    ; then the next plaintext - the head's rest, else the body's (lent or in the block) - is
+    ; sealed (httpasm_tls13_send takes what its output holds: 0 when full, so the flush runs
+    ; again), until every octet is sealed and every record gone. upx.written counts the plaintext
+    ; sealed: a failure with none sealed provably sent nothing, as in the clear.
+    mov     rdi, rbx
+    call    utls_flush                      ; rax = 0 all out, 1 the socket is full, < 0 its error
+    test    rax, rax
+    js      .failed
+    jnz     .full
+    mov     rax, [r12 + usend.length]
+    add     rax, [r12 + usend.body_length]
+    mov     rcx, [rbx + UPX + upx.written]
+    cmp     rcx, rax
+    jae     .sent                           ; all of it sealed, and the records gone
+    mov     rdx, [r12 + usend.length]       ; the head's octets
+    cmp     rcx, rdx
+    jae     .tls_body
+    mov     rsi, [r12 + usend.bytes]        ; the head's rest
+    add     rsi, rcx
+    sub     rdx, rcx
+    jmp     .seal
+.tls_body:
+    sub     rcx, rdx                        ; the body's octets sealed so far
+    mov     rsi, [r12 + usend.body]
+    add     rsi, rcx
+    mov     rdx, [r12 + usend.body_length]
+    sub     rdx, rcx
+.seal:
+    mov     rdi, [rbx + UPX + upx.tls]
+    call    httpasm_tls13_send              ; the octets it took (0: its output is full)
+    test    rax, rax
+    js      .refused
+    add     [rbx + UPX + upx.written], rax
+    jmp     .tls
+.refused:
+    mov     rax, -ENOTCONN                  ; the engine takes no data any more (it failed)
+    jmp     .failed
 .full:
     mov     rdi, rbx
     call    ha_set_interest                 ; OUT (US_SENDING)
@@ -1710,6 +1798,518 @@ may_repeat:
 .out:
     ret
 
+; =============================================================================
+; (M5's client, C1) TLS members: HTTP/1.1 over TLS 1.3 or 1.2 in the worker's loop, the engine the
+; blocking client drives (client.asm's ct_* functions) driven here without ever waiting. A TLS
+; connection's block is upx.tls (struc tlsc, driver.inc: the engine's connection first, the
+; configuration's memory after the header, tin after the memory), from the dial's end (utls_start)
+; to the close (utls_free, from up_close). The handshake runs in US_HS_SEND and US_HANDSHAKE
+; (utls_handshake); the request is sealed into records and sent (up_write's TLS path); the answer's
+; plaintext comes as a recv would bring it (utls_recv, from up_read); an idle connection takes the
+; records that are no answer (utls_idle). Only "http/1.1" or no protocol is spoken; no session is
+; resumed and no early data sent (create refuses options that ask for either).
+; =============================================================================
+
+; -----------------------------------------------------------------------------
+; utls_start: a TLS member's connection, its dial done: its block (TLS_ALIGN-aligned, the header
+;   zeroed), the engine started under the upstream's configuration and options
+;   (httpasm_tls13_client_init), upx.tls set, and the handshake begun (utls_handshake: the
+;   ClientHello out). No memory: the request fails with -ENOMEM, as a post that finds none does;
+;   a start the engine refuses (its random source failed, or a configuration with a trust store
+;   and options naming no server: nothing to judge the certificate by) fails it with -EINVAL.
+;   In: rdi = conn (US_CONNECTING, dialed). Clobbers the caller-saved registers. Keeps rbx, rbp,
+;   r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+utls_start:
+    push    rbx
+    push    r12
+    push    r13
+    sub     rsp, 16                         ; posix_memalign's answer; three pushes + 16: aligned
+    mov     rbx, rdi
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     r13, [rax + upool.upstream]
+    mov     rcx, [r13 + upstream.tls_config]
+    mov     rdx, [rcx + httpasm_tls13_client_config.memory]
+    add     rdx, TLSC_SIZE + TLS_IN_SIZE
+    mov     rdi, rsp
+    mov     esi, TLS_ALIGN
+    call    posix_memalign wrt ..plt
+    test    eax, eax
+    jnz     .no_memory
+    mov     r12, [rsp]
+    mov     rdi, r12                        ; the header zeroed: a refused start leaves zeros for
+    xor     eax, eax                        ; the wipe, never garbage
+    mov     ecx, tlsc_size / 8
+    rep     stosq
+    mov     rcx, [r13 + upstream.tls_config]
+    mov     rax, [rcx + httpasm_tls13_client_config.memory]
+    lea     rax, [r12 + TLSC_SIZE + rax]
+    mov     [r12 + tlsc.tin], rax
+    mov     rdi, r12
+    mov     rsi, rcx                        ; the configuration
+    lea     rdx, [r12 + TLSC_SIZE]
+    mov     rcx, [rcx + httpasm_tls13_client_config.memory]
+    mov     r8, [r13 + upstream.tls_options]
+    call    httpasm_tls13_client_init       ; 0, or -1 / -3 (no session is offered: never -2)
+    test    eax, eax
+    jnz     .refused
+    mov     [rbx + UPX + upx.tls], r12
+    mov     dword [rbx + conn.state], US_HS_SEND
+    mov     rdi, rbx
+    call    utls_handshake
+    jmp     .out
+.refused:
+    mov     rdi, r12
+    call    httpasm_tls13_wipe              ; a start whose draw failed wrote the connection
+    mov     rdi, r12
+    call    free wrt ..plt
+    mov     esi, -EINVAL
+    jmp     .fail
+.no_memory:
+    mov     esi, -ENOMEM
+.fail:
+    mov     rdi, rbx
+    mov     edx, UF_NONE
+    call    up_fail
+.out:
+    add     rsp, 16
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; utls_flush: the engine's output to the socket, as much as it takes now (sendto, MSG_NOSIGNAL |
+;   MSG_DONTWAIT: a vanished server is an error code, never SIGPIPE, and nothing waits), each part
+;   sent taken off it (httpasm_tls13_output_done).
+;   In: rdi = conn (upx.tls set). Out: rax = 0 when all of it went; 1 when the socket is full (the
+;   rest stays queued: the caller waits for OUT); the socket's -errno. Clobbers the caller-saved
+;   registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+utls_flush:
+    push    rbx
+    push    r12
+    sub     rsp, 24                         ; [rsp] the output's address; two pushes + 24: aligned
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.tls]
+.more:
+    mov     rdi, r12
+    mov     rsi, rsp
+    call    httpasm_tls13_output            ; rax = the octets queued (0: none)
+    test    rax, rax
+    jz      .out
+    mov     edi, [rbx + conn.fd]
+    mov     rsi, [rsp]
+    mov     rdx, rax
+    mov     r10d, MSG_NOSIGNAL | MSG_DONTWAIT
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_sendto
+    syscall
+    cmp     rax, -EINTR
+    je      .more
+    cmp     rax, -EAGAIN
+    je      .full
+    test    rax, rax
+    js      .out
+    mov     rdi, r12
+    mov     rsi, rax
+    call    httpasm_tls13_output_done
+    jmp     .more
+.full:
+    mov     eax, 1
+.out:
+    add     rsp, 24
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; utls_record: one whole record from tin to the engine (httpasm_tls13_receive opens it in place),
+;   as client.asm's ct_record, a session ticket not saved (no session is resumed here).
+;   In: rdi = conn (upx.tls set). Out: eax = the event's kind (HTTPASM_TLS_EVENT_*: DATA with
+;   tlsc.pt and pt_len set to its plaintext; CLOSED with TC_PEER_CLOSED set); -1 when tin holds no
+;   whole record (the partial one moved to tin's start, so tin's room takes the rest); or -2 for
+;   the connection's failure, TC_FAILED set and rdx = its code, -(HTTPASM_ERROR_TLS_ALERT + the
+;   alert [+ HTTPASM_ERROR_TLS_PEER: the server's]) - an alert of ours waits in the engine's
+;   output. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+utls_record:
+    push    rbx
+    push    r12
+    sub     rsp, 40                         ; [rsp] the event (32); two pushes + 40: aligned
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.tls]
+    mov     rsi, [r12 + tlsc.tin]
+    mov     rax, [r12 + tlsc.tin_off]
+    mov     rdx, [r12 + tlsc.tin_len]
+    sub     rdx, rax                        ; the octets not taken yet
+    jz      .empty
+    add     rsi, rax
+    mov     rdi, r12                        ; the engine's connection: the block's start
+    mov     rcx, rsp
+    call    httpasm_tls13_receive
+    test    rax, rax
+    jz      .partial
+    js      .failed
+    add     [r12 + tlsc.tin_off], rax
+    mov     eax, [rsp + httpasm_tls13_event.kind]
+    cmp     eax, HTTPASM_TLS_EVENT_DATA
+    je      .data
+    cmp     eax, HTTPASM_TLS_EVENT_CLOSED
+    jne     .out                            ; CONNECTED, TICKET, the others: as they are
+    or      dword [r12 + tlsc.flags], TC_PEER_CLOSED
+    jmp     .out
+.data:
+    mov     rcx, [rsp + httpasm_tls13_event.data]
+    mov     [r12 + tlsc.pt], rcx
+    mov     rcx, [rsp + httpasm_tls13_event.length]
+    mov     [r12 + tlsc.pt_len], rcx
+    jmp     .out
+.failed:
+    or      dword [r12 + tlsc.flags], TC_FAILED
+    mov     edx, [rsp + httpasm_tls13_event.alert]
+    add     edx, HTTPASM_ERROR_TLS_ALERT
+    lea     ecx, [rdx + HTTPASM_ERROR_TLS_PEER]
+    test    dword [rsp + httpasm_tls13_event.flags], HTTPASM_TLS_EVENT_PEER
+    cmovnz  edx, ecx                        ; the server's alert: it refused something of ours
+    neg     edx
+    movsxd  rdx, edx
+    mov     eax, -2
+    jmp     .out
+.partial:
+    ; no whole record: the records before it leave tin, its octets move to tin's start
+    mov     rdi, [r12 + tlsc.tin]
+    mov     rax, [r12 + tlsc.tin_off]
+    mov     rcx, [r12 + tlsc.tin_len]
+    sub     rcx, rax
+    mov     [r12 + tlsc.tin_len], rcx
+    mov     qword [r12 + tlsc.tin_off], 0
+    test    rax, rax
+    jz      .moved                          ; at the start already
+    lea     rsi, [rdi + rax]
+    rep     movsb                           ; (forward: the destination is below the source)
+.moved:
+    mov     eax, -1
+    jmp     .out
+.empty:
+    mov     qword [r12 + tlsc.tin_off], 0   ; all taken: tin starts over
+    mov     qword [r12 + tlsc.tin_len], 0
+    mov     eax, -1
+.out:
+    add     rsp, 40
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; utls_fill: the socket's octets into tin's room (recvfrom, MSG_DONTWAIT). Called only when tin
+;   holds no whole record, the partial one at tin's start: tin's room holds a record whole (the
+;   engine refuses a longer one at its header), so it is never full here.
+;   In: rdi = conn (upx.tls set). Out: rax = octets read (> 0); 0 at the end of the stream;
+;   -EAGAIN; the socket's -errno. Clobbers rax, rcx, rdx, rsi, rdi, r8-r11. Keeps the rest.
+; -----------------------------------------------------------------------------
+align 16
+utls_fill:
+    push    rbx
+    mov     rbx, [rdi + UPX + upx.tls]
+    mov     edi, [rdi + conn.fd]
+.again:
+    mov     rsi, [rbx + tlsc.tin]
+    add     rsi, [rbx + tlsc.tin_len]
+    mov     rdx, TLS_IN_SIZE
+    sub     rdx, [rbx + tlsc.tin_len]
+    mov     r10d, MSG_DONTWAIT
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_recvfrom
+    syscall
+    cmp     rax, -EINTR
+    je      .again
+    test    rax, rax
+    jle     .out                            ; 0 (the end), -EAGAIN or the socket's -errno
+    add     [rbx + tlsc.tin_len], rax
+.out:
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; utls_handshake: the TLS handshake as far as the socket lets it go now - the engine's flights out
+;   (utls_flush), the server's records in (utls_fill) and to the engine (utls_record) - until
+;   CONNECTED: then our last flight out, the protocol checked (none chosen, or "http/1.1": any
+;   other is not this client's to speak, -EPROTO), and the connection's request sent (US_SENDING,
+;   up_write). A full socket waits for OUT (US_HS_SEND), an empty one for IN (US_HANDSHAKE). The
+;   server's close or a socket error ends the dial as a failed one (up_fail, UF_DIAL: the member
+;   rests, the request goes elsewhere); a TLS failure - an alert of ours or the server's - fails
+;   the request with its code, ours sent first (best effort): the next member would answer alike.
+;   In: rdi = conn (US_HS_SEND or US_HANDSHAKE, upx.tls set). Clobbers the caller-saved
+;   registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+UH_NAME     equ 0       ; httpasm_tls13_alpn's answer: the protocol's name; or a failure's code
+UH_FRAME    equ 8       ; two pushes + 8: aligned for the calls
+align 16
+utls_handshake:
+    push    rbx
+    push    r12
+    sub     rsp, UH_FRAME
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.tls]
+.flush:
+    mov     rdi, rbx
+    call    utls_flush
+    test    rax, rax
+    js      .io_failed
+    jnz     .wait_out
+    test    dword [r12 + tlsc.flags], TC_OPEN
+    jnz     .connected                      ; the handshake ended, our last flight gone
+.record:
+    mov     rdi, rbx
+    call    utls_record
+    cmp     eax, -1
+    je      .fill
+    cmp     eax, -2
+    je      .tls_failed
+    cmp     eax, HTTPASM_TLS_EVENT_CONNECTED
+    je      .open
+    cmp     eax, HTTPASM_TLS_EVENT_DATA
+    je      .unexpected                     ; no answer can come before the request
+    cmp     eax, HTTPASM_TLS_EVENT_CLOSED
+    je      .closed
+    jmp     .flush                          ; a message taken: our answer to it (if any) out first
+.open:
+    or      dword [r12 + tlsc.flags], TC_OPEN
+    jmp     .flush                          ; our Finished out, then the request
+.fill:
+    mov     rdi, rbx
+    call    utls_fill
+    test    rax, rax
+    jg      .record
+    jz      .closed
+    cmp     rax, -EAGAIN
+    jne     .io_failed
+    mov     dword [rbx + conn.state], US_HANDSHAKE
+    jmp     .interest
+.wait_out:
+    mov     dword [rbx + conn.state], US_HS_SEND
+.interest:
+    mov     rdi, rbx
+    call    ha_set_interest
+    jmp     .out
+.connected:
+    mov     rdi, r12
+    lea     rsi, [rsp + UH_NAME]
+    call    httpasm_tls13_alpn              ; rax = the name's octets (0: none chosen)
+    test    rax, rax
+    jz      .send
+    cmp     rax, 8
+    jne     .unexpected
+    mov     rcx, [rsp + UH_NAME]
+    mov     rdx, 'http/1.1'
+    cmp     [rcx], rdx
+    jne     .unexpected
+.send:
+    mov     dword [rbx + conn.state], US_SENDING
+    mov     qword [rbx + UPX + upx.written], 0
+    mov     rdi, rbx
+    call    up_write
+    jmp     .out
+.unexpected:
+    mov     esi, -EPROTO
+    mov     edx, UF_NONE
+    jmp     .fail
+.tls_failed:
+    mov     [rsp + UH_NAME], rdx            ; the failure's code
+    mov     rdi, rbx
+    call    utls_flush                      ; our alert, if ours (best effort)
+    mov     esi, [rsp + UH_NAME]
+    mov     edx, UF_NONE
+    jmp     .fail
+.closed:
+    mov     esi, -ECONNRESET
+    mov     edx, UF_DIAL
+    jmp     .fail
+.io_failed:
+    mov     esi, eax
+    mov     edx, UF_DIAL
+.fail:
+    mov     rdi, rbx
+    call    up_fail
+.out:
+    add     rsp, UH_FRAME
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; utls_recv: up_read's recv over TLS - plaintext into the input as a recvfrom would put it there:
+;   the rest of the last record first (tlsc.pt), then the next records' (utls_record), the socket
+;   read (utls_fill) when tin holds no whole one; records with no plaintext (a session ticket, a
+;   key update) taken on the way, what the engine queues for them sent as far as the socket takes
+;   it (the rest goes with the next flush).
+;   In: rdi = conn (upx.tls set), rsi = where, rdx = the room (> 0). Out: rax = octets copied
+;   (> 0); 0 at the server's close_notify (the end of the stream); -EAGAIN when nothing more is
+;   there now; -ECONNRESET at a FIN without close_notify (an incomplete close, RFC 9112 9.8); the
+;   socket's -errno; or the TLS failure's code (our alert sent first, best effort). Clobbers the
+;   caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+utls_recv:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 8                          ; four pushes + 8: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.tls]
+    mov     r13, rsi                        ; where
+    mov     r14, rdx                        ; the room
+.again:
+    mov     rcx, [r12 + tlsc.pt_len]
+    test    rcx, rcx
+    jnz     .copy
+    test    dword [r12 + tlsc.flags], TC_PEER_CLOSED
+    jnz     .end                            ; nothing is read after close_notify (RFC 9846 6.1)
+    mov     rdi, rbx
+    call    utls_record
+    cmp     eax, -1
+    je      .fill
+    cmp     eax, -2
+    je      .failed
+    cmp     eax, HTTPASM_TLS_EVENT_CLOSED
+    je      .end
+    cmp     eax, HTTPASM_TLS_EVENT_DATA
+    je      .again                          ; its plaintext next (an empty one: the next record)
+    mov     rdi, rbx
+    call    utls_flush                      ; what the engine queued for it, as far as it goes
+    test    rax, rax
+    js      .out
+    jmp     .again
+.copy:
+    cmp     rcx, r14
+    cmova   rcx, r14                        ; what fits; the rest waits in tlsc.pt
+    mov     rax, rcx
+    mov     rdi, r13
+    mov     rsi, [r12 + tlsc.pt]
+    rep     movsb
+    mov     [r12 + tlsc.pt], rsi
+    sub     [r12 + tlsc.pt_len], rax
+    jmp     .out
+.fill:
+    mov     rdi, rbx
+    call    utls_fill
+    test    rax, rax
+    jg      .again
+    js      .out                            ; -EAGAIN, or the socket's -errno
+    mov     rax, -ECONNRESET                ; a FIN without close_notify
+    jmp     .out
+.end:
+    xor     eax, eax
+    jmp     .out
+.failed:
+    mov     r13, rdx
+    mov     rdi, rbx
+    call    utls_flush                      ; our alert, if ours (best effort)
+    mov     rax, r13
+.out:
+    add     rsp, 8
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; utls_idle: an idle TLS connection's records, taken as they come: a session ticket or a key
+;   update leaves it idle and good (what the engine queues goes out, best effort); application
+;   data (no request asked for it: RFC 9112 9.2), the server's close_notify or FIN, a TLS failure
+;   or a socket error end it.
+;   In: rdi = conn (upx.tls set). Out: eax = 0 (still good: nothing more there now) or -1 (done:
+;   the caller closes it). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+utls_idle:
+    push    rbx
+    push    r12
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.tls]
+.record:
+    test    dword [r12 + tlsc.flags], TC_PEER_CLOSED | TC_FAILED
+    jnz     .done
+    cmp     qword [r12 + tlsc.pt_len], 0
+    jne     .done                           ; plaintext no request asked for
+    mov     rdi, rbx
+    call    utls_record
+    cmp     eax, -1
+    je      .fill
+    cmp     eax, -2
+    je      .failed
+    cmp     eax, HTTPASM_TLS_EVENT_DATA
+    je      .record                         ; (the check above ends it - an empty record does not)
+    cmp     eax, HTTPASM_TLS_EVENT_CLOSED
+    je      .done
+    mov     rdi, rbx
+    call    utls_flush                      ; a key update's answer, if any (best effort)
+    test    rax, rax
+    js      .done
+    jmp     .record
+.fill:
+    mov     rdi, rbx
+    call    utls_fill
+    test    rax, rax
+    jg      .record
+    cmp     rax, -EAGAIN
+    jne     .done                           ; the end of the stream, or an error
+    xor     eax, eax
+    jmp     .out
+.failed:
+    mov     rdi, rbx
+    call    utls_flush                      ; our alert, if ours (best effort)
+.done:
+    mov     eax, -1
+.out:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; utls_free: a TLS connection's layer at its close (up_close): close_notify queued - the engine
+;   refuses it after a failure, or before the handshake ended: nothing goes then - and sent as far
+;   as the socket takes it now; then the engine wiped and the block freed (its keys are secrets),
+;   upx.tls cleared.
+;   In: rdi = conn (upx.tls set, its socket still open). Clobbers the caller-saved registers.
+;   Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+utls_free:
+    push    rbx
+    push    r12
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.tls]
+    test    dword [r12 + tlsc.flags], TC_OPEN
+    jz      .wipe                           ; never connected: nothing to close
+    test    dword [r12 + tlsc.flags], TC_FAILED
+    jnz     .wipe                           ; its alert said all there is
+    mov     rdi, r12
+    call    httpasm_tls13_close             ; (-1 when it cannot: nothing goes)
+    mov     rdi, rbx
+    call    utls_flush                      ; best effort: a full socket drops it
+.wipe:
+    mov     qword [rbx + UPX + upx.tls], 0
+    mov     rdi, r12
+    call    httpasm_tls13_wipe
+    mov     rdi, r12
+    call    free wrt ..plt
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
 ; -----------------------------------------------------------------------------
 ; ha_up_event: an upstream connection's readiness (epoll's events, or an io_uring poll's result),
 ; acted on by its state: the dial's end (SO_ERROR says how; ERR and HUP included), more of the
@@ -1733,8 +2333,14 @@ ha_up_event:
     je      .sending
     cmp     eax, US_IDLE
     je      .idle
+    cmp     eax, US_HANDSHAKE
+    jae     .handshake                      ; (M5's client, C1) US_HANDSHAKE or US_HS_SEND
     mov     rdi, rbx                        ; a response is on its way
     call    up_read
+    jmp     .out
+.handshake:
+    mov     rdi, rbx
+    call    utls_handshake
     jmp     .out
 .connecting:
     mov     dword [rsp], 0
@@ -1751,11 +2357,24 @@ ha_up_event:
     mov     eax, [rsp]
     neg     eax                             ; -errno, or 0
     jnz     .dial_failed
+    ; (C1) A TLS member's connection shakes hands first (utls_start), still inside the dial's
+    ; window: its timer stays the connect timer until the request is sent.
+    mov     rcx, [rbx + UPX + upx.pool]
+    mov     rcx, [rcx + upool.upstream]
+    mov     rcx, [rcx + upstream.members]
+    mov     eax, [rbx + UPX + upx.member]
+    imul    eax, eax, httpasm_upstream_member_size
+    cmp     dword [rcx + rax + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_TLS
+    je      .tls
     mov     dword [rbx + conn.state], US_SENDING
     mov     qword [rbx + UPX + upx.written], 0
 .sending:
     mov     rdi, rbx
     call    up_write
+    jmp     .out
+.tls:
+    mov     rdi, rbx
+    call    utls_start
     jmp     .out
 .dial_failed:
     mov     rdi, rbx
@@ -1764,6 +2383,15 @@ ha_up_event:
     call    up_fail
     jmp     .out
 .idle:
+    ; (C1) An idle TLS connection takes the records that are no answer (a session ticket, a key
+    ; update) and stays; anything else ends it, as stray octets end one in the clear.
+    cmp     qword [rbx + UPX + upx.tls], 0
+    je      .retire
+    mov     rdi, rbx
+    call    utls_idle                       ; eax = 0: still good
+    test    eax, eax
+    jz      .out
+.retire:
     mov     rdi, rbx
     call    up_retire
 .out:
@@ -1796,6 +2424,8 @@ up_read:
     test    eax, eax
     jnz     .invalid
 .recv:
+    cmp     qword [rbx + UPX + upx.tls], 0
+    jne     .tls_recv
     mov     edi, [rbx + conn.fd]
     mov     rsi, [rbx + conn.rbuf]
     add     rsi, [rbx + conn.rlen]
@@ -1808,6 +2438,18 @@ up_read:
     syscall
     cmp     rax, -EINTR
     je      .recv
+    jmp     .received
+.tls_recv:
+    ; (M5's client, C1) Over TLS the plaintext comes as a recv would bring it (utls_recv): 0 is
+    ; the server's close_notify, a FIN without it -ECONNRESET - a body delimited by the close is
+    ; whole only with close_notify (RFC 9112 9.8).
+    mov     rdi, rbx
+    mov     rsi, [rbx + conn.rbuf]
+    add     rsi, [rbx + conn.rlen]
+    mov     rdx, [rbx + conn.rcap]
+    sub     rdx, [rbx + conn.rlen]
+    call    utls_recv
+.received:
     cmp     rax, -EAGAIN
     je      .out
     test    rax, rax
@@ -2546,6 +3188,13 @@ up_close:
     mov     rcx, [rcx + upool.open]
     mov     eax, [rbx + UPX + upx.member]
     dec     dword [rcx + rax * 4]
+    ; (M5's client, C1) A TLS connection's layer goes first, while the socket is still open: its
+    ; close_notify, as far as the socket takes it now, then the secrets wiped (utls_free).
+    cmp     qword [rbx + UPX + upx.tls], 0
+    je      .plain
+    mov     rdi, rbx
+    call    utls_free
+.plain:
     mov     rdi, rbx
     call    ha_conn_close
 .out:
@@ -2880,8 +3529,12 @@ ha_up_expire:
     je      .idle_over
     mov     edx, UF_NONE
     cmp     eax, US_CONNECTING
-    jne     .timed_out
-    mov     edx, UF_DIAL                    ; a dial that takes too long is the member's
+    je      .dial_over
+    cmp     eax, US_HANDSHAKE
+    jb      .timed_out                      ; (US_HANDSHAKE and US_HS_SEND, the highest: the dial's)
+.dial_over:
+    mov     edx, UF_DIAL                    ; a dial - (C1) its TLS handshake too - that takes too
+                                            ; long is the member's
 .timed_out:
     mov     rdi, r12
     mov     esi, -ETIMEDOUT

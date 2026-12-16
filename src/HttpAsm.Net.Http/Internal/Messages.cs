@@ -9,13 +9,21 @@ namespace HttpAsm.Net.Http.Internal;
 
 /// <summary>
 /// Where a request goes, as the engines pool connections: an IPv4 address (network byte order, as the library's
-/// clients take it), a port, and the authority written as Host. Two requests with equal origins may share a
-/// connection.
+/// clients take it), a port, the authority written as Host, and (C1) whether it is spoken to over TLS, with the host
+/// the server's certificate must name. Two requests with equal origins may share a connection - never an http and an
+/// https one, nor two https ones whose hosts differ (each connection's certificate was judged for its own host).
 /// </summary>
 /// <param name="Address">The IPv4 address, network byte order.</param>
 /// <param name="Port">The port, host byte order.</param>
-/// <param name="Authority">The Host field's value: the URI's host, and its port when it is not 80.</param>
-internal readonly record struct Origin(uint Address, ushort Port, string Authority);
+/// <param name="Authority">The Host field's value: the URI's host, and its port when it is not the scheme's
+/// default.</param>
+/// <param name="Tls">(C1) An https origin: its connections shake hands first, and the server's certificate is judged
+/// for <paramref name="Host"/>.</param>
+/// <param name="Host">(C1) The URI's host as sent and judged (<see cref="Uri.IdnHost"/>: an IDN as its A-labels).</param>
+/// <param name="HostIsAddress">(C1) <paramref name="Host"/> is an address literal: no server name is sent for it
+/// (RFC 6066 3), and the certificate must name the address itself.</param>
+internal readonly record struct Origin(uint Address, ushort Port, string Authority, bool Tls = false, string Host = "",
+                                       bool HostIsAddress = false);
 
 /// <summary>
 /// One request's head encoded for the library's HTTP/1.1 writer: the method, target, authority and fields as octets

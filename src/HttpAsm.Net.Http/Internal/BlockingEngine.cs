@@ -21,9 +21,10 @@ internal interface IClientEngine : IDisposable
 
 /// <summary>
 /// The blocking engine (<see cref="HttpAsmClientEngine.Blocking"/>, opt-in): the library's own blocking HTTP/1.1
-/// client (httpasm_client_connect and _send), one per connection, pooled per origin; each request's whole exchange
-/// runs as one blocking call on a .NET thread-pool thread. Kept by the owner's pick after C0 for the case it won: one
-/// request at a time (1.33 times less CPU a request than SocketsHttpHandler on one CPU). HTTP/1.1 only.
+/// client (httpasm_client_connect and _send; (C1) httpasm_client_connect_tls for https), one per connection, pooled
+/// per origin; each request's whole exchange runs as one blocking call on a .NET thread-pool thread. Kept by the
+/// owner's pick after C0 for the case it won: one request at a time (1.33 times less CPU a request than
+/// SocketsHttpHandler on one CPU). HTTP/1.1 only, in the clear or over TLS.
 /// </summary>
 /// <remarks>
 /// Footgun, by design: every request in flight holds a pool thread blocked in the kernel for its whole exchange, so
@@ -44,11 +45,39 @@ internal sealed class BlockingEngine : IClientEngine
     [ThreadStatic]
     private static RequestScratch? t_scratch;
 
+    /// <summary>(C1) The https origins' shared TLS setup, made at the first one's connect (<see cref="TlsSetup"/>) and
+    /// freed by <see cref="Retire"/> once no exchange runs and every client it kept is closed: a TLS client reads the
+    /// configuration for as long as it is open.</summary>
+    private TlsClient? _tls;
+
+    /// <summary>(C1) Guards <see cref="_tls"/>'s creation.</summary>
+    private readonly Lock _tlsGate = new();
+
+    /// <summary>
+    /// (C1) Requests between their look at <see cref="_disposed"/> and their end - connections taken, exchanges run,
+    /// clients given back. Both sides use a full fence (this increment, then the read of <see cref="_disposed"/>;
+    /// Dispose's exchange, then the read of this), so either a request sees the engine disposed or Dispose sees it here
+    /// and leaves <see cref="Retire"/> to the last request out - the workers engine's guard, for the same reason: the
+    /// pools' semaphores and the TLS setup must outlive every request that uses them.
+    /// </summary>
+    private int _busy;
+
+    /// <summary>(C1) 1 once <see cref="Dispose"/> began: new requests are refused.</summary>
+    private int _disposed;
+
+    /// <summary>(C1) 1 once <see cref="Retire"/> ran: it runs once, whoever comes last.</summary>
+    private int _retired;
+
     /// <summary>An engine with these options.</summary>
     /// <param name="options">The handler's copy.</param>
     internal BlockingEngine(HttpAsmClientOptions options) => _options = options;
 
     /// <inheritdoc/>
+    /// <exception cref="ObjectDisposedException">The engine was disposed before the request took a connection.</exception>
+    /// <exception cref="HttpRequestException">The connect (a TLS handshake's failure with its alert named) or the
+    /// exchange failed, or (https) the system's trust anchors did not load.</exception>
+    /// <exception cref="InvalidOperationException">(https) A trusted root is no anchor the library can use.</exception>
+    /// <exception cref="OperationCanceledException">The token was canceled before the exchange started.</exception>
     public async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, CancellationToken cancellationToken)
     {
         // (C1's write side) A request with content is sent from the content's own memory for the types that keep it,
@@ -60,18 +89,49 @@ internal sealed class BlockingEngine : IClientEngine
         using var body = request.Content is { } content
             ? await RequestBody.ReadAsync(content, cancellationToken).ConfigureAwait(false)
             : null;
-        var pool = _pools.GetOrAdd(origin, static (o, options) => new ClientPool(o, options), _options);
-        await pool.WaitForRoomAsync(cancellationToken).ConfigureAwait(false);
+        // (C1) Inside the guard from here to the end: Dispose frees nothing a request still uses (_busy says why).
+        Interlocked.Increment(ref _busy);
         try
         {
-            // The exchange blocks: it runs on a pool thread so the caller's thread is never the one held. Its token
-            // only keeps a task that has not started from starting: one that started runs to its end, and this await
-            // with it - so the body is never given back while the client reads it.
-            return await Task.Run(() => Exchange(request, origin, pool, body), cancellationToken).ConfigureAwait(false);
+            if (Volatile.Read(ref _disposed) != 0)
+                throw new ObjectDisposedException(nameof(HttpAsmHandler));
+            var pool = _pools.GetOrAdd(origin, static (o, engine) => new ClientPool(o, engine), this);
+            await pool.WaitForRoomAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                // The exchange blocks: it runs on a pool thread so the caller's thread is never the one held. Its token
+                // only keeps a task that has not started from starting: one that started runs to its end, and this
+                // await with it - so the body is never given back while the client reads it.
+                return await Task.Run(() => Exchange(request, origin, pool, body), cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                pool.Release();
+            }
         }
         finally
         {
-            pool.Release();
+            // The last request out of a disposed engine frees what Dispose could not while it ran.
+            if (Interlocked.Decrement(ref _busy) == 0 && Volatile.Read(ref _disposed) != 0)
+                Retire();
+        }
+    }
+
+    /// <summary>(C1) The engine's TLS setup, made at its first https connect (the system's trust store read from disk
+    /// then, once). Called inside a request's guard, so it is never freed meanwhile.</summary>
+    /// <returns>The setup.</returns>
+    /// <exception cref="HttpRequestException">The system's trust anchors did not load.</exception>
+    /// <exception cref="InvalidOperationException">A trusted root is no anchor the library can use.</exception>
+    private TlsClient TlsSetup()
+    {
+        if (Volatile.Read(ref _tls) is { } ready)
+            return ready;
+        lock (_tlsGate)
+        {
+            // A failed creation leaves the field empty: the next https request tries again.
+            if (_tls is null)
+                Volatile.Write(ref _tls, TlsClient.Create(_options.Tls));
+            return _tls;
         }
     }
 
@@ -140,12 +200,38 @@ internal sealed class BlockingEngine : IClientEngine
         method == HttpMethod.Get || method == HttpMethod.Head || method == HttpMethod.Options
         || method == HttpMethod.Trace || method == HttpMethod.Put || method == HttpMethod.Delete;
 
-    /// <inheritdoc/>
+    /// <summary>
+    /// Refuses later requests and closes the idle connections; requests in flight finish, and the last one out frees
+    /// the rest (<see cref="Retire"/>). A second call does nothing.
+    /// </summary>
+    /// <remarks>(C1) Until C1 this disposed every pool at once: a request still in its exchange then met a disposed
+    /// semaphore at its end (ObjectDisposedException in place of its response) and kept its client open for good - and
+    /// with TLS, would have read a freed configuration.</remarks>
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+        foreach (var pool in _pools.Values)
+            pool.Close();
+        if (Volatile.Read(ref _busy) == 0)
+            Retire();
+    }
+
+    /// <summary>(C1) Frees what requests used, once none can any more: every pool's clients closed and its semaphore
+    /// disposed, then the TLS setup. Runs once, from Dispose or from the last request out.</summary>
+    private void Retire()
+    {
+        if (Interlocked.Exchange(ref _retired, 1) != 0)
+            return;
         foreach (var pool in _pools.Values)
             pool.Dispose();
         _pools.Clear();
+        // Last: no client is open any more to read it.
+        lock (_tlsGate)
+        {
+            _tls?.Dispose();
+            _tls = null;
+        }
     }
 
     /// <summary>
@@ -159,15 +245,23 @@ internal sealed class BlockingEngine : IClientEngine
         private readonly Origin _origin;
         private readonly uint _connectTimeout;
 
+        /// <summary>(C1) The engine, for its TLS setup (an https origin's connects).</summary>
+        private readonly BlockingEngine _engine;
+
+        /// <summary>(C1) 1 once the engine was disposed: a client given back is closed, not kept.</summary>
+        private int _closed;
+
         /// <summary>A pool for one origin.</summary>
         /// <param name="origin">The origin.</param>
-        /// <param name="options">The handler's options.</param>
-        internal ClientPool(Origin origin, HttpAsmClientOptions options)
+        /// <param name="engine">The engine (its options, and its TLS setup for an https origin).</param>
+        internal ClientPool(Origin origin, BlockingEngine engine)
         {
             _origin = origin;
+            _engine = engine;
+            var options = engine._options;
             _room = new SemaphoreSlim(options.MaxConnectionsPerOrigin, options.MaxConnectionsPerOrigin);
             // The blocking client's timeout bounds its connect and every read and write alike (0: none), so the
-            // connect timeout is the only one C0 can give it.
+            // connect timeout is the only one C0 can give it - over TLS, the handshake's bound too.
             _connectTimeout = options.ConnectTimeout == Timeout.InfiniteTimeSpan ? 0u : (uint)options.ConnectTimeout.TotalMilliseconds;
         }
 
@@ -179,33 +273,65 @@ internal sealed class BlockingEngine : IClientEngine
         /// <summary>Gives back the room <see cref="WaitForRoomAsync"/> took.</summary>
         internal void Release() => _room.Release();
 
-        /// <summary>An idle client, or a new connection.</summary>
+        /// <summary>An idle client, or a new connection - (C1) over TLS for an https origin: the connect, then the whole
+        /// handshake, inside the connect timeout.</summary>
         /// <returns>The client, and whether it was reused (only a reused one may be found closed and retried).</returns>
-        /// <exception cref="HttpRequestException">The connect failed.</exception>
+        /// <exception cref="HttpRequestException">The connect failed (a TLS failure with its alert named), or the
+        /// system's trust anchors did not load.</exception>
+        /// <exception cref="InvalidOperationException">A trusted root is no anchor the library can use.</exception>
         internal unsafe (nint Client, bool Reused) Rent()
         {
             if (_idle.TryTake(out var client))
                 return (client, true);
             int error;
-            client = Native.ClientConnect(_origin.Address, _origin.Port, _connectTimeout, &error);
+            if (_origin.Tls)
+            {
+                var tls = _engine.TlsSetup();
+                client = Native.ClientConnectTls(_origin.Address, _origin.Port, _connectTimeout, tls.Config, tls.OptionsFor(_origin), &error);
+            }
+            else
+                client = Native.ClientConnect(_origin.Address, _origin.Port, _connectTimeout, &error);
             if (client == 0)
                 throw new HttpRequestException($"HttpAsm's client could not connect to {_origin.Authority}: {Errors.Describe(error)}.");
             return (client, false);
         }
 
-        /// <summary>Keeps a client whose connection stays open for the next request.</summary>
+        /// <summary>Keeps a client whose connection stays open for the next request; (C1) once the engine was disposed,
+        /// closes it instead.</summary>
         /// <param name="client">The client.</param>
-        internal void Return(nint client) => _idle.Add(client);
+        internal void Return(nint client)
+        {
+            _idle.Add(client);
+            // Added, then the flag read behind a full fence (Close sets it with one, then drains): either Close's drain
+            // sees this client, or this sees the flag and drains it - never kept open by a disposed engine.
+            Interlocked.MemoryBarrier();
+            if (Volatile.Read(ref _closed) != 0)
+                CloseIdle();
+        }
 
         /// <summary>Closes a client whose connection may not be reused.</summary>
         /// <param name="client">The client.</param>
         internal void Discard(nint client) => Native.ClientClose(client);
 
-        /// <summary>Closes every idle client; clients in use close as their requests end.</summary>
-        public void Dispose()
+        /// <summary>(C1) The engine was disposed: every idle client closes now, and every one given back later.</summary>
+        internal void Close()
+        {
+            Interlocked.Exchange(ref _closed, 1);
+            CloseIdle();
+        }
+
+        /// <summary>Closes every idle client (safe from several threads at once: each client is taken once).</summary>
+        private void CloseIdle()
         {
             while (_idle.TryTake(out var client))
                 Native.ClientClose(client);
+        }
+
+        /// <summary>Closes every idle client and frees the semaphore - (C1) only once no request uses the pool (the
+        /// engine's Retire).</summary>
+        public void Dispose()
+        {
+            CloseIdle();
             _room.Dispose();
         }
     }
@@ -217,7 +343,8 @@ internal static class Errors
     /// <summary>HTTPASM_ERROR_RULE: a rule broken by a response or a refused request, as -(this + the rule).</summary>
     private const int Rule = 0x3000;
 
-    /// <summary>A negative code as text: the errno's name for the usual ones, the rule's number for an HTTP rule.</summary>
+    /// <summary>A negative code as text: the errno's name for the usual ones, the rule's number for an HTTP rule, (C1)
+    /// the alert's name and sender for a TLS failure.</summary>
     /// <param name="code">A negative code from the library.</param>
     /// <returns>Its description.</returns>
     internal static string Describe(int code) => -code switch
@@ -226,10 +353,60 @@ internal static class Errors
         110 => "timed out (ETIMEDOUT)",
         111 => "connection refused (ECONNREFUSED)",
         107 => "not connected (ENOTCONN)",
-        71 => "the server sent octets no request asked for (EPROTO)",
+        71 => "the server sent octets no request asked for, or chose a protocol other than http/1.1 over TLS (EPROTO)",
         90 => "the response is too large (EMSGSIZE)",
         12 => "out of memory (ENOMEM)",
+        22 => "invalid argument (EINVAL)",
+        >= Native.ErrorTlsAlert and < Native.ErrorTlsAlert + 2 * Native.ErrorTlsPeer => TlsFailure(-code - Native.ErrorTlsAlert),
         >= Rule and < Rule + 0x1000 => $"an HTTP rule was broken (HTTPASM_ERROR {-code - Rule})",
         _ => $"error {code}",
     };
+
+    /// <summary>(C1) A TLS failure's code (HTTPASM_ERROR_TLS_ALERT taken off) as text: who sent the alert and which.
+    /// Our engine's alert means it refused the server's (its certificate - unknown_ca, bad_certificate,
+    /// certificate_expired - or its records); the server's means it refused ours.</summary>
+    /// <param name="value">The alert's description, plus HTTPASM_ERROR_TLS_PEER when the server sent it.</param>
+    /// <returns>The text.</returns>
+    private static string TlsFailure(int value)
+    {
+        var alert = value & 0xff;
+        var name = alert switch
+        {
+            0 => "close_notify",
+            10 => "unexpected_message",
+            20 => "bad_record_mac",
+            22 => "record_overflow",
+            40 => "handshake_failure",
+            42 => "bad_certificate",
+            43 => "unsupported_certificate",
+            44 => "certificate_revoked",
+            45 => "certificate_expired",
+            46 => "certificate_unknown",
+            47 => "illegal_parameter",
+            48 => "unknown_ca",
+            49 => "access_denied",
+            50 => "decode_error",
+            51 => "decrypt_error",
+            70 => "protocol_version",
+            71 => "insufficient_security",
+            80 => "internal_error",
+            86 => "inappropriate_fallback",
+            90 => "user_canceled",
+            109 => "missing_extension",
+            110 => "unsupported_extension",
+            112 => "unrecognized_name",
+            113 => "bad_certificate_status_response",
+            115 => "unknown_psk_identity",
+            116 => "certificate_required",
+            120 => "no_application_protocol",
+            _ => "alert",
+        };
+        if ((value & Native.ErrorTlsPeer) != 0)
+            return $"the TLS server refused the connection with the alert {name} ({alert})";
+        // Our engine's refusals of a certificate: the usual causes named, since they are the caller's to fix.
+        var hint = alert is 42 or 43 or 44 or 45 or 46 or 48
+            ? " - the server's certificate is not trusted (HttpAsmClientOptions.Tls), does not name the request's host, or is outside its validity dates"
+            : "";
+        return $"HttpAsm's TLS client refused the server with the alert {name} ({alert}){hint}";
+    }
 }

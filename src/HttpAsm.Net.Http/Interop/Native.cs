@@ -219,13 +219,16 @@ internal struct HttpAsmUpstreamMember
     public ushort Port;
     /// <summary>Zero.</summary>
     public ushort Reserved0;
-    /// <summary>HTTPASM_UPSTREAM_MEMBER_PLAIN (0): HTTP/1.1 in the clear.</summary>
+    /// <summary>
+    /// HTTPASM_UPSTREAM_MEMBER_PLAIN (0): HTTP/1.1 in the clear; <see cref="Native.UpstreamMemberTls"/> (1): HTTP/1.1
+    /// over TLS, the handshake run in the worker's loop under <see cref="HttpAsmUpstreamOptions.Tls"/>.
+    /// </summary>
     public uint Flags;
     /// <summary>Zero.</summary>
     public uint Reserved1;
 }
 
-/// <summary>An upstream's settings (httpasm_upstream_options, 56 octets); a zero field takes its default.</summary>
+/// <summary>An upstream's settings (httpasm_upstream_options, 72 octets); a zero field takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct HttpAsmUpstreamOptions
 {
@@ -249,6 +252,180 @@ internal unsafe struct HttpAsmUpstreamOptions
     public uint MaxConnections;
     /// <summary>The largest answer read whole, its body's octets; default 64 MiB.</summary>
     public ulong MaxResponse;
+    /// <summary>
+    /// The TLS members' client configuration (httpasm_tls13_client_config), required when any member has
+    /// <see cref="Native.UpstreamMemberTls"/> and null otherwise (create refuses either mismatch). Kept by pointer: the
+    /// memory must outlive the upstream and every worker that uses it (the handler's <c>TlsClientConfig</c> does).
+    /// A configuration without a trust store accepts any certificate.
+    /// </summary>
+    public nint Tls;
+    /// <summary>
+    /// Every TLS connection's options (httpasm_tls13_client_options): the server name sent and judged; null for none.
+    /// No session and no early data (create refuses both): each connection shakes hands in full. Kept by pointer, as
+    /// <see cref="Tls"/>.
+    /// </summary>
+    public nint TlsOptions;
+    /// <summary>Zero.</summary>
+    public ulong Reserved;
+}
+
+/// <summary>
+/// (C1) A TLS client's settings (httpasm.h's httpasm_tls13_client_config, 552 octets), shared by every https
+/// connection a handler opens and read-only while they run: the handler fills the "in" fields it uses - the library's
+/// random source and clock, the protocol offered ("http/1.1"), the trust store - and httpasm_tls13_client_config_init
+/// the rest. Every field is mirrored, the ones the handler leaves zero included, so the size check covers the layout;
+/// the handler never moves it once initialized (the connections keep pointers into it).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct HttpAsmTlsClientConfig
+{
+    /// <summary>In: our key for client authentication; null (the handler offers none: a CertificateRequest is
+    /// declined).</summary>
+    public nint Key;
+    /// <summary>In: the random source, int (*)(void *context, uint8_t *out, size_t length): httpasm_tls_random.</summary>
+    public nint Random;
+    /// <summary>In: its first argument; null.</summary>
+    public nint RandomContext;
+    /// <summary>In: NamedGroups in our order; none (the library's order).</summary>
+    public fixed ushort Groups[16];
+    /// <summary>In: 0, the library's order.</summary>
+    public uint GroupCount;
+    /// <summary>In: cipher suites in our order; none (the library's).</summary>
+    public fixed ushort Suites[4];
+    /// <summary>In: 0, the library's order.</summary>
+    public uint SuiteCount;
+    /// <summary>In: HTTPASM_TLS_CLIENT_*; 0.</summary>
+    public uint Flags;
+    /// <summary>In: the largest handshake message gathered; 0, the default.</summary>
+    public uint MaxMessage;
+    /// <summary>Out: our Certificate message; null without a key.</summary>
+    public nint Certificate;
+    /// <summary>Out: its octets.</summary>
+    public nuint CertificateLength;
+    /// <summary>Out: the schemes our key makes; 0 without one.</summary>
+    public ulong Schemes;
+    /// <summary>Out: the output span a connection needs at least.</summary>
+    public nuint OutputMin;
+    /// <summary>Out: a connection's memory, which the workers engine allocates per connection (and the blocking
+    /// client per client) beside the TLS input.</summary>
+    public nuint Memory;
+    /// <summary>In: key shares in the first ClientHello; 0, the library's choice.</summary>
+    public uint ShareCount;
+    /// <summary>Zero.</summary>
+    public uint Reserved0;
+    /// <summary>Zero.</summary>
+    public ulong Reserved;
+    /// <summary>In: a delegated credential; null.</summary>
+    public nint Dc;
+    /// <summary>In: its octets; 0.</summary>
+    public nuint DcLength;
+    /// <summary>In: the clock, uint64_t (*)(void *context): httpasm_tls_time - required with a trust store
+    /// (certificates' validity is judged by it).</summary>
+    public nint Time;
+    /// <summary>In: its argument; null.</summary>
+    public nint TimeContext;
+    /// <summary>In: ticket_request's new_session_count; 0.</summary>
+    public byte TicketsNew;
+    /// <summary>In: its resumption_count; 0.</summary>
+    public byte TicketsResumed;
+    /// <summary>Zero.</summary>
+    public fixed byte Reserved1[6];
+    /// <summary>Zero.</summary>
+    public fixed ulong Reserved2[6];
+    /// <summary>In: the key log; null, always (a key log in production gives every session's keys away).</summary>
+    public nint KeyLog;
+    /// <summary>In: its first argument; null.</summary>
+    public nint KeyLogContext;
+    /// <summary>In: the protocols offered over ALPN, a ProtocolNameList's contents, kept by pointer.</summary>
+    public byte* Alpn;
+    /// <summary>In: their octets.</summary>
+    public uint AlpnLength;
+    /// <summary>In: certificate compression offered; 0.</summary>
+    public uint Compression;
+    /// <summary>In: the delegated credential's key; null.</summary>
+    public nint DcKey;
+    /// <summary>Out: its expiry; 0.</summary>
+    public ulong DcExpiry;
+    /// <summary>Out: its schemes; 0.</summary>
+    public ulong DcSchemes;
+    /// <summary>Zero.</summary>
+    public fixed ulong Reserved5[4];
+    /// <summary>Out: our compressed Certificate messages; null.</summary>
+    public nint Compressed;
+    /// <summary>Out: their octets.</summary>
+    public fixed uint CompressedLengths[24];
+    /// <summary>Out: the stapled variants; 0.</summary>
+    public ulong Stapled;
+    /// <summary>In: the anchors a server's chain must reach (httpasm_trust_store); the engine then validates every
+    /// server's chain and holds its leaf to the connection's reference identity. Must outlive every connection.</summary>
+    public nint Trust;
+    /// <summary>In: the most certificates a server's chain may hold; 0, the default.</summary>
+    public uint ChainMax;
+    /// <summary>In: path validation's flags; 0.</summary>
+    public uint VerifyFlags;
+    /// <summary>In: policies required; null.</summary>
+    public nint Policies;
+    /// <summary>In: their octets; 0.</summary>
+    public nuint PoliciesLength;
+    /// <summary>In: a CRL store; null.</summary>
+    public nint Crls;
+    /// <summary>In: revocation checking; 0.</summary>
+    public uint Revocation;
+    /// <summary>Zero.</summary>
+    public uint Reserved6;
+    /// <summary>In: our OCSP staples; null.</summary>
+    public nint Ocsp;
+    /// <summary>In: their octets; null.</summary>
+    public nint OcspLengths;
+    /// <summary>In: an online verifier; null.</summary>
+    public nint Verify;
+    /// <summary>In: its first argument; null.</summary>
+    public nint VerifyContext;
+    /// <summary>In: its work room; 0.</summary>
+    public nuint VerifyRoom;
+    /// <summary>In: Certificate Transparency logs; null.</summary>
+    public nint CtLogs;
+    /// <summary>In: their count; 0.</summary>
+    public nuint CtLogCount;
+    /// <summary>In: the CT policy; null.</summary>
+    public nint CtPolicy;
+    /// <summary>In: our SCTs; null.</summary>
+    public nint Scts;
+    /// <summary>In: their octets; 0.</summary>
+    public nuint SctsLength;
+}
+
+/// <summary>
+/// (C1) What one TLS connection offers beyond the configuration (httpasm.h's httpasm_tls13_client_options, 80
+/// octets): the server name sent (SNI) and the identity the server's certificate must name. The workers engine keeps
+/// one per https origin for the upstream's life (the upstream holds it by pointer); the blocking client reads it once,
+/// at its connect.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct HttpAsmTlsClientOptions
+{
+    /// <summary>A session to resume; null - the handler resumes none (each connection shakes hands in full).</summary>
+    public nint Session;
+    /// <summary>Its octets; 0.</summary>
+    public nuint SessionLength;
+    /// <summary>The server's DNS name as sent in server_name (ASCII, its IDN as A-labels, no trailing dot), not
+    /// NUL-terminated; null when the host is an address (RFC 6066 3 has no server_name for one).</summary>
+    public byte* ServerName;
+    /// <summary>Its octets.</summary>
+    public nuint ServerNameLength;
+    /// <summary>HTTPASM_TLS_RESUME_EARLY_DATA, HTTPASM_TLS_GREASE_ECH; 0.</summary>
+    public uint Flags;
+    /// <summary>Zero.</summary>
+    public uint Reserved0;
+    /// <summary>An ECHConfigList; null.</summary>
+    public nint EchConfigs;
+    /// <summary>Its octets; 0.</summary>
+    public nuint EchConfigsLength;
+    /// <summary>The reference identity the server's certificate must name when it is not the server name: an
+    /// address host's text, or a name with its trailing dot; null otherwise.</summary>
+    public byte* Identity;
+    /// <summary>Its octets.</summary>
+    public nuint IdentityLength;
     /// <summary>Zero.</summary>
     public ulong Reserved;
 }
@@ -276,8 +453,21 @@ internal static unsafe partial class Native
 
     /// <summary>httpasm_struct_size's ids of the structures mirrored above (httpasm.h's list).</summary>
     internal const uint StructField = 1, StructRequest = 2, StructH1Limits = 3, StructResponseHead = 5,
-                        StructServerOptions = 7, StructClientResponse = 9, StructUpstreamMember = 99,
+                        StructServerOptions = 7, StructClientResponse = 9, StructTlsClientConfig = 34,
+                        StructTlsClientOptions = 38, StructTrustStore = 59, StructUpstreamMember = 99,
                         StructUpstreamOptions = 100;
+
+    /// <summary>(C1) HTTPASM_UPSTREAM_MEMBER_TLS: a member spoken to over TLS (the upstream's
+    /// <see cref="HttpAsmUpstreamOptions.Tls"/> configuration).</summary>
+    internal const uint UpstreamMemberTls = 1;
+
+    /// <summary>(C1) HTTPASM_ERROR_TLS_ALERT: a TLS failure as an error code, -(this + the alert's description
+    /// [+ <see cref="ErrorTlsPeer"/>]).</summary>
+    internal const int ErrorTlsAlert = 0x1000;
+
+    /// <summary>(C1) HTTPASM_ERROR_TLS_PEER: added when the server sent the alert (it refused something of ours)
+    /// rather than our engine (which refused the server's certificate or records).</summary>
+    internal const int ErrorTlsPeer = 0x0100;
 
     /// <summary>HTTPASM_SERVER_URING: every worker on its own io_uring (epoll when the kernel refuses).</summary>
     internal const ushort ServerUring = 0x0001;
@@ -434,6 +624,72 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_cancel")]
     internal static partial int UpstreamCancel(nint server, nint context);
 
+    /// <summary>
+    /// (C1) Connects a blocking HTTP/1.1 client over TLS: the connect, then the whole handshake under the timeout,
+    /// the server's chain validated by the configuration's trust store against the options' reference identity.
+    /// </summary>
+    /// <param name="address">The address, network byte order.</param>
+    /// <param name="port">The port, host byte order.</param>
+    /// <param name="timeoutMilliseconds">Bounds the connect, the handshake and every later read and write; 0: none.</param>
+    /// <param name="config">The configuration, initialized; kept by pointer for the client's life.</param>
+    /// <param name="options">The connection's options (read during the call).</param>
+    /// <param name="error">-errno, -EPROTO (the server chose another protocol than http/1.1) or the TLS failure
+    /// -(HTTPASM_ERROR_TLS_ALERT + alert [+ HTTPASM_ERROR_TLS_PEER]) on failure.</param>
+    /// <returns>The client, or 0.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_connect_tls")]
+    internal static partial nint ClientConnectTls(uint address, ushort port, uint timeoutMilliseconds,
+                                                  HttpAsmTlsClientConfig* config, HttpAsmTlsClientOptions* options, int* error);
+
+    /// <summary>(C1) Checks a TLS client configuration and fills its "out" fields (no key, so no chain).</summary>
+    /// <param name="config">The configuration, its "in" fields set.</param>
+    /// <param name="chain">Our certificates; null (none).</param>
+    /// <param name="lengths">Their octets; null.</param>
+    /// <param name="count">0.</param>
+    /// <param name="buffer">Our Certificate message's room; unused without a key.</param>
+    /// <param name="capacity">Its octets.</param>
+    /// <returns>0; -1 for a field the engine refuses; -2, -3 only with a key (never here).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls13_client_config_init")]
+    internal static partial int TlsClientConfigInit(HttpAsmTlsClientConfig* config, byte** chain, nuint* lengths, nuint count,
+                                                    byte* buffer, nuint capacity);
+
+    /// <summary>(C1) The system's trust anchors (the distributions' bundles; SSL_CERT_FILE and SSL_CERT_DIR choose
+    /// instead when set), read from disk on every call - the handler calls it once per engine.</summary>
+    /// <param name="error">0, or -1 (a bundle's PEM is malformed), -3 (nothing read), -5 (memory).</param>
+    /// <returns>The store (httpasm_trust_store, malloc'd: <see cref="TrustStoreFree"/>), or 0.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_trust_store_load_system")]
+    internal static partial nint TrustStoreLoadSystem(int* error);
+
+    /// <summary>(C1) Frees a store the library allocated; 0 does nothing. Never a store over the caller's room.</summary>
+    /// <param name="store">The store.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_trust_store_free")]
+    internal static partial void TrustStoreFree(nint store);
+
+    /// <summary>(C1) The room a store of <paramref name="anchors"/> certificates of <paramref name="derOctets"/> in all
+    /// needs.</summary>
+    /// <param name="anchors">The certificates.</param>
+    /// <param name="derOctets">Their DER's octets in all.</param>
+    /// <returns>The capacity; nuint.MaxValue when it passes 64 bits.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_trust_store_room")]
+    [SuppressGCTransition]
+    internal static partial nuint TrustStoreRoom(nuint anchors, nuint derOctets);
+
+    /// <summary>(C1) An empty store over the caller's room, which must outlive it.</summary>
+    /// <param name="store">The store's own structure (httpasm_struct_size(59) octets).</param>
+    /// <param name="room">The room.</param>
+    /// <param name="capacity">Its octets.</param>
+    /// <returns>0; -1 when the room does not hold the index.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_trust_store_init")]
+    internal static partial int TrustStoreInit(nint store, byte* room, nuint capacity);
+
+    /// <summary>(C1) Adds one certificate's DER as an anchor, copied into the room.</summary>
+    /// <param name="store">The store.</param>
+    /// <param name="der">The certificate.</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>1 (added); 0 (held already); -1 (no anchor: it does not read, or its key is of no kind the library
+    /// verifies with); -2 (the room is full).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_trust_store_add")]
+    internal static partial int TrustStoreAdd(nint store, byte* der, nuint length);
+
     /// <summary>Whether this process may call the library at all: Linux on x64, the only build there is.</summary>
     internal static bool IsSupported => OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.X64;
 
@@ -454,6 +710,8 @@ internal static unsafe partial class Native
         Check(StructServerOptions, sizeof(HttpAsmServerOptions), nameof(HttpAsmServerOptions));
         Check(StructUpstreamMember, sizeof(HttpAsmUpstreamMember), nameof(HttpAsmUpstreamMember));
         Check(StructUpstreamOptions, sizeof(HttpAsmUpstreamOptions), nameof(HttpAsmUpstreamOptions));
+        Check(StructTlsClientConfig, sizeof(HttpAsmTlsClientConfig), nameof(HttpAsmTlsClientConfig));
+        Check(StructTlsClientOptions, sizeof(HttpAsmTlsClientOptions), nameof(HttpAsmTlsClientOptions));
 
         // One structure's mirror against the library's own size for it.
         static void Check(uint id, int managed, string name)

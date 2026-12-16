@@ -67,11 +67,22 @@ internal sealed class WorkersEngine : IClientEngine
     /// field's 0 would mean the upstream's own 3 seconds.</summary>
     private readonly uint _connectTimeoutMs;
 
+    /// <summary>(C1) The handler's TLS options, for the setup made at the first https origin.</summary>
+    private readonly HttpAsmTlsOptions _tlsOptions;
+
+    /// <summary>(C1) The https origins' shared TLS setup, made at the first one's upstream (<see cref="TlsSetup"/>) and
+    /// freed last by <see cref="Dispose"/>, once the server and every upstream - which hold pointers into it - are gone.</summary>
+    private TlsClient? _tls;
+
+    /// <summary>(C1) Guards <see cref="_tls"/>'s creation: two first https requests at once make one setup.</summary>
+    private readonly Lock _tlsGate = new();
+
     /// <summary>The engine: its server created and started.</summary>
     /// <param name="options">The handler's copy of the options.</param>
     /// <exception cref="HttpRequestException">The server could not be created or started (its -errno named).</exception>
     internal WorkersEngine(HttpAsmClientOptions options)
     {
+        _tlsOptions = options.Tls;
         // The worker count is settled here rather than left to the server's default (the CPUs the process may run
         // on): the per-worker share of the connection limit needs it, and the server has no call that reports it.
         // .NET's count is the affinity mask too, and a container's CPU limit besides.
@@ -253,10 +264,14 @@ internal sealed class WorkersEngine : IClientEngine
     }
 
     /// <summary>An upstream for one origin: its one member, the handler's connection limit and dial timeout, the
-    /// library's defaults for the rest (a 30 s response timeout among them: C1 settles the timeouts).</summary>
+    /// library's defaults for the rest (a 30 s response timeout among them: C1 settles the timeouts). (C1) An https
+    /// origin's member is a TLS one: its connections shake hands in the worker's loop, inside the dial timeout, under
+    /// the engine's TLS setup and the host's options.</summary>
     /// <param name="origin">The origin.</param>
     /// <returns>The upstream.</returns>
-    /// <exception cref="HttpRequestException">httpasm_upstream_create refused.</exception>
+    /// <exception cref="HttpRequestException">httpasm_upstream_create refused, or (https) the system's trust anchors did
+    /// not load.</exception>
+    /// <exception cref="InvalidOperationException">(https) A trusted root is no anchor the library can use.</exception>
     private unsafe nint CreateUpstream(Origin origin)
     {
         var member = new HttpAsmUpstreamMember { Address = origin.Address, Port = origin.Port };
@@ -267,9 +282,36 @@ internal sealed class WorkersEngine : IClientEngine
             MaxConnections = _connectionsPerWorker,
             ConnectTimeoutMs = _connectTimeoutMs,
         };
+        if (origin.Tls)
+        {
+            // The configuration and the host's options are kept by pointer in the upstream: both live in the setup,
+            // which Dispose frees only after the upstreams.
+            var tls = TlsSetup();
+            member.Flags = Native.UpstreamMemberTls;
+            options.Tls = (nint)tls.Config;
+            options.TlsOptions = (nint)tls.OptionsFor(origin);
+        }
         int error;
         var upstream = Native.UpstreamCreate(&options, &error);
         return upstream != 0 ? upstream : throw new HttpRequestException($"HttpAsm's client engine: no upstream for {origin.Authority}: {Errors.Describe(error)}.");
+    }
+
+    /// <summary>(C1) The engine's TLS setup, made at its first https origin (the system's trust store is read from disk
+    /// then, once). Called inside a post's guard, so Dispose cannot free it meanwhile.</summary>
+    /// <returns>The setup.</returns>
+    /// <exception cref="HttpRequestException">The system's trust anchors did not load.</exception>
+    /// <exception cref="InvalidOperationException">A trusted root is no anchor the library can use.</exception>
+    private TlsClient TlsSetup()
+    {
+        if (Volatile.Read(ref _tls) is { } ready)
+            return ready;
+        lock (_tlsGate)
+        {
+            // A failed creation leaves the field empty: the next https request tries again (a bundle installed since).
+            if (_tls is null)
+                Volatile.Write(ref _tls, TlsClient.Create(_tlsOptions));
+            return _tls;
+        }
     }
 
     /// <summary>
@@ -339,6 +381,12 @@ internal sealed class WorkersEngine : IClientEngine
         foreach (var upstream in _upstreams.Values)
             Native.UpstreamDestroy(upstream);
         _upstreams.Clear();
+        // (C1) Last: the TLS configuration and the hosts' options, which the upstreams and their connections pointed at.
+        lock (_tlsGate)
+        {
+            _tls?.Dispose();
+            _tls = null;
+        }
     }
 
     /// <summary>A request on its way: the message it answers, the task the caller awaits, and how to end it early.</summary>

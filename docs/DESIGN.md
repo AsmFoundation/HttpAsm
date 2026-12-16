@@ -10421,3 +10421,48 @@ reset and a repeat on another connection, and a head grown past its first block;
 can be (waiting first, middle or last; dialing; sending a lent body into a full socket; awaiting its answer), what it
 must leave alone, its refusals, and the handler's cancel and timeout ending a stuck GET and a stuck upload at once;
 the faults program's cancel to a server of two workers (both records allocated before either is pushed).
+
+**C1's https: TLS in the workers' loops** (2026-12-16, built in the owner's four hours of "work continuously on
+remaining M5"; the names stay open, as all of the handler's). The upstream client speaks HTTP/1.1 over TLS 1.3 or 1.2
+with the library's own engine, inside the worker's loop like the rest of the exchange:
+
+- **The C API.** A member marked `HTTPASM_UPSTREAM_MEMBER_TLS`; `httpasm_upstream_options.tls`, the client
+  configuration (required with a TLS member, refused without one), and `.tls_options`, every connection's options (the
+  server name, the identity the certificate must name) - no session and no early data, which create refuses: each
+  connection shakes hands in full, a pool's connections not being one client's to resume. The options grew from 56
+  octets to 72.
+- **In the worker.** After the dial, the connection's TLS block (one `posix_memalign`: the engine's connection, the
+  configuration's memory, a 19 KiB input); the handshake in two states, `US_HS_SEND` (a flight waits for OUT) and
+  `US_HANDSHAKE` (the server's records wait for IN), inside the dial's window - a timeout or the server's close there
+  rests the member as a failed dial does, while a TLS alert, ours or the server's, fails the request with its code (the
+  next member would answer alike), and a protocol other than http/1.1 fails it with -EPROTO. The request is sealed into
+  records as the socket takes them, a lent body read from the caller's memory as in the clear; the answer's plaintext
+  is read as a recv would bring it. A body delimited by the close ends only at the server's close_notify: a FIN without
+  it fails the request (an incomplete close, RFC 9112 9.8). An idle connection takes session tickets and key updates
+  and stays; anything else - plaintext no request asked for, close_notify, a FIN, an alert - ends it, as stray octets
+  end one in the clear. Its close sends close_notify as far as the socket takes it, then wipes the engine.
+- **The handler.** https URIs through both engines (the blocking one with `httpasm_client_connect_tls`).
+  `HttpAsmClientOptions.Tls` (`HttpAsmTlsOptions`) holds the trust: `TrustedRoots` null, the default, takes the
+  system's anchors (`httpasm_trust_store_load_system`: the distribution's bundle, or what `SSL_CERT_FILE` and
+  `SSL_CERT_DIR` name), read once per handler; a collection replaces them, as .NET's `CustomRootTrust` does, never
+  adds to them. Every server's chain is validated by the engine and held to the host - its DNS name, sent as the
+  server name, or an address literal, sent as none and named by the certificate itself. There is no option that
+  accepts any certificate: the validation callback is a caller's callback, which the design keeps .NET's and brings
+  with C6. One TLS setup per engine (the library's own random source and clock: nothing managed runs on a worker
+  during a handshake), freed only after the last connection that reads it - the workers engine after its server and
+  upstreams, the blocking engine after its last exchange, whose Dispose now waits for exchanges in flight before
+  freeing its pools (before, it disposed their semaphores under them).
+- **Proof.** `HttpClientTlsTests`, both engines against an origin whose TLS is .NET's `SslStream` over OpenSSL: TLS
+  1.3 and 1.2, the server name and Host, one connection for several requests, 1 MiB up and 3 MiB down by SHA-256,
+  unknown_ca for a root that is not trusted, bad_certificate for a trusted root's namesake of another key and for a
+  certificate naming another host, the system's anchors by default, an address host, close_notify while idle, a body
+  delimited by the close with and without close_notify, a stalled handshake cancelled at once, a handshake outlasting
+  the connect timeout, empty roots refused, roots copied when the handler is built. `UpstreamTlsTests`: create's
+  refusals, a connection whose engine refuses to start, a server choosing a protocol other than http/1.1. The faults
+  program's step posts two GETs through a TLS member to its HTTPS server, every allocation and system call failed in
+  turn.
+- **Open.** Not measured yet: https against `SocketsHttpHandler`'s, which comes before any claim. Each TLS
+  connection holds the configuration's memory (with a trust store, the chain validation's room - 101,888 octets at the
+  default chain length - beside the handshake's spans) and its input. A failed dial of a handler's single member
+  (a handshake that times out included) rests it, and the request then fails after the upstream's try duration (5 s)
+  with -ECONNREFUSED: C1's timeouts settle that with the other options (`IdleTimeout`, `ConnectionLifetime`).

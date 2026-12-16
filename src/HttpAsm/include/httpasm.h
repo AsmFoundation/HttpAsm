@@ -8944,7 +8944,13 @@ typedef enum httpasm_upstream_policy {
 
 /* What a member speaks. */
 typedef enum httpasm_upstream_member_flags {
-    HTTPASM_UPSTREAM_MEMBER_PLAIN = 0   /* HTTP/1.1 in the clear: the only kind so far */
+    HTTPASM_UPSTREAM_MEMBER_PLAIN = 0,  /* HTTP/1.1 in the clear */
+    HTTPASM_UPSTREAM_MEMBER_TLS = 1     /* (M5's client, C1) HTTP/1.1 over TLS 1.3 or 1.2, under the
+                                           upstream options' tls and tls_options: the handshake runs
+                                           in the worker's loop after the dial, inside the connect
+                                           timeout (a handshake that takes longer, or a connection
+                                           the server drops during it, rests the member as a failed
+                                           dial does; a TLS alert fails the request with its code) */
 } httpasm_upstream_member_flags;
 
 /* One server an upstream's requests may go to (16 octets). */
@@ -8956,7 +8962,7 @@ typedef struct httpasm_upstream_member {
     uint32_t reserved1;                 /* zero */
 } httpasm_upstream_member;
 
-/* An upstream's settings (56 octets). A zero field takes its default. */
+/* An upstream's settings (72 octets). A zero field takes its default. */
 typedef struct httpasm_upstream_options {
     const httpasm_upstream_member *members;  /* copied by create */
     uint32_t member_count;              /* 1 to 64 */
@@ -8987,6 +8993,21 @@ typedef struct httpasm_upstream_options {
                                            16 MiB while it is in use - an answer in the last
                                            second needed a quarter of it - and gives it back for
                                            16 KiB otherwise; default 64 MiB */
+    const httpasm_tls13_client_config *tls;  /* (M5's client, C1) the TLS configuration of the members
+                                           marked HTTPASM_UPSTREAM_MEMBER_TLS (required with one,
+                                           NULL without: create's -EINVAL), its memory set by
+                                           httpasm_tls13_client_config_init; kept by pointer, so it
+                                           must outlive the upstream and every worker that uses it.
+                                           Its trust store, when set, judges each server's chain
+                                           against tls_options' server name. Footgun: a
+                                           configuration with no trust store accepts any
+                                           certificate - judging it is then the caller's */
+    const httpasm_tls13_client_options *tls_options; /* (C1) every TLS connection's options: the
+                                           server name sent (SNI) and the certificate must carry;
+                                           kept by pointer, read at each dial; NULL: none (then a
+                                           configuration with a trust store refuses to start:
+                                           there is no name to judge the certificate by). No
+                                           session is resumed: its session fields must be zero */
     uint64_t reserved;                  /* zero */
 } httpasm_upstream_options;
 

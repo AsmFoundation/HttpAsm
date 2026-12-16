@@ -7,9 +7,10 @@ namespace HttpAsm.Net.Http;
 /// </summary>
 /// <remarks>
 /// Phase C0 (docs/DESIGN.md, section 7, "M5's client") honours <see cref="MaxConnectionsPerOrigin"/>,
-/// <see cref="ConnectTimeout"/>, <see cref="Workers"/> and <see cref="Engine"/>; the other options of the design's list
-/// (idle and lifetime limits, TLS, redirects, decompression, cookies, credentials, pipelining) come with the phases
-/// that build them, each refused with the fix named until then rather than silently ignored.
+/// <see cref="ConnectTimeout"/>, <see cref="Workers"/> and <see cref="Engine"/>, and C1 adds <see cref="Tls"/>; the
+/// other options of the design's list (idle and lifetime limits, redirects, decompression, cookies, credentials,
+/// pipelining) come with the phases that build them, each refused with the fix named until then rather than silently
+/// ignored.
 /// </remarks>
 public sealed class HttpAsmClientOptions
 {
@@ -85,14 +86,32 @@ public sealed class HttpAsmClientOptions
 
     private HttpAsmClientEngine _engine = HttpAsmClientEngine.Workers;
 
-    /// <summary>A copy, so a handler holds values its caller can no longer change.</summary>
+    /// <summary>
+    /// (C1) How https connections judge the servers they reach: by default, every server's certificate chain must
+    /// reach one of the system's trust anchors and name the request's host. The handshake, TLS 1.3 or 1.2, runs in the
+    /// engine (<see cref="Engine"/>) like the rest of the exchange, under <see cref="ConnectTimeout"/>.
+    /// </summary>
+    /// <exception cref="ArgumentNullException">Set to null.</exception>
+    public HttpAsmTlsOptions Tls
+    {
+        get => _tls;
+        set => _tls = value ?? throw new ArgumentNullException(nameof(value));
+    }
+
+    private HttpAsmTlsOptions _tls = new();
+
+    /// <summary>A copy, so a handler holds values its caller can no longer change (the TLS roots' octets read now).</summary>
     /// <returns>A new options object with the same values.</returns>
+    /// <exception cref="ArgumentException"><see cref="Tls"/>'s <see cref="HttpAsmTlsOptions.TrustedRoots"/> is an empty
+    /// collection.</exception>
+    /// <exception cref="ObjectDisposedException">A certificate among the trusted roots was disposed.</exception>
     internal HttpAsmClientOptions Clone() => new()
     {
         _maxConnectionsPerOrigin = _maxConnectionsPerOrigin,
         _connectTimeout = _connectTimeout,
         _workers = _workers,
         _engine = _engine,
+        _tls = _tls.Snapshot(),
     };
 }
 

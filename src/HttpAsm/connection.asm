@@ -82,11 +82,16 @@ ha_interest_mask:
     jmp     .out
 .upstream:
     ; A connection this worker opened to an upstream (upstream.asm): its state alone decides.
-    ; OUT while it dials or sends (US_CONNECTING, US_SENDING); IN and RDHUP while an answer comes
-    ; or it idles (an idle one that wakes is done: the upstream closed it, or sent stray octets).
+    ; OUT while it dials or sends (US_CONNECTING, US_SENDING, and - M5's client, C1 - a TLS
+    ; handshake's flight that met a full socket, US_HS_SEND); IN and RDHUP while an answer comes,
+    ; the handshake waits for the server's records (US_HANDSHAKE), or it idles (an idle one that
+    ; wakes is done: the upstream closed it, or sent stray octets - over TLS, records that are
+    ; not application data are taken and it stays).
     mov     esi, EPOLLOUT
     cmp     dword [rdi + conn.state], US_SENDING
     jbe     .out
+    cmp     dword [rdi + conn.state], US_HS_SEND
+    je      .out
     mov     esi, EPOLLIN | EPOLLRDHUP
 .out:
     ret

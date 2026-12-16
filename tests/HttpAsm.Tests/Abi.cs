@@ -4248,14 +4248,15 @@ internal struct UpstreamMember
     /// <summary>Zero.</summary>
     public ushort Reserved0;
 
-    /// <summary>httpasm_upstream_member_flags: <see cref="UpstreamAbi.MemberPlain"/> (0), the only kind.</summary>
+    /// <summary>httpasm_upstream_member_flags: <see cref="UpstreamAbi.MemberPlain"/> (0), or (M5's client, C1)
+    /// <see cref="UpstreamAbi.MemberTls"/> (1): HTTP/1.1 over TLS under the options' configuration.</summary>
     public uint Flags;
 
     /// <summary>Zero.</summary>
     public uint Reserved1;
 }
 
-/// <summary>httpasm_upstream_options (httpasm.h, phase G): an upstream's settings, 56 octets; a zero
+/// <summary>httpasm_upstream_options (httpasm.h, phase G): an upstream's settings, 72 octets; a zero
 /// setting takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct UpstreamOptions
@@ -4290,6 +4291,15 @@ internal unsafe struct UpstreamOptions
     /// <summary>The largest answer read whole (default 64 MiB).</summary>
     public ulong MaxResponse;
 
+    /// <summary>(M5's client, C1) The TLS members' configuration (httpasm_tls13_client_config, initialized):
+    /// required with a <see cref="UpstreamAbi.MemberTls"/> member, null without one (create refuses either
+    /// mismatch); kept by pointer for the upstream's life.</summary>
+    public TlsClientConfig* Tls;
+
+    /// <summary>(C1) Every TLS connection's options (the server name, the identity), or null; no session, no
+    /// early data (create refuses both); kept by pointer.</summary>
+    public TlsClientOptions* TlsOptions;
+
     /// <summary>Zero.</summary>
     public ulong Reserved;
 }
@@ -4305,6 +4315,10 @@ internal static class UpstreamAbi
 
     /// <summary>HTTPASM_UPSTREAM_MEMBER_PLAIN: HTTP/1.1 in the clear.</summary>
     public const uint MemberPlain = 0;
+
+    /// <summary>(M5's client, C1) HTTPASM_UPSTREAM_MEMBER_TLS: HTTP/1.1 over TLS, the handshake in the worker's
+    /// loop after the dial, inside the connect timeout.</summary>
+    public const uint MemberTls = 1;
 
     /// <summary>httpasm_struct_size's index of httpasm_upstream_member.</summary>
     public const uint MemberStruct = 99;

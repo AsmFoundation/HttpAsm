@@ -15,10 +15,11 @@ namespace HttpAsm.Net.Http;
 /// <remarks>
 /// <para>
 /// Phase C0 (docs/DESIGN.md, section 7, "M5's client"): plain HTTP/1.1 to an IPv4 address or a name that resolves to
-/// one, whole bodies both ways, connections pooled per origin. Everything else - https, IPv6, HTTP/2 and HTTP/3,
-/// streaming, redirects, cookies, decompression, credentials, proxies - comes with the later phases and is refused
-/// until then with an exception naming the phase, never served some other way (the owner's rule for the server,
-/// kept for the client).
+/// one, whole bodies both ways, connections pooled per origin; C1 adds https - HTTP/1.1 over TLS 1.3 or 1.2, the
+/// handshake and every record HttpAsm's, each server's chain validated against the system's trust anchors or
+/// <see cref="HttpAsmClientOptions.Tls"/>'s roots. Everything else - IPv6, HTTP/2 and HTTP/3, streaming, redirects,
+/// cookies, decompression, credentials, proxies - comes with the later phases and is refused until then with an
+/// exception naming the phase, never served some other way (the owner's rule for the server, kept for the client).
 /// </para>
 /// <para>
 /// Two engines carry the requests (<see cref="HttpAsmClientOptions.Engine"/>): HttpAsm's own event loops by default,
@@ -55,6 +56,9 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     /// <summary>A handler with these options, copied: later changes to <paramref name="options"/> change nothing here.</summary>
     /// <param name="options">The options.</param>
     /// <exception cref="ArgumentNullException"><paramref name="options"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="options"/>' trusted roots (<see cref="HttpAsmClientOptions.Tls"/>)
+    /// are an empty collection: nothing could be trusted.</exception>
+    /// <exception cref="ObjectDisposedException">A certificate among the trusted roots was disposed.</exception>
     public HttpAsmHandler(HttpAsmClientOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -103,23 +107,27 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         return SendCoreAsync(Engine(), request, cancellationToken).GetAwaiter().GetResult();
     }
 
-    /// <summary>Validates a request against what phase C0 serves, resolves its origin and hands it to the engine.</summary>
+    /// <summary>Validates a request against what the handler serves so far, resolves its origin and hands it to the
+    /// engine.</summary>
     /// <param name="engine">The engine.</param>
     /// <param name="request">The request.</param>
     /// <param name="cancellationToken">Cancels it.</param>
     /// <returns>The response.</returns>
-    /// <exception cref="InvalidOperationException">The request has no URI, or a relative one.</exception>
-    /// <exception cref="NotSupportedException">A scheme other than http, a version above 1.1 that the policy does
-    /// not let go lower, or a host with no IPv4 address: each names the phase that brings it.</exception>
-    /// <exception cref="HttpRequestException">The name did not resolve, or the engine's exchange failed.</exception>
+    /// <exception cref="InvalidOperationException">The request has no URI, or a relative one; or (an https request)
+    /// a trusted root of the options is no anchor the library can use.</exception>
+    /// <exception cref="NotSupportedException">A scheme other than http and https, a version above 1.1 that the
+    /// policy does not let go lower, or a host with no IPv4 address: each names the phase that brings it.</exception>
+    /// <exception cref="HttpRequestException">The name did not resolve, the system's trust anchors did not load (an
+    /// https request), or the engine's exchange failed - a TLS failure with its alert named.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     private static async Task<HttpResponseMessage> SendCoreAsync(IClientEngine engine, HttpRequestMessage request, CancellationToken cancellationToken)
     {
         var uri = request.RequestUri ?? throw new InvalidOperationException("The request has no URI: set RequestUri, or the HttpClient's BaseAddress.");
         if (!uri.IsAbsoluteUri)
             throw new InvalidOperationException($"The request's URI '{uri}' is not absolute: set an absolute RequestUri, or the HttpClient's BaseAddress.");
-        if (uri.Scheme != Uri.UriSchemeHttp)
-            throw new NotSupportedException($"HttpAsmHandler serves http:// in phase C0; '{uri.Scheme}' comes with C1 (https) - use SocketsHttpHandler for it until then.");
+        // (C1) https: HTTP/1.1 over TLS 1.3 or 1.2, by HttpAsm's engine in either of the handler's engines.
+        if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
+            throw new NotSupportedException($"HttpAsmHandler serves http:// and https://; '{uri.Scheme}' is not a scheme it speaks.");
         // HTTP/1.1 is all C0 speaks: a request for a later version only when its policy allows going lower.
         if (request.Version.Major > 1 && request.VersionPolicy != HttpVersionPolicy.RequestVersionOrLower)
             throw new NotSupportedException($"HttpAsmHandler speaks HTTP/1.1 in phase C0; HTTP/{request.Version} with {request.VersionPolicy} comes with C3 (HTTP/2) and C4 (HTTP/3).");
@@ -128,7 +136,8 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     }
 
     /// <summary>The request's origin: its host's IPv4 address (an address literal, or the first IPv4 address its name
-    /// resolves to), its port, and its Host field's value.</summary>
+    /// resolves to), its port, its Host field's value, and (C1) for https the host the server's certificate must name -
+    /// the name as resolved (its A-labels), or the address literal itself.</summary>
     /// <param name="uri">The absolute URI.</param>
     /// <param name="cancellationToken">Cancels the lookup.</param>
     /// <returns>The origin.</returns>
@@ -161,7 +170,10 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         address.TryWriteBytes(octets, out _);
         var network = MemoryMarshal.Read<uint>(octets);
         var authority = uri.IsDefaultPort ? uri.IdnHost : $"{uri.IdnHost}:{uri.Port}";
-        return new Origin(network, (ushort)uri.Port, authority);
+        // (C1) The TLS identity rides in the origin, so connections to two hosts at one address never share: each
+        // connection's certificate was judged for its own host.
+        return new Origin(network, (ushort)uri.Port, authority, uri.Scheme == Uri.UriSchemeHttps, uri.IdnHost,
+                          uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6);
     }
 
     /// <summary>The engine, made at the first request once the platform and the library are known good.</summary>

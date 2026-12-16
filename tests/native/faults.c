@@ -204,8 +204,9 @@ static _Atomic long other_allocations;
  * the trust and CRL stores' loads. (M5's merge of phase G, 2026-12-12) The upstream client's five
  * (upstream_steps) took it past 24, the room before - which had silently merged the last steps'
  * sites into one row (the sites listing showed /forward's allocations under "the trust stores'
- * loads"): 40 now - the scenario takes 39 since the cancel's step (2026-12-14) -, room for one more. */
-#define STEPS 40
+ * loads"): 40 then - the scenario took 39 with the cancel's step (2026-12-14) -; 44 since the TLS member's step
+ * (2026-12-16), which makes it 40, room for four more. */
+#define STEPS 44
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
  * server's threads are done with the step before: every step is one connection, and the next
@@ -1668,10 +1669,58 @@ static int cleartext_steps(void)
     return result != 0 ? result : quic_result != 0 ? quic_result : h3_client != 0 ? h3_client : upstream;
 }
 
+/* tls_member_steps: (M5's C1, 2026-12-16) the upstream client's TLS members, the coverage gate's allocation and system-call
+ * paths of upstream.asm's utls_* functions: an upstream of one TLS member - the HTTPS server at port, under the
+ * configuration the blocking client used (no trust store: any certificate is taken) and its server name (options, kept
+ * by pointer until the upstream goes, here) - and a server that never listens posting / and then /big (256 KiB: many
+ * records) on the kept connection. On the way: the TLS block (posix_memalign), the handshake in the worker's loop (its
+ * sends and reads), the request sealed, the answers' records opened as they come, and at the end the close_notify of
+ * the stop. Every allocation and system call fails in turn under the sweeps. Returns 0, or 17 when an API refused or a
+ * request failed. */
+static int tls_member_steps(uint16_t port, const httpasm_tls13_client_options *options)
+{
+    httpasm_upstream_member member;
+    memset(&member, 0, sizeof member);
+    member.address = htonl(INADDR_LOOPBACK);
+    member.port = port;
+    member.flags = HTTPASM_UPSTREAM_MEMBER_TLS;
+    httpasm_upstream_options uo;
+    memset(&uo, 0, sizeof uo);
+    uo.members = &member;
+    uo.member_count = 1;
+    /* short windows, as upstream_steps': a request a failure keeps from going out ends within the child's budget */
+    uo.connect_timeout_ms = 500;
+    uo.response_timeout_ms = 1000;
+    uo.try_duration_ms = 300;
+    uo.tls = &tls_client_config;
+    uo.tls_options = options;
+    int error = 0;
+    httpasm_upstream *upstream = httpasm_upstream_create(&uo, &error);
+    if (upstream == NULL)
+        return 17;
+    httpasm_server_options o;
+    memset(&o, 0, sizeof o);
+    o.flags = HTTPASM_SERVER_NO_LISTEN | (scenario_flags & HTTPASM_SERVER_URING);
+    o.workers = 1;
+    int result = 17;
+    httpasm_server *client = httpasm_server_create(&o, &error);
+    if (client != NULL) {
+        if (httpasm_server_start(client) == 0) {
+            if (post_wait(client, upstream, "/", 2) == 0 && post_wait(client, upstream, "/big", sizeof big_body) == 0)
+                result = 0;
+            httpasm_server_stop(client);
+        }
+        httpasm_server_destroy(client);
+    }
+    httpasm_upstream_destroy(upstream);
+    return result;
+}
+
 /* https_steps: the scenario's HTTPS half (this file's header): a server under
  * tls_server_config and the connections to it, each a step. Returns 0, or how far it got as
  * scenario() reports it: 5 the server's create refused, 6 its start, 7 the client's TLS
- * connect (the handshake included), 8 a request over it. */
+ * connect (the handshake included), 8 a request over it, (M5's C1) 17 the upstream client's TLS
+ * member (tls_member_steps). */
 static int https_steps(void)
 {
     static const char h1[] = "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
@@ -1714,6 +1763,11 @@ static int https_steps(void)
         (void)httpasm_client_session(c, session, sizeof session);
         httpasm_client_close(c);
     }
+    /* (M5's C1) entered whatever came before, so the steps after keep their numbers; run only while the server answered
+     * the client above (under a failure that keeps it from answering, the posts would wait their whole windows) */
+    step_enter("HTTPS: the upstream client's TLS member (posted GETs of / and /big)");
+    if (result == 0 && tls_member_steps(port, &options) != 0)
+        result = 17;
     step_enter("HTTPS: HTTP/2 GET / over TLS");
     tls_exchange(port, &tls_h2_config, h2, sizeof h2 - 1);
     step_enter("HTTPS: HTTP/1.1 in the clear (an alert)");
@@ -1906,7 +1960,7 @@ static int trust_steps(void)
 /* scenario: both halves, cleartext then HTTPS (HTTPS first when scenario_https_first is set),
  * then the trust stores' step (first when scenario_trust_first is set), from step 0. Returns 0
  * when all went whole, else the first failure code (1-4, 12 and 13 the cleartext steps' - 12 the
- * fetches', 13 the online verification's -, 5-8 the HTTPS steps', 9-11 the trust and CRL
+ * fetches', 13 the online verification's -, 5-8 and 17 the HTTPS steps', 9-11 the trust and CRL
  * stores'), as cleartext_steps, https_steps and trust_steps report them. */
 static int scenario(void)
 {
@@ -1944,7 +1998,8 @@ static int fail_syscall(int nr, int err)
  * 1-4: the cleartext step whose API reported the failure, 5-8: the HTTPS step's, 9-10: the trust
  * stores' load and load_system, 11: the CRL store's load, 12: a fetch, 13: an online
  * verification, 14: (M4 step 6b) a QUIC request, 15: (M4 step 9d) the HTTP/3 client's step, 16: (M5's merge of phase G)
- * the upstream client's step, 100: the filter could not be installed) - the evidence that the injected failures reach
+ * the upstream client's step, 17: (M5's C1) the upstream client's TLS member's step, 100: the filter could not be
+ * installed) - the evidence that the injected failures reach
  * the library
  * rather than passing unnoticed. SCENARIO_PARTIAL (99) is never counted: judge fails it. */
 static long outcomes[101];

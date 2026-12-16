@@ -36,8 +36,8 @@ public sealed unsafe class UpstreamTests
     private const int Ecanceled = -125;
 
     /// <summary>
-    /// The ABI's two new structures have the sizes this binding uses: a member is 16 octets, the options 56
-    /// (httpasm_struct_size 44 and 45).
+    /// The ABI's two new structures have the sizes this binding uses: a member is 16 octets, the options 72 since
+    /// M5's C1 added the TLS members' configuration and options (56 before; httpasm_struct_size 99 and 100).
     /// </summary>
     [Fact]
     public void ReportsItsStructSizes()
@@ -46,7 +46,7 @@ public sealed unsafe class UpstreamTests
         Assert.Equal((uint)sizeof(UpstreamMember), Native.StructSize(UpstreamAbi.MemberStruct));
         Assert.Equal((uint)sizeof(UpstreamOptions), Native.StructSize(UpstreamAbi.OptionsStruct));
         Assert.Equal(16, sizeof(UpstreamMember));
-        Assert.Equal(56, sizeof(UpstreamOptions));
+        Assert.Equal(72, sizeof(UpstreamOptions));                       // (M5's client, C1) + tls, tls_options
     }
 
     /// <summary>

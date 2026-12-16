@@ -637,7 +637,8 @@ extern httpasm_crl_store_record     ; const httpasm_crl_record * (store, i) (7a:
 HTTPASM_UPSTREAM_FIRST          equ 0   ; the first member that is not resting (Caddy's lb_policy first)
 HTTPASM_UPSTREAM_ROUND_ROBIN    equ 1   ; each request starts one member further
 ; httpasm_upstream_member_flags (an enum: 4 octets)
-HTTPASM_UPSTREAM_MEMBER_PLAIN   equ 0   ; HTTP/1.1 in the clear: the only kind so far
+HTTPASM_UPSTREAM_MEMBER_PLAIN   equ 0   ; HTTP/1.1 in the clear
+HTTPASM_UPSTREAM_MEMBER_TLS     equ 1   ; (M5's client, C1) HTTP/1.1 over TLS, under the options' tls and tls_options
 
 ; httpasm_upstream_member (httpasm.h): 16 octets.
 struc httpasm_upstream_member
@@ -648,7 +649,7 @@ struc httpasm_upstream_member
     .reserved1:         resd 1  ; zero
 endstruc
 
-; httpasm_upstream_options (httpasm.h): 56 octets. A zero field takes its default.
+; httpasm_upstream_options (httpasm.h): 72 octets. A zero field takes its default.
 struc httpasm_upstream_options
     .members:               resq 1  ; const httpasm_upstream_member *
     .member_count:          resd 1  ; 1 to 64
@@ -660,6 +661,8 @@ struc httpasm_upstream_options
     .try_duration_ms:       resd 1  ; members are tried this long before a request fails; default 5000
     .max_connections:       resd 1  ; per member and worker, idle ones included; default 64
     .max_response:          resq 1  ; the largest answer read whole, octets; default 64 MiB
+    .tls:                   resq 1  ; (M5's client, C1) const httpasm_tls13_client_config *: the TLS members'
+    .tls_options:           resq 1  ; const httpasm_tls13_client_options *: their server name, or NULL
     .reserved:              resq 1  ; zero
 endstruc
 
