@@ -78,6 +78,63 @@ public sealed class HttpClientParityTests
         Assert.Equal("final", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/hints", TestContext.Current.CancellationToken));
     }
 
+    /// <summary>
+    /// A method of an extension (WebDAV's PROPFIND) with a body, a 204 answer with no body, several Set-Cookie lines kept
+    /// apart, and a multipart form's body with its boundary - each as .NET's handler carries it.
+    /// </summary>
+    /// <param name="engine">The engine.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task CarriesWhatEverydayCodeSends(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        var heads = new List<string>();
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            while (RawUpstream.TryReadHead(socket, out var head, out var rest))
+            {
+                lock (heads)
+                    heads.Add(head);
+                RawUpstream.Drain(socket, rest, RawUpstream.ContentLength(head));
+                if (head.StartsWith("PROPFIND ", StringComparison.Ordinal))
+                    socket.Send("HTTP/1.1 207 Multi-Status\r\nContent-Length: 3\r\n\r\n<a>"u8.ToArray());
+                else if (head.StartsWith("DELETE ", StringComparison.Ordinal))
+                    socket.Send("HTTP/1.1 204 No Content\r\n\r\n"u8.ToArray());
+                else if (head.StartsWith("GET ", StringComparison.Ordinal))
+                    socket.Send("HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; Path=/\r\nContent-Length: 2\r\n\r\nok"u8.ToArray());
+                else
+                    socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nform"u8.ToArray());
+            }
+        });
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = engine, Workers = 1, MaxConnectionsPerOrigin = 1 }));
+        var root = $"http://127.0.0.1:{upstream.Port}";
+        var token = TestContext.Current.CancellationToken;
+
+        using var propfind = new HttpRequestMessage(new HttpMethod("PROPFIND"), root + "/dav") { Content = new StringContent("<propfind/>") };
+        using (var multi = await client.SendAsync(propfind, token))
+        {
+            Assert.Equal(207, (int)multi.StatusCode);
+            Assert.Equal("<a>", await multi.Content.ReadAsStringAsync(token));
+        }
+        using (var deleted = await client.DeleteAsync(root + "/item", token))
+        {
+            Assert.Equal(204, (int)deleted.StatusCode);
+            Assert.Empty(await deleted.Content.ReadAsByteArrayAsync(token));
+        }
+        using (var cookies = await client.GetAsync(root + "/cookies", token))
+            Assert.Equal(["a=1; Path=/", "b=2; Path=/"], cookies.Headers.GetValues("Set-Cookie"));
+        using var form = new MultipartFormDataContent("boundary-xyz") { { new StringContent("value"), "field" } };
+        using (var posted = await client.PostAsync(root + "/form", form, token))
+            Assert.Equal("form", await posted.Content.ReadAsStringAsync(token));
+
+        lock (heads)
+        {
+            Assert.StartsWith("PROPFIND /dav HTTP/1.1", heads[0]);
+            Assert.Contains("multipart/form-data; boundary=\"boundary-xyz\"", heads[3]);
+        }
+    }
+
     /// <summary>A request whose own Host header names another host (virtual hosting by address): sent as given, as
     /// .NET's handler sends it.</summary>
     /// <param name="engine">The engine.</param>
