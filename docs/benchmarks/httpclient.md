@@ -45,9 +45,10 @@ Against the same machine's runs in the clear two days earlier, TLS adds about 1.
 | serial | 0.834 | **1.330** |
 | slow | **1.046**, at the server's rate | 0.877, at 143 a second |
 
-Large answers, first 0.480 (`Workers`) and 0.665 (`Blocking`), went to 0.96-1.10 once the worker kept its input
-between answers and the handler pooled large bodies; 1 MiB uploads, first 0.349 and 0.427, to 1.026 and 1.034 once a
-request's body was lent to the worker rather than copied.
+Large answers measured 0.480 under `Workers` and 0.665 under `Blocking` that day; `Workers`' went to 0.96-1.10 once
+the worker kept its input between answers and the handler pooled large bodies (`Blocking`'s was not measured in the
+clear again). 1 MiB uploads, first 0.349 and 0.427, went to 1.026 and 1.034 once a request's body was lent to the
+worker rather than copied.
 
 ## What the figures say
 
