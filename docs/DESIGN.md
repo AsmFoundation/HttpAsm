@@ -10461,7 +10461,23 @@ with the library's own engine, inside the worker's loop like the rest of the exc
   refusals, a connection whose engine refuses to start, a server choosing a protocol other than http/1.1. The faults
   program's step posts two GETs through a TLS member to its HTTPS server, every allocation and system call failed in
   turn.
-- **Open.** Not measured yet: https against `SocketsHttpHandler`'s, which comes before any claim. Each TLS
+- **Measured** (2026-12-16, worker1 as C0 and C1's studies; `benchmarks/results/2026-12-16-2212-`,
+  `httpclient.sh` with `TLS=on`: every kind over https to httpasm-serve's P-256 leaf, each trusting the bench's root
+  alone; one CPU, five paired rounds; the other CPUs 0.17 busy on average). The client's CPU a request, as
+  `SocketsHttpHandler`'s over each engine's (above 1: it costs less):
+
+  | scenario | `workers` | `blocking` |
+  |---|---:|---:|
+  | small (128 octets, 32 in flight) | 2.244 (2.210-2.279) | 2.139 (2.066-2.258) |
+  | large (1 MiB, 4 in flight) | 1.548 (1.373-1.615) | 1.614 (1.503-1.768) |
+  | serial (one at a time) | 1.161 (1.148-1.170) | 1.873 (1.836-1.953) |
+  | slow (256 waiting 50 ms) | 1.563 (1.500-1.615), at the origin's rate | 1.350, at 125-154 a second of 5,120 |
+
+  Against the cleartext runs of 2026-12-14 on the same machine (a comparison across runs), TLS adds to a small
+  request 1.5 us in `workers` (26.8 -> 28.3) and 30.6 in `SocketsHttpHandler` (33.0 -> 63.6), to a serial one 5.0
+  and 23.0: kept alive, HttpAsm's records cost a few microseconds a request. `blocking`'s slow figure is its footgun
+  again (a thread-pool thread a request in flight): its requests a second are the verdict there.
+- **Open.** Each TLS
   connection holds the configuration's memory (with a trust store, the chain validation's room - 101,888 octets at the
   default chain length - beside the handshake's spans) and its input. A failed dial of a handler's single member
   (a handshake that times out included) used to rest it, the request failing after the upstream's try duration (5 s)
