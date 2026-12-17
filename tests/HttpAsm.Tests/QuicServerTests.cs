@@ -2069,6 +2069,22 @@ public sealed class QuicServerTests
     /// a table that small IDs share clusters, so an ID displaced from an earlier slot moves into a hole (20 connections:
     /// the odds that none does are about one in a million).
     /// </summary>
+    /// <remarks>
+    /// The connection before holds the cap's one slot until its draining ends (three PTOs, RFC 9000 10.2), and since M4
+    /// step 12a a client that comes sooner is refused at once - CONNECTION_REFUSED in an Initial (RFC 9000 5.2.2-5) - where
+    /// it once sent its Initial again into silence until the slot freed. The pause after each connection outlasts a usual
+    /// drain, not every one (measured 2026-12-17 on WSL, every early client refused so): 80 to 135 ms in Release as a
+    /// rule, and 196, 274 and 505 ms in 3 of 66 - one RTT sample the test's own thread delayed (a scheduling or GC stall)
+    /// raises the server's PTO; and a process's first drain is its longest (its first handshake the slowest: 167 to 176 ms
+    /// in the Coverage build against 80 to 132 after it), so this test alone failed at connection 1 in two Release runs of
+    /// three, and CI 49999309547's Coverage build refused connection 8. So a refused client is followed by another every
+    /// 100 ms, as <see cref="RefusesFirstDatagramsPastTheConnectionCap"/>'s are, for up to 10 s: a refusal is answered
+    /// statelessly and touches no ID of the table under test, and any other end - or a slot never freed - still fails the
+    /// connection.
+    /// </remarks>
+    /// <exception cref="Xunit.Sdk.XunitException">A connection ended other than by the cap's refusal, stayed refused for
+    /// 100 tries, or was answered with another target.</exception>
+    /// <exception cref="TimeoutException">A handshake neither completed nor ended within 10 s.</exception>
     [Fact]
     public unsafe void ServesConnectionsOneAfterAnotherInASmallIdTable()
     {
@@ -2078,18 +2094,31 @@ public sealed class QuicServerTests
         using var world = HqWorld();
         for (int i = 0; i < 20; i++)
         {
-            using (var client = new QuicUdpClient(world, server.Port, configure: c =>
+            for (int attempt = 0; ; attempt++)
             {
-                c->Params.ActiveConnectionIdLimit = 4;
-                c->Params.Present |= 1UL << 0x0e;                   // (active_connection_id_limit's present bit)
-            }))
-            {
-                Assert.True(client.Connect(timeoutMs: 10000), $"connection {i}");
-                Assert.Equal($"/c{i}", Encoding.ASCII.GetString(client.Get($"/c{i}").Body));
-                client.Close();
+                using (var client = new QuicUdpClient(world, server.Port, configure: c =>
+                {
+                    c->Params.ActiveConnectionIdLimit = 4;
+                    c->Params.Present |= 1UL << 0x0e;               // (active_connection_id_limit's present bit)
+                }))
+                {
+                    if (client.Connect(timeoutMs: 10000))
+                    {
+                        Assert.Equal($"/c{i}", Encoding.ASCII.GetString(client.Get($"/c{i}").Body));
+                        client.Close();
+                        break;
+                    }
+
+                    // Not connected: Connect returns only once the handshake completed or the connection ended, so it
+                    // ended - acceptable only as the cap's refusal while the connection before still drains.
+                    Assert.True(client.Closed!.A == 0x02 && attempt < 100,
+                        $"connection {i}, attempt {attempt}: ended with 0x{client.Closed.A:x}");
+                }
+
+                Pause.AtLeast(100);                                 // the drain's rest, before the next client tries
             }
 
-            Pause.AtLeast(200);                                     // its draining over: the cap free for the next
+            Pause.AtLeast(200);                                     // a usual drain over: the cap free for the next
         }
     }
 
