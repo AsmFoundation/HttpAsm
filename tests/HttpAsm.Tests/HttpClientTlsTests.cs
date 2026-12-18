@@ -103,9 +103,13 @@ public sealed class HttpClientTlsTests
     }
 
     /// <summary>
-    /// A 1 MiB upload and a 3 MiB answer over TLS: both cross many records and fill the sockets (the workers engine
+    /// An 8 MiB upload and a 3 MiB answer over TLS: both cross many records and fill the sockets (the workers engine
     /// seals the body as the socket takes it and waits for room; the answer's plaintext comes record by record, more
     /// than the input holds at once), and both arrive whole - the origin hashes what it read, the client what came.
+    /// The origin reads the upload only after a pause, and the upload is larger than loopback's socket buffers can
+    /// hold (the sender's at most 4 MiB, the receiver's not grown while nothing reads it): the client's socket fills
+    /// and it waits for room in every run, whatever the machine's speed. With 1 MiB read as it came, a fast runner
+    /// took it all into the buffers (CI 50234435686's coverage build: up_write's wait for room over TLS never ran).
     /// </summary>
     /// <param name="engine">The engine.</param>
     [Theory]
@@ -115,13 +119,18 @@ public sealed class HttpClientTlsTests
     {
         Platform.RequireLinuxX64();
         using var pki = new TlsTestPki();
-        var upload = RandomNumberGenerator.GetBytes(1 << 20);
+        var upload = RandomNumberGenerator.GetBytes(8 << 20);
         var download = RandomNumberGenerator.GetBytes(3 << 20);
-        using var origin = new TlsOrigin(pki.Server, c => ServeEach(c, (_, body) =>
+        using var origin = new TlsOrigin(pki.Server, c =>
         {
-            // the answer carries the upload's hash first, then the large body
-            return [.. SHA256.HashData(body), .. download];
-        }), alpn: Http11);
+            while (TlsOrigin.ReadHead(c.Stream) is { } head)
+            {
+                Pause.AtLeast(200);                                         // the client fills its socket meanwhile
+                var body = TlsOrigin.ReadBody(c.Stream, head);
+                // the answer carries the upload's hash first, then the large body
+                TlsOrigin.Answer(c.Stream, [.. SHA256.HashData(body), .. download]);
+            }
+        }, alpn: Http11);
         using var client = Client(engine, pki.Root);
 
         using var response = await client.PostAsync($"https://localhost:{origin.Port}/up", new ByteArrayContent(upload), TestContext.Current.CancellationToken);
