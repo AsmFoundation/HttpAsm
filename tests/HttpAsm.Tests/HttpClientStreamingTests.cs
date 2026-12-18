@@ -9,23 +9,20 @@ namespace HttpAsm.Tests;
 
 /// <summary>
 /// (M5's client, C2: the owner's pick of 2026-12-17, "measure both") HttpAsmHandler's workers engine handing a
-/// response over at its head and its body as it comes - pushed into a bounded queue the response's stream reads from,
-/// pulled with each read's own buffer lent to the worker, or pulled through a 256 KiB read-ahead buffer - all behind
-/// one <see cref="Stream"/> and one <see cref="HttpContent"/>, each test run in the three shapes (the internal
-/// <c>HttpAsmClientOptions.Streaming</c> switch under measurement). Answers are played out by <see cref="StreamOrigin"/>
-/// at the test's word, so a read lands while the body is still on its way.
+/// response over at its head and its body as it comes, by default since the owner's pick of 2026-12-18 ("Read-ahead
+/// + filled read"): the caller's reads through a 256 KiB read-ahead, HttpClient's buffering in fill reads of the
+/// body's length - behind one <see cref="Stream"/> and one <see cref="HttpContent"/>. Answers are played out by
+/// <see cref="StreamOrigin"/> at the test's word, so a read lands while the body is still on its way.
 /// </summary>
 public sealed class HttpClientStreamingTests
 {
-    /// <summary>A client whose workers engine streams bodies the given way, one worker.</summary>
-    /// <param name="shape">0 pushed chunks, 1 pulled reads, 2 pulled through a read-ahead buffer.</param>
+    /// <summary>A client of the default workers engine (bodies streamed, the owner's pick), one worker.</summary>
     /// <param name="tls">The TLS options, or null for the defaults.</param>
     /// <returns>The client (dispose it).</returns>
-    private static HttpClient Client(int shape, HttpAsmTlsOptions? tls = null) =>
+    private static HttpClient Client(HttpAsmTlsOptions? tls = null) =>
         new(new HttpAsmHandler(new HttpAsmClientOptions
         {
             Workers = 1,
-            Streaming = shape switch { 1 => HttpAsmBodyStreaming.Pull, 2 => HttpAsmBodyStreaming.PullAhead, _ => HttpAsmBodyStreaming.Push },
             Tls = tls ?? new HttpAsmTlsOptions(),
         }));
 
@@ -34,12 +31,8 @@ public sealed class HttpClientStreamingTests
     /// there (Content-Length on the content's headers), the first read gets what came with the head, and the rest
     /// arrives once the origin sends it - every octet, in order, then the end.
     /// </summary>
-    /// <param name="shape">0 pushed chunks, 1 pulled reads, 2 pulled through a read-ahead buffer.</param>
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    public async Task HandsTheResponseOverAtItsHead(int shape)
+    [Fact]
+    public async Task HandsTheResponseOverAtItsHead()
     {
         Platform.RequireLinuxX64();
         byte[] data = Data(300 * 1024, 1);
@@ -51,7 +44,7 @@ public sealed class HttpClientStreamingTests
             socket.Send(data.AsSpan(1000));
             return StreamOrigin.Next.Serve;
         });
-        using var client = Client(shape);
+        using var client = Client();
         using var response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/a", HttpCompletionOption.ResponseHeadersRead,
             TestContext.Current.CancellationToken);
         Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
@@ -74,12 +67,8 @@ public sealed class HttpClientStreamingTests
     /// GetAsync's buffering (then ReadAsByteArrayAsync) - a body far larger than what comes with its head, so it
     /// streams; one after another on the kept connection.
     /// </summary>
-    /// <param name="shape">0 pushed chunks, 1 pulled reads, 2 pulled through a read-ahead buffer.</param>
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    public async Task ReadsAStreamedBodyWholeTheEverydayWays(int shape)
+    [Fact]
+    public async Task ReadsAStreamedBodyWholeTheEverydayWays()
     {
         Platform.RequireLinuxX64();
         byte[] data = Data(1024 * 1024, 2);
@@ -90,7 +79,7 @@ public sealed class HttpClientStreamingTests
             socket.Send([.. Head(body.Length), .. body]);
             return StreamOrigin.Next.Serve;
         });
-        using var client = Client(shape);
+        using var client = Client();
         string url = $"http://127.0.0.1:{origin.Port}";
         Assert.Equal(data, await client.GetByteArrayAsync(url + "/bytes", TestContext.Current.CancellationToken));
         Assert.Equal(text, await client.GetStringAsync(url + "/text", TestContext.Current.CancellationToken));
@@ -107,12 +96,8 @@ public sealed class HttpClientStreamingTests
     /// Reads of every size take the body in order: one octet (ReadByte), a few, the synchronous Read and the
     /// asynchronous one - a pushed body's chunk taken in pieces, a pulled body's reads smaller than what came.
     /// </summary>
-    /// <param name="shape">0 pushed chunks, 1 pulled reads, 2 pulled through a read-ahead buffer.</param>
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    public async Task ReadsTheBodyInPiecesOfEverySize(int shape)
+    [Fact]
+    public async Task ReadsTheBodyInPiecesOfEverySize()
     {
         Platform.RequireLinuxX64();
         byte[] data = Data(100 * 1024, 3);
@@ -121,7 +106,7 @@ public sealed class HttpClientStreamingTests
             socket.Send([.. Head(data.Length), .. data]);
             return StreamOrigin.Next.Serve;
         });
-        using var client = Client(shape);
+        using var client = Client();
         using var response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/", HttpCompletionOption.ResponseHeadersRead,
             TestContext.Current.CancellationToken);
         await using var stream = await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
@@ -148,12 +133,8 @@ public sealed class HttpClientStreamingTests
     /// A reader slower than the network: the body still comes whole - a pushed body's queue pausing the connection
     /// while it is full and resuming as the reader drains it, a pulled body reading only when the reader asks.
     /// </summary>
-    /// <param name="shape">0 pushed chunks, 1 pulled reads, 2 pulled through a read-ahead buffer.</param>
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    public async Task KeepsUpWithASlowReader(int shape)
+    [Fact]
+    public async Task KeepsUpWithASlowReader()
     {
         Platform.RequireLinuxX64();
         byte[] data = Data(4 * 1024 * 1024, 4);
@@ -162,7 +143,7 @@ public sealed class HttpClientStreamingTests
             socket.Send([.. Head(data.Length), .. data]);
             return StreamOrigin.Next.Serve;
         });
-        using var client = Client(shape);
+        using var client = Client();
         using var response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/", HttpCompletionOption.ResponseHeadersRead,
             TestContext.Current.CancellationToken);
         await using var stream = await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
@@ -185,12 +166,8 @@ public sealed class HttpClientStreamingTests
     /// A body disposed before its end ends in its worker: its connection is closed (the origin sees the client's
     /// close), never kept holding the rest; the next request takes a new connection and is answered.
     /// </summary>
-    /// <param name="shape">0 pushed chunks, 1 pulled reads, 2 pulled through a read-ahead buffer.</param>
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    public async Task EndsABodyDisposedBeforeItsEnd(int shape)
+    [Fact]
+    public async Task EndsABodyDisposedBeforeItsEnd()
     {
         Platform.RequireLinuxX64();
         byte[] data = Data(4096, 5);
@@ -219,7 +196,7 @@ public sealed class HttpClientStreamingTests
 
             return StreamOrigin.Next.Close;
         });
-        using var client = Client(shape);
+        using var client = Client();
         string url = $"http://127.0.0.1:{origin.Port}";
         using (var response = await client.GetAsync(url + "/", HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken))
         {
@@ -236,12 +213,8 @@ public sealed class HttpClientStreamingTests
     /// A read waiting on an origin that holds the rest ends when its token is cancelled (OperationCanceledException),
     /// and the body with it: a later read throws (an IOException), and the response's disposal is quiet.
     /// </summary>
-    /// <param name="shape">0 pushed chunks, 1 pulled reads, 2 pulled through a read-ahead buffer.</param>
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    public async Task CancelsAReadThatWaits(int shape)
+    [Fact]
+    public async Task CancelsAReadThatWaits()
     {
         Platform.RequireLinuxX64();
         using var origin = new StreamOrigin((socket, _) =>
@@ -249,7 +222,7 @@ public sealed class HttpClientStreamingTests
             socket.Send([.. Head(100_000), .. Data(1000, 6)]);
             return StreamOrigin.Next.Hold;
         });
-        using var client = Client(shape);
+        using var client = Client();
         using var response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/", HttpCompletionOption.ResponseHeadersRead,
             TestContext.Current.CancellationToken);
         await using var stream = await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
@@ -268,12 +241,8 @@ public sealed class HttpClientStreamingTests
 
     /// <summary>A body the origin cuts short fails its read with an IOException (HttpIOException, ResponseEnded), as
     /// .NET's own handler reports it.</summary>
-    /// <param name="shape">0 pushed chunks, 1 pulled reads, 2 pulled through a read-ahead buffer.</param>
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    public async Task FailsABodyTheOriginCuts(int shape)
+    [Fact]
+    public async Task FailsABodyTheOriginCuts()
     {
         Platform.RequireLinuxX64();
         using var origin = new StreamOrigin((socket, _) =>
@@ -282,7 +251,7 @@ public sealed class HttpClientStreamingTests
             Pause.AtLeast(100);
             return StreamOrigin.Next.Close;
         });
-        using var client = Client(shape);
+        using var client = Client();
         using var response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/", HttpCompletionOption.ResponseHeadersRead,
             TestContext.Current.CancellationToken);
         await using var stream = await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
@@ -296,12 +265,8 @@ public sealed class HttpClientStreamingTests
     /// A streamed body is read once: a second stream or serialization of its content is refused
     /// (InvalidOperationException), as .NET's handler refuses a network body read twice.
     /// </summary>
-    /// <param name="shape">0 pushed chunks, 1 pulled reads, 2 pulled through a read-ahead buffer.</param>
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    public async Task ReadsAStreamedBodyOnce(int shape)
+    [Fact]
+    public async Task ReadsAStreamedBodyOnce()
     {
         Platform.RequireLinuxX64();
         byte[] data = Data(200 * 1024, 8);
@@ -310,7 +275,7 @@ public sealed class HttpClientStreamingTests
             socket.Send([.. Head(data.Length), .. data]);
             return StreamOrigin.Next.Serve;
         });
-        using var client = Client(shape);
+        using var client = Client();
         using var response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/", HttpCompletionOption.ResponseHeadersRead,
             TestContext.Current.CancellationToken);
         var first = new MemoryStream();
@@ -321,12 +286,8 @@ public sealed class HttpClientStreamingTests
 
     /// <summary>A body over TLS streams the same way: its records opened into the worker's input, the plaintext pushed or
     /// read into the reader's buffers (never straight from the socket: the records must be opened first).</summary>
-    /// <param name="shape">0 pushed chunks, 1 pulled reads, 2 pulled through a read-ahead buffer.</param>
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    public async Task StreamsABodyOverTls(int shape)
+    [Fact]
+    public async Task StreamsABodyOverTls()
     {
         Platform.RequireLinuxX64();
         using var pki = new TlsTestPki();
@@ -339,7 +300,7 @@ public sealed class HttpClientStreamingTests
                 TlsOrigin.Answer(c.Stream, data);
             }
         }, alpn: [SslApplicationProtocol.Http11]);
-        using var client = Client(shape, new HttpAsmTlsOptions { TrustedRoots = [pki.Root] });
+        using var client = Client(new HttpAsmTlsOptions { TrustedRoots = [pki.Root] });
         using var response = await client.GetAsync($"https://localhost:{origin.Port}/", HttpCompletionOption.ResponseHeadersRead,
             TestContext.Current.CancellationToken);
         await using var stream = await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
@@ -358,12 +319,8 @@ public sealed class HttpClientStreamingTests
     /// The handler's disposal ends a body still on its way: the stop's grace passes, the body's read fails with an
     /// IOException, never hangs, and nothing crashes the process.
     /// </summary>
-    /// <param name="shape">0 pushed chunks, 1 pulled reads, 2 pulled through a read-ahead buffer.</param>
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    public async Task EndsABodyWhenTheHandlerIsDisposed(int shape)
+    [Fact]
+    public async Task EndsABodyWhenTheHandlerIsDisposed()
     {
         Platform.RequireLinuxX64();
         using var origin = new StreamOrigin((socket, _) =>
@@ -371,7 +328,7 @@ public sealed class HttpClientStreamingTests
             socket.Send([.. Head(100_000), .. Data(1000, 9)]);
             return StreamOrigin.Next.Hold;
         });
-        var client = Client(shape);
+        var client = Client();
         var response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/", HttpCompletionOption.ResponseHeadersRead,
             TestContext.Current.CancellationToken);
         var stream = await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);

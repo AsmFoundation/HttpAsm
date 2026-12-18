@@ -210,6 +210,144 @@ public sealed unsafe class UpstreamStreamTests
     }
 
     /// <summary>
+    /// A fill read (HTTPASM_UPSTREAM_READ_FILL) is answered only once its buffer is full: the octets that came with the
+    /// head first, then the socket, read after read as the upstream sends - no answer while it is short, however long
+    /// (a window kept: the read waits past the response timeout's 300 ms) - then the next fill read takes the rest and
+    /// the end (status 1) with fewer octets than its room.
+    /// </summary>
+    [Fact]
+    public void AnswersAFillReadOnlyWhenItIsFull()
+    {
+        Platform.RequireLinuxX64();
+        byte[] data = Data(150_000, 19);
+        var first = new Gate();
+        var second = new Gate();
+        using var origin = new StreamOrigin((socket, _) =>
+        {
+            Send(socket, Head(data.Length), data.AsSpan(0, 1000));
+            first.Pass();
+            socket.Send(data.AsSpan(1000, 50_000));
+            second.Pass();
+            socket.Send(data.AsSpan(51_000));
+            return StreamOrigin.Next.Serve;
+        });
+        using var engine = new StreamEngine(workers: 1);
+        nint up = TestProxy.Upstream(origin.Port, o => o with { ResponseTimeoutMs = 300 });
+        try
+        {
+            var call = engine.Post(up, "/", pull: true);
+            call.WaitHead();
+            Assert.Equal(0, call.StartRead(100_000, fill: true));
+            Pause.AtLeast(200);
+            Assert.Empty(call.Calls);                                       // 1,000 of 100,000: not answered
+            first.Open();
+            Pause.AtLeast(250);
+            Assert.Empty(call.Calls);                                       // 51,000: still not
+            second.Open();
+            Assert.Equal((100_000, 0), call.WaitRead());
+            Assert.Equal((50_000, 1), call.Read(100_000, fill: true));
+            Assert.Equal(data, call.Body);
+            Assert.All(call.Calls, c => Assert.True(c.InReadBuffer));
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// A fill read through chunked framing: a recv that brings only a chunk's size line decodes nothing, and the read
+    /// waits on; the chunk's octets go into it; the last chunk ends it short of full with the whole body (status 1).
+    /// </summary>
+    [Fact]
+    public void FillsAReadThroughChunkedFraming()
+    {
+        Platform.RequireLinuxX64();
+        byte[] data = Data(10_000, 20);
+        using var origin = new StreamOrigin((socket, _) =>
+        {
+            socket.Send(ChunkedHead());
+            Pause.AtLeast(100);
+            socket.Send(Encoding.Latin1.GetBytes($"{data.Length:x}\r\n"));      // the size line alone
+            Pause.AtLeast(100);
+            Send(socket, data, "\r\n"u8);
+            Pause.AtLeast(100);
+            socket.Send("0\r\n\r\n"u8);
+            return StreamOrigin.Next.Serve;
+        });
+        using var engine = new StreamEngine(workers: 1);
+        nint up = TestProxy.Upstream(origin.Port);
+        try
+        {
+            var call = engine.Post(up, "/", pull: true);
+            call.WaitHead();
+            Assert.Equal((data.Length, 1), call.Read(65_536, fill: true));
+            Assert.Equal(data, call.Body);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>A fill read on a body delimited by the close is ended by the upstream's FIN, short of full, with every
+    /// octet (status 1).</summary>
+    [Fact]
+    public void EndsAFillReadAtTheClose()
+    {
+        Platform.RequireLinuxX64();
+        byte[] data = Data(3000, 21);
+        using var origin = new StreamOrigin((socket, _) =>
+        {
+            Send(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"u8);
+            Pause.AtLeast(100);
+            socket.Send(data);
+            Pause.AtLeast(100);
+            return StreamOrigin.Next.Close;
+        });
+        using var engine = new StreamEngine(workers: 1);
+        nint up = TestProxy.Upstream(origin.Port);
+        try
+        {
+            var call = engine.Post(up, "/", pull: true);
+            call.WaitHead();
+            Assert.Equal((data.Length, 1), call.Read(65_536, fill: true));
+            Assert.Equal(data, call.Body);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>A fill read whose body the upstream cuts short fails with -ECONNRESET, its buffer's octets not delivered
+    /// (no octets in the answer): a fill read is whole or nothing.</summary>
+    [Fact]
+    public void FailsAFillReadTheUpstreamCuts()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new StreamOrigin((socket, _) =>
+        {
+            Send(socket, Head(100_000), Data(1000, 22));
+            Pause.AtLeast(100);
+            return StreamOrigin.Next.Close;
+        });
+        using var engine = new StreamEngine(workers: 1);
+        nint up = TestProxy.Upstream(origin.Port);
+        try
+        {
+            var call = engine.Post(up, "/", pull: true);
+            call.WaitHead();
+            Assert.Equal((0, Econnreset), call.Read(65_536, fill: true));
+            Assert.Empty(call.Body);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
     /// A pulled chunked body: decoded through the input, each read answered from what it holds (a read smaller than a
     /// chunk takes part of it, the next reads the rest), the socket read again only when nothing is held; the end
     /// found while octets are still held is kept, and the last read takes those octets with status 1.
@@ -777,7 +915,7 @@ public sealed unsafe class UpstreamStreamTests
     /// What cannot be streamed is refused at once, nothing posted, no callback: a NULL server, upstream, request, head
     /// or on_body, a flag not known, a body pointer missing for its length (-EINVAL); a server not started
     /// (-ECANCELED); a request the writer refuses (-HTTPASM_ERROR_*). A resume or read with a NULL server or stream, a
-    /// read with no buffer or no room: -EINVAL.
+    /// read with no buffer, no room or a flag not known: -EINVAL.
     /// </summary>
     [Fact]
     public void RefusesWhatCannotBeStreamed()
@@ -802,10 +940,11 @@ public sealed unsafe class UpstreamStreamTests
             byte one = 0;
             Assert.Equal(Einval, Native.UpstreamResume(0, 1));
             Assert.Equal(Einval, Native.UpstreamResume(engine.Server, 0));
-            Assert.Equal(Einval, Native.UpstreamRead(0, 1, &one, 1));
-            Assert.Equal(Einval, Native.UpstreamRead(engine.Server, 0, &one, 1));
-            Assert.Equal(Einval, Native.UpstreamRead(engine.Server, 1, null, 1));
-            Assert.Equal(Einval, Native.UpstreamRead(engine.Server, 1, &one, 0));
+            Assert.Equal(Einval, Native.UpstreamRead(0, 1, &one, 1, 0));
+            Assert.Equal(Einval, Native.UpstreamRead(engine.Server, 0, &one, 1, 0));
+            Assert.Equal(Einval, Native.UpstreamRead(engine.Server, 1, null, 1, 0));
+            Assert.Equal(Einval, Native.UpstreamRead(engine.Server, 1, &one, 0, 0));
+            Assert.Equal(Einval, Native.UpstreamRead(engine.Server, 1, &one, 1, 2));         // a flag not known
             Pause.AtLeast(100);
             Assert.Equal(0, origin.Connections);
         }
@@ -863,6 +1002,10 @@ internal static class StreamAbi
 
     /// <summary>HTTPASM_UPSTREAM_STREAM_LENT: the request's body lent until the answer's head.</summary>
     public const uint Lent = 2;
+
+    /// <summary>HTTPASM_UPSTREAM_READ_FILL: httpasm_upstream_read's flag - answered only once the buffer is full, the
+    /// body ended or it failed.</summary>
+    public const uint Fill = 1;
 }
 
 /// <summary>A one-way gate between the test and an origin's script: <see cref="Pass"/> waits for an
@@ -1439,8 +1582,9 @@ internal sealed unsafe class StreamCall
     /// before the call - the worker may answer it before the call returns - and the previous one named again when the
     /// call refuses (a refused read leaves the one on its way as it was).</summary>
     /// <param name="capacity">Its room.</param>
+    /// <param name="fill">A fill read (<see cref="StreamAbi.Fill"/>): answered only once full, ended or failed.</param>
     /// <returns>The read's result.</returns>
-    public int StartRead(int capacity)
+    public int StartRead(int capacity, bool fill = false)
     {
         byte* buffer = (byte*)NativeMemory.Alloc((nuint)Math.Max(capacity, 1));
         lock (buffers)
@@ -1450,7 +1594,7 @@ internal sealed unsafe class StreamCall
 
         byte* previous = reading;
         reading = buffer;
-        int result = Native.UpstreamRead(engine.Server, Stream, buffer, (nuint)capacity);
+        int result = Native.UpstreamRead(engine.Server, Stream, buffer, (nuint)capacity, fill ? StreamAbi.Fill : 0);
         if (result != 0)
         {
             reading = previous;
@@ -1470,10 +1614,11 @@ internal sealed unsafe class StreamCall
 
     /// <summary>Reads once and waits for the answer.</summary>
     /// <param name="capacity">The buffer's room.</param>
+    /// <param name="fill">A fill read: answered only once full, ended or failed.</param>
     /// <returns>The octets it got and its status.</returns>
-    public (int Length, int Status) Read(int capacity)
+    public (int Length, int Status) Read(int capacity, bool fill = false)
     {
-        Assert.Equal(0, StartRead(capacity));
+        Assert.Equal(0, StartRead(capacity, fill));
         return WaitRead();
     }
 

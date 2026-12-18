@@ -724,16 +724,22 @@ internal static unsafe partial class Native
     internal static partial int UpstreamResume(nint server, nint stream);
 
     /// <summary>(C2) Lends a buffer for a pulled body's next octets: on_body then gets them on the worker, octets this
-    /// buffer - as many as came, at least one, or status 1 at the end, or the failure. One read at a time; the buffer
-    /// stays pinned until on_body returns; never after the final status.</summary>
+    /// buffer - as many as came, at least one, or status 1 at the end, or the failure; with <see cref="ReadFill"/>
+    /// only once it is full, the body ended or it failed. One read at a time; the buffer stays pinned until on_body
+    /// returns; never after the final status.</summary>
     /// <param name="server">The server the request was posted to.</param>
     /// <param name="stream">The stream head() gave.</param>
     /// <param name="buffer">The buffer.</param>
     /// <param name="capacity">Its room (at least 1).</param>
-    /// <returns>0; -EINVAL (a NULL argument, a capacity of 0, a pushed stream); -EBUSY (a read already on its way);
-    /// -ECANCELED (the worker ended).</returns>
+    /// <param name="flags"><see cref="ReadFill"/>, or 0.</param>
+    /// <returns>0; -EINVAL (a NULL argument, a capacity of 0, a flag not known, a pushed stream); -EBUSY (a read already
+    /// on its way); -ECANCELED (the worker ended).</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_read")]
-    internal static partial int UpstreamRead(nint server, nint stream, byte* buffer, nuint capacity);
+    internal static partial int UpstreamRead(nint server, nint stream, byte* buffer, nuint capacity, uint flags);
+
+    /// <summary>(C2) HTTPASM_UPSTREAM_READ_FILL: a read answered only once its buffer is full, the body ended or it
+    /// failed - a whole body (up to the buffer) in one hand-off from the worker.</summary>
+    internal const uint ReadFill = 1;
 
     /// <summary>
     /// (C1) Connects a blocking HTTP/1.1 client over TLS: the connect, then the whole handshake under the timeout,

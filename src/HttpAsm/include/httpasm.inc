@@ -645,6 +645,8 @@ HTTPASM_UPSTREAM_FAIL_FAST      equ 1   ; (C1) httpasm_upstream_options.flags: a
 ; (C2) httpasm_upstream_post_streamed's flags
 HTTPASM_UPSTREAM_STREAM_PULL    equ 1   ; pulled reads (httpasm_upstream_read); pushed chunks without it
 HTTPASM_UPSTREAM_STREAM_LENT    equ 2   ; the request's body lent until the answer's head, as _post_borrowed
+HTTPASM_UPSTREAM_READ_FILL      equ 1   ; (C2) httpasm_upstream_read's flag: answered once its buffer is full, the
+                                        ; body ended or it failed
                                         ; with its own error, and no member rests
 
 ; httpasm_upstream_member (httpasm.h): 32 octets (2026-12-18; 16, IPv4 alone, before).
@@ -681,7 +683,7 @@ extern httpasm_upstream_cancel      ; int (server, context): ends a posted reque
 extern httpasm_upstream_post_streamed ; int (server, upstream, request, body, length, flags, head, on_body, context): (C2)
                                     ;  the head at once, then the body pushed to on_body or pulled by reads
 extern httpasm_upstream_resume      ; int (server, stream): (C2) a pushed body paused by on_body reads on
-extern httpasm_upstream_read        ; int (server, stream, buffer, capacity): (C2) a pulled body's next octets
+extern httpasm_upstream_read        ; int (server, stream, buffer, capacity, flags): (C2) a pulled body's next octets
 
 ; -----------------------------------------------------------------------------
 ; The proxy (phase G2, httpasm.h "The proxy"): an httpasm_handler that routes each request by its

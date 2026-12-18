@@ -1433,8 +1433,11 @@ struc usend
     .lent:              resq 1  ; (pulled) the read the worker took and answers next: its buffer, or 0 (none
                                 ; taken) - the worker's alone, copied from .read_buffer when it takes the post
     .lent_capacity:     resq 1  ;          its room
+    .lent_filled:       resq 1  ;          the octets already put in it (a fill read fills it over several reads of
+                                ;          the socket; another is answered at its first octets)
     .stream:            resd 1  ; UST_* bits
-    .stream_pad:        resd 1  ; (the record's size stays a multiple of 8)
+    .read_flags:        resd 1  ; (pulled) httpasm_upstream_read's flags: its post's payload, as .read_buffer (the
+                                ; worker turns HTTPASM_UPSTREAM_READ_FILL into UST_FILL when it takes the post)
 endstruc
 ; usend.stream's bits (C2). UST_QUEUED alone is set by other threads (httpasm_upstream_resume and _read, with lock
 ; bts); the worker clears it and owns every other bit - always with lock or / lock and, as a bts may come between
@@ -1447,6 +1450,8 @@ UST_QUEUED_BIT      equ 3       ; this record is on its worker's posts' stack as
 UST_QUEUED          equ 1 << UST_QUEUED_BIT
 UST_FINAL           equ 16      ; its final status went: no call follows; freed once it is not queued
 UST_WHOLE           equ 32      ; (pulled) the answer is whole in the input: what is left is delivery
+UST_FILL            equ 64      ; (pulled) the read taken is a fill read: answered once its buffer is full or the
+                                ; body ended (HTTPASM_UPSTREAM_READ_FILL)
 ; What follows a C_UPSTREAM conn in its block (UPX: its offset).
 struc upx
     .pool:              resq 1

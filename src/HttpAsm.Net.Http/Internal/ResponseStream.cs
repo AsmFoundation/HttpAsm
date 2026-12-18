@@ -3,13 +3,14 @@ using System.Net;
 using System.Net.Http;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Sources;
+using HttpAsm.Net.Http.Interop;
 
 namespace HttpAsm.Net.Http.Internal;
 
 /// <summary>
 /// (M5's client, C2: the owner's pick of 2026-12-17, "measure both") A response body still on its way from the worker
 /// that carries it (httpasm_upstream_post_streamed): the response was handed to the caller at its head, and its body
-/// is read through this - pushed (<see cref="PushBody"/>) or pulled (<see cref="PullBody"/>), behind one
+/// is read through this - pulled (<see cref="PullBody"/>, the owner's pick of 2026-12-18) behind one
 /// <see cref="Stream"/> and one <see cref="HttpContent"/> (<see cref="StreamedContent"/>).
 /// </summary>
 /// <remarks>
@@ -182,22 +183,31 @@ internal abstract class StreamedBody : IValueTaskSource<int>
 }
 
 /// <summary>
-/// (C2) A pulled body (HTTPASM_UPSTREAM_STREAM_PULL): each read lends its own buffer to the worker
-/// (httpasm_upstream_read), which fills it - a cleartext body of known length straight from the socket, the kernel's
-/// copy the only one - and answers in on_body; nothing is read between reads, so a reader that waits leaves the
-/// server's sending waiting in TCP and holds no queue. With a read-ahead size (HttpAsmBodyStreaming.PullAhead), a
-/// read smaller than it lends the engine's pinned buffer of that size instead and is answered from it, as are the
-/// reads after it until it is drained: one round trip through the worker for the size, not for every read.
+/// (C2: the owner's pick of 2026-12-18, "Read-ahead + filled read") The handler's streamed body, pulled
+/// (HTTPASM_UPSTREAM_STREAM_PULL): each read lends a buffer to the worker (httpasm_upstream_read), which fills it - a
+/// cleartext body of known length straight from the socket, the kernel's copy the only one - and answers in on_body;
+/// nothing is read between reads, so a reader that waits leaves the server's sending waiting in TCP and holds no
+/// queue. A read smaller than <see cref="WorkersEngine.AheadSize"/> lends the engine's pinned buffer of that size
+/// instead and is answered from it, as are the reads after it until it is drained - one round trip through the worker
+/// per 256 KiB (worker1: 1.2x less CPU than SocketsHttpHandler on a streamed answer); a larger read lends its own.
+/// HttpClient's own buffering (GetByteArrayAsync and GetStringAsync call the stream's CopyToAsync, a buffered GetAsync
+/// the content's SerializeToStreamAsync) takes the rest in fill reads (HTTPASM_UPSTREAM_READ_FILL): one buffer of the
+/// body's length, at most <see cref="FillPiece"/>, answered once full or at the end - one hand-off per buffer, as
+/// C1's whole path made one per answer, without its copy out of the worker's input.
 /// </summary>
 /// <param name="engine">The engine that posted the request.</param>
 /// <param name="stream">The native stream.</param>
 /// <param name="owner">The request.</param>
-/// <param name="readAhead">The read-ahead buffer's size (<see cref="WorkersEngine.AheadSize"/>), or 0 for none.</param>
-internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.Pending owner, int readAhead = 0)
+/// <param name="length">The body's length from its head (Content-Length), or null when the head named none.</param>
+internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.Pending owner, long? length)
     : StreamedBody(engine, stream, owner)
 {
-    /// <summary>The read-ahead buffer's size, or 0: every read lends its own buffer.</summary>
-    private readonly int _readAhead = readAhead;
+    /// <summary>The largest buffer a fill read lends (one hand-off each): a body longer than this takes several.</summary>
+    internal const int FillPiece = 1024 * 1024;
+
+    /// <summary>The body's length, or null: the size of the first fill read's buffer when it is below
+    /// <see cref="FillPiece"/>.</summary>
+    private readonly long? _length = length;
 
     /// <summary>The read-ahead buffer (the engine's, pinned), taken at the first read that lends it; null before.
     /// Only the reader touches it, and the worker only while it is lent.</summary>
@@ -205,9 +215,6 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
 
     /// <summary>The read-ahead buffer's octets not read yet: [<see cref="_aheadStart"/>, <see cref="_aheadEnd"/>).</summary>
     private int _aheadStart, _aheadEnd;
-
-    /// <summary>The largest piece <see cref="CopyToAsync"/> reads at once when the caller names none.</summary>
-    private const int CopyPiece = 65536;
 
     /// <summary>An asynchronous read's buffer, pinned from its lending until its answer.</summary>
     private MemoryHandle _pin;
@@ -251,7 +258,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
         // Octets read ahead answer first, with no call at all.
         if (_aheadEnd > _aheadStart)
             return new(TakeAhead(buffer.Span));
-        if (_readAhead > 0 && buffer.Length < _readAhead)
+        if (buffer.Length < WorkersEngine.AheadSize)
             return ReadAhead(buffer, token);
         return Lend(buffer, token);
     }
@@ -292,14 +299,15 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
     }
 
     /// <summary>Lends a buffer to the worker (httpasm_upstream_read) and waits for its answer: the pulled read itself.</summary>
-    /// <param name="buffer">The buffer: the reader's, or the read-ahead one.</param>
+    /// <param name="buffer">The buffer: the reader's, the read-ahead one, or a fill read's.</param>
     /// <param name="token">The read's token.</param>
+    /// <param name="flags">The read's flags: <see cref="Native.ReadFill"/> for a fill read, else 0.</param>
     /// <returns>The octets the worker put in it; 0 at the end.</returns>
     /// <exception cref="HttpIOException">The body failed.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
     /// <exception cref="ObjectDisposedException">The body was disposed meanwhile.</exception>
     /// <exception cref="InvalidOperationException">Another read is on its way.</exception>
-    private unsafe ValueTask<int> Lend(Memory<byte> buffer, CancellationToken token)
+    private unsafe ValueTask<int> Lend(Memory<byte> buffer, CancellationToken token, uint flags = 0)
     {
         var pin = buffer.Pin();
         short version;
@@ -315,7 +323,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             version = Source.Version;
             _pin = pin;
             _reading = true;
-            refused = Engine.ReadStream(Stream, (byte*)pin.Pointer, buffer.Length);
+            refused = Engine.ReadStream(Stream, (byte*)pin.Pointer, buffer.Length, flags);
             if (refused != 0)
                 _reading = false;
         }
@@ -357,7 +365,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             return 0;
         if (_aheadEnd > _aheadStart)
             return TakeAhead(buffer);
-        if (_readAhead > 0 && buffer.Length < _readAhead)
+        if (buffer.Length < WorkersEngine.AheadSize)
         {
             _ahead ??= Engine.RentAhead();
             _aheadStart = _aheadEnd = 0;                                     // emptied first, as ReadAhead's refill
@@ -386,7 +394,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
                 Source.Reset();
                 version = Source.Version;
                 _reading = true;
-                refused = Engine.ReadStream(Stream, p, buffer.Length);
+                refused = Engine.ReadStream(Stream, p, buffer.Length, 0);
                 if (refused != 0)
                     _reading = false;
             }
@@ -398,33 +406,42 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
         }
     }
 
-    /// <inheritdoc/>
+    /// <summary>
+    /// Writes the rest of the body to a stream in fill reads: what the read-ahead buffer holds first, then one pooled
+    /// buffer of the body's length (at most <see cref="FillPiece"/>; <paramref name="bufferSize"/> is not read - the
+    /// fewer the hand-offs the cheaper) lent again and again, each answered once full or at the body's end and written
+    /// on. A 1 MiB answer read by GetByteArrayAsync is one hand-off from the worker.
+    /// </summary>
+    /// <param name="destination">The target.</param>
+    /// <param name="bufferSize">Not read: the fill reads' size is the body's.</param>
+    /// <param name="token">Cancels the copy, ending the body in its worker.</param>
+    /// <returns>When the body's end was written.</returns>
+    /// <exception cref="HttpIOException">The body failed.</exception>
+    /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
+    /// <exception cref="ObjectDisposedException">The body was disposed.</exception>
     internal override async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken token)
     {
-        if (_readAhead > 0)
+        if (_aheadEnd > _aheadStart)
         {
-            // What is ahead goes first; then the read-ahead buffer is lent whole, each answer written as it came.
-            if (_aheadEnd > _aheadStart)
-            {
-                await destination.WriteAsync(_ahead.AsMemory(_aheadStart, _aheadEnd - _aheadStart), token).ConfigureAwait(false);
-                _aheadStart = _aheadEnd;
-            }
-            _ahead ??= Engine.RentAhead();
-            int got;
-            while ((got = await Lend(_ahead, token).ConfigureAwait(false)) > 0)
-                await destination.WriteAsync(_ahead.AsMemory(0, got), token).ConfigureAwait(false);
-            if (_ahead is { } done)
-            {
-                _ahead = null;
-                Engine.ReturnAhead(done);
-            }
-            return;
+            await destination.WriteAsync(_ahead.AsMemory(_aheadStart, _aheadEnd - _aheadStart), token).ConfigureAwait(false);
+            _aheadStart = _aheadEnd;
         }
-        var buffer = ArrayPool<byte>.Shared.Rent(bufferSize > 0 ? bufferSize : CopyPiece);
+        if (_ahead is { } spare)
+        {
+            // The read-ahead buffer is not lent now (no read is on its way): back to the engine before the fills.
+            _ahead = null;
+            Engine.ReturnAhead(spare);
+        }
+        if (_ended)
+            return;                                                     // all of it was read ahead: no buffer to rent
+        var size = (int)Math.Clamp(_length ?? FillPiece, 1, FillPiece);
+        var buffer = ArrayPool<byte>.Shared.Rent(size);
         try
         {
             int n;
-            while ((n = await ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
+            // Each fill read is answered only when complete (full, ended or failed): the worker holds the buffer until
+            // then, and never after - the pool gets it back only once the last read was answered.
+            while ((n = await Lend(buffer.AsMemory(0, size), token, Native.ReadFill).ConfigureAwait(false)) > 0)
                 await destination.WriteAsync(buffer.AsMemory(0, n), token).ConfigureAwait(false);
         }
         finally
@@ -462,260 +479,6 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
         if (_status == 1)
             _ended = true;
         return length;
-    }
-}
-
-/// <summary>
-/// (C2) A pushed body (HTTPASM_UPSTREAM_STREAM_PULL not set): the worker hands each decoded chunk (at most its input,
-/// 64 KiB) to on_body, which copies it into a pooled array on a queue the reader takes from; past
-/// <see cref="HighWater"/> octets held, on_body pauses the connection, and a read that brings the queue down to
-/// <see cref="LowWater"/> resumes it (httpasm_upstream_resume) - a slow reader holds at most about HighWater plus a
-/// chunk, and the server's sending waits in TCP meanwhile. A copy into another stream hands it the queued arrays
-/// themselves.
-/// </summary>
-internal sealed class PushBody(WorkersEngine engine, nint stream, WorkersEngine.Pending owner)
-    : StreamedBody(engine, stream, owner)
-{
-    /// <summary>Held octets at or past which on_body pauses the connection.</summary>
-    private const int HighWater = 256 * 1024;
-
-    /// <summary>Held octets at or below which a read resumes a paused connection.</summary>
-    private const int LowWater = 64 * 1024;
-
-    /// <summary>The chunks delivered and not read yet, oldest first: each a pooled array and its octets.</summary>
-    private readonly Queue<(byte[] Array, int Length)> _held = new();
-
-    /// <summary>Octets of the queue's first array already read.</summary>
-    private int _headTaken;
-
-    /// <summary>Octets held and not read yet.</summary>
-    private int _heldOctets;
-
-    /// <summary>on_body paused the connection, and no resume was asked for since.</summary>
-    private bool _paused;
-
-    /// <summary>A reader waits for octets (or the end).</summary>
-    private bool _waiting;
-
-    /// <inheritdoc/>
-    internal override unsafe int Deliver(byte* octets, nuint length, int status)
-    {
-        // The copy happens outside the gate: the reader is held off only for the queue's update.
-        byte[]? array = null;
-        var n = (int)length;
-        if (n > 0)
-        {
-            array = ArrayPool<byte>.Shared.Rent(n);
-            new ReadOnlySpan<byte>(octets, n).CopyTo(array);
-        }
-        bool wake, pause = false;
-        lock (Gate)
-        {
-            if (Abandoned)
-            {
-                // Disposed: the cancel is on its way; nothing more is kept.
-                if (array is not null)
-                    ArrayPool<byte>.Shared.Return(array);
-            }
-            else if (array is not null)
-            {
-                _held.Enqueue((array, n));
-                _heldOctets += n;
-            }
-            if (status != 0)
-                FinalStatus = status;
-            else if (!Abandoned && _heldOctets >= HighWater)
-                pause = _paused = true;
-            wake = _waiting;
-            _waiting = false;
-        }
-        if (status != 0)
-            Owner.ReleaseHandle();
-        if (wake)
-            Source.SetResult(0);
-        return pause ? 1 : 0;
-    }
-
-    /// <inheritdoc/>
-    internal override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token)
-    {
-        if (buffer.IsEmpty)
-            return new(0);
-        if (token.IsCancellationRequested)
-            return ValueTask.FromCanceled<int>(token);
-        short version;
-        lock (Gate)
-        {
-            if (_heldOctets > 0)
-                return new(Take(buffer.Span));
-            if (Settled(token) is { } settled)
-                return settled;
-            Source.Reset();
-            version = Source.Version;
-            _waiting = true;
-        }
-        return WaitThenRead(buffer, version, token);
-    }
-
-    /// <summary>Waits for the worker's next delivery (or the end), then reads.</summary>
-    /// <param name="buffer">Where the octets go.</param>
-    /// <param name="version">The source's version for this wait.</param>
-    /// <param name="token">The read's token (watched while it waits).</param>
-    /// <returns>The octets read.</returns>
-    /// <exception cref="HttpIOException">The body failed.</exception>
-    /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
-    /// <exception cref="ObjectDisposedException">The body was disposed meanwhile.</exception>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<int> WaitThenRead(Memory<byte> buffer, short version, CancellationToken token)
-    {
-        using (Watch(token))
-            await new ValueTask<int>(this, version).ConfigureAwait(false);
-        // Woken by octets or the end: the read finds them now.
-        return await ReadAsync(buffer, token).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    internal override int Read(Span<byte> buffer)
-    {
-        if (buffer.IsEmpty)
-            return 0;
-        while (true)
-        {
-            short version;
-            lock (Gate)
-            {
-                if (_heldOctets > 0)
-                    return Take(buffer);
-                if (Settled(default) is { } settled)
-                    return settled.GetAwaiter().GetResult();
-                Source.Reset();
-                version = Source.Version;
-                _waiting = true;
-            }
-            new ValueTask<int>(this, version).AsTask().GetAwaiter().GetResult();
-        }
-    }
-
-    /// <inheritdoc/>
-    internal override async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken token)
-    {
-        while (true)
-        {
-            byte[]? array = null;
-            int start = 0, length = 0;
-            short version = 0;
-            ValueTask<int>? settled = null;
-            lock (Gate)
-            {
-                if (_held.TryDequeue(out var head))
-                {
-                    // The whole chunk goes to the destination as it is: no copy of ours.
-                    array = head.Array;
-                    start = _headTaken;
-                    length = head.Length - _headTaken;
-                    _headTaken = 0;
-                    _heldOctets -= length;
-                    ResumeIfDrained();
-                }
-                else if ((settled = Settled(token)) is null)
-                {
-                    Source.Reset();
-                    version = Source.Version;
-                    _waiting = true;
-                }
-            }
-            if (array is not null)
-            {
-                try
-                {
-                    await destination.WriteAsync(array.AsMemory(start, length), token).ConfigureAwait(false);
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(array);
-                }
-            }
-            else if (settled is { } outcome)
-            {
-                // The end (0) returns; a failure throws from here.
-                await outcome.ConfigureAwait(false);
-                return;
-            }
-            else
-            {
-                using (Watch(token))
-                    await new ValueTask<int>(this, version).ConfigureAwait(false);
-                token.ThrowIfCancellationRequested();
-            }
-        }
-    }
-
-    /// <inheritdoc/>
-    internal override void Abandon()
-    {
-        lock (Gate)
-        {
-            // The queued arrays go back now: nobody will read them.
-            while (_held.TryDequeue(out var head))
-                ArrayPool<byte>.Shared.Return(head.Array);
-            _heldOctets = 0;
-            _headTaken = 0;
-        }
-        base.Abandon();
-    }
-
-    /// <summary>Copies held octets into a read's buffer (under <see cref="StreamedBody.Gate"/>), giving each emptied array back, and
-    /// resumes a paused connection once the queue is down to <see cref="LowWater"/>.</summary>
-    /// <param name="destination">The read's buffer.</param>
-    /// <returns>The octets copied (at least one: the caller saw some held).</returns>
-    private int Take(Span<byte> destination)
-    {
-        var taken = 0;
-        while (taken < destination.Length && _held.TryPeek(out var head))
-        {
-            var n = Math.Min(destination.Length - taken, head.Length - _headTaken);
-            head.Array.AsSpan(_headTaken, n).CopyTo(destination[taken..]);
-            taken += n;
-            _headTaken += n;
-            if (_headTaken == head.Length)
-            {
-                _held.Dequeue();
-                ArrayPool<byte>.Shared.Return(head.Array);
-                _headTaken = 0;
-            }
-        }
-        _heldOctets -= taken;
-        ResumeIfDrained();
-        return taken;
-    }
-
-    /// <summary>A paused connection resumes once the queue is down to <see cref="LowWater"/> (under <see cref="StreamedBody.Gate"/>;
-    /// never after the final status or a disposal). A refused resume - the engine stopping - is left to the stop, whose
-    /// final status ends the body.</summary>
-    private void ResumeIfDrained()
-    {
-        if (_paused && _heldOctets <= LowWater && FinalStatus == 0 && !Abandoned)
-        {
-            _paused = false;
-            Engine.ResumeStream(Stream);
-        }
-    }
-
-    /// <summary>The outcome of a read that finds nothing held (under <see cref="StreamedBody.Gate"/>): the end's 0, the failure, the
-    /// disposal, or a read already waiting; null when the read should wait.</summary>
-    /// <param name="token">The read's token, for a cancellation's mapping.</param>
-    /// <returns>The read's result, or null.</returns>
-    private ValueTask<int>? Settled(CancellationToken token)
-    {
-        if (Abandoned)
-            return ValueTask.FromException<int>(Failure(Ecanceled, token));
-        if (FinalStatus == 1)
-            return new ValueTask<int>(0);
-        if (FinalStatus < 0)
-            return ValueTask.FromException<int>(Failure(FinalStatus, token));
-        if (_waiting)
-            return ValueTask.FromException<int>(new InvalidOperationException("A read of the response's body is already on its way: one at a time."));
-        return null;
     }
 }
 

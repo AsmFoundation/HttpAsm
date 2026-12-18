@@ -9161,6 +9161,8 @@ typedef int (*httpasm_upstream_body)(void *context, const uint8_t *octets, size_
 
 #define HTTPASM_UPSTREAM_STREAM_PULL  1u   /* (C2) pulled reads: nothing is read past the head until a read lends its
                                               buffer (httpasm_upstream_read); without it, pushed chunks */
+#define HTTPASM_UPSTREAM_READ_FILL    1u   /* (C2) httpasm_upstream_read's flag: answered only once the buffer is
+                                              full, the body ended or it failed */
 #define HTTPASM_UPSTREAM_STREAM_LENT  2u   /* (C2) the request's body lent until the answer's head (or its final
                                               failure), as httpasm_upstream_post_borrowed lends it; copied without */
 
@@ -9188,13 +9190,17 @@ int httpasm_upstream_post_streamed(httpasm_server *server, httpasm_upstream *ups
 int httpasm_upstream_resume(httpasm_server *server, httpasm_upstream_stream *stream);
 
 /* (C2) Pulled: lends buffer[0..capacity) for the body's next octets; on_body then gets them on the worker - as many as
- * came, at least one, or status 1 at the end (with any last octets) or < 0. A cleartext body of known length is read
- * from the socket straight into the buffer; any other is decoded first (chunked framing, TLS records) and copied. One
- * read at a time; between reads nothing is read (nor looked at, as for a pause), so the server's sending waits in TCP
- * for a reader that waits. From any thread. The buffer must stay until on_body returns. Returns 0; -EINVAL (a NULL
- * argument, capacity 0, or a pushed stream); -EBUSY (a read is already on its way); -ECANCELED (its worker ended: a
- * caller's mistake, past the final status). */
-int httpasm_upstream_read(httpasm_server *server, httpasm_upstream_stream *stream, uint8_t *buffer, size_t capacity);
+ * came, at least one, or status 1 at the end (with any last octets) or < 0. With HTTPASM_UPSTREAM_READ_FILL the read
+ * is answered only once its buffer is full, the body ended (status 1, the octets that came) or it failed: a whole body
+ * read into one buffer in one answer - what a caller that buffers the body wants (the read waits for the octets the
+ * server has not sent yet, within the response timeout). A cleartext body of known length is read from the socket
+ * straight into the buffer; any other is decoded first (chunked framing, TLS records) and copied. One read at a time;
+ * between reads nothing is read (nor looked at, as for a pause), so the server's sending waits in TCP for a reader
+ * that waits. From any thread. The buffer must stay until on_body returns. Returns 0; -EINVAL (a NULL argument,
+ * capacity 0, a flag not known, or a pushed stream); -EBUSY (a read is already on its way); -ECANCELED (its worker
+ * ended: a caller's mistake, past the final status). */
+int httpasm_upstream_read(httpasm_server *server, httpasm_upstream_stream *stream, uint8_t *buffer, size_t capacity,
+                          uint32_t flags);
 
 /* ------------------------------------------------------------------------------------------
  * The proxy (phase G2): an httpasm_handler that routes each request by its host to an upstream

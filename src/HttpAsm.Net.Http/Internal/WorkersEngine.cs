@@ -90,25 +90,26 @@ internal sealed class WorkersEngine : IClientEngine
     /// <summary>(C1) Guards <see cref="_tls"/>'s creation: two first https requests at once make one setup.</summary>
     private readonly Lock _tlsGate = new();
 
-    /// <summary>(M5's client, C2, under measurement) How answers' bodies are handed over: whole (C1's), or streamed
-    /// from the head on - pushed or pulled (<see cref="HttpAsmClientOptions.Streaming"/>).</summary>
+    /// <summary>(M5's client, C2) How answers' bodies are handed over: streamed from the head on (the default, the
+    /// owner's pick of 2026-12-18), or whole (C1's, kept until the fill reads are measured against it;
+    /// <see cref="HttpAsmClientOptions.Streaming"/>).</summary>
     private readonly HttpAsmBodyStreaming _streaming;
 
-    /// <summary>(C2, PullAhead) A pulled body's read-ahead buffer: what one round trip through the worker brings for
-    /// the reads smaller than it.</summary>
+    /// <summary>(C2) A pulled body's read-ahead buffer: what one round trip through the worker brings for the reads
+    /// smaller than it.</summary>
     internal const int AheadSize = 256 * 1024;
 
-    /// <summary>(C2, PullAhead) Read-ahead buffers given back by bodies that ended, pinned (the POH), at most
+    /// <summary>(C2) Read-ahead buffers given back by bodies that ended, pinned (the POH), at most
     /// <see cref="AheadKept"/> kept.</summary>
     private readonly ConcurrentQueue<byte[]> _ahead = new();
 
-    /// <summary>(C2, PullAhead) How many read-ahead buffers the engine keeps for the next bodies.</summary>
+    /// <summary>(C2) How many read-ahead buffers the engine keeps for the next bodies.</summary>
     private const int AheadKept = 64;
 
-    /// <summary>(C2, PullAhead) Buffers in <see cref="_ahead"/>, counted beside the queue.</summary>
+    /// <summary>(C2) Buffers in <see cref="_ahead"/>, counted beside the queue.</summary>
     private int _aheadCount;
 
-    /// <summary>(C2, PullAhead) A read-ahead buffer: a kept one, or a new pinned one (no GCHandle per read).</summary>
+    /// <summary>(C2) A read-ahead buffer: a kept one, or a new pinned one (no GCHandle per read).</summary>
     /// <returns>A buffer of <see cref="AheadSize"/> octets.</returns>
     internal byte[] RentAhead()
     {
@@ -120,7 +121,7 @@ internal sealed class WorkersEngine : IClientEngine
         return GC.AllocateUninitializedArray<byte>(AheadSize, pinned: true);
     }
 
-    /// <summary>(C2, PullAhead) A body that ended gives its read-ahead buffer back (kept up to <see cref="AheadKept"/>;
+    /// <summary>(C2) A body that ended gives its read-ahead buffer back (kept up to <see cref="AheadKept"/>;
     /// past that the collector takes it).</summary>
     /// <param name="buffer">The buffer, no longer lent.</param>
     internal void ReturnAhead(byte[] buffer)
@@ -312,13 +313,14 @@ internal sealed class WorkersEngine : IClientEngine
     /// <param name="stream">The native stream.</param>
     /// <param name="buffer">The buffer, pinned until the answer.</param>
     /// <param name="length">Its room (at least 1).</param>
+    /// <param name="flags">The read's flags (<see cref="Native.ReadFill"/>: answered once full or at the end).</param>
     /// <returns>0; -ECANCELED once the engine is disposed (its stop ends the body); the call's own refusal.</returns>
-    internal unsafe int ReadStream(nint stream, byte* buffer, int length)
+    internal unsafe int ReadStream(nint stream, byte* buffer, int length, uint flags)
     {
         Interlocked.Increment(ref _posting);
         try
         {
-            return Volatile.Read(ref _disposed) != 0 ? Ecanceled : Native.UpstreamRead(_server, stream, buffer, (nuint)length);
+            return Volatile.Read(ref _disposed) != 0 ? Ecanceled : Native.UpstreamRead(_server, stream, buffer, (nuint)length, flags);
         }
         finally
         {
@@ -375,8 +377,7 @@ internal sealed class WorkersEngine : IClientEngine
                 // until the head (PostAsync keeps it pinned until its task completes, which OnHead does).
                 var head = (nint)(delegate* unmanaged[Cdecl]<nint, nint, HttpAsmClientResponse*, int, void>)&OnHead;
                 var onBody = (nint)(delegate* unmanaged[Cdecl]<nint, byte*, nuint, int, int>)&OnBody;
-                var flags = (_streaming is HttpAsmBodyStreaming.Pull or HttpAsmBodyStreaming.PullAhead ? Native.StreamPull : 0u)
-                            | (body is not null ? Native.StreamLent : 0u);
+                var flags = Native.StreamPull | (body is not null ? Native.StreamLent : 0u);
                 return Native.UpstreamPostStreamed(_server, upstream, &native, body is not null ? (byte*)pin.Pointer : null,
                     (nuint)(body?.Length ?? 0), flags, head, onBody, context);
             }
@@ -494,8 +495,8 @@ internal sealed class WorkersEngine : IClientEngine
 
     /// <summary>
     /// (C2) head(), on the worker: an answer whose body is still on its way completes the request's task now, its
-    /// content the body read as it comes (<see cref="StreamedContent"/> over a <see cref="PushBody"/> or a
-    /// <see cref="PullBody"/>); one that came whole, or a failure, ends it as <see cref="OnDone"/> does. The body
+    /// content the body read as it comes (<see cref="StreamedContent"/> over a <see cref="PullBody"/>); one that
+    /// came whole, or a failure, ends it as <see cref="OnDone"/> does. The body
     /// holds a reference to the request's GC handle - taken before the task completes, so the send's own release
     /// cannot free it first - until its final status. Never throws: a body made before a failure is abandoned (its
     /// connection closed), never left holding one.
@@ -516,12 +517,9 @@ internal sealed class WorkersEngine : IClientEngine
                 Answer(pending, response, error);
                 return;
             }
-            StreamedBody body = pending.Engine._streaming switch
-            {
-                HttpAsmBodyStreaming.Pull => new PullBody(pending.Engine, stream, pending),
-                HttpAsmBodyStreaming.PullAhead => new PullBody(pending.Engine, stream, pending, AheadSize),
-                _ => new PushBody(pending.Engine, stream, pending),
-            };
+            // The head's Content-Length, when it named one: a fill read's buffer is no larger than the body.
+            long? length = (response->Head.Flags & Native.HeadContentLength) != 0 ? (long)response->Head.ContentLength : null;
+            StreamedBody body = new PullBody(pending.Engine, stream, pending, length);
             pending.AddHandleReference();
             pending.Body = body;
             pending.Completion.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, new StreamedContent(body)));

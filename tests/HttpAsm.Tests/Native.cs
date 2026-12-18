@@ -3523,16 +3523,18 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_resume")]
     internal static partial int UpstreamResume(nint server, nint stream);
 
-    /// <summary>int httpasm_upstream_read(server, stream, buffer, capacity) (C2): lends a buffer for a pulled body's
-    /// next octets, which on_body then gets on the worker (octets: this buffer).</summary>
+    /// <summary>int httpasm_upstream_read(server, stream, buffer, capacity, flags) (C2): lends a buffer for a pulled
+    /// body's next octets, which on_body then gets on the worker (octets: this buffer) - with
+    /// <see cref="StreamAbi.Fill"/>, only once the buffer is full, the body ended or it failed.</summary>
     /// <param name="server">The server it was posted to.</param>
     /// <param name="stream">The stream head() gave.</param>
     /// <param name="buffer">The buffer (kept until on_body returns).</param>
     /// <param name="capacity">Its room (0 is refused).</param>
-    /// <returns>0, -EINVAL (a NULL argument, capacity 0, a pushed stream), -EBUSY (a read already on its way) or
-    /// -ECANCELED.</returns>
+    /// <param name="flags"><see cref="StreamAbi.Fill"/>, or 0; any other bit is refused.</param>
+    /// <returns>0, -EINVAL (a NULL argument, capacity 0, a flag not known, a pushed stream), -EBUSY (a read already on
+    /// its way) or -ECANCELED.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_read")]
-    internal static partial int UpstreamRead(nint server, nint stream, byte* buffer, nuint capacity);
+    internal static partial int UpstreamRead(nint server, nint stream, byte* buffer, nuint capacity, uint flags);
 
     /// <summary>const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange
     /// *exchange): HTTPS's state of the exchange's connection, or NULL on cleartext.</summary>

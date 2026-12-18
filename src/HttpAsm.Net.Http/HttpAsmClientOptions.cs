@@ -171,13 +171,12 @@ public sealed class HttpAsmClientOptions
     internal bool ReusesConnections => _idleTimeout != TimeSpan.Zero && _connectionLifetime != TimeSpan.Zero;
 
     /// <summary>
-    /// (M5's client, C2, under measurement: the owner's pick of 2026-12-17, "measure both") How the workers engine
-    /// hands an answer's body over: whole (C1's, the default until the measurement decides), or streamed from its head
-    /// on - pushed chunks or pulled reads behind one stream. Internal, as C0's engine switch was while it was measured:
-    /// the bench sets it (InternalsVisibleTo), and the owner's pick then decides what stays and whether it is an option.
-    /// The blocking engine reads every answer whole whatever this says.
+    /// (M5's client, C2) How the workers engine hands an answer's body over: streamed from its head on (the default,
+    /// the owner's pick of 2026-12-18), or whole (C1's) - kept internal, for the bench, only until its fill reads are
+    /// measured against the whole path for HttpClient's buffering (InternalsVisibleTo names the bench meanwhile). The
+    /// blocking engine reads every answer whole whatever this says.
     /// </summary>
-    internal HttpAsmBodyStreaming Streaming { get; set; } = HttpAsmBodyStreaming.Whole;
+    internal HttpAsmBodyStreaming Streaming { get; set; } = HttpAsmBodyStreaming.Streamed;
 
     /// <summary>A copy, so a handler holds values its caller can no longer change (the TLS roots' octets read now).</summary>
     /// <returns>A new options object with the same values.</returns>
@@ -199,8 +198,9 @@ public sealed class HttpAsmClientOptions
 }
 
 /// <summary>
-/// (M5's client, C2, under measurement) How the workers engine hands an answer's body over
-/// (<see cref="HttpAsmClientOptions.Streaming"/>).
+/// (M5's client, C2) How the workers engine hands an answer's body over
+/// (<see cref="HttpAsmClientOptions.Streaming"/>): <see cref="Streamed"/>, the default, or <see cref="Whole"/>,
+/// kept until the fill reads are measured against it.
 /// </summary>
 internal enum HttpAsmBodyStreaming
 {
@@ -209,20 +209,12 @@ internal enum HttpAsmBodyStreaming
     /// max_response.</summary>
     Whole,
 
-    /// <summary>The task completes at the head; the worker pushes the body's chunks as they are decoded into a bounded
-    /// queue the response's stream reads from, pausing the connection while the queue is full
-    /// (httpasm_upstream_post_streamed without HTTPASM_UPSTREAM_STREAM_PULL).</summary>
-    Push,
-
-    /// <summary>The task completes at the head; each read of the response's stream lends its own buffer to the worker,
-    /// which fills it - straight from the socket for a cleartext body of known length - and nothing is read between
-    /// reads (HTTPASM_UPSTREAM_STREAM_PULL).</summary>
-    Pull,
-
-    /// <summary><see cref="Pull"/> with a read-ahead buffer: a read smaller than 256 KiB lends the engine's 256 KiB
-    /// pinned buffer instead, and it and the reads after it are answered from that buffer until it is drained - one
-    /// round trip through the worker per 256 KiB.</summary>
-    PullAhead,
+    /// <summary>The default (the owner's pick of 2026-12-18, "Read-ahead + filled read"): the task completes at the
+    /// head and the body is pulled - the caller's reads through a 256 KiB read-ahead, HttpClient's buffering in fill
+    /// reads of the body's length (HTTPASM_UPSTREAM_STREAM_PULL, HTTPASM_UPSTREAM_READ_FILL). Pushed chunks and plain
+    /// pulled reads were measured too (worker1, 2026-12-18) and won no scenario; the library keeps both kinds of
+    /// stream.</summary>
+    Streamed,
 }
 
 /// <summary>
