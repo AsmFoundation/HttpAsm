@@ -120,7 +120,7 @@ public sealed unsafe class QuicNetTests
         using var world = new QuicWorld();
         using var net = new QuicNet(3, Link(), Link());
         QuicNetFlow f = net.Add(world, new QuicNetWork(4 << 20), server: c => c->Cc = cc);
-        QuicAddress moved = QuicPaths.V4(192, 0, 2, 10, 61_000);
+        HttpAsmAddress moved = QuicPaths.V4(192, 0, 2, 10, 61_000);
         net.At(QuicNet.Start + 1_500_000, () => f.SeenAs = moved);
         Settle(net);
         Assert.True(f.DoneAt > QuicNet.Start + 1_500_000, net.Describe());       // (the move came mid-transfer)

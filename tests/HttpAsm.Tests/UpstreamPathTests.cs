@@ -914,7 +914,8 @@ public sealed unsafe class UpstreamPathTests
         UpstreamMember* records = stackalloc UpstreamMember[members.Length];
         for (int i = 0; i < members.Length; i++)
         {
-            records[i] = new UpstreamMember { Address = members[i].Address, Port = (ushort)members[i].Port };
+            // (2026-12-18) the member's httpasm_address, from the tests' network-order IPv4 uints
+            records[i] = new UpstreamMember { Address = HttpAsmAddress.FromIpv4(members[i].Address, members[i].Port) };
         }
 
         var options = new UpstreamOptions { Members = records, MemberCount = (uint)members.Length };
@@ -937,8 +938,8 @@ public sealed unsafe class UpstreamPathTests
 /// </summary>
 internal sealed class RawUpstream : IDisposable
 {
-    /// <summary>The listener.</summary>
-    private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+    /// <summary>The listener: on 127.0.0.1, or (2026-12-18) the address the constructor was given.</summary>
+    private readonly TcpListener listener;
 
     /// <summary>Every accepted socket, closed by Dispose.</summary>
     private readonly ConcurrentBag<Socket> sockets = [];
@@ -951,9 +952,12 @@ internal sealed class RawUpstream : IDisposable
 
     /// <summary>Starts listening and accepting.</summary>
     /// <param name="serve">Serves one connection (on its own thread); a socket error or a disposed socket ends it quietly.</param>
-    public RawUpstream(Action<Socket, int> serve)
+    /// <param name="at">(2026-12-18, one address type everywhere) Where to listen: 127.0.0.1 by default, or ::1 for the
+    /// clients' IPv6 tests.</param>
+    public RawUpstream(Action<Socket, int> serve, IPAddress? at = null)
     {
         this.serve = serve;
+        listener = new TcpListener(at ?? IPAddress.Loopback, 0);
         listener.Start();
         Port = ((IPEndPoint)listener.LocalEndpoint).Port;
         Task.Factory.StartNew(Accept, TaskCreationOptions.LongRunning);

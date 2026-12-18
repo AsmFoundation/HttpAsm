@@ -466,7 +466,7 @@ static int parse_url(const char *text, size_t length, struct url *u)
 /* resolve: a host's address of either family for QUIC (getaddrinfo's first UDP answer: the runner's names resolve
  * through the containers' hosts files - server4 to IPv4, server6 to IPv6, server46 to both, IPv4 first).
  *   host  the name or literal; port  the port; address  filled. Returns 0, or -1 when nothing resolves. */
-static int resolve(const char *host, unsigned port, httpasm_quic_address *address)
+static int resolve(const char *host, unsigned port, httpasm_address *address)
 {
     struct addrinfo hints, *list = NULL;
     memset(&hints, 0, sizeof hints);
@@ -520,7 +520,7 @@ static httpasm_client_response responses[MAX_REQUESTS];
  *   for the newest session the connection's tickets gave (NULL: not kept); update_keys  non-zero: the keys updated
  *   between the connect and the requests (the keyupdate case).
  * Returns 0 when every request was answered 200 and saved, 1 otherwise (each failure printed). */
-static int exchange(const httpasm_quic_address *address, const httpasm_tls13_client_config *tls, const char *host,
+static int exchange(const httpasm_address *address, const httpasm_tls13_client_config *tls, const char *host,
                     const uint8_t *session, size_t session_length, const char *downloads, size_t first, size_t count,
                     uint8_t *saved, size_t saved_capacity, int64_t *saved_length, int update_keys)
 {
@@ -611,7 +611,7 @@ static int run_client(const char *testcase)
         requests[i].target = (const uint8_t *)urls[i].path;
         requests[i].target_length = (uint32_t)strlen(urls[i].path);
     }
-    httpasm_quic_address address;
+    httpasm_address address;
     if (resolve(env_or("QNS_HOST", urls[0].host), urls[0].port, &address) != 0)
         fail_setup("the server's host does not resolve");
 

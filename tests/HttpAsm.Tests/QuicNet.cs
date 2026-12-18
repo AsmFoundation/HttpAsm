@@ -457,7 +457,7 @@ internal sealed unsafe class QuicNetFlow : IDisposable
     private const int Outstanding = 4;
 
     /// <summary>The server's address and port.</summary>
-    private static readonly QuicAddress ServerAddress = QuicPaths.V4(198, 51, 100, 7, 443);
+    private static readonly HttpAsmAddress ServerAddress = QuicPaths.V4(198, 51, 100, 7, 443);
 
     /// <summary>Each side's timer generation: a timer event made before the side's latest activity is stale.</summary>
     private long clientTimer;
@@ -523,10 +523,10 @@ internal sealed unsafe class QuicNetFlow : IDisposable
     public QuicEndpoint? Server { get; private set; }
 
     /// <summary>The client's own address.</summary>
-    public QuicAddress ClientAddress { get; }
+    public HttpAsmAddress ClientAddress { get; }
 
     /// <summary>The client's address as the server sees it (a NAT in front of the client: change it to rebind).</summary>
-    public QuicAddress SeenAs { get; set; }
+    public HttpAsmAddress SeenAs { get; set; }
 
     /// <summary>When the client started, microseconds.</summary>
     public ulong StartedAt { get; private set; }

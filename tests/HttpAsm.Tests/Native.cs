@@ -3029,14 +3029,14 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_qpack_encoder_entry")]
     internal static partial int QpackEncoderEntry(byte* encoder, ulong index, HttpField* field);
 
-    /// <summary>httpasm_client *httpasm_client_connect(address, port, timeout_ms, int *error).</summary>
-    /// <param name="address">IPv4, network byte order.</param>
-    /// <param name="port">The port.</param>
+    /// <summary>httpasm_client *httpasm_client_connect(const httpasm_address *address, timeout_ms, int *error) (an IPv4
+    /// address and a port until 2026-12-18).</summary>
+    /// <param name="address">IPv4 or IPv6 and its port (null: refused, -EINVAL).</param>
     /// <param name="timeoutMs">The connect and I/O timeout (0: none).</param>
     /// <param name="error">Receives -errno on failure.</param>
     /// <returns>The client, or null.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_client_connect")]
-    internal static partial nint ClientConnect(uint address, ushort port, uint timeoutMs, int* error);
+    internal static partial nint ClientConnect(HttpAsmAddress* address, uint timeoutMs, int* error);
 
     /// <summary>int httpasm_client_send(client, request, body, length, response).</summary>
     /// <param name="client">The client.</param>
@@ -3216,17 +3216,16 @@ internal static unsafe partial class Native
     internal static partial long OnlineStaple(nint online, ChainResult* result, TrustStore* store, byte** certificates, nuint* lengths,
         nuint count, long time, byte* output, nuint capacity, long* expires, byte* work, nuint workSize);
 
-    /// <summary>httpasm_client *httpasm_client_connect_tls(address, port, timeout_ms, config,
+    /// <summary>httpasm_client *httpasm_client_connect_tls(const httpasm_address *address, timeout_ms, config,
     /// options, int *error) (HTTPS, M2 step 5): the connect, then the whole TLS 1.3 handshake.</summary>
-    /// <param name="address">IPv4, network byte order.</param>
-    /// <param name="port">The port.</param>
+    /// <param name="address">IPv4 or IPv6 and its port.</param>
     /// <param name="timeoutMs">The connect's and every I/O's timeout (0: none).</param>
     /// <param name="config">An initialized client configuration (kept by pointer: it outlives the client).</param>
     /// <param name="options">The connection's options (server_name, a session), or null.</param>
     /// <param name="error">Receives -errno or -(HTTPASM_ERROR_TLS_ALERT + alert [+ _PEER]) on failure.</param>
     /// <returns>The client, or null.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_client_connect_tls")]
-    internal static partial nint ClientConnectTls(uint address, ushort port, uint timeoutMs, TlsClientConfig* config, TlsClientOptions* options, int* error);
+    internal static partial nint ClientConnectTls(HttpAsmAddress* address, uint timeoutMs, TlsClientConfig* config, TlsClientOptions* options, int* error);
 
     /// <summary>const httpasm_tls13_connection *httpasm_client_tls(client): the TLS state, or
     /// null (cleartext, or a null client). Read only.</summary>
@@ -3257,7 +3256,7 @@ internal static unsafe partial class Native
     /// <param name="error">Receives -errno or -(HTTPASM_ERROR_TLS_ALERT + alert [+ _PEER]) on failure (null allowed).</param>
     /// <returns>The client, or 0.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_client_connect_quic")]
-    internal static partial nint ClientConnectQuic(QuicAddress* address, uint timeoutMs, TlsClientConfig* tls, byte* serverName,
+    internal static partial nint ClientConnectQuic(HttpAsmAddress* address, uint timeoutMs, TlsClientConfig* tls, byte* serverName,
         byte* session, nuint sessionLength, int* error);
 
     /// <summary>(M4 step 9b) int httpasm_client_send_many(client, requests, count, responses): HTTP/3's requests at once,
@@ -3430,14 +3429,13 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_proxy_destroy")]
     internal static partial void ProxyDestroy(nint proxy);
 
-    /// <summary>const httpasm_tls13_server_config *httpasm_proxy_tls_select(context, address, port)
+    /// <summary>const httpasm_tls13_server_config *httpasm_proxy_tls_select(context, const httpasm_address *peer)
     /// (phase G2), called directly: the configuration a client of that address would start under.</summary>
     /// <param name="proxy">The proxy.</param>
-    /// <param name="address">IPv4, network byte order.</param>
-    /// <param name="port">Host byte order (unused by the proxy).</param>
+    /// <param name="peer">The client's address, either family (its port unused by the proxy).</param>
     /// <returns>The options' certificate_tls, or 0.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_proxy_tls_select")]
-    internal static partial nint ProxyTlsSelect(nint proxy, uint address, ushort port);
+    internal static partial nint ProxyTlsSelect(nint proxy, HttpAsmAddress* peer);
 
     /// <summary>The address of httpasm_proxy_handler, for httpasm_server_options.handler.</summary>
     internal static nint ProxyHandlerFunction => Export("httpasm_proxy_handler");
@@ -3507,14 +3505,14 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_tls")]
     internal static partial nint ExchangeTls(nint exchange);
 
-    /// <summary>int httpasm_exchange_peer(const httpasm_exchange *exchange, uint32_t *address, uint16_t
-    /// *port) (phase G): the client the exchange's connection came from, as accept saw it.</summary>
+    /// <summary>int httpasm_exchange_peer(const httpasm_exchange *exchange, httpasm_address *peer) (phase G; an IPv4
+    /// address and port, -EAFNOSUPPORT for an IPv6 client, until 2026-12-18): the client the exchange's connection came
+    /// from, as accept saw it, either family.</summary>
     /// <param name="exchange">The exchange (0 is refused).</param>
-    /// <param name="address">Its IPv4 address, network byte order (null: not wanted).</param>
-    /// <param name="port">Its port, host byte order (null: not wanted).</param>
-    /// <returns>0, or -EINVAL for a null exchange.</returns>
+    /// <param name="peer">Receives the address (null is refused).</param>
+    /// <returns>0; -EINVAL for a null exchange or peer; -EOPNOTSUPP over QUIC.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_peer")]
-    internal static partial int ExchangePeer(nint exchange, uint* address, ushort* port);
+    internal static partial int ExchangePeer(nint exchange, HttpAsmAddress* peer);
 
     /// <summary>void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset).</summary>
     /// <param name="addr">A placement hint; zero lets the kernel choose.</param>

@@ -10538,3 +10538,40 @@ left to another), a later `SetHandlerLifetime` winning, the handler built at the
 typed client's requests on one pooled connection, the disposal with the provider (and of every name of it, and of no
 other provider's), the factory alone keeping its handler (a test that fails should a .NET release change it), and the
 argument checks.
+
+**One address type everywhere: IPv6 beside IPv4** (2026-12-18, the owner's pick of 2026-12-17: one address type, IPv6
+beside IPv4, IPv6 later). The QUIC API's `httpasm_quic_address` became the library's one socket address,
+`httpasm_address` (24 octets, its layout unchanged), in a header section of its own (Addresses), and every API that
+takes or reports where a peer is uses it - a hard break, no alias, the new CHANGELOG's migration table naming each
+change:
+
+- **The TCP clients** (`httpasm_client_connect`, `_tls`) take a `const httpasm_address *` for the IPv4 address and port
+  they took: the sockaddr is built before the socket, whose family it decides; a NULL address is -EINVAL and another
+  family -EAFNOSUPPORT, before any socket. The QUIC client's argument and the QUIC paths keep their layout under the
+  new name. The certificate fetcher stays IPv4 (its resolver and policy ranges are IPv4's) and builds the address
+  for its connect on its frame, which grew by 16 octets, the target still flush against its top.
+- **An upstream member** is 32 octets (`httpasm_address`, `flags`, `reserved`; 16 before): create refuses a family
+  other than AF_INET and AF_INET6, and `up_open` dials either.
+- **The server's peer.** A connection keeps its client as an `httpasm_address` (24 octets where phase G kept 8: an IPv4
+  address, the port, the family), so `httpasm_exchange_peer(exchange, httpasm_address *)` reports an IPv6 client whole
+  (-EAFNOSUPPORT and no address before) and the options' `tls_select` is asked for every client with a pointer to it
+  (IPv6 clients went unasked). The proxy's access rules keep their IPv4 networks: an IPv6 client still fits none -
+  refused while any rule exists, NULL from `httpasm_proxy_tls_select`, no X-Forwarded-For (the proxy formats IPv4
+  alone) - IPv6 networks and an RFC 5952 formatter being proxy features of their own.
+- **The handler** reaches IPv6 literals and names with IPv6 addresses only, a name's IPv4 address still first when it
+  has both (no Happy Eyeballs: one address a name). Found on the way: .NET's `Uri.IdnHost` drops an IPv6 literal's
+  brackets and keeps its zone ("::1", "fe80::1%25eth0", read on .NET 10), so Host came out as "::1:8080" and the
+  library's writer refused it (HTTPASM_ERROR_AUTHORITY); an IPv6 literal's Host and TLS identity now come from
+  `Uri.Host` (bracketed, the zone left out as RFC 6874 4 asks), its address from `DnsSafeHost` unescaped.
+- **Also found:** `httpasm_client_connect`'s frame (five pushes and 40 octets) left rsp 8 off the ABI's alignment at
+  its `calloc` and `malloc` calls since M1; its new frame is checked at build time, as the TLS connect's was.
+
+Unchanged, and not addresses of this kind: the server's listening addresses (`address4`, `address6`, `scope_id`: two
+at once, the decision of 2026-12-07), a URL's IP literal, the fetch's policy and answers, a proxy rule's network.
+Tests: the clients over IPv6 and their refusals (`ClientTests`, `HttpsClientTests`), the handler to `[::1]` through both
+engines (`HttpClientAddressTests`: one connection, Host `[::1]:port`), an IPv6-only name's first address
+(`HostResolverTests`), create's family refusals and an IPv6 member (`UpstreamTests`), `PeerTests` rewritten for the
+new contract (IPv6 clients reported and asked about, a NULL peer refused, the raw octets checked), the proxy's select
+for IPv6 and IPv4-mapped clients under a catch-all CERTIFICATE rule (`ProxyTests`); the C programs - the faults
+program, the deadline and signals programs, the fuzzers, h3get, the interop endpoint and the upstream probe - on the
+new calls.

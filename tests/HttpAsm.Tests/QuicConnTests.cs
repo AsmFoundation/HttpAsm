@@ -220,7 +220,7 @@ public sealed unsafe class QuicConnTests
     }
 
     /// <summary>The structures 4a-2 adds have the sizes the C header gives them, and the bindings' copies match: 87
-    /// httpasm_quic_address, 88 httpasm_quic_path, 89 httpasm_quic_config (472 octets since M4 step 12a's NEW_TOKEN claims register, 464 with 7c's application
+    /// httpasm_address, 88 httpasm_quic_path, 89 httpasm_quic_config (472 octets since M4 step 12a's NEW_TOKEN claims register, 464 with 7c's application
     /// context, 448 with 5d's Careful Resume fields), 90
     /// httpasm_quic_event, 91 httpasm_quic_burst, 92 the opaque connection (HTTPASM_QUIC_CONNECTION_SIZE, which the core's
     /// build checks against its layout).</summary>
@@ -229,7 +229,7 @@ public sealed unsafe class QuicConnTests
     {
         Platform.RequireLinuxX64();
         Assert.Equal(24u, Native.StructSize(87));
-        Assert.Equal((uint)sizeof(QuicAddress), Native.StructSize(87));
+        Assert.Equal((uint)sizeof(HttpAsmAddress), Native.StructSize(87));
         Assert.Equal(48u, Native.StructSize(88));
         Assert.Equal((uint)sizeof(QuicPath), Native.StructSize(88));
         Assert.Equal(472u, Native.StructSize(89));

@@ -366,13 +366,15 @@ internal sealed class BlockingEngine : IClientEngine
             }
             nint client;
             int error;
+            // (2026-12-18) The library's one address type: IPv4 or IPv6, read during the connect only.
+            var address = HttpAsmAddress.From(_origin.Address, _origin.Port);
             if (_origin.Tls)
             {
                 var tls = _engine.TlsSetup();
-                client = Native.ClientConnectTls(_origin.Address, _origin.Port, _connectTimeout, tls.Config, tls.OptionsFor(_origin), &error);
+                client = Native.ClientConnectTls(&address, _connectTimeout, tls.Config, tls.OptionsFor(_origin), &error);
             }
             else
-                client = Native.ClientConnect(_origin.Address, _origin.Port, _connectTimeout, &error);
+                client = Native.ClientConnect(&address, _connectTimeout, &error);
             if (client == 0)
                 throw new HttpRequestException($"HttpAsm's client could not connect to {_origin.Authority}: {Errors.Describe(error)}.");
             return new Lease(client, false, now);

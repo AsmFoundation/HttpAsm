@@ -6,6 +6,8 @@
     href: structures.md
   - name: The library
     href: library.md
+  - name: Addresses
+    href: addresses.md
   - name: CPU tiers
     href: cpu.md
   - name: Randomness

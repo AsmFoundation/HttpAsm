@@ -4,9 +4,9 @@
 to an `HttpClient` in place of .NET's `SocketsHttpHandler`, and the rest of the application stays as it is.
 
 > [!NOTE]
-> **Its first phases.** HTTP/1.1 in the clear and over TLS 1.3 or 1.2, to IPv4 addresses and to names that resolve to
-> one, bodies sent and read whole, connections pooled per origin. IPv6, streaming bodies, HTTP/2 and HTTP/3, redirects,
-> cookies, decompression, credentials and proxies come next; a request that needs one is refused with an exception
+> **Its first phases.** HTTP/1.1 in the clear and over TLS 1.3 or 1.2, to IPv4 and IPv6 addresses and to names that
+> resolve to one (a name's IPv4 address first when it has both), bodies sent and read whole, connections pooled per
+> origin. Streaming bodies, HTTP/2 and HTTP/3, redirects, cookies, decompression, credentials and proxies come next; a request that needs one is refused with an exception
 > naming what is missing, never served some other way. Linux x64 only: elsewhere the first request throws
 > `PlatformNotSupportedException`, and building the handler still works everywhere.
 

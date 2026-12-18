@@ -262,7 +262,7 @@ section .text
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
-; httpasm_client *httpasm_client_connect_quic(const httpasm_quic_address *address, uint32_t timeout_ms,
+; httpasm_client *httpasm_client_connect_quic(const httpasm_address *address, uint32_t timeout_ms,
 ;     const httpasm_tls13_client_config *tls, const char *server_name, const uint8_t *session,
 ;     size_t session_length, int *error)
 ;   A client speaking HTTP/3 to the server at address (IPv4 or IPv6, its port in host order), over QUIC: the handshake
@@ -338,7 +338,7 @@ httpasm_client_connect_quic:
     jmp     .fail
 .named:
     mov     r12d, ecx                       ; (the name's octets, until r12 becomes the block)
-    movzx   eax, word [r13 + httpasm_quic_address.family]
+    movzx   eax, word [r13 + httpasm_address.family]
     mov     ebp, -EAFNOSUPPORT
     cmp     eax, AF_INET
     je      .family_known
@@ -410,7 +410,7 @@ httpasm_client_connect_quic:
     jz      .no_memory_client
 
     ; The socket: non-blocking (every wait is qc_run's poll, against the connection's timers).
-    movzx   edi, word [r13 + httpasm_quic_address.family]
+    movzx   edi, word [r13 + httpasm_address.family]
     mov     esi, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC
     xor     edx, edx
     mov     eax, SYS_socket
@@ -424,7 +424,7 @@ httpasm_client_connect_quic:
     mov     edi, eax
     mov     esi, IPPROTO_IP
     mov     edx, IP_MTU_DISCOVER
-    cmp     word [r13 + httpasm_quic_address.family], AF_INET6
+    cmp     word [r13 + httpasm_address.family], AF_INET6
     jne     .mtu
     mov     esi, IPPROTO_IPV6
     mov     edx, IPV6_MTU_DISCOVER
@@ -443,7 +443,7 @@ httpasm_client_connect_quic:
     mov     edi, [rbx + client.fd]
     mov     esi, IPPROTO_IP
     mov     edx, IP_RECVTOS
-    cmp     word [r13 + httpasm_quic_address.family], AF_INET6
+    cmp     word [r13 + httpasm_address.family], AF_INET6
     jne     .recv_ecn
     mov     esi, IPPROTO_IPV6
     mov     edx, IPV6_RECVTCLASS
@@ -453,25 +453,25 @@ httpasm_client_connect_quic:
     mov     eax, SYS_setsockopt
     syscall
     ; The server's socket address.
-    movzx   eax, word [r13 + httpasm_quic_address.port]
+    movzx   eax, word [r13 + httpasm_address.port]
     xchg    al, ah                          ; network order
     mov     [rsp + CQ_ADDRESS + 2], ax
     mov     edx, 16
-    cmp     word [r13 + httpasm_quic_address.family], AF_INET6
+    cmp     word [r13 + httpasm_address.family], AF_INET6
     je      .address6
     mov     word [rsp + CQ_ADDRESS], AF_INET
-    mov     eax, [r13 + httpasm_quic_address.address]
+    mov     eax, [r13 + httpasm_address.address]
     mov     [rsp + CQ_ADDRESS + 4], eax
     mov     qword [rsp + CQ_ADDRESS + 8], 0
     jmp     .connect
 .address6:
     mov     word [rsp + CQ_ADDRESS], AF_INET6
     mov     dword [rsp + CQ_ADDRESS + 4], 0 ; no flow information
-    mov     rax, [r13 + httpasm_quic_address.address]
+    mov     rax, [r13 + httpasm_address.address]
     mov     [rsp + CQ_ADDRESS + 8], rax
-    mov     rax, [r13 + httpasm_quic_address.address + 8]
+    mov     rax, [r13 + httpasm_address.address + 8]
     mov     [rsp + CQ_ADDRESS + 16], rax
-    mov     eax, [r13 + httpasm_quic_address.scope_id]
+    mov     eax, [r13 + httpasm_address.scope_id]
     mov     [rsp + CQ_ADDRESS + 24], eax
     mov     edx, SOCKADDR_IN6_SIZE
 .connect:
@@ -492,27 +492,27 @@ httpasm_client_connect_quic:
     test    eax, eax
     js      .failed_rax
     ; The path: our socket's address and port (the route's choice), and the server's.
-    movzx   eax, word [r13 + httpasm_quic_address.family]
-    mov     [r12 + qclient.path + httpasm_quic_path.local + httpasm_quic_address.family], ax
+    movzx   eax, word [r13 + httpasm_address.family]
+    mov     [r12 + qclient.path + httpasm_quic_path.local + httpasm_address.family], ax
     movzx   eax, word [rsp + CQ_LOCAL + 2]
     xchg    al, ah                          ; host order
-    mov     [r12 + qclient.path + httpasm_quic_path.local + httpasm_quic_address.port], ax
-    cmp     word [r13 + httpasm_quic_address.family], AF_INET6
+    mov     [r12 + qclient.path + httpasm_quic_path.local + httpasm_address.port], ax
+    cmp     word [r13 + httpasm_address.family], AF_INET6
     je      .local6
     mov     eax, [rsp + CQ_LOCAL + 4]
-    mov     [r12 + qclient.path + httpasm_quic_path.local + httpasm_quic_address.address], eax
+    mov     [r12 + qclient.path + httpasm_quic_path.local + httpasm_address.address], eax
     jmp     .remote
 .local6:
     mov     rax, [rsp + CQ_LOCAL + 8]
-    mov     [r12 + qclient.path + httpasm_quic_path.local + httpasm_quic_address.address], rax
+    mov     [r12 + qclient.path + httpasm_quic_path.local + httpasm_address.address], rax
     mov     rax, [rsp + CQ_LOCAL + 16]
-    mov     [r12 + qclient.path + httpasm_quic_path.local + httpasm_quic_address.address + 8], rax
+    mov     [r12 + qclient.path + httpasm_quic_path.local + httpasm_address.address + 8], rax
     mov     eax, [rsp + CQ_LOCAL + 24]
-    mov     [r12 + qclient.path + httpasm_quic_path.local + httpasm_quic_address.scope_id], eax
+    mov     [r12 + qclient.path + httpasm_quic_path.local + httpasm_address.scope_id], eax
 .remote:
     lea     rdi, [r12 + qclient.path + httpasm_quic_path.remote]
     mov     rsi, r13
-    mov     ecx, httpasm_quic_address_size
+    mov     ecx, httpasm_address_size
     rep     movsb
 
     ; Our configuration (this file's header says why each value).
@@ -905,7 +905,7 @@ qc_set_ecn:
     mov     edi, [rbx + client.fd]
     mov     esi, IPPROTO_IP
     mov     edx, IP_TOS
-    cmp     word [r12 + qclient.path + httpasm_quic_path.remote + httpasm_quic_address.family], AF_INET6
+    cmp     word [r12 + qclient.path + httpasm_quic_path.remote + httpasm_address.family], AF_INET6
     jne     .set
     mov     esi, IPPROTO_IPV6
     mov     edx, IPV6_TCLASS

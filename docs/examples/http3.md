@@ -194,7 +194,7 @@ int main(int argc, char **argv)
  * h3get.c - one GET over HTTP/3 with HttpAsm's client, the server's chain validated against the
  * anchors given and its name held to the one given.
  *
- * Run: ./h3get <IPv4 address> <port> <server name> <anchors.pem> [path]
+ * Run: ./h3get <IPv4 or IPv6 address> <port> <server name> <anchors.pem> [path]
  */
 #include <arpa/inet.h>
 #include <stdint.h>
@@ -207,13 +207,22 @@ int main(int argc, char **argv)
 int main(int argc, char **argv)
 {
     if (argc < 5) {
-        fprintf(stderr, "usage: h3get <IPv4 address> <port> <server name> <anchors.pem> [path]\n");
+        fprintf(stderr, "usage: h3get <IPv4 or IPv6 address> <port> <server name> <anchors.pem> [path]\n");
         return 2;
     }
     const char *path = argc > 5 ? argv[5] : "/";
-    struct in_addr in;
-    if (inet_pton(AF_INET, argv[1], &in) != 1) {
-        fprintf(stderr, "h3get: not an IPv4 address: %s\n", argv[1]);
+
+    /* The library's one address type: the family, the port in host order, the octets in network
+     * order (an IPv4 address in the first four). */
+    httpasm_address address;
+    memset(&address, 0, sizeof address);
+    address.port = (uint16_t)atoi(argv[2]);
+    if (inet_pton(AF_INET, argv[1], address.address) == 1)
+        address.family = AF_INET;
+    else if (inet_pton(AF_INET6, argv[1], address.address) == 1)
+        address.family = AF_INET6;
+    else {
+        fprintf(stderr, "h3get: not an IPv4 or IPv6 address: %s\n", argv[1]);
         return 2;
     }
 
@@ -244,11 +253,6 @@ int main(int argc, char **argv)
 
     /* Connect: the handshake completes before this returns, the server's chain validated and held to
      * the server name, which also goes as every request's :authority. */
-    httpasm_quic_address address;
-    memset(&address, 0, sizeof address);
-    address.family = AF_INET;
-    address.port = (uint16_t)atoi(argv[2]);         /* host order */
-    memcpy(address.address, &in.s_addr, 4);        /* network order */
     httpasm_client *client = httpasm_client_connect_quic(&address, 5000, &tls, argv[3], NULL, 0, &error);
     if (client == NULL) {
         fprintf(stderr, "h3get: the connect failed (%d)\n", error);

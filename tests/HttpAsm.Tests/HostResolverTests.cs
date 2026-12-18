@@ -72,8 +72,10 @@ public sealed class HostResolverTests
         Assert.Equal(3, lookup.Calls);
     }
 
-    /// <summary>The first IPv4 address is taken (an IPv6 one before it skipped); a name with none is refused, naming
-    /// IPv4; a lookup that fails is an HttpRequestException naming the name - and nothing is kept for either.</summary>
+    /// <summary>The first IPv4 address is taken (an IPv6 one before it skipped); (2026-12-18, one address type
+    /// everywhere: refused before, naming IPv4) a name with IPv6 addresses only takes its first one, kept as any; an
+    /// answer with neither family, and a lookup that fails, are HttpRequestExceptions naming the name - and nothing is
+    /// kept for either.</summary>
     [Fact]
     public async Task NamesWhatTheLookupCouldNotGive()
     {
@@ -82,12 +84,18 @@ public sealed class HostResolverTests
         var names = new HostResolver(lookup.Resolve, () => 0);
         Assert.Equal(IPAddress.Parse("10.0.0.3"), await names.ResolveAsync("mixed.test", token));
 
-        var v6only = new Lookup(IPAddress.IPv6Loopback);
-        var none = new HostResolver(v6only.Resolve, () => 0);
-        var e = await Assert.ThrowsAsync<NotSupportedException>(() => none.ResolveAsync("v6.test", token).AsTask());
-        Assert.Contains("IPv4", e.Message);
-        await Assert.ThrowsAsync<NotSupportedException>(() => none.ResolveAsync("v6.test", token).AsTask());
-        Assert.Equal(2, v6only.Calls);                                     // nothing was kept
+        var v6only = new Lookup(IPAddress.Parse("2001:db8::7"), IPAddress.IPv6Loopback);
+        var six = new HostResolver(v6only.Resolve, () => 0);
+        Assert.Equal(IPAddress.Parse("2001:db8::7"), await six.ResolveAsync("v6.test", token));
+        Assert.Equal(IPAddress.Parse("2001:db8::7"), await six.ResolveAsync("v6.test", token));
+        Assert.Equal(1, v6only.Calls);                                     // kept, as an IPv4 answer is
+
+        var empty = new Lookup();
+        var none = new HostResolver(empty.Resolve, () => 0);
+        var e = await Assert.ThrowsAsync<HttpRequestException>(() => none.ResolveAsync("empty.test", token).AsTask());
+        Assert.Contains("empty.test", e.Message);
+        await Assert.ThrowsAsync<HttpRequestException>(() => none.ResolveAsync("empty.test", token).AsTask());
+        Assert.Equal(2, empty.Calls);                                      // nothing was kept
 
         var failing = new HostResolver(HostNotFound, () => 0);
         var f = await Assert.ThrowsAsync<HttpRequestException>(() => failing.ResolveAsync("nowhere.test", token).AsTask());

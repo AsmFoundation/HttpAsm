@@ -8,7 +8,7 @@ One GET with HttpAsm's client over HTTP/1.1: the status, the fields and the body
  * client.c - one GET with HttpAsm's client over HTTP/1.1, printing the status, the fields and the
  * body.
  *
- * Run: ./client <IPv4 address> <port> [path]
+ * Run: ./client <IPv4 or IPv6 address> <port> [path]
  */
 #include <arpa/inet.h>
 #include <stdint.h>
@@ -21,20 +21,29 @@ One GET with HttpAsm's client over HTTP/1.1: the status, the fields and the body
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        fprintf(stderr, "usage: client <IPv4 address> <port> [path]\n");
+        fprintf(stderr, "usage: client <IPv4 or IPv6 address> <port> [path]\n");
         return 2;
     }
     const char *path = argc > 3 ? argv[3] : "/";
-    struct in_addr address;
-    if (inet_pton(AF_INET, argv[1], &address) != 1) {
-        fprintf(stderr, "client: not an IPv4 address: %s\n", argv[1]);
+
+    /* The library's one address type: the family, the port in host order, the octets in network
+     * order (an IPv4 address in the first four). */
+    httpasm_address address;
+    memset(&address, 0, sizeof address);
+    address.port = (uint16_t)atoi(argv[2]);
+    if (inet_pton(AF_INET, argv[1], address.address) == 1)
+        address.family = AF_INET;
+    else if (inet_pton(AF_INET6, argv[1], address.address) == 1)
+        address.family = AF_INET6;
+    else {
+        fprintf(stderr, "client: not an IPv4 or IPv6 address: %s\n", argv[1]);
         return 2;
     }
 
-    /* The address in network byte order, the port in host order. 5000 ms bounds the connect and
-     * each later wait for the server - each wait, not their sum: see the limit below. */
+    /* 5000 ms bounds the connect and each later wait for the server - each wait, not their sum:
+     * see the limit below. */
     int error = 0;
-    httpasm_client *client = httpasm_client_connect(address.s_addr, (uint16_t)atoi(argv[2]), 5000, &error);
+    httpasm_client *client = httpasm_client_connect(&address, 5000, &error);
     if (client == NULL) {
         fprintf(stderr, "client: the connect failed (%d)\n", error);
         return 1;
@@ -49,8 +58,11 @@ int main(int argc, char **argv)
     request.method_length = 3;
     request.target = (const uint8_t *)path;
     request.target_length = (uint32_t)strlen(path);
-    request.authority = (const uint8_t *)argv[1];   /* sent as Host */
-    request.authority_length = (uint32_t)strlen(argv[1]);
+    /* Sent as Host: an IPv6 address in brackets, as a URI writes it (RFC 9110 7.2). */
+    char host[64];
+    snprintf(host, sizeof host, address.family == AF_INET6 ? "[%s]" : "%s", argv[1]);
+    request.authority = (const uint8_t *)host;
+    request.authority_length = (uint32_t)strlen(host);
 
     /* The answer is read whole before send returns: interim answers skipped, the body decoded. */
     httpasm_client_response response;
@@ -79,6 +91,8 @@ int main(int argc, char **argv)
 
 - **One connection, one thread.** The client is blocking: the calling thread drives its connection, and one
   thread at a time may use a client.
+- **Either family.** The connect takes an `httpasm_address` - the library's one address type, IPv4 or IPv6 with
+  its port - and reads it during the call only. A link-local IPv6 address also needs its interface in `scope_id`.
 - **The answer is read whole.** `httpasm_client_send` writes the request, adding its framing, and returns once
   the final answer is complete: interim answers skipped, a chunked body decoded, trailers kept apart.
 - **Bound it.** `timeout_ms` bounds each wait, not their sum. `httpasm_client_limit` bounds the octets of an

@@ -124,6 +124,9 @@ internal sealed class Header
     [
         new("Structures", "structures", "Structures", "Basics"),
         new("The library", "library", "The library", "Basics"),
+        // (2026-12-18, one address type everywhere) httpasm_address, which the clients, the members, the peer and
+        // tls_select take: QUIC's httpasm_quic_address renamed and moved to a section of its own.
+        new("Addresses", "addresses", "Addresses", "Basics"),
         new("CPU tiers", "cpu", "CPU tiers", "Basics"),
         new("Randomness", "random", "Randomness", "Basics"),
         new("Field rules", "field-rules", "Field rules", "HTTP"),

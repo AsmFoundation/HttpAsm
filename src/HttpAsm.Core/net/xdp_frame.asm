@@ -232,16 +232,16 @@ httpasm_xdp_frame_parse:
     shr     eax, 4                          ; ECN is the class's low two
     and     eax, 3
     mov     [r10 + httpasm_xdp_frame_view.ecn], al
-    mov     word [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.local + httpasm_quic_address.family], XF_AF_INET6
-    mov     word [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.remote + httpasm_quic_address.family], XF_AF_INET6
+    mov     word [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.local + httpasm_address.family], XF_AF_INET6
+    mov     word [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.remote + httpasm_address.family], XF_AF_INET6
     mov     rax, [rdi + XF_ETH + 8]         ; the source address
-    mov     [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.remote + httpasm_quic_address.address], rax
+    mov     [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.remote + httpasm_address.address], rax
     mov     rax, [rdi + XF_ETH + 16]
-    mov     [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.remote + httpasm_quic_address.address + 8], rax
+    mov     [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.remote + httpasm_address.address + 8], rax
     mov     rax, [rdi + XF_ETH + 24]        ; the destination
-    mov     [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.local + httpasm_quic_address.address], rax
+    mov     [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.local + httpasm_address.address], rax
     mov     rax, [rdi + XF_ETH + 32]
-    mov     [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.local + httpasm_quic_address.address + 8], rax
+    mov     [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.local + httpasm_address.address + 8], rax
     mov     rax, [rdi + XF_ETH + 8]         ; the pseudo-header: both addresses (four qwords, the carries back),
     add     rax, [rdi + XF_ETH + 16]        ; the zeros and next header, and UDP's length as the upper-layer
     adc     rax, [rdi + XF_ETH + 24]        ; length (RFC 8200 8.1: a protocol's own length when it has one)
@@ -283,12 +283,12 @@ httpasm_xdp_frame_parse:
     movzx   eax, byte [rdi + XF_ETH + 1]    ; TOS: its low two bits are the ECN field
     and     eax, 3
     mov     [r10 + httpasm_xdp_frame_view.ecn], al
-    mov     word [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.local + httpasm_quic_address.family], XF_AF_INET
-    mov     word [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.remote + httpasm_quic_address.family], XF_AF_INET
+    mov     word [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.local + httpasm_address.family], XF_AF_INET
+    mov     word [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.remote + httpasm_address.family], XF_AF_INET
     mov     eax, [rdi + XF_ETH + 12]
-    mov     [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.remote + httpasm_quic_address.address], eax
+    mov     [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.remote + httpasm_address.address], eax
     mov     ecx, [rdi + XF_ETH + 16]
-    mov     [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.local + httpasm_quic_address.address], ecx
+    mov     [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.local + httpasm_address.address], ecx
     cmp     word [r9 + 6], 0
     je      .payload                        ; IPv4: a zero checksum means none was computed (RFC 768)
     add     rax, rcx                        ; the pseudo-header: both addresses (zero-extended: no carry out),
@@ -313,10 +313,10 @@ httpasm_xdp_frame_parse:
     mov     [r10 + httpasm_xdp_frame_view.remote_mac + 4], ax
     movzx   eax, word [r9]                  ; the source port: the peer's
     rol     ax, 8
-    mov     [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.remote + httpasm_quic_address.port], ax
+    mov     [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.remote + httpasm_address.port], ax
     movzx   eax, word [r9 + 2]              ; the destination port: ours
     rol     ax, 8
-    mov     [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.local + httpasm_quic_address.port], ax
+    mov     [r10 + httpasm_xdp_frame_view.path + httpasm_quic_path.local + httpasm_address.port], ax
     lea     rax, [r9 + 8]
     sub     rax, rdi
     mov     [r10 + httpasm_xdp_frame_view.payload], eax
@@ -347,9 +347,9 @@ httpasm_xdp_frame_parse:
 ; part, this, removed it). A computed 0 goes as all ones (RFC 768: 0 says none was computed; all ones is the same sum,
 ; so the receiver's check holds). Clobbers rax, rcx, rdx, rsi and the flags.
 %macro XF_UDP 0
-    movzx   ecx, word [r10 + httpasm_quic_path.local + httpasm_quic_address.port]
+    movzx   ecx, word [r10 + httpasm_quic_path.local + httpasm_address.port]
     rol     cx, 8
-    movzx   edx, word [r10 + httpasm_quic_path.remote + httpasm_quic_address.port]
+    movzx   edx, word [r10 + httpasm_quic_path.remote + httpasm_address.port]
     rol     dx, 8
     shl     edx, 16
     or      ecx, edx
@@ -401,8 +401,8 @@ global httpasm_xdp_frame_build:function (httpasm_xdp_frame_build.end - httpasm_x
 align 16
 httpasm_xdp_frame_build:
     mov     r10, rsi                        ; the path (rsi is xf_sum's)
-    movzx   eax, word [r10 + httpasm_quic_path.local + httpasm_quic_address.family]
-    cmp     ax, [r10 + httpasm_quic_path.remote + httpasm_quic_address.family]
+    movzx   eax, word [r10 + httpasm_quic_path.local + httpasm_address.family]
+    cmp     ax, [r10 + httpasm_quic_path.remote + httpasm_address.family]
     jne     .refuse
     cmp     eax, XF_AF_INET
     je      .v4_length
@@ -443,10 +443,10 @@ httpasm_xdp_frame_build:
     mov     ecx, (XF_UDP << 24) | (64 << 16) | 0x0040   ; 40 00: don't fragment, offset 0; TTL 64; UDP
     mov     [rdi + XF_ETH + 6], ecx
     add     rax, rcx
-    mov     ecx, [r10 + httpasm_quic_path.local + httpasm_quic_address.address]
+    mov     ecx, [r10 + httpasm_quic_path.local + httpasm_address.address]
     mov     [rdi + XF_ETH + 12], ecx        ; the source: ours
     add     rax, rcx
-    mov     edx, [r10 + httpasm_quic_path.remote + httpasm_quic_address.address]
+    mov     edx, [r10 + httpasm_quic_path.remote + httpasm_address.address]
     mov     [rdi + XF_ETH + 16], edx        ; the destination: the peer's
     add     rax, rdx                        ; (five values under 2^32: no carry out of 64 bits)
     lea     rsi, [rcx + rdx + XF_PSEUDO_PROTO]  ; the pseudo-header's sum (both addresses, the zero and protocol
@@ -480,15 +480,15 @@ httpasm_xdp_frame_build:
     mov     [rdi + XF_ETH + 6], ax
     ; Both addresses copied from the path, and summed as they go for the pseudo-header (four qwords, every carry
     ; added back: the movs between the adds leave the flags alone).
-    mov     rax, [r10 + httpasm_quic_path.local + httpasm_quic_address.address]
+    mov     rax, [r10 + httpasm_quic_path.local + httpasm_address.address]
     mov     [rdi + XF_ETH + 8], rax         ; the source: ours
-    mov     rcx, [r10 + httpasm_quic_path.local + httpasm_quic_address.address + 8]
+    mov     rcx, [r10 + httpasm_quic_path.local + httpasm_address.address + 8]
     mov     [rdi + XF_ETH + 16], rcx
     add     rax, rcx
-    mov     rcx, [r10 + httpasm_quic_path.remote + httpasm_quic_address.address]
+    mov     rcx, [r10 + httpasm_quic_path.remote + httpasm_address.address]
     mov     [rdi + XF_ETH + 24], rcx        ; the destination: the peer's
     adc     rax, rcx
-    mov     rcx, [r10 + httpasm_quic_path.remote + httpasm_quic_address.address + 8]
+    mov     rcx, [r10 + httpasm_quic_path.remote + httpasm_address.address + 8]
     mov     [rdi + XF_ETH + 32], rcx
     adc     rax, rcx
     adc     rax, XF_PSEUDO_PROTO            ; the zeros and next header

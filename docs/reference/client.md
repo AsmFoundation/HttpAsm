@@ -49,10 +49,13 @@ typedef struct httpasm_client_response {
 ### `httpasm_client_connect`
 
 ```c
-/* Connects to an IPv4 address (network byte order) and port; timeout_ms bounds the connect and
- * every later read and write (0: none). NULL with *error = -errno on failure (error may be NULL):
- * -ETIMEDOUT when timeout_ms passed first, -ECONNREFUSED, -ENOMEM, or the socket's own error. */
-httpasm_client *httpasm_client_connect(uint32_t address, uint16_t port, uint32_t timeout_ms,
+/* Connects to an address, IPv4 or IPv6 (2026-12-18: an IPv4 address and a port before), read
+ * during the call only; timeout_ms bounds the connect and every later read and write (0: none).
+ * NULL with *error = -errno on failure (error may be NULL): -EINVAL for a NULL address,
+ * -EAFNOSUPPORT for a family other than AF_INET and AF_INET6, -ETIMEDOUT when timeout_ms passed
+ * first, -ECONNREFUSED, -ENETUNREACH (no route of the family: an IPv6 address on a host without
+ * IPv6), -ENOMEM, or the socket's own error. */
+httpasm_client *httpasm_client_connect(const httpasm_address *address, uint32_t timeout_ms,
                                        int *error);
 ```
 
@@ -188,7 +191,7 @@ void httpasm_client_limit(httpasm_client *client, size_t max_response, uint32_t 
  * store in tls, the engine proves the server holds its certificate's key, not who it is - check
  * httpasm_tls13_peer_certificates on httpasm_client_tls before sending what the wrong server must
  * not see (as httpasm_client_connect_tls's footgun says). */
-httpasm_client *httpasm_client_connect_quic(const httpasm_quic_address *address,
+httpasm_client *httpasm_client_connect_quic(const httpasm_address *address,
                                             uint32_t timeout_ms,
                                             const httpasm_tls13_client_config *tls,
                                             const char *server_name, const uint8_t *session,
@@ -267,9 +270,10 @@ int httpasm_client_update_keys(httpasm_client *client);
  * The protocol is HTTP/1.1: a configuration with ALPN must let the server choose "http/1.1"
  * (or nothing); a server choosing another protocol it offered (h2) gets close_notify, and the
  * connect fails with -EPROTO.
- * Returns the client, or NULL with *error (error may be NULL): -EINVAL (no configuration, one
- * init did not fill, options the engine refuses, 0-RTT asked for, or the random source failed),
- * -ENOMEM, the connect's -errno, -ETIMEDOUT, -ECONNRESET (the server closed during the
+ * Returns the client, or NULL with *error (error may be NULL): -EINVAL (no address or
+ * configuration, one init did not fill, options the engine refuses, 0-RTT asked for, or the
+ * random source failed), -EAFNOSUPPORT (a family other than AF_INET and AF_INET6), -ENOMEM, the
+ * connect's -errno, -ETIMEDOUT, -ECONNRESET (the server closed during the
  * handshake), -EPROTO, or the TLS failure, -(HTTPASM_ERROR_TLS_ALERT + alert
  * [+ HTTPASM_ERROR_TLS_PEER]), our alert sent before the close.
  * Validation (6f): with a trust store in config, the engine validates the server's chain and
@@ -291,7 +295,7 @@ int httpasm_client_update_keys(httpasm_client *client);
  * request not sent); a body delimited by the close ends only at close_notify - a FIN without it
  * is a truncation (RFC 9112 9.8): -ECONNRESET; a record that fails (a changed octet, the
  * server's alert) fails the call with its TLS code and closes the connection. */
-httpasm_client *httpasm_client_connect_tls(uint32_t address, uint16_t port, uint32_t timeout_ms,
+httpasm_client *httpasm_client_connect_tls(const httpasm_address *address, uint32_t timeout_ms,
                                            const httpasm_tls13_client_config *config,
                                            const httpasm_tls13_client_options *options,
                                            int *error);

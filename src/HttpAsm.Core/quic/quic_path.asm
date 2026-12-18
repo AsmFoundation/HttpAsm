@@ -139,9 +139,9 @@ ha_quic_path_equal:
     pop     rdi
     pop     rsi
     jne     .done
-    cmp     word [rsi + httpasm_quic_path.local + httpasm_quic_address.family], 0
+    cmp     word [rsi + httpasm_quic_path.local + httpasm_address.family], 0
     je      .equal
-    cmp     word [rdi + httpasm_quic_path.local + httpasm_quic_address.family], 0
+    cmp     word [rdi + httpasm_quic_path.local + httpasm_address.family], 0
     je      .equal
     jmp     ha_quic_address_equal           ; (the locals: at offset 0 of each path)
 .equal:
@@ -688,11 +688,11 @@ ha_quic_path_switch:
     mov     ecx, [r13 + ha_quic_pth.addr + httpasm_quic_path.remote]
     cmp     ax, cx
     jne     .reset                          ; another family
-    mov     eax, [r12 + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_quic_address.scope_id]
-    cmp     eax, [r13 + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_quic_address.scope_id]
+    mov     eax, [r12 + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_address.scope_id]
+    cmp     eax, [r13 + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_address.scope_id]
     jne     .reset
-    movdqu  xmm0, [r12 + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_quic_address.address]
-    movdqu  xmm1, [r13 + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_quic_address.address]
+    movdqu  xmm0, [r12 + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_address.address]
+    movdqu  xmm1, [r13 + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_address.address]
     pcmpeqb xmm0, xmm1
     pmovmskb eax, xmm0
     cmp     eax, 0xFFFF
@@ -1747,7 +1747,7 @@ ha_quic_path_label:
     mov     r13d, edi
     QSLOT   r12, r13
     xor     eax, eax
-    cmp     word [r12 + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_quic_address.family], 10
+    cmp     word [r12 + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_address.family], 10
     jne     .out                            ; IPv4: no label
     movzx   eax, byte [r12 + ha_quic_pth.peer_id]
     inc     eax
@@ -1787,7 +1787,7 @@ ha_quic_pmtu_max:
     mov     rcx, [rbx + ha_quic_conn.config]
     mov     eax, [rcx + httpasm_quic_config.mtu]
     sub     eax, QP_IPV6_HEADERS
-    cmp     word [rdi + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_quic_address.family], 2
+    cmp     word [rdi + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_address.family], 2
     jne     .peer
     add     eax, QP_IPV6_HEADERS - QP_IPV4_HEADERS
 .peer:
@@ -2053,24 +2053,24 @@ ha_quic_preferred_start:
     rep     movsb
     lea     r13, [rsp + httpasm_quic_path.remote]
     xor     eax, eax
-    mov     [r13 + httpasm_quic_address.scope_id], eax
-    mov     [r13 + httpasm_quic_address.address], rax
-    mov     [r13 + httpasm_quic_address.address + 8], rax
-    cmp     word [r13 + httpasm_quic_address.family], 2
+    mov     [r13 + httpasm_address.scope_id], eax
+    mov     [r13 + httpasm_address.address], rax
+    mov     [r13 + httpasm_address.address + 8], rax
+    cmp     word [r13 + httpasm_address.family], 2
     jne     .ipv6
     mov     eax, [rbx + ha_quic_conn.peer + httpasm_quic_params.preferred_ipv4]
-    mov     [r13 + httpasm_quic_address.address], eax
+    mov     [r13 + httpasm_address.address], eax
     movzx   ecx, word [rbx + ha_quic_conn.peer + httpasm_quic_params.preferred_ipv4_port]
     jmp     .ported
 .ipv6:
     movdqu  xmm0, [rbx + ha_quic_conn.peer + httpasm_quic_params.preferred_ipv6]
-    movdqu  [r13 + httpasm_quic_address.address], xmm0
+    movdqu  [r13 + httpasm_address.address], xmm0
     movzx   ecx, word [rbx + ha_quic_conn.peer + httpasm_quic_params.preferred_ipv6_port]
 .ported:
-    mov     [r13 + httpasm_quic_address.port], cx
+    mov     [r13 + httpasm_address.port], cx
     ; None of this family: all zero.
-    mov     rax, [r13 + httpasm_quic_address.address]
-    or      rax, [r13 + httpasm_quic_address.address + 8]
+    mov     rax, [r13 + httpasm_address.address]
+    or      rax, [r13 + httpasm_address.address + 8]
     or      rax, rcx
     jz      .none
     mov     rdi, r13
@@ -2125,20 +2125,20 @@ ha_quic_preferred_start:
 ; 127.0.0.0/8; IPv6's ::1, or an IPv4-mapped one of 127.0.0.0/8 (::ffff:127.0.0.0/104, which a dual-stack
 ; socket sends to 127.0.0.0/8). Family 2 is IPv4 and any other IPv6 (as the rest of this file reads
 ; them); the IPv6 test is branch-free - one answer from three comparisons.
-;   In: rdi the address (httpasm_quic_address). Out: eax 1 or 0. A leaf: clobbers rcx, rdx, r8.
+;   In: rdi the address (httpasm_address). Out: eax 1 or 0. A leaf: clobbers rcx, rdx, r8.
 ; -----------------------------------------------------------------------------
 align 16
 qp_loopback:
     xor     eax, eax
-    cmp     word [rdi + httpasm_quic_address.family], 2
+    cmp     word [rdi + httpasm_address.family], 2
     jne     .six
-    cmp     byte [rdi + httpasm_quic_address.address], 127
+    cmp     byte [rdi + httpasm_address.address], 127
     sete    al
     ret
 .six:
     ; Octets 8-15 as a little-endian qword: ::1 is 0x01 << 56; ::ffff:127.x.y.z has octets 8-12 at
     ; 00 00 ff ff 7f, its low 40 bits 0x7fffff0000 - with octets 0-7 zero for both.
-    mov     rcx, [rdi + httpasm_quic_address.address + 8]
+    mov     rcx, [rdi + httpasm_address.address + 8]
     mov     rdx, 0x0100000000000000
     cmp     rcx, rdx
     sete    al                              ; ::1
@@ -2149,7 +2149,7 @@ qp_loopback:
     sete    r8b                             ; ::ffff:127.0.0.0/104
     or      al, r8b
     xor     ecx, ecx
-    cmp     qword [rdi + httpasm_quic_address.address], 0
+    cmp     qword [rdi + httpasm_address.address], 0
     cmovne  eax, ecx                        ; (octets 0-7 not all zero: neither)
     ret
 
@@ -2384,11 +2384,11 @@ qp_preferred_follows:
     QPATH   rsi
     lea     rsi, [rsi + ha_quic_pth.addr + httpasm_quic_path.local]
     mov     rdi, rsp
-    mov     ecx, httpasm_quic_address_size
+    mov     ecx, httpasm_address_size
     rep     movsb
     lea     rsi, [r13 + ha_quic_pth.addr + httpasm_quic_path.remote]
     lea     rdi, [rsp + httpasm_quic_path.remote]
-    mov     ecx, httpasm_quic_address_size
+    mov     ecx, httpasm_address_size
     rep     movsb
     movzx   eax, byte [r13 + ha_quic_pth.peer_id]
     mov     [rsp + httpasm_quic_path_size], eax     ; (its ID, in the frame's spare octets: init zeroes it)

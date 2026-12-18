@@ -337,10 +337,12 @@ FR_ALLOWED      equ 464     ; uint32_t: of them, the policy allowed
 FR_POST         equ 468     ; uint32_t: 1 when the request goes as POST
 FR_LENGTH       equ 472     ; the URI's length
 FR_NAME         equ 480     ; the host and its NUL, for the resolver (256)
-FR_TARGET       equ 744     ; a target built here (256), flush against the frame's top: an octet
+FR_PEER         equ 736     ; httpasm_address (24): the address each connect is given (2026-12-18:
+                            ; httpasm_client_connect takes one; the fetch's own stay IPv4)
+FR_TARGET       equ 760     ; a target built here (256), flush against the frame's top: an octet
                             ; past it would land on the saved r15 (the result's pointer), where
                             ; a test sees it, not in padding where none would
-FR_FRAME        equ 1000    ; six pushes + 1000 + the return address: aligned for the calls
+FR_FRAME        equ 1016    ; six pushes + 1016 + the return address: aligned for the calls
     times -(FR_TARGET + 256 != FR_FRAME) db 0
 
 align 16
@@ -652,9 +654,17 @@ fetch_run:
     mov     ecx, [rsp + FR_OPTIONS + httpasm_fetch_options.timeout_ms]
     cmp     rdx, rcx
     cmova   rdx, rcx
-    mov     edi, [rsp + FR_ADDRESSES + rbp * 4]
-    movzx   esi, word [rsp + FR_URL + httpasm_url.port]
-    lea     rcx, [rsp + FR_ERROR]
+    ; The connect takes an httpasm_address (2026-12-18): this address, IPv4 as every one the fetch
+    ; resolves or reads, with the URI's port (the scope and the other twelve octets are never read
+    ; for IPv4).
+    mov     word [rsp + FR_PEER + httpasm_address.family], AF_INET
+    movzx   eax, word [rsp + FR_URL + httpasm_url.port]
+    mov     [rsp + FR_PEER + httpasm_address.port], ax
+    mov     eax, [rsp + FR_ADDRESSES + rbp * 4]
+    mov     [rsp + FR_PEER + httpasm_address.address], eax
+    lea     rdi, [rsp + FR_PEER]
+    mov     esi, edx                        ; the timeout (rdx, above)
+    lea     rdx, [rsp + FR_ERROR]
     call    httpasm_client_connect
     test    rax, rax
     jnz     .connected

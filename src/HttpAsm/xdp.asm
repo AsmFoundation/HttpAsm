@@ -828,15 +828,15 @@ ha_xdp_receive:
     ; 11b, leaving the local one 0 or a link-local peer's 0, each passed every case: a flow keeps its queue, so no test's
     ; connection comes both ways; and a fallback the kernel's socket sends to a link-local peer is given the interface
     ; by either one - IPV6_PKTINFO's ifindex or the destination's sin6_scope_id.)
-    cmp     word [rsp + XR_VIEW + httpasm_xdp_frame_view.path + httpasm_quic_path.local + httpasm_quic_address.family], AF_INET6
+    cmp     word [rsp + XR_VIEW + httpasm_xdp_frame_view.path + httpasm_quic_path.local + httpasm_address.family], AF_INET6
     jne     .deliver
     mov     eax, [r15 + server.xdp_ifindex]
-    mov     [rsp + XR_VIEW + httpasm_xdp_frame_view.path + httpasm_quic_path.local + httpasm_quic_address.scope_id], eax
-    movzx   ecx, word [rsp + XR_VIEW + httpasm_xdp_frame_view.path + httpasm_quic_path.remote + httpasm_quic_address.address]
+    mov     [rsp + XR_VIEW + httpasm_xdp_frame_view.path + httpasm_quic_path.local + httpasm_address.scope_id], eax
+    movzx   ecx, word [rsp + XR_VIEW + httpasm_xdp_frame_view.path + httpasm_quic_path.remote + httpasm_address.address]
     and     ecx, 0xc0ff                     ; the first octet and the second's top two bits, as loaded
     cmp     ecx, 0x80fe                     ; fe 80/10
     jne     .deliver
-    mov     [rsp + XR_VIEW + httpasm_xdp_frame_view.path + httpasm_quic_path.remote + httpasm_quic_address.scope_id], eax
+    mov     [rsp + XR_VIEW + httpasm_xdp_frame_view.path + httpasm_quic_path.remote + httpasm_address.scope_id], eax
 .deliver:
     mov     rdi, [rsp + XR_ADDRESS]
     add     rdi, [r13 + xsk.umem]
@@ -935,8 +935,8 @@ ha_xdp_commit:
     mov     r15, [rax + quicw.xsk]
     ; The path: both ends of one family (a local end not known - family 0 - is the kernel's to route).
     mov     rcx, [r12 + httpasm_quic_burst.path]
-    movzx   eax, word [rcx + httpasm_quic_path.remote + httpasm_quic_address.family]
-    cmp     ax, [rcx + httpasm_quic_path.local + httpasm_quic_address.family]
+    movzx   eax, word [rcx + httpasm_quic_path.remote + httpasm_address.family]
+    cmp     ax, [rcx + httpasm_quic_path.local + httpasm_address.family]
     jne     .fallback
     mov     edx, HTTPASM_XDP_IPV4_HEADERS
     cmp     eax, AF_INET6
@@ -1142,12 +1142,12 @@ xsk_reclaim:
 ; xdp_learn / xdp_learnt: the neighbour table (the file's header). xneigh_slot: the entry an address hashes to - the
 ; address's octets folded to a qword (IPv4's first four, or the two halves of IPv6's sixteen XORed), multiplied by
 ; the golden ratio's constant, its top bits the index.
-;   xneigh_slot In: rdi = the table, rsi = the httpasm_quic_address. Out: rax = the entry. Clobbers rcx.
+;   xneigh_slot In: rdi = the table, rsi = the httpasm_address. Out: rax = the entry. Clobbers rcx.
 ; -----------------------------------------------------------------------------
 align 16
 xneigh_slot:
-    mov     rax, [rsi + httpasm_quic_address.address]
-    xor     rax, [rsi + httpasm_quic_address.address + 8]   ; (IPv4's last twelve octets are 0: its first four alone)
+    mov     rax, [rsi + httpasm_address.address]
+    xor     rax, [rsi + httpasm_address.address + 8]   ; (IPv4's last twelve octets are 0: its first four alone)
     mov     rcx, XDP_NEIGH_MULTIPLY
     imul    rax, rcx
     shr     rax, XDP_NEIGH_SHIFT
@@ -1155,7 +1155,7 @@ xneigh_slot:
     add     rax, rdi
     ret
 
-; xdp_learn: the peer at rsi (an httpasm_quic_address) sends from the MAC at rdx: its entry written unless it holds
+; xdp_learn: the peer at rsi (an httpasm_address) sends from the MAC at rdx: its entry written unless it holds
 ; this already, or another writer holds it (skipped: the next frame teaches it).
 ;   In: rdi = the table, rsi = the address, rdx = the MAC. Clobbers rax, rcx, rdx, r8, r9, r10, r11.
 align 16
@@ -1168,13 +1168,13 @@ xdp_learn:
     jnz     .out                            ; being written
     ; Known already? (the common case: every frame of a flow; compared without the claim - a torn read only costs a
     ; write that was not needed)
-    movzx   ecx, word [rsi + httpasm_quic_address.family]
+    movzx   ecx, word [rsi + httpasm_address.family]
     cmp     cx, [r9 + xneigh.family]
     jne     .claim
-    mov     rcx, [rsi + httpasm_quic_address.address]
+    mov     rcx, [rsi + httpasm_address.address]
     cmp     rcx, [r9 + xneigh.address]
     jne     .claim
-    mov     rcx, [rsi + httpasm_quic_address.address + 8]
+    mov     rcx, [rsi + httpasm_address.address + 8]
     cmp     rcx, [r9 + xneigh.address + 8]
     jne     .claim
     mov     ecx, [r8]
@@ -1187,11 +1187,11 @@ xdp_learn:
     lea     r10d, [rax + 1]                 ; odd: being written
     lock cmpxchg [r9 + xneigh.seq], r10d    ; (eax: the even sequence read)
     jne     .out                            ; another writer: skipped
-    movzx   ecx, word [rsi + httpasm_quic_address.family]
+    movzx   ecx, word [rsi + httpasm_address.family]
     mov     [r9 + xneigh.family], cx
-    mov     rcx, [rsi + httpasm_quic_address.address]
+    mov     rcx, [rsi + httpasm_address.address]
     mov     [r9 + xneigh.address], rcx
-    mov     rcx, [rsi + httpasm_quic_address.address + 8]
+    mov     rcx, [rsi + httpasm_address.address + 8]
     mov     [r9 + xneigh.address + 8], rcx
     mov     ecx, [r8]
     mov     [r9 + xneigh.mac], ecx
@@ -1214,13 +1214,13 @@ xdp_learnt:
     test    r10d, 1
     jnz     .miss
     movzx   ecx, word [r9 + xneigh.family]
-    cmp     cx, [rsi + httpasm_quic_address.family]
+    cmp     cx, [rsi + httpasm_address.family]
     jne     .miss
     mov     rcx, [r9 + xneigh.address]
-    cmp     rcx, [rsi + httpasm_quic_address.address]
+    cmp     rcx, [rsi + httpasm_address.address]
     jne     .miss
     mov     rcx, [r9 + xneigh.address + 8]
-    cmp     rcx, [rsi + httpasm_quic_address.address + 8]
+    cmp     rcx, [rsi + httpasm_address.address + 8]
     jne     .miss
     mov     ecx, [r9 + xneigh.mac]
     movzx   r11d, word [r9 + xneigh.mac + 4]

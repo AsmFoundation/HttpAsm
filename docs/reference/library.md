@@ -50,7 +50,7 @@ uint32_t httpasm_abi_version(void);
  * 76 httpasm_online_stats, 77 httpasm_sct, 78 httpasm_sct_cursor, 79 httpasm_ct_log,
  * 80 httpasm_ct_input, 81 httpasm_ct_policy, 82 httpasm_ct_result, 83 httpasm_quic_key,
  * 84 httpasm_quic_frame, 85 httpasm_quic_params, 86 httpasm_quic_header_view,
- * 87 httpasm_quic_address, 88 httpasm_quic_path, 89 httpasm_quic_config, 90 httpasm_quic_event,
+ * 87 httpasm_address, 88 httpasm_quic_path, 89 httpasm_quic_config, 90 httpasm_quic_event,
  * 91 httpasm_quic_burst, 92 httpasm_quic_connection (HTTPASM_QUIC_CONNECTION_SIZE),
  * 93 httpasm_h3_event, 94 httpasm_h3_setting, 95 httpasm_h3_reader (HTTPASM_H3_READER_SIZE),
  * 96 httpasm_quic_seal_item, 97 httpasm_xdp_frame_view, 98 httpasm_xdp_stats,

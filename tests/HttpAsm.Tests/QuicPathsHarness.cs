@@ -11,25 +11,25 @@ namespace HttpAsm.Tests;
 internal static unsafe class QuicPaths
 {
     /// <summary>The client's second local address: another socket on the same host (192.0.2.1:50002).</summary>
-    public static QuicAddress ClientOtherPort => V4(192, 0, 2, 1, 50002);
+    public static HttpAsmAddress ClientOtherPort => V4(192, 0, 2, 1, 50002);
 
     /// <summary>The client on another network (192.0.2.77:50000): a move to a new address, not just a port.</summary>
-    public static QuicAddress ClientElsewhere => V4(192, 0, 2, 77, 50000);
+    public static HttpAsmAddress ClientElsewhere => V4(192, 0, 2, 77, 50000);
 
     /// <summary>The server's address in the tests (198.51.100.7:443).</summary>
-    public static QuicAddress ServerAddress => V4(198, 51, 100, 7, 443);
+    public static HttpAsmAddress ServerAddress => V4(198, 51, 100, 7, 443);
 
     /// <summary>The server's preferred address in the tests (198.51.100.8:443).</summary>
-    public static QuicAddress ServerPreferred => V4(198, 51, 100, 8, 443);
+    public static HttpAsmAddress ServerPreferred => V4(198, 51, 100, 8, 443);
 
     /// <summary>The client's IPv6 address ([2001:db8::1]:50000, RFC 3849's documentation prefix).</summary>
-    public static QuicAddress ClientV6 => V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01], 50000);
+    public static HttpAsmAddress ClientV6 => V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01], 50000);
 
     /// <summary>The client's other IPv6 address ([2001:db8::77]:50000): a move to a new address.</summary>
-    public static QuicAddress ClientV6Elsewhere => V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x77], 50000);
+    public static HttpAsmAddress ClientV6Elsewhere => V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x77], 50000);
 
     /// <summary>The server's IPv6 address ([2001:db8::7]:443).</summary>
-    public static QuicAddress ServerV6 => V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07], 443);
+    public static HttpAsmAddress ServerV6 => V6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x07], 443);
 
     /// <summary>
     /// A role's configuration for 4c: <paramref name="ids"/> IDs issued, the peer allowed <paramref name="limit"/> of its IDs
@@ -68,7 +68,7 @@ internal static unsafe class QuicPaths
     /// <param name="ids">config.ids.</param>
     /// <param name="limit">Our active_connection_id_limit.</param>
     /// <returns>The configuration.</returns>
-    public static QuicSide PreferringServer(QuicWorld world, QuicAddress? v4, QuicAddress? v6 = null, uint ids = 4, ulong limit = 4) =>
+    public static QuicSide PreferringServer(QuicWorld world, HttpAsmAddress? v4, HttpAsmAddress? v6 = null, uint ids = 4, ulong limit = 4) =>
         Side(world, true, ids, limit, more: c =>
         {
             c->Params.Present |= 1UL << 0x0d;
@@ -548,16 +548,16 @@ internal static unsafe class QuicPaths
     public static List<(byte[] Data, int Size, int Datagram)> Challenges(IEnumerable<(QuicPath Path, int Datagram, int Size, QuicWire.Packet Packet)> packets) =>
         [.. packets.SelectMany(p => p.Packet.Frames.Where(f => f.Type == 0x1a).Select(f => (f.Data!, p.Size, p.Datagram)))];
 
-    /// <summary>An IPv4 address (24 octets as httpasm_quic_address lays them: the octets in the first four).</summary>
+    /// <summary>An IPv4 address (24 octets as httpasm_address lays them: the octets in the first four).</summary>
     /// <param name="a">The first octet.</param>
     /// <param name="b">The second.</param>
     /// <param name="c">The third.</param>
     /// <param name="d">The fourth.</param>
     /// <param name="port">The port, host order.</param>
     /// <returns>The address.</returns>
-    public static QuicAddress V4(byte a, byte b, byte c, byte d, ushort port)
+    public static HttpAsmAddress V4(byte a, byte b, byte c, byte d, ushort port)
     {
-        QuicAddress x = default;
+        HttpAsmAddress x = default;
         x.Family = 2;
         x.Port = port;
         x.Address[0] = a;
@@ -571,9 +571,9 @@ internal static unsafe class QuicPaths
     /// <param name="octets">The octets, network order.</param>
     /// <param name="port">The port.</param>
     /// <returns>The address.</returns>
-    public static QuicAddress V6(byte[] octets, ushort port)
+    public static HttpAsmAddress V6(byte[] octets, ushort port)
     {
-        QuicAddress x = default;
+        HttpAsmAddress x = default;
         x.Family = 10;
         x.Port = port;
         for (int i = 0; i < 16; i++)
@@ -588,19 +588,19 @@ internal static unsafe class QuicPaths
     /// <param name="local">Ours.</param>
     /// <param name="remote">The peer's.</param>
     /// <returns>The path.</returns>
-    public static QuicPath Path(QuicAddress local, QuicAddress remote) => new() { Local = local, Remote = remote };
+    public static QuicPath Path(HttpAsmAddress local, HttpAsmAddress remote) => new() { Local = local, Remote = remote };
 
     /// <summary>Two addresses alike, octet for octet (family, port, scope, address).</summary>
     /// <param name="x">One.</param>
     /// <param name="y">The other.</param>
     /// <returns>Whether they are.</returns>
-    public static bool Same(QuicAddress x, QuicAddress y) =>
-        new ReadOnlySpan<byte>(&x, sizeof(QuicAddress)).SequenceEqual(new ReadOnlySpan<byte>(&y, sizeof(QuicAddress)));
+    public static bool Same(HttpAsmAddress x, HttpAsmAddress y) =>
+        new ReadOnlySpan<byte>(&x, sizeof(HttpAsmAddress)).SequenceEqual(new ReadOnlySpan<byte>(&y, sizeof(HttpAsmAddress)));
 
     /// <summary>An address, for a failure's message: family, octets, port.</summary>
     /// <param name="a">The address.</param>
     /// <returns>Its text.</returns>
-    public static string Text(QuicAddress a) => a.Family == 2
+    public static string Text(HttpAsmAddress a) => a.Family == 2
         ? $"{a.Address[0]}.{a.Address[1]}.{a.Address[2]}.{a.Address[3]}:{a.Port}"
         : $"[{Convert.ToHexString(new ReadOnlySpan<byte>(a.Address, 16))}]:{a.Port}";
 

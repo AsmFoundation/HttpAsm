@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 
 namespace HttpAsm.Net.Http.Interop;
@@ -209,23 +211,70 @@ internal unsafe struct HttpAsmServerOptions
     public nint TlsSelectContext;
 }
 
-/// <summary>One server an upstream's requests may go to (httpasm_upstream_member, 16 octets).</summary>
+/// <summary>
+/// The library's one socket address (httpasm_address, 24 octets; the owner's "one address type everywhere" of
+/// 2026-12-17, httpasm_quic_address before): what the TCP clients connect to and an upstream member names, IPv4 or IPv6.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct HttpAsmAddress
+{
+    /// <summary>2 (AF_INET) or 10 (AF_INET6).</summary>
+    public ushort Family;
+    /// <summary>Host byte order.</summary>
+    public ushort Port;
+    /// <summary>A link-local IPv6 address's interface index; 0 otherwise.</summary>
+    public uint ScopeId;
+    /// <summary>Network byte order: IPv4's four octets first (the library never reads the other twelve).</summary>
+    public fixed byte Address[16];
+
+    /// <summary>AF_INET, Linux's value.</summary>
+    internal const ushort Inet = 2;
+
+    /// <summary>AF_INET6, Linux's value (.NET's own AddressFamily.InterNetworkV6 is 23, Windows').</summary>
+    internal const ushort Inet6 = 10;
+
+    /// <summary>An address and port as the library takes them: the family by the address's, an IPv6 address's scope
+    /// kept (a link-local address names its interface by it).</summary>
+    /// <param name="address">An IPv4 or IPv6 address.</param>
+    /// <param name="port">The port, host byte order.</param>
+    /// <returns>The address.</returns>
+    /// <exception cref="ArgumentException"><paramref name="address"/> is neither IPv4 nor IPv6.</exception>
+    internal static HttpAsmAddress From(IPAddress address, ushort port)
+    {
+        var native = new HttpAsmAddress { Port = port };
+        switch (address.AddressFamily)
+        {
+            case AddressFamily.InterNetwork:
+                native.Family = Inet;
+                address.TryWriteBytes(new Span<byte>(native.Address, 4), out _);
+                break;
+            case AddressFamily.InterNetworkV6:
+                native.Family = Inet6;
+                // ScopeId is a long only for the API's sake: an interface index is 32 bits (sin6_scope_id).
+                native.ScopeId = (uint)address.ScopeId;
+                address.TryWriteBytes(new Span<byte>(native.Address, 16), out _);
+                break;
+            default:
+                throw new ArgumentException($"{address} is neither IPv4 nor IPv6", nameof(address));
+        }
+        return native;
+    }
+}
+
+/// <summary>One server an upstream's requests may go to (httpasm_upstream_member, 32 octets since 2026-12-18; 16, IPv4
+/// alone, before).</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct HttpAsmUpstreamMember
 {
-    /// <summary>IPv4, network byte order.</summary>
-    public uint Address;
-    /// <summary>Host byte order.</summary>
-    public ushort Port;
-    /// <summary>Zero.</summary>
-    public ushort Reserved0;
+    /// <summary>IPv4 or IPv6, and its port (not 0).</summary>
+    public HttpAsmAddress Address;
     /// <summary>
     /// HTTPASM_UPSTREAM_MEMBER_PLAIN (0): HTTP/1.1 in the clear; <see cref="Native.UpstreamMemberTls"/> (1): HTTP/1.1
     /// over TLS, the handshake run in the worker's loop under <see cref="HttpAsmUpstreamOptions.Tls"/>.
     /// </summary>
     public uint Flags;
     /// <summary>Zero.</summary>
-    public uint Reserved1;
+    public uint Reserved;
 }
 
 /// <summary>An upstream's settings (httpasm_upstream_options, 72 octets); a zero field takes its default.</summary>
@@ -457,8 +506,8 @@ internal static unsafe partial class Native
     /// <summary>httpasm_struct_size's ids of the structures mirrored above (httpasm.h's list).</summary>
     internal const uint StructField = 1, StructRequest = 2, StructH1Limits = 3, StructResponseHead = 5,
                         StructServerOptions = 7, StructClientResponse = 9, StructTlsClientConfig = 34,
-                        StructTlsClientOptions = 38, StructTrustStore = 59, StructUpstreamMember = 99,
-                        StructUpstreamOptions = 100;
+                        StructTlsClientOptions = 38, StructTrustStore = 59, StructAddress = 87,
+                        StructUpstreamMember = 99, StructUpstreamOptions = 100;
 
     /// <summary>(C1) HTTPASM_UPSTREAM_MEMBER_TLS: a member spoken to over TLS (the upstream's
     /// <see cref="HttpAsmUpstreamOptions.Tls"/> configuration).</summary>
@@ -514,14 +563,13 @@ internal static unsafe partial class Native
     [SuppressGCTransition]
     internal static partial uint StructSize(uint which);
 
-    /// <summary>Connects a blocking HTTP/1.1 client to an IPv4 address (network order) and port.</summary>
-    /// <param name="address">The address, network byte order.</param>
-    /// <param name="port">The port, host byte order.</param>
+    /// <summary>Connects a blocking HTTP/1.1 client to an address, IPv4 or IPv6, and its port.</summary>
+    /// <param name="address">The address and port (read during the call only).</param>
     /// <param name="timeoutMilliseconds">Bounds the connect and every later read and write; 0: none.</param>
     /// <param name="error">-errno on failure.</param>
     /// <returns>The client, or 0.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_client_connect")]
-    internal static partial nint ClientConnect(uint address, ushort port, uint timeoutMilliseconds, int* error);
+    internal static partial nint ClientConnect(HttpAsmAddress* address, uint timeoutMilliseconds, int* error);
 
     /// <summary>Sends a request and reads its final response whole on a blocking client.</summary>
     /// <param name="client">The client.</param>
@@ -637,8 +685,7 @@ internal static unsafe partial class Native
     /// (C1) Connects a blocking HTTP/1.1 client over TLS: the connect, then the whole handshake under the timeout,
     /// the server's chain validated by the configuration's trust store against the options' reference identity.
     /// </summary>
-    /// <param name="address">The address, network byte order.</param>
-    /// <param name="port">The port, host byte order.</param>
+    /// <param name="address">The address and port, IPv4 or IPv6 (read during the call only).</param>
     /// <param name="timeoutMilliseconds">Bounds the connect, the handshake and every later read and write; 0: none.</param>
     /// <param name="config">The configuration, initialized; kept by pointer for the client's life.</param>
     /// <param name="options">The connection's options (read during the call).</param>
@@ -646,7 +693,7 @@ internal static unsafe partial class Native
     /// -(HTTPASM_ERROR_TLS_ALERT + alert [+ HTTPASM_ERROR_TLS_PEER]) on failure.</param>
     /// <returns>The client, or 0.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_client_connect_tls")]
-    internal static partial nint ClientConnectTls(uint address, ushort port, uint timeoutMilliseconds,
+    internal static partial nint ClientConnectTls(HttpAsmAddress* address, uint timeoutMilliseconds,
                                                   HttpAsmTlsClientConfig* config, HttpAsmTlsClientOptions* options, int* error);
 
     /// <summary>(C1) Checks a TLS client configuration and fills its "out" fields (no key, so no chain).</summary>
@@ -717,6 +764,7 @@ internal static unsafe partial class Native
         Check(StructResponseHead, sizeof(HttpAsmResponseHead), nameof(HttpAsmResponseHead));
         Check(StructClientResponse, sizeof(HttpAsmClientResponse), nameof(HttpAsmClientResponse));
         Check(StructServerOptions, sizeof(HttpAsmServerOptions), nameof(HttpAsmServerOptions));
+        Check(StructAddress, sizeof(HttpAsmAddress), nameof(HttpAsmAddress));
         Check(StructUpstreamMember, sizeof(HttpAsmUpstreamMember), nameof(HttpAsmUpstreamMember));
         Check(StructUpstreamOptions, sizeof(HttpAsmUpstreamOptions), nameof(HttpAsmUpstreamOptions));
         Check(StructTlsClientConfig, sizeof(HttpAsmTlsClientConfig), nameof(HttpAsmTlsClientConfig));

@@ -135,7 +135,7 @@ public sealed unsafe class UpstreamTlsTests
     /// <returns>0 when created, else create's error.</returns>
     private static int Create(uint flags, TlsClientConfig* config, TlsClientOptions* options)
     {
-        var member = new UpstreamMember { Address = Loopback, Port = 9, Flags = flags };
+        var member = new UpstreamMember { Address = HttpAsmAddress.Loopback(9), Flags = flags };
         var settings = new UpstreamOptions { Members = &member, MemberCount = 1, Tls = config, TlsOptions = options };
         int error = 0;
         var upstream = Native.UpstreamCreate(&settings, &error);
@@ -153,13 +153,10 @@ public sealed unsafe class UpstreamTlsTests
     /// <exception cref="InvalidOperationException">create refused.</exception>
     private static nint Upstream(int port, TlsClientConfig* config, TlsClientOptions* options)
     {
-        var member = new UpstreamMember { Address = Loopback, Port = (ushort)port, Flags = UpstreamAbi.MemberTls };
+        var member = new UpstreamMember { Address = HttpAsmAddress.Loopback(port), Flags = UpstreamAbi.MemberTls };
         var settings = new UpstreamOptions { Members = &member, MemberCount = 1, Tls = config, TlsOptions = options };
         int error = 0;
         var upstream = Native.UpstreamCreate(&settings, &error);
         return upstream != 0 ? upstream : throw new InvalidOperationException($"httpasm_upstream_create: {error}");
     }
-
-    /// <summary>127.0.0.1 in network byte order, as members take it.</summary>
-    private static uint Loopback => BitConverter.ToUInt32(IPAddress.Loopback.GetAddressBytes());
 }

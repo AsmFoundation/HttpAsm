@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 
 namespace HttpAsm.Tests;
@@ -646,10 +648,12 @@ internal static unsafe partial class Native
     internal static partial void QuicWipe(byte* connection);
 }
 
-/// <summary>httpasm_quic_address (httpasm.h, M4 step 4a-2), 24 octets: the family (2 AF_INET, 10 AF_INET6), the port in
-/// host order, the IPv6 scope, the octets in network order (IPv4's in the first four).</summary>
+/// <summary>httpasm_address (httpasm.h; httpasm_quic_address of M4 step 4a-2 until 2026-12-18, when the owner's "one
+/// address type everywhere" made it the library's one address), 24 octets: the family (2 AF_INET, 10 AF_INET6), the
+/// port in host order, the IPv6 scope, the octets in network order (IPv4's in the first four). The QUIC paths, the TCP
+/// and QUIC clients, the upstream members, httpasm_exchange_peer and the servers' tls_select take it.</summary>
 [StructLayout(LayoutKind.Sequential)]
-internal unsafe struct QuicAddress
+internal unsafe struct HttpAsmAddress
 {
     /// <summary>2 (AF_INET) or 10 (AF_INET6).</summary>
     public ushort Family;
@@ -662,6 +666,69 @@ internal unsafe struct QuicAddress
 
     /// <summary>The address, network order.</summary>
     public fixed byte Address[16];
+
+    /// <summary>An IPv4 or IPv6 address with its port, as the library takes it (an IPv6 address's scope kept).</summary>
+    /// <param name="address">The address.</param>
+    /// <param name="port">The port, host order.</param>
+    /// <returns>The address.</returns>
+    /// <exception cref="ArgumentException">Neither IPv4 nor IPv6.</exception>
+    public static HttpAsmAddress From(IPAddress address, int port)
+    {
+        var native = new HttpAsmAddress { Port = (ushort)port };
+        switch (address.AddressFamily)
+        {
+            case AddressFamily.InterNetwork:
+                native.Family = 2;
+                address.TryWriteBytes(new Span<byte>(native.Address, 4), out _);
+                break;
+            case AddressFamily.InterNetworkV6:
+                native.Family = 10;
+                native.ScopeId = (uint)address.ScopeId;
+                address.TryWriteBytes(new Span<byte>(native.Address, 16), out _);
+                break;
+            default:
+                throw new ArgumentException($"{address} is neither IPv4 nor IPv6", nameof(address));
+        }
+        return native;
+    }
+
+    /// <summary>An IPv4 address given as the tests' older code holds one - a uint whose memory order is network order
+    /// (127.0.0.1 is 0x0100007F) - with a port.</summary>
+    /// <param name="network">The address, network byte order.</param>
+    /// <param name="port">The port.</param>
+    /// <returns>The address.</returns>
+    public static HttpAsmAddress FromIpv4(uint network, int port)
+    {
+        var native = new HttpAsmAddress { Family = 2, Port = (ushort)port };
+        *(uint*)native.Address = network;   // (the fixed buffer is addressable in place: the struct is a local)
+        return native;
+    }
+
+    /// <summary>127.0.0.1 with a port: where the tests' servers listen over IPv4.</summary>
+    /// <param name="port">The port.</param>
+    /// <returns>The address.</returns>
+    public static HttpAsmAddress Loopback(int port) => From(IPAddress.Loopback, port);
+
+    /// <summary>::1 with a port: where the tests' servers listen over IPv6.</summary>
+    /// <param name="port">The port.</param>
+    /// <returns>The address.</returns>
+    public static HttpAsmAddress Loopback6(int port) => From(IPAddress.IPv6Loopback, port);
+
+    /// <summary>The address as .NET's: the family's octets, an IPv6 one's scope, the port.</summary>
+    /// <returns>The endpoint.</returns>
+    /// <exception cref="InvalidOperationException">The family is neither AF_INET nor AF_INET6.</exception>
+    public readonly IPEndPoint ToEndPoint()
+    {
+        fixed (byte* octets = Address)
+        {
+            return Family switch
+            {
+                2 => new IPEndPoint(new IPAddress(new ReadOnlySpan<byte>(octets, 4)), Port),
+                10 => new IPEndPoint(new IPAddress(new ReadOnlySpan<byte>(octets, 16), ScopeId), Port),
+                _ => throw new InvalidOperationException($"family {Family}"),
+            };
+        }
+    }
 }
 
 /// <summary>httpasm_quic_path (httpasm.h, M4 step 4a-2), 48 octets: the local and the remote address.</summary>
@@ -669,10 +736,10 @@ internal unsafe struct QuicAddress
 internal struct QuicPath
 {
     /// <summary>Ours.</summary>
-    public QuicAddress Local;
+    public HttpAsmAddress Local;
 
     /// <summary>The peer's.</summary>
-    public QuicAddress Remote;
+    public HttpAsmAddress Remote;
 }
 
 /// <summary>httpasm_quic_config (httpasm.h, M4 step 4a-2; 4b's stream fields; 4c's IDs, MTU and steering; 5d's Careful

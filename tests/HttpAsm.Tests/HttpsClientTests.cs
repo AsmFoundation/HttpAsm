@@ -265,6 +265,26 @@ public sealed class HttpsClientTests
     }
 
     /// <summary>
+    /// (2026-12-18, the owner's "one address type everywhere": an IPv4 address and a port before) The TLS client
+    /// connects to an IPv6 address too: the handshake and a request over ::1, to a server listening there alone.
+    /// </summary>
+    [Fact]
+    public void ConnectsOverIpv6()
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig both = HttpsServerTests.Config();
+        using var server = new TestServer(HttpsServerTests.Echo, tls: both, edit: PeerTests.OnlyIpv6Loopback);
+        using var config = new HttpsClientConfig(Http11);
+
+        (AsmClient? client, int error) = AsmClient.ConnectTls(server.Port, config, ipv6: true);
+        Assert.Equal(0, error);
+        using (client)
+        {
+            Assert.Equal(200, client!.Send("GET", "/six").Status);
+        }
+    }
+
+    /// <summary>
     /// What the client refuses before or during its handshake, each with its error: no
     /// configuration, one init never filled, 0-RTT asked for (this client completes the
     /// handshake first), a server_name the engine refuses - all -EINVAL with nothing sent; a
@@ -282,13 +302,14 @@ public sealed class HttpsClientTests
         using var config = new HttpsClientConfig(Http11);
 
         int error = 0;
-        Assert.Equal(0, Native.ClientConnectTls(0x0100007F, (ushort)http.Port, 1000, null, null, &error));
+        var address = HttpAsmAddress.Loopback(http.Port);
+        Assert.Equal(0, Native.ClientConnectTls(&address, 1000, null, null, &error));
         Assert.Equal(-22, error);
         TlsClientConfig empty = default;
         error = 0;
-        Assert.Equal(0, Native.ClientConnectTls(0x0100007F, (ushort)http.Port, 1000, &empty, null, &error));
+        Assert.Equal(0, Native.ClientConnectTls(&address, 1000, &empty, null, &error));
         Assert.Equal(-22, error);
-        Assert.Equal(0, Native.ClientConnectTls(0x0100007F, (ushort)http.Port, 1000, &empty, null, null));   // error may be NULL
+        Assert.Equal(0, Native.ClientConnectTls(&address, 1000, &empty, null, null));   // error may be NULL
         Assert.Equal(-22, AsmClient.ConnectTls(http.Port, config, flags: TlsEngine.ResumeEarlyData).Error);
         Assert.Equal(-22, AsmClient.ConnectTls(http.Port, config, serverName: "not a host name").Error);
         (AsmClient? plain, int noOptions) = AsmClient.ConnectTls(http.Port, config, noOptions: true);

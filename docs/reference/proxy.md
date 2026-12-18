@@ -142,7 +142,7 @@ void httpasm_proxy_destroy(httpasm_proxy *proxy);
 /* The handler: give it to a server with the proxy as its context. An exchange over QUIC (HTTP/3) is
  * answered 501 (not proxied yet); an IPv6 client is refused 403 while any access rule exists (its
  * address fits no rule's IPv4 network: fail closed), and otherwise proxied without X-Forwarded-For
- * (its address is not kept). */
+ * (the proxy writes IPv4 addresses alone). */
 void httpasm_proxy_handler(void *context, httpasm_exchange *exchange);
 ```
 
@@ -153,7 +153,8 @@ void httpasm_proxy_handler(void *context, httpasm_exchange *exchange);
 ```c
 /* An httpasm_tls_select_fn (the server options' tls_select, context the proxy): the options'
  * certificate_tls for a client a CERTIFICATE rule covers - the first rule whose network holds its
- * address - and NULL (the server's own configuration) for every other client. So only those
- * clients are asked for a certificate: a LAN browser never sees the request. */
-const httpasm_tls13_server_config *httpasm_proxy_tls_select(void *context, uint32_t address, uint16_t port);
+ * address - and NULL (the server's own configuration) for every other client, an IPv6 one among
+ * them (its address in no rule's IPv4 network). So only those clients are asked for a
+ * certificate: a LAN browser never sees the request. */
+const httpasm_tls13_server_config *httpasm_proxy_tls_select(void *context, const httpasm_address *peer);
 ```

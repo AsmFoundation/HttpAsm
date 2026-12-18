@@ -470,22 +470,22 @@ ha_udp_receive:
     jnz     .clear_path
     mov     rsi, [r14 + MMSG_NAME]
     movzx   eax, word [rsi]                 ; sa_family
-    mov     [rsp + UR_PATH + httpasm_quic_path.remote + httpasm_quic_address.family], ax
+    mov     [rsp + UR_PATH + httpasm_quic_path.remote + httpasm_address.family], ax
     movzx   eax, word [rsi + 2]
     xchg    al, ah                          ; the port in host order
-    mov     [rsp + UR_PATH + httpasm_quic_path.remote + httpasm_quic_address.port], ax
+    mov     [rsp + UR_PATH + httpasm_quic_path.remote + httpasm_address.port], ax
     cmp     word [rsi], AF_INET6
     je      .remote6
     mov     eax, [rsi + 4]                  ; sin_addr
-    mov     [rsp + UR_PATH + httpasm_quic_path.remote + httpasm_quic_address.address], eax
+    mov     [rsp + UR_PATH + httpasm_quic_path.remote + httpasm_address.address], eax
     jmp     .remote_done
 .remote6:
     mov     rax, [rsi + 8]                  ; sin6_addr
-    mov     [rsp + UR_PATH + httpasm_quic_path.remote + httpasm_quic_address.address], rax
+    mov     [rsp + UR_PATH + httpasm_quic_path.remote + httpasm_address.address], rax
     mov     rax, [rsi + 16]
-    mov     [rsp + UR_PATH + httpasm_quic_path.remote + httpasm_quic_address.address + 8], rax
+    mov     [rsp + UR_PATH + httpasm_quic_path.remote + httpasm_address.address + 8], rax
     mov     eax, [rsi + 24]                 ; sin6_scope_id
-    mov     [rsp + UR_PATH + httpasm_quic_path.remote + httpasm_quic_address.scope_id], eax
+    mov     [rsp + UR_PATH + httpasm_quic_path.remote + httpasm_address.scope_id], eax
 .remote_done:
     ; The control messages: GRO's segment size, the ECN mark, the local address.
     mov     r15, [r14 + MMSG_CONTROL]       ; the first cmsg
@@ -521,9 +521,9 @@ ha_udp_receive:
 .not_tos:
     cmp     ecx, IP_PKTINFO
     jne     .next_cmsg
-    mov     word [rsp + UR_PATH + httpasm_quic_path.local + httpasm_quic_address.family], AF_INET
+    mov     word [rsp + UR_PATH + httpasm_quic_path.local + httpasm_address.family], AF_INET
     mov     eax, [r15 + CMSG_DATA + 8]      ; in_pktinfo.ipi_addr: the header's destination
-    mov     [rsp + UR_PATH + httpasm_quic_path.local + httpasm_quic_address.address], eax
+    mov     [rsp + UR_PATH + httpasm_quic_path.local + httpasm_address.address], eax
     jmp     .next_cmsg
 .not_ip:
     cmp     eax, IPPROTO_IPV6
@@ -537,24 +537,24 @@ ha_udp_receive:
 .not_tclass:
     cmp     ecx, IPV6_PKTINFO
     jne     .next_cmsg
-    mov     word [rsp + UR_PATH + httpasm_quic_path.local + httpasm_quic_address.family], AF_INET6
+    mov     word [rsp + UR_PATH + httpasm_quic_path.local + httpasm_address.family], AF_INET6
     mov     rax, [r15 + CMSG_DATA]          ; in6_pktinfo.ipi6_addr
-    mov     [rsp + UR_PATH + httpasm_quic_path.local + httpasm_quic_address.address], rax
+    mov     [rsp + UR_PATH + httpasm_quic_path.local + httpasm_address.address], rax
     mov     rax, [r15 + CMSG_DATA + 8]
-    mov     [rsp + UR_PATH + httpasm_quic_path.local + httpasm_quic_address.address + 8], rax
+    mov     [rsp + UR_PATH + httpasm_quic_path.local + httpasm_address.address + 8], rax
     mov     eax, [r15 + CMSG_DATA + 16]     ; ipi6_ifindex: a link-local address's scope
-    mov     [rsp + UR_PATH + httpasm_quic_path.local + httpasm_quic_address.scope_id], eax
+    mov     [rsp + UR_PATH + httpasm_quic_path.local + httpasm_address.scope_id], eax
 .next_cmsg:
     add     rdx, 7
     and     rdx, -8                         ; CMSG_ALIGN(cmsg_len)
     add     r15, rdx
     jmp     .cmsg
 .cmsgs_done:
-    cmp     word [rsp + UR_PATH + httpasm_quic_path.local + httpasm_quic_address.family], 0
+    cmp     word [rsp + UR_PATH + httpasm_quic_path.local + httpasm_address.family], 0
     je      .local_unknown
     mov     rax, [rbx + worker.server]
     mov     eax, [rax + server.port]
-    mov     [rsp + UR_PATH + httpasm_quic_path.local + httpasm_quic_address.port], ax
+    mov     [rsp + UR_PATH + httpasm_quic_path.local + httpasm_address.port], ax
 .local_unknown:
     ; Each datagram of the batch, in order: segment octets each, the last one possibly shorter.
     mov     dword [rsp + UR_OFFSET], 0
@@ -667,13 +667,13 @@ ha_udp_commit:
     mov     rdx, [rdi + httpasm_quic_burst.path]
     ; The destination: the path's remote address as a sockaddr.
     mov     rax, [r10 + MMSG_NAME]
-    movzx   ecx, word [rdx + httpasm_quic_path.remote + httpasm_quic_address.port]
+    movzx   ecx, word [rdx + httpasm_quic_path.remote + httpasm_address.port]
     xchg    cl, ch
-    cmp     word [rdx + httpasm_quic_path.remote + httpasm_quic_address.family], AF_INET6
+    cmp     word [rdx + httpasm_quic_path.remote + httpasm_address.family], AF_INET6
     je      .to6
     mov     word [rax], AF_INET
     mov     [rax + 2], cx
-    mov     ecx, [rdx + httpasm_quic_path.remote + httpasm_quic_address.address]
+    mov     ecx, [rdx + httpasm_quic_path.remote + httpasm_address.address]
     mov     [rax + 4], ecx
     mov     qword [rax + 8], 0
     mov     dword [r10 + MMSG_NAMELEN], 16
@@ -682,11 +682,11 @@ ha_udp_commit:
     mov     word [rax], AF_INET6
     mov     [rax + 2], cx
     mov     dword [rax + 4], 0
-    mov     rcx, [rdx + httpasm_quic_path.remote + httpasm_quic_address.address]
+    mov     rcx, [rdx + httpasm_quic_path.remote + httpasm_address.address]
     mov     [rax + 8], rcx
-    mov     rcx, [rdx + httpasm_quic_path.remote + httpasm_quic_address.address + 8]
+    mov     rcx, [rdx + httpasm_quic_path.remote + httpasm_address.address + 8]
     mov     [rax + 16], rcx
-    mov     ecx, [rdx + httpasm_quic_path.remote + httpasm_quic_address.scope_id]
+    mov     ecx, [rdx + httpasm_quic_path.remote + httpasm_address.scope_id]
     mov     [rax + 24], ecx
     mov     dword [r10 + MMSG_NAMELEN], SOCKADDR_IN6_SIZE
 .control:
@@ -713,7 +713,7 @@ ha_udp_commit:
     mov     eax, [rdi + httpasm_quic_burst.ecn]
     and     eax, 3
     mov     [r9 + CMSG_DATA], eax
-    cmp     word [rdx + httpasm_quic_path.remote + httpasm_quic_address.family], AF_INET6
+    cmp     word [rdx + httpasm_quic_path.remote + httpasm_address.family], AF_INET6
     je      .tclass
     mov     dword [r9 + CMSG_LEVEL], IPPROTO_IP
     mov     dword [r9 + CMSG_TYPE], IP_TOS
@@ -724,8 +724,8 @@ ha_udp_commit:
 .ecn_set:
     add     ecx, CMSG_DATA + 8
     ; The source address, when the path names one of the same family (family 0: the kernel's route chooses).
-    movzx   eax, word [rdx + httpasm_quic_path.local + httpasm_quic_address.family]
-    cmp     ax, [rdx + httpasm_quic_path.remote + httpasm_quic_address.family]
+    movzx   eax, word [rdx + httpasm_quic_path.local + httpasm_address.family]
+    cmp     ax, [rdx + httpasm_quic_path.remote + httpasm_address.family]
     jne     .control_done
     lea     r9, [r11 + rcx]
     cmp     eax, AF_INET6
@@ -734,7 +734,7 @@ ha_udp_commit:
     mov     dword [r9 + CMSG_LEVEL], IPPROTO_IP
     mov     dword [r9 + CMSG_TYPE], IP_PKTINFO
     mov     dword [r9 + CMSG_DATA], 0       ; ipi_ifindex: any (the route's)
-    mov     eax, [rdx + httpasm_quic_path.local + httpasm_quic_address.address]
+    mov     eax, [rdx + httpasm_quic_path.local + httpasm_address.address]
     mov     [r9 + CMSG_DATA + 4], eax       ; ipi_spec_dst: the source address
     mov     dword [r9 + CMSG_DATA + 8], 0
     add     ecx, CMSG_DATA + 16
@@ -743,11 +743,11 @@ ha_udp_commit:
     mov     qword [r9], CMSG_DATA + 20      ; CMSG_LEN(sizeof(struct in6_pktinfo))
     mov     dword [r9 + CMSG_LEVEL], IPPROTO_IPV6
     mov     dword [r9 + CMSG_TYPE], IPV6_PKTINFO
-    mov     rax, [rdx + httpasm_quic_path.local + httpasm_quic_address.address]
+    mov     rax, [rdx + httpasm_quic_path.local + httpasm_address.address]
     mov     [r9 + CMSG_DATA], rax
-    mov     rax, [rdx + httpasm_quic_path.local + httpasm_quic_address.address + 8]
+    mov     rax, [rdx + httpasm_quic_path.local + httpasm_address.address + 8]
     mov     [r9 + CMSG_DATA + 8], rax
-    mov     eax, [rdx + httpasm_quic_path.local + httpasm_quic_address.scope_id]
+    mov     eax, [rdx + httpasm_quic_path.local + httpasm_address.scope_id]
     mov     [r9 + CMSG_DATA + 16], eax      ; ipi6_ifindex: a link-local source's interface
     add     ecx, CMSG_DATA + 24
 .control_done:

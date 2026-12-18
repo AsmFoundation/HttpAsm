@@ -4,9 +4,20 @@ HttpAsm's client is one connection, driven by the calling thread: simple, blocki
 
 | Connect with | Speaks |
 |---|---|
-| `httpasm_client_connect(address, port, timeout_ms, &error)` | HTTP/1.1 in the clear, to an IPv4 address |
-| `httpasm_client_connect_tls(address, port, timeout_ms, &config, &options, &error)` | HTTP/1.1 over TLS 1.3, or 1.2 to a server that has no more |
-| `httpasm_client_connect_quic(&address, timeout_ms, &config, server_name, session, length, &error)` | HTTP/3 over QUIC, IPv4 or IPv6 |
+| `httpasm_client_connect(&address, timeout_ms, &error)` | HTTP/1.1 in the clear |
+| `httpasm_client_connect_tls(&address, timeout_ms, &config, &options, &error)` | HTTP/1.1 over TLS 1.3, or 1.2 to a server that has no more |
+| `httpasm_client_connect_quic(&address, timeout_ms, &config, server_name, session, length, &error)` | HTTP/3 over QUIC |
+
+All three connect to an `httpasm_address`, the library's one address type - IPv4 or IPv6, and the port:
+
+```c
+httpasm_address address;
+memset(&address, 0, sizeof address);
+address.family = AF_INET6;                      /* or AF_INET: the four octets first, the rest unread */
+address.port = 8443;                            /* host byte order */
+inet_pton(AF_INET6, "2001:db8::7", address.address);
+/* address.scope_id: the interface of a link-local address (fe80::/10), 0 otherwise */
+```
 
 Then the same calls for all three: `httpasm_client_send` (one request, its answer read whole), `httpasm_client_limit`,
 `httpasm_client_session`, `httpasm_client_close`. Over HTTP/3, `httpasm_client_send_many` sends many requests at

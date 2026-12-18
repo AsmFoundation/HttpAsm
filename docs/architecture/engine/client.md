@@ -5,9 +5,12 @@ time per client. It is built on the same codecs the server uses.
 
 | Connect with | Speaks | Requests |
 |---|---|---|
-| `httpasm_client_connect` | HTTP/1.1 in the clear, to an IPv4 address | one at a time, answered in order |
+| `httpasm_client_connect` | HTTP/1.1 in the clear | one at a time, answered in order |
 | `httpasm_client_connect_tls` | HTTP/1.1 over TLS 1.3, or TLS 1.2 to a server that speaks no more | one at a time |
-| `httpasm_client_connect_quic` | HTTP/3 over QUIC, to an IPv4 or IPv6 address | one at a time (`httpasm_client_send`), or many at once (`httpasm_client_send_many`) |
+| `httpasm_client_connect_quic` | HTTP/3 over QUIC | one at a time (`httpasm_client_send`), or many at once (`httpasm_client_send_many`) |
+
+Each connects to an `httpasm_address`, the library's one address type: IPv4 or IPv6, with its port (and, for a
+link-local IPv6 address, its interface in `scope_id`).
 
 ## A request
 
@@ -86,6 +89,6 @@ not see.
 
 ## Not built
 
-The client speaks HTTP/1.1, HTTP/3 and HTTP/0.9 over QUIC; an HTTP/2 client is not built, and the
-HTTP/1.1 client connects to IPv4 addresses only. The QUIC client does not move to a server's preferred
-address: its socket is connected to the address it was given. An `HttpClient` handler for .NET is planned.
+The client speaks HTTP/1.1, HTTP/3 and HTTP/0.9 over QUIC; an HTTP/2 client is not built. The QUIC client
+does not move to a server's preferred address: its socket is connected to the address it was given. An
+`HttpClient` handler for .NET is in progress: see [HttpClient](../../guide/httpclient.md).

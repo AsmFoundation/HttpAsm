@@ -985,7 +985,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     /* The client's part. */
     static const size_t limits[4] = { 0, 64, 1000, 100000 };
-    httpasm_quic_address address;
+    httpasm_address address;
     memset(&address, 0, sizeof address);
     address.family = AF_INET;
     address.port = sport;

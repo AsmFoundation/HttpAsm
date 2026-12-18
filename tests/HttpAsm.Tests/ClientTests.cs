@@ -47,14 +47,16 @@ internal sealed unsafe class AsmClient : IDisposable
     /// failed).</summary>
     private int calls;
 
-    /// <summary>Connects.</summary>
+    /// <summary>Connects to the loopback address of a family.</summary>
     /// <param name="port">The server's port.</param>
     /// <param name="timeoutMs">The connect and I/O timeout.</param>
+    /// <param name="ipv6">(2026-12-18, one address type everywhere) ::1 rather than 127.0.0.1.</param>
     /// <exception cref="IOException">The connection failed (the message has the -errno).</exception>
-    public AsmClient(int port, uint timeoutMs = 10000)
+    public AsmClient(int port, uint timeoutMs = 10000, bool ipv6 = false)
     {
         int error = 0;
-        client = Native.ClientConnect(0x0100007F, (ushort)port, timeoutMs, &error);
+        var address = ipv6 ? HttpAsmAddress.Loopback6(port) : HttpAsmAddress.Loopback(port);
+        client = Native.ClientConnect(&address, timeoutMs, &error);
         if (client == 0)
         {
             throw new IOException($"httpasm_client_connect: {error}");
@@ -91,9 +93,10 @@ internal sealed unsafe class AsmClient : IDisposable
     /// <param name="noOptions">Pass NULL options (the other option parameters then unused).</param>
     /// <param name="identity">(6f) The options' identity - the reference identity a validating
     /// configuration holds the server to (null: none, the server_name is the reference).</param>
+    /// <param name="ipv6">(2026-12-18, one address type everywhere) ::1 rather than 127.0.0.1.</param>
     /// <returns>The client (null on failure) and the error the call reported (0 on success).</returns>
     public static (AsmClient? Client, int Error) ConnectTls(int port, HttpsClientConfig config, string? serverName = "localhost", byte[]? session = null,
-        uint flags = 0, uint timeoutMs = 10000, bool noOptions = false, string? identity = null)
+        uint flags = 0, uint timeoutMs = 10000, bool noOptions = false, string? identity = null, bool ipv6 = false)
     {
         byte[] name = serverName is null ? [] : Encoding.ASCII.GetBytes(serverName);
         byte[] saved = session ?? [];
@@ -115,7 +118,8 @@ internal sealed unsafe class AsmClient : IDisposable
                 IdentityLength = (nuint)reference.Length,
             };
             int error = 0;
-            nint handle = Native.ClientConnectTls(0x0100007F, (ushort)port, timeoutMs, config.Pointer, noOptions ? null : &options, &error);
+            var address = ipv6 ? HttpAsmAddress.Loopback6(port) : HttpAsmAddress.Loopback(port);
+            nint handle = Native.ClientConnectTls(&address, timeoutMs, config.Pointer, noOptions ? null : &options, &error);
             return (handle == 0 ? null : new AsmClient(handle), error);
         }
     }
@@ -138,7 +142,7 @@ internal sealed unsafe class AsmClient : IDisposable
     public static (AsmClient? Client, int Error) ConnectQuic(int port, HttpsClientConfig? config, string? serverName = "localhost",
         byte[]? session = null, uint timeoutMs = 10000, bool ipv6 = false, ushort? family = null, bool noAddress = false)
     {
-        var address = new QuicAddress { Family = family ?? (ushort)(ipv6 ? 10 : 2), Port = (ushort)port };
+        var address = new HttpAsmAddress { Family = family ?? (ushort)(ipv6 ? 10 : 2), Port = (ushort)port };
         byte[] loopback = (ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback).GetAddressBytes();
         loopback.CopyTo(new Span<byte>(address.Address, 16));
         byte[] name = serverName is null ? [] : [.. Encoding.ASCII.GetBytes(serverName), 0];
@@ -563,6 +567,57 @@ public sealed class ClientTests
         Assert.Equal("GET /e  -", closing.Text);
         Assert.Equal("close", closing.Field("Connection"));
         Assert.Equal(-107, client.Send("GET", "/f").Result);                   // -ENOTCONN
+    }
+
+    /// <summary>
+    /// (2026-12-18, the owner's "one address type everywhere": an IPv4 address and a port before) The cleartext client
+    /// connects to an httpasm_address of either family: a server listening on ::1 alone is reached over IPv6, one on
+    /// 127.0.0.1 over IPv4.
+    /// </summary>
+    [Fact]
+    public void ConnectsToEitherFamily()
+    {
+        Platform.RequireLinuxX64();
+        using var six = new TestServer(x => x.Respond(200, "six"), workers: 1, edit: PeerTests.OnlyIpv6Loopback);
+        using (var client = new AsmClient(six.Port, ipv6: true))
+        {
+            Assert.Equal("six", client.Send("GET", "/").Text);
+        }
+
+        using var four = new TestServer(x => x.Respond(200, "four"), workers: 1);
+        using var v4 = new AsmClient(four.Port);
+        Assert.Equal("four", v4.Send("GET", "/").Text);
+    }
+
+    /// <summary>
+    /// (2026-12-18) Both TCP clients refuse an address they cannot use, before any socket: none (-EINVAL), and a family
+    /// other than AF_INET and AF_INET6 (-EAFNOSUPPORT) - none, AF_UNIX's 1, 3, and 11.
+    /// </summary>
+    [Fact]
+    public unsafe void RefusesAnAddressItCannotUse()
+    {
+        Platform.RequireLinuxX64();
+        int error = 0;
+        Assert.Equal(0, Native.ClientConnect(null, 1000, &error));
+        Assert.Equal(-22, error);
+        foreach (ushort family in new ushort[] { 0, 1, 3, 11 })
+        {
+            var address = HttpAsmAddress.Loopback(9);
+            address.Family = family;
+            error = 0;
+            Assert.Equal(0, Native.ClientConnect(&address, 1000, &error));
+            Assert.Equal(-97, error);                                          // -EAFNOSUPPORT
+        }
+
+        using var config = new HttpsClientConfig(["http/1.1"]);
+        error = 0;
+        Assert.Equal(0, Native.ClientConnectTls(null, 1000, config.Pointer, null, &error));
+        Assert.Equal(-22, error);
+        var unknown = HttpAsmAddress.Loopback(9);
+        unknown.Family = 3;
+        error = 0;
+        Assert.Equal(0, Native.ClientConnectTls(&unknown, 1000, config.Pointer, null, &error));
+        Assert.Equal(-97, error);
     }
 
     /// <summary>

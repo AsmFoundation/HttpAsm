@@ -60,6 +60,20 @@
 
 #include "httpasm.h"
 
+/* (2026-12-18, one address type everywhere: httpasm_client_connect and _tls took an IPv4 address and a port before)
+ * 127.0.0.1 with a port, as the library's httpasm_address holds it: the family, the port in host order, the four
+ * octets in network order, the rest zero. */
+static httpasm_address loopback_address(uint16_t port)
+{
+    httpasm_address a;
+    memset(&a, 0, sizeof a);
+    a.family = AF_INET;
+    a.port = port;
+    uint32_t octets = htonl(INADDR_LOOPBACK);
+    memcpy(a.address, &octets, sizeof octets);
+    return a;
+}
+
 enum { CONNECTS = 2000 };
 
 static int listener;
@@ -227,7 +241,8 @@ static int waiting_connect(const struct waiting_case *w)
     else if (w->once_us > 0)
         timer_once(w->once_us);
     int error = 0;
-    httpasm_client *c = httpasm_client_connect(htonl(INADDR_LOOPBACK), port, w->timeout_ms, &error);
+    httpasm_address at = loopback_address(port);
+    httpasm_client *c = httpasm_client_connect(&at, w->timeout_ms, &error);
     timer(0);
     int got = c != NULL ? 0 : error;
     if (c != NULL)
@@ -388,7 +403,8 @@ static int storm_server(uint16_t flags)
     if (pthread_create(&t, NULL, storm, NULL) != 0)
         return 2;
     int failed = 0;
-    httpasm_client *c = httpasm_client_connect(htonl(INADDR_LOOPBACK), httpasm_server_port(s), 10000, &error);
+    httpasm_address at = loopback_address(httpasm_server_port(s));
+    httpasm_client *c = httpasm_client_connect(&at, 10000, &error);
     if (c == NULL) {
         fprintf(stderr, "signals: the storm's connect failed (%d)\n", error);
         failed = 1;
@@ -443,7 +459,8 @@ int main(void)
 
     for (int i = 0; i < CONNECTS; i++) {
         int error = 0;
-        httpasm_client *c = httpasm_client_connect(htonl(INADDR_LOOPBACK), ntohs(at.sin_port), 2000, &error);
+        httpasm_address to = loopback_address(ntohs(at.sin_port));
+        httpasm_client *c = httpasm_client_connect(&to, 2000, &error);
         if (c == NULL) {
             timer(0);
             fprintf(stderr, "signals: connect %d of %d failed with %d\n", i + 1, CONNECTS, error);

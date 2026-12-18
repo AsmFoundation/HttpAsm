@@ -42,9 +42,10 @@ struc httpasm_server_options
     .pad_xdp:           resd 1  ; (C's padding to the struct's 8-octet alignment, named here)
     ; Phase G, after M4's fields since the merge of 2026-12-12 (phase G had put them where M4's ring,
     ; IPv6, QUIC and AF_XDP fields went first):
-    .tls_select:        resq 1  ; const httpasm_tls13_server_config *(*)(void *context, uint32_t address,
-                                ; uint16_t port) - a connection's configuration by its client's
-                                ; address (0 from it: .tls); 0: .tls for every connection. Needs .tls
+    .tls_select:        resq 1  ; const httpasm_tls13_server_config *(*)(void *context,
+                                ; const httpasm_address *peer) - a connection's configuration by its
+                                ; client's address, either family (0 from it: .tls); 0: .tls for every
+                                ; connection. Needs .tls
     .tls_select_context: resq 1 ; its first argument
 endstruc
 
@@ -508,15 +509,16 @@ extern httpasm_exchange_respond     ; int (exchange, status, fields, count, body
 extern httpasm_exchange_refuse      ; int (exchange, status, retry_after): 4xx/5xx (HTTP/1.1), REFUSED_STREAM (HTTP/2)
 extern httpasm_exchange_push        ; httpasm_exchange * (exchange, promised): server push (M4 step 8), or 0
 extern httpasm_exchange_tls         ; const httpasm_tls13_connection * (exchange): HTTPS's state, or 0
-extern httpasm_exchange_peer        ; int (exchange, uint32_t *address, uint16_t *port): the client's (phase G)
-extern httpasm_client_connect       ; httpasm_client * (address, port, timeout_ms, int *error)
+extern httpasm_exchange_peer        ; int (exchange, httpasm_address *peer): the client's (phase G)
+extern httpasm_client_connect       ; httpasm_client * (const httpasm_address *, timeout_ms, int *error)
 extern httpasm_client_send          ; int (client, request, body, length, response)
 extern httpasm_client_close         ; void (client)
 extern httpasm_client_limit         ; void (client, size_t max_response, uint32_t total_ms) (M3 step 7d)
-extern httpasm_client_connect_tls   ; httpasm_client * (address, port, timeout_ms, config, options, int *error) (M2 step 5)
+extern httpasm_client_connect_tls   ; httpasm_client * (const httpasm_address *, timeout_ms, config, options, int *error)
+                                    ;  (M2 step 5)
 extern httpasm_client_tls           ; const httpasm_tls13_connection * (client): its TLS state, or 0
 extern httpasm_client_session       ; int64_t (client, session, capacity): the newest session's octets, 0, or -needed
-extern httpasm_client_connect_quic  ; httpasm_client * (const httpasm_quic_address *, timeout_ms, tls, server_name,
+extern httpasm_client_connect_quic  ; httpasm_client * (const httpasm_address *, timeout_ms, tls, server_name,
                                     ;  session, session_length, int *error): HTTP/3 over QUIC (M4 step 9)
 extern httpasm_client_send_many     ; int (client, requests, count, responses): HTTP/3's requests at once (M4 step 9b)
 extern httpasm_client_update_keys   ; int (client): a QUIC client's key update, from its next packet (M4 step 12c)
@@ -642,13 +644,11 @@ HTTPASM_UPSTREAM_MEMBER_TLS     equ 1   ; (M5's client, C1) HTTP/1.1 over TLS, u
 HTTPASM_UPSTREAM_FAIL_FAST      equ 1   ; (C1) httpasm_upstream_options.flags: a failed dial fails its request at once
                                         ; with its own error, and no member rests
 
-; httpasm_upstream_member (httpasm.h): 16 octets.
+; httpasm_upstream_member (httpasm.h): 32 octets (2026-12-18; 16, IPv4 alone, before).
 struc httpasm_upstream_member
-    .address:           resd 1  ; IPv4, network byte order
-    .port:              resw 1  ; host byte order, as httpasm_client_connect takes it
-    .reserved0:         resw 1  ; zero
+    .address:           resb httpasm_address_size  ; IPv4 or IPv6, and its port (not 0)
     .flags:             resd 1  ; httpasm_upstream_member_flags
-    .reserved1:         resd 1  ; zero
+    .reserved:          resd 1  ; zero
 endstruc
 
 ; httpasm_upstream_options (httpasm.h): 72 octets. A zero field takes its default.
@@ -721,6 +721,7 @@ extern httpasm_proxy_create         ; httpasm_proxy * (const httpasm_proxy_optio
 extern httpasm_proxy_update         ; int (proxy, options): a live swap of routes, rules and fingerprints
 extern httpasm_proxy_destroy        ; void (proxy): after every server that runs it stopped
 extern httpasm_proxy_handler        ; void (context = proxy, exchange): an httpasm_handler
-extern httpasm_proxy_tls_select     ; const httpasm_tls13_server_config * (context = proxy, address, port): a tls_select
+extern httpasm_proxy_tls_select     ; const httpasm_tls13_server_config * (context = proxy, const httpasm_address *peer):
+                                    ;  a tls_select
 
 %endif

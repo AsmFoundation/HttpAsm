@@ -65,14 +65,11 @@ ha_tls_open:
     mov     rcx, [rax + server.tls_select]
     test    rcx, rcx
     jz      .chosen
-    ; (Merged into M5's branch, 2026-12-12) An IPv6 client - M4's IPv6 listener - has no address
-    ; the function's IPv4 form can hold: it is not asked (rather than told 0.0.0.0), and the
-    ; server's own configuration serves the connection.
-    cmp     word [rbx + conn.peer_family], 10   ; AF_INET6
-    je      .chosen
+    ; (2026-12-18, one address type everywhere) Every client is asked, either family, with its
+    ; address as httpasm_exchange_peer reports it later (the connection's own, valid during the
+    ; call); an IPv6 client went unasked before, served by the server's own configuration.
     mov     rdi, [rax + server.tls_select_context]
-    mov     esi, [rbx + conn.peer_address]
-    movzx   edx, word [rbx + conn.peer_port] ; (a uint16_t: the upper half zero, as C passes it)
+    lea     rsi, [rbx + conn.peer]
     call    rcx
     test    rax, rax
     cmovnz  r12, rax                        ; NULL: the server's own

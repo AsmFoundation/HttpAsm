@@ -1,0 +1,67 @@
+# Changelog
+
+All notable changes to HttpAsm: libhttpasm.so's C ABI and the .NET packages beside it (HttpAsm.Net.Http,
+HttpAsm.Extensions.Http, HttpAsm.AspNetCore.Kestrel). The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+HttpAsm is not released yet: nothing below is in a package, and the C ABI's version (`httpasm_abi_version`) stays 0
+until the first release, so any change may break it. This file begins on 2026-12-18; what came before - milestones 1
+to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decision log first.
+
+## [Unreleased]
+
+### Changed: one address type everywhere (2026-12-18)
+
+The QUIC API's `httpasm_quic_address` is the library's one socket address, `httpasm_address`, and every API that
+takes or reports where a peer is uses it: IPv6 beside IPv4 wherever only IPv4 was. A hard break, with no alias and
+no old form; the layout of the address itself is unchanged.
+
+| Before | Now |
+|---|---|
+| `httpasm_quic_address` | `httpasm_address`: 24 octets, `family` (2 `AF_INET`, 10 `AF_INET6`), `port` (host order), `scope_id`, `address[16]` (network order; an IPv4 address in the first four) |
+| `httpasm_client_connect(uint32_t address, uint16_t port, uint32_t timeout_ms, int *error)` | `httpasm_client_connect(const httpasm_address *address, uint32_t timeout_ms, int *error)` |
+| `httpasm_client_connect_tls(uint32_t address, uint16_t port, uint32_t timeout_ms, config, options, error)` | `httpasm_client_connect_tls(const httpasm_address *address, uint32_t timeout_ms, config, options, error)` |
+| `httpasm_client_connect_quic(const httpasm_quic_address *address, ...)` | `httpasm_client_connect_quic(const httpasm_address *address, ...)` |
+| `httpasm_quic_path`: `local`, `remote` of `httpasm_quic_address` | the same of `httpasm_address` |
+| `httpasm_upstream_member`, 16 octets: `uint32_t address`, `uint16_t port`, `reserved0`, `flags`, `reserved1` | 32 octets: `httpasm_address address` (its port not 0), `flags`, `reserved` |
+| `httpasm_exchange_peer(exchange, uint32_t *address, uint16_t *port)`: an IPv6 client -EAFNOSUPPORT, its address left out; either pointer may be NULL | `httpasm_exchange_peer(exchange, httpasm_address *peer)`: either family whole; a NULL `peer` is -EINVAL |
+| `httpasm_tls_select_fn(void *context, uint32_t address, uint16_t port)`: IPv4 clients alone asked | `httpasm_tls_select_fn(void *context, const httpasm_address *peer)`: every client asked |
+| `httpasm_proxy_tls_select(void *context, uint32_t address, uint16_t port)` | `httpasm_proxy_tls_select(void *context, const httpasm_address *peer)`: an IPv6 client fits no rule's IPv4 network, NULL |
+
+A caller that connected to an IPv4 address:
+
+```c
+/* before */
+httpasm_client *client = httpasm_client_connect(htonl(INADDR_LOOPBACK), 8080, 5000, &error);
+
+/* now */
+httpasm_address address;
+memset(&address, 0, sizeof address);
+address.family = AF_INET;                   /* or AF_INET6, the address's 16 octets and a link-local one's scope_id */
+address.port = 8080;
+uint32_t loopback = htonl(INADDR_LOOPBACK);
+memcpy(address.address, &loopback, 4);
+httpasm_client *client = httpasm_client_connect(&address, 5000, &error);
+```
+
+The connects and an upstream's create now refuse a family other than `AF_INET` and `AF_INET6` (-EAFNOSUPPORT,
+-EINVAL) and a NULL address (-EINVAL). Unchanged, and not addresses of this kind: a server's listening addresses
+(`address4`, `address6`, `scope_id`: two at once), a URL's IP literal (`httpasm_url`), the fetch's IPv4 policy and
+answers (`httpasm_fetch_address_allowed`, `httpasm_fetch_result`), and a proxy access rule's network
+(`httpasm_access_rule`, IPv4: an IPv6 client is still refused while any rule exists, and gets no X-Forwarded-For).
+
+HttpAsm.Net.Http: `HttpAsmHandler` reaches IPv6 literals and names with IPv6 addresses only (it refused both before),
+a name's IPv4 address still first when it has both.
+
+### Fixed (2026-12-18)
+
+- `httpasm_client_connect` called `calloc` and `malloc` with the stack 8 octets off the ABI's 16-octet alignment (its
+  frame was five pushes and 40 octets); glibc's allocator never minded, a stricter one would. Its frame is checked at
+  build time now, as the TLS connect's was.
+
+### Added: `UseHttpAsm` (2026-12-18)
+
+The package HttpAsm.Extensions.Http: `UseHttpAsm()`, `UseHttpAsm(Action<HttpAsmClientOptions>)` and
+`UseHttpAsm(Action<HttpAsmClientOptions, IServiceProvider>)` on `IHttpClientBuilder`. A named or typed client's
+primary handler becomes an `HttpAsmHandler`, one for the client's life (an infinite handler lifetime), disposed with
+the service provider - IHttpClientFactory itself never disposes a handler it holds active.

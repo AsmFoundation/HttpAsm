@@ -92,17 +92,24 @@ __SECT__
 section .text
 
 ; -----------------------------------------------------------------------------
-; httpasm_client *httpasm_client_connect(uint32_t address, uint16_t port, uint32_t timeout_ms,
+; httpasm_client *httpasm_client_connect(const httpasm_address *address, uint32_t timeout_ms,
 ;                                        int *error)
-;   Connects to an IPv4 address (network byte order) and port. timeout_ms bounds the connect
+;   Connects to an address, IPv4 or IPv6 (2026-12-18, the owner's "one address type everywhere":
+;   an IPv4 address and a port before), read during the call only. timeout_ms bounds the connect
 ;   and each later read and write (0: no limit). NULL on failure with *error = -errno (error may
-;   be NULL): ECONNREFUSED, ETIMEDOUT (the timeout passed, whether a signal interrupted the
-;   wait or not), ENOMEM, ...
+;   be NULL): EINVAL (no address), EAFNOSUPPORT (a family other than AF_INET and AF_INET6, or IPv6
+;   on a kernel without it), ECONNREFUSED, ENETUNREACH, ETIMEDOUT (the timeout passed, whether a
+;   signal interrupted the wait or not), ENOMEM, ...
 ; -----------------------------------------------------------------------------
-CC_ADDRESS  equ 0       ; sockaddr_in (16); after the connect, a struct pollfd and a socklen_t
-CC_TIME     equ 16      ; struct timeval (16); after the connect, a struct timespec
-CC_OPTION   equ 32      ; an int option
-CC_FRAME    equ 40      ; five pushes + 40: aligned for the calls
+CC_ADDRESS  equ 0       ; sockaddr_in (16) or sockaddr_in6 (28), room 32; after the connect, a
+                        ; struct pollfd and a socklen_t
+CC_TIME     equ 32      ; struct timeval (16); after the connect, a struct timespec
+CC_OPTION   equ 48      ; an int option
+CC_FRAME    equ 64      ; five pushes + 64 + the return address: 112, the calls aligned
+    ; (Until 2026-12-18 the frame was 40 - five pushes + 40 + the return address, 88: every call
+    ; below ran with rsp 8 off the ABI's 16, which glibc's allocator never happened to mind. Checked
+    ; now, as httpasm_client_connect_tls checks its own.)
+    times -((40 + 8 + CC_FRAME) % 16 != 0) db 0
 
 ; CC_NOW_MS: rax = CLOCK_MONOTONIC in milliseconds, through the frame's CC_TIME slot (free once
 ; the timeouts are set). Clobbers rcx, rdx, rsi, rdi, r11 and the flags.
@@ -131,12 +138,43 @@ httpasm_client_connect:
     push    r14
     push    r15
     sub     rsp, CC_FRAME
-    mov     r13d, edi                       ; address
-    mov     r14d, esi                       ; port
-    mov     r15d, edx                       ; timeout
-    mov     rbx, rcx                        ; error
+    mov     r15d, esi                       ; timeout
+    mov     rbx, rdx                        ; error
     mov     r12d, -1                        ; no socket yet
-    mov     edi, AF_INET
+    ; The address, as the kernel takes it, before the socket: its family decides the socket's.
+    ; Read during the call only - nothing of the caller's is kept.
+    mov     eax, -EINVAL
+    test    rdi, rdi
+    jz      .fail
+    movzx   ecx, word [rdi + httpasm_address.family]
+    mov     [rsp + CC_ADDRESS], cx          ; sa_family: at 0 in both sockaddrs
+    movzx   eax, word [rdi + httpasm_address.port]
+    xchg    al, ah                          ; host to network byte order
+    mov     [rsp + CC_ADDRESS + 2], ax      ; the port: at 2 in both
+    cmp     ecx, AF_INET6
+    je      .ipv6
+    cmp     ecx, AF_INET
+    jne     .no_family
+    mov     eax, [rdi + httpasm_address.address]    ; IPv4: the first four octets (the rest unread)
+    mov     [rsp + CC_ADDRESS + 4], eax
+    mov     qword [rsp + CC_ADDRESS + 8], 0 ; sin_zero
+    mov     r14d, 16                        ; the sockaddr's length, for the connect
+    jmp     .socket
+.ipv6:
+    mov     dword [rsp + CC_ADDRESS + 4], 0 ; sin6_flowinfo
+    mov     rax, [rdi + httpasm_address.address]
+    mov     [rsp + CC_ADDRESS + 8], rax     ; sin6_addr
+    mov     rax, [rdi + httpasm_address.address + 8]
+    mov     [rsp + CC_ADDRESS + 16], rax
+    mov     eax, [rdi + httpasm_address.scope_id]
+    mov     [rsp + CC_ADDRESS + 24], eax    ; sin6_scope_id: a link-local address's interface
+    mov     r14d, 28
+    jmp     .socket
+.no_family:
+    mov     eax, -EAFNOSUPPORT
+    jmp     .fail
+.socket:
+    movzx   edi, word [rsp + CC_ADDRESS]    ; the family
     mov     esi, SOCK_STREAM | SOCK_CLOEXEC
     xor     edx, edx
     mov     eax, SYS_socket
@@ -177,15 +215,9 @@ httpasm_client_connect:
     mov     r8d, 4
     mov     eax, SYS_setsockopt
     syscall
-    mov     word [rsp + CC_ADDRESS], AF_INET
-    mov     eax, r14d
-    xchg    al, ah
-    mov     [rsp + CC_ADDRESS + 2], ax
-    mov     [rsp + CC_ADDRESS + 4], r13d
-    mov     qword [rsp + CC_ADDRESS + 8], 0
     mov     edi, r12d
-    lea     rsi, [rsp + CC_ADDRESS]
-    mov     edx, 16
+    lea     rsi, [rsp + CC_ADDRESS]         ; (built before the socket, above)
+    mov     edx, r14d                       ; its length: 16 or 28
     mov     eax, SYS_connect
     syscall
     test    eax, eax
@@ -204,7 +236,8 @@ httpasm_client_connect:
     ; deadline of the timeout from here (so at most about twice the timeout in all), and its
     ; outcome read from SO_ERROR. tests/fuzz/client found this (2026-11-26): libFuzzer's timer
     ; signal failed connects with -EINTR, as any host's signals would (SIGCHLD, SIGPROF,
-    ; alarms). r13 and r14 (the address and port) are free now: r13 holds the deadline.
+    ; alarms). r13 (unused since the address went to the frame) holds the deadline; the sockaddr
+    ; (and r14, its length) are no longer needed - the poll's struct pollfd takes its place.
     mov     r13, -1                         ; no deadline without a timeout
     test    r15d, r15d
     jz      .connect_wait
@@ -1198,19 +1231,19 @@ httpasm_client_send:
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
-; httpasm_client *httpasm_client_connect_tls(uint32_t address, uint16_t port,
+; httpasm_client *httpasm_client_connect_tls(const httpasm_address *address,
 ;     uint32_t timeout_ms, const httpasm_tls13_client_config *config,
 ;     const httpasm_tls13_client_options *options, int *error)
-;   httpasm_client_connect, then a TLS 1.3 handshake under config (httpasm_tls13_client_config_init
+;   httpasm_client_connect (its address, IPv4 or IPv6 since 2026-12-18), then a TLS 1.3 handshake under config (httpasm_tls13_client_config_init
 ;   filled it, its memory set; kept by pointer: it outlives the client) and options (server_name,
 ;   a session to resume, ECH; read during the call; NULL: none), complete before it returns, each
 ;   read and write bounded by timeout_ms. A session the engine cannot offer (expired, got under
 ;   another name: client_init's -2) is dropped and the handshake goes on in full. The protocol
 ;   must be this client's: none chosen, or "http/1.1"; another (the configuration offered it)
 ;   closes the connection with close_notify and -EPROTO. NULL on failure with *error (error may
-;   be NULL): -EINVAL (no configuration, one init did not fill, options the engine refuses, 0-RTT
-;   asked for - this client completes the handshake before its first request - or the random
-;   source failed), -ENOMEM, the connect's -errno, -ETIMEDOUT, -ECONNRESET (the server closed
+;   be NULL): -EINVAL (no address or configuration, one init did not fill, options the engine
+;   refuses, 0-RTT asked for - this client completes the handshake before its first request - or
+;   the random source failed), -EAFNOSUPPORT (the address's family), -ENOMEM, the connect's -errno, -ETIMEDOUT, -ECONNRESET (the server closed
 ;   during the handshake), -EPROTO, or the TLS failure, -(HTTPASM_ERROR_TLS_ALERT + alert
 ;   [+ HTTPASM_ERROR_TLS_PEER]), our alert sent first.
 ; -----------------------------------------------------------------------------
@@ -1231,9 +1264,9 @@ httpasm_client_connect_tls:
     push    r14
     push    r15
     sub     rsp, CT_FRAME
-    mov     r13, rcx                        ; config
-    mov     r14, r8                         ; options
-    mov     r15, r9                         ; error
+    mov     r13, rdx                        ; config
+    mov     r14, rcx                        ; options
+    mov     r15, r8                         ; error
     mov     ebp, -EINVAL
     ; what the engine would refuse later is refused before a socket is opened
     test    r13, r13
@@ -1245,7 +1278,9 @@ httpasm_client_connect_tls:
     test    dword [r14 + httpasm_tls13_client_options.flags], HTTPASM_TLS_RESUME_EARLY_DATA
     jnz     .fail                           ; 0-RTT would need a request before the handshake ends
 .connect:
-    lea     rcx, [rsp + CT_BLOCK]           ; (edi, esi, edx: the caller's address, port, timeout)
+    ; (rdi, esi: the caller's address and timeout, untouched since the entry; client_connect checks
+    ; the address - a NULL one, a family it does not know - before it opens a socket)
+    lea     rdx, [rsp + CT_BLOCK]           ; its error
     call    client_connect
     test    rax, rax
     jz      .connect_failed

@@ -36,7 +36,7 @@ public sealed unsafe partial class QuicCongestionTests
             QuicCc.SetWindow(s, 7_000);
             QuicCc.SetTokens(s, 0, link.Now);
             ulong pn = 500;
-            void Moved(QuicAddress remote) =>
+            void Moved(HttpAsmAddress remote) =>
                 s.Receive(QuicPaths.ToServer(link, pn++, [0x01], s.Scid), link.Now, QuicPaths.Path(QuicPaths.ServerAddress, remote));
 
             Moved(QuicPaths.ClientOtherPort);

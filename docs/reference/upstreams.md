@@ -69,13 +69,11 @@ typedef enum httpasm_upstream_flags {
 ### `httpasm_upstream_member`
 
 ```c
-/* One server an upstream's requests may go to (16 octets). */
+/* One server an upstream's requests may go to (32 octets; 2026-12-18: 16, IPv4 alone, before). */
 typedef struct httpasm_upstream_member {
-    uint32_t address;                   /* IPv4, network byte order */
-    uint16_t port;                      /* host byte order, as httpasm_client_connect takes it */
-    uint16_t reserved0;                 /* zero */
+    httpasm_address address;            /* IPv4 or IPv6, and its port (not 0) */
     httpasm_upstream_member_flags flags;
-    uint32_t reserved1;                 /* zero */
+    uint32_t reserved;                  /* zero */
 } httpasm_upstream_member;
 ```
 
@@ -146,8 +144,9 @@ typedef struct httpasm_upstream_options {
 
 ```c
 /* An upstream with these settings, shared by every worker of every server that uses it. NULL
- * on failure with *error = -EINVAL (no members, more than 64, a port of 0, a policy, a member
- * kind or a flag not known, (C1) TLS settings that do not agree) or -ENOMEM; error may be NULL. */
+ * on failure with *error = -EINVAL (no members, more than 64, a port of 0, a family other than
+ * AF_INET and AF_INET6, a member's reserved field set, a policy, a member kind or a flag not
+ * known, (C1) TLS settings that do not agree) or -ENOMEM; error may be NULL. */
 httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *options, int *error);
 ```
 

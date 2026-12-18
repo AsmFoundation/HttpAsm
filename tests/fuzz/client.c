@@ -38,6 +38,20 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+/* (2026-12-18, one address type everywhere: httpasm_client_connect and _tls took an IPv4 address and a port before)
+ * 127.0.0.1 with a port, as the library's httpasm_address holds it: the family, the port in host order, the four
+ * octets in network order, the rest zero. */
+static httpasm_address loopback_address(uint16_t port)
+{
+    httpasm_address a;
+    memset(&a, 0, sizeof a);
+    a.family = AF_INET;
+    a.port = port;
+    uint32_t octets = htonl(INADDR_LOOPBACK);
+    memcpy(a.address, &octets, sizeof octets);
+    return a;
+}
+
 /* The head's field records: the client reads a head under the default limits (128 fields). */
 enum { MAX_FIELDS = 128 };
 
@@ -260,10 +274,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     pthread_mutex_unlock(&lock);
 
     int error = 0;
+    httpasm_address at = loopback_address(port);
 #ifdef FUZZ_TLS
-    httpasm_client *client = httpasm_client_connect_tls(htonl(INADDR_LOOPBACK), port, 2000, &tls_client, NULL, &error);
+    httpasm_client *client = httpasm_client_connect_tls(&at, 2000, &tls_client, NULL, &error);
 #else
-    httpasm_client *client = httpasm_client_connect(htonl(INADDR_LOOPBACK), port, 2000, &error);
+    httpasm_client *client = httpasm_client_connect(&at, 2000, &error);
 #endif
     FUZZ_CHECK(client != NULL, "connect: %d", error);
     httpasm_request q;

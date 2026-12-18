@@ -71,6 +71,20 @@
 
 #include "httpasm.h"
 
+/* (2026-12-18, one address type everywhere: httpasm_client_connect and _tls took an IPv4 address and a port before)
+ * 127.0.0.1 with a port, as the library's httpasm_address holds it: the family, the port in host order, the four
+ * octets in network order, the rest zero. */
+static httpasm_address loopback_address(uint16_t port)
+{
+    httpasm_address a;
+    memset(&a, 0, sizeof a);
+    a.family = AF_INET;
+    a.port = port;
+    uint32_t octets = htonl(INADDR_LOOPBACK);
+    memcpy(a.address, &octets, sizeof octets);
+    return a;
+}
+
 /* SWEEP_ALL: the calls failed one by one from the first; SWEEP_SPREAD: how many more, spread evenly over the rest
  * up to the last. A run costs a connect, a 1 MiB upload echoed and a 256 KiB download (milliseconds); an entry's
  * calls can number hundreds (a poll before every read and every send). */
@@ -262,10 +276,11 @@ static httpasm_client *connect_client(void)
         memset(&options, 0, sizeof options);
         options.server_name = name;
         options.server_name_length = sizeof name - 1;
-        c = httpasm_client_connect_tls(htonl(INADDR_LOOPBACK), https_port, CONNECT_MS, &tls_client_config, &options,
-                                       &error);
+        httpasm_address at = loopback_address(https_port);
+        c = httpasm_client_connect_tls(&at, CONNECT_MS, &tls_client_config, &options, &error);
     } else {
-        c = httpasm_client_connect(htonl(INADDR_LOOPBACK), cleartext_port, CONNECT_MS, &error);
+        httpasm_address at = loopback_address(cleartext_port);
+        c = httpasm_client_connect(&at, CONNECT_MS, &error);
     }
     if (c == NULL) {
         fprintf(stderr, "    the connect failed (%d)\n", error);

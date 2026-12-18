@@ -354,14 +354,11 @@ struc conn
                                 ; and sends leave from tlsc.tout, while rbuf and wbuf keep the
                                 ; plaintext the HTTP layers parse and write, as on cleartext
     ; Phase G: the client's address as accept4 gave it (httpasm_exchange_peer; the server's
-    ; tls_select, before the handshake). 0, 0 and 0 on an upstream connection (it has a member).
-    ; (The merge into M5's branch, 2026-12-12: M4's IPv6 listener can give an IPv6 client, whose
-    ; address phase G's IPv4-only interfaces cannot hold: .peer_family says which it was - the
-    ; port's dword split in two, the layout unchanged.)
-    .peer_address:      resd 1  ; IPv4, network byte order; 0 for an IPv6 client (the IPv6 listener is
-                                ; IPV6_V6ONLY: no IPv4 client comes through it mapped)
-    .peer_port:         resw 1  ; host byte order
-    .peer_family:       resw 1  ; 2 (AF_INET: .peer_address holds it) or 10 (AF_INET6: it does not)
+    ; tls_select, before the handshake), all zero on an upstream connection (it has a member).
+    ; (2026-12-18, one address type everywhere: an httpasm_address, either family whole - the 8
+    ; octets before held an IPv4 address, the port and the family, an IPv6 client's address left
+    ; out. The IPv6 listener is IPV6_V6ONLY: no IPv4 client comes through it mapped.)
+    .peer:              resb httpasm_address_size
     .chunked:           resb httpasm_h1_chunked_size
     .request:           resb httpasm_request_size
     .exchange:          resb exchange_size

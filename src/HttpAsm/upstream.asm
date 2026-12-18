@@ -121,15 +121,22 @@ httpasm_upstream_create:
     mov     ecx, r14d
     xor     esi, esi                        ; (M5's client, C1) any member over TLS
 .check:
-    cmp     word [rdx + httpasm_upstream_member.port], 0
+    cmp     word [rdx + httpasm_upstream_member.address + httpasm_address.port], 0
     je      .fail
-    cmp     word [rdx + httpasm_upstream_member.reserved0], 0
+    ; (2026-12-18: one address type everywhere) either family, its address read as the family
+    ; says (IPv4's first four octets, IPv6's sixteen and its scope); any other refused here, never
+    ; at a dial
+    movzx   eax, word [rdx + httpasm_upstream_member.address + httpasm_address.family]
+    cmp     eax, AF_INET6
+    je      .family_known
+    cmp     eax, AF_INET
     jne     .fail
+.family_known:
     mov     eax, [rdx + httpasm_upstream_member.flags]
     cmp     eax, HTTPASM_UPSTREAM_MEMBER_TLS
     ja      .fail                           ; (unsigned: only PLAIN and TLS are known)
     or      esi, eax
-    cmp     dword [rdx + httpasm_upstream_member.reserved1], 0
+    cmp     dword [rdx + httpasm_upstream_member.reserved], 0
     jne     .fail
     add     rdx, httpasm_upstream_member_size
     dec     ecx
@@ -167,16 +174,14 @@ httpasm_upstream_create:
     test    rax, rax
     jz      .fail
     mov     r13, rax
-    mov     edi, r14d
-    shl     edi, 4                          ; 16 octets a member
+    imul    edi, r14d, httpasm_upstream_member_size
     call    malloc wrt ..plt
     mov     [r13 + upstream.members], rax
     test    rax, rax
     jz      .fail
     mov     rdi, rax
     mov     rsi, [rbx + httpasm_upstream_options.members]
-    mov     ecx, r14d
-    shl     ecx, 4
+    imul    ecx, r14d, httpasm_upstream_member_size
     rep     movsb
     mov     edi, r14d
     mov     esi, 8
@@ -1439,9 +1444,12 @@ member_rest:
 ;   (no memory, no descriptor). On failure nothing is left: the request is the caller's again.
 ;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
-UO_ADDRESS  equ 0       ; sockaddr_in
-UO_EVENT    equ 16      ; epoll_event (12, packed) / an option value
-UO_FRAME    equ 32      ; five pushes + 32: aligned
+UO_ADDRESS  equ 0       ; sockaddr_in (16) or sockaddr_in6 (28), room 32: the member's, built
+                        ; before the socket
+UO_EVENT    equ 32      ; epoll_event (12, packed) / an option value
+UO_LENGTH   equ 44      ; the sockaddr's length: 16 or 28
+UO_FRAME    equ 48      ; five pushes + 48 + the return address: 96, the calls aligned
+    times -((40 + 8 + UO_FRAME) % 16 != 0) db 0
 align 16
 up_open:
     push    rbx
@@ -1485,7 +1493,35 @@ up_open:
     test    rax, rax
     jz      .no_memory
 
-    mov     edi, AF_INET
+    ; The member's address as the kernel takes it, before the socket: its family decides the
+    ; socket's (2026-12-18: IPv4 or IPv6, create admitting no other).
+    mov     rcx, [rbx + upool.upstream]
+    mov     rcx, [rcx + upstream.members]
+    imul    eax, r14d, httpasm_upstream_member_size
+    add     rcx, rax
+    movzx   eax, word [rcx + httpasm_upstream_member.address + httpasm_address.port]
+    xchg    al, ah                          ; network byte order
+    mov     [rsp + UO_ADDRESS + 2], ax      ; the port: at 2 in both sockaddrs
+    movzx   eax, word [rcx + httpasm_upstream_member.address + httpasm_address.family]
+    mov     [rsp + UO_ADDRESS], ax          ; sa_family: at 0 in both
+    cmp     eax, AF_INET6
+    je      .ipv6
+    mov     eax, [rcx + httpasm_upstream_member.address + httpasm_address.address]
+    mov     [rsp + UO_ADDRESS + 4], eax
+    mov     qword [rsp + UO_ADDRESS + 8], 0 ; sin_zero
+    mov     dword [rsp + UO_LENGTH], 16
+    jmp     .addressed
+.ipv6:
+    mov     dword [rsp + UO_ADDRESS + 4], 0 ; sin6_flowinfo
+    mov     rax, [rcx + httpasm_upstream_member.address + httpasm_address.address]
+    mov     [rsp + UO_ADDRESS + 8], rax     ; sin6_addr
+    mov     rax, [rcx + httpasm_upstream_member.address + httpasm_address.address + 8]
+    mov     [rsp + UO_ADDRESS + 16], rax
+    mov     eax, [rcx + httpasm_upstream_member.address + httpasm_address.scope_id]
+    mov     [rsp + UO_ADDRESS + 24], eax    ; sin6_scope_id: a link-local member's interface
+    mov     dword [rsp + UO_LENGTH], 28
+.addressed:
+    movzx   edi, word [rsp + UO_ADDRESS]    ; the family
     mov     esi, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
     xor     edx, edx
     mov     eax, SYS_socket
@@ -1502,22 +1538,10 @@ up_open:
     mov     r8d, 4
     mov     eax, SYS_setsockopt
     syscall
-    ; The member's address.
-    mov     rcx, [rbx + upool.upstream]
-    mov     rcx, [rcx + upstream.members]
-    mov     eax, r14d
-    shl     eax, 4
-    add     rcx, rax
-    mov     word [rsp + UO_ADDRESS], AF_INET
-    movzx   eax, word [rcx + httpasm_upstream_member.port]
-    xchg    al, ah                          ; network byte order
-    mov     [rsp + UO_ADDRESS + 2], ax
-    mov     eax, [rcx + httpasm_upstream_member.address]
-    mov     [rsp + UO_ADDRESS + 4], eax
-    mov     qword [rsp + UO_ADDRESS + 8], 0
+    ; The member's address (built before the socket, above).
     mov     edi, [r13 + conn.fd]
-    mov     rsi, rsp
-    mov     edx, 16
+    lea     rsi, [rsp + UO_ADDRESS]
+    mov     edx, [rsp + UO_LENGTH]
     mov     eax, SYS_connect
     syscall
     test    rax, rax

@@ -230,10 +230,10 @@ internal sealed unsafe class QuicUdpClient : IDisposable
         return p;
     }
 
-    /// <summary>One address into httpasm_quic_address's layout.</summary>
+    /// <summary>One address into httpasm_address's layout.</summary>
     /// <param name="a">The address record.</param>
     /// <param name="e">The socket address.</param>
-    private static void Fill(QuicAddress* a, IPEndPoint e)
+    private static void Fill(HttpAsmAddress* a, IPEndPoint e)
     {
         a->Family = (ushort)(e.AddressFamily == AddressFamily.InterNetworkV6 ? 10 : 2);
         a->Port = (ushort)e.Port;

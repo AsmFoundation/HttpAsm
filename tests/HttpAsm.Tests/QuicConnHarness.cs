@@ -1133,14 +1133,14 @@ internal sealed class QuicLink : IDisposable
     /// <summary>(4c) A NAT in front of the client: the address the server sees for each address the client sends from
     /// (null: none). Its answers are remembered, so the server's datagrams to a mapped address reach the client's real
     /// one; change it mid-test to rebind.</summary>
-    public Func<QuicAddress, QuicAddress>? Nat { get; set; }
+    public Func<HttpAsmAddress, HttpAsmAddress>? Nat { get; set; }
 
     /// <summary>(4c) The largest UDP payload the network carries both ways (0: any): a larger datagram is lost, as on a
     /// path whose MTU is smaller - what DPLPMTUD finds.</summary>
     public int PathMtu { get; set; }
 
     /// <summary>(4c) The NAT's mappings seen so far: the address the server sees, to the client's real one.</summary>
-    private readonly Dictionary<(ushort Family, ushort Port, ulong Low, ulong High), QuicAddress> natBack = [];
+    private readonly Dictionary<(ushort Family, ushort Port, ulong Low, ulong High), HttpAsmAddress> natBack = [];
 
     /// <summary>Each side's TLS secrets as they appeared: (client's, level, write) to the secret and its suite.</summary>
     public Dictionary<(bool Client, int Level, bool Write), (byte[] Secret, int Suite)> Secrets { get; } = [];
@@ -1294,14 +1294,14 @@ internal sealed class QuicLink : IDisposable
     /// back.</summary>
     /// <param name="real">The client's address.</param>
     /// <returns>What the server sees.</returns>
-    private QuicAddress Mapped(QuicAddress real)
+    private HttpAsmAddress Mapped(HttpAsmAddress real)
     {
         if (Nat is null)
         {
             return real;
         }
 
-        QuicAddress seen = Nat(real);
+        HttpAsmAddress seen = Nat(real);
         natBack[Key(seen)] = real;
         return seen;
     }
@@ -1309,12 +1309,12 @@ internal sealed class QuicLink : IDisposable
     /// <summary>The client's real address behind one the server sends to (itself when the NAT never made it).</summary>
     /// <param name="seen">The address the server sends to.</param>
     /// <returns>The client's.</returns>
-    private QuicAddress Unmapped(QuicAddress seen) => natBack.TryGetValue(Key(seen), out QuicAddress real) ? real : seen;
+    private HttpAsmAddress Unmapped(HttpAsmAddress seen) => natBack.TryGetValue(Key(seen), out HttpAsmAddress real) ? real : seen;
 
     /// <summary>An address as a dictionary key.</summary>
     /// <param name="a">The address.</param>
     /// <returns>Its family, port and octets.</returns>
-    private static unsafe (ushort, ushort, ulong, ulong) Key(QuicAddress a) =>
+    private static unsafe (ushort, ushort, ulong, ulong) Key(HttpAsmAddress a) =>
         (a.Family, a.Port, BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(a.Address, 8)),
             BinaryPrimitives.ReadUInt64LittleEndian(new ReadOnlySpan<byte>(a.Address + 8, 8)));
 
@@ -1426,7 +1426,7 @@ internal sealed class QuicLink : IDisposable
     /// <returns>The path.</returns>
     private static unsafe QuicPath Path(bool client)
     {
-        QuicAddress c = default, s = default;
+        HttpAsmAddress c = default, s = default;
         c.Family = 2;
         c.Port = 50000;
         s.Family = 2;

@@ -51,7 +51,7 @@ httpasm_abi_version:
 ;   77 httpasm_sct, 78 httpasm_sct_cursor, 79 httpasm_ct_log, 80 httpasm_ct_input,
 ;   81 httpasm_ct_policy, 82 httpasm_ct_result (M3 step 8a), 83 httpasm_quic_key (M4 step 2),
 ;   84 httpasm_quic_frame, 85 httpasm_quic_params, 86 httpasm_quic_header_view (M4 step 4a),
-;   87 httpasm_quic_address, 88 httpasm_quic_path, 89 httpasm_quic_config, 90 httpasm_quic_event,
+;   87 httpasm_address, 88 httpasm_quic_path, 89 httpasm_quic_config, 90 httpasm_quic_event,
 ;   91 httpasm_quic_burst, 92 httpasm_quic_connection (opaque: HTTPASM_QUIC_CONNECTION_SIZE, which
 ;   the core checks against its layout) (M4 step 4a-2), 93 httpasm_h3_event, 94 httpasm_h3_setting,
 ;   95 httpasm_h3_reader (opaque: HTTPASM_H3_READER_SIZE, checked the same way) (M4 step 7b),
@@ -152,7 +152,7 @@ struct_sizes:
     dd httpasm_quic_frame_size                      ; 84-86: QUIC's codecs (M4 step 4a)
     dd httpasm_quic_params_size
     dd httpasm_quic_header_view_size
-    dd httpasm_quic_address_size                    ; 87-92: the QUIC connection (M4 step 4a-2)
+    dd httpasm_address_size                    ; 87-92: the QUIC connection (M4 step 4a-2)
     dd httpasm_quic_path_size
     dd httpasm_quic_config_size
     dd httpasm_quic_event_size

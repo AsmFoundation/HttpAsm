@@ -258,7 +258,7 @@ int main(int argc, char **argv)
 
     /* The address: IPv4 when it parses as one, else IPv6 - (M4 step 11c) with its scope after a '%' (fe80::1%eth0:
      * the interface by name or index), which a link-local address needs to say which link it is on. */
-    httpasm_quic_address address;
+    httpasm_address address;
     memset(&address, 0, sizeof address);
     address.port = (uint16_t)opt.port;
     char host[INET6_ADDRSTRLEN + IF_NAMESIZE + 2];

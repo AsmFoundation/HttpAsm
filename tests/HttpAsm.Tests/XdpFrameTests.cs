@@ -1000,7 +1000,7 @@ public sealed unsafe class XdpFrameTests
     /// <param name="a">The end.</param>
     /// <param name="ip">The address it must hold.</param>
     /// <param name="port">The port it must hold.</param>
-    private static void AssertAddress(QuicAddress a, IPAddress ip, ushort port)
+    private static void AssertAddress(HttpAsmAddress a, IPAddress ip, ushort port)
     {
         byte[] octets = ip.GetAddressBytes();
         Assert.Equal(octets.Length == 4 ? 2 : 10, a.Family);
@@ -1026,7 +1026,7 @@ public sealed unsafe class XdpFrameTests
     /// <param name="a">The end.</param>
     /// <param name="ip">The address.</param>
     /// <param name="port">The port.</param>
-    private static void SetAddress(QuicAddress* a, IPAddress ip, ushort port)
+    private static void SetAddress(HttpAsmAddress* a, IPAddress ip, ushort port)
     {
         byte[] octets = ip.GetAddressBytes();
         a->Family = (ushort)(octets.Length == 4 ? 2 : 10);

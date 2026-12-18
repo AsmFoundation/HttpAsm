@@ -159,6 +159,20 @@
 #include "quic_peer.h"                  /* (M4 step 6b) the scenario's QUIC client, and the server's QUIC configuration */
 #include "revocation.h"
 
+/* (2026-12-18, one address type everywhere: httpasm_client_connect and _tls took an IPv4 address and a port before)
+ * 127.0.0.1 with a port, as the library's httpasm_address holds it: the family, the port in host order, the four
+ * octets in network order, the rest zero. */
+static httpasm_address loopback_address(uint16_t port)
+{
+    httpasm_address a;
+    memset(&a, 0, sizeof a);
+    a.family = AF_INET;
+    a.port = port;
+    uint32_t octets = htonl(INADDR_LOOPBACK);
+    memcpy(a.address, &octets, sizeof octets);
+    return a;
+}
+
 /* (M4 step 6b) A QUIC step's whole time (quic_peer.h's qp_get): a loopback handshake and request take milliseconds;
  * under a lasting failure that keeps QUIC from serving, each step waits this long, within the child's 20 s. */
 #define QUIC_STEP_MS 2000
@@ -1211,7 +1225,7 @@ static int h3_client_steps(uint16_t port)
         many[i].value = (const uint8_t *)"1";
         many[i].value_length = 1;
     }
-    httpasm_quic_address address;
+    httpasm_address address;
     memset(&address, 0, sizeof address);
     address.family = AF_INET;
     address.port = port;
@@ -1261,7 +1275,7 @@ static int h3_client_steps(uint16_t port)
  * injection). */
 static int hq_client_steps(uint16_t port)
 {
-    httpasm_quic_address address;
+    httpasm_address address;
     memset(&address, 0, sizeof address);
     address.family = AF_INET;
     address.port = port;
@@ -1368,8 +1382,7 @@ static int upstream_steps(uint16_t port, int run)
     if (run) {
         httpasm_upstream_member member;
         memset(&member, 0, sizeof member);
-        member.address = htonl(INADDR_LOOPBACK);
-        member.port = port;
+        member.address = loopback_address(port);
         httpasm_upstream_options uo;
         memset(&uo, 0, sizeof uo);
         uo.members = &member;
@@ -1627,7 +1640,8 @@ static int cleartext_steps(void)
         exchange_raw(port, h2_push, h2_push_length);
     step_enter("the client's requests");
     int result = 0;
-    httpasm_client *c = httpasm_client_connect(htonl(INADDR_LOOPBACK), port, 3000, &error);
+    httpasm_address at = loopback_address(port);
+    httpasm_client *c = httpasm_client_connect(&at, 3000, &error);
     if (c == NULL) {
         result = 3;
     } else {
@@ -1681,8 +1695,7 @@ static int tls_member_steps(uint16_t port, const httpasm_tls13_client_options *o
 {
     httpasm_upstream_member member;
     memset(&member, 0, sizeof member);
-    member.address = htonl(INADDR_LOOPBACK);
-    member.port = port;
+    member.address = loopback_address(port);
     member.flags = HTTPASM_UPSTREAM_MEMBER_TLS;
     httpasm_upstream_options uo;
     memset(&uo, 0, sizeof uo);
@@ -1751,7 +1764,8 @@ static int https_steps(void)
     memset(&options, 0, sizeof options);
     options.server_name = name;
     options.server_name_length = sizeof name - 1;
-    httpasm_client *c = httpasm_client_connect_tls(htonl(INADDR_LOOPBACK), port, 3000, &tls_client_config, &options, &error);
+    httpasm_address at = loopback_address(port);
+    httpasm_client *c = httpasm_client_connect_tls(&at, 3000, &tls_client_config, &options, &error);
     if (c == NULL) {
         result = 7;
     } else {

@@ -131,10 +131,10 @@ ha_quic_cr_arm:
     je      .out
     ; The server's own address: the one the observation was made from.
     QPATH   rdx
-    movzx   eax, word [rdx + ha_quic_pth.addr + httpasm_quic_path.local + httpasm_quic_address.family]
+    movzx   eax, word [rdx + ha_quic_pth.addr + httpasm_quic_path.local + httpasm_address.family]
     cmp     ax, [r12 + 29]
     jne     .out
-    movdqu  xmm0, [rdx + ha_quic_pth.addr + httpasm_quic_path.local + httpasm_quic_address.address]
+    movdqu  xmm0, [rdx + ha_quic_pth.addr + httpasm_quic_path.local + httpasm_address.address]
     movdqu  xmm1, [r12 + 31]
     pcmpeqb xmm0, xmm1
     pmovmskb eax, xmm0
@@ -143,13 +143,13 @@ ha_quic_cr_arm:
     ; The claim's key: SHA-256 over the label, the server's address and the client's (family, then octets).
     movdqu  xmm0, [qr_label]
     movdqu  [rsp], xmm0
-    movzx   eax, word [rdx + ha_quic_pth.addr + httpasm_quic_path.local + httpasm_quic_address.family]
+    movzx   eax, word [rdx + ha_quic_pth.addr + httpasm_quic_path.local + httpasm_address.family]
     mov     [rsp + 16], ax
-    movdqu  xmm0, [rdx + ha_quic_pth.addr + httpasm_quic_path.local + httpasm_quic_address.address]
+    movdqu  xmm0, [rdx + ha_quic_pth.addr + httpasm_quic_path.local + httpasm_address.address]
     movdqu  [rsp + 18], xmm0
-    movzx   eax, word [rdx + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_quic_address.family]
+    movzx   eax, word [rdx + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_address.family]
     mov     [rsp + 34], ax
-    movdqu  xmm0, [rdx + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_quic_address.address]
+    movdqu  xmm0, [rdx + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_address.address]
     movdqu  [rsp + 36], xmm0
     mov     rdi, rsp
     mov     esi, QR_CLAIM_INPUT
@@ -213,9 +213,9 @@ ha_quic_cr_token:
     mov     rax, [rbx + ha_quic_conn.min_rtt]
     mov     [rsi + 8], rax
     QPATH   rdx
-    movzx   eax, word [rdx + ha_quic_pth.addr + httpasm_quic_path.local + httpasm_quic_address.family]
+    movzx   eax, word [rdx + ha_quic_pth.addr + httpasm_quic_path.local + httpasm_address.family]
     mov     [rsi + 16], ax
-    movdqu  xmm0, [rdx + ha_quic_pth.addr + httpasm_quic_path.local + httpasm_quic_address.address]
+    movdqu  xmm0, [rdx + ha_quic_pth.addr + httpasm_quic_path.local + httpasm_address.address]
     movdqu  [rsi + 18], xmm0
     mov     eax, QT_RESUME - QT_PLAIN
     ret

@@ -14,10 +14,11 @@ namespace HttpAsm.Net.Http;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Phase C0 (docs/DESIGN.md, section 7, "M5's client"): plain HTTP/1.1 to an IPv4 address or a name that resolves to
-/// one, whole bodies both ways, connections pooled per origin; C1 adds https - HTTP/1.1 over TLS 1.3 or 1.2, the
-/// handshake and every record HttpAsm's, each server's chain validated against the system's trust anchors or
-/// <see cref="HttpAsmClientOptions.Tls"/>'s roots. Everything else - IPv6, HTTP/2 and HTTP/3, streaming, redirects,
+/// Phase C0 (docs/DESIGN.md, section 7, "M5's client"): plain HTTP/1.1 to an IPv4 or (2026-12-18) IPv6 address, or a
+/// name that resolves to one (its first IPv4 address, else its first IPv6 one), whole bodies both ways, connections
+/// pooled per origin; C1 adds https - HTTP/1.1 over TLS 1.3 or 1.2, the handshake and every record HttpAsm's, each
+/// server's chain validated against the system's trust anchors or <see cref="HttpAsmClientOptions.Tls"/>'s roots.
+/// Everything else - HTTP/2 and HTTP/3, streaming, redirects,
 /// cookies, decompression, credentials, proxies - comes with the later phases and is refused until then with an
 /// exception naming the phase, never served some other way (the owner's rule for the server, kept for the client).
 /// </para>
@@ -137,9 +138,10 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     /// <returns>The response.</returns>
     /// <exception cref="InvalidOperationException">The request has no URI, or a relative one; or (an https request)
     /// a trusted root of the options is no anchor the library can use.</exception>
-    /// <exception cref="NotSupportedException">A scheme other than http and https, a version above 1.1 that the
-    /// policy does not let go lower, or a host with no IPv4 address: each names the phase that brings it.</exception>
-    /// <exception cref="HttpRequestException">The name did not resolve, the system's trust anchors did not load (an
+    /// <exception cref="NotSupportedException">A scheme other than http and https, or a version above 1.1 that the
+    /// policy does not let go lower: each names the phase that brings it.</exception>
+    /// <exception cref="HttpRequestException">The name did not resolve (or resolved to no IPv4 or IPv6 address), the
+    /// system's trust anchors did not load (an
     /// https request), or the engine's exchange failed - a TLS failure with its alert named. (C1) A failure forgets the
     /// host's kept address, so the next request looks the name up again.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
@@ -163,7 +165,7 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             && Uri.TryCreate("https://" + hostHeader, UriKind.Absolute, out var named))
             origin = origin with
             {
-                Host = named.IdnHost,
+                Host = HostOf(named),
                 HostIsAddress = named.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6,
             };
         try
@@ -179,37 +181,44 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         }
     }
 
-    /// <summary>The request's origin: its host's IPv4 address (an address literal, or the first IPv4 address its name
-    /// resolves to), its port, its Host field's value, and (C1) for https the host the server's certificate must name -
-    /// the name as resolved (its A-labels), or the address literal itself.</summary>
+    /// <summary>The request's origin: its host's address (an IPv4 or IPv6 literal, or the address its name resolves to:
+    /// the first IPv4 one, else the first IPv6 one), its port, its Host field's value, and (C1) for https the host the
+    /// server's certificate must name - the name as resolved (its A-labels), or the address literal itself.</summary>
     /// <param name="uri">The absolute URI.</param>
     /// <param name="names">(C1) The handler's kept host addresses: a name is looked up once a minute, not per request.</param>
     /// <param name="cancellationToken">Cancels the lookup.</param>
     /// <returns>The origin.</returns>
-    /// <exception cref="NotSupportedException">The host is an IPv6 literal, or resolves to no IPv4 address (IPv6 comes
-    /// with C1).</exception>
-    /// <exception cref="HttpRequestException">The name did not resolve.</exception>
+    /// <exception cref="HttpRequestException">The name did not resolve, or resolved to no IPv4 or IPv6 address.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     private static async ValueTask<Origin> ResolveAsync(Uri uri, HostResolver names, CancellationToken cancellationToken)
     {
         IPAddress? address;
-        if (uri.HostNameType == UriHostNameType.IPv4)
-            address = IPAddress.Parse(uri.Host);
-        else if (uri.HostNameType == UriHostNameType.IPv6)
-            throw new NotSupportedException($"HttpAsmHandler connects over IPv4 in phase C0; IPv6 ({uri.Host}) comes with C1.");
+        if (uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6)
+            // (2026-12-18, the owner's "one address type everywhere": IPv6 literals refused before.) DnsSafeHost is the
+            // literal without an IPv6 one's brackets but its zone still percent-encoded ("fe80::1%25eth0", read on .NET
+            // 10): unescaped, IPAddress takes the zone as the scope ("%eth0" by name, "%2" by index).
+            address = IPAddress.Parse(Uri.UnescapeDataString(uri.DnsSafeHost));
         else
             // (C1) Until 2026-12-16 every request looked its name up here (Dns.GetHostAddressesAsync): 83 us a request on
             // worker1, 3.4 times SocketsHttpHandler's whole request - the cache keeps each answer a minute.
             address = await names.ResolveAsync(uri.IdnHost, cancellationToken).ConfigureAwait(false);
-        // The address in network byte order as the library takes it: the four octets in memory order.
-        Span<byte> octets = stackalloc byte[4];
-        address.TryWriteBytes(octets, out _);
-        var network = MemoryMarshal.Read<uint>(octets);
-        var authority = uri.IsDefaultPort ? uri.IdnHost : $"{uri.IdnHost}:{uri.Port}";
+        var host = HostOf(uri);
+        var authority = uri.IsDefaultPort ? host : $"{host}:{uri.Port}";
         // (C1) The TLS identity rides in the origin, so connections to two hosts at one address never share: each
         // connection's certificate was judged for its own host.
-        return new Origin(network, (ushort)uri.Port, authority, uri.Scheme == Uri.UriSchemeHttps, uri.IdnHost,
+        return new Origin(address, (ushort)uri.Port, authority, uri.Scheme == Uri.UriSchemeHttps, host,
                           uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6);
     }
+
+    /// <summary>A URI's host as a request names it: a DNS name's A-labels (<see cref="Uri.IdnHost"/>), an IPv4 literal
+    /// as written, and (2026-12-18) an IPv6 literal in brackets without its zone (<see cref="Uri.Host"/>) - what Host
+    /// must carry (RFC 9110 7.2's uri-host is an IP-literal; RFC 6874 4 keeps the zone, which names an interface of the
+    /// client's, out of it) and what the library's TLS identity reads as the address (httpasm_identity_host takes the
+    /// bracketed form). IdnHost drops an IPv6 literal's brackets and keeps its zone (read on .NET 10), which the
+    /// HTTP/1.1 writer refused as an authority (HTTPASM_ERROR_AUTHORITY: "::1:8080" is no uri-host).</summary>
+    /// <param name="uri">An absolute URI.</param>
+    /// <returns>The host.</returns>
+    private static string HostOf(Uri uri) => uri.HostNameType == UriHostNameType.IPv6 ? uri.Host : uri.IdnHost;
 
     /// <summary>The engine, made at the first request once the platform and the library are known good.</summary>
     /// <returns>The engine.</returns>

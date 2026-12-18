@@ -4235,25 +4235,19 @@ internal unsafe struct X509CrlExtensions
 }
 
 /// <summary>httpasm_upstream_member (httpasm.h, phase G): one server an upstream's requests may go
-/// to, 16 octets.</summary>
+/// to, 32 octets (2026-12-18, one address type everywhere: 16, an IPv4 address and a port, before).</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct UpstreamMember
 {
-    /// <summary>IPv4, network byte order.</summary>
-    public uint Address;
-
-    /// <summary>The port, host byte order.</summary>
-    public ushort Port;
-
-    /// <summary>Zero.</summary>
-    public ushort Reserved0;
+    /// <summary>IPv4 or IPv6, and its port (not 0).</summary>
+    public HttpAsmAddress Address;
 
     /// <summary>httpasm_upstream_member_flags: <see cref="UpstreamAbi.MemberPlain"/> (0), or (M5's client, C1)
     /// <see cref="UpstreamAbi.MemberTls"/> (1): HTTP/1.1 over TLS under the options' configuration.</summary>
     public uint Flags;
 
     /// <summary>Zero.</summary>
-    public uint Reserved1;
+    public uint Reserved;
 }
 
 /// <summary>httpasm_upstream_options (httpasm.h, phase G): an upstream's settings, 72 octets; a zero

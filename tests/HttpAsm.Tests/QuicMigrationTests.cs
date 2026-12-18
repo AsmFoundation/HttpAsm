@@ -22,7 +22,7 @@ public sealed unsafe class QuicMigrationTests
     /// <param name="token">The token.</param>
     /// <param name="from">The address.</param>
     /// <returns>Whether it opens.</returns>
-    private static bool OpensFrom(QuicSide server, byte[] token, QuicAddress from)
+    private static bool OpensFrom(QuicSide server, byte[] token, HttpAsmAddress from)
     {
         byte[] address = new byte[18];
         BinaryPrimitives.WriteUInt16LittleEndian(address, from.Family);
@@ -73,7 +73,7 @@ public sealed unsafe class QuicMigrationTests
             QuicPaths.Lose(link, false, d, p);
         }
 
-        QuicAddress home = QuicLink.ClientPath.Local, rebound = QuicPaths.V4(192, 0, 2, 1, 50001);
+        HttpAsmAddress home = QuicLink.ClientPath.Local, rebound = QuicPaths.V4(192, 0, 2, 1, 50001);
         link.Nat = a => QuicPaths.Same(a, home) ? rebound : a;
         long stream = c.OpenStream();
         Assert.Equal(0, c.Write((ulong)stream, "early"u8.ToArray(), fin: true));
@@ -136,7 +136,7 @@ public sealed unsafe class QuicMigrationTests
         uint generation = QuicPaths.PathGeneration(s);
         Assert.NotEqual(0UL, QuicPaths.RttFlags(s));
         byte[] clientId = QuicPaths.Packets(link).Last(p => !p.FromClient).Packet.Header.Dcid;
-        QuicAddress original = QuicLink.ClientPath.Local, rebound = QuicPaths.V4(192, 0, 2, 1, 50001);
+        HttpAsmAddress original = QuicLink.ClientPath.Local, rebound = QuicPaths.V4(192, 0, 2, 1, 50001);
         link.Nat = a => QuicPaths.Same(a, original) ? rebound : a;
         int mark = link.Wire.Count, serverTold = s.Events.Count, clientTold = link.Client.Events.Count;
         long stream = link.Client.OpenStream();
@@ -322,7 +322,7 @@ public sealed unsafe class QuicMigrationTests
         List<(bool FromClient, QuicPath Path, int Datagram, QuicWire.Packet Packet)> before = QuicPaths.Packets(link);
         byte[] serverId = before.Last(p => p.FromClient).Packet.Header.Dcid;
         byte[] clientId = before.Last(p => !p.FromClient).Packet.Header.Dcid;
-        QuicAddress home = QuicLink.ClientPath.Local, away = QuicPaths.ClientElsewhere;
+        HttpAsmAddress home = QuicLink.ClientPath.Local, away = QuicPaths.ClientElsewhere;
         int mark = link.Wire.Count, clientTold = c.Events.Count, serverTold = s.Events.Count;
 
         Assert.Equal(0, c.Migrate(QuicPaths.Path(away, QuicPaths.ServerAddress), link.Now));
@@ -392,7 +392,7 @@ public sealed unsafe class QuicMigrationTests
         using QuicSide client = QuicPaths.Side(world, false);
         using QuicLink link = QuicPaths.Connected(client, server);
         QuicEndpoint s = link.Server!;
-        QuicAddress attacker = QuicPaths.V4(203, 0, 113, 9, 40000), genuineAddress = QuicLink.ClientPath.Local;
+        HttpAsmAddress attacker = QuicPaths.V4(203, 0, 113, 9, 40000), genuineAddress = QuicLink.ClientPath.Local;
         int mark = link.Wire.Count, serverTold = s.Events.Count;
         long stream = link.Client.OpenStream();
         Assert.Equal(0, link.Client.Write((ulong)stream, "genuine"u8.ToArray(), fin: true));
@@ -474,7 +474,7 @@ public sealed unsafe class QuicMigrationTests
         using QuicSide client = QuicPaths.Side(world, false);
         using QuicLink link = QuicPaths.Connected(client, server);
         QuicEndpoint s = link.Server!;
-        QuicAddress spoofed = QuicPaths.V4(203, 0, 113, 9, 40000);
+        HttpAsmAddress spoofed = QuicPaths.V4(203, 0, 113, 9, 40000);
         int serverTold = s.Events.Count;
         uint generation = QuicPaths.PathGeneration(s);
         ulong moved = link.Now;
@@ -544,7 +544,7 @@ public sealed unsafe class QuicMigrationTests
         using QuicSide client = QuicPaths.Side(world, false);
         using QuicLink link = QuicPaths.Connected(client, server);
         QuicEndpoint s = link.Server!;
-        QuicAddress spoofed = QuicPaths.V4(203, 0, 113, 9, 40000);
+        HttpAsmAddress spoofed = QuicPaths.V4(203, 0, 113, 9, 40000);
         s.Receive(QuicPaths.ToServer(link, 500, [0x01]), link.Now, QuicPaths.Path(QuicPaths.ServerAddress, spoofed));
         int old = QuicPaths.SlotOf(s, QuicLink.ServerPath);
         Assert.NotEqual(-1, old);
@@ -588,7 +588,7 @@ public sealed unsafe class QuicMigrationTests
         using QuicSide client = QuicPaths.Side(world, false);
         using QuicLink link = QuicPaths.Connected(client, server);
         QuicEndpoint c = link.Client, s = link.Server!;
-        QuicAddress other = QuicPaths.ClientOtherPort;
+        HttpAsmAddress other = QuicPaths.ClientOtherPort;
         QuicPath probe = QuicPaths.Path(other, QuicPaths.ServerAddress);
         List<(bool FromClient, QuicPath Path, int Datagram, QuicWire.Packet Packet)> before = QuicPaths.Packets(link);
         byte[] serverId = before.Last(p => p.FromClient).Packet.Header.Dcid;
@@ -668,7 +668,7 @@ public sealed unsafe class QuicMigrationTests
         List<(byte[] Datagram, QuicPath Path)> earlier = c.SendAll(link.Now);
         Assert.Equal(0, c.Write((ulong)second, "second"u8.ToArray(), fin: true));
         List<(byte[] Datagram, QuicPath Path)> later = c.SendAll(link.Now);
-        QuicAddress newer = QuicPaths.V4(192, 0, 2, 50, 50000), third = QuicPaths.V4(192, 0, 2, 60, 50000);
+        HttpAsmAddress newer = QuicPaths.V4(192, 0, 2, 50, 50000), third = QuicPaths.V4(192, 0, 2, 60, 50000);
         int serverTold = s.Events.Count;
 
         foreach ((byte[] d, QuicPath p) in later)
@@ -802,7 +802,7 @@ public sealed unsafe class QuicMigrationTests
         using QuicSide server = QuicPaths.Side(world, true);
         using QuicSide client = QuicPaths.Side(world, false);
         using var link = new QuicLink(client, server);
-        QuicAddress rebound = QuicPaths.V4(192, 0, 2, 1, 50001);
+        HttpAsmAddress rebound = QuicPaths.V4(192, 0, 2, 1, 50001);
         int seen = 0;
         link.Nat = a => seen++ == 0 ? a : rebound;
         link.Run();
@@ -867,7 +867,7 @@ public sealed unsafe class QuicMigrationTests
         QuicEndpoint s = link.Server!;
         int told = s.Events.Count;
         s.Receive(QuicPaths.ToServer(link, 600, [0x1a, .. RandomNumberGenerator.GetBytes(8)]), link.Now);
-        QuicAddress elsewhere = QuicPaths.V4(192, 0, 2, 1, 50001);
+        HttpAsmAddress elsewhere = QuicPaths.V4(192, 0, 2, 1, 50001);
         s.Receive(QuicPaths.ToServer(link, 590, [0x01]), link.Now, QuicPaths.Path(QuicPaths.ServerAddress, elsewhere));
         QuicSeen moved = Assert.Single(QuicPaths.News(s, told), v => v.Kind == QuicApi.EventMigrated);
         Assert.True(QuicPaths.Same(QuicPaths.PathOf(moved).Remote, elsewhere));
@@ -925,7 +925,7 @@ public sealed unsafe class QuicMigrationTests
         using QuicSide client = QuicPaths.Side(world, false, flags: QuicApi.CfPreferred);
         using QuicLink link = QuicPaths.Connected(client, server);
         QuicEndpoint c = link.Client, s = link.Server!;
-        QuicAddress preferred = QuicPaths.ServerPreferred, original = QuicPaths.ServerAddress;
+        HttpAsmAddress preferred = QuicPaths.ServerPreferred, original = QuicPaths.ServerAddress;
         byte[] preferredId = s.Events.First(v => v.Kind == QuicApi.EventNewId && v.A == 1).Data!;
 
         List<QuicSeen> news = QuicPaths.News(c, 0);
@@ -983,7 +983,7 @@ public sealed unsafe class QuicMigrationTests
         using QuicSide server = QuicPaths.Side(world, true, more: c =>
         {
             c->Params.Present |= (1UL << 0x0d) | (1UL << 0x0c);
-            QuicAddress p = QuicPaths.ServerPreferred;
+            HttpAsmAddress p = QuicPaths.ServerPreferred;
             for (int i = 0; i < 4; i++)
             {
                 c->Params.PreferredIpv4[i] = p.Address[i];
@@ -1115,7 +1115,7 @@ public sealed unsafe class QuicMigrationTests
         using QuicSide server = QuicPaths.PreferringServer(world, QuicPaths.ServerPreferred);
         using QuicSide client = QuicPaths.Side(world, false, flags: QuicApi.CfPreferred);
         using var link = new QuicLink(client, server);
-        QuicAddress preferred = QuicPaths.ServerPreferred, original = QuicPaths.ServerAddress;
+        HttpAsmAddress preferred = QuicPaths.ServerPreferred, original = QuicPaths.ServerAddress;
         bool open = false;
         bool Deliver(bool fromClient, byte[] d, QuicPath p) => open || !(fromClient && QuicPaths.Same(p.Remote, preferred));
         QuicPaths.Drive(link, horizon: 200_000, deliver: Deliver);
@@ -1124,7 +1124,7 @@ public sealed unsafe class QuicMigrationTests
         Assert.Contains(QuicPaths.SentBy(link, true, 0), p => QuicPaths.Same(p.Path.Remote, preferred)
             && QuicPaths.Same(p.Path.Local, QuicLink.ClientPath.Local));
         Assert.DoesNotContain(QuicPaths.News(c, 0), v => v.Kind == QuicApi.EventMigrated);
-        QuicAddress from = what == "moves there itself" ? QuicLink.ClientPath.Local : QuicPaths.ClientOtherPort;
+        HttpAsmAddress from = what == "moves there itself" ? QuicLink.ClientPath.Local : QuicPaths.ClientOtherPort;
         QuicPath moved = QuicPaths.Path(from, what == "moves there itself" ? preferred : original);
         if (what == "draw fails")
         {
@@ -1187,7 +1187,7 @@ public sealed unsafe class QuicMigrationTests
         long stream = c.OpenStream();
         Assert.Equal(0, c.Write((ulong)stream, "after the move"u8.ToArray(), fin: true));
         QuicPaths.Drive(link, deliver: Deliver);
-        QuicAddress server_ = what is "answered" or "moves there itself" ? preferred : original;
+        HttpAsmAddress server_ = what is "answered" or "moves there itself" ? preferred : original;
         Assert.All(QuicPaths.SentBy(link, true, data).Where(p => !QuicPaths.IsProbing(p.Packet)),
             p => Assert.True(QuicPaths.Same(p.Path.Local, from) && QuicPaths.Same(p.Path.Remote, server_)));
         Assert.Equal("after the move"u8.ToArray(), link.Server!.Delivered((ulong)stream).Data);

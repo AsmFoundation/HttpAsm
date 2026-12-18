@@ -2022,9 +2022,10 @@ HTTPASM_QUIC_STEER_LENGTH       equ 11      ; (6a) httpasm_quic_steer_program's 
                                             ; SO_ATTACH_REUSEPORT_CBPF (quic/quic_steer.asm checks
                                             ; its table against this at build time)
 
-; An address: its family (2 AF_INET, 10 AF_INET6), port (host order), IPv6 scope, and octets
-; (network order; IPv4's in the first four). 24 octets.
-struc httpasm_quic_address
+; The library's one socket address (httpasm.h's httpasm_address, 2026-12-18; httpasm_quic_address
+; before): its family (2 AF_INET, 10 AF_INET6), port (host order), IPv6 scope, and octets (network
+; order; IPv4's in the first four, the other twelve written as zero and never read). 24 octets.
+struc httpasm_address
     .family:            resw 1
     .port:              resw 1
     .scope_id:          resd 1
@@ -2033,8 +2034,8 @@ endstruc
 
 ; A path: the local and the remote address a datagram used (48 octets).
 struc httpasm_quic_path
-    .local:             resb httpasm_quic_address_size
-    .remote:            resb httpasm_quic_address_size
+    .local:             resb httpasm_address_size
+    .remote:            resb httpasm_address_size
 endstruc
 
 ; (M4 step 11) An Ethernet frame carrying a UDP datagram over IPv4 or IPv6, as httpasm_xdp_frame_parse

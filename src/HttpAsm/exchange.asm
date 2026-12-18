@@ -62,19 +62,16 @@ httpasm_exchange_tls:
 .end:
 
 ; -----------------------------------------------------------------------------
-; int httpasm_exchange_peer(const httpasm_exchange *exchange, uint32_t *address, uint16_t *port)
+; int httpasm_exchange_peer(const httpasm_exchange *exchange, httpasm_address *peer)
 ;   (Phase G) The client the exchange's connection came from, as accept4 reported it when the
-;   connection was accepted (accept_all keeps it in conn.peer_*): the same for every request of
+;   connection was accepted (accept_all keeps it in conn.peer): the same for every request of
 ;   the connection, HTTP/2's streams included, and valid while the exchange is (a zombie
-;   connection's memory stays until its answer).
-;   (The merge of phase G into M5's branch, 2026-12-12: phase G was written before M4.) An IPv6
-;   client - M4's IPv6 listener, IPV6_V6ONLY - has no address this IPv4
-;   form can hold: *address gets 0, *port its port, and the answer is -EAFNOSUPPORT, so a caller
-;   deciding by address never mistakes it for 0.0.0.0. An exchange over QUIC (exchange.kind EK_QUIC
-;   or EK_H3: its .conn a qconn, not a conn) is not served yet: -EOPNOTSUPP, nothing written.
-;   In: rdi = exchange, rsi = address out (or NULL), rdx = port out (or NULL).
-;   Out: eax = 0; -EAFNOSUPPORT (an IPv6 client: address 0, the port written); -EOPNOTSUPP (over
-;   QUIC); -EINVAL for a NULL exchange (nothing written).
+;   connection's memory stays until its answer). (2026-12-18, one address type everywhere: either
+;   family whole, as an httpasm_address - an IPv6 client got -EAFNOSUPPORT and no address before.)
+;   An exchange over QUIC (exchange.kind EK_QUIC or EK_H3: its .conn a qconn, not a conn) is not
+;   served yet: -EOPNOTSUPP, nothing written.
+;   In: rdi = exchange, rsi = the address out.
+;   Out: eax = 0; -EOPNOTSUPP (over QUIC); -EINVAL for a NULL exchange or out (nothing written).
 ; -----------------------------------------------------------------------------
 global httpasm_exchange_peer:function (httpasm_exchange_peer.end - httpasm_exchange_peer)
 align 16
@@ -82,24 +79,21 @@ httpasm_exchange_peer:
     mov     eax, -EINVAL
     test    rdi, rdi
     jz      .out
+    test    rsi, rsi
+    jz      .out                            ; nowhere to write it: refused, as a NULL exchange
     mov     eax, -EOPNOTSUPP_DRIVER
     cmp     dword [rdi + exchange.kind], EK_QUIC
     jae     .out                            ; a qconn's layout is not a conn's: nothing read
     mov     rcx, [rdi + exchange.conn]
-    test    rsi, rsi
-    jz      .port
-    mov     eax, [rcx + conn.peer_address]  ; 0 for an IPv6 client (accept_all)
-    mov     [rsi], eax
-.port:
-    test    rdx, rdx
-    jz      .done
-    movzx   eax, word [rcx + conn.peer_port]
-    mov     [rdx], ax
-.done:
+    ; The 24 octets as accept_all wrote them: family, port, scope id, address.
+    mov     rax, [rcx + conn.peer]
+    mov     [rsi], rax
+    mov     rax, [rcx + conn.peer + 8]
+    mov     [rsi + 8], rax
+    mov     rax, [rcx + conn.peer + 16]
+    mov     [rsi + 16], rax
     xor     eax, eax
-    mov     r8d, -EAFNOSUPPORT              ; (rcx still the conn: the error in a register of its own)
-    cmp     word [rcx + conn.peer_family], 10   ; AF_INET6: the address above was no address
-    cmove   eax, r8d
+    times -(httpasm_address_size != 24) db 0    ; (the three moves above are the whole address)
 .out:
     ret
 .end:

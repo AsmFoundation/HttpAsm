@@ -2067,11 +2067,10 @@ arm_listener:
 ; (pause_accept). Each connection keeps its client's address (phase G: httpasm_exchange_peer, and
 ; the options' tls_select before its handshake): accept4 writes it as part of the call, the kernel
 ; copying octets it holds anyway, so there is no getpeername later. (Phase G merged into M5's
-; branch, 2026-12-12: M4's IPv6 listener gives a sockaddr_in6, so the room is 28 octets and the
-; family is kept beside the port; an IPv6 client - never an IPv4-mapped one, the listener being
-; IPV6_V6ONLY - has no address phase G's IPv4-only interfaces can hold, and they fail closed for it:
-; httpasm_exchange_peer answers -EAFNOSUPPORT, tls_select is not asked (the server's own
-; configuration serves it), and a proxy with access rules refuses it (proxy.asm).)
+; branch, 2026-12-12: M4's IPv6 listener gives a sockaddr_in6, so the room is 28 octets. Since
+; 2026-12-18 the connection keeps either family whole, as an httpasm_address - an IPv6 client is
+; never an IPv4-mapped one, the listener being IPV6_V6ONLY; a proxy with access rules still
+; refuses it, its rules' networks being IPv4's (proxy.asm).)
 ;   In: rbx = worker, r12 = server, edi = the listener ((M4 step 6a) either family's: a connection
 ;   is the same whatever its family). Keeps rbx, rbp, r12-r15 (r13, r14 saved here). Clobbers the
 ;   caller-saved registers.
@@ -2082,8 +2081,7 @@ AA_LENGTH   equ 44      ; its socklen_t, in and out
 AA_OPTION   equ 48      ; an option value (TCP_NODELAY's)
 AA_LISTENER equ 52      ; the listener
 AA_FRAME    equ 56      ; two pushes + 56: rsp aligned for the calls (56 = 8 mod 16)
-AF_INET_FAMILY  equ 2   ; sockaddr_in's family, and conn.peer_family for an IPv4 client
-AF_INET6_FAMILY equ 10  ; sockaddr_in6's family, and conn.peer_family for an IPv6 one
+AF_INET6_FAMILY equ 10  ; sockaddr_in6's family (an IPv4 client's sockaddr_in says AF_INET, 2)
 align 16
 accept_all:
     push    r13
@@ -2113,22 +2111,28 @@ accept_all:
     mov     r14, rax
     mov     [r14 + conn.fd], r13d
     mov     [r14 + conn.worker], rbx
-    ; The client's address before anything can ask for it (ha_tls_open's tls_select, below): its
-    ; port, and an IPv4 listener's client's address. The IPv6 listener is IPV6_V6ONLY (listen_on),
-    ; so no IPv4 client comes through it as an IPv4-mapped address: an AF_INET6 peer is an IPv6
-    ; client, with no address phase G's IPv4-only interfaces can hold - address 0, family AF_INET6,
-    ; which they refuse (above).
+    ; The client's address before anything can ask for it (ha_tls_open's tls_select, below), as
+    ; httpasm_exchange_peer reports it: the family and the port as either sockaddr holds them, then
+    ; the address by the family (the scope too for IPv6; the rest stays 0: calloc). The IPv6
+    ; listener is IPV6_V6ONLY (listen_on), so no IPv4 client comes through it as an IPv4-mapped
+    ; address.
     movzx   eax, word [rsp + AA_ADDRESS + 2]  ; the port: at offset 2 in both families
     xchg    al, ah                          ; network to host byte order
-    mov     [r14 + conn.peer_port], ax
-    cmp     word [rsp + AA_ADDRESS], AF_INET6_FAMILY
+    mov     [r14 + conn.peer + httpasm_address.port], ax
+    movzx   eax, word [rsp + AA_ADDRESS]    ; sa_family: at 0 in both
+    mov     [r14 + conn.peer + httpasm_address.family], ax
+    cmp     eax, AF_INET6_FAMILY
     jne     .ipv4
-    mov     word [r14 + conn.peer_family], AF_INET6_FAMILY  ; (conn.peer_address stays 0: calloc)
+    mov     rax, [rsp + AA_ADDRESS + 8]     ; sockaddr_in6: sin6_addr at 8, network order
+    mov     [r14 + conn.peer + httpasm_address.address], rax
+    mov     rax, [rsp + AA_ADDRESS + 16]
+    mov     [r14 + conn.peer + httpasm_address.address + 8], rax
+    mov     eax, [rsp + AA_ADDRESS + 24]    ; sin6_scope_id: a link-local client's interface
+    mov     [r14 + conn.peer + httpasm_address.scope_id], eax
     jmp     .addressed
 .ipv4:
     mov     eax, [rsp + AA_ADDRESS + 4]     ; sockaddr_in: the address at 4, network order
-    mov     [r14 + conn.peer_address], eax
-    mov     word [r14 + conn.peer_family], AF_INET_FAMILY
+    mov     [r14 + conn.peer + httpasm_address.address], eax
 .addressed:
     mov     edi, HA_BUFFER_INITIAL
     call    malloc wrt ..plt

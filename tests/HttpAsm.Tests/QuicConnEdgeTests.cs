@@ -617,7 +617,7 @@ public sealed unsafe class QuicConnEdgeTests
     /// <returns>18 or 20 octets.</returns>
     private static byte[] TokenAddress(bool withPort, ushort portShift = 0)
     {
-        QuicAddress remote = QuicLink.ServerPath.Remote;
+        HttpAsmAddress remote = QuicLink.ServerPath.Remote;
         List<byte> a = [(byte)remote.Family, (byte)(remote.Family >> 8)];
         if (withPort)
         {

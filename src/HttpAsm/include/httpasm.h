@@ -325,13 +325,37 @@ uint32_t httpasm_abi_version(void);
  * 76 httpasm_online_stats, 77 httpasm_sct, 78 httpasm_sct_cursor, 79 httpasm_ct_log,
  * 80 httpasm_ct_input, 81 httpasm_ct_policy, 82 httpasm_ct_result, 83 httpasm_quic_key,
  * 84 httpasm_quic_frame, 85 httpasm_quic_params, 86 httpasm_quic_header_view,
- * 87 httpasm_quic_address, 88 httpasm_quic_path, 89 httpasm_quic_config, 90 httpasm_quic_event,
+ * 87 httpasm_address, 88 httpasm_quic_path, 89 httpasm_quic_config, 90 httpasm_quic_event,
  * 91 httpasm_quic_burst, 92 httpasm_quic_connection (HTTPASM_QUIC_CONNECTION_SIZE),
  * 93 httpasm_h3_event, 94 httpasm_h3_setting, 95 httpasm_h3_reader (HTTPASM_H3_READER_SIZE),
  * 96 httpasm_quic_seal_item, 97 httpasm_xdp_frame_view, 98 httpasm_xdp_stats,
  * 99 httpasm_upstream_member, 100 httpasm_upstream_options (phase G), 101 httpasm_proxy_route,
  * 102 httpasm_access_rule, 103 httpasm_proxy_options (phase G2); 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
+
+/* ------------------------------------------------------------------------------------------
+ * Addresses (2026-12-18): one type for every peer the library connects to or reports
+ * ------------------------------------------------------------------------------------------ */
+
+/* The library's one socket address (24 octets), in every API that takes or reports where a peer
+ * is: the TCP clients (httpasm_client_connect, httpasm_client_connect_tls), the QUIC client and
+ * connections (httpasm_client_connect_quic, httpasm_quic_path), an upstream's members
+ * (httpasm_upstream_member), and a server's clients (httpasm_exchange_peer, the options'
+ * tls_select). family is 2 (AF_INET) or 10 (AF_INET6); port in host byte order; scope_id the
+ * interface of a link-local IPv6 address (0 for any other, and for IPv4); address in network byte
+ * order, an IPv4 address in its first four octets - the library writes the other twelve as zero
+ * and never reads them. (Until 2026-12-18 the QUIC API's httpasm_quic_address, while the TCP
+ * clients, the members, the peer and tls_select took IPv4 alone as a uint32_t: a hard break, no
+ * alias.) Not addresses of this kind, and unchanged: a server's listening addresses (the options'
+ * address4, address6 and scope_id, two at once), a URL's IP literal (httpasm_url), the fetch's
+ * IPv4 policy and answers (httpasm_fetch_address_allowed, httpasm_fetch_result), and a proxy
+ * access rule's network (httpasm_access_rule). */
+typedef struct httpasm_address {
+    uint16_t family;
+    uint16_t port;
+    uint32_t scope_id;
+    uint8_t address[16];
+} httpasm_address;
 
 /* ------------------------------------------------------------------------------------------
  * CPU tiers. Each hot routine has a baseline x86-64 version and faster ones (SSE4.2, AVX2,
@@ -7246,19 +7270,11 @@ int httpasm_quic_steer_program(uint32_t multiplier, uint32_t shift, void *out);
 #define HTTPASM_QUIC_DATAGRAMS       UINT64_MAX  /* httpasm_quic_stream_priority's "stream" for the
                                               * DATAGRAM frames (RFC 9221 5.1) */
 
-/* An address (24 octets): family 2 (AF_INET) or 10 (AF_INET6), port in host order, the octets
- * in network order (IPv4's in the first four). Address tokens are bound to the remote one. */
-typedef struct httpasm_quic_address {
-    uint16_t family;
-    uint16_t port;
-    uint32_t scope_id;
-    uint8_t address[16];
-} httpasm_quic_address;
-
-/* A path (48 octets): the addresses a datagram came in on or goes out on. */
+/* A path (48 octets): the addresses (httpasm_address) a datagram came in on or goes out on.
+ * Address tokens are bound to the remote one. */
 typedef struct httpasm_quic_path {
-    httpasm_quic_address local;
-    httpasm_quic_address remote;
+    httpasm_address local;
+    httpasm_address remote;
 } httpasm_quic_path;
 
 /* (M4 step 11) AF_XDP's frames. An AF_XDP socket hands its program the
@@ -7902,11 +7918,10 @@ typedef struct httpasm_exchange httpasm_exchange;   /* one request and its respo
 typedef void (*httpasm_handler)(void *context, httpasm_exchange *exchange);
 
 /* (Phase G) Chooses the TLS configuration a new connection's handshake starts under, by its
- * client's address: address is IPv4 in network byte order and port in host byte order, as
- * httpasm_exchange_peer reports them later. Return a configuration httpasm_tls13_server_config_init
- * filled, or NULL for the options' tls. Called once per accepted IPv4 connection, on its worker
- * (an IPv6 client, whose address this IPv4 form cannot hold, is never asked: the options' tls
- * serves it), before any octet of it is read, so it must be quick (that worker's other connections wait)
+ * client's address: peer as httpasm_exchange_peer reports it later, valid during the call only.
+ * Return a configuration httpasm_tls13_server_config_init filled, or NULL for the options' tls.
+ * Called once per accepted connection, IPv4 or IPv6 (2026-12-18: IPv4 clients alone before, an
+ * IPv6 one served by the options' tls unasked), on its worker, before any octet of it is read, so it must be quick (that worker's other connections wait)
  * and thread-safe (every worker calls it). The chosen configuration serves the connection as
  * the options' tls would: its memory sizes the connection's (no fit with the options' tls is
  * needed), and its own SNI callback may still switch, under that callback's rules. What it is
@@ -7916,8 +7931,8 @@ typedef void (*httpasm_handler)(void *context, httpasm_exchange *exchange);
  * Footgun: every configuration returned must outlive the connections that started under it (the
  * engine reads it live); a program that swaps configurations keeps each replaced one until those
  * connections closed - simplest, until the server stopped. */
-typedef const httpasm_tls13_server_config *(*httpasm_tls_select_fn)(void *context, uint32_t address,
-                                                                    uint16_t port);
+typedef const httpasm_tls13_server_config *(*httpasm_tls_select_fn)(void *context,
+                                                                    const httpasm_address *peer);
 
 /* The server's settings (136 octets: 120 through M4's xdp_ifindex and its padding, phase G's two
  * pointers after). A zero field takes its default. (M4 step 6a: the IPv4-only bind_address became
@@ -8348,18 +8363,16 @@ httpasm_exchange *httpasm_exchange_push(httpasm_exchange *exchange, const httpas
  * breaks the connection's records under the server. */
 const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange *exchange);
 
-/* (Phase G) The client the exchange's connection came from, as accept saw it: *address its IPv4
- * address (network byte order), *port its port (host byte order); either pointer may be NULL.
- * Every request of a connection (each HTTP/2 stream's too) gives the same. Valid for the
- * exchange's whole life, a deferred one's too. Returns 0, or -EINVAL for a NULL exchange;
- * -EAFNOSUPPORT for an IPv6 client (the server's IPv6 listener: this IPv4 form cannot hold its
- * address, so *address is 0 and *port its port - a caller deciding by address must not read the
- * 0 as 0.0.0.0); -EOPNOTSUPP for an exchange over QUIC (HTTP/3, hq-interop), nothing written -
- * not served yet.
+/* (Phase G) The client the exchange's connection came from, as accept saw it, into *peer: an IPv4
+ * client or (2026-12-18; -EAFNOSUPPORT before, the address left out) an IPv6 one, with its scope
+ * id when its address is link-local. Every request of a connection (each HTTP/2 stream's too)
+ * gives the same. Valid for the exchange's whole life, a deferred one's too. Returns 0; -EINVAL
+ * for a NULL exchange or peer, -EOPNOTSUPP for an exchange over QUIC (HTTP/3, hq-interop) - not
+ * served yet -, nothing written.
  * Footgun: behind a NAT or another proxy this is that hop's address, not the browser's (the VPN's
  * gateway, for every VPN client): a decision by address trusts the network that address stands
  * for. */
-int httpasm_exchange_peer(const httpasm_exchange *exchange, uint32_t *address, uint16_t *port);
+int httpasm_exchange_peer(const httpasm_exchange *exchange, httpasm_address *peer);
 
 /* ------------------------------------------------------------------------------------------
  * The client (Linux): one blocking HTTP/1.1 connection, requests answered in order, in the
@@ -8391,10 +8404,13 @@ typedef struct httpasm_client_response {
                                        (httpasm_client_send sets 0 on success) */
 } httpasm_client_response;
 
-/* Connects to an IPv4 address (network byte order) and port; timeout_ms bounds the connect and
- * every later read and write (0: none). NULL with *error = -errno on failure (error may be NULL):
- * -ETIMEDOUT when timeout_ms passed first, -ECONNREFUSED, -ENOMEM, or the socket's own error. */
-httpasm_client *httpasm_client_connect(uint32_t address, uint16_t port, uint32_t timeout_ms,
+/* Connects to an address, IPv4 or IPv6 (2026-12-18: an IPv4 address and a port before), read
+ * during the call only; timeout_ms bounds the connect and every later read and write (0: none).
+ * NULL with *error = -errno on failure (error may be NULL): -EINVAL for a NULL address,
+ * -EAFNOSUPPORT for a family other than AF_INET and AF_INET6, -ETIMEDOUT when timeout_ms passed
+ * first, -ECONNREFUSED, -ENETUNREACH (no route of the family: an IPv6 address on a host without
+ * IPv6), -ENOMEM, or the socket's own error. */
+httpasm_client *httpasm_client_connect(const httpasm_address *address, uint32_t timeout_ms,
                                        int *error);
 
 /* Sends a request (method, target, authority as Host, fields; flags HTTPASM_REQUEST_CLOSE or
@@ -8506,7 +8522,7 @@ void httpasm_client_limit(httpasm_client *client, size_t max_response, uint32_t 
  * store in tls, the engine proves the server holds its certificate's key, not who it is - check
  * httpasm_tls13_peer_certificates on httpasm_client_tls before sending what the wrong server must
  * not see (as httpasm_client_connect_tls's footgun says). */
-httpasm_client *httpasm_client_connect_quic(const httpasm_quic_address *address,
+httpasm_client *httpasm_client_connect_quic(const httpasm_address *address,
                                             uint32_t timeout_ms,
                                             const httpasm_tls13_client_config *tls,
                                             const char *server_name, const uint8_t *session,
@@ -8567,9 +8583,10 @@ int httpasm_client_update_keys(httpasm_client *client);
  * The protocol is HTTP/1.1: a configuration with ALPN must let the server choose "http/1.1"
  * (or nothing); a server choosing another protocol it offered (h2) gets close_notify, and the
  * connect fails with -EPROTO.
- * Returns the client, or NULL with *error (error may be NULL): -EINVAL (no configuration, one
- * init did not fill, options the engine refuses, 0-RTT asked for, or the random source failed),
- * -ENOMEM, the connect's -errno, -ETIMEDOUT, -ECONNRESET (the server closed during the
+ * Returns the client, or NULL with *error (error may be NULL): -EINVAL (no address or
+ * configuration, one init did not fill, options the engine refuses, 0-RTT asked for, or the
+ * random source failed), -EAFNOSUPPORT (a family other than AF_INET and AF_INET6), -ENOMEM, the
+ * connect's -errno, -ETIMEDOUT, -ECONNRESET (the server closed during the
  * handshake), -EPROTO, or the TLS failure, -(HTTPASM_ERROR_TLS_ALERT + alert
  * [+ HTTPASM_ERROR_TLS_PEER]), our alert sent before the close.
  * Validation (6f): with a trust store in config, the engine validates the server's chain and
@@ -8591,7 +8608,7 @@ int httpasm_client_update_keys(httpasm_client *client);
  * request not sent); a body delimited by the close ends only at close_notify - a FIN without it
  * is a truncation (RFC 9112 9.8): -ECONNRESET; a record that fails (a changed octet, the
  * server's alert) fails the call with its TLS code and closes the connection. */
-httpasm_client *httpasm_client_connect_tls(uint32_t address, uint16_t port, uint32_t timeout_ms,
+httpasm_client *httpasm_client_connect_tls(const httpasm_address *address, uint32_t timeout_ms,
                                            const httpasm_tls13_client_config *config,
                                            const httpasm_tls13_client_options *options,
                                            int *error);
@@ -8964,13 +8981,11 @@ typedef enum httpasm_upstream_flags {
                                            try_duration_ms, then fails with -ECONNREFUSED */
 } httpasm_upstream_flags;
 
-/* One server an upstream's requests may go to (16 octets). */
+/* One server an upstream's requests may go to (32 octets; 2026-12-18: 16, IPv4 alone, before). */
 typedef struct httpasm_upstream_member {
-    uint32_t address;                   /* IPv4, network byte order */
-    uint16_t port;                      /* host byte order, as httpasm_client_connect takes it */
-    uint16_t reserved0;                 /* zero */
+    httpasm_address address;            /* IPv4 or IPv6, and its port (not 0) */
     httpasm_upstream_member_flags flags;
-    uint32_t reserved1;                 /* zero */
+    uint32_t reserved;                  /* zero */
 } httpasm_upstream_member;
 
 /* An upstream's settings (72 octets). A zero field takes its default. */
@@ -9029,8 +9044,9 @@ typedef struct httpasm_upstream_options {
 } httpasm_upstream_options;
 
 /* An upstream with these settings, shared by every worker of every server that uses it. NULL
- * on failure with *error = -EINVAL (no members, more than 64, a port of 0, a policy, a member
- * kind or a flag not known, (C1) TLS settings that do not agree) or -ENOMEM; error may be NULL. */
+ * on failure with *error = -EINVAL (no members, more than 64, a port of 0, a family other than
+ * AF_INET and AF_INET6, a member's reserved field set, a policy, a member kind or a flag not
+ * known, (C1) TLS settings that do not agree) or -ENOMEM; error may be NULL. */
 httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *options, int *error);
 
 /* Releases the caller's reference to an upstream (create gave one). It is freed once nothing
@@ -9236,14 +9252,15 @@ void httpasm_proxy_destroy(httpasm_proxy *proxy);
 /* The handler: give it to a server with the proxy as its context. An exchange over QUIC (HTTP/3) is
  * answered 501 (not proxied yet); an IPv6 client is refused 403 while any access rule exists (its
  * address fits no rule's IPv4 network: fail closed), and otherwise proxied without X-Forwarded-For
- * (its address is not kept). */
+ * (the proxy writes IPv4 addresses alone). */
 void httpasm_proxy_handler(void *context, httpasm_exchange *exchange);
 
 /* An httpasm_tls_select_fn (the server options' tls_select, context the proxy): the options'
  * certificate_tls for a client a CERTIFICATE rule covers - the first rule whose network holds its
- * address - and NULL (the server's own configuration) for every other client. So only those
- * clients are asked for a certificate: a LAN browser never sees the request. */
-const httpasm_tls13_server_config *httpasm_proxy_tls_select(void *context, uint32_t address, uint16_t port);
+ * address - and NULL (the server's own configuration) for every other client, an IPv6 one among
+ * them (its address in no rule's IPv4 network). So only those clients are asked for a
+ * certificate: a LAN browser never sees the request. */
+const httpasm_tls13_server_config *httpasm_proxy_tls_select(void *context, const httpasm_address *peer);
 
 #ifdef __cplusplus
 }

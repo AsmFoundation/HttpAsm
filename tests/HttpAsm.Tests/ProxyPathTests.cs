@@ -62,8 +62,8 @@ public sealed unsafe class ProxyPathTests
         const nint configuration = 0x1000;                                   // never read by tls_select: a token
         using var proxy = new TestProxy([("a.test", a.Port)],
             rules: [new AccessRule { Network = Address(10, 0, 0, 0), Prefix = 8, Access = ProxyAbi.Certificate }], certificateTls: configuration);
-        Assert.Equal(configuration, Native.ProxyTlsSelect(proxy.Pointer, Address(10, 1, 2, 3), 443));
-        Assert.Equal(0, Native.ProxyTlsSelect(proxy.Pointer, Address(192, 168, 1, 1), 443));
+        Assert.Equal(configuration, proxy.TlsSelect(IPAddress.Parse("10.1.2.3")));
+        Assert.Equal(0, proxy.TlsSelect(IPAddress.Parse("192.168.1.1")));
     }
 
     /// <summary>

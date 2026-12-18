@@ -81,9 +81,9 @@ public sealed unsafe partial class QuicCongestionTests
     /// <param name="savedRtt">saved_rtt, microseconds.</param>
     /// <param name="local">The server's address it names (null: the link's server address).</param>
     /// <returns>47 octets.</returns>
-    private static byte[] ResumeContent(ulong time, ulong savedCwnd, ulong savedRtt, QuicAddress? local = null)
+    private static byte[] ResumeContent(ulong time, ulong savedCwnd, ulong savedRtt, HttpAsmAddress? local = null)
     {
-        QuicAddress a = local ?? QuicLink.ServerPath.Local;
+        HttpAsmAddress a = local ?? QuicLink.ServerPath.Local;
         List<byte> c = [2];
         c.AddRange(BitConverter.GetBytes(QuicApi.V1));
         c.AddRange(BitConverter.GetBytes(time));
@@ -104,9 +104,9 @@ public sealed unsafe partial class QuicCongestionTests
     /// <param name="content">The content.</param>
     /// <param name="client">The client's address as the server sees it (null: the link's client address).</param>
     /// <returns>The token.</returns>
-    private static byte[] SealFor(QuicSide server, byte[] content, QuicAddress? client = null)
+    private static byte[] SealFor(QuicSide server, byte[] content, HttpAsmAddress? client = null)
     {
-        QuicAddress a = client ?? QuicLink.ServerPath.Remote;
+        HttpAsmAddress a = client ?? QuicLink.ServerPath.Remote;
         List<byte> bound = [(byte)a.Family, (byte)(a.Family >> 8)];
         for (int i = 0; i < 16; i++)
         {
@@ -130,9 +130,9 @@ public sealed unsafe partial class QuicCongestionTests
     /// <param name="token">The token.</param>
     /// <param name="client">The client's address (null: the link's).</param>
     /// <returns>The content.</returns>
-    private static byte[]? OpenToken(QuicSide server, byte[] token, QuicAddress? client = null)
+    private static byte[]? OpenToken(QuicSide server, byte[] token, HttpAsmAddress? client = null)
     {
-        QuicAddress a = client ?? QuicLink.ServerPath.Remote;
+        HttpAsmAddress a = client ?? QuicLink.ServerPath.Remote;
         List<byte> bound = [(byte)a.Family, (byte)(a.Family >> 8)];
         for (int i = 0; i < 16; i++)
         {
@@ -300,8 +300,8 @@ public sealed unsafe partial class QuicCongestionTests
         using QuicSide server = ResumeServer(world, claims, resume: what != "not resuming");
         using QuicSide client = RoomyClient(world);
         ulong arrival = now + 10_000;                               // (the link's datagrams arrive a delay after they go)
-        QuicAddress other = QuicPaths.V4(198, 51, 100, 8, 443);
-        QuicAddress v6 = QuicLink.ServerPath.Local;
+        HttpAsmAddress other = QuicPaths.V4(198, 51, 100, 8, 443);
+        HttpAsmAddress v6 = QuicLink.ServerPath.Local;
         v6.Family = 10;                                             // (the same 16 octets: the family alone differs)
         byte[] content = what switch
         {
@@ -356,14 +356,14 @@ public sealed unsafe partial class QuicCongestionTests
         using var world = new QuicWorld();
         using var claims = new ResumeClaims(tolerance: 100);
         using QuicSide server = ResumeServer(world, claims);
-        QuicAddress home = QuicPaths.V4(192, 0, 2, 1, 50000);
-        QuicAddress away = QuicPaths.V4(192, 0, 2, 9, 50001);
-        QuicAddress second = QuicPaths.V4(198, 51, 100, 8, 443);        // (another address of the server's)
+        HttpAsmAddress home = QuicPaths.V4(192, 0, 2, 1, 50000);
+        HttpAsmAddress away = QuicPaths.V4(192, 0, 2, 9, 50001);
+        HttpAsmAddress second = QuicPaths.V4(198, 51, 100, 8, 443);        // (another address of the server's)
         QuicPath serverAddress = QuicLink.ServerPath;
         ulong now = 1_000_000_000;
         byte[] first = SealFor(server, ResumeContent(now - 1000, 400 * Mds, SavedRtt), home);
 
-        int Phase(QuicAddress from, byte[] token, ulong at, QuicAddress? to = null)
+        int Phase(HttpAsmAddress from, byte[] token, ulong at, HttpAsmAddress? to = null)
         {
             using QuicSide client = RoomyClient(world);
             using var link = new QuicLink(client, server, now: at, at: QuicPaths.Path(from, to ?? serverAddress.Local));
@@ -1312,7 +1312,7 @@ public sealed unsafe partial class QuicCongestionTests
             }
 
             ulong window = QuicCc.Window(s);
-            void Moved(QuicAddress remote) => s.Receive(QuicPaths.ToServer(link, FirstPn + forgedToServer++, [0x01], s.Scid), link.Now,
+            void Moved(HttpAsmAddress remote) => s.Receive(QuicPaths.ToServer(link, FirstPn + forgedToServer++, [0x01], s.Scid), link.Now,
                 QuicPaths.Path(QuicPaths.ServerAddress, remote));
 
             Moved(QuicPaths.ClientOtherPort);

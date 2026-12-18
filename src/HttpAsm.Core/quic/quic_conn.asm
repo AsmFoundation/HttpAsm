@@ -1586,16 +1586,16 @@ ha_quic_token_in:
 align 16
 ha_quic_token_address:
     QPATH   rdx
-    movzx   eax, word [rdx + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_quic_address.family]
+    movzx   eax, word [rdx + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_address.family]
     mov     [rdi], ax
     lea     rcx, [rdi + 2]
     test    esi, esi
     jz      .address
-    movzx   eax, word [rdx + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_quic_address.port]
+    movzx   eax, word [rdx + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_address.port]
     mov     [rcx], ax
     add     rcx, 2
 .address:
-    movdqu  xmm0, [rdx + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_quic_address.address]
+    movdqu  xmm0, [rdx + ha_quic_pth.addr + httpasm_quic_path.remote + httpasm_address.address]
     movdqu  [rcx], xmm0
     ret
 
@@ -1729,11 +1729,11 @@ httpasm_quic_send_retry:
     sub     rdi, rbx                        ; the content's octets
     mov     rbx, rdi
     ; The address: family, port, octets.
-    movzx   eax, word [r14 + httpasm_quic_path.remote + httpasm_quic_address.family]
+    movzx   eax, word [r14 + httpasm_quic_path.remote + httpasm_address.family]
     mov     [rsp + 80], ax
-    movzx   eax, word [r14 + httpasm_quic_path.remote + httpasm_quic_address.port]
+    movzx   eax, word [r14 + httpasm_quic_path.remote + httpasm_address.port]
     mov     [rsp + 82], ax
-    movdqu  xmm0, [r14 + httpasm_quic_path.remote + httpasm_quic_address.address]
+    movdqu  xmm0, [r14 + httpasm_quic_path.remote + httpasm_address.address]
     movdqu  [rsp + 84], xmm0
     mov     rdi, [r12 + httpasm_quic_config.token_key]
     mov     rsi, rsp

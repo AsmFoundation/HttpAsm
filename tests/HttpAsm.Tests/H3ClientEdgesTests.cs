@@ -159,7 +159,7 @@ public sealed class H3ClientEdgesTests
             Assert.Equal(0, Native.Tls13Resumed(Native.ClientTls(fresh.Handle), null));
         }
 
-        var address = new QuicAddress { Family = 2, Port = (ushort)server.Port };
+        var address = new HttpAsmAddress { Family = 2, Port = (ushort)server.Port };
         IPAddress.Loopback.GetAddressBytes().CopyTo(new Span<byte>(address.Address, 16));
         byte[] name = [.. "localhost"u8, 0];
         byte room = 0;

@@ -1277,7 +1277,8 @@ public sealed class ServerTests
         using var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         probe.Bind(new IPEndPoint(IPAddress.Loopback, 0));
         ushort closed = (ushort)((IPEndPoint)probe.LocalEndPoint!).Port;
-        Assert.Equal(0, Native.ClientConnect(0x0100007F, closed, 1000, null));
+        var address = HttpAsmAddress.Loopback(closed);
+        Assert.Equal(0, Native.ClientConnect(&address, 1000, null));
     }
 
     /// <summary>

@@ -45,7 +45,7 @@ public sealed unsafe class UpstreamTests
         Platform.RequireLinuxX64();
         Assert.Equal((uint)sizeof(UpstreamMember), Native.StructSize(UpstreamAbi.MemberStruct));
         Assert.Equal((uint)sizeof(UpstreamOptions), Native.StructSize(UpstreamAbi.OptionsStruct));
-        Assert.Equal(16, sizeof(UpstreamMember));
+        Assert.Equal(32, sizeof(UpstreamMember));                        // (2026-12-18) an httpasm_address; 16 before
         Assert.Equal(72, sizeof(UpstreamOptions));                       // (M5's client, C1) + tls, tls_options
     }
 
@@ -65,7 +65,7 @@ public sealed unsafe class UpstreamTests
         UpstreamMember* members = stackalloc UpstreamMember[65];
         for (int i = 0; i < 65; i++)
         {
-            members[i] = new UpstreamMember { Address = 0x0100007F, Port = 9 };
+            members[i] = new UpstreamMember { Address = HttpAsmAddress.Loopback(9) };
         }
 
         Assert.Equal(Einval, Create(members, 0, o => o));
@@ -73,21 +73,31 @@ public sealed unsafe class UpstreamTests
         Assert.Equal(Einval, Create(members, 1, o => o with { Policy = 2 }));
         Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 2 }));               // (C1) the word's old reserved check
         Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 1u << 31 }));
-        members[0].Port = 0;
+        members[0].Address.Port = 0;
         Assert.Equal(Einval, Create(members, 1, o => o));
-        members[0].Port = 9;
+        members[0].Address.Port = 9;
         members[0].Flags = 2;                                                               // (C1) 1 is TLS since C1
         Assert.Equal(Einval, Create(members, 1, o => o));
         members[0].Flags = 0;
-        members[0].Reserved1 = 1;
+        members[0].Reserved = 1;
         Assert.Equal(Einval, Create(members, 1, o => o));
-        members[0].Reserved1 = 0;
-        // (M5's merge of phase G, its coverage) a member count with no members, the member's first reserved field set;
-        // and a refusal with no error pointer, which create must not write through.
+        members[0].Reserved = 0;
+        // (M5's merge of phase G, its coverage) a member count with no members; and a refusal with no error pointer,
+        // which create must not write through.
         Assert.Equal(Einval, Create(null, 1, o => o));
-        members[0].Reserved0 = 1;
-        Assert.Equal(Einval, Create(members, 1, o => o));
-        members[0].Reserved0 = 0;
+        // (2026-12-18, one address type everywhere: the member's address an httpasm_address, the two reserved fields
+        // before it gone) a family other than AF_INET and AF_INET6 refused - none, and AF_UNIX's 1, and 3 - and an
+        // IPv6 member made, alone and beside an IPv4 one.
+        foreach (ushort family in new ushort[] { 0, 1, 3 })
+        {
+            members[0].Address.Family = family;
+            Assert.Equal(Einval, Create(members, 1, o => o));
+        }
+
+        members[0] = new UpstreamMember { Address = HttpAsmAddress.Loopback6(9) };
+        Assert.Equal(0, Create(members, 1, o => o));
+        Assert.Equal(0, Create(members, 2, o => o));
+        members[0] = new UpstreamMember { Address = HttpAsmAddress.Loopback(9) };
         Assert.Equal(0, Native.UpstreamCreate(null, null));
         Assert.Equal(0, Create(members, 64, o => o with { Policy = UpstreamAbi.RoundRobin }));
         Assert.Equal(0, Create(members, 1, o => o with { Flags = UpstreamAbi.FailFast, LifetimeMs = 1000 }));
@@ -953,7 +963,7 @@ internal sealed unsafe class Forwarder : IDisposable
         UpstreamMember* members = stackalloc UpstreamMember[ports.Length];
         for (int i = 0; i < ports.Length; i++)
         {
-            members[i] = new UpstreamMember { Address = Loopback, Port = (ushort)ports[i] };
+            members[i] = new UpstreamMember { Address = HttpAsmAddress.FromIpv4(Loopback, ports[i]) };
         }
 
         var defaults = new UpstreamOptions { Members = members, MemberCount = (uint)ports.Length };

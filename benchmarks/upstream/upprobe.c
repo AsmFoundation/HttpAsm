@@ -194,8 +194,14 @@ int main(int argc, char **argv)
         struct in_addr address;
         if (inet_pton(AF_INET, item, &address) != 1)
             fail("a member's address", -1);
-        members[member_count] = (httpasm_upstream_member){ address.s_addr, (uint16_t)atoi(colon + 1), 0,
-                                                           HTTPASM_UPSTREAM_MEMBER_PLAIN, 0 };
+        /* (2026-12-18) a member's httpasm_address: the family, the port in host order, IPv4's four octets */
+        httpasm_upstream_member member;
+        memset(&member, 0, sizeof member);
+        member.address.family = AF_INET;
+        member.address.port = (uint16_t)atoi(colon + 1);
+        memcpy(member.address.address, &address.s_addr, sizeof address.s_addr);
+        member.flags = HTTPASM_UPSTREAM_MEMBER_PLAIN;
+        members[member_count] = member;
         member_count++;
     }
     httpasm_upstream_options upstream_options = { 0 };

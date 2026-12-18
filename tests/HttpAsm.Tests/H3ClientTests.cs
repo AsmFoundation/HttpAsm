@@ -260,7 +260,7 @@ public sealed class H3ClientTests
         Assert.Equal(-22, AsmClient.ConnectQuic(server.Port, null).Error);
         Assert.Equal(-22, AsmClient.ConnectQuic(server.Port, config, noAddress: true).Error);
         int error = 0;
-        var address = new QuicAddress { Family = 2, Port = (ushort)server.Port };
+        var address = new HttpAsmAddress { Family = 2, Port = (ushort)server.Port };
         TlsClientConfig empty = default;
         Assert.Equal(0, Native.ClientConnectQuic(&address, 1000, &empty, null, null, 0, &error));
         Assert.Equal(-22, error);

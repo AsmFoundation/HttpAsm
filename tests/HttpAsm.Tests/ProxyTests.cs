@@ -493,7 +493,9 @@ public sealed class ProxyTests
     /// <summary>
     /// httpasm_proxy_tls_select gives the options' certificate_tls to a client that a CERTIFICATE rule covers (the
     /// first rule that holds its address), and NULL - the server's own configuration - to every other client, and to
-    /// all of them when there is no certificate_tls.
+    /// all of them when there is no certificate_tls. (2026-12-18) An IPv6 client - asked about now, the server giving
+    /// tls_select either family - fits no rule's IPv4 network, the catch-all /0 included: NULL, as the handler refuses
+    /// it while rules exist.
     /// </summary>
     [Fact]
     public void AsksOnlyTheCoveredClientsForACertificate()
@@ -503,10 +505,19 @@ public sealed class ProxyTests
         using var proxy = new TestProxy([("a.test", ScriptedUpstream.ClosedPort())],
             rules: [Rule(10, 0, 0, 0, 8, ProxyAbi.Certificate), Rule(0, 0, 0, 0, 0, ProxyAbi.Allow)], certificateTls: marker);
 
-        Assert.Equal(marker, Native.ProxyTlsSelect(proxy.Pointer, Address(10, 1, 2, 3), 443));
-        Assert.Equal(0, Native.ProxyTlsSelect(proxy.Pointer, Loopback, 443));
+        Assert.Equal(marker, proxy.TlsSelect(IPAddress.Parse("10.1.2.3")));
+        Assert.Equal(0, proxy.TlsSelect(IPAddress.Loopback));           // the ALLOW rule holds it: nothing asked
+
+        // (2026-12-18) A catch-all CERTIFICATE rule covers every IPv4 client, and still no IPv6 one, nor an
+        // IPv4-mapped IPv6 address (a family of its own here, as the server never sees one: IPV6_V6ONLY).
+        Assert.Equal(0, proxy.Update([("a.test", ScriptedUpstream.ClosedPort())],
+            rules: [Rule(0, 0, 0, 0, 0, ProxyAbi.Certificate)], certificateTls: marker));
+        Assert.Equal(marker, proxy.TlsSelect(IPAddress.Loopback));
+        Assert.Equal(0, proxy.TlsSelect(IPAddress.IPv6Loopback));
+        Assert.Equal(0, proxy.TlsSelect(IPAddress.Parse("::ffff:10.1.2.3")));
+
         Assert.Equal(0, proxy.Update([("a.test", ScriptedUpstream.ClosedPort())], rules: [Rule(10, 0, 0, 0, 8, ProxyAbi.Certificate)]));
-        Assert.Equal(0, Native.ProxyTlsSelect(proxy.Pointer, Address(10, 1, 2, 3), 443));
+        Assert.Equal(0, proxy.TlsSelect(IPAddress.Parse("10.1.2.3")));  // no certificate_tls given: NULL for all
     }
 
     /// <summary>
@@ -730,6 +741,16 @@ internal sealed unsafe class TestProxy : IDisposable
     /// <summary>The native proxy: a server's handler context, and tls_select's.</summary>
     public nint Pointer { get; private set; }
 
+    /// <summary>httpasm_proxy_tls_select called directly, as the server would for a client at an address (port 443,
+    /// which the proxy never reads).</summary>
+    /// <param name="client">The client's address, either family.</param>
+    /// <returns>The configuration it would start under: certificate_tls, or 0 (the server's own).</returns>
+    public nint TlsSelect(IPAddress client)
+    {
+        var peer = HttpAsmAddress.From(client, 443);
+        return Native.ProxyTlsSelect(Pointer, &peer);
+    }
+
     /// <summary>An upstream for one member on 127.0.0.1.</summary>
     /// <param name="port">The member's port.</param>
     /// <param name="change">Changes its settings, or null.</param>
@@ -737,7 +758,7 @@ internal sealed unsafe class TestProxy : IDisposable
     /// <exception cref="InvalidOperationException">httpasm_upstream_create refused.</exception>
     public static nint Upstream(int port, Func<UpstreamOptions, UpstreamOptions>? change = null)
     {
-        var member = new UpstreamMember { Address = 0x0100007F, Port = (ushort)port };
+        var member = new UpstreamMember { Address = HttpAsmAddress.Loopback(port) };
         var settings = new UpstreamOptions { Members = &member, MemberCount = 1 };
         if (change is not null)
         {

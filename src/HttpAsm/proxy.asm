@@ -263,23 +263,28 @@ httpasm_proxy_destroy:
 .end:
 
 ; -----------------------------------------------------------------------------
-; const httpasm_tls13_server_config *httpasm_proxy_tls_select(void *context, uint32_t address,
-;                                                             uint16_t port)
+; const httpasm_tls13_server_config *httpasm_proxy_tls_select(void *context,
+;                                                             const httpasm_address *peer)
 ;   The server options' tls_select for a proxy: certificate_tls for a client the first matching
 ;   rule asks a certificate of (HTTPASM_ACCESS_CERTIFICATE), NULL - the server's configuration -
 ;   for everyone else, so only those clients are ever asked. Runs on the accepting worker, as a
 ;   reader of the table (the configuration is the program's, not the table's: it outlives it).
-;   In: rdi = proxy, esi = address (network byte order), dx = port (unused).
+;   (2026-12-18: the server asks it for IPv6 clients too, which fit no rule's IPv4 network: NULL
+;   for them without reading the table, as the handler refuses them while rules exist.)
+;   In: rdi = proxy, rsi = the client's address (its port unused).
 ;   Out: rax = the configuration, or 0.
 ; -----------------------------------------------------------------------------
 global httpasm_proxy_tls_select:function (httpasm_proxy_tls_select.end - httpasm_proxy_tls_select)
 align 16
 httpasm_proxy_tls_select:
+    xor     eax, eax
+    cmp     word [rsi + httpasm_address.family], AF_INET
+    jne     .not_ipv4                       ; (no rule's network holds it: the server's own)
     push    rbx
     push    r12
     push    r13
     mov     rbx, rdi
-    mov     r12d, esi
+    mov     r12d, [rsi + httpasm_address.address]    ; IPv4's four octets, network order
     call    reader_enter                    ; rax = the table, edx = the count's offset
     mov     r13d, edx
     xor     ecx, ecx                        ; the answer: none
@@ -306,6 +311,8 @@ httpasm_proxy_tls_select:
     pop     r12
     pop     rbx
     ret
+.not_ipv4:
+    ret                                     ; (rax 0: NULL)
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -361,14 +368,14 @@ httpasm_proxy_handler:
     ; 1. Access: the first rule whose network holds the client decides; none: served.
     cmp     dword [r12 + ptable.rule_count], 0
     je      .allowed
-    ; An IPv6 client (M4's IPv6 listener) has no address the rules' IPv4 networks can hold:
-    ; refused while any rule exists - fail closed, never judged as 0.0.0.0 (merged, as above).
+    ; An IPv6 client (M4's IPv6 listener) has an address no rule's IPv4 network can hold:
+    ; refused while any rule exists - fail closed, never judged by its first four octets.
     mov     rax, [rbx + exchange.conn]
-    cmp     word [rax + conn.peer_family], 10   ; AF_INET6
+    cmp     word [rax + conn.peer + httpasm_address.family], AF_INET6
     je      .forbidden
     mov     rdi, r12
     mov     rax, [rbx + exchange.conn]
-    mov     esi, [rax + conn.peer_address]
+    mov     esi, [rax + conn.peer + httpasm_address.address]   ; IPv4's four octets
     call    rule_find
     test    rax, rax
     jz      .allowed
@@ -559,13 +566,14 @@ httpasm_proxy_handler:
 .cookies_done:
 
     ; X-Forwarded-For: the client's address; -Proto: the connection's scheme; -Host: the
-    ; authority as it came (port included). An IPv6 client's address is not kept (accept_all keeps
-    ; IPv4 alone): no X-Forwarded-For for it, rather than a false 0.0.0.0 (merged, as above).
+    ; authority as it came (port included). An IPv6 client's address is kept (since 2026-12-18)
+    ; but the proxy writes IPv4 alone (format_ipv4; an IPv6 text form, RFC 5952's, is not built):
+    ; no X-Forwarded-For for it, rather than a false one.
     mov     rax, [rbx + exchange.conn]
-    cmp     word [rax + conn.peer_family], 10   ; AF_INET6
+    cmp     word [rax + conn.peer + httpasm_address.family], AF_INET6
     je      .forwarded_proto
     lea     rdi, [rsp + PH_PEER]
-    mov     esi, [rax + conn.peer_address]
+    mov     esi, [rax + conn.peer + httpasm_address.address]
     call    format_ipv4                     ; eax = its octets
     lea     rcx, [rel s_forwarded_for]
     mov     [r14 + httpasm_field.name], rcx

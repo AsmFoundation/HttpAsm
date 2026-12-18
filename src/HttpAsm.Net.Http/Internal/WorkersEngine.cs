@@ -308,7 +308,7 @@ internal sealed class WorkersEngine : IClientEngine
     /// waiting 5 s, then failing with -ECONNREFUSED, without a dial even when the server was back.</remarks>
     private unsafe nint CreateUpstream(Origin origin)
     {
-        var member = new HttpAsmUpstreamMember { Address = origin.Address, Port = origin.Port };
+        var member = new HttpAsmUpstreamMember { Address = HttpAsmAddress.From(origin.Address, origin.Port) };
         var options = new HttpAsmUpstreamOptions
         {
             Members = &member,

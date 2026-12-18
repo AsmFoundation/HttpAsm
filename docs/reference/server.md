@@ -37,11 +37,10 @@ typedef void (*httpasm_handler)(void *context, httpasm_exchange *exchange);
 
 ```c
 /* (Phase G) Chooses the TLS configuration a new connection's handshake starts under, by its
- * client's address: address is IPv4 in network byte order and port in host byte order, as
- * httpasm_exchange_peer reports them later. Return a configuration httpasm_tls13_server_config_init
- * filled, or NULL for the options' tls. Called once per accepted IPv4 connection, on its worker
- * (an IPv6 client, whose address this IPv4 form cannot hold, is never asked: the options' tls
- * serves it), before any octet of it is read, so it must be quick (that worker's other connections wait)
+ * client's address: peer as httpasm_exchange_peer reports it later, valid during the call only.
+ * Return a configuration httpasm_tls13_server_config_init filled, or NULL for the options' tls.
+ * Called once per accepted connection, IPv4 or IPv6 (2026-12-18: IPv4 clients alone before, an
+ * IPv6 one served by the options' tls unasked), on its worker, before any octet of it is read, so it must be quick (that worker's other connections wait)
  * and thread-safe (every worker calls it). The chosen configuration serves the connection as
  * the options' tls would: its memory sizes the connection's (no fit with the options' tls is
  * needed), and its own SNI callback may still switch, under that callback's rules. What it is
@@ -51,8 +50,8 @@ typedef void (*httpasm_handler)(void *context, httpasm_exchange *exchange);
  * Footgun: every configuration returned must outlive the connections that started under it (the
  * engine reads it live); a program that swaps configurations keeps each replaced one until those
  * connections closed - simplest, until the server stopped. */
-typedef const httpasm_tls13_server_config *(*httpasm_tls_select_fn)(void *context, uint32_t address,
-                                                                    uint16_t port);
+typedef const httpasm_tls13_server_config *(*httpasm_tls_select_fn)(void *context,
+                                                                    const httpasm_address *peer);
 ```
 
 <a id="httpasm_server_options"></a>
@@ -623,16 +622,14 @@ const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange *exc
 ### `httpasm_exchange_peer`
 
 ```c
-/* (Phase G) The client the exchange's connection came from, as accept saw it: *address its IPv4
- * address (network byte order), *port its port (host byte order); either pointer may be NULL.
- * Every request of a connection (each HTTP/2 stream's too) gives the same. Valid for the
- * exchange's whole life, a deferred one's too. Returns 0, or -EINVAL for a NULL exchange;
- * -EAFNOSUPPORT for an IPv6 client (the server's IPv6 listener: this IPv4 form cannot hold its
- * address, so *address is 0 and *port its port - a caller deciding by address must not read the
- * 0 as 0.0.0.0); -EOPNOTSUPP for an exchange over QUIC (HTTP/3, hq-interop), nothing written -
- * not served yet.
+/* (Phase G) The client the exchange's connection came from, as accept saw it, into *peer: an IPv4
+ * client or (2026-12-18; -EAFNOSUPPORT before, the address left out) an IPv6 one, with its scope
+ * id when its address is link-local. Every request of a connection (each HTTP/2 stream's too)
+ * gives the same. Valid for the exchange's whole life, a deferred one's too. Returns 0; -EINVAL
+ * for a NULL exchange or peer, -EOPNOTSUPP for an exchange over QUIC (HTTP/3, hq-interop) - not
+ * served yet -, nothing written.
  * Footgun: behind a NAT or another proxy this is that hop's address, not the browser's (the VPN's
  * gateway, for every VPN client): a decision by address trusts the network that address stands
  * for. */
-int httpasm_exchange_peer(const httpasm_exchange *exchange, uint32_t *address, uint16_t *port);
+int httpasm_exchange_peer(const httpasm_exchange *exchange, httpasm_address *peer);
 ```
