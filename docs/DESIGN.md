@@ -10887,3 +10887,70 @@ a layer beside that, the HTTP/1.1 path unchanged:
   HPACK both ways, PING, GOAWAY and RST_STREAM received; (2) streamed answers with their windows; (3) cancels (RST_STREAM
   CANCEL), the stream limit's wait, SETTINGS changes; (4) TLS with ALPN `h2`; (5) the registry's client rows - each step
   tested on both backends against the library's own server and a raw origin that sends each frame the rules name.
+
+**C3a step 1, built** (2026-12-18). `HTTPASM_UPSTREAM_MEMBER_H2C` (2) marks a member spoken to in HTTP/2 by prior
+knowledge in the clear; create refuses it with TLS (3) until step 4. The code is `src/HttpAsm/uh2.asm`, beside
+`upstream.asm`, whose routines it shares through hidden aliases (`ha_up_open`, `ha_up_close`, `ha_up_dispatch`,
+`ha_up_deliver`, `ha_up_fail_request`, `ha_up_drive_client`, `ha_up_pool_kick`, `ha_up_member_rest`,
+`ha_up_heap_set`); the HTTP/1.1 path is unchanged but for the hooks: `member_pick` and `up_dispatch` (the slot,
+`upool.h2`), `ha_up_event` (the dial's end sends the preface, `US_H2` reads frames), `up_fail`, `up_close`,
+`ha_up_expire`, `ha_up_stop`, an orphaned pool's close, `ha_up_free`, `up_cancel`; in `connection.asm` the events an
+`US_H2` connection waits for (IN and RDHUP always, OUT while output waits) and its block's free with its memory.
+Choices made on the way, each a candidate for C3e's measurement where it costs anything:
+
+- **No wait for the server's SETTINGS.** The preface, our SETTINGS (push off, a 1 MiB stream window, a 64 KiB header
+  list), the connection window's raise to 16 MiB and the first requests leave together (RFC 9113 3.4 allows it): the
+  first flight assumes no stream limit, and a server that refuses streams past its limit (REFUSED_STREAM) gets them
+  again. Waiting would cost each new connection a round trip.
+- **Windows granted at half.** A stream's 1 MiB and the connection's 16 MiB are granted again once half of either
+  was taken; answers are taken whole into each stream's body (its content-length its first allocation, within
+  `max_response_bytes`), so step 2 replaces the stream's grant with the reader's pace.
+- **Raw HPACK strings, 4096-octet tables**, as the server's encoder; the open streams a list walked by id (its
+  length bounded by the server's stream limit); our frames at most 16 KiB.
+- **One response window per connection**, set again by progress on any stream: a stream stalled while others move
+  waits for step 3's per-stream timer.
+- **Failures:** a connection that breaks under open streams fails them - or sends an idempotent one with no head of
+  its answer again, once the connection had answered before (a kept-alive HTTP/1.1 connection's rule); the streams
+  past GOAWAY's last id and a REFUSED_STREAM go again; any other RST_STREAM fails its request (`-ECONNRESET`); a
+  malformed answer fails its own request (`-(HTTPASM_ERROR_RULE + the rule)`, or `-EPROTO`) with RST_STREAM
+  PROTOCOL_ERROR, the connection kept; a connection error of the server's sends GOAWAY with its code and fails what
+  the connection carried (`-EPROTO`).
+- **Pulled forward from step 3:** cancels (the request's stream reset with CANCEL, or a queued request taken off
+  the queue, the connection and its other streams going on), the stream limit's wait, and SETTINGS applied as they
+  change (INITIAL_WINDOW_SIZE moving every open stream's window, MAX_FRAME_SIZE, HEADER_TABLE_SIZE capping the
+  encoder).
+- **Only the writer's `Connection` is dropped** from a request's head: the writer refuses a caller's `Connection`,
+  `Keep-Alive`, `Proxy-Connection`, `TE`, `Transfer-Encoding` and `Upgrade` (`HTTPASM_ERROR_FRAMING_FIELD`), so no
+  other connection-specific field can reach an HTTP/2 head; Host becomes `:authority`.
+
+Proven by `UpstreamH2Tests` (108 cases, both backends), against a raw origin that serves frame by frame with the
+library's HPACK tables (granting DATA back, answering within the client's windows) and the library's own server:
+create's member kinds; the library's server answering over HTTP/2, and phase G's path (a server's handler forwarding
+through `httpasm_exchange_send` to an H2C upstream, three requests on one connection); forty requests on one
+connection answered last to first; the request's fields as HTTP/2 has them and the client's preface; content within
+the windows (copied and lent, granted only after it was read); an answer in pieces (CONTINUATION, padding, priority
+fields, an empty DATA, interim 103 and 100, trailers); PING; GOAWAY's untaken streams and queue elsewhere (a second,
+higher GOAWAY changing nothing); REFUSED_STREAM sent again, another reset failing alone; the stream limit, and a
+limit of 0 holding a request until it is raised; SETTINGS applied (table size 0, ENABLE_PUSH 0, frame size 20,000,
+list size, an unknown one); an open stream's window moved below 0 by INITIAL_WINDOW_SIZE; 9 MiB within our windows
+and an unsized answer; HEAD; a body past `max_response_bytes`; heads refused or carried without `:authority`;
+OPTIONS *; a full socket (EAGAIN, OUT alone, the 1 MiB mark); lifetimes (within, idle past, passed under a stream,
+passed inside the connection's own turn); the worker's stop (idle, busy, the grace's end); an orphaned pool, idle and
+dialling; dials refused (at once, at the dial's end) and unanswered (fail fast and not); cancels (open, queued, while
+dialling, after the answer, among phase G's exchanges); frames of a gone stream dropped (its head still decoded) and
+an extension's frame ignored; frames in pieces; an answer before the content ended (CANCEL, or PROTOCOL_ERROR for a
+short body); forty-one connection errors with GOAWAY's code checked; eighteen malformed answers and stream errors
+failing alone; a FIN and an RST under a request; a request that may not go again failing (its head came, or a POST).
+The tests found two faults on the way, both fixed: a cancel of a queued request while the connection still dialled
+started the next queued stream's HEADERS ahead of the preface (now nothing goes before the dial's end); and content
+the output's 1 MiB mark held back waited for a frame of the server's to wake the connection - a server granting no
+window update (none needed: it opened them wide) left the upload stalled (now the turn's end pumps again while the
+socket takes everything, `UH2F_MORE`). The coverage gate lists 46 markers (`tests/coverage/unreachable.tsv`):
+allocation failures and EINTR as rare until a faults step drives an H2C member (C3d's), a send failing before the
+reset's event is read as a race, a connection's 2^30th stream and a connection dialled during a stop as rare, and
+five checks no input reaches in this step, each with its proof - the two receive-window checks among them, which
+step 2's reader-paced grants make reachable.
+Left for C3a's next steps: streamed deliveries (step 2: a streamed post gets its answer whole until then),
+per-stream timers and more connections past the limit where .NET's `EnableMultipleHttp2Connections` would (step 3),
+TLS with ALPN `h2` (step 4), the registry's client rows (step 5); C3b's uploads (`-EOPNOTSUPP` until then) and
+Expect: 100-continue held for the server's word (the content goes at once until then).

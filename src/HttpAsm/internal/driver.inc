@@ -1394,6 +1394,11 @@ struc upool
     .waiting_tail:      resq 1
     .open:              resq 1  ; uint32_t[member_count]: connections open to each member
     .retry_at:          resq 1  ; monotonic ms the waiting requests are tried again (0: none waits)
+    .h2:                resq 1  ; (M5's client, C3a) conn *[member_count]: each H2C member's HTTP/2
+                                ; connection on this worker - the one that takes its requests as
+                                ; streams (uh2.asm) - or 0. A connection leaves its slot when it may
+                                ; take no new stream (GOAWAY, its lifetime, a stop, its close), so a
+                                ; request then dials a new one; it counts in .open while it is open
 endstruc
 ; One request on its way (httpasm_exchange_send): serialized once, so a retry on another
 ; connection sends the very same octets, and the caller's request may live on its stack.
@@ -1462,7 +1467,79 @@ struc usend
     .hold:              resq 1  ; the request's octets that may leave before the server's word - its head's - while
                                 ; the body is held; 0 when none, and for good once released (expect_release) or
                                 ; refused (expect_refuse)
+    ; (M5's client, C3a: the owner's picks of 2026-12-18, "C3, HTTP/2" and "Measure both") A request carried as an
+    ; HTTP/2 stream (an H2C member's, uh2.asm): on its connection's lists - waiting for a stream (uh2.queue) or open
+    ; (uh2.streams) - from ha_uh2_take to its answer, its failure or its retry; the answer's head, body and trailers
+    ; gathered here until the stream's END_STREAM delivers them whole. Every field from .h2_next to the end is 0 for a
+    ; request no HTTP/2 connection carries (up_prepare zeroes them; uh2_release puts them back before a retry), so a
+    ; retry starts a stream afresh.
+    .h2_next:           resq 1  ; the connection's queue or open list
+    .h2_conn:           resq 1  ; the connection it is on, or 0
+    .h2_head:           resq 1  ; the final head's kept section (its records, then their strings: uh2_keep), or 0
+    .h2_trailers:       resq 1  ; the trailers' kept section, or 0
+    .h2_body:           resq 1  ; the answer's body, grown as DATA comes (realloc), or 0
+    .h2_body_length:    resq 1
+    .h2_body_capacity:  resq 1
+    .h2_data:           resq 1  ; the request's content not sent yet: where it continues (after the head in .bytes,
+                                ; or in the lent .body)
+    .h2_data_left:      resq 1  ; its octets
+    .h2_send_window:    resq 1  ; signed: what the server's window lets this stream send (a SETTINGS change may take
+                                ; it below 0: RFC 9113 6.9.2)
+    .h2_id:             resd 1  ; its stream's id (0 until it starts)
+    .h2_recv_window:    resd 1  ; DATA octets the server may still send on it
+    .h2_unacked:        resd 1  ; DATA octets taken and not granted again (WINDOW_UPDATE)
+    .h2_flags:          resd 1  ; UH2S_*
+    .h2_trailer_count:  resd 1
+    .h2_pad:            resd 1  ; (the response below stays 8-aligned)
+    .h2_response:       resb httpasm_client_response_size  ; the answer done() gets, built here
 endstruc
+; usend.h2_flags (uh2.asm)
+UH2S_FINAL          equ 1       ; the final head came: DATA and trailers may follow
+UH2S_ENDED_LOCAL    equ 2       ; our END_STREAM went: the request's content is all sent
+; (C3a) The connection's block of an HTTP/2 upstream connection (upx.h2: one calloc, with HPACK's two tables, the
+; request head's records and the decoder's strings behind the structure; freed with the connection's memory by
+; ha_conn_free, so a routine that closed the connection may still read it until the batch ends).
+struc uh2
+    .conn:              resq 1  ; the connection
+    .streams:           resq 1  ; the streams open (HEADERS sent, no answer yet), oldest first (usend.h2_next)
+    .queue:             resq 1  ; requests waiting for a stream - the dial, the server's MAX_CONCURRENT_STREAMS -,
+    .queue_tail:        resq 1  ; oldest first
+    .send_window:       resq 1  ; signed: the connection's window for our DATA
+    .recv_window:       resq 1  ; DATA octets the server may still send on the connection
+    .recv_unacked:      resq 1  ; DATA octets taken and not granted again (WINDOW_UPDATE on stream 0)
+    .block:             resq 1  ; a field block gathered across HEADERS and CONTINUATION (malloc'd), or 0
+    .block_length:      resq 1
+    .block_capacity:    resq 1
+    .space:             resq 1  ; the decoder's strings (UH2_SPACE octets), and the request's lower-cased names
+    .rfields:           resq 1  ; the request head's records, parsed back (UH2_REQUEST_FIELDS)
+    .encoder:           resq 1  ; HPACK's tables (httpasm_hpack_init), each the connection's own
+    .decoder:           resq 1
+    .output:            resb httpasm_hpack_output_size  ; the decoder's output record
+    .flags:             resd 1  ; UH2F_*
+    .active:            resd 1  ; streams open
+    .next_id:           resd 1  ; the next stream's id (odd: a client's, RFC 9113 5.1.1)
+    .last_id:           resd 1  ; GOAWAY's last stream id (2^31 - 1 until one came)
+    .max_streams:       resd 1  ; the server's SETTINGS_MAX_CONCURRENT_STREAMS (no limit until it sets one)
+    .peer_window:       resd 1  ; its SETTINGS_INITIAL_WINDOW_SIZE: a new stream's send window
+    .peer_frame:        resd 1  ; its SETTINGS_MAX_FRAME_SIZE: our frames' largest payload
+    .peer_list:         resd 1  ; its SETTINGS_MAX_HEADER_LIST_SIZE (advisory: recorded)
+    .block_stream:      resd 1  ; the stream whose field block is being gathered (0: none)
+    .block_flags:       resd 1  ; that block's HEADERS flags (END_STREAM)
+endstruc
+; uh2.flags
+UH2F_SETTINGS_SEEN  equ 1       ; the server's preface (its first SETTINGS) came
+UH2F_GOAWAY         equ 2       ; GOAWAY came: no new stream; it closes once its streams end
+UH2F_CLOSING        equ 4       ; no new stream (a stop, its lifetime, the ids run out, its close)
+UH2F_BUSY           equ 8       ; inside its own turn: a request taken now waits on the queue for the turn's end
+UH2F_RESPONSE_TIMER equ 16      ; its timer is the response window (streams open or waiting)
+UH2F_IDLE_TIMER     equ 32      ; its timer is the keep-alive (nothing on it)
+UH2F_PROGRESS       equ 64      ; a head or DATA of one of its streams came since the response window was set
+UH2F_ANSWERED       equ 128     ; it answered a stream: proven, so a failure of it may send idempotent requests again
+UH2F_MORE           equ 256     ; content was held back by the output's mark (UH2_OUTPUT_HIGH), not a window: once the
+                                ; socket took the output, the turn's end pumps again (uh2_settle)
+; ha_uh2_fail's kinds beyond up_fail's own - upstream.asm's UF_NONE (0), UF_DIAL (1) and UF_UNSENT (2), which it takes too
+UH2_TIMEOUT         equ 3       ; the response window passed: its streams fail (-ETIMEDOUT), its queue goes elsewhere
+UH2_ABORT           equ 4       ; the worker ends: every request on it fails with the error, none is sent again
 ; usend.stream's bits (C2). UST_QUEUED alone is set by other threads (httpasm_upstream_resume, _read and _drain,
 ; with lock bts); the worker clears it and owns every other bit - always with lock or / lock and, as a bts may come
 ; between its read and its write.
@@ -1517,6 +1594,10 @@ struc upx
     ; (M5's client, C2) A streamed body's octets in the input start here: those before it were delivered (a pulled
     ; read takes less than the input holds; the rest is moved down only when the input needs room).
     .stream_from:       resq 1
+    ; (M5's client, C3a) An H2C member's connection: its HTTP/2 block (struc uh2), from the dial on (ha_uh2_take) to
+    ; the connection's memory's end (ha_conn_free); 0 for every HTTP/1.1 connection. Such a connection never has a
+    ; request in .send: its requests are its streams, on the block's lists.
+    .h2:                resq 1
 endstruc
 ; An answer whose input passes this moves once into a mapping of its own, which then grows with
 ; mremap: the kernel moves page tables, not octets, so a 64 MiB answer is never copied as it grows
@@ -1554,6 +1635,9 @@ US_EXPECT           equ 11      ; (C2: Expect: 100-continue) the head left, the 
                                 ; IN - a 100 (Continue) or the window's end (upstream.expect_ms) releases the
                                 ; body, a final answer first refuses it. Above the handshake's states: every
                                 ; range compare on the states (ha_up_event, ha_up_expire) tests it first
+US_H2               equ 12      ; (M5's client, C3a) an H2C member's connection once its dial ended: HTTP/2's
+                                ; frames both ways (uh2.asm) - IN and RDHUP always, OUT while output waits. Above
+                                ; the handshake's states, as US_EXPECT is: every range compare tests it first
 ; Defaults of httpasm_upstream_options (DESIGN.md, phase G: Caddy's settings for the homelab's
 ; applications, which fastrun's activators depend on)
 HA_UP_CONNECT_MS    equ 3000
@@ -1580,6 +1664,25 @@ extern ha_up_cancel_posts   ; (rdi = worker): (M5's client) closes its posts' st
 extern ha_completion_apply  ; (rdi = completion, esi = 1 drive now / 0 the caller drives): an answer applied on the worker
 extern ha_up_retain         ; (rdi = upstream): one more owner (a proxy table routes to it; G2)
 ; (and httpasm_upstream_destroy releases an owner: the creator's, or a proxy table's)
+; (M5's client, C3a) upstream.asm's routines that HTTP/2's connections (uh2.asm) share - each keeps its contract there
+extern ha_up_open           ; (rdi = pool, esi = member, rdx = usend) -> eax 0 with rcx = the conn, or -errno, edx fault
+extern ha_up_close          ; (rdi = conn): closes it after upstream.asm's books (the timer heap, the counts)
+extern ha_up_dispatch       ; (rdi = pool, rsi = usend): places a request (member, connection, or the wait)
+extern ha_up_deliver        ; (rdi = usend, rsi = answer or 0, edx = error) -> rax: a client conn to drive, or 0
+extern ha_up_fail_request   ; (rdi = usend, esi = error): done() hears the failure (a stream's, an upload's too)
+extern ha_up_drive_client   ; (rdi = conn or 0): drives a client connection whose answer done() applied
+extern ha_up_pool_kick      ; (rdi = pool): the requests waiting on the pool are placed again
+extern ha_up_member_rest    ; (rdi = pool, esi = member): the member rests fail_ms
+extern ha_up_heap_set       ; (rdi = conn, rsi = monotonic ms): its one timer
+; uh2.asm's entries (HTTP/2 to an H2C member)
+extern ha_uh2_take          ; (rdi = pool, esi = member, rdx = usend) -> eax 0, or -errno with edx as ha_up_open's
+extern ha_uh2_connected     ; (rdi = conn): its dial ended well: the preface, the queued streams
+extern ha_uh2_event         ; (rdi = conn, esi = events): US_H2's readiness
+extern ha_uh2_expire        ; (rdi = conn): its timer came (off the heap already)
+extern ha_uh2_fail          ; (rdi = conn, esi = error, edx = kind UF_*): up_fail's work for it
+extern ha_uh2_closing       ; (rdi = conn): up_close's part: out of its slot, the gathered block freed
+extern ha_uh2_stop          ; (rdi = conn): the worker stops (or its upstream lost its owners)
+extern ha_uh2_cancel        ; (rdi = conn, rsi = context) -> eax 1: it carried the posted request, now cancelled
 
 ; ---- the C library ----
 extern malloc

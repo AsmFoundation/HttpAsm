@@ -85,8 +85,8 @@ section .text
 ; -----------------------------------------------------------------------------
 ; httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *options, int *error)
 ;   An upstream with these settings (httpasm.h). Every member is checked: a port, its flags
-;   known (HTTPASM_UPSTREAM_MEMBER_PLAIN), its reserved fields zero; so are the policy and the
-;   options' reserved field. The members are copied; a zero setting takes its default
+;   known (HTTPASM_UPSTREAM_MEMBER_PLAIN, _TLS, and - C3a - _H2C), its reserved fields zero; so are
+;   the policy and the options' reserved field. The members are copied; a zero setting takes its default
 ;   (driver.inc's HA_UP_*). Each member's rest starts at 0 (not resting).
 ;   In: rdi = options, rsi = error (may be NULL).
 ;   Out: rax = the upstream, or 0 with *error = -EINVAL (a check failed) or -ENOMEM.
@@ -136,9 +136,11 @@ httpasm_upstream_create:
     jne     .fail
 .family_known:
     mov     eax, [rdx + httpasm_upstream_member.flags]
-    cmp     eax, HTTPASM_UPSTREAM_MEMBER_TLS
-    ja      .fail                           ; (unsigned: only PLAIN and TLS are known)
-    or      esi, eax
+    cmp     eax, HTTPASM_UPSTREAM_MEMBER_H2C
+    ja      .fail                           ; (unsigned: only PLAIN, TLS and - C3a - H2C are known: TLS with H2C,
+                                            ; HTTP/2 over TLS, waits for C3a's step 4)
+    and     eax, HTTPASM_UPSTREAM_MEMBER_TLS
+    or      esi, eax                        ; (only TLS members need the configuration below)
     cmp     dword [rdx + httpasm_upstream_member.reserved], 0
     jne     .fail
     add     rdx, httpasm_upstream_member_size
@@ -309,9 +311,10 @@ upstream_free:
     ret
 
 ; -----------------------------------------------------------------------------
-; pool_free: a worker's pool goes - its two arrays and itself - and with it the pool's reference
+; pool_free: a worker's pool goes - its three arrays and itself - and with it the pool's reference
 ;   to its upstream, which frees the upstream when it was the last (no owner left, no other
-;   worker's pool). Its lists must be empty and it must be off worker.pools already.
+;   worker's pool). Its lists must be empty and it must be off worker.pools already: (C3a) its
+;   HTTP/2 slots too, every connection in them closed (a closed one leaves its slot).
 ;   In: rdi = pool. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
@@ -324,6 +327,8 @@ pool_free:
     mov     rdi, [rbx + upool.open]
     call    free wrt ..plt
     mov     rdi, [rbx + upool.idle]
+    call    free wrt ..plt
+    mov     rdi, [rbx + upool.h2]           ; (C3a; 0 when pool_find failed before it: free takes NULL)
     call    free wrt ..plt
     mov     rdi, rbx
     call    free wrt ..plt
@@ -656,6 +661,11 @@ up_prepare:
     mov     [rbx + usend.piece_sent], rax
     mov     [rbx + usend.pieces_out], rax
     mov     [rbx + usend.upload_left], rax
+    ; (C3a) No HTTP/2 stream: every h2_* field 0 to the record's end (uh2.asm reads them as "none yet"; its
+    ; uh2_release puts them back so before a retry). eax is 0 here: rep stosb writes it.
+    lea     rdi, [rbx + usend.h2_next]
+    mov     ecx, usend_size - usend.h2_next
+    rep     stosb
     mov     rax, rbx
     jmp     .out
 
@@ -1591,7 +1601,9 @@ post_cancel:
 ;   the loop at once, forever). On a connection, the connection closes and the request fails with
 ;   -ECANCELED, never sent again and no member rested (up_fail, UF_NONE) - the upstream sees it cut
 ;   short, as an aborted .NET request shows it - and the pool is kicked, so a request waiting for
-;   room takes the closed one's place. Either way done() hears -ECANCELED, here and now (no send is
+;   room takes the closed one's place. (C3a) On an HTTP/2 connection - waiting for a stream, or one -
+;   only the request ends: its stream is reset (RST_STREAM CANCEL), the connection and its other
+;   streams go on (ha_uh2_cancel). Either way done() hears -ECANCELED, here and now (no send is
 ;   under way: worker.in_send is 0), after which a lent body is the caller's again. A request this
 ;   worker does not hold - answered already, another worker's, or a server exchange's (usend.exchange
 ;   set: only posts are cancelled) - is left as it is.
@@ -1659,6 +1671,8 @@ up_cancel:
     jae     .out
     mov     rax, [rbx + worker.uheap]
     mov     rdi, [rax + r13 * 8]
+    cmp     qword [rdi + UPX + upx.h2], 0
+    jne     .h2_connection                  ; (C3a) an HTTP/2 connection: its requests are its streams
     mov     rcx, [rdi + UPX + upx.send]
     test    rcx, rcx
     jz      .next_connection                ; idle
@@ -1669,6 +1683,15 @@ up_cancel:
 .next_connection:
     inc     r13
     jmp     .connection
+.h2_connection:
+    ; (C3a) Among its streams and its queue: found, the request ends there alone - RST_STREAM(CANCEL) for a stream
+    ; open, the others' untouched - and done() hears -ECANCELED (ha_uh2_cancel). The connection may close in it (a
+    ; send that failed), leaving the heap: nothing after reads the heap again.
+    mov     rsi, r12
+    call    ha_uh2_cancel                   ; eax = 1: it held the request
+    test    eax, eax
+    jnz     .out
+    jmp     .next_connection
 .end_connection:
     mov     r14, [rdi + UPX + upx.pool]
     mov     esi, -ECANCELED
@@ -1685,10 +1708,11 @@ up_cancel:
     ret
 
 ; -----------------------------------------------------------------------------
-; pool_find: the worker's pool for an upstream, made on its first use, with its two per-member
-; arrays zeroed: the open connections' counts and the idle lists' heads. A new pool takes a
-; reference to the upstream (phase G2: upstream.refs' low half), so the upstream outlives every
-; worker that may still touch it, whatever its owners do meanwhile.
+; pool_find: the worker's pool for an upstream, made on its first use, with its three per-member
+; arrays zeroed: the open connections' counts, the idle lists' heads and (C3a) the H2C members'
+; HTTP/2 connections. A new pool takes a reference to the upstream (phase G2: upstream.refs' low
+; half), so the upstream outlives every worker that may still touch it, whatever its owners do
+; meanwhile.
 ;   In: rdi = worker, rsi = upstream. Out: rax = the pool, or 0 (no memory).
 ;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1730,6 +1754,12 @@ pool_find:
     test    rax, rax
     jz      .free_pool
     mov     [r13 + upool.idle], rax
+    mov     edi, [r12 + upstream.member_count]
+    mov     esi, 8
+    call    calloc wrt ..plt                ; (C3a) the HTTP/2 slots: one for every member, used by the H2C ones
+    test    rax, rax
+    jz      .free_pool
+    mov     [r13 + upool.h2], rax
     lock inc qword [r12 + upstream.refs]    ; the pool's reference (freed by pool_free)
     mov     rax, [rbx + worker.pools]
     mov     [r13 + upool.next], rax
@@ -1737,7 +1767,9 @@ pool_find:
     mov     rax, r13
     jmp     .done
 .free_pool:
-    mov     rdi, [r13 + upool.open]         ; (either array may be 0: free takes NULL)
+    mov     rdi, [r13 + upool.open]         ; (any array may be 0 - the pool was zeroed: free takes NULL)
+    call    free wrt ..plt
+    mov     rdi, [r13 + upool.idle]         ; (C3a: the idle heads too, now that an allocation follows them)
     call    free wrt ..plt
     mov     rdi, r13
     call    free wrt ..plt
@@ -1752,12 +1784,16 @@ pool_find:
 ; -----------------------------------------------------------------------------
 ; up_dispatch: places a request. The policy picks the member first (member_pick: not resting,
 ; with an idle connection or room for one more); then that member's newest idle connection takes
-; it, after the blocking client's idle check, or a new connection is dialled. With no member able
-; to take it, it waits - for a connection to free, or the next tick - until its window closes
-; (try_ms while every member rests, response_ms while every live one is full), then fails.
+; it, after the blocking client's idle check, or a new connection is dialled. (C3a) An H2C member's
+; request goes to the member's HTTP/2 connection on this worker instead, as a stream (ha_uh2_take).
+; With no member able to take it, it waits - for a connection to free, or the next tick - until its
+; window closes (try_ms while every member rests, response_ms while every live one is full), then
+; fails. (C3a: ha_up_dispatch to uh2.asm, which sends again the requests a connection lost.)
 ;   In: rdi = pool, rsi = usend (not on any list). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
+global ha_up_dispatch:function hidden
 align 16
+ha_up_dispatch:
 up_dispatch:
     push    rbx
     push    r12
@@ -1788,6 +1824,13 @@ up_dispatch:
     test    eax, eax
     js      .none
     mov     r15d, eax
+    ; (C3a) An H2C member's requests are streams on its HTTP/2 connection - the one this worker keeps, or a new
+    ; one dialled for it (ha_uh2_take answers as up_open does) - never an idle HTTP/1.1 connection's.
+    mov     rcx, [rbx + upool.upstream]
+    mov     rcx, [rcx + upstream.members]
+    imul    edx, eax, httpasm_upstream_member_size
+    cmp     dword [rcx + rdx + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_H2C
+    je      .h2
     mov     rcx, [rbx + upool.idle]
     mov     r13, [rcx + rax * 8]            ; its newest idle connection
     test    r13, r13
@@ -1840,11 +1883,18 @@ up_dispatch:
     call    up_assign
     jmp     .out
 
+.h2:
+    mov     rdi, rbx
+    mov     esi, r15d
+    mov     rdx, r12
+    call    ha_uh2_take                     ; eax = 0, or -errno with edx = 1: the member's fault (a dial)
+    jmp     .opened
 .new:
     mov     rdi, rbx
     mov     esi, r15d
     mov     rdx, r12
     call    up_open                         ; eax = 0, or -errno with edx = 1: the member's fault
+.opened:
     test    eax, eax
     jz      .out
     test    edx, edx
@@ -1908,7 +1958,8 @@ up_dispatch:
 
 ; -----------------------------------------------------------------------------
 ; member_pick: the member a request goes to: one not resting (its down_until passed) that has an
-; idle connection on this worker or fewer than max_conns open there, in the policy's order -
+; idle connection on this worker, (C3a) an HTTP/2 connection there (its slot: a stream, or a wait
+; for one), or fewer than max_conns open there, in the policy's order -
 ; FIRST from member 0, ROUND_ROBIN from the upstream's shared counter (lock xadd: every worker
 ; advances it, so requests alternate across the workers too).
 ;   In: rdi = pool. Out: eax = the member, or -1 with edx = 1 (every member resting) or 2 (every
@@ -1946,6 +1997,9 @@ member_pick:
     mov     rdx, [rdi + upool.idle]
     cmp     qword [rdx + rax * 8], 0
     jne     .found                          ; an idle connection waits for it
+    mov     rdx, [rdi + upool.h2]
+    cmp     qword [rdx + rax * 8], 0
+    jne     .found                          ; (C3a) its HTTP/2 connection takes it: a stream, or its queue
     mov     rdx, [rdi + upool.open]
     mov     edx, [rdx + rax * 4]
     cmp     edx, [r8 + upstream.max_conns]
@@ -1961,9 +2015,12 @@ member_pick:
 
 ; -----------------------------------------------------------------------------
 ; member_rest: a dial to the member failed; it rests fail_ms from now, on every worker.
+;   (C3a: ha_up_member_rest to uh2.asm, whose dials fail through ha_uh2_fail.)
 ;   In: rdi = pool, esi = member. Clobbers rax, rcx, rdx.
 ; -----------------------------------------------------------------------------
+global ha_up_member_rest:function hidden
 align 16
+ha_up_member_rest:
 member_rest:
     mov     rdx, [rdi + upool.upstream]
     mov     ecx, [rdx + upstream.fail_ms]
@@ -1980,10 +2037,11 @@ member_rest:
 ; wait (epoll now; io_uring at the next submission), and the dial's timer. Room on the timer heap
 ; is reserved first, so no later timer of this connection can fail for memory.
 ;   In: rdi = pool, esi = member, rdx = usend.
-;   Out: eax = 0 (dialling; the request is the connection's), or -errno with edx = 1 when the
+;   Out: eax = 0 (dialling; the request is the connection's) with rcx = the connection (C3a: an H2C
+;   member's dial gets its HTTP/2 block there, ha_uh2_take), or -errno with edx = 1 when the
 ;   member is at fault (the connect was refused at once: it rests now) or 0 when this side is
 ;   (no memory, no descriptor). On failure nothing is left: the request is the caller's again.
-;   Clobbers the caller-saved registers.
+;   Clobbers the caller-saved registers. (C3a: ha_up_open to uh2.asm.)
 ; -----------------------------------------------------------------------------
 UO_ADDRESS  equ 0       ; sockaddr_in (16) or sockaddr_in6 (28), room 32: the member's, built
                         ; before the socket
@@ -1991,7 +2049,9 @@ UO_EVENT    equ 32      ; epoll_event (12, packed) / an option value
 UO_LENGTH   equ 44      ; the sockaddr's length: 16 or 28
 UO_FRAME    equ 48      ; five pushes + 48 + the return address: 96, the calls aligned
     times -((40 + 8 + UO_FRAME) % 16 != 0) db 0
+global ha_up_open:function hidden
 align 16
+ha_up_open:
 up_open:
     push    rbx
     push    r12
@@ -2144,6 +2204,7 @@ up_open:
     call    heap_set
     xor     eax, eax
     xor     edx, edx
+    mov     rcx, r13                        ; (C3a) the connection, for ha_uh2_take's block
     jmp     .out
 
 .no_memory:
@@ -2962,7 +3023,8 @@ utls_free:
 ; ha_up_event: an upstream connection's readiness (epoll's events, or an io_uring poll's result),
 ; acted on by its state: the dial's end (SO_ERROR says how; ERR and HUP included), more of the
 ; request, more of the response, or an idle connection that woke (the upstream closed it, or sent
-; octets no request asked for: it is done).
+; octets no request asked for: it is done). (C3a) An H2C member's connection: its dial's end sends
+; the preface (ha_uh2_connected), and from then on HTTP/2's frames are uh2.asm's (ha_uh2_event).
 ;   In: rdi = conn (C_UPSTREAM, open), esi = the events. Clobbers the caller-saved registers.
 ;   Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -2975,6 +3037,8 @@ ha_up_event:
     sub     rsp, 16                         ; SO_ERROR's value and length
     mov     rbx, rdi
     mov     eax, [rbx + conn.state]
+    cmp     eax, US_H2
+    je      .h2                             ; (C3a) HTTP/2's frames (before the handshake's range: US_H2 is above it)
     cmp     eax, US_CONNECTING
     je      .connecting
     cmp     eax, US_SENDING
@@ -3004,6 +3068,10 @@ ha_up_event:
     mov     rdi, rbx
     call    utls_handshake
     jmp     .out
+.h2:
+    mov     rdi, rbx                        ; (esi: the events, untouched since the entry)
+    call    ha_uh2_event
+    jmp     .out
 .connecting:
     mov     dword [rsp], 0
     mov     dword [rsp + 8], 4
@@ -3028,6 +3096,8 @@ ha_up_event:
     imul    eax, eax, httpasm_upstream_member_size
     cmp     dword [rcx + rax + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_TLS
     je      .tls
+    cmp     dword [rcx + rax + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_H2C
+    je      .h2_connected                   ; (C3a) the preface and the streams waiting for the dial
     mov     dword [rbx + conn.state], US_SENDING
     mov     qword [rbx + UPX + upx.written], 0
 .sending:
@@ -3037,6 +3107,10 @@ ha_up_event:
 .tls:
     mov     rdi, rbx
     call    utls_start
+    jmp     .out
+.h2_connected:
+    mov     rdi, rbx
+    call    ha_uh2_connected
     jmp     .out
 .dial_failed:
     mov     rdi, rbx
@@ -4983,8 +5057,12 @@ up_complete:
 ;   In: rdi = usend, rsi = the answer (or 0), edx = 0 or the error.
 ;   Out: rax = the client's connection to drive (its answer was applied), or 0. The usend and its
 ;   octets are freed (unless queued). Clobbers the caller-saved registers.
+;   (C3a: ha_up_deliver to uh2.asm, whose answers come whole at a stream's end - never inside a
+;   send, so never queued: the answer's blocks it frees after this returns are done() with.)
 ; -----------------------------------------------------------------------------
+global ha_up_deliver:function hidden
 align 16
+ha_up_deliver:
 up_deliver:
     push    rbx
     push    r12
@@ -5067,7 +5145,10 @@ up_deliver:
 ; up_fail_request: a request fails with an error: done() gets it (or the turn's end does, inside
 ; send), and the client's connection is driven when done() answered.
 ;   In: rdi = usend, esi = the error. Clobbers the caller-saved registers.
+;   (C3a: ha_up_fail_request to uh2.asm, its streams' failures.)
+global ha_up_fail_request:function hidden
 align 16
+ha_up_fail_request:
 up_fail_request:
     test    dword [rdi + usend.stream], UST_HEAD
     jnz     stream_finish                   ; (C2) a streamed body's failure: on_body's final status (a tail call)
@@ -5083,8 +5164,10 @@ up_fail_request:
 
 ; drive_client: drives a client's connection whose answer was applied in done(), unless it closed
 ; meanwhile (its memory stays until the batch ends). In: rdi = conn or 0. Clobbers the
-; caller-saved registers.
+; caller-saved registers. (C3a: ha_up_drive_client to uh2.asm, after a stream's answer.)
+global ha_up_drive_client:function hidden
 align 16
+ha_up_drive_client:
 drive_client:
     test    rdi, rdi
     jz      .out
@@ -5097,12 +5180,15 @@ drive_client:
 ; -----------------------------------------------------------------------------
 ; up_fail: a connection failed (kind UF_*): the connection closes; its request, if any, goes
 ; again (UF_DIAL rests the member first; up_dispatch judges whether the window still lasts) or
-; fails with the error (UF_NONE).
+; fails with the error (UF_NONE). (C3a) An HTTP/2 connection's failure - a dial, a timeout - is
+; ha_uh2_fail's: its requests are its streams and its queue, each judged there.
 ;   In: rdi = conn, esi = the error (-errno or -HTTPASM_ERROR_*), edx = the kind.
 ;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 up_fail:
+    cmp     qword [rdi + UPX + upx.h2], 0
+    jne     ha_uh2_fail                     ; (C3a: a tail call, the same contract)
     push    rbx
     push    r12
     push    r13
@@ -5155,9 +5241,13 @@ up_fail:
 ; up_close: closes an upstream connection after this file's books: off the timer heap and the
 ; idle list, one fewer open to its member; then the generic close (the registration by hand, the
 ; descriptor, the closed list: freed after the batch). Its request, if any, is the caller's.
-;   In: rdi = conn. Clobbers the caller-saved registers.
+; (C3a) An HTTP/2 connection leaves its member's slot too, and its gathered field block goes
+; (ha_uh2_closing); its block lives on with its memory (ha_conn_free), its streams the caller's.
+;   In: rdi = conn. Clobbers the caller-saved registers. (C3a: ha_up_close to uh2.asm.)
 ; -----------------------------------------------------------------------------
+global ha_up_close:function hidden
 align 16
+ha_up_close:
 up_close:
     push    rbx
     mov     rbx, rdi
@@ -5170,6 +5260,11 @@ up_close:
     mov     rdi, rbx
     call    idle_unlink
 .not_idle:
+    cmp     qword [rbx + UPX + upx.h2], 0
+    je      .books
+    mov     rdi, rbx
+    call    ha_uh2_closing
+.books:
     mov     rcx, [rbx + UPX + upx.pool]
     mov     rcx, [rcx + upool.open]
     mov     eax, [rbx + UPX + upx.member]
@@ -5243,9 +5338,12 @@ idle_unlink:
 ; -----------------------------------------------------------------------------
 ; pool_kick: every request waiting on the pool is placed again, in order (a connection freed,
 ; the pool's tick came). One that still finds no place waits again, with a new tick.
-;   In: rdi = pool. Clobbers the caller-saved registers.
+;   In: rdi = pool. Clobbers the caller-saved registers. (C3a: ha_up_pool_kick to uh2.asm, whose
+;   connections free room as they close.)
 ; -----------------------------------------------------------------------------
+global ha_up_pool_kick:function hidden
 align 16
+ha_up_pool_kick:
 pool_kick:
     push    rbx
     push    r12
@@ -5339,7 +5437,10 @@ heap_reserve:
 
 ; heap_set: the connection's timer becomes the deadline (off the heap first if it was on, then
 ; back in its place). In: rdi = conn, rsi = monotonic ms. Clobbers the caller-saved registers.
+; (C3a: ha_up_heap_set to uh2.asm: an HTTP/2 connection's one timer, response window or keep-alive.)
+global ha_up_heap_set:function hidden
 align 16
+ha_up_heap_set:
 heap_set:
     push    rbx
     push    r12
@@ -5490,7 +5591,8 @@ ha_up_deadline:
 ; member's fault, an idle connection's keep-alive ends it, anything else times out); each pool
 ; whose tick came places its waiting requests again. Then (phase G2) each pool whose upstream
 ; no owner holds any more closes its idle connections - nothing can send to it again - and goes
-; once empty (pool_free: its reference with it).
+; once empty (pool_free: its reference with it). (C3a) An HTTP/2 connection's timer is its own
+; (ha_uh2_expire), and an orphaned pool's HTTP/2 connections close as they empty (ha_uh2_stop).
 ;   In: rdi = worker. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_up_expire:function hidden (ha_up_expire.end - ha_up_expire)
@@ -5527,6 +5629,8 @@ ha_up_expire:
     je      .idle_over
     cmp     eax, US_EXPECT
     je      .expect_over                    ; (C2: Expect: tested before the dial's range, which it is above)
+    cmp     eax, US_H2
+    je      .h2_over                        ; (C3a: likewise above the dial's range)
     mov     edx, UF_NONE
     cmp     eax, US_CONNECTING
     je      .dial_over
@@ -5549,6 +5653,12 @@ ha_up_expire:
     ; handler sends it after Expect100ContinueTimeout (RFC 9110 10.1.1: a client should not wait indefinitely).
     mov     rdi, r12
     call    expect_release
+    jmp     .timers
+.h2_over:
+    ; (C3a) An HTTP/2 connection's timer: its keep-alive ended (it closes), or its response window did (its streams
+    ; time out, its queue goes elsewhere) - ha_uh2_expire tells which. (A dial's timer is the dial's, above.)
+    mov     rdi, r12
+    call    ha_uh2_expire
     jmp     .timers
 .ticks:
     mov     r12, [rbx + worker.pools]
@@ -5580,9 +5690,17 @@ ha_up_expire:
     mov     rax, [r12 + upool.idle]
     mov     rdi, [rax + r14 * 8]
     test    rdi, rdi
-    jz      .orphan_next
+    jz      .orphan_h2
     call    up_close                        ; (unlinks it: the head moves on)
     jmp     .orphan_idle
+.orphan_h2:
+    ; (C3a) The member's HTTP/2 connection: closed now when it carries nothing, else out of its slot to close once
+    ; its streams end (ha_uh2_stop) - so the pool can empty, as with idle connections.
+    mov     rax, [r12 + upool.h2]
+    mov     rdi, [rax + r14 * 8]
+    test    rdi, rdi
+    jz      .orphan_next
+    call    ha_uh2_stop
 .orphan_next:
     inc     r14d
     jmp     .orphan_member
@@ -5653,10 +5771,18 @@ ha_up_stop:
     mov     rax, [r12 + upool.idle]
     mov     r13, [rax + r14 * 8]
     test    r13, r13
-    jz      .next_member
+    jz      .h2
     mov     rdi, r13
     call    up_close                        ; (unlinks it: the head moves on)
     jmp     .idle
+.h2:
+    ; (C3a) The member's HTTP/2 connection: closed now when it carries nothing, else it takes no new stream and
+    ; closes once its streams end (ha_uh2_stop: they finish within the stop's grace, as an HTTP/1.1 request does).
+    mov     rax, [r12 + upool.h2]
+    mov     rdi, [rax + r14 * 8]
+    test    rdi, rdi
+    jz      .next_member
+    call    ha_uh2_stop
 .next_member:
     inc     r14d
     jmp     .member
@@ -5707,6 +5833,8 @@ ha_up_free:
     je      .pools
     mov     rax, [rbx + worker.uheap]
     mov     r12, [rax]
+    cmp     qword [r12 + UPX + upx.h2], 0
+    jne     .h2_conn
     mov     r13, [r12 + UPX + upx.send]
     mov     qword [r12 + UPX + upx.send], 0
     mov     rdi, r12
@@ -5716,6 +5844,14 @@ ha_up_free:
     mov     rdi, r13
     mov     esi, -ECANCELED
     call    up_fail_request                 ; (C2) a stream's too: paused or between reads, it ends now
+    jmp     .conns
+.h2_conn:
+    ; (C3a) An HTTP/2 connection closes with every request on it - its streams and its queue - ending -ECANCELED,
+    ; none sent again (UH2_ABORT: the worker is ending, and a retry would dial).
+    mov     rdi, r12
+    mov     esi, -ECANCELED
+    mov     edx, UH2_ABORT
+    call    ha_uh2_fail
     jmp     .conns
 .pools:
     mov     r12, [rbx + worker.pools]

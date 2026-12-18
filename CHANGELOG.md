@@ -10,6 +10,16 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Added: HTTP/2 to upstream members (2026-12-18)
+
+A member marked `HTTPASM_UPSTREAM_MEMBER_H2C` (2) is spoken to in HTTP/2 in the clear by prior knowledge (httpasm.h,
+"Upstreams"; M5's client, C3a step 1): each worker keeps one connection to it and sends every request for it as a
+stream there - as many at once as the server's `MAX_CONCURRENT_STREAMS` allows, the rest waiting for a stream - its
+head through HPACK, its content within the server's flow-control windows, its answer coming whole to `done()` at the
+stream's end (a streamed post's too, `head()` called with no stream). Cancels reset the request's stream alone. Not
+yet: uploads and `CONNECT` (`-EOPNOTSUPP`), Expect: 100-continue waiting for the server, HTTP/2 over TLS (create
+refuses TLS with H2C). Not released yet.
+
 ### Added: streamed answers for posted requests (2026-12-18)
 
 Six calls beside `httpasm_upstream_post` (httpasm.h, "Upstreams"; M5's client, phase C2):

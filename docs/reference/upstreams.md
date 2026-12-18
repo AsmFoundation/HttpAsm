@@ -38,12 +38,31 @@ typedef enum httpasm_upstream_policy {
 /* What a member speaks. */
 typedef enum httpasm_upstream_member_flags {
     HTTPASM_UPSTREAM_MEMBER_PLAIN = 0,  /* HTTP/1.1 in the clear */
-    HTTPASM_UPSTREAM_MEMBER_TLS = 1     /* (M5's client, C1) HTTP/1.1 over TLS 1.3 or 1.2, under the
+    HTTPASM_UPSTREAM_MEMBER_TLS = 1,    /* (M5's client, C1) HTTP/1.1 over TLS 1.3 or 1.2, under the
                                            upstream options' tls and tls_options: the handshake runs
                                            in the worker's loop after the dial, inside the connect
                                            timeout (a handshake that takes longer, or a connection
                                            the server drops during it, rests the member as a failed
                                            dial does; a TLS alert fails the request with its code) */
+    HTTPASM_UPSTREAM_MEMBER_H2C = 2     /* (M5's client, C3a) HTTP/2 in the clear by prior knowledge
+                                           (RFC 9113 3.3): each worker keeps one connection to the
+                                           member and sends every request for it as a stream there,
+                                           as many at once as the server's MAX_CONCURRENT_STREAMS
+                                           allows (the rest wait for a stream). Each answer comes
+                                           whole to done() at its stream's end, as an HTTP/1.1
+                                           answer does - a streamed post's too, its head() called
+                                           with no stream - within max_response_bytes; a request's
+                                           content goes within the server's flow-control windows.
+                                           Not yet (C3a's later steps and C3b): uploads
+                                           (httpasm_upstream_post_upload: -EOPNOTSUPP), CONNECT
+                                           (-EOPNOTSUPP), Expect: 100-continue waiting for the server
+                                           (the content goes at once), and HTTP/2 over TLS (create
+                                           refuses TLS with H2C). GOAWAY sends the streams the server
+                                           did not take again on a new connection, as does
+                                           REFUSED_STREAM; any other RST_STREAM fails its request with
+                                           -ECONNRESET; a malformed answer fails with
+                                           -(HTTPASM_ERROR_RULE + the rule), and a connection error of
+                                           the server's with -EPROTO (GOAWAY sent first) */
 } httpasm_upstream_member_flags;
 ```
 

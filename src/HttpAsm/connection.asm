@@ -54,7 +54,7 @@ section .text
 ;   epoll and on io_uring). Nothing is lost: the output is written either way, errors and
 ;   hang-ups still come, and once it drained the connection asks for IN and RDHUP again and
 ;   reads the end in order.
-;   In: rdi = conn. Out: esi = the events. Clobbers ecx and the flags; keeps the rest.
+;   In: rdi = conn. Out: esi = the events. Clobbers rcx and the flags; keeps the rest.
 ; -----------------------------------------------------------------------------
 global ha_interest_mask:function hidden (ha_interest_mask.end - ha_interest_mask)
 align 16
@@ -99,6 +99,14 @@ ha_interest_mask:
     cmp     dword [rdi + conn.state], US_HS_SEND
     je      .out
     mov     esi, EPOLLIN | EPOLLRDHUP
+    ; (M5's client, C3a) An HTTP/2 connection (US_H2) reads always - any stream's frames, the server's control
+    ; frames - and waits for room too while its output waits (wbuf[wsent..wlen): uh2.asm's frames).
+    cmp     dword [rdi + conn.state], US_H2
+    jne     .out
+    mov     rcx, [rdi + conn.wlen]
+    cmp     rcx, [rdi + conn.wsent]
+    jbe     .out
+    or      esi, EPOLLOUT
 .out:
     ret
 .end:
@@ -443,7 +451,9 @@ ha_conn_reap:
 .end:
 
 ; ha_conn_free: frees a closed connection's memory - with its TLS layer, whose secrets are wiped
-; first (ha_tls_free). In: rdi = conn. Keeps rbx, rbp, r12-r15.
+; first (ha_tls_free) - and (M5's client, C3a) an HTTP/2 upstream connection's block (upx.h2: kept
+; until here so a routine that closed the connection may still read it until the batch ends).
+; In: rdi = conn. Keeps rbx, rbp, r12-r15.
 global ha_conn_free:function hidden (ha_conn_free.end - ha_conn_free)
 align 16
 ha_conn_free:
@@ -454,6 +464,8 @@ ha_conn_free:
     ; input_grow), which munmap frees; every other input is a heap block.
     test    dword [rbx + conn.flags], C_UPSTREAM
     jz      .heap_input
+    mov     rdi, [rbx + UPX + upx.h2]       ; (C3a: 0 for HTTP/1.1's: free takes NULL)
+    call    free wrt ..plt
     cmp     dword [rbx + UPX + upx.mapped], 0
     je      .heap_input
     mov     rdi, [rbx + conn.rbuf]

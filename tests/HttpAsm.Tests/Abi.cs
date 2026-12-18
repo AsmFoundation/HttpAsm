@@ -4242,8 +4242,9 @@ internal struct UpstreamMember
     /// <summary>IPv4 or IPv6, and its port (not 0).</summary>
     public HttpAsmAddress Address;
 
-    /// <summary>httpasm_upstream_member_flags: <see cref="UpstreamAbi.MemberPlain"/> (0), or (M5's client, C1)
-    /// <see cref="UpstreamAbi.MemberTls"/> (1): HTTP/1.1 over TLS under the options' configuration.</summary>
+    /// <summary>httpasm_upstream_member_flags: <see cref="UpstreamAbi.MemberPlain"/> (0), (M5's client, C1)
+    /// <see cref="UpstreamAbi.MemberTls"/> (1): HTTP/1.1 over TLS under the options' configuration, or (C3a)
+    /// <see cref="UpstreamAbi.MemberH2c"/> (2): HTTP/2 in the clear by prior knowledge.</summary>
     public uint Flags;
 
     /// <summary>Zero.</summary>
@@ -4324,6 +4325,11 @@ internal static class UpstreamAbi
     /// <summary>(M5's client, C1) HTTPASM_UPSTREAM_MEMBER_TLS: HTTP/1.1 over TLS, the handshake in the worker's
     /// loop after the dial, inside the connect timeout.</summary>
     public const uint MemberTls = 1;
+
+    /// <summary>(M5's client, C3a) HTTPASM_UPSTREAM_MEMBER_H2C: HTTP/2 in the clear by prior knowledge - one
+    /// connection per worker to the member, every request a stream on it, each answer whole at its stream's end.
+    /// Not with <see cref="MemberTls"/> yet (create refuses 3).</summary>
+    public const uint MemberH2c = 2;
 
     /// <summary>(M5's client, C1) HTTPASM_UPSTREAM_FAIL_FAST (httpasm_upstream_options.flags): a failed dial fails
     /// its request at once with its own error, and no member rests.</summary>

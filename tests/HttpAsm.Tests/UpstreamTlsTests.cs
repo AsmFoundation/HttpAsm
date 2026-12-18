@@ -20,8 +20,9 @@ public sealed unsafe class UpstreamTlsTests
     /// <summary>
     /// create refuses TLS settings that do not agree, before anything runs: a TLS member without a configuration, a
     /// configuration (or options) no member uses, a configuration init never filled, options carrying a session or
-    /// asking for early data (each connection shakes hands in full), a member kind it does not know; and takes a TLS
-    /// member with its configuration, with or without options.
+    /// asking for early data (each connection shakes hands in full), a member kind it does not know - (C3a) TLS with H2C
+    /// among them until HTTP/2 over TLS comes, and an H2C member, in the clear, makes a configuration unused -; and takes
+    /// a TLS member with its configuration, with or without options.
     /// </summary>
     [Fact]
     public void RefusesTlsSettingsThatDoNotAgree()
@@ -41,7 +42,9 @@ public sealed unsafe class UpstreamTlsTests
             Assert.Equal(Einval, Create(UpstreamAbi.MemberTls, &unfilled, null));
             Assert.Equal(Einval, Create(UpstreamAbi.MemberTls, config.Pointer, &resumed));
             Assert.Equal(Einval, Create(UpstreamAbi.MemberTls, config.Pointer, &early));
-            Assert.Equal(Einval, Create(2, null, null));
+            Assert.Equal(Einval, Create(4, null, null));                                   // (C3a: 2 is H2C, plain)
+            Assert.Equal(Einval, Create(UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer, null)); // step 4's
+            Assert.Equal(Einval, Create(UpstreamAbi.MemberH2c, config.Pointer, null));    // a configuration no member uses
             Assert.Equal(0, Create(UpstreamAbi.MemberTls, config.Pointer, null));
             Assert.Equal(0, Create(UpstreamAbi.MemberTls, config.Pointer, &plain));
         }
