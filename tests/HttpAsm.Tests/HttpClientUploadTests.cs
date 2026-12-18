@@ -275,6 +275,48 @@ public sealed class HttpClientUploadTests
         Assert.Empty(origin.Failures);
     }
 
+    /// <summary>
+    /// (C2, the lazy post) A content that ends inside its first piece goes as one request with its body lent whole,
+    /// framed by the length it wrote - Content-Length even for a content that declared none: a body that never streamed
+    /// needs no chunked framing - one hand-off to the worker, as a kept content's.
+    /// </summary>
+    [Fact]
+    public async Task SendsASmallBodyWholeEvenWithoutALength()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(r =>
+            UpstreamReply.Ok($"{r.Header("Content-Length")}|{r.Header("Transfer-Encoding")}|{Digest(r.Body)}"));
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }));
+        byte[] body = Pattern(1000);
+        using var response = await client.PostAsync($"http://127.0.0.1:{upstream.Port}/sink",
+            new StreamContent(new TrickleStream(body, 97)), TestContext.Current.CancellationToken);
+        Assert.Equal($"1000||{Digest(body)}", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+    }
+
+    /// <summary>
+    /// (C2, the lazy post) Before its first piece fills nothing is posted: a content that fails there fails its request
+    /// with its own exception inside, and a request canceled there ends at once - the upstream sees neither, not even a
+    /// connection.
+    /// </summary>
+    [Fact]
+    public async Task EndsARequestBeforeItsPost()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(r => UpstreamReply.Ok(Digest(r.Body)));
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }));
+        var uri = new Uri($"http://127.0.0.1:{upstream.Port}/sink");
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            client.PostAsync(uri, new FailingContent(Pattern(1000)), TestContext.Current.CancellationToken));
+        Assert.IsType<InvalidDataException>(failure.InnerException);
+        var waiting = new GatedContent(Pattern(1000), 500, flush: false);
+        using var cancel = new CancellationTokenSource(300);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.PostAsync(uri, waiting, cancel.Token));
+        waiting.Go();                                                       // (its writes are refused now)
+        Pause.AtLeast(100);
+        Assert.Empty(upstream.Requests);
+        Assert.Equal(0, upstream.Connections);
+    }
+
     /// <summary>A ByteArrayContent subclass: not one of the four exact types, so its body is copied.</summary>
     /// <param name="data">Its octets.</param>
     private sealed class DerivedContent(byte[] data) : ByteArrayContent(data);
@@ -306,13 +348,18 @@ public sealed class HttpClientUploadTests
         /// <summary>The test's word: the rest may go.</summary>
         private readonly TaskCompletionSource go = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        /// <summary>Whether it flushes after its first part (sending it), or only waits.</summary>
+        private readonly bool flush;
+
         /// <summary>A content of <paramref name="body"/> that pauses after <paramref name="first"/> octets.</summary>
         /// <param name="body">The body.</param>
         /// <param name="first">The first part's octets.</param>
-        public GatedContent(byte[] body, int first)
+        /// <param name="flush">Flush after the first part (it leaves then), or only wait.</param>
+        public GatedContent(byte[] body, int first, bool flush = true)
         {
             this.body = body;
             this.first = first;
+            this.flush = flush;
         }
 
         /// <summary>Lets the rest go.</summary>
@@ -325,7 +372,8 @@ public sealed class HttpClientUploadTests
         protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
         {
             await stream.WriteAsync(body.AsMemory(0, first));
-            await stream.FlushAsync();
+            if (flush)
+                await stream.FlushAsync();
             await go.Task;
             await stream.WriteAsync(body.AsMemory(first));
         }

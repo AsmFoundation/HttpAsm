@@ -16,6 +16,16 @@ namespace HttpAsm.Net.Http.Internal;
 /// </summary>
 /// <remarks>
 /// <para>
+/// The post is lazy (worker1, 2026-12-18: a 1 KiB body streamed cost about a quarter more than the same body lent
+/// whole - the post and the piece two hand-offs to the worker, where the whole body's is one): the request is posted
+/// as an upload (httpasm_upstream_post_upload) only when the body must stream - its first piece full, or a flush
+/// with octets - and a content that ends inside its first piece goes as one post with that piece lent whole
+/// (httpasm_upstream_post_streamed, LENT: framed by the length written, held until head()), C1's path for small
+/// bodies. Until the post there is no request in a worker: a cancel or a failure then ends the request here.
+/// </para>
+/// </remarks>
+/// <remarks>
+/// <para>
 /// Threads: the content writes from its own (one writer at a time, as for any stream); the worker gives pieces back on
 /// its thread (<see cref="Returned"/>) and ends the upload with the request's head() (<see cref="End"/>). The gate
 /// serializes the sends with that end - no piece is sent after the upload's final status, the library's rule - and a
@@ -27,11 +37,11 @@ namespace HttpAsm.Net.Http.Internal;
 /// own answer too.
 /// </para>
 /// </remarks>
-/// <param name="engine">The engine: its pieces' pool and its server.</param>
-/// <param name="stream">The upload's handle (httpasm_upstream_post_upload's *stream).</param>
-/// <param name="owner">The request: its handle's reference, its cancel.</param>
-/// <param name="declared">The content's declared length, or null (chunked).</param>
-internal sealed class UploadBody(WorkersEngine engine, nint stream, WorkersEngine.Pending owner, long? declared) : Stream
+/// <param name="engine">The engine: its pieces' pool, its server, its posts.</param>
+/// <param name="owner">The request: its handle (the callbacks' context), its task, its cancel.</param>
+/// <param name="origin">Where the request goes.</param>
+/// <param name="declared">The content's declared length, or null (chunked, when it streams).</param>
+internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending owner, Origin origin, long? declared) : Stream
 {
     /// <summary>A piece's size: the octets one hand-off to the worker carries.</summary>
     internal const int PieceSize = 64 * 1024;
@@ -73,6 +83,16 @@ internal sealed class UploadBody(WorkersEngine engine, nint stream, WorkersEngin
     /// <summary>The handle's reference went (under the gate): once.</summary>
     private bool _settled;
 
+    /// <summary>The request was posted - as an upload or whole - or ended before (under the gate): never twice.</summary>
+    private bool _posted;
+
+    /// <summary>The upload's handle (httpasm_upstream_post_upload's *stream) once it streams; 0 before, and for a body
+    /// posted whole.</summary>
+    private nint _stream;
+
+    /// <summary>The piece a body posted whole is lent in, until head() (<see cref="End"/>); null otherwise.</summary>
+    private UploadPiece? _whole;
+
     /// <summary>What the content did wrong, if it failed - its own exception, or its declared length broken: the
     /// request's failure (<see cref="WorkersEngine"/>'s SendUploadAsync reports it).</summary>
     internal Exception? ContentFailure { get; private set; }
@@ -95,17 +115,23 @@ internal sealed class UploadBody(WorkersEngine engine, nint stream, WorkersEngin
             await content.CopyToAsync(this, token).ConfigureAwait(false);
             if (declared is { } length && length != _written)
                 throw new HttpRequestException($"The request's content wrote {_written} octets, but its Content-Length declared {length}.");
-            _current ??= await TakeAsync(token).ConfigureAwait(false);
-            Lend(last: true);
+            if (!PostWhole())
+            {
+                // It streams: the last piece, with what is left (or none).
+                _current ??= await TakeAsync(token).ConfigureAwait(false);
+                Lend(last: true);
+            }
         }
         catch (Exception e)
         {
             // The upload's own end - the request failed, was canceled or the engine stopped - is no content's failure.
-            // Anything else is, and the request ends in its worker for it rather than waiting for a body that never comes.
+            // Anything else is, and the request ends for it rather than waiting for a body that never comes: here when
+            // nothing was posted yet, else in its worker (the cancel).
             if (e is not UploadEndedException)
             {
                 ContentFailure = e;
-                owner.Cancel();
+                if (!FailUnposted(e))
+                    owner.Cancel();
             }
             throw;
         }
@@ -180,7 +206,7 @@ internal sealed class UploadBody(WorkersEngine engine, nint stream, WorkersEngin
     public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
 
     /// <summary>A flush sends what was written: the piece being filled is lent now, partial (an interactive content's
-    /// octets leave when it says so, not when a piece fills).</summary>
+    /// octets leave when it says so, not when a piece fills) - the upload posted first when it was not.</summary>
     /// <exception cref="UploadEndedException">The request ended.</exception>
     public override void Flush()
     {
@@ -266,6 +292,10 @@ internal sealed class UploadBody(WorkersEngine engine, nint stream, WorkersEngin
             {
                 refused = _status < 0 ? _status : Ecanceled;
             }
+            else if (!_posted && (refused = PostUploadLocked()) != 0)
+            {
+                // The post itself was refused: the request already failed with it (PostUploadLocked).
+            }
             else
             {
                 var native = piece.Native;
@@ -277,7 +307,7 @@ internal sealed class UploadBody(WorkersEngine engine, nint stream, WorkersEngin
                 var slot = Array.IndexOf(_lent, null);
                 _lent[slot] = piece;
                 _out++;
-                refused = engine.SendPiece(stream, native);
+                refused = engine.SendPiece(_stream, native);
                 if (refused != 0)
                 {
                     _lent[slot] = null;
@@ -332,12 +362,131 @@ internal sealed class UploadBody(WorkersEngine engine, nint stream, WorkersEngin
     /// <param name="status">0 for an answer, else head()'s error.</param>
     internal void End(int status)
     {
+        UploadPiece? whole;
         lock (_gate)
         {
             _ended = true;
             if (status < 0 && _status == 0)
                 _status = status;
+            whole = _whole;
+            _whole = null;
         }
+        if (whole is not null)
+        {
+            // A body posted whole: the library read it last before head() (HTTPASM_UPSTREAM_STREAM_LENT).
+            engine.ReturnPiece(whole);
+            _room.Release();
+        }
+    }
+
+    /// <summary>(The lazy post) Posts the request as an upload - it must stream (its first piece full, or a flush) -
+    /// under the gate; a refusal, or a failure to post at all, ends the request here.</summary>
+    /// <returns>0 posted, else the refusal (the request failed with it).</returns>
+    private int PostUploadLocked()
+    {
+        _posted = true;
+        int result;
+        try
+        {
+            result = engine.PostUploadNow(owner, origin, declared, out _stream);
+        }
+        catch (Exception e)
+        {
+            // The engine disposed, or no upstream for the origin: the request's failure, as the post would have been.
+            _ended = true;
+            _status = Ecanceled;
+            owner.Completion.TrySetException(e);
+            return Ecanceled;
+        }
+        if (result != 0)
+        {
+            _ended = true;
+            _status = result;
+            owner.Completion.TrySetException(new HttpRequestException($"HttpAsm's client engine refused the request: {Errors.Describe(result)}."));
+        }
+        return result;
+    }
+
+    /// <summary>(The lazy post) At the content's end: a body never posted - it ended inside its first piece - goes as
+    /// one post with that piece lent whole (or no body), held until head(). A refusal ends the request here.</summary>
+    /// <returns>True when posted whole (or the request ended with the post's refusal); false when the upload streams:
+    /// its last piece is the caller's to lend.</returns>
+    /// <exception cref="UploadEndedException">The request ended before (a cancel, a failure).</exception>
+    private unsafe bool PostWhole()
+    {
+        lock (_gate)
+        {
+            if (_posted)
+            {
+                if (_ended || _status < 0)
+                    throw new UploadEndedException(_status < 0 ? _status : Ecanceled);
+                return false;
+            }
+            _posted = true;
+            _whole = _current;
+            _current = null;
+            int result;
+            try
+            {
+                result = engine.PostWholeNow(owner, origin, _whole is { } piece ? piece.Address : null, _whole?.Filled ?? 0);
+            }
+            catch (Exception e)
+            {
+                _ended = true;
+                _status = Ecanceled;
+                owner.Completion.TrySetException(e);
+                result = Ecanceled;
+            }
+            if (result != 0)
+            {
+                _ended = true;
+                _status = result;
+                owner.Completion.TrySetException(new HttpRequestException($"HttpAsm's client engine refused the request: {Errors.Describe(result)}."));
+                if (_whole is { } unread)
+                {
+                    _whole = null;
+                    engine.ReturnPiece(unread);
+                    _room.Release();
+                }
+            }
+            return true;
+        }
+    }
+
+    /// <summary>(The lazy post) The request's token, before anything was posted: no request is in a worker, so the
+    /// upload ends here and the task is canceled. After the post the cancel is the library's (false).</summary>
+    /// <param name="token">The request's token.</param>
+    /// <returns>True when it ended the upload here.</returns>
+    internal bool CancelUnposted(CancellationToken token)
+    {
+        lock (_gate)
+        {
+            if (_posted)
+                return false;
+            _posted = true;                                                 // never posted now
+            _ended = true;
+            _status = Ecanceled;
+        }
+        owner.Completion.TrySetCanceled(token);
+        return true;
+    }
+
+    /// <summary>(The lazy post) The content failed before anything was posted: the request ends here with its failure
+    /// (SendUploadAsync reports the content's own). After the post it is the worker's to end (false).</summary>
+    /// <param name="failure">The content's exception.</param>
+    /// <returns>True when it ended the request here.</returns>
+    private bool FailUnposted(Exception failure)
+    {
+        lock (_gate)
+        {
+            if (_posted)
+                return false;
+            _posted = true;
+            _ended = true;
+            _status = Ecanceled;
+        }
+        owner.Completion.TrySetException(failure);
+        return true;
     }
 
     /// <summary>The writer ended: the piece it was filling, never lent, goes back, and the handle's reference goes once

@@ -242,10 +242,12 @@ internal sealed class WorkersEngine : IClientEngine
 
     /// <summary>
     /// (C2: the owner's pick of 2026-12-18, "The rest of C2": streamed uploads) Sends a request whose content streams
-    /// as it writes itself: posted at once (httpasm_upstream_post_upload: the head goes as soon as the worker has a
-    /// connection, framed by the content's length or chunked), then the content's own serialization writes into an
-    /// <see cref="UploadBody"/>, whose pieces the worker writes as they come; the answer is awaited meanwhile. A
-    /// content that fails, or breaks its declared length, ends the request in its worker and is the request's failure.
+    /// as it writes itself: the content's own serialization writes into an <see cref="UploadBody"/>, which posts the
+    /// request when it must stream - its first piece full, or a flush (httpasm_upstream_post_upload: framed by the
+    /// content's length, or chunked) - or, when the content ends inside its first piece, as one post with that piece
+    /// lent whole (worker1, 2026-12-18: a small body streamed cost a quarter more than the same body lent whole); the
+    /// answer is awaited meanwhile. A content that fails, or breaks its declared length, ends the request - in its
+    /// worker once posted, here before - and is the request's failure.
     /// </summary>
     /// <param name="request">The request.</param>
     /// <param name="origin">Its origin.</param>
@@ -267,30 +269,15 @@ internal sealed class WorkersEngine : IClientEngine
     private async Task<HttpResponseMessage> SendUploadAsync(HttpRequestMessage request, Origin origin, HttpContent content,
         CancellationToken cancellationToken)
     {
+        // The fast refusal; a disposal after it reaches the upload's post (PostUploadNow, PostWholeNow), which refuses too.
+        if (Volatile.Read(ref _disposed) != 0)
+            throw new ObjectDisposedException(nameof(HttpAsmHandler));
         var declared = content.Headers.ContentLength;
         var pending = new Pending(this, request, cancellationToken);
         var handle = GCHandle.Alloc(pending);
         pending.Handle = handle;
-        var result = -1;                            // stays non-zero unless the post took the request
-        nint stream = 0;
-        Interlocked.Increment(ref _posting);
-        try
-        {
-            if (Volatile.Read(ref _disposed) != 0)
-                throw new ObjectDisposedException(nameof(HttpAsmHandler));
-            var upstream = _upstreams.GetOrAdd(origin, static (o, self) => self.CreateUpstream(o), this);
-            result = PostUpload(request, origin, declared, upstream, GCHandle.ToIntPtr(handle), out stream);
-        }
-        finally
-        {
-            Interlocked.Decrement(ref _posting);
-            if (result != 0)
-                handle.Free();                      // nothing posted: no callback will name it
-        }
-        if (result != 0)
-            throw new HttpRequestException($"HttpAsm's client engine refused the request: {Errors.Describe(result)}.");
         pending.Context = GCHandle.ToIntPtr(handle);
-        var upload = new UploadBody(this, stream, pending, declared);
+        var upload = new UploadBody(this, pending, origin, declared);
         pending.Upload = upload;
         pending.AddHandleReference();               // the upload's: released once its writer ended and its pieces came back
         var writing = upload.WriteAllAsync(content, cancellationToken);
@@ -419,6 +406,71 @@ internal sealed class WorkersEngine : IClientEngine
         try
         {
             return Volatile.Read(ref _disposed) != 0 ? Ecanceled : Native.UpstreamRead(_server, stream, buffer, (nuint)length, flags);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _posting);
+        }
+    }
+
+    /// <summary>(C2's uploads) Posts an upload that must stream (its first piece full, or a flush): its request as
+    /// <see cref="PostUpload"/> encodes it, inside the posting guard.</summary>
+    /// <param name="pending">The request.</param>
+    /// <param name="origin">Its origin.</param>
+    /// <param name="declared">The content's declared length, or null: chunked.</param>
+    /// <param name="stream">The upload's handle, or 0 when refused.</param>
+    /// <returns>0, or the library's refusal.</returns>
+    /// <exception cref="ObjectDisposedException">The engine was disposed.</exception>
+    /// <exception cref="HttpRequestException">The origin's upstream could not be made.</exception>
+    internal int PostUploadNow(Pending pending, Origin origin, long? declared, out nint stream)
+    {
+        Interlocked.Increment(ref _posting);
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                throw new ObjectDisposedException(nameof(HttpAsmHandler));
+            var upstream = _upstreams.GetOrAdd(origin, static (o, self) => self.CreateUpstream(o), this);
+            return PostUpload(pending.Request, origin, declared, upstream, pending.Context, out stream);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _posting);
+        }
+    }
+
+    /// <summary>(C2's uploads) Posts an upload whose content ended inside its first piece as one request with that
+    /// piece lent whole (httpasm_upstream_post_streamed, HTTPASM_UPSTREAM_STREAM_LENT: the library frames it by its
+    /// length and reads it until head()), inside the posting guard - C1's one hand-off for a small body.</summary>
+    /// <param name="pending">The request.</param>
+    /// <param name="origin">Its origin.</param>
+    /// <param name="body">The body's octets (a pinned piece's), or null for none.</param>
+    /// <param name="length">Their count.</param>
+    /// <returns>0, or the library's refusal.</returns>
+    /// <exception cref="ObjectDisposedException">The engine was disposed.</exception>
+    /// <exception cref="HttpRequestException">The origin's upstream could not be made.</exception>
+    internal unsafe int PostWholeNow(Pending pending, Origin origin, byte* body, int length)
+    {
+        Interlocked.Increment(ref _posting);
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                throw new ObjectDisposedException(nameof(HttpAsmHandler));
+            var upstream = _upstreams.GetOrAdd(origin, static (o, self) => self.CreateUpstream(o), this);
+            var scratch = t_scratch ??= new RequestScratch();
+            scratch.Encode(pending.Request, origin, length);
+            var fieldCount = scratch.FieldCount;
+            Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
+            HttpAsmRequest native;
+            fixed (byte* text = scratch.Text)
+            fixed (HttpAsmField* f = fields)
+            {
+                scratch.Fill(&native, f, text, close: !_reuse || scratch.CloseRequested);
+                var head = (nint)(delegate* unmanaged[Cdecl]<nint, nint, HttpAsmClientResponse*, int, void>)&OnHead;
+                var onBody = (nint)(delegate* unmanaged[Cdecl]<nint, byte*, nuint, int, int>)&OnBody;
+                var flags = Native.StreamPull | (length > 0 ? Native.StreamLent : 0u);
+                return Native.UpstreamPostStreamed(_server, upstream, &native, length > 0 ? body : null, (nuint)length, flags,
+                    head, onBody, pending.Context);
+            }
         }
         finally
         {
@@ -837,7 +889,13 @@ internal sealed class WorkersEngine : IClientEngine
         /// worker.</summary>
         internal TaskCompletionSource<HttpResponseMessage> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        /// <summary>The token's callback: asks the workers to end the request; its head() then ends the task.</summary>
-        internal void Cancel() => Engine.Cancel(Context);
+        /// <summary>The token's callback: asks the workers to end the request; its head() then ends the task. (C2's
+        /// uploads) An upload not posted yet has no request in a worker: it ends here, its task canceled.</summary>
+        internal void Cancel()
+        {
+            if (Upload is { } upload && upload.CancelUnposted(Token))
+                return;
+            Engine.Cancel(Context);
+        }
     }
 }
