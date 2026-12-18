@@ -10,6 +10,25 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Added: streamed answers for posted requests (2026-12-18, under measurement)
+
+Three calls beside `httpasm_upstream_post` (httpasm.h, "Upstreams"; M5's client, phase C2):
+
+| Call | What it does |
+|---|---|
+| `httpasm_upstream_post_streamed(server, upstream, request, body, length, flags, head, on_body, context)` | Posts a request whose answer streams: `head(context, stream, response, error)` on the worker as soon as the answer's head is whole - `stream` naming the body still on its way, or NULL when the whole answer came with its head (or the request failed) - then the body to `on_body(context, octets, length, status)`, status 0 more, 1 the end, below 0 the failure. `HTTPASM_UPSTREAM_STREAM_PULL` pulls the body read by read; without it the worker pushes it as it decodes it. `HTTPASM_UPSTREAM_STREAM_LENT` lends the request's body until the head instead of copying it. |
+| `httpasm_upstream_resume(server, stream)` | A pushed body that `on_body` paused (a nonzero return) reads on. |
+| `httpasm_upstream_read(server, stream, buffer, capacity)` | Lends a buffer for a pulled body's next octets: a cleartext body of known length is read from the socket straight into it. |
+
+A paused or idle stream reads nothing and looks at nothing: a reset that comes meanwhile is met when the caller reads
+again, behind the octets the kernel holds. A cancel (`httpasm_upstream_cancel` with the same context) or the server's
+stop ends a stream at once with that status in `on_body`. A streamed body is not bounded by the upstream's
+`max_response`. No resume or read may follow a stream's final status.
+
+HttpAsm.Net.Http: the workers engine can hand a response over at its head and stream its body, pushed or pulled; which
+of the two (or neither: the body read whole, as until now and still by default) is being measured, and the choice is
+internal until then.
+
 ### Changed: one address type everywhere (2026-12-18)
 
 The QUIC API's `httpasm_quic_address` is the library's one socket address, `httpasm_address`, and every API that
