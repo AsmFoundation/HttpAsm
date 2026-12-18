@@ -10575,3 +10575,98 @@ new contract (IPv6 clients reported and asked about, a NULL peer refused, the ra
 for IPv6 and IPv4-mapped clients under a catch-all CERTIFICATE rule (`ProxyTests`); the C programs - the faults
 program, the deadline and signals programs, the fuzzers, h3get, the interop endpoint and the upstream probe - on the
 new calls.
+
+**C2's streamed answers: built, then measured** (2026-12-18, the owner's pick of 2026-12-17: measure both - pushed chunks
+and pulled reads built behind one `Stream`, measured on worker1 against `SocketsHttpHandler`, the faster the default and
+the other kept where it wins). The library gained a post whose answer streams, and the workers engine three ways of
+handing a body over behind one `Stream` and one `HttpContent`, chosen by an internal switch while they are measured
+(`HttpAsmClientOptions.Streaming`: `Whole`, C1's and still the default, `Push`, `Pull`, `PullAhead`; the handler's
+`InternalsVisibleTo` names the bench meanwhile, as C0's engine switch was):
+
+- **`httpasm_upstream_post_streamed`** posts as `httpasm_upstream_post` does, with a second callback: `head()` comes as
+  soon as the answer's head is whole, with the record itself as the stream (`httpasm_upstream_stream *`) while a body is
+  still on its way - or with the stream NULL when the whole answer came with its head, as `done()` would get it, or
+  with the request's failure - then the body goes to `on_body(context, octets, length, status)`, status 0 more, 1 the
+  end, below 0 the failure. Pushed (no flag): the octets each parse decoded, at once - at most the stream's input,
+  which grows once to 64 KiB at the head - and a nonzero return pauses the connection until
+  `httpasm_upstream_resume`. Pulled (`HTTPASM_UPSTREAM_STREAM_PULL`): one answer to each `httpasm_upstream_read`,
+  from what the input holds (chunked framing and TLS records are decoded through it) or, for a cleartext body of known
+  length with nothing held, by one `recvfrom` straight into the reader's buffer (`stream_direct`): the kernel's copy
+  the only one. `HTTPASM_UPSTREAM_STREAM_LENT` lends the request's body until the head. Before the head, a streamed
+  request is retried and cancelled exactly as a post is; `max_response` bounds answers held whole, not a streamed body.
+- **A resume or a read is the stream's own record** pushed onto its worker's posts' stack, as a post is (no
+  allocation): `UST_QUEUED`, set with `lock bts`, refuses a second one while the first is on its way (-EBUSY), and the
+  worker takes it in posting order (`stream_control`). A read's buffer and room are that post's payload, written by
+  the reader's thread: the worker copies them into fields of its own (`usend.lent`) when it takes the post, before
+  `UST_QUEUED` clears, and answers only those. The first build read the payload's fields directly, and the bench's
+  first run found the race in seconds: `head()` completes the caller's task, the caller's first read can land while
+  the worker is still in `stream_head`, and `stream_pull` answered that read before taking its post - the post, taken
+  later, found no buffer (a `recvfrom` into NULL, -EFAULT) and the reader's next read met it still queued (-EBUSY).
+  The tests had not found it: their reader is slower than the worker. `TakesAReadLentFromTheHeadCallback` lends the
+  read from inside `head()` now.
+- **A paused stream looks at nothing** - pushed and paused, or pulled between reads. Its connection's timer is never
+  (`HA_UP_NEVER`, -1: `ha_up_deadline`'s "none", where 0x7FFF... would have woken the worker every 24.8 days), still on
+  the heap where `up_cancel` finds every open upstream connection; io_uring arms no poll for it (`ha_interest_mask`
+  gives nothing for `C_READ_PAUSED`); and epoll, which reports errors and hang-ups whatever the set and
+  level-triggered, has its registration set to `EPOLLONESHOT` alone (`stream_quiet`): a reset while paused is reported
+  once, and `ha_up_event` leaves it. With the set at 0, a reset connection would have woken the worker on every wait
+  for as long as its caller did not read. The stream meets the reset when its caller reads again, behind the octets
+  the kernel holds - as under io_uring, and as .NET's own handler meets a reset only when it reads: a body whose every
+  octet came before the reset ends whole (`MeetsAResetOnlyWhenItReadsAgain`).
+- **So on_body hears a failure only while its caller wants octets** - and at once from a cancel (`httpasm_upstream_cancel`
+  with the stream's context, through `up_fail` as any post's) or the worker's end (`ha_up_free`): `up_fail_request`
+  routes a stream's failure to `stream_finish`, which sets `UST_FINAL` first and frees the record unless a resume or
+  read of it is still queued (then `stream_control`, or `post_cancel` at the worker's end, frees it when taken). No
+  resume or read may follow a final status: the caller serializes them with `on_body`'s final call (httpasm.h). Shapes
+  written and dropped before the commit: a list of failures kept for the next resume or read (nothing can fail a
+  stream that looks at nothing), a re-parse at a resume (every parse decodes all the input allows before a pause) and
+  a growth of a stream's input (after the head it holds only an undecoded rest).
+- **The handler** (`Internal/ResponseStream.cs`): `OnHead` completes the request's task at the head with a
+  `StreamedContent` over a `PushBody` (a queue of pooled arrays: `on_body` copies each chunk in, pauses at 256 KiB held,
+  a read resumes at 64 KiB; `CopyToAsync` hands the arrays themselves to the destination) or a `PullBody` (each read's
+  buffer pinned and lent; `PullAhead`: a read smaller than 256 KiB lends the engine's pinned 256 KiB buffer instead,
+  and it and the reads after it are answered from that buffer until it is drained). A gate serializes the worker's
+  deliveries, the reader and the cancels; every native call on a stream is made under it and none after its final
+  status. The request's GC handle - both callbacks' context and the cancel's key - is released by the send and by the
+  body's final status, whichever is last. A body is read once (as .NET's network body is); disposing it before its end
+  cancels it in the worker, its connection closed. Failures read as .NET's handler reports them: `HttpIOException`
+  (ResponseEnded), the read's `OperationCanceledException`, `ObjectDisposedException` after a disposal.
+- **Tests:** `UpstreamStreamTests` (28, both backends; a gated origin, `StreamOrigin`, lets the test decide when each
+  piece of an answer leaves) and `HttpClientStreamingTests` (30: ten theories in the three shapes, cleartext and TLS);
+  six coverage-list entries (the push retries' races, a resume or read meeting a closed stack, `stream_direct`'s EINTR,
+  `stream_head`'s failed growth). serve.c's `/bytes/N` reaches 64 MiB, the stream scenarios' answers.
+
+**C2 measured** (2026-12-18, worker1 as C0 and C1: the client on one CPU, httpasm-serve's four workers on four others,
+paired rounds of 8 s after 2 s of warm-up, the machine's other CPUs 0.15 busy on average in both runs;
+`benchmarks/results/2026-12-18-1026-httpclient.md`, 92d57fe5 and a 256 KiB stream input beside it, and `-1056-`, the
+read-ahead rival 06dca543 beside the others). The figure is SocketsHttpHandler's client CPU per octet over the kind's,
+the geometric mean of five rounds (above 1, the kind costs less):
+
+| Scenario | Pulled, read ahead | Pushed, 256 KiB input | Pulled, plain | Pushed, 64 KiB input | Whole (C1) |
+|---|---:|---:|---:|---:|---:|
+| One 64 MiB answer, 16 KiB reads | **1.218** | 1.100 | 0.260 | 0.875 | 0.462 |
+| One 64 MiB answer, 64 KiB reads | **1.207** | 1.065 | 0.734 | 0.844 | 0.456 |
+| 32 answers of 1 MiB at once, 64 KiB reads | 0.627 | 0.499 | **0.635** | 0.406 | 0.466 |
+| GetByteArrayAsync, 1 MiB, 4 at once | 0.773 | 0.886 | 0.921 | 0.890 | **1.105** |
+| 16 MiB read with 1 ms after each 64 KiB | 0.887 | **1.028** | 0.904 | 1.006 | 0.932 |
+
+(Pushed with a 64 KiB input and the first run's pushed/pulled/whole figures from `-1026-`; the rest from `-1056-`,
+which measured them again: the two runs agree within 0.03.) Small answers (1.18-1.19 in every shape) and one request at
+a time (0.84-0.86) did not move: their bodies come whole with the head.
+
+What the figures say:
+
+- **A pulled read pays a round trip through the worker; a pushed chunk pays a copy.** Fitting cost = k + R / read size
+  to the plain pull's two single-stream figures gives R near 23 us a read (the read posted, the worker's wake, the
+  recvfrom, on_body, the pool thread's wake: two hand-offs on the one CPU) and k near 0.24 ns an octet (the kernel's
+  copy straight into the reader's buffer); the pushed shape's chunks cost about 8 us each, but every octet is copied
+  once more, out of the worker's input into a pooled array (k near 0.37). Hence the read-ahead: pull's single copy, its
+  round trip paid once per 256 KiB - the cheapest streamed read measured, about 1.2x less CPU than .NET's, which reads
+  on the caller's thread into a buffer of its own and copies out of it.
+- **Many streams at once favour .NET's handler** (0.63 at best): with the one CPU saturated, its reads complete on the
+  caller's thread with no hand-off at all, and every one of ours still crosses to the worker and back.
+- **HttpClient's own buffering favours the whole path** (1.105): one hand-off for the whole body, where every streamed
+  shape makes several. On .NET 10, GetByteArrayAsync and GetStringAsync read a body through its stream's CopyToAsync
+  (an 81,920-octet hint) and a buffered GetAsync through the content's SerializeToStreamAsync (probed on .NET 10.0.3
+  with a content that logs every call made on it and its stream) - both the handler's to serve as it likes.
+- **The slow reader** measures the reader's own timers more than the transport (every shape 0.89-1.03).
