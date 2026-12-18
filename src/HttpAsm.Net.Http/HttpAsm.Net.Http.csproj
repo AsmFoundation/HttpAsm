@@ -31,9 +31,8 @@
          internal switch; since the owner's pick (2026-12-14) it is the public HttpAsmClientOptions.Engine,
          and the bench uses only the public API. -->
     <InternalsVisibleTo Include="HttpAsm.Tests" />
-    <!-- (M5's client, C2) While C2's two ways of streaming a body are measured (the owner's pick of 2026-12-17), the
-         choice is the internal HttpAsmClientOptions.Streaming, which the bench sets - as C0's engine switch was before
-         the owner's pick made it public. Removed with the switch once the measurement decides. -->
-    <InternalsVisibleTo Include="httpclient-bench" />
+    <!-- (M5's client, C2) The bench reached internals while C2's ways of handing a body over were an internal switch
+         under measurement (2026-12-17 to 12-18); the measurement decided, the switch went, and the bench uses only the
+         public API again. -->
   </ItemGroup>
 </Project>

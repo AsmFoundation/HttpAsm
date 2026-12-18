@@ -35,9 +35,9 @@
 # stream, the response taken at its head (HTTPCLIENT_BENCH_READ: the read buffer's size): stream-16k and stream-64k,
 # one GET /bytes/67108864 at a time read in 16 or 64 KiB; streams, 32 GET /bytes/1048576 at once read in 64 KiB;
 # slow-reader, one GET /bytes/16777216 read in 64 KiB with 1 ms after each read (HTTPCLIENT_BENCH_READ_DELAY_MS), a
-# reader slower than the network - each per octet; workers streams the body (its default since the owner's pick of
-# 2026-12-18: the reads through a 256 KiB read-ahead, HttpClient's buffering in fill reads), workers-whole reads it
-# whole (C1) and streams it from memory. raw reads only whole bodies and is refused there.
+# reader slower than the network - each per octet; workers streams the body (since the owner's pick of 2026-12-18:
+# the reads through a 256 KiB read-ahead, HttpClient's buffering in fill reads). raw reads only whole bodies and is
+# refused there.
 # TLS=on (C1's https, 2026-12-16): every scenario over https - the bench's makecert writes a P-256 root and a leaf for
 # localhost and 127.0.0.1 into the work folder, httpasm-serve presents the leaf (--cert/--key, ALPN http/1.1 alone),
 # and every kind trusts that root alone (HTTPCLIENT_BENCH_TRUST: SocketsHttpHandler through CustomRootTrust with no

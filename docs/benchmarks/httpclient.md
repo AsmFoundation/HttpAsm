@@ -14,6 +14,30 @@ ratios, `SocketsHttpHandler`'s CPU over the engine's. Above 1, HttpAsm's handler
 | slow | 256 requests in flight, each answered 50 ms after it came: the server allows 5,120 a second |
 | connect | 128-octet answers, 8 in flight, each request on a connection of its own (`Connection: close`) |
 
+## Streamed bodies
+
+**2026-12-18.** Since the client's phase C2, `Workers` hands a response over at its head and streams its body: the
+caller's reads smaller than 256 KiB go through a 256 KiB read-ahead, and HttpClient's own buffering takes the body in
+reads of its length, up to 1 MiB each. In the clear:
+
+| Scenario | The load | `Workers` |
+|---|---|---:|
+| one stream, 16 KiB reads | one 64 MiB answer at a time, read in 16 KiB pieces | **1.222** (1.214-1.230) |
+| one stream, 64 KiB reads | the same, read in 64 KiB pieces | **1.208** (1.193-1.222) |
+| many streams | 32 answers of 1 MiB at once, read in 64 KiB pieces | 0.632 (0.598-0.651) |
+| a slow reader | one 16 MiB answer read in 64 KiB pieces, 1 ms after each | 0.887 (0.824-1.008) |
+| large, `GetByteArrayAsync` | 1 MiB answers, 4 in flight | **1.528** (0.954-1.857) |
+
+- **Each read crossing to the worker alone** would cost about 23 µs a read: 0.260 at 16 KiB reads, measured the same
+  day. The read-ahead pays that once per 256 KiB, and the kernel's copy straight into its buffer is the only one.
+  Chunks pushed by the worker into a queue measured 1.100, every octet copied once more; the whole body read before
+  `SendAsync` returned, 0.464.
+- **HttpClient's buffering** cost 1.13x less in reads of the body's length than with the whole body read before
+  `SendAsync` returned (1.349), measured in the same rounds.
+- **Many streams at once favour .NET's handler**: its reads complete on the caller's thread with no hand-off, where
+  every one of HttpAsm's crosses to the worker and back.
+- Small, serial, slow and the uploads did not move with streaming: within 1.6% of the whole path's figures.
+
 ## Over TLS
 
 **2026-12-16.** Every request over https to the server's P-256 certificate, http/1.1 over ALPN, each handler trusting

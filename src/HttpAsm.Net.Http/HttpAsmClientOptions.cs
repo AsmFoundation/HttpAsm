@@ -210,14 +210,6 @@ public sealed class HttpAsmClientOptions
     /// <summary>(C1) Whether a connection may carry more than one request: not when either window is zero.</summary>
     internal bool ReusesConnections => _idleTimeout != TimeSpan.Zero && _connectionLifetime != TimeSpan.Zero;
 
-    /// <summary>
-    /// (M5's client, C2) How the workers engine hands an answer's body over: streamed from its head on (the default,
-    /// the owner's pick of 2026-12-18), or whole (C1's) - kept internal, for the bench, only until its fill reads are
-    /// measured against the whole path for HttpClient's buffering (InternalsVisibleTo names the bench meanwhile). The
-    /// blocking engine reads every answer whole whatever this says.
-    /// </summary>
-    internal HttpAsmBodyStreaming Streaming { get; set; } = HttpAsmBodyStreaming.Streamed;
-
     /// <summary>A copy, so a handler holds values its caller can no longer change (the TLS roots' octets read now).</summary>
     /// <returns>A new options object with the same values.</returns>
     /// <exception cref="ArgumentException"><see cref="Tls"/>'s <see cref="HttpAsmTlsOptions.TrustedRoots"/> is an empty
@@ -235,28 +227,7 @@ public sealed class HttpAsmClientOptions
         _ioBackend = _ioBackend,
         _maxResponseDrainSize = _maxResponseDrainSize,
         _responseDrainTimeout = _responseDrainTimeout,
-        Streaming = Streaming,
     };
-}
-
-/// <summary>
-/// (M5's client, C2) How the workers engine hands an answer's body over
-/// (<see cref="HttpAsmClientOptions.Streaming"/>): <see cref="Streamed"/>, the default, or <see cref="Whole"/>,
-/// kept until the fill reads are measured against it.
-/// </summary>
-internal enum HttpAsmBodyStreaming
-{
-    /// <summary>C1's: the worker reads the answer whole, done() copies the body into the content (pooled from
-    /// 85,000 octets), and the request's task completes with it - the body's size bounded by the upstream's
-    /// max_response.</summary>
-    Whole,
-
-    /// <summary>The default (the owner's pick of 2026-12-18, "Read-ahead + filled read"): the task completes at the
-    /// head and the body is pulled - the caller's reads through a 256 KiB read-ahead, HttpClient's buffering in fill
-    /// reads of the body's length (HTTPASM_UPSTREAM_STREAM_PULL, HTTPASM_UPSTREAM_READ_FILL). Pushed chunks and plain
-    /// pulled reads were measured too (worker1, 2026-12-18) and won no scenario; the library keeps both kinds of
-    /// stream.</summary>
-    Streamed,
 }
 
 /// <summary>

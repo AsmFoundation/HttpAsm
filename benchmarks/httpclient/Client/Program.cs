@@ -24,12 +24,11 @@
 //   workers     HttpClient over HttpAsmHandler, HttpAsm's own worker (one, on the process's one CPU) carrying each
 //               request posted to it over its pooled connections, answered on the worker (HttpAsmClientEngine.Workers,
 //               the default).
-//   workers-whole
-//               (M5's client, C2) workers reading every body whole, C1's path, through the internal
-//               HttpAsmClientOptions.Streaming (the handler's InternalsVisibleTo names this bench meanwhile); workers
-//               itself streams bodies since the owner's pick of 2026-12-18 (a read-ahead for reads, fill reads for
-//               HttpClient's buffering). The pushed and pulled shapes measured before that pick (workers-push,
-//               workers-pull, workers-pullahead) left the handler with it.
+//               (M5's client, C2) Since the owner's pick of 2026-12-18 workers streams every body: a read-ahead for
+//               the caller's reads, fill reads for HttpClient's buffering. The shapes measured on the way left with the
+//               measurement's decisions - workers-push, workers-pull and workers-pullahead with that pick, workers-whole
+//               (C1's whole path) with the fill reads' run (benchmarks/results/2026-12-18-1308-httpclient.md); the
+//               reports before then have them.
 // C0's third engine, netsockets (.NET's sockets with HttpAsm's HTTP/1.1 codec), was removed by the owner's pick after
 // C0 (2026-12-14): the reports before then have it.
 // HTTPCLIENT_BENCH_READ=N (C2, 2026-12-18): every request reads its body as a stream instead of whole - GetAsync with
@@ -115,17 +114,6 @@ switch (kind)
     case "workers":
         // One worker: the process is held to one CPU ("1 core everywhere"), so a second loop would only share it.
         client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = HttpAsmClientEngine.Workers, Workers = 1, Tls = Trust(trustRoot) }));
-        break;
-    case "workers-whole":
-        // (C2) The same engine reading every body whole (C1's path): the internal switch, until the fill reads are
-        // measured against it.
-        client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions
-        {
-            Engine = HttpAsmClientEngine.Workers,
-            Workers = 1,
-            Tls = Trust(trustRoot),
-            Streaming = HttpAsmBodyStreaming.Whole,
-        }));
         break;
     case "raw":
         // raw writes and reads octets on a plain socket: no TLS (httpclient.sh leaves it out of https runs)

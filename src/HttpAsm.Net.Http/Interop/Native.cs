@@ -631,44 +631,6 @@ internal static unsafe partial class Native
     internal static partial void UpstreamDestroy(nint upstream);
 
     /// <summary>
-    /// Posts a request to one of a server's workers from any thread: serialized and copied before this returns (the
-    /// request and body may go), sent by the worker over its pooled connections to the upstream, and answered by done
-    /// on that worker - (context, NULL exchange, the response or NULL, the error). Normal transition: it allocates and
-    /// may wake a worker.
-    /// </summary>
-    /// <param name="server">A started server.</param>
-    /// <param name="upstream">The upstream.</param>
-    /// <param name="request">The request (the writer's framing: Content-Length from the body).</param>
-    /// <param name="body">The body's octets, or null.</param>
-    /// <param name="length">Their count.</param>
-    /// <param name="done">void (*)(void *context, httpasm_exchange *exchange, const httpasm_client_response *, int).</param>
-    /// <param name="context">done's first argument.</param>
-    /// <returns>0 (done() will be called exactly once); -EINVAL; -ECANCELED (the server is not running, or the worker
-    /// in turn has ended: nothing posted); -HTTPASM_ERROR_* (the writer refused the request: nothing posted); -ENOMEM.
-    /// Every refusal leaves done() uncalled.</returns>
-    [LibraryImport(Library, EntryPoint = "httpasm_upstream_post")]
-    internal static partial int UpstreamPost(nint server, nint upstream, HttpAsmRequest* request, byte* body, nuint length,
-                                             nint done, nint context);
-
-    /// <summary>
-    /// (C1's write side) <see cref="UpstreamPost"/> with the body lent rather than copied: the worker sends it from this
-    /// memory, one sendmsg with the request's head, so it must stay pinned and unchanged until done() runs - a retry on
-    /// another connection reads it again.
-    /// </summary>
-    /// <param name="server">A started server.</param>
-    /// <param name="upstream">The upstream.</param>
-    /// <param name="request">The request (the writer's framing: Content-Length from the body); may go on return.</param>
-    /// <param name="body">The body's octets, pinned until done(); or null for none.</param>
-    /// <param name="length">Their count.</param>
-    /// <param name="done">void (*)(void *context, httpasm_exchange *exchange, const httpasm_client_response *, int).</param>
-    /// <param name="context">done's first argument.</param>
-    /// <returns><see cref="UpstreamPost"/>'s results: 0 (done() will be called exactly once, and only then may the body
-    /// go); a refusal leaves done() uncalled and the body unused.</returns>
-    [LibraryImport(Library, EntryPoint = "httpasm_upstream_post_borrowed")]
-    internal static partial int UpstreamPostBorrowed(nint server, nint upstream, HttpAsmRequest* request, byte* body, nuint length,
-                                                     nint done, nint context);
-
-    /// <summary>
     /// (C1) Ends a posted request early, from any thread: the worker holding the request whose done() would get this
     /// context drops it from its wait for a connection or closes the connection it is on, then calls done() with
     /// -ECANCELED - after which a lent body may go. A request already answered is left as it is. The context is the
@@ -686,11 +648,14 @@ internal static unsafe partial class Native
     internal const uint StreamPull = 1;
 
     /// <summary>(C2) HTTPASM_UPSTREAM_STREAM_LENT: the request's body lent until the answer's head (or the request's
-    /// failure before it), as <see cref="UpstreamPostBorrowed"/> lends it until done().</summary>
+    /// failure before it), as httpasm_upstream_post_borrowed lends it until done() - read from the caller's memory by
+    /// every attempt, a retry included.</summary>
     internal const uint StreamLent = 2;
 
     /// <summary>
-    /// (C2) <see cref="UpstreamPost"/> whose answer streams: head() on the worker as soon as the answer's head is whole -
+    /// (C2) httpasm_upstream_post whose answer streams - the handler's one post since C2's measurement (2026-12-18)
+    /// removed the whole path, httpasm_upstream_post and _post_borrowed, which the library keeps: head() on the
+    /// worker as soon as the answer's head is whole -
     /// (context, the stream, the response, 0) with the body still on its way, or (context, NULL, the whole response, 0)
     /// when it came whole, or (context, NULL, NULL, error) - then the body to on_body: pushed as decoded (a nonzero return
     /// pauses until httpasm_upstream_resume, which the handler does not bind: it pulls every body) or pulled one
@@ -709,8 +674,10 @@ internal static unsafe partial class Native
     /// <param name="onBody">int (*)(void *context, const uint8_t *octets, size_t length, int status): status 0 more,
     /// 1 the end, &lt; 0 the failure.</param>
     /// <param name="context">Both callbacks' first argument, and the cancel's key.</param>
-    /// <returns><see cref="UpstreamPost"/>'s results (0: head() will be called exactly once), and -EINVAL also for a NULL
-    /// callback or an unknown flag.</returns>
+    /// <returns>0 (head() will be called exactly once); -EINVAL (a NULL argument or callback, an unknown flag, a body
+    /// pointer missing for its length); -ECANCELED (the server is not running, or the worker in turn has ended:
+    /// nothing posted); -HTTPASM_ERROR_* (the writer refused the request: nothing posted); -ENOMEM. Every refusal leaves
+    /// head() uncalled.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_post_streamed")]
     internal static partial int UpstreamPostStreamed(nint server, nint upstream, HttpAsmRequest* request, byte* body, nuint length,
                                                      uint flags, nint head, nint onBody, nint context);

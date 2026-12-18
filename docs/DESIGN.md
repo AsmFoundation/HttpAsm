@@ -116,6 +116,9 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-17 | **`UseHttpAsm` ships in a package of its own, `HttpAsm.Extensions.Http`** (the owner's pick of three shown as pages - its own package, in `HttpAsm.Net.Http`, no extension): the handler's package stays free of Microsoft.Extensions.Http and its abstractions; the extension sets the factory's primary handler and an infinite handler lifetime (one handler, one set of workers, for a client's life - the factory's 2-minute recycling would start new workers each time), as gRPC, Refit and Polly ship theirs. |
 | 2026-12-17 | **IPv6 through one address type everywhere** (the owner's pick of three - one address type, IPv6 beside IPv4, IPv6 later): `httpasm_quic_address` becomes `httpasm_address` (family, port, scope id, 16 address octets) for every API; the upstream member (32 octets) and the TCP clients (`httpasm_client_connect`, `_tls`) take it - a hard break, no aliases, the CHANGELOG's migration table naming each change - and the handler reaches IPv6 literals and names with IPv6 addresses only, as its messages promise in C1. |
 | 2026-12-17 | **C2 streams a response body as measurement decides** (the owner's pick of three - measure both, pushed chunks, pulled reads): pushed chunks (the worker copies each into a pooled array the response's stream queues, a window per stream pausing the socket) and pulled reads (each `ReadAsync` lends the caller's buffer to the worker, which reads the socket straight into it) are built behind one `Stream` and measured on worker1 against `SocketsHttpHandler` - large reads, many streams at once, a slow reader - the faster the default, the other kept where it wins. |
+| 2026-12-18 | **The handler streams every body: a read-ahead for the caller's reads, fill reads for HttpClient's buffering; pushed chunks and the whole path leave it** (C2 measured on worker1, section 7, "C2 measured" and "C2's picks, built and measured"; the owner's pick of five shown as pages - read-ahead + filled read, read-ahead pull, pushed with a 256 KiB input, plain pull, whole bodies kept): `SendAsync` completes at the head; a read smaller than 256 KiB goes through a pinned 256 KiB read-ahead (1.22x less CPU than SocketsHttpHandler on one streamed answer), and HttpClient's own buffering takes the body in fill reads of its length, up to 1 MiB each, answered once full (`HTTPASM_UPSTREAM_READ_FILL`) - "measured against the whole path before it is kept": 1.13x cheaper than the whole path, paired, which then went too. The library keeps every shape. |
+| 2026-12-18 | **The rest of C2 next, then C3** (the owner's pick of two - the rest of C2, or reads on the caller's thread first): streamed uploads (a `StreamContent` sent as it is written, its octets in pooled buffers lent to the worker a few at a time, chunked when no length is known), `Expect: 100-continue` (the head first, the body after the server's 100 or a timeout, as .NET's handler) and an unread body, each measured against `SocketsHttpHandler` where it costs anything; the 32-streams case (0.63 of .NET's cost) is revisited after C2. |
+| 2026-12-18 | **A response disposed before its end is drained, then its connection reused** (the owner's pick of two - drain as .NET's handler does, or close): `httpasm_upstream_drain` reads the rest and drops it, then returns the connection to its pool; the handler drains within `MaxResponseDrainSize` (1 MiB) and `ResponseDrainTimeout` (2 s) - SocketsHttpHandler's defaults, as options of its own - and closes past either: at once for a Content-Length rest past the size, and for a body the close delimits. |
 | 2026-12-10 | **AF_XDP is built whole, opt-in, for zero-copy NICs only** (M4 step 11; the owner's pick of three shown as pages after the prototype's measure - measured and not built, receive only, all for zero-copy NICs): in VM 920 AF_XDP could run in copy mode only (veth and virtio-net refuse `XDP_ZEROCOPY`), where its sends cost 5.5x the kernel UDP's CPU an octet (GSO's trains lost) and its receives 10% less (step 11's record). So the datapath refuses a NIC without zero-copy (a test-only switch lets the tests run it in copy mode), and its speed stays unmeasured - nothing claimed - until a zero-copy NIC on a spare port exists. |
 | 2026-12-07 | **Teardown is tested under glibc's checked allocator** (M4 step 6b): `tests/run-linux.sh`'s `run_heap` runs the tests tagged `Heap=checked` - answers and zombie connections left to a stop, a restart or a destroy - again on both backends with `libc_malloc_debug.so` and `MALLOC_CHECK_=3`, where a double free aborts instead of corrupting the heap quietly. It was found by `drain_queues` freeing an HTTP/2 zombie at the first of its two queued answers, which the plain allocator let pass with the suite green. |
 | 2026-12-07 | **The server listens on IPv6** (M4 step 6a; the architecture's "IPv6 for both listeners"): the options' IPv4-only `bind_address` became `address4` beside `address6` and `scope_id`, a hard break. **Which families listen**: the flags `HTTPASM_SERVER_IPV4` / `_IPV6` when either is set; else each family whose address is set; else both on their unspecified addresses, IPv6 left out only where the kernel has none - so a server told 127.0.0.1 never listens on every IPv6 interface, and one told nothing serves both. An unknown flag fails create. |
@@ -10670,3 +10673,64 @@ What the figures say:
   (an 81,920-octet hint) and a buffered GetAsync through the content's SerializeToStreamAsync (probed on .NET 10.0.3
   with a content that logs every call made on it and its stream) - both the handler's to serve as it likes.
 - **The slow reader** measures the reader's own timers more than the transport (every shape 0.89-1.03).
+
+**C2's picks, built and measured** (2026-12-18; the owner's picks on C2's decision page: the default "Read-ahead +
+filled read", next "The rest of C2", an unread body "Drain, then reuse"):
+
+- **The fill read** (18f456db). `httpasm_upstream_read` took a fifth argument, `flags`, and
+  `HTTPASM_UPSTREAM_READ_FILL`: the read is answered only once its buffer is full, the body ended (status 1) or it
+  failed - then with no octets: a fill read is whole or nothing. The worker counts what a read's buffer holds
+  (`usend.lent_filled`) across the input's octets and the socket's: `stream_pull` copies held octets and answers once
+  the read has what it wants (an octet for a plain read, its whole room for a fill read), `stream_direct` reads the
+  socket straight into the buffer until it is full, the body ends or the socket is empty - a fill read holding octets
+  then keeps the response's window from now, as a body that moves does - and `stream_answer` is the one place a read
+  is answered. The handler pulls every body: a read smaller than 256 KiB through the read-ahead, a larger one lent
+  whole; the stream's `CopyToAsync`, which `GetByteArrayAsync`, `GetStringAsync` and `SerializeToStreamAsync` reach,
+  writes what the read-ahead holds, then lends one pooled buffer of the body's length (the head's Content-Length, 1 MiB
+  at most) in fill reads to the end. `PushBody` left the handler with the pick; the library's pushed stream stays.
+- **Measured against the whole path** (`benchmarks/results/2026-12-18-1308-httpclient.md`: 18f456db as three kinds of
+  one build - SocketsHttpHandler, the whole path through the internal switch, the default - five paired rounds, the
+  other CPUs 0.15 busy). SocketsHttpHandler's CPU over each kind's, as in "C2 measured", and the rounds' whole over
+  streamed:
+
+  | Scenario | Streamed (the default) | Whole (C1) | Whole over streamed, paired |
+  |---|---:|---:|---:|
+  | GetByteArrayAsync, 1 MiB, 4 at once | **1.528** (0.954-1.857) | 1.349 (1.005-1.745) | 1.133 |
+  | One 64 MiB answer, 16 KiB reads | **1.222** | 0.464 | 2.630 |
+  | One 64 MiB answer, 64 KiB reads | **1.208** | 0.459 | 2.632 |
+  | 32 answers of 1 MiB at once, 64 KiB reads | **0.632** | 0.475 | 1.329 |
+  | 16 MiB read with 1 ms after each 64 KiB | 0.887 | 0.925 | 0.959 |
+  | mixed: one 1 MiB answer and seven of 128 octets, 8 in flight | 0.997 | 1.017 | 0.981 |
+  | small | 1.171 | 1.175 | 0.997 |
+  | serial | 0.854 | 0.840 | 1.016 |
+  | slow | 1.048 | 1.055 | 0.994 |
+  | upload, 1 MiB, 4 at once | 1.015 | 1.014 | 1.000 |
+  | small-upload, 1 KiB, 32 at once | 1.199 | 1.205 | 0.996 |
+
+  GetByteArrayAsync's rounds are bimodal in both kinds (the streamed 0.373-0.378 ns an octet in three rounds, 0.478 and
+  0.722 in two; the whole path 0.443-0.451 in three, 0.562 and 0.689 in two), hence its wide ranges; in the faster mode
+  the fill reads cost 15% less than the whole path: one hand-off from the worker per 1 MiB as the whole path, without
+  its copy out of the worker's input. Answers that come whole with their head (small, serial, slow) and the uploads did
+  not move. So the fill reads were kept, and the whole path - `httpasm_upstream_post` and `_post_borrowed`, done()
+  copying the body out - left the workers engine with its internal switch and the bench's `InternalsVisibleTo`, as
+  C0's losing engine left it; the library keeps both calls, and the blocking engine still reads every body whole.
+- **The drain** (82983d31). `httpasm_upstream_drain(server, stream, max, timeout_ms)` is posted as a read is (the
+  stream's own record, `UST_QUEUED`; its payload the most it drops, its window and `HA_READ_DRAIN` in `.read_flags`,
+  never a read's flag). The worker (`stream_drain`) closes at once what it cannot keep - a read it took and had not
+  answered (a drain made while a read was on its way: ended as a cancel ends it, -ECANCELED in that read's buffer), a
+  body the close delimits (-ECANCELED: its end is the close), a Content-Length rest past the most (-EMSGSIZE: nothing
+  read for nothing) - and kicks the pool, as `up_cancel` does; anything else reads on with `UST_DRAIN` set: the
+  connection read again (the set back to IN, which arms epoll again after `stream_quiet`'s `EPOLLONESHOT`), the
+  window the drain's own from the take (`up_read` no longer moves it with each recv: two instructions on a body's
+  recv for every request), and what is decoded dropped (`stream_drop`, from `up_stream`), counted against the most -
+  a chunked body's octets past it close on the way (-EMSGSIZE), framing and TLS records not counted. The body's end
+  gives `on_body` status 1 with no octets and returns the connection as any answer's end does (`up_complete`), and a
+  window that passes first closes it (-ETIMEDOUT). The handler's `Abandon` (a response, its content or its stream
+  disposed before the end) drains within its two options; a read on its way, a drain turned off (either option zero)
+  or refused cancels instead, as before. Tests: `UpstreamStreamTests` (Content-Length bodies pulled and pushed,
+  chunked ones to their end - with exactly the rest's octets as the most, with 0 and only the last chunk to come, and
+  with the rest already in the input - every reason a drain closes, among them a 600 ms window passing while the
+  upstream trickles octets under a 300 ms response timeout, the -EBUSY behind a posted read and a drain taken after a
+  cancel), `HttpClientStreamingTests` (one connection for a body disposed near its end, in the clear and over TLS; a
+  second for one past either option or with the drain off) and `HttpClientOptionsTests` (the defaults and the
+  setters).

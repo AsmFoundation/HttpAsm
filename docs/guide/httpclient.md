@@ -5,8 +5,9 @@ to an `HttpClient` in place of .NET's `SocketsHttpHandler`, and the rest of the 
 
 > [!NOTE]
 > **Its first phases.** HTTP/1.1 in the clear and over TLS 1.3 or 1.2, to IPv4 and IPv6 addresses and to names that
-> resolve to one (a name's IPv4 address first when it has both), bodies sent and read whole, connections pooled per
-> origin. Streaming bodies, HTTP/2 and HTTP/3, redirects, cookies, decompression, credentials and proxies come next; a request that needs one is refused with an exception
+> resolve to one (a name's IPv4 address first when it has both), response bodies streamed as the caller reads them and
+> request bodies sent whole, connections pooled per origin. Streamed request bodies, HTTP/2 and HTTP/3, redirects,
+> cookies, decompression, credentials and proxies come next; a request that needs one is refused with an exception
 > naming what is missing, never served some other way. Linux x64 only: elsewhere the first request throws
 > `PlatformNotSupportedException`, and building the handler still works everywhere.
 
@@ -71,6 +72,28 @@ A refused server fails the request with the alert that ended the handshake in th
 no trusted root signs, `bad_certificate` for a certificate that names another host, `certificate_expired`. There is no
 option that accepts any certificate. [Validating certificates](certificates.md) has what the engine checks.
 
+## Response bodies
+
+`SendAsync` completes at the response's head, and the body follows as the caller reads it - the worker reads none of
+it ahead of the caller, so a reader that waits leaves the rest in the server's sending and the kernel's buffers, as
+with .NET's own handler:
+
+- **Reads of the response's stream** smaller than 256 KiB go through a 256 KiB read-ahead: one hand-off from the
+  worker for each 256 KiB, then the reads after it are answered from what it brought. A larger read is lent to the
+  worker whole, and a body in the clear with a Content-Length is received straight into it.
+- **HttpClient's own buffering** - `GetByteArrayAsync`, `GetStringAsync`, `ReadAsByteArrayAsync`, and `GetAsync` with
+  its default `ResponseContentRead` - takes the body in reads of its length, up to 1 MiB each, each answered only once
+  it is full: a 1 MiB answer is one hand-off from the worker.
+- **A response disposed before its end is drained**: its worker reads the rest and drops it, then keeps the
+  connection for the next request - unless more is left than `MaxResponseDrainSize` (known at once from a
+  Content-Length; then the connection closes at once), the drain takes longer than `ResponseDrainTimeout`, or the
+  body ends with the connection's close. A body disposed while a read of it waits on another thread closes its
+  connection.
+- **A body is read once**: a second stream or serialization of its content is refused, as .NET's handler refuses a
+  network body read twice.
+- A failure after the head - the server cut the body short, a reset - fails the read that meets it with an
+  `HttpIOException` (`ResponseEnded`), as .NET's handler reports it.
+
 ## The options
 
 | `HttpAsmClientOptions` | Default | `SocketsHttpHandler`'s counterpart |
@@ -83,6 +106,8 @@ option that accepts any certificate. [Validating certificates](certificates.md) 
 | `Engine` | `Workers` | - |
 | `Workers` | one per CPU the process may use | - |
 | `IoBackend` | `Epoll` (or `IoUring`) | - |
+| `MaxResponseDrainSize` | 1 MiB | `MaxResponseDrainSize` |
+| `ResponseDrainTimeout` | two seconds | `ResponseDrainTimeout` |
 
 The handler copies the options when it is built: changing them afterwards changes no handler.
 
@@ -91,6 +116,8 @@ The handler copies the options when it is built: changing them afterwards change
 - **A connect that fails fails its request at once**, with its own error (`ECONNREFUSED`, `ETIMEDOUT`, the TLS alert);
   the next request dials again.
 - **`IdleTimeout` or `ConnectionLifetime` at zero** reuses nothing: every request asks the server to close.
+- **`MaxResponseDrainSize` or `ResponseDrainTimeout` at zero** drains nothing: a response disposed before its end
+  closes its connection.
 - **Host names** are resolved once a minute rather than for every request; a request that fails makes the next one
   resolve its name again.
 
@@ -100,10 +127,11 @@ The handler copies the options when it is built: changing them afterwards change
 - **`TrustedRoots` replaces the system's roots**: a handler trusting a private root fails every public site
   (`unknown_ca`). Use one handler per trust.
 - **`Blocking` with many requests waiting** starves (above).
-- **Bodies are read whole** until streaming comes: a response is held in memory entirely before `SendAsync` returns,
-  `HttpCompletionOption.ResponseHeadersRead` included.
-- **`ExpectContinue` sends no expectation** until streaming comes: the body goes with the head, so a server that would
-  refuse the request reads its body first. (HTTP allows a client never to ask; the request is answered either way.)
+- **A response never disposed holds its connection**: its body's rest waits unread, and the connection carries no
+  other request. Dispose every response - a `using` - or read its body to the end, as with .NET's own handler.
+- **`ExpectContinue` sends no expectation** until streamed request bodies come: the body goes with the head, so a
+  server that would refuse the request reads its body first. (HTTP allows a client never to ask; the request is
+  answered either way.)
 - **Redirects are returned, not followed**, until the phase that brings them: a 3xx answer is the response.
 
 What it costs against `SocketsHttpHandler`, measured: [the HttpClient handler's benchmarks](../benchmarks/httpclient.md).
