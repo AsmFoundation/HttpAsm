@@ -90,6 +90,10 @@ internal sealed class WorkersEngine : IClientEngine
     /// <summary>(C1) Guards <see cref="_tls"/>'s creation: two first https requests at once make one setup.</summary>
     private readonly Lock _tlsGate = new();
 
+    /// <summary>(M5's client, C2, under measurement) How answers' bodies are handed over: whole (C1's), or streamed
+    /// from the head on - pushed or pulled (<see cref="HttpAsmClientOptions.Streaming"/>).</summary>
+    private readonly HttpAsmBodyStreaming _streaming;
+
     /// <summary>The engine: its server created and started.</summary>
     /// <param name="options">The handler's copy of the options.</param>
     /// <exception cref="HttpRequestException">The server could not be created or started (its -errno named).</exception>
@@ -112,6 +116,7 @@ internal sealed class WorkersEngine : IClientEngine
         _lifetimeMs = options.ConnectionLifetime == Timeout.InfiniteTimeSpan
             ? 0u
             : (uint)Math.Max(1, (long)options.ConnectionLifetime.TotalMilliseconds);
+        _streaming = options.Streaming;
         _server = StartServer(workers, options.IoBackend);
     }
 
@@ -200,6 +205,7 @@ internal sealed class WorkersEngine : IClientEngine
         using var pin = body is { } lent ? lent.Pin() : default;
         var pending = new Pending(this, request, cancellationToken);
         var handle = GCHandle.Alloc(pending);
+        pending.Handle = handle;
         var result = -1;                            // stays non-zero unless the post took the request
         // The server and the origin's upstream are read only inside this guard (no await in it): Dispose frees them
         // once no thread is here (_posting says why the pair cannot miss each other).
@@ -234,13 +240,15 @@ internal sealed class WorkersEngine : IClientEngine
         finally
         {
             // done() has run (the task is complete) and the registration is disposed (a cancel under way returned):
-            // the handle value may now go to another request.
-            handle.Free();
+            // the handle value may now go to another request - (C2) once a streamed body's final status released
+            // its own reference too (Pending.ReleaseHandle: whichever comes last frees it).
+            pending.ReleaseHandle();
         }
     }
 
     /// <summary>Asks the workers to end a posted request (httpasm_upstream_cancel); a request that ended first is left as
-    /// it is. Inside the same guard as a post: the server is read only while Dispose cannot free it.</summary>
+    /// it is. Inside the same guard as a post: the server is read only while Dispose cannot free it. (C2) A streamed
+    /// body's too (<see cref="CancelStream"/>): its connection closes and its final status is -ECANCELED.</summary>
     /// <param name="context">The request's done() context, its GC handle.</param>
     private void Cancel(nint context)
     {
@@ -258,8 +266,49 @@ internal sealed class WorkersEngine : IClientEngine
         }
     }
 
+    /// <summary>(C2) Ends a streamed body in its worker (<see cref="Cancel"/>): a read's token, or the body disposed
+    /// before its end. Called under the body's gate, never after its final status.</summary>
+    /// <param name="context">The request's context, its GC handle (alive until the final status).</param>
+    internal void CancelStream(nint context) => Cancel(context);
+
+    /// <summary>(C2) Lends a buffer to a pulled body's worker (httpasm_upstream_read), inside the posting guard.</summary>
+    /// <param name="stream">The native stream.</param>
+    /// <param name="buffer">The buffer, pinned until the answer.</param>
+    /// <param name="length">Its room (at least 1).</param>
+    /// <returns>0; -ECANCELED once the engine is disposed (its stop ends the body); the call's own refusal.</returns>
+    internal unsafe int ReadStream(nint stream, byte* buffer, int length)
+    {
+        Interlocked.Increment(ref _posting);
+        try
+        {
+            return Volatile.Read(ref _disposed) != 0 ? Ecanceled : Native.UpstreamRead(_server, stream, buffer, (nuint)length);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _posting);
+        }
+    }
+
+    /// <summary>(C2) Resumes a pushed body its delivery paused (httpasm_upstream_resume), inside the posting guard. A
+    /// refusal once the engine is disposed is left to the stop, whose final status ends the body.</summary>
+    /// <param name="stream">The native stream.</param>
+    internal void ResumeStream(nint stream)
+    {
+        Interlocked.Increment(ref _posting);
+        try
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+                Native.UpstreamResume(_server, stream);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _posting);
+        }
+    }
+
     /// <summary>Encodes the request and posts it to a worker: with its body lent (httpasm_upstream_post_borrowed) when
-    /// it has one, else without (httpasm_upstream_post).</summary>
+    /// it has one, else without (httpasm_upstream_post); (C2) streamed (httpasm_upstream_post_streamed, its body lent
+    /// until the head) when <see cref="_streaming"/> says so.</summary>
     /// <param name="request">The request.</param>
     /// <param name="origin">Its origin.</param>
     /// <param name="body">Its whole body, or null for a request without content.</param>
@@ -283,6 +332,17 @@ internal sealed class WorkersEngine : IClientEngine
             // the connection after the answer rather than keeping it idle - as for a request whose own Connection
             // field asked to close (HttpRequestHeaders.ConnectionClose).
             scratch.Fill(&native, f, text, close: !_reuse || scratch.CloseRequested);
+            if (_streaming != HttpAsmBodyStreaming.Whole)
+            {
+                // (C2) The answer streams from its head: head() is OnHead, the body's deliveries OnBody; a body lent
+                // until the head (PostAsync keeps it pinned until its task completes, which OnHead does).
+                var head = (nint)(delegate* unmanaged[Cdecl]<nint, nint, HttpAsmClientResponse*, int, void>)&OnHead;
+                var onBody = (nint)(delegate* unmanaged[Cdecl]<nint, byte*, nuint, int, int>)&OnBody;
+                var flags = (_streaming == HttpAsmBodyStreaming.Pull ? Native.StreamPull : 0u)
+                            | (body is not null ? Native.StreamLent : 0u);
+                return Native.UpstreamPostStreamed(_server, upstream, &native, body is not null ? (byte*)pin.Pointer : null,
+                    (nuint)(body?.Length ?? 0), flags, head, onBody, context);
+            }
             return body is { } lent
                 ? Native.UpstreamPostBorrowed(_server, upstream, &native, (byte*)pin.Pointer, (nuint)lent.Length, done, context)
                 : Native.UpstreamPost(_server, upstream, &native, null, 0, done, context);
@@ -396,6 +456,84 @@ internal sealed class WorkersEngine : IClientEngine
     }
 
     /// <summary>
+    /// (C2) head(), on the worker: an answer whose body is still on its way completes the request's task now, its
+    /// content the body read as it comes (<see cref="StreamedContent"/> over a <see cref="PushBody"/> or a
+    /// <see cref="PullBody"/>); one that came whole, or a failure, ends it as <see cref="OnDone"/> does. The body
+    /// holds a reference to the request's GC handle - taken before the task completes, so the send's own release
+    /// cannot free it first - until its final status. Never throws: a body made before a failure is abandoned (its
+    /// connection closed), never left holding one.
+    /// </summary>
+    /// <param name="context">The pending request's GCHandle.</param>
+    /// <param name="stream">The body on its way, or 0 (whole, or failed).</param>
+    /// <param name="response">The head (and a whole answer's body), its pointers valid for this call; null with an
+    /// error.</param>
+    /// <param name="error">0, or the failure.</param>
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void OnHead(nint context, nint stream, HttpAsmClientResponse* response, int error)
+    {
+        var pending = (Pending)GCHandle.FromIntPtr(context).Target!;
+        try
+        {
+            if (stream == 0)
+            {
+                Answer(pending, response, error);
+                return;
+            }
+            StreamedBody body = pending.Engine._streaming == HttpAsmBodyStreaming.Pull
+                ? new PullBody(pending.Engine, stream, pending)
+                : new PushBody(pending.Engine, stream, pending);
+            pending.AddHandleReference();
+            pending.Body = body;
+            pending.Completion.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, new StreamedContent(body)));
+        }
+        catch (Exception e)
+        {
+            pending.Body?.Abandon();
+            pending.Completion.TrySetException(e);
+        }
+    }
+
+    /// <summary>(C2) on_body, on the worker: the body's delivery. Never throws (the body's own code does not; anything
+    /// else is swallowed rather than let into the worker, which it would end).</summary>
+    /// <param name="context">The pending request's GCHandle (alive until the final status).</param>
+    /// <param name="octets">The octets (a pulled read's own buffer), or null.</param>
+    /// <param name="length">How many.</param>
+    /// <param name="status">0 more, 1 the end, below 0 the failure.</param>
+    /// <returns>(pushed) nonzero to pause the connection.</returns>
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe int OnBody(nint context, byte* octets, nuint length, int status)
+    {
+        try
+        {
+            return ((Pending)GCHandle.FromIntPtr(context).Target!).Body!.Deliver(octets, length, status);
+        }
+        catch (Exception)
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>A request's whole outcome (done()'s, or a streamed post's head() without a stream): the response with
+    /// its body copied out (pooled from <see cref="ResponseBuilder.PoolThreshold"/>), or the failure - a -ECANCELED
+    /// the token asked for as a cancellation.</summary>
+    /// <param name="pending">The request.</param>
+    /// <param name="response">The answer, or null with an error.</param>
+    /// <param name="error">0, or the failure.</param>
+    private static unsafe void Answer(Pending pending, HttpAsmClientResponse* response, int error)
+    {
+        if (response is null)
+        {
+            if (error == Ecanceled && pending.Token.IsCancellationRequested)
+                pending.Completion.TrySetCanceled(pending.Token);
+            else
+                pending.Completion.TrySetException(new HttpRequestException($"HttpAsm's client engine failed the request: {Errors.Describe(error)}."));
+            return;
+        }
+        var content = ResponseBuilder.Content(new ReadOnlySpan<byte>(response->Body, checked((int)response->BodyLength)));
+        pending.Completion.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, content));
+    }
+
+    /// <summary>
     /// Stops the workers and frees the server and the upstreams: requests on their way finish within the stop's grace
     /// (5 s) or fail (-ECANCELED), their tasks with them; a request racing this is refused (ObjectDisposedException, or
     /// the library's -ECANCELED) or ends in its done() - never left waiting. Safe beside requests on other threads; a
@@ -432,12 +570,37 @@ internal sealed class WorkersEngine : IClientEngine
         }
     }
 
-    /// <summary>A request on its way: the message it answers, the task the caller awaits, and how to end it early.</summary>
+    /// <summary>A request on its way: the message it answers, the task the caller awaits, and how to end it early;
+    /// (C2) and its streamed body, once its head came.</summary>
     /// <param name="engine">The engine that posted it (whose server a cancel goes to).</param>
     /// <param name="request">The request.</param>
     /// <param name="token">The caller's token: a -ECANCELED it asked for ends the task as canceled.</param>
-    private sealed class Pending(WorkersEngine engine, HttpRequestMessage request, CancellationToken token)
+    internal sealed class Pending(WorkersEngine engine, HttpRequestMessage request, CancellationToken token)
     {
+        /// <summary>(C2) References to <see cref="Handle"/>: the send's (PostAsync, until its task completed and its
+        /// token's registration is gone) and a streamed body's (until its final status). The last release frees
+        /// it: until then a cancel may still name its value.</summary>
+        private int _handleReferences = 1;
+
+        /// <summary>The engine that posted it.</summary>
+        internal WorkersEngine Engine { get; } = engine;
+
+        /// <summary>The request's GC handle (this object): the callbacks' context.</summary>
+        internal GCHandle Handle { get; set; }
+
+        /// <summary>(C2) The body still on its way once head() gave a stream; null otherwise.</summary>
+        internal StreamedBody? Body { get; set; }
+
+        /// <summary>(C2) A streamed body takes its reference to the handle (head(), before the task completes).</summary>
+        internal void AddHandleReference() => Interlocked.Increment(ref _handleReferences);
+
+        /// <summary>Releases one reference to the handle, freeing it with the last.</summary>
+        internal void ReleaseHandle()
+        {
+            if (Interlocked.Decrement(ref _handleReferences) == 0)
+                Handle.Free();
+        }
+
         /// <summary>The request, set as its response's RequestMessage.</summary>
         internal HttpRequestMessage Request { get; } = request;
 
@@ -453,6 +616,6 @@ internal sealed class WorkersEngine : IClientEngine
         internal TaskCompletionSource<HttpResponseMessage> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         /// <summary>The token's callback: asks the workers to end the request; its done() then ends the task.</summary>
-        internal void Cancel() => engine.Cancel(Context);
+        internal void Cancel() => Engine.Cancel(Context);
     }
 }

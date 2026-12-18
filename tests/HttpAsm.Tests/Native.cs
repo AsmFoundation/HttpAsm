@@ -3498,6 +3498,42 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_cancel")]
     internal static partial int UpstreamCancel(nint server, nint context);
 
+    /// <summary>int httpasm_upstream_post_streamed(server, upstream, request, body, length, flags, head, on_body,
+    /// context) (M5's client, C2): httpasm_upstream_post whose answer streams - head() as soon as the head is whole
+    /// (the stream, or NULL when the answer came whole or failed), then the body pushed to on_body or pulled by
+    /// <see cref="UpstreamRead"/>.</summary>
+    /// <param name="server">A started server (a no-listen one, usually).</param>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="request">The request (copied).</param>
+    /// <param name="body">The body (copied, or lent until the head with <see cref="StreamAbi.Lent"/>).</param>
+    /// <param name="length">Its length.</param>
+    /// <param name="flags"><see cref="StreamAbi.Pull"/>, <see cref="StreamAbi.Lent"/>; any other bit is refused.</param>
+    /// <param name="head">void (*)(void *context, httpasm_upstream_stream *, const httpasm_client_response *, int error).</param>
+    /// <param name="onBody">int (*)(void *context, const uint8_t *octets, size_t length, int status).</param>
+    /// <param name="context">Both callbacks' first argument, and httpasm_upstream_cancel's key.</param>
+    /// <returns>0, -EINVAL, -ECANCELED, -HTTPASM_ERROR_* or -ENOMEM.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_post_streamed")]
+    internal static partial int UpstreamPostStreamed(nint server, nint upstream, HttpRequest* request, byte* body, nuint length,
+        uint flags, nint head, nint onBody, nint context);
+
+    /// <summary>int httpasm_upstream_resume(server, stream) (C2): a pushed body paused by on_body reads on.</summary>
+    /// <param name="server">The server it was posted to.</param>
+    /// <param name="stream">The stream head() gave.</param>
+    /// <returns>0, -EINVAL (a NULL argument, a pulled stream), -EBUSY (one already on its way) or -ECANCELED.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_resume")]
+    internal static partial int UpstreamResume(nint server, nint stream);
+
+    /// <summary>int httpasm_upstream_read(server, stream, buffer, capacity) (C2): lends a buffer for a pulled body's
+    /// next octets, which on_body then gets on the worker (octets: this buffer).</summary>
+    /// <param name="server">The server it was posted to.</param>
+    /// <param name="stream">The stream head() gave.</param>
+    /// <param name="buffer">The buffer (kept until on_body returns).</param>
+    /// <param name="capacity">Its room (0 is refused).</param>
+    /// <returns>0, -EINVAL (a NULL argument, capacity 0, a pushed stream), -EBUSY (a read already on its way) or
+    /// -ECANCELED.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_read")]
+    internal static partial int UpstreamRead(nint server, nint stream, byte* buffer, nuint capacity);
+
     /// <summary>const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange
     /// *exchange): HTTPS's state of the exchange's connection, or NULL on cleartext.</summary>
     /// <param name="exchange">The exchange.</param>

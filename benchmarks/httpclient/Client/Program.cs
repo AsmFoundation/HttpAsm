@@ -24,8 +24,17 @@
 //   workers     HttpClient over HttpAsmHandler, HttpAsm's own worker (one, on the process's one CPU) carrying each
 //               request posted to it over its pooled connections, answered on the worker (HttpAsmClientEngine.Workers,
 //               the default).
+//   workers-push, workers-pull
+//               (M5's client, C2, under measurement: the owner's pick of 2026-12-17, "measure both") workers with the
+//               answer handed over at its head and its body streamed - pushed into a bounded queue, or pulled with each
+//               read's buffer lent to the worker - through the internal HttpAsmClientOptions.Streaming (the handler's
+//               InternalsVisibleTo names this bench while C2 is measured); workers alone reads every body whole (C1).
 // C0's third engine, netsockets (.NET's sockets with HttpAsm's HTTP/1.1 codec), was removed by the owner's pick after
 // C0 (2026-12-14): the reports before then have it.
+// HTTPCLIENT_BENCH_READ=N (C2, 2026-12-18): every request reads its body as a stream instead of whole - GetAsync with
+// ResponseHeadersRead, then ReadAsync into one N-octet buffer of the loop's until the end, the octets counted and checked
+// against the expected length - as a caller that streams a download does; HTTPCLIENT_BENCH_READ_DELAY_MS=M waits M ms
+// after each read (a reader slower than the network). raw has no such mode.
 // Every answer is checked: status 200 and exactly the expected octets; anything else counts as a failure, and a run
 // with failures is no measurement (httpclient.sh refuses it).
 // (C1's https, 2026-12-16) An https:// URL runs over TLS; HTTPCLIENT_BENCH_TRUST names the root every kind trusts
@@ -64,6 +73,9 @@ var seconds = double.Parse(args[3], System.Globalization.CultureInfo.InvariantCu
 var expected = long.Parse(args[4]);
 var warmup = args.Length > 5 ? double.Parse(args[5], System.Globalization.CultureInfo.InvariantCulture) : 2.0;
 var upload = long.TryParse(Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_UPLOAD"), out var u) && u > 0 ? u : 0;
+// (C2) A stream's reads: their buffer's size (0: the body read whole), and a pause after each.
+var readSize = int.TryParse(Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_READ"), out var rs) && rs > 0 ? rs : 0;
+var readDelay = int.TryParse(Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_READ_DELAY_MS"), out var rd) && rd > 0 ? rd : 0;
 var targets = Target.Parse(args[1], expected, upload);
 // The one array every upload sends (its octets are 'u': the server only counts them).
 var uploadBody = upload > 0 ? Enumerable.Repeat((byte)'u', checked((int)upload)).ToArray() : [];
@@ -103,6 +115,17 @@ switch (kind)
         // One worker: the process is held to one CPU ("1 core everywhere"), so a second loop would only share it.
         client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = HttpAsmClientEngine.Workers, Workers = 1, Tls = Trust(trustRoot) }));
         break;
+    case "workers-push":
+    case "workers-pull":
+        // (C2) The same engine, the body streamed from the head on: the internal switch under measurement.
+        client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions
+        {
+            Engine = HttpAsmClientEngine.Workers,
+            Workers = 1,
+            Tls = Trust(trustRoot),
+            Streaming = kind == "workers-pull" ? HttpAsmBodyStreaming.Pull : HttpAsmBodyStreaming.Push,
+        }));
+        break;
     case "raw":
         // raw writes and reads octets on a plain socket: no TLS (httpclient.sh leaves it out of https runs)
         if (trustRoot is not null)
@@ -127,7 +150,60 @@ if (Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_CLOSE") == "1")
     }
     client.DefaultRequestHeaders.ConnectionClose = true;
 }
-if (client is not null)
+if (readSize > 0 && client is null)
+{
+    Console.Error.WriteLine("httpclient-bench: raw reads bodies whole - leave it out of a stream-reading scenario");
+    return 2;
+}
+if (client is not null && readSize > 0)
+{
+    // (C2) A stream-reading caller: the response at its head, the body read in the loop's own buffer as it comes, the
+    // octets counted. The buffer is the loop's, made once, as a downloading caller reuses one.
+    loop = async (start, token) =>
+    {
+        var readBuffer = new byte[readSize];
+        for (var next = start; !token.IsCancellationRequested; next++)
+        {
+            var target = targets[next % targets.Length];
+            try
+            {
+                long length = -1;
+                using (var response = await client.GetAsync(target.Uri, HttpCompletionOption.ResponseHeadersRead, token))
+                {
+                    if (response.StatusCode == HttpStatusCode.OK)
+                    {
+                        await using var stream = await response.Content.ReadAsStreamAsync(token);
+                        length = 0;
+                        int n;
+                        while ((n = await stream.ReadAsync(readBuffer, token)) > 0)
+                        {
+                            length += n;
+                            if (readDelay > 0)
+                                await Task.Delay(readDelay, token);
+                        }
+                    }
+                }
+                if (length == target.Expected)
+                {
+                    Interlocked.Increment(ref requests);
+                    Interlocked.Add(ref octets, length);
+                }
+                else
+                    Interlocked.Increment(ref failures);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception e)
+            {
+                if (Interlocked.Increment(ref failures) <= 3)
+                    Console.Error.WriteLine($"httpclient-bench: {e.GetType().Name}: {e.Message}");
+            }
+        }
+    };
+}
+else if (client is not null)
 {
     // GetByteArrayAsync: the everyday way to read an answer whole, one copy of the body for every handler (it
     // reads the content's stream into an array of the announced length). An upload is PostAsync with the shared

@@ -642,6 +642,9 @@ HTTPASM_UPSTREAM_ROUND_ROBIN    equ 1   ; each request starts one member further
 HTTPASM_UPSTREAM_MEMBER_PLAIN   equ 0   ; HTTP/1.1 in the clear
 HTTPASM_UPSTREAM_MEMBER_TLS     equ 1   ; (M5's client, C1) HTTP/1.1 over TLS, under the options' tls and tls_options
 HTTPASM_UPSTREAM_FAIL_FAST      equ 1   ; (C1) httpasm_upstream_options.flags: a failed dial fails its request at once
+; (C2) httpasm_upstream_post_streamed's flags
+HTTPASM_UPSTREAM_STREAM_PULL    equ 1   ; pulled reads (httpasm_upstream_read); pushed chunks without it
+HTTPASM_UPSTREAM_STREAM_LENT    equ 2   ; the request's body lent until the answer's head, as _post_borrowed
                                         ; with its own error, and no member rests
 
 ; httpasm_upstream_member (httpasm.h): 32 octets (2026-12-18; 16, IPv4 alone, before).
@@ -675,6 +678,10 @@ extern httpasm_exchange_send        ; int (exchange, upstream, request, body, le
 extern httpasm_upstream_post        ; int (server, upstream, request, body, length, done, context): from any thread (M5's client)
 extern httpasm_upstream_post_borrowed ; int (server, upstream, request, body, length, done, context): the body lent until done() (M5's client, C1)
 extern httpasm_upstream_cancel      ; int (server, context): ends a posted request early, done() hears -ECANCELED (M5's client, C1)
+extern httpasm_upstream_post_streamed ; int (server, upstream, request, body, length, flags, head, on_body, context): (C2)
+                                    ;  the head at once, then the body pushed to on_body or pulled by reads
+extern httpasm_upstream_resume      ; int (server, stream): (C2) a pushed body paused by on_body reads on
+extern httpasm_upstream_read        ; int (server, stream, buffer, capacity): (C2) a pulled body's next octets
 
 ; -----------------------------------------------------------------------------
 ; The proxy (phase G2, httpasm.h "The proxy"): an httpasm_handler that routes each request by its

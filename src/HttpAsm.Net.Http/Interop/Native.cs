@@ -681,6 +681,60 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_cancel")]
     internal static partial int UpstreamCancel(nint server, nint context);
 
+    /// <summary>(M5's client, C2) HTTPASM_UPSTREAM_STREAM_PULL: the body pulled into buffers <see cref="UpstreamRead"/>
+    /// lends; without it, pushed to on_body as the worker decodes it.</summary>
+    internal const uint StreamPull = 1;
+
+    /// <summary>(C2) HTTPASM_UPSTREAM_STREAM_LENT: the request's body lent until the answer's head (or the request's
+    /// failure before it), as <see cref="UpstreamPostBorrowed"/> lends it until done().</summary>
+    internal const uint StreamLent = 2;
+
+    /// <summary>
+    /// (C2) <see cref="UpstreamPost"/> whose answer streams: head() on the worker as soon as the answer's head is whole -
+    /// (context, the stream, the response, 0) with the body still on its way, or (context, NULL, the whole response, 0)
+    /// when it came whole, or (context, NULL, NULL, error) - then the body to on_body: pushed as decoded (a nonzero return
+    /// pauses until <see cref="UpstreamResume"/>) or pulled one <see cref="UpstreamRead"/> at a time. A failure, a cancel
+    /// (<see cref="UpstreamCancel"/> with the context) or the stop ends it with that status in on_body; nothing follows a
+    /// final status, and no resume or read may follow one (the record is freed with it).
+    /// </summary>
+    /// <param name="server">A started server.</param>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="request">The request (the writer's framing); may go on return.</param>
+    /// <param name="body">The body's octets: copied, or (<see cref="StreamLent"/>) lent until head() - pinned until
+    /// then; or null.</param>
+    /// <param name="length">Their count.</param>
+    /// <param name="flags"><see cref="StreamPull"/>, <see cref="StreamLent"/>.</param>
+    /// <param name="head">void (*)(void *context, httpasm_upstream_stream *stream, const httpasm_client_response *, int).</param>
+    /// <param name="onBody">int (*)(void *context, const uint8_t *octets, size_t length, int status): status 0 more,
+    /// 1 the end, &lt; 0 the failure.</param>
+    /// <param name="context">Both callbacks' first argument, and the cancel's key.</param>
+    /// <returns><see cref="UpstreamPost"/>'s results (0: head() will be called exactly once), and -EINVAL also for a NULL
+    /// callback or an unknown flag.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_post_streamed")]
+    internal static partial int UpstreamPostStreamed(nint server, nint upstream, HttpAsmRequest* request, byte* body, nuint length,
+                                                     uint flags, nint head, nint onBody, nint context);
+
+    /// <summary>(C2) A pushed body paused by on_body's nonzero return reads on. From any thread, once per pause; never
+    /// after the final status.</summary>
+    /// <param name="server">The server the request was posted to.</param>
+    /// <param name="stream">The stream head() gave.</param>
+    /// <returns>0; -EINVAL (a NULL argument, a pulled stream); -EBUSY (a resume already on its way); -ECANCELED (the
+    /// worker ended).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_resume")]
+    internal static partial int UpstreamResume(nint server, nint stream);
+
+    /// <summary>(C2) Lends a buffer for a pulled body's next octets: on_body then gets them on the worker, octets this
+    /// buffer - as many as came, at least one, or status 1 at the end, or the failure. One read at a time; the buffer
+    /// stays pinned until on_body returns; never after the final status.</summary>
+    /// <param name="server">The server the request was posted to.</param>
+    /// <param name="stream">The stream head() gave.</param>
+    /// <param name="buffer">The buffer.</param>
+    /// <param name="capacity">Its room (at least 1).</param>
+    /// <returns>0; -EINVAL (a NULL argument, a capacity of 0, a pushed stream); -EBUSY (a read already on its way);
+    /// -ECANCELED (the worker ended).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_read")]
+    internal static partial int UpstreamRead(nint server, nint stream, byte* buffer, nuint capacity);
+
     /// <summary>
     /// (C1) Connects a blocking HTTP/1.1 client over TLS: the connect, then the whole handshake under the timeout,
     /// the server's chain validated by the configuration's trust store against the options' reference identity.

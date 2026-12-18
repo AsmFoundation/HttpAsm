@@ -8,7 +8,8 @@
  *   GET /             a small page naming the connection (protocol, TLS version - "over TLS 1.2" or
  *                     "over TLS 1.3" (M3 step 10c) -, suite, group, scheme, whether it resumed or
  *                     came in 0-RTT): what a person in a browser checks;
- *   GET /bytes/N      N octets of 'x' (16 MiB at most): throughput;
+ *   GET /bytes/N      N octets of 'x' (64 MiB at most - 16 until M5's C2, whose stream scenarios read 64 MiB
+ *                     answers): throughput;
  *   POST /echo        the body back;
  *   POST /sink        (M5's C1, 2026-12-14) the body's length in decimal: an upload's octets all counted, a few
  *                     octets back - what benchmarks/httpclient's upload scenario sends to, so its cost is the
@@ -307,8 +308,9 @@ static void keylog(void *context, const char *label, const uint8_t random[32], c
 
 /* ---- The handler. */
 
-/* x16m: /bytes/N's octets ('x' up to 16 MiB). */
-static uint8_t x16m[16 << 20];
+/* x64m: /bytes/N's octets ('x' up to 64 MiB: benchmarks/httpclient's C2 stream scenarios read 64 MiB answers; the
+   pages are touched once, at start). */
+static uint8_t x64m[64 << 20];
 
 /* target_starts: whether the request-target starts with prefix (its length into *n). */
 static int target_starts(const httpasm_request *r, const char *prefix, size_t *n)
@@ -415,11 +417,11 @@ static void handler(void *context, httpasm_exchange *exchange)
     }
     if (target_starts(r, "/bytes/", &n)) {
         unsigned long size = 0;
-        for (size_t i = n; i < r->target_length && r->target[i] >= '0' && r->target[i] <= '9' && size <= sizeof x16m; i++)
+        for (size_t i = n; i < r->target_length && r->target[i] >= '0' && r->target[i] <= '9' && size <= sizeof x64m; i++)
             size = size * 10 + (unsigned long)(r->target[i] - '0');
-        if (size > sizeof x16m)
-            size = sizeof x16m;
-        httpasm_exchange_respond(exchange, 200, NULL, 0, x16m, size);
+        if (size > sizeof x64m)
+            size = sizeof x64m;
+        httpasm_exchange_respond(exchange, 200, NULL, 0, x64m, size);
         return;
     }
     if (target_starts(r, "/echo", &n) && r->target_length == n) {
@@ -786,7 +788,7 @@ int main(int argc, char **argv)
     }
     if ((opt.cert == NULL) != (opt.key == NULL))
         usage("--cert and --key go together");
-    memset(x16m, 'x', sizeof x16m);
+    memset(x64m, 'x', sizeof x64m);
 
     /* TLS: the key, the chain, the configuration */
     static httpasm_tls13_server_config config;

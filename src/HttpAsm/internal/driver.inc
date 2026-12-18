@@ -58,6 +58,7 @@ EPOLLOUT            equ 0x004
 EPOLLERR            equ 0x008
 EPOLLHUP            equ 0x010
 EPOLLRDHUP          equ 0x2000
+EPOLLONESHOT        equ 0x40000000  ; (M5's client, C2) one report, then disarmed until the next EPOLL_CTL_MOD
 EPOLL_CTL_ADD       equ 1
 EPOLL_CTL_DEL       equ 2
 EPOLL_CTL_MOD       equ 3
@@ -69,6 +70,7 @@ MSG_DONTWAIT        equ 0x40    ; this one call never blocks (io_uring: fails wi
 SHUT_RD             equ 0   ; a listener's: it stops listening, whoever holds copies (begin_stop)
 SHUT_WR             equ 1
 EAGAIN              equ 11
+EBUSY               equ 16      ; (M5's client, C2) a stream's resume or read already on its way
 EINTR               equ 4
 EINVAL              equ 22
 ENOMEM              equ 12
@@ -1418,7 +1420,33 @@ struc usend
     ; body never copied. 0 and 0 for a body copied into .bytes (every other request).
     .body:              resq 1  ; the borrowed body, or 0
     .body_length:       resq 1  ; its octets, or 0
+    ; (M5's client, C2) A streamed answer (httpasm_upstream_post_streamed). .on_body 0: the answer goes whole to
+    ; done() (every other request). Else done() is the httpasm_upstream_head, called as soon as the head is whole
+    ; - with this record as the stream when a body is still on its way - and the body goes to .on_body: pushed
+    ; as the worker decodes it, or pulled into the buffers httpasm_upstream_read lends. The record lives until the
+    ; body's final status went and no resume or read of it is on its way (UST_QUEUED).
+    .on_body:           resq 1  ; int (*)(void *context, const uint8_t *octets, size_t length, int status), or 0
+    .stream_conn:       resq 1  ; the connection carrying the body, from the head on; 0 once it closed
+    .read_buffer:       resq 1  ; (pulled) httpasm_upstream_read's buffer: its post's payload, written by the
+                                ; reader's thread before the push - the worker reads it only in stream_control
+    .read_capacity:     resq 1  ;          its room, likewise
+    .lent:              resq 1  ; (pulled) the read the worker took and answers next: its buffer, or 0 (none
+                                ; taken) - the worker's alone, copied from .read_buffer when it takes the post
+    .lent_capacity:     resq 1  ;          its room
+    .stream:            resd 1  ; UST_* bits
+    .stream_pad:        resd 1  ; (the record's size stays a multiple of 8)
 endstruc
+; usend.stream's bits (C2). UST_QUEUED alone is set by other threads (httpasm_upstream_resume and _read, with lock
+; bts); the worker clears it and owns every other bit - always with lock or / lock and, as a bts may come between
+; its read and its write.
+UST_PULL            equ 1       ; pulled reads; pushed chunks without it
+UST_HEAD            equ 2       ; the head went with this record as its stream: the body streams, and its
+                                ; failures go to .on_body
+UST_PAUSED          equ 4       ; (pushed) on_body asked to pause: nothing is read until a resume
+UST_QUEUED_BIT      equ 3       ; this record is on its worker's posts' stack as a resume or a read
+UST_QUEUED          equ 1 << UST_QUEUED_BIT
+UST_FINAL           equ 16      ; its final status went: no call follows; freed once it is not queued
+UST_WHOLE           equ 32      ; (pulled) the answer is whole in the input: what is left is delivery
 ; What follows a C_UPSTREAM conn in its block (UPX: its offset).
 struc upx
     .pool:              resq 1
@@ -1446,6 +1474,9 @@ struc upx
                                 ; freed by munmap (ha_conn_free), not a heap block (input_grow)
     .upad:              resd 1
     .response:          resb httpasm_client_response_size
+    ; (M5's client, C2) A streamed body's octets in the input start here: those before it were delivered (a pulled
+    ; read takes less than the input holds; the rest is moved down only when the input needs room).
+    .stream_from:       resq 1
 endstruc
 ; An answer whose input passes this moves once into a mapping of its own, which then grows with
 ; mremap: the kernel moves page tables, not octets, so a 64 MiB answer is never copied as it grows

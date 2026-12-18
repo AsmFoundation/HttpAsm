@@ -9138,6 +9138,64 @@ int httpasm_upstream_post_borrowed(httpasm_server *server, httpasm_upstream *ups
  * cancel may end the request that has it next; the server must outlive the call, as for a post. */
 int httpasm_upstream_cancel(httpasm_server *server, void *context);
 
+/* (M5's client, C2) A streamed answer's body on its way: the handle httpasm_upstream_post_streamed's head callback
+ * gives, valid until the body's final status (httpasm_upstream_body) - opaque. */
+typedef struct httpasm_upstream_stream httpasm_upstream_stream;
+
+/* (C2) A streamed post's head, on the worker: stream names the body still on its way - response's head whole, its body
+ * NULL and body_length 0, every pointer valid until this returns - or is NULL when no body follows: the answer came
+ * whole with its head (response as httpasm_upstream_done gets it, the body in it) or failed (response NULL, error < 0,
+ * as done()'s errors). Copy what is kept: the head's octets are the input's, reused for the body once this returns. */
+typedef void (*httpasm_upstream_head)(void *context, httpasm_upstream_stream *stream,
+                                      const httpasm_client_response *response, int error);
+
+/* (C2) A streamed body's octets, on the worker: octets[0..length), valid until it returns, and status 0 (more to come),
+ * 1 (the body's end: no call follows) or < 0 (the body failed - -ECONNRESET, -ETIMEDOUT, -ECANCELED, -EMSGSIZE,
+ * -HTTPASM_ERROR_*: no call follows). Pushed (the post without HTTPASM_UPSTREAM_STREAM_PULL): called as the worker
+ * decodes the body, each time with what is there; a nonzero return pauses the connection's reads until
+ * httpasm_upstream_resume (the return of a call with status != 0 is not read). Pulled: called once for each
+ * httpasm_upstream_read, octets that read's buffer and length what was put in it - and once with no read waiting
+ * (octets NULL) for a cancel's or a stop's final status. A chunked body's trailer fields are not delivered when it
+ * streams. */
+typedef int (*httpasm_upstream_body)(void *context, const uint8_t *octets, size_t length, int status);
+
+#define HTTPASM_UPSTREAM_STREAM_PULL  1u   /* (C2) pulled reads: nothing is read past the head until a read lends its
+                                              buffer (httpasm_upstream_read); without it, pushed chunks */
+#define HTTPASM_UPSTREAM_STREAM_LENT  2u   /* (C2) the request's body lent until the answer's head (or its final
+                                              failure), as httpasm_upstream_post_borrowed lends it; copied without */
+
+/* (M5's client, C2: the owner's pick of 2026-12-17, "measure both") httpasm_upstream_post whose answer streams: head()
+ * as soon as the answer's head is whole, then the body as it comes - pushed to on_body as the worker decodes it, or
+ * (HTTPASM_UPSTREAM_STREAM_PULL) pulled into the buffers httpasm_upstream_read lends. An answer whose whole body came
+ * with its head goes to head() whole, stream NULL, as httpasm_upstream_done would get it: nothing streams. A streamed
+ * body is not bounded by the upstream's max_response (it bounds the answers held whole): the reader holds the body, the
+ * library one input of it (64 KiB) at most. Before the head, a request is retried and cancelled as a post is; after
+ * it, a failure and a cancel (httpasm_upstream_cancel, the same context) end the body with that status in on_body, and
+ * a stop lets it go on within its grace, then ends it (-ECANCELED). No resume or read may follow the stream's final
+ * status: serialize them with on_body's final call - one racing it may touch the record after its free. Returns as
+ * httpasm_upstream_post; -EINVAL also for a NULL head or on_body, or a flag not known.
+ * Footgun: pushed, on_body's octets come as fast as the server sends - copy and return, or pause; a pause holds the
+ * connection, which the server's own sending then waits on. */
+int httpasm_upstream_post_streamed(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
+                                   const uint8_t *body, size_t length, uint32_t flags, httpasm_upstream_head head,
+                                   httpasm_upstream_body on_body, void *context);
+
+/* (C2) Pushed: reads on after on_body asked to pause. Only while paused: a paused connection is not read and nothing on
+ * it is looked at - a reset that came meanwhile is met after this resume, behind the octets the kernel holds (a cancel
+ * or a stop ends the body at once). From any thread; once per pause. Returns 0; -EINVAL (a NULL argument, or a pulled
+ * stream); -EBUSY (a resume or read of this stream is already on its way); -ECANCELED (its worker ended: a caller's
+ * mistake, past the final status). */
+int httpasm_upstream_resume(httpasm_server *server, httpasm_upstream_stream *stream);
+
+/* (C2) Pulled: lends buffer[0..capacity) for the body's next octets; on_body then gets them on the worker - as many as
+ * came, at least one, or status 1 at the end (with any last octets) or < 0. A cleartext body of known length is read
+ * from the socket straight into the buffer; any other is decoded first (chunked framing, TLS records) and copied. One
+ * read at a time; between reads nothing is read (nor looked at, as for a pause), so the server's sending waits in TCP
+ * for a reader that waits. From any thread. The buffer must stay until on_body returns. Returns 0; -EINVAL (a NULL
+ * argument, capacity 0, or a pushed stream); -EBUSY (a read is already on its way); -ECANCELED (its worker ended: a
+ * caller's mistake, past the final status). */
+int httpasm_upstream_read(httpasm_server *server, httpasm_upstream_stream *stream, uint8_t *buffer, size_t capacity);
+
 /* ------------------------------------------------------------------------------------------
  * The proxy (phase G2): an httpasm_handler that routes each request by its host to an upstream
  * and relays the answer, behind a gateway's access rules - by the client's network, and by a

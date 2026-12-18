@@ -31,6 +31,12 @@
 # flight each POSTing 1 KiB there - an API's typical body, its cost per request; upload-4k, upload-16k and upload-64k,
 # 16 in flight each, the sizes between, per request; connect (C1, 2026-12-16), 8 in flight each on a connection of
 # its own (Connection: close) - with TLS=on, a full handshake and the chain's validation a request - per request.
+# (M5's client, C2, 2026-12-18: the owner's pick of 2026-12-17, "measure both") Four scenarios read the body as a
+# stream, the response taken at its head (HTTPCLIENT_BENCH_READ: the read buffer's size): stream-16k and stream-64k,
+# one GET /bytes/67108864 at a time read in 16 or 64 KiB; streams, 32 GET /bytes/1048576 at once read in 64 KiB;
+# slow-reader, one GET /bytes/16777216 read in 64 KiB with 1 ms after each read (HTTPCLIENT_BENCH_READ_DELAY_MS), a
+# reader slower than the network - each per octet; the kinds workers-push and workers-pull stream the body, workers
+# reads it whole (C1) and streams it from memory. raw reads only whole bodies and is refused there.
 # TLS=on (C1's https, 2026-12-16): every scenario over https - the bench's makecert writes a P-256 root and a leaf for
 # localhost and 127.0.0.1 into the work folder, httpasm-serve presents the leaf (--cert/--key, ALPN http/1.1 alone),
 # and every kind trusts that root alone (HTTPCLIENT_BENCH_TRUST: SocketsHttpHandler through CustomRootTrust with no
@@ -145,6 +151,12 @@ scenario_args() {
     # (C1, 2026-12-16) Every request on a connection of its own (Connection: close), 8 in flight: a connection's
     # whole life a request - with TLS=on, a full handshake and the chain's validation each. raw has no such mode.
     connect) echo "/bytes/128 8 128 0 close" ;;
+    # (C2) Bodies read as streams: "<path> <in flight> <expected> <upload> keep <read size> <ms after each read>"
+    # (keep: no Connection: close - a placeholder that holds the fields after it in place).
+    stream-16k) echo "/bytes/67108864 1 67108864 0 keep 16384 0" ;;
+    stream-64k) echo "/bytes/67108864 1 67108864 0 keep 65536 0" ;;
+    streams) echo "/bytes/1048576 32 1048576 0 keep 65536 0" ;;
+    slow-reader) echo "/bytes/16777216 1 16777216 0 keep 65536 1" ;;
     *) echo "httpclient.sh: no scenario named $1" >&2; exit 2 ;;
   esac
 }
@@ -156,7 +168,7 @@ for round in $(seq "$rounds"); do
   # Every other round runs the kinds in reverse, so a drift over the round hits each kind from both sides.
   [ $(( round % 2 )) -eq 0 ] && order="$(echo "$kinds" | tr ' ' '\n' | tac | tr '\n' ' ')"
   for scenario in $scenarios; do
-    read -r path inflight expected upload close < <(scenario_args "$scenario")
+    read -r path inflight expected upload close readsize readdelay < <(scenario_args "$scenario")
     for token in $order; do
       # A kind may name a build of its own - LABEL:KIND@DIR runs KIND from DIR/httpclient-bench.dll, a whole bench
       # output with its own HttpAsm.Net.Http and libhttpasm.so beside it, and reports it as LABEL - so rival builds
@@ -171,7 +183,10 @@ for round in $(seq "$rounds"); do
       # would end the script at once - silently, before the message below and with the bench's stderr deleted by the
       # EXIT trap (2026-12-13: the first C0 run stopped so at the blocking kind with no word of why).
       code=0
-      line="$(HTTPCLIENT_BENCH_CLOSE="${close:+1}" HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" taskset -c "$client_cpu" "$dotnet" "$dll" "$kind" "$scheme://127.0.0.1:$port$path" \
+      closeflag=""
+      [ "${close:-}" = close ] && closeflag=1
+      line="$(HTTPCLIENT_BENCH_CLOSE="$closeflag" HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" HTTPCLIENT_BENCH_READ="${readsize:-0}" \
+        HTTPCLIENT_BENCH_READ_DELAY_MS="${readdelay:-0}" taskset -c "$client_cpu" "$dotnet" "$dll" "$kind" "$scheme://127.0.0.1:$port$path" \
         "$inflight" "$seconds" "$expected" 2> "$work/err")" || code=$?
       read -r _ requests octets failures cpu wall user sys minflt nvcsw nivcsw alloc gen0 gen1 gen2 <<< "$line"
       # A line without the usage and heap fields is a bench older than this script (built before 2026-12-14): its run
@@ -196,7 +211,7 @@ done
   echo
   for scenario in $scenarios; do
     unit="us/request"; scale=1000000; per=requests
-    case "$scenario" in large|upload) unit="ns/octet"; scale=1000000000; per=octets ;; esac
+    case "$scenario" in large|upload|stream-16k|stream-64k|streams|slow-reader) unit="ns/octet"; scale=1000000000; per=octets ;; esac
     echo "## $scenario ($unit of the client's CPU)"
     echo
     echo "| round | kind | requests/s | cost | ratio (sockets / kind) |"

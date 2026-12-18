@@ -8,7 +8,7 @@
 # run, per octet of the answers' bodies: meaningful whatever limits the run. Nothing is claimed from it - copy mode is
 # the tests' alone (httpasm.h's xdp_ifindex: a NIC without zero-copy is refused); the figure documents why.
 #
-# Each run: LOADS h3get processes at once, each one connection asking REQUESTS times for SIZE octets (16 MiB at most:
+# Each run: LOADS h3get processes at once, each one connection asking REQUESTS times for SIZE octets (64 MiB at most:
 # serve's /bytes). The client's checksum offload is off (as tests/native/xdp.sh's: veth would hand AF_XDP frames whose
 # UDP checksum is unfilled), in both modes alike.
 #

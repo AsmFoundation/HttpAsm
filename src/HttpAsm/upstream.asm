@@ -596,6 +596,15 @@ up_prepare:
     test    rax, rax
     cmovz   rcx, rax
     mov     [rbx + usend.body], rcx
+    ; (M5's client, C2) Not streamed (httpasm_upstream_post_streamed sets its own), no stream yet.
+    xor     eax, eax
+    mov     [rbx + usend.on_body], rax
+    mov     [rbx + usend.stream_conn], rax
+    mov     [rbx + usend.read_buffer], rax
+    mov     [rbx + usend.read_capacity], rax
+    mov     [rbx + usend.lent], rax
+    mov     [rbx + usend.lent_capacity], rax
+    mov     [rbx + usend.stream], rax       ; (and .stream_pad)
     mov     rax, rbx
     jmp     .out
 
@@ -886,6 +895,214 @@ httpasm_upstream_cancel:
     ret
 .end:
 
+; =============================================================================
+; (M5's client, C2: the owner's pick of 2026-12-17, "measure both") Streamed answers - httpasm.h's
+; httpasm_upstream_post_streamed, httpasm_upstream_resume and httpasm_upstream_read. A streamed post is a post
+; whose record names an on_body: the worker gives its head to done() - the httpasm_upstream_head - as soon as it
+; is whole, with the record itself as the stream when a body is still on its way, then the body to on_body, pushed
+; as it decodes it or pulled into the buffer of the read waiting (the worker's side: up_stream, below up_read).
+; Resume and read come from other threads as records on the stream's worker's posts' stack - the stream's own
+; record, pushed as a post is: one at a time (UST_QUEUED, set with lock bts), so it never needs memory.
+; =============================================================================
+PSS_FRAME   equ 8       ; six pushes + 8: aligned for the calls
+PSS_HEAD    equ PSS_FRAME + 56      ; the 7th argument, past the pushes and the return address
+PSS_BODY    equ PSS_FRAME + 64      ; the 8th
+PSS_CONTEXT equ PSS_FRAME + 72      ; the 9th
+
+; -----------------------------------------------------------------------------
+; int httpasm_upstream_post_streamed(httpasm_server *server, httpasm_upstream *upstream,
+;     const httpasm_request *request, const uint8_t *body, size_t length, uint32_t flags,
+;     httpasm_upstream_head head, httpasm_upstream_body on_body, void *context)
+;   httpasm_upstream_post with a streamed answer (httpasm.h): the record is httpasm_upstream_post's (up_prepare:
+;   the body copied, or lent with HTTPASM_UPSTREAM_STREAM_LENT), its done() the head callback, its on_body the body's,
+;   UST_PULL set for HTTPASM_UPSTREAM_STREAM_PULL; then pushed to the worker in turn exactly as
+;   httpasm_upstream_post pushes (its comment says why nothing is lost). The push is written out again here rather
+;   than shared, so httpasm_upstream_post's frame and arguments stay as they are.
+;   In: rdi = server, rsi = upstream, rdx = request, rcx = body, r8 = length, r9d = flags, [rsp + 8] = head,
+;       [rsp + 16] = on_body, [rsp + 24] = context.
+;   Out: eax as httpasm_upstream_post's; -EINVAL also for a NULL head or on_body, or a flag not known.
+; -----------------------------------------------------------------------------
+global httpasm_upstream_post_streamed:function (httpasm_upstream_post_streamed.end - httpasm_upstream_post_streamed)
+align 16
+httpasm_upstream_post_streamed:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, PSS_FRAME
+    mov     rbx, rdi                        ; server
+    mov     rbp, rsi                        ; upstream
+    mov     r12, rdx                        ; request
+    mov     r13, rcx                        ; body
+    mov     r14, r8                         ; length
+    mov     r15d, r9d                       ; flags
+    mov     eax, -EINVAL
+    test    rbx, rbx
+    jz      .out
+    test    rbp, rbp
+    jz      .out
+    test    r12, r12
+    jz      .out
+    cmp     qword [rsp + PSS_HEAD], 0
+    je      .out
+    cmp     qword [rsp + PSS_BODY], 0
+    je      .out
+    test    r15d, ~(HTTPASM_UPSTREAM_STREAM_PULL | HTTPASM_UPSTREAM_STREAM_LENT)
+    jnz     .out
+    test    r14, r14
+    jz      .body_known
+    test    r13, r13
+    jz      .out
+.body_known:
+    mov     eax, -ECANCELED
+    cmp     dword [rbx + server.started], 0
+    je      .out                            ; (the fast refusal, as httpasm_upstream_post's)
+
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, r14
+    mov     ecx, r15d
+    shr     ecx, 1
+    and     ecx, 1                          ; up_prepare's mode: 1 lent (HTTPASM_UPSTREAM_STREAM_LENT), 0 copied
+    call    up_prepare
+    test    rax, rax
+    js      .out                            ; -HTTPASM_ERROR_* or -ENOMEM: eax holds it
+    mov     r12, rax                        ; the record
+    mov     qword [r12 + usend.exchange], 0 ; posted: no exchange
+    mov     rax, [rsp + PSS_HEAD]
+    mov     [r12 + usend.done], rax         ; the head callback, in done()'s place: before the head it is done()
+    mov     rax, [rsp + PSS_BODY]
+    mov     [r12 + usend.on_body], rax
+    mov     rax, [rsp + PSS_CONTEXT]
+    mov     [r12 + usend.context], rax
+    xor     eax, eax                        ; pushed
+    test    r15d, HTTPASM_UPSTREAM_STREAM_PULL
+    jz      .mode_set
+    mov     eax, UST_PULL
+.mode_set:
+    mov     [r12 + usend.stream], eax       ; (no other thread knows the record yet: a plain store)
+    mov     [r12 + usend.upstream], rbp
+    mov     rdi, rbp
+    call    ha_up_retain                    ; the post's reference, until the worker's pool has one
+
+    ; The worker in turn, then the push: httpasm_upstream_post's, step for step.
+    mov     eax, 1
+    lock xadd [rbx + server.post_next], eax
+    xor     edx, edx
+    div     dword [rbx + server.worker_count]
+    imul    rdx, rdx, worker_size
+    add     rdx, [rbx + server.workers]
+    mov     [r12 + usend.worker], rdx
+    mov     r13, rdx
+    mov     rax, [r13 + worker.up_posted]
+.push:
+    cmp     rax, HA_POSTS_CLOSED
+    je      .closed
+    mov     [r12 + usend.next], rax
+    lock cmpxchg [r13 + worker.up_posted], r12
+    jne     .push                           ; another post came first: rax holds the new head
+    mov     rdi, r13
+    call    ha_notify_worker
+    xor     eax, eax
+    jmp     .out
+.closed:
+    mov     rdi, rbp
+    call    httpasm_upstream_destroy
+    mov     rdi, [r12 + usend.bytes]
+    call    free wrt ..plt
+    mov     rdi, r12
+    call    free wrt ..plt
+    mov     eax, -ECANCELED
+.out:
+    add     rsp, PSS_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_upstream_resume(httpasm_server *server, httpasm_upstream_stream *stream)
+; int httpasm_upstream_read(httpasm_server *server, httpasm_upstream_stream *stream, uint8_t *buffer, size_t capacity)
+;   (C2) A pushed stream's resume after a pause, or a pulled stream's read (httpasm.h): the stream's record goes onto
+;   its worker's posts' stack as a post goes - UST_QUEUED set first with lock bts, so a second resume or read while
+;   the first is on its way is refused (-EBUSY) rather than pushing the record twice; a read's buffer and capacity are
+;   written before the push, whose lock cmpxchg is a full barrier: the worker reads them after its xchg. The worker
+;   takes the record in posting order (ha_up_posted: stream_control). Never a record of memory of its own: a read
+;   costs no allocation.
+;   The caller's line, which the library cannot hold for it (httpasm.h): no call after the stream's final status, and
+;   none after the server's stop began - the record may be freed then. A stack found closed means the worker ended
+;   (a stop): -ECANCELED.
+;   In: rdi = server, rsi = stream, (read) rdx = buffer, rcx = capacity. Out: eax = 0; -EINVAL (a NULL argument, a
+;   capacity of 0, or the call another mode's - a resume of a pulled stream, a read of a pushed one); -EBUSY;
+;   -ECANCELED.
+; -----------------------------------------------------------------------------
+global httpasm_upstream_resume:function (httpasm_upstream_resume.end - httpasm_upstream_resume)
+align 16
+httpasm_upstream_resume:
+    xor     edx, edx                        ; no buffer
+    mov     ecx, 1                          ; (a capacity the check below passes)
+    xor     r8d, r8d                        ; a resume: the pushed mode
+    jmp     stream_queue
+.end:
+
+global httpasm_upstream_read:function (httpasm_upstream_read.end - httpasm_upstream_read)
+align 16
+httpasm_upstream_read:
+    mov     r8d, UST_PULL                   ; a read: the pulled mode
+    test    rdx, rdx
+    jnz     stream_queue
+    mov     eax, -EINVAL                    ; no buffer to lend
+    ret
+.end:
+
+; stream_queue: resume's and read's work. In: rdi = server, rsi = stream, rdx = buffer (read), rcx = capacity,
+;   r8d = the mode the call is for (0 pushed, UST_PULL pulled). Out: eax as above. Keeps rbx, rbp, r12-r15.
+align 16
+stream_queue:
+    mov     eax, -EINVAL
+    test    rdi, rdi
+    jz      .out
+    test    rsi, rsi
+    jz      .out
+    test    rcx, rcx
+    jz      .out                            ; a read of nothing
+    mov     r9d, [rsi + usend.stream]
+    and     r9d, UST_PULL
+    cmp     r9d, r8d
+    jne     .out                            ; the other mode's call
+    lock bts dword [rsi + usend.stream], UST_QUEUED_BIT
+    mov     eax, -EBUSY
+    jc      .out                            ; one of them is on its way already
+    test    r8d, r8d
+    jz      .push
+    mov     [rsi + usend.read_buffer], rdx
+    mov     [rsi + usend.read_capacity], rcx
+.push:
+    mov     rdx, [rsi + usend.worker]
+    mov     rax, [rdx + worker.up_posted]
+.again:
+    cmp     rax, HA_POSTS_CLOSED
+    je      .closed
+    mov     [rsi + usend.next], rax
+    lock cmpxchg [rdx + worker.up_posted], rsi
+    jne     .again                          ; another post came first: rax holds the new head
+    push    rbx                             ; one push: aligned for the call
+    mov     rdi, rdx
+    call    ha_notify_worker
+    pop     rbx
+    xor     eax, eax
+    ret
+.closed:
+    mov     eax, -ECANCELED                 ; the worker ended (a stop): the stream with it
+.out:
+    ret
+
 ; -----------------------------------------------------------------------------
 ; ha_up_posted: (M5's client, C0) the requests other threads posted to this worker
 ;   (httpasm_upstream_post), taken whole with an xchg and started in posting order: each goes to the
@@ -930,6 +1147,8 @@ ha_up_posted:
     mov     qword [r13 + usend.next], 0     ; (a waiting list chains it anew: up_dispatch)
     cmp     qword [r13 + usend.done], 0
     je      .cancel_record                  ; (C1) a cancel, not a request
+    test    dword [r13 + usend.stream], UST_HEAD
+    jnz     .stream_control                 ; (C2) a resume or read of a body on its way: served while stopping too
     cmp     dword [rbx + worker.stopping], 0
     jne     .cancel
     mov     rax, [rbx + worker.now_ms]
@@ -964,6 +1183,10 @@ ha_up_posted:
     call    up_cancel
     mov     rdi, r13
     call    free wrt ..plt
+    jmp     .each
+.stream_control:
+    mov     rdi, r13
+    call    stream_control
     jmp     .each
 .done:
     pop     r14
@@ -1024,6 +1247,8 @@ align 16
 post_cancel:
     cmp     qword [rdi + usend.done], 0
     je      .record
+    test    dword [rdi + usend.stream], UST_HEAD
+    jnz     .stream                         ; (C2) a stream's resume or read: no new request
     push    rbx                             ; one push: aligned for the calls
     mov     rbx, rdi
     mov     rdi, [rbx + usend.upstream]
@@ -1040,6 +1265,11 @@ post_cancel:
     jmp     free wrt ..plt                  ; (a tail call: the record last)
 .record:
     jmp     free wrt ..plt                  ; (rdi: the cancel's record)
+.stream:
+    ; (C2) Left on the stack by the worker's end, which gave its stream the final status (ha_up_free): unqueued,
+    ; it is freed now (stream_release frees a final record that is not queued).
+    lock and dword [rdi + usend.stream], ~UST_QUEUED
+    jmp     stream_release
 
 ; -----------------------------------------------------------------------------
 ; up_cancel: (C1) ends the posted request whose done() would get this context, if this worker holds
@@ -1110,7 +1340,8 @@ up_cancel:
     mov     r13, [r13 + upool.next]
     jmp     .pool
 
-    ; On a connection: every open one is on the timer heap.
+    ; On a connection: every open one is on the timer heap. (C2) A stream's too: its connection closes and
+    ; on_body hears -ECANCELED at once (up_fail_request: stream_finish), paused or between reads as well.
 .connections:
     xor     r13d, r13d                      ; the heap's index
 .connection:
@@ -2393,8 +2624,18 @@ ha_up_event:
     je      .idle
     cmp     eax, US_HANDSHAKE
     jae     .handshake                      ; (M5's client, C1) US_HANDSHAKE or US_HS_SEND
+    test    dword [rbx + conn.flags], C_READ_PAUSED
+    jnz     .paused                         ; (M5's client, C2) a streamed body its caller is not reading
     mov     rdi, rbx                        ; a response is on its way
     call    up_read
+    jmp     .out
+.paused:
+    ; (C2) Woken while paused: epoll's report of an error or a hang-up (made whatever the set), or an event taken
+    ; in the same wait as the pause. Nothing is read: the stream meets it when its caller reads again (the set
+    ; changes to IN and the report comes again), behind the octets the kernel holds. stream_quiet keeps epoll
+    ; from repeating it meanwhile (a set changed since, by any path, is disarmed again here).
+    mov     rdi, rbx
+    call    stream_quiet
     jmp     .out
 .handshake:
     mov     rdi, rbx
@@ -2474,6 +2715,11 @@ up_read:
     push    r13
     mov     rbx, rdi
 .room:
+    cmp     qword [rbx + UPX + upx.stream_from], 0
+    je      .room_known
+    mov     rdi, rbx
+    call    stream_compact                  ; (C2) a stream's delivered octets leave the input first
+.room_known:
     mov     rax, [rbx + conn.rlen]
     cmp     rax, [rbx + conn.rcap]
     jb      .recv
@@ -2484,6 +2730,17 @@ up_read:
 .recv:
     cmp     qword [rbx + UPX + upx.tls], 0
     jne     .tls_recv
+    ; (C2) A pulled read waiting on a cleartext body of known length: the socket straight into its buffer.
+    mov     rcx, [rbx + UPX + upx.send]
+    mov     eax, [rcx + usend.stream]
+    and     eax, UST_HEAD | UST_PULL
+    cmp     eax, UST_HEAD | UST_PULL
+    jne     .into_input
+    mov     rdi, rbx
+    call    stream_direct                   ; eax = 2 not direct, 0 waiting, 1 answered or failed
+    cmp     eax, 2
+    jne     .out
+.into_input:
     mov     edi, [rbx + conn.fd]
     mov     rsi, [rbx + conn.rbuf]
     add     rsi, [rbx + conn.rlen]
@@ -2522,16 +2779,35 @@ up_read:
     mov     rdi, rbx
     call    up_parse                        ; rax = 0 more, 1 whole, < 0 an invalid answer
     test    rax, rax
-    jz      .room
     js      .invalid
+    mov     rcx, [rbx + UPX + upx.send]
+    cmp     qword [rcx + usend.on_body], 0
+    jne     .streamed                       ; (C2) a streamed answer: up_stream decides
+    test    rax, rax
+    jz      .room
     mov     rdi, rbx
     call    up_complete
+    jmp     .out
+.streamed:
+    mov     rdi, rbx
+    mov     esi, eax
+    call    up_stream                       ; eax = 0 read on, 1 stop
+    test    eax, eax
+    jz      .room
     jmp     .out
 .end_of_stream:
     cmp     dword [rbx + conn.state], US_UNTIL_CLOSE
     jne     .cut
     mov     rax, [rbx + conn.rlen]          ; the end of the stream ends this body
     mov     [rbx + UPX + upx.consumed], rax
+    mov     rcx, [rbx + UPX + upx.send]
+    cmp     qword [rcx + usend.on_body], 0
+    je      .complete
+    mov     rdi, rbx
+    mov     esi, 1
+    call    up_stream                       ; (C2) a streamed body's end: its last octets and status 1
+    jmp     .out
+.complete:
     mov     rdi, rbx
     call    up_complete
     jmp     .out
@@ -2560,6 +2836,582 @@ up_read:
     mov     esi, eax
     mov     edx, UF_NONE
     call    up_fail
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; =============================================================================
+; (M5's client, C2) A streamed answer on the worker. up_read hands each parse's outcome to up_stream: before the
+; head went, a whole answer is up_complete's (done() - the head callback - gets it whole, stream NULL) and a head
+; whole with its body still on its way goes at once (stream_head: the record is the stream); after it, the body is
+; pushed (stream_push: what each parse decoded, to on_body, which may pause) or pulled (stream_pull: into the read
+; waiting; stream_direct reads a cleartext body of known length straight into it). The input keeps what was not
+; delivered from upx.stream_from on; up_read's room moves it down (stream_compact).
+; A pulled read is the worker's from the moment it takes the read's post (stream_control copies the post's buffer
+; into usend.lent): never sooner - the reader's thread writes the post's fields, and a read answered before it was
+; taken would leave its post to find nothing. A stream reads only while its caller wants octets - pushed and not
+; paused, or pulled with a read taken - and
+; every parse decodes all the input allows before a pause, so what a pause leaves in the input is delivered (pushed)
+; or waits for reads (pulled), and the rest is an undecodable piece of framing: a resume, or a read that needs the
+; socket, goes straight to up_read; and the input never fills past the head (input_grow is never a stream's). In
+; between, the connection is paused (stream_pause: C_READ_PAUSED, its timer never - still on the heap, where up_cancel
+; finds every open upstream connection) and nothing on it is looked at: not even an error or a hang-up, which epoll
+; reports whatever the set - stream_quiet lets it do so once, and ha_up_event leaves it. The stream meets them when its
+; caller reads again, after the octets the kernel holds, as under io_uring (no poll while paused) and as .NET's own
+; handler meets a reset only when it reads. So on_body hears a failure only while its caller waits for octets - and at
+; once from a cancel or the worker's end (up_fail_request: stream_finish). The end returns the connection as any
+; answer's does (up_complete, its delivery skipped).
+; =============================================================================
+HA_UP_STREAM_INPUT  equ 65536               ; a streamed body's input: each recv brings up to this (a push's chunk)
+HA_UP_NEVER         equ -1                  ; a paused stream's timer: never - the latest in every unsigned comparison
+                                            ; of the heap, and ha_up_deadline's "none" when it is the earliest
+
+; stream_available: the decoded body octets the input holds past upx.stream_from. Content-Length: what came of the
+; message (no more than its end: past it are stray octets); chunked: the decoded part; until the close: all of it.
+;   In: rdi = conn. Out: rax. Clobbers rcx and the flags.
+align 16
+stream_available:
+    mov     rcx, [rdi + conn.rlen]
+    cmp     dword [rdi + conn.state], US_UNTIL_CLOSE
+    je      .measured
+    mov     rcx, [rdi + UPX + upx.body_end] ; chunked: the decoded end; Content-Length: the message's end
+    cmp     dword [rdi + conn.state], US_LENGTH
+    jne     .measured
+    cmp     rcx, [rdi + conn.rlen]
+    cmova   rcx, [rdi + conn.rlen]          ; what came of it so far
+.measured:
+    mov     rax, rcx
+    sub     rax, [rdi + UPX + upx.stream_from]
+    ret
+
+; stream_compact: the input's octets past upx.stream_from move down to its start (delivered ones gone) - the
+; message's end (Content-Length) and the decoded end (chunked) with them. Forward, the destination below the source.
+;   In: rdi = conn. Clobbers rax, rcx, rdx, rsi, rdi and the flags.
+align 16
+stream_compact:
+    mov     rcx, [rdi + UPX + upx.stream_from]
+    test    rcx, rcx
+    jz      .out
+    mov     qword [rdi + UPX + upx.stream_from], 0
+    cmp     dword [rdi + conn.state], US_UNTIL_CLOSE
+    je      .ends_moved
+    sub     [rdi + UPX + upx.body_end], rcx
+.ends_moved:
+    mov     rdx, [rdi + conn.rlen]
+    sub     rdx, rcx
+    mov     [rdi + conn.rlen], rdx
+    mov     rax, rdi
+    mov     rdi, [rax + conn.rbuf]
+    lea     rsi, [rdi + rcx]
+    mov     rcx, rdx
+    rep     movsb                           ; (nothing for an input all delivered)
+.out:
+    ret
+
+; stream_pause: nothing is read on the connection until stream_unpause: out of the wait (stream_quiet), its timer
+; never - set only when it is not never already, as a pulled stream pauses after every read (a never timer is on the
+; heap: heap_set put it there, and only up_complete, up_close and a due timer take one off).
+;   In: rdi = conn. Clobbers the caller-saved registers.
+align 16
+stream_pause:
+    push    rbx
+    mov     rbx, rdi
+    or      dword [rbx + conn.flags], C_READ_PAUSED
+    call    stream_quiet                    ; (rdi = conn)
+    cmp     qword [rbx + conn.deadline], HA_UP_NEVER
+    je      .out
+    mov     rdi, rbx
+    mov     rsi, HA_UP_NEVER
+    call    heap_set
+.out:
+    pop     rbx
+    ret
+
+; stream_quiet: a paused connection waits for nothing. io_uring: no poll is armed (ha_interest_mask gives nothing, so
+; ha_set_interest lets the submission walk remove one). epoll reports an error or a hang-up whatever the set, and
+; level-triggered: with a set of 0 a reset connection would wake the worker on every wait for as long as its caller
+; does not read. So the set becomes EPOLLONESHOT alone - one report at most, then the registration disarmed - and
+; conn.pad says so, as ha_set_interest keeps it: the stream's next read changes the set (IN), which arms it again.
+; The server's own connections never pause so; this stays in upstream.asm.
+;   In: rdi = conn. Clobbers rax, rcx, rdx, rsi, rdi, r8-r11.
+align 16
+stream_quiet:
+    mov     rax, [rdi + conn.worker]
+    cmp     dword [rax + worker.uring], 0
+    jne     ha_set_interest                 ; (a tail call: the walk removes the poll)
+    cmp     dword [rdi + conn.pad], EPOLLONESHOT
+    je      .out                            ; disarmed already
+    sub     rsp, 24                         ; struct epoll_event (12) + alignment
+    mov     dword [rdi + conn.pad], EPOLLONESHOT
+    mov     dword [rsp], EPOLLONESHOT
+    mov     [rsp + 4], rdi                  ; the event's data: the connection, as registered
+    mov     edx, [rdi + conn.fd]
+    mov     edi, [rax + worker.epfd]
+    mov     esi, EPOLL_CTL_MOD
+    mov     r10, rsp
+    mov     eax, SYS_epoll_ctl
+    syscall                                 ; (a MOD of a registered descriptor: nothing to fail on)
+    add     rsp, 24
+.out:
+    ret
+
+; stream_unpause: the connection is read again: IN and RDHUP (a change of set: epoll armed again), and the
+; response's window from now.
+;   In: rdi = conn. Clobbers the caller-saved registers.
+align 16
+stream_unpause:
+    push    rbx
+    mov     rbx, rdi
+    and     dword [rbx + conn.flags], ~C_READ_PAUSED
+    call    ha_set_interest
+    mov     rdi, rbx
+    call    response_timer
+    pop     rbx
+    ret
+
+; stream_release: a stream's record whose final status went is freed - unless it is on its worker's posts' stack as
+; a resume or read pushed before that status (UST_QUEUED), which then frees it when taken (stream_control, or
+; post_cancel at the worker's end).
+;   In: rdi = usend. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+align 16
+stream_release:
+    test    dword [rdi + usend.stream], UST_QUEUED
+    jnz     .out
+    push    rbx                             ; one push: aligned for the call
+    mov     rbx, rdi
+    mov     rdi, [rbx + usend.bytes]        ; (0: freed with the head)
+    call    free wrt ..plt
+    mov     rdi, rbx
+    pop     rbx
+    jmp     free wrt ..plt                  ; (a tail call: the record last)
+.out:
+    ret
+
+; stream_finish: a stream's final status goes now - to the read waiting with its buffer (pulled), or with no octets
+; - and its record is released. UST_FINAL is set first: a resume or read pushed before it is found queued then.
+; up_fail_request comes here for a stream's failure (its connection closed already, or closing: a cancel, the
+; worker's end).
+;   In: rdi = usend, esi = the status (1 the end, or < 0). Clobbers the caller-saved registers. Keeps rbx, rbp,
+;   r12-r15.
+align 16
+stream_finish:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     rbx, rdi
+    mov     r12d, esi
+    mov     qword [rbx + usend.stream_conn], 0
+    mov     r13, [rbx + usend.lent]         ; (a read still on the posts' stack is not the worker's: NULL then)
+    mov     qword [rbx + usend.lent], 0
+    lock or dword [rbx + usend.stream], UST_FINAL
+    mov     rdi, [rbx + usend.context]
+    mov     rsi, r13
+    xor     edx, edx
+    mov     ecx, r12d
+    call    [rbx + usend.on_body]
+    mov     rdi, rbx
+    call    stream_release
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; stream_control: a stream's resume or read taken off the posts' stack (ha_up_posted). UST_QUEUED clears first -
+; another may be pushed from here on. A stream that ended meanwhile (a cancel: its final status went) is only freed;
+; else a read goes to stream_read, a resume unpauses the connection and reads on (up_read: nothing new in the input,
+; so the socket).
+;   In: rdi = usend. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+align 16
+stream_control:
+    push    rbx                             ; one push: aligned for the calls
+    mov     rbx, rdi
+    ; A read's buffer becomes the worker's now, before UST_QUEUED clears: the post was taken (its payload is
+    ; visible: the take's xchg after the push's lock cmpxchg), and no next read can be posted over it until then.
+    ; (A resume's record carries no payload: the copy is a read's, harmless for a resume's 0s.)
+    mov     rax, [rbx + usend.read_buffer]
+    mov     [rbx + usend.lent], rax
+    mov     rax, [rbx + usend.read_capacity]
+    mov     [rbx + usend.lent_capacity], rax
+    lock and dword [rbx + usend.stream], ~UST_QUEUED
+    mov     eax, [rbx + usend.stream]
+    test    eax, UST_FINAL
+    jnz     .release
+    mov     rdi, [rbx + usend.stream_conn]
+    test    eax, UST_PULL
+    jnz     .read
+    lock and dword [rbx + usend.stream], ~UST_PAUSED
+    call    stream_unpause                  ; (rdi = conn)
+    mov     rdi, [rbx + usend.stream_conn]
+    call    up_read
+    jmp     .out
+.read:
+    call    stream_read                     ; (rdi = conn)
+    jmp     .out
+.release:
+    mov     rdi, rbx
+    call    stream_release
+.out:
+    pop     rbx
+    ret
+
+; stream_read: a pulled read arrived (its buffer and capacity in the record). Octets the input holds - or the answer
+; whole in it - answer it at once (stream_pull); else a cleartext body of known length is read straight into its
+; buffer (stream_direct), and any other body from the socket through the input (up_read: decoded first).
+;   In: rdi = conn. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+align 16
+stream_read:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.send]
+    test    dword [r12 + usend.stream], UST_WHOLE
+    jnz     .held
+    mov     rdi, rbx
+    call    stream_available
+    test    rax, rax
+    jnz     .held
+    mov     rdi, rbx
+    call    stream_direct                   ; eax = 1 answered or failed, 0 waiting for the socket, 2 not direct
+    cmp     eax, 1
+    je      .out
+    mov     r13d, eax
+    mov     rdi, rbx
+    call    stream_unpause                  ; IN, the response's window
+    test    r13d, r13d
+    jz      .out                            ; direct, the socket empty: its octets come with IN
+    mov     rdi, rbx
+    call    up_read                         ; decoded first: the socket through the input
+    jmp     .out
+.held:
+    mov     rdi, rbx
+    xor     esi, esi
+    test    dword [r12 + usend.stream], UST_WHOLE
+    setnz   sil
+    call    stream_pull
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; stream_direct: a pulled read waits on a body the input holds nothing of (stream_read answers from the input first,
+; and up_read reads a pulled stream only while a read waits): a cleartext body of known length is read with one recv
+; from the socket straight into the read's buffer, no more than the body has left - the caller's buffer the only
+; copy's destination after the kernel's. The octets answer the read; the last of the body is status 1 and the end (the
+; input empty: no stray octet came); a socket with nothing yet leaves the read waiting; an end or an error fails the
+; body.
+;   In: rdi = conn. Out: eax = 2 not direct (TLS, another framing), 0 waiting for the socket, 1 answered or failed.
+;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+align 16
+stream_direct:
+    mov     eax, 2
+    cmp     qword [rdi + UPX + upx.tls], 0
+    jne     .out                            ; records: opened into the input first
+    cmp     dword [rdi + conn.state], US_LENGTH
+    jne     .out                            ; chunked or until the close: framing to decode, or no end known
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.send]
+    call    stream_compact                  ; (rdi = conn: an input all delivered goes back to empty)
+.recv:
+    mov     rdx, [r12 + usend.lent_capacity]
+    mov     rax, [rbx + UPX + upx.body_end] ; (empty input: the octets the body has left)
+    cmp     rdx, rax
+    cmova   rdx, rax
+    mov     edi, [rbx + conn.fd]
+    mov     rsi, [r12 + usend.lent]
+    mov     r10d, MSG_DONTWAIT
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_recvfrom
+    syscall
+    cmp     rax, -EINTR
+    je      .recv
+    cmp     rax, -EAGAIN
+    je      .waiting
+    test    rax, rax
+    jz      .cut
+    js      .failed
+    mov     r13, rax                        ; the octets now in the caller's buffer
+    sub     [rbx + UPX + upx.body_end], r13
+    mov     rsi, [r12 + usend.lent]
+    mov     qword [r12 + usend.lent], 0
+    xor     ecx, ecx
+    cmp     qword [rbx + UPX + upx.body_end], 0
+    sete    cl                              ; 1: the body's last octets
+    test    ecx, ecx
+    jz      .answer
+    lock or dword [r12 + usend.stream], UST_FINAL
+.answer:
+    mov     rdi, [r12 + usend.context]
+    mov     rdx, r13
+    call    [r12 + usend.on_body]
+    cmp     qword [rbx + UPX + upx.body_end], 0
+    je      .ended
+    mov     rdi, rbx
+    call    stream_pause                    ; between reads: nothing read
+    mov     eax, 1
+    jmp     .done
+.ended:
+    mov     qword [rbx + UPX + upx.consumed], 0   ; the message whole and the input empty: nothing stray
+    mov     rdi, rbx
+    call    up_complete                     ; the connection kept or closed, the record freed
+    mov     eax, 1
+    jmp     .done
+.waiting:
+    xor     eax, eax
+    jmp     .done
+.cut:
+    mov     rax, -ECONNRESET                ; the end before the body's: the upstream cut it short
+.failed:
+    mov     rdi, rbx
+    mov     esi, eax
+    mov     edx, UF_NONE
+    call    up_fail                         ; (up_fail_request: stream_finish - the read waiting gets it)
+    mov     eax, 1
+.done:
+    pop     r13
+    pop     r12
+    pop     rbx
+.out:
+    ret
+
+; stream_pull: answers the read waiting from the input: as many held octets as its buffer takes; status 1 when the
+; answer is whole and these were its body's last (then the end: up_complete). No read waiting, or one answered: the
+; connection pauses (nothing more is read until the next). whole (esi): the parse found the answer whole - kept in
+; the record (UST_WHOLE) for the reads still to come.
+;   In: rdi = conn, esi = whole. Out: eax = 0 read on (a read waits, nothing held yet), 1 stop.
+;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+align 16
+stream_pull:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15                             ; five pushes: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.send]
+    test    esi, esi
+    jz      .whole_known
+    lock or dword [r12 + usend.stream], UST_WHOLE
+.whole_known:
+    cmp     qword [r12 + usend.lent], 0
+    je      .idle                           ; no read taken (one on the posts' stack is answered once taken)
+    mov     rdi, rbx
+    call    stream_available
+    mov     r13, rax                        ; held
+    test    r13, r13
+    jnz     .answer
+    test    dword [r12 + usend.stream], UST_WHOLE
+    jz      .more                           ; nothing held yet: read on
+.answer:
+    mov     r14, [r12 + usend.lent_capacity]
+    cmp     r13, r14
+    cmovb   r14, r13                        ; as many as its buffer takes
+    mov     rdi, [r12 + usend.lent]
+    mov     rsi, [rbx + conn.rbuf]
+    add     rsi, [rbx + UPX + upx.stream_from]
+    mov     rcx, r14
+    rep     movsb
+    add     [rbx + UPX + upx.stream_from], r14
+    xor     r15d, r15d
+    test    dword [r12 + usend.stream], UST_WHOLE
+    jz      .status
+    cmp     r13, r14
+    jne     .status
+    mov     r15d, 1                         ; whole, and these were the last
+    lock or dword [r12 + usend.stream], UST_FINAL
+.status:
+    mov     rsi, [r12 + usend.lent]
+    mov     qword [r12 + usend.lent], 0
+    mov     rdi, [r12 + usend.context]
+    mov     rdx, r14
+    mov     ecx, r15d
+    call    [r12 + usend.on_body]
+    test    r15d, r15d
+    jnz     .ended
+.idle:
+    mov     rdi, rbx
+    call    stream_pause
+    mov     eax, 1
+    jmp     .out
+.ended:
+    mov     rdi, rbx
+    call    up_complete
+    mov     eax, 1
+    jmp     .out
+.more:
+    xor     eax, eax
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; stream_push: what the parse decoded goes to on_body now: whole - its last octets, status 1, and the end
+; (up_complete); else what is held, status 0, then the input compacted (only the undecoded rest stays) - and a
+; nonzero return pauses the connection. (Never called paused: a paused connection is not read.)
+;   In: rdi = conn, esi = whole. Out: eax = 0 read on, 1 stop. Clobbers the caller-saved registers. Keeps rbx, rbp,
+;   r12-r15.
+align 16
+stream_push:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15                             ; five pushes: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.send]
+    mov     r15d, esi
+    mov     rdi, rbx
+    call    stream_available
+    mov     r13, rax
+    test    r15d, r15d
+    jnz     .last
+    xor     eax, eax
+    test    r13, r13
+    jz      .out                            ; nothing decoded yet: read on
+    mov     rdi, [r12 + usend.context]
+    mov     rsi, [rbx + conn.rbuf]
+    add     rsi, [rbx + UPX + upx.stream_from]
+    mov     rdx, r13
+    xor     ecx, ecx
+    call    [r12 + usend.on_body]
+    mov     r14d, eax                       ; nonzero: pause
+    add     [rbx + UPX + upx.stream_from], r13
+    mov     rdi, rbx
+    call    stream_compact
+    xor     eax, eax
+    test    r14d, r14d
+    jz      .out
+    lock or dword [r12 + usend.stream], UST_PAUSED
+    mov     rdi, rbx
+    call    stream_pause
+    mov     eax, 1
+    jmp     .out
+.last:
+    lock or dword [r12 + usend.stream], UST_FINAL
+    mov     rdi, [r12 + usend.context]
+    mov     rsi, [rbx + conn.rbuf]
+    add     rsi, [rbx + UPX + upx.stream_from]
+    mov     rdx, r13
+    mov     ecx, 1
+    call    [r12 + usend.on_body]
+    mov     rdi, rbx
+    call    up_complete                     ; (the record freed there unless a read or resume is queued)
+    mov     eax, 1
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; stream_head: a streamed answer's head is whole and its body still on its way: done() - the head callback - gets
+; the head now, the record as its stream, the response's body NULL and 0. The request's octets go (its answer began:
+; never sent again; a lent body is the caller's again), the head's octets leave the input (the body starts it), and
+; a heap input below HA_UP_STREAM_INPUT grows once to it (each recv then brings up to it; no memory for it: the
+; smaller serves). A mapped input is never below it (HA_UP_MAP_THRESHOLD and up).
+;   In: rdi = conn. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+align 16
+stream_head:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.send]
+    xor     eax, eax
+    mov     [rbx + UPX + upx.response + httpasm_client_response.body], rax
+    mov     [rbx + UPX + upx.response + httpasm_client_response.body_length], rax
+    mov     [rbx + UPX + upx.response + httpasm_client_response.trailers], rax
+    mov     [rbx + UPX + upx.response + httpasm_client_response.trailer_count], rax   ; (and .result)
+    mov     rdi, [r12 + usend.bytes]
+    call    free wrt ..plt
+    xor     eax, eax
+    mov     [r12 + usend.bytes], rax
+    mov     [r12 + usend.body], rax
+    mov     [r12 + usend.body_length], rax
+    mov     [r12 + usend.stream_conn], rbx
+    mov     qword [rbx + UPX + upx.stream_from], 0
+    lock or dword [r12 + usend.stream], UST_HEAD
+    mov     rdi, [r12 + usend.context]
+    mov     rsi, r12                        ; the stream
+    lea     rdx, [rbx + UPX + upx.response]
+    xor     ecx, ecx
+    call    [r12 + usend.done]              ; the httpasm_upstream_head
+    ; The head's octets go: the body starts the input.
+    mov     rcx, [rbx + UPX + upx.head_length]
+    mov     qword [rbx + UPX + upx.head_length], 0
+    cmp     dword [rbx + conn.state], US_UNTIL_CLOSE
+    je      .head_gone
+    sub     [rbx + UPX + upx.body_end], rcx
+.head_gone:
+    mov     rdx, [rbx + conn.rlen]
+    sub     rdx, rcx
+    mov     [rbx + conn.rlen], rdx
+    mov     rdi, [rbx + conn.rbuf]
+    lea     rsi, [rdi + rcx]
+    mov     rcx, rdx
+    rep     movsb
+    cmp     qword [rbx + conn.rcap], HA_UP_STREAM_INPUT
+    jae     .sized
+    mov     rdi, [rbx + conn.rbuf]
+    mov     esi, HA_UP_STREAM_INPUT
+    call    realloc wrt ..plt
+    test    rax, rax
+    jz      .sized                          ; no memory for it: the smaller input still serves
+    mov     [rbx + conn.rbuf], rax
+    mov     qword [rbx + conn.rcap], HA_UP_STREAM_INPUT
+.sized:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; up_stream: a streamed request's parse outcome (up_read). Before the head went: whole - delivered whole
+; (up_complete, stream NULL); the head not whole yet - read on; else the head goes now (stream_head). Then the body,
+; pushed or pulled.
+;   In: rdi = conn, esi = whole (up_parse's 1). Out: eax = 0 read on, 1 stop (paused, waiting for a read, ended - the
+;   connection may be idle or closed: not touched again). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+align 16
+up_stream:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.send]
+    mov     r13d, esi
+    test    dword [r12 + usend.stream], UST_HEAD
+    jnz     .body
+    test    r13d, r13d
+    jnz     .whole
+    xor     eax, eax
+    cmp     dword [rbx + conn.state], US_HEAD
+    je      .out                            ; the head is not whole yet
+    mov     rdi, rbx
+    call    stream_head
+.body:
+    mov     rdi, rbx
+    mov     esi, r13d
+    test    dword [r12 + usend.stream], UST_PULL
+    jnz     .pull
+    call    stream_push
+    jmp     .out
+.pull:
+    call    stream_pull
+    jmp     .out
+.whole:
+    mov     rdi, rbx
+    call    up_complete                     ; done() - the head callback - gets it whole, stream NULL
+    mov     eax, 1
 .out:
     pop     r13
     pop     r12
@@ -2804,10 +3656,13 @@ up_parse:
     jmp     .out
 .with_length:
     mov     rcx, [rbx + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.content_length]
+    cmp     qword [r12 + usend.on_body], 0
+    jne     .length_bounded                 ; (C2) streamed: max_response bounds answers held whole, not this body
     mov     rdx, [rbx + UPX + upx.pool]
     mov     rdx, [rdx + upool.upstream]
     cmp     rcx, [rdx + upstream.max_response]
     ja      .too_large
+.length_bounded:
     add     rax, rcx
     jc      .bad_length
     mov     [rbx + UPX + upx.body_end], rax ; the message's end
@@ -2856,12 +3711,15 @@ up_parse:
     sub     rax, rdx                        ; framing octets removed
     sub     [rbx + conn.rlen], rax
     add     [rbx + UPX + upx.body_end], rdx
+    cmp     qword [r12 + usend.on_body], 0
+    jne     .chunk_bounded                  ; (C2) streamed: max_response bounds answers held whole, not this body
     mov     rax, [rbx + UPX + upx.body_end]
     sub     rax, [rbx + UPX + upx.head_length]
     mov     rcx, [rbx + UPX + upx.pool]
     mov     rcx, [rcx + upool.upstream]
     cmp     rax, [rcx + upstream.max_response]
     ja      .too_large
+.chunk_bounded:
     cmp     dword [rbx + conn.chunked + httpasm_h1_chunked.state], HTTPASM_CHUNKED_TRAILERS
     jne     .more
     mov     dword [rbx + conn.state], US_TRAILERS
@@ -2896,6 +3754,8 @@ up_parse:
     mov     eax, 1
     jmp     .out
 .until_close:
+    cmp     qword [r12 + usend.on_body], 0
+    jne     .more                           ; (C2) streamed: max_response bounds answers held whole, not this body
     mov     rax, [rbx + conn.rlen]
     sub     rax, [rbx + UPX + upx.head_length]
     mov     rcx, [rbx + UPX + upx.pool]
@@ -2957,6 +3817,8 @@ up_complete:
     mov     rbx, rdi
     mov     r12, [rbx + UPX + upx.send]
     mov     r13, [rbx + UPX + upx.pool]
+    test    dword [r12 + usend.stream], UST_HEAD
+    jnz     .persistence                    ; (C2) a streamed body's end: its octets and status went to on_body
     mov     rcx, [rbx + UPX + upx.body_end] ; the body's end: chunked (decoded), Content-Length,
     cmp     dword [rbx + conn.state], US_UNTIL_CLOSE    ; no body (the head's end)
     jne     .bounded
@@ -3020,11 +3882,22 @@ up_complete:
     mov     rdi, rbx
     call    heap_remove                     ; its timer ends with the answer
     mov     qword [rbx + UPX + upx.send], 0
+    test    dword [r12 + usend.stream], UST_HEAD
+    jnz     .stream_done
     mov     rdi, r12
     lea     rsi, [rbx + UPX + upx.response]
     xor     edx, edx
     call    up_deliver                      ; done(); rax = the client's connection to drive
     mov     r15, rax
+    jmp     .delivered
+.stream_done:
+    ; (C2) The stream's record goes (UST_FINAL: its final status went); the connection reads normally again.
+    and     dword [rbx + conn.flags], ~C_READ_PAUSED
+    mov     qword [rbx + UPX + upx.stream_from], 0
+    mov     rdi, r12
+    call    stream_release
+    xor     r15d, r15d                      ; a post's: no client connection to drive
+.delivered:
     test    r14d, r14d
     jz      .close
     ; An answer that needed more than a quarter of the input marks it in use, so the
@@ -3174,6 +4047,8 @@ up_deliver:
 ;   In: rdi = usend, esi = the error. Clobbers the caller-saved registers.
 align 16
 up_fail_request:
+    test    dword [rdi + usend.stream], UST_HEAD
+    jnz     stream_finish                   ; (C2) a streamed body's failure: on_body's final status (a tail call)
     sub     rsp, 8
     xor     edx, edx
     xchg    esi, edx                        ; (rsi = 0: no answer; edx = the error)
@@ -3796,7 +4671,7 @@ ha_up_free:
     jz      .conns
     mov     rdi, r13
     mov     esi, -ECANCELED
-    call    up_fail_request
+    call    up_fail_request                 ; (C2) a stream's too: paused or between reads, it ends now
     jmp     .conns
 .pools:
     mov     r12, [rbx + worker.pools]

@@ -81,6 +81,11 @@ ha_interest_mask:
     mov     esi, EPOLLOUT                   ; the socket's room alone (see above)
     jmp     .out
 .upstream:
+    ; (M5's client, C2) A streamed body paused - a push the caller paused, a pull between reads - waits for
+    ; nothing: io_uring arms no poll. (epoll reports errors and hang-ups whatever the set: upstream.asm's
+    ; stream_quiet sets such a connection's registration to EPOLLONESHOT alone, and does not come here.)
+    test    ecx, C_READ_PAUSED
+    jnz     .out
     ; A connection this worker opened to an upstream (upstream.asm): its state alone decides.
     ; OUT while it dials or sends (US_CONNECTING, US_SENDING, and - M5's client, C1 - a TLS
     ; handshake's flight that met a full socket, US_HS_SEND); IN and RDHUP while an answer comes,

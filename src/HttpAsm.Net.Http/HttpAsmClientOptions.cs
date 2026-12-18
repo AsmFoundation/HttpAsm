@@ -170,6 +170,15 @@ public sealed class HttpAsmClientOptions
     /// <summary>(C1) Whether a connection may carry more than one request: not when either window is zero.</summary>
     internal bool ReusesConnections => _idleTimeout != TimeSpan.Zero && _connectionLifetime != TimeSpan.Zero;
 
+    /// <summary>
+    /// (M5's client, C2, under measurement: the owner's pick of 2026-12-17, "measure both") How the workers engine
+    /// hands an answer's body over: whole (C1's, the default until the measurement decides), or streamed from its head
+    /// on - pushed chunks or pulled reads behind one stream. Internal, as C0's engine switch was while it was measured:
+    /// the bench sets it (InternalsVisibleTo), and the owner's pick then decides what stays and whether it is an option.
+    /// The blocking engine reads every answer whole whatever this says.
+    /// </summary>
+    internal HttpAsmBodyStreaming Streaming { get; set; } = HttpAsmBodyStreaming.Whole;
+
     /// <summary>A copy, so a handler holds values its caller can no longer change (the TLS roots' octets read now).</summary>
     /// <returns>A new options object with the same values.</returns>
     /// <exception cref="ArgumentException"><see cref="Tls"/>'s <see cref="HttpAsmTlsOptions.TrustedRoots"/> is an empty
@@ -185,7 +194,30 @@ public sealed class HttpAsmClientOptions
         _idleTimeout = _idleTimeout,
         _connectionLifetime = _connectionLifetime,
         _ioBackend = _ioBackend,
+        Streaming = Streaming,
     };
+}
+
+/// <summary>
+/// (M5's client, C2, under measurement) How the workers engine hands an answer's body over
+/// (<see cref="HttpAsmClientOptions.Streaming"/>).
+/// </summary>
+internal enum HttpAsmBodyStreaming
+{
+    /// <summary>C1's: the worker reads the answer whole, done() copies the body into the content (pooled from
+    /// 85,000 octets), and the request's task completes with it - the body's size bounded by the upstream's
+    /// max_response.</summary>
+    Whole,
+
+    /// <summary>The task completes at the head; the worker pushes the body's chunks as they are decoded into a bounded
+    /// queue the response's stream reads from, pausing the connection while the queue is full
+    /// (httpasm_upstream_post_streamed without HTTPASM_UPSTREAM_STREAM_PULL).</summary>
+    Push,
+
+    /// <summary>The task completes at the head; each read of the response's stream lends its own buffer to the worker,
+    /// which fills it - straight from the socket for a cleartext body of known length - and nothing is read between
+    /// reads (HTTPASM_UPSTREAM_STREAM_PULL).</summary>
+    Pull,
 }
 
 /// <summary>
