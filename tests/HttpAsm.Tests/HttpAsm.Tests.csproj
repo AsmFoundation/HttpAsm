@@ -41,6 +41,9 @@
     <!-- The HttpClient handler (HttpClientBodyTests); its internals are visible here too, so the tests
          reach the response body's content as the engines build it. -->
     <ProjectReference Include="../../src/HttpAsm.Net.Http/HttpAsm.Net.Http.csproj" />
+    <!-- UseHttpAsm for IHttpClientFactory (HttpClientFactoryTests); Microsoft.Extensions.Http itself comes with the
+         ASP.NET Core shared framework above, whose version wins over the package's. -->
+    <ProjectReference Include="../../src/HttpAsm.Extensions.Http/HttpAsm.Extensions.Http.csproj" />
   </ItemGroup>
 
   <ItemGroup>

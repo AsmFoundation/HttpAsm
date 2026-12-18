@@ -10519,3 +10519,22 @@ flight, in the clear; three alternations of 8 s) found the handler looking its h
 since .NET resolves only when it opens a connection. Every benchmark before used the address, and missed it. The
 handler now keeps each name's address a minute (`HostResolver`: libcurl's DNS cache keeps one a minute, Java 30 s) and
 forgets it when a request to it fails, so a server that moved is looked up again at the next request. After it, the same probe: `localhost` 27.0-27.6 us a request against 27.2-27.3 with the address (`SocketsHttpHandler` 32.0-32.6) - the lookup's cost gone. Tests: `HostResolverTests` (an answer kept a minute and looked up again after it, a forgotten name looked up at once, the first IPv4 address taken, the lookup's failures named, requests by name through the handler on one connection).
+
+**`UseHttpAsm`: IHttpClientFactory's clients on HttpAsm** (2026-12-18, the owner's pick of 2026-12-17: a package of its own). The
+package `HttpAsm.Extensions.Http` - its one dependency besides the handler Microsoft.Extensions.Http 10.0.0, the first of
+net10.0's line, which an application's newer copy or ASP.NET Core's shared framework replaces - gives `IHttpClientBuilder`
+three overloads in `Microsoft.Extensions.DependencyInjection`, beside `AddHttpClient`: `UseHttpAsm()`,
+`UseHttpAsm(Action<HttpAsmClientOptions>)` and `UseHttpAsm(Action<HttpAsmClientOptions, IServiceProvider>)`. Each makes
+an `HttpAsmHandler` of fresh options the name's primary handler, built when the factory first needs it (an invalid
+option throws from that `CreateClient`), and the name's handler lifetime infinite: one handler, one set of workers,
+for the client's life. Found while testing it: .NET 10's factory disposes no handler it holds active - not even when
+its service provider is disposed - so with an infinite lifetime every handler's workers (one per CPU by default) would
+run until the process exits, a leak wherever providers are built and disposed again (test fixtures, in-process
+restarts). The extension therefore registers one singleton per provider, `HttpAsmHandlers`, which holds the handlers
+built for it by weak references and disposes them with the provider; a client kept past that is refused with
+`ObjectDisposedException`, where one on .NET's own handler would go on working. Tests: `HttpClientFactoryTests` (12) -
+the primary handler of its name alone, the options of each overload, the lifetime (infinite for the name, two minutes
+left to another), a later `SetHandlerLifetime` winning, the handler built at the first client and once, a named and a
+typed client's requests on one pooled connection, the disposal with the provider (and of every name of it, and of no
+other provider's), the factory alone keeping its handler (a test that fails should a .NET release change it), and the
+argument checks.

@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    HttpAsm.Extensions.Http: UseHttpAsm on IHttpClientBuilder - IHttpClientFactory's named and typed clients carried by
+    HttpAsmHandler (docs/DESIGN.md, section 7, "M5's client"). A package of its own, the owner's pick of 2026-12-17
+    (its own package, rather than the extension inside HttpAsm.Net.Http, or none): HttpAsm.Net.Http stays free of
+    Microsoft.Extensions.Http and its abstractions (dependency injection, options, logging) for an application that
+    news its HttpClient itself, as gRPC (Grpc.Net.ClientFactory), Refit (Refit.HttpClientFactory) and Polly
+    (Microsoft.Extensions.Http.Polly) ship their factory integrations apart from their clients.
+    Not released: no package is pushed until the owner decides.
+  -->
+  <PropertyGroup>
+    <!-- net10.0, as HttpAsm.Net.Http: the handler it configures exists for no other framework. -->
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>HttpAsm.Extensions.Http</RootNamespace>
+    <!-- Every public member documented: with TreatWarningsAsErrors (Directory.Build.props), a
+         missing comment fails the build. -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PackageId>HttpAsm.Extensions.Http</PackageId>
+    <Description>UseHttpAsm for IHttpClientFactory: named and typed HttpClients carried by HttpAsmHandler, whose HTTP/1.1, TLS and connections are x86-64 assembly (HttpAsm), Linux x64.</Description>
+    <PackageTags>httpclient;httpclientfactory;http;tls;assembly</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- The first version of net10.0's line, the least the extension needs (ConfigurePrimaryHttpMessageHandler with
+         the service provider, SetHandlerLifetime): an application's own newer Microsoft.Extensions.Http, or ASP.NET
+         Core's shared framework, wins over it. -->
+    <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../HttpAsm.Net.Http/HttpAsm.Net.Http.csproj" />
+  </ItemGroup>
+</Project>

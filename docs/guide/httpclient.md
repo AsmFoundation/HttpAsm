@@ -20,6 +20,28 @@ string page = await client.GetStringAsync("https://example.com/");
 One handler for the application's life, as with .NET's own: its pools and its worker threads are its own, so a handler
 per request opens a connection - and starts workers - per request.
 
+## With IHttpClientFactory
+
+The `HttpAsm.Extensions.Http` package gives a named or typed client's builder `UseHttpAsm`, beside `AddHttpClient`:
+
+```csharp
+builder.Services.AddHttpClient("api", c => c.BaseAddress = new Uri("https://api.example.com/"))
+    .UseHttpAsm(o => o.ConnectionLifetime = TimeSpan.FromMinutes(5));
+```
+
+- `HttpAsmHandler` becomes the client's primary handler, built from the options the delegate sets; the factory's own
+  handlers stay in front of it. `UseHttpAsm((o, services) => ...)` reads the application's services - its
+  configuration - when the handler is built, and `UseHttpAsm()` takes the defaults.
+- **One handler for the client's life:** the handler lifetime becomes infinite. The factory's two-minute rotation would
+  start new worker threads each time; the handler already looks each host name up again once a minute for its new
+  connections, and `ConnectionLifetime` retires old ones where requests must follow a changing address.
+- **The handlers end with the service provider.** The factory never disposes a handler it holds active, not even when
+  its provider is disposed, so `UseHttpAsm` disposes the ones it built then: their workers stop and their connections
+  close. A client kept past that throws `ObjectDisposedException`.
+- Footgun: every client name gets a handler, and workers, of its own - one worker per CPU by default. Give a client that
+  sends little fewer `Workers`, or share one name. A `SetHandlerLifetime` after `UseHttpAsm` wins, and then each new
+  handler starts new workers.
+
 ## The engines
 
 | `Engine` | Each request | Choose it |

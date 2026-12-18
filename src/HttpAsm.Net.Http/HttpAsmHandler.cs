@@ -9,8 +9,8 @@ namespace HttpAsm.Net.Http;
 
 /// <summary>
 /// An <see cref="HttpMessageHandler"/> whose connections and protocol work are HttpAsm's (libhttpasm.so, x86-64
-/// assembly): give it to an <see cref="HttpClient"/>, or to IHttpClientFactory, in place of .NET's own
-/// <see cref="SocketsHttpHandler"/>.
+/// assembly): give it to an <see cref="HttpClient"/>, or to IHttpClientFactory's clients with <c>UseHttpAsm</c> (the
+/// package HttpAsm.Extensions.Http), in place of .NET's own <see cref="SocketsHttpHandler"/>.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -71,6 +71,23 @@ public sealed class HttpAsmHandler : HttpMessageHandler
 
     /// <summary>Whether this process can use the handler at all: Linux on x64, the only build of libhttpasm.so.</summary>
     public static bool IsSupported => Native.IsSupported;
+
+    /// <summary>The handler's own copy of its options, for the tests (HttpClientFactoryTests reads what UseHttpAsm
+    /// built): never change it - the engine read it once, when the first request made it.</summary>
+    internal HttpAsmClientOptions Options => _options;
+
+    /// <summary>Whether the handler was disposed, for the tests (whether IHttpClientFactory ever disposes the handler
+    /// UseHttpAsm gave it).</summary>
+    internal bool IsDisposed
+    {
+        get
+        {
+            // Under the gate that Dispose sets it under: a read racing a Dispose sees it whole either way, but the gate
+            // orders it with the engine's creation as every other reader of the flag does.
+            lock (_gate)
+                return _disposed;
+        }
+    }
 
     /// <summary>Sends a request asynchronously.</summary>
     /// <param name="request">The request.</param>
