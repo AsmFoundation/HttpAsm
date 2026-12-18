@@ -31,12 +31,16 @@ tools="$here/.tools"
 mkdir -p "$tools"
 
 # fetch NAME URL SHA256: downloads URL to tools/NAME unless a file with that hash is there.
+# A download is tried up to six times, 3 s apart, on any error - a refused or timed-out connection, a TLS handshake
+# that timed out (curl's 28: CI's runners met one on 2026-12-18, three jobs failing before a test ran), a reset: a
+# network's hiccup is not the code's failure. The pinned hash still decides what is kept: a retry that brings other
+# octets fails below.
 fetch() {
   local name="$1" url="$2" sum="$3" file="$tools/$1"
   if [ -f "$file" ] && [ "$(sha256sum "$file" | cut -d' ' -f1)" = "$sum" ]; then
     return 0
   fi
-  curl -fsSL -o "$file.part" "$url"
+  curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 -o "$file.part" "$url"
   if [ "$(sha256sum "$file.part" | cut -d' ' -f1)" != "$sum" ]; then
     rm -f "$file.part"
     echo "tools.sh: $name from $url does not have the pinned SHA-256 $sum" >&2
