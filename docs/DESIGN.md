@@ -10849,4 +10849,41 @@ C0-C2 gave the workers engine. In steps, each with what proves it:
    a libFuzzer target for the client's frame and HPACK input.
 5. **C3e, measured.** Both models on worker1 against `SocketsHttpHandler`'s HTTP/2 - 32 streams at once, small
    requests in flight, one large download, serial requests - five paired rounds each; the faster model the
-   default, the other kept where it wins; the 32-streams case measured here too.
+   default, the other kept where it wins; the 32-streams case measured here too. RFC 9113 9.1 says clients SHOULD NOT
+   open more than one HTTP/2 connection to a host and port (RFC9113-9.1-2): one connection per worker sets that aside,
+   so if it wins, the registry row records why (the measured cost of one), and one per origin stays a setting.
+
+**C3a's design** (2026-12-18, before its code). The upstream client carries one request a connection: a pool keeps each
+member's idle connections, a connection's request is `upx.send`, its answer parsed in the connection's input. HTTP/2 is
+a layer beside that, the HTTP/1.1 path unchanged:
+
+- **The member's protocol.** A member flag asks for HTTP/2 by prior knowledge in the clear (h2c); a TLS member's
+  configuration may offer `h2` beside `http/1.1`, and the protocol ALPN chose at the handshake's end decides (today
+  `utls_handshake` refuses anything but `http/1.1`). A connection's protocol is known once it is open.
+- **The connection's block** (`uh2`, from `upx.h2`; 0 for HTTP/1.1): our settings and the peer's, the connection's two
+  windows, the HPACK encoder's and decoder's tables (`httpasm_hpack_init`, each its own memory), the next stream id,
+  GOAWAY's last id, the streams open (a small table by id), and an output queue of frames written in order - SETTINGS
+  acks, PING answers and WINDOW_UPDATEs ahead of HEADERS and DATA.
+- **A stream is its request's record** (`usend`, as a streamed answer's handle already is): its id, its state, its
+  receive window and input (an answer's octets for that stream, kept until the reader takes them - frames of other
+  streams follow, so nothing can stay in the kernel for one), its send window (C3b), and its head's fields. The
+  deliveries stay as C2 built them - whole, pushed, pulled, fill reads, drains - fed from the stream's input instead of
+  the connection's.
+- **The pool's HTTP/2 slot.** Each member's HTTP/2 connection, beside its idle HTTP/1.1 ones: a request for a member
+  whose connection has a stream free takes one; past the peer's `MAX_CONCURRENT_STREAMS` it waits on the pool as a
+  request waits for a connection today (another connection only where .NET's `EnableMultipleHttp2Connections` would).
+  The connection models differ in the handler alone: one per worker is this slot in every worker; one per origin posts
+  an origin's requests to one worker (the engine choosing the worker by origin).
+- **The head is encoded on the worker.** HPACK's state is the connection's, so a post keeps preparing its HTTP/1.1
+  head as today (`up_prepare`), and a stream's HEADERS are made from it on the worker: the head parsed back
+  (`httpasm_h1_parse_request`), its fields turned into HTTP/2's (`:method`, `:scheme`, `:authority`, `:path`, lower-case
+  names, the connection-specific fields dropped: RFC 9113 8.2.2) and encoded. One parse a request, and no change to the
+  posts; measured in C3e against keeping the fields instead.
+- **Flow control.** A stream's receive window is what its input may hold - granted again (WINDOW_UPDATE) as the reader
+  takes octets, so a reader that waits holds the server back as TCP holds it under HTTP/1.1; the connection's window
+  is granted as streams consume. Window sizes by measurement in C3e (.NET starts at 64 KiB and grows a stream's with
+  the round trip).
+- **Built in this order:** (1) h2c, the preface and SETTINGS, requests and whole answers multiplexed on one connection,
+  HPACK both ways, PING, GOAWAY and RST_STREAM received; (2) streamed answers with their windows; (3) cancels (RST_STREAM
+  CANCEL), the stream limit's wait, SETTINGS changes; (4) TLS with ALPN `h2`; (5) the registry's client rows - each step
+  tested on both backends against the library's own server and a raw origin that sends each frame the rules name.
