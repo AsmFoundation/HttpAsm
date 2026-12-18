@@ -10950,6 +10950,41 @@ allocation failures and EINTR as rare until a faults step drives an H2C member (
 reset's event is read as a race, a connection's 2^30th stream and a connection dialled during a stop as rare, and
 five checks no input reaches in this step, each with its proof - the two receive-window checks among them, which
 step 2's reader-paced grants make reachable.
+
+**C3a step 2's design** (2026-12-19, before its code). A streamed post's answer over HTTP/2 goes to C2's deliveries -
+head() with the stream as soon as the final head comes, the body pushed to on_body or pulled into the reader's
+buffers (plain and fill reads), a drain - fed from the stream's frames instead of the connection's input:
+
+- **Windows within the streamed body's bound.** httpasm.h promises that the library holds one input of a streamed
+  body (64 KiB) at most, so our SETTINGS_INITIAL_WINDOW_SIZE becomes 65,536 (.NET's starting window too), and a
+  streamed body's window is granted again only as its reader takes octets: pushed, when on_body returns without
+  pausing; pulled, when a read takes them. An answer held whole gets its window raised to 1 MiB at its final head
+  when its content-length is unknown or above 64 KiB (one WINDOW_UPDATE), so step 1's whole answers keep their pace;
+  C3e measures both against .NET's window, which grows with the round trip.
+- **Pushed:** each DATA frame's octets go to on_body from the input as they are, no copy; a nonzero return pauses the
+  stream - what comes next (at most the window) waits in the stream's input until httpasm_upstream_resume delivers
+  it in one call - and END_STREAM brings the last octets with status 1 (kept, when paused, for the resume).
+- **Pulled:** a read waiting takes a frame's octets straight into its buffer (one copy, as C2's direct read does);
+  octets that find no read (at most the window) wait in the stream's input for the next. A plain read is answered
+  at its first octets, a fill read once full or at the end; the read that takes the last octets after END_STREAM
+  gets status 1.
+- **The end before the reader:** at END_STREAM the stream leaves the connection (no frame may come for it), and its
+  record lives on with its input until the reader took it; a cancel then finds nothing to end - the answer is whole,
+  as a request already answered is left as it is.
+- **Drain:** RST_STREAM(CANCEL) and on_body's final status 1 at once. C2's drain reads the rest to keep its
+  connection; HTTP/2 keeps the connection whatever one stream does, and the octets already come go with the
+  stream's input.
+- **A lent body answered early:** a server may answer before the request's content ended, and head() hands a lent
+  body back (HTTPASM_UPSTREAM_STREAM_LENT): the content left is copied into the record first and goes on from there.
+- **Timers:** a stream waiting on its caller (paused, or pulled with no read waiting) holds no response window: the
+  connection's runs only while some stream waits on the server, and none at all while every one waits on its
+  caller - as HTTP/1.1's paused connection has no timer.
+- **Hooks:** stream_control and stream_drain hand an HTTP/2 stream's resume, read and drain to uh2.asm; stream_finish
+  and stream_release stay shared (failures, final statuses, the record's free).
+- **Proven by** C2's streamed-answer cases over HTTP/2 (pushed, paused and resumed, pulled, fill reads, drains,
+  cancels before and after the head, a stop, a lent body answered early, many streams at once with their readers
+  slow), both backends, the raw origin checking every WINDOW_UPDATE it gets; step 1's two receive-window checks then
+  run, and their entries leave tests/coverage/unreachable.tsv.
 Left for C3a's next steps: streamed deliveries (step 2: a streamed post gets its answer whole until then),
 per-stream timers and more connections past the limit where .NET's `EnableMultipleHttp2Connections` would (step 3),
 TLS with ALPN `h2` (step 4), the registry's client rows (step 5); C3b's uploads (`-EOPNOTSUPP` until then) and
