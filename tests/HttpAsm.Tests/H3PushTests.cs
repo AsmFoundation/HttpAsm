@@ -337,6 +337,9 @@ public sealed class H3PushTests
         ulong stream = client.Send(H3Client.Request("GET", "/"));
         Assert.Equal(200, client.Await(stream).Code);
         client.Quic.Pump(() => client.ServerCancels().Count > 0 && client.ResetOf(PushStream(0)) is not null, what: "the cancellation");
+        // ("thread") Refuse returns to its thread after its CANCEL_PUSH left, so the client can see the cancellation before
+        // the result is recorded - as CI's slowest tier did once (2026-12-18): wait for the record, then judge it.
+        Assert.True(SpinWait.SpinUntil(() => !refused.IsEmpty, 10_000), "the refusing thread never returned");
         Assert.Equal([0], refused);
         Assert.Equal([0UL], client.ServerCancels());
         Assert.Equal((ulong)H3Codes.RequestCancelled, client.ResetOf(PushStream(0)));
