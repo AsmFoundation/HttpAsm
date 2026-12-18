@@ -3536,6 +3536,17 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_read")]
     internal static partial int UpstreamRead(nint server, nint stream, byte* buffer, nuint capacity, uint flags);
 
+    /// <summary>int httpasm_upstream_drain(server, stream, max, timeout_ms) (C2: the owner's pick of 2026-12-18,
+    /// "Drain, then reuse"): the body given up - its worker drops the rest, no more than max of its octets within
+    /// timeout_ms, and keeps the connection; on_body's final status is 1 then, else the failure that closed it.</summary>
+    /// <param name="server">The server it was posted to.</param>
+    /// <param name="stream">The stream head() gave.</param>
+    /// <param name="max">The most of the body's octets it drops.</param>
+    /// <param name="timeoutMs">Its window, ms.</param>
+    /// <returns>0, -EINVAL (a NULL argument), -EBUSY (a resume or read posted and not taken) or -ECANCELED.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_drain")]
+    internal static partial int UpstreamDrain(nint server, nint stream, nuint max, uint timeoutMs);
+
     /// <summary>const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange
     /// *exchange): HTTPS's state of the exchange's connection, or NULL on cleartext.</summary>
     /// <param name="exchange">The exchange.</param>

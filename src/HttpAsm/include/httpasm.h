@@ -9202,6 +9202,21 @@ int httpasm_upstream_resume(httpasm_server *server, httpasm_upstream_stream *str
 int httpasm_upstream_read(httpasm_server *server, httpasm_upstream_stream *stream, uint8_t *buffer, size_t capacity,
                           uint32_t flags);
 
+/* (C2: the owner's pick of 2026-12-18, "Drain, then reuse") Gives the body up before its end, from any thread, and
+ * keeps its connection when that is cheap: the worker reads the rest and drops it - no more than max of the body's
+ * octets (those it holds included; framing and TLS records not counted), within timeout_ms - and the connection then
+ * goes back to its pool as any answer's does. on_body's final call says how it went: status 1 with no octets when the
+ * body ended within both; else a failure, the connection closed: -EMSGSIZE (more was left than max - known at once
+ * for a Content-Length body, met on the way for a chunked one), -ECANCELED (a body delimited by the close, whose end
+ * is the close: nothing to keep; or a read the worker took and had not answered - a drain made while a read was on
+ * its way ends the stream as a cancel does, that read answered with the status), -ETIMEDOUT (timeout_ms passed
+ * first), or the error the connection met. Pulled or pushed; on_body gets no octets once the worker took the drain
+ * (a pushed body's chunks may come until then). max 0 keeps only a connection whose body has nothing left;
+ * SocketsHttpHandler's own limits are 1 MiB within 2 s (MaxResponseDrainSize, ResponseDrainTimeout). No call on the
+ * stream may follow a drain. Returns 0; -EINVAL (a NULL argument); -EBUSY (a resume or read of this stream was posted and not taken yet);
+ * -ECANCELED (its worker ended: a caller's mistake, past the final status). */
+int httpasm_upstream_drain(httpasm_server *server, httpasm_upstream_stream *stream, size_t max, uint32_t timeout_ms);
+
 /* ------------------------------------------------------------------------------------------
  * The proxy (phase G2): an httpasm_handler that routes each request by its host to an upstream
  * and relays the answer, behind a gateway's access rules - by the client's network, and by a

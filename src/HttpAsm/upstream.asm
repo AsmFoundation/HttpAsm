@@ -606,6 +606,8 @@ up_prepare:
     mov     [rbx + usend.lent_capacity], rax
     mov     [rbx + usend.lent_filled], rax
     mov     [rbx + usend.stream], rax       ; (and .read_flags)
+    mov     [rbx + usend.drain_left], rax
+    mov     [rbx + usend.drain_ms], rax     ; (and .drain_pad)
     mov     rax, rbx
     jmp     .out
 
@@ -1088,11 +1090,11 @@ stream_queue:
     lock bts dword [rsi + usend.stream], UST_QUEUED_BIT
     mov     eax, -EBUSY
     jc      .out                            ; one of them is on its way already
+    mov     [rsi + usend.read_flags], r9d   ; every post's own - a resume's 0: never a drain's mark (stream_control)
     test    r8d, r8d
     jz      .push
     mov     [rsi + usend.read_buffer], rdx
     mov     [rsi + usend.read_capacity], rcx
-    mov     [rsi + usend.read_flags], r9d
 .push:
     mov     rdx, [rsi + usend.worker]
     mov     rax, [rdx + worker.up_posted]
@@ -1112,6 +1114,37 @@ stream_queue:
     mov     eax, -ECANCELED                 ; the worker ended (a stop): the stream with it
 .out:
     ret
+
+; -----------------------------------------------------------------------------
+; int httpasm_upstream_drain(httpasm_server *server, httpasm_upstream_stream *stream, size_t max, uint32_t timeout_ms)
+;   (C2: the owner's pick of 2026-12-18, "Drain, then reuse") The caller gives the body up (httpasm.h). The stream's
+;   record goes onto its worker's posts' stack as a read's does - UST_QUEUED set first with lock bts (-EBUSY when a
+;   resume or read is on its way), then stream_queue's push - its payload the most it drops (.read_capacity), its
+;   window (.drain_ms) and HA_READ_DRAIN in .read_flags, all written before the push's lock cmpxchg. The worker takes
+;   it in posting order (stream_control: stream_drain). Either mode, pulled or pushed, and any max: the worker
+;   decides.
+;   In: rdi = server, rsi = stream, rdx = max, ecx = timeout_ms. Out: eax = 0; -EINVAL (a NULL argument); -EBUSY;
+;   -ECANCELED (the worker ended).
+; -----------------------------------------------------------------------------
+global httpasm_upstream_drain:function (httpasm_upstream_drain.end - httpasm_upstream_drain)
+align 16
+httpasm_upstream_drain:
+    mov     eax, -EINVAL
+    test    rdi, rdi
+    jz      .out
+    test    rsi, rsi
+    jz      .out
+    lock bts dword [rsi + usend.stream], UST_QUEUED_BIT
+    mov     eax, -EBUSY
+    jc      .out                            ; a resume or read of it is on its way
+    mov     qword [rsi + usend.read_buffer], 0
+    mov     [rsi + usend.read_capacity], rdx    ; the most of the body it drops
+    mov     [rsi + usend.drain_ms], ecx
+    mov     dword [rsi + usend.read_flags], HA_READ_DRAIN
+    jmp     stream_queue.push               ; (rdi: the server, unused past here) pushed as a read is
+.out:
+    ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; ha_up_posted: (M5's client, C0) the requests other threads posted to this worker
@@ -2743,9 +2776,9 @@ up_read:
     ; (C2) A pulled read waiting on a cleartext body of known length: the socket straight into its buffer.
     mov     rcx, [rbx + UPX + upx.send]
     mov     eax, [rcx + usend.stream]
-    and     eax, UST_HEAD | UST_PULL
+    and     eax, UST_HEAD | UST_PULL | UST_DRAIN
     cmp     eax, UST_HEAD | UST_PULL
-    jne     .into_input
+    jne     .into_input                     ; (a drain too: no read waits, its octets are dropped from the input)
     mov     rdi, rbx
     call    stream_direct                   ; eax = 2 not direct, 0 waiting, 1 answered or failed
     cmp     eax, 2
@@ -2783,6 +2816,9 @@ up_read:
     add     [rbx + conn.rlen], rax
     cmp     dword [rbx + conn.state], US_HEAD
     je      .parse
+    mov     rcx, [rbx + UPX + upx.send]
+    test    dword [rcx + usend.stream], UST_DRAIN
+    jnz     .parse                          ; (C2) a drain's window is its own: what it drops does not extend it
     mov     rdi, rbx                        ; a body that moves keeps its window
     call    response_timer
 .parse:
@@ -2873,6 +2909,9 @@ up_read:
 ; handler meets a reset only when it reads. So on_body hears a failure only while its caller waits for octets - and at
 ; once from a cancel or the worker's end (up_fail_request: stream_finish). The end returns the connection as any
 ; answer's does (up_complete, its delivery skipped).
+; A drain (httpasm_upstream_drain, the owner's pick of 2026-12-18: "Drain, then reuse") is the caller giving the body
+; up: stream_drain reads the connection again and drops what is decoded (stream_drop, from up_stream) within the
+; drain's octets and window, so a body given up near its end leaves its connection in the pool rather than closed.
 ; =============================================================================
 HA_UP_STREAM_INPUT  equ 65536               ; a streamed body's input: each recv brings up to this (a push's chunk)
 HA_UP_NEVER         equ -1                  ; a paused stream's timer: never - the latest in every unsigned comparison
@@ -3038,6 +3077,8 @@ align 16
 stream_control:
     push    rbx                             ; one push: aligned for the calls
     mov     rbx, rdi
+    test    dword [rbx + usend.read_flags], HA_READ_DRAIN
+    jnz     .drain                          ; (the owner's pick of 2026-12-18) a drain, not a read or resume
     ; A read's buffer becomes the worker's now, before UST_QUEUED clears: the post was taken (its payload is
     ; visible: the take's xchg after the push's lock cmpxchg), and no next read can be posted over it until then.
     ; (A resume's record carries no payload: the copy is a read's, harmless for a resume's 0s.)
@@ -3072,6 +3113,132 @@ stream_control:
     mov     rdi, rbx
     call    stream_release
 .out:
+    pop     rbx
+    ret
+.drain:
+    ; Its payload becomes the worker's as a read's does, before UST_QUEUED clears: the most it drops.
+    mov     rax, [rbx + usend.read_capacity]
+    mov     [rbx + usend.drain_left], rax
+    lock and dword [rbx + usend.stream], ~UST_QUEUED
+    test    dword [rbx + usend.stream], UST_FINAL
+    jnz     .release                        ; the body ended meanwhile (its end, a failure, a cancel): only freed
+    mov     rdi, [rbx + usend.stream_conn]
+    call    stream_drain
+    jmp     .out
+
+; stream_drain: (C2: the owner's pick of 2026-12-18, "Drain, then reuse") a drain taken - the caller gave the body
+; up. A read the worker took and has not answered (the caller's mistake: a drain made while its read was on its way)
+; ends the stream as a cancel does: closed, that read answered with -ECANCELED. A body the close delimits has no
+; connection to keep (-ECANCELED), and a Content-Length body whose rest - held or not - is more than the drain may
+; drop is not read for nothing (-EMSGSIZE): both close at once, and a request waiting for room takes the place
+; (pool_kick, as up_cancel does). Else UST_DRAIN: the window becomes the drain's own (up_read no longer moves it), the
+; connection is read again (a pulled stream pauses between reads, a pushed one may be paused: the set changes to IN,
+; which arms epoll again after stream_quiet's EPOLLONESHOT), what the input holds is dropped now (stream_drop: the
+; end when it was the last) and the socket read for the rest - up_read decodes into the input as for a pushed body,
+; and up_stream drops (stream_drop). A chunked body's rest is not known before its end: it is counted on the way.
+;   In: rdi = conn (the stream's, its record not final). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+align 16
+stream_drain:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.send]
+    mov     r13d, -ECANCELED
+    cmp     qword [r12 + usend.lent], 0
+    jne     .close                          ; a read taken: ended as a cancel ends it
+    cmp     dword [rbx + conn.state], US_UNTIL_CLOSE
+    je      .close                          ; its end is the close: nothing to keep
+    cmp     dword [rbx + conn.state], US_LENGTH
+    jne     .drain                          ; chunked: counted on the way
+    mov     r13d, -EMSGSIZE
+    mov     rax, [rbx + UPX + upx.body_end] ; the message's end in the input's terms, less what was delivered:
+    sub     rax, [rbx + UPX + upx.stream_from]  ; the body's rest, held or not
+    cmp     rax, [r12 + usend.drain_left]
+    ja      .close
+.drain:
+    lock or dword [r12 + usend.stream], UST_DRAIN
+    lock and dword [r12 + usend.stream], ~UST_PAUSED
+    and     dword [rbx + conn.flags], ~C_READ_PAUSED
+    mov     rax, [rbx + conn.worker]
+    mov     esi, [r12 + usend.drain_ms]
+    add     rsi, [rax + worker.now_ms]
+    mov     rdi, rbx
+    call    heap_set                        ; the drain's window, from now
+    mov     rdi, rbx
+    call    ha_set_interest                 ; IN and RDHUP again
+    mov     rdi, rbx
+    xor     esi, esi
+    test    dword [r12 + usend.stream], UST_WHOLE
+    setnz   sil                             ; (pulled) the answer whole in the input: what it holds is the rest
+    call    stream_drop                     ; eax = 1: ended or closed
+    test    eax, eax
+    jnz     .out
+    mov     rdi, rbx
+    call    up_read                         ; the rest, from the socket
+    jmp     .out
+.close:
+    mov     r12, [rbx + UPX + upx.pool]
+    mov     rdi, rbx
+    mov     esi, r13d
+    mov     edx, UF_NONE
+    call    up_fail                         ; closed; on_body's final status (up_fail_request: stream_finish)
+    mov     rdi, r12
+    call    pool_kick                       ; a request waiting for room takes the closed one's place
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; stream_drop: (C2) a drained body's decoded octets are dropped, counted against what the drain may still drop
+; (usend.drain_left) - past it the connection closes (-EMSGSIZE) -; the body's end (whole) ends the stream with
+; status 1 and no octets, and the connection goes back as any answer's does (up_complete: kept when the answer lets
+; it, its stray-octet check included); else the input keeps only its undecoded rest (stream_compact) and is read on.
+;   In: rdi = conn, esi = whole. Out: eax = 0 read on, 1 stop (ended or closed: the connection may be idle or
+;   closed). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+align 16
+stream_drop:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.send]
+    mov     r13d, esi
+    mov     rdi, rbx
+    call    stream_available                ; rax: the decoded octets held
+    sub     [r12 + usend.drain_left], rax
+    jb      .over                           ; more than the drain may drop
+    add     [rbx + UPX + upx.stream_from], rax
+    test    r13d, r13d
+    jnz     .ended
+    mov     rdi, rbx
+    call    stream_compact                  ; only the undecoded rest stays
+    xor     eax, eax
+    jmp     .out
+.ended:
+    lock or dword [r12 + usend.stream], UST_FINAL
+    mov     rdi, [r12 + usend.context]
+    xor     esi, esi                        ; no octets: the caller gave them up
+    xor     edx, edx
+    mov     ecx, 1
+    call    [r12 + usend.on_body]           ; the drain's outcome: the body's end
+    mov     rdi, rbx
+    call    up_complete                     ; kept or closed; the record freed
+    mov     eax, 1
+    jmp     .out
+.over:
+    mov     r12, [rbx + UPX + upx.pool]
+    mov     rdi, rbx
+    mov     esi, -EMSGSIZE
+    mov     edx, UF_NONE
+    call    up_fail                         ; closed; on_body's final status (stream_finish)
+    mov     rdi, r12
+    call    pool_kick                       ; a request waiting for room takes the closed one's place
+    mov     eax, 1
+.out:
+    pop     r13
+    pop     r12
     pop     rbx
     ret
 
@@ -3463,12 +3630,17 @@ up_stream:
 .body:
     mov     rdi, rbx
     mov     esi, r13d
+    test    dword [r12 + usend.stream], UST_DRAIN
+    jnz     .drop                           ; given up (httpasm_upstream_drain): dropped
     test    dword [r12 + usend.stream], UST_PULL
     jnz     .pull
     call    stream_push
     jmp     .out
 .pull:
     call    stream_pull
+    jmp     .out
+.drop:
+    call    stream_drop
     jmp     .out
 .whole:
     mov     rdi, rbx

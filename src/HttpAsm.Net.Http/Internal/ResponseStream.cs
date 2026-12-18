@@ -111,9 +111,14 @@ internal abstract class StreamedBody : IValueTaskSource<int>
     internal abstract Task CopyToAsync(Stream destination, int bufferSize, CancellationToken token);
 
     /// <summary>
-    /// The caller is done with the body (its stream or content disposed): a body that has not ended is cancelled in
-    /// its worker - its connection closed, so a large answer read in part does not keep one busy - and what still
-    /// comes is dropped. Idempotent.
+    /// The caller is done with the body (its stream or content disposed). One that has not ended is drained (the
+    /// owner's pick of 2026-12-18, "Drain, then reuse"): its worker reads the rest and drops it within the handler's
+    /// <see cref="HttpAsmClientOptions.MaxResponseDrainSize"/> and <see cref="HttpAsmClientOptions.ResponseDrainTimeout"/>
+    /// (<see cref="WorkersEngine.DrainStream"/>), then keeps the connection for the next request - or closes it past
+    /// either, so a large answer read in part never keeps one busy. A body whose read is on its way (a disposal
+    /// racing a read on another thread), a drain turned off (either limit zero) or a refused one is cancelled instead,
+    /// its connection closed at once. Either way its final status comes later and what still comes is dropped.
+    /// Idempotent.
     /// </summary>
     internal virtual void Abandon()
     {
@@ -122,10 +127,20 @@ internal abstract class StreamedBody : IValueTaskSource<int>
             if (Abandoned)
                 return;
             Abandoned = true;
-            if (FinalStatus == 0)
-                Engine.CancelStream(Owner.Context);
+            if (FinalStatus != 0)
+                return;
+            // A read on its way holds a buffer the worker writes into: a drain would end it as a cancel does anyway
+            // (httpasm.h), so the cancel says so at once. A drain refused (off, the engine disposed, -EBUSY) is
+            // cancelled too: the stream is not final, so the cancel still finds it - or the stop ends it.
+            if (!ReadOnItsWay && Engine.DrainStream(Stream) == 0)
+                return;
+            Engine.CancelStream(Owner.Context);
         }
     }
+
+    /// <summary>A read of the body is lent to the worker and not answered yet - read under <see cref="Gate"/>, where
+    /// reads are lent and answered.</summary>
+    protected virtual bool ReadOnItsWay => false;
 
     /// <summary>A read's token was cancelled: the body is ended in its worker, whose -ECANCELED wakes the read.</summary>
     protected void Cancel()
@@ -227,6 +242,9 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
 
     /// <summary>The last answer's status, written by the worker before it completes the read.</summary>
     private int _status;
+
+    /// <inheritdoc/>
+    protected override bool ReadOnItsWay => _reading;
 
     /// <inheritdoc/>
     internal override unsafe int Deliver(byte* octets, nuint length, int status)

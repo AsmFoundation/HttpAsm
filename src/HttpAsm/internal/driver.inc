@@ -1436,12 +1436,19 @@ struc usend
     .lent_filled:       resq 1  ;          the octets already put in it (a fill read fills it over several reads of
                                 ;          the socket; another is answered at its first octets)
     .stream:            resd 1  ; UST_* bits
-    .read_flags:        resd 1  ; (pulled) httpasm_upstream_read's flags: its post's payload, as .read_buffer (the
-                                ; worker turns HTTPASM_UPSTREAM_READ_FILL into UST_FILL when it takes the post)
+    .read_flags:        resd 1  ; httpasm_upstream_read's flags (pulled), a drain's HA_READ_DRAIN (either mode), or a
+                                ; resume's 0: every post's payload, as .read_buffer (the worker turns
+                                ; HTTPASM_UPSTREAM_READ_FILL into UST_FILL when it takes the post)
+    ; (C2: the owner's pick of 2026-12-18, "Drain, then reuse") A drain (httpasm_upstream_drain): its post's payload
+    ; is .read_capacity (the most of the body it drops), .drain_ms, and HA_READ_DRAIN in .read_flags.
+    .drain_left:        resq 1  ; the body's octets the drain may still drop: the worker's, copied from
+                                ; .read_capacity when it takes the drain and counted down as it drops (stream_drop)
+    .drain_ms:          resd 1  ; the drain's window, ms: the post's payload
+    .drain_pad:         resd 1  ; (the record's size stays a multiple of 8)
 endstruc
-; usend.stream's bits (C2). UST_QUEUED alone is set by other threads (httpasm_upstream_resume and _read, with lock
-; bts); the worker clears it and owns every other bit - always with lock or / lock and, as a bts may come between
-; its read and its write.
+; usend.stream's bits (C2). UST_QUEUED alone is set by other threads (httpasm_upstream_resume, _read and _drain,
+; with lock bts); the worker clears it and owns every other bit - always with lock or / lock and, as a bts may come
+; between its read and its write.
 UST_PULL            equ 1       ; pulled reads; pushed chunks without it
 UST_HEAD            equ 2       ; the head went with this record as its stream: the body streams, and its
                                 ; failures go to .on_body
@@ -1452,6 +1459,10 @@ UST_FINAL           equ 16      ; its final status went: no call follows; freed 
 UST_WHOLE           equ 32      ; (pulled) the answer is whole in the input: what is left is delivery
 UST_FILL            equ 64      ; (pulled) the read taken is a fill read: answered once its buffer is full or the
                                 ; body ended (HTTPASM_UPSTREAM_READ_FILL)
+UST_DRAIN           equ 128     ; the caller gave the body up (httpasm_upstream_drain): what is decoded is dropped,
+                                ; counted against .drain_left, and the window is the drain's own (up_read leaves it)
+HA_READ_DRAIN       equ 0x80000000  ; .read_flags' mark of a drain's post - never a read's flag: httpasm_upstream_read
+                                ; refuses every flag but HTTPASM_UPSTREAM_READ_FILL
 ; What follows a C_UPSTREAM conn in its block (UPX: its offset).
 struc upx
     .pool:              resq 1

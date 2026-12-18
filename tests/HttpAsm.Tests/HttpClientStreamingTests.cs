@@ -163,7 +163,8 @@ public sealed class HttpClientStreamingTests
     }
 
     /// <summary>
-    /// A body disposed before its end ends in its worker: its connection is closed (the origin sees the client's
+    /// A body disposed before its end with more left than the drain may drop (10 MB against the default
+    /// MaxResponseDrainSize, 1 MiB) ends in its worker at once: its connection is closed (the origin sees the client's
     /// close), never kept holding the rest; the next request takes a new connection and is answered.
     /// </summary>
     [Fact]
@@ -205,6 +206,111 @@ public sealed class HttpClientStreamingTests
         }
 
         Assert.True(closed.Wait(10_000, TestContext.Current.CancellationToken), "the connection of a disposed body stayed open");
+        Assert.Equal(data, await client.GetByteArrayAsync(url + "/again", TestContext.Current.CancellationToken));
+        Assert.Equal(2, origin.Connections);
+    }
+
+    /// <summary>
+    /// A body disposed before its end with little left is drained (the owner's pick of 2026-12-18, "Drain, then
+    /// reuse"): its worker reads the rest for nothing and keeps the connection, which the next request takes - one
+    /// connection for both, within the default limits (1 MiB, 2 s). The pool holds one connection, so the next request
+    /// waits for the drain rather than dialing beside it: a drain that closed would show as a second connection.
+    /// </summary>
+    [Fact]
+    public async Task KeepsTheConnectionOfABodyDisposedNearItsEnd()
+    {
+        Platform.RequireLinuxX64();
+        byte[] data = Data(300 * 1024, 10);
+        using var origin = new StreamOrigin((socket, request) =>
+        {
+            byte[] body = request.Target == "/again" ? data.AsSpan(0, 4096).ToArray() : data;
+            socket.Send([.. Head(body.Length), .. body]);
+            return StreamOrigin.Next.Serve;
+        });
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1, MaxConnectionsPerOrigin = 1 }));
+        string url = $"http://127.0.0.1:{origin.Port}";
+        using (var response = await client.GetAsync(url + "/", HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken))
+        {
+            await using var stream = await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
+            Assert.True(await stream.ReadAsync(new byte[100], TestContext.Current.CancellationToken) > 0);
+        }
+
+        Assert.Equal(data.AsSpan(0, 4096).ToArray(), await client.GetByteArrayAsync(url + "/again", TestContext.Current.CancellationToken));
+        Assert.Equal(1, origin.Connections);
+    }
+
+    /// <summary>
+    /// A disposed body the drain cannot keep closes its connection - the origin sees the close - and the next request
+    /// dials again: more left than MaxResponseDrainSize (64 KiB here), at once; a silent origin past
+    /// ResponseDrainTimeout (300 ms here), only then; and with MaxResponseDrainSize 0 the drain is off: closed at once.
+    /// </summary>
+    /// <param name="limit">"size", "timeout" or "off".</param>
+    [Theory]
+    [InlineData("size")]
+    [InlineData("timeout")]
+    [InlineData("off")]
+    public async Task ClosesWhatTheDrainCannotKeep(string limit)
+    {
+        Platform.RequireLinuxX64();
+        byte[] data = Data(4096, 11);
+        var closed = new ManualResetEventSlim();
+        using var origin = new StreamOrigin((socket, request) =>
+        {
+            if (request.Target == "/again")
+            {
+                socket.Send([.. Head(data.Length), .. data]);
+                return StreamOrigin.Next.Serve;
+            }
+
+            socket.Send([.. Head(limit == "timeout" ? 100_000 : 300 * 1024), .. data]);
+            var probe = new byte[1];
+            try
+            {
+                if (socket.Receive(probe) == 0)
+                {
+                    closed.Set();                                           // the client's FIN
+                }
+            }
+            catch (SocketException)
+            {
+                closed.Set();                                               // or its reset
+            }
+
+            return StreamOrigin.Next.Close;
+        });
+        var options = new HttpAsmClientOptions { Workers = 1, ResponseDrainTimeout = TimeSpan.FromSeconds(10) };
+        switch (limit)
+        {
+            case "size":
+                options.MaxResponseDrainSize = 64 * 1024;
+                break;
+            case "timeout":
+                options.ResponseDrainTimeout = TimeSpan.FromMilliseconds(300);
+                break;
+            default:
+                options.MaxResponseDrainSize = 0;
+                break;
+        }
+
+        using var client = new HttpClient(new HttpAsmHandler(options));
+        string url = $"http://127.0.0.1:{origin.Port}";
+        using (var response = await client.GetAsync(url + "/", HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken))
+        {
+            await using var stream = await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
+            Assert.True(await stream.ReadAsync(new byte[100], TestContext.Current.CancellationToken) > 0);
+        }
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        Assert.True(closed.Wait(10_000, TestContext.Current.CancellationToken), "the connection of a disposed body stayed open");
+        if (limit == "timeout")
+        {
+            Assert.InRange(clock.ElapsedMilliseconds, 200, 8000);                // the window, not at once
+        }
+        else
+        {
+            Assert.InRange(clock.ElapsedMilliseconds, 0, 5000);                  // at once, not the 10 s window
+        }
+
         Assert.Equal(data, await client.GetByteArrayAsync(url + "/again", TestContext.Current.CancellationToken));
         Assert.Equal(2, origin.Connections);
     }
@@ -313,6 +419,40 @@ public sealed class HttpClientStreamingTests
         }
 
         Assert.Equal(SHA256.HashData(data), SHA256.HashData(got.ToArray()));
+    }
+
+    /// <summary>A body over TLS disposed near its end is drained the same way - its records opened, the plaintext
+    /// dropped - and the connection, with its handshake, is kept for the next request: one connection for both.</summary>
+    [Fact]
+    public async Task DrainsABodyOverTls()
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        byte[] data = RandomNumberGenerator.GetBytes(300 * 1024);
+        using var origin = new TlsOrigin(pki.Server, c =>
+        {
+            while (TlsOrigin.ReadHead(c.Stream) is { } head)
+            {
+                TlsOrigin.ReadBody(c.Stream, head);
+                TlsOrigin.Answer(c.Stream, data);
+            }
+        }, alpn: [SslApplicationProtocol.Http11]);
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions
+        {
+            Workers = 1,
+            MaxConnectionsPerOrigin = 1,                                     // the next request waits for the drain
+            Tls = new HttpAsmTlsOptions { TrustedRoots = [pki.Root] },
+        }));
+        string url = $"https://localhost:{origin.Port}/";
+        using (var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken))
+        {
+            await using var stream = await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
+            Assert.True(await stream.ReadAsync(new byte[100], TestContext.Current.CancellationToken) > 0);
+        }
+
+        Assert.Equal(SHA256.HashData(data), SHA256.HashData(await client.GetByteArrayAsync(url, TestContext.Current.CancellationToken)));
+        Assert.Equal(1, origin.Connections);
+        Assert.Empty(origin.Failures);
     }
 
     /// <summary>

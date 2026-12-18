@@ -7,8 +7,9 @@ namespace HttpAsm.Net.Http;
 /// </summary>
 /// <remarks>
 /// Phase C0 (docs/DESIGN.md, section 7, "M5's client") honours <see cref="MaxConnectionsPerOrigin"/>,
-/// <see cref="ConnectTimeout"/>, <see cref="Workers"/> and <see cref="Engine"/>, and C1 adds <see cref="Tls"/>,
-/// <see cref="IdleTimeout"/>, <see cref="ConnectionLifetime"/> and <see cref="IoBackend"/>; the other options of the
+/// <see cref="ConnectTimeout"/>, <see cref="Workers"/> and <see cref="Engine"/>, C1 adds <see cref="Tls"/>,
+/// <see cref="IdleTimeout"/>, <see cref="ConnectionLifetime"/> and <see cref="IoBackend"/>, and C2 adds
+/// <see cref="MaxResponseDrainSize"/> and <see cref="ResponseDrainTimeout"/>; the other options of the
 /// design's list (redirects, decompression, cookies, credentials, pipelining) come with the phases that build them,
 /// each refused with the fix named until then rather than silently ignored. Like .NET's own handler, no option bounds
 /// a response's wait: <see cref="System.Net.Http.HttpClient.Timeout"/> and the request's token do, and either ends the
@@ -156,6 +157,45 @@ public sealed class HttpAsmClientOptions
 
     private HttpAsmIoBackend _ioBackend = HttpAsmIoBackend.Epoll;
 
+    /// <summary>
+    /// (C2: the owner's pick of 2026-12-18, "Drain, then reuse") The most of a response body's octets the workers
+    /// engine reads and drops to keep its connection when the body is disposed before its end; default 1 MiB, as .NET's
+    /// <c>SocketsHttpHandler.MaxResponseDrainSize</c>. A body with more left - known at once from its Content-Length,
+    /// met on the way for a chunked one - closes its connection instead, as does a body the close delimits (its end is
+    /// the close). 0: nothing is drained, every such connection closed.
+    /// </summary>
+    /// <remarks>Draining keeps the connection for the next request - no new dial, no new TLS handshake - at the price
+    /// of reading what nobody reads: a few octets left are worth it, megabytes are not. A body disposed while a read
+    /// of it waits on another thread is cancelled, its connection closed. The blocking engine reads every body whole,
+    /// so nothing is left to drain there.</remarks>
+    /// <exception cref="ArgumentOutOfRangeException">Set below 0.</exception>
+    public int MaxResponseDrainSize
+    {
+        get => _maxResponseDrainSize;
+        set => _maxResponseDrainSize = value >= 0
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, "zero or more octets");
+    }
+
+    private int _maxResponseDrainSize = 1024 * 1024;
+
+    /// <summary>
+    /// (C2) How long the workers engine may take draining a disposed response body's rest
+    /// (<see cref="MaxResponseDrainSize"/>) before it closes the connection instead; default 2 s, as .NET's
+    /// <c>SocketsHttpHandler.ResponseDrainTimeout</c>, counted from the disposal: octets that keep coming do not extend
+    /// it. <see cref="TimeSpan.Zero"/>: nothing is drained; <see cref="Timeout.InfiniteTimeSpan"/>: about 49 days,
+    /// the most the library's window holds - in practice, no limit but the size.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Set to a negative span other than
+    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    public TimeSpan ResponseDrainTimeout
+    {
+        get => _responseDrainTimeout;
+        set => _responseDrainTimeout = Window(value);
+    }
+
+    private TimeSpan _responseDrainTimeout = TimeSpan.FromSeconds(2);
+
     /// <summary>(C1) A window option's value checked: zero, infinite, or a positive span the library's millisecond
     /// fields hold.</summary>
     /// <param name="value">The span.</param>
@@ -193,6 +233,8 @@ public sealed class HttpAsmClientOptions
         _idleTimeout = _idleTimeout,
         _connectionLifetime = _connectionLifetime,
         _ioBackend = _ioBackend,
+        _maxResponseDrainSize = _maxResponseDrainSize,
+        _responseDrainTimeout = _responseDrainTimeout,
         Streaming = Streaming,
     };
 }

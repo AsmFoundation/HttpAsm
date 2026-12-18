@@ -2,7 +2,7 @@
 
 Upstreams (phase G): an asynchronous HTTP/1.1 client inside the server's own workers. A handler sends its exchange's request to an upstream (httpasm\_exchange\_send) and returns; the worker that read the request drives the upstream connection in its own loop and, when the answer is whole, calls the caller's done() on that same worker, where httpasm\_exchange\_respond answers the exchange at once: no other thread, no post, no wake. Connections to each member are kept alive and reused per worker; a member whose dial fails rests, and requests go to the others. Linux, like the server.
 
-**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_flags`](#httpasm_upstream_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post) · [`httpasm_upstream_post_borrowed`](#httpasm_upstream_post_borrowed) · [`httpasm_upstream_cancel`](#httpasm_upstream_cancel) · [`httpasm_upstream_stream`](#httpasm_upstream_stream) · [`httpasm_upstream_head`](#httpasm_upstream_head) · [`httpasm_upstream_body`](#httpasm_upstream_body) · [`httpasm_upstream_post_streamed`](#httpasm_upstream_post_streamed) · [`httpasm_upstream_resume`](#httpasm_upstream_resume) · [`httpasm_upstream_read`](#httpasm_upstream_read)
+**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_flags`](#httpasm_upstream_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post) · [`httpasm_upstream_post_borrowed`](#httpasm_upstream_post_borrowed) · [`httpasm_upstream_cancel`](#httpasm_upstream_cancel) · [`httpasm_upstream_stream`](#httpasm_upstream_stream) · [`httpasm_upstream_head`](#httpasm_upstream_head) · [`httpasm_upstream_body`](#httpasm_upstream_body) · [`httpasm_upstream_post_streamed`](#httpasm_upstream_post_streamed) · [`httpasm_upstream_resume`](#httpasm_upstream_resume) · [`httpasm_upstream_read`](#httpasm_upstream_read) · [`httpasm_upstream_drain`](#httpasm_upstream_drain)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -317,6 +317,8 @@ typedef int (*httpasm_upstream_body)(void *context, const uint8_t *octets, size_
 ```c
 #define HTTPASM_UPSTREAM_STREAM_PULL  1u   /* (C2) pulled reads: nothing is read past the head until a read lends its
                                               buffer (httpasm_upstream_read); without it, pushed chunks */
+#define HTTPASM_UPSTREAM_READ_FILL    1u   /* (C2) httpasm_upstream_read's flag: answered only once the buffer is
+                                              full, the body ended or it failed */
 #define HTTPASM_UPSTREAM_STREAM_LENT  2u   /* (C2) the request's body lent until the answer's head (or its final
                                               failure), as httpasm_upstream_post_borrowed lends it; copied without */
 ```
@@ -362,11 +364,36 @@ int httpasm_upstream_resume(httpasm_server *server, httpasm_upstream_stream *str
 
 ```c
 /* (C2) Pulled: lends buffer[0..capacity) for the body's next octets; on_body then gets them on the worker - as many as
- * came, at least one, or status 1 at the end (with any last octets) or < 0. A cleartext body of known length is read
- * from the socket straight into the buffer; any other is decoded first (chunked framing, TLS records) and copied. One
- * read at a time; between reads nothing is read (nor looked at, as for a pause), so the server's sending waits in TCP
- * for a reader that waits. From any thread. The buffer must stay until on_body returns. Returns 0; -EINVAL (a NULL
- * argument, capacity 0, or a pushed stream); -EBUSY (a read is already on its way); -ECANCELED (its worker ended: a
- * caller's mistake, past the final status). */
-int httpasm_upstream_read(httpasm_server *server, httpasm_upstream_stream *stream, uint8_t *buffer, size_t capacity);
+ * came, at least one, or status 1 at the end (with any last octets) or < 0. With HTTPASM_UPSTREAM_READ_FILL the read
+ * is answered only once its buffer is full, the body ended (status 1, the octets that came) or it failed: a whole body
+ * read into one buffer in one answer - what a caller that buffers the body wants (the read waits for the octets the
+ * server has not sent yet, within the response timeout). A cleartext body of known length is read from the socket
+ * straight into the buffer; any other is decoded first (chunked framing, TLS records) and copied. One read at a time;
+ * between reads nothing is read (nor looked at, as for a pause), so the server's sending waits in TCP for a reader
+ * that waits. From any thread. The buffer must stay until on_body returns. Returns 0; -EINVAL (a NULL argument,
+ * capacity 0, a flag not known, or a pushed stream); -EBUSY (a read is already on its way); -ECANCELED (its worker
+ * ended: a caller's mistake, past the final status). */
+int httpasm_upstream_read(httpasm_server *server, httpasm_upstream_stream *stream, uint8_t *buffer, size_t capacity,
+                          uint32_t flags);
+```
+
+<a id="httpasm_upstream_drain"></a>
+
+### `httpasm_upstream_drain`
+
+```c
+/* (C2: the owner's pick of 2026-12-18, "Drain, then reuse") Gives the body up before its end, from any thread, and
+ * keeps its connection when that is cheap: the worker reads the rest and drops it - no more than max of the body's
+ * octets (those it holds included; framing and TLS records not counted), within timeout_ms - and the connection then
+ * goes back to its pool as any answer's does. on_body's final call says how it went: status 1 with no octets when the
+ * body ended within both; else a failure, the connection closed: -EMSGSIZE (more was left than max - known at once
+ * for a Content-Length body, met on the way for a chunked one), -ECANCELED (a body delimited by the close, whose end
+ * is the close: nothing to keep; or a read the worker took and had not answered - a drain made while a read was on
+ * its way ends the stream as a cancel does, that read answered with the status), -ETIMEDOUT (timeout_ms passed
+ * first), or the error the connection met. Pulled or pushed; on_body gets no octets once the worker took the drain
+ * (a pushed body's chunks may come until then). max 0 keeps only a connection whose body has nothing left;
+ * SocketsHttpHandler's own limits are 1 MiB within 2 s (MaxResponseDrainSize, ResponseDrainTimeout). No call on the
+ * stream may follow a drain. Returns 0; -EINVAL (a NULL argument); -EBUSY (a resume or read of this stream was posted and not taken yet);
+ * -ECANCELED (its worker ended: a caller's mistake, past the final status). */
+int httpasm_upstream_drain(httpasm_server *server, httpasm_upstream_stream *stream, size_t max, uint32_t timeout_ms);
 ```

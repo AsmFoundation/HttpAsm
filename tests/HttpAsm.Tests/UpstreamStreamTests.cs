@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
@@ -11,7 +12,8 @@ namespace HttpAsm.Tests;
 /// M5's client, phase C2 (the owner's pick of 2026-12-17, "measure both"): a posted request whose answer streams
 /// (httpasm_upstream_post_streamed) - its head as soon as it is whole, then its body pushed to on_body as the worker
 /// decodes it (pausing and resuming, httpasm_upstream_resume) or pulled into buffers the reader lends
-/// (httpasm_upstream_read; a cleartext body of known length read from the socket straight into them). Each answer is
+/// (httpasm_upstream_read; a cleartext body of known length read from the socket straight into them), or given up
+/// before its end (httpasm_upstream_drain: the rest dropped, the connection kept when that is cheap). Each answer is
 /// played out by <see cref="StreamOrigin"/> piece by piece at the test's word, so a pause, a read that waits, a cut or
 /// a reset lands exactly where the test means it to. Every test runs on both backends (tests/run-linux.sh).
 /// </summary>
@@ -29,8 +31,12 @@ public sealed unsafe class UpstreamStreamTests
     /// <summary>-ECONNRESET: the upstream cut the body short (its FIN or its reset).</summary>
     private const int Econnreset = -104;
 
-    /// <summary>-ETIMEDOUT: no octet of the body within the response timeout while a reader waited.</summary>
+    /// <summary>-ETIMEDOUT: no octet of the body within the response timeout while a reader waited; a drain past its
+    /// window.</summary>
     private const int Etimedout = -110;
+
+    /// <summary>-EMSGSIZE: more of the body left than a drain may drop.</summary>
+    private const int Emsgsize = -90;
 
     /// <summary>
     /// A pushed body of known length: head() first, the stream named and no body in the response; then the body in
@@ -912,10 +918,307 @@ public sealed unsafe class UpstreamStreamTests
     }
 
     /// <summary>
+    /// A drain (httpasm_upstream_drain, the owner's pick of 2026-12-18: "Drain, then reuse") gives a body up and keeps
+    /// its connection: the rest of a Content-Length body - sent by the upstream only after the drain was taken, so the
+    /// worker reads it for nothing - is dropped, never delivered; on_body's final call is status 1 with no octets; and
+    /// the next request takes the same connection. Pulled between reads (paused: the drain reads it again), and pushed
+    /// while on_body has it paused.
+    /// </summary>
+    /// <param name="pull">Pulled reads, or pushed chunks.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DrainsTheRestAndKeepsTheConnection(bool pull)
+    {
+        Platform.RequireLinuxX64();
+        byte[] data = Data(200 * 1024, 20);
+        var more = new Gate();
+        using var origin = new StreamOrigin((socket, request) =>
+        {
+            if (request.Target == "/next")
+            {
+                Send(socket, Head(5), "after"u8);
+                return StreamOrigin.Next.Serve;
+            }
+
+            Send(socket, Head(data.Length), data.AsSpan(0, 1000));
+            more.Pass();
+            socket.Send(data.AsSpan(1000));
+            return StreamOrigin.Next.Serve;
+        });
+        using var engine = new StreamEngine(workers: 1);
+        nint up = TestProxy.Upstream(origin.Port);
+        try
+        {
+            var call = engine.Post(up, "/", pull, push: (_, _) => 1);     // (pushed) paused at its first chunk
+            if (pull)
+            {
+                call.WaitHead();
+                Assert.Equal((1000, 0), call.Read(4096));
+            }
+            else
+            {
+                call.WaitCalls(1);
+            }
+
+            int before = call.Calls.Count;
+            Assert.Equal(0, call.Drain(1024 * 1024, 5000));
+            Pause.AtLeast(100);                                             // taken: the worker waits for the rest
+            Assert.Equal(before, call.Calls.Count);
+            more.Open();
+            Assert.Equal(1, call.WaitEnd());
+            Assert.Equal(before + 1, call.Calls.Count);
+            Assert.Equal(0, call.Calls[^1].Length);
+            Assert.False(call.Calls[^1].InReadBuffer);
+            Assert.Equal(data.AsSpan(0, 1000).ToArray(), call.Body);        // nothing past the drain
+            var next = engine.PostWhole(up, "/next");
+            next.WaitHead();
+            Assert.Equal("after", next.WholeBody);
+            Assert.Equal(1, origin.Connections);
+        }
+        finally
+        {
+            more.Open();
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// A chunked body's rest is not known before its end: the drain decodes it chunk by chunk and counts the body's
+    /// octets against its max - framing not counted: a max of exactly the octets left drains them - to the last
+    /// chunk, then keeps the connection. With every octet read and only the last chunk to come, a max of 0 keeps it
+    /// too; and a rest the input already holds whole (a read took part of it) is dropped at once, the socket not read.
+    /// </summary>
+    /// <param name="rest">"left" (chunks sent after the drain, max exactly their octets), "none" (only the last chunk
+    /// to come, max 0) or "held" (the rest and the last chunk in the input before the drain).</param>
+    [Theory]
+    [InlineData("left")]
+    [InlineData("none")]
+    [InlineData("held")]
+    public void DrainsAChunkedBodyToItsEnd(string rest)
+    {
+        Platform.RequireLinuxX64();
+        byte[] data = Data(100 * 1024, 21);
+        var more = new Gate();
+        using var origin = new StreamOrigin((socket, request) =>
+        {
+            if (request.Target == "/next")
+            {
+                Send(socket, Head(5), "after"u8);
+                return StreamOrigin.Next.Serve;
+            }
+
+            Send(socket, ChunkedHead(), Chunk(data.AsSpan(0, 1000)));
+            more.Pass();
+            if (rest == "left")
+            {
+                for (int at = 1000; at < data.Length; at += 10_000)
+                {
+                    socket.Send(Chunk(data.AsSpan(at, Math.Min(10_000, data.Length - at))));
+                }
+            }
+            else if (rest == "held")
+            {
+                socket.Send(Chunk(data.AsSpan(1000, 30_000)));
+            }
+
+            socket.Send("0\r\n\r\n"u8);
+            return StreamOrigin.Next.Serve;
+        });
+        using var engine = new StreamEngine(workers: 1);
+        nint up = TestProxy.Upstream(origin.Port);
+        try
+        {
+            var call = engine.Post(up, "/", pull: true);
+            call.WaitHead();
+            Assert.Equal((1000, 0), call.Read(4096));
+            nuint max = rest == "left" ? (nuint)(data.Length - 1000) : 0;
+            if (rest == "held")
+            {
+                more.Open();
+                Pause.AtLeast(100);                                         // the rest and the end in the kernel
+                Assert.Equal((100, 0), call.Read(100));                     // one recv takes them all into the input
+                max = 30_000 - 100;
+            }
+
+            Assert.Equal(0, call.Drain(max, 5000));
+            if (rest != "held")
+            {
+                more.Open();
+            }
+
+            Assert.Equal(1, call.WaitEnd());
+            Assert.Equal(0, call.Calls[^1].Length);
+            var next = engine.PostWhole(up, "/next");
+            next.WaitHead();
+            Assert.Equal("after", next.WholeBody);
+            Assert.Equal(1, origin.Connections);
+        }
+        finally
+        {
+            more.Open();
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// What a drain cannot keep closes - on_body's final call the reason, with no octets - and the next request takes
+    /// a new connection: a Content-Length rest past max, at once (-EMSGSIZE: nothing read for nothing); a chunked
+    /// body's octets past max, met on the way (-EMSGSIZE); a body the close delimits, at once (-ECANCELED: its end is
+    /// the close); a drain past its window while the upstream trickles octets that would keep a response's window
+    /// open (-ETIMEDOUT: the drain's window is its own); a read the worker took and had not answered, ended as a cancel
+    /// ends it (-ECANCELED, in that read's buffer).
+    /// </summary>
+    /// <param name="what">"length", "chunked", "close", "timeout" or "read".</param>
+    [Theory]
+    [InlineData("length")]
+    [InlineData("chunked")]
+    [InlineData("close")]
+    [InlineData("timeout")]
+    [InlineData("read")]
+    public void ClosesWhatADrainCannotKeep(string what)
+    {
+        Platform.RequireLinuxX64();
+        byte[] data = Data(64 * 1024, 22);
+        var more = new Gate();
+        using var origin = new StreamOrigin((socket, request) =>
+        {
+            if (request.Target == "/next")
+            {
+                Send(socket, Head(5), "after"u8);
+                return StreamOrigin.Next.Serve;
+            }
+
+            switch (what)
+            {
+                case "chunked":
+                    Send(socket, ChunkedHead(), Chunk(data.AsSpan(0, 1000)));
+                    more.Pass();
+                    socket.Send(Chunk(data.AsSpan(1000)));
+                    return StreamOrigin.Next.Hold;
+                case "close":
+                    Send(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"u8, data.AsSpan(0, 1000));
+                    return StreamOrigin.Next.Hold;
+                case "timeout":
+                    Send(socket, Head(data.Length), data.AsSpan(0, 1000));
+                    more.Pass();
+                    for (int at = 1000; at < 6000; at += 100)              // 100 octets every 100 ms, 5 s of them
+                    {
+                        socket.Send(data.AsSpan(at, 100));
+                        Thread.Sleep(100);
+                    }
+
+                    return StreamOrigin.Next.Hold;
+                default:                                                    // "length" (2 MiB), "read"
+                    Send(socket, Head(what == "length" ? 2 << 20 : data.Length), data.AsSpan(0, 1000));
+                    return StreamOrigin.Next.Hold;
+            }
+        });
+        using var engine = new StreamEngine(workers: 1);
+        // (timeout) A response window shorter than the drain's, which the trickle would keep open forever.
+        nint up = TestProxy.Upstream(origin.Port, o => what == "timeout" ? o with { ResponseTimeoutMs = 300 } : o);
+        try
+        {
+            var call = engine.Post(up, "/", pull: true);
+            call.WaitHead();
+            Assert.Equal((1000, 0), call.Read(4096));
+            if (what == "read")
+            {
+                Assert.Equal(0, call.StartRead(4096));
+                Pause.AtLeast(100);                                         // taken: it waits for the socket
+            }
+
+            int before = call.Calls.Count;
+            var clock = Stopwatch.StartNew();
+            Assert.Equal(0, call.Drain((nuint)(what == "chunked" ? 10 * 1024 : 1024 * 1024), what == "timeout" ? 600u : 5000u));
+            more.Open();
+            int expected = what switch
+            {
+                "length" or "chunked" => Emsgsize,
+                "timeout" => Etimedout,
+                _ => Ecanceled,
+            };
+            Assert.Equal(expected, call.WaitEnd());
+            if (what == "timeout")
+            {
+                Assert.InRange(clock.ElapsedMilliseconds, 500, 4000);
+            }
+
+            Assert.Equal(before + 1, call.Calls.Count);                     // the end alone: (read) that read's answer
+            Assert.Equal(0, call.Calls[^1].Length);
+            Assert.Equal(what == "read", call.Calls[^1].InReadBuffer);
+            var next = engine.PostWhole(up, "/next");
+            next.WaitHead();
+            Assert.Equal("after", next.WholeBody);
+            Assert.Equal(2, origin.Connections);
+        }
+        finally
+        {
+            more.Open();
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// While the worker is held in another stream's on_body: a drain of a stream whose read is posted and not taken
+    /// yet is refused (-EBUSY); a cancel and then a drain, both taken after the hold in that order, end the stream once
+    /// with the cancel's -ECANCELED - the drain, finding it ended, only frees its record: nothing more reaches on_body.
+    /// </summary>
+    [Fact]
+    public void RefusesOrFreesADrainThatComesTooLate()
+    {
+        Platform.RequireLinuxX64();
+        var hold = new Gate();
+        var held = new ManualResetEventSlim();
+        using var origin = new StreamOrigin((socket, _) =>
+        {
+            Send(socket, Head(100_000), Data(1000, 23));
+            return StreamOrigin.Next.Hold;
+        });
+        using var engine = new StreamEngine(workers: 1);
+        nint up = TestProxy.Upstream(origin.Port);
+        try
+        {
+            var reading = engine.Post(up, "/reading", pull: true);
+            var late = engine.Post(up, "/late", pull: true);
+            reading.WaitHead();
+            late.WaitHead();
+            var pushed = engine.Post(up, "/pushed", pull: false, push: (_, _) =>
+            {
+                held.Set();
+                hold.Pass();                                                // the worker is held here
+                return 1;
+            });
+            Assert.True(held.Wait(20_000, TestContext.Current.CancellationToken), "the pushed stream's on_body never ran");
+
+            Assert.Equal(0, reading.StartRead(4096));
+            Assert.Equal(Ebusy, reading.Drain(1024, 1000));
+            Assert.Equal(0, late.Cancel());
+            Assert.Equal(0, late.Drain(1024 * 1024, 5000));
+            hold.Open();
+
+            Assert.Equal((1000, 0), reading.WaitRead());
+            Assert.Equal(Ecanceled, late.WaitEnd());
+            Assert.Single(late.Calls);
+            Pause.AtLeast(100);
+            Assert.Single(late.Calls);
+            Assert.Equal(0, reading.Cancel());
+            Assert.Equal(Ecanceled, reading.WaitEnd());
+            Assert.Equal(0, pushed.Cancel());
+            Assert.Equal(Ecanceled, pushed.WaitEnd());
+        }
+        finally
+        {
+            hold.Open();
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
     /// What cannot be streamed is refused at once, nothing posted, no callback: a NULL server, upstream, request, head
     /// or on_body, a flag not known, a body pointer missing for its length (-EINVAL); a server not started
-    /// (-ECANCELED); a request the writer refuses (-HTTPASM_ERROR_*). A resume or read with a NULL server or stream, a
-    /// read with no buffer, no room or a flag not known: -EINVAL.
+    /// (-ECANCELED); a request the writer refuses (-HTTPASM_ERROR_*). A resume, read or drain with a NULL server or
+    /// stream, a read with no buffer, no room or a flag not known: -EINVAL.
     /// </summary>
     [Fact]
     public void RefusesWhatCannotBeStreamed()
@@ -945,6 +1248,8 @@ public sealed unsafe class UpstreamStreamTests
             Assert.Equal(Einval, Native.UpstreamRead(engine.Server, 1, null, 1, 0));
             Assert.Equal(Einval, Native.UpstreamRead(engine.Server, 1, &one, 0, 0));
             Assert.Equal(Einval, Native.UpstreamRead(engine.Server, 1, &one, 1, 2));         // a flag not known
+            Assert.Equal(Einval, Native.UpstreamDrain(0, 1, 0, 0));
+            Assert.Equal(Einval, Native.UpstreamDrain(engine.Server, 0, 0, 0));
             Pause.AtLeast(100);
             Assert.Equal(0, origin.Connections);
         }
@@ -1644,6 +1949,13 @@ internal sealed unsafe class StreamCall
     /// <summary>httpasm_upstream_cancel with this call's context.</summary>
     /// <returns>Its result.</returns>
     public int Cancel() => Native.UpstreamCancel(engine.Server, Context);
+
+    /// <summary>httpasm_upstream_drain: the body given up - its rest dropped, no more than max octets within the
+    /// window - and the connection kept when that is cheap.</summary>
+    /// <param name="max">The most of the body's octets dropped.</param>
+    /// <param name="timeoutMs">The drain's window, ms.</param>
+    /// <returns>Its result.</returns>
+    public int Drain(nuint max, uint timeoutMs) => Native.UpstreamDrain(engine.Server, Stream, max, timeoutMs);
 
     /// <summary>Frees the handle and every buffer lent: its engine's, once no callback can name it (the server gone,
     /// or the post refused).</summary>

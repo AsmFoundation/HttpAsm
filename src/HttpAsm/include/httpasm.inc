@@ -684,6 +684,8 @@ extern httpasm_upstream_post_streamed ; int (server, upstream, request, body, le
                                     ;  the head at once, then the body pushed to on_body or pulled by reads
 extern httpasm_upstream_resume      ; int (server, stream): (C2) a pushed body paused by on_body reads on
 extern httpasm_upstream_read        ; int (server, stream, buffer, capacity, flags): (C2) a pulled body's next octets
+extern httpasm_upstream_drain       ; int (server, stream, max, timeout_ms): (C2) a body given up: the rest dropped,
+                                    ; its connection kept when that is cheap
 
 ; -----------------------------------------------------------------------------
 ; The proxy (phase G2, httpasm.h "The proxy"): an httpasm_handler that routes each request by its

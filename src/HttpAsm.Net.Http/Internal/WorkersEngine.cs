@@ -99,6 +99,14 @@ internal sealed class WorkersEngine : IClientEngine
     /// smaller than it.</summary>
     internal const int AheadSize = 256 * 1024;
 
+    /// <summary>(C2: the owner's pick of 2026-12-18, "Drain, then reuse") The most of an abandoned body's octets its
+    /// worker drops to keep the connection (<see cref="HttpAsmClientOptions.MaxResponseDrainSize"/>); 0: no drain.</summary>
+    private readonly nuint _drainSize;
+
+    /// <summary>(C2) The drain's window, ms (<see cref="HttpAsmClientOptions.ResponseDrainTimeout"/>; infinite as
+    /// <see cref="uint.MaxValue"/>, about 49 days); 0: no drain.</summary>
+    private readonly uint _drainMs;
+
     /// <summary>(C2) Read-ahead buffers given back by bodies that ended, pinned (the POH), at most
     /// <see cref="AheadKept"/> kept.</summary>
     private readonly ConcurrentQueue<byte[]> _ahead = new();
@@ -155,6 +163,12 @@ internal sealed class WorkersEngine : IClientEngine
             ? 0u
             : (uint)Math.Max(1, (long)options.ConnectionLifetime.TotalMilliseconds);
         _streaming = options.Streaming;
+        // (C2) The drain's limits: a positive window of less than a millisecond still drains (rounded up); zero turns
+        // the drain off (DrainStream refuses, and the body is cancelled instead).
+        _drainSize = (nuint)options.MaxResponseDrainSize;
+        _drainMs = options.ResponseDrainTimeout == Timeout.InfiniteTimeSpan
+            ? uint.MaxValue
+            : (uint)Math.Ceiling(options.ResponseDrainTimeout.TotalMilliseconds);
         _server = StartServer(workers, options.IoBackend);
     }
 
@@ -305,7 +319,8 @@ internal sealed class WorkersEngine : IClientEngine
     }
 
     /// <summary>(C2) Ends a streamed body in its worker (<see cref="Cancel"/>): a read's token, or the body disposed
-    /// before its end. Called under the body's gate, never after its final status.</summary>
+    /// before its end when it is not drained (<see cref="DrainStream"/>). Called under the body's gate, never after its
+    /// final status.</summary>
     /// <param name="context">The request's context, its GC handle (alive until the final status).</param>
     internal void CancelStream(nint context) => Cancel(context);
 
@@ -328,16 +343,25 @@ internal sealed class WorkersEngine : IClientEngine
         }
     }
 
-    /// <summary>(C2) Resumes a pushed body its delivery paused (httpasm_upstream_resume), inside the posting guard. A
-    /// refusal once the engine is disposed is left to the stop, whose final status ends the body.</summary>
-    /// <param name="stream">The native stream.</param>
-    internal void ResumeStream(nint stream)
+    /// <summary>
+    /// (C2: the owner's pick of 2026-12-18, "Drain, then reuse") Gives a body disposed before its end to its worker to
+    /// drop (httpasm_upstream_drain) within the handler's limits, inside the posting guard: the worker reads the rest
+    /// for nothing and keeps the connection, or closes it past either limit; its final status - 1, or the failure that
+    /// closed it - ends the body as any final status does.
+    /// </summary>
+    /// <param name="stream">The native stream: not final, and no read of it on its way (the caller holds the body's
+    /// gate and has checked).</param>
+    /// <returns>0; -ECANCELED when the drain is off (either limit zero) or the engine is disposed - the caller then
+    /// cancels, which a disposed engine's stop does itself -; the call's own refusal (-EBUSY: a read posted and not
+    /// taken).</returns>
+    internal int DrainStream(nint stream)
     {
+        if (_drainSize == 0 || _drainMs == 0)
+            return Ecanceled;                                       // nothing is drained: the connection closes
         Interlocked.Increment(ref _posting);
         try
         {
-            if (Volatile.Read(ref _disposed) == 0)
-                Native.UpstreamResume(_server, stream);
+            return Volatile.Read(ref _disposed) != 0 ? Ecanceled : Native.UpstreamDrain(_server, stream, _drainSize, _drainMs);
         }
         finally
         {

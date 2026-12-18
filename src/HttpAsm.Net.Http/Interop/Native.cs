@@ -693,9 +693,10 @@ internal static unsafe partial class Native
     /// (C2) <see cref="UpstreamPost"/> whose answer streams: head() on the worker as soon as the answer's head is whole -
     /// (context, the stream, the response, 0) with the body still on its way, or (context, NULL, the whole response, 0)
     /// when it came whole, or (context, NULL, NULL, error) - then the body to on_body: pushed as decoded (a nonzero return
-    /// pauses until <see cref="UpstreamResume"/>) or pulled one <see cref="UpstreamRead"/> at a time. A failure, a cancel
-    /// (<see cref="UpstreamCancel"/> with the context) or the stop ends it with that status in on_body; nothing follows a
-    /// final status, and no resume or read may follow one (the record is freed with it).
+    /// pauses until httpasm_upstream_resume, which the handler does not bind: it pulls every body) or pulled one
+    /// <see cref="UpstreamRead"/> at a time. A failure, a cancel (<see cref="UpstreamCancel"/> with the context), a
+    /// drain's outcome (<see cref="UpstreamDrain"/>) or the stop ends it with that status in on_body; nothing follows a
+    /// final status, and no read or drain may follow one (the record is freed with it).
     /// </summary>
     /// <param name="server">A started server.</param>
     /// <param name="upstream">The upstream.</param>
@@ -714,15 +715,6 @@ internal static unsafe partial class Native
     internal static partial int UpstreamPostStreamed(nint server, nint upstream, HttpAsmRequest* request, byte* body, nuint length,
                                                      uint flags, nint head, nint onBody, nint context);
 
-    /// <summary>(C2) A pushed body paused by on_body's nonzero return reads on. From any thread, once per pause; never
-    /// after the final status.</summary>
-    /// <param name="server">The server the request was posted to.</param>
-    /// <param name="stream">The stream head() gave.</param>
-    /// <returns>0; -EINVAL (a NULL argument, a pulled stream); -EBUSY (a resume already on its way); -ECANCELED (the
-    /// worker ended).</returns>
-    [LibraryImport(Library, EntryPoint = "httpasm_upstream_resume")]
-    internal static partial int UpstreamResume(nint server, nint stream);
-
     /// <summary>(C2) Lends a buffer for a pulled body's next octets: on_body then gets them on the worker, octets this
     /// buffer - as many as came, at least one, or status 1 at the end, or the failure; with <see cref="ReadFill"/>
     /// only once it is full, the body ended or it failed. One read at a time; the buffer stays pinned until on_body
@@ -740,6 +732,20 @@ internal static unsafe partial class Native
     /// <summary>(C2) HTTPASM_UPSTREAM_READ_FILL: a read answered only once its buffer is full, the body ended or it
     /// failed - a whole body (up to the buffer) in one hand-off from the worker.</summary>
     internal const uint ReadFill = 1;
+
+    /// <summary>(C2: the owner's pick of 2026-12-18, "Drain, then reuse") Gives a body up before its end: its worker
+    /// reads the rest and drops it - no more than max of its octets, within timeoutMs - and keeps the connection;
+    /// on_body's final status is 1 then, else the failure that closed the connection (-EMSGSIZE past max, -ECANCELED for
+    /// a body the close delimits or a read taken and not answered, -ETIMEDOUT). Never after the final status; no call
+    /// on the stream after it.</summary>
+    /// <param name="server">The server the request was posted to.</param>
+    /// <param name="stream">The stream head() gave.</param>
+    /// <param name="max">The most of the body's octets dropped (framing and TLS records not counted).</param>
+    /// <param name="timeoutMs">The drain's window, ms, from the worker's taking it.</param>
+    /// <returns>0; -EINVAL (a NULL argument); -EBUSY (a read posted and not taken yet); -ECANCELED (the worker
+    /// ended).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_drain")]
+    internal static partial int UpstreamDrain(nint server, nint stream, nuint max, uint timeoutMs);
 
     /// <summary>
     /// (C1) Connects a blocking HTTP/1.1 client over TLS: the connect, then the whole handshake under the timeout,

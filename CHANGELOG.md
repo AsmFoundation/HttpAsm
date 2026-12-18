@@ -10,24 +10,32 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
-### Added: streamed answers for posted requests (2026-12-18, under measurement)
+### Added: streamed answers for posted requests (2026-12-18)
 
-Three calls beside `httpasm_upstream_post` (httpasm.h, "Upstreams"; M5's client, phase C2):
+Four calls beside `httpasm_upstream_post` (httpasm.h, "Upstreams"; M5's client, phase C2):
 
 | Call | What it does |
 |---|---|
 | `httpasm_upstream_post_streamed(server, upstream, request, body, length, flags, head, on_body, context)` | Posts a request whose answer streams: `head(context, stream, response, error)` on the worker as soon as the answer's head is whole - `stream` naming the body still on its way, or NULL when the whole answer came with its head (or the request failed) - then the body to `on_body(context, octets, length, status)`, status 0 more, 1 the end, below 0 the failure. `HTTPASM_UPSTREAM_STREAM_PULL` pulls the body read by read; without it the worker pushes it as it decodes it. `HTTPASM_UPSTREAM_STREAM_LENT` lends the request's body until the head instead of copying it. |
 | `httpasm_upstream_resume(server, stream)` | A pushed body that `on_body` paused (a nonzero return) reads on. |
-| `httpasm_upstream_read(server, stream, buffer, capacity)` | Lends a buffer for a pulled body's next octets: a cleartext body of known length is read from the socket straight into it. |
+| `httpasm_upstream_read(server, stream, buffer, capacity, flags)` | Lends a buffer for a pulled body's next octets: a cleartext body of known length is read from the socket straight into it. With `HTTPASM_UPSTREAM_READ_FILL` the read is answered only once the buffer is full, the body ended or it failed: a body read whole into one buffer in one hand-off. |
+| `httpasm_upstream_drain(server, stream, max, timeout_ms)` | Gives a body up before its end and keeps its connection when that is cheap: the worker reads the rest and drops it - no more than `max` of its octets, within `timeout_ms` - then returns the connection to its pool (`on_body`'s final status 1), or closes it: `-EMSGSIZE` past `max`, `-ECANCELED` for a body the close delimits, `-ETIMEDOUT` past the window. |
 
 A paused or idle stream reads nothing and looks at nothing: a reset that comes meanwhile is met when the caller reads
 again, behind the octets the kernel holds. A cancel (`httpasm_upstream_cancel` with the same context) or the server's
 stop ends a stream at once with that status in `on_body`. A streamed body is not bounded by the upstream's
-`max_response`. No resume or read may follow a stream's final status.
+`max_response`. No resume, read or drain may follow a stream's final status, and nothing may follow a drain.
 
-HttpAsm.Net.Http: the workers engine can hand a response over at its head and stream its body, pushed or pulled; which
-of the two (or neither: the body read whole, as until now and still by default) is being measured, and the choice is
-internal until then.
+HttpAsm.Net.Http: the workers engine hands a response over at its head and streams its body (the owner's pick of
+2026-12-18, "Read-ahead + filled read", after measuring pushed and pulled bodies): the caller's reads go through a
+256 KiB read-ahead, and HttpClient's own buffering (`GetByteArrayAsync`, `GetStringAsync`, a buffered `GetAsync`)
+takes the body in fill reads of its length, up to 1 MiB each. A response disposed before its end is drained (the
+owner's pick, "Drain, then reuse"), within two options of the handler's own with .NET's defaults:
+
+| Option | Default | What it bounds |
+|---|---|---|
+| `HttpAsmClientOptions.MaxResponseDrainSize` | 1 MiB | the body's octets dropped to keep the connection; 0: none, the connection closed |
+| `HttpAsmClientOptions.ResponseDrainTimeout` | 2 s | how long the drain may take, counted from the disposal |
 
 ### Changed: one address type everywhere (2026-12-18)
 

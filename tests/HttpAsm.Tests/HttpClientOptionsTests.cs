@@ -371,4 +371,22 @@ public sealed class HttpClientOptionsTests
         Assert.Throws<ArgumentOutOfRangeException>(() => options.ConnectionLifetime = TimeSpan.FromDays(30));
         Assert.Throws<ArgumentOutOfRangeException>(() => options.IoBackend = (HttpAsmIoBackend)7);
     }
+
+    /// <summary>(C2: the owner's pick of 2026-12-18, "Drain, then reuse") The drain's limits default to .NET's own
+    /// handler's (1 MiB, 2 s); the size takes zero and up, the window what the other windows take.</summary>
+    [Fact]
+    public void ChecksTheDrainLimits()
+    {
+        var options = new HttpAsmClientOptions();
+        Assert.Equal(1024 * 1024, options.MaxResponseDrainSize);
+        Assert.Equal(TimeSpan.FromSeconds(2), options.ResponseDrainTimeout);
+
+        options.MaxResponseDrainSize = 0;
+        options.MaxResponseDrainSize = int.MaxValue;
+        options.ResponseDrainTimeout = TimeSpan.Zero;
+        options.ResponseDrainTimeout = Timeout.InfiniteTimeSpan;
+        Assert.Throws<ArgumentOutOfRangeException>(() => options.MaxResponseDrainSize = -1);
+        Assert.Throws<ArgumentOutOfRangeException>(() => options.ResponseDrainTimeout = TimeSpan.FromMilliseconds(-2));
+        Assert.Throws<ArgumentOutOfRangeException>(() => options.ResponseDrainTimeout = TimeSpan.FromDays(30));
+    }
 }
