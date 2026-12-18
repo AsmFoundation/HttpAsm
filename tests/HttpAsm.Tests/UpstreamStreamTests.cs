@@ -1393,6 +1393,13 @@ internal sealed class StreamOrigin : IDisposable
     /// <summary>Every request read, in the order they came.</summary>
     public ConcurrentQueue<UpstreamRequest> Requests { get; } = new();
 
+    /// <summary>(C2's uploads) Passed after each request's head and before its body is read: a test holds the body's
+    /// reading - and so fills the client's socket - until it opens the gate (once for each request). Null: no wait.</summary>
+    public Gate? BodyGate { get; init; }
+
+    /// <summary>(C2's uploads) Each chunked request body's chunk sizes, in the order the bodies came.</summary>
+    public ConcurrentQueue<int[]> ChunkSizes { get; } = new();
+
     /// <summary>Stops listening and closes every connection (held ones end now).</summary>
     public void Dispose()
     {
@@ -1461,21 +1468,34 @@ internal sealed class StreamOrigin : IDisposable
                     headers[line[..colon].Trim()] = line[(colon + 1)..].Trim();
                 }
 
-                int length = headers.TryGetValue("Content-Length", out string? text)
-                    ? int.Parse(text, System.Globalization.CultureInfo.InvariantCulture) : 0;
-                while (input.Count < length)
+                BodyGate?.Pass();
+                byte[] body;
+                if (headers.TryGetValue("Transfer-Encoding", out string? coding)
+                    && coding.Contains("chunked", StringComparison.OrdinalIgnoreCase))
                 {
-                    int n = socket.Receive(buffer);
-                    if (n == 0)
+                    // (C2's uploads) A chunked body, decoded: its chunks' sizes recorded, its trailer section read past.
+                    var sizes = new List<int>();
+                    if (ReadChunked(socket, input, buffer, sizes) is not { } chunked)
                     {
                         return;
                     }
 
-                    input.AddRange(buffer.AsSpan(0, n).ToArray());
+                    ChunkSizes.Enqueue([.. sizes]);
+                    body = chunked;
+                }
+                else
+                {
+                    int length = headers.TryGetValue("Content-Length", out string? text)
+                        ? int.Parse(text, System.Globalization.CultureInfo.InvariantCulture) : 0;
+                    if (!Fill(socket, input, buffer, length))
+                    {
+                        return;
+                    }
+
+                    body = input.GetRange(0, length).ToArray();
+                    input.RemoveRange(0, length);
                 }
 
-                byte[] body = input.GetRange(0, length).ToArray();
-                input.RemoveRange(0, length);
                 var request = new UpstreamRequest(connection, ++index, start[0], start[1], headers, body, head);
                 Requests.Enqueue(request);
                 switch (script(socket, request))
@@ -1501,6 +1521,100 @@ internal sealed class StreamOrigin : IDisposable
         {
             socket.Dispose();
         }
+    }
+
+    /// <summary>Receives until the input holds at least <paramref name="count"/> octets.</summary>
+    /// <param name="socket">The connection.</param>
+    /// <param name="input">The octets read and not consumed.</param>
+    /// <param name="buffer">The receive buffer.</param>
+    /// <param name="count">How many the input must hold.</param>
+    /// <returns>False when the client closed first.</returns>
+    private static bool Fill(Socket socket, List<byte> input, byte[] buffer, int count)
+    {
+        while (input.Count < count)
+        {
+            int n = socket.Receive(buffer);
+            if (n == 0)
+            {
+                return false;
+            }
+
+            input.AddRange(buffer.AsSpan(0, n).ToArray());
+        }
+
+        return true;
+    }
+
+    /// <summary>(C2's uploads) A chunked body (RFC 9112 7.1) decoded from the input and the socket: each chunk's size
+    /// recorded, the last chunk's trailer section read through its empty line.</summary>
+    /// <param name="socket">The connection.</param>
+    /// <param name="input">The octets read and not consumed (the body's start among them).</param>
+    /// <param name="buffer">The receive buffer.</param>
+    /// <param name="sizes">Receives each chunk's size, in order.</param>
+    /// <returns>The body, or null when the client closed first.</returns>
+    private static byte[]? ReadChunked(Socket socket, List<byte> input, byte[] buffer, List<int> sizes)
+    {
+        var body = new List<byte>();
+        while (true)
+        {
+            int line;
+            while ((line = LineEnd(input)) < 0)
+            {
+                if (!Fill(socket, input, buffer, input.Count + 1))
+                {
+                    return null;
+                }
+            }
+
+            int size = int.Parse(Encoding.Latin1.GetString(input.GetRange(0, line).ToArray()),
+                System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture);
+            input.RemoveRange(0, line + 2);
+            if (size == 0)
+            {
+                // The trailer section: field lines up to an empty one.
+                while (true)
+                {
+                    while ((line = LineEnd(input)) < 0)
+                    {
+                        if (!Fill(socket, input, buffer, input.Count + 1))
+                        {
+                            return null;
+                        }
+                    }
+
+                    input.RemoveRange(0, line + 2);
+                    if (line == 0)
+                    {
+                        return [.. body];
+                    }
+                }
+            }
+
+            sizes.Add(size);
+            if (!Fill(socket, input, buffer, size + 2))
+            {
+                return null;
+            }
+
+            body.AddRange(input.GetRange(0, size));
+            input.RemoveRange(0, size + 2);                                 // its octets and their CRLF
+        }
+    }
+
+    /// <summary>Where the input's first line ends (its CRLF), or -1.</summary>
+    /// <param name="input">The octets read.</param>
+    /// <returns>The index of the CR, or -1.</returns>
+    private static int LineEnd(List<byte> input)
+    {
+        for (int i = 0; i + 1 < input.Count; i++)
+        {
+            if (input[i] == '\r' && input[i + 1] == '\n')
+            {
+                return i;
+            }
+        }
+
+        return -1;
     }
 
     /// <summary>Where the head's blank line starts (its CRLFCRLF), or -1.</summary>
@@ -1579,6 +1693,59 @@ internal sealed unsafe class StreamEngine : IDisposable
         }
 
         return call;
+    }
+
+    /// <summary>(C2's uploads) Posts an upload (httpasm_upstream_post_upload): a request whose body follows in pieces
+    /// (<see cref="StreamCall.Send"/>), framed by its length or chunked.</summary>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="target">The target.</param>
+    /// <param name="length">The body's length, or null: chunked.</param>
+    /// <param name="pull">The answer's body pulled, or pushed.</param>
+    /// <param name="method">The method (POST by default).</param>
+    /// <returns>The call, its <see cref="StreamCall.Upload"/> the handle the sends take.</returns>
+    /// <exception cref="InvalidOperationException">The post was refused.</exception>
+    public StreamCall PostUpload(nint upstream, string target, long? length, bool pull = true, string method = "POST")
+    {
+        var call = new StreamCall(this, pull);
+        nint stream = 0;
+        int result = SubmitUpload(Server, upstream, method, target, length is { } l ? (nuint)l : UploadAbi.LengthUnknown,
+            pull ? StreamAbi.Pull : 0, UploadParts.All, call, &stream);
+        if (result != 0)
+        {
+            Forget(call);
+            throw new InvalidOperationException($"httpasm_upstream_post_upload: {result}");
+        }
+
+        call.Upload = stream;
+        return call;
+    }
+
+    /// <summary>(C2's uploads) Posts an upload with the caller's arguments, some of them NULL, for the refusals: no call
+    /// is kept, and the stream's out pointer is checked NULL after a refusal.</summary>
+    /// <param name="server">The server (0 for a NULL).</param>
+    /// <param name="upstream">The upstream (0 for a NULL).</param>
+    /// <param name="target">The target, or null for a NULL request.</param>
+    /// <param name="length">The length as given.</param>
+    /// <param name="flags">The flags as given.</param>
+    /// <param name="parts">The callbacks and out pointer passed (the others NULL).</param>
+    /// <returns>httpasm_upstream_post_upload's result.</returns>
+    /// <exception cref="InvalidOperationException">A refused post left a stream behind.</exception>
+    public int PostUploadRaw(nint server, nint upstream, string? target, nuint length, uint flags, UploadParts parts)
+    {
+        var call = new StreamCall(this, pull: true);
+        nint stream = 7;                                                    // overwritten with NULL by a refusal
+        int result = SubmitUpload(server, upstream, "POST", target, length, flags, parts, call,
+            (parts & UploadParts.Stream) != 0 ? &stream : null);
+        if (result != 0)
+        {
+            Forget(call);
+            if ((parts & UploadParts.Stream) != 0 && stream != 0)
+            {
+                throw new InvalidOperationException($"a refused upload left the stream {stream}");
+            }
+        }
+
+        return result;
     }
 
     /// <summary>Posts a streamed GET and keeps only its result: no call is made (for a post expected to be refused).</summary>
@@ -1695,6 +1862,43 @@ internal sealed unsafe class StreamEngine : IDisposable
         call.Release();
     }
 
+    /// <summary>(C2's uploads) httpasm_upstream_post_upload with a request built here: the method, target, Host
+    /// "post.test"; a target of null passes a NULL request.</summary>
+    /// <param name="server">The server.</param>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="method">The method.</param>
+    /// <param name="target">The target, or null.</param>
+    /// <param name="length">The length as given.</param>
+    /// <param name="flags">The flags.</param>
+    /// <param name="parts">The callbacks passed (the others NULL).</param>
+    /// <param name="call">The call: its context.</param>
+    /// <param name="stream">Where the upload's handle goes, or null.</param>
+    /// <returns>The post's result.</returns>
+    private static int SubmitUpload(nint server, nint upstream, string method, string? target, nuint length, uint flags,
+        UploadParts parts, StreamCall call, nint* stream)
+    {
+        nint head = (parts & UploadParts.Head) != 0 ? StreamCall.HeadCallback : 0;
+        nint onBody = (parts & UploadParts.OnBody) != 0 ? StreamCall.BodyCallback : 0;
+        nint onSent = (parts & UploadParts.OnSent) != 0 ? StreamCall.SentCallback : 0;
+        if (target is null)
+        {
+            return Native.UpstreamPostUpload(server, upstream, null, length, flags, head, onBody, onSent, call.Context, stream);
+        }
+
+        const string authority = "post.test";
+        byte[] text = Encoding.Latin1.GetBytes(method + target + authority);
+        fixed (byte* t = text)
+        {
+            var request = new HttpRequest
+            {
+                Method = t, MethodLength = (uint)method.Length,
+                Target = t + method.Length, TargetLength = (uint)target.Length,
+                Authority = t + method.Length + target.Length, AuthorityLength = (uint)authority.Length,
+            };
+            return Native.UpstreamPostUpload(server, upstream, &request, length, flags, head, onBody, onSent, call.Context, stream);
+        }
+    }
+
     /// <summary>httpasm_upstream_post_streamed with a request built here: the method, target, Host "post.test".</summary>
     /// <param name="server">The server.</param>
     /// <param name="upstream">The upstream.</param>
@@ -1755,6 +1959,13 @@ internal sealed unsafe class StreamCall
     /// <summary>Every buffer a read lent, freed by Dispose (a read on its way may still be given one at the end).</summary>
     private readonly List<nint> buffers = [];
 
+    /// <summary>(C2's uploads) Every piece sent, in the order sent (its native struct; its octets are in
+    /// <see cref="buffers"/>), freed with the call.</summary>
+    private readonly List<nint> pieces = [];
+
+    /// <summary>(C2's uploads) Every on_sent call: the piece's index in <see cref="pieces"/> and its status.</summary>
+    private readonly List<(int Piece, int Status)> sent = [];
+
     /// <summary>Set by head().</summary>
     private readonly ManualResetEventSlim headSeen = new();
 
@@ -1790,6 +2001,24 @@ internal sealed unsafe class StreamCall
 
     /// <summary>on_body's address, for the post.</summary>
     public static nint BodyCallback => (nint)(delegate* unmanaged[Cdecl]<nint, byte*, nuint, int, int>)&OnBody;
+
+    /// <summary>(C2's uploads) on_sent's address, for an upload's post.</summary>
+    public static nint SentCallback => (nint)(delegate* unmanaged[Cdecl]<nint, UploadPiece*, int, void>)&OnSent;
+
+    /// <summary>(C2's uploads) The upload's handle (httpasm_upstream_post_upload's *stream), or 0 for another post.</summary>
+    public nint Upload { get; set; }
+
+    /// <summary>(C2's uploads) Every on_sent call so far: the piece's index (the order sent) and its status.</summary>
+    public List<(int Piece, int Status)> SentPieces
+    {
+        get
+        {
+            lock (calls)
+            {
+                return [.. sent];
+            }
+        }
+    }
 
     /// <summary>The callbacks' context: this call's GCHandle.</summary>
     public nint Context { get; }
@@ -1873,6 +2102,45 @@ internal sealed unsafe class StreamCall
     /// <param name="count">How many calls.</param>
     public void WaitCalls(int count) =>
         Assert.True(SpinWait.SpinUntil(() => Calls.Count >= count, 20_000), $"on_body ran {Calls.Count} times, {count} awaited");
+
+    /// <summary>(C2's uploads) Waits until on_sent ran this many times.</summary>
+    /// <param name="count">How many pieces given back.</param>
+    public void WaitSent(int count) =>
+        Assert.True(SpinWait.SpinUntil(() => SentPieces.Count >= count, 20_000), $"on_sent ran {SentPieces.Count} times, {count} awaited");
+
+    /// <summary>(C2's uploads) Lends a piece of these octets (httpasm_upstream_send): the piece and a copy of the octets
+    /// in native memory, named the call's before the send (on_sent may run before it returns) and freed with the call.</summary>
+    /// <param name="octets">The piece's octets (empty: a piece of none, its octets NULL).</param>
+    /// <param name="last">The body's last piece.</param>
+    /// <returns>The send's result.</returns>
+    public int Send(ReadOnlySpan<byte> octets, bool last = false)
+    {
+        var piece = (UploadPiece*)NativeMemory.AllocZeroed((nuint)sizeof(UploadPiece));
+        byte* data = null;
+        if (!octets.IsEmpty)
+        {
+            data = (byte*)NativeMemory.Alloc((nuint)octets.Length);
+            octets.CopyTo(new Span<byte>(data, octets.Length));
+        }
+
+        piece->Octets = data;
+        piece->Length = (nuint)octets.Length;
+        piece->Flags = last ? UploadAbi.Last : 0;
+        lock (calls)
+        {
+            pieces.Add((nint)piece);
+        }
+
+        if (data is not null)
+        {
+            lock (buffers)
+            {
+                buffers.Add((nint)data);
+            }
+        }
+
+        return Native.UpstreamSend(engine.Server, Upload, piece);
+    }
 
     /// <summary>Waits for the final status.</summary>
     /// <returns>The final status.</returns>
@@ -1974,6 +2242,48 @@ internal sealed unsafe class StreamCall
             }
 
             buffers.Clear();
+        }
+
+        lock (calls)
+        {
+            foreach (nint piece in pieces)
+            {
+                NativeMemory.Free((void*)piece);
+            }
+
+            pieces.Clear();
+        }
+    }
+
+    /// <summary>(C2's uploads) on_sent: records which piece came back and its status. On the worker; never throws.</summary>
+    /// <param name="context">The call's handle.</param>
+    /// <param name="piece">The piece given back.</param>
+    /// <param name="status">0 sent, below 0 the upload's end without it.</param>
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static void OnSent(nint context, UploadPiece* piece, int status)
+    {
+        if (From(context) is not { } call)
+        {
+            return;
+        }
+
+        try
+        {
+            lock (call.calls)
+            {
+                call.threads.Add(Environment.CurrentManagedThreadId);
+                int index = call.pieces.IndexOf((nint)piece);
+                if (index < 0)
+                {
+                    throw new InvalidOperationException("on_sent gave back a piece never sent");
+                }
+
+                call.sent.Add((index, status));
+            }
+        }
+        catch (Exception e)
+        {
+            call.Failures.Enqueue(e);
         }
     }
 

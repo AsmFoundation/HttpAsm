@@ -4329,6 +4329,49 @@ internal static class UpstreamAbi
     public const uint OptionsStruct = 100;
 }
 
+/// <summary>
+/// httpasm_upstream_piece (httpasm.h, M5's client C2: the owner's pick of 2026-12-18, "The rest of C2"): an upload's
+/// piece, the caller's memory lent from httpasm_upstream_send until on_sent gives it back - 48 octets.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct UploadPiece
+{
+    /// <summary>The library's first word while lent (its link on the worker's stack and lists).</summary>
+    public nint Library0;
+
+    /// <summary>The library's second word while lent (the upload's record).</summary>
+    public nint Library1;
+
+    /// <summary>The library's third word while lent (its mark, where a post's record holds its done()).</summary>
+    public nint Library2;
+
+    /// <summary>The piece's octets: null only with a length of 0.</summary>
+    public byte* Octets;
+
+    /// <summary>Their count.</summary>
+    public nuint Length;
+
+    /// <summary><see cref="UploadAbi.Last"/>, or 0; any other bit is refused.</summary>
+    public uint Flags;
+
+    /// <summary>Zero; anything else is refused.</summary>
+    public uint Reserved;
+}
+
+/// <summary>(M5's client, C2) Streamed uploads' constants (httpasm.h).</summary>
+internal static class UploadAbi
+{
+    /// <summary>HTTPASM_UPSTREAM_PIECE_LAST: the body ends with this piece (any length, 0 too).</summary>
+    public const uint Last = 1;
+
+    /// <summary>HTTPASM_UPSTREAM_LENGTH_UNKNOWN: httpasm_upstream_post_upload's length for a chunked body ((size_t)-1;
+    /// a field, as nuint's largest value is no compile-time constant).</summary>
+    public static readonly nuint LengthUnknown = nuint.MaxValue;
+
+    /// <summary>httpasm_struct_size's index of httpasm_upstream_piece.</summary>
+    public const uint PieceStruct = 104;
+}
+
 /// <summary>httpasm_proxy_route (httpasm.h, phase G2): one route, 32 octets.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct ProxyRoute

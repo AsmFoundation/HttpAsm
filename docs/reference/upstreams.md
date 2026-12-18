@@ -2,7 +2,7 @@
 
 Upstreams (phase G): an asynchronous HTTP/1.1 client inside the server's own workers. A handler sends its exchange's request to an upstream (httpasm\_exchange\_send) and returns; the worker that read the request drives the upstream connection in its own loop and, when the answer is whole, calls the caller's done() on that same worker, where httpasm\_exchange\_respond answers the exchange at once: no other thread, no post, no wake. Connections to each member are kept alive and reused per worker; a member whose dial fails rests, and requests go to the others. Linux, like the server.
 
-**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_flags`](#httpasm_upstream_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post) · [`httpasm_upstream_post_borrowed`](#httpasm_upstream_post_borrowed) · [`httpasm_upstream_cancel`](#httpasm_upstream_cancel) · [`httpasm_upstream_stream`](#httpasm_upstream_stream) · [`httpasm_upstream_head`](#httpasm_upstream_head) · [`httpasm_upstream_body`](#httpasm_upstream_body) · [`httpasm_upstream_post_streamed`](#httpasm_upstream_post_streamed) · [`httpasm_upstream_resume`](#httpasm_upstream_resume) · [`httpasm_upstream_read`](#httpasm_upstream_read) · [`httpasm_upstream_drain`](#httpasm_upstream_drain)
+**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_flags`](#httpasm_upstream_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post) · [`httpasm_upstream_post_borrowed`](#httpasm_upstream_post_borrowed) · [`httpasm_upstream_cancel`](#httpasm_upstream_cancel) · [`httpasm_upstream_stream`](#httpasm_upstream_stream) · [`httpasm_upstream_head`](#httpasm_upstream_head) · [`httpasm_upstream_body`](#httpasm_upstream_body) · [`httpasm_upstream_post_streamed`](#httpasm_upstream_post_streamed) · [`httpasm_upstream_resume`](#httpasm_upstream_resume) · [`httpasm_upstream_read`](#httpasm_upstream_read) · [`httpasm_upstream_drain`](#httpasm_upstream_drain) · [`httpasm_upstream_piece`](#httpasm_upstream_piece) · [`httpasm_upstream_sent`](#httpasm_upstream_sent) · [`httpasm_upstream_post_upload`](#httpasm_upstream_post_upload) · [`httpasm_upstream_send`](#httpasm_upstream_send)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -396,4 +396,76 @@ int httpasm_upstream_read(httpasm_server *server, httpasm_upstream_stream *strea
  * stream may follow a drain. Returns 0; -EINVAL (a NULL argument); -EBUSY (a resume or read of this stream was posted and not taken yet);
  * -ECANCELED (its worker ended: a caller's mistake, past the final status). */
 int httpasm_upstream_drain(httpasm_server *server, httpasm_upstream_stream *stream, size_t max, uint32_t timeout_ms);
+```
+
+<a id="httpasm_upstream_piece"></a>
+
+### `httpasm_upstream_piece`
+
+```c
+/* (C2: the owner's pick of 2026-12-18, "The rest of C2") A piece of a request body that streams
+ * (httpasm_upstream_post_upload): the caller's memory - the struct and its octets both - lent to the library from
+ * httpasm_upstream_send until on_sent gives it back. */
+typedef struct httpasm_upstream_piece {
+    void *library[3];           /* the library's while the piece is lent: its links on the worker */
+    const uint8_t *octets;      /* the piece's octets (NULL only with a length of 0) */
+    size_t length;
+    uint32_t flags;             /* HTTPASM_UPSTREAM_PIECE_LAST: the body ends with this piece (any length, 0 too) */
+    uint32_t reserved;          /* 0 */
+} httpasm_upstream_piece;
+```
+
+```c
+#define HTTPASM_UPSTREAM_PIECE_LAST      1u            /* (C2) httpasm_upstream_piece's flag: the body's last piece */
+#define HTTPASM_UPSTREAM_LENGTH_UNKNOWN  ((size_t)-1)  /* (C2) httpasm_upstream_post_upload's length: chunked */
+```
+
+<a id="httpasm_upstream_sent"></a>
+
+### `httpasm_upstream_sent`
+
+```c
+/* (C2) A lent piece given back, on the worker: status 0 once its octets left (over TLS, once sealed into records), < 0
+ * when the upload ended without them - the upload's failure, -ECANCELED for a piece that reached an upload already
+ * ended, -EINVAL for one after the last piece. The piece and its octets are the caller's again in this call. */
+typedef void (*httpasm_upstream_sent)(void *context, httpasm_upstream_piece *piece, int status);
+```
+
+<a id="httpasm_upstream_post_upload"></a>
+
+### `httpasm_upstream_post_upload`
+
+```c
+/* (C2: the owner's pick of 2026-12-18, "The rest of C2": streamed uploads) httpasm_upstream_post_streamed whose
+ * request body follows the post in pieces (httpasm_upstream_send): framed by length (Content-Length) when it is known -
+ * the pieces must add up to it exactly - or chunked for HTTPASM_UPSTREAM_LENGTH_UNKNOWN. *stream is the upload's handle
+ * at once, and the one head() names when the answer's body streams; flags as post_streamed's for the answer
+ * (HTTPASM_UPSTREAM_STREAM_PULL). The worker writes the head as soon as it has a connection, then each piece in the
+ * order sent as it comes, giving each back to on_sent once its octets left, and reads the answer once the last piece
+ * left; between pieces the connection waits for nothing, with no timer (the caller's own bounds the wait). A failure
+ * ends the upload with head()'s error, the pieces it holds given back first with the same status: a body longer or
+ * shorter than length (-EMSGSIZE), the connection's, a cancel's (httpasm_upstream_cancel, the same context). Before
+ * its head left a request is retried as a post is; once it began to leave, never. Returns as
+ * httpasm_upstream_post_streamed; -EINVAL also for a NULL on_sent or stream, or a flag but
+ * HTTPASM_UPSTREAM_STREAM_PULL; *stream is NULL unless 0 is returned.
+ * Footgun: no send may follow the upload's final status (head()'s error, or its answer's body's final status) - a
+ * caller serializes its sends with those callbacks, as with reads - and every piece lent comes back through on_sent,
+ * a failure's too: keep its memory until then. */
+int httpasm_upstream_post_upload(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
+                                 size_t length, uint32_t flags, httpasm_upstream_head head,
+                                 httpasm_upstream_body on_body, httpasm_upstream_sent on_sent, void *context,
+                                 httpasm_upstream_stream **stream);
+```
+
+<a id="httpasm_upstream_send"></a>
+
+### `httpasm_upstream_send`
+
+```c
+/* (C2) Lends an upload's next piece (httpasm_upstream_post_upload): pushed onto its worker's posts' stack as a post
+ * is - no allocation, any number lent at once - and written in the order sent. From any thread, on_sent's included.
+ * Returns 0 (on_sent will be called exactly once for it); -EINVAL (a NULL argument, a stream that is no upload, a
+ * flag but HTTPASM_UPSTREAM_PIECE_LAST, reserved not 0, octets NULL with a length; nothing lent); -ECANCELED (its
+ * worker ended: a caller's mistake, past the final status - the piece is not lent). */
+int httpasm_upstream_send(httpasm_server *server, httpasm_upstream_stream *stream, httpasm_upstream_piece *piece);
 ```

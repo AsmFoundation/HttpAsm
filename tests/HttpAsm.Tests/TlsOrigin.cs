@@ -218,18 +218,61 @@ internal sealed class TlsOrigin : IDisposable
         }
     }
 
-    /// <summary>Reads the body a head's Content-Length announces (none: empty).</summary>
+    /// <summary>Reads the body a head announces: its Content-Length's octets (none: empty), or (C2's uploads) a chunked
+    /// body decoded through its last chunk and trailer section.</summary>
     /// <param name="stream">The connection's stream.</param>
     /// <param name="head">The request's head.</param>
     /// <returns>The body.</returns>
     /// <exception cref="IOException">The stream ended first.</exception>
     public static byte[] ReadBody(Stream stream, string head)
     {
+        if (head.Split("\r\n").Any(l => l.StartsWith("Transfer-Encoding:", StringComparison.OrdinalIgnoreCase)
+                && l.Contains("chunked", StringComparison.OrdinalIgnoreCase)))
+        {
+            var chunked = new MemoryStream();
+            while (true)
+            {
+                var size = Convert.ToInt32(ReadLine(stream), 16);
+                if (size == 0)
+                {
+                    while (ReadLine(stream).Length != 0)
+                    {
+                        // a trailer field: read past
+                    }
+
+                    return chunked.ToArray();
+                }
+
+                var data = new byte[size + 2];
+                stream.ReadExactly(data);
+                chunked.Write(data, 0, size);                               // (its CRLF dropped)
+            }
+        }
+
         var line = head.Split("\r\n").FirstOrDefault(l => l.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase));
         var length = line is null ? 0 : int.Parse(line["Content-Length:".Length..].Trim(), System.Globalization.CultureInfo.InvariantCulture);
         var body = new byte[length];
         stream.ReadExactly(body);
         return body;
+    }
+
+    /// <summary>Reads one line through its CRLF (a chunk's size line, a trailer field).</summary>
+    /// <param name="stream">The connection's stream.</param>
+    /// <returns>The line without its CRLF.</returns>
+    /// <exception cref="IOException">The stream ended first.</exception>
+    private static string ReadLine(Stream stream)
+    {
+        var line = new List<byte>();
+        var one = new byte[1];
+        while (true)
+        {
+            if (stream.Read(one, 0, 1) == 0)
+                throw new IOException("the stream ended inside a line");
+            line.Add(one[0]);
+            var n = line.Count;
+            if (n >= 2 && line[n - 2] == '\r' && line[n - 1] == '\n')
+                return Encoding.Latin1.GetString(line.GetRange(0, n - 2).ToArray());
+        }
     }
 
     /// <summary>Writes a 200 answer with a Content-Length body.</summary>

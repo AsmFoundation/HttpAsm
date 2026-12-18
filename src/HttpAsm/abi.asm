@@ -58,8 +58,8 @@ httpasm_abi_version:
 ;   96 httpasm_quic_seal_item (M4 step 10), 97 httpasm_xdp_frame_view (M4 step 11), 98 httpasm_xdp_stats (11b);
 ;   99 httpasm_upstream_member, 100 httpasm_upstream_options (phase G); 101 httpasm_proxy_route,
 ;   102 httpasm_access_rule, 103 httpasm_proxy_options (phase G2) - phase G numbered them 44 to 48 on its own
-;   branch, merged into M5's on 2026-12-12 after M3 and M4 had taken 44 to 98;
-;   0 for anything else.
+;   branch, merged into M5's on 2026-12-12 after M3 and M4 had taken 44 to 98; 104 httpasm_upstream_piece (M5's
+;   client, C2: an upload's piece); 0 for anything else.
 ;   In: edi. Out: eax. Clobbers rcx and the flags.
 ; -----------------------------------------------------------------------------
 section .rodata
@@ -169,6 +169,7 @@ struct_sizes:
     dd httpasm_proxy_route_size                     ; 101-103: the proxy module (phase G2: proxy.asm)
     dd httpasm_access_rule_size
     dd httpasm_proxy_options_size
+    dd httpasm_upstream_piece_size                  ; 104: an upload's piece (M5's client, C2: upstream.asm)
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

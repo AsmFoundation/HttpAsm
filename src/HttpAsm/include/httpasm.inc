@@ -642,12 +642,23 @@ HTTPASM_UPSTREAM_ROUND_ROBIN    equ 1   ; each request starts one member further
 HTTPASM_UPSTREAM_MEMBER_PLAIN   equ 0   ; HTTP/1.1 in the clear
 HTTPASM_UPSTREAM_MEMBER_TLS     equ 1   ; (M5's client, C1) HTTP/1.1 over TLS, under the options' tls and tls_options
 HTTPASM_UPSTREAM_FAIL_FAST      equ 1   ; (C1) httpasm_upstream_options.flags: a failed dial fails its request at once
+                                        ; with its own error, and no member rests
 ; (C2) httpasm_upstream_post_streamed's flags
 HTTPASM_UPSTREAM_STREAM_PULL    equ 1   ; pulled reads (httpasm_upstream_read); pushed chunks without it
 HTTPASM_UPSTREAM_STREAM_LENT    equ 2   ; the request's body lent until the answer's head, as _post_borrowed
 HTTPASM_UPSTREAM_READ_FILL      equ 1   ; (C2) httpasm_upstream_read's flag: answered once its buffer is full, the
                                         ; body ended or it failed
-                                        ; with its own error, and no member rests
+HTTPASM_UPSTREAM_PIECE_LAST     equ 1   ; (C2) httpasm_upstream_piece's flag: the upload's body ends with this piece
+HTTPASM_UPSTREAM_LENGTH_UNKNOWN equ -1  ; (C2) httpasm_upstream_post_upload's length: the body goes chunked
+
+; httpasm_upstream_piece (httpasm.h): 48 octets - (C2) an upload's piece, the caller's, lent until on_sent.
+struc httpasm_upstream_piece
+    .library:           resq 3  ; the library's while lent (upstream.asm: PIECE_NEXT, PIECE_UPLOAD, PIECE_MARK)
+    .octets:            resq 1  ; const uint8_t *: NULL only with a length of 0
+    .length:            resq 1
+    .flags:             resd 1  ; HTTPASM_UPSTREAM_PIECE_LAST
+    .reserved:          resd 1  ; zero
+endstruc
 
 ; httpasm_upstream_member (httpasm.h): 32 octets (2026-12-18; 16, IPv4 alone, before).
 struc httpasm_upstream_member
@@ -686,6 +697,9 @@ extern httpasm_upstream_resume      ; int (server, stream): (C2) a pushed body p
 extern httpasm_upstream_read        ; int (server, stream, buffer, capacity, flags): (C2) a pulled body's next octets
 extern httpasm_upstream_drain       ; int (server, stream, max, timeout_ms): (C2) a body given up: the rest dropped,
                                     ; its connection kept when that is cheap
+extern httpasm_upstream_post_upload ; int (server, upstream, request, length, flags, head, on_body, on_sent, context,
+                                    ;  stream): (C2) a post whose body follows in pieces
+extern httpasm_upstream_send        ; int (server, stream, piece): (C2) an upload's next piece, lent until on_sent
 
 ; -----------------------------------------------------------------------------
 ; The proxy (phase G2, httpasm.h "The proxy"): an httpasm_handler that routes each request by its

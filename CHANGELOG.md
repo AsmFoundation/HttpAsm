@@ -12,7 +12,7 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ### Added: streamed answers for posted requests (2026-12-18)
 
-Four calls beside `httpasm_upstream_post` (httpasm.h, "Upstreams"; M5's client, phase C2):
+Six calls beside `httpasm_upstream_post` (httpasm.h, "Upstreams"; M5's client, phase C2):
 
 | Call | What it does |
 |---|---|
@@ -20,6 +20,8 @@ Four calls beside `httpasm_upstream_post` (httpasm.h, "Upstreams"; M5's client, 
 | `httpasm_upstream_resume(server, stream)` | A pushed body that `on_body` paused (a nonzero return) reads on. |
 | `httpasm_upstream_read(server, stream, buffer, capacity, flags)` | Lends a buffer for a pulled body's next octets: a cleartext body of known length is read from the socket straight into it. With `HTTPASM_UPSTREAM_READ_FILL` the read is answered only once the buffer is full, the body ended or it failed: a body read whole into one buffer in one hand-off. |
 | `httpasm_upstream_drain(server, stream, max, timeout_ms)` | Gives a body up before its end and keeps its connection when that is cheap: the worker reads the rest and drops it - no more than `max` of its octets, within `timeout_ms` - then returns the connection to its pool (`on_body`'s final status 1), or closes it: `-EMSGSIZE` past `max`, `-ECANCELED` for a body the close delimits, `-ETIMEDOUT` past the window. |
+| `httpasm_upstream_post_upload(server, upstream, request, length, flags, head, on_body, on_sent, context, stream)` | Posts a request whose body follows it in pieces: framed by `length` (Content-Length; the pieces must add up to it, else `-EMSGSIZE`) or chunked for `HTTPASM_UPSTREAM_LENGTH_UNKNOWN`. `*stream` is the upload's handle at once, and the one `head()` names when the answer streams. The pieces are written in the order sent as they come, the connection waiting for nothing between them; the answer is read once the last one left. |
+| `httpasm_upstream_send(server, stream, piece)` | Lends the upload's next piece - an `httpasm_upstream_piece` (`httpasm_struct_size` 104): its octets, length and `HTTPASM_UPSTREAM_PIECE_LAST` - from any thread, with no allocation; `on_sent(context, piece, status)` gives it back once its octets left, or with the upload's failure. |
 
 A paused or idle stream reads nothing and looks at nothing: a reset that comes meanwhile is met when the caller reads
 again, behind the octets the kernel holds. A cancel (`httpasm_upstream_cancel` with the same context) or the server's

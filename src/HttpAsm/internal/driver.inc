@@ -1445,6 +1445,16 @@ struc usend
                                 ; .read_capacity when it takes the drain and counted down as it drops (stream_drop)
     .drain_ms:          resd 1  ; the drain's window, ms: the post's payload
     .drain_pad:         resd 1  ; (the record's size stays a multiple of 8)
+    ; (C2: the owner's pick of 2026-12-18, "The rest of C2") An upload (httpasm_upstream_post_upload: UST_UPLOAD):
+    ; its body follows the post in pieces, each the caller's httpasm_upstream_piece, lent until on_sent.
+    .on_sent:           resq 1  ; void (*)(void *context, httpasm_upstream_piece *, int status), or 0
+    .upload_conn:       resq 1  ; the connection starved for pieces (it waits for nothing until one comes), or 0
+    .piece_first:       resq 1  ; the pieces taken and not written yet, in order (their PIECE_NEXT links them)
+    .piece_last:        resq 1
+    .piece_sent:        resq 1  ; the first piece's octets written so far, its framing counted (a chunk's line, CRLF)
+    .pieces_out:        resq 1  ; pieces lent and not given back: each send's lock inc before its push, each
+                                ; answer's lock dec - the record is freed only at 0 (stream_release)
+    .upload_left:       resq 1  ; a known length's octets not written yet (UST_CHUNKED: unread)
 endstruc
 ; usend.stream's bits (C2). UST_QUEUED alone is set by other threads (httpasm_upstream_resume, _read and _drain,
 ; with lock bts); the worker clears it and owns every other bit - always with lock or / lock and, as a bts may come
@@ -1461,6 +1471,10 @@ UST_FILL            equ 64      ; (pulled) the read taken is a fill read: answer
                                 ; body ended (HTTPASM_UPSTREAM_READ_FILL)
 UST_DRAIN           equ 128     ; the caller gave the body up (httpasm_upstream_drain): what is decoded is dropped,
                                 ; counted against .drain_left, and the window is the drain's own (up_read leaves it)
+UST_UPLOAD          equ 256     ; (C2) an upload: the body comes in pieces after the post (httpasm_upstream_send)
+UST_LAST            equ 512     ; its last piece was taken: a piece after it is the caller's mistake (-EINVAL)
+UST_SENT            equ 1024    ; its last piece left (over TLS: sealed): the body is whole once the records are out
+UST_CHUNKED         equ 2048    ; its length unknown: chunked, each piece with octets framed as a chunk
 HA_READ_DRAIN       equ 0x80000000  ; .read_flags' mark of a drain's post - never a read's flag: httpasm_upstream_read
                                 ; refuses every flag but HTTPASM_UPSTREAM_READ_FILL
 ; What follows a C_UPSTREAM conn in its block (UPX: its offset).

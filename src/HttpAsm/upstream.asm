@@ -498,7 +498,8 @@ up_prepare:
     mov     r12, rdi                        ; request
     mov     r13, rsi                        ; body
     mov     r14, rdx                        ; length
-    mov     ebx, ecx                        ; borrow (1) or copy (0): rbx is the record only at the end
+    mov     ebx, ecx                        ; borrow (1), copy (0) or (C2) an upload's head alone (2): rbx is the
+                                            ; record only at the end
 
     ; The request with this client's framing (as httpasm_client_send frames it).
     lea     rdi, [rsp + PRE_REQUEST]
@@ -517,6 +518,13 @@ up_prepare:
     call    ha_method_lookup
     mov     [rsp + PRE_REQUEST + httpasm_request.method_id], ax
     and     dword [rsp + PRE_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CLOSE
+    cmp     ebx, 2
+    jne     .framing                        ; (C2) an upload: framed by its length, or chunked when unknown
+    cmp     r14, HTTPASM_UPSTREAM_LENGTH_UNKNOWN
+    jne     .with_length
+    or      dword [rsp + PRE_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CHUNKED
+    jmp     .framed
+.framing:
     test    r14, r14
     jnz     .with_length
     cmp     eax, HTTPASM_METHOD_POST        ; methods that define content get Content-Length: 0
@@ -608,6 +616,14 @@ up_prepare:
     mov     [rbx + usend.stream], rax       ; (and .read_flags)
     mov     [rbx + usend.drain_left], rax
     mov     [rbx + usend.drain_ms], rax     ; (and .drain_pad)
+    ; (C2) No upload (httpasm_upstream_post_upload sets its own): stream_release reads .pieces_out for every stream.
+    mov     [rbx + usend.on_sent], rax
+    mov     [rbx + usend.upload_conn], rax
+    mov     [rbx + usend.piece_first], rax
+    mov     [rbx + usend.piece_last], rax
+    mov     [rbx + usend.piece_sent], rax
+    mov     [rbx + usend.pieces_out], rax
+    mov     [rbx + usend.upload_left], rax
     mov     rax, rbx
     jmp     .out
 
@@ -1147,6 +1163,194 @@ httpasm_upstream_drain:
 .end:
 
 ; -----------------------------------------------------------------------------
+; int httpasm_upstream_post_upload(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
+;     size_t length, uint32_t flags, httpasm_upstream_head head, httpasm_upstream_body on_body,
+;     httpasm_upstream_sent on_sent, void *context, httpasm_upstream_stream **stream)
+;   (C2: the owner's pick of 2026-12-18, "The rest of C2": streamed uploads) A post whose body follows it in pieces
+;   (httpasm.h): the record is httpasm_upstream_post_streamed's, its head serialized alone (up_prepare's mode 2: framed
+;   by length, or chunked for HTTPASM_UPSTREAM_LENGTH_UNKNOWN), UST_UPLOAD set (and UST_CHUNKED for an unknown length),
+;   its on_sent kept and the length it holds to in usend.upload_left; *stream is the record, written before the push -
+;   the handle httpasm_upstream_send takes, and the one head() names when the answer's body streams. Then the push, as
+;   httpasm_upstream_post's.
+;   In: rdi = server, rsi = upstream, rdx = request, rcx = length, r8d = flags, r9 = head, [rsp + 8] = on_body,
+;       [rsp + 16] = on_sent, [rsp + 24] = context, [rsp + 32] = stream.
+;   Out: eax as httpasm_upstream_post_streamed's; -EINVAL also for a NULL on_sent or stream, or a flag but
+;   HTTPASM_UPSTREAM_STREAM_PULL. *stream is NULL unless eax is 0.
+; -----------------------------------------------------------------------------
+PUP_BODY    equ PSS_FRAME + 56      ; the 7th argument, past the pushes and the return address
+PUP_SENT    equ PSS_FRAME + 64      ; the 8th
+PUP_CONTEXT equ PSS_FRAME + 72      ; the 9th
+PUP_STREAM  equ PSS_FRAME + 80      ; the 10th
+global httpasm_upstream_post_upload:function (httpasm_upstream_post_upload.end - httpasm_upstream_post_upload)
+align 16
+httpasm_upstream_post_upload:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, PSS_FRAME
+    mov     rbx, rdi                        ; server
+    mov     rbp, rsi                        ; upstream
+    mov     r12, rdx                        ; request
+    mov     r14, rcx                        ; length
+    mov     r15d, r8d                       ; flags
+    mov     r13, r9                         ; head
+    mov     eax, -EINVAL
+    mov     rcx, [rsp + PUP_STREAM]
+    test    rcx, rcx
+    jz      .out                            ; nowhere to give the stream
+    mov     qword [rcx], 0                  ; NULL unless the post goes
+    test    rbx, rbx
+    jz      .out
+    test    rbp, rbp
+    jz      .out
+    test    r12, r12
+    jz      .out
+    test    r13, r13
+    jz      .out
+    cmp     qword [rsp + PUP_BODY], 0
+    je      .out
+    cmp     qword [rsp + PUP_SENT], 0
+    je      .out
+    test    r15d, ~HTTPASM_UPSTREAM_STREAM_PULL
+    jnz     .out
+    mov     eax, -ECANCELED
+    cmp     dword [rbx + server.started], 0
+    je      .out                            ; (the fast refusal, as httpasm_upstream_post's)
+
+    mov     rdi, r12
+    xor     esi, esi                        ; no body now: it follows in pieces
+    mov     rdx, r14
+    mov     ecx, 2                          ; up_prepare's mode 2: the head alone, framed for the pieces
+    call    up_prepare
+    test    rax, rax
+    js      .out                            ; -HTTPASM_ERROR_* or -ENOMEM: eax holds it
+    mov     r12, rax                        ; the record
+    xor     eax, eax
+    mov     [r12 + usend.exchange], rax     ; posted: no exchange
+    mov     [r12 + usend.body], rax         ; (mode 2 counts the length as a lent body's: none is lent)
+    mov     [r12 + usend.body_length], rax
+    mov     [r12 + usend.done], r13         ; head() in done()'s place
+    mov     rax, [rsp + PUP_BODY]
+    mov     [r12 + usend.on_body], rax
+    mov     rax, [rsp + PUP_SENT]
+    mov     [r12 + usend.on_sent], rax
+    mov     rax, [rsp + PUP_CONTEXT]
+    mov     [r12 + usend.context], rax
+    mov     [r12 + usend.upload_left], r14  ; (chunked: unread)
+    mov     eax, UST_UPLOAD
+    cmp     r14, HTTPASM_UPSTREAM_LENGTH_UNKNOWN
+    jne     .framed
+    or      eax, UST_CHUNKED
+.framed:
+    test    r15d, HTTPASM_UPSTREAM_STREAM_PULL
+    jz      .mode_set
+    or      eax, UST_PULL
+.mode_set:
+    mov     [r12 + usend.stream], eax       ; (no other thread knows the record yet: a plain store)
+    mov     [r12 + usend.upstream], rbp
+    mov     rdi, rbp
+    call    ha_up_retain                    ; the post's reference, until the worker's pool has one
+
+    ; The worker in turn, then the push: httpasm_upstream_post's, step for step.
+    mov     eax, 1
+    lock xadd [rbx + server.post_next], eax
+    xor     edx, edx
+    div     dword [rbx + server.worker_count]
+    imul    rdx, rdx, worker_size
+    add     rdx, [rbx + server.workers]
+    mov     [r12 + usend.worker], rdx
+    mov     r13, rdx
+    mov     rcx, [rsp + PUP_STREAM]
+    mov     [rcx], r12                      ; the stream, before the push: sends may follow the moment it lands
+    mov     rax, [r13 + worker.up_posted]
+.push:
+    cmp     rax, HA_POSTS_CLOSED
+    je      .closed
+    mov     [r12 + usend.next], rax
+    lock cmpxchg [r13 + worker.up_posted], r12
+    jne     .push                           ; another post came first: rax holds the new head
+    mov     rdi, r13
+    call    ha_notify_worker
+    xor     eax, eax
+    jmp     .out
+.closed:
+    mov     rcx, [rsp + PUP_STREAM]
+    mov     qword [rcx], 0                  ; refused: no stream
+    mov     rdi, rbp
+    call    httpasm_upstream_destroy
+    mov     rdi, [r12 + usend.bytes]
+    call    free wrt ..plt
+    mov     rdi, r12
+    call    free wrt ..plt
+    mov     eax, -ECANCELED
+.out:
+    add     rsp, PSS_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_upstream_send(httpasm_server *server, httpasm_upstream_stream *stream, httpasm_upstream_piece *piece)
+;   (C2) An upload's next piece (httpasm.h), lent until on_sent: checked, its library words set (PIECE_UPLOAD, PIECE_MARK),
+;   counted out (usend.pieces_out, lock inc before the push - the record waits for its answer before its free), then
+;   pushed onto the upload's worker's posts' stack as a post is: a record of its own, taken in posting order
+;   (ha_up_posted: piece_take). A stack found closed means the worker ended: past the upload's final status, the caller's
+;   mistake - the record may be gone, so nothing of it is touched again.
+;   In: rdi = server, rsi = stream, rdx = piece. Out: eax = 0; -EINVAL; -ECANCELED.
+; -----------------------------------------------------------------------------
+global httpasm_upstream_send:function (httpasm_upstream_send.end - httpasm_upstream_send)
+align 16
+httpasm_upstream_send:
+    mov     eax, -EINVAL
+    test    rdi, rdi
+    jz      .out
+    test    rsi, rsi
+    jz      .out
+    test    rdx, rdx
+    jz      .out
+    test    dword [rsi + usend.stream], UST_UPLOAD
+    jz      .out                            ; not an upload's stream
+    test    dword [rdx + httpasm_upstream_piece.flags], ~HTTPASM_UPSTREAM_PIECE_LAST
+    jnz     .out
+    cmp     dword [rdx + httpasm_upstream_piece.reserved], 0
+    jne     .out
+    cmp     qword [rdx + httpasm_upstream_piece.length], 0
+    je      .checked
+    cmp     qword [rdx + httpasm_upstream_piece.octets], 0
+    je      .out                            ; octets missing for a length
+.checked:
+    mov     [rdx + PIECE_UPLOAD], rsi
+    mov     qword [rdx + PIECE_MARK], HA_POST_PIECE
+    lock inc qword [rsi + usend.pieces_out]
+    mov     rcx, [rsi + usend.worker]
+    mov     rax, [rcx + worker.up_posted]
+.again:
+    cmp     rax, HA_POSTS_CLOSED
+    je      .closed
+    mov     [rdx + PIECE_NEXT], rax
+    lock cmpxchg [rcx + worker.up_posted], rdx
+    jne     .again                          ; another post came first: rax holds the new head
+    push    rbx                             ; one push: aligned for the call
+    mov     rdi, rcx
+    call    ha_notify_worker
+    pop     rbx
+    xor     eax, eax
+    ret
+.closed:
+    mov     eax, -ECANCELED                 ; the worker ended (a stop): past the upload's end
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_up_posted: (M5's client, C0) the requests other threads posted to this worker
 ;   (httpasm_upstream_post), taken whole with an xchg and started in posting order: each goes to the
 ;   worker's pool for its upstream (pool_find), whose reference replaces the post's own, and is
@@ -1190,6 +1394,8 @@ ha_up_posted:
     mov     qword [r13 + usend.next], 0     ; (a waiting list chains it anew: up_dispatch)
     cmp     qword [r13 + usend.done], 0
     je      .cancel_record                  ; (C1) a cancel, not a request
+    cmp     qword [r13 + usend.done], HA_POST_PIECE
+    je      .piece                          ; (C2) an upload's piece: taken while stopping too
     test    dword [r13 + usend.stream], UST_HEAD
     jnz     .stream_control                 ; (C2) a resume or read of a body on its way: served while stopping too
     cmp     dword [rbx + worker.stopping], 0
@@ -1230,6 +1436,10 @@ ha_up_posted:
 .stream_control:
     mov     rdi, r13
     call    stream_control
+    jmp     .each
+.piece:
+    mov     rdi, r13
+    call    piece_take
     jmp     .each
 .done:
     pop     r14
@@ -1290,8 +1500,12 @@ align 16
 post_cancel:
     cmp     qword [rdi + usend.done], 0
     je      .record
+    cmp     qword [rdi + usend.done], HA_POST_PIECE
+    je      .piece                          ; (C2) an upload's piece
     test    dword [rdi + usend.stream], UST_HEAD
     jnz     .stream                         ; (C2) a stream's resume or read: no new request
+    test    dword [rdi + usend.stream], UST_UPLOAD
+    jnz     .upload                         ; (C2) an upload never taken
     push    rbx                             ; one push: aligned for the calls
     mov     rbx, rdi
     mov     rdi, [rbx + usend.upstream]
@@ -1313,6 +1527,24 @@ post_cancel:
     ; it is freed now (stream_release frees a final record that is not queued).
     lock and dword [rdi + usend.stream], ~UST_QUEUED
     jmp     stream_release
+.piece:
+    ; (C2) An upload's piece never taken: back to its caller, -ECANCELED; the last one back frees an ended upload.
+    mov     rsi, rdi
+    mov     rdi, [rsi + PIECE_UPLOAD]
+    mov     edx, -ECANCELED
+    jmp     piece_answer                    ; (a tail call)
+.upload:
+    ; (C2) An upload never taken: the post's reference to the upstream goes, then upload_fail - head() hears
+    ; -ECANCELED, and the record waits for its pieces, behind it on the stack (each one's answer here frees it last).
+    push    rbx                             ; one push: aligned for the call
+    mov     rbx, rdi
+    mov     rdi, [rbx + usend.upstream]
+    mov     qword [rbx + usend.upstream], 0
+    call    httpasm_upstream_destroy
+    mov     rdi, rbx
+    mov     esi, -ECANCELED
+    pop     rbx
+    jmp     upload_fail                     ; (a tail call)
 
 ; -----------------------------------------------------------------------------
 ; up_cancel: (C1) ends the posted request whose done() would get this context, if this worker holds
@@ -1958,6 +2190,8 @@ up_write:
     jne     .tls                            ; (M5's client, C1) sealed into records
     cmp     qword [r12 + usend.body_length], 0
     jne     .pieces
+    test    dword [r12 + usend.stream], UST_UPLOAD
+    jnz     .upload_head                    ; (C2) an upload: its head, then its pieces
 .send:
     mov     edi, [rbx + conn.fd]
     mov     rsi, [r12 + usend.bytes]
@@ -1980,6 +2214,9 @@ up_write:
     cmp     rax, [r12 + usend.length]
     jb      .send
 .sent:
+    test    dword [r12 + usend.stream], UST_UPLOAD
+    jnz     .upload                         ; (C2) an upload's head left: its pieces
+.response:
     ; All of it left: the response's turn.
     mov     dword [rbx + conn.state], US_HEAD
     mov     qword [rbx + UPX + upx.scan_from], 0
@@ -2082,6 +2319,19 @@ up_write:
 .refused:
     mov     rax, -ENOTCONN                  ; the engine takes no data any more (it failed)
     jmp     .failed
+.upload_head:
+    ; (C2) An upload in the clear: its head first (.send), then its pieces.
+    mov     rax, [rbx + UPX + upx.written]
+    cmp     rax, [r12 + usend.length]
+    jb      .send
+.upload:
+    mov     rdi, rbx
+    call    upload_write                    ; eax = 0 the body whole, 1 waiting, < 0 the error
+    test    eax, eax
+    jz      .response
+    jns     .out                            ; waiting - the socket full (OUT) or starved: upload_write saw to it
+    movsxd  rax, eax
+    jmp     .failed
 .full:
     mov     rdi, rbx
     call    ha_set_interest                 ; OUT (US_SENDING)
@@ -2120,6 +2370,8 @@ may_repeat:
     cmp     dword [rdi + UPX + upx.reused], 0
     je      .out
     mov     rcx, [rdi + UPX + upx.send]
+    test    dword [rcx + usend.stream], UST_UPLOAD
+    jnz     .out                            ; (C2) an upload: the pieces that left are its caller's again
     mov     ecx, [rcx + usend.method]
     cmp     ecx, 31
     ja      .out
@@ -3022,12 +3274,15 @@ stream_unpause:
 
 ; stream_release: a stream's record whose final status went is freed - unless it is on its worker's posts' stack as
 ; a resume or read pushed before that status (UST_QUEUED), which then frees it when taken (stream_control, or
-; post_cancel at the worker's end).
+; post_cancel at the worker's end), or (C2) an upload's pieces are still lent (usend.pieces_out): the last one's
+; answer frees it (piece_answer).
 ;   In: rdi = usend. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 align 16
 stream_release:
     test    dword [rdi + usend.stream], UST_QUEUED
     jnz     .out
+    cmp     qword [rdi + usend.pieces_out], 0
+    jne     .out                            ; (C2) a piece is still lent: its answer frees it
     push    rbx                             ; one push: aligned for the call
     mov     rbx, rdi
     mov     rdi, [rbx + usend.bytes]        ; (0: freed with the head)
@@ -3652,6 +3907,360 @@ up_stream:
     pop     rbx
     ret
 
+; =============================================================================
+; (M5's client, C2: the owner's pick of 2026-12-18, "The rest of C2") Streamed uploads - httpasm.h's
+; httpasm_upstream_post_upload and httpasm_upstream_send. An upload is a post whose body follows it in pieces, each the
+; caller's httpasm_upstream_piece, lent until on_sent: pushed onto the worker's posts' stack as a post is, its own record
+; there - its library words PIECE_NEXT (the link), PIECE_UPLOAD (the upload's record) and PIECE_MARK (HA_POST_PIECE in
+; done()'s place) - so any number may be lent at once, none allocates, and the upload's record never goes onto the stack
+; itself (its .next may be a pool's waiting list's). The worker takes the pieces in posting order (piece_take) onto the
+; record's list; up_write writes the head, then the pieces (upload_write), giving each back once its octets left; out of
+; pieces before the last, the connection waits for nothing - no interest, its timer never - until piece_take brings one.
+; The record outlives every piece lent (usend.pieces_out: counted up by each send before its push, down by each piece's
+; answer) and is freed when it is final, not queued and has no piece out (stream_release), by whichever comes last.
+; A failure ends an upload in upload_fail: the pieces it holds go back with the error, then head() hears it.
+; =============================================================================
+PIECE_NEXT      equ httpasm_upstream_piece.library          ; the stack's link, then the upload's list's
+PIECE_UPLOAD    equ httpasm_upstream_piece.library + 8      ; the upload's record (httpasm_upstream_send)
+PIECE_MARK      equ httpasm_upstream_piece.library + 16     ; HA_POST_PIECE, where a post's record holds its done()
+HA_POST_PIECE   equ 1                                       ; no done() is at 1: a record whose done() this is, is a piece
+; A piece is read on the posts' stack as a post's record is: its link and its mark where a record has .next and .done.
+; (Assembly-time checks, emitting nothing: a layout that breaks them fails the assembly.)
+    times -(PIECE_NEXT != usend.next) nop
+    times -(PIECE_MARK != usend.done) nop
+
+; piece_answer: a lent piece goes back to its caller - on_sent(context, piece, status) - and the upload's record, final
+; with no other piece out, is freed (stream_release: unless a read or drain of it is queued).
+;   In: rdi = the upload's record, rsi = the piece, edx = the status. Clobbers the caller-saved registers. Keeps rbx,
+;   rbp, r12-r15.
+align 16
+piece_answer:
+    push    rbx                             ; one push: aligned for the call
+    mov     rbx, rdi
+    mov     rdi, [rbx + usend.context]
+    call    [rbx + usend.on_sent]           ; (rsi, edx: the piece, its status) - the caller's from here
+    lock dec qword [rbx + usend.pieces_out]
+    jnz     .out                            ; another one is still out: it frees the record, if anything does
+    test    dword [rbx + usend.stream], UST_FINAL
+    jz      .out                            ; still on its way: its own end frees it
+    mov     rdi, rbx
+    pop     rbx
+    jmp     stream_release                  ; (a tail call)
+.out:
+    pop     rbx
+    ret
+
+; piece_take: an upload's piece taken off the posts' stack (ha_up_posted) - in posting order, after the upload's post. An
+; upload already final (it failed, was cancelled, or its answer ended) gives it back at once, -ECANCELED; a piece after
+; the last one taken is the caller's mistake, given back -EINVAL (the upload unharmed); else it joins the upload's list,
+; the last one marks the upload (UST_LAST), and an upload starved for pieces writes again (up_write).
+;   In: rdi = the piece. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+align 16
+piece_take:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     rbx, rdi                        ; the piece
+    mov     r12, [rbx + PIECE_UPLOAD]       ; the upload's record
+    mov     eax, [r12 + usend.stream]
+    mov     edx, -ECANCELED
+    test    eax, UST_FINAL
+    jnz     .give_back
+    mov     edx, -EINVAL
+    test    eax, UST_LAST
+    jnz     .give_back
+    mov     qword [rbx + PIECE_NEXT], 0
+    mov     rax, [r12 + usend.piece_last]
+    test    rax, rax
+    jz      .first
+    mov     [rax + PIECE_NEXT], rbx
+    jmp     .linked
+.first:
+    mov     [r12 + usend.piece_first], rbx
+.linked:
+    mov     [r12 + usend.piece_last], rbx
+    test    dword [rbx + httpasm_upstream_piece.flags], HTTPASM_UPSTREAM_PIECE_LAST
+    jz      .resume
+    lock or dword [r12 + usend.stream], UST_LAST
+.resume:
+    mov     r13, [r12 + usend.upload_conn]
+    test    r13, r13
+    jz      .out                            ; not starved: its connection writes it when it can, or it waits for one
+    mov     qword [r12 + usend.upload_conn], 0
+    and     dword [r13 + conn.flags], ~C_READ_PAUSED
+    mov     rdi, r13
+    call    up_write                        ; (OUT again if the socket fills; starved again if it was not the last)
+    jmp     .out
+.give_back:
+    mov     rdi, r12
+    mov     rsi, rbx
+    call    piece_answer
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; upload_fail: an upload ends before its answer, with head()'s error: the pieces it holds go back first, with the same
+; status, then head() hears it, and the record is freed unless a piece is still out (lent and not taken yet: its answer
+; frees it). Never inside httpasm_exchange_send (worker.in_send), so head() is called at once: an upload is a posted
+; request, and a send dispatches only its own exchange's.
+;   In: rdi = the record, esi = the error. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+align 16
+upload_fail:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     rbx, rdi
+    mov     r12d, esi
+    mov     qword [rbx + usend.upload_conn], 0
+    mov     qword [rbx + usend.piece_sent], 0
+.piece:
+    mov     rsi, [rbx + usend.piece_first]
+    test    rsi, rsi
+    jz      .given
+    mov     rax, [rsi + PIECE_NEXT]
+    mov     [rbx + usend.piece_first], rax
+    mov     rdi, rbx
+    mov     edx, r12d
+    call    piece_answer                    ; (not final yet: it never frees the record)
+    jmp     .piece
+.given:
+    mov     qword [rbx + usend.piece_last], 0
+    lock or dword [rbx + usend.stream], UST_FINAL
+    mov     rdi, [rbx + usend.context]
+    xor     esi, esi                        ; no stream
+    xor     edx, edx                        ; no answer
+    mov     ecx, r12d
+    call    [rbx + usend.done]              ; head(), with the error
+    mov     rdi, rbx
+    call    stream_release                  ; its octets and itself, unless a piece is out
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; upload_write: an upload's pieces after its head, in order: each one's octets - framed as a chunk when the length is
+; unknown (its size line, the octets, CRLF; after the last, the terminating chunk "0" CRLF CRLF, no trailers) - written
+; from where the last write left off (usend.piece_sent), and the piece given back (on_sent, 0) once all of it left: its
+; memory is the caller's again. A body of known length holds to it: a piece past the length left, or a last piece short
+; of it, fails the upload (-EMSGSIZE). Out of pieces before the last: starved - the connection waits for nothing
+; (stream_pause: no interest, its timer never; usend.upload_conn names it for piece_take). The socket full: OUT, and the
+; response's window from now (an upload that moves keeps it, as a body that moves does). Over TLS each part is sealed
+; into records (httpasm_tls13_send copies what it takes: the piece goes back once sealed), the records flushed first at
+; every turn; the last piece sealed and its records out, the upload is whole.
+;   In: rdi = conn (US_SENDING, its head all left). Out: eax = 0 the body whole (the response's turn), 1 waiting (the
+;   socket full, or starved), < 0 the error (the caller fails the connection). Clobbers the caller-saved registers.
+;   Keeps rbx, rbp, r12-r15.
+UPW_IOV     equ 0       ; four iovecs (64): what is left of the parts
+UPW_MSG     equ 64      ; the msghdr naming them (56)
+UPW_LINE    equ 120     ; the chunk's size line: its hex digits and CRLF (a size_t's 16 and 2), room 24
+UPW_PART    equ 144     ; the piece's four parts as (address, length) pairs (64): the size line, the octets, their CRLF,
+                        ; the terminating chunk
+UPW_FRAME   equ 208     ; five pushes + 208 + the return address: 256, the calls aligned
+    times -((40 + 8 + UPW_FRAME) % 16 != 0) nop
+align 16
+upload_write:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, UPW_FRAME
+    mov     rbx, rdi                        ; conn
+    mov     r12, [rbx + UPX + upx.send]     ; the upload's record
+.next:
+    cmp     qword [rbx + UPX + upx.tls], 0
+    je      .clear
+    mov     rdi, rbx
+    call    utls_flush                      ; (TLS) the records sealed so far first: rax = 0 all out, 1 full, < 0
+    test    rax, rax
+    js      .out                            ; its error (eax)
+    jnz     .full
+.clear:
+    mov     r13, [r12 + usend.piece_first]
+    test    r13, r13
+    jz      .empty
+    mov     r14, [r13 + httpasm_upstream_piece.length]
+    ; A body of known length holds to it.
+    test    dword [r12 + usend.stream], UST_CHUNKED
+    jnz     .bounded
+    mov     eax, -EMSGSIZE
+    cmp     r14, [r12 + usend.upload_left]
+    ja      .out                            ; past the length left
+    test    dword [r13 + httpasm_upstream_piece.flags], HTTPASM_UPSTREAM_PIECE_LAST
+    jz      .bounded
+    cmp     r14, [r12 + usend.upload_left]
+    jne     .out                            ; the last piece short of it
+.bounded:
+    ; The size line, for a chunked piece with octets: its hex digits and CRLF at UPW_LINE, r15 its length (else 0).
+    xor     r15d, r15d
+    test    dword [r12 + usend.stream], UST_CHUNKED
+    jz      .lined
+    test    r14, r14
+    jz      .lined                          ; no octets: no chunk (a chunk of 0 would end the body)
+    bsr     rcx, r14
+    shr     ecx, 2                          ; the highest hex digit's place, counted from the right
+    lea     r15d, [rcx + 1]                 ; the digits
+    lea     rdx, [rsp + UPW_LINE + rcx]     ; the last digit's place
+    mov     rax, r14
+    lea     r8, [rel upw_hex]
+.digit:
+    mov     ecx, eax
+    and     ecx, 15
+    movzx   ecx, byte [r8 + rcx]
+    mov     [rdx], cl
+    dec     rdx
+    shr     rax, 4
+    jnz     .digit
+    mov     word [rsp + UPW_LINE + r15], 0x0a0d     ; CRLF
+    add     r15d, 2
+.lined:
+    ; The four parts: the size line, the octets, their CRLF (with a size line), the terminating chunk (a chunked body's
+    ; last piece).
+    lea     rax, [rsp + UPW_LINE]
+    mov     [rsp + UPW_PART], rax
+    mov     [rsp + UPW_PART + 8], r15
+    mov     rax, [r13 + httpasm_upstream_piece.octets]
+    mov     [rsp + UPW_PART + 16], rax
+    mov     [rsp + UPW_PART + 24], r14
+    lea     rax, [rel upw_crlf]
+    mov     [rsp + UPW_PART + 32], rax
+    xor     eax, eax
+    test    r15, r15
+    setnz   al
+    add     eax, eax                        ; 2 with a size line, else 0
+    mov     [rsp + UPW_PART + 40], rax
+    lea     rax, [rel upw_end]
+    mov     [rsp + UPW_PART + 48], rax
+    xor     eax, eax
+    test    dword [r12 + usend.stream], UST_CHUNKED
+    jz      .no_end
+    test    dword [r13 + httpasm_upstream_piece.flags], HTTPASM_UPSTREAM_PIECE_LAST
+    jz      .no_end
+    mov     eax, 5                          ; "0" CRLF CRLF
+.no_end:
+    mov     [rsp + UPW_PART + 56], rax
+    ; What is left of them, as iovecs, from where the last write left off.
+    mov     rax, [r12 + usend.piece_sent]
+    xor     edx, edx                        ; the iovecs
+    xor     ecx, ecx                        ; the part
+.part:
+    mov     r9, rcx
+    shl     r9, 4
+    mov     rsi, [rsp + UPW_PART + r9]
+    mov     r10, [rsp + UPW_PART + r9 + 8]
+    cmp     rax, r10
+    jb      .left                           ; some of it is left
+    sub     rax, r10                        ; all of it went (or it is empty)
+    jmp     .part_next
+.left:
+    add     rsi, rax
+    sub     r10, rax
+    xor     eax, eax                        ; the parts after it go whole
+    mov     r9, rdx
+    shl     r9, 4
+    mov     [rsp + UPW_IOV + r9], rsi
+    mov     [rsp + UPW_IOV + r9 + 8], r10
+    inc     edx
+.part_next:
+    inc     ecx
+    cmp     ecx, 4
+    jb      .part
+    test    edx, edx
+    jz      .complete                       ; nothing of it is left: it went
+    cmp     qword [rbx + UPX + upx.tls], 0
+    jne     .seal
+    xor     eax, eax
+    mov     [rsp + UPW_MSG], rax            ; msg_name
+    mov     [rsp + UPW_MSG + 8], rax        ; msg_namelen (and padding)
+    lea     rcx, [rsp + UPW_IOV]
+    mov     [rsp + UPW_MSG + 16], rcx       ; msg_iov
+    mov     [rsp + UPW_MSG + 24], rdx       ; msg_iovlen
+    mov     [rsp + UPW_MSG + 32], rax       ; msg_control
+    mov     [rsp + UPW_MSG + 40], rax       ; msg_controllen
+    mov     [rsp + UPW_MSG + 48], rax       ; msg_flags
+.send:
+    mov     edi, [rbx + conn.fd]
+    lea     rsi, [rsp + UPW_MSG]
+    mov     edx, MSG_NOSIGNAL | MSG_DONTWAIT
+    mov     eax, SYS_sendmsg
+    syscall
+    cmp     rax, -EINTR
+    je      .send
+    cmp     rax, -EAGAIN
+    je      .full
+    test    rax, rax
+    js      .out                            ; its error (eax)
+    add     [r12 + usend.piece_sent], rax
+    jmp     .lined                          ; the rest, if the socket took part (the next sendmsg finds it full)
+.seal:
+    ; (TLS) The first part left into records: httpasm_tls13_send copies what it takes (0: its output is full - the
+    ; flush at .next makes room, or finds the socket full).
+    mov     rdi, [rbx + UPX + upx.tls]
+    mov     rsi, [rsp + UPW_IOV]
+    mov     rdx, [rsp + UPW_IOV + 8]
+    call    httpasm_tls13_send
+    test    rax, rax
+    js      .refused
+    add     [r12 + usend.piece_sent], rax
+    jmp     .next
+.refused:
+    mov     eax, -ENOTCONN                  ; the engine takes no data any more (it failed)
+    jmp     .out
+.complete:
+    ; All of it left: off the list, its octets counted against a known length, and back to its caller.
+    mov     rax, [r13 + PIECE_NEXT]
+    mov     [r12 + usend.piece_first], rax
+    test    rax, rax
+    jnz     .unlinked
+    mov     qword [r12 + usend.piece_last], 0
+.unlinked:
+    mov     qword [r12 + usend.piece_sent], 0
+    test    dword [r12 + usend.stream], UST_CHUNKED
+    jnz     .counted
+    sub     [r12 + usend.upload_left], r14
+.counted:
+    mov     r15d, [r13 + httpasm_upstream_piece.flags]      ; (read first: on_sent makes the piece the caller's)
+    mov     rdi, r12
+    mov     rsi, r13
+    xor     edx, edx
+    call    piece_answer                    ; (not final: it never frees the record)
+    test    r15d, HTTPASM_UPSTREAM_PIECE_LAST
+    jz      .next
+    lock or dword [r12 + usend.stream], UST_SENT
+    jmp     .next                           ; (TLS: the last records' flush; then .empty finds the body whole)
+.empty:
+    xor     eax, eax
+    test    dword [r12 + usend.stream], UST_SENT
+    jnz     .out                            ; the body whole: the response's turn
+    ; Starved: the connection waits for the next piece, and looks at nothing meanwhile.
+    mov     [r12 + usend.upload_conn], rbx
+    mov     rdi, rbx
+    call    stream_pause
+    mov     eax, 1
+    jmp     .out
+.full:
+    mov     rdi, rbx
+    call    response_timer                  ; an upload that moves keeps its window
+    mov     rdi, rbx
+    call    ha_set_interest                 ; OUT (US_SENDING)
+    mov     eax, 1
+.out:
+    add     rsp, UPW_FRAME
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+section .rodata
+upw_hex:    db "0123456789abcdef"            ; a chunk's size in hex (RFC 9112 7.1: HEXDIG, either case)
+upw_crlf:   db 13, 10                        ; a chunk's data's end
+upw_end:    db "0", 13, 10, 13, 10           ; the last chunk, and the empty trailer section's CRLF
+section .text
+
 ; -----------------------------------------------------------------------------
 ; input_grow: the input is full and the answer not whole: twice the room, no more than the
 ; answer can need - a Content-Length body's message end, else the head, max_response and
@@ -4261,7 +4870,17 @@ up_deliver:
     mov     ecx, r13d
     call    [rbx + usend.done]
     xor     r15d, r15d                      ; no client connection
+    test    dword [rbx + usend.stream], UST_UPLOAD
+    jnz     .upload
     jmp     .answered
+.upload:
+    ; (C2) An upload's record: final now, and freed unless a piece is still lent - one sent after its last, the
+    ; caller's mistake, given back when taken (piece_take), whose answer frees it then.
+    lock or dword [rbx + usend.stream], UST_FINAL
+    mov     rdi, rbx
+    call    stream_release
+    xor     eax, eax                        ; no client connection
+    jmp     .out
 .later:
     mov     [rbx + usend.error], r13d
     mov     rcx, [rax + worker.up_later]
@@ -4283,6 +4902,8 @@ align 16
 up_fail_request:
     test    dword [rdi + usend.stream], UST_HEAD
     jnz     stream_finish                   ; (C2) a streamed body's failure: on_body's final status (a tail call)
+    test    dword [rdi + usend.stream], UST_UPLOAD
+    jnz     upload_fail                     ; (C2) an upload's, before its answer: its pieces back, head() (a tail call)
     sub     rsp, 8
     xor     edx, edx
     xchg    esi, edx                        ; (rsi = 0: no answer; edx = the error)

@@ -3547,6 +3547,33 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_drain")]
     internal static partial int UpstreamDrain(nint server, nint stream, nuint max, uint timeoutMs);
 
+    /// <summary>int httpasm_upstream_post_upload(server, upstream, request, length, flags, head, on_body, on_sent, context,
+    /// stream) (C2: the owner's pick of 2026-12-18, "The rest of C2"): a post whose body follows it in pieces
+    /// (<see cref="UpstreamSend"/>), framed by its length or chunked (<see cref="UploadAbi.LengthUnknown"/>); *stream
+    /// is the upload's handle at once.</summary>
+    /// <param name="server">A started server.</param>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="request">The request (its framing the library's).</param>
+    /// <param name="length">The body's length, or <see cref="UploadAbi.LengthUnknown"/>.</param>
+    /// <param name="flags"><see cref="StreamAbi.Pull"/> for the answer, or 0.</param>
+    /// <param name="head">head().</param>
+    /// <param name="onBody">on_body.</param>
+    /// <param name="onSent">on_sent: void (*)(void *context, httpasm_upstream_piece *, int status).</param>
+    /// <param name="context">The callbacks' context and the cancel's key.</param>
+    /// <param name="stream">Where the upload's handle goes (NULL unless 0 is returned).</param>
+    /// <returns>0; -EINVAL; -ECANCELED (not running); -HTTPASM_ERROR_*; -ENOMEM.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_post_upload")]
+    internal static partial int UpstreamPostUpload(nint server, nint upstream, HttpRequest* request, nuint length, uint flags,
+        nint head, nint onBody, nint onSent, nint context, nint* stream);
+
+    /// <summary>int httpasm_upstream_send(server, stream, piece) (C2): an upload's next piece, lent until on_sent.</summary>
+    /// <param name="server">The server it was posted to.</param>
+    /// <param name="stream">The upload's handle.</param>
+    /// <param name="piece">The piece (its memory and octets kept until on_sent).</param>
+    /// <returns>0; -EINVAL; -ECANCELED (the worker ended).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_send")]
+    internal static partial int UpstreamSend(nint server, nint stream, UploadPiece* piece);
+
     /// <summary>const httpasm_tls13_connection *httpasm_exchange_tls(const httpasm_exchange
     /// *exchange): HTTPS's state of the exchange's connection, or NULL on cleartext.</summary>
     /// <param name="exchange">The exchange.</param>
