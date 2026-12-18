@@ -95,17 +95,32 @@ internal sealed class WorkersEngine : IClientEngine
     /// smaller than it.</summary>
     internal const int AheadSize = 256 * 1024;
 
-    /// <summary>(C2's uploads) Pieces given back by uploads, for the next ones (at most <see cref="PiecesKept"/>).</summary>
+    /// <summary>(C2's uploads) Large pieces (<see cref="UploadBody.PieceSize"/>) given back by uploads, for the next ones
+    /// (at most <see cref="PiecesKept"/>).</summary>
     private readonly ConcurrentQueue<UploadPiece> _pieces = new();
 
     /// <summary>(C2's uploads) Pieces in <see cref="_pieces"/>, counted beside the queue.</summary>
     private int _pieceCount;
 
-    /// <summary>(C2's uploads) How many pieces the engine keeps: sixteen uploads' windows. Fewer churns: worker1's run c2g
-    /// (2026-12-18) kept 16 of the 1 MiB pieces, and 32 small uploads at once - each holding a piece for its first octets
-    /// - allocated 364 KiB a request: SocketsHttpHandler's CPU over ours was 1.06 there, 1.29 with 64 kept (run c2f).
-    /// Footgun: 64 pieces of 1 MiB stay pinned once a burst needed them.</summary>
-    private const int PiecesKept = 64;
+    /// <summary>
+    /// (C2's uploads) How many large pieces the engine keeps: four uploads' windows, 16 MiB - the bound C1 gave a
+    /// connection's kept input. Only bodies past a small piece take large ones (an upload's pieces start small:
+    /// <see cref="UploadBody.FirstPieceSize"/>), so small uploads never churn them - worker1's run c2g (2026-12-18)
+    /// kept 16 large pieces with every upload starting in one, and 32 small uploads at once allocated 364 KiB a
+    /// request (SocketsHttpHandler's CPU over ours 1.06, against 1.29 with 64 kept). More than four large uploads at
+    /// once allocate their pieces (pinned, never zeroed) and let the collector take them after.
+    /// </summary>
+    private const int PiecesKept = 16;
+
+    /// <summary>(C2's uploads) Small pieces (<see cref="UploadBody.FirstPieceSize"/>) given back by uploads, for the
+    /// next ones (at most <see cref="SmallPiecesKept"/>).</summary>
+    private readonly ConcurrentQueue<UploadPiece> _smallPieces = new();
+
+    /// <summary>(C2's uploads) Pieces in <see cref="_smallPieces"/>, counted beside the queue.</summary>
+    private int _smallPieceCount;
+
+    /// <summary>(C2's uploads) How many small pieces the engine keeps: sixty-four small uploads at once, 4 MiB.</summary>
+    private const int SmallPiecesKept = 64;
 
     /// <summary>(C2: the owner's pick of 2026-12-18, "Drain, then reuse") The most of an abandoned body's octets its
     /// worker drops to keep the connection (<see cref="HttpAsmClientOptions.MaxResponseDrainSize"/>); 0: no drain.</summary>
@@ -511,42 +526,52 @@ internal sealed class WorkersEngine : IClientEngine
         }
     }
 
-    /// <summary>(C2's uploads) A piece for an upload's writer: a kept one, or a new one (a pinned buffer and its native
-    /// piece).</summary>
+    /// <summary>(C2's uploads) A piece for an upload's writer: a kept one of the size asked, or a new one (a pinned
+    /// buffer and its native piece).</summary>
+    /// <param name="large">A large piece (<see cref="UploadBody.PieceSize"/>), or a small one
+    /// (<see cref="UploadBody.FirstPieceSize"/>).</param>
     /// <returns>An empty piece.</returns>
-    internal UploadPiece RentPiece()
+    internal UploadPiece RentPiece(bool large)
     {
-        if (_pieces.TryDequeue(out var kept))
+        var pool = large ? _pieces : _smallPieces;
+        if (pool.TryDequeue(out var kept))
         {
-            Interlocked.Decrement(ref _pieceCount);
+            Interlocked.Decrement(ref large ? ref _pieceCount : ref _smallPieceCount);
             kept.Filled = 0;
             return kept;
         }
-        return new UploadPiece();
+        return new UploadPiece(large ? UploadBody.PieceSize : UploadBody.FirstPieceSize);
     }
 
-    /// <summary>(C2's uploads) A piece back from an upload (given back by on_sent, or never lent): kept for the next
-    /// uploads up to <see cref="PiecesKept"/>, freed past that or once the engine is disposed.</summary>
+    /// <summary>(C2's uploads) A piece back from an upload (given back by on_sent, or never lent): kept in its size's
+    /// pool for the next uploads, up to <see cref="PiecesKept"/> large or <see cref="SmallPiecesKept"/> small ones,
+    /// freed past that or once the engine is disposed.</summary>
     /// <param name="piece">The piece, not lent.</param>
     internal void ReturnPiece(UploadPiece piece)
     {
-        if (Volatile.Read(ref _disposed) == 0 && Interlocked.Increment(ref _pieceCount) <= PiecesKept)
+        var large = !piece.Small;
+        var pool = large ? _pieces : _smallPieces;
+        ref var count = ref large ? ref _pieceCount : ref _smallPieceCount;
+        if (Volatile.Read(ref _disposed) == 0 && Interlocked.Increment(ref count) <= (large ? PiecesKept : SmallPiecesKept))
         {
-            _pieces.Enqueue(piece);
+            pool.Enqueue(piece);
             // A disposal that drained the queue between the check and the enqueue would miss it: drain again.
             if (Volatile.Read(ref _disposed) != 0)
                 FreePieces();
             return;
         }
         if (Volatile.Read(ref _disposed) == 0)
-            Interlocked.Decrement(ref _pieceCount);
+            Interlocked.Decrement(ref count);
         piece.Dispose();
     }
 
-    /// <summary>(C2's uploads) Frees the kept pieces' native memory (the engine's disposal; none is lent then).</summary>
+    /// <summary>(C2's uploads) Frees the kept pieces' native memory, both sizes' (the engine's disposal; none is lent
+    /// then).</summary>
     private void FreePieces()
     {
         while (_pieces.TryDequeue(out var piece))
+            piece.Dispose();
+        while (_smallPieces.TryDequeue(out var piece))
             piece.Dispose();
     }
 

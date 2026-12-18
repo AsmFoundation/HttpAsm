@@ -17,15 +17,15 @@ ratios, `SocketsHttpHandler`'s CPU over the engine's. Above 1, HttpAsm's handler
 ## Request bodies
 
 **2026-12-18.** Since the client's phase C2, `Workers` sends a content that is not one of the four kept types as it
-writes itself: its writes gathered into 1 MiB pieces lent to the worker, a write of 1 MiB or more lent as it is, a
-body that never has to stream sent in one post. In the clear:
+writes itself: its writes gathered into pieces lent to the worker - 64 KiB at first, 1 MiB once the body outgrows
+that - a write of 1 MiB or more lent as it is, a body that never has to stream sent in one post. In the clear:
 
 | Scenario | The load | `Workers` |
 |---|---|---:|
-| StreamContent | 1 MiB over a MemoryStream, 4 in flight | **0.999** |
-| chunked | 1 MiB over a stream that hides its length (80 KiB writes), 4 in flight | **1.198** |
-| small StreamContent | 1 KiB, 32 in flight | **1.286** |
-| small chunked | 1 KiB of no declared length, 32 in flight | **1.338** |
+| StreamContent | 1 MiB over a MemoryStream, 4 in flight | **1.000** |
+| chunked | 1 MiB over a stream that hides its length (80 KiB writes), 4 in flight | **1.208** |
+| small StreamContent | 1 KiB, 32 in flight | **1.271** |
+| small chunked | 1 KiB of no declared length, 32 in flight | **1.335** |
 | Expect: 100-continue | 1 KiB `ByteArrayContent`, 32 in flight, each request expecting 100 | **1.603** |
 | Expect, StreamContent | 1 MiB over a MemoryStream, 4 in flight, each request expecting 100 | 0.960 |
 

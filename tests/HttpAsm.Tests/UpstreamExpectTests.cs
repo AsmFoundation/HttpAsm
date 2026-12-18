@@ -155,7 +155,8 @@ public sealed unsafe class UpstreamExpectTests
     /// first and its body 100 ms later. The body is never sent - the origin reads nothing more until the connection
     /// closes, which it does after the answer (the server may still wait for that body). An upload hears no pieceless
     /// on_sent: its two pieces held go back with -ECANCELED, and a piece sent while the answer's body is still on its
-    /// way goes back with -ECANCELED too.
+    /// way goes back with -ECANCELED too. (The origin answers once the test's pieces are lent: a send after the upload's
+    /// final status - a whole answer is one - is the caller's mistake, its record freed by then.)
     /// </summary>
     /// <param name="mode">How the body is handed over.</param>
     /// <param name="bodyLater">The answer's body comes after its head (a streamed answer for the pulled posts).</param>
@@ -173,9 +174,11 @@ public sealed unsafe class UpstreamExpectTests
         int after = -1;
         var closed = new ManualResetEventSlim();
         var go = new ManualResetEventSlim();
+        var lent = new ManualResetEventSlim();
         using var origin = new RawUpstream((socket, _) =>
         {
             var (_, rest) = RawUpstream.ReadHead(socket);
+            lent.Wait(20_000);                                              // (the test's pieces are lent first)
             socket.Send(Encoding.ASCII.GetBytes("HTTP/1.1 413 Content Too Large\r\nContent-Length: 4\r\n\r\n" + (bodyLater ? "" : "nope")));
             if (bodyLater)
             {
@@ -199,6 +202,7 @@ public sealed unsafe class UpstreamExpectTests
         try
         {
             StreamCall call = Post(engine, up, mode, body, sendPieces: 2);
+            lent.Set();
             call.WaitHead();
             Assert.Equal(0, call.HeadError);
             Assert.Equal(413, call.Status);
@@ -549,10 +553,13 @@ public sealed unsafe class UpstreamExpectTests
             case Mode.Streamed:
                 return engine.Post(upstream, "/up", pull: true, body: body, expect: true, method: method);
             case Mode.Lent:
-                // A lent body stays put until head(): an array of the pinned object heap never moves.
+                // A lent body stays put until head(): an array of the pinned object heap never moves - and the call holds
+                // it, or the collector frees it while the worker still reads it (a run on 2026-12-18 sent a changed body).
                 byte[] pinned = GC.AllocateUninitializedArray<byte>(body.Length, pinned: true);
                 body.CopyTo(pinned, 0);
-                return engine.Post(upstream, "/up", pull: true, body: pinned, lent: true, expect: true, method: method);
+                StreamCall lent = engine.Post(upstream, "/up", pull: true, body: pinned, lent: true, expect: true, method: method);
+                lent.Keep(pinned);
+                return lent;
             default:
                 StreamCall call = engine.PostUpload(upstream, "/up", mode == Mode.Upload ? body.Length : null, method: method, expect: true);
                 int third = body.Length / 3;

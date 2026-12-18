@@ -61,6 +61,14 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     internal const int PieceSize = 1024 * 1024;
 
     /// <summary>
+    /// An upload's pieces start this small, and grow into <see cref="PieceSize"/> ones only when a write would fill or
+    /// pass one (<see cref="Grow"/>; from then on the upload takes large pieces at once): a small body holds 64 KiB,
+    /// not 1 MiB, while it is on its way - worker1's run c2g (2026-12-18) had 32 small uploads at once each hold a
+    /// 1 MiB piece, and the pool churned. A body that ends inside its piece is still posted whole, grown or not.
+    /// </summary>
+    internal const int FirstPieceSize = 64 * 1024;
+
+    /// <summary>
     /// The smallest write lent as it is, from the writer's own memory (<see cref="LendDirectAsync"/>), rather than
     /// copied into pieces: a write this large gains nothing from being gathered, and its copy is what it costs most.
     /// Smaller writes are gathered into pieces, whose hand-offs they share - measured (run c2f, the same ratio): lent from
@@ -125,6 +133,10 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <summary>The body's last piece went with the content's last write - a direct one that completed the declared
     /// length (<see cref="LendDirectAsync"/>) - so the content's end lends none (the writer's alone).</summary>
     private bool _lastLent;
+
+    /// <summary>This upload outgrew small pieces - a write did not fit one - so its next pieces are large at once (the
+    /// writer's alone).</summary>
+    private bool _grown;
 
     /// <summary>A first write posted as the whole body (<see cref="LendWholeAsync"/>): completed with head()'s status
     /// at <see cref="End"/>, when the library no longer reads its memory; null otherwise (under the gate).</summary>
@@ -228,7 +240,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
                 await LendDirectAsync(buffer, token).ConfigureAwait(false);
                 return;
             }
-            _current ??= await TakeAsync(token).ConfigureAwait(false);
+            // A small piece first, unless this upload outgrew them or the write would (Copy grows a small one anyway).
+            _current ??= await TakeAsync(token, large: _grown || buffer.Length >= FirstPieceSize).ConfigureAwait(false);
             buffer = buffer[Copy(buffer.Span)..];
         }
     }
@@ -395,7 +408,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
             if (_current is null)
             {
                 _room.Wait();
-                _current = Rented();
+                _current = Rented(large: _grown || buffer.Length >= FirstPieceSize);
             }
             buffer = buffer[Copy(buffer)..];
         }
@@ -434,7 +447,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
         }
     }
 
-    /// <summary>Copies what fits of the octets into the piece being filled, which is lent once full.</summary>
+    /// <summary>Copies what fits of the octets into the piece being filled, which is lent once full - a small piece
+    /// they would fill or pass grows first (<see cref="Grow"/>), so a small piece is never lent for being full.</summary>
     /// <param name="octets">The octets (not empty); a piece is being filled.</param>
     /// <returns>How many were taken.</returns>
     /// <exception cref="HttpRequestException">They pass the declared length (nothing taken).</exception>
@@ -442,33 +456,55 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     private int Copy(ReadOnlySpan<byte> octets)
     {
         var piece = _current!;
-        var n = Math.Min(octets.Length, PieceSize - piece.Filled);
+        if (piece.Small && octets.Length >= piece.Buffer.Length - piece.Filled)
+            piece = Grow(piece);
+        var n = Math.Min(octets.Length, piece.Buffer.Length - piece.Filled);
         if (declared is { } length && _written + n > length)
             throw new HttpRequestException($"The request's content wrote more octets than its Content-Length declared ({length}).");
         octets[..n].CopyTo(piece.Buffer.AsSpan(piece.Filled));
         piece.Filled += n;
         _written += n;
-        if (piece.Filled == PieceSize)
+        if (piece.Filled == piece.Buffer.Length)
             Lend(last: false);
         return n;
     }
 
+    /// <summary>
+    /// Swaps the small piece being filled for a large one, its octets copied over (64 KiB at most, once an upload): the
+    /// same slot of the window, the small piece back to its pool. From then on the upload takes large pieces at once.
+    /// </summary>
+    /// <param name="small">The piece being filled (<see cref="_current"/>), small and never lent.</param>
+    /// <returns>The large piece, now <see cref="_current"/>.</returns>
+    private UploadPiece Grow(UploadPiece small)
+    {
+        var large = engine.RentPiece(large: true);
+        small.Buffer.AsSpan(0, small.Filled).CopyTo(large.Buffer);
+        large.Filled = small.Filled;
+        engine.ReturnPiece(small);
+        _current = large;
+        _grown = true;
+        return large;
+    }
+
     /// <summary>Waits for room in the window, then takes a piece.</summary>
     /// <param name="token">Cancels the wait.</param>
+    /// <param name="large">A large piece (<see cref="PieceSize"/>), or a small one (<see cref="FirstPieceSize"/>:
+    /// also for a piece whose buffer goes unused - a direct lend's, an empty last one).</param>
     /// <returns>An empty piece, its slot taken.</returns>
     /// <exception cref="UploadEndedException">The request ended (the slot given back).</exception>
     /// <exception cref="OperationCanceledException">The token was canceled.</exception>
-    private async ValueTask<UploadPiece> TakeAsync(CancellationToken token)
+    private async ValueTask<UploadPiece> TakeAsync(CancellationToken token, bool large = false)
     {
         await _room.WaitAsync(token).ConfigureAwait(false);
-        return Rented();
+        return Rented(large);
     }
 
     /// <summary>A piece from the engine's pool for a slot already taken - unless the upload ended, which gives the slot
     /// back and refuses.</summary>
+    /// <param name="large">A large piece, or a small one.</param>
     /// <returns>An empty piece.</returns>
     /// <exception cref="UploadEndedException">The request ended.</exception>
-    private UploadPiece Rented()
+    private UploadPiece Rented(bool large)
     {
         int status;
         lock (_gate)
@@ -478,7 +514,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
             _room.Release();
             throw new UploadEndedException(status);
         }
-        return engine.RentPiece();
+        return engine.RentPiece(large);
     }
 
     /// <summary>Lends the piece being filled to the worker: its fields set, kept among the lent (on_sent's pointer finds
@@ -812,19 +848,24 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
 }
 
 /// <summary>
-/// (C2's uploads) One pooled piece of an upload: a pinned buffer of <see cref="UploadBody.PieceSize"/> octets (the pinned
-/// object heap: its address never moves, so it is lent with no GCHandle) and its native httpasm_upstream_piece, which
-/// the library writes while the piece is lent. The engine pools them (<see cref="WorkersEngine.RentPiece"/>).
+/// (C2's uploads) One pooled piece of an upload: a pinned buffer - <see cref="UploadBody.PieceSize"/> octets, or
+/// <see cref="UploadBody.FirstPieceSize"/> for a small one - (the pinned object heap: its address never moves, so it
+/// is lent with no GCHandle) and its native httpasm_upstream_piece, which the library writes while the piece is lent.
+/// The engine pools each size apart (<see cref="WorkersEngine.RentPiece"/>).
 /// </summary>
+/// <param name="size">The buffer's octets.</param>
 /// <remarks>Footgun: the native part is freed by <see cref="Dispose"/> or the finalizer, never while lent - a lent piece is
 /// referenced by its upload's list, the upload by its request's GC handle, so the collector cannot reach a lent one.</remarks>
-internal sealed unsafe class UploadPiece : IDisposable
+internal sealed unsafe class UploadPiece(int size) : IDisposable
 {
     /// <summary>The native piece the library is lent (48 octets of native memory), or null once freed.</summary>
     private HttpAsmUploadPiece* _native = (HttpAsmUploadPiece*)NativeMemory.AllocZeroed((nuint)sizeof(HttpAsmUploadPiece));
 
     /// <summary>The octets, pinned for the piece's life.</summary>
-    internal byte[] Buffer { get; } = GC.AllocateUninitializedArray<byte>(UploadBody.PieceSize, pinned: true);
+    internal byte[] Buffer { get; } = GC.AllocateUninitializedArray<byte>(size, pinned: true);
+
+    /// <summary>A small piece (<see cref="UploadBody.FirstPieceSize"/>): an upload's first, grown before it fills.</summary>
+    internal bool Small => Buffer.Length < UploadBody.PieceSize;
 
     /// <summary>Octets written into <see cref="Buffer"/> so far.</summary>
     internal int Filled { get; set; }

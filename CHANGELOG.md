@@ -41,8 +41,9 @@ owner's pick, "Drain, then reuse"), within two options of the handler's own with
 
 HttpAsm.Net.Http: a request's content streams as it writes itself (the owner's pick of 2026-12-18, "The rest of C2")
 - every content but `ByteArrayContent`, `StringContent`, `FormUrlEncodedContent` and `ReadOnlyMemoryContent`, whose
-own memory is still lent whole. Its writes are gathered into 1 MiB pooled pieces lent to the worker, four out at
-most; a write of 1 MiB or more is lent as it is, from the writer's memory, completing once the worker is done with
+own memory is still lent whole. Its writes are gathered into pooled pieces lent to the worker, four out at most -
+64 KiB at first, 1 MiB once the body outgrows that; a write of 1 MiB or more is lent as it is, from the writer's
+memory, completing once the worker is done with
 it; a content that ends inside its first piece, and the whole declared body written at once, go as one post. The
 body is framed by the content's length, or chunked when it declares none; a content that writes other than its
 declared length, or throws, fails its request with an `HttpRequestException`.

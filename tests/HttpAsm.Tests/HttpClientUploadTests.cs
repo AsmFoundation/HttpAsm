@@ -14,9 +14,10 @@ namespace HttpAsm.Tests;
 /// (M5's client, C1's write side, 2026-12-14; C2's streamed uploads, 2026-12-18) How HttpAsmHandler sends a request's
 /// body: the content's own memory, lent whole, for the four types that serialize an immutable buffer of their own
 /// (ByteArrayContent, StringContent, FormUrlEncodedContent, ReadOnlyMemoryContent); any other content, through the
-/// workers engine, streamed as it writes itself (the owner's pick of 2026-12-18, "The rest of C2": 1 MiB pooled
-/// pieces lent to the worker, four out at most - a write of 1 MiB or more lent as it is, and the whole declared body
-/// in one first write posted whole - framed by the content's length or chunked without one), and through
+/// workers engine, streamed as it writes itself (the owner's pick of 2026-12-18, "The rest of C2": pooled pieces lent
+/// to the worker, four out at most, 64 KiB at first and 1 MiB once the body outgrows that - a write of 1 MiB or more
+/// lent as it is, and the whole declared body in one first write posted whole - framed by the content's length or
+/// chunked without one), and through
 /// the blocking engine copied whole into an array from .NET's shared pool. A content that writes other than its
 /// declared length is refused, as SocketsHttpHandler refuses it. Every body is checked octet for octet at the upstream
 /// (its length and SHA-256), through both engines.

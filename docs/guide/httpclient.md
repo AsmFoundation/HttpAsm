@@ -99,7 +99,8 @@ with .NET's own handler:
 - **`ByteArrayContent`, `StringContent`, `FormUrlEncodedContent` and `ReadOnlyMemoryContent`** hold their octets
   already: the content's own memory is lent to the worker whole, one hand-off, nothing copied.
 - **Any other content** - a `StreamContent`, a `JsonContent`, a content of your own - is sent as it writes itself.
-  Its writes are gathered into 1 MiB pieces lent to the worker, four at most at once; a write of 1 MiB or more is
+  Its writes are gathered into pieces lent to the worker, four at most at once - 64 KiB at first, 1 MiB once the body
+  outgrows that; a write of 1 MiB or more is
   lent as it is, from the writer's own memory, and completes once the worker is done with it, as a write to a
   socket completes once the kernel took it. The body is framed by the content's length, or chunked when it
   declares none. A content that ends inside its first piece, and the whole declared body written at once, go in

@@ -465,6 +465,82 @@ public sealed unsafe class UpstreamUploadTests
     }
 
     /// <summary>
+    /// (The coverage gate, 2026-12-18) An upload whose answer is pushed - no HTTPASM_UPSTREAM_STREAM_PULL - goes as a
+    /// pulled one does: its pieces written in order, each given back with status 0, the answer whole with its head.
+    /// </summary>
+    [Fact]
+    public void UploadsWithAPushedAnswer()
+    {
+        Platform.RequireLinuxX64();
+        byte[] data = Data(30_000, 42);
+        using var origin = new StreamOrigin(AnswerTheLength);
+        using var engine = new StreamEngine(workers: 1);
+        nint up = TestProxy.Upstream(origin.Port);
+        try
+        {
+            var call = engine.PostUpload(up, "/up", data.Length, pull: false);
+            Assert.Equal(0, call.Send(data.AsSpan(0, 10_000)));
+            Assert.Equal(0, call.Send(data.AsSpan(10_000), last: true));
+            call.WaitHead();
+            Assert.Equal(0, call.HeadError);
+            Assert.Equal(Text(data.Length), call.WholeBody);
+            Assert.Equal([(0, 0), (1, 0)], call.SentPieces);
+            Assert.Equal(data, Assert.Single(origin.Requests).Body);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
+    /// (The coverage gate, 2026-12-18) A TLS upload whose origin goes away mid-body - it reads the head and, once every
+    /// piece was sent, closes with the body unread, which its kernel answers with a reset - fails at the next flush of
+    /// sealed records: head() hears the connection's error, and every one of the twelve pieces comes back - those sealed
+    /// before with 0, those the upload held with that error, those still on their way to the worker with -ECANCELED.
+    /// (The origin waits for the last send: a send after the upload's final status is the caller's mistake - its record
+    /// is freed by then, so the send would touch freed memory.)
+    /// </summary>
+    [Fact]
+    public void FailsATlsUploadWhoseConnectionEnds()
+    {
+        Platform.RequireLinuxX64();
+        const int piece = 1 << 20;
+        byte[] data = Data(12 * piece, 43);
+        var sent = new ManualResetEventSlim();
+        using var pki = new TlsTestPki();
+        using var config = new HttpsClientConfig(["http/1.1"]);
+        using var origin = new TlsOrigin(pki.Server, c =>
+        {
+            TlsOrigin.ReadHead(c.Stream);
+            sent.Wait(20_000);                                              // (every piece lent: the close may come)
+        }, alpn: [SslApplicationProtocol.Http11]);
+        using var engine = new StreamEngine(workers: 1);
+        nint up = TlsUpstream(origin.Port, config.Pointer);
+        try
+        {
+            var call = engine.PostUpload(up, "/up", null);
+            for (int at = 0; at < data.Length; at += piece)
+            {
+                Assert.Equal(0, call.Send(data.AsSpan(at, piece), last: at + piece == data.Length));
+            }
+
+            sent.Set();
+            call.WaitHead();
+            Assert.True(call.HeadError < 0, $"head() heard {call.HeadError}");
+            call.WaitSent(12);
+            // 0 sealed before the reset, head()'s error held when the upload failed, -ECANCELED still on its way to the
+            // worker then (taken after the upload ended).
+            Assert.All(call.SentPieces, p => Assert.True(p.Status == 0 || p.Status == call.HeadError || p.Status == Ecanceled,
+                $"piece {p.Piece}: {p.Status}"));
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>
     /// What cannot be uploaded is refused at once, nothing posted or lent: a post with a NULL server, upstream, request,
     /// head, on_body, on_sent or stream, or a flag but HTTPASM_UPSTREAM_STREAM_PULL (-EINVAL; *stream NULL); a server not
     /// started (-ECANCELED); a send with a NULL server, stream or piece, to a stream that is no upload, or with a piece
@@ -502,6 +578,10 @@ public sealed unsafe class UpstreamUploadTests
             Assert.Equal(Einval, engine.PostUploadRaw(engine.Server, up, "/", 0, 0, UploadParts.All & ~UploadParts.Stream));
             Assert.Equal(Einval, engine.PostUploadRaw(engine.Server, up, "/", 0, StreamAbi.Lent, UploadParts.All));
             Assert.Equal(Ecanceled, stopped.PostUploadRaw(stopped.Server, up, "/", 0, 0, UploadParts.All));
+            // (The coverage gate, 2026-12-18) A request its writer refuses - a target with a space - is refused too,
+            // nothing posted: the writer's own -HTTPASM_ERROR_*, *stream NULL (PostUploadRaw checks it).
+            int refused = engine.PostUploadRaw(engine.Server, up, "/a b", 0, 0, UploadParts.All);
+            Assert.True(refused < 0 && refused != Einval && refused != Ecanceled, $"httpasm_upstream_post_upload: {refused}");
 
             var call = engine.PostUpload(up, "/up", null);
             var piece = new UploadPiece { Length = 0 };

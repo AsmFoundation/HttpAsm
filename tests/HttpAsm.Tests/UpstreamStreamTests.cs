@@ -2025,6 +2025,11 @@ internal sealed unsafe class StreamCall
     /// <summary>(C2: Expect: 100-continue) Set by on_sent's pieceless call: the body may come.</summary>
     private readonly ManualResetEventSlim continued = new();
 
+    /// <summary>(C2: Expect: 100-continue) Managed objects the library reads while the call runs - a lent body's array -
+    /// held until the call is released (after its server is gone): an array of the pinned object heap never moves, but
+    /// the collector frees it once nothing references it.</summary>
+    private readonly List<object> kept = [];
+
     /// <summary>Released by each on_body of a pulled stream (a read answered).</summary>
     private readonly SemaphoreSlim readDone = new(0);
 
@@ -2163,6 +2168,17 @@ internal sealed unsafe class StreamCall
     /// <summary>(C2: Expect: 100-continue) Waits for on_sent's pieceless call: the server's 100 came, or the window
     /// passed.</summary>
     public void WaitContinued() => Assert.True(continued.Wait(20_000), "on_sent(NULL) never came");
+
+    /// <summary>(C2: Expect: 100-continue) Holds an object the library reads while the call runs - a lent body's pinned
+    /// array - until the call is released, so the collector cannot free it under the worker.</summary>
+    /// <param name="value">The object.</param>
+    public void Keep(object value)
+    {
+        lock (kept)
+        {
+            kept.Add(value);
+        }
+    }
 
     /// <summary>(C2: Expect: 100-continue) Copies octets into native memory the call owns, freed with it: a lent body
     /// that outlives done() and every attempt.</summary>
