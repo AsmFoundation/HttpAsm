@@ -317,6 +317,64 @@ public sealed class HttpClientUploadTests
         Assert.Equal(0, upstream.Connections);
     }
 
+    /// <summary>
+    /// (C2, large writes lent as they are) A write of a piece or more is lent from the writer's own memory, and completes
+    /// only once the worker is done with it: a content that writes from ONE buffer - 100 octets, 300 KiB, 50 octets,
+    /// 1 MiB - and scribbles over it the moment each write returns has its body arrive octet for octet. Its shapes: a
+    /// partial piece topped up before a large write goes, a small write after one, and a last write that completes the
+    /// declared length (the body's last piece itself) - with the length declared (Content-Length) and without (chunked).
+    /// </summary>
+    /// <param name="declared">The length declared, or not.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LendsALargeWriteAsItIs(bool declared)
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(r =>
+            UpstreamReply.Ok($"{r.Header("Content-Length")}|{r.Header("Transfer-Encoding")}|{Digest(r.Body)}"));
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }));
+        int[] writes = [100, 300 * 1024, 50, 1 << 20];
+        byte[] body = Pattern(writes.Sum());
+        for (int pass = 0; pass < 2; pass++)
+        {
+            using var response = await client.PostAsync($"http://127.0.0.1:{upstream.Port}/sink",
+                new ReusingContent(body, writes, declared), TestContext.Current.CancellationToken);
+            string framing = declared ? $"{body.Length}|" : "|chunked";
+            Assert.Equal($"{framing}|{Digest(body)}", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        }
+    }
+
+    /// <summary>
+    /// (C2, large writes lent as they are) A request canceled while its content's one 32 MiB write is lent - the
+    /// upstream reads its head and none of its body until the cancel was seen, so the socket's buffers fill and the
+    /// worker holds the write's memory - ends with a cancellation, and the write itself then ends refused (an
+    /// IOException), not sent: the worker gave the memory back with the upload's end. The connection is closed.
+    /// </summary>
+    [Fact]
+    public async Task CancelsAnUploadWhileItsWriteIsLent()
+    {
+        Platform.RequireLinuxX64();
+        var canceled = new ManualResetEventSlim();
+        var closed = new ManualResetEventSlim();
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            RawUpstream.ReadHead(socket);
+            canceled.Wait(30_000);                                          // (no body read until the cancel was seen)
+            RawUpstream.WaitForClose(socket);
+            closed.Set();
+        });
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }));
+        var content = new OneWriteContent(Pattern(32 << 20));
+        using var cancel = new CancellationTokenSource(300);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            client.PostAsync($"http://127.0.0.1:{upstream.Port}/up", content, cancel.Token));
+        Exception? outcome = await content.Outcome.WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken);
+        canceled.Set();
+        Assert.IsAssignableFrom<IOException>(outcome);
+        Assert.True(closed.Wait(20_000, TestContext.Current.CancellationToken), "the upload's connection stayed open");
+    }
+
     /// <summary>A ByteArrayContent subclass: not one of the four exact types, so its body is copied.</summary>
     /// <param name="data">Its octets.</param>
     private sealed class DerivedContent(byte[] data) : ByteArrayContent(data);
@@ -401,6 +459,80 @@ public sealed class HttpClientUploadTests
         {
             await stream.WriteAsync(body);
             throw new InvalidDataException("the content failed halfway");
+        }
+
+        /// <summary>The length is not known.</summary>
+        /// <param name="length">0.</param>
+        /// <returns>False.</returns>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    /// <summary>(C2) A content that writes its body in writes of the given sizes from ONE buffer, refilled before each
+    /// write and scribbled over (0xEE) the moment each write returns: the body arrives whole only if no write returned
+    /// while the handler still read its memory.</summary>
+    /// <param name="body">The body.</param>
+    /// <param name="writes">Each write's octets, in order (their sum is the body's length).</param>
+    /// <param name="declared">Whether its length is declared (Content-Length) or unknown (chunked).</param>
+    private sealed class ReusingContent(byte[] body, int[] writes, bool declared) : HttpContent
+    {
+        /// <summary>Writes each part from the one buffer, scribbling over it after each.</summary>
+        /// <param name="stream">The handler's stream.</param>
+        /// <param name="context">Unused.</param>
+        /// <returns>A task that completes once every part is written.</returns>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            byte[] buffer = new byte[writes.Max()];
+            int at = 0;
+            foreach (int n in writes)
+            {
+                body.AsSpan(at, n).CopyTo(buffer);
+                await stream.WriteAsync(buffer.AsMemory(0, n));
+                buffer.AsSpan().Fill(0xEE);                                 // the write returned: its memory is ours again
+                at += n;
+            }
+        }
+
+        /// <summary>The body's length, when declared.</summary>
+        /// <param name="length">The length, or 0.</param>
+        /// <returns>Whether it is declared.</returns>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = declared ? body.Length : 0;
+            return declared;
+        }
+    }
+
+    /// <summary>(C2) A content of unknown length that writes its body in one write and keeps that write's outcome - null
+    /// when it returned, else what it threw.</summary>
+    /// <param name="body">The body.</param>
+    private sealed class OneWriteContent(byte[] body) : HttpContent
+    {
+        /// <summary>The write's outcome.</summary>
+        private readonly TaskCompletionSource<Exception?> outcome = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>The write's outcome: null, or its exception.</summary>
+        public Task<Exception?> Outcome => outcome.Task;
+
+        /// <summary>Writes the body in one write, keeping its outcome.</summary>
+        /// <param name="stream">The handler's stream.</param>
+        /// <param name="context">Unused.</param>
+        /// <returns>A task that completes once written, or faults with the write's exception.</returns>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            try
+            {
+                await stream.WriteAsync(body);
+                outcome.TrySetResult(null);
+            }
+            catch (Exception e)
+            {
+                outcome.TrySetResult(e);
+                throw;
+            }
         }
 
         /// <summary>The length is not known.</summary>

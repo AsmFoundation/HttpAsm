@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net.Http;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -16,6 +17,13 @@ namespace HttpAsm.Net.Http.Internal;
 /// </summary>
 /// <remarks>
 /// <para>
+/// A large write - <see cref="DirectSize"/> or more, nothing partial ahead of it - is not copied: its own memory is lent
+/// as one piece, pinned, and the write completes only when that piece came back, as a socket's write completes once the
+/// kernel took its octets (worker1, 2026-12-18: a 1 MiB StreamContent over a MemoryStream, written in one write, cost
+/// 0.68-0.79 of SocketsHttpHandler's CPU while copied; the copy and its hand-offs were the gap). A write that completes
+/// the declared length goes as the last piece itself.
+/// </para>
+/// <para>
 /// The post is lazy (worker1, 2026-12-18: a 1 KiB body streamed cost about a quarter more than the same body lent
 /// whole - the post and the piece two hand-offs to the worker, where the whole body's is one): the request is posted
 /// as an upload (httpasm_upstream_post_upload) only when the body must stream - its first piece full, or a flush
@@ -23,8 +31,6 @@ namespace HttpAsm.Net.Http.Internal;
 /// (httpasm_upstream_post_streamed, LENT: framed by the length written, held until head()), C1's path for small
 /// bodies. Until the post there is no request in a worker: a cancel or a failure then ends the request here.
 /// </para>
-/// </remarks>
-/// <remarks>
 /// <para>
 /// Threads: the content writes from its own (one writer at a time, as for any stream); the worker gives pieces back on
 /// its thread (<see cref="Returned"/>) and ends the upload with the request's head() (<see cref="End"/>). The gate
@@ -45,6 +51,11 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
 {
     /// <summary>A piece's size: the octets one hand-off to the worker carries.</summary>
     internal const int PieceSize = 64 * 1024;
+
+    /// <summary>The smallest write lent as it is, from the writer's own memory (<see cref="LendDirectAsync"/>), rather
+    /// than copied into pieces: a write this large gains nothing from being gathered, and its copy is what it costs
+    /// most. Smaller writes are gathered into pieces, whose hand-offs they share.</summary>
+    internal const int DirectSize = PieceSize;
 
     /// <summary>The most pieces an upload has out at once, the one being filled among them: 256 KiB.</summary>
     internal const int Window = 4;
@@ -93,6 +104,10 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <summary>The piece a body posted whole is lent in, until head() (<see cref="End"/>); null otherwise.</summary>
     private UploadPiece? _whole;
 
+    /// <summary>The body's last piece went with the content's last write - a direct one that completed the declared
+    /// length (<see cref="LendDirectAsync"/>) - so the content's end lends none (the writer's alone).</summary>
+    private bool _lastLent;
+
     /// <summary>What the content did wrong, if it failed - its own exception, or its declared length broken: the
     /// request's failure (<see cref="WorkersEngine"/>'s SendUploadAsync reports it).</summary>
     internal Exception? ContentFailure { get; private set; }
@@ -115,6 +130,9 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
             await content.CopyToAsync(this, token).ConfigureAwait(false);
             if (declared is { } length && length != _written)
                 throw new HttpRequestException($"The request's content wrote {_written} octets, but its Content-Length declared {length}.");
+            // The last write completed the declared length and went as the last piece itself: the body is whole.
+            if (_lastLent)
+                return;
             if (!PostWhole())
             {
                 // It streams: the last piece, with what is left (or none).
@@ -163,10 +181,12 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
         WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
-    /// <summary>The asynchronous write: a piece taken when none is being filled, then as much copied as fits.</summary>
+    /// <summary>The asynchronous write: a piece taken when none is being filled, then as much copied as fits - or, for a
+    /// write of <see cref="DirectSize"/> or more with nothing partial ahead of it, the write's own memory lent
+    /// (<see cref="LendDirectAsync"/>).</summary>
     /// <param name="buffer">The octets (not empty).</param>
     /// <param name="token">Cancels a wait for room.</param>
-    /// <returns>When every octet is in a piece.</returns>
+    /// <returns>When every octet is in a piece, or left from the write's own memory.</returns>
     /// <exception cref="HttpRequestException">The content wrote past its declared length.</exception>
     /// <exception cref="UploadEndedException">The request ended.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled.</exception>
@@ -175,8 +195,95 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     {
         while (!buffer.IsEmpty)
         {
+            // A large write goes as it is: the copy into pieces is what such a write costs most (a MemoryStream's
+            // CopyToAsync writes its whole buffer at once). A partial piece ahead of it is topped up first (Copy).
+            if (buffer.Length >= DirectSize && _current is not { Filled: > 0 })
+            {
+                await LendDirectAsync(buffer, token).ConfigureAwait(false);
+                return;
+            }
             _current ??= await TakeAsync(token).ConfigureAwait(false);
             buffer = buffer[Copy(buffer.Span)..];
+        }
+    }
+
+    /// <summary>
+    /// Lends a large write's own memory to the worker - pinned, one piece (a pooled piece's slot and native struct, its
+    /// buffer unused) - and completes only once that piece came back: the worker reads the caller's memory until then,
+    /// which a stream's write may not outlive. A write that completes the declared length goes as the body's last
+    /// piece (HTTPASM_UPSTREAM_PIECE_LAST: no empty last piece after it, one hand-off less). The token cancels the
+    /// wait for room only: once lent, the piece's return is awaited even when the request is canceled (the cancel ends
+    /// the upload in its worker, which gives it back; so does the engine's stop).
+    /// </summary>
+    /// <param name="buffer">The write's octets (a piece or more).</param>
+    /// <param name="token">Cancels the wait for room.</param>
+    /// <returns>When the worker gave the piece back.</returns>
+    /// <exception cref="HttpRequestException">The write passes the declared length.</exception>
+    /// <exception cref="UploadEndedException">The request ended (before the lend, or with the piece's return).</exception>
+    /// <exception cref="OperationCanceledException">The token was canceled while waiting for room.</exception>
+    private async ValueTask LendDirectAsync(ReadOnlyMemory<byte> buffer, CancellationToken token)
+    {
+        if (declared is { } length && _written + buffer.Length > length)
+            throw new HttpRequestException($"The request's content wrote more octets than its Content-Length declared ({length}).");
+        var last = declared is { } whole && _written + buffer.Length == whole;
+        var piece = _current ?? await TakeAsync(token).ConfigureAwait(false);
+        _current = null;
+        var back = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        piece.Direct = back;
+        // Pinned until the piece came back (the using's end is after the await): the worker reads this memory until then.
+        using var pin = buffer.Pin();
+        LendFrom(piece, pin, buffer.Length, last);
+        _written += buffer.Length;
+        _lastLent = last;
+        var status = await back.Task.ConfigureAwait(false);
+        if (status < 0)
+            throw new UploadEndedException(status);
+    }
+
+    /// <summary>Lends a piece naming the caller's pinned memory (<see cref="LendDirectAsync"/>), under the gate as
+    /// <see cref="Lend"/> lends its own - the upload posted first when it was not; a refusal gives the piece back.</summary>
+    /// <param name="piece">The piece: its slot and native struct.</param>
+    /// <param name="pin">The caller's memory, pinned until the piece's return.</param>
+    /// <param name="length">Its octets.</param>
+    /// <param name="last">The body's last piece: the write completed the declared length.</param>
+    /// <exception cref="UploadEndedException">The upload ended, or the send was refused.</exception>
+    private unsafe void LendFrom(UploadPiece piece, MemoryHandle pin, int length, bool last)
+    {
+        int refused;
+        lock (_gate)
+        {
+            if (_ended || _status < 0)
+            {
+                refused = _status < 0 ? _status : Ecanceled;
+            }
+            else if (!_posted && (refused = PostUploadLocked()) != 0)
+            {
+                // The post itself was refused: the request already failed with it (PostUploadLocked).
+            }
+            else
+            {
+                var native = piece.Native;
+                native->Octets = (byte*)pin.Pointer;
+                native->Length = (nuint)length;
+                native->Flags = last ? Native.PieceLast : 0;
+                native->Reserved = 0;
+                var slot = Array.IndexOf(_lent, null);
+                _lent[slot] = piece;
+                _out++;
+                refused = engine.SendPiece(_stream, native);
+                if (refused != 0)
+                {
+                    _lent[slot] = null;
+                    _out--;
+                }
+            }
+        }
+        if (refused != 0)
+        {
+            piece.Direct = null;
+            engine.ReturnPiece(piece);
+            _room.Release();
+            throw new UploadEndedException(refused);
         }
     }
 
@@ -350,6 +457,12 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
         }
         if (piece is not null)
         {
+            // A direct piece's writer waits for exactly this: the worker no longer reads its memory.
+            if (piece.Direct is { } back)
+            {
+                piece.Direct = null;
+                back.TrySetResult(status);
+            }
             engine.ReturnPiece(piece);
             _room.Release();
         }
@@ -581,6 +694,10 @@ internal sealed unsafe class UploadPiece : IDisposable
 
     /// <summary>Octets written into <see cref="Buffer"/> so far.</summary>
     internal int Filled { get; set; }
+
+    /// <summary>A direct lend's waiter (<see cref="UploadBody"/>'s LendDirectAsync): completed with the piece's status
+    /// when it comes back, the writer's memory no longer read; null for a piece lent with its own buffer.</summary>
+    internal TaskCompletionSource<int>? Direct { get; set; }
 
     /// <summary>The native piece (null once freed).</summary>
     internal HttpAsmUploadPiece* Native => _native;
