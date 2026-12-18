@@ -185,11 +185,27 @@ internal abstract class StreamedBody : IValueTaskSource<int>
 /// (C2) A pulled body (HTTPASM_UPSTREAM_STREAM_PULL): each read lends its own buffer to the worker
 /// (httpasm_upstream_read), which fills it - a cleartext body of known length straight from the socket, the kernel's
 /// copy the only one - and answers in on_body; nothing is read between reads, so a reader that waits leaves the
-/// server's sending waiting in TCP and holds no queue.
+/// server's sending waiting in TCP and holds no queue. With a read-ahead size (HttpAsmBodyStreaming.PullAhead), a
+/// read smaller than it lends the engine's pinned buffer of that size instead and is answered from it, as are the
+/// reads after it until it is drained: one round trip through the worker for the size, not for every read.
 /// </summary>
-internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.Pending owner)
+/// <param name="engine">The engine that posted the request.</param>
+/// <param name="stream">The native stream.</param>
+/// <param name="owner">The request.</param>
+/// <param name="readAhead">The read-ahead buffer's size (<see cref="WorkersEngine.AheadSize"/>), or 0 for none.</param>
+internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.Pending owner, int readAhead = 0)
     : StreamedBody(engine, stream, owner)
 {
+    /// <summary>The read-ahead buffer's size, or 0: every read lends its own buffer.</summary>
+    private readonly int _readAhead = readAhead;
+
+    /// <summary>The read-ahead buffer (the engine's, pinned), taken at the first read that lends it; null before.
+    /// Only the reader touches it, and the worker only while it is lent.</summary>
+    private byte[]? _ahead;
+
+    /// <summary>The read-ahead buffer's octets not read yet: [<see cref="_aheadStart"/>, <see cref="_aheadEnd"/>).</summary>
+    private int _aheadStart, _aheadEnd;
+
     /// <summary>The largest piece <see cref="CopyToAsync"/> reads at once when the caller names none.</summary>
     private const int CopyPiece = 65536;
 
@@ -226,12 +242,65 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
     }
 
     /// <inheritdoc/>
-    internal override unsafe ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token)
+    internal override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token)
     {
         if (buffer.IsEmpty)
             return new(0);
         if (token.IsCancellationRequested)
             return ValueTask.FromCanceled<int>(token);
+        // Octets read ahead answer first, with no call at all.
+        if (_aheadEnd > _aheadStart)
+            return new(TakeAhead(buffer.Span));
+        if (_readAhead > 0 && buffer.Length < _readAhead)
+            return ReadAhead(buffer, token);
+        return Lend(buffer, token);
+    }
+
+    /// <summary>A small read with read-ahead: the read-ahead buffer is lent whole, then the read is answered from it.</summary>
+    /// <param name="buffer">The reader's buffer.</param>
+    /// <param name="token">The read's token.</param>
+    /// <returns>The octets copied into the reader's buffer; 0 at the end.</returns>
+    /// <exception cref="HttpIOException">The body failed.</exception>
+    /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
+    /// <exception cref="ObjectDisposedException">The body was disposed meanwhile.</exception>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<int> ReadAhead(Memory<byte> buffer, CancellationToken token)
+    {
+        _ahead ??= Engine.RentAhead();
+        // Emptied before the refill: a refill that throws (a failure, a cancellation) must leave nothing to read
+        // again - its old bounds would re-serve the previous fill's octets.
+        _aheadStart = _aheadEnd = 0;
+        _aheadEnd = await Lend(_ahead, token).ConfigureAwait(false);
+        return TakeAhead(buffer.Span);
+    }
+
+    /// <summary>Copies read-ahead octets into a read's buffer; the buffer goes back to the engine once the body ended
+    /// and nothing is left in it.</summary>
+    /// <param name="destination">The read's buffer.</param>
+    /// <returns>The octets copied (0 only at the end).</returns>
+    private int TakeAhead(Span<byte> destination)
+    {
+        var n = Math.Min(destination.Length, _aheadEnd - _aheadStart);
+        _ahead.AsSpan(_aheadStart, n).CopyTo(destination);
+        _aheadStart += n;
+        if (_ended && _aheadStart == _aheadEnd && _ahead is { } done)
+        {
+            _ahead = null;
+            Engine.ReturnAhead(done);
+        }
+        return n;
+    }
+
+    /// <summary>Lends a buffer to the worker (httpasm_upstream_read) and waits for its answer: the pulled read itself.</summary>
+    /// <param name="buffer">The buffer: the reader's, or the read-ahead one.</param>
+    /// <param name="token">The read's token.</param>
+    /// <returns>The octets the worker put in it; 0 at the end.</returns>
+    /// <exception cref="HttpIOException">The body failed.</exception>
+    /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
+    /// <exception cref="ObjectDisposedException">The body was disposed meanwhile.</exception>
+    /// <exception cref="InvalidOperationException">Another read is on its way.</exception>
+    private unsafe ValueTask<int> Lend(Memory<byte> buffer, CancellationToken token)
+    {
         var pin = buffer.Pin();
         short version;
         int refused;
@@ -282,10 +351,30 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
     }
 
     /// <inheritdoc/>
-    internal override unsafe int Read(Span<byte> buffer)
+    internal override int Read(Span<byte> buffer)
     {
         if (buffer.IsEmpty)
             return 0;
+        if (_aheadEnd > _aheadStart)
+            return TakeAhead(buffer);
+        if (_readAhead > 0 && buffer.Length < _readAhead)
+        {
+            _ahead ??= Engine.RentAhead();
+            _aheadStart = _aheadEnd = 0;                                     // emptied first, as ReadAhead's refill
+            _aheadEnd = LendBlocking(_ahead);
+            return TakeAhead(buffer);
+        }
+        return LendBlocking(buffer);
+    }
+
+    /// <summary>Lends a buffer to the worker and blocks the calling thread until its answer.</summary>
+    /// <param name="buffer">The buffer: the reader's, or the read-ahead one.</param>
+    /// <returns>The octets the worker put in it; 0 at the end.</returns>
+    /// <exception cref="HttpIOException">The body failed.</exception>
+    /// <exception cref="ObjectDisposedException">The body was disposed.</exception>
+    /// <exception cref="InvalidOperationException">Another read is on its way.</exception>
+    private unsafe int LendBlocking(Span<byte> buffer)
+    {
         fixed (byte* p = buffer)
         {
             short version;
@@ -312,6 +401,25 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
     /// <inheritdoc/>
     internal override async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken token)
     {
+        if (_readAhead > 0)
+        {
+            // What is ahead goes first; then the read-ahead buffer is lent whole, each answer written as it came.
+            if (_aheadEnd > _aheadStart)
+            {
+                await destination.WriteAsync(_ahead.AsMemory(_aheadStart, _aheadEnd - _aheadStart), token).ConfigureAwait(false);
+                _aheadStart = _aheadEnd;
+            }
+            _ahead ??= Engine.RentAhead();
+            int got;
+            while ((got = await Lend(_ahead, token).ConfigureAwait(false)) > 0)
+                await destination.WriteAsync(_ahead.AsMemory(0, got), token).ConfigureAwait(false);
+            if (_ahead is { } done)
+            {
+                _ahead = null;
+                Engine.ReturnAhead(done);
+            }
+            return;
+        }
         var buffer = ArrayPool<byte>.Shared.Rent(bufferSize > 0 ? bufferSize : CopyPiece);
         try
         {

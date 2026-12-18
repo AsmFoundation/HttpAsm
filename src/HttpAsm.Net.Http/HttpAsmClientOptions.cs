@@ -218,6 +218,11 @@ internal enum HttpAsmBodyStreaming
     /// which fills it - straight from the socket for a cleartext body of known length - and nothing is read between
     /// reads (HTTPASM_UPSTREAM_STREAM_PULL).</summary>
     Pull,
+
+    /// <summary><see cref="Pull"/> with a read-ahead buffer: a read smaller than 256 KiB lends the engine's 256 KiB
+    /// pinned buffer instead, and it and the reads after it are answered from that buffer until it is drained - one
+    /// round trip through the worker per 256 KiB.</summary>
+    PullAhead,
 }
 
 /// <summary>

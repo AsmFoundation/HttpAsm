@@ -94,6 +94,43 @@ internal sealed class WorkersEngine : IClientEngine
     /// from the head on - pushed or pulled (<see cref="HttpAsmClientOptions.Streaming"/>).</summary>
     private readonly HttpAsmBodyStreaming _streaming;
 
+    /// <summary>(C2, PullAhead) A pulled body's read-ahead buffer: what one round trip through the worker brings for
+    /// the reads smaller than it.</summary>
+    internal const int AheadSize = 256 * 1024;
+
+    /// <summary>(C2, PullAhead) Read-ahead buffers given back by bodies that ended, pinned (the POH), at most
+    /// <see cref="AheadKept"/> kept.</summary>
+    private readonly ConcurrentQueue<byte[]> _ahead = new();
+
+    /// <summary>(C2, PullAhead) How many read-ahead buffers the engine keeps for the next bodies.</summary>
+    private const int AheadKept = 64;
+
+    /// <summary>(C2, PullAhead) Buffers in <see cref="_ahead"/>, counted beside the queue.</summary>
+    private int _aheadCount;
+
+    /// <summary>(C2, PullAhead) A read-ahead buffer: a kept one, or a new pinned one (no GCHandle per read).</summary>
+    /// <returns>A buffer of <see cref="AheadSize"/> octets.</returns>
+    internal byte[] RentAhead()
+    {
+        if (_ahead.TryDequeue(out var kept))
+        {
+            Interlocked.Decrement(ref _aheadCount);
+            return kept;
+        }
+        return GC.AllocateUninitializedArray<byte>(AheadSize, pinned: true);
+    }
+
+    /// <summary>(C2, PullAhead) A body that ended gives its read-ahead buffer back (kept up to <see cref="AheadKept"/>;
+    /// past that the collector takes it).</summary>
+    /// <param name="buffer">The buffer, no longer lent.</param>
+    internal void ReturnAhead(byte[] buffer)
+    {
+        if (Interlocked.Increment(ref _aheadCount) <= AheadKept)
+            _ahead.Enqueue(buffer);
+        else
+            Interlocked.Decrement(ref _aheadCount);
+    }
+
     /// <summary>The engine: its server created and started.</summary>
     /// <param name="options">The handler's copy of the options.</param>
     /// <exception cref="HttpRequestException">The server could not be created or started (its -errno named).</exception>
@@ -338,7 +375,7 @@ internal sealed class WorkersEngine : IClientEngine
                 // until the head (PostAsync keeps it pinned until its task completes, which OnHead does).
                 var head = (nint)(delegate* unmanaged[Cdecl]<nint, nint, HttpAsmClientResponse*, int, void>)&OnHead;
                 var onBody = (nint)(delegate* unmanaged[Cdecl]<nint, byte*, nuint, int, int>)&OnBody;
-                var flags = (_streaming == HttpAsmBodyStreaming.Pull ? Native.StreamPull : 0u)
+                var flags = (_streaming is HttpAsmBodyStreaming.Pull or HttpAsmBodyStreaming.PullAhead ? Native.StreamPull : 0u)
                             | (body is not null ? Native.StreamLent : 0u);
                 return Native.UpstreamPostStreamed(_server, upstream, &native, body is not null ? (byte*)pin.Pointer : null,
                     (nuint)(body?.Length ?? 0), flags, head, onBody, context);
@@ -479,9 +516,12 @@ internal sealed class WorkersEngine : IClientEngine
                 Answer(pending, response, error);
                 return;
             }
-            StreamedBody body = pending.Engine._streaming == HttpAsmBodyStreaming.Pull
-                ? new PullBody(pending.Engine, stream, pending)
-                : new PushBody(pending.Engine, stream, pending);
+            StreamedBody body = pending.Engine._streaming switch
+            {
+                HttpAsmBodyStreaming.Pull => new PullBody(pending.Engine, stream, pending),
+                HttpAsmBodyStreaming.PullAhead => new PullBody(pending.Engine, stream, pending, AheadSize),
+                _ => new PushBody(pending.Engine, stream, pending),
+            };
             pending.AddHandleReference();
             pending.Body = body;
             pending.Completion.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, new StreamedContent(body)));

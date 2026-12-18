@@ -24,11 +24,12 @@
 //   workers     HttpClient over HttpAsmHandler, HttpAsm's own worker (one, on the process's one CPU) carrying each
 //               request posted to it over its pooled connections, answered on the worker (HttpAsmClientEngine.Workers,
 //               the default).
-//   workers-push, workers-pull
+//   workers-push, workers-pull, workers-pullahead
 //               (M5's client, C2, under measurement: the owner's pick of 2026-12-17, "measure both") workers with the
 //               answer handed over at its head and its body streamed - pushed into a bounded queue, or pulled with each
 //               read's buffer lent to the worker - through the internal HttpAsmClientOptions.Streaming (the handler's
-//               InternalsVisibleTo names this bench while C2 is measured); workers alone reads every body whole (C1).
+//               InternalsVisibleTo names this bench while C2 is measured); workers alone reads every body whole (C1);
+//               pullahead pulls a read smaller than 256 KiB through a 256 KiB read-ahead buffer.
 // C0's third engine, netsockets (.NET's sockets with HttpAsm's HTTP/1.1 codec), was removed by the owner's pick after
 // C0 (2026-12-14): the reports before then have it.
 // HTTPCLIENT_BENCH_READ=N (C2, 2026-12-18): every request reads its body as a stream instead of whole - GetAsync with
@@ -117,13 +118,19 @@ switch (kind)
         break;
     case "workers-push":
     case "workers-pull":
+    case "workers-pullahead":
         // (C2) The same engine, the body streamed from the head on: the internal switch under measurement.
         client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions
         {
             Engine = HttpAsmClientEngine.Workers,
             Workers = 1,
             Tls = Trust(trustRoot),
-            Streaming = kind == "workers-pull" ? HttpAsmBodyStreaming.Pull : HttpAsmBodyStreaming.Push,
+            Streaming = kind switch
+            {
+                "workers-pull" => HttpAsmBodyStreaming.Pull,
+                "workers-pullahead" => HttpAsmBodyStreaming.PullAhead,
+                _ => HttpAsmBodyStreaming.Push,
+            },
         }));
         break;
     case "raw":
