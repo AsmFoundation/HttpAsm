@@ -19,8 +19,8 @@ namespace HttpAsm.Net.Http.Internal;
 /// <para>
 /// A large write - <see cref="DirectSize"/> or more, nothing partial ahead of it - is not copied: its own memory is lent
 /// as one piece, pinned, and the write completes only when that piece came back, as a socket's write completes once the
-/// kernel took its octets (worker1, 2026-12-18: a 1 MiB StreamContent over a MemoryStream, written in one write, cost
-/// 0.68-0.79 of SocketsHttpHandler's CPU while copied; the copy and its hand-offs were the gap). A write that completes
+/// kernel took its octets (worker1, 2026-12-18, runs c2e and c2f: for a 1 MiB StreamContent over a MemoryStream, written
+/// in one write, SocketsHttpHandler's CPU over ours was 0.68-0.79 while it was copied, 0.95 lent). A write that completes
 /// the declared length goes as the last piece itself.
 /// </para>
 /// <para>
@@ -47,17 +47,29 @@ namespace HttpAsm.Net.Http.Internal;
 /// <param name="owner">The request: its handle (the callbacks' context), its task, its cancel.</param>
 /// <param name="origin">Where the request goes.</param>
 /// <param name="declared">The content's declared length, or null (chunked, when it streams).</param>
-internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending owner, Origin origin, long? declared) : Stream
+/// <param name="expect">(C2: Expect: 100-continue) The request expects 100 (Continue): posted at once, its content
+/// serialized only after the library's word (<see cref="MayWriteAsync"/>).</param>
+internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending owner, Origin origin, long? declared, bool expect = false)
+    : Stream
 {
-    /// <summary>A piece's size: the octets one hand-off to the worker carries.</summary>
-    internal const int PieceSize = 64 * 1024;
+    /// <summary>
+    /// A piece's size: the most octets one hand-off to the worker carries - 1 MiB, measured (worker1, 2026-12-18;
+    /// SocketsHttpHandler's CPU over ours, above 1 ours the cheaper): a 1 MiB chunked body written in 80 KiB writes was
+    /// 1.03 in 256 KiB pieces and 1.20 in 1 MiB ones (run c2e: 4.5 and 1.2 thread switches a request), 0.62 in 64 KiB
+    /// ones (run c2d).
+    /// </summary>
+    internal const int PieceSize = 1024 * 1024;
 
-    /// <summary>The smallest write lent as it is, from the writer's own memory (<see cref="LendDirectAsync"/>), rather
-    /// than copied into pieces: a write this large gains nothing from being gathered, and its copy is what it costs
-    /// most. Smaller writes are gathered into pieces, whose hand-offs they share.</summary>
+    /// <summary>
+    /// The smallest write lent as it is, from the writer's own memory (<see cref="LendDirectAsync"/>), rather than
+    /// copied into pieces: a write this large gains nothing from being gathered, and its copy is what it costs most.
+    /// Smaller writes are gathered into pieces, whose hand-offs they share - measured (run c2f, the same ratio): lent from
+    /// 1 MiB, a 1 MiB StreamContent over a MemoryStream was 0.95 where its copy was 0.79; lent from 64 KiB, the 80 KiB
+    /// writes of a stream's copy loop were 0.77 - nineteen thread switches a request - where gathered they were 1.20.
+    /// </summary>
     internal const int DirectSize = PieceSize;
 
-    /// <summary>The most pieces an upload has out at once, the one being filled among them: 256 KiB.</summary>
+    /// <summary>The most pieces an upload has out at once, the one being filled among them: 4 MiB.</summary>
     internal const int Window = 4;
 
     /// <summary>-ECANCELED: a send refused because the upload ended.</summary>
@@ -104,9 +116,19 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <summary>The piece a body posted whole is lent in, until head() (<see cref="End"/>); null otherwise.</summary>
     private UploadPiece? _whole;
 
+    /// <summary>(C2: Expect: 100-continue) Whether an expecting upload's content may be serialized: true once the
+    /// library says the body may come (on_sent with no piece: the server's 100, or the window's end), false once head()
+    /// came first (the answer, or a failure) - then the content is never serialized, as .NET's handler never serializes
+    /// a content the server refused. Its continuations run on .NET's pool, never on the worker.</summary>
+    private readonly TaskCompletionSource<bool> _mayWrite = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
     /// <summary>The body's last piece went with the content's last write - a direct one that completed the declared
     /// length (<see cref="LendDirectAsync"/>) - so the content's end lends none (the writer's alone).</summary>
     private bool _lastLent;
+
+    /// <summary>A first write posted as the whole body (<see cref="LendWholeAsync"/>): completed with head()'s status
+    /// at <see cref="End"/>, when the library no longer reads its memory; null otherwise (under the gate).</summary>
+    private TaskCompletionSource<int>? _wholeWrite;
 
     /// <summary>What the content did wrong, if it failed - its own exception, or its declared length broken: the
     /// request's failure (<see cref="WorkersEngine"/>'s SendUploadAsync reports it).</summary>
@@ -127,6 +149,10 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     {
         try
         {
+            // (C2: Expect: 100-continue) The head goes first - posted now - and the content is serialized only once
+            // the server's 100 came or the window passed; an answer that came first leaves it unserialized.
+            if (expect && !await MayWriteAsync(token).ConfigureAwait(false))
+                return;
             await content.CopyToAsync(this, token).ConfigureAwait(false);
             if (declared is { } length && length != _written)
                 throw new HttpRequestException($"The request's content wrote {_written} octets, but its Content-Length declared {length}.");
@@ -226,6 +252,13 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
         if (declared is { } length && _written + buffer.Length > length)
             throw new HttpRequestException($"The request's content wrote more octets than its Content-Length declared ({length}).");
         var last = declared is { } whole && _written + buffer.Length == whole;
+        // The whole declared body in one first write, nothing posted (an expecting upload is posted at once): one post with
+        // the write's memory lent until head(), a kept content's single hand-off, rather than a post and a piece.
+        if (last && _written == 0 && !_posted)
+        {
+            await LendWholeAsync(buffer).ConfigureAwait(false);
+            return;
+        }
         var piece = _current ?? await TakeAsync(token).ConfigureAwait(false);
         _current = null;
         var back = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -238,6 +271,70 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
         var status = await back.Task.ConfigureAwait(false);
         if (status < 0)
             throw new UploadEndedException(status);
+    }
+
+    /// <summary>
+    /// Posts the request whole with a first write that is its entire declared body: the write's own memory, pinned, lent
+    /// until head() (httpasm_upstream_post_streamed with HTTPASM_UPSTREAM_STREAM_LENT, as <see cref="PostWhole"/> lends a
+    /// small body's piece) - one hand-off, and a body the library may send again on another connection - and completes
+    /// only at head(), after which the library no longer reads it (<see cref="End"/>). A refusal ends the request here.
+    /// </summary>
+    /// <param name="buffer">The write: the whole declared body.</param>
+    /// <returns>When head() came.</returns>
+    /// <exception cref="UploadEndedException">The request ended before the post, the post was refused, or head() came
+    /// with a failure.</exception>
+    private async ValueTask LendWholeAsync(ReadOnlyMemory<byte> buffer)
+    {
+        var back = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Pinned until head() (the using's end is after the await): the library reads this memory until then.
+        using var pin = buffer.Pin();
+        var refused = PostWholeFrom(back, pin, buffer.Length);
+        if (refused != 0)
+            throw new UploadEndedException(refused);
+        _written += buffer.Length;
+        _lastLent = true;
+        var status = await back.Task.ConfigureAwait(false);
+        if (status < 0)
+            throw new UploadEndedException(status);
+    }
+
+    /// <summary>The post of <see cref="LendWholeAsync"/>, under the gate: refused once the upload ended; a refusal, or a
+    /// failure to post at all, ends the request here as <see cref="PostWhole"/>'s does.</summary>
+    /// <param name="back">Completed with head()'s status (<see cref="End"/>).</param>
+    /// <param name="pin">The write's memory, pinned until head().</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>0 posted, else the refusal (the request failed with it, or had ended).</returns>
+    private unsafe int PostWholeFrom(TaskCompletionSource<int> back, MemoryHandle pin, int length)
+    {
+        lock (_gate)
+        {
+            if (_ended || _status < 0)
+                return _status < 0 ? _status : Ecanceled;
+            _posted = true;
+            _wholeWrite = back;
+            int result;
+            try
+            {
+                result = engine.PostWholeNow(owner, origin, (byte*)pin.Pointer, length);
+            }
+            catch (Exception e)
+            {
+                // The engine disposed, or no upstream for the origin: the request's failure, as the post would have been.
+                _ended = true;
+                _status = Ecanceled;
+                _wholeWrite = null;
+                owner.Completion.TrySetException(e);
+                return Ecanceled;
+            }
+            if (result != 0)
+            {
+                _ended = true;
+                _status = result;
+                _wholeWrite = null;
+                owner.Completion.TrySetException(new HttpRequestException($"HttpAsm's client engine refused the request: {Errors.Describe(result)}."));
+            }
+            return result;
+        }
     }
 
     /// <summary>Lends a piece naming the caller's pinned memory (<see cref="LendDirectAsync"/>), under the gate as
@@ -471,11 +568,14 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     }
 
     /// <summary>The request's head() came (OnHead): its answer - the last piece left - or its failure. Nothing is sent
-    /// after it; a writer still writing (a failure) is refused at its next piece.</summary>
+    /// after it; a writer still writing (a failure) is refused at its next piece. A body posted whole is the caller's
+    /// again: a small one's piece goes back to the pool, a first write posted whole (<see cref="LendWholeAsync"/>)
+    /// returns; (Expect) a content not serialized yet never will be.</summary>
     /// <param name="status">0 for an answer, else head()'s error.</param>
     internal void End(int status)
     {
         UploadPiece? whole;
+        TaskCompletionSource<int>? wholeWrite;
         lock (_gate)
         {
             _ended = true;
@@ -483,6 +583,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
                 _status = status;
             whole = _whole;
             _whole = null;
+            wholeWrite = _wholeWrite;
+            _wholeWrite = null;
         }
         if (whole is not null)
         {
@@ -490,7 +592,39 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
             engine.ReturnPiece(whole);
             _room.Release();
         }
+        // A first write posted whole (LendWholeAsync) waits for exactly this: the library no longer reads its memory.
+        wholeWrite?.TrySetResult(status);
+        // (C2: Expect: 100-continue) An answer, or a failure, before the word: the content is never serialized.
+        _mayWrite.TrySetResult(false);
     }
+
+    /// <summary>
+    /// (C2: Expect: 100-continue) Posts the upload at once - its head goes alone, the library holding the body for the
+    /// server's word (HTTPASM_REQUEST_EXPECT_CONTINUE) - and waits for that word: on_sent with no piece
+    /// (<see cref="Continue"/>), or head() first (<see cref="End"/>). No lazy post here: the head must leave before
+    /// the content is serialized, so even a small body streams.
+    /// </summary>
+    /// <param name="token">Cancels the wait (the request's token: its registration also ends the request in the
+    /// worker).</param>
+    /// <returns>True when the body may come; false when the request was answered or failed first, or ended before
+    /// the post (a cancel), or the post was refused (the request failed with it).</returns>
+    /// <exception cref="OperationCanceledException">The token was canceled while waiting.</exception>
+    private async ValueTask<bool> MayWriteAsync(CancellationToken token)
+    {
+        lock (_gate)
+        {
+            if (_ended || _status < 0)
+                return false;
+            if (!_posted && PostUploadLocked() != 0)
+                return false;
+        }
+        return await _mayWrite.Task.WaitAsync(token).ConfigureAwait(false);
+    }
+
+    /// <summary>(C2: Expect: 100-continue) on_sent with no piece, on the worker: the body may come now - the server's
+    /// 100, or the window's end - and the writer serializes the content. Never throws.</summary>
+    /// <param name="status">0, the library's only status for it (anything else keeps the content unserialized).</param>
+    internal void Continue(int status) => _mayWrite.TrySetResult(status == 0);
 
     /// <summary>(The lazy post) Posts the request as an upload - it must stream (its first piece full, or a flush) -
     /// under the gate; a refusal, or a failure to post at all, ends the request here.</summary>

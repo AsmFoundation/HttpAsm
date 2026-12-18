@@ -14,6 +14,29 @@ ratios, `SocketsHttpHandler`'s CPU over the engine's. Above 1, HttpAsm's handler
 | slow | 256 requests in flight, each answered 50 ms after it came: the server allows 5,120 a second |
 | connect | 128-octet answers, 8 in flight, each request on a connection of its own (`Connection: close`) |
 
+## Request bodies
+
+**2026-12-18.** Since the client's phase C2, `Workers` sends a content that is not one of the four kept types as it
+writes itself: its writes gathered into 1 MiB pieces lent to the worker, a write of 1 MiB or more lent as it is, a
+body that never has to stream sent in one post. In the clear:
+
+| Scenario | The load | `Workers` |
+|---|---|---:|
+| StreamContent | 1 MiB over a MemoryStream, 4 in flight | **0.999** |
+| chunked | 1 MiB over a stream that hides its length (80 KiB writes), 4 in flight | **1.198** |
+| small StreamContent | 1 KiB, 32 in flight | **1.286** |
+| small chunked | 1 KiB of no declared length, 32 in flight | **1.338** |
+| Expect: 100-continue | 1 KiB `ByteArrayContent`, 32 in flight, each request expecting 100 | **1.603** |
+| Expect, StreamContent | 1 MiB over a MemoryStream, 4 in flight, each request expecting 100 | 0.960 |
+
+- **Each hand-off to the worker costs**: on a 1 MiB body, 64 KiB pieces made 21 thread switches a request and
+  measured 0.395; 1 MiB pieces make about one, as .NET's handler does.
+- **A write of 1 MiB or more is lent, not copied**: copied into pieces, the MemoryStream's single write measured
+  0.791; lent, 0.952; the whole body sent in one post, 0.999. Lending a stream's 80 KiB writes one by one instead
+  measured 0.769: gathered, they cost one hand-off a MiB.
+- **Expecting 100 costs a round trip** for every handler; .NET's arms a timer and an extra task for each request
+  besides.
+
 ## Streamed bodies
 
 **2026-12-18.** Since the client's phase C2, `Workers` hands a response over at its head and streams its body: the

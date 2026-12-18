@@ -118,6 +118,7 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-17 | **C2 streams a response body as measurement decides** (the owner's pick of three - measure both, pushed chunks, pulled reads): pushed chunks (the worker copies each into a pooled array the response's stream queues, a window per stream pausing the socket) and pulled reads (each `ReadAsync` lends the caller's buffer to the worker, which reads the socket straight into it) are built behind one `Stream` and measured on worker1 against `SocketsHttpHandler` - large reads, many streams at once, a slow reader - the faster the default, the other kept where it wins. |
 | 2026-12-18 | **The handler streams every body: a read-ahead for the caller's reads, fill reads for HttpClient's buffering; pushed chunks and the whole path leave it** (C2 measured on worker1, section 7, "C2 measured" and "C2's picks, built and measured"; the owner's pick of five shown as pages - read-ahead + filled read, read-ahead pull, pushed with a 256 KiB input, plain pull, whole bodies kept): `SendAsync` completes at the head; a read smaller than 256 KiB goes through a pinned 256 KiB read-ahead (1.22x less CPU than SocketsHttpHandler on one streamed answer), and HttpClient's own buffering takes the body in fill reads of its length, up to 1 MiB each, answered once full (`HTTPASM_UPSTREAM_READ_FILL`) - "measured against the whole path before it is kept": 1.13x cheaper than the whole path, paired, which then went too. The library keeps every shape. |
 | 2026-12-18 | **The rest of C2 next, then C3** (the owner's pick of two - the rest of C2, or reads on the caller's thread first): streamed uploads (a `StreamContent` sent as it is written, its octets in pooled buffers lent to the worker a few at a time, chunked when no length is known), `Expect: 100-continue` (the head first, the body after the server's 100 or a timeout, as .NET's handler) and an unread body, each measured against `SocketsHttpHandler` where it costs anything; the 32-streams case (0.63 of .NET's cost) is revisited after C2. |
+| 2026-12-18 | **A request's content streams as it writes itself, in 1 MiB pieces, its large writes lent as they are; Expect: 100-continue as .NET's handler sends it** (the owner's pick "The rest of C2", built and measured on worker1 - section 7, "C2's picks, built and measured"): every content but the four kept types writes into 1 MiB pooled pieces lent to the worker, four out at most; a write of 1 MiB or more is lent from the writer's own memory, completing once the worker is done with it; a body that never has to stream - it ends inside its first piece, or comes whole in one first write - goes as one post. SocketsHttpHandler's CPU over ours: 1 MiB StreamContent 0.999, chunked 1.198, 1 KiB 1.286. `Expect: 100-continue`: the head first, the body after the server's 100 or `Expect100ContinueTimeout` (1 s), a content serialized only then; a final answer first is the answer - its body never sent, the connection closed after it (.NET 11's handler sends a small body, or any after a success, to keep it) - and a 417 is returned, as .NET's handler returns it. With every request expecting 100: 1.603 (1 KiB), 0.960 (1 MiB StreamContent). |
 | 2026-12-18 | **A response disposed before its end is drained, then its connection reused** (the owner's pick of two - drain as .NET's handler does, or close): `httpasm_upstream_drain` reads the rest and drops it, then returns the connection to its pool; the handler drains within `MaxResponseDrainSize` (1 MiB) and `ResponseDrainTimeout` (2 s) - SocketsHttpHandler's defaults, as options of its own - and closes past either: at once for a Content-Length rest past the size, and for a body the close delimits. |
 | 2026-12-10 | **AF_XDP is built whole, opt-in, for zero-copy NICs only** (M4 step 11; the owner's pick of three shown as pages after the prototype's measure - measured and not built, receive only, all for zero-copy NICs): in VM 920 AF_XDP could run in copy mode only (veth and virtio-net refuse `XDP_ZEROCOPY`), where its sends cost 5.5x the kernel UDP's CPU an octet (GSO's trains lost) and its receives 10% less (step 11's record). So the datapath refuses a NIC without zero-copy (a test-only switch lets the tests run it in copy mode), and its speed stays unmeasured - nothing claimed - until a zero-copy NIC on a spare port exists. |
 | 2026-12-07 | **Teardown is tested under glibc's checked allocator** (M4 step 6b): `tests/run-linux.sh`'s `run_heap` runs the tests tagged `Heap=checked` - answers and zombie connections left to a stop, a restart or a destroy - again on both backends with `libc_malloc_debug.so` and `MALLOC_CHECK_=3`, where a double free aborts instead of corrupting the heap quietly. It was found by `drain_queues` freeing an HTTP/2 zombie at the first of its two queued answers, which the plain allocator let pass with the suite green. |
@@ -10734,3 +10735,81 @@ filled read", next "The rest of C2", an unread body "Drain, then reuse"):
   cancel), `HttpClientStreamingTests` (one connection for a body disposed near its end, in the clear and over TLS; a
   second for one past either option or with the drain off) and `HttpClientOptionsTests` (the defaults and the
   setters).
+- **Streamed uploads, the library** (556b9790). `httpasm_upstream_post_upload(server, upstream, request, length,
+  flags, head, on_body, on_sent, context, stream)` posts a request whose body follows it in pieces, framed by `length`
+  (Content-Length) or chunked for `HTTPASM_UPSTREAM_LENGTH_UNKNOWN`, and `httpasm_upstream_send(server, stream,
+  piece)` lends each `httpasm_upstream_piece` (48 octets, `httpasm_struct_size` 104: three words of the library's,
+  the octets, their length, `HTTPASM_UPSTREAM_PIECE_LAST`) from any thread with no allocation: the piece is its own
+  record on the worker's posts' stack - its first word the stack's link, a mark where a record keeps `done` - so the
+  upload's record, which may sit on a pool's waiting list, never enters the stack again. The worker writes the head
+  as soon as it has a connection, then each piece in the order sent - a chunk's size line, its octets and CRLF in one
+  `sendmsg` - and gives it back (`on_sent(context, piece, 0)`) once its octets left; out of pieces before the last,
+  the connection waits for nothing (`stream_pause`: no interest, no timer) until `piece_take` finds it starved. A
+  body of known length holds to it (`-EMSGSIZE` past it, or a last piece short of it); a failure gives every piece
+  back with head()'s error first; `usend.pieces_out` counts the pieces lent, and the record is freed only at 0.
+- **The handler's uploads** (12bd0d18, d9731cf1, 1214b6c3, and the commit of this record). Every content but the four
+  kept types writes into an `UploadBody`: pinned pieces from the engine's pool (64 kept), four out at most, a writer
+  past them waiting for one to come back. Three measured steps shaped it: the post is lazy - a content that ends
+  inside its first piece goes as one post with that piece lent whole, C1's single hand-off, and only a body that must
+  stream is posted as an upload; a write of `DirectSize` or more, with nothing partial ahead of it, is lent from the
+  writer's own memory, pinned, the write completing only when its piece came back (one that completes the declared
+  length carries `PIECE_LAST`); and the whole declared body written at once goes as one post, lent until head(). The
+  pieces are 1 MiB, and so is `DirectSize`. Tests: `UpstreamUploadTests` (the library's pieces, chunks, starving,
+  failures, cancels, the stop), `HttpClientUploadTests` (every content shape, both engines, a content that scribbles
+  over its one buffer the moment each write returns - a mutant whose lent write returns early fails it - cancels
+  before and after the post and while a write is lent, TLS, 32 MiB through the window).
+- **Measured** (worker1; four runs of five paired rounds, the other CPUs 0.14-0.16 busy - c2g's 0.15; reports
+  `benchmarks/results/2026-12-18-1434`, `-1450`, `-1511` and `-1544-httpclient.md`). SocketsHttpHandler's CPU
+  over each build's (above 1: the build costs less); 1 MiB bodies with 4 in flight, 1 KiB ones with 32:
+
+  | Build (run) | StreamContent, 1 MiB | chunked, 1 MiB (80 KiB writes) | StreamContent, 1 KiB | chunked, 1 KiB |
+  |---|---:|---:|---:|---:|
+  | 64 KiB pieces, every body posted as an upload (12bd0d18; c2d) | 0.395 | 0.624 | 0.879 | 0.932 |
+  | 256 KiB pieces, the same (c2d) | 0.681 | 1.032 | 0.871 | 0.920 |
+  | 256 KiB pieces, the lazy post (d9731cf1; c2e) | 0.676 | 1.028 | 1.274 | 1.352 |
+  | 1 MiB pieces, the lazy post (c2f) | 0.791 | 1.201 | 1.295 | 1.325 |
+  | 1 MiB pieces, writes of 1 MiB or more lent (1214b6c3; c2f) | 0.952 | 1.197 | 1.286 | 1.338 |
+  | 256 KiB pieces, writes of 256 KiB or more lent (c2f) | 0.950 | 1.029 | 1.290 | 1.352 |
+  | 1 MiB pieces, writes of 64 KiB or more lent (c2f) | 0.950 | 0.769 | 1.295 | 1.334 |
+  | 1 MiB pieces, lent from 1 MiB, the whole body at once one post (c2g) | **0.999** | **1.198** | - | - |
+
+  The same build without the whole post measured 0.946 beside it on the 1 MiB StreamContent (c2g). Hand-offs are
+  the cost: on a 1 MiB body 64 KiB pieces made 21 thread switches a request, 1 MiB pieces 1.2 (.NET's handler 1.0). A
+  small body streamed paid a post and a piece, two hand-offs, until the lazy post made them one. A MemoryStream
+  writes its whole buffer in one write: copied, it cost the copy and its pieces (0.79 at best); lent, 0.95; posted
+  whole, 0.999. A stream's copy loop writes 80 KiB at a time: lent one by one, those writes cost 19 switches a
+  request (0.77); gathered into 1 MiB pieces, 1.2. `ByteArrayContent`, lent whole as before, measured 1.015-1.022 in
+  every run. c2g kept 16 pieces rather than 64, and its 1 KiB StreamContent with 32 in flight measured 1.061 (1.048
+  without the whole post), 364 KiB allocated a request: every small upload holds a whole 1 MiB piece for its first
+  octets. So the pool keeps 64, as in c2f (1.286), until a first piece that grows only when its body needs it.
+- **Expect: 100-continue** (the commit of this record). The library: the four posts keep
+  `HTTPASM_REQUEST_EXPECT_CONTINUE` beside `HTTPASM_REQUEST_CLOSE` (`up_prepare`'s new `r8d`; `httpasm_exchange_send`
+  drops it, its body whole in hand), and a request whose writer wrote the expectation - content follows - holds its
+  body: `usend.hold` is the head's octets, every write path stops there, and once the head is out the connection
+  reads (`US_EXPECT`: IN, its timer the expectation's window - `httpasm_upstream_options.expect_timeout_ms`, default
+  1000, the options 80 octets now with a reserved word after it). `up_parse` notes a 100 dropped in that state
+  (`upx.continued`); `up_read` then releases the body (`expect_release`: `.hold` 0, `US_SENDING`, the response's
+  window, `up_write`; an upload's caller told by `on_sent(context, NULL, 0)`), and a final answer first refuses it
+  (`expect_refuse`: `.hold` 0, `.close` 1 - the connection closes after the answer, the server perhaps waiting for the
+  body - an upload's pieces back with -ECANCELED, `UST_UNWANTED` for later ones) and is delivered as any answer is.
+  The window's end releases the body too (`ha_up_expire`). `US_EXPECT` (11) lies above the handshake's states, so
+  `ha_up_event` and `ha_up_expire` test it before their range compares. A failure while held is one before the
+  answer: a reused connection's idempotent request is repeated; once released, a repeat sends its body at once (RFC
+  9110 10.1.1 lets a client). The handler: `RequestScratch` keeps the Expect field's 100-continue token and the workers
+  engine passes it to every post; an expecting upload posts at once - no lazy post: the head must leave before the
+  content is serialized - and serializes its content only after `on_sent(NULL)`, never when head() comes first, as
+  .NET's handler never serializes a content the server refused; `HttpAsmClientOptions.Expect100ContinueTimeout`
+  (1 s) is the window. The blocking engine sends no expectation. .NET 11.0.0, probed the same day: a 417 is returned,
+  not repeated; after a 413 before the 100 a 500-octet body is still sent and the connection kept, a 10,000-octet one
+  not sent and the connection closed; after a 200 before it, 10,000 octets are sent and the connection kept. HttpAsm
+  sends no body after a final answer and closes the connection, so the next request dials; RFC9110-10.1.1-11.4 (repeat
+  after a 417 without the expectation) stays with the handler's other client behavior, deferred. Tests:
+  `UpstreamExpectTests` (every post shape and both upload framings held until the 100; the window's end, set and by
+  default; a 102 and a 100 split across reads not taken for the word; a late 100 dropped; a 100 and a final answer
+  together; a 413 whole or with its body after, an upload's pieces refused before and after it; a connection ending
+  while held - failed, repeated, or failed after part of an answer; TLS; no expectation without content - registry
+  rows 11.1, 11.2, 11.3), `HttpClientExpectTests` (a content serialized only after the 100, never for a refusal; the
+  window; the blocking engine) and `HttpClientOptionsTests`; mutants that let the body go with the head, in the clear
+  and over TLS, fail them. Measured (c2g), SocketsHttpHandler's CPU over ours with every request expecting 100: a
+  1 KiB `ByteArrayContent` with 32 in flight **1.603** - .NET's handler arms a timer and an extra task for each -
+  and a 1 MiB `StreamContent` with 4 in flight 0.960.

@@ -301,7 +301,7 @@ internal unsafe struct HttpAsmUploadPiece
     public uint Reserved;
 }
 
-/// <summary>An upstream's settings (httpasm_upstream_options, 72 octets); a zero field takes its default.</summary>
+/// <summary>An upstream's settings (httpasm_upstream_options, 80 octets); a zero field takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct HttpAsmUpstreamOptions
 {
@@ -343,6 +343,11 @@ internal unsafe struct HttpAsmUpstreamOptions
     public uint LifetimeMs;
     /// <summary>(C1) HTTPASM_UPSTREAM_*: <see cref="Native.UpstreamFailFast"/>, the handler's always.</summary>
     public uint Flags;
+    /// <summary>(C2) How long a request that expects 100 (Continue) holds its body for the server's word
+    /// (<see cref="HttpAsmClientOptions.Expect100ContinueTimeout"/>); 0: the library's 1000 ms.</summary>
+    public uint ExpectTimeoutMs;
+    /// <summary>Zero (create refuses anything else).</summary>
+    public uint Reserved;
 }
 
 /// <summary>

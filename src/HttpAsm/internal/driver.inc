@@ -1369,7 +1369,8 @@ struc upstream
     .try_ms:            resd 1
     .max_conns:         resd 1  ; per member and worker, idle ones included
     .rr:                resd 1  ; round-robin's next member (lock xadd: shared by the workers)
-    .pad:               resd 1
+    .expect_ms:         resd 1  ; (C2) httpasm_upstream_options.expect_timeout_ms (0: HA_UP_EXPECT_MS): how
+                                ; long a held body waits for the server's 100 (Continue)
     ; (M5's client, C1) The TLS members' configuration and connection options, the caller's by
     ; pointer (httpasm_upstream_options' tls and tls_options): 0 when no member is TLS.
     .tls_config:        resq 1
@@ -1455,6 +1456,12 @@ struc usend
     .pieces_out:        resq 1  ; pieces lent and not given back: each send's lock inc before its push, each
                                 ; answer's lock dec - the record is freed only at 0 (stream_release)
     .upload_left:       resq 1  ; a known length's octets not written yet (UST_CHUNKED: unread)
+    ; (C2: the owner's pick of 2026-12-18, "The rest of C2": Expect: 100-continue) A post's expectation, written
+    ; with content: the head leaves alone and the body waits for the server's 100 (Continue), or for the upstream's
+    ; expect_ms (US_EXPECT).
+    .hold:              resq 1  ; the request's octets that may leave before the server's word - its head's - while
+                                ; the body is held; 0 when none, and for good once released (expect_release) or
+                                ; refused (expect_refuse)
 endstruc
 ; usend.stream's bits (C2). UST_QUEUED alone is set by other threads (httpasm_upstream_resume, _read and _drain,
 ; with lock bts); the worker clears it and owns every other bit - always with lock or / lock and, as a bts may come
@@ -1475,6 +1482,8 @@ UST_UPLOAD          equ 256     ; (C2) an upload: the body comes in pieces after
 UST_LAST            equ 512     ; its last piece was taken: a piece after it is the caller's mistake (-EINVAL)
 UST_SENT            equ 1024    ; its last piece left (over TLS: sealed): the body is whole once the records are out
 UST_CHUNKED         equ 2048    ; its length unknown: chunked, each piece with octets framed as a chunk
+UST_UNWANTED        equ 4096    ; (C2: Expect) a final answer came before the server's 100 (Continue): the body
+                                ; never goes, and a piece taken from then on goes back at once, -ECANCELED
 HA_READ_DRAIN       equ 0x80000000  ; .read_flags' mark of a drain's post - never a read's flag: httpasm_upstream_read
                                 ; refuses every flag but HTTPASM_UPSTREAM_READ_FILL
 ; What follows a C_UPSTREAM conn in its block (UPX: its offset).
@@ -1502,7 +1511,8 @@ struc upx
                                 ; written is then the upstream's close, and retried)
     .mapped:            resd 1  ; 1: conn.rbuf is a mapping of its own (mmap), grown by mremap and
                                 ; freed by munmap (ha_conn_free), not a heap block (input_grow)
-    .upad:              resd 1
+    .continued:         resd 1  ; (C2: Expect) a 100 (Continue) was dropped while the body was held (US_EXPECT):
+                                ; up_read releases the body (up_parse sets it; US_EXPECT's start clears it)
     .response:          resb httpasm_client_response_size
     ; (M5's client, C2) A streamed body's octets in the input start here: those before it were delivered (a pulled
     ; read takes less than the input holds; the rest is moved down only when the input needs room).
@@ -1540,6 +1550,10 @@ US_IDLE             equ 8       ; kept alive between requests: IN (a close or st
 US_HANDSHAKE        equ 9       ; (M5's client, C1) a TLS member's handshake waits for the server's
                                 ; records: IN
 US_HS_SEND          equ 10      ; the handshake's flight is leaving (the socket was full): OUT
+US_EXPECT           equ 11      ; (C2: Expect: 100-continue) the head left, the body held for the server's word:
+                                ; IN - a 100 (Continue) or the window's end (upstream.expect_ms) releases the
+                                ; body, a final answer first refuses it. Above the handshake's states: every
+                                ; range compare on the states (ha_up_event, ha_up_expire) tests it first
 ; Defaults of httpasm_upstream_options (DESIGN.md, phase G: Caddy's settings for the homelab's
 ; applications, which fastrun's activators depend on)
 HA_UP_CONNECT_MS    equ 3000
@@ -1548,6 +1562,7 @@ HA_UP_KEEPALIVE_MS  equ 5000    ; fastrun stops an idle app only once its connec
 HA_UP_FAIL_MS       equ 30000
 HA_UP_TRY_MS        equ 5000
 HA_UP_MAX_CONNS     equ 64
+HA_UP_EXPECT_MS     equ 1000    ; (C2) .NET's SocketsHttpHandler.Expect100ContinueTimeout
 HA_UP_MAX_RESPONSE  equ 64 * 1024 * 1024    ; the owner: past 8 MiB, grow rather than fail
 HA_UP_HEAP_INITIAL  equ 64      ; timer slots to start with; the heap doubles as it needs
 ; (M5's client, C0) worker.up_posted's value while no thread of the worker takes its posts: never a

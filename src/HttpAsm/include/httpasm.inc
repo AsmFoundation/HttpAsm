@@ -667,7 +667,7 @@ struc httpasm_upstream_member
     .reserved:          resd 1  ; zero
 endstruc
 
-; httpasm_upstream_options (httpasm.h): 72 octets. A zero field takes its default.
+; httpasm_upstream_options (httpasm.h): 80 octets. A zero field takes its default.
 struc httpasm_upstream_options
     .members:               resq 1  ; const httpasm_upstream_member *
     .member_count:          resd 1  ; 1 to 64
@@ -683,6 +683,8 @@ struc httpasm_upstream_options
     .tls_options:           resq 1  ; const httpasm_tls13_client_options *: their server name, or NULL
     .lifetime_ms:           resd 1  ; (C1) a connection older than this from its dial is not reused; 0: no limit
     .flags:                 resd 1  ; (C1) HTTPASM_UPSTREAM_FAIL_FAST; other bits: create's -EINVAL
+    .expect_timeout_ms:     resd 1  ; (C2) how long a post expecting 100 (Continue) holds its body; default 1000
+    .reserved:              resd 1  ; 0 (create's -EINVAL otherwise)
 endstruc
 
 extern httpasm_upstream_create      ; httpasm_upstream * (const httpasm_upstream_options *, int *error)

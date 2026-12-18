@@ -101,7 +101,10 @@ internal sealed class WorkersEngine : IClientEngine
     /// <summary>(C2's uploads) Pieces in <see cref="_pieces"/>, counted beside the queue.</summary>
     private int _pieceCount;
 
-    /// <summary>(C2's uploads) How many pieces the engine keeps: sixteen uploads' windows.</summary>
+    /// <summary>(C2's uploads) How many pieces the engine keeps: sixteen uploads' windows. Fewer churns: worker1's run c2g
+    /// (2026-12-18) kept 16 of the 1 MiB pieces, and 32 small uploads at once - each holding a piece for its first octets
+    /// - allocated 364 KiB a request: SocketsHttpHandler's CPU over ours was 1.06 there, 1.29 with 64 kept (run c2f).
+    /// Footgun: 64 pieces of 1 MiB stay pinned once a burst needed them.</summary>
     private const int PiecesKept = 64;
 
     /// <summary>(C2: the owner's pick of 2026-12-18, "Drain, then reuse") The most of an abandoned body's octets its
@@ -111,6 +114,11 @@ internal sealed class WorkersEngine : IClientEngine
     /// <summary>(C2) The drain's window, ms (<see cref="HttpAsmClientOptions.ResponseDrainTimeout"/>; infinite as
     /// <see cref="uint.MaxValue"/>, about 49 days); 0: no drain.</summary>
     private readonly uint _drainMs;
+
+    /// <summary>(C2: Expect: 100-continue) How long a request that expects 100 (Continue) holds its body, ms
+    /// (<see cref="HttpAsmClientOptions.Expect100ContinueTimeout"/>; infinite as <see cref="uint.MaxValue"/>): never 0,
+    /// which the library would read as its own default.</summary>
+    private readonly uint _expectMs;
 
     /// <summary>(C2) Read-ahead buffers given back by bodies that ended, pinned (the POH), at most
     /// <see cref="AheadKept"/> kept.</summary>
@@ -173,6 +181,11 @@ internal sealed class WorkersEngine : IClientEngine
         _drainMs = options.ResponseDrainTimeout == Timeout.InfiniteTimeSpan
             ? uint.MaxValue
             : (uint)Math.Ceiling(options.ResponseDrainTimeout.TotalMilliseconds);
+        // (C2) The expectation's window: zero is the shortest the library holds (1 ms - its 0 means its default), and a
+        // fraction of a millisecond rounds up.
+        _expectMs = options.Expect100ContinueTimeout == Timeout.InfiniteTimeSpan
+            ? uint.MaxValue
+            : (uint)Math.Max(1, Math.Ceiling(options.Expect100ContinueTimeout.TotalMilliseconds));
         _server = StartServer(workers, options.IoBackend);
     }
 
@@ -277,7 +290,9 @@ internal sealed class WorkersEngine : IClientEngine
         var handle = GCHandle.Alloc(pending);
         pending.Handle = handle;
         pending.Context = GCHandle.ToIntPtr(handle);
-        var upload = new UploadBody(this, pending, origin, declared);
+        // (C2: Expect: 100-continue) An expecting request's upload posts at once and serializes its content only after
+        // the library's word (UploadBody.MayWriteAsync), as .NET's handler serializes it only after the 100.
+        var upload = new UploadBody(this, pending, origin, declared, request.Headers.ExpectContinue == true);
         pending.Upload = upload;
         pending.AddHandleReference();               // the upload's: released once its writer ended and its pieces came back
         var writing = upload.WriteAllAsync(content, cancellationToken);
@@ -464,7 +479,7 @@ internal sealed class WorkersEngine : IClientEngine
             fixed (byte* text = scratch.Text)
             fixed (HttpAsmField* f = fields)
             {
-                scratch.Fill(&native, f, text, close: !_reuse || scratch.CloseRequested);
+                scratch.Fill(&native, f, text, close: !_reuse || scratch.CloseRequested, expect: scratch.ExpectRequested);
                 var head = (nint)(delegate* unmanaged[Cdecl]<nint, nint, HttpAsmClientResponse*, int, void>)&OnHead;
                 var onBody = (nint)(delegate* unmanaged[Cdecl]<nint, byte*, nuint, int, int>)&OnBody;
                 var flags = Native.StreamPull | (length > 0 ? Native.StreamLent : 0u);
@@ -587,7 +602,7 @@ internal sealed class WorkersEngine : IClientEngine
             // (C1) Without reuse each request asks the server to close (Connection: close): the upstream then closes
             // the connection after the answer rather than keeping it idle - as for a request whose own Connection
             // field asked to close (HttpRequestHeaders.ConnectionClose).
-            scratch.Fill(&native, f, text, close: !_reuse || scratch.CloseRequested);
+            scratch.Fill(&native, f, text, close: !_reuse || scratch.CloseRequested, expect: scratch.ExpectRequested);
             // (C2) The answer streams from its head: head() is OnHead, the body's deliveries OnBody; a body lent until
             // the head (PostAsync keeps it pinned until its task completes, which OnHead does).
             var head = (nint)(delegate* unmanaged[Cdecl]<nint, nint, HttpAsmClientResponse*, int, void>)&OnHead;
@@ -621,7 +636,7 @@ internal sealed class WorkersEngine : IClientEngine
         fixed (byte* text = scratch.Text)
         fixed (HttpAsmField* f = fields)
         {
-            scratch.Fill(&native, f, text, close: !_reuse || scratch.CloseRequested);
+            scratch.Fill(&native, f, text, close: !_reuse || scratch.CloseRequested, expect: scratch.ExpectRequested);
             var head = (nint)(delegate* unmanaged[Cdecl]<nint, nint, HttpAsmClientResponse*, int, void>)&OnHead;
             var onBody = (nint)(delegate* unmanaged[Cdecl]<nint, byte*, nuint, int, int>)&OnBody;
             var onSent = (nint)(delegate* unmanaged[Cdecl]<nint, HttpAsmUploadPiece*, int, void>)&OnSent;
@@ -661,6 +676,7 @@ internal sealed class WorkersEngine : IClientEngine
             ResponseTimeoutMs = uint.MaxValue,
             KeepaliveMs = _keepaliveMs,
             LifetimeMs = _lifetimeMs,
+            ExpectTimeoutMs = _expectMs,
             Flags = Native.UpstreamFailFast,
             // (C1) An answer read whole may be as large as the managed array it is copied into (HttpClient buffers up
             // to MaxResponseContentBufferSize, int.MaxValue by default) - not the upstream's own 64 MiB, a proxy's
@@ -764,16 +780,22 @@ internal sealed class WorkersEngine : IClientEngine
     }
 
     /// <summary>(C2's uploads) on_sent, on the worker: a lent piece back to its upload (sent, or with the upload's
-    /// failure). Never throws into the worker.</summary>
-    /// <param name="context">The pending request's GCHandle (alive while the upload has a piece out).</param>
-    /// <param name="piece">The piece given back.</param>
+    /// failure) - (C2: Expect: 100-continue) or, with no piece, the word that an expecting upload's body may come.
+    /// Never throws into the worker.</summary>
+    /// <param name="context">The pending request's GCHandle (alive while the upload has a piece out, or its writer
+    /// waits for the word).</param>
+    /// <param name="piece">The piece given back, or null: the body may come.</param>
     /// <param name="status">0 sent, below 0 the upload's end without it.</param>
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static unsafe void OnSent(nint context, HttpAsmUploadPiece* piece, int status)
     {
         try
         {
-            ((Pending)GCHandle.FromIntPtr(context).Target!).Upload!.Returned(piece, status);
+            var upload = ((Pending)GCHandle.FromIntPtr(context).Target!).Upload!;
+            if (piece is null)
+                upload.Continue(status);
+            else
+                upload.Returned(piece, status);
         }
         catch (Exception)
         {

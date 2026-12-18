@@ -42,6 +42,10 @@
 # StreamContent - over a MemoryStream (Content-Length) or over a stream hiding its length (chunked) - and
 # small-upload-stream and small-upload-chunked, 1 KiB with 32 in flight: the request's side of a content that writes
 # itself, which HttpAsmHandler's workers stream in pieces; raw is refused there.
+# (C2: Expect: 100-continue, 2026-12-18) expect, 1 KiB as a ByteArrayContent with 32 in flight, and expect-stream, 1 MiB
+# as a StreamContent over a MemoryStream with 4 in flight, every request expecting 100 (Continue)
+# (HTTPCLIENT_BENCH_EXPECT): its head first and its body after httpasm-serve's 100 - a round trip more a request, for
+# every handler; raw is refused there.
 # TLS=on (C1's https, 2026-12-16): every scenario over https - the bench's makecert writes a P-256 root and a leaf for
 # localhost and 127.0.0.1 into the work folder, httpasm-serve presents the leaf (--cert/--key, ALPN http/1.1 alone),
 # and every kind trusts that root alone (HTTPCLIENT_BENCH_TRUST: SocketsHttpHandler through CustomRootTrust with no
@@ -154,12 +158,16 @@ scenario_args() {
     upload-16k) echo "/sink 16 5 16384" ;;
     upload-64k) echo "/sink 16 5 65536" ;;
     # (C2: streamed uploads, 2026-12-18) The same /sink, the body a StreamContent: over a MemoryStream (stream: its
-    # length known, Content-Length; HttpAsmHandler's workers stream it in 64 KiB pieces) or over a stream hiding its
-    # length (chunked, every handler) - 1 MiB with 4 in flight, and 1 KiB with 32. raw sends only bytes: leave it out.
+    # length known, Content-Length; HttpAsmHandler's workers stream it in 1 MiB pieces, a write of 1 MiB or more lent
+    # as it is) or over a stream hiding its length (chunked, every handler) - 1 MiB with 4 in flight, and 1 KiB with 32.
+    # raw sends only bytes: leave it out.
     upload-stream) echo "/sink 4 7 1048576 keep 0 0 stream" ;;
     upload-chunked) echo "/sink 4 7 1048576 keep 0 0 chunked" ;;
     small-upload-stream) echo "/sink 32 4 1024 keep 0 0 stream" ;;
     small-upload-chunked) echo "/sink 32 4 1024 keep 0 0 chunked" ;;
+    # (C2: Expect: 100-continue) The ninth field: every request expects 100 (Continue) (HTTPCLIENT_BENCH_EXPECT).
+    expect) echo "/sink 32 4 1024 keep 0 0 bytes expect" ;;
+    expect-stream) echo "/sink 4 7 1048576 keep 0 0 stream expect" ;;
     # (C1, 2026-12-16) Every request on a connection of its own (Connection: close), 8 in flight: a connection's
     # whole life a request - with TLS=on, a full handshake and the chain's validation each. raw has no such mode.
     connect) echo "/bytes/128 8 128 0 close" ;;
@@ -180,7 +188,7 @@ for round in $(seq "$rounds"); do
   # Every other round runs the kinds in reverse, so a drift over the round hits each kind from both sides.
   [ $(( round % 2 )) -eq 0 ] && order="$(echo "$kinds" | tr ' ' '\n' | tac | tr '\n' ' ')"
   for scenario in $scenarios; do
-    read -r path inflight expected upload close readsize readdelay content < <(scenario_args "$scenario")
+    read -r path inflight expected upload close readsize readdelay content expect < <(scenario_args "$scenario")
     for token in $order; do
       # A kind may name a build of its own - LABEL:KIND@DIR runs KIND from DIR/httpclient-bench.dll, a whole bench
       # output with its own HttpAsm.Net.Http and libhttpasm.so beside it, and reports it as LABEL - so rival builds
@@ -197,7 +205,9 @@ for round in $(seq "$rounds"); do
       code=0
       closeflag=""
       [ "${close:-}" = close ] && closeflag=1
-      line="$(HTTPCLIENT_BENCH_CLOSE="$closeflag" HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" HTTPCLIENT_BENCH_READ="${readsize:-0}" \
+      expectflag=""
+      [ "${expect:-}" = expect ] && expectflag=1
+      line="$(HTTPCLIENT_BENCH_CLOSE="$closeflag" HTTPCLIENT_BENCH_EXPECT="$expectflag" HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" HTTPCLIENT_BENCH_READ="${readsize:-0}" \
         HTTPCLIENT_BENCH_READ_DELAY_MS="${readdelay:-0}" HTTPCLIENT_BENCH_UPLOAD_CONTENT="${content:-bytes}" taskset -c "$client_cpu" "$dotnet" "$dll" "$kind" "$scheme://127.0.0.1:$port$path" \
         "$inflight" "$seconds" "$expected" 2> "$work/err")" || code=$?
       read -r _ requests octets failures cpu wall user sys minflt nvcsw nivcsw alloc gen0 gen1 gen2 <<< "$line"

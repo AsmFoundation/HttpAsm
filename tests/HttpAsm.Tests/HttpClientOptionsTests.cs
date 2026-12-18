@@ -389,4 +389,20 @@ public sealed class HttpClientOptionsTests
         Assert.Throws<ArgumentOutOfRangeException>(() => options.ResponseDrainTimeout = TimeSpan.FromMilliseconds(-2));
         Assert.Throws<ArgumentOutOfRangeException>(() => options.ResponseDrainTimeout = TimeSpan.FromDays(30));
     }
+
+    /// <summary>(C2: the owner's pick of 2026-12-18, "The rest of C2") The expectation's window defaults to .NET's own
+    /// handler's Expect100ContinueTimeout (1 s) and takes what the other windows take: zero, infinite, up to
+    /// int.MaxValue milliseconds.</summary>
+    [Fact]
+    public void ChecksTheExpectationsWindow()
+    {
+        var options = new HttpAsmClientOptions();
+        Assert.Equal(TimeSpan.FromSeconds(1), options.Expect100ContinueTimeout);
+
+        options.Expect100ContinueTimeout = TimeSpan.Zero;
+        options.Expect100ContinueTimeout = Timeout.InfiniteTimeSpan;
+        options.Expect100ContinueTimeout = TimeSpan.FromMilliseconds(int.MaxValue);
+        Assert.Throws<ArgumentOutOfRangeException>(() => options.Expect100ContinueTimeout = TimeSpan.FromMilliseconds(-2));
+        Assert.Throws<ArgumentOutOfRangeException>(() => options.Expect100ContinueTimeout = TimeSpan.FromDays(30));
+    }
 }

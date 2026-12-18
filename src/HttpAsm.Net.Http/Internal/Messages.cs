@@ -66,6 +66,12 @@ internal sealed class RequestScratch
     /// the socket after the answer.</summary>
     internal bool CloseRequested { get; private set; }
 
+    /// <summary>(C2: Expect: 100-continue) Whether the request expects 100 (Continue) - an Expect field with the
+    /// 100-continue token, as HttpRequestHeaders.ExpectContinue sets it: the workers engine then passes the
+    /// expectation to the library (Fill's expect), which writes the field and holds the body for the server's word.
+    /// The field itself is never encoded: the writer owns it.</summary>
+    internal bool ExpectRequested { get; private set; }
+
     /// <summary>
     /// Encodes a request: its method, its URI's path and query as the target, the origin's authority, its headers
     /// and its content's headers as fields (Host and Content-Length left to the writer, which takes them from the
@@ -91,6 +97,7 @@ internal sealed class RequestScratch
         // Several values of one field go as one line, comma-separated (RFC 9110 5.3), but Cookie's, which RFC 6265
         // 5.4 joins with "; ".
         CloseRequested = false;
+        ExpectRequested = false;
         foreach (var header in request.Headers.NonValidated)
         {
             if (string.Equals(header.Key, "Host", StringComparison.OrdinalIgnoreCase))
@@ -112,11 +119,19 @@ internal sealed class RequestScratch
             if (string.Equals(header.Key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
                 continue;
             // (C1) Expect: 100-continue (HttpRequestHeaders.ExpectContinue) is the writer's too (its own flag writes it,
-            // and it refuses a caller's: rule 24). Until C2 waits for the interim answer, the body goes with the head
-            // and the expectation is not sent - RFC 9110 10.1.1 never obliges a client to send one (it only lets the
-            // server refuse before the body comes); an interim 100 the server sends anyway is skipped by the parsers.
+            // and it refuses a caller's: rule 24). (C2: the owner's pick of 2026-12-18, "The rest of C2") Its
+            // 100-continue token is kept as ExpectRequested: the workers engine sends the head first and the body after
+            // the server's 100 or a window, as .NET's handler; the blocking engine sends no expectation, its bodies
+            // going with their heads (RFC 9110 10.1.1 never obliges a client to send one). Any other expectation is
+            // dropped, as until C2 every Expect field was.
             if (string.Equals(header.Key, "Expect", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var value in header.Value)
+                    foreach (var token in value.Split(','))
+                        if (token.Trim().Equals("100-continue", StringComparison.OrdinalIgnoreCase))
+                            ExpectRequested = true;
                 continue;
+            }
             AddField(header.Key, header.Value, string.Equals(header.Key, "Cookie", StringComparison.OrdinalIgnoreCase) ? "; " : ", ");
         }
         if (request.Content is { } content)
@@ -140,7 +155,10 @@ internal sealed class RequestScratch
     /// <param name="fields">The field records, filled.</param>
     /// <param name="text">The pinned address of <see cref="Text"/>.</param>
     /// <param name="close">True to ask the server to close the connection after its answer.</param>
-    internal unsafe void Fill(HttpAsmRequest* request, HttpAsmField* fields, byte* text, bool close)
+    /// <param name="expect">(C2) True to expect 100 (Continue) (HTTPASM_REQUEST_EXPECT_CONTINUE): the library
+    /// writes the field and holds a body for the server's word - the workers engine's, for
+    /// <see cref="ExpectRequested"/>; the blocking engine never sets it.</param>
+    internal unsafe void Fill(HttpAsmRequest* request, HttpAsmField* fields, byte* text, bool close, bool expect = false)
     {
         *request = default;
         request->Method = text + _method;
@@ -172,6 +190,9 @@ internal sealed class RequestScratch
         }
         if (close)
             request->Flags |= Native.RequestClose;
+        // (C2) Without content the library drops it (RFC 9110 10.1.1: no expectation without content).
+        if (expect)
+            request->Flags |= Native.RequestExpectContinue;
     }
 
     /// <summary>One field: its name and its values joined by <paramref name="separator"/>.</summary>

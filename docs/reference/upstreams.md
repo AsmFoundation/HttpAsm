@@ -135,6 +135,13 @@ typedef struct httpasm_upstream_options {
                                            over the instances behind one address */
     uint32_t flags;                     /* (C1) httpasm_upstream_flags; any other bit: create's
                                            -EINVAL */
+    uint32_t expect_timeout_ms;         /* (C2) how long a post that expects 100 (Continue) holds its
+                                           body for the server's word (HTTPASM_REQUEST_EXPECT_CONTINUE:
+                                           httpasm_upstream_post); default 1000, as .NET's
+                                           Expect100ContinueTimeout. The server's 100 ends the wait at
+                                           once; a server that never sends one (an HTTP/1.0 hop) costs
+                                           every such request this much */
+    uint32_t reserved;                  /* 0 (create's -EINVAL otherwise) */
 } httpasm_upstream_options;
 ```
 
@@ -146,7 +153,8 @@ typedef struct httpasm_upstream_options {
 /* An upstream with these settings, shared by every worker of every server that uses it. NULL
  * on failure with *error = -EINVAL (no members, more than 64, a port of 0, a family other than
  * AF_INET and AF_INET6, a member's reserved field set, a policy, a member kind or a flag not
- * known, (C1) TLS settings that do not agree) or -ENOMEM; error may be NULL. */
+ * known, (C1) TLS settings that do not agree, (C2) the options' reserved field set) or -ENOMEM;
+ * error may be NULL. */
 httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *options, int *error);
 ```
 
@@ -233,6 +241,14 @@ int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream
  * -EINVAL (a NULL argument, a body pointer missing for a length); -ECANCELED (the server is not running - never
  * started, or stopped - or the worker in turn already ended: nothing posted, done never called); -HTTPASM_ERROR_* (the
  * writer refused the request: nothing posted, done never called); -ENOMEM.
+ * (C2: the owner's pick of 2026-12-18, "The rest of C2") HTTPASM_REQUEST_EXPECT_CONTINUE in the request's flags -
+ * the only flag kept besides HTTPASM_REQUEST_CLOSE - with content (a length above 0; for an upload, unknown or above
+ * 0): the head leaves alone, with Expect: 100-continue, and the body follows once the server's 100 (Continue) came
+ * or the upstream's expect_timeout_ms passed, as .NET's handler sends it. A final answer that comes first is the
+ * request's answer: the body is never sent, and the connection closes after the answer (the server may still wait
+ * for that body) - where .NET's handler sends a small body, or any body after a success, to keep its connection.
+ * Without content the flag is dropped (RFC 9110 10.1.1: no expectation without content). A request repeated on
+ * another connection after its body was released sends it at once (RFC 9110 10.1.1 lets a client).
  * Footgun: httpasm_server_destroy frees the workers - a post that may run during or after it reads freed memory;
  * stop the server, and let every posting thread finish its call, before destroying it. Only on a worker that ends
  * through a failed start does done run on another thread: the one that called httpasm_server_start (only a post held
@@ -427,7 +443,10 @@ typedef struct httpasm_upstream_piece {
 ```c
 /* (C2) A lent piece given back, on the worker: status 0 once its octets left (over TLS, once sealed into records), < 0
  * when the upload ended without them - the upload's failure, -ECANCELED for a piece that reached an upload already
- * ended, -EINVAL for one after the last piece. The piece and its octets are the caller's again in this call. */
+ * ended (or one whose body a final answer refused), -EINVAL for one after the last piece. The piece and its octets
+ * are the caller's again in this call. (C2: Expect: 100-continue) piece NULL, status 0: an upload that expects 100
+ * (Continue) may send its body now - the server's 100 came, or expect_timeout_ms passed - called once, before any
+ * piece's own on_sent, and never when a final answer came first. */
 typedef void (*httpasm_upstream_sent)(void *context, httpasm_upstream_piece *piece, int status);
 ```
 
@@ -450,7 +469,12 @@ typedef void (*httpasm_upstream_sent)(void *context, httpasm_upstream_piece *pie
  * HTTPASM_UPSTREAM_STREAM_PULL; *stream is NULL unless 0 is returned.
  * Footgun: no send may follow the upload's final status (head()'s error, or its answer's body's final status) - a
  * caller serializes its sends with those callbacks, as with reads - and every piece lent comes back through on_sent,
- * a failure's too: keep its memory until then. */
+ * a failure's too: keep its memory until then. (C2: Expect: 100-continue) With HTTPASM_REQUEST_EXPECT_CONTINUE and
+ * a body (length unknown, or above 0) the head leaves alone and the pieces wait - held as they come - for the
+ * server's 100 (Continue) or the upstream's expect_timeout_ms; then on_sent(context, NULL, 0) says the body may
+ * come (a caller that makes its body only then, as .NET's handler serializes its content only then, makes none for
+ * a server that refuses). A final answer first comes to head() with no such call: the pieces held go back with
+ * -ECANCELED, as do any sent later, and the connection closes after the answer. */
 int httpasm_upstream_post_upload(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
                                  size_t length, uint32_t flags, httpasm_upstream_head head,
                                  httpasm_upstream_body on_body, httpasm_upstream_sent on_sent, void *context,

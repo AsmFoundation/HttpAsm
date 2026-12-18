@@ -4250,7 +4250,7 @@ internal struct UpstreamMember
     public uint Reserved;
 }
 
-/// <summary>httpasm_upstream_options (httpasm.h, phase G): an upstream's settings, 72 octets; a zero
+/// <summary>httpasm_upstream_options (httpasm.h, phase G): an upstream's settings, 80 octets; a zero
 /// setting takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct UpstreamOptions
@@ -4300,6 +4300,13 @@ internal unsafe struct UpstreamOptions
 
     /// <summary>(C1) httpasm_upstream_flags: <see cref="UpstreamAbi.FailFast"/>; any other bit is refused.</summary>
     public uint Flags;
+
+    /// <summary>(C2) How long a post that expects 100 (Continue) holds its body for the server's word (default
+    /// 1000).</summary>
+    public uint ExpectTimeoutMs;
+
+    /// <summary>(C2) Zero: create refuses anything else.</summary>
+    public uint Reserved;
 }
 
 /// <summary>Phase G's constants (httpasm.h, "Upstreams").</summary>

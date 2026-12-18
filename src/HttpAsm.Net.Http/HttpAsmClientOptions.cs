@@ -196,6 +196,32 @@ public sealed class HttpAsmClientOptions
 
     private TimeSpan _responseDrainTimeout = TimeSpan.FromSeconds(2);
 
+    /// <summary>
+    /// (C2: the owner's pick of 2026-12-18, "The rest of C2") How long the workers engine holds the body of a request
+    /// that expects 100 (Continue) (<c>HttpRequestMessage.Headers.ExpectContinue</c>): the head goes first, and the body
+    /// once the server's 100 came or this passed; default 1 s, as .NET's
+    /// <c>SocketsHttpHandler.Expect100ContinueTimeout</c>. <see cref="TimeSpan.Zero"/>: the body follows its head at
+    /// once (a millisecond's wait); <see cref="Timeout.InfiniteTimeSpan"/>: about 49 days, the most the library's window
+    /// holds - in practice, until the server's word.
+    /// </summary>
+    /// <remarks>
+    /// The wait is the point: a server that refuses the request (a 401, a 413) says so before the body travels, and a
+    /// content that is not one of the kept types (a <c>StreamContent</c>, say) is not even serialized until the 100.
+    /// Its cost is a round trip per request - and this window per request for a server that never sends a 100 (an
+    /// HTTP/1.0 hop). A final answer that comes before the 100 is the request's answer: its body is never sent and the
+    /// connection closes after it, where .NET's handler sends a small body, or any body after a success, to keep its
+    /// connection. The blocking engine sends no expectation: its bodies go with their heads.
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">Set to a negative span other than
+    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    public TimeSpan Expect100ContinueTimeout
+    {
+        get => _expect100ContinueTimeout;
+        set => _expect100ContinueTimeout = Window(value);
+    }
+
+    private TimeSpan _expect100ContinueTimeout = TimeSpan.FromSeconds(1);
+
     /// <summary>(C1) A window option's value checked: zero, infinite, or a positive span the library's millisecond
     /// fields hold.</summary>
     /// <param name="value">The span.</param>
@@ -227,6 +253,7 @@ public sealed class HttpAsmClientOptions
         _ioBackend = _ioBackend,
         _maxResponseDrainSize = _maxResponseDrainSize,
         _responseDrainTimeout = _responseDrainTimeout,
+        _expect100ContinueTimeout = _expect100ContinueTimeout,
     };
 }
 

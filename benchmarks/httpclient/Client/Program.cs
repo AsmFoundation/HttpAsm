@@ -17,6 +17,9 @@
 // bytes (the default, C1's ByteArrayContent), stream (a StreamContent over a MemoryStream of that array: its length
 // known, so Content-Length - HttpAsmHandler's workers stream it in pieces) or chunked (a StreamContent over a stream
 // that hides its length: chunked for every handler). raw sends only bytes.
+// HTTPCLIENT_BENCH_EXPECT=1 (C2: Expect: 100-continue, 2026-12-18): every request expects 100 (Continue)
+// (DefaultRequestHeaders.ExpectContinue) - its head first, its body after the server's 100 (httpasm-serve sends one
+// as its /sink starts reading the body), as .NET's handler and HttpAsmHandler's workers send it; raw is refused.
 // Kinds:
 //   sockets     HttpClient over .NET's own SocketsHttpHandler, its defaults (the rival).
 //   alone       HttpClient over an in-memory handler answering at once: the client's own cost with no network.
@@ -148,6 +151,16 @@ if (Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_CLOSE") == "1")
         return 2;
     }
     client.DefaultRequestHeaders.ConnectionClose = true;
+}
+// (C2: Expect: 100-continue) Every request expects 100 (Continue): the head first, the body after the server's word.
+if (Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_EXPECT") == "1")
+{
+    if (client is null)
+    {
+        Console.Error.WriteLine("httpclient-bench: raw sends no expectation - leave it out of an expect scenario");
+        return 2;
+    }
+    client.DefaultRequestHeaders.ExpectContinue = true;
 }
 if (readSize > 0 && client is null)
 {

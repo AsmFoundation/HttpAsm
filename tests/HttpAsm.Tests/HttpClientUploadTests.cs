@@ -14,8 +14,9 @@ namespace HttpAsm.Tests;
 /// (M5's client, C1's write side, 2026-12-14; C2's streamed uploads, 2026-12-18) How HttpAsmHandler sends a request's
 /// body: the content's own memory, lent whole, for the four types that serialize an immutable buffer of their own
 /// (ByteArrayContent, StringContent, FormUrlEncodedContent, ReadOnlyMemoryContent); any other content, through the
-/// workers engine, streamed as it writes itself (the owner's pick of 2026-12-18, "The rest of C2": 64 KiB pooled
-/// pieces lent to the worker, four out at most, framed by the content's length or chunked without one), and through
+/// workers engine, streamed as it writes itself (the owner's pick of 2026-12-18, "The rest of C2": 1 MiB pooled
+/// pieces lent to the worker, four out at most - a write of 1 MiB or more lent as it is, and the whole declared body
+/// in one first write posted whole - framed by the content's length or chunked without one), and through
 /// the blocking engine copied whole into an array from .NET's shared pool. A content that writes other than its
 /// declared length is refused, as SocketsHttpHandler refuses it. Every body is checked octet for octet at the upstream
 /// (its length and SHA-256), through both engines.
@@ -318,11 +319,12 @@ public sealed class HttpClientUploadTests
     }
 
     /// <summary>
-    /// (C2, large writes lent as they are) A write of a piece or more is lent from the writer's own memory, and completes
-    /// only once the worker is done with it: a content that writes from ONE buffer - 100 octets, 300 KiB, 50 octets,
-    /// 1 MiB - and scribbles over it the moment each write returns has its body arrive octet for octet. Its shapes: a
-    /// partial piece topped up before a large write goes, a small write after one, and a last write that completes the
-    /// declared length (the body's last piece itself) - with the length declared (Content-Length) and without (chunked).
+    /// (C2, large writes lent as they are) A write of a piece (1 MiB) or more is lent from the writer's own memory, and
+    /// completes only once the worker is done with it: a content that writes from ONE buffer - 100 octets, 3 MiB, 50
+    /// octets, 2 MiB - and scribbles over it the moment each write returns has its body arrive octet for octet. Its
+    /// shapes: a partial piece topped up before a large write goes, a small write after one, and a last write that
+    /// completes the declared length (the body's last piece itself) - with the length declared (Content-Length) and
+    /// without (chunked).
     /// </summary>
     /// <param name="declared">The length declared, or not.</param>
     [Theory]
@@ -334,7 +336,7 @@ public sealed class HttpClientUploadTests
         using var upstream = new ScriptedUpstream(r =>
             UpstreamReply.Ok($"{r.Header("Content-Length")}|{r.Header("Transfer-Encoding")}|{Digest(r.Body)}"));
         using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }));
-        int[] writes = [100, 300 * 1024, 50, 1 << 20];
+        int[] writes = [100, 3 << 20, 50, 2 << 20];
         byte[] body = Pattern(writes.Sum());
         for (int pass = 0; pass < 2; pass++)
         {
@@ -342,6 +344,32 @@ public sealed class HttpClientUploadTests
                 new ReusingContent(body, writes, declared), TestContext.Current.CancellationToken);
             string framing = declared ? $"{body.Length}|" : "|chunked";
             Assert.Equal($"{framing}|{Digest(body)}", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        }
+    }
+
+    /// <summary>
+    /// (C2, large writes lent as they are) The whole declared body in one first write - 1 MiB (a piece, the smallest
+    /// write lent) and 3 MiB - goes as one post with the write's memory lent until the answer's head, a kept content's
+    /// single hand-off: the write returns only then, so a content that scribbles over its buffer the moment it returns
+    /// has its body arrive octet for octet, framed by its Content-Length; twice over, as the pool's pieces are reused
+    /// around it.
+    /// </summary>
+    /// <param name="size">The body's octets, written at once.</param>
+    [Theory]
+    [InlineData(1 << 20)]
+    [InlineData(3 << 20)]
+    public async Task PostsAWholeBodyWrittenAtOnce(int size)
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(r =>
+            UpstreamReply.Ok($"{r.Header("Content-Length")}|{r.Header("Transfer-Encoding")}|{Digest(r.Body)}"));
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }));
+        byte[] body = Pattern(size);
+        for (int pass = 0; pass < 2; pass++)
+        {
+            using var response = await client.PostAsync($"http://127.0.0.1:{upstream.Port}/sink",
+                new ReusingContent(body, [size], declared: true), TestContext.Current.CancellationToken);
+            Assert.Equal($"{size}||{Digest(body)}", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
         }
     }
 

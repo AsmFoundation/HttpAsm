@@ -39,6 +39,36 @@ owner's pick, "Drain, then reuse"), within two options of the handler's own with
 | `HttpAsmClientOptions.MaxResponseDrainSize` | 1 MiB | the body's octets dropped to keep the connection; 0: none, the connection closed |
 | `HttpAsmClientOptions.ResponseDrainTimeout` | 2 s | how long the drain may take, counted from the disposal |
 
+HttpAsm.Net.Http: a request's content streams as it writes itself (the owner's pick of 2026-12-18, "The rest of C2")
+- every content but `ByteArrayContent`, `StringContent`, `FormUrlEncodedContent` and `ReadOnlyMemoryContent`, whose
+own memory is still lent whole. Its writes are gathered into 1 MiB pooled pieces lent to the worker, four out at
+most; a write of 1 MiB or more is lent as it is, from the writer's memory, completing once the worker is done with
+it; a content that ends inside its first piece, and the whole declared body written at once, go as one post. The
+body is framed by the content's length, or chunked when it declares none; a content that writes other than its
+declared length, or throws, fails its request with an `HttpRequestException`.
+
+### Added: Expect: 100-continue for posted requests (2026-12-18)
+
+A post whose request carries `HTTPASM_REQUEST_EXPECT_CONTINUE` and content - `httpasm_upstream_post`,
+`_post_borrowed`, `_post_streamed`, `_post_upload` - sends its head alone, with `Expect: 100-continue`, and its body
+once the server's 100 (Continue) came or the upstream's `expect_timeout_ms` passed (default 1000, as .NET's
+`Expect100ContinueTimeout`). A final answer that comes first is the request's answer: the body is never sent, and the
+connection closes after it. An upload hears when its body may come - `on_sent(context, NULL, 0)`, before any
+piece's own - and, after a final answer first, gets its pieces back with `-ECANCELED`. Without content the flag is
+dropped, as the request writer drops it; `httpasm_exchange_send` drops it always (an exchange's body is in hand).
+
+| `httpasm_upstream_options` before | Now |
+|---|---|
+| 72 octets, ending with `lifetime_ms` and `flags` | 80 octets: `expect_timeout_ms` and `reserved` after them (`reserved` 0: create refuses anything else) |
+
+HttpAsm.Net.Http: a request with `Headers.ExpectContinue` sends its head first under the workers engine, and its body
+after the server's 100 or the handler's window - a content that is not one of the four kept types is serialized
+only then, and never when the server answers first. The blocking engine sends no expectation.
+
+| Option | Default | What it bounds |
+|---|---|---|
+| `HttpAsmClientOptions.Expect100ContinueTimeout` | 1 s | how long a request that expects 100 (Continue) holds its body for the server's word |
+
 ### Changed: one address type everywhere (2026-12-18)
 
 The QUIC API's `httpasm_quic_address` is the library's one socket address, `httpasm_address`, and every API that

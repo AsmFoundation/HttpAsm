@@ -94,6 +94,24 @@ with .NET's own handler:
 - A failure after the head - the server cut the body short, a reset - fails the read that meets it with an
   `HttpIOException` (`ResponseEnded`), as .NET's handler reports it.
 
+## Request bodies
+
+- **`ByteArrayContent`, `StringContent`, `FormUrlEncodedContent` and `ReadOnlyMemoryContent`** hold their octets
+  already: the content's own memory is lent to the worker whole, one hand-off, nothing copied.
+- **Any other content** - a `StreamContent`, a `JsonContent`, a content of your own - is sent as it writes itself.
+  Its writes are gathered into 1 MiB pieces lent to the worker, four at most at once; a write of 1 MiB or more is
+  lent as it is, from the writer's own memory, and completes once the worker is done with it, as a write to a
+  socket completes once the kernel took it. The body is framed by the content's length, or chunked when it
+  declares none. A content that ends inside its first piece, and the whole declared body written at once, go in
+  one post, as a kept content does.
+- **A content that writes more or fewer octets than it declared** fails its request with an
+  `HttpRequestException`, as .NET's handler fails it; so does a content that throws, its exception inside.
+- **`Expect: 100-continue`** (`request.Headers.ExpectContinue = true`): under `Workers` the head goes first and the
+  body once the server's 100 came or `Expect100ContinueTimeout` passed, as .NET's handler sends it - and a content
+  that writes itself is serialized only then. A server that answers first (a 401, a 413) gets no body, and the
+  content is never serialized: the answer is the response, and the connection closes after it. `Blocking` sends
+  no expectation: its bodies go with their heads.
+
 ## The options
 
 | `HttpAsmClientOptions` | Default | `SocketsHttpHandler`'s counterpart |
@@ -108,6 +126,7 @@ with .NET's own handler:
 | `IoBackend` | `Epoll` (or `IoUring`) | - |
 | `MaxResponseDrainSize` | 1 MiB | `MaxResponseDrainSize` |
 | `ResponseDrainTimeout` | two seconds | `ResponseDrainTimeout` |
+| `Expect100ContinueTimeout` | one second | `Expect100ContinueTimeout` |
 
 The handler copies the options when it is built: changing them afterwards changes no handler.
 
@@ -129,9 +148,12 @@ The handler copies the options when it is built: changing them afterwards change
 - **`Blocking` with many requests waiting** starves (above).
 - **A response never disposed holds its connection**: its body's rest waits unread, and the connection carries no
   other request. Dispose every response - a `using` - or read its body to the end, as with .NET's own handler.
-- **`ExpectContinue` sends no expectation** until streamed request bodies come: the body goes with the head, so a
-  server that would refuse the request reads its body first. (HTTP allows a client never to ask; the request is
-  answered either way.)
+- **A server that never sends a 100** costs every request that expects one `Expect100ContinueTimeout`: an HTTP/1.0
+  hop, or a server that answers only once it has the body. Ask only where a refusal before the body saves more than
+  a round trip costs.
+- **A final answer before the 100 closes the connection**: the server may still wait for the body, so the next
+  request dials. .NET's handler sends a small body, or any body after a success, to keep its connection. A 417
+  (Expectation Failed) is returned as it came, not repeated without the expectation - as .NET's handler returns it.
 - **Redirects are returned, not followed**, until the phase that brings them: a 3xx answer is the response.
 
 What it costs against `SocketsHttpHandler`, measured: [the HttpClient handler's benchmarks](../benchmarks/httpclient.md).

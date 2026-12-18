@@ -37,7 +37,8 @@ public sealed unsafe class UpstreamTests
 
     /// <summary>
     /// The ABI's two new structures have the sizes this binding uses: a member is 16 octets, the options 72 since
-    /// M5's C1 added the TLS members' configuration and options (56 before; httpasm_struct_size 99 and 100).
+    /// M5's C1 added the TLS members' configuration and options (56 before; httpasm_struct_size 99 and 100), 80 since
+    /// C2 added expect_timeout_ms and a reserved word.
     /// </summary>
     [Fact]
     public void ReportsItsStructSizes()
@@ -46,7 +47,7 @@ public sealed unsafe class UpstreamTests
         Assert.Equal((uint)sizeof(UpstreamMember), Native.StructSize(UpstreamAbi.MemberStruct));
         Assert.Equal((uint)sizeof(UpstreamOptions), Native.StructSize(UpstreamAbi.OptionsStruct));
         Assert.Equal(32, sizeof(UpstreamMember));                        // (2026-12-18) an httpasm_address; 16 before
-        Assert.Equal(72, sizeof(UpstreamOptions));                       // (M5's client, C1) + tls, tls_options
+        Assert.Equal(80, sizeof(UpstreamOptions));                       // (C1) + tls, tls_options; (C2) + expect, reserved
     }
 
     /// <summary>
@@ -73,6 +74,7 @@ public sealed unsafe class UpstreamTests
         Assert.Equal(Einval, Create(members, 1, o => o with { Policy = 2 }));
         Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 2 }));               // (C1) the word's old reserved check
         Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 1u << 31 }));
+        Assert.Equal(Einval, Create(members, 1, o => o with { Reserved = 1 }));            // (C2) after expect_timeout_ms
         members[0].Address.Port = 0;
         Assert.Equal(Einval, Create(members, 1, o => o));
         members[0].Address.Port = 9;
@@ -101,6 +103,7 @@ public sealed unsafe class UpstreamTests
         Assert.Equal(0, Native.UpstreamCreate(null, null));
         Assert.Equal(0, Create(members, 64, o => o with { Policy = UpstreamAbi.RoundRobin }));
         Assert.Equal(0, Create(members, 1, o => o with { Flags = UpstreamAbi.FailFast, LifetimeMs = 1000 }));
+        Assert.Equal(0, Create(members, 1, o => o with { ExpectTimeoutMs = 250 }));                // (C2) any window
     }
 
     /// <summary>

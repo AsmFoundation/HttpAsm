@@ -1678,14 +1678,18 @@ internal sealed unsafe class StreamEngine : IDisposable
     /// <param name="onCanceled">Runs on the worker when head() hears -ECANCELED (a post the worker's end ended).</param>
     /// <param name="onStream">Runs on the worker inside head() once it named a stream: a read lent there comes before
     /// the worker's handling of the head returned.</param>
+    /// <param name="expect">(C2) The request expects 100 (Continue): HTTPASM_REQUEST_EXPECT_CONTINUE in its flags.</param>
+    /// <param name="method">The method; null: GET without a body, POST with one.</param>
     /// <returns>The call (the engine releases it).</returns>
     /// <exception cref="InvalidOperationException">The post was refused.</exception>
     public StreamCall Post(nint upstream, string target, bool pull, Func<StreamCall, int, int>? push = null, byte[]? body = null,
-        bool lent = false, Action<StreamCall>? onCanceled = null, Action<StreamCall>? onStream = null)
+        bool lent = false, Action<StreamCall>? onCanceled = null, Action<StreamCall>? onStream = null, bool expect = false,
+        string? method = null)
     {
         var call = new StreamCall(this, pull) { Push = push, OnCanceled = onCanceled, OnStream = onStream };
-        int result = Submit(Server, upstream, body is null ? "GET" : "POST", target, body, (nuint)(body?.Length ?? 0),
-            (pull ? StreamAbi.Pull : 0) | (lent ? StreamAbi.Lent : 0), true, true, call);
+        int result = Submit(Server, upstream, method ?? (body is null ? "GET" : "POST"), target, body, (nuint)(body?.Length ?? 0),
+            (pull ? StreamAbi.Pull : 0) | (lent ? StreamAbi.Lent : 0), true, true, call,
+            expect ? Abi.RequestExpectContinue : 0);
         if (result != 0)
         {
             Forget(call);
@@ -1702,14 +1706,16 @@ internal sealed unsafe class StreamEngine : IDisposable
     /// <param name="length">The body's length, or null: chunked.</param>
     /// <param name="pull">The answer's body pulled, or pushed.</param>
     /// <param name="method">The method (POST by default).</param>
+    /// <param name="expect">(C2) The request expects 100 (Continue): HTTPASM_REQUEST_EXPECT_CONTINUE in its flags.</param>
     /// <returns>The call, its <see cref="StreamCall.Upload"/> the handle the sends take.</returns>
     /// <exception cref="InvalidOperationException">The post was refused.</exception>
-    public StreamCall PostUpload(nint upstream, string target, long? length, bool pull = true, string method = "POST")
+    public StreamCall PostUpload(nint upstream, string target, long? length, bool pull = true, string method = "POST",
+        bool expect = false)
     {
         var call = new StreamCall(this, pull);
         nint stream = 0;
         int result = SubmitUpload(Server, upstream, method, target, length is { } l ? (nuint)l : UploadAbi.LengthUnknown,
-            pull ? StreamAbi.Pull : 0, UploadParts.All, call, &stream);
+            pull ? StreamAbi.Pull : 0, UploadParts.All, call, &stream, expect ? Abi.RequestExpectContinue : 0);
         if (result != 0)
         {
             Forget(call);
@@ -1787,6 +1793,46 @@ internal sealed unsafe class StreamEngine : IDisposable
             {
                 Forget(call);
                 throw new InvalidOperationException($"httpasm_upstream_post: {result}");
+            }
+        }
+
+        return call;
+    }
+
+    /// <summary>(C2: Expect: 100-continue) Posts a request with a body whose answer comes whole - httpasm_upstream_post
+    /// (the body copied) or httpasm_upstream_post_borrowed (the body lent: a copy in native memory the call owns, freed
+    /// with it, so it outlives done()) - its done() recorded as head()'s whole answer.</summary>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="method">The method.</param>
+    /// <param name="target">The target.</param>
+    /// <param name="body">The body.</param>
+    /// <param name="borrowed">Lend the body (httpasm_upstream_post_borrowed), or have it copied.</param>
+    /// <param name="requestFlags">The request's HTTPASM_REQUEST_* flags (an expectation's).</param>
+    /// <returns>The call (the engine releases it).</returns>
+    /// <exception cref="InvalidOperationException">The post was refused.</exception>
+    public StreamCall PostBody(nint upstream, string method, string target, byte[] body, bool borrowed, uint requestFlags)
+    {
+        var call = new StreamCall(this, pull: false);
+        byte* lent = borrowed && body.Length > 0 ? call.Own(body) : null;
+        const string authority = "post.test";
+        byte[] text = Encoding.Latin1.GetBytes(method + target + authority);
+        fixed (byte* t = text)
+        fixed (byte* b = body)
+        {
+            var request = new HttpRequest
+            {
+                Method = t, MethodLength = (uint)method.Length,
+                Target = t + method.Length, TargetLength = (uint)target.Length,
+                Authority = t + method.Length + target.Length, AuthorityLength = (uint)authority.Length,
+                Flags = requestFlags,
+            };
+            int result = borrowed
+                ? Native.UpstreamPostBorrowed(Server, upstream, &request, lent, (nuint)body.Length, StreamCall.HeadCallback, call.Context)
+                : Native.UpstreamPost(Server, upstream, &request, b, (nuint)body.Length, StreamCall.HeadCallback, call.Context);
+            if (result != 0)
+            {
+                Forget(call);
+                throw new InvalidOperationException($"httpasm_upstream_post{(borrowed ? "_borrowed" : "")}: {result}");
             }
         }
 
@@ -1873,9 +1919,10 @@ internal sealed unsafe class StreamEngine : IDisposable
     /// <param name="parts">The callbacks passed (the others NULL).</param>
     /// <param name="call">The call: its context.</param>
     /// <param name="stream">Where the upload's handle goes, or null.</param>
+    /// <param name="requestFlags">(C2) The request's HTTPASM_REQUEST_* flags (an expectation's), 0 by default.</param>
     /// <returns>The post's result.</returns>
     private static int SubmitUpload(nint server, nint upstream, string method, string? target, nuint length, uint flags,
-        UploadParts parts, StreamCall call, nint* stream)
+        UploadParts parts, StreamCall call, nint* stream, uint requestFlags = 0)
     {
         nint head = (parts & UploadParts.Head) != 0 ? StreamCall.HeadCallback : 0;
         nint onBody = (parts & UploadParts.OnBody) != 0 ? StreamCall.BodyCallback : 0;
@@ -1894,6 +1941,7 @@ internal sealed unsafe class StreamEngine : IDisposable
                 Method = t, MethodLength = (uint)method.Length,
                 Target = t + method.Length, TargetLength = (uint)target.Length,
                 Authority = t + method.Length + target.Length, AuthorityLength = (uint)authority.Length,
+                Flags = requestFlags,
             };
             return Native.UpstreamPostUpload(server, upstream, &request, length, flags, head, onBody, onSent, call.Context, stream);
         }
@@ -1910,9 +1958,10 @@ internal sealed unsafe class StreamEngine : IDisposable
     /// <param name="head">False to pass a NULL head.</param>
     /// <param name="onBody">False to pass a NULL on_body.</param>
     /// <param name="call">The call: its context.</param>
+    /// <param name="requestFlags">(C2) The request's HTTPASM_REQUEST_* flags (an expectation's), 0 by default.</param>
     /// <returns>The post's result.</returns>
     private static int Submit(nint server, nint upstream, string method, string target, byte[]? body, nuint length, uint flags,
-        bool head, bool onBody, StreamCall call)
+        bool head, bool onBody, StreamCall call, uint requestFlags = 0)
     {
         const string authority = "post.test";
         byte[] text = Encoding.Latin1.GetBytes(method + target + authority);
@@ -1924,6 +1973,7 @@ internal sealed unsafe class StreamEngine : IDisposable
                 Method = t, MethodLength = (uint)method.Length,
                 Target = t + method.Length, TargetLength = (uint)target.Length,
                 Authority = t + method.Length + target.Length, AuthorityLength = (uint)authority.Length,
+                Flags = requestFlags,
             };
             return Native.UpstreamPostStreamed(server, upstream, &request, b, length, flags,
                 head ? StreamCall.HeadCallback : 0, onBody ? StreamCall.BodyCallback : 0, call.Context);
@@ -1972,6 +2022,9 @@ internal sealed unsafe class StreamCall
     /// <summary>Set by the final on_body.</summary>
     private readonly ManualResetEventSlim ended = new();
 
+    /// <summary>(C2: Expect: 100-continue) Set by on_sent's pieceless call: the body may come.</summary>
+    private readonly ManualResetEventSlim continued = new();
+
     /// <summary>Released by each on_body of a pulled stream (a read answered).</summary>
     private readonly SemaphoreSlim readDone = new(0);
 
@@ -2008,7 +2061,8 @@ internal sealed unsafe class StreamCall
     /// <summary>(C2's uploads) The upload's handle (httpasm_upstream_post_upload's *stream), or 0 for another post.</summary>
     public nint Upload { get; set; }
 
-    /// <summary>(C2's uploads) Every on_sent call so far: the piece's index (the order sent) and its status.</summary>
+    /// <summary>(C2's uploads) Every on_sent call so far: the piece's index (the order sent) and its status - (C2:
+    /// Expect: 100-continue) index -1 for the pieceless call that says the body may come.</summary>
     public List<(int Piece, int Status)> SentPieces
     {
         get
@@ -2102,6 +2156,29 @@ internal sealed unsafe class StreamCall
     /// <param name="count">How many calls.</param>
     public void WaitCalls(int count) =>
         Assert.True(SpinWait.SpinUntil(() => Calls.Count >= count, 20_000), $"on_body ran {Calls.Count} times, {count} awaited");
+
+    /// <summary>(C2: Expect: 100-continue) Whether on_sent's pieceless call came: the body may come.</summary>
+    public bool Continued => continued.IsSet;
+
+    /// <summary>(C2: Expect: 100-continue) Waits for on_sent's pieceless call: the server's 100 came, or the window
+    /// passed.</summary>
+    public void WaitContinued() => Assert.True(continued.Wait(20_000), "on_sent(NULL) never came");
+
+    /// <summary>(C2: Expect: 100-continue) Copies octets into native memory the call owns, freed with it: a lent body
+    /// that outlives done() and every attempt.</summary>
+    /// <param name="octets">The octets (not empty).</param>
+    /// <returns>The copy.</returns>
+    public byte* Own(ReadOnlySpan<byte> octets)
+    {
+        var data = (byte*)NativeMemory.Alloc((nuint)octets.Length);
+        octets.CopyTo(new Span<byte>(data, octets.Length));
+        lock (buffers)
+        {
+            buffers.Add((nint)data);
+        }
+
+        return data;
+    }
 
     /// <summary>(C2's uploads) Waits until on_sent ran this many times.</summary>
     /// <param name="count">How many pieces given back.</param>
@@ -2255,9 +2332,10 @@ internal sealed unsafe class StreamCall
         }
     }
 
-    /// <summary>(C2's uploads) on_sent: records which piece came back and its status. On the worker; never throws.</summary>
+    /// <summary>(C2's uploads) on_sent: records which piece came back and its status - (C2: Expect: 100-continue) or,
+    /// with no piece, that the body may come. On the worker; never throws.</summary>
     /// <param name="context">The call's handle.</param>
-    /// <param name="piece">The piece given back.</param>
+    /// <param name="piece">The piece given back, or null: the body may come.</param>
     /// <param name="status">0 sent, below 0 the upload's end without it.</param>
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static void OnSent(nint context, UploadPiece* piece, int status)
@@ -2272,6 +2350,14 @@ internal sealed unsafe class StreamCall
             lock (call.calls)
             {
                 call.threads.Add(Environment.CurrentManagedThreadId);
+                if (piece is null)
+                {
+                    // (C2: Expect: 100-continue) No piece: the body may come now - recorded in order, as -1.
+                    call.sent.Add((-1, status));
+                    call.continued.Set();
+                    return;
+                }
+
                 int index = call.pieces.IndexOf((nint)piece);
                 if (index < 0)
                 {

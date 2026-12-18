@@ -88,8 +88,9 @@ ha_interest_mask:
     jnz     .out
     ; A connection this worker opened to an upstream (upstream.asm): its state alone decides.
     ; OUT while it dials or sends (US_CONNECTING, US_SENDING, and - M5's client, C1 - a TLS
-    ; handshake's flight that met a full socket, US_HS_SEND); IN and RDHUP while an answer comes,
-    ; the handshake waits for the server's records (US_HANDSHAKE), or it idles (an idle one that
+    ; handshake's flight that met a full socket, US_HS_SEND); IN and RDHUP while an answer comes
+    ; (C2: or the server's word on a held body, US_EXPECT), the handshake waits for the server's
+    ; records (US_HANDSHAKE), or it idles (an idle one that
     ; wakes is done: the upstream closed it, or sent stray octets - over TLS, records that are
     ; not application data are taken and it stays).
     mov     esi, EPOLLOUT

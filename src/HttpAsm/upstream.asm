@@ -117,6 +117,9 @@ httpasm_upstream_create:
     ; (C1) the last word: lifetime_ms (any value) and flags, only the ones this library knows
     test    dword [rbx + httpasm_upstream_options.flags], ~HTTPASM_UPSTREAM_FAIL_FAST
     jnz     .fail
+    ; (C2) and after expect_timeout_ms (any value) the reserved word: 0, so a later library may give it a meaning
+    cmp     dword [rbx + httpasm_upstream_options.reserved], 0
+    jne     .fail
     mov     rdx, [rbx + httpasm_upstream_options.members]
     mov     ecx, r14d
     xor     esi, esi                        ; (M5's client, C1) any member over TLS
@@ -207,6 +210,7 @@ httpasm_upstream_create:
     UP_SETTING fail_ms, fail_duration_ms, HA_UP_FAIL_MS
     UP_SETTING try_ms, try_duration_ms, HA_UP_TRY_MS
     UP_SETTING max_conns, max_connections, HA_UP_MAX_CONNS
+    UP_SETTING expect_ms, expect_timeout_ms, HA_UP_EXPECT_MS
     mov     rax, [rbx + httpasm_upstream_options.max_response]
     mov     ecx, HA_UP_MAX_RESPONSE
     test    rax, rax
@@ -411,6 +415,7 @@ httpasm_exchange_send:
     mov     rsi, r13
     mov     rdx, r14
     xor     ecx, ecx                        ; the body copied: the caller's may go on return
+    mov     r8d, HTTPASM_REQUEST_CLOSE      ; (C2) no expectation: an exchange's body is whole in hand
     call    up_prepare
     test    rax, rax
     js      .out                            ; -HTTPASM_ERROR_* (nothing sent) or -ENOMEM: eax holds it
@@ -464,15 +469,21 @@ httpasm_exchange_send:
 ; up_prepare: a request's record, framed and serialized once - the part httpasm_exchange_send and
 ;   (M5's client, C0) httpasm_upstream_post share, so a posted request leaves with exactly the
 ;   octets an exchange's would. The request is framed as httpasm_client_send frames it
-;   (Content-Length from length, or 0 for POST, PUT and PATCH; only HTTPASM_REQUEST_CLOSE kept of
-;   the caller's flags) and written with its body into one block, so the caller's request and body
+;   (Content-Length from length, or 0 for POST, PUT and PATCH; of the caller's flags only those r8d
+;   names kept) and written with its body into one block, so the caller's request and body
 ;   may go once this returns, and a retry on another connection sends the very same octets.
+;   (C2: Expect: 100-continue) A post keeps HTTPASM_REQUEST_EXPECT_CONTINUE: when the writer wrote
+;   the expectation - content follows: chunked, or a Content-Length above 0 - the record's .hold is
+;   the head's octets, all that may leave before the server's word (up_write); else 0. An exchange
+;   keeps no expectation: its body is whole in hand, and holding it would only cost a round trip.
 ;   (C1's write side) A borrowed body (ecx = 1: httpasm_upstream_post_borrowed) is not copied: the
 ;   block holds the head alone, and the record names the caller's body, which the caller keeps
 ;   unchanged until done() - up_write sends the two pieces with one sendmsg.
 ;   In: rdi = request, rsi = body (the caller checked it: not NULL when length is not 0),
-;       rdx = length, ecx = 1 to borrow the body, 0 to copy it.
-;   Out: rax = the record - .bytes, .length, .method, .close, .body and .body_length set; .next,
+;       rdx = length, ecx = 1 to borrow the body, 0 to copy it, (C2) 2 for an upload's head alone;
+;       r8d = the caller's flags kept: HTTPASM_REQUEST_CLOSE (an exchange's), and
+;       HTTPASM_REQUEST_EXPECT_CONTINUE too (a post's).
+;   Out: rax = the record - .bytes, .length, .method, .close, .hold, .body and .body_length set; .next,
 ;   .error, .attempts, .upstream and .worker 0; .exchange, .done, .context and .started left for
 ;   the caller - or a negative rax: -HTTPASM_ERROR_* (the writer refused the request) or -ENOMEM,
 ;   with nothing left allocated. (rax is tested whole: every caller returns eax, which holds the
@@ -483,7 +494,8 @@ PRE_REQUEST equ 0       ; httpasm_request: the caller's, with this client's fram
 PRE_CAP     equ 96      ; the serialized block's capacity
 PRE_BYTES   equ 104     ; the block
 PRE_TOTAL   equ 112     ; its octets: head and body
-PRE_FRAME   equ 120     ; four pushes + 120: aligned for the calls
+PRE_KEEP    equ 120     ; (C2) the caller's flags kept (r8d at entry: the calls below clobber r8)
+PRE_FRAME   equ 136     ; four pushes + 136: aligned for the calls
 ; httpasm_request must fit the room for its copy (PRE_CAP): a larger one fails the assembly ("TIMES
 ; value -1 is negative"). An assembly-time check, not an %if: the coverage build preprocesses each
 ; source alone (tests/coverage/instrument.cs), where a struc's size is unknown. It emits nothing.
@@ -500,6 +512,7 @@ up_prepare:
     mov     r14, rdx                        ; length
     mov     ebx, ecx                        ; borrow (1), copy (0) or (C2) an upload's head alone (2): rbx is the
                                             ; record only at the end
+    mov     [rsp + PRE_KEEP], r8d
 
     ; The request with this client's framing (as httpasm_client_send frames it).
     lea     rdi, [rsp + PRE_REQUEST]
@@ -517,7 +530,8 @@ up_prepare:
     mov     esi, [rsp + PRE_REQUEST + httpasm_request.method_length]
     call    ha_method_lookup
     mov     [rsp + PRE_REQUEST + httpasm_request.method_id], ax
-    and     dword [rsp + PRE_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CLOSE
+    mov     edx, [rsp + PRE_KEEP]           ; (eax: the method's id, compared below)
+    and     [rsp + PRE_REQUEST + httpasm_request.flags], edx
     cmp     ebx, 2
     jne     .framing                        ; (C2) an upload: framed by its length, or chunked when unknown
     cmp     r14, HTTPASM_UPSTREAM_LENGTH_UNKNOWN
@@ -590,6 +604,24 @@ up_prepare:
     test    dword [rsp + PRE_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CLOSE
     setnz   al
     mov     [rbx + usend.close], eax
+    ; (C2: Expect: 100-continue) A kept expectation the writer wrote - content follows: chunked, or a
+    ; Content-Length above 0 (it drops the flag otherwise, RFC9110-10.1.1-11.1) - holds the body: only
+    ; the head (the block's octets less a copied body's) may leave before the server's word.
+    xor     ecx, ecx
+    mov     eax, [rsp + PRE_REQUEST + httpasm_request.flags]
+    test    eax, HTTPASM_REQUEST_EXPECT_CONTINUE
+    jz      .held
+    test    eax, HTTPASM_REQUEST_CHUNKED
+    jnz     .holds
+    test    eax, HTTPASM_REQUEST_CONTENT_LENGTH
+    jz      .held
+    cmp     qword [rsp + PRE_REQUEST + httpasm_request.content_length], 0
+    je      .held
+.holds:
+    mov     rcx, [rsp + PRE_TOTAL]
+    sub     rcx, r12                        ; the head's octets
+.held:
+    mov     [rbx + usend.hold], rcx
     xor     eax, eax
     mov     [rbx + usend.next], rax
     mov     [rbx + usend.error], rax        ; (and .attempts: its first try)
@@ -745,6 +777,7 @@ httpasm_upstream_post:
     mov     rsi, r13
     mov     rdx, r14
     mov     ecx, [rsp + PST_MODE]           ; borrowed (httpasm_upstream_post_borrowed) or copied
+    mov     r8d, HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE  ; (C2) a post's expectation kept
     call    up_prepare
     test    rax, rax
     js      .out                            ; -HTTPASM_ERROR_* or -ENOMEM: eax holds it
@@ -985,6 +1018,7 @@ httpasm_upstream_post_streamed:
     mov     ecx, r15d
     shr     ecx, 1
     and     ecx, 1                          ; up_prepare's mode: 1 lent (HTTPASM_UPSTREAM_STREAM_LENT), 0 copied
+    mov     r8d, HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE  ; (C2) a post's expectation kept
     call    up_prepare
     test    rax, rax
     js      .out                            ; -HTTPASM_ERROR_* or -ENOMEM: eax holds it
@@ -1224,6 +1258,7 @@ httpasm_upstream_post_upload:
     xor     esi, esi                        ; no body now: it follows in pieces
     mov     rdx, r14
     mov     ecx, 2                          ; up_prepare's mode 2: the head alone, framed for the pieces
+    mov     r8d, HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE  ; (C2) a post's expectation kept
     call    up_prepare
     test    rax, rax
     js      .out                            ; -HTTPASM_ERROR_* or -ENOMEM: eax holds it
@@ -2173,6 +2208,8 @@ up_assign:
 ;   (C1's write side) A borrowed body (usend.body_length not 0) goes with its head's block in one
 ;   sendmsg of the two pieces, from where upx.written left off - the body read from the caller's
 ;   memory, never copied here.
+;   (C2: Expect: 100-continue) While the body is held (usend.hold) every path writes no further than
+;   the head; the head out, the server's word is waited for (US_EXPECT) before any of the body.
 ;   In: rdi = conn (US_SENDING, with a request). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 UW_IOV      equ 0       ; (C1's write side) two iovecs: what is left of the head, then of the body
@@ -2188,6 +2225,8 @@ up_write:
     mov     r12, [rbx + UPX + upx.send]
     cmp     qword [rbx + UPX + upx.tls], 0
     jne     .tls                            ; (M5's client, C1) sealed into records
+    cmp     qword [r12 + usend.hold], 0
+    jne     .send                           ; (C2: Expect) the head alone, whatever follows it
     cmp     qword [r12 + usend.body_length], 0
     jne     .pieces
     test    dword [r12 + usend.stream], UST_UPLOAD
@@ -2197,6 +2236,9 @@ up_write:
     mov     rsi, [r12 + usend.bytes]
     add     rsi, [rbx + UPX + upx.written]
     mov     rdx, [r12 + usend.length]
+    mov     rax, [r12 + usend.hold]
+    test    rax, rax
+    cmovnz  rdx, rax                        ; (C2: Expect) no further than the head while the body is held
     sub     rdx, [rbx + UPX + upx.written]
     mov     r10d, MSG_NOSIGNAL | MSG_DONTWAIT
     xor     r8d, r8d
@@ -2210,10 +2252,15 @@ up_write:
     test    rax, rax
     js      .failed
     add     [rbx + UPX + upx.written], rax
-    mov     rax, [rbx + UPX + upx.written]
-    cmp     rax, [r12 + usend.length]
+    mov     rax, [r12 + usend.length]
+    mov     rcx, [r12 + usend.hold]
+    test    rcx, rcx
+    cmovnz  rax, rcx                        ; (C2: Expect) the head is all that may go while the body is held
+    cmp     [rbx + UPX + upx.written], rax
     jb      .send
 .sent:
+    cmp     qword [r12 + usend.hold], 0
+    jne     .expect                         ; (C2: Expect) the head left: the server's word comes before the body
     test    dword [r12 + usend.stream], UST_UPLOAD
     jnz     .upload                         ; (C2) an upload's head left: its pieces
 .response:
@@ -2222,6 +2269,18 @@ up_write:
     mov     qword [rbx + UPX + upx.scan_from], 0
     mov     rdi, rbx
     call    response_timer
+    mov     rdi, rbx
+    call    ha_set_interest                 ; IN and RDHUP
+    jmp     .out
+.expect:
+    ; (C2: Expect: 100-continue) The head left, its body held: the answer's turn for the server's word - a 100
+    ; (Continue) releases the body, a final answer refuses it (up_read) - within the expectation's window, whose
+    ; end releases it too (ha_up_expire).
+    mov     dword [rbx + conn.state], US_EXPECT
+    mov     qword [rbx + UPX + upx.scan_from], 0
+    mov     dword [rbx + UPX + upx.continued], 0
+    mov     rdi, rbx
+    call    expect_timer
     mov     rdi, rbx
     call    ha_set_interest                 ; IN and RDHUP
     jmp     .out
@@ -2293,6 +2352,9 @@ up_write:
     jnz     .full
     mov     rax, [r12 + usend.length]
     add     rax, [r12 + usend.body_length]
+    mov     rdx, [r12 + usend.hold]
+    test    rdx, rdx
+    cmovnz  rax, rdx                        ; (C2: Expect) the head alone while the body is held
     mov     rcx, [rbx + UPX + upx.written]
     cmp     rcx, rax
     jae     .sent                           ; all of it sealed, and the records gone
@@ -2301,6 +2363,8 @@ up_write:
     jae     .tls_body
     mov     rsi, [r12 + usend.bytes]        ; the head's rest
     add     rsi, rcx
+    cmp     rdx, rax
+    cmova   rdx, rax                        ; (C2: Expect) a copied body's block holds more than may go yet
     sub     rdx, rcx
     jmp     .seal
 .tls_body:
@@ -2917,10 +2981,14 @@ ha_up_event:
     je      .sending
     cmp     eax, US_IDLE
     je      .idle
+    cmp     eax, US_EXPECT
+    je      .answer                         ; (C2: Expect) the server's word, read as an answer (before the
+                                            ; handshake's range: US_EXPECT is above it)
     cmp     eax, US_HANDSHAKE
     jae     .handshake                      ; (M5's client, C1) US_HANDSHAKE or US_HS_SEND
     test    dword [rbx + conn.flags], C_READ_PAUSED
     jnz     .paused                         ; (M5's client, C2) a streamed body its caller is not reading
+.answer:
     mov     rdi, rbx                        ; a response is on its way
     call    up_read
     jmp     .out
@@ -3001,7 +3069,10 @@ ha_up_event:
 ; Whole: up_complete. The end of the stream ends a body delimited by the close; anywhere else it
 ; is the upstream's reset, retried elsewhere when nothing of the answer came and the request may
 ; be repeated (may_repeat). A body's octets keep its window open (response_timer).
-;   In: rdi = conn (US_HEAD .. US_UNTIL_CLOSE). Clobbers the caller-saved registers.
+;   (C2: Expect: 100-continue) In US_EXPECT the answer is the server's word on a held body: a 100
+;   (Continue) releases it (expect_release), a final answer refuses it (expect_refuse) and is
+;   delivered as any is; octets that come do not extend the expectation's window.
+;   In: rdi = conn (US_HEAD .. US_UNTIL_CLOSE, or US_EXPECT). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 up_read:
@@ -3068,6 +3139,8 @@ up_read:
     add     [rbx + conn.rlen], rax
     cmp     dword [rbx + conn.state], US_HEAD
     je      .parse
+    cmp     dword [rbx + conn.state], US_EXPECT
+    je      .parse                          ; (C2: Expect) the expectation's window is its own: octets do not extend it
     mov     rcx, [rbx + UPX + upx.send]
     test    dword [rcx + usend.stream], UST_DRAIN
     jnz     .parse                          ; (C2) a drain's window is its own: what it drops does not extend it
@@ -3079,6 +3152,9 @@ up_read:
     test    rax, rax
     js      .invalid
     mov     rcx, [rbx + UPX + upx.send]
+    cmp     qword [rcx + usend.hold], 0
+    jne     .held                           ; (C2: Expect) its body still waits for the server's word
+.parsed:
     cmp     qword [rcx + usend.on_body], 0
     jne     .streamed                       ; (C2) a streamed answer: up_stream decides
     test    rax, rax
@@ -3086,6 +3162,27 @@ up_read:
     mov     rdi, rbx
     call    up_complete
     jmp     .out
+.held:
+    ; (C2: Expect: 100-continue) Nothing final yet (more needed, still US_EXPECT): a 100 (Continue) among the
+    ; interim answers dropped releases the body (expect_release) - what came after the 100 stays in the input, read
+    ; on as the answer once the body left - else the wait goes on. A final answer first (whole, or its head with a
+    ; body on its way): the body never goes (expect_refuse), and the answer is delivered as any is.
+    test    rax, rax
+    jnz     .expect_refused
+    cmp     dword [rbx + conn.state], US_EXPECT
+    jne     .expect_refused
+    cmp     dword [rbx + UPX + upx.continued], 0
+    je      .room                           ; no word yet: read on
+    mov     rdi, rbx
+    call    expect_release
+    jmp     .out
+.expect_refused:
+    mov     r13, rax                        ; the parse's outcome, for the delivery
+    mov     rdi, rbx
+    call    expect_refuse
+    mov     rax, r13
+    mov     rcx, [rbx + UPX + upx.send]
+    jmp     .parsed
 .streamed:
     mov     rdi, rbx
     mov     esi, eax
@@ -3115,7 +3212,10 @@ up_read:
     mov     r13, rax
     mov     edx, UF_NONE
     cmp     dword [rbx + conn.state], US_HEAD
-    jne     .fail
+    je      .unanswered
+    cmp     dword [rbx + conn.state], US_EXPECT
+    jne     .fail                           ; (C2: Expect: a held body is no part of an answer either)
+.unanswered:
     cmp     qword [rbx + conn.rlen], 0
     jne     .fail                           ; part of the answer came: it may have been acted on
     mov     rdi, rbx
@@ -3964,7 +4064,7 @@ piece_take:
     mov     r12, [rbx + PIECE_UPLOAD]       ; the upload's record
     mov     eax, [r12 + usend.stream]
     mov     edx, -ECANCELED
-    test    eax, UST_FINAL
+    test    eax, UST_FINAL | UST_UNWANTED   ; (C2: Expect) or its body refused by a final answer first
     jnz     .give_back
     mov     edx, -EINVAL
     test    eax, UST_LAST
@@ -3998,6 +4098,67 @@ piece_take:
 .out:
     pop     r13
     pop     r12
+    pop     rbx
+    ret
+
+; expect_release: (C2: the owner's pick of 2026-12-18, "The rest of C2": Expect: 100-continue) the server's 100
+; (Continue) came, or the expectation's window passed: the held body goes, as .NET's handler sends it then. .hold is 0
+; for good (a request repeated on another connection then sends its body at once, as RFC 9110 10.1.1 lets a client),
+; the body's window is the response's from now (response_timer: a full socket waits within it, as an upload's does),
+; the connection writes again (US_SENDING, up_write), and an upload's caller hears it may send its pieces:
+; on_sent(context, NULL, 0), before any piece's own on_sent - pieces it sent meanwhile were held, in order.
+;   In: rdi = conn (US_EXPECT; its timer on the heap or taken off it). Clobbers the caller-saved registers. Keeps rbx,
+;   rbp, r12-r15.
+align 16
+expect_release:
+    push    rbx                             ; one push: aligned for the calls
+    mov     rbx, rdi
+    mov     rax, [rbx + UPX + upx.send]
+    mov     qword [rax + usend.hold], 0
+    mov     dword [rbx + conn.state], US_SENDING
+    mov     rdi, rbx
+    call    response_timer
+    mov     rax, [rbx + UPX + upx.send]
+    test    dword [rax + usend.stream], UST_UPLOAD
+    jz      .write
+    mov     rdi, [rax + usend.context]
+    xor     esi, esi                        ; no piece: the body may come
+    xor     edx, edx
+    call    [rax + usend.on_sent]
+.write:
+    mov     rdi, rbx
+    pop     rbx
+    jmp     up_write                        ; (a tail call: its contract is this one's)
+
+; expect_refuse: (C2: Expect: 100-continue) a final answer came before the server's 100 (Continue) and before the
+; window passed: the held body never goes (.hold 0), and the connection closes after the answer (.close) - the server
+; may still wait for that body, and would read the next request as it. (.NET's handler sends a small body, or any
+; body after a success, to keep its connection; here a refused body is never sent, and the next request dials.) An
+; upload's pieces held go back now, -ECANCELED, and so does any taken later (UST_UNWANTED: piece_take); its caller
+; hears no on_sent(NULL) - head() comes with the answer instead.
+;   In: rdi = conn (its request's body held). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+align 16
+expect_refuse:
+    push    rbx                             ; one push: aligned for the calls
+    mov     rbx, [rdi + UPX + upx.send]
+    mov     qword [rbx + usend.hold], 0
+    mov     dword [rbx + usend.close], 1
+    test    dword [rbx + usend.stream], UST_UPLOAD
+    jz      .out
+    lock or dword [rbx + usend.stream], UST_UNWANTED
+.piece:
+    mov     rsi, [rbx + usend.piece_first]
+    test    rsi, rsi
+    jz      .given
+    mov     rax, [rsi + PIECE_NEXT]
+    mov     [rbx + usend.piece_first], rax
+    mov     rdi, rbx
+    mov     edx, -ECANCELED
+    call    piece_answer                    ; (not final yet: it never frees the record)
+    jmp     .piece
+.given:
+    mov     qword [rbx + usend.piece_last], 0
+.out:
     pop     rbx
     ret
 
@@ -4466,6 +4627,14 @@ up_parse:
     jb      .final                          ; 000-099: invalid, a final answer like a 5xx (RFC9110-15-6)
     cmp     ecx, 101
     je      .bad_status                     ; a protocol switch this client never asked for
+    ; (C2: Expect: 100-continue) A 100 (Continue) to a request whose body is held is the server's word for it
+    ; (up_read releases it); any other interim answer, or a 100 once the body went, is only dropped.
+    cmp     ecx, 100
+    jne     .interim
+    cmp     dword [rbx + conn.state], US_EXPECT
+    jne     .interim
+    mov     dword [rbx + UPX + upx.continued], 1
+.interim:
     mov     rcx, [rbx + conn.rlen]          ; an interim response: out of the input, then the next
     sub     rcx, rax
     mov     [rbx + conn.rlen], rcx
@@ -5102,6 +5271,18 @@ pool_kick:
     pop     rbx
     ret
 
+; expect_timer: (C2: Expect: 100-continue) a held body's window starts now: the server's 100 (Continue) must come
+; within upstream.expect_ms, or the body goes anyway (ha_up_expire). In: rdi = conn. Clobbers the caller-saved
+; registers.
+align 16
+expect_timer:
+    mov     rax, [rdi + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    mov     esi, [rax + upstream.expect_ms]
+    mov     rax, [rdi + conn.worker]
+    add     rsi, [rax + worker.now_ms]
+    jmp     heap_set
+
 ; response_timer: the response's window starts now (its head must come, or a body move, within
 ; response_ms). In: rdi = conn. Clobbers the caller-saved registers.
 align 16
@@ -5344,6 +5525,8 @@ ha_up_expire:
     mov     eax, [r12 + conn.state]
     cmp     eax, US_IDLE
     je      .idle_over
+    cmp     eax, US_EXPECT
+    je      .expect_over                    ; (C2: Expect: tested before the dial's range, which it is above)
     mov     edx, UF_NONE
     cmp     eax, US_CONNECTING
     je      .dial_over
@@ -5360,6 +5543,12 @@ ha_up_expire:
 .idle_over:
     mov     rdi, r12
     call    up_retire
+    jmp     .timers
+.expect_over:
+    ; (C2: Expect: 100-continue) No word from the server within the window: the held body goes anyway, as .NET's
+    ; handler sends it after Expect100ContinueTimeout (RFC 9110 10.1.1: a client should not wait indefinitely).
+    mov     rdi, r12
+    call    expect_release
     jmp     .timers
 .ticks:
     mov     r12, [rbx + worker.pools]
