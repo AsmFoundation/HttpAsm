@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.Http;
+using System.Net.Security;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -9,13 +11,14 @@ using RequestBody = HttpAsm.Net.Http.Internal.RequestBody;
 namespace HttpAsm.Tests;
 
 /// <summary>
-/// (M5's client, C1's write side, 2026-12-14) How HttpAsmHandler sends a request's body: the content's own memory for
-/// the four types that serialize an immutable buffer of their own (ByteArrayContent, StringContent,
-/// FormUrlEncodedContent, ReadOnlyMemoryContent), any other content's octets copied into an array from .NET's shared
-/// pool - either lent to the library, the workers engine through httpasm_upstream_post_borrowed, the blocking engine's
-/// client from the pinned memory; a content that writes other than its declared length is refused before anything is
-/// sent, as SocketsHttpHandler refuses it. Every body is checked octet for octet at the upstream (its length and
-/// SHA-256), through both engines.
+/// (M5's client, C1's write side, 2026-12-14; C2's streamed uploads, 2026-12-18) How HttpAsmHandler sends a request's
+/// body: the content's own memory, lent whole, for the four types that serialize an immutable buffer of their own
+/// (ByteArrayContent, StringContent, FormUrlEncodedContent, ReadOnlyMemoryContent); any other content, through the
+/// workers engine, streamed as it writes itself (the owner's pick of 2026-12-18, "The rest of C2": 64 KiB pooled
+/// pieces lent to the worker, four out at most, framed by the content's length or chunked without one), and through
+/// the blocking engine copied whole into an array from .NET's shared pool. A content that writes other than its
+/// declared length is refused, as SocketsHttpHandler refuses it. Every body is checked octet for octet at the upstream
+/// (its length and SHA-256), through both engines.
 /// </summary>
 public sealed class HttpClientUploadTests
 {
@@ -40,11 +43,12 @@ public sealed class HttpClientUploadTests
     private static string Digest(ReadOnlySpan<byte> body) => $"{body.Length} {Convert.ToHexString(SHA256.HashData(body))}";
 
     /// <summary>
-    /// Every shape of content, through both engines, twice over (the pool hands its arrays back and out again):
-    /// ByteArrayContent from empty to 3 MiB and 7 octets, StringContent, FormUrlEncodedContent and
+    /// Every shape of content, through both engines, twice over (the pool hands its arrays and pieces back and out
+    /// again): ByteArrayContent from empty to 3 MiB and 7 octets, StringContent, FormUrlEncodedContent and
     /// ReadOnlyMemoryContent over a slice (their own memory, kept), and StreamContent over a stream that gives at most
-    /// 997 octets a read - of unknown length (copied from 16 KiB, doubling) and with its length declared (copied at
-    /// that length) - by POST and by PUT. The upstream sees each body whole, and its Content-Length equal to it.
+    /// 997 octets a read - of unknown length and with its length declared - by POST and by PUT. The upstream sees each
+    /// body whole, framed by its Content-Length - but for an unknown length through the workers engine, which streams
+    /// it chunked (no Content-Length then); the blocking engine reads it whole first and frames it by its length.
     /// </summary>
     [Fact]
     public async Task SendsEveryShapeOfContentThroughBothEngines()
@@ -52,8 +56,10 @@ public sealed class HttpClientUploadTests
         Platform.RequireLinuxX64();
         using var upstream = new ScriptedUpstream(r =>
             UpstreamReply.Ok(r.Header("Content-Length") == r.Body.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                             || (r.Header("Content-Length") is null && r.Header("Transfer-Encoding") == "chunked"
+                                 && r.Target == "/sink/chunked")
                 ? Digest(r.Body)
-                : $"Content-Length {r.Header("Content-Length")} for {r.Body.Length} octets"));
+                : $"Content-Length {r.Header("Content-Length")}, Transfer-Encoding {r.Header("Transfer-Encoding")} for {r.Body.Length} octets"));
         foreach (HttpAsmClientEngine engine in new[] { HttpAsmClientEngine.Workers, HttpAsmClientEngine.Blocking })
         {
             using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = engine, Workers = 1 }));
@@ -77,7 +83,10 @@ public sealed class HttpClientUploadTests
                 await Expect(client.PostAsync(uri, new ReadOnlyMemoryContent(whole.AsMemory(5, 200_000)), TestContext.Current.CancellationToken),
                     whole.AsSpan(5, 200_000).ToArray(), engine, "ReadOnlyMemoryContent");
 
-                await Expect(client.PostAsync(uri, new StreamContent(new TrickleStream(whole, 997)), TestContext.Current.CancellationToken), whole, engine, "StreamContent, length unknown");
+                // (C2) Unknown length: chunked through the workers engine (its own target says it may be), framed by its
+                // length through the blocking engine.
+                var unknownAt = engine == HttpAsmClientEngine.Workers ? new Uri(uri, "/sink/chunked") : uri;
+                await Expect(client.PostAsync(unknownAt, new StreamContent(new TrickleStream(whole, 997)), TestContext.Current.CancellationToken), whole, engine, "StreamContent, length unknown");
 
                 var declared = new StreamContent(new TrickleStream(whole, 997));
                 declared.Headers.ContentLength = whole.Length;
@@ -89,7 +98,8 @@ public sealed class HttpClientUploadTests
     /// <summary>
     /// Contents that break their declared length, through both engines - one that writes its declared 100 octets and
     /// then one more, one that writes 50 of 100, one that writes 101 of 100 in one write: each refused with an
-    /// HttpRequestException before anything is sent, and the next request, a content that keeps its word, goes.
+    /// HttpRequestException before its body leaves (the workers engine's head may have gone: its connection is closed),
+    /// and the next request, a content that keeps its word, goes.
     /// </summary>
     [Fact]
     public async Task RefusesAContentThatBreaksItsDeclaredLength()
@@ -145,6 +155,126 @@ public sealed class HttpClientUploadTests
         }
     }
 
+    /// <summary>
+    /// (C2) A body streams as its content writes it: a content that writes 100 KiB, flushes - which lends its partial
+    /// piece - and then waits, has those 100 KiB at the upstream before it writes the rest; then the rest follows, and
+    /// the answer is the whole body's digest.
+    /// </summary>
+    [Fact]
+    public async Task StreamsABodyAsItsContentWritesIt()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(200 * 1024);
+        var first = new ManualResetEventSlim();
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            var (_, rest) = RawUpstream.ReadHead(socket);
+            var buffer = new byte[65536];
+            if (!StreamOrigin.Fill(socket, rest, buffer, 100 * 1024))
+                return;
+            first.Set();                                                    // the first 100 KiB came before the rest was written
+            if (!StreamOrigin.Fill(socket, rest, buffer, body.Length))
+                return;
+            byte[] answer = Encoding.ASCII.GetBytes(Digest(rest.GetRange(0, body.Length).ToArray()));
+            socket.Send([.. Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {answer.Length}\r\n\r\n"), .. answer]);
+            RawUpstream.WaitForClose(socket);
+        });
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }));
+        var content = new GatedContent(body, 100 * 1024);
+        var sending = client.PostAsync($"http://127.0.0.1:{upstream.Port}/up", content, TestContext.Current.CancellationToken);
+        Assert.True(first.Wait(20_000, TestContext.Current.CancellationToken), "the first part never reached the upstream");
+        content.Go();
+        await Expect(sending, body, HttpAsmClientEngine.Workers, "a content that flushes, then waits");
+    }
+
+    /// <summary>
+    /// (C2) A content that fails while it writes - after its first 200 KiB - fails its request with an
+    /// HttpRequestException whose inner exception is the content's own, as .NET's handler reports it; the connection the
+    /// upload was on is closed, and the next request goes.
+    /// </summary>
+    [Fact]
+    public async Task FailsARequestWhoseContentFails()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(r => UpstreamReply.Ok(Digest(r.Body)));
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }));
+        var uri = new Uri($"http://127.0.0.1:{upstream.Port}/sink");
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            client.PostAsync(uri, new FailingContent(Pattern(200 * 1024)), TestContext.Current.CancellationToken));
+        Assert.IsType<InvalidDataException>(failure.InnerException);
+        byte[] next = Pattern(1000);
+        await Expect(client.PostAsync(uri, new StreamContent(new MemoryStream(next)), TestContext.Current.CancellationToken),
+            next, HttpAsmClientEngine.Workers, "the next request");
+    }
+
+    /// <summary>
+    /// (C2) A request canceled while its content waits halfway - its first 64 KiB lent, the rest never written - ends
+    /// at once with a cancellation, its connection closed (the upstream sees it), and the content's wait ends with it.
+    /// </summary>
+    [Fact]
+    public async Task CancelsAnUploadMidway()
+    {
+        Platform.RequireLinuxX64();
+        var closed = new ManualResetEventSlim();
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            RawUpstream.ReadHead(socket);
+            RawUpstream.WaitForClose(socket);
+            closed.Set();
+        });
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }));
+        var content = new GatedContent(Pattern(200 * 1024), 64 * 1024);
+        using var cancel = new CancellationTokenSource(300);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            client.PostAsync($"http://127.0.0.1:{upstream.Port}/up", content, cancel.Token));
+        Assert.True(closed.Wait(20_000, TestContext.Current.CancellationToken), "the upload's connection stayed open");
+        content.Go();                                                       // (its wait ends; its writes are refused)
+    }
+
+    /// <summary>
+    /// (C2) A body far larger than the window - 32 MiB, four 64 KiB pieces out at most - streams whole, with its length
+    /// declared (Content-Length) and without (chunked), and over TLS: the upstream's digest matches.
+    /// </summary>
+    /// <param name="declared">The length declared, or not.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StreamsALargeBodyThroughItsWindow(bool declared)
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = RandomNumberGenerator.GetBytes(32 << 20);
+        using var upstream = new ScriptedUpstream(r => UpstreamReply.Ok(Digest(r.Body)));
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }));
+        var content = new StreamContent(new TrickleStream(body, 81920));
+        if (declared)
+            content.Headers.ContentLength = body.Length;
+        await Expect(client.PostAsync($"http://127.0.0.1:{upstream.Port}/sink", content, TestContext.Current.CancellationToken),
+            body, HttpAsmClientEngine.Workers, declared ? "32 MiB declared" : "32 MiB chunked");
+    }
+
+    /// <summary>(C2) A streamed body over TLS: the pieces sealed into records, chunked without a length - the origin's
+    /// digest of the decoded body matches.</summary>
+    [Fact]
+    public async Task StreamsABodyOverTls()
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        byte[] body = RandomNumberGenerator.GetBytes(3 << 20);
+        using var origin = new TlsOrigin(pki.Server, c =>
+        {
+            while (TlsOrigin.ReadHead(c.Stream) is { } head)
+                TlsOrigin.Answer(c.Stream, Encoding.ASCII.GetBytes(Digest(TlsOrigin.ReadBody(c.Stream, head))));
+        }, alpn: [SslApplicationProtocol.Http11]);
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions
+        {
+            Workers = 1,
+            Tls = new HttpAsmTlsOptions { TrustedRoots = [pki.Root] },
+        }));
+        await Expect(client.PostAsync($"https://localhost:{origin.Port}/up", new StreamContent(new TrickleStream(body, 81920)),
+            TestContext.Current.CancellationToken), body, HttpAsmClientEngine.Workers, "3 MiB over TLS, chunked");
+        Assert.Empty(origin.Failures);
+    }
+
     /// <summary>A ByteArrayContent subclass: not one of the four exact types, so its body is copied.</summary>
     /// <param name="data">Its octets.</param>
     private sealed class DerivedContent(byte[] data) : ByteArrayContent(data);
@@ -161,6 +291,78 @@ public sealed class HttpClientUploadTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         string answer = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
         Assert.True(answer == Digest(body), $"{engine}, {what}: the upstream saw {answer}, not {Digest(body)}");
+    }
+
+    /// <summary>(C2) A content of a declared length (so the upstream reads its octets plain, Content-Length framed) that
+    /// writes its first part, flushes, waits for the test's word, then writes the rest.</summary>
+    private sealed class GatedContent : HttpContent
+    {
+        /// <summary>The whole body.</summary>
+        private readonly byte[] body;
+
+        /// <summary>The first part's octets.</summary>
+        private readonly int first;
+
+        /// <summary>The test's word: the rest may go.</summary>
+        private readonly TaskCompletionSource go = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>A content of <paramref name="body"/> that pauses after <paramref name="first"/> octets.</summary>
+        /// <param name="body">The body.</param>
+        /// <param name="first">The first part's octets.</param>
+        public GatedContent(byte[] body, int first)
+        {
+            this.body = body;
+            this.first = first;
+        }
+
+        /// <summary>Lets the rest go.</summary>
+        public void Go() => go.TrySetResult();
+
+        /// <summary>Writes the first part, flushes, waits, writes the rest.</summary>
+        /// <param name="stream">The handler's stream.</param>
+        /// <param name="context">Unused.</param>
+        /// <returns>A task that completes once all is written.</returns>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            await stream.WriteAsync(body.AsMemory(0, first));
+            await stream.FlushAsync();
+            await go.Task;
+            await stream.WriteAsync(body.AsMemory(first));
+        }
+
+        /// <summary>The body's length, declared.</summary>
+        /// <param name="length">The body's length.</param>
+        /// <returns>True.</returns>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = body.Length;
+            return true;
+        }
+    }
+
+    /// <summary>(C2) A content of unknown length that writes its body, then fails with an InvalidDataException.</summary>
+    /// <param name="body">What it writes before failing.</param>
+    private sealed class FailingContent(byte[] body) : HttpContent
+    {
+        /// <summary>Writes the body, then throws.</summary>
+        /// <param name="stream">The handler's stream.</param>
+        /// <param name="context">Unused.</param>
+        /// <returns>Never completes successfully.</returns>
+        /// <exception cref="InvalidDataException">Always, after the body.</exception>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            await stream.WriteAsync(body);
+            throw new InvalidDataException("the content failed halfway");
+        }
+
+        /// <summary>The length is not known.</summary>
+        /// <param name="length">0.</param>
+        /// <returns>False.</returns>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
     }
 
     /// <summary>A content of a declared length that writes the pieces it is given, each in a write of its own - one

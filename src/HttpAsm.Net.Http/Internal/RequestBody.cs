@@ -67,10 +67,7 @@ internal sealed class RequestBody : Stream
     /// <exception cref="OperationCanceledException">The token was canceled during the serialization.</exception>
     internal static async ValueTask<RequestBody> ReadAsync(HttpContent content, CancellationToken cancellationToken)
     {
-        var type = content.GetType();
-        var keeping = type == typeof(ByteArrayContent) || type == typeof(StringContent)
-            || type == typeof(FormUrlEncodedContent) || type == typeof(ReadOnlyMemoryContent);
-        var body = new RequestBody(content.Headers.ContentLength, keeping);
+        var body = new RequestBody(content.Headers.ContentLength, Keeps(content));
         try
         {
             await content.CopyToAsync(body, cancellationToken).ConfigureAwait(false);
@@ -86,6 +83,21 @@ internal sealed class RequestBody : Stream
             body.Dispose();
             throw;
         }
+    }
+
+    /// <summary>
+    /// Whether a content is one of the four exact types whose serialization writes an immutable buffer of its own in
+    /// one write - ByteArrayContent, StringContent, FormUrlEncodedContent, ReadOnlyMemoryContent - so its own memory
+    /// can be lent whole (never copied). (C2) The workers engine streams every other content as it writes itself
+    /// (<see cref="UploadBody"/>); the blocking engine copies it whole.
+    /// </summary>
+    /// <param name="content">The request's content.</param>
+    /// <returns>True for exactly those four types (a subclass may override its serialization: false).</returns>
+    internal static bool Keeps(HttpContent content)
+    {
+        var type = content.GetType();
+        return type == typeof(ByteArrayContent) || type == typeof(StringContent)
+            || type == typeof(FormUrlEncodedContent) || type == typeof(ReadOnlyMemoryContent);
     }
 
     /// <summary>The whole body: the content's kept memory, or the copied octets; valid until <see cref="Stream.Dispose()"/>.</summary>

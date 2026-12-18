@@ -700,7 +700,8 @@ internal sealed record UpstreamReply(byte[]? Bytes, bool Close = false, bool Sil
 
 /// <summary>
 /// An HTTP/1.1 upstream on 127.0.0.1 whose every answer a test scripts: it accepts any number of connections,
-/// reads each request (head and Content-Length body), records it, and does what the script says (answer, hang up,
+/// reads each request (head and Content-Length body, or (C2) a chunked one, decoded), records it, and does what the
+/// script says (answer, hang up,
 /// stay silent, after a delay). Each connection is served on a thread of its own (LongRunning), as
 /// <see cref="CannedServer"/> is, so a loaded pool cannot delay it.
 /// </summary>
@@ -828,22 +829,32 @@ internal sealed class ScriptedUpstream : IDisposable
                     headers[line[..colon].Trim()] = line[(colon + 1)..].Trim();
                 }
 
-                int length = headers.TryGetValue("Content-Length", out string? text)
-                    ? int.Parse(text, System.Globalization.CultureInfo.InvariantCulture) : 0;
-                while (input.Count < length)
+                byte[] body;
+                if (headers.TryGetValue("Transfer-Encoding", out string? coding)
+                    && coding.Contains("chunked", StringComparison.OrdinalIgnoreCase))
                 {
-                    int n = socket.Receive(buffer);
-                    if (n == 0)
+                    // (C2) The workers engine streams a content of unknown length chunked: decoded here.
+                    if (StreamOrigin.ReadChunked(socket, input, buffer, []) is not { } chunked)
                     {
                         Interlocked.Increment(ref peerCloses);
                         return;
                     }
 
-                    input.AddRange(buffer.AsSpan(0, n).ToArray());
+                    body = chunked;
                 }
+                else
+                {
+                    int length = headers.TryGetValue("Content-Length", out string? text)
+                        ? int.Parse(text, System.Globalization.CultureInfo.InvariantCulture) : 0;
+                    if (!StreamOrigin.Fill(socket, input, buffer, length))
+                    {
+                        Interlocked.Increment(ref peerCloses);
+                        return;
+                    }
 
-                byte[] body = input.GetRange(0, length).ToArray();
-                input.RemoveRange(0, length);
+                    body = input.GetRange(0, length).ToArray();
+                    input.RemoveRange(0, length);
+                }
                 var request = new UpstreamRequest(connection, ++index, start[0], start[1], headers, body, head);
                 Requests.Enqueue(request);
                 UpstreamReply reply = script(request);

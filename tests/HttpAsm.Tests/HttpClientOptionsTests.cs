@@ -302,9 +302,9 @@ public sealed class HttpClientOptionsTests
     }
 
     /// <summary>
-    /// A request whose headers ask for chunked framing (HttpRequestHeaders.TransferEncodingChunked) with a body of no
-    /// declared length: the body is read whole and framed by the writer with Content-Length - no Transfer-Encoding goes,
-    /// the writer owning the field - and answered.
+    /// A request whose headers ask for chunked framing (HttpRequestHeaders.TransferEncodingChunked) with a body whose
+    /// length its content knows (a MemoryStream's): framed by that length - Content-Length, no Transfer-Encoding, the
+    /// library owning the field - streamed by the workers engine (C2), read whole by the blocking one, and answered.
     /// </summary>
     /// <param name="engine">The engine.</param>
     [Theory]

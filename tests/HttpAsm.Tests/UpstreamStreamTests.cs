@@ -1529,7 +1529,7 @@ internal sealed class StreamOrigin : IDisposable
     /// <param name="buffer">The receive buffer.</param>
     /// <param name="count">How many the input must hold.</param>
     /// <returns>False when the client closed first.</returns>
-    private static bool Fill(Socket socket, List<byte> input, byte[] buffer, int count)
+    internal static bool Fill(Socket socket, List<byte> input, byte[] buffer, int count)
     {
         while (input.Count < count)
         {
@@ -1552,7 +1552,7 @@ internal sealed class StreamOrigin : IDisposable
     /// <param name="buffer">The receive buffer.</param>
     /// <param name="sizes">Receives each chunk's size, in order.</param>
     /// <returns>The body, or null when the client closed first.</returns>
-    private static byte[]? ReadChunked(Socket socket, List<byte> input, byte[] buffer, List<int> sizes)
+    internal static byte[]? ReadChunked(Socket socket, List<byte> input, byte[] buffer, List<int> sizes)
     {
         var body = new List<byte>();
         while (true)

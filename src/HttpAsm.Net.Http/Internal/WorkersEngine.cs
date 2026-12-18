@@ -95,6 +95,15 @@ internal sealed class WorkersEngine : IClientEngine
     /// smaller than it.</summary>
     internal const int AheadSize = 256 * 1024;
 
+    /// <summary>(C2's uploads) Pieces given back by uploads, for the next ones (at most <see cref="PiecesKept"/>).</summary>
+    private readonly ConcurrentQueue<UploadPiece> _pieces = new();
+
+    /// <summary>(C2's uploads) Pieces in <see cref="_pieces"/>, counted beside the queue.</summary>
+    private int _pieceCount;
+
+    /// <summary>(C2's uploads) How many pieces the engine keeps: sixteen uploads' windows.</summary>
+    private const int PiecesKept = 64;
+
     /// <summary>(C2: the owner's pick of 2026-12-18, "Drain, then reuse") The most of an abandoned body's octets its
     /// worker drops to keep the connection (<see cref="HttpAsmClientOptions.MaxResponseDrainSize"/>); 0: no drain.</summary>
     private readonly nuint _drainSize;
@@ -199,13 +208,16 @@ internal sealed class WorkersEngine : IClientEngine
     /// <exception cref="HttpRequestException">The library refused the request (nothing posted), or head() failed it.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled while the request was on its way.</exception>
     public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, CancellationToken cancellationToken) =>
-        // (C1's write side) A request with content is sent with its body lent to the worker (since C2
-        // httpasm_upstream_post_streamed's HTTPASM_UPSTREAM_STREAM_LENT, before it httpasm_upstream_post_borrowed),
-        // whatever its size: C1's write side measured a lent body level with a copied one from 1 to 16 KiB and ahead
-        // from 64 KiB (1.25x at 64 KiB, 2x at 1 MiB), so no size is copied. A request without content posts as before,
-        // with no extra async level.
+        // (C1's write side) A request with content of the four kept types is sent with the content's own memory lent to
+        // the worker (since C2 httpasm_upstream_post_streamed's HTTPASM_UPSTREAM_STREAM_LENT, before it
+        // httpasm_upstream_post_borrowed), whatever its size: C1's write side measured a lent body level with a copied
+        // one from 1 to 16 KiB and ahead from 64 KiB (1.25x at 64 KiB, 2x at 1 MiB), so no size is copied. (C2: the
+        // owner's pick of 2026-12-18, "The rest of C2") Any other content streams as it writes itself (an upload:
+        // SendUploadAsync). A request without content posts as before, with no extra async level.
         request.Content is { } content
-            ? SendWithBodyAsync(request, origin, content, cancellationToken)
+            ? RequestBody.Keeps(content)
+                ? SendWithBodyAsync(request, origin, content, cancellationToken)
+                : SendUploadAsync(request, origin, content, cancellationToken)
             : PostAsync(request, origin, null, cancellationToken);
 
     /// <summary>Reads a request's body whole - the content's own memory for the types that keep it, else a pooled copy
@@ -226,6 +238,81 @@ internal sealed class WorkersEngine : IClientEngine
     {
         using var body = await RequestBody.ReadAsync(content, cancellationToken).ConfigureAwait(false);
         return await PostAsync(request, origin, body.Memory, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// (C2: the owner's pick of 2026-12-18, "The rest of C2": streamed uploads) Sends a request whose content streams
+    /// as it writes itself: posted at once (httpasm_upstream_post_upload: the head goes as soon as the worker has a
+    /// connection, framed by the content's length or chunked), then the content's own serialization writes into an
+    /// <see cref="UploadBody"/>, whose pieces the worker writes as they come; the answer is awaited meanwhile. A
+    /// content that fails, or breaks its declared length, ends the request in its worker and is the request's failure.
+    /// </summary>
+    /// <param name="request">The request.</param>
+    /// <param name="origin">Its origin.</param>
+    /// <param name="content">Its content (not one of the kept types).</param>
+    /// <param name="cancellationToken">Ends the request in its worker (httpasm_upstream_cancel), and the content's
+    /// serialization.</param>
+    /// <returns>The response.</returns>
+    /// <exception cref="ObjectDisposedException">The engine was disposed before the request was posted.</exception>
+    /// <exception cref="HttpRequestException">The library refused the request, head() failed it, or its content
+    /// failed or broke its declared length (the content's own exception inside, as .NET's handler reports it).</exception>
+    /// <exception cref="OperationCanceledException">The token was canceled.</exception>
+    /// <remarks>
+    /// The request's GC handle has three references here: the send's (until its task completed and its token's
+    /// registration is gone), the upload's (until its writer ended and every piece it lent came back: on_sent names
+    /// the context until then), and a streamed answer's (until its final status). The writer is never awaited after
+    /// the answer: a content stuck in its own code cannot hold the response back - its failure is observed, and its
+    /// later writes refused, once the request ended.
+    /// </remarks>
+    private async Task<HttpResponseMessage> SendUploadAsync(HttpRequestMessage request, Origin origin, HttpContent content,
+        CancellationToken cancellationToken)
+    {
+        var declared = content.Headers.ContentLength;
+        var pending = new Pending(this, request, cancellationToken);
+        var handle = GCHandle.Alloc(pending);
+        pending.Handle = handle;
+        var result = -1;                            // stays non-zero unless the post took the request
+        nint stream = 0;
+        Interlocked.Increment(ref _posting);
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                throw new ObjectDisposedException(nameof(HttpAsmHandler));
+            var upstream = _upstreams.GetOrAdd(origin, static (o, self) => self.CreateUpstream(o), this);
+            result = PostUpload(request, origin, declared, upstream, GCHandle.ToIntPtr(handle), out stream);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _posting);
+            if (result != 0)
+                handle.Free();                      // nothing posted: no callback will name it
+        }
+        if (result != 0)
+            throw new HttpRequestException($"HttpAsm's client engine refused the request: {Errors.Describe(result)}.");
+        pending.Context = GCHandle.ToIntPtr(handle);
+        var upload = new UploadBody(this, stream, pending, declared);
+        pending.Upload = upload;
+        pending.AddHandleReference();               // the upload's: released once its writer ended and its pieces came back
+        var writing = upload.WriteAllAsync(content, cancellationToken);
+        try
+        {
+            using (cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending))
+                return await pending.Completion.Task.ConfigureAwait(false);
+        }
+        catch (Exception) when (upload.ContentFailure is { } failure && !cancellationToken.IsCancellationRequested)
+        {
+            // The content failed or broke its declared length, and its writer ended the request in the worker: the
+            // content's failure is the request's, as .NET's handler reports it (HttpRequestException, the cause inside).
+            throw failure as HttpRequestException
+                  ?? new HttpRequestException($"HttpAsm's client engine: the request's content failed: {failure.Message}", failure);
+        }
+        finally
+        {
+            // The writer's failure, if any, is observed whenever it comes - never awaited here (see the remarks).
+            _ = writing.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            pending.ReleaseHandle();
+        }
     }
 
     /// <summary>Posts a request to a worker and waits for its head() (done()'s place in a streamed post).</summary>
@@ -339,6 +426,63 @@ internal sealed class WorkersEngine : IClientEngine
         }
     }
 
+    /// <summary>(C2's uploads) Lends an upload's piece to its worker (httpasm_upstream_send), inside the posting
+    /// guard.</summary>
+    /// <param name="stream">The upload's handle (not final: the upload's gate is held).</param>
+    /// <param name="piece">The piece, its fields set.</param>
+    /// <returns>0; -ECANCELED once the engine is disposed (its stop ends the upload); the call's own refusal.</returns>
+    internal unsafe int SendPiece(nint stream, HttpAsmUploadPiece* piece)
+    {
+        Interlocked.Increment(ref _posting);
+        try
+        {
+            return Volatile.Read(ref _disposed) != 0 ? Ecanceled : Native.UpstreamSend(_server, stream, piece);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _posting);
+        }
+    }
+
+    /// <summary>(C2's uploads) A piece for an upload's writer: a kept one, or a new one (a pinned buffer and its native
+    /// piece).</summary>
+    /// <returns>An empty piece.</returns>
+    internal UploadPiece RentPiece()
+    {
+        if (_pieces.TryDequeue(out var kept))
+        {
+            Interlocked.Decrement(ref _pieceCount);
+            kept.Filled = 0;
+            return kept;
+        }
+        return new UploadPiece();
+    }
+
+    /// <summary>(C2's uploads) A piece back from an upload (given back by on_sent, or never lent): kept for the next
+    /// uploads up to <see cref="PiecesKept"/>, freed past that or once the engine is disposed.</summary>
+    /// <param name="piece">The piece, not lent.</param>
+    internal void ReturnPiece(UploadPiece piece)
+    {
+        if (Volatile.Read(ref _disposed) == 0 && Interlocked.Increment(ref _pieceCount) <= PiecesKept)
+        {
+            _pieces.Enqueue(piece);
+            // A disposal that drained the queue between the check and the enqueue would miss it: drain again.
+            if (Volatile.Read(ref _disposed) != 0)
+                FreePieces();
+            return;
+        }
+        if (Volatile.Read(ref _disposed) == 0)
+            Interlocked.Decrement(ref _pieceCount);
+        piece.Dispose();
+    }
+
+    /// <summary>(C2's uploads) Frees the kept pieces' native memory (the engine's disposal; none is lent then).</summary>
+    private void FreePieces()
+    {
+        while (_pieces.TryDequeue(out var piece))
+            piece.Dispose();
+    }
+
     /// <summary>
     /// (C2: the owner's pick of 2026-12-18, "Drain, then reuse") Gives a body disposed before its end to its worker to
     /// drop (httpasm_upstream_drain) within the handler's limits, inside the posting guard: the worker reads the rest
@@ -400,6 +544,40 @@ internal sealed class WorkersEngine : IClientEngine
             return Native.UpstreamPostStreamed(_server, upstream, &native, body is not null ? (byte*)pin.Pointer : null,
                 (nuint)(body?.Length ?? 0), flags, head, onBody, context);
         }
+    }
+
+    /// <summary>(C2's uploads) Encodes the request and posts it as an upload (httpasm_upstream_post_upload): its head
+    /// framed by the content's declared length, or chunked without one; the answer handed over at its head as any
+    /// request's (OnHead), its body pulled; pieces given back to OnSent.</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="origin">Its origin.</param>
+    /// <param name="declared">The content's declared length, or null: chunked.</param>
+    /// <param name="upstream">The origin's upstream.</param>
+    /// <param name="context">The pending request's GCHandle.</param>
+    /// <param name="stream">The upload's handle, or 0 when refused.</param>
+    /// <returns>The post's result: 0, or what it refused with.</returns>
+    private unsafe int PostUpload(HttpRequestMessage request, Origin origin, long? declared, nint upstream, nint context,
+        out nint stream)
+    {
+        var scratch = t_scratch ??= new RequestScratch();
+        scratch.Encode(request, origin, null);       // the library frames the head itself (its length, or chunked)
+        var fieldCount = scratch.FieldCount;
+        Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
+        HttpAsmRequest native;
+        nint handle = 0;
+        int result;
+        fixed (byte* text = scratch.Text)
+        fixed (HttpAsmField* f = fields)
+        {
+            scratch.Fill(&native, f, text, close: !_reuse || scratch.CloseRequested);
+            var head = (nint)(delegate* unmanaged[Cdecl]<nint, nint, HttpAsmClientResponse*, int, void>)&OnHead;
+            var onBody = (nint)(delegate* unmanaged[Cdecl]<nint, byte*, nuint, int, int>)&OnBody;
+            var onSent = (nint)(delegate* unmanaged[Cdecl]<nint, HttpAsmUploadPiece*, int, void>)&OnSent;
+            result = Native.UpstreamPostUpload(_server, upstream, &native, declared is { } length ? (nuint)length : Native.LengthUnknown,
+                Native.StreamPull, head, onBody, onSent, context, &handle);
+        }
+        stream = handle;
+        return result;
     }
 
     /// <summary>
@@ -492,6 +670,8 @@ internal sealed class WorkersEngine : IClientEngine
         var pending = (Pending)GCHandle.FromIntPtr(context).Target!;
         try
         {
+            // (C2's uploads) The upload ends here: its last piece left (an answer), or it failed - no piece goes after.
+            pending.Upload?.End(stream == 0 ? error : 0);
             if (stream == 0)
             {
                 Answer(pending, response, error);
@@ -528,6 +708,24 @@ internal sealed class WorkersEngine : IClientEngine
         catch (Exception)
         {
             return 0;
+        }
+    }
+
+    /// <summary>(C2's uploads) on_sent, on the worker: a lent piece back to its upload (sent, or with the upload's
+    /// failure). Never throws into the worker.</summary>
+    /// <param name="context">The pending request's GCHandle (alive while the upload has a piece out).</param>
+    /// <param name="piece">The piece given back.</param>
+    /// <param name="status">0 sent, below 0 the upload's end without it.</param>
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void OnSent(nint context, HttpAsmUploadPiece* piece, int status)
+    {
+        try
+        {
+            ((Pending)GCHandle.FromIntPtr(context).Target!).Upload!.Returned(piece, status);
+        }
+        catch (Exception)
+        {
+            // Nothing may reach the worker: the upload's own code does not throw here.
         }
     }
 
@@ -586,6 +784,8 @@ internal sealed class WorkersEngine : IClientEngine
             _tls?.Dispose();
             _tls = null;
         }
+        // (C2's uploads) The kept pieces: none is lent any more (the stop gave every one back).
+        FreePieces();
     }
 
     /// <summary>A request on its way: the message it answers, the task the caller awaits, and how to end it early;
@@ -596,8 +796,8 @@ internal sealed class WorkersEngine : IClientEngine
     internal sealed class Pending(WorkersEngine engine, HttpRequestMessage request, CancellationToken token)
     {
         /// <summary>(C2) References to <see cref="Handle"/>: the send's (PostAsync, until its task completed and its
-        /// token's registration is gone) and a streamed body's (until its final status). The last release frees
-        /// it: until then a cancel may still name its value.</summary>
+        /// token's registration is gone), a streamed body's (until its final status) and an upload's (until its writer
+        /// ended and its pieces came back). The last release frees it: until then a cancel may still name its value.</summary>
         private int _handleReferences = 1;
 
         /// <summary>The engine that posted it.</summary>
@@ -608,6 +808,10 @@ internal sealed class WorkersEngine : IClientEngine
 
         /// <summary>(C2) The body still on its way once head() gave a stream; null otherwise.</summary>
         internal StreamedBody? Body { get; set; }
+
+        /// <summary>(C2's uploads) The request's body as its content writes it, for a request whose content streams;
+        /// null otherwise.</summary>
+        internal UploadBody? Upload { get; set; }
 
         /// <summary>(C2) A streamed body takes its reference to the handle (head(), before the task completes).</summary>
         internal void AddHandleReference() => Interlocked.Increment(ref _handleReferences);

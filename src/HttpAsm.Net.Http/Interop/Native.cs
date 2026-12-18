@@ -277,6 +277,30 @@ internal struct HttpAsmUpstreamMember
     public uint Reserved;
 }
 
+/// <summary>
+/// (M5's client, C2: the owner's pick of 2026-12-18, "The rest of C2") An upload's piece (httpasm_upstream_piece, 48
+/// octets): native memory the handler owns (<see cref="Internal.UploadPiece"/>), lent to the library from
+/// <see cref="Native.UpstreamSend"/> until on_sent gives it back - the struct and the octets it names both.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct HttpAsmUploadPiece
+{
+    /// <summary>The library's first word while lent (its link on the worker's stack and lists).</summary>
+    public nint Library0;
+    /// <summary>The library's second word while lent (the upload's record).</summary>
+    public nint Library1;
+    /// <summary>The library's third word while lent (its mark).</summary>
+    public nint Library2;
+    /// <summary>The piece's octets: null only with a length of 0.</summary>
+    public byte* Octets;
+    /// <summary>Their count.</summary>
+    public nuint Length;
+    /// <summary><see cref="Native.PieceLast"/> for the body's last piece, else 0.</summary>
+    public uint Flags;
+    /// <summary>Zero.</summary>
+    public uint Reserved;
+}
+
 /// <summary>An upstream's settings (httpasm_upstream_options, 72 octets); a zero field takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct HttpAsmUpstreamOptions
@@ -713,6 +737,45 @@ internal static unsafe partial class Native
     /// ended).</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_drain")]
     internal static partial int UpstreamDrain(nint server, nint stream, nuint max, uint timeoutMs);
+
+    /// <summary>(C2: the owner's pick of 2026-12-18, "The rest of C2") HTTPASM_UPSTREAM_PIECE_LAST: the upload's body
+    /// ends with this piece (any length, 0 too).</summary>
+    internal const uint PieceLast = 1;
+
+    /// <summary>(C2) HTTPASM_UPSTREAM_LENGTH_UNKNOWN: <see cref="UpstreamPostUpload"/>'s length for a body that goes
+    /// chunked ((size_t)-1; a field, as nuint's largest value is no compile-time constant).</summary>
+    internal static readonly nuint LengthUnknown = nuint.MaxValue;
+
+    /// <summary>
+    /// (C2) <see cref="UpstreamPostStreamed"/> whose request body follows the post in pieces (<see cref="UpstreamSend"/>):
+    /// framed by its length (the pieces must add up to it, else -EMSGSIZE) or chunked (<see cref="LengthUnknown"/>);
+    /// *stream is the upload's handle at once, and the one head() names when the answer streams. The worker writes the
+    /// head when it has a connection, each piece as it comes, and reads the answer once the last one left; a failure
+    /// gives the pieces it holds back (on_sent, the status) before head() hears it.
+    /// </summary>
+    /// <param name="server">A started server.</param>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="request">The request (its framing the library's); may go on return.</param>
+    /// <param name="length">The body's length, or <see cref="LengthUnknown"/>.</param>
+    /// <param name="flags"><see cref="StreamPull"/> for the answer's body, or 0.</param>
+    /// <param name="head">head(), as <see cref="UpstreamPostStreamed"/>'s.</param>
+    /// <param name="onBody">on_body, as <see cref="UpstreamPostStreamed"/>'s.</param>
+    /// <param name="onSent">void (*)(void *context, httpasm_upstream_piece *, int status): a lent piece given back.</param>
+    /// <param name="context">The callbacks' first argument, and the cancel's key.</param>
+    /// <param name="stream">Where the upload's handle goes; NULL unless 0 is returned.</param>
+    /// <returns>0 (head() will be called exactly once); -EINVAL; -ECANCELED (not running); -HTTPASM_ERROR_*; -ENOMEM.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_post_upload")]
+    internal static partial int UpstreamPostUpload(nint server, nint upstream, HttpAsmRequest* request, nuint length, uint flags,
+                                                   nint head, nint onBody, nint onSent, nint context, nint* stream);
+
+    /// <summary>(C2) Lends an upload's next piece: written in the order sent; on_sent gives it back exactly once. Never
+    /// after the upload's final status.</summary>
+    /// <param name="server">The server the upload was posted to.</param>
+    /// <param name="stream">The upload's handle.</param>
+    /// <param name="piece">The piece (it and its octets kept until on_sent).</param>
+    /// <returns>0; -EINVAL (a bad piece or stream); -ECANCELED (the worker ended).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_send")]
+    internal static partial int UpstreamSend(nint server, nint stream, HttpAsmUploadPiece* piece);
 
     /// <summary>
     /// (C1) Connects a blocking HTTP/1.1 client over TLS: the connect, then the whole handshake under the timeout,

@@ -13,7 +13,10 @@
 // HTTPCLIENT_BENCH_UPLOAD=N (C1's write side, 2026-12-14): every request is a POST of N octets instead - a
 // ByteArrayContent over one shared array, as a caller posts a buffer it holds - whose answer must be N in decimal
 // (httpasm-serve's POST /sink counts what came); the octets counted are the uploaded ones, so a per-octet cost is the
-// request's side.
+// request's side. HTTPCLIENT_BENCH_UPLOAD_CONTENT (M5's client, C2: streamed uploads, 2026-12-18) picks the content:
+// bytes (the default, C1's ByteArrayContent), stream (a StreamContent over a MemoryStream of that array: its length
+// known, so Content-Length - HttpAsmHandler's workers stream it in pieces) or chunked (a StreamContent over a stream
+// that hides its length: chunked for every handler). raw sends only bytes.
 // Kinds:
 //   sockets     HttpClient over .NET's own SocketsHttpHandler, its defaults (the rival).
 //   alone       HttpClient over an in-memory handler answering at once: the client's own cost with no network.
@@ -79,6 +82,13 @@ var readDelay = int.TryParse(Environment.GetEnvironmentVariable("HTTPCLIENT_BENC
 var targets = Target.Parse(args[1], expected, upload);
 // The one array every upload sends (its octets are 'u': the server only counts them).
 var uploadBody = upload > 0 ? Enumerable.Repeat((byte)'u', checked((int)upload)).ToArray() : [];
+// (C2) The upload's content: bytes, stream or chunked (above).
+var uploadContent = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_UPLOAD_CONTENT") is { Length: > 0 } c ? c : "bytes";
+if (uploadContent is not ("bytes" or "stream" or "chunked"))
+{
+    Console.Error.WriteLine($"httpclient-bench: HTTPCLIENT_BENCH_UPLOAD_CONTENT={uploadContent}: bytes, stream or chunked");
+    return 2;
+}
 
 long requests = 0, octets = 0, failures = 0;
 using var stop = new CancellationTokenSource();
@@ -144,6 +154,11 @@ if (readSize > 0 && client is null)
     Console.Error.WriteLine("httpclient-bench: raw reads bodies whole - leave it out of a stream-reading scenario");
     return 2;
 }
+if (uploadContent != "bytes" && client is null)
+{
+    Console.Error.WriteLine("httpclient-bench: raw sends only bytes - leave it out of a streamed-upload scenario");
+    return 2;
+}
 if (client is not null && readSize > 0)
 {
     // (C2) A stream-reading caller: the response at its head, the body read in the loop's own buffer as it comes, the
@@ -207,7 +222,15 @@ else if (client is not null)
                 byte[] body;
                 if (upload > 0)
                 {
-                    using var response = await client.PostAsync(target.Uri, new ByteArrayContent(uploadBody), token);
+                    // (C2) The content as HTTPCLIENT_BENCH_UPLOAD_CONTENT says: the shared array itself, or a stream over
+                    // it - of known length (a MemoryStream), or hiding it (chunked).
+                    HttpContent content = uploadContent switch
+                    {
+                        "stream" => new StreamContent(new MemoryStream(uploadBody, writable: false)),
+                        "chunked" => new StreamContent(new HiddenLengthStream(uploadBody)),
+                        _ => new ByteArrayContent(uploadBody),
+                    };
+                    using var response = await client.PostAsync(target.Uri, content, token);
                     body = response.StatusCode == HttpStatusCode.OK ? await response.Content.ReadAsByteArrayAsync(token) : [];
                 }
                 else
@@ -412,6 +435,87 @@ internal readonly record struct Usage(double User, double System, long MinorFaul
     /// <returns>0, or -1 with errno set.</returns>
     [System.Runtime.InteropServices.DllImport("libc.so.6", EntryPoint = "getrusage")]
     private static extern int GetRusage(int who, [System.Runtime.InteropServices.Out] long[] usage);
+}
+
+/// <summary>
+/// (C2's streamed uploads) A read-only stream over an array that hides its length - not seekable - so a StreamContent
+/// over it has none, and every handler sends the body chunked; its reads copy as a MemoryStream's do.
+/// </summary>
+/// <param name="data">The octets.</param>
+internal sealed class HiddenLengthStream(byte[] data) : Stream
+{
+    /// <summary>Octets given so far.</summary>
+    private int _at;
+
+    /// <summary>True.</summary>
+    public override bool CanRead => true;
+
+    /// <summary>False: the length stays hidden.</summary>
+    public override bool CanSeek => false;
+
+    /// <summary>False.</summary>
+    public override bool CanWrite => false;
+
+    /// <summary>Not supported (hidden).</summary>
+    /// <exception cref="NotSupportedException">Always.</exception>
+    public override long Length => throw new NotSupportedException();
+
+    /// <summary>Not supported (hidden).</summary>
+    /// <exception cref="NotSupportedException">Always.</exception>
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    /// <summary>Copies the next octets, as many as fit.</summary>
+    /// <param name="buffer">Where they go.</param>
+    /// <param name="offset">The first index.</param>
+    /// <param name="count">The room.</param>
+    /// <returns>The octets copied (0 at the end).</returns>
+    public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+    /// <summary>Copies the next octets, as many as fit.</summary>
+    /// <param name="buffer">Where they go.</param>
+    /// <returns>The octets copied (0 at the end).</returns>
+    public override int Read(Span<byte> buffer)
+    {
+        var n = Math.Min(buffer.Length, data.Length - _at);
+        data.AsSpan(_at, n).CopyTo(buffer);
+        _at += n;
+        return n;
+    }
+
+    /// <summary>Copies the next octets at once (no I/O).</summary>
+    /// <param name="buffer">Where they go.</param>
+    /// <param name="cancellationToken">Unused: nothing waits.</param>
+    /// <returns>The octets copied (0 at the end).</returns>
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+        new(Read(buffer.Span));
+
+    /// <summary>Nothing to flush.</summary>
+    public override void Flush()
+    {
+    }
+
+    /// <summary>Not supported.</summary>
+    /// <param name="offset">Unused.</param>
+    /// <param name="origin">Unused.</param>
+    /// <returns>Never.</returns>
+    /// <exception cref="NotSupportedException">Always.</exception>
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    /// <summary>Not supported.</summary>
+    /// <param name="value">Unused.</param>
+    /// <exception cref="NotSupportedException">Always.</exception>
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    /// <summary>Not supported.</summary>
+    /// <param name="buffer">Unused.</param>
+    /// <param name="offset">Unused.</param>
+    /// <param name="count">Unused.</param>
+    /// <exception cref="NotSupportedException">Always.</exception>
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 }
 
 /// <summary>
