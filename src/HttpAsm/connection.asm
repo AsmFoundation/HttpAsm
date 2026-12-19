@@ -100,12 +100,17 @@ ha_interest_mask:
     je      .out
     mov     esi, EPOLLIN | EPOLLRDHUP
     ; (M5's client, C3a) An HTTP/2 connection (US_H2) reads always - any stream's frames, the server's control
-    ; frames - and waits for room too while its output waits (wbuf[wsent..wlen): uh2.asm's frames).
+    ; frames - and waits for room too while its output waits (wbuf[wsent..wlen): uh2.asm's frames) - (step 4) or,
+    ; over TLS, while sealed records wait in the engine (UH2F_TLS_OUT: its frames may all be sealed by then).
     cmp     dword [rdi + conn.state], US_H2
     jne     .out
+    mov     rcx, [rdi + UPX + upx.h2]
+    test    dword [rcx + uh2.flags], UH2F_TLS_OUT
+    jnz     .h2_out                         ; (the flag first: a full socket sets it while frames wait too)
     mov     rcx, [rdi + conn.wlen]
     cmp     rcx, [rdi + conn.wsent]
     jbe     .out
+.h2_out:
     or      esi, EPOLLOUT
 .out:
     ret

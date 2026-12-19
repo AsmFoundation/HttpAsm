@@ -82,7 +82,8 @@ public sealed unsafe class UpstreamTests
         members[0].Address.Port = 9;
         members[0].Flags = 4;                                                               // (C1) 1 is TLS since C1, (C3a) 2 H2C
         Assert.Equal(Einval, Create(members, 1, o => o));
-        members[0].Flags = 3;                                                               // (C3a) TLS with H2C: C3a's step 4
+        members[0].Flags = 3;                                                               // (C3a step 4) TLS with H2C: no TLS
+                                                                                            // configuration here
         Assert.Equal(Einval, Create(members, 1, o => o));
         members[0].Flags = 0;
         members[0].Reserved = 1;

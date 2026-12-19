@@ -25,7 +25,9 @@ namespace HttpAsm.Tests;
 /// WINDOW_UPDATE checked) and raised to 1 MiB for an answer held whole, and no response window while a reader waits.
 /// Heap=checked (2026-12-19): CI runs the class again under glibc's checked allocator (tests/run-linux.sh's run_heap),
 /// every free checked - CI 50395704487's coverage pass aborted once with "double free or corruption (out)" on step 1's
-/// code, no test named, and three whole local rounds under that allocator found nothing.
+/// code, no test named; that allocator under gdb then named the cause, the tests' own (HpackTable.Dispose freed a
+/// table twice when RawH2Origin's serving thread and the test's thread disposed a peer at once - fixed in Hpack.cs).
+/// (C3a step 4) RawH2Origin serves over TLS too (<see cref="TlsBridge"/>): UpstreamH2TlsTests.
 /// </summary>
 [Trait("Heap", "checked")]
 public sealed unsafe class UpstreamH2Tests
@@ -4320,10 +4322,22 @@ internal sealed record H2Request(int Stream, IReadOnlyList<HpackField> Fields, b
 /// <summary>
 /// An HTTP/2 origin on 127.0.0.1 - in the clear, by prior knowledge - whose every connection a test serves frame by
 /// frame (<see cref="H2Peer"/>), each on a thread of its own, numbered from 1 in the order they came. What a serving
-/// thread throws is kept (<see cref="AssertNoFailures"/>); its connection closes when it returns.
+/// thread throws is kept (<see cref="AssertNoFailures"/>); its connection closes when it returns. (C3a step 4) Or
+/// over TLS: each connection's engine from a factory, by its number, and the peer on the plaintext of a
+/// <see cref="TlsBridge"/> (its <see cref="H2Peer.Tls"/>), the protocol ALPN chose kept in order
+/// (<see cref="Protocols"/>).
 /// </summary>
 internal sealed class RawH2Origin : IDisposable
 {
+    /// <summary>(C3a step 4) Each connection's TLS engine by its number, or null: every connection in the clear.</summary>
+    private readonly Func<int, TlsServerHarness>? tls;
+
+    /// <summary>(C3a step 4) Every TLS bridge, closed at <see cref="Dispose"/>.</summary>
+    private readonly ConcurrentBag<TlsBridge> bridges = [];
+
+    /// <summary>(C3a step 4) The origin's own monotonic clock, from its creation: when each connection came.</summary>
+    private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+
     /// <summary>The listener.</summary>
     private readonly TcpListener listener;
 
@@ -4345,9 +4359,13 @@ internal sealed class RawH2Origin : IDisposable
     /// <summary>Listens on an ephemeral port and accepts in the background.</summary>
     /// <param name="serve">Serves one connection: the peer and its number (1 for the first).</param>
     /// <param name="receiveBuffer">The accepted sockets' receive buffer, set on the listener (0: the kernel's).</param>
-    public RawH2Origin(Action<H2Peer, int> serve, int receiveBuffer = 0)
+    /// <param name="tls">(C3a step 4) Each connection's TLS engine by its number (the protocols it takes over ALPN
+    /// in its configuration), or null for the clear. A connection whose handshake fails is never served: its
+    /// <see cref="Protocols"/> entry is "(failed)".</param>
+    public RawH2Origin(Action<H2Peer, int> serve, int receiveBuffer = 0, Func<int, TlsServerHarness>? tls = null)
     {
         this.serve = serve;
+        this.tls = tls;
         listener = new TcpListener(IPAddress.Loopback, 0);
         if (receiveBuffer > 0)
         {
@@ -4364,10 +4382,18 @@ internal sealed class RawH2Origin : IDisposable
     /// <summary>Connections accepted so far.</summary>
     public int Connections => Volatile.Read(ref connections);
 
+    /// <summary>(C3a step 4) Over TLS: the protocol each handshake chose, in the order they ended ("" for none,
+    /// "(failed)" for a handshake that did not connect).</summary>
+    public ConcurrentQueue<string> Protocols { get; } = new();
+
+    /// <summary>(C3a step 4) When each connection was accepted, by its number: milliseconds of the origin's own
+    /// monotonic clock - which of a client's dials waited for what.</summary>
+    public ConcurrentDictionary<int, long> AcceptedAt { get; } = new();
+
     /// <summary>Asserts that no serving thread failed (an assertion of the origin's included).</summary>
     public void AssertNoFailures() => Assert.True(failures.IsEmpty, string.Join("\n", failures));
 
-    /// <summary>Stops listening and closes every connection.</summary>
+    /// <summary>Stops listening and closes every connection (over TLS, the peers first, then their bridges).</summary>
     public void Dispose()
     {
         disposed = true;
@@ -4375,6 +4401,11 @@ internal sealed class RawH2Origin : IDisposable
         foreach (H2Peer peer in peers)
         {
             peer.Dispose();
+        }
+
+        foreach (TlsBridge bridge in bridges)
+        {
+            bridge.Dispose();
         }
     }
 
@@ -4394,10 +4425,52 @@ internal sealed class RawH2Origin : IDisposable
             }
 
             int index = Interlocked.Increment(ref connections);
+            AcceptedAt[index] = clock.ElapsedMilliseconds;
+            if (tls is not null)
+            {
+                // (C3a step 4) The handshake on the connection's own thread: one slow handshake holds no accept up.
+                Task.Factory.StartNew(() => ServeTls(socket, index), TaskCreationOptions.LongRunning);
+                continue;
+            }
+
             var peer = new H2Peer(socket);
             peers.Add(peer);
             Task.Factory.StartNew(() => Serve(peer, index), TaskCreationOptions.LongRunning);
         }
+    }
+
+    /// <summary>(C3a step 4) One TLS connection: its handshake (the bridge's), then the test's code on its plaintext -
+    /// unless the handshake failed (recorded, nothing served).</summary>
+    /// <param name="socket">The accepted socket.</param>
+    /// <param name="index">Its number.</param>
+    private void ServeTls(Socket socket, int index)
+    {
+        TlsBridge bridge;
+        try
+        {
+            bridge = new TlsBridge(socket, tls!(index));
+        }
+        catch (Exception e)
+        {
+            socket.Dispose();
+            if (!disposed)
+            {
+                failures.Enqueue(e);
+            }
+
+            return;
+        }
+
+        bridges.Add(bridge);
+        Protocols.Enqueue(bridge.Connected ? bridge.Protocol ?? "" : "(failed)");
+        if (!bridge.Connected)
+        {
+            return;
+        }
+
+        var peer = new H2Peer(bridge.Inner) { Tls = bridge };
+        peers.Add(peer);
+        Serve(peer, index);
     }
 
     /// <summary>Runs the test's code for one connection, keeping what it throws, then closes it.</summary>
@@ -4507,6 +4580,11 @@ internal sealed class H2Peer : IDisposable
 
     /// <summary>Grants every DATA octet back at once while reading requests (true by default).</summary>
     public bool AutoGrant { get; set; } = true;
+
+    /// <summary>(C3a step 4) Over TLS (<see cref="RawH2Origin"/>'s factory given): the connection's bridge - its
+    /// protocol, and the engine's own acts (<see cref="TlsBridge.Run"/>: a KeyUpdate, close_notify); null in the
+    /// clear.</summary>
+    public TlsBridge? Tls { get; init; }
 
     /// <summary>Called with every frame read (null: none).</summary>
     public Action<H2Frame>? OnFrame { get; set; }
@@ -5101,6 +5179,29 @@ internal sealed class H2Peer : IDisposable
         }
 
         return frame;
+    }
+
+    /// <summary>(C3a step 4) An HTTP/1.1 request's head, read raw (through its blank line) - a connection whose server
+    /// chose http/1.1 over ALPN carries no frames; answer it with <see cref="SendRaw"/>.</summary>
+    /// <returns>The head (Latin-1), its blank line included.</returns>
+    /// <exception cref="IOException">The client closed before a whole head came.</exception>
+    public string ReadHttp11Head()
+    {
+        while (true)
+        {
+            int at = buffer.AsSpan(start, end - start).IndexOf("\r\n\r\n"u8);
+            if (at >= 0)
+            {
+                string head = Encoding.Latin1.GetString(buffer, start, at + 4);
+                start += at + 4;
+                return head;
+            }
+
+            if (!Fill(end - start + 1))
+            {
+                throw new IOException("The client closed before a whole HTTP/1.1 head.");
+            }
+        }
     }
 
     /// <summary>Reads until the buffer holds this many unconsumed octets.</summary>

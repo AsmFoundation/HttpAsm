@@ -11191,3 +11191,75 @@ create refuses `HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H2C` (3).
   handshake; the downgrade (the first request on the HTTP/1.1 connection, the others dispatched again, the mark kept
   for later requests); member 3's -EPROTO when the server chose `http/1.1`; create's refusal of 3 without `h2`
   offered; a key update and a session ticket on an open HTTP/2 connection; the server's close_notify and its alert.
+
+**C3a step 4, built** (2026-12-19). As designed, with these choices:
+
+- **create** reads the offer with the TLS engine's own list walk (`ha_tls_alpn_find`, in `upstream.h2_alpn`) and
+  refuses TLS with H2C (3) without it.
+- **Which requests go the HTTP/2 way** (`member_h2`): an H2C member's, a TLS with H2C member's, and a TLS member's when
+  h2 is offered and the member is not marked HTTP/1.1 on the worker. `up_dispatch` sends them to `ha_uh2_take`, whose
+  list now holds a TLS connection through its handshake: its block is made at the dial, as for H2C, and the dial's end
+  starts TLS for members 1 and 3.
+- **The handshake's end** (`utls_handshake`):
+  - **h2:** `ha_uh2_tls_open` - `ha_uh2_connected`'s preface and queue, then a read of the records that came behind
+    the server's Finished (its SETTINGS may be there: no readiness comes for octets the handshake's reads already
+    took). On a connection dialled the HTTP/1.1 way, `ha_uh2_adopt` comes first: its block made, its request queued,
+    the connection last on the list, the member's mark cleared.
+  - **http/1.1, or none, on a connection that waited:** member 3 fails its whole queue -EPROTO (`UH2_REFUSED`, a new
+    failure kind: nothing goes again, the pool is kicked). Member 1 is downgraded (`ha_uh2_downgrade`): off the list;
+    the queue's first request becomes the connection's own (`upx.send`); the rest are dispatched again, no attempt
+    counted; `upool.h1[member]` is set; and the block is freed with `upx.h2` zeroed, so every other path takes the
+    connection for HTTP/1.1. With no request left, the connection closes.
+  - **A TLS failure** on a connection that waited fails its whole queue too (`UF_NONE` becomes `UH2_REFUSED`); a
+    dial's failure (the socket, the connect timeout) stays a dial's.
+  - **Any other protocol** fails -EPROTO, as before.
+- **The frames over TLS.** `uh2_flush` seals (`httpasm_tls13_send`) and flushes (`utls_flush`, hidden as
+  `ha_up_tls_flush`); `wsent` counts the octets sealed. A full socket sets `UH2F_TLS_OUT`, which `ha_interest_mask`
+  reads to ask for OUT. `uh2_read` takes plaintext from `utls_recv` (`ha_up_tls_recv`): close_notify and a bare FIN
+  are the end, and a TLS failure's code fails the connection.
+
+A new test helper, `TlsBridge`, makes the raw origin speak TLS. It puts the library's own server engine on the
+accepted socket and a loopback pair between the engine and the frame-level peer, so the peer serves HTTP/2 over TLS
+unchanged, and a test can make the engine send a KeyUpdate or close_notify in order with the frames. (The design
+named an SslStream for that peer; .NET's offers no KeyUpdate on demand, the engine does.) Proven by
+`UpstreamH2TlsTests` (thirteen tests, fifteen cases, both backends):
+
+- create's rules: TLS with H2C taken only under a configuration that offers h2;
+- against the library's own HTTPS server: offering h2 and http/1.1 it chooses h2, and the requests arrive as
+  HTTP/2; offering http/1.1 alone, as HTTP/1.1 - the downgrade, end to end;
+
+And against the raw origin over TLS:
+
+- HTTP/2 when the server chooses h2, for both members: three requests on one connection;
+- a 1 MiB request body sent, and 300,000 octets streamed to a pulled reader;
+- a 32 MiB body through a full socket: the origin reads nothing for 500 ms, its TLS socket's buffer 64 KiB, so the
+  client's sealed records wait in its engine (`UH2F_TLS_OUT`, OUT asked) - then all of it arrives;
+- the downgrade: three requests, the two later ones dialling only once the first handshake's protocol is known (the
+  origin holds that handshake 300 ms), all answered over HTTP/1.1, and three more taking the idle connections (the
+  mark);
+- member 3 refused: both requests -EPROTO, one connection;
+- a request cancelled during a held handshake: the downgrade then has nothing to carry and the connection closes,
+  the member marked all the same (the next request goes the HTTP/1.1 way);
+- the adoption: a marked member's HTTP/1.1 dial whose server chooses h2, its request a stream, the mark gone for the
+  next request; and with step 3's flag, an adoption behind an HTTP/2 connection already on the list;
+- the server's KeyUpdate asking for ours, mid-connection;
+- the server's close_notify ending the connection, the next request answered on a new one;
+- a record that does not open failing the connection with the TLS failure's code.
+
+`UpstreamTlsTests`' test of the protocols an HTTP/1.1 member refuses lost its h2 case (h2 chosen is HTTP/2 now) and is
+renamed, and refuses a two-octet protocol that is not h2 ("h3"); the create tests follow the new member. Not proven here, from the design's list: a session ticket on an open
+HTTP/2 connection - this server engine sends none; `utls_recv` takes tickets as it does on HTTP/1.1 connections. As a
+negative control, the nine cases written first ran against step 3's library, and all nine failed; the downgrade's
+message there was "the other requests dialled 0 ms after the first". The six written after (the library's own
+server, the forged record, and three the coverage gate asked for) did not run against it.
+
+The whole suite passed on epoll (7,434 tests) before the last cases; on io_uring it found one race in a new test -
+the client refuses right after its Finished, before the origin's thread records its own handshake's end - which the
+test now waits out. The local coverage gate's first run named sixteen markers. Four tests answer seven of them: the
+full socket, the empty downgrade, the adoption behind another connection, and "h3" in `UpstreamTlsTests`. Eight
+are listed with their reasons: allocation failures on the HTTP/2 path (C3d's sweeps), the engine's refusal on an
+open connection, a flush meeting a reset first, and a server's 0.5-RTT data failing the first read, which the tests'
+engine never sends. Its second run named two. The interest check now tests `UH2F_TLS_OUT` first: the flag is set
+while frames wait too, so in the other order its own edge never ran. And C2's upload flush race is listed: two of
+four local runs missed it, while CI's runs reach it. The HTTP/2, TLS and stream classes pass on both backends after
+the last change (246 tests).

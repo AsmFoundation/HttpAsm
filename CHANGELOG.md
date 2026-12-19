@@ -35,6 +35,14 @@ for a stream's whole window is still taken for dead, whole. A new flag, `HTTPASM
 one has its server's `MAX_CONCURRENT_STREAMS` open, within `max_connections` per member and worker; past that a
 request waits on the shortest queue. Not released yet.
 
+(2026-12-19, C3a step 4) HTTP/2 over TLS, its protocol chosen by ALPN. A member marked `HTTPASM_UPSTREAM_MEMBER_TLS`
+speaks HTTP/2 when the upstream's TLS configuration offers `h2` and the server chooses it, HTTP/1.1 otherwise (.NET's
+`RequestVersionOrLower` with 2.0); while the protocol is unknown its requests wait for one handshake rather than
+dialling one each, and a server that chose HTTP/1.1 marks the member HTTP/1.1 on that worker. `TLS | H2C` (3), refused
+by create until now, is HTTP/2 over TLS alone (`RequestVersionExact` 2.0): create takes it only when the
+configuration offers `h2`, and a server that chooses anything else fails its requests with `-EPROTO`. Before this a
+TLS member's server choosing `h2` failed the request with `-EPROTO`. Not released yet.
+
 ### Added: streamed answers for posted requests (2026-12-18)
 
 Six calls beside `httpasm_upstream_post` (httpasm.h, "Upstreams"; M5's client, phase C2):

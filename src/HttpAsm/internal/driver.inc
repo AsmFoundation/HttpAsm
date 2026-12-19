@@ -1380,7 +1380,9 @@ struc upstream
     .tls_config:        resq 1
     .tls_options:       resq 1
     .lifetime_ms:       resd 1  ; (C1) httpasm_upstream_options.lifetime_ms: 0, no limit
-    .flags:             resd 1  ; (C1) HTTPASM_UPSTREAM_FAIL_FAST
+    .flags:             resd 1  ; (C1) HTTPASM_UPSTREAM_FAIL_FAST, (C3a step 3) _MULTIPLE_HTTP2_CONNECTIONS
+    .h2_alpn:           resd 1  ; (C3a step 4) 1 when the TLS configuration's ALPN list offers "h2": a TLS member's
+                                ; connections may speak HTTP/2, the server's choice deciding (create reads it once)
 endstruc
 ; One worker's dealings with one upstream (found by worker.pools on first use; freed with the
 ; worker, or once its upstream has no owner and it is empty): its idle connections, the requests
@@ -1400,9 +1402,18 @@ struc upool
     .retry_at:          resq 1  ; monotonic ms the waiting requests are tried again (0: none waits)
     .h2:                resq 1  ; (M5's client, C3a) conn *[member_count]: each H2C member's HTTP/2
                                 ; connection on this worker - the one that takes its requests as
-                                ; streams (uh2.asm) - or 0. A connection leaves its slot when it may
-                                ; take no new stream (GOAWAY, its lifetime, a stop, its close), so a
-                                ; request then dials a new one; it counts in .open while it is open
+                                ; streams (uh2.asm) - or 0. (Step 3) The first of a list through
+                                ; uh2.sibling: more than one only with HTTPASM_UPSTREAM_MULTIPLE_HTTP2_
+                                ; CONNECTIONS. (Step 4) A TLS member's too, while its connections may
+                                ; speak HTTP/2: one still shaking hands is on it, its queue waiting for
+                                ; the protocol ALPN chooses. A connection leaves the list when it may
+                                ; take no new stream (GOAWAY, its lifetime, a stop, its close, a
+                                ; downgrade), so a request then goes to the next, or dials a new one;
+                                ; it counts in .open while it is open
+    .h1:                resq 1  ; (C3a step 4) uint32_t[member_count]: 1 once a TLS member's server chose
+                                ; HTTP/1.1 on this worker (the downgrade, uh2.asm): its requests go the
+                                ; HTTP/1.1 way from then, as .NET's pool stops trying HTTP/2 - until a
+                                ; connection of it chooses h2 again (ha_uh2_adopt clears it)
 endstruc
 ; One request on its way (httpasm_exchange_send): serialized once, so a retry on another
 ; connection sends the very same octets, and the caller's request may live on its stack.
@@ -1581,12 +1592,18 @@ UH2F_IDLE_TIMER     equ 32      ; its timer is the keep-alive (nothing on it)
 UH2F_ANSWERED       equ 128     ; it answered a stream: proven, so a failure of it may send idempotent requests again
 UH2F_MORE           equ 256     ; content was held back by the output's mark (UH2_OUTPUT_HIGH), not a window: once the
                                 ; socket took the output, the turn's end pumps again (uh2_settle)
+UH2F_TLS_OUT        equ 1024    ; (step 4) over TLS: sealed records wait in the engine for the socket's room, so
+                                ; the connection asks for OUT (ha_interest_mask) though its frames all left wbuf
 UH2F_NO_TIMER       equ 512     ; (step 2) its timer is never: every open stream waits on its caller and none is
                                 ; queued - as a paused HTTP/1.1 connection has none (it stays on the heap, where
                                 ; up_cancel and ha_up_free find every open upstream connection)
 ; ha_uh2_fail's kinds beyond up_fail's own - upstream.asm's UF_NONE (0), UF_DIAL (1) and UF_UNSENT (2), which it takes too
 UH2_TIMEOUT         equ 3       ; the response window passed: its streams fail (-ETIMEDOUT), its queue goes elsewhere
 UH2_ABORT           equ 4       ; the worker ends: every request on it fails with the error, none is sent again
+UH2_REFUSED         equ 5       ; (step 4) its protocol cannot carry them: the TLS handshake failed, or ALPN chose
+                                ; another protocol for a member that requires h2 - every request on it fails with
+                                ; the error, none is sent again (the next connection would answer alike), and a
+                                ; request waiting on the pool may take its room
 ; usend.stream's bits (C2). UST_QUEUED alone is set by other threads (httpasm_upstream_resume, _read and _drain,
 ; with lock bts); the worker clears it and owns every other bit - always with lock or / lock and, as a bts may come
 ; between its read and its write.
@@ -1722,6 +1739,8 @@ extern ha_up_pool_kick      ; (rdi = pool): the requests waiting on the pool are
 extern ha_up_member_rest    ; (rdi = pool, esi = member): the member rests fail_ms
 extern ha_up_heap_set       ; (rdi = conn, rsi = monotonic ms): its one timer
 extern ha_up_stream_release ; (rdi = usend): (C3a step 2) a streamed body's final record freed unless queued
+extern ha_up_tls_flush      ; (rdi = conn): (C3a step 4) utls_flush - a TLS connection's sealed records to the socket
+extern ha_up_tls_recv       ; (rdi = conn, rsi = where, rdx = room): (C3a step 4) utls_recv - plaintext into the input
 ; uh2.asm's entries (HTTP/2 to an H2C member)
 extern ha_uh2_take          ; (rdi = pool, esi = member, rdx = usend) -> eax 0, or -errno with edx as ha_up_open's
 extern ha_uh2_connected     ; (rdi = conn): its dial ended well: the preface, the queued streams
@@ -1734,6 +1753,9 @@ extern ha_uh2_cancel        ; (rdi = conn, rsi = context) -> eax 1: it carried t
 extern ha_uh2_control       ; (rdi = usend): (C3a step 2) stream_control's resume or read of an HTTP/2 stream
 extern ha_uh2_drain         ; (rdi = usend): (C3a step 2) stream_control's drain of an HTTP/2 stream
 extern ha_uh2_end_detached  ; (rdi = worker): (C3a step 2) the worker ends: its detached streams end -ECANCELED
+extern ha_uh2_tls_open      ; (rdi = conn): (C3a step 4) its TLS handshake chose h2: open as HTTP/2, read what came
+extern ha_uh2_adopt         ; (rdi = conn) -> eax 0 or -ENOMEM: (C3a step 4) an HTTP/1.1-dialled one chose h2
+extern ha_uh2_downgrade     ; (rdi = conn) -> eax 0 (upx.send set) or 1 (none left): (C3a step 4) HTTP/1.1 chosen
 
 ; ---- the C library ----
 extern malloc

@@ -49,6 +49,7 @@ default rel
 extern ha_method_lookup
 extern ha_notify_worker                     ; server.asm: (rdi = worker) (M5's client, C0) a post's wake, only when it sleeps
 extern httpasm_tls13_alpn                   ; (M5's client, C1) the protocol a TLS member chose (the rest of the engine's: httpasm.inc)
+extern ha_tls_alpn_find                     ; (C3a step 4) a name in a well-formed ALPN list (names.asm): the h2 offer
 
 SYS_connect         equ 42
 SYS_getsockopt      equ 55
@@ -68,7 +69,8 @@ ECONNREFUSED        equ 111
 ECONNRESET          equ 104
 ENOTCONN            equ 107         ; (M5's client, C1) a TLS member's engine takes no data any more
 EPROTO              equ 71          ; (C1) a TLS member's server chose a protocol other than http/1.1, or
-                                    ; sent application data inside the handshake
+                                    ; sent application data inside the handshake; (C3a step 4) or other
+                                    ; than h2 for a member requiring HTTP/2 over TLS
 ; (EMSGSIZE and ECANCELED come from driver.inc since phase G's merge into M5's branch, 2026-12-12: M4
 ; defined them there, and the assembler refuses a second definition, even an identical one.)
 HA_UP_MAX_MEMBERS   equ 64
@@ -136,9 +138,9 @@ httpasm_upstream_create:
     jne     .fail
 .family_known:
     mov     eax, [rdx + httpasm_upstream_member.flags]
-    cmp     eax, HTTPASM_UPSTREAM_MEMBER_H2C
-    ja      .fail                           ; (unsigned: only PLAIN, TLS and - C3a - H2C are known: TLS with H2C,
-                                            ; HTTP/2 over TLS, waits for C3a's step 4)
+    cmp     eax, HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H2C
+    ja      .fail                           ; (unsigned: PLAIN, TLS, H2C and - C3a step 4 - TLS with H2C, HTTP/2
+                                            ; over TLS alone, are known; that one needs h2 offered: below)
     and     eax, HTTPASM_UPSTREAM_MEMBER_TLS
     or      esi, eax                        ; (only TLS members need the configuration below)
     cmp     dword [rdx + httpasm_upstream_member.reserved], 0
@@ -223,6 +225,37 @@ httpasm_upstream_create:
     mov     [r13 + upstream.tls_config], rax
     mov     rax, [rbx + httpasm_upstream_options.tls_options]
     mov     [r13 + upstream.tls_options], rax
+    ; (C3a step 4) Whether the configuration offers h2 over ALPN (its list, well-formed since its init): a TLS
+    ; member's connections may then speak HTTP/2, the server's choice deciding each; a member requiring HTTP/2
+    ; over TLS (TLS with H2C) is refused without the offer, as a configuration it can never use.
+    xor     eax, eax
+    mov     rcx, [r13 + upstream.tls_config]
+    test    rcx, rcx
+    jz      .h2_offer
+    mov     rdi, [rcx + httpasm_tls13_client_config.alpn]
+    mov     edx, [rcx + httpasm_tls13_client_config.alpn_length]
+    lea     rsi, [rel up_alpn_h2]
+    call    ha_tls_alpn_find                ; rax = its entry, or 0 (an empty list: 0)
+    test    rax, rax
+    setnz   al
+    movzx   eax, al
+.h2_offer:
+    mov     [r13 + upstream.h2_alpn], eax
+    test    eax, eax
+    jnz     .h2_checked
+    mov     rdx, [r13 + upstream.members]
+    mov     ecx, r14d
+.h2_member:
+    cmp     dword [rdx + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H2C
+    je      .h2_refused
+    add     rdx, httpasm_upstream_member_size
+    dec     ecx
+    jnz     .h2_member
+    jmp     .h2_checked
+.h2_refused:
+    mov     r15d, -EINVAL                   ; (the upstream made so far goes at .fail)
+    jmp     .fail
+.h2_checked:
     ; (C1) the lifetime (0: no limit, no default) and the flags, as given
     mov     eax, [rbx + httpasm_upstream_options.lifetime_ms]
     mov     [r13 + upstream.lifetime_ms], eax
@@ -329,6 +362,8 @@ pool_free:
     mov     rdi, [rbx + upool.idle]
     call    free wrt ..plt
     mov     rdi, [rbx + upool.h2]           ; (C3a; 0 when pool_find failed before it: free takes NULL)
+    call    free wrt ..plt
+    mov     rdi, [rbx + upool.h1]           ; (C3a step 4: the HTTP/1.1 marks)
     call    free wrt ..plt
     mov     rdi, rbx
     call    free wrt ..plt
@@ -1760,6 +1795,12 @@ pool_find:
     test    rax, rax
     jz      .free_pool
     mov     [r13 + upool.h2], rax
+    mov     edi, [r12 + upstream.member_count]
+    mov     esi, 4
+    call    calloc wrt ..plt                ; (C3a step 4) the HTTP/1.1 marks: a TLS member's server chose it here
+    test    rax, rax
+    jz      .free_pool
+    mov     [r13 + upool.h1], rax
     lock inc qword [r12 + upstream.refs]    ; the pool's reference (freed by pool_free)
     mov     rax, [rbx + worker.pools]
     mov     [r13 + upool.next], rax
@@ -1770,6 +1811,8 @@ pool_find:
     mov     rdi, [r13 + upool.open]         ; (any array may be 0 - the pool was zeroed: free takes NULL)
     call    free wrt ..plt
     mov     rdi, [r13 + upool.idle]         ; (C3a: the idle heads too, now that an allocation follows them)
+    call    free wrt ..plt
+    mov     rdi, [r13 + upool.h2]           ; (C3a step 4: the HTTP/2 slots too, now that the marks follow them)
     call    free wrt ..plt
     mov     rdi, r13
     call    free wrt ..plt
@@ -1825,12 +1868,14 @@ up_dispatch:
     js      .none
     mov     r15d, eax
     ; (C3a) An H2C member's requests are streams on its HTTP/2 connection - the one this worker keeps, or a new
-    ; one dialled for it (ha_uh2_take answers as up_open does) - never an idle HTTP/1.1 connection's.
-    mov     rcx, [rbx + upool.upstream]
-    mov     rcx, [rcx + upstream.members]
-    imul    edx, eax, httpasm_upstream_member_size
-    cmp     dword [rcx + rdx + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_H2C
-    je      .h2
+    ; one dialled for it (ha_uh2_take answers as up_open does) - never an idle HTTP/1.1 connection's. (Step 4)
+    ; So are a TLS member's while its connections may speak HTTP/2 (member_h2).
+    mov     rdi, rbx
+    mov     esi, r15d
+    call    member_h2                       ; eax = 1: the HTTP/2 way
+    test    eax, eax
+    jnz     .h2
+    mov     eax, r15d                       ; (the member again: member_h2 took eax)
     mov     rcx, [rbx + upool.idle]
     mov     r13, [rcx + rax * 8]            ; its newest idle connection
     test    r13, r13
@@ -1954,6 +1999,36 @@ up_dispatch:
     pop     r13
     pop     r12
     pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; member_h2: (C3a step 4) whether a member's requests go the HTTP/2 way on this pool's worker
+;   (ha_uh2_take: its HTTP/2 list) - an H2C member (2), one requiring HTTP/2 over TLS (3), or a TLS
+;   member (1) whose configuration offers h2 (upstream.h2_alpn) and whose server has not chosen
+;   HTTP/1.1 on this worker (upool.h1: the downgrade's mark). Those requests wait on the list's
+;   connections, one still shaking hands included: one handshake at a time while the protocol is
+;   unknown, as .NET's pool tries one HTTP/2 connection at a time.
+;   In: rdi = pool, esi = member. Out: eax = 1 or 0. Clobbers rcx, rdx.
+; -----------------------------------------------------------------------------
+align 16
+member_h2:
+    mov     rcx, [rdi + upool.upstream]
+    mov     rdx, [rcx + upstream.members]
+    imul    eax, esi, httpasm_upstream_member_size
+    mov     eax, [rdx + rax + httpasm_upstream_member.flags]
+    test    eax, HTTPASM_UPSTREAM_MEMBER_H2C
+    jnz     .yes                            ; H2C, or TLS with H2C
+    and     eax, [rcx + upstream.h2_alpn]   ; TLS (1) and offered (1); PLAIN (0) never
+    jz      .out
+    mov     rdx, [rdi + upool.h1]
+    mov     ecx, esi
+    xor     eax, eax
+    cmp     dword [rdx + rcx * 4], 0
+    sete    al                              ; not marked: the HTTP/2 way
+    ret
+.yes:
+    mov     eax, 1
+.out:
     ret
 
 ; -----------------------------------------------------------------------------
@@ -2596,7 +2671,9 @@ utls_start:
 ;   rest stays queued: the caller waits for OUT); the socket's -errno. Clobbers the caller-saved
 ;   registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
+global ha_up_tls_flush:function hidden
 align 16
+ha_up_tls_flush:
 utls_flush:
     push    rbx
     push    r12
@@ -2811,14 +2888,59 @@ utls_handshake:
     mov     rdi, r12
     lea     rsi, [rsp + UH_NAME]
     call    httpasm_tls13_alpn              ; rax = the name's octets (0: none chosen)
+    cmp     rax, 2
+    jne     .not_h2
+    mov     rcx, [rsp + UH_NAME]
+    cmp     word [rcx], 'h2'
+    je      .h2                             ; (C3a step 4) HTTP/2 over TLS
+.not_h2:
     test    rax, rax
-    jz      .send
+    jz      .http1
     cmp     rax, 8
     jne     .unexpected
     mov     rcx, [rsp + UH_NAME]
     mov     rdx, 'http/1.1'
     cmp     [rcx], rdx
     jne     .unexpected
+.http1:
+    ; (C3a step 4) HTTP/1.1, or no protocol, on a connection that waited to learn its protocol (dialled for an
+    ; HTTP/2 list: its block, ha_uh2_take's): a member requiring HTTP/2 over TLS fails it -EPROTO, its whole
+    ; queue (UH2_REFUSED at .fail); any other is downgraded - it carries the queue's first request as HTTP/1.1,
+    ; the rest dispatched again, the member marked HTTP/1.1 on this worker - and with no request left (every
+    ; one cancelled meanwhile) it closes.
+    cmp     qword [rbx + UPX + upx.h2], 0
+    je      .send
+    mov     rcx, [rbx + UPX + upx.pool]
+    mov     rcx, [rcx + upool.upstream]
+    mov     rcx, [rcx + upstream.members]
+    mov     eax, [rbx + UPX + upx.member]
+    imul    eax, eax, httpasm_upstream_member_size
+    test    dword [rcx + rax + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_H2C
+    jnz     .unexpected                     ; TLS with H2C: HTTP/2 or nothing
+    mov     rdi, rbx
+    call    ha_uh2_downgrade                ; eax = 0: upx.send is the queue's first; 1: none was left
+    test    eax, eax
+    jz      .send
+    mov     rdi, rbx
+    call    up_close
+    jmp     .out
+.h2:
+    ; (C3a step 4) h2 chosen: the connection speaks HTTP/2 from here (RFC 7301 - the protocol chosen is the one
+    ; spoken). One dialled the HTTP/1.1 way (its member marked so here, its request of its own) is adopted first:
+    ; its block made, its request queued, the member's mark gone.
+    cmp     qword [rbx + UPX + upx.h2], 0
+    jne     .h2_open
+    mov     rdi, rbx
+    call    ha_uh2_adopt                    ; eax = 0, or -ENOMEM (the request on its block when there is one)
+    test    eax, eax
+    jz      .h2_open
+    mov     esi, eax
+    mov     edx, UF_UNSENT                  ; nothing went: the request elsewhere
+    jmp     .fail
+.h2_open:
+    mov     rdi, rbx
+    call    ha_uh2_tls_open                 ; the preface, the queue as streams, what came behind Finished
+    jmp     .out
 .send:
     mov     dword [rbx + conn.state], US_SENDING
     mov     qword [rbx + UPX + upx.written], 0
@@ -2844,6 +2966,15 @@ utls_handshake:
     mov     esi, eax
     mov     edx, UF_DIAL
 .fail:
+    ; (C3a step 4) A connection that waited to learn its protocol fails its whole queue on a TLS failure or a
+    ; protocol it cannot speak (UF_NONE becomes UH2_REFUSED): the next connection would meet the same; a dial's
+    ; failure (UF_DIAL) and a request that never went (UF_UNSENT) stay what they are.
+    mov     eax, UH2_REFUSED
+    cmp     qword [rbx + UPX + upx.h2], 0
+    je      .failing
+    test    edx, edx
+    cmovz   edx, eax                        ; (UF_NONE is 0)
+.failing:
     mov     rdi, rbx
     call    up_fail
 .out:
@@ -2864,7 +2995,9 @@ utls_handshake:
 ;   socket's -errno; or the TLS failure's code (our alert sent first, best effort). Clobbers the
 ;   caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
+global ha_up_tls_recv:function hidden
 align 16
+ha_up_tls_recv:
 utls_recv:
     push    rbx
     push    r12
@@ -3094,8 +3227,8 @@ ha_up_event:
     mov     rcx, [rcx + upstream.members]
     mov     eax, [rbx + UPX + upx.member]
     imul    eax, eax, httpasm_upstream_member_size
-    cmp     dword [rcx + rax + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_TLS
-    je      .tls
+    test    dword [rcx + rax + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_TLS
+    jnz     .tls                            ; (C3a step 4: TLS, or TLS with H2C - the handshake's end decides)
     cmp     dword [rcx + rax + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_H2C
     je      .h2_connected                   ; (C3a) the preface and the streams waiting for the dial
     mov     dword [rbx + conn.state], US_SENDING
@@ -4513,6 +4646,7 @@ section .rodata
 upw_hex:    db "0123456789abcdef"            ; a chunk's size in hex (RFC 9112 7.1: HEXDIG, either case)
 upw_crlf:   db 13, 10                        ; a chunk's data's end
 upw_end:    db "0", 13, 10, 13, 10           ; the last chunk, and the empty trailer section's CRLF
+up_alpn_h2: db 2, "h2"                       ; (C3a step 4) HTTP/2 over TLS as an ALPN list holds it (RFC 9113 3.2)
 section .text
 
 ; -----------------------------------------------------------------------------

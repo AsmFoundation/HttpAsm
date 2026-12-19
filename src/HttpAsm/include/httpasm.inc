@@ -641,7 +641,9 @@ HTTPASM_UPSTREAM_ROUND_ROBIN    equ 1   ; each request starts one member further
 ; httpasm_upstream_member_flags (an enum: 4 octets)
 HTTPASM_UPSTREAM_MEMBER_PLAIN   equ 0   ; HTTP/1.1 in the clear
 HTTPASM_UPSTREAM_MEMBER_TLS     equ 1   ; (M5's client, C1) HTTP/1.1 over TLS, under the options' tls and tls_options
-HTTPASM_UPSTREAM_MEMBER_H2C     equ 2   ; (M5's client, C3a) HTTP/2 in the clear by prior knowledge (uh2.asm)
+HTTPASM_UPSTREAM_MEMBER_H2C     equ 2   ; (M5's client, C3a) HTTP/2 in the clear by prior knowledge (uh2.asm); (C3a
+                                        ; step 4) with TLS (3), HTTP/2 over TLS alone; TLS (1) speaks HTTP/2 too when
+                                        ; its configuration offers h2 and the server chooses it
 HTTPASM_UPSTREAM_FAIL_FAST      equ 1   ; (C1) httpasm_upstream_options.flags: a failed dial fails its request at once
                                         ; with its own error, and no member rests
 HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS equ 2   ; (C3a step 3) the same flags: more HTTP/2 connections past the

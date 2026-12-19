@@ -24,6 +24,11 @@
 ;     open stream waits on its caller.
 ;   - (step 3) a member's connections on a worker are a list (upool.h2[member], through uh2.sibling): one, unless
 ;     HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS opens more past the server's stream limit (ha_uh2_take).
+;   - (step 4) over TLS too: a member requiring HTTP/2 over TLS (TLS with H2C), and a TLS member whose configuration
+;     offers h2 (until its server chooses HTTP/1.1 on the worker: upool.h1). Such a connection waits on the list
+;     through its handshake, its queue the requests that came meanwhile; the protocol ALPN chose then decides -
+;     h2: it opens (ha_uh2_tls_open); HTTP/1.1: it leaves as an HTTP/1.1 connection (ha_uh2_downgrade). Its frames
+;     are sealed into records and read from them (uh2_flush, uh2_read: upstream.asm's utls_flush and utls_recv).
 ; (C3a step 2: "C3a step 2's design", docs/DESIGN.md) A streamed post's answer streams: head() names the record as its
 ; stream at the final head (uh2_stream_head), and its body goes to C2's deliveries from the stream's frames
 ; (uh2_deliver) - pushed to on_body from the connection's input, or pulled into the buffer of the read taken -, what the
@@ -49,6 +54,7 @@ ETIMEDOUT           equ 110
 ECONNRESET          equ 104
 EPROTO              equ 71
 EOPNOTSUPP          equ 95
+ENOTCONN            equ 107         ; (step 4) a TLS connection's engine takes no data any more (upstream.asm's)
 ; up_fail's kinds (upstream.asm's UF_*), as ha_uh2_fail takes them; driver.inc's UH2_TIMEOUT and UH2_ABORT add two
 UF_NONE             equ 0
 UF_DIAL             equ 1
@@ -471,6 +477,161 @@ ha_uh2_connected:
     ret
 .end:
 
+; -----------------------------------------------------------------------------
+; ha_uh2_tls_open: (C3a step 4) a TLS connection's handshake ended with h2 chosen (utls_handshake), its block made - at
+;   its dial (ha_uh2_take) or just now (ha_uh2_adopt). It opens as an HTTP/2 connection (ha_uh2_connected: the preface,
+;   the queue's windows from now, the queue as streams); then the records that came behind the server's Finished are
+;   read - its SETTINGS may be among them, sent at once (RFC 9113 3.4; TLS 1.3's 0.5-RTT data) -, since no readiness
+;   comes for octets the handshake's reads already took off the socket. Inside that read the connection is BUSY, as in
+;   any turn of it (ha_uh2_event).
+;   In: rdi = conn (TLS, open, with its block). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_uh2_tls_open:function hidden (ha_uh2_tls_open.end - ha_uh2_tls_open)
+align 16
+ha_uh2_tls_open:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.h2]
+    call    ha_uh2_connected                ; (rdi = conn) the preface, the queue, the settle - or it failed there
+    test    dword [rbx + conn.flags], C_CLOSED | C_ZOMBIE
+    jnz     .out                            ; no room for the preface: closed, its queue elsewhere
+    or      dword [r12 + uh2.flags], UH2F_BUSY
+    call    uh2_read                        ; eax = 1: the connection closed (failed)
+    test    eax, eax
+    jnz     .out
+    call    uh2_settle                      ; (BUSY clears there)
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_uh2_adopt: (C3a step 4) a TLS connection dialled the HTTP/1.1 way - its member marked HTTP/1.1 on this worker, a
+;   request of its own (upx.send) - whose server chose h2 all the same: it must speak HTTP/2 (RFC 7301: the protocol
+;   chosen is the one spoken). Its block is made (uh2_create), its request becomes the queue's first, it joins the
+;   member's HTTP/2 list last, and the member's mark goes: its server speaks HTTP/2 again.
+;   In: rdi = conn (TLS, open, upx.h2 0, upx.send its request). Out: eax = 0; or -ENOMEM, the connection left for the
+;   caller to fail (UF_UNSENT: nothing went) - its request on the block's queue when the block was made (ha_uh2_fail then
+;   finds it there), else still upx.send (up_fail's HTTP/1.1 way).
+;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_uh2_adopt:function hidden (ha_uh2_adopt.end - ha_uh2_adopt)
+align 16
+ha_uh2_adopt:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 8                          ; four pushes + 8: aligned for the calls
+    mov     rbx, rdi
+    call    uh2_create                      ; eax = 0, or -ENOMEM (the block the connection's when it was made)
+    mov     r14d, eax
+    mov     r12, [rbx + UPX + upx.h2]
+    test    r12, r12
+    jz      .out                            ; no block: the request stays upx.send (-ENOMEM)
+    mov     r13, [rbx + UPX + upx.send]
+    mov     qword [rbx + UPX + upx.send], 0
+    mov     rdi, r12
+    mov     rsi, r13
+    call    uh2_enqueue                     ; (on the block's queue whatever comes: ha_uh2_fail's to find)
+    test    r14d, r14d
+    jnz     .out                            ; the input's growth failed: the caller fails it, the queue elsewhere
+    ; Last on the member's list (step 3: one of several only with the flag), and the member's mark gone.
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     ecx, [rbx + UPX + upx.member]
+    mov     rdx, [rax + upool.h1]
+    mov     dword [rdx + rcx * 4], 0
+    mov     rax, [rax + upool.h2]
+    lea     rax, [rax + rcx * 8]            ; the link to the first
+.last:
+    mov     rcx, [rax]
+    test    rcx, rcx
+    jz      .linked
+    mov     rcx, [rcx + UPX + upx.h2]
+    lea     rax, [rcx + uh2.sibling]
+    jmp     .last
+.linked:
+    mov     [rax], rbx
+.out:
+    mov     eax, r14d
+    add     rsp, 8
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_uh2_downgrade: (C3a step 4) a TLS connection that waited to learn its protocol - dialled for its member's HTTP/2
+;   list, its queue the requests that came meanwhile - whose server chose HTTP/1.1 (or no protocol), its member a TLS
+;   one (a member requiring HTTP/2 fails instead: utls_handshake). It leaves the list and becomes an HTTP/1.1
+;   connection carrying the queue's first request (upx.send: the caller sends it); the others are dispatched again as
+;   HTTP/1.1 requests (ha_up_dispatch: an idle connection, or a dial of their own - none of them went, so no attempt
+;   is counted); the member is marked HTTP/1.1 on this worker (upool.h1), so its later requests go that way at once, as
+;   .NET's pool stops trying HTTP/2 once a server chose HTTP/1.1; and the block goes now (upx.h2 0: every other path
+;   takes the connection for HTTP/1.1 from here). The input keeps its HTTP/2 size (UH2_INPUT), which HTTP/1.1 reads into
+;   as into any.
+;   In: rdi = conn. Out: eax = 0 (upx.send set), or 1: the queue was empty - every request cancelled during the
+;   handshake - and the caller closes the connection.
+;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_uh2_downgrade:function hidden (ha_uh2_downgrade.end - ha_uh2_downgrade)
+align 16
+ha_uh2_downgrade:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15                             ; five pushes: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.h2]
+    mov     rdi, rbx
+    call    uh2_leave_slot
+    mov     r15, [rbx + UPX + upx.pool]
+    mov     ecx, [rbx + UPX + upx.member]
+    mov     rax, [r15 + upool.h1]
+    mov     dword [rax + rcx * 4], 1        ; HTTP/1.1 from here, on this worker
+    mov     r13, [r12 + uh2.queue]          ; the requests (never started: no stream, no timer list)
+    ; The block goes: nothing else holds it (no stream, the gathered field block none before a stream).
+    mov     rdi, [r12 + uh2.block]
+    call    free wrt ..plt
+    mov     rdi, r12
+    call    free wrt ..plt
+    mov     qword [rbx + UPX + upx.h2], 0
+    mov     eax, 1
+    test    r13, r13
+    jz      .out                            ; nothing to carry: the caller closes it
+    mov     r14, [r13 + usend.h2_next]
+    mov     rdi, r13
+    call    uh2_release                     ; its HTTP/2 fields back to 0 (h2_next among them)
+    mov     [rbx + UPX + upx.send], r13
+.rest:
+    test    r14, r14
+    jz      .done
+    mov     r13, r14
+    mov     r14, [r14 + usend.h2_next]      ; (read first: the release zeroes it)
+    mov     rdi, r13
+    call    uh2_release
+    mov     rdi, r15
+    mov     rsi, r13
+    call    ha_up_dispatch                  ; the HTTP/1.1 way now: the member is marked
+    jmp     .rest
+.done:
+    xor     eax, eax
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
 ; =============================================================================
 ; A turn's end: what may go goes, the output to the socket, the timer and the events
 ; =============================================================================
@@ -632,14 +793,19 @@ uh2_timer:
 ; -----------------------------------------------------------------------------
 ; uh2_flush: the output to the socket, as much as it takes now (sendto, MSG_NOSIGNAL | MSG_DONTWAIT; EINTR tried
 ;   again). A full socket leaves the rest for its OUT (ha_interest_mask asks for it while output waits); all sent, the
-;   output is empty again (wlen and wsent 0).
-;   In: rdi = conn. Out: eax = 0, or -errno (the send failed: the connection is to fail).
-;   Clobbers rax, rcx, rdx, rsi, rdi, r8-r11. Keeps rbx, rbp, r12-r15.
+;   output is empty again (wlen and wsent 0). (Step 4) Over TLS the records sealed so far go first (utls_flush), then
+;   the frames not sealed yet are sealed (httpasm_tls13_send takes what the engine's output holds: 0 when full, so
+;   the flush runs again) - until every frame is sealed and every record gone, or the socket is full: then
+;   UH2F_TLS_OUT asks for OUT while records wait, wherever the frames are (wsent counts the octets sealed).
+;   In: rdi = conn. Out: eax = 0, or -errno (the send failed: the connection is to fail; over TLS, -ENOTCONN when the
+;   engine takes no data any more). Clobbers rax, rcx, rdx, rsi, rdi, r8-r11. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_flush:
-    push    rbx
+    push    rbx                             ; (one push: aligned for the TLS path's calls)
     mov     rbx, rdi
+    cmp     qword [rbx + UPX + upx.tls], 0
+    jne     .tls
 .again:
     mov     rdx, [rbx + conn.wlen]
     mov     rsi, [rbx + conn.wsent]
@@ -670,6 +836,35 @@ uh2_flush:
 .out:
     pop     rbx
     ret
+.tls:
+    mov     rdi, rbx
+    call    ha_up_tls_flush                 ; rax = 0 every record out, 1 the socket full, < 0 its error
+    test    rax, rax
+    js      .out
+    jnz     .tls_full
+    mov     rdx, [rbx + conn.wlen]
+    mov     rsi, [rbx + conn.wsent]
+    sub     rdx, rsi
+    jz      .tls_empty
+    add     rsi, [rbx + conn.wbuf]
+    mov     rdi, [rbx + UPX + upx.tls]
+    call    httpasm_tls13_send              ; the octets it sealed (0: its output is full); -1: it takes none any more
+    test    rax, rax
+    js      .tls_refused
+    add     [rbx + conn.wsent], rax
+    jmp     .tls
+.tls_full:
+    mov     rax, [rbx + UPX + upx.h2]
+    or      dword [rax + uh2.flags], UH2F_TLS_OUT
+    xor     eax, eax
+    jmp     .out
+.tls_empty:
+    mov     rax, [rbx + UPX + upx.h2]
+    and     dword [rax + uh2.flags], ~UH2F_TLS_OUT
+    jmp     .empty
+.tls_refused:
+    mov     eax, -ENOTCONN                  ; (a failed engine: its alert said why)
+    jmp     .out
 
 ; -----------------------------------------------------------------------------
 ; uh2_pump: what may go now goes into the output - first the content of open streams (uh2_send_data: within each
@@ -1321,7 +1516,10 @@ ha_uh2_event:
 ; -----------------------------------------------------------------------------
 ; uh2_read: the socket's octets into the input until it is empty (recvfrom, MSG_DONTWAIT; EINTR tried again), the
 ;   frames taken whole as they come (uh2_frames). The end of the stream - the server closed - or a socket error fails
-;   the connection (ha_uh2_fail, UF_NONE: what it carried fails, or goes again where it may).
+;   the connection (ha_uh2_fail, UF_NONE: what it carried fails, or goes again where it may). (Step 4) Over TLS the
+;   input is plaintext from the records (utls_recv: a ticket or a key update taken on the way, what the engine owes
+;   for them sent as far as the socket takes it); the server's close_notify, or a FIN without it, is the end of the
+;   stream, and a TLS failure fails the connection with its code (our alert sent first).
 ;   In: rbx = conn, r12 = uh2. Out: eax = 0 (read to EAGAIN), 1 (closed).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -1334,6 +1532,8 @@ uh2_read:
     sub     rdx, rsi                        ; the room (never 0: a frame is at most UH2_FRAME_MAX + 9 octets, and the
                                             ; input keeps at most one partial frame between reads)
     add     rsi, [rbx + conn.rbuf]
+    cmp     qword [rbx + UPX + upx.tls], 0
+    jne     .tls
     mov     edi, [rbx + conn.fd]
     mov     r10d, MSG_DONTWAIT
     xor     r8d, r8d
@@ -1345,10 +1545,18 @@ uh2_read:
     jz      .ended
     cmp     rax, -EINTR
     je      .recv
+.no_octets:
     cmp     rax, -EAGAIN
     je      .drained
-    mov     esi, eax                        ; a socket error (ECONNRESET, ...)
+    mov     esi, eax                        ; a socket error (ECONNRESET, ...); (step 4) or a TLS failure's code
     jmp     .fail
+.tls:
+    mov     rdi, rbx
+    call    ha_up_tls_recv                  ; rax = octets; 0 close_notify; -EAGAIN; -ECONNRESET at a bare FIN; -errno
+    test    rax, rax
+    jg      .octets
+    jz      .ended
+    jmp     .no_octets
 .ended:
     mov     esi, -ECONNRESET                ; the server closed it: what it carried ends
 .fail:
@@ -2875,14 +3083,15 @@ uh2_conn_error:
 ; -----------------------------------------------------------------------------
 ; ha_uh2_fail: up_fail's work for an HTTP/2 connection - a dial that failed or timed out (UF_DIAL), a socket error, the
 ;   server's close, a send that failed, a connection error of ours (UF_NONE, UF_UNSENT), its response window
-;   (UH2_TIMEOUT), the worker's end (UH2_ABORT). Every request on it is taken off first - the open streams, the queue -
+;   (UH2_TIMEOUT), the worker's end (UH2_ABORT), (step 4) a TLS handshake that failed or chose a protocol its member
+;   cannot use (UH2_REFUSED). Every request on it is taken off first - the open streams, the queue -
 ;   and it closes (out of its slot: ha_uh2_closing), so a done() below that sends to the member dials anew. Then:
 ;   - a dial: the member rests (unless the upstream fails fast: then every request fails with the dial's error, none
 ;     goes again, no member rests - up_fail's rule);
 ;   - the open streams fail with the error - or, under UF_NONE and UF_UNSENT, on a connection that answered before (it
 ;     was good: a close under a request, as with a kept-alive HTTP/1.1 connection), a stream with no head of its
 ;     answer whose method may be repeated goes again (uh2_retry, bounded by its try window);
-;   - the queue (never sent) goes again elsewhere, unless UH2_ABORT: it fails too;
+;   - the queue (never sent) goes again elsewhere, unless UH2_ABORT or (step 4) UH2_REFUSED: it fails too;
 ;   - a request waiting on the pool may take the closed connection's room (not under UH2_ABORT).
 ;   (C3a step 2) An open stream's failure goes through uh2_end: a streamed body's reader that waits on its caller
 ;   hears it after what the stream holds, the record waiting detached - but at the worker's end (UH2_ABORT) every
@@ -2967,7 +3176,7 @@ ha_uh2_fail:
     mov     rsi, r13
     mov     r13, [r13 + usend.h2_next]
     cmp     r15d, UH2_ABORT
-    je      .queue_fails
+    jae     .queue_fails                    ; (the worker's end, or - step 4 - a protocol it cannot speak)
     mov     rdi, r14
     mov     edx, ebp
     call    uh2_retry

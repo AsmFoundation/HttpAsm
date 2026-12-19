@@ -35,7 +35,9 @@ typedef enum httpasm_upstream_policy {
 ### `httpasm_upstream_member_flags`
 
 ```c
-/* What a member speaks. */
+/* What a member speaks. (C3a step 4) TLS | H2C (3) is HTTP/2 over TLS alone: the TLS configuration must offer "h2"
+ * over ALPN (create's -EINVAL otherwise), and a handshake that ends with another protocol, or none, fails its
+ * requests -EPROTO, none sent again (.NET's RequestVersionExact 2.0). */
 typedef enum httpasm_upstream_member_flags {
     HTTPASM_UPSTREAM_MEMBER_PLAIN = 0,  /* HTTP/1.1 in the clear */
     HTTPASM_UPSTREAM_MEMBER_TLS = 1,    /* (M5's client, C1) HTTP/1.1 over TLS 1.3 or 1.2, under the
@@ -43,7 +45,15 @@ typedef enum httpasm_upstream_member_flags {
                                            in the worker's loop after the dial, inside the connect
                                            timeout (a handshake that takes longer, or a connection
                                            the server drops during it, rests the member as a failed
-                                           dial does; a TLS alert fails the request with its code) */
+                                           dial does; a TLS alert fails the request with its code).
+                                           (C3a step 4) When the configuration offers "h2" over
+                                           ALPN, the protocol the server chose decides each
+                                           connection (.NET's RequestVersionOrLower 2.0): h2 - HTTP/2,
+                                           as an H2C member's below; http/1.1 or none - HTTP/1.1. While
+                                           it is unknown the requests wait for one handshake, not a
+                                           dial each; a server that chose HTTP/1.1 marks the member
+                                           HTTP/1.1 on that worker, its requests going that way at once
+                                           from then, until one of its connections chooses h2 again */
     HTTPASM_UPSTREAM_MEMBER_H2C = 2     /* (M5's client, C3a) HTTP/2 in the clear by prior knowledge
                                            (RFC 9113 3.3): each worker keeps one connection to the
                                            member (C3a step 3: more past the server's stream limit
@@ -67,9 +77,8 @@ typedef enum httpasm_upstream_member_flags {
                                            within the server's flow-control windows.
                                            Not yet (C3a's later steps and C3b): uploads
                                            (httpasm_upstream_post_upload: -EOPNOTSUPP), CONNECT
-                                           (-EOPNOTSUPP), Expect: 100-continue waiting for the server
-                                           (the content goes at once), and HTTP/2 over TLS (create
-                                           refuses TLS with H2C). GOAWAY sends the streams the server
+                                           (-EOPNOTSUPP), and Expect: 100-continue waiting for the server
+                                           (the content goes at once). GOAWAY sends the streams the server
                                            did not take again on a new connection, as does
                                            REFUSED_STREAM; any other RST_STREAM fails its request with
                                            -ECONNRESET; a malformed answer fails with

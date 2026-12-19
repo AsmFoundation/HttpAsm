@@ -1,0 +1,684 @@
+using System.Collections.Concurrent;
+using System.Text;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// (M5's client, C3a step 4) HTTP/2 over TLS to upstream members, its protocol chosen by ALPN (RFC 9113 3.2, RFC 7301):
+/// a member marked HTTPASM_UPSTREAM_MEMBER_TLS speaks what the server chose when the configuration offers h2 - .NET's
+/// RequestVersionOrLower with 2.0 - and one marked TLS with H2C speaks HTTP/2 alone (RequestVersionExact 2.0). Proven
+/// against the library's own HTTPS server (h2 chosen, and the downgrade) and a raw origin over TLS (<see cref="RawH2Origin"/> with <see cref="TlsBridge"/>: the library's own server
+/// engine, the frames written by the test): HTTP/2 when h2 is chosen, one handshake for the requests that came during
+/// it, answers whole and streamed and a body sent; the downgrade when http/1.1 is chosen (the first request on that
+/// connection, the others on their own, the member marked HTTP/1.1 on the worker so the next ones take the idle
+/// connections); a member requiring HTTP/2 refused by such a server, its requests failed, none sent again; an
+/// HTTP/1.1-dialled connection adopted when its server chooses h2; the server's KeyUpdate followed mid-connection; its
+/// close_notify ending the connection; a record that does not open failing it with the TLS failure's code; and create's
+/// rules for the new member.
+/// Heap=checked: CI runs the class again under glibc's checked allocator (tests/run-linux.sh's run_heap).
+/// </summary>
+[Trait("Heap", "checked")]
+public sealed unsafe class UpstreamH2TlsTests
+{
+    /// <summary>-EINVAL.</summary>
+    private const int Einval = -22;
+
+    /// <summary>-EPROTO.</summary>
+    private const int Eproto = -71;
+
+    /// <summary>Each protocol list as an engine's configuration points at it, kept for the process's life: a server
+    /// configuration reads its list by pointer for as long as its connection runs, and the bridges end on their own
+    /// threads (a few lists in all).</summary>
+    private static readonly ConcurrentDictionary<string, NativeOctets> Lists = new();
+
+    /// <summary>
+    /// create takes a member requiring HTTP/2 over TLS (TLS with H2C) only with a configuration that offers h2 - one
+    /// offering http/1.1 alone could never use it (-EINVAL), and none at all is a TLS member's usual refusal - and a TLS
+    /// member with h2 offered, alone or beside http/1.1.
+    /// </summary>
+    [Fact]
+    public void TakesHttp2OverTlsOnlyWithH2Offered()
+    {
+        Platform.RequireLinuxX64();
+        using var http11 = new HttpsClientConfig(["http/1.1"]);
+        using var h2 = new HttpsClientConfig(["h2"]);
+        using var both = new HttpsClientConfig(["h2", "http/1.1"]);
+        const uint TlsH2 = UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c;
+        Assert.Equal(Einval, Create(TlsH2, http11.Pointer));
+        Assert.Equal(Einval, Create(TlsH2, null));
+        Assert.Equal(0, Create(TlsH2, h2.Pointer));
+        Assert.Equal(0, Create(TlsH2, both.Pointer));
+        Assert.Equal(0, Create(UpstreamAbi.MemberTls, h2.Pointer));
+        Assert.Equal(0, Create(UpstreamAbi.MemberTls, both.Pointer));
+    }
+
+    /// <summary>
+    /// A server that chooses h2 is spoken to in HTTP/2 - by a TLS member whose configuration offers h2 beside
+    /// http/1.1, and by one requiring HTTP/2 over TLS - and the three requests posted at once wait for the one handshake
+    /// the first began: one connection, each request a stream on it.
+    /// </summary>
+    /// <param name="requireH2">The member is TLS with H2C (HTTP/2 alone), else TLS (the server's choice).</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SpeaksHttp2WhenTheServerChoosesH2(bool requireH2)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes("h2 " + request.Pseudo(":path")));
+            }
+        }, tls: _ => Engine("h2"));
+        using var config = new HttpsClientConfig(requireH2 ? ["h2"] : ["h2", "http/1.1"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, requireH2 ? UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c : UpstreamAbi.MemberTls,
+            config.Pointer);
+        try
+        {
+            H2Call[] calls = [engine.Send(upstream, "GET", "/a"), engine.Send(upstream, "GET", "/b"), engine.Send(upstream, "GET", "/c")];
+            foreach (H2Call call in calls)
+            {
+                call.Wait();
+                Assert.Equal(0, call.Error);
+            }
+
+            Assert.Equal(["h2 /a", "h2 /b", "h2 /c"], calls.Select(c => c.BodyText));
+            Assert.Equal(1, origin.Connections);
+            Assert.Equal(["h2"], origin.Protocols);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// The library's own HTTPS server as the origin: offering h2 and http/1.1 it chooses h2, and the TLS member's requests
+    /// arrive as HTTP/2 (the request's version 20); offering http/1.1 alone it chooses that, and they arrive as HTTP/1.1
+    /// (11) - the downgrade, end to end.
+    /// </summary>
+    /// <param name="serverProtocols">The server's protocols over ALPN, comma-separated, in its order.</param>
+    /// <param name="version">The version the requests arrive with.</param>
+    [Theory]
+    [InlineData("h2,http/1.1", 20)]
+    [InlineData("http/1.1", 11)]
+    public void SpeaksToTheLibrarysOwnHttpsServer(string serverProtocols, int version)
+    {
+        Platform.RequireLinuxX64();
+        using HttpsConfig tls = HttpsServerTests.Config(protocols: serverProtocols.Split(','));
+        using var server = new TestServer(x => x.Respond(200, $"{x.Version} {x.Target}"), workers: 1, tls: tls);
+        using var config = new HttpsClientConfig(["h2", "http/1.1"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(server.Port, UpstreamAbi.MemberTls, config.Pointer);
+        try
+        {
+            H2Call[] calls = [engine.Send(upstream, "GET", "/a"), engine.Send(upstream, "GET", "/b")];
+            foreach (H2Call call in calls)
+            {
+                call.Wait();
+                Assert.Equal(0, call.Error);
+            }
+
+            Assert.Equal([$"{version} /a", $"{version} /b"], calls.Select(c => c.BodyText));
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// Bodies both ways over TLS: a request's content of 1 MiB goes within the server's windows, sealed into records
+    /// as the socket takes them, and arrives whole; an answer of 300,000 octets streams to a pulled reader, read by
+    /// read, whole and in order.
+    /// </summary>
+    [Fact]
+    public void CarriesBodiesBothWaysOverTls()
+    {
+        Platform.RequireLinuxX64();
+        byte[] upload = UpstreamH2Tests.Pattern(1 << 20);
+        byte[] answer = UpstreamH2Tests.Pattern(300_000);
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                byte[] body = request.Pseudo(":path") == "/upload"
+                    ? Encoding.Latin1.GetBytes($"{request.Body.Length}|{UpstreamH2Tests.Digest(request.Body)}")
+                    : answer;
+                peer.Respond(request.Stream, 200, body);
+            }
+        }, tls: _ => Engine("h2"));
+        using var config = new HttpsClientConfig(["h2"]);
+        using var engine = new H2Engine();
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer);
+        try
+        {
+            H2Call sent = engine.Send(upstream, "POST", "/upload", upload);
+            sent.Wait();
+            Assert.Equal(0, sent.Error);
+            Assert.Equal($"{upload.Length}|{UpstreamH2Tests.Digest(upload)}", sent.BodyText);
+            StreamCall streamed = streams.Post(upstream, "/answer", pull: true);
+            Assert.Equal(1, streamed.ReadToEnd(16_384));
+            Assert.Equal(UpstreamH2Tests.Digest(answer), UpstreamH2Tests.Digest(streamed.Body));
+            Assert.All(origin.Protocols, p => Assert.Equal("h2", p));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// A server that chooses http/1.1 while h2 was offered: the TLS member's first connection, dialled for HTTP/2 with
+    /// three requests waiting on it, carries the first of them as HTTP/1.1 and the other two dial their own; every one
+    /// is answered over HTTP/1.1. The two waited for the first handshake's protocol: the origin holds that handshake
+    /// 300 ms, and their connections come no sooner (before step 4 each request dialled at once). The member is then
+    /// marked HTTP/1.1 on the worker: three more requests go the HTTP/1.1 way at once and take the three idle
+    /// connections - no fourth handshake, as there would be without the mark.
+    /// </summary>
+    [Fact]
+    public void DowngradesWhenTheServerChoosesHttp11()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, index) => ServeHttp11(peer, index), tls: index =>
+        {
+            if (index == 1)
+            {
+                Pause.AtLeast(300);                                 // the first handshake held: the others wait for it
+            }
+
+            return Engine("http/1.1");
+        });
+        using var config = new HttpsClientConfig(["h2", "http/1.1"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls, config.Pointer);
+        try
+        {
+            H2Call[] first = [engine.Send(upstream, "GET", "/a"), engine.Send(upstream, "GET", "/b"), engine.Send(upstream, "GET", "/c")];
+            foreach (H2Call call in first)
+            {
+                call.Wait();
+                Assert.Equal(0, call.Error);
+            }
+
+            Assert.Equal(["h1 /a", "h1 /b", "h1 /c"], first.Select(c => c.BodyText));
+            Assert.Equal(3, origin.Connections);
+            long held = Math.Min(origin.AcceptedAt[2], origin.AcceptedAt[3]) - origin.AcceptedAt[1];
+            Assert.True(held >= 250, $"the other requests dialled {held} ms after the first: they did not wait for its protocol");
+            H2Call[] next = [engine.Send(upstream, "GET", "/d"), engine.Send(upstream, "GET", "/e"), engine.Send(upstream, "GET", "/f")];
+            foreach (H2Call call in next)
+            {
+                call.Wait();
+                Assert.Equal(0, call.Error);
+            }
+
+            Assert.Equal(3, origin.Connections);                    // the idle ones, the member marked HTTP/1.1
+            Assert.All(origin.Protocols, p => Assert.Equal("http/1.1", p));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// A member requiring HTTP/2 over TLS whose server chooses http/1.1: the connection fails with both requests that
+    /// waited for its handshake, -EPROTO each, and neither goes again - the next connection would meet the same server.
+    /// </summary>
+    [Fact]
+    public void FailsAMemberRequiringHttp2WhenTheServerChoosesHttp11()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, index) => ServeHttp11(peer, index), tls: _ => Engine("http/1.1"));
+        using var config = new HttpsClientConfig(["h2", "http/1.1"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer);
+        try
+        {
+            H2Call a = engine.Send(upstream, "GET", "/a");
+            H2Call b = engine.Send(upstream, "GET", "/b");
+            a.Wait();
+            b.Wait();
+            Assert.Equal((Eproto, Eproto), (a.Error, b.Error));
+            Assert.Equal(1, origin.Connections);
+            // The client refuses right after its Finished, before the origin's thread has recorded its own handshake's
+            // end (the suite's io_uring run met that order, 2026-12-19, as UpstreamTlsTests' did): wait for the record.
+            Assert.True(SpinWait.SpinUntil(() => !origin.Protocols.IsEmpty, 10_000), "the origin's handshake never ended");
+            Assert.Equal(["http/1.1"], origin.Protocols);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// A connection dialled the HTTP/1.1 way - its member marked HTTP/1.1 by a first server's choice - whose server
+    /// chooses h2 is adopted: it speaks HTTP/2, its request a stream on it, and the mark goes, so the member's next
+    /// request is a stream on it too. The origin's first connection takes http/1.1, its later ones h2.
+    /// </summary>
+    [Fact]
+    public void AdoptsAnHttp11DialWhoseServerChoosesH2()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            if (index == 1)
+            {
+                ServeHttp11(peer, index);
+                return;
+            }
+
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes($"h2 {request.Pseudo(":path")}"));
+            }
+        }, tls: index => Engine(index == 1 ? "http/1.1" : "h2"));
+        using var config = new HttpsClientConfig(["h2", "http/1.1"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls, config.Pointer);
+        try
+        {
+            H2Call a = engine.Send(upstream, "GET", "/a");          // downgraded: the member marked HTTP/1.1
+            a.Wait();
+            Assert.Equal("h1 /a", a.BodyText);
+            H2Call b = engine.Send(upstream, "GET", "/b");          // the idle HTTP/1.1 connection
+            H2Call c = engine.Send(upstream, "GET", "/c");          // a dial of its own, the HTTP/1.1 way: h2 chosen
+            b.Wait();
+            c.Wait();
+            Assert.Equal(("h1 /b", "h2 /c"), (b.BodyText, c.BodyText));
+            H2Call d = engine.Send(upstream, "GET", "/d");          // the mark gone: a stream on the adopted connection
+            d.Wait();
+            Assert.Equal("h2 /d", d.BodyText);
+            Assert.Equal(2, origin.Connections);
+            Assert.Equal(["http/1.1", "h2"], origin.Protocols);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// The server's KeyUpdate asking for ours, mid-connection (RFC 9846 4.6.3): the client opens the answer sealed under
+    /// the server's next key and sends its next request under its own next key, which the server opens - both requests
+    /// answered on the one HTTP/2 connection.
+    /// </summary>
+    [Fact]
+    public void FollowsTheServersKeyUpdate()
+    {
+        Platform.RequireLinuxX64();
+        int updated = int.MinValue;                                 // KeyUpdate's answer (the bridge's thread)
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            H2Request first = peer.Next();
+            peer.Tls!.Run(p => Interlocked.Exchange(ref updated, p.Tls.KeyUpdate(request: true)));
+            peer.Respond(first.Stream, 200, "one"u8.ToArray());     // under the server's next key
+            H2Request second = peer.Next();                         // under the client's next key
+            peer.Respond(second.Stream, 200, "two"u8.ToArray());
+            peer.WaitForClose();
+        }, tls: _ => Engine("h2"));
+        using var config = new HttpsClientConfig(["h2"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer);
+        try
+        {
+            H2Call one = engine.Send(upstream, "GET", "/1");
+            one.Wait();
+            H2Call two = engine.Send(upstream, "GET", "/2");
+            two.Wait();
+            Assert.Equal(("one", "two"), (one.BodyText, two.BodyText));
+            Assert.Equal(0, Volatile.Read(ref updated));
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// The server's close_notify ends the HTTP/2 connection (nothing open on it then): the next request dials anew and
+    /// is answered on the second connection.
+    /// </summary>
+    [Fact]
+    public void EndsTheConnectionAtTheServersCloseNotify()
+    {
+        Platform.RequireLinuxX64();
+        var notified = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            peer.Handshake();
+            H2Request request = peer.Next();
+            peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes($"{index}"));
+            if (index == 1)
+            {
+                peer.Sync();                                        // the answer taken before the close
+                peer.Tls!.Run(p => p.CloseNotify());
+                notified.Set();
+            }
+
+            peer.WaitForClose();
+        }, tls: _ => Engine("h2"));
+        using var config = new HttpsClientConfig(["h2"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer);
+        try
+        {
+            H2Call first = engine.Send(upstream, "GET", "/1");
+            first.Wait();
+            Assert.Equal("1", first.BodyText);
+            Assert.True(notified.Wait(10_000, TestContext.Current.CancellationToken), "the origin sent no close_notify");
+            // Whether the client read the close_notify before this request or after it went on the first connection, it
+            // is answered on the second: a GET with no head yet goes again when the connection that answered before ends.
+            H2Call second = engine.Send(upstream, "GET", "/2");
+            second.Wait();
+            Assert.Equal(0, second.Error);
+            Assert.Equal("2", second.BodyText);
+            Assert.Equal(2, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// A record that does not open, mid-connection - application data whose tag the client's engine refuses - fails the
+    /// HTTP/2 connection with the TLS failure's own code (its alert sent first), not as a close: the request waiting on
+    /// it hears that code.
+    /// </summary>
+    [Fact]
+    public void FailsTheConnectionAtARecordThatDoesNotOpen()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            peer.Next();
+            // An application_data record of TLS 1.3's shape whose 32 octets open under no key (RFC 9846 5.2).
+            byte[] forged = [0x17, 0x03, 0x03, 0x00, 0x20, .. Enumerable.Repeat((byte)0xA5, 32)];
+            peer.Tls!.Run(p => p.Raw(forged));
+            peer.WaitForClose();
+        }, tls: _ => Engine("h2"));
+        using var config = new HttpsClientConfig(["h2"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer);
+        try
+        {
+            H2Call call = engine.Send(upstream, "GET", "/forged");
+            call.Wait();
+            Assert.True(call.Error < 0 && call.Error != -104, $"done() heard {call.Error}: not the TLS failure's code");
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// A request body larger than every buffer between the client and a server that has not read yet - 32 MiB, the
+    /// origin's windows open to 2^31 - 1, its TLS socket's receive buffer 64 KiB, its peer reading nothing for 500 ms -
+    /// fills the client's socket: its sealed records wait in its engine (UH2F_TLS_OUT: it asks for OUT), and once the
+    /// origin reads they all go, the body whole.
+    /// </summary>
+    [Fact]
+    public void SendsABodyThroughAFullSocketOverTls()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = UpstreamH2Tests.Pattern(32 << 20);
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((4, 0x7FFFFFFF));                       // SETTINGS_INITIAL_WINDOW_SIZE: the stream's wide open
+            peer.AutoGrant = false;                                 // (the windows need nothing back)
+            peer.SendU32(H2Peer.WindowUpdate, 0, 0x7FFFFFFFu - 65535);  // the connection's too
+            Pause.AtLeast(500);                                     // nothing read: every buffer fills meanwhile
+            H2Request request = peer.Next();
+            peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes($"{request.Body.Length}|{UpstreamH2Tests.Digest(request.Body)}"));
+            peer.WaitForClose();
+        }, receiveBuffer: 64 * 1024, tls: _ => Engine("h2"));
+        using var config = new HttpsClientConfig(["h2"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer);
+        try
+        {
+            H2Call call = engine.Send(upstream, "POST", "/big", body);
+            call.Wait(60_000);
+            Assert.Equal(0, call.Error);
+            Assert.Equal($"{body.Length}|{UpstreamH2Tests.Digest(body)}", call.BodyText);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// A request cancelled while the connection it waits on still shakes hands (the origin holds that handshake 300 ms)
+    /// leaves the queue empty: when the server then chooses http/1.1 the downgrade has nothing to carry and the
+    /// connection closes - the origin sees it end with no request - and the member is marked all the same, so the next
+    /// request dials the HTTP/1.1 way and is answered.
+    /// </summary>
+    [Fact]
+    public void ClosesADowngradedConnectionWithNothingLeftToCarry()
+    {
+        Platform.RequireLinuxX64();
+        var endedEmpty = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            if (index == 1)
+            {
+                try
+                {
+                    peer.ReadHttp11Head();
+                }
+                catch (IOException)
+                {
+                    endedEmpty.Set();                               // closed with nothing to carry
+                    return;
+                }
+
+                throw new InvalidOperationException("the cancelled request came all the same");
+            }
+
+            ServeHttp11(peer, index);
+        }, tls: index =>
+        {
+            if (index == 1)
+            {
+                Pause.AtLeast(300);                                 // the handshake held: the cancel comes during it
+            }
+
+            return Engine("http/1.1");
+        });
+        using var config = new HttpsClientConfig(["h2", "http/1.1"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls, config.Pointer);
+        try
+        {
+            H2Call a = engine.Send(upstream, "GET", "/a");
+            Assert.Equal(0, engine.Cancel(a));
+            a.Wait();
+            Assert.Equal(-125, a.Error);                            // -ECANCELED
+            Assert.True(endedEmpty.Wait(10_000, TestContext.Current.CancellationToken), "the first connection did not close empty");
+            H2Call b = engine.Send(upstream, "GET", "/b");
+            b.Wait();
+            Assert.Equal("h1 /b", b.BodyText);
+            Assert.Equal(2, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// An HTTP/1.1 dial adopted while its member's list holds an HTTP/2 connection already goes last on the list. With
+    /// HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS and a limit of one stream: the first request holds the first connection
+    /// (h2); the second dials another for HTTP/2, whose server chooses http/1.1 - downgraded, the member marked, its
+    /// answer held -; the third, the member marked and no HTTP/1.1 connection idle, dials the HTTP/1.1 way, and its server
+    /// chooses h2: adopted behind the first, answered as a stream there; the fourth, the mark gone, is a stream too.
+    /// </summary>
+    [Fact]
+    public void AdoptsAConnectionBehindAnotherOnTheList()
+    {
+        Platform.RequireLinuxX64();
+        var release = new ManualResetEventSlim();
+        var limitKnown = new ManualResetEventSlim();
+        var heldHttp11 = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            if (index == 2)
+            {
+                string head = peer.ReadHttp11Head();                // the second request, as HTTP/1.1: held
+                heldHttp11.Set();
+                release.Wait(10_000);
+                string body = "h1 " + head.Split(' ', 3)[1];
+                peer.SendRaw(Encoding.Latin1.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n\r\n{body}"));
+                ServeHttp11(peer, index);
+                return;
+            }
+
+            peer.Handshake((3, 1));                                 // SETTINGS_MAX_CONCURRENT_STREAMS 1
+            if (index == 1)
+            {
+                peer.Sync();                                        // the client knows the limit
+                limitKnown.Set();
+            }
+
+            while (peer.ReadRequest() is { } request)
+            {
+                if (request.Pseudo(":path") == "/a")
+                {
+                    release.Wait(10_000);                           // the first connection full until released
+                }
+
+                peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes($"h2#{index} {request.Pseudo(":path")}"));
+            }
+        }, tls: index => Engine(index == 2 ? "http/1.1" : "h2"));
+        using var config = new HttpsClientConfig(["h2", "http/1.1"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls, config.Pointer, UpstreamAbi.MultipleHttp2Connections);
+        try
+        {
+            H2Call a = engine.Send(upstream, "GET", "/a");
+            Assert.True(limitKnown.Wait(10_000, TestContext.Current.CancellationToken), "the first connection never synced");
+            H2Call b = engine.Send(upstream, "GET", "/b");
+            Assert.True(heldHttp11.Wait(10_000, TestContext.Current.CancellationToken), "the second request never came as HTTP/1.1");
+            H2Call c = engine.Send(upstream, "GET", "/c");
+            c.Wait();
+            Assert.Equal("h2#3 /c", c.BodyText);
+            release.Set();
+            a.Wait();
+            b.Wait();
+            Assert.Equal(("h2#1 /a", "h1 /b"), (a.BodyText, b.BodyText));
+            H2Call d = engine.Send(upstream, "GET", "/d");
+            d.Wait();
+            Assert.StartsWith("h2#", d.BodyText);
+            Assert.Equal(3, origin.Connections);
+            Assert.Equal(["h2", "http/1.1", "h2"], origin.Protocols);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>Serves a connection whose server chose http/1.1: each request's head read raw and answered "h1 " and its
+    /// target, kept alive, until the client closes.</summary>
+    /// <param name="peer">The connection.</param>
+    /// <param name="index">Its number (unused: every such connection answers alike).</param>
+    private static void ServeHttp11(H2Peer peer, int index)
+    {
+        _ = index;
+        while (true)
+        {
+            string head;
+            try
+            {
+                head = peer.ReadHttp11Head();
+            }
+            catch (IOException)
+            {
+                return;                                             // the client closed
+            }
+
+            string target = head.Split(' ', 3)[1];
+            string body = "h1 " + target;
+            peer.SendRaw(Encoding.Latin1.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n\r\n{body}"));
+        }
+    }
+
+    /// <summary>A server engine whose configuration takes exactly these protocols over ALPN (a p256 credential; the
+    /// library's own random source).</summary>
+    /// <param name="protocols">The protocols, in its order of preference.</param>
+    /// <returns>The engine (the bridge's to dispose).</returns>
+    private static TlsServerHarness Engine(params string[] protocols)
+    {
+        NativeOctets list = Lists.GetOrAdd(string.Join(",", protocols), _ => new NativeOctets(Protocols.List(protocols)));
+        TlsInteropTests.Credential c = TlsClientTests.Credential("p256");
+        return new TlsServerHarness(c.Key, [c.Certificate], libraryRandom: true, configure: cfg =>
+        {
+            cfg->Alpn = list.Pointer;
+            cfg->AlpnLength = (uint)list.Length;
+        });
+    }
+
+    /// <summary>An upstream of one member on 127.0.0.1 of the kind given, with the TLS configuration given (fail-fast, as
+    /// the handler's).</summary>
+    /// <param name="port">The member's port.</param>
+    /// <param name="flags">The member's kind.</param>
+    /// <param name="config">The TLS configuration.</param>
+    /// <param name="upstreamFlags">More upstream flags beside HTTPASM_UPSTREAM_FAIL_FAST (step 3's
+    /// <see cref="UpstreamAbi.MultipleHttp2Connections"/>, say).</param>
+    /// <returns>The upstream (the caller destroys it).</returns>
+    /// <exception cref="InvalidOperationException">create refused.</exception>
+    private static nint Upstream(int port, uint flags, TlsClientConfig* config, uint upstreamFlags = 0)
+    {
+        var member = new UpstreamMember { Address = HttpAsmAddress.Loopback(port), Flags = flags };
+        var options = new UpstreamOptions
+        {
+            Members = &member, MemberCount = 1, Flags = UpstreamAbi.FailFast | upstreamFlags, Tls = config,
+        };
+        int error = 0;
+        nint upstream = Native.UpstreamCreate(&options, &error);
+        return upstream != 0 ? upstream : throw new InvalidOperationException($"httpasm_upstream_create: {error}");
+    }
+
+    /// <summary>What create says of one member of this kind with this configuration (an upstream made is destroyed).</summary>
+    /// <param name="flags">The member's kind.</param>
+    /// <param name="config">The configuration, or null.</param>
+    /// <returns>0 when created, else create's error.</returns>
+    private static int Create(uint flags, TlsClientConfig* config)
+    {
+        var member = new UpstreamMember { Address = HttpAsmAddress.Loopback(9), Flags = flags };
+        var options = new UpstreamOptions { Members = &member, MemberCount = 1, Tls = config };
+        int error = 0;
+        nint upstream = Native.UpstreamCreate(&options, &error);
+        if (upstream == 0)
+        {
+            return error;
+        }
+
+        Native.UpstreamDestroy(upstream);
+        return 0;
+    }
+}

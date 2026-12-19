@@ -20,9 +20,9 @@ public sealed unsafe class UpstreamTlsTests
     /// <summary>
     /// create refuses TLS settings that do not agree, before anything runs: a TLS member without a configuration, a
     /// configuration (or options) no member uses, a configuration init never filled, options carrying a session or
-    /// asking for early data (each connection shakes hands in full), a member kind it does not know - (C3a) TLS with H2C
-    /// among them until HTTP/2 over TLS comes, and an H2C member, in the clear, makes a configuration unused -; and takes
-    /// a TLS member with its configuration, with or without options.
+    /// asking for early data (each connection shakes hands in full), a member kind it does not know, (C3a step 4) TLS with
+    /// H2C - HTTP/2 over TLS alone - under a configuration that does not offer h2, and an H2C member, in the clear,
+    /// makes a configuration unused; and takes a TLS member with its configuration, with or without options.
     /// </summary>
     [Fact]
     public void RefusesTlsSettingsThatDoNotAgree()
@@ -43,7 +43,7 @@ public sealed unsafe class UpstreamTlsTests
             Assert.Equal(Einval, Create(UpstreamAbi.MemberTls, config.Pointer, &resumed));
             Assert.Equal(Einval, Create(UpstreamAbi.MemberTls, config.Pointer, &early));
             Assert.Equal(Einval, Create(4, null, null));                                   // (C3a: 2 is H2C, plain)
-            Assert.Equal(Einval, Create(UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer, null)); // step 4's
+            Assert.Equal(Einval, Create(UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer, null)); // no h2 offered
             Assert.Equal(Einval, Create(UpstreamAbi.MemberH2c, config.Pointer, null));    // a configuration no member uses
             Assert.Equal(0, Create(UpstreamAbi.MemberTls, config.Pointer, null));
             Assert.Equal(0, Create(UpstreamAbi.MemberTls, config.Pointer, &plain));
@@ -86,17 +86,18 @@ public sealed unsafe class UpstreamTlsTests
 
     /// <summary>
     /// A server that chooses another protocol than http/1.1 among those a configuration offered - one of eight octets
-    /// ("spdy/3.1", the same length as "http/1.1") and one of two ("h2") - fails the request with -EPROTO once the
-    /// handshake ends, nothing sent; one that chooses http/1.1 is answered. No trust store: any certificate is taken.
+    /// ("spdy/3.1", the same length as "http/1.1") or of two ("h3", the length of "h2") - fails the request with
+    /// -EPROTO once the handshake ends, nothing sent; one that chooses http/1.1 is answered. (Until C3a step 4 a server choosing "h2" failed it too; HTTP/2 over
+    /// TLS is UpstreamH2TlsTests' now.) No trust store: any certificate is taken.
     /// </summary>
     /// <param name="offered">The configuration's protocols, in order.</param>
     /// <param name="chosen">The one protocol the origin takes.</param>
     /// <param name="expected">done()'s error: 0 (answered) or -EPROTO.</param>
     [Theory]
     [InlineData(new[] { "spdy/3.1", "http/1.1" }, "spdy/3.1", Eproto)]
-    [InlineData(new[] { "h2", "http/1.1" }, "h2", Eproto)]
+    [InlineData(new[] { "h3", "http/1.1" }, "h3", Eproto)]
     [InlineData(new[] { "h2", "http/1.1" }, "http/1.1", 0)]
-    public void SpeaksOnlyHttp11OverTls(string[] offered, string chosen, int expected)
+    public void SpeaksHttp11OverTlsAndRefusesUnknownProtocols(string[] offered, string chosen, int expected)
     {
         Platform.RequireLinuxX64();
         using var pki = new TlsTestPki();
