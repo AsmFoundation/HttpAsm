@@ -18,8 +18,12 @@
 ;     taken whole as they come (uh2_frames); frames are written into its output (conn.wbuf, as the server's are) and
 ;     sent with the same non-blocking calls under both backends (io_uring only polls an upstream connection);
 ;   - the connection has one timer, as every upstream connection does (ha_up_free finds them all on the heap): the
-;     dial's, then the response window while streams are open or waiting (progress on any stream sets it again), the
-;     keep-alive while none - (step 2) and none at all while every open stream waits on its caller.
+;     dial's, then (step 3) the earliest response window of its streams waiting on the server and its queued requests
+;     - each stream's its own, set again by its own frames: a stream stalled while others move fails alone, and a
+;     connection silent through a window fails whole -, the keep-alive while none, and (step 2) none at all while every
+;     open stream waits on its caller.
+;   - (step 3) a member's connections on a worker are a list (upool.h2[member], through uh2.sibling): one, unless
+;     HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS opens more past the server's stream limit (ha_uh2_take).
 ; (C3a step 2: "C3a step 2's design", docs/DESIGN.md) A streamed post's answer streams: head() names the record as its
 ; stream at the final head (uh2_stream_head), and its body goes to C2's deliveries from the stream's frames
 ; (uh2_deliver) - pushed to on_body from the connection's input, or pulled into the buffer of the read taken -, what the
@@ -104,12 +108,16 @@ section .text
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
-; ha_uh2_take: a request for an H2C member (up_dispatch, once member_pick chose it). The member's HTTP/2 connection on
-;   this worker takes it - queued for a stream, and started at once when the connection is open and not inside its
-;   own turn (else that turn's end, or the dial's, starts it) - or, with none, a new connection is dialled for it
-;   (ha_up_open) with its block (uh2_create), and the request waits on that connection's queue for the dial.
-;   A connection past its lifetime (httpasm_upstream_options.lifetime_ms) takes no new request: it leaves its slot,
-;   closed at once when it carries nothing (else when its streams end), and a new one is dialled.
+; ha_uh2_take: a request for an H2C member (up_dispatch, once member_pick chose it). The member's HTTP/2 connections on
+;   this worker (upool.h2's list: one, unless HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS) take it: the first with a
+;   stream free (its open streams and queue below the server's MAX_CONCURRENT_STREAMS - no limit until its SETTINGS
+;   name one) queues it for a stream, started at once when the connection is open and not inside its own turn (else
+;   that turn's end, or the dial's, starts it). With every one full, (step 3) the flag dials another for it within
+;   max_connections per member and worker; without the flag, or at that limit, it queues on the connection whose queue
+;   is shortest (with one connection: that one, as step 1 did). With none, a new connection is dialled for it
+;   (ha_up_open) with its block (uh2_create), last on the list, and the request waits on its queue for the dial.
+;   A connection past its lifetime (httpasm_upstream_options.lifetime_ms) takes no new request: it leaves the list,
+;   closed at once when it carries nothing (else when its streams end), and the walk goes on with the next.
 ;   In: rdi = pool, esi = member, rdx = usend (on no list).
 ;   Out: eax = 0 (the request is a connection's now), or -errno with edx = 1 when the member is at fault (the dial was
 ;   refused at once: it rests, unless the upstream fails fast) or 0 when this side is (no memory, no descriptor) - as
@@ -120,31 +128,68 @@ global ha_uh2_take:function hidden (ha_uh2_take.end - ha_uh2_take)
 align 16
 ha_uh2_take:
     push    rbx
+    push    rbp
     push    r12
     push    r13
     push    r14
-    push    r15                             ; five pushes: aligned for the calls
+    push    r15
+    sub     rsp, 8                          ; six pushes + 8: aligned for the calls
     mov     rbx, rdi                        ; pool
     mov     r14d, esi                       ; member
     mov     r13, rdx                        ; usend
     mov     rax, [rbx + upool.h2]
-    mov     r15, [rax + r14 * 8]            ; the member's connection, or 0
+    mov     r15, [rax + r14 * 8]            ; the member's first connection, or 0
+    xor     r12d, r12d                      ; (step 3) the full one with the shortest queue so far, or 0
+.each:
     test    r15, r15
-    jz      .dial
-    ; Past its lifetime: out of the slot (a new one is dialled below); closed now when it carries nothing and is not
-    ; inside its own turn - inside it, that turn's end closes it (uh2_settle: CLOSING and empty).
+    jz      .full
+    mov     rbp, [r15 + UPX + upx.h2]
+    ; Past its lifetime: off the list (a request goes to the next, or a new one); closed now when it carries nothing
+    ; and is not inside its own turn - inside it, that turn's end closes it (uh2_settle: CLOSING and empty).
     mov     rcx, [rbx + upool.upstream]
     mov     ecx, [rcx + upstream.lifetime_ms]
     test    ecx, ecx
-    jz      .attach
+    jz      .room
     mov     rax, [rbx + upool.worker]
     mov     rax, [rax + worker.now_ms]
     sub     rax, [r15 + UPX + upx.born_ms]
     cmp     rax, rcx
-    jb      .attach
+    jb      .room
     mov     rdi, r15
+    mov     r15, [rbp + uh2.sibling]        ; (read first: the retire takes it off the list)
     call    uh2_retire
-    jmp     .dial
+    jmp     .each
+.room:
+    ; (step 3) A stream free: its open streams and the requests already waiting below the server's limit.
+    mov     eax, [rbp + uh2.active]
+    add     eax, [rbp + uh2.queued]
+    cmp     eax, [rbp + uh2.max_streams]
+    jb      .attach
+    test    r12, r12
+    jz      .shorter
+    mov     rcx, [r12 + UPX + upx.h2]
+    mov     ecx, [rcx + uh2.queued]
+    cmp     [rbp + uh2.queued], ecx
+    jae     .next
+.shorter:
+    mov     r12, r15
+.next:
+    mov     r15, [rbp + uh2.sibling]
+    jmp     .each
+.full:
+    ; (step 3) None with a stream free. None at all (or every one retired): a new one. Else another with the flag,
+    ; while the member has room under max_connections; without it, or at that limit, the shortest queue.
+    test    r12, r12
+    jz      .dial
+    mov     rax, [rbx + upool.upstream]
+    test    dword [rax + upstream.flags], HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS
+    jz      .shortest
+    mov     rcx, [rbx + upool.open]
+    mov     ecx, [rcx + r14 * 4]
+    cmp     ecx, [rax + upstream.max_conns]
+    jb      .dial
+.shortest:
+    mov     r15, r12
 .attach:
     mov     r12, [r15 + UPX + upx.h2]
     mov     rdi, r12
@@ -173,16 +218,26 @@ ha_uh2_take:
     jnz     .no_block
     ; The request waits on the block's queue, not in upx.send: an HTTP/2 connection never has a request of its own.
     mov     qword [r15 + UPX + upx.send], 0
+    ; Last on the member's list (step 3: one of several with the flag; the first, and only, without it).
     mov     rax, [rbx + upool.h2]
-    mov     [rax + r14 * 8], r15            ; the member's connection from here on
+    lea     rax, [rax + r14 * 8]            ; the link to the first
+.last:
+    mov     rcx, [rax]
+    test    rcx, rcx
+    jz      .linked
+    mov     rcx, [rcx + UPX + upx.h2]
+    lea     rax, [rcx + uh2.sibling]
+    jmp     .last
+.linked:
+    mov     [rax], r15                      ; the member's from here on
     mov     rdi, [r15 + UPX + upx.h2]
     mov     rsi, r13
     call    uh2_enqueue
     xor     eax, eax
     jmp     .out
 .no_block:
-    ; No memory for the block: the connection goes before it was used (its block, if made, with its memory: not in
-    ; the slot, so nothing else finds it), and the request is the caller's again - a local failure, so it waits for a
+    ; No memory for the block: the connection goes before it was used (its block, if made, with its memory: not on
+    ; the list, so nothing else finds it), and the request is the caller's again - a local failure, so it waits for a
     ; tick, as one of ha_up_open's own would.
     mov     qword [r15 + UPX + upx.send], 0
     mov     rdi, r15
@@ -190,10 +245,12 @@ ha_uh2_take:
     mov     eax, -ENOMEM
     xor     edx, edx
 .out:
+    add     rsp, 8
     pop     r15
     pop     r14
     pop     r13
     pop     r12
+    pop     rbp
     pop     rbx
     ret
 .end:
@@ -270,14 +327,23 @@ uh2_create:
     ret
 
 ; -----------------------------------------------------------------------------
-; uh2_enqueue: a request joins a connection's queue, last, waiting for a stream.
-;   In: rdi = uh2, rsi = usend. Clobbers rax.
+; uh2_enqueue: a request joins a connection's queue, last, waiting for a stream - counted (uh2.queued), and (step 3)
+;   its window from now: it waits no longer than response_ms for a stream (the queue is in its windows' order).
+;   In: rdi = uh2, rsi = usend. Clobbers rax, rcx.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_enqueue:
     mov     qword [rsi + usend.h2_next], 0
     mov     rax, [rdi + uh2.conn]
     mov     [rsi + usend.h2_conn], rax
+    mov     rcx, [rax + conn.worker]
+    mov     rcx, [rcx + worker.now_ms]
+    mov     rax, [rax + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    mov     eax, [rax + upstream.response_ms]
+    add     rax, rcx
+    mov     [rsi + usend.h2_due], rax
+    inc     dword [rdi + uh2.queued]
     mov     rax, [rdi + uh2.queue_tail]
     test    rax, rax
     jz      .first
@@ -290,17 +356,31 @@ uh2_enqueue:
     ret
 
 ; -----------------------------------------------------------------------------
-; uh2_leave_slot: the connection is no longer its member's - a request for the member then dials anew - when it was.
-;   In: rdi = conn. Clobbers rax, rcx.
+; uh2_leave_slot: the connection is no longer its member's - a request for the member goes to another of its
+;   connections, or dials anew - when it was: off the member's list (upool.h2, through uh2.sibling: step 3), wherever
+;   it is on it.
+;   In: rdi = conn. Clobbers rax, rcx, rdx.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_leave_slot:
     mov     rax, [rdi + UPX + upx.pool]
     mov     rax, [rax + upool.h2]
     mov     ecx, [rdi + UPX + upx.member]
-    cmp     [rax + rcx * 8], rdi
-    jne     .out
-    mov     qword [rax + rcx * 8], 0
+    lea     rax, [rax + rcx * 8]            ; the link to the member's first connection
+.scan:
+    mov     rcx, [rax]
+    test    rcx, rcx
+    jz      .out                            ; not on it: it left before
+    cmp     rcx, rdi
+    je      .found
+    mov     rcx, [rcx + UPX + upx.h2]
+    lea     rax, [rcx + uh2.sibling]        ; the link to the next
+    jmp     .scan
+.found:
+    mov     rcx, [rdi + UPX + upx.h2]
+    mov     rdx, [rcx + uh2.sibling]
+    mov     [rax], rdx                      ; the link skips it
+    mov     qword [rcx + uh2.sibling], 0
 .out:
     ret
 
@@ -337,7 +417,7 @@ uh2_retire:
 ; ha_uh2_connected: an H2C member's dial ended well (ha_up_event). The connection preface goes out - the magic, our
 ;   SETTINGS, the connection window's WINDOW_UPDATE (uh2_preface) - and the queued requests' streams behind it at
 ;   once: a client need not wait for the server's preface (RFC 9113 3.4). The connection is US_H2 from here, its timer
-;   the response window (uh2_settle).
+;   the response windows (uh2_settle) - (step 3) the queued requests' from now, the dial having had its own.
 ;   In: rdi = conn (US_CONNECTING, with its block). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_uh2_connected:function hidden (ha_uh2_connected.end - ha_uh2_connected)
@@ -361,6 +441,21 @@ ha_uh2_connected:
     rep     movsb
     add     qword [rbx + conn.wlen], UH2_PREFACE_LENGTH
     mov     qword [r12 + uh2.recv_window], UH2_CONN_WINDOW  ; what the preface's WINDOW_UPDATE grants
+    ; (step 3) The requests that waited for the dial wait for a stream from now: the dial had its own timer.
+    mov     rax, [rbx + conn.worker]
+    mov     rcx, [rax + worker.now_ms]
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    mov     eax, [rax + upstream.response_ms]
+    add     rcx, rax                        ; their windows' end
+    mov     rax, [r12 + uh2.queue]
+.queued:
+    test    rax, rax
+    jz      .settle
+    mov     [rax + usend.h2_due], rcx
+    mov     rax, [rax + usend.h2_next]
+    jmp     .queued
+.settle:
     call    uh2_settle                      ; the queued streams, the output, the timer, the events
     jmp     .out
 .failed:
@@ -452,14 +547,15 @@ uh2_settle:
     ret
 
 ; -----------------------------------------------------------------------------
-; uh2_timer: the connection's one timer follows what it carries. Requests open or waiting for a stream: the response
-;   window (response_ms) - set when it was not the one running, and again after any progress on one of its streams
-;   (UH2F_PROGRESS: a head or DATA of ours came; (step 2) or a reader asked again), so it ends only once the server
-;   sent nothing for any stream for that long (a stream stalled while others move is C3a step 3's). (Step 2) Every
-;   open stream waiting on its caller (uh2.held: paused, or no read taken) and none queued: no timer at all (never,
-;   set once: UH2F_NO_TIMER) - a reader that waits holds the server, as a paused HTTP/1.1 connection has no timer.
-;   None open: the keep-alive (keepalive_ms, ending no later than the connection's lifetime - at once when that passed
-;   while it carried streams), set once when the last ends.
+; uh2_timer: the connection's one timer follows what it carries. (C3a step 3) Streams waiting on the server, or requests
+;   waiting for a stream: the earliest of their response windows - the first on the timer list (uh2.timed: the order
+;   the windows end), or the first queued request's (the queue is in that order too) - set again whenever it moved (a
+;   frame moved a stream to the list's end, a stream left, a request was queued or started) or the connection is off
+;   the heap (its timer came: ha_uh2_expire). (Step 2) Every open stream waiting on its caller (paused, or no read
+;   taken: off the timer list) and none queued: no timer at all (never, set once: UH2F_NO_TIMER) - a reader that waits
+;   holds the server, as a paused HTTP/1.1 connection has no timer. None open: the keep-alive (keepalive_ms, ending no
+;   later than the connection's lifetime - at once when that passed while it carried streams), set once when the last
+;   ends.
 ;   In: rbx = conn, r12 = uh2. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
@@ -469,16 +565,25 @@ uh2_timer:
     mov     rax, [rbx + conn.worker]
     mov     r9, [rax + worker.now_ms]
     mov     eax, [r12 + uh2.flags]
-    cmp     qword [r12 + uh2.queue], 0
-    jne     .response                       ; requests waiting for a stream wait on the server
-    mov     ecx, [r12 + uh2.active]
-    cmp     ecx, [r12 + uh2.held]
-    ja      .response                       ; a stream whose reader waits on the server
-    test    ecx, ecx
-    jnz     .no_timer                       ; (step 2) every open stream waits on its caller
+    mov     rsi, -1                         ; (step 3) the earliest window's end: none yet
+    mov     rcx, [r12 + uh2.timed]
+    test    rcx, rcx
+    jz      .queued
+    mov     rsi, [rcx + usend.h2_due]
+.queued:
+    mov     rcx, [r12 + uh2.queue]
+    test    rcx, rcx
+    jz      .chosen
+    cmp     rsi, [rcx + usend.h2_due]
+    cmova   rsi, [rcx + usend.h2_due]       ; (unsigned: "none" is later than any end)
+.chosen:
+    cmp     rsi, -1
+    jne     .response                       ; a window runs
+    cmp     dword [r12 + uh2.active], 0
+    jne     .no_timer                       ; (step 2) every open stream waits on its caller
     test    eax, UH2F_IDLE_TIMER
     jnz     .out                            ; the keep-alive runs already
-    and     eax, ~(UH2F_RESPONSE_TIMER | UH2F_PROGRESS | UH2F_NO_TIMER)
+    and     eax, ~(UH2F_RESPONSE_TIMER | UH2F_NO_TIMER)
     or      eax, UH2F_IDLE_TIMER
     mov     [r12 + uh2.flags], eax
     mov     esi, [r8 + upstream.keepalive_ms]
@@ -499,24 +604,23 @@ uh2_timer:
     mov     rdi, rbx
     jmp     ha_up_heap_set                  ; (a tail call)
 .response:
-    test    eax, UH2F_RESPONSE_TIMER
-    jz      .respond
-    test    eax, UH2F_PROGRESS
-    jz      .out                            ; the window runs, and nothing moved since it was set
-.respond:
-    and     eax, ~(UH2F_IDLE_TIMER | UH2F_PROGRESS | UH2F_NO_TIMER)
+    ; (step 3) The earliest window's end, as it is now: set when it moved, or when the connection is off the heap.
+    and     eax, ~(UH2F_IDLE_TIMER | UH2F_NO_TIMER)
     or      eax, UH2F_RESPONSE_TIMER
     mov     [r12 + uh2.flags], eax
-    mov     esi, [r8 + upstream.response_ms]
-    add     rsi, r9
+    cmp     qword [rbx + UPX + upx.heap_index], -1
+    je      .set_response
+    cmp     rsi, [rbx + conn.deadline]
+    je      .out                            ; as it was
+.set_response:
     mov     rdi, rbx
     jmp     ha_up_heap_set                  ; (a tail call)
 .no_timer:
-    ; (step 2) Never, until a reader asks again (uh2_wait_server: the window from then): the connection stays on the
+    ; (step 2) Never, until a reader asks again (uh2_wait_server: its window from then): the connection stays on the
     ; heap - up_cancel and ha_up_free find every open upstream connection there - with the latest deadline of all.
     test    eax, UH2F_NO_TIMER
     jnz     .out                            ; never already
-    and     eax, ~(UH2F_RESPONSE_TIMER | UH2F_IDLE_TIMER | UH2F_PROGRESS)
+    and     eax, ~(UH2F_RESPONSE_TIMER | UH2F_IDLE_TIMER)
     or      eax, UH2F_NO_TIMER
     mov     [r12 + uh2.flags], eax
     mov     rsi, UH2_NEVER
@@ -614,6 +718,7 @@ uh2_pump:
     jnz     .dequeued
     mov     qword [r12 + uh2.queue_tail], 0
 .dequeued:
+    dec     dword [r12 + uh2.queued]
     mov     qword [r13 + usend.h2_next], 0
     mov     rdi, r13
     call    uh2_start                       ; eax = 0: a stream; or -errno, nothing sent
@@ -651,6 +756,7 @@ uh2_requeue:
     xor     eax, eax
     mov     [r12 + uh2.queue], rax
     mov     [r12 + uh2.queue_tail], rax
+    mov     [r12 + uh2.queued], eax
     mov     r14, [rbx + UPX + upx.pool]
 .each:
     test    r13, r13
@@ -858,6 +964,8 @@ uh2_start:
 .append:
     mov     [rax], r13
     inc     dword [r12 + uh2.active]
+    mov     rdi, r13
+    call    uh2_time                        ; (step 3) its response window: from its HEADERS leaving
     ; Its content, as far as the windows let it go now; the rest from the next pumps (a failure to make room recurs
     ; there and fails the connection: the stream is open already).
     cmp     qword [r13 + usend.h2_data_left], 0
@@ -1251,6 +1359,9 @@ uh2_read:
     jmp     .out
 .octets:
     add     [rbx + conn.rlen], rax
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.now_ms]
+    mov     [r12 + uh2.heard_ms], rax       ; (step 3) the connection is heard: a window that ends finds it alive
     call    uh2_frames                      ; eax = 1: closed
     test    eax, eax
     jz      .recv
@@ -1498,7 +1609,8 @@ uh2_data:
     sub     [r15 + usend.h2_recv_window], eax
     sub     eax, r14d                       ; (step 2) the padding and its length octet: taken now
     add     [r15 + usend.h2_unacked], eax
-    or      dword [r12 + uh2.flags], UH2F_PROGRESS
+    mov     rdi, r15
+    call    uh2_touch                       ; (step 3) its window from now, when it waits on the server
     test    r14d, r14d
     jz      .counted
     mov     ecx, [r15 + usend.h2_response + httpasm_client_response.head + httpasm_response_head.flags]
@@ -1853,6 +1965,8 @@ uh2_section:
     test    rax, rax
     jz      .done                           ; gone: the table is in step, nothing else to do
     mov     r13, rax
+    mov     rdi, r13
+    call    uh2_touch                       ; (step 3) a head, interim or final, or trailers: its window from now
     test    r14, r14
     jnz     .excessive
     cmp     qword [r12 + uh2.output + httpasm_hpack_output.list_size], UH2_LIST_SIZE
@@ -1884,7 +1998,6 @@ uh2_section:
 .final:
     mov     [r13 + usend.h2_head], r14
     or      dword [r13 + usend.h2_flags], UH2S_FINAL
-    or      dword [r12 + uh2.flags], UH2F_PROGRESS
     lea     rax, [r13 + usend.h2_response + httpasm_client_response.head]
     cmp     dword [r13 + usend.method], HTTPASM_METHOD_HEAD
     jne     .bodied
@@ -2091,7 +2204,7 @@ uh2_answer:
     sub     rsp, 16                         ; three pushes + 16: aligned for the calls
     mov     r13, rdi
     call    uh2_unlink
-    or      dword [r12 + uh2.flags], UH2F_ANSWERED | UH2F_PROGRESS
+    or      dword [r12 + uh2.flags], UH2F_ANSWERED
     lea     r14, [r13 + usend.h2_response]
     mov     eax, [r14 + httpasm_client_response.head + httpasm_response_head.flags]
     test    eax, HTTPASM_RESPONSE_HEAD_NO_BODY
@@ -2509,6 +2622,8 @@ uh2_window:
     add     [rax + usend.h2_send_window], rcx
     cmp     qword [rax + usend.h2_send_window], H2_MAX_WINDOW
     jg      .stream_flow
+    mov     rdi, rax
+    call    uh2_touch                       ; (step 3) the server takes its content: its window from now
 .done:
     xor     eax, eax
     jmp     .out
@@ -2563,8 +2678,9 @@ uh2_find:
 
 ; -----------------------------------------------------------------------------
 ; uh2_unlink: an open stream leaves the open list, one fewer active - (step 2) and one fewer held when its reader
-;   waited on its caller (UH2S_CALLER: uh2_timer's count). One that is not on it is left alone.
-;   In: r12 = uh2, rdi = usend. Clobbers rax, rcx.
+;   waited on its caller (UH2S_CALLER: uh2_timer's count), (step 3) off the timer list when it waited on the server.
+;   One that is not on it is left alone.
+;   In: r12 = uh2, rdi = usend. Clobbers rax, rcx; keeps rdi.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_unlink:
@@ -2583,9 +2699,11 @@ uh2_unlink:
     mov     qword [rdi + usend.h2_next], 0
     dec     dword [r12 + uh2.active]
     test    dword [rdi + usend.h2_flags], UH2S_CALLER
-    jz      .out
+    jz      .untime
     and     dword [rdi + usend.h2_flags], ~UH2S_CALLER
     dec     dword [r12 + uh2.held]
+.untime:
+    jmp     uh2_untime                      ; (step 3: a tail call) off the timer list too
 .out:
     ret
 
@@ -2808,6 +2926,9 @@ ha_uh2_fail:
     mov     [r12 + uh2.queue_tail], rax
     mov     [r12 + uh2.active], eax
     mov     [r12 + uh2.held], eax           ; (step 2: each stream's own mark goes with it below - uh2_end, uh2_release)
+    mov     [r12 + uh2.queued], eax         ; (step 3: and the timer list, its marks likewise)
+    mov     [r12 + uh2.timed], rax
+    mov     [r12 + uh2.timed_tail], rax
     mov     rdi, rbx
     call    ha_up_close                     ; (out of its slot: ha_uh2_closing)
 .open:
@@ -2874,8 +2995,16 @@ ha_uh2_fail:
 
 ; -----------------------------------------------------------------------------
 ; ha_uh2_expire: an HTTP/2 connection's timer came (ha_up_expire took it off the heap). The keep-alive: it closes, and a
-;   request waiting for room takes its place. The response window: the server sent nothing for any of its streams for
-;   response_ms - they fail -ETIMEDOUT, its queue goes elsewhere (ha_uh2_fail, UH2_TIMEOUT).
+;   request waiting for room takes its place. (C3a step 3) A response window: the first stream's on the timer list, or
+;   the first queued request's (uh2_timer chose the earlier).
+;   - A stream's that ended with nothing heard on the connection since it began (uh2.heard_ms no later than its start:
+;     no frame of any stream, no PING, SETTINGS or WINDOW_UPDATE) finds the whole connection silent: it fails as step
+;     1's window failed it - its streams -ETIMEDOUT, its queue elsewhere (ha_uh2_fail, UH2_TIMEOUT) -, so new requests
+;     dial anew rather than wait on it.
+;   - Else each stream whose window ended fails alone, -ETIMEDOUT (RST_STREAM CANCEL, and its reader hears it as step 2
+;     says: uh2_end), and each queued request whose window ended fails -ETIMEDOUT; the connection and the rest go on,
+;     the turn settled (the resets out, the next window's timer). BUSY meanwhile: a done() that sends to this member
+;     only joins the queue, as inside any turn.
 ;   In: rdi = conn (US_H2). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_uh2_expire:function hidden (ha_uh2_expire.end - ha_uh2_expire)
@@ -2883,7 +3012,9 @@ align 16
 ha_uh2_expire:
     push    rbx
     push    r12
-    push    r13                             ; three pushes: aligned for the calls
+    push    r13
+    push    r14
+    push    r15                             ; five pushes: aligned for the calls
     mov     rbx, rdi
     mov     r12, [rbx + UPX + upx.h2]
     test    dword [r12 + uh2.flags], UH2F_IDLE_TIMER
@@ -2895,11 +3026,66 @@ ha_uh2_expire:
     call    ha_up_pool_kick
     jmp     .out
 .window:
+    mov     rax, [rbx + conn.worker]
+    mov     r13, [rax + worker.now_ms]      ; now
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    mov     r14d, [rax + upstream.response_ms]
+    mov     rcx, [r12 + uh2.timed]
+    test    rcx, rcx
+    jz      .alone                          ; no stream waits on the server: a queued request's window ended
+    mov     rax, [rcx + usend.h2_due]
+    cmp     rax, r13
+    ja      .alone                          ; the first stream's window still runs: a queued request's ended
+    sub     rax, r14                        ; its window's start
+    cmp     [r12 + uh2.heard_ms], rax
+    ja      .alone                          ; something came since: the connection lives, the stream alone failed
     mov     rdi, rbx
     mov     esi, -ETIMEDOUT
     mov     edx, UH2_TIMEOUT
     call    ha_uh2_fail
+    jmp     .out
+.alone:
+    or      dword [r12 + uh2.flags], UH2F_BUSY  ; (uh2_settle clears it)
+.stream:
+    mov     r15, [r12 + uh2.timed]          ; (the list's head each time: failing one may move others, never earlier)
+    test    r15, r15
+    jz      .queue
+    cmp     [r15 + usend.h2_due], r13
+    ja      .queue
+    mov     edi, H2_RST_STREAM
+    mov     esi, [r15 + usend.h2_id]
+    mov     edx, H2_CANCEL
+    call    uh2_control                     ; (no room: the stream ends here all the same)
+    mov     rdi, r15
+    call    uh2_unlink                      ; (off the timer list with it)
+    mov     rdi, r15
+    mov     esi, -ETIMEDOUT
+    call    uh2_end
+    jmp     .stream
+.queue:
+    mov     r15, [r12 + uh2.queue]
+    test    r15, r15
+    jz      .settle
+    cmp     [r15 + usend.h2_due], r13
+    ja      .settle
+    mov     rax, [r15 + usend.h2_next]      ; off the queue's head
+    mov     [r12 + uh2.queue], rax
+    test    rax, rax
+    jnz     .dequeued
+    mov     qword [r12 + uh2.queue_tail], 0
+.dequeued:
+    dec     dword [r12 + uh2.queued]
+    mov     qword [r15 + usend.h2_next], 0
+    mov     rdi, r15
+    mov     esi, -ETIMEDOUT
+    call    uh2_fail_request
+    jmp     .queue
+.settle:
+    call    uh2_settle                      ; the resets out, the next window's timer, the events
 .out:
+    pop     r15
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
@@ -2977,6 +3163,7 @@ ha_uh2_cancel:
     lea     rax, [r13 + usend.h2_next]
     jmp     .queued
 .unqueue:
+    dec     dword [r12 + uh2.queued]
     mov     rdx, [r13 + usend.h2_next]
     mov     [rax], rdx
     cmp     [r12 + uh2.queue_tail], r13
@@ -3478,23 +3665,24 @@ uh2_stream_grant:
 
 ; -----------------------------------------------------------------------------
 ; uh2_wait_caller: an open stream's reader now waits on its caller - paused, or no read taken -: counted in uh2.held
-;   (UH2S_CALLER), so it holds no response window (uh2_timer). Its callers mark a stream that waited on the server
-;   until then - a pulled one whose head just went (no read can come first), one whose read was just answered, one
-;   that just paused -, so none is counted twice.
-;   In: r12 = uh2, rdi = usend (open, not counted). Clobbers nothing but the flags.
+;   (UH2S_CALLER), so it holds no response window (uh2_timer) - (step 3) off its connection's timer list. Its callers
+;   mark a stream that waited on the server until then - a pulled one whose head just went (no read can come first),
+;   one whose read was just answered, one that just paused -, so none is counted twice.
+;   In: r12 = uh2, rdi = usend (open, not counted). Clobbers rax, rcx and the flags; keeps rdi.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_wait_caller:
     or      dword [rdi + usend.h2_flags], UH2S_CALLER
     inc     dword [r12 + uh2.held]
-    ret
+    jmp     uh2_untime                      ; (a tail call)
 
 ; -----------------------------------------------------------------------------
 ; uh2_wait_server: an open stream's reader asks for octets again (a resume, a read taken): it waits on the server, and
-;   the response window runs from now (UH2F_PROGRESS), as C2's stream_unpause sets it. Counted or not (a resume of a
-;   stream that was not paused is the caller's slip, and harmless): one fewer held only when it was - without a branch,
-;   the mark's bit itself (btr) the count's decrement.
-;   In: r12 = uh2, rdi = usend (open). Clobbers eax and the flags.
+;   (step 3) its own response window runs from now - last on its connection's timer list (uh2_time) -, as C2's
+;   stream_unpause sets an HTTP/1.1 connection's. Counted or not (a resume of a stream that was not paused is the
+;   caller's slip, and harmless): one fewer held only when it was - without a branch, the mark's bit itself (btr) the
+;   count's decrement.
+;   In: r12 = uh2, rdi = usend (open). Clobbers rax, rcx, rdx and the flags; keeps rdi.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_wait_server:
@@ -3502,7 +3690,78 @@ uh2_wait_server:
     btr     dword [rdi + usend.h2_flags], UH2S_CALLER_BIT   ; CF: it was counted (and the mark is off)
     setc    al
     sub     [r12 + uh2.held], eax
-    or      dword [r12 + uh2.flags], UH2F_PROGRESS
+    jmp     uh2_time                        ; (a tail call)
+
+; -----------------------------------------------------------------------------
+; uh2_time: (C3a step 3) a stream starts waiting on the server - its HEADERS went, or its reader asks again -, or a frame
+;   of its own came while it waits: its response window runs from now (response_ms), and it moves to its connection's
+;   timer list's end. Every window is as long, so the list stays in the order the windows end and its first ends first
+;   (uh2_timer, ha_uh2_expire) - two links a frame, no search.
+;   In: r12 = uh2, rdi = usend (open). Clobbers rax, rcx, rdx and the flags; keeps rdi.
+; -----------------------------------------------------------------------------
+align 16
+uh2_time:
+    call    uh2_untime                      ; off the list when on it (rdi kept)
+    mov     rax, [r12 + uh2.conn]
+    mov     rcx, [rax + conn.worker]
+    mov     rcx, [rcx + worker.now_ms]
+    mov     rax, [rax + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    mov     eax, [rax + upstream.response_ms]
+    add     rax, rcx
+    mov     [rdi + usend.h2_due], rax
+    mov     qword [rdi + usend.h2_tnext], 0
+    mov     rdx, [r12 + uh2.timed_tail]
+    mov     [rdi + usend.h2_tprev], rdx
+    test    rdx, rdx
+    jz      .first
+    mov     [rdx + usend.h2_tnext], rdi
+    jmp     .tail
+.first:
+    mov     [r12 + uh2.timed], rdi
+.tail:
+    mov     [r12 + uh2.timed_tail], rdi
+    or      dword [rdi + usend.h2_flags], UH2S_TIMED
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_untime: (C3a step 3) a stream off its connection's timer list, when on it (UH2S_TIMED): it waits on its caller
+;   now, or it leaves the connection (uh2_unlink).
+;   In: r12 = uh2, rdi = usend. Clobbers rax, rcx and the flags; keeps rdi.
+; -----------------------------------------------------------------------------
+align 16
+uh2_untime:
+    test    dword [rdi + usend.h2_flags], UH2S_TIMED
+    jz      .out
+    and     dword [rdi + usend.h2_flags], ~UH2S_TIMED
+    mov     rax, [rdi + usend.h2_tnext]
+    mov     rcx, [rdi + usend.h2_tprev]
+    test    rcx, rcx
+    jz      .first
+    mov     [rcx + usend.h2_tnext], rax
+    jmp     .back
+.first:
+    mov     [r12 + uh2.timed], rax
+.back:
+    test    rax, rax
+    jz      .last
+    mov     [rax + usend.h2_tprev], rcx
+    ret
+.last:
+    mov     [r12 + uh2.timed_tail], rcx
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_touch: (C3a step 3) a frame of a stream's own came - a head (interim ones too), DATA, trailers, a WINDOW_UPDATE
+;   for its content -: one waiting on the server has its window run again from now (uh2_time); one waiting on its
+;   caller has none to move (its frames are held).
+;   In: r12 = uh2, rdi = usend (open). Clobbers rax, rcx, rdx and the flags; keeps rdi.
+; -----------------------------------------------------------------------------
+align 16
+uh2_touch:
+    test    dword [rdi + usend.h2_flags], UH2S_TIMED
+    jnz     uh2_time                        ; (a tail call)
     ret
 
 ; -----------------------------------------------------------------------------
@@ -3584,7 +3843,7 @@ uh2_free_stream:
 align 16
 uh2_detach:
     mov     [rdi + usend.h2_end], esi
-    and     dword [rdi + usend.h2_flags], ~UH2S_CALLER
+    and     dword [rdi + usend.h2_flags], ~(UH2S_CALLER | UH2S_TIMED)  ; (off the connection: no list of its holds it)
     or      dword [rdi + usend.h2_flags], UH2S_DETACHED
     mov     qword [rdi + usend.h2_conn], 0
     mov     qword [rdi + usend.h2_prev], 0

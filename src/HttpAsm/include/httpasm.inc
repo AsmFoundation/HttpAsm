@@ -644,6 +644,8 @@ HTTPASM_UPSTREAM_MEMBER_TLS     equ 1   ; (M5's client, C1) HTTP/1.1 over TLS, u
 HTTPASM_UPSTREAM_MEMBER_H2C     equ 2   ; (M5's client, C3a) HTTP/2 in the clear by prior knowledge (uh2.asm)
 HTTPASM_UPSTREAM_FAIL_FAST      equ 1   ; (C1) httpasm_upstream_options.flags: a failed dial fails its request at once
                                         ; with its own error, and no member rests
+HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS equ 2   ; (C3a step 3) the same flags: more HTTP/2 connections past the
+                                        ; server's stream limit, within max_connections
 ; (C2) httpasm_upstream_post_streamed's flags
 HTTPASM_UPSTREAM_STREAM_PULL    equ 1   ; pulled reads (httpasm_upstream_read); pushed chunks without it
 HTTPASM_UPSTREAM_STREAM_LENT    equ 2   ; the request's body lent until the answer's head, as _post_borrowed
@@ -683,7 +685,8 @@ struc httpasm_upstream_options
     .tls:                   resq 1  ; (M5's client, C1) const httpasm_tls13_client_config *: the TLS members'
     .tls_options:           resq 1  ; const httpasm_tls13_client_options *: their server name, or NULL
     .lifetime_ms:           resd 1  ; (C1) a connection older than this from its dial is not reused; 0: no limit
-    .flags:                 resd 1  ; (C1) HTTPASM_UPSTREAM_FAIL_FAST; other bits: create's -EINVAL
+    .flags:                 resd 1  ; (C1) HTTPASM_UPSTREAM_FAIL_FAST, (C3a step 3) _MULTIPLE_HTTP2_CONNECTIONS;
+                                    ; other bits: create's -EINVAL
     .expect_timeout_ms:     resd 1  ; (C2) how long a post expecting 100 (Continue) holds its body; default 1000
     .reserved:              resd 1  ; 0 (create's -EINVAL otherwise)
 endstruc

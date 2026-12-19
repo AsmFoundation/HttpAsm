@@ -53,7 +53,8 @@ public sealed unsafe class UpstreamTests
     /// <summary>
     /// httpasm_upstream_create refuses with -EINVAL what it cannot use: no options, no members, more than 64, a
     /// port of 0, an unknown policy or member kind, a reserved field set, (M5's client, C1) a flag it does not know.
-    /// A good set is accepted and freed - (C1) with HTTPASM_UPSTREAM_FAIL_FAST and a lifetime too.
+    /// A good set is accepted and freed - (C1) with HTTPASM_UPSTREAM_FAIL_FAST and a lifetime too, (C3a step 3) with
+    /// HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS, alone and beside FAIL_FAST.
     /// </summary>
     [Fact]
     public void CreateRefusesWhatItCannotUse()
@@ -72,7 +73,8 @@ public sealed unsafe class UpstreamTests
         Assert.Equal(Einval, Create(members, 0, o => o));
         Assert.Equal(Einval, Create(members, 65, o => o));
         Assert.Equal(Einval, Create(members, 1, o => o with { Policy = 2 }));
-        Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 2 }));               // (C1) the word's old reserved check
+        Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 4 }));               // (C1) the word's old reserved check;
+                                                                                            // (C3a step 3) 2 is a flag now
         Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 1u << 31 }));
         Assert.Equal(Einval, Create(members, 1, o => o with { Reserved = 1 }));            // (C2) after expect_timeout_ms
         members[0].Address.Port = 0;
@@ -105,6 +107,8 @@ public sealed unsafe class UpstreamTests
         Assert.Equal(0, Native.UpstreamCreate(null, null));
         Assert.Equal(0, Create(members, 64, o => o with { Policy = UpstreamAbi.RoundRobin }));
         Assert.Equal(0, Create(members, 1, o => o with { Flags = UpstreamAbi.FailFast, LifetimeMs = 1000 }));
+        Assert.Equal(0, Create(members, 1, o => o with { Flags = UpstreamAbi.MultipleHttp2Connections }));
+        Assert.Equal(0, Create(members, 1, o => o with { Flags = UpstreamAbi.FailFast | UpstreamAbi.MultipleHttp2Connections }));
         Assert.Equal(0, Create(members, 1, o => o with { ExpectTimeoutMs = 250 }));                // (C2) any window
     }
 

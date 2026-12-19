@@ -529,6 +529,128 @@ public sealed unsafe class UpstreamH2Tests
     }
 
     /// <summary>
+    /// (C3a step 3) HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS (.NET's EnableMultipleHttp2Connections): past the
+    /// server's MAX_CONCURRENT_STREAMS (1, learnt from a first request) a second request opens another connection and both
+    /// are answered at once; without the flag the second waits for a stream on the one connection.
+    /// </summary>
+    /// <param name="multiple">The upstream carries the flag.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OpensAnotherConnectionPastTheStreamLimit(bool multiple)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((3, 1));
+            while (peer.ReadRequest() is { } request)
+            {
+                if (request.Pseudo(":path") != "/warm")
+                {
+                    Pause.AtLeast(300);                             // both requests' answers overlap when they can
+                }
+
+                peer.Respond(request.Stream, 200, Encoding.ASCII.GetBytes(request.Pseudo(":path")));
+            }
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with { Flags = o.Flags | (multiple ? UpstreamAbi.MultipleHttp2Connections : 0) });
+        try
+        {
+            H2Call warm = engine.Send(upstream, "GET", "/warm");
+            warm.Wait();
+            Assert.Equal("/warm", warm.BodyText);
+            H2Call a = engine.Send(upstream, "GET", "/a");
+            H2Call b = engine.Send(upstream, "GET", "/b");
+            a.Wait();
+            b.Wait();
+            Assert.Equal("/a", a.BodyText);
+            Assert.Equal("/b", b.BodyText);
+            Assert.Equal(multiple ? 2 : 1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 3) The flag's extra connections stay within max_connections (2), and a request past them waits on the
+    /// shortest queue: past a limit of one stream each, a second request opens a second connection; a third and a fourth
+    /// - both connections full, their limits known - open none: the third waits on the first's queue (both empty: the
+    /// first of a tie), the fourth on the second's (now the shorter). Each is answered on its connection once the stream
+    /// ahead of it ended, and every connection carrying nothing then closes at its keep-alive (300 ms). The origin holds
+    /// the first two streams open until both queued requests were placed, so the connections are full whatever the
+    /// machine's pace.
+    /// </summary>
+    [Fact]
+    public void KeepsExtraConnectionsWithinMaxConnections()
+    {
+        Platform.RequireLinuxX64();
+        int closed = 0;
+        var secondReady = new ManualResetEventSlim();
+        var release = new ManualResetEventSlim();
+        var served = new ConcurrentQueue<(int Connection, string Path)>();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            peer.Handshake((3, 1));
+            if (index == 2)
+            {
+                peer.Sync();                                        // the client took its SETTINGS: its limit is known
+                secondReady.Set();
+            }
+
+            while (peer.ReadRequest() is { } request)
+            {
+                string path = request.Pseudo(":path");
+                served.Enqueue((index, path));
+                if (path is "/1" or "/2")
+                {
+                    release.Wait(10_000);                           // both connections full until the test lets go
+                }
+
+                peer.Respond(request.Stream, 200, Encoding.ASCII.GetBytes(path));
+            }
+
+            Interlocked.Increment(ref closed);                     // the client closed it
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with
+        {
+            Flags = o.Flags | UpstreamAbi.MultipleHttp2Connections, MaxConnections = 2, KeepaliveMs = 300,
+        });
+        try
+        {
+            H2Call warm = engine.Send(upstream, "GET", "/warm");
+            warm.Wait();
+            H2Call first = engine.Send(upstream, "GET", "/1");
+            H2Call second = engine.Send(upstream, "GET", "/2");
+            Assert.True(secondReady.Wait(10_000, TestContext.Current.CancellationToken), "no second connection came");
+            H2Call third = engine.Send(upstream, "GET", "/3");
+            H2Call fourth = engine.Send(upstream, "GET", "/4");
+            Pause.AtLeast(200);                                     // the worker places both on the queues
+            release.Set();
+            foreach (H2Call call in new[] { first, second, third, fourth })
+            {
+                call.Wait();
+                Assert.Equal(0, call.Error);
+            }
+
+            Assert.Equal(["/1", "/2", "/3", "/4"], new[] { first, second, third, fourth }.Select(c => c.BodyText));
+            Assert.Equal(2, origin.Connections);
+            Assert.Equal(["/warm", "/1", "/3"], served.Where(s => s.Connection == 1).Select(s => s.Path));
+            Assert.Equal(["/2", "/4"], served.Where(s => s.Connection == 2).Select(s => s.Path));
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref closed) == 2, 5_000), "the idle connections stayed open");
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
     /// A request head larger than the server's frame size (16,384) goes as HEADERS and CONTINUATION frames, END_HEADERS
     /// on the last alone (RFC 9113 6.10), and arrives whole.
     /// </summary>
@@ -2282,6 +2404,230 @@ public sealed unsafe class UpstreamH2Tests
             Assert.Equal(Etimedout, second.Error);
             Assert.InRange(clock.ElapsedMilliseconds, 350, 5_000);
             Assert.Equal(2, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 3) Each stream's response window is its own: one the server stalls fails alone, -ETIMEDOUT once its
+    /// window (400 ms) passed - its RST_STREAM CANCEL seen by the origin - while another stream on the same connection,
+    /// whose frames come every 100 ms, goes on to its end; the connection stays (one dial).
+    /// </summary>
+    [Fact]
+    public void TimesOutAStalledStreamAloneWhileAnotherMoves()
+    {
+        Platform.RequireLinuxX64();
+        var resets = new ConcurrentQueue<(int Stream, uint Code)>();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.OnFrame = frame =>
+            {
+                if (frame.Type == H2Peer.RstStream && frame.Payload.Length == 4)
+                {
+                    resets.Enqueue((frame.Stream, BinaryPrimitives.ReadUInt32BigEndian(frame.Payload)));
+                }
+            };
+            peer.Handshake();
+            H2Request first = peer.Next(), second = peer.Next();
+            int moving = first.Pseudo(":path") == "/moving" ? first.Stream : second.Stream;
+            peer.SendHeaders(moving, false, (":status", "200"));
+            for (int i = 0; i < 12; i++)
+            {
+                Pause.AtLeast(100);                                 // 1.2 s of progress, 100 ms apart
+                peer.SendData(moving, "x"u8, false);
+            }
+
+            peer.SendData(moving, [], true);
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with { ResponseTimeoutMs = 400 });
+        try
+        {
+            var clock = Stopwatch.StartNew();
+            H2Call stalled = engine.Send(upstream, "GET", "/stalled");
+            H2Call moving = engine.Send(upstream, "GET", "/moving");
+            stalled.Wait();
+            long stalledAt = clock.ElapsedMilliseconds;
+            Assert.Equal(Etimedout, stalled.Error);
+            Assert.InRange(stalledAt, 350, 1100);                   // its own window, not the moving stream's
+            moving.Wait();
+            Assert.Equal(0, moving.Error);
+            Assert.Equal("xxxxxxxxxxxx", moving.BodyText);
+            Assert.Equal(1, origin.Connections);
+            Assert.True(SpinWait.SpinUntil(() => resets.Any(r => r.Code == H2Peer.Cancel), 5_000), "no RST_STREAM CANCEL came");
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 3) A connection on which nothing at all came for a stream's whole window is taken for dead, as step 1's
+    /// one window took it: the handshake done and a body held by a reader that waits, a request's stream waits on a
+    /// server that sends nothing more - at its window's end the connection fails whole: the request -ETIMEDOUT, the held
+    /// body's reader its octets then -ETIMEDOUT, and the next request dials anew.
+    /// </summary>
+    [Fact]
+    public void FailsASilentConnectionWhole()
+    {
+        Platform.RequireLinuxX64();
+        byte[] held = Pattern(1000);
+        var ready = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            peer.Handshake();
+            if (index == 1)
+            {
+                int s = peer.Next().Stream;
+                peer.SendHeaders(s, false, (":status", "200"), ("content-length", "100000"));
+                peer.SendData(s, held, false);                      // held: its reader reads nothing yet
+                peer.Sync();
+                ready.Set();
+                peer.Next();                                        // the silent request: never answered
+                peer.WaitForClose();
+                return;
+            }
+
+            peer.Respond(peer.Next().Stream, 200, "fresh"u8.ToArray());
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port, o => o with { ResponseTimeoutMs = 400 });
+        try
+        {
+            StreamCall body = streams.Post(upstream, "/held", pull: true);
+            body.WaitHead();
+            Assert.True(ready.Wait(10_000, TestContext.Current.CancellationToken), "the origin never synced");
+            StreamCall silent = streams.PostWhole(upstream, "/silent");
+            silent.WaitHead();
+            Assert.Equal(Etimedout, silent.HeadError);
+            Assert.Equal((1000, 0), body.Read(5000));               // its octets first
+            Assert.Equal((0, Etimedout), body.Read(5000));          // then the connection's end
+            StreamCall fresh = streams.PostWhole(upstream, "/fresh");
+            fresh.WaitHead();
+            Assert.Equal("fresh", fresh.WholeBody);
+            Assert.Equal(2, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 3) A request waiting for a stream - the server allows one at a time, and the one open keeps moving - waits
+    /// no longer than its response window (400 ms) from its queueing: it fails -ETIMEDOUT, never sent, while the open
+    /// stream goes on to its end. A second request queued 150 ms behind it keeps its own window: still running when the
+    /// first's ends (the expiry stops at it), it fails at its own end, 400 ms from its own queueing, never sent either.
+    /// </summary>
+    [Fact]
+    public void TimesOutARequestWaitingForAStream()
+    {
+        Platform.RequireLinuxX64();
+        bool sentAnyway = false;
+        var checkedQueue = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((3, 1));                                 // SETTINGS_MAX_CONCURRENT_STREAMS 1
+            peer.Respond(peer.Next().Stream, 200, "warm"u8.ToArray());   // the client learns the limit
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"));
+            for (int i = 0; i < 10; i++)
+            {
+                Pause.AtLeast(100);                                 // 1 s, moving
+                peer.SendData(s, "y"u8, false);
+            }
+
+            peer.SendData(s, [], true);
+            sentAnyway = peer.TryReadRequest(600) is not null;
+            checkedQueue.Set();
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with { ResponseTimeoutMs = 400 });
+        try
+        {
+            H2Call warm = engine.Send(upstream, "GET", "/warm");
+            warm.Wait();
+            Assert.Equal("warm", warm.BodyText);
+            var clock = Stopwatch.StartNew();
+            H2Call open = engine.Send(upstream, "GET", "/open");
+            H2Call queued = engine.Send(upstream, "GET", "/queued");
+            Pause.AtLeast(150);
+            var laterClock = Stopwatch.StartNew();
+            H2Call later = engine.Send(upstream, "GET", "/later");
+            queued.Wait();
+            Assert.Equal(Etimedout, queued.Error);
+            Assert.InRange(clock.ElapsedMilliseconds, 350, 1100);
+            later.Wait();
+            Assert.Equal(Etimedout, later.Error);
+            Assert.InRange(laterClock.ElapsedMilliseconds, 350, 1100);   // its own window, not the first's
+            open.Wait();
+            Assert.Equal(0, open.Error);
+            Assert.Equal("yyyyyyyyyy", open.BodyText);
+            Assert.True(checkedQueue.Wait(10_000, TestContext.Current.CancellationToken), "the origin never checked");
+            Assert.False(sentAnyway, "a queued request was sent after its window ended");
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 3) A request waiting for a stream has its window even when no stream waits on the server: the one stream
+    /// the server allows is held by a pulled reader that takes nothing (step 2: no window of its own), so the
+    /// connection's only window is the queued request's - it fails -ETIMEDOUT at that window's end (400 ms), never sent,
+    /// and the held stream keeps its octets for its reader.
+    /// </summary>
+    [Fact]
+    public void TimesOutAQueuedRequestBehindAHeldStream()
+    {
+        Platform.RequireLinuxX64();
+        byte[] held = Pattern(1000);
+        bool sentAnyway = false;
+        var ready = new ManualResetEventSlim();
+        var checkedQueue = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((3, 1));                                 // SETTINGS_MAX_CONCURRENT_STREAMS 1
+            peer.Respond(peer.Next().Stream, 200, "warm"u8.ToArray());   // the client learns the limit
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "100000"));
+            peer.SendData(s, held, false);                          // held: its reader takes no read
+            peer.Sync();
+            ready.Set();
+            sentAnyway = peer.TryReadRequest(1500) is not null;     // the queued request: never sent
+            checkedQueue.Set();
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port, o => o with { ResponseTimeoutMs = 400 });
+        try
+        {
+            StreamCall warm = streams.PostWhole(upstream, "/warm");
+            warm.WaitHead();
+            Assert.Equal("warm", warm.WholeBody);
+            StreamCall body = streams.Post(upstream, "/held", pull: true);
+            body.WaitHead();
+            Assert.True(ready.Wait(10_000, TestContext.Current.CancellationToken), "the origin never synced");
+            var clock = Stopwatch.StartNew();
+            StreamCall queued = streams.PostWhole(upstream, "/queued");
+            queued.WaitHead();
+            Assert.Equal(Etimedout, queued.HeadError);
+            Assert.InRange(clock.ElapsedMilliseconds, 350, 1100);   // its own window: the held stream has none
+            Assert.Equal((1000, 0), body.Read(5000));               // the held stream goes on, its octets kept
+            Assert.True(checkedQueue.Wait(10_000, TestContext.Current.CancellationToken), "the origin never checked");
+            Assert.False(sentAnyway, "the queued request was sent after its window ended");
             origin.AssertNoFailures();
         }
         finally

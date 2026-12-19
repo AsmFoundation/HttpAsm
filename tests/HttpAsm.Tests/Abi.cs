@@ -4299,7 +4299,8 @@ internal unsafe struct UpstreamOptions
     /// idle timer ending no later); 0: no limit.</summary>
     public uint LifetimeMs;
 
-    /// <summary>(C1) httpasm_upstream_flags: <see cref="UpstreamAbi.FailFast"/>; any other bit is refused.</summary>
+    /// <summary>(C1) httpasm_upstream_flags: <see cref="UpstreamAbi.FailFast"/>, (C3a step 3)
+    /// <see cref="UpstreamAbi.MultipleHttp2Connections"/>; any other bit is refused.</summary>
     public uint Flags;
 
     /// <summary>(C2) How long a post that expects 100 (Continue) holds its body for the server's word (default
@@ -4334,6 +4335,12 @@ internal static class UpstreamAbi
     /// <summary>(M5's client, C1) HTTPASM_UPSTREAM_FAIL_FAST (httpasm_upstream_options.flags): a failed dial fails
     /// its request at once with its own error, and no member rests.</summary>
     public const uint FailFast = 1;
+
+    /// <summary>(M5's client, C3a step 3) HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS (httpasm_upstream_options.flags):
+    /// .NET's EnableMultipleHttp2Connections - an H2C member's requests past its server's MAX_CONCURRENT_STREAMS open
+    /// another connection on the worker, within max_connections; without it they wait for a stream (response_ms at
+    /// most).</summary>
+    public const uint MultipleHttp2Connections = 2;
 
     /// <summary>httpasm_struct_size's index of httpasm_upstream_member.</summary>
     public const uint MemberStruct = 99;

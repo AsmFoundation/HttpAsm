@@ -1495,6 +1495,12 @@ struc usend
     .h2_body_capacity:  resq 1
     .h2_from:           resq 1  ; (step 2) a streamed body's first octet held in .h2_body
     .h2_held:           resq 1  ; (step 2) the octets held from there, waiting for the reader
+    ; (C3a step 3) Its response window: while it waits on the server, on its connection's timer list (uh2.timed,
+    ; the order its window ends - every window as long, so each frame moves it to the end); while it waits for a
+    ; stream, its place on the queue is that order already. .h2_due is when its window ends.
+    .h2_tnext:          resq 1  ; the timer list, onwards (0: the last)
+    .h2_tprev:          resq 1  ; the timer list, backwards (0: the first)
+    .h2_due:            resq 1  ; monotonic ms: its window's end (a stream waiting on the server, or a queued request)
     .h2_data:           resq 1  ; the request's content not sent yet: where it continues (after the head in .bytes,
                                 ; or in the lent .body; (step 2) in .bytes again once a streamed answer's head()
                                 ; handed a lent body back - its rest copied there first)
@@ -1520,6 +1526,7 @@ UH2S_CALLER         equ 1 << UH2S_CALLER_BIT    ; (step 2) open, its reader wait
                                 ; (uh2_timer)
 UH2S_DETACHED       equ 8       ; (step 2) its end came before its reader took what it holds: off the connection, on
                                 ; its worker's list (worker.up_detached) until the reader took the rest and the end
+UH2S_TIMED          equ 16      ; (step 3) on its connection's timer list: it waits on the server, its window running
 ; (C3a) The connection's block of an HTTP/2 upstream connection (upx.h2: one calloc, with HPACK's two tables, the
 ; request head's records and the decoder's strings behind the structure; freed with the connection's memory by
 ; ha_conn_free, so a routine that closed the connection may still read it until the batch ends).
@@ -1538,11 +1545,21 @@ struc uh2
     .rfields:           resq 1  ; the request head's records, parsed back (UH2_REQUEST_FIELDS)
     .encoder:           resq 1  ; HPACK's tables (httpasm_hpack_init), each the connection's own
     .decoder:           resq 1
+    ; (step 3) The streams waiting on the server, in the order their response windows end (usend.h2_tnext/h2_tprev:
+    ; the first ends first), and when anything last came on the connection - a stream's window that ends with nothing
+    ; heard since it began finds the whole connection silent.
+    .timed:             resq 1
+    .timed_tail:        resq 1
+    .heard_ms:          resq 1  ; worker.now_ms at the last octets read from the socket
+    .sibling:           resq 1  ; (step 3) the member's next HTTP/2 connection on this worker (upool.h2's list:
+                                ; more than one only with HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS), or 0
     .output:            resb httpasm_hpack_output_size  ; the decoder's output record
     .flags:             resd 1  ; UH2F_*
     .active:            resd 1  ; streams open
     .held:              resd 1  ; (step 2) of those, the ones whose readers wait on their callers (UH2S_CALLER): while
                                 ; every open stream does and none is queued, the connection has no timer
+    .queued:            resd 1  ; (step 3) requests on .queue: the shortest queue takes a request past every
+                                ; connection's stream limit (HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS)
     .next_id:           resd 1  ; the next stream's id (odd: a client's, RFC 9113 5.1.1)
     .last_id:           resd 1  ; GOAWAY's last stream id (2^31 - 1 until one came)
     .max_streams:       resd 1  ; the server's SETTINGS_MAX_CONCURRENT_STREAMS (no limit until it sets one)
@@ -1557,9 +1574,10 @@ UH2F_SETTINGS_SEEN  equ 1       ; the server's preface (its first SETTINGS) came
 UH2F_GOAWAY         equ 2       ; GOAWAY came: no new stream; it closes once its streams end
 UH2F_CLOSING        equ 4       ; no new stream (a stop, its lifetime, the ids run out, its close)
 UH2F_BUSY           equ 8       ; inside its own turn: a request taken now waits on the queue for the turn's end
-UH2F_RESPONSE_TIMER equ 16      ; its timer is the response window (streams open or waiting)
+UH2F_RESPONSE_TIMER equ 16      ; its timer is a response window: (step 3) the earliest of its streams' and queued
+                                ; requests' (uh2_timer)
 UH2F_IDLE_TIMER     equ 32      ; its timer is the keep-alive (nothing on it)
-UH2F_PROGRESS       equ 64      ; a head or DATA of one of its streams came since the response window was set
+                                ; (64: step 1's UH2F_PROGRESS, gone in step 3 - each stream's window is its own)
 UH2F_ANSWERED       equ 128     ; it answered a stream: proven, so a failure of it may send idempotent requests again
 UH2F_MORE           equ 256     ; content was held back by the output's mark (UH2_OUTPUT_HIGH), not a window: once the
                                 ; socket took the output, the turn's end pumps again (uh2_settle)

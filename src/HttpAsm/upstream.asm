@@ -115,7 +115,7 @@ httpasm_upstream_create:
     cmp     dword [rbx + httpasm_upstream_options.policy], HTTPASM_UPSTREAM_ROUND_ROBIN
     ja      .fail                           ; (unsigned: every other value is unknown)
     ; (C1) the last word: lifetime_ms (any value) and flags, only the ones this library knows
-    test    dword [rbx + httpasm_upstream_options.flags], ~HTTPASM_UPSTREAM_FAIL_FAST
+    test    dword [rbx + httpasm_upstream_options.flags], ~(HTTPASM_UPSTREAM_FAIL_FAST | HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS)
     jnz     .fail
     ; (C2) and after expect_timeout_ms (any value) the reserved word: 0, so a later library may give it a meaning
     cmp     dword [rbx + httpasm_upstream_options.reserved], 0
@@ -5713,13 +5713,15 @@ ha_up_expire:
     call    up_close                        ; (unlinks it: the head moves on)
     jmp     .orphan_idle
 .orphan_h2:
-    ; (C3a) The member's HTTP/2 connection: closed now when it carries nothing, else out of its slot to close once
-    ; its streams end (ha_uh2_stop) - so the pool can empty, as with idle connections.
+    ; (C3a) The member's HTTP/2 connections: each closed now when it carries nothing, else out of its slot to close
+    ; once its streams end (ha_uh2_stop) - so the pool can empty, as with idle connections. (Step 3: a list with
+    ; HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS; every stop takes its connection off it, so its first is the next.)
     mov     rax, [r12 + upool.h2]
     mov     rdi, [rax + r14 * 8]
     test    rdi, rdi
     jz      .orphan_next
     call    ha_uh2_stop
+    jmp     .orphan_h2
 .orphan_next:
     inc     r14d
     jmp     .orphan_member
@@ -5795,13 +5797,15 @@ ha_up_stop:
     call    up_close                        ; (unlinks it: the head moves on)
     jmp     .idle
 .h2:
-    ; (C3a) The member's HTTP/2 connection: closed now when it carries nothing, else it takes no new stream and
+    ; (C3a) The member's HTTP/2 connections: each closed now when it carries nothing, else it takes no new stream and
     ; closes once its streams end (ha_uh2_stop: they finish within the stop's grace, as an HTTP/1.1 request does).
+    ; (Step 3: a list with HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS; every stop takes its connection off it.)
     mov     rax, [r12 + upool.h2]
     mov     rdi, [rax + r14 * 8]
     test    rdi, rdi
     jz      .next_member
     call    ha_uh2_stop
+    jmp     .h2
 .next_member:
     inc     r14d
     jmp     .member

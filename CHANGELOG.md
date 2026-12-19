@@ -27,6 +27,14 @@ and no response timeout. A body whose end or failure came while its reader waite
 the end. A drain resets the stream (RST_STREAM CANCEL) and gives status 1 at once, the connection kept. Not released
 yet.
 
+(2026-12-19, C3a step 3) Each request's response timeout over HTTP/2 is its own, as over HTTP/1.1: a stream the
+server stalls fails alone with `-ETIMEDOUT` (its stream reset with CANCEL) while the others go on, and a request
+waiting for a stream fails `-ETIMEDOUT` once `response_timeout_ms` passed. A connection on which nothing at all came
+for a stream's whole window is still taken for dead, whole. A new flag, `HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS`
+(2, `httpasm_upstream_options.flags`; .NET's `EnableMultipleHttp2Connections`), opens another connection when every
+one has its server's `MAX_CONCURRENT_STREAMS` open, within `max_connections` per member and worker; past that a
+request waits on the shortest queue. Not released yet.
+
 ### Added: streamed answers for posted requests (2026-12-18)
 
 Six calls beside `httpasm_upstream_post` (httpasm.h, "Upstreams"; M5's client, phase C2):

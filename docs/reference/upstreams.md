@@ -46,9 +46,18 @@ typedef enum httpasm_upstream_member_flags {
                                            dial does; a TLS alert fails the request with its code) */
     HTTPASM_UPSTREAM_MEMBER_H2C = 2     /* (M5's client, C3a) HTTP/2 in the clear by prior knowledge
                                            (RFC 9113 3.3): each worker keeps one connection to the
-                                           member and sends every request for it as a stream there,
-                                           as many at once as the server's MAX_CONCURRENT_STREAMS
-                                           allows (the rest wait for a stream). Each answer comes
+                                           member (C3a step 3: more past the server's stream limit
+                                           with HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS) and
+                                           sends every request for it as a stream there, as many at
+                                           once as the server's MAX_CONCURRENT_STREAMS allows (the
+                                           rest wait for a stream, response_timeout_ms at most).
+                                           (C3a step 3) Each stream's response timeout is its own:
+                                           one the server stalls fails alone (-ETIMEDOUT, the stream
+                                           reset with CANCEL), the connection and its other streams
+                                           going on - unless nothing at all came on the connection
+                                           for that stream's whole window: then the connection is
+                                           taken for dead, its streams fail -ETIMEDOUT and its
+                                           waiting requests go to a new one. Each answer comes
                                            whole to done() at its stream's end, as an HTTP/1.1
                                            answer does, within max_response_bytes; (C3a step 2) a
                                            streamed post's streams (httpasm_upstream_post_streamed:
@@ -74,15 +83,22 @@ typedef enum httpasm_upstream_member_flags {
 ### `httpasm_upstream_flags`
 
 ```c
-/* (M5's client, C1) How an upstream treats its failures (httpasm_upstream_options.flags). */
+/* (M5's client, C1) How an upstream treats its failures, and (C3a step 3) how many HTTP/2
+ * connections it opens (httpasm_upstream_options.flags). */
 typedef enum httpasm_upstream_flags {
-    HTTPASM_UPSTREAM_FAIL_FAST = 1      /* a failed dial - a connect refused or timed out, a TLS
+    HTTPASM_UPSTREAM_FAIL_FAST = 1,     /* a failed dial - a connect refused or timed out, a TLS
                                            handshake cut short or timed out - fails its request at once
                                            with its own error, and no member rests: a client's
                                            semantics, one origin and a dial per request that needs one
                                            (HttpAsmHandler's). Without it, a proxy's: the member rests
                                            fail_duration_ms and the request is tried elsewhere for
                                            try_duration_ms, then fails with -ECONNREFUSED */
+    HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS = 2 /* (M5's client, C3a step 3) .NET's
+                                           EnableMultipleHttp2Connections: an H2C member's requests
+                                           past its server's MAX_CONCURRENT_STREAMS open another
+                                           connection on the worker, within max_connections; without
+                                           it they wait for a stream on the one connection, failing
+                                           with -ETIMEDOUT after response_timeout_ms */
 } httpasm_upstream_flags;
 ```
 
@@ -206,7 +222,8 @@ void httpasm_upstream_destroy(httpasm_upstream *upstream);
  * only until done() returns; or NULL with error < 0:
  *   -ECONNREFUSED  no member could take the request within try_duration_ms
  *   -ETIMEDOUT     the response head, or a body's next octets, did not come in time (or the
- *                  request waited past response_timeout_ms for a connection)
+ *                  request waited past response_timeout_ms for a connection - (C3a step 3) to
+ *                  an HTTP/2 member, for a stream)
  *   -ECONNRESET    the upstream closed or reset the connection before the answer was whole
  *   -EMSGSIZE      the answer is larger than max_response
  *   -HTTPASM_ERROR_* an invalid answer (its framing, its head, an interim 101)

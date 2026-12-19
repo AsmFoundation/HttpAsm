@@ -11098,3 +11098,55 @@ more connections where .NET's handler would:
   seen); a silent connection failing whole, as before; a queued request timing out; the flag opening a second
   connection once the first's streams are all taken (and none without it), within `max_connections`; and the extra
   connections closing when idle. Both backends, against the raw origin.
+
+**C3a step 3, built** (2026-12-19). As designed, with these choices:
+
+- **The timer list.** A stream waiting on the server is on its connection's list (`uh2.timed`, both ways through
+  `usend.h2_tnext` and `h2_tprev`; marked `UH2S_TIMED`), its window's end in `usend.h2_due`. `uh2_time` puts it last,
+  its window from now: when its HEADERS leave (`uh2_start`), when its reader asks again (`uh2_wait_server`), and at
+  each frame of its own (`uh2_touch`: its head, interim or final, its trailers, its DATA, a WINDOW_UPDATE for its
+  content). It leaves the list when its reader waits on its caller (`uh2_wait_caller`), when it leaves the connection
+  (`uh2_unlink`), and when it is detached (`uh2_detach`).
+- **The queue's windows.** `uh2_enqueue` gives a request its window from its queueing and counts it (`uh2.queued`);
+  every path off the queue keeps the count (the pump, a requeue, a cancel, a failure, an expiry). The requests that
+  waited for a dial get theirs from the dial's end (`ha_uh2_connected`), since the dial had its own timer.
+- **The one timer.** `uh2_timer` takes the earlier of the list's first window and the queue's first, and moves the
+  connection on the heap only when that changed or the connection is off it. Step 1's progress flag
+  (`UH2F_PROGRESS`) is gone: each stream's own frames move its own window.
+- **When a window ends** (`ha_uh2_expire`), the connection's `heard_ms` (set whenever octets are read from it) tells
+  a silent connection from a stalled stream. A stream whose window ended with nothing heard since that window began
+  fails the whole connection (`UH2_TIMEOUT`, as before). Otherwise each stream whose window ended is reset with CANCEL
+  and fails -ETIMEDOUT (`uh2_end`), and each queued request whose window ended fails -ETIMEDOUT. The connection is
+  BUSY meanwhile, so a `done()` that sends to the member only queues, and the turn then settles.
+- **More connections.** `upool.h2[member]` is now the first of a list through `uh2.sibling`. `ha_uh2_take` walks it:
+  - a connection past its lifetime leaves the list (`uh2_retire`), and the walk goes on;
+  - the first with a stream free (its open streams and queue below the server's limit) takes the request;
+  - with every one full, the flag dials another, last on the list, while the member's open connections are below
+    `max_connections`;
+  - otherwise the connection with the shortest queue takes it.
+
+  `uh2_leave_slot` unlinks a connection from anywhere on the list, and the worker's stop and an orphaned pool walk
+  the whole list. Without the flag the list holds one connection, as before. Create accepts the flag.
+
+Proven by `UpstreamH2Tests` (six new tests, seven cases, both backends):
+
+- a stalled stream timing out alone while another stream moves (its RST_STREAM(CANCEL) seen, one connection);
+- a silent connection failing whole, the held body's reader getting its octets first;
+- a queued request timing out, never sent, beside a stream that moves, and beside one held by its reader (the
+  connection's only window then the queued request's);
+- the flag opening a second connection past a limit of one stream, and none without it;
+- the flag's connections staying within `max_connections`: a third and a fourth request, both connections full,
+  each on the shorter queue (the first of a tie), every answer on the connection it waited on, and the idle
+  connections closing at their keep-alive.
+
+As a negative control, the seven cases ran against step 2's library. Five failed: the stalled stream ended at
+1,689 ms, not within its 400 ms window; the queued request beside a moving stream ended at 1,451 ms; the one behind a
+held stream was answered instead, because step 2's single window failed the whole connection and sent it on a new
+one; and the flag was refused twice. Two passed, the behaviour step 3 must keep: a silent connection failing whole,
+and one connection without the flag. `UpstreamTests` checks that create takes the flag, alone and beside
+`HTTPASM_UPSTREAM_FAIL_FAST`. The whole suite passes on epoll and on io_uring (7,425 tests, before the seventh case),
+and so does the local coverage gate (its six suite runs at v1 to v3 on both backends, 7,426 tests each, the native,
+fault and fuzz passes): every marker ran or is listed. One entry is new: `uh2_unlink`'s exit block, which only the
+unreachable `jz .out` reaches now that a found stream leaves through `uh2_untime`. The gate's first run found the
+header's enum missing the comma after `HTTPASM_UPSTREAM_FAIL_FAST`, which no .NET test compiles; its second, two
+expiry paths that only a second queued request reaches, which `TimesOutARequestWaitingForAStream` now queues.
