@@ -11584,3 +11584,42 @@ As negative controls, four mutants each failed the tests that guard their rule, 
   them);
 - create taking no turn of its own: one (the spread);
 - the handler ignoring its switch: one (its test).
+
+**C3d's design** (2026-12-19, before its code). C3's plan gives C3d interop with servers written apart from ours and a
+fuzzer for the client's input; C3a and C3b handed it two more: the faults sweeps' HTTP/2 path, and RFC 9113 9.2.3's
+finding. Four steps, each committed and proven on its own:
+
+1. **RFC 9113 9.2.3 in the engine.** Both of its rows, where TLS sees the message:
+   - **The client** (9.2.3-2#2): a post-handshake CertificateRequest on a connection whose ALPN chose `h2` is refused
+     as one never offered is - `unexpected_message`, the connection failed - even when the configuration offered
+     `post_handshake_auth` (`HTTPASM_TLS_CLIENT_POST_AUTH`, which may serve the same configuration's HTTP/1.1
+     connections). The error is a connection error, as 9.2.3 asks; it is TLS's fatal alert rather than GOAWAY, since no
+     frame can follow a fatal alert (RFC 9113 5.4.1's GOAWAY is a SHOULD), and RFC 9846 4.6.2 asks for that alert
+     where the extension was not offered. An upstream's requests on it fail with the alert's error.
+   - **The server** (9.2.3-2#1): `httpasm_tls13_request_certificate` refuses a connection whose ALPN chose `h2` (-1,
+     nothing sent), as it refuses a QUIC one. The library's HTTP/2 server never calls it; the engine holds the rule for
+     any caller.
+   - Proven by the engines in memory (the server's refusal, an HTTP/1.1 connection's request still made), and by
+     interop: OpenSSL 3.5.9's `s_server` asking for post-handshake authentication after choosing `h2` (refused by
+     `httpasm-peer`) and `http/1.1` (answered).
+2. **Interop.** A program of the upstream client, `httpasm-h2get` (`tests/interop/h2get.c`, `h3get.c`'s shape): a
+   server that never listens, one upstream of one member - H2C by prior knowledge in the clear, or TLS offering `h2`
+   alone -, GETs, HEADs and POSTs (whole bodies and uploads in pieces) posted one by one or all at once, each answer's
+   status, length and pattern printed as KEY=VALUE lines for `tests/interop/run.sh`. Its peers, each in the clear and
+   over TLS: nghttpd (nghttp2's server; CI installs `nghttp2-server`), h2o, nginx and `httpasm-serve`. Each case:
+   bodies of 0, 1, 16,384, 16,385 and 1 MiB octets (the frame size's edges, and the windows'), 32 requests at once on
+   one connection, HEAD, and a POST whose body the server echoes where it has an echo (`httpasm-serve`; elsewhere the
+   status alone). What a server cannot do is named a skip, never a pass.
+3. **A fuzzer for the client's input**: `tests/fuzz/h2_client.c`, `client.c`'s shape for HTTP/2. An H2C upstream posts
+   one GET to a server thread in this process, which reads the client's preface and request, then answers with the
+   input's octets (after a valid SETTINGS of its own, or - by the first octet - as the input has it). Required for
+   every input: done() exactly once within the client's window; and an answer the client accepts agrees with an
+   independent reading - the input's frames parsed by the harness, the head's block decoded by nghttp2's inflater (the
+   pinned sources `hpack_nghttp2.c` compiles): the status, the fields in order, the body the DATA frames of stream 1
+   less their padding. A refusal must agree too: the input holds no complete valid answer, or breaks a rule the
+   harness names. Seeds: a whole answer, one in CONTINUATION, padded DATA, a 100 before the head, trailers, GOAWAY,
+   RST_STREAM, PING, WINDOW_UPDATE and SETTINGS between frames. CI's fuzzing step runs it with the others.
+4. **The faults sweeps on HTTP/2**: `tests/native/faults.c`'s upstream steps gain an H2C member - the cleartext
+   server's own HTTP/2 - so every allocation and system call on the client's HTTP/2 path fails in turn, as the HTTP/1.1
+   member's do: each must end its request with an error and free what it held. The `rare:` entries of
+   `tests/coverage/unreachable.tsv` that name C3d's sweeps then run, and leave the list.
