@@ -11416,3 +11416,44 @@ whose HEADERS did not end it always has content: `uh2_start` now calls the conte
 allocation failure on the DATA path (listed), and eight were reached by the tests added for them (the refused
 upload's answer body 100 ms after its head, the answer ending at its HEADERS, the drain and the reset after a
 streamed head, three expectations, another stream's timeout). Its second run is green.
+
+**C3c's design** (2026-12-19, before its code). The `HttpClient` handler speaks HTTP/2 over what C3a and C3b built, in
+its workers engine alone: the blocking engine stays HTTP/1.1, as C0 decided ("HTTP/2 and HTTP/3 come to Workers
+alone"). Three steps:
+
+1. **The protocol a request asks for, and the answer's version.**
+   - HTTP/2 is tried as .NET's `SocketsHttpHandler` tries it: for a request of version 2.0 or above under any policy,
+     or of a lower version under `RequestVersionOrHigher` - over https only for the latter, and in the clear only when
+     no lower version is allowed (`RequestVersionExact` or `RequestVersionOrHigher` with 2.0: prior knowledge, since
+     neither handler upgrades h2c).
+   - The choice is an upstream member's kind:
+     - HTTP/1.1 alone: a plain member, or a TLS member whose configuration offers `http/1.1` (HttpClient's default,
+       1.1 under `RequestVersionOrLower`);
+     - the server's choice: a TLS member offering `h2` and `http/1.1` (2.0 under `RequestVersionOrLower`, or 1.1 under
+       `RequestVersionOrHigher`);
+     - HTTP/2 over TLS alone: TLS with H2C, offering `h2` (2.0 under `RequestVersionExact` or
+       `RequestVersionOrHigher`);
+     - HTTP/2 by prior knowledge: H2C in the clear.
+   - The engine keeps an upstream per origin and kind (the kind joins `Origin`, the pools' key: .NET's handler keeps its
+     HTTP/1.1 and HTTP/2 connections apart too), and its TLS setup one configuration per ALPN list, three at most, each
+     made at its first use.
+   - Version 3.0 stays refused until C4 unless its policy lets it go lower (then as 2.0 under `RequestVersionOrLower`).
+     The blocking engine refuses any request that must be HTTP/2, naming the workers engine; one that may go lower is
+     sent as HTTP/1.1.
+   - `HttpResponseMessage.Version` is the answer's own: 2.0 over HTTP/2 (the head's 20), 1.1 or 1.0 over HTTP/1.1.
+   - Proven against the library's own server and ASP.NET Core's Kestrel, in the clear and over TLS, every version and
+     policy (the protocol each connection spoke, read on the server), streamed bodies, uploads and Expect: 100-continue
+     over HTTP/2, and `SocketsHttpHandler` beside it for the same requests (the same versions answered).
+2. **.NET's HTTP/2 options** (`HttpAsmClientOptions`, .NET's names and defaults):
+   - `EnableMultipleHttp2Connections` (false): `HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS` on the HTTP/2 upstreams;
+   - `KeepAlivePingDelay` (infinite: off; at least 1 s), `KeepAlivePingTimeout` (20 s; at least 1 s, or infinite),
+     `KeepAlivePingPolicy` (`WithActiveRequests`, or `Always`). New in the library: `httpasm_upstream_options`'
+     `ping_delay_ms` and `ping_timeout_ms` and the flag `HTTPASM_UPSTREAM_PING_ALWAYS`; an HTTP/2 connection from
+     which nothing came for the delay - under the default policy only while a stream is open - sends a PING with a
+     payload of its own, and one whose ACK does not come within the timeout fails (-ETIMEDOUT: its requests fail, or
+     go again as a broken connection's may). The ping's two moments join the connection's timers (`uh2_timer`).
+3. **The two connection models** (C3's plan: "behind an internal switch for the measurement"). One HTTP/2 connection
+   per worker is today's; one per origin posts every request for an origin to one worker. New in the library: the
+   upstream flag `HTTPASM_UPSTREAM_ONE_WORKER` - its posts all go to one worker: a turn the upstream takes at its
+   creation (a process-wide counter, so upstreams spread over the workers), modulo the posting server's workers -
+   and in the handler an internal switch, read by C3e's benchmark, that sets it on the HTTP/2 upstreams.
