@@ -5558,6 +5558,10 @@ internal sealed unsafe class H2Call
     /// <summary>The answer's version (20 over HTTP/2).</summary>
     public int Version { get; private set; }
 
+    /// <summary>(C3c step 3) The managed id of the thread done() ran on - a worker's own thread, the same for every
+    /// done() that worker runs: which worker carried the post.</summary>
+    public int Thread { get; private set; }
+
     /// <summary>The answer's fields, "name: value".</summary>
     public List<string> Fields { get; } = [];
 
@@ -5616,6 +5620,7 @@ internal sealed unsafe class H2Call
         }
 
         call.Error = error;
+        call.Thread = Environment.CurrentManagedThreadId;
         if (response is not null)
         {
             call.Status = response->Head.Status;

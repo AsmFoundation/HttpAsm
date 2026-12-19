@@ -95,7 +95,8 @@ typedef enum httpasm_upstream_member_flags {
 
 ```c
 /* (M5's client, C1) How an upstream treats its failures, (C3a step 3) how many HTTP/2
- * connections it opens, and (C3c) when its HTTP/2 connections ping (httpasm_upstream_options.flags). */
+ * connections it opens, and (C3c) when its HTTP/2 connections ping and which worker its posts go to
+ * (httpasm_upstream_options.flags). */
 typedef enum httpasm_upstream_flags {
     HTTPASM_UPSTREAM_FAIL_FAST = 1,     /* a failed dial - a connect refused or timed out, a TLS
                                            handshake cut short or timed out - fails its request at once
@@ -110,10 +111,20 @@ typedef enum httpasm_upstream_flags {
                                            connection on the worker, within max_connections; without
                                            it they wait for a stream on the one connection, failing
                                            with -ETIMEDOUT after response_timeout_ms */
-    HTTPASM_UPSTREAM_PING_ALWAYS = 4    /* (C3c) .NET's HttpKeepAlivePingPolicy.Always (its
+    HTTPASM_UPSTREAM_PING_ALWAYS = 4,   /* (C3c) .NET's HttpKeepAlivePingPolicy.Always (its
                                            default): with ping_delay_ms set, an HTTP/2 connection
                                            pings while idle too; without it (WithActiveRequests)
                                            only while a stream is open */
+    HTTPASM_UPSTREAM_ONE_WORKER = 8     /* (C3c) every post of this upstream (httpasm_upstream_post
+                                           and its kin) goes to one worker of the posting server: a
+                                           turn the upstream takes at its creation from a process-wide
+                                           counter - upstreams spread over the workers -, modulo the
+                                           server's worker count. Its members' HTTP/2 connections are
+                                           then one per member (.NET's model, one per origin), where
+                                           without it each worker that posts keeps its own. Footgun:
+                                           that worker carries all of the upstream's requests - for
+                                           measurement and for upstreams with few requests in flight.
+                                           httpasm_exchange_send stays on its exchange's worker */
 } httpasm_upstream_flags;
 ```
 
@@ -295,7 +306,8 @@ int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream
 /* (M5's client, phase C0) Posts a request to one of a server's workers from any thread - usually a server that never
  * listens (HTTPASM_SERVER_NO_LISTEN), whose workers exist for this: an asynchronous client engine. The request is
  * framed and copied here as httpasm_exchange_send frames it (the caller's request and body may go when this returns),
- * handed to the next worker in turn (each keeps its own connections to every upstream), which wakes only if it
+ * handed to the next worker in turn (each keeps its own connections to every upstream) - or, (C3c) under
+ * HTTPASM_UPSTREAM_ONE_WORKER, to the upstream's own worker -, which wakes only if it
  * sleeps, sends it over its pooled connections and calls done(context, NULL, response, error) on itself - the
  * exchange argument NULL, the response's pointers valid until done returns; never before this returns, never on the
  * caller's thread. The upstream gains a reference for the post: the caller may release it at once. done is called

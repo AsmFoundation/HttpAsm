@@ -306,6 +306,17 @@ public sealed class HttpAsmClientOptions
     /// class's test against SocketsHttpHandler found Always.</summary>
     private HttpKeepAlivePingPolicy _keepAlivePingPolicy = HttpKeepAlivePingPolicy.Always;
 
+    /// <summary>
+    /// (C3c step 3: C3's plan, "the two connection models behind an internal switch for the measurement") Whether the
+    /// workers engine sends every request of an HTTP/2 origin to one worker (HTTPASM_UPSTREAM_ONE_WORKER: a turn each
+    /// upstream takes at its creation, so origins spread over the workers) - one HTTP/2 connection per origin, as .NET's
+    /// own handler keeps -, rather than through the workers in turn, each with a connection of its own (the default,
+    /// false). Internal: C3e measures the two models and the owner picks; until then nothing public selects it.
+    /// </summary>
+    /// <remarks>Footgun: one worker then carries all of an origin's HTTP/2 requests - its thread is their ceiling -,
+    /// where the default spreads them over every worker's connection. HTTP/1.1 origins are not affected.</remarks>
+    internal bool Http2OnOneWorker { get; set; }
+
     /// <summary>(C3c) A keep-alive ping's window checked as .NET's handler checks its own - at least one second, or
     /// infinite - and within what the library's millisecond fields hold.</summary>
     /// <param name="value">The span.</param>
@@ -353,6 +364,7 @@ public sealed class HttpAsmClientOptions
         _keepAlivePingDelay = _keepAlivePingDelay,
         _keepAlivePingTimeout = _keepAlivePingTimeout,
         _keepAlivePingPolicy = _keepAlivePingPolicy,
+        Http2OnOneWorker = Http2OnOneWorker,
     };
 }
 

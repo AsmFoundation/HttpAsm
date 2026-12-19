@@ -117,7 +117,7 @@ httpasm_upstream_create:
     cmp     dword [rbx + httpasm_upstream_options.policy], HTTPASM_UPSTREAM_ROUND_ROBIN
     ja      .fail                           ; (unsigned: every other value is unknown)
     ; (C1) the last word: lifetime_ms (any value) and flags, only the ones this library knows
-    test    dword [rbx + httpasm_upstream_options.flags], ~(HTTPASM_UPSTREAM_FAIL_FAST | HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS | HTTPASM_UPSTREAM_PING_ALWAYS)
+    test    dword [rbx + httpasm_upstream_options.flags], ~(HTTPASM_UPSTREAM_FAIL_FAST | HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS | HTTPASM_UPSTREAM_PING_ALWAYS | HTTPASM_UPSTREAM_ONE_WORKER)
     jnz     .fail
     ; (C2) and after expect_timeout_ms, (C3c) ping_delay_ms and ping_timeout_ms (any values) the reserved word: 0, so a
     ; later library may give it a meaning
@@ -265,6 +265,14 @@ httpasm_upstream_create:
     mov     [r13 + upstream.lifetime_ms], eax
     mov     eax, [rbx + httpasm_upstream_options.flags]
     mov     [r13 + upstream.flags], eax
+    ; (C3c) ONE_WORKER: the upstream's turn, the next of a process-wide counter, so the upstreams made one after
+    ; another - from any thread - land on the workers in turn (each post divides it by its server's count).
+    test    eax, HTTPASM_UPSTREAM_ONE_WORKER
+    jz      .no_turn
+    mov     eax, 1
+    lock xadd [up_turns], eax
+    mov     [r13 + upstream.turn], eax
+.no_turn:
     mov     rax, UP_OWNER                   ; the caller's reference: one owner, no pool yet
     mov     [r13 + upstream.refs], rax
     mov     rax, r13
@@ -736,7 +744,9 @@ up_prepare:
 ;   The request is framed and serialized here exactly as httpasm_exchange_send frames it
 ;   (up_prepare), so the caller's request and body may go when this returns. The record names its
 ;   worker - the next in turn (server.post_next: every poster's lock xadd, so requests spread over
-;   the workers, each keeping its own connections) - and carries the post's own reference to the
+;   the workers, each keeping its own connections), or (C3c) under HTTPASM_UPSTREAM_ONE_WORKER the
+;   upstream's own (upstream.turn, taken at create: every post of it on one worker) - and carries the
+;   post's own reference to the
 ;   upstream (ha_up_retain), released once that worker's pool holds one (ha_up_posted): a caller
 ;   may release the upstream at once. It is pushed onto the worker's lock-free stack
 ;   (worker.up_posted) and the worker rung only when it sleeps (ha_notify_worker: the posted
@@ -840,9 +850,14 @@ httpasm_upstream_post:
     call    ha_up_retain                    ; the post's reference, until the worker's pool has one
 
     ; The worker: the next in turn. The counter's low half is enough - its wrap only moves one
-    ; post's turn - and a 32-bit division is the cheaper one.
+    ; post's turn - and a 32-bit division is the cheaper one. (C3c) Under HTTPASM_UPSTREAM_ONE_WORKER, the
+    ; upstream's own turn instead: every post of it to one worker.
+    mov     eax, [rbp + upstream.turn]
+    test    dword [rbp + upstream.flags], HTTPASM_UPSTREAM_ONE_WORKER
+    jnz     .turn
     mov     eax, 1
     lock xadd [rbx + server.post_next], eax
+.turn:
     xor     edx, edx
     div     dword [rbx + server.worker_count]   ; edx = the turn among the workers (at least 1)
     imul    rdx, rdx, worker_size
@@ -1089,9 +1104,14 @@ httpasm_upstream_post_streamed:
     mov     rdi, rbp
     call    ha_up_retain                    ; the post's reference, until the worker's pool has one
 
-    ; The worker in turn, then the push: httpasm_upstream_post's, step for step.
+    ; The worker in turn, then the push: httpasm_upstream_post's, step for step - (C3c) the upstream's own turn
+    ; under HTTPASM_UPSTREAM_ONE_WORKER.
+    mov     eax, [rbp + upstream.turn]
+    test    dword [rbp + upstream.flags], HTTPASM_UPSTREAM_ONE_WORKER
+    jnz     .turn
     mov     eax, 1
     lock xadd [rbx + server.post_next], eax
+.turn:
     xor     edx, edx
     div     dword [rbx + server.worker_count]
     imul    rdx, rdx, worker_size
@@ -1338,9 +1358,14 @@ httpasm_upstream_post_upload:
     mov     rdi, rbp
     call    ha_up_retain                    ; the post's reference, until the worker's pool has one
 
-    ; The worker in turn, then the push: httpasm_upstream_post's, step for step.
+    ; The worker in turn, then the push: httpasm_upstream_post's, step for step - (C3c) the upstream's own turn
+    ; under HTTPASM_UPSTREAM_ONE_WORKER.
+    mov     eax, [rbp + upstream.turn]
+    test    dword [rbp + upstream.flags], HTTPASM_UPSTREAM_ONE_WORKER
+    jnz     .turn
     mov     eax, 1
     lock xadd [rbx + server.post_next], eax
+.turn:
     xor     edx, edx
     div     dword [rbx + server.worker_count]
     imul    rdx, rdx, worker_size
@@ -4653,6 +4678,13 @@ upload_write:
     pop     r12
     pop     rbx
     ret
+
+section .bss
+align 4
+; (C3c) The next upstream's turn among a server's workers (HTTPASM_UPSTREAM_ONE_WORKER): each such create takes one
+; with lock xadd, from any thread. One counter for the process: a post divides the turn by its own server's worker
+; count, so it serves every server; its wrap at 2^32 only moves one upstream's turn.
+up_turns:   resd 1
 
 section .rodata
 upw_hex:    db "0123456789abcdef"            ; a chunk's size in hex (RFC 9112 7.1: HEXDIG, either case)

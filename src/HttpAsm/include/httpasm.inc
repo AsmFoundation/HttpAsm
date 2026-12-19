@@ -649,6 +649,7 @@ HTTPASM_UPSTREAM_FAIL_FAST      equ 1   ; (C1) httpasm_upstream_options.flags: a
 HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS equ 2   ; (C3a step 3) the same flags: more HTTP/2 connections past the
                                         ; server's stream limit, within max_connections
 HTTPASM_UPSTREAM_PING_ALWAYS    equ 4   ; (C3c) the same flags: HTTP/2 connections ping while idle too
+HTTPASM_UPSTREAM_ONE_WORKER     equ 8   ; (C3c) the same flags: every post to the upstream's one worker (its turn)
 ; (C2) httpasm_upstream_post_streamed's flags
 HTTPASM_UPSTREAM_STREAM_PULL    equ 1   ; pulled reads (httpasm_upstream_read); pushed chunks without it
 HTTPASM_UPSTREAM_STREAM_LENT    equ 2   ; the request's body lent until the answer's head, as _post_borrowed

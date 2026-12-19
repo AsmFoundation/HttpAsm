@@ -1386,6 +1386,8 @@ struc upstream
     .ping_delay_ms:     resd 1  ; (C3c) httpasm_upstream_options.ping_delay_ms: an HTTP/2 connection silent this long
                                 ; pings (uh2_timer, ha_uh2_expire); 0: never
     .ping_timeout_ms:   resd 1  ; (C3c) .ping_timeout_ms (0: HA_UP_PING_TIMEOUT_MS): its ACK's window
+    .turn:              resd 1  ; (C3c) HTTPASM_UPSTREAM_ONE_WORKER: the upstream's turn among a server's workers
+                                ; (upstream.asm's up_turns at create); every post divides it by the server's count
 endstruc
 ; One worker's dealings with one upstream (found by worker.pools on first use; freed with the
 ; worker, or once its upstream has no owner and it is empty): its idle connections, the requests

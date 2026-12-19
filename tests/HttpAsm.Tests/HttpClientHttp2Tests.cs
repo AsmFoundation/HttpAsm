@@ -473,10 +473,12 @@ public sealed class HttpClientHttp2Tests
     }
 
     /// <summary>
-    /// (C3c step 2) Past an HTTP/2 server's stream limit (SETTINGS_MAX_CONCURRENT_STREAMS 1, its first answer held for
-    /// up to 1.5 s): with EnableMultipleHttp2Connections the second request opens a second connection and is answered
-    /// there at once; without it, it waits for the first stream to end and goes on the one connection - for ours (one
-    /// worker) as for SocketsHttpHandler with the same option.
+    /// (C3c step 2) Past an HTTP/2 server's stream limit (SETTINGS_MAX_CONCURRENT_STREAMS 1, its first answer held until
+    /// the second request arrives, or 1.5 s): with EnableMultipleHttp2Connections the second request opens a second
+    /// connection and is answered there; without it, it waits for the first stream to end and goes on the one
+    /// connection - for ours (one worker) as for SocketsHttpHandler with the same option. (C3c step 3's coverage gate:
+    /// holding the first answer only until the second connection was accepted let .NET's handler, under load, put the
+    /// second request on the first connection's freed stream before its second connection's handshake ended.)
     /// </summary>
     /// <param name="enable">EnableMultipleHttp2Connections.</param>
     [Theory]
@@ -497,8 +499,8 @@ public sealed class HttpClientHttp2Tests
         foreach (HttpClient client in new[] { ours, theirs })
         {
             var held = new ManualResetEventSlim();
-            RawH2Origin? origin = null;
-            using RawH2Origin limited = origin = new RawH2Origin((peer, index) =>
+            var second = new ManualResetEventSlim();                // a request other than the first, on any connection
+            using var limited = new RawH2Origin((peer, index) =>
             {
                 peer.Handshake((3, 1));                             // SETTINGS_MAX_CONCURRENT_STREAMS: one stream
                 bool first = index == 1;
@@ -507,13 +509,12 @@ public sealed class HttpClientHttp2Tests
                     if (first)
                     {
                         held.Set();
-                        var wait = Stopwatch.StartNew();
-                        while (origin!.Connections < 2 && wait.ElapsedMilliseconds < 1_500)
-                        {
-                            Pause.AtLeast(10);
-                        }
-
+                        second.Wait(1_500);                         // the stream held until the second came, if it can
                         first = false;
+                    }
+                    else
+                    {
+                        second.Set();
                     }
 
                     peer.Respond(request.Stream, 200, Encoding.ASCII.GetBytes($"{index}"));
@@ -525,7 +526,7 @@ public sealed class HttpClientHttp2Tests
             Task<string> two = H2Get(client, limited.Port, ct);
             string[] answers = await Task.WhenAll(one, two);
             string who = client == ours ? "ours" : "theirs";
-            Assert.True(answers is ["1", var second] && second == (enable ? "2" : "1"), $"{who}: {string.Join(",", answers)}");
+            Assert.True(answers is ["1", var other] && other == (enable ? "2" : "1"), $"{who}: {string.Join(",", answers)}");
             Assert.True(limited.Connections == (enable ? 2 : 1), $"{who}: {limited.Connections} connections");
             limited.AssertNoFailures();
         }

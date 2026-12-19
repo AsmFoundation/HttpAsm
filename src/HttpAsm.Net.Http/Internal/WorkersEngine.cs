@@ -138,7 +138,8 @@ internal sealed class WorkersEngine : IClientEngine
     /// <summary>(C3c) The flags an upstream that may speak HTTP/2 adds to FAIL_FAST:
     /// <see cref="Native.UpstreamMultipleHttp2Connections"/> with
     /// <see cref="HttpAsmClientOptions.EnableMultipleHttp2Connections"/>, <see cref="Native.UpstreamPingAlways"/> under
-    /// <see cref="HttpKeepAlivePingPolicy.Always"/>.</summary>
+    /// <see cref="HttpKeepAlivePingPolicy.Always"/>, (step 3) <see cref="Native.UpstreamOneWorker"/> with the internal
+    /// <see cref="HttpAsmClientOptions.Http2OnOneWorker"/>.</summary>
     private readonly uint _h2Flags;
 
     /// <summary>(C3c) The keep-alive ping's delay, ms (<see cref="HttpAsmClientOptions.KeepAlivePingDelay"/>): 0 for its
@@ -218,7 +219,8 @@ internal sealed class WorkersEngine : IClientEngine
         // (C3c) .NET's HTTP/2 options, for the upstreams that may speak HTTP/2 (CreateUpstream). Both windows are a
         // second or more (the options' check), so a fraction of a millisecond only rounds up.
         _h2Flags = (options.EnableMultipleHttp2Connections ? Native.UpstreamMultipleHttp2Connections : 0u)
-                   | (options.KeepAlivePingPolicy == HttpKeepAlivePingPolicy.Always ? Native.UpstreamPingAlways : 0u);
+                   | (options.KeepAlivePingPolicy == HttpKeepAlivePingPolicy.Always ? Native.UpstreamPingAlways : 0u)
+                   | (options.Http2OnOneWorker ? Native.UpstreamOneWorker : 0u);  // (step 3) C3e's model switch
         _pingDelayMs = options.KeepAlivePingDelay == Timeout.InfiniteTimeSpan
             ? 0u
             : (uint)Math.Ceiling(options.KeepAlivePingDelay.TotalMilliseconds);

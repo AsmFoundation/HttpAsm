@@ -75,8 +75,8 @@ public sealed unsafe class UpstreamTests
         Assert.Equal(Einval, Create(members, 0, o => o));
         Assert.Equal(Einval, Create(members, 65, o => o));
         Assert.Equal(Einval, Create(members, 1, o => o with { Policy = 2 }));
-        Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 8 }));               // (C1) the word's old reserved check;
-                                                                                            // (C3a step 3) 2, (C3c) 4 are flags now
+        Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 16 }));              // (C1) the word's old reserved check;
+                                                                                            // (C3a step 3) 2, (C3c) 4 and 8 are flags now
         Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 1u << 31 }));
         Assert.Equal(Einval, Create(members, 1, o => o with { Reserved = 1 }));            // (C2) after expect_timeout_ms,
                                                                                             // (C3c) after ping_timeout_ms
@@ -121,6 +121,8 @@ public sealed unsafe class UpstreamTests
             PingDelayMs = 1,
             PingTimeoutMs = uint.MaxValue,
         }));
+        // (C3c step 3) HTTPASM_UPSTREAM_ONE_WORKER's creates are OneWorkerTests' alone: each takes a turn of a
+        // process-wide counter, which that class reads in order.
     }
 
     /// <summary>

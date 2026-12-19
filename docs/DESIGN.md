@@ -11542,3 +11542,45 @@ loop fired again at once. That was the mutant's own hang, since the code always 
 the connection fails); the frame left unsent replaced it. On the way, review found the public header's enum missing
 the comma its new member needs - the assembly build never parses httpasm.h -, as in C3a step 3; gcc and clang now
 compile it alone, its size asserted.
+
+**C3c step 3, built** (2026-12-19). As designed:
+
+- **The library:** `HTTPASM_UPSTREAM_ONE_WORKER` (8). Create takes the upstream's turn from a process-wide counter
+  (`up_turns` in `.bss`, one `lock xadd` per such create, kept in `upstream.turn`), and the three post sites -
+  `httpasm_upstream_post` (and `_post_borrowed`, which enters it), `_post_streamed`, `_post_upload` - use it under
+  the flag where they take the server's next turn: every post of the upstream on one worker (the turn modulo the
+  server's worker count), the upstreams made one after another spread over the workers. `httpasm_exchange_send`
+  stays on its exchange's worker. Every post pays one load and one branch more.
+- **The handler:** the internal `HttpAsmClientOptions.Http2OnOneWorker` (false) sets the flag on the upstreams that
+  may speak HTTP/2, for C3e's benchmark; nothing public selects it until the measurement and the owner's pick.
+
+Proven by `OneWorkerTests` (five tests, seven cases), which holds every create of the suite that sets the flag, so
+the turns its spread test reads are consecutive (xUnit runs one class's tests in turn, the counter being the
+process's):
+
+- forty whole posts to a server of four workers: under the flag one connection and one thread running every done(),
+  without it four and four;
+- eight streamed posts and eight uploads under the flag: one connection;
+- four upstreams made in turn: four workers, each upstream's posts on one, a connection each;
+- the handler's switch: 32 HTTP/2 requests through four workers over one connection, as SocketsHttpHandler sends
+  them, and over four without the switch;
+- create takes the flag alone and beside the others.
+
+Run here (WSL, Release): the whole suite on both backends (7,513 tests each, none failed), and the local coverage gate's
+report green with no new entry: every new branch ran. Its suite passes, on a PC half busy with other work, failed two
+timing-shaped tests, both fixed since and then run eight times each, green:
+
+- C3b's `SendsTheContentWhenTheWindowPasses` measured 211-239 ms from the origin's read of the HEADERS to the first
+  DATA against a bound of 240: under load the origin reads the HEADERS late, and the instrumented worker's clock, read
+  once a turn, lags. The bound is 200 now; content sent at once comes within a few ms.
+- Step 2's `OpensMoreConnectionsPastTheStreamLimitAsDotNetDoes` held the first answer only until a second connection
+  was accepted: .NET's handler, under load, put the second request on the first connection's freed stream before its
+  second connection's handshake ended. The origin now holds it until the second request arrives.
+
+As negative controls, four mutants each failed the tests that guard their rule, and no other:
+
+- `httpasm_upstream_post` taking the server's turn whatever the flag: two (the forty posts, the spread);
+- `_post_streamed` and `_post_upload` doing so: two (their test, and the handler's switch, whose requests go through
+  them);
+- create taking no turn of its own: one (the spread);
+- the handler ignoring its switch: one (its test).

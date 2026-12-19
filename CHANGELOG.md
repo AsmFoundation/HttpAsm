@@ -10,6 +10,16 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Added: `HTTPASM_UPSTREAM_ONE_WORKER` (2026-12-19)
+
+A new `httpasm_upstream_flags` member (M5's client, C3c step 3): every post of the upstream -
+`httpasm_upstream_post`, `_post_borrowed`, `_post_streamed`, `_post_upload` - goes to one worker of the posting
+server, a turn the upstream takes at its creation from a process-wide counter (upstreams made one after another land
+on the workers in turn), modulo the server's worker count. An HTTP/2 member then sees one connection per upstream,
+where without the flag each worker that posts keeps its own. `httpasm_exchange_send` stays on its exchange's worker.
+HttpAsm.Net.Http sets it only under an internal switch, for C3e's measurement of the two models: no public option
+selects it. Not released yet.
+
 ### Added: the keep-alive PING, and .NET's HTTP/2 options in the `HttpClient` handler (2026-12-19)
 
 An HTTP/2 upstream connection may ping (M5's client, C3c step 2): with `httpasm_upstream_options.ping_delay_ms` set,

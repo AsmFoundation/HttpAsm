@@ -4300,8 +4300,8 @@ internal unsafe struct UpstreamOptions
     public uint LifetimeMs;
 
     /// <summary>(C1) httpasm_upstream_flags: <see cref="UpstreamAbi.FailFast"/>, (C3a step 3)
-    /// <see cref="UpstreamAbi.MultipleHttp2Connections"/>, (C3c) <see cref="UpstreamAbi.PingAlways"/>; any other bit
-    /// is refused.</summary>
+    /// <see cref="UpstreamAbi.MultipleHttp2Connections"/>, (C3c) <see cref="UpstreamAbi.PingAlways"/> and
+    /// <see cref="UpstreamAbi.OneWorker"/>; any other bit is refused.</summary>
     public uint Flags;
 
     /// <summary>(C2) How long a post that expects 100 (Continue) holds its body for the server's word (default
@@ -4354,6 +4354,11 @@ internal static class UpstreamAbi
     /// HttpKeepAlivePingPolicy.Always - with ping_delay_ms set, an HTTP/2 connection pings while idle too; without it
     /// only while a stream is open.</summary>
     public const uint PingAlways = 4;
+
+    /// <summary>(M5's client, C3c step 3) HTTPASM_UPSTREAM_ONE_WORKER (httpasm_upstream_options.flags): every post of
+    /// the upstream goes to one worker of the posting server - a turn taken at create from a process-wide counter,
+    /// modulo the server's worker count.</summary>
+    public const uint OneWorker = 8;
 
     /// <summary>httpasm_struct_size's index of httpasm_upstream_member.</summary>
     public const uint MemberStruct = 99;

@@ -574,6 +574,11 @@ internal static unsafe partial class Native
     /// (WithActiveRequests), only while a stream is open.</summary>
     internal const uint UpstreamPingAlways = 4;
 
+    /// <summary>(C3c) HTTPASM_UPSTREAM_ONE_WORKER: every post of the upstream goes to one worker (a turn taken at its
+    /// creation), so its HTTP/2 connections are one per origin, as .NET's handler keeps them, rather than one per
+    /// worker - <see cref="HttpAsmClientOptions.Http2OnOneWorker"/>, the internal switch C3e measures with.</summary>
+    internal const uint UpstreamOneWorker = 8;
+
     /// <summary>(C1) HTTPASM_ERROR_TLS_ALERT: a TLS failure as an error code, -(this + the alert's description
     /// [+ <see cref="ErrorTlsPeer"/>]).</summary>
     internal const int ErrorTlsAlert = 0x1000;

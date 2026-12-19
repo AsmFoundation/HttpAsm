@@ -757,8 +757,12 @@ public sealed unsafe class UpstreamH2UploadTests
             call.WaitHead();
             Assert.Equal(0, call.HeadError);
             Assert.Equal($"{body.Length}|{Digest(body)}", AnswerOf(call));
+            // The window is 250 ms of the worker's clock from the stream's start; the origin times its own reads, and
+            // under load its read of the HEADERS lags their arrival - and the instrumented worker's clock, read once a
+            // turn, lags real time - by tens of ms (C3c step 3's coverage gate, the PC half busy: 211-239 ms in three of
+            // six passes, where 240 was the bound). Content sent at once comes within a few ms: 200 still tells them apart.
             long waited = Volatile.Read(ref dataAt) - Volatile.Read(ref headAt);
-            Assert.True(waited >= 240, $"the content came {waited} ms after the HEADERS");
+            Assert.True(waited >= 200, $"the content came {waited} ms after the HEADERS");
             if (mode == Mode.Upload)
             {
                 call.WaitSent(4);
