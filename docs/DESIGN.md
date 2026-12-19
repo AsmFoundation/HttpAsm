@@ -11150,3 +11150,44 @@ fault and fuzz passes): every marker ran or is listed. One entry is new: `uh2_un
 unreachable `jz .out` reaches now that a found stream leaves through `uh2_untime`. The gate's first run found the
 header's enum missing the comma after `HTTPASM_UPSTREAM_FAIL_FAST`, which no .NET test compiles; its second, two
 expiry paths that only a second queued request reaches, which `TimesOutARequestWaitingForAStream` now queues.
+
+**C3a step 4's design** (2026-12-19, before its code). HTTP/2 over TLS, its protocol chosen by ALPN (RFC 9113 3.2,
+RFC 7301), as C3a's design set it: "a TLS member's configuration may offer `h2` beside `http/1.1`, and the protocol ALPN
+chose at the handshake's end decides". Today `utls_handshake` fails any protocol but `http/1.1` with -EPROTO, and
+create refuses `HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H2C` (3).
+
+- **Two members, .NET's two policies.**
+  - `HTTPASM_UPSTREAM_MEMBER_TLS` (1) stays HTTP/1.1 when the upstream's TLS configuration does not offer `h2`. When it
+    does, the protocol the server chose decides each connection: `h2` makes it an HTTP/2 connection, `http/1.1` (or
+    none) an HTTP/1.1 one - .NET's `RequestVersionOrLower` with version 2.0, ALPN offering both.
+  - `HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H2C` (3) is HTTP/2 over TLS alone: a handshake that ends
+    with any other protocol, or none, fails the request -EPROTO - .NET's `RequestVersionExact` with 2.0. Create
+    refuses 3 when the configuration does not offer `h2` (-EINVAL).
+
+  Create reads the offer once, from the configuration's ALPN list (`httpasm_tls13_client_config.alpn`).
+- **One handshake at a time while the protocol is unknown,** as .NET's pool tries one HTTP/2 connection at a time. A
+  request for a member that may speak HTTP/2 goes on the member's HTTP/2 list as an H2C member's does (step 3), so a
+  connection still dialling or shaking hands takes it on its queue, and concurrent requests wait for that one
+  handshake instead of each dialling their own. Its block (`uh2`) is made at the dial, as for H2C.
+  - **ALPN chose `h2`:** the connection becomes HTTP/2 - its preface out, its queue started as streams within the
+    server's limits, step 3's windows and flag as for H2C.
+  - **ALPN chose `http/1.1`, or none (member 1 only):** the connection leaves the HTTP/2 list and is an HTTP/1.1
+    connection. The request that dialled it - the queue's first - goes on it, and the others are dispatched again as
+    HTTP/1.1 requests (`ha_up_dispatch`: an idle connection, or a dial of their own). The member is marked HTTP/1.1
+    on that worker for the upstream's life, so its later requests go the HTTP/1.1 way at once, as .NET stops trying
+    HTTP/2 for a pool once a server chose HTTP/1.1.
+- **The frames over TLS.** uh2's output (its frames in `conn.wbuf`) is sealed into records (`httpasm_tls13_send`)
+  and the records flushed (`utls_flush`) in place of `sendto`; its input comes as plaintext from `utls_recv` in place
+  of `recv`. Records that are no data - a session ticket, a key update - are taken on the way, as the HTTP/1.1 path
+  takes them. The connection asks for OUT while sealed records wait in the engine, as well as while frames wait. A
+  TLS failure (an alert, a record that does not verify) fails the connection with its code, as an HTTP/1.1 TLS
+  connection's does. The server's close_notify, or a FIN without it, is the connection's end: what it carried fails or
+  goes again as step 1's rules say.
+- **Windows.** The handshake is inside the dial's window (`connect_timeout_ms`), as for HTTP/1.1 TLS members; the
+  queued requests' response windows start when the connection opens (step 3: `ha_uh2_connected`).
+- **Proven by** tests on both backends: against the library's own server over TLS (its ALPN `h2` alone, `h2` and
+  `http/1.1`, `http/1.1` alone, none) and against the raw origin over TLS (its peer on an SslStream, ALPN `h2`) for
+  frame-level cases. They cover answers whole and streamed over TLS; concurrent requests waiting for the one
+  handshake; the downgrade (the first request on the HTTP/1.1 connection, the others dispatched again, the mark kept
+  for later requests); member 3's -EPROTO when the server chose `http/1.1`; create's refusal of 3 without `h2`
+  offered; a key update and a session ticket on an open HTTP/2 connection; the server's close_notify and its alert.
