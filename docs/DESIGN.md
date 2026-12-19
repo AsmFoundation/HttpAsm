@@ -11892,3 +11892,20 @@ compiled alone by gcc and clang. Negative controls: a library that never answere
 `ClientEngineWorkersRunUnderBatchScheduling`; a handler that never routed a chosen HTTP/1.1 and gave one-worker
 upstreams a worker's share failed exactly `SpeaksHttp11ToAnOriginWhoseServerChoseIt(http2: false)` and
 `HoldsTheWholeConnectionLimitOnTheOriginsWorker` ("never two requests in flight at once (1 connections)").
+
+**C3e in CI** (2026-12-19). CI's run of 13597bbf failed one case of one pass (v3, io_uring):
+`UpstreamH2Tests.StreamsAndFailsWhatTheFramesRefuse("padded-empty")` found no GOAWAY code. The client sends its GOAWAY
+before it fails the streams, but the origin's thread reads it on its own time, and the test disposed the origin - closing
+every peer - as soon as the body failed, sometimes before that read: the code never set, the close's error swallowed.
+The test now waits for the code, as `EndsTheConnectionOnItsErrors` does. Made certain - the origin's thread sleeping
+100 ms before its read -, the version CI ran failed all three cases and the fix passed them; ten runs on each backend
+passed.
+
+**C3e, the owner's pick** (2026-12-19): "A public option" for the per-worker model, offered beside "Keep it internal"
+and "Remove from the handler", each page with the measurement. `HttpAsmClientOptions.Http2ConnectionPerWorker` is
+public and false by default; its documentation carries the measured trade-off (1 MiB answers 1.29 times faster on four
+workers at 20% more CPU an octet, more CPU a request in every other scenario - 1.59 times on small answers with many in
+flight) and the footgun (one connection per worker, against RFC 9113 9.1's "SHOULD NOT open more than one"). The bench
+sets it through the public API, its `InternalsVisibleTo` gone; the guide's options table and HTTP/2 section name it;
+`HttpClientOptionsTests.ChecksTheConnectionModelOption` checks its default and its copy into the handler's options, and
+`OneWorkerTests.KeepsOneConnectionPerOriginByDefault` what it does (four connections where the default keeps one).

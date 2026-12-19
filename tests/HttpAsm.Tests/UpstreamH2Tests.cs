@@ -4572,7 +4572,7 @@ public sealed unsafe class UpstreamH2Tests
     public void StreamsAndFailsWhatTheFramesRefuse(string shape)
     {
         Platform.RequireLinuxX64();
-        uint goaway = uint.MaxValue;
+        uint? goaway = null;                                        // the origin's thread writes it once it read the GOAWAY
         using var origin = new RawH2Origin((peer, _) =>
         {
             peer.Handshake();
@@ -4597,7 +4597,10 @@ public sealed unsafe class UpstreamH2Tests
             call.WaitHead();
             Assert.NotEqual(0, call.Stream);                        // streamed: nothing whole was taken from those frames
             Assert.Equal(Eproto, call.ReadToEnd(1024));
-            origin.Dispose();
+            // The client sends its GOAWAY before it fails the streams, but the origin's thread reads it on its own time:
+            // wait for it rather than close the origin under its read (CI met that race: the code never read, the
+            // close's error swallowed). As EndsTheConnectionOnItsErrors waits.
+            Assert.True(SpinWait.SpinUntil(() => goaway is not null, 10_000), "no GOAWAY came");
             Assert.Equal(shape == "frame-too-large" ? H2Peer.FrameSizeError : H2Peer.ProtocolError, goaway);
             origin.AssertNoFailures();
         }

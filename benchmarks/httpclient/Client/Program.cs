@@ -35,8 +35,9 @@
 //               measurement's decisions - workers-push, workers-pull and workers-pullahead with that pick, workers-whole
 //               (C1's whole path) with the fill reads' run (benchmarks/results/2026-12-18-1308-httpclient.md); the
 //               reports before then have them.
-//   workers-perworker (C3e) workers with each worker's own HTTP/2 connection to the origin (the internal
-//               Http2ConnectionPerWorker): the connection model C3e measured against workers' default, one per origin.
+//   workers-perworker (C3e) workers with each worker's own HTTP/2 connection to the origin
+//               (HttpAsmClientOptions.Http2ConnectionPerWorker, public since the owner's pick of 2026-12-19): the
+//               connection model C3e measured against workers' default, one per origin.
 //   workers-multi, sockets-multi (C3e) workers and sockets with EnableMultipleHttp2Connections: more connections past
 //               the server's stream limit (sockets-multi has no TLS trust of its own: HTTP/2 in the clear alone).
 // C0's third engine, netsockets (.NET's sockets with HttpAsm's HTTP/1.1 codec), was removed by the owner's pick after
@@ -56,8 +57,8 @@
 // HTTPCLIENT_BENCH_WORKERS=N (default 1): the workers kinds' worker count - one on the process's one CPU ("1 core
 // everywhere"), or as many as the CPUs httpclient.sh gives the process, where the two connection models differ: workers
 // (the default since C3e's measurement: every request of the origin on one worker's one connection, as .NET's own
-// handler keeps one) and workers-perworker (the internal HttpAsmClientOptions.Http2ConnectionPerWorker: each worker its
-// own connection). With one worker the two are the same work: their ratio is the run's noise.
+// handler keeps one) and workers-perworker (HttpAsmClientOptions.Http2ConnectionPerWorker: each worker its own
+// connection). With one worker the two are the same work: their ratio is the run's noise.
 using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
@@ -153,7 +154,7 @@ switch (kind)
     case "workers-perworker":
     case "workers-multi":
         // (C3e) workers-perworker: the HTTP/2 connection model other than the default, measured beside it - every worker
-        // sends the origin's requests over a connection of its own (the internal Http2ConnectionPerWorker), where the
+        // sends the origin's requests over a connection of its own (Http2ConnectionPerWorker), where the
         // default posts them all to one worker's one connection (HTTPASM_UPSTREAM_ONE_WORKER), as .NET's handler keeps
         // one. workers-multi: the default model with EnableMultipleHttp2Connections - past the server's stream limit
         // that worker opens more connections, as .NET's handler does under the same option (sockets-multi). HTTP/1.1

@@ -9,7 +9,8 @@ namespace HttpAsm.Tests;
 /// upstream made with HTTPASM_UPSTREAM_ONE_WORKER sends every post to one worker of the posting server - a turn it takes
 /// at its creation from a process-wide counter, modulo the server's worker count -, so an HTTP/2 member sees one
 /// connection where, without the flag, each worker that posts keeps its own; HttpAsmHandler sets it on the upstreams
-/// that may speak HTTP/2 - by default since C3e's measurement, its internal Http2ConnectionPerWorker the other model. Proven on
+/// that may speak HTTP/2 - by default since C3e's measurement, its public Http2ConnectionPerWorker (the owner's pick of
+/// 2026-12-19) the other model. Proven on
 /// servers of four workers against a raw HTTP/2 origin that counts its connections, for each kind of post (whole,
 /// streamed, upload) and for the handler beside SocketsHttpHandler; the worker that ran each done() read by its
 /// managed thread.
@@ -167,10 +168,10 @@ public sealed class OneWorkerTests
     /// <summary>
     /// (C3e) HttpAsmHandler's default: thirty-two HTTP/2 requests at once through a handler of four workers reach the
     /// origin over one connection - as SocketsHttpHandler sends them, and as RFC 9113 9.1 asks of a client (one connection
-    /// to a host and port; for one configuration, no more) -, where the internal Http2ConnectionPerWorker spreads them
+    /// to a host and port; for one configuration, no more) -, where the option Http2ConnectionPerWorker spreads them
     /// over the workers, a connection each.
     /// </summary>
-    /// <param name="oneWorker">One connection per origin, the default (else the internal per-worker model).</param>
+    /// <param name="oneWorker">One connection per origin, the default (else Http2ConnectionPerWorker's model).</param>
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

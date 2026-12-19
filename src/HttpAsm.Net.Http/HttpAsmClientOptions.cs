@@ -10,8 +10,9 @@ namespace HttpAsm.Net.Http;
 /// <see cref="ConnectTimeout"/>, <see cref="Workers"/> and <see cref="Engine"/>, C1 adds <see cref="Tls"/>,
 /// <see cref="IdleTimeout"/>, <see cref="ConnectionLifetime"/> and <see cref="IoBackend"/>, C2 adds
 /// <see cref="MaxResponseDrainSize"/>, <see cref="ResponseDrainTimeout"/> and <see cref="Expect100ContinueTimeout"/>,
-/// and C3c adds .NET's HTTP/2 options - <see cref="EnableMultipleHttp2Connections"/>, <see cref="KeepAlivePingDelay"/>,
-/// <see cref="KeepAlivePingTimeout"/> and <see cref="KeepAlivePingPolicy"/>; the other options of the
+/// C3c adds .NET's HTTP/2 options - <see cref="EnableMultipleHttp2Connections"/>, <see cref="KeepAlivePingDelay"/>,
+/// <see cref="KeepAlivePingTimeout"/> and <see cref="KeepAlivePingPolicy"/> -, and C3e
+/// <see cref="Http2ConnectionPerWorker"/>, the HTTP/2 connection model that lost the default; the other options of the
 /// design's list (redirects, decompression, cookies, credentials, pipelining) come with the phases that build them,
 /// each refused with the fix named until then rather than silently ignored. Like .NET's own handler, no option bounds
 /// a response's wait: <see cref="System.Net.Http.HttpClient.Timeout"/> and the request's token do, and either ends the
@@ -232,10 +233,11 @@ public sealed class HttpAsmClientOptions
     /// connection for a stream to end. True: another connection opens for them, within
     /// <see cref="MaxConnectionsPerOrigin"/>'s share.
     /// </summary>
-    /// <remarks>(C3e) An origin's HTTP/2 requests all go to one of the engine's workers (one connection per origin, as
-    /// .NET's handler keeps), so the connections this option opens are that worker's: they
-    /// add streams, not threads - that worker's one thread still carries every one of them - and they count against
-    /// <see cref="MaxConnectionsPerOrigin"/> whole. HTTP/1.1 requests take a connection each whatever it says.</remarks>
+    /// <remarks>(C3e) An origin's HTTP/2 requests all go to one of the engine's workers by default (one connection per
+    /// origin, as .NET's handler keeps), so the connections this option opens are that worker's: they add streams, not
+    /// threads - that worker's one thread still carries every one of them - and they count against
+    /// <see cref="MaxConnectionsPerOrigin"/> whole. Under <see cref="Http2ConnectionPerWorker"/> each worker opens its
+    /// own, within its share. HTTP/1.1 requests take a connection each whatever it says.</remarks>
     public bool EnableMultipleHttp2Connections { get; set; }
 
     /// <summary>
@@ -309,22 +311,28 @@ public sealed class HttpAsmClientOptions
     private HttpKeepAlivePingPolicy _keepAlivePingPolicy = HttpKeepAlivePingPolicy.Always;
 
     /// <summary>
-    /// (C3c step 3; C3e, 2026-12-19) The HTTP/2 connection model other than the default: every worker in turn sends an
-    /// HTTP/2 origin's requests over a connection of its own (true), where by default every request of the origin goes to
-    /// one worker (HTTPASM_UPSTREAM_ONE_WORKER: a turn each upstream takes at its creation, so origins spread over the
-    /// workers) - one HTTP/2 connection per origin, as .NET's own handler keeps and RFC 9113 9.1 asks of a client.
-    /// C3e measured both on four workers against SocketsHttpHandler (benchmarks/results/2026-12-19-1743-httpclient.md):
-    /// one per origin cost less CPU a request in every scenario and carried more small requests a second; one per worker
-    /// carried 1 MiB answers faster (1,773 against 1,379 a second: four threads, not one) at more CPU each. Internal:
-    /// whether it becomes a public option is the owner's pick; the measurement's bench sets it.
+    /// Whether every worker of the workers engine sends an HTTP/2 origin's requests over a connection of its own (true),
+    /// rather than all of them going to one worker's connection (the default, false): one HTTP/2 connection per origin,
+    /// as .NET's own handler keeps and as RFC 9113 9.1 asks of a client. Set it for one origin's large downloads on many
+    /// cores: measured on four workers against SocketsHttpHandler (C3e, 2026-12-19), one connection per worker read
+    /// 1 MiB answers 1.29 times faster (1,773 a second against 1,379: four threads read them, not one) at 20% more CPU
+    /// an octet, and cost more CPU a request than the default in every other scenario - 1.59 times more on small answers
+    /// with many in flight. No counterpart in <see cref="System.Net.Http.SocketsHttpHandler"/>, which has no workers.
     /// </summary>
-    /// <remarks>Footgun: under the default one worker carries all of an origin's HTTP/2 requests - its thread is their
-    /// ceiling (the large-answer throughput above) -; past the server's stream limit, requests wait for a stream unless
-    /// <see cref="EnableMultipleHttp2Connections"/> opens more connections on that worker (within
-    /// <see cref="MaxConnectionsPerOrigin"/> whole). HTTP/1.1 origins are not affected either way, nor (C3e) an origin
-    /// whose server chose HTTP/1.1 when offered h2: from its first such answer on, its requests go as HTTP/1.1, spread
-    /// over the workers, as .NET's handler stops offering h2 to it.</remarks>
-    internal bool Http2ConnectionPerWorker { get; set; }
+    /// <remarks>
+    /// (The owner's pick of 2026-12-19, "A public option", after C3e measured the two models: the faster one the
+    /// default, the other kept where it wins - as C0 kept <see cref="HttpAsmClientEngine.Blocking"/>.) Under the default,
+    /// one worker carries all of an origin's HTTP/2 requests - its thread is their ceiling -, and past the server's
+    /// stream limit requests wait for a stream unless <see cref="EnableMultipleHttp2Connections"/> opens more
+    /// connections on that worker (within <see cref="MaxConnectionsPerOrigin"/> whole); with this option each worker
+    /// keeps its own connections, within its share of <see cref="MaxConnectionsPerOrigin"/>. HTTP/1.1 origins are not
+    /// affected either way, nor an origin whose server chose HTTP/1.1 when offered h2: from its first such answer on, its
+    /// requests go as HTTP/1.1, spread over the workers, as .NET's handler stops offering h2 to it. The blocking engine
+    /// speaks HTTP/1.1 alone and ignores it.
+    /// Footgun: an origin then sees one connection per worker - against RFC 9113 9.1's "SHOULD NOT open more than one" -,
+    /// and a server that limits each client's connections may refuse the ones past its limit.
+    /// </remarks>
+    public bool Http2ConnectionPerWorker { get; set; }
 
     /// <summary>(C3c) A keep-alive ping's window checked as .NET's handler checks its own - at least one second, or
     /// infinite - and within what the library's millisecond fields hold.</summary>

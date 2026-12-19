@@ -162,7 +162,7 @@ internal sealed class WorkersEngine : IClientEngine
     /// <see cref="Native.UpstreamMultipleHttp2Connections"/> with
     /// <see cref="HttpAsmClientOptions.EnableMultipleHttp2Connections"/>, <see cref="Native.UpstreamPingAlways"/> under
     /// <see cref="HttpKeepAlivePingPolicy.Always"/>, (step 3; C3e) <see cref="Native.UpstreamOneWorker"/> by default -
-    /// one HTTP/2 connection per origin, the model C3e measured cheaper -, unless the internal
+    /// one HTTP/2 connection per origin, the model C3e measured cheaper -, unless
     /// <see cref="HttpAsmClientOptions.Http2ConnectionPerWorker"/> asks for one per worker.</summary>
     private readonly uint _h2Flags;
 
@@ -246,7 +246,7 @@ internal sealed class WorkersEngine : IClientEngine
         _h2Flags = (options.EnableMultipleHttp2Connections ? Native.UpstreamMultipleHttp2Connections : 0u)
                    | (options.KeepAlivePingPolicy == HttpKeepAlivePingPolicy.Always ? Native.UpstreamPingAlways : 0u)
                    // (C3e) one connection per origin by default: it cost less CPU a request than one per worker in
-                   // every scenario C3e measured on four workers; one per worker only where the internal switch asks
+                   // every scenario C3e measured on four workers; one per worker where Http2ConnectionPerWorker asks
                    | (options.Http2ConnectionPerWorker ? 0u : Native.UpstreamOneWorker);
         _pingDelayMs = options.KeepAlivePingDelay == Timeout.InfiniteTimeSpan
             ? 0u

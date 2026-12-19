@@ -438,4 +438,20 @@ public sealed class HttpClientOptionsTests
         Assert.Throws<ArgumentOutOfRangeException>(() => options.KeepAlivePingTimeout = TimeSpan.FromDays(30));
         Assert.Throws<ArgumentOutOfRangeException>(() => options.KeepAlivePingPolicy = (HttpKeepAlivePingPolicy)7);
     }
+
+    /// <summary>
+    /// (C3e, the owner's pick of 2026-12-19: "A public option") Http2ConnectionPerWorker is false by default - one HTTP/2
+    /// connection per origin, the model C3e measured cheaper and SocketsHttpHandler's own -, may be set, and rides into
+    /// the handler's own copy of the options (the copy the engine reads), either way. What it does is proven by
+    /// OneWorkerTests.KeepsOneConnectionPerOriginByDefault: four connections where the default keeps one.
+    /// </summary>
+    [Fact]
+    public void ChecksTheConnectionModelOption()
+    {
+        var options = new HttpAsmClientOptions();
+        Assert.False(options.Http2ConnectionPerWorker);
+        Assert.False(options.Clone().Http2ConnectionPerWorker);
+        options.Http2ConnectionPerWorker = true;
+        Assert.True(options.Clone().Http2ConnectionPerWorker);
+    }
 }

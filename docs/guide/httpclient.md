@@ -57,7 +57,9 @@ using var client = new HttpClient(new HttpAsmHandler())
   sends it on that origin's connection. Measured against a connection per worker, it cost less CPU a request in every
   scenario; a connection per worker carried 1 MiB answers faster on four cores, four threads reading them instead of
   one ([the measurement](../benchmarks/httpclient.md#http2)). Footgun: that worker's one thread carries every HTTP/2
-  request of the origin.
+  request of the origin. `Http2ConnectionPerWorker = true` gives every worker a connection of its own to the origin
+  instead - for one origin's large downloads on many cores, at more CPU a request, and one connection per worker where
+  RFC 9113 asks a client for one.
 - **A server that chooses HTTP/1.1** when offered `h2` as well is spoken to in HTTP/1.1 from its first such answer on,
   offering `http/1.1` alone, as .NET's handler stops offering it `h2`; the origin's requests then spread over the
   workers, as HTTP/1.1's do.
@@ -179,6 +181,7 @@ with .NET's own handler:
 | `ResponseDrainTimeout` | two seconds | `ResponseDrainTimeout` |
 | `Expect100ContinueTimeout` | one second | `Expect100ContinueTimeout` |
 | `EnableMultipleHttp2Connections` | false | `EnableMultipleHttp2Connections` |
+| `Http2ConnectionPerWorker` | false (one HTTP/2 connection per origin) | - |
 | `KeepAlivePingDelay` | infinite (no pings) | `KeepAlivePingDelay` |
 | `KeepAlivePingTimeout` | 20 seconds | `KeepAlivePingTimeout` |
 | `KeepAlivePingPolicy` | `Always` | `KeepAlivePingPolicy` |
@@ -215,7 +218,7 @@ The handler copies the options when it is built: changing them afterwards change
 - **One origin's HTTP/2 requests run on one worker**: its connection, and any more `EnableMultipleHttp2Connections`
   opens, belong to one worker, whose one thread carries them all - several origins spread over the workers, one origin
   does not. On four cores that worker read 1 MiB answers 1.29 times slower than four workers each with a connection of
-  its own, and cost less CPU for every answer.
+  its own, and cost less CPU for every answer; `Http2ConnectionPerWorker` gives each worker its own.
 - **Redirects are returned, not followed**, until the phase that brings them: a 3xx answer is the response.
 
 What it costs against `SocketsHttpHandler`, measured: [the HttpClient handler's benchmarks](../benchmarks/httpclient.md).

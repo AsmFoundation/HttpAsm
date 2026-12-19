@@ -576,8 +576,8 @@ internal static unsafe partial class Native
 
     /// <summary>(C3c) HTTPASM_UPSTREAM_ONE_WORKER: every post of the upstream goes to one worker (a turn taken at its
     /// creation), so its HTTP/2 connections are one per origin, as .NET's handler keeps them, rather than one per
-    /// worker - the workers engine's default since C3e's measurement (the internal
-    /// <see cref="HttpAsmClientOptions.Http2ConnectionPerWorker"/> turns it off).</summary>
+    /// worker - the workers engine's default since C3e's measurement
+    /// (<see cref="HttpAsmClientOptions.Http2ConnectionPerWorker"/> turns it off).</summary>
     internal const uint UpstreamOneWorker = 8;
 
     /// <summary>(C1) HTTPASM_ERROR_TLS_ALERT: a TLS failure as an error code, -(this + the alert's description

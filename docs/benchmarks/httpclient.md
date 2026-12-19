@@ -28,7 +28,7 @@ to the server's own HTTP/2, which allows 100 streams on a connection. `Workers` 
 
 On four cores - the client on four, with four workers, and the server on four others - an origin's HTTP/2 requests can
 share the workers two ways: all of them on one worker's one connection, as `SocketsHttpHandler` keeps one connection
-per origin (the handler's default), or each worker on a connection of its own (measured beside it, not offered):
+per origin (the handler's default), or each worker on a connection of its own (`Http2ConnectionPerWorker`):
 
 | Scenario | One connection (the default) | One per worker |
 |---|---:|---:|

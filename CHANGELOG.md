@@ -10,6 +10,16 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Added: `HttpAsmClientOptions.Http2ConnectionPerWorker` (2026-12-19)
+
+The HTTP/2 connection model that lost the default in C3e's measurement (below), kept where it wins - the owner's pick,
+"A public option": `true` gives every worker of the workers engine a connection of its own to an HTTP/2 origin, where
+by default all of the origin's requests go to one worker's connection. Measured on four workers against
+`SocketsHttpHandler`: 1 MiB answers 1.29 times faster (four threads read them, not one) at 20% more CPU an octet, and
+more CPU a request than the default in every other scenario (1.59 times on small answers with many in flight). Default
+`false`; no counterpart in `SocketsHttpHandler`. Footgun: an origin then sees one connection per worker, against RFC
+9113 9.1's "SHOULD NOT open more than one". Not released yet.
+
 ### Changed: the client's HTTP/2, measured against .NET's (2026-12-19)
 
 M5's client, C3e: `HttpAsmHandler` against `SocketsHttpHandler` over HTTP/2 found small requests (32 in flight)
@@ -26,7 +36,8 @@ writes about 25 requests' frames at once. Three changes, each measured, close it
 | An origin carried on one worker holds `MaxConnectionsPerOrigin` whole there, not a worker's share | HttpAsm.Net.Http |
 | An origin whose server chose HTTP/1.1 when offered h2 as well is spoken to in HTTP/1.1 from that answer on, offering `http/1.1` alone, as `SocketsHttpHandler` stops offering it h2 - its requests spread over the workers again | HttpAsm.Net.Http |
 
-The per-worker model carried 1 MiB answers faster on four workers (four threads); it stays behind an internal switch.
+The per-worker model carried 1 MiB answers faster on four workers (four threads): the owner's pick made it a public
+option, `HttpAsmClientOptions.Http2ConnectionPerWorker` (false by default; above).
 Not released yet.
 
 ### Changed: no post-handshake authentication on HTTP/2 (2026-12-19)
