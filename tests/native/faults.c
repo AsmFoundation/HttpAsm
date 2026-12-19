@@ -1585,26 +1585,37 @@ static int stream_wait_final(struct stream_outcome *o, int pieces)
     return status;
 }
 
-/* stream_read_wait: lends buffer[0..capacity) for a pulled body's next octets (httpasm_upstream_read) and waits for its
- * on_body - or, when the body already ended, lends nothing (no read may follow the final status, httpasm.h). server: the
- * stream's; o: its outcome, whose stream head() named. Returns 1 when the body ended (o's final_status says how), 0 when
- * the read was answered and more may come. A read refused (-EBUSY, -ECANCELED: only a caller's mistake makes either, and
- * the steps make none) aborts: carrying on would leave a stream whose callbacks may still come into this stack's o. */
-static int stream_read_wait(httpasm_server *server, struct stream_outcome *o, uint8_t *buffer, size_t capacity)
+/* stream_read_lent: lends buffer[0..capacity) for a pulled body's next octets (httpasm_upstream_read) unless the body
+ * already ended - checked and lent under o's lock, which on_body takes too, so no read follows the final status
+ * (httpasm.h: one racing it may touch the record after its free): either the read is queued before on_body's final call
+ * takes the lock - the record then waits for it -, or the final status is seen here and nothing is lent. Returns the
+ * on_body calls so far (what the read's answer adds to), or -1 when the body had ended. A read refused (-EBUSY,
+ * -ECANCELED: only a caller's mistake makes either, and the steps make none) aborts: carrying on would leave a stream
+ * whose callbacks may still come into this stack's o. */
+static int stream_read_lent(httpasm_server *server, struct stream_outcome *o, uint8_t *buffer, size_t capacity)
 {
     pthread_mutex_lock(&o->lock);
-    int final = o->final, calls = o->calls;
-    pthread_mutex_unlock(&o->lock);
-    if (final)
-        return 1;
-    if (httpasm_upstream_read(server, o->stream, buffer, capacity, 0) != 0) {
+    int calls = o->final ? -1 : o->calls;
+    if (calls >= 0 && httpasm_upstream_read(server, o->stream, buffer, capacity, 0) != 0) {
         fprintf(stderr, "faults: httpasm_upstream_read refused a read of an open stream\n");
         abort();
     }
+    pthread_mutex_unlock(&o->lock);
+    return calls;
+}
+
+/* stream_read_wait: one read lent (stream_read_lent), and its on_body waited for. server: the stream's; o: its outcome,
+ * whose stream head() named; buffer, capacity: the read's room. Returns 1 when the body ended (o's final_status says
+ * how), 0 when the read was answered and more may come. */
+static int stream_read_wait(httpasm_server *server, struct stream_outcome *o, uint8_t *buffer, size_t capacity)
+{
+    int calls = stream_read_lent(server, o, buffer, capacity);
+    if (calls < 0)
+        return 1;
     pthread_mutex_lock(&o->lock);
     while (o->calls == calls && !o->final)
         pthread_cond_wait(&o->cond, &o->lock);
-    final = o->final;
+    int final = o->final;
     pthread_mutex_unlock(&o->lock);
     return final;
 }
@@ -2192,14 +2203,8 @@ static int origin_hold(httpasm_server *client)
             if (stream_wait_head(&o) != NULL) {
                 /* the first read, then the marker: not stream_read_wait, which waits for the read's answer - the
                  * answer comes only after the origin saw the marker */
-                pthread_mutex_lock(&o.lock);
-                int calls = o.calls, final = o.final;
-                pthread_mutex_unlock(&o.lock);
-                if (!final) {
-                    if (httpasm_upstream_read(client, o.stream, buffer, sizeof buffer, 0) != 0) {
-                        fprintf(stderr, "faults: httpasm_upstream_read refused a read of an open stream\n");
-                        abort();
-                    }
+                int calls = stream_read_lent(client, &o, buffer, sizeof buffer);
+                if (calls >= 0) {
                     posted = post_begin(client, upstream, &get, &second);
                     pthread_mutex_lock(&o.lock);
                     while (o.calls == calls && !o.final)
@@ -2263,10 +2268,17 @@ static int origin_upload(httpasm_server *client)
             pieces[0].octets = first;
             pieces[0].length = sizeof first;
             pieces[1].flags = HTTPASM_UPSTREAM_PIECE_LAST;
+            /* Lent under o's lock, which head() takes too, and only while the upload has not ended: a failure the sweeps
+             * made (a pool's allocation, say) may end it - head()'s error, its final status - before this thread gets
+             * here, and no send may follow that (httpasm.h: the record is freed). A send that wins the lock is counted
+             * as lent before head()'s return frees anything, so the record waits for it and gives it back. (2026-12-19:
+             * CI's machine ran the worker first, and the send after the end was the footgun's double free.) */
             int lent = 0;
-            for (int i = 0; i < 2; i++)
+            pthread_mutex_lock(&o.lock);
+            for (int i = 0; i < 2 && !o.final; i++)
                 if (httpasm_upstream_send(client, stream, &pieces[i]) == 0)
                     lent++;
+            pthread_mutex_unlock(&o.lock);
             struct post_outcome second = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
             httpasm_request get = request_of("GET", "/", 0);
             int posted = post_begin(client, upstream, &get, &second);
