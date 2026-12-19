@@ -44,6 +44,16 @@ on Windows, not in CI).
 ECH with HttpAsm. **Certificate compression:** OpenSSL 3.5.9, built with zlib, Brotli and Zstandard,
 is the peer of RFC 8879's compressed certificates - an implementation of each codec of its own.
 
+**HTTP/2 from the upstream client:** `httpasm-h2get` (`tests/interop/h2get.c`) runs the upstream client - the one
+`HttpAsmHandler` speaks HTTP/2 through - as a program. Its servers are nghttpd (nghttp2's own server), h2o, nginx and
+`httpasm-serve`, each in the clear by prior knowledge and over TLS 1.3, and nginx held to TLS 1.2. The cases: bodies of
+0, 1, 16,384, 16,385 and 1,048,576 octets with every octet checked, HEAD, 32 requests at once on one connection, and a
+whole POST and an upload in pieces. Every answer must come over HTTP/2.
+
+**Post-handshake authentication over HTTP/2:** OpenSSL's `s_server`, the system's 3.0 and 3.5.9, asks for a client
+certificate after the handshake, once after choosing `h2` and once after `http/1.1`. Our client refuses the request
+after `h2`, as RFC 9113 9.2.3 requires, and answers it after `http/1.1`.
+
 ## QUIC and HTTP/3
 
 | Program | HttpAsm's side | The peer |

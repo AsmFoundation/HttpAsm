@@ -11653,3 +11653,24 @@ the WSL clock steps that made C3a's tests use `Pause.AtLeast`) and one IPv6 case
 `ListenerTests.ListensOnTheFamiliesTheRuleNames` (an answer of "\0\n": another listener on the same port). As a
 negative control, the engine before this step failed both new tests in their h2 cases - the client answered the
 request, the server made it.
+
+**C3d step 2, built** (2026-12-19). As designed:
+
+- **The program:** `httpasm-h2get` (`tests/interop/h2get.c`). A server that never listens, one upstream of one H2C
+  member - TLS with H2C under `--tls on`, its configuration offering h2 alone, the chain validated under
+  `--trust`. GETs, HEADs, whole POSTs (`httpasm_upstream_post`) and uploads in three pieces
+  (`httpasm_upstream_post_upload`, each send serialized with the upload's final status under a lock: httpasm.h's
+  footgun), one at a time or all at once. A line of KEY=VALUE pairs per request: the result, status, version,
+  length, whether the body is the pattern, and the pieces given back sent.
+- **The peer "h2get"** of `tests/interop/run.sh`, in its default list. nghttpd, h2o and nginx serving the pattern's
+  files, and `httpasm-serve`, each in the clear and over TLS 1.3; `tls12_h2get`: nginx held to TLS 1.2. Against
+  each: the sizes 0, 1, 16,384, 16,385 and 1,048,576 and a HEAD; 32 requests at once; a whole POST and an upload.
+  `httpasm-serve` echoes them (every piece back sent); the others answer a POST to a file as each does - nghttpd
+  200 with the file, h2o 405, nginx 405 after the upload's first piece (the client resets the stream and gives the
+  other two back). Every request line must say version=20. CI installs `nghttp2-server` beside `nghttp2-client`.
+- **The knowledge base's interop page** lists the client's HTTP/2 servers, and step 1's refusal against `s_server`.
+
+Run here (WSL, Release; nghttpd 1.59.0, h2o 2.2.5, nginx 1.24.0): the 27 cases pass. As a negative control,
+`httpasm-h2get` with an HTTP/1.1 member failed the 12 cases in the clear (HTTP/1.1 answers, or nghttpd's refusal).
+Its 12 over TLS passed: a TLS member whose configuration offers h2 alone speaks HTTP/2 whatever its H2C flag (C3a
+step 4).

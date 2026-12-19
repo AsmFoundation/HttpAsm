@@ -115,6 +115,14 @@
 # -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_CONTENT_LENGTH) to the caller: a HEAD's answer has no content, as nghttp2 holds
 # it). TLS 1.3 alone, as quictls.
 #
+# And (M5's client, C3d step 2) the upstream client's HTTP/2 - httpasm-h2get (tests/interop/h2get.c: a server that
+# never listens, one upstream of one H2C member, posts and uploads as a program, one KEY=VALUE line per request) -
+# against HTTP/2 servers written apart from ours. The peer "h2get": nghttpd (nghttp2's own server, Debian's
+# nghttp2-server), h2o and nginx serving the pattern's files, and httpasm-serve, each in the clear (h2c by prior
+# knowledge) and over TLS 1.3 (h2 by ALPN, the chain validated), and nginx held to TLS 1.2: bodies of 0, 1, 16,384,
+# 16,385 and 1,048,576 octets with every octet checked, HEAD, 32 requests at once on one connection, a whole POST
+# and an upload in pieces - echoed by httpasm-serve -, every answer HTTP/2's (version=20).
+#
 # And (M4 step 12d) the server's HTTP/3 against the clients people run. The peer "browsers_h3": Chromium (its network
 # stack's own QUIC and HTTP/3, Google's QUICHE, on BoringSSL) and Firefox (neqo on NSS) through Playwright
 # (tests/interop/browser_h3.py) against httpasm-serve --h3 on, each trusting the test CA through an NSS database made for
@@ -131,6 +139,7 @@
 #
 # Usage: tests/interop/run.sh [Release|Debug] [PEER...]   (PEER: curl openssl gnutls bssl rustls
 #   browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic aioquic_server ossl_server browsers_h3 curl_h3,
+#   (M5's client, C3d step 2) h2get,
 #   default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
 #   10c) names the versions whose cases run: "1.3 1.2" (default), "1.3" (each peer's peer_*
 #   function) or "1.2" (its tls12_*). HTTPASM_DOTNET_EXE: the schannel cases' dotnet.exe (default
@@ -154,7 +163,7 @@ if [ "${1:-}" = "Release" ] || [ "${1:-}" = "Debug" ]; then
 fi
 peers=("$@")
 [ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic
-                                   aioquic_server ossl_server browsers_h3 curl_h3)
+                                   aioquic_server ossl_server browsers_h3 curl_h3 h2get)
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cache="${HTTPASM_CACHE:-$HOME/.cache/httpasm}"
 work="$cache/interop"
@@ -207,6 +216,9 @@ cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$here/src/HttpAsm/in
 # (M4 step 9d) and the HTTP/3 client's program, httpasm-h3get
 cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$here/src/HttpAsm/include" \
   "$here/tests/interop/h3get.c" -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -o "$work/h3get" || exit 2
+# (M5's client, C3d step 2) and the upstream client's HTTP/2 as a program, httpasm-h2get
+cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$here/src/HttpAsm/include" \
+  "$here/tests/interop/h2get.c" -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -lpthread -o "$work/h2get" || exit 2
 
 # ---- the test PKI: a CA, and per kind a key and a certificate it issued, for "localhost" (made once)
 pki="$work/pki"
@@ -2418,10 +2430,171 @@ peer_curl_h3() {
 # tls12_curl_h3: nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
 tls12_curl_h3() { :; }
 
+# ===== (M5's client, C3d step 2) httpasm-h2get - the upstream client's HTTP/2 (tests/interop/h2get.c) - against
+# nghttpd (nghttp2's server: apt's nghttp2-server), h2o, nginx and httpasm-serve, each in the clear (h2c by prior
+# knowledge: an H2C member) and over TLS (h2 by ALPN, the configuration offering h2 alone - TLS with H2C - and the
+# server's chain validated against the test CA); and (tls12_h2get) over TLS 1.2, nginx held to it. Per server and
+# mode: the pattern's files of 0, 1, 16,384 and 16,385 octets (one DATA frame's edge) and 1 MiB (past the stream's and
+# the connection's first windows) and a HEAD - every answer HTTP/2 (version=20), every body the pattern -; 32 requests
+# posted at once (streams of one connection: one worker); a whole POST and an upload in three pieces (DATA frames as
+# each piece is lent). httpasm-serve echoes both (the pattern back, every piece given back sent); the others answer a
+# POST to a file as each does (nghttpd 200 with the file, h2o 405, nginx 405 - nginx before it read the whole body,
+# so the client resets the stream and gives the pieces left back: how many went is not checked there).
+
+# h2get_case NAME EXPECT H2GET-ARGS...: httpasm-h2get against the running server; passes when it exits 0, every
+# request line it printed says version=20 (HTTP/2), and its output holds a line matching each of EXPECT's extended
+# regular expressions whole (space-separated; "~" stands for a space).
+h2get_case() {
+  local name="$1" expect="$2"
+  shift 2
+  local log re
+  log="$(logname "$name")"
+  timeout 60 "$work/h2get" "$@" > "$log" 2>&1
+  local status=$?
+  if grep "^request=" "$log" | grep -qv " version=20 "; then
+    result "$name" 1 "an answer not over HTTP/2: $(grep '^request=' "$log" | grep -v ' version=20 ' | head -c 300)"
+    return
+  fi
+  for re in $expect; do
+    re="${re//\~/ }"
+    grep -qxE -- "$re" "$log" || { result "$name" 1 "no line ${re} in: $(tr '\n' ' ' < "$log" | head -c 400)"; return; }
+  done
+  result "$name" "$status" "exit $status: $(tr '\n' ' ' < "$log" | head -c 400)"
+}
+
+# h2get_files NAME MODE PORT: the cases against a server of the pattern's files on PORT (MODE clear or tls).
+h2get_files() {
+  local name="$1" mode="$2" port="$3" tls=()
+  [ "$mode" = tls ] && tls=(--tls on --trust "$pki/ca.crt")
+  h2get_case "h2get: $name ($mode) - the pattern's sizes and a HEAD" "answered=6~of=6~patterns=4" --port "$port" "${tls[@]}" \
+    --get /s0 --get /s1 --get /s16384 --get /s16385 --get /s1048576 --head /s16384
+  h2get_case "h2get: $name ($mode) - 32 requests at once" "answered=32~of=32~patterns=32" --port "$port" "${tls[@]}" \
+    --many on --repeat 32 --get /s16385
+  h2get_case "h2get: $name ($mode) - a POST and an upload answered" "answered=2~of=2~patterns=[0-9]+" --port "$port" \
+    "${tls[@]}" --post /s1:100000 --upload /s1:100000
+}
+
+# h2get_root: the pattern's files (httpasm-h2get --make) under $work/h2get-root, for the file servers.
+h2get_root() {
+  local n
+  mkdir -p "$work/h2get-root"
+  for n in 0 1 16384 16385 1048576; do "$work/h2get" --make "$work/h2get-root/s$n" "$n" || return 1; done
+}
+
+# h2get_nginx MODE [PROTOCOLS]: nginx serving the pattern's files over HTTP/2 - in the clear (nginx 1.24's
+# "listen ... http2" without ssl: prior knowledge) or over TLS (PROTOCOLS its ssl_protocols, TLSv1.3 by default).
+h2get_nginx() {
+  local mode="$1" protocols="${2:-TLSv1.3}" port d="$work/h2get-nginx" listen tls_lines=""
+  port="$(free_port)"
+  mkdir -p "$d/tmp"
+  listen="listen 127.0.0.1:$port http2;"
+  if [ "$mode" = tls ]; then
+    listen="listen 127.0.0.1:$port ssl http2;"
+    tls_lines="ssl_certificate $pki/rsa.crt; ssl_certificate_key $pki/rsa.key; ssl_protocols $protocols;"
+  fi
+  cat > "$d/nginx.conf" <<CONF
+daemon off;
+master_process off;
+worker_processes 1;
+pid $d/nginx.pid;
+error_log $d/error.log;
+events { worker_connections 64; }
+http {
+  access_log off;
+  client_body_temp_path $d/tmp/body; proxy_temp_path $d/tmp/proxy; fastcgi_temp_path $d/tmp/fastcgi;
+  uwsgi_temp_path $d/tmp/uwsgi; scgi_temp_path $d/tmp/scgi;
+  server {
+    $listen
+    $tls_lines
+    root $work/h2get-root;
+  }
+}
+CONF
+  nginx -c "$d/nginx.conf" > "$(logname "h2get-nginx-$mode-$protocols.server")" 2>&1 &
+  peer_pid=$!
+  wait_port "$port" || { result "h2get: nginx ($mode) started" 1 "$(tail -c 300 "$d/error.log")"; stop_peer; return 1; }
+  h2get_port="$port"
+}
+
+# peer_h2get: the four servers, each in the clear and over TLS 1.3.
+peer_h2get() {
+  h2get_root || { result "h2get: the pattern's files made" 1; return; }
+  local mode port d
+  for mode in clear tls; do
+    # nghttpd: --no-tls for h2c; its key and certificate (in that order) for h2 over TLS
+    if command -v nghttpd >/dev/null; then
+      port="$(free_port)"
+      if [ "$mode" = tls ]; then
+        nghttpd -d "$work/h2get-root" "$port" "$pki/rsa.key" "$pki/rsa.crt" > "$(logname "h2get-nghttpd-$mode.server")" 2>&1 &
+      else
+        nghttpd --no-tls -d "$work/h2get-root" "$port" > "$(logname "h2get-nghttpd-$mode.server")" 2>&1 &
+      fi
+      peer_pid=$!
+      if wait_port "$port"; then h2get_files nghttpd "$mode" "$port"; else result "h2get: nghttpd ($mode) started" 1; fi
+      stop_peer
+    else
+      skip "h2get: nghttpd ($mode)" "nghttpd is not installed (nghttp2-server)"
+    fi
+    # h2o: a listener with or without its ssl block (h2o takes h2c by prior knowledge on a plain one)
+    if command -v h2o >/dev/null; then
+      port="$(free_port)"
+      d="$work/h2get-h2o"
+      mkdir -p "$d"
+      {
+        printf 'listen:\n  host: 127.0.0.1\n  port: %s\n' "$port"
+        [ "$mode" = tls ] && printf '  ssl:\n    certificate-file: %s\n    key-file: %s\n' "$pki/rsa.crt" "$pki/rsa.key"
+        printf 'pid-file: %s/h2o.pid\nerror-log: %s/error.log\n' "$d" "$d"
+        printf 'hosts:\n  default:\n    paths:\n      /:\n        file.dir: %s\n' "$work/h2get-root"
+      } > "$d/h2o.conf"
+      h2o -c "$d/h2o.conf" > "$(logname "h2get-h2o-$mode.server")" 2>&1 &
+      peer_pid=$!
+      if wait_port "$port"; then h2get_files h2o "$mode" "$port"; else result "h2get: h2o ($mode) started" 1; fi
+      stop_peer
+    else
+      skip "h2get: h2o ($mode)" "h2o is not installed"
+    fi
+    # nginx
+    if command -v nginx >/dev/null; then
+      h2get_nginx "$mode" && h2get_files nginx "$mode" "$h2get_port"
+      stop_peer
+    else
+      skip "h2get: nginx ($mode)" "nginx is not installed"
+    fi
+    # httpasm-serve: /bytes/N is N 'x' octets (no pattern), /echo returns the body
+    local tls=() serve_args=()
+    if [ "$mode" = tls ]; then
+      tls=(--tls on --trust "$pki/ca.crt")
+      serve_args=(--cert "$pki/rsa.crt" --key "$pki/rsa.key")
+    fi
+    start_serve "${serve_args[@]}"
+    if [ -n "$serve_port" ]; then
+      h2get_case "h2get: httpasm-serve ($mode) - sizes and a HEAD" "answered=6~of=6~patterns=0" --port "$serve_port" \
+        "${tls[@]}" --get /bytes/0 --get /bytes/1 --get /bytes/16384 --get /bytes/16385 --get /bytes/1048576 --head /bytes/16384
+      h2get_case "h2get: httpasm-serve ($mode) - 32 requests at once" "answered=32~of=32~patterns=0" --port "$serve_port" \
+        "${tls[@]}" --many on --repeat 32 --get /bytes/16385
+      h2get_case "h2get: httpasm-serve ($mode) - a POST and uploads echoed" \
+        "answered=3~of=3~patterns=2 request=1.*~length=100000~pattern=ok~text=-~sent=3 request=2.*~length=0~pattern=-~text=-~sent=1" \
+        --port "$serve_port" "${tls[@]}" --post /echo:100000 --upload /echo:100000 --upload /echo:0
+    else
+      result "h2get: httpasm-serve ($mode) started" 1
+    fi
+    stop_serve
+  done
+}
+
+# tls12_h2get: HTTP/2 over TLS 1.2 (RFC 9113 9.2): nginx held to it, httpasm-h2get offering both versions (the
+# library's default), as tls12_nginx holds nginx for httpasm-peer.
+tls12_h2get() {
+  command -v nginx >/dev/null || { skip "h2get: nginx (TLS 1.2)" "nginx is not installed"; return; }
+  h2get_root || { result "h2get: the pattern's files made" 1; return; }
+  h2get_nginx tls TLSv1.2 && h2get_files "nginx held to TLS 1.2" tls "$h2get_port"
+  stop_peer
+}
+
 for p in "${peers[@]}"; do
   case "$p" in
     curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|hqossl|h3ossl|nghttp|aioquic|aioquic_server) ;;
-    ossl_server|schannel|browsers_h3|curl_h3) ;;
+    ossl_server|schannel|browsers_h3|curl_h3|h2get) ;;
     *) echo "run.sh: unknown peer $p" >&2; exit 2 ;;
   esac
   # (10c) each peer's TLS 1.3 cases, then its TLS 1.2 cases, as HTTPASM_INTEROP_TLS names them -
