@@ -223,10 +223,10 @@ public sealed unsafe class UpstreamPathTests
             Get(2 << 20);           // grows once to the message, a mapping; used in earnest: kept
             Get(2 << 20);           // the kept input carries it, no growth
             Get(8);                 // a small answer within the second: the input stays
-            Thread.Sleep(1100);
+            Pause.AtLeast(1100);
             Get(8);                 // more than a second unused: the mapping goes back for 16 KiB
             Get(100_000);           // grows once, a heap block this time; kept
-            Thread.Sleep(1100);
+            Pause.AtLeast(1100);
             Get(8);                 // unused for a second: the heap block goes back too
             Get(17 << 20);          // past 16 MiB: back at once, used or not
             Get(8);                 // a 16 KiB input stays as it is

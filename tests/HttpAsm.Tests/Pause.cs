@@ -15,6 +15,16 @@ namespace HttpAsm.Tests;
 /// budgets (monotonic_ms in server.asm). So a pause of N milliseconds here is at least N of the
 /// server's milliseconds, whatever the sleep itself does. Task.Delay needs no such care: its
 /// timers fire by that same clock, late rather than early.
+/// <para>
+/// Measured in WSL on 2026-12-19, a sleep comes back early when the wall clock steps ahead. Of
+/// 2,400 sleeps of 300 ms on eight threads under the upstream classes' load, 48 came back early,
+/// in groups of all eight at the same instant, after 31-232 ms by the Stopwatch while
+/// DateTime.UtcNow moved 1,163-1,600 ms. The wall clock stepped one to one and a half seconds
+/// ahead about every 30 s; CLOCK_MONOTONIC, and so the server, never saw those steps. Under that
+/// load UpstreamH2Tests' RetiresAConnectionPastItsLifetime slept 354-412 ms of a
+/// Thread.Sleep(1200), and the client, rightly by its own clock, still sent on the connection
+/// whose lifetime (1,000 ms) the test took for passed.
+/// </para>
 /// </remarks>
 internal static class Pause
 {

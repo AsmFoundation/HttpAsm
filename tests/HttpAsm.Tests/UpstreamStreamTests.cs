@@ -1109,7 +1109,7 @@ public sealed unsafe class UpstreamStreamTests
                     for (int at = 1000; at < 6000; at += 100)              // 100 octets every 100 ms, 5 s of them
                     {
                         socket.Send(data.AsSpan(at, 100));
-                        Thread.Sleep(100);
+                        Pause.AtLeast(100);
                     }
 
                     return StreamOrigin.Next.Hold;

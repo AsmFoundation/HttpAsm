@@ -618,7 +618,7 @@ public sealed unsafe class UpstreamH2Tests
             H2Call cancel = engine.Send(upstream, "GET", "/cancel");
             H2Call kept = engine.Send(upstream, "GET", "/kept");
             H2Call queued = engine.Send(upstream, "GET", "/queued");
-            Thread.Sleep(200);                                      // the first two open, the third waiting
+            Pause.AtLeast(200);                                     // the first two open, the third waiting
             Assert.Equal(0, engine.Cancel(queued));
             queued.Wait();
             Assert.Equal(Ecanceled, queued.Error);
@@ -1614,7 +1614,7 @@ public sealed unsafe class UpstreamH2Tests
                     while (status == 0)
                     {
                         (_, status) = call.Read(1000 + i * 500);
-                        Thread.Sleep(1);                            // a slow reader
+                        Thread.Sleep(1);                            // a slow reader (pacing whatever its length: no Pause)
                     }
 
                     statuses[i] = status;
@@ -1681,10 +1681,10 @@ public sealed unsafe class UpstreamH2Tests
             StreamCall call = streams.Post(upstream, "/idle", pull: true);
             call.WaitHead();
             Assert.True(ready.Wait(10_000, TestContext.Current.CancellationToken), "the origin never synced");
-            Thread.Sleep(1000);
+            Pause.AtLeast(1000);
             Assert.Null(call.Final);                                // no window while its reader waits
             Assert.Equal((10000, 0), call.Read(30_000));            // from what it holds: still no window
-            Thread.Sleep(700);
+            Pause.AtLeast(700);
             Assert.Null(call.Final);
             var clock = Stopwatch.StartNew();
             Assert.Equal((0, Etimedout), call.Read(30_000));        // waits on the server: the window runs
@@ -2206,7 +2206,7 @@ public sealed unsafe class UpstreamH2Tests
             peer.Sync();
             first.Set();
             Assert.True(resumed.Wait(10_000), "the resume never came");
-            Thread.Sleep(200);                                      // the resume taken while the stream is open
+            Pause.AtLeast(200);                                     // the resume taken while the stream is open
             peer.SendData(s, body.AsSpan(10000), true);
             peer.WaitForClose();
         });
@@ -3066,7 +3066,7 @@ public sealed unsafe class UpstreamH2Tests
             peer.Handshake((4, 0x7FFFFFFF));
             peer.AutoGrant = false;                                 // the windows need nothing back: only room wakes it
             peer.SendU32(H2Peer.WindowUpdate, 0, 0x7FFFFFFFu - 65535);
-            Thread.Sleep(300);
+            Pause.AtLeast(300);
             H2Request request = peer.Next();
             peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes($"{request.Body.Length}|{Digest(request.Body)}"));
             peer.WaitForClose();
@@ -3121,7 +3121,7 @@ public sealed unsafe class UpstreamH2Tests
             H2Call within = engine.Send(upstream, "GET", "/within");
             within.Wait();
             Assert.Equal("1", within.BodyText);                     // the same connection, within its lifetime
-            Thread.Sleep(1200);
+            Pause.AtLeast(1200);
             H2Call second = engine.Send(upstream, "GET", "/2");
             second.Wait();
             Assert.Equal("2", second.BodyText);
@@ -3147,7 +3147,7 @@ public sealed unsafe class UpstreamH2Tests
         {
             peer.Handshake();
             H2Request request = peer.Next();
-            Thread.Sleep(300);
+            Pause.AtLeast(300);
             peer.Respond(request.Stream, 200, "late"u8.ToArray());
             peer.WaitForClose();
             closed.Set();
@@ -3183,7 +3183,7 @@ public sealed unsafe class UpstreamH2Tests
             H2Request request = peer.Next();
             if (index == 1)
             {
-                Thread.Sleep(300);
+                Pause.AtLeast(300);
                 peer.SendU32(H2Peer.RstStream, request.Stream, H2Peer.RefusedStream);
                 peer.WaitForClose();
                 closed.Set();
@@ -3234,7 +3234,7 @@ public sealed unsafe class UpstreamH2Tests
             if (busy)
             {
                 opened.Set();
-                Thread.Sleep(300);                                  // the stop is under way by now
+                Pause.AtLeast(300);                                 // the stop is under way by now
             }
 
             peer.Respond(request.Stream, 200, "answered"u8.ToArray());
@@ -3435,7 +3435,7 @@ public sealed unsafe class UpstreamH2Tests
         {
             H2Call cancelled = engine.Send(upstream, "GET", "/cancelled");
             H2Call left = engine.Send(upstream, "GET", "/left");
-            Thread.Sleep(100);                                      // both on the dialling connection's queue
+            Pause.AtLeast(100);                                     // both on the dialling connection's queue
             Assert.Equal(0, engine.Cancel(cancelled));
             cancelled.Wait();
             Assert.Equal(Ecanceled, cancelled.Error);
@@ -3488,11 +3488,11 @@ public sealed unsafe class UpstreamH2Tests
             H2Request request = peer.Next();
             byte[] head = H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders, request.Stream, peer.Block((":status", "200"), ("content-length", "10")));
             peer.SendRaw(head[..9]);
-            Thread.Sleep(100);
+            Pause.AtLeast(100);
             peer.SendRaw(head[9..]);
             byte[] data = H2Peer.Frame(H2Peer.Data, H2Peer.EndStream, request.Stream, "0123456789"u8.ToArray());
             peer.SendRaw(data[..13]);
-            Thread.Sleep(100);
+            Pause.AtLeast(100);
             peer.SendRaw(data[13..]);
             peer.WaitForClose();
         });
@@ -3624,7 +3624,7 @@ public sealed unsafe class UpstreamH2Tests
         try
         {
             H2Call queued = engine.Send(orphan, "GET", "/queued");
-            Thread.Sleep(100);                                      // the worker took it: its pool holds the upstream
+            Pause.AtLeast(100);                                     // the worker took it: its pool holds the upstream
             Native.UpstreamDestroy(orphan);                         // the last owner gone
             H2Call wake = engine.Send(other, "GET", "/wake");      // a turn of the worker: the orphaned pool is seen
             wake.Wait();
@@ -3739,7 +3739,7 @@ public sealed unsafe class UpstreamH2Tests
             if (headCame)
             {
                 peer.SendHeaders(second.Stream, false, (":status", "200"), ("content-length", "10"));
-                Thread.Sleep(100);                                  // the head taken before the reset
+                Pause.AtLeast(100);                                 // the head taken before the reset
             }
 
             peer.Abort();
@@ -3840,7 +3840,7 @@ public sealed unsafe class UpstreamH2Tests
             if (queued)
             {
                 e2.Send("GET /e2 HTTP/1.1\r\nHost: site.test\r\n\r\n");
-                Thread.Sleep(100);                                  // its request on the queue, ahead of the posts
+                Pause.AtLeast(100);                                 // its request on the queue, ahead of the posts
             }
 
             H2Call other = H2Engine.PostTo(front.Pointer, forwarder.Upstream, "/other");
@@ -3858,7 +3858,7 @@ public sealed unsafe class UpstreamH2Tests
             }
             else
             {
-                Thread.Sleep(100);                                  // both posts on the queue
+                Pause.AtLeast(100);                                 // both posts on the queue
             }
 
             Assert.Equal(0, Native.UpstreamCancel(front.Pointer, target.Context));

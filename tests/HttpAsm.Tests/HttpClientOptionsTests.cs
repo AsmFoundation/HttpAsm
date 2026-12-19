@@ -175,7 +175,7 @@ public sealed class HttpClientOptionsTests
             while (RawUpstream.TryReadHead(socket, out var head, out List<byte> _rest))
             {
                 if (head.StartsWith("GET /slow", StringComparison.Ordinal))
-                    Thread.Sleep(600);                                      // past the connection's 300 ms
+                    Pause.AtLeast(600);                                     // past the connection's 300 ms
                 socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray());
             }
             closed.Release();

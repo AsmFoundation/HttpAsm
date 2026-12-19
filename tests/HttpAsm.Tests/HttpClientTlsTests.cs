@@ -312,7 +312,7 @@ public sealed class HttpClientTlsTests
             c.Stream.Flush();
             c.Stream.ShutdownAsync().GetAwaiter().GetResult();
             c.Socket.Shutdown(SocketShutdown.Send);
-            Thread.Sleep(500);                                              // the client reads before the socket goes
+            Pause.AtLeast(500);                                             // the client reads before the socket goes
         }, alpn: Http11);
         using var client = Client(engine, pki.Root);
 
@@ -335,7 +335,7 @@ public sealed class HttpClientTlsTests
             c.Stream.Write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ncut short"u8);
             c.Stream.Flush();
             c.Socket.Shutdown(SocketShutdown.Send);                         // FIN, no close_notify
-            Thread.Sleep(500);
+            Pause.AtLeast(500);
         }, alpn: Http11);
         using var client = Client(engine, pki.Root);
 
@@ -518,7 +518,7 @@ public sealed class HttpClientTlsTests
             TlsOrigin.Answer(c.Stream, Encoding.ASCII.GetBytes($"connection {c.Number}"));
             if (c.Number == 1)
             {
-                Thread.Sleep(100);                                          // the client idles the connection first
+                Pause.AtLeast(100);                                         // the client idles the connection first
                 switch (what)
                 {
                     case "stray":
