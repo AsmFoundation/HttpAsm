@@ -23,7 +23,9 @@ CPU time per request from the process itself.
 | `alone` | `HttpClient` over an in-memory handler answering at once: the client's own cost with no network, the floor every handler adds to. |
 | `raw` | No `HttpClient`: raw .NET sockets writing a fixed request and reading Content-Length answers - the floor of .NET's socket I/O for the same exchange. |
 | `blocking` | `HttpAsmHandler`'s blocking engine (`HttpAsmClientEngine.Blocking`, opt-in): the library's blocking HTTP/1.1 client, one per connection, each exchange one call on .NET's thread pool. |
-| `workers` | `HttpAsmHandler`'s workers engine (`HttpAsmClientEngine.Workers`, the default): a server that never listens runs one worker (on the process's one CPU); each request is posted to it from the caller's thread (`httpasm_upstream_post`) and sent over its pooled connections (phase G's upstream client), its answer built on the worker. |
+| `workers` | `HttpAsmHandler`'s workers engine (`HttpAsmClientEngine.Workers`, the default): a server that never listens runs one worker (on the process's one CPU; `WORKERS` gives more); each request is posted to it from the caller's thread (`httpasm_upstream_post`) and sent over its pooled connections (phase G's upstream client), its answer built on the worker. Over HTTP/2 every request of an origin goes to one worker's one connection, as `SocketsHttpHandler` keeps one. |
+| `workers-perworker` (HTTP/2) | `workers` with each worker's own HTTP/2 connection to the origin: the connection model C3e measured against the default (an internal option of the handler's, `Http2ConnectionPerWorker`, which the bench alone sets). |
+| `workers-multi`, `sockets-multi` (HTTP/2, not by default) | `workers` and `sockets` with `EnableMultipleHttp2Connections`: another connection once one carries as many streams as the server allows. `sockets-multi` sets no TLS trust of its own: HTTP/2 in the clear alone. |
 
 C0's reports of 2026-12-14 also have `netsockets`, a third engine (.NET's sockets doing the I/O, HttpAsm's HTTP/1.1
 writer and parser framing each buffer), which cost more than `SocketsHttpHandler` in every scenario and was removed by
@@ -60,6 +62,20 @@ kind trusts that root alone - `SocketsHttpHandler` through `CustomRootTrust` wit
 `HttpAsmHandler` through `HttpAsmTlsOptions.TrustedRoots` - so both validate the same chain. `raw` has no TLS and is
 refused there.
 
+`H2=on` (C3e, the client's HTTP/2) makes every request HTTP/2 alone - version 2.0 under `RequestVersionExact` for every
+kind, so none falls back to HTTP/1.1 unseen: by prior knowledge in the clear (httpasm-serve takes h2c on the same port),
+or with `TLS=on` over ALPN's h2, which httpasm-serve then offers alone. Its kinds default to `sockets workers
+workers-perworker`; `raw` and `blocking` speak HTTP/1.1 alone and are refused. `WORKERS` (default 1) is the workers
+kinds' worker count: with one, on the client's one CPU, the two connection models do the same work - their ratio is
+the run's own noise -, so they differ only when `CLIENT_CPU` gives as many CPUs:
+
+```sh
+H2=on benchmarks/httpclient/httpclient.sh 8                                   # 1 core: the models alike
+H2=on WORKERS=4 CLIENT_CPU=0-3 SERVER_CPUS=4-7 benchmarks/httpclient/httpclient.sh 8   # 4 cores: the models apart
+H2=on WORKERS=4 CLIENT_CPU=0-3 SERVER_CPUS=4-7 KINDS="sockets sockets-multi workers workers-multi" SCENARIOS=slow \
+  benchmarks/httpclient/httpclient.sh 8                                       # past the server's stream limit
+```
+
 On a measuring host without a C compiler or .NET of its own, `SERVE` names a prebuilt httpasm-serve (its library
 beside it) and `DOTNET` a .NET 10 muxer with its runtime, and `MEASURED` the commit the report names.
 
@@ -71,3 +87,7 @@ count over 100, less the second over 100).
 ## Results
 
 See the dated reports in `benchmarks/results/`; the findings are recorded in docs/DESIGN.md, section 7.
+
+C3e's six reports of 2026-12-19 (`2026-12-19-1647` to `-1755`) carry a line saying what their kinds' labels were: the
+rival builds (`v0` to `v3`) and the two models' names before the default changed (`workers` then one connection per
+worker, `workers-one` one per origin) live only in docs/DESIGN.md's record, "C3e, measured".

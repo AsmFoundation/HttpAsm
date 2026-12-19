@@ -248,7 +248,8 @@ typedef struct httpasm_response_head {
     uint32_t flags;                 /* HTTPASM_RESPONSE_HEAD_* */
     uint32_t head_length;
     uint16_t status;                /* the 3DIGIT as received */
-    uint8_t version;                /* 10, 11 */
+    uint8_t version;                /* 10, 11; 20 over HTTP/2 (httpasm_h2_response), 30 over HTTP/3, 9 for
+                                       hq-interop's HTTP/0.9 */
     uint8_t reserved0;
     uint16_t error;                 /* HTTPASM_ERROR_* when parsing failed */
     uint16_t reserved1;

@@ -2747,6 +2747,20 @@ worker_main:
     mov     rbx, rdi
     mov     r12, [rbx + worker.server]
     mov     dword [rbx + worker.up_closed], 0   ; a start again after a stop: upstream calls may start
+    ; (C3e) A client engine's worker (a server that never listens: its work is what other threads post) runs under
+    ; SCHED_BATCH: woken by a post it no longer preempts the thread that posted, which goes on posting, so the worker
+    ; finds a batch when it runs - one turn and one flush for the batch (ha_up_posted, ha_uh2_settle_due), where each post
+    ; woke it at once and cost a turn, a send and two switches of its own (C3e measured them on one CPU). It still runs at
+    ; once on an idle CPU. A failure (a kernel without the policy) changes nothing else: the result is not read.
+    test    dword [r12 + server.flags], HTTPASM_SERVER_NO_LISTEN
+    jz      .policy_set
+    mov     qword [rsp], 0                  ; struct sched_param: sched_priority 0 (the policy's only one)
+    xor     edi, edi                        ; this thread
+    mov     esi, SCHED_BATCH
+    mov     rdx, rsp
+    mov     eax, SYS_sched_setscheduler
+    syscall
+.policy_set:
     call    refresh_clock
     cmp     dword [rbx + worker.uring], 0
     je      .wait

@@ -121,7 +121,7 @@ internal unsafe struct HttpAsmResponseHead
     public uint HeadLength;
     /// <summary>The status code as received.</summary>
     public ushort Status;
-    /// <summary>10 or 11.</summary>
+    /// <summary>10 or 11; 20 for an answer over HTTP/2 (httpasm_h2_response).</summary>
     public byte Version;
     /// <summary>Zero.</summary>
     public byte Reserved0;
@@ -576,7 +576,8 @@ internal static unsafe partial class Native
 
     /// <summary>(C3c) HTTPASM_UPSTREAM_ONE_WORKER: every post of the upstream goes to one worker (a turn taken at its
     /// creation), so its HTTP/2 connections are one per origin, as .NET's handler keeps them, rather than one per
-    /// worker - <see cref="HttpAsmClientOptions.Http2OnOneWorker"/>, the internal switch C3e measures with.</summary>
+    /// worker - the workers engine's default since C3e's measurement (the internal
+    /// <see cref="HttpAsmClientOptions.Http2ConnectionPerWorker"/> turns it off).</summary>
     internal const uint UpstreamOneWorker = 8;
 
     /// <summary>(C1) HTTPASM_ERROR_TLS_ALERT: a TLS failure as an error code, -(this + the alert's description

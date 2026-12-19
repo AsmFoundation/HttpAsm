@@ -35,6 +35,10 @@
 //               measurement's decisions - workers-push, workers-pull and workers-pullahead with that pick, workers-whole
 //               (C1's whole path) with the fill reads' run (benchmarks/results/2026-12-18-1308-httpclient.md); the
 //               reports before then have them.
+//   workers-perworker (C3e) workers with each worker's own HTTP/2 connection to the origin (the internal
+//               Http2ConnectionPerWorker): the connection model C3e measured against workers' default, one per origin.
+//   workers-multi, sockets-multi (C3e) workers and sockets with EnableMultipleHttp2Connections: more connections past
+//               the server's stream limit (sockets-multi has no TLS trust of its own: HTTP/2 in the clear alone).
 // C0's third engine, netsockets (.NET's sockets with HttpAsm's HTTP/1.1 codec), was removed by the owner's pick after
 // C0 (2026-12-14): the reports before then have it.
 // HTTPCLIENT_BENCH_READ=N (C2, 2026-12-18): every request reads its body as a stream instead of whole - GetAsync with
@@ -45,6 +49,15 @@
 // with failures is no measurement (httpclient.sh refuses it).
 // (C1's https, 2026-12-16) An https:// URL runs over TLS; HTTPCLIENT_BENCH_TRUST names the root every kind trusts
 // (makecert's ca.pem, below), raw excepted - it has no TLS.
+// (M5's client, C3e, 2026-12-19: C3's plan, "both models against SocketsHttpHandler's HTTP/2") HTTPCLIENT_BENCH_H2=1:
+// every request is HTTP/2 alone - version 2.0 under RequestVersionExact, as SocketsHttpHandler and HttpAsmHandler both
+// read it: by prior knowledge in the clear (h2c), over ALPN's h2 with TLS -, so no kind falls back to HTTP/1.1 unseen (a
+// server that cannot speak it fails every request). raw and blocking speak HTTP/1.1 alone and are refused there.
+// HTTPCLIENT_BENCH_WORKERS=N (default 1): the workers kinds' worker count - one on the process's one CPU ("1 core
+// everywhere"), or as many as the CPUs httpclient.sh gives the process, where the two connection models differ: workers
+// (the default since C3e's measurement: every request of the origin on one worker's one connection, as .NET's own
+// handler keeps one) and workers-perworker (the internal HttpAsmClientOptions.Http2ConnectionPerWorker: each worker its
+// own connection). With one worker the two are the same work: their ratio is the run's noise.
 using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
@@ -92,6 +105,14 @@ if (uploadContent is not ("bytes" or "stream" or "chunked"))
     Console.Error.WriteLine($"httpclient-bench: HTTPCLIENT_BENCH_UPLOAD_CONTENT={uploadContent}: bytes, stream or chunked");
     return 2;
 }
+// (C3e) HTTP/2 alone for every request, and the workers kinds' worker count (above).
+var http2 = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_H2") == "1";
+var workerCount = int.TryParse(Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_WORKERS"), out var wc) && wc > 0 ? wc : 1;
+if (http2 && kind is "raw" or "blocking")
+{
+    Console.Error.WriteLine($"httpclient-bench: {kind} speaks HTTP/1.1 alone - leave it out of an HTTP/2 run");
+    return 2;
+}
 
 long requests = 0, octets = 0, failures = 0;
 using var stop = new CancellationTokenSource();
@@ -125,8 +146,31 @@ switch (kind)
         client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = HttpAsmClientEngine.Blocking, Tls = Trust(trustRoot) }));
         break;
     case "workers":
-        // One worker: the process is held to one CPU ("1 core everywhere"), so a second loop would only share it.
-        client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = HttpAsmClientEngine.Workers, Workers = 1, Tls = Trust(trustRoot) }));
+        // One worker by default: the process is held to one CPU ("1 core everywhere"), so a second loop would only
+        // share it. (C3e) HTTPCLIENT_BENCH_WORKERS gives one per CPU when the process has more.
+        client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = HttpAsmClientEngine.Workers, Workers = workerCount, Tls = Trust(trustRoot) }));
+        break;
+    case "workers-perworker":
+    case "workers-multi":
+        // (C3e) workers-perworker: the HTTP/2 connection model other than the default, measured beside it - every worker
+        // sends the origin's requests over a connection of its own (the internal Http2ConnectionPerWorker), where the
+        // default posts them all to one worker's one connection (HTTPASM_UPSTREAM_ONE_WORKER), as .NET's handler keeps
+        // one. workers-multi: the default model with EnableMultipleHttp2Connections - past the server's stream limit
+        // that worker opens more connections, as .NET's handler does under the same option (sockets-multi). HTTP/1.1
+        // requests are not affected by either - only an HTTP/2 run (HTTPCLIENT_BENCH_H2) tells them apart.
+        client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions
+        {
+            Engine = HttpAsmClientEngine.Workers,
+            Workers = workerCount,
+            Tls = Trust(trustRoot),
+            Http2ConnectionPerWorker = kind == "workers-perworker",
+            EnableMultipleHttp2Connections = kind == "workers-multi",
+        }));
+        break;
+    case "sockets-multi":
+        // (C3e) SocketsHttpHandler with EnableMultipleHttp2Connections: more HTTP/2 connections past the server's stream
+        // limit - the rival of workers-multi. HTTP/2 runs alone use it (no TLS trust is set: an h2c run).
+        client = new HttpClient(new SocketsHttpHandler { EnableMultipleHttp2Connections = true });
         break;
     case "raw":
         // raw writes and reads octets on a plain socket: no TLS (httpclient.sh leaves it out of https runs)
@@ -151,6 +195,14 @@ if (Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_CLOSE") == "1")
         return 2;
     }
     client.DefaultRequestHeaders.ConnectionClose = true;
+}
+// (C3e) HTTP/2 alone: every request HttpClient makes - GetByteArrayAsync's, GetAsync's and PostAsync's take these
+// defaults - is version 2.0 that may not go lower (prior knowledge in the clear, ALPN's h2 over TLS), for every handler
+// alike. alone answers in memory whatever the version: its floor stays the client's own cost.
+if (http2 && client is not null)
+{
+    client.DefaultRequestVersion = HttpVersion.Version20;
+    client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact;
 }
 // (C2: Expect: 100-continue) Every request expects 100 (Continue): the head first, the body after the server's word.
 if (Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_EXPECT") == "1")

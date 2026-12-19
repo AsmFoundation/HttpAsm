@@ -63,6 +63,29 @@ internal sealed class WorkersEngine : IClientEngine
     /// said: C0's slow scenario (256 requests in flight) would have queued three in four of them behind it.</remarks>
     private readonly uint _connectionsPerWorker;
 
+    /// <summary>
+    /// (C3e) <see cref="HttpAsmClientOptions.MaxConnectionsPerOrigin"/> whole: what an upstream that carries its origin
+    /// on one worker (<see cref="Native.UpstreamOneWorker"/>, HTTP/2's model by default since C3e) may hold on that
+    /// worker. Every connection to the origin is there, so the share each worker gets
+    /// (<see cref="_connectionsPerWorker"/>) would cut the origin's limit by the worker count - two connections where
+    /// the option allows eight on four workers, say, with <see cref="HttpAsmClientOptions.EnableMultipleHttp2Connections"/>.
+    /// </summary>
+    private readonly uint _connectionsPerOrigin;
+
+    /// <summary>
+    /// (C3e) The origins whose server chose HTTP/1.1 when offered h2 as well (<see cref="ProtocolKind.Either"/>, keyed by
+    /// that origin): their later requests of that kind go as <see cref="ProtocolKind.Http11"/> (<see cref="Route"/>).
+    /// .NET's own rule: SocketsHttpHandler stops offering h2 to an origin once its server chose HTTP/1.1 ("disable
+    /// further HTTP2 attempts", its connection pool's downgrade), and offers http/1.1 alone after. Here it also spreads
+    /// such an origin's HTTP/1.1 requests over the workers again: an Either upstream carries its origin on one worker
+    /// (HTTP/2's model), where an HTTP/1.1 connection carries one request at a time and that worker's one thread would
+    /// carry them all.
+    /// </summary>
+    /// <remarks>Never emptied while the engine lives, as .NET's pool never offers h2 again: a server that learns HTTP/2
+    /// later is reached over it by a new handler (or by requests that must be HTTP/2). Bounded by the origins the
+    /// application reaches - one entry each at most.</remarks>
+    private readonly ConcurrentDictionary<Origin, byte> _http11Chosen = new();
+
     /// <summary>A dial that takes longer fails (httpasm_upstream_options.connect_timeout_ms):
     /// <see cref="HttpAsmClientOptions.ConnectTimeout"/>, its infinite value as the field's largest (49 days) - the
     /// field's 0 would mean the upstream's own 3 seconds.</summary>
@@ -138,8 +161,9 @@ internal sealed class WorkersEngine : IClientEngine
     /// <summary>(C3c) The flags an upstream that may speak HTTP/2 adds to FAIL_FAST:
     /// <see cref="Native.UpstreamMultipleHttp2Connections"/> with
     /// <see cref="HttpAsmClientOptions.EnableMultipleHttp2Connections"/>, <see cref="Native.UpstreamPingAlways"/> under
-    /// <see cref="HttpKeepAlivePingPolicy.Always"/>, (step 3) <see cref="Native.UpstreamOneWorker"/> with the internal
-    /// <see cref="HttpAsmClientOptions.Http2OnOneWorker"/>.</summary>
+    /// <see cref="HttpKeepAlivePingPolicy.Always"/>, (step 3; C3e) <see cref="Native.UpstreamOneWorker"/> by default -
+    /// one HTTP/2 connection per origin, the model C3e measured cheaper -, unless the internal
+    /// <see cref="HttpAsmClientOptions.Http2ConnectionPerWorker"/> asks for one per worker.</summary>
     private readonly uint _h2Flags;
 
     /// <summary>(C3c) The keep-alive ping's delay, ms (<see cref="HttpAsmClientOptions.KeepAlivePingDelay"/>): 0 for its
@@ -194,6 +218,7 @@ internal sealed class WorkersEngine : IClientEngine
         // .NET's count is the affinity mask too, and a container's CPU limit besides.
         var workers = options.Workers != 0 ? options.Workers : Environment.ProcessorCount;
         _connectionsPerWorker = (uint)Math.Max(1, options.MaxConnectionsPerOrigin / workers);
+        _connectionsPerOrigin = (uint)options.MaxConnectionsPerOrigin;       // (C3e) a one-worker upstream's: the whole limit
         _connectTimeoutMs = options.ConnectTimeout == Timeout.InfiniteTimeSpan
             ? uint.MaxValue
             : (uint)Math.Max(1, (long)options.ConnectTimeout.TotalMilliseconds);
@@ -220,7 +245,9 @@ internal sealed class WorkersEngine : IClientEngine
         // second or more (the options' check), so a fraction of a millisecond only rounds up.
         _h2Flags = (options.EnableMultipleHttp2Connections ? Native.UpstreamMultipleHttp2Connections : 0u)
                    | (options.KeepAlivePingPolicy == HttpKeepAlivePingPolicy.Always ? Native.UpstreamPingAlways : 0u)
-                   | (options.Http2OnOneWorker ? Native.UpstreamOneWorker : 0u);  // (step 3) C3e's model switch
+                   // (C3e) one connection per origin by default: it cost less CPU a request than one per worker in
+                   // every scenario C3e measured on four workers; one per worker only where the internal switch asks
+                   | (options.Http2ConnectionPerWorker ? 0u : Native.UpstreamOneWorker);
         _pingDelayMs = options.KeepAlivePingDelay == Timeout.InfiniteTimeSpan
             ? 0u
             : (uint)Math.Ceiling(options.KeepAlivePingDelay.TotalMilliseconds);
@@ -266,18 +293,57 @@ internal sealed class WorkersEngine : IClientEngine
     /// <exception cref="ObjectDisposedException">The engine was disposed before the request was posted.</exception>
     /// <exception cref="HttpRequestException">The library refused the request (nothing posted), or head() failed it.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled while the request was on its way.</exception>
-    public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, CancellationToken cancellationToken) =>
+    public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, CancellationToken cancellationToken)
+    {
+        // (C3e) An origin whose server chose HTTP/1.1 over h2 is spoken to in HTTP/1.1 from then on (Route): its own
+        // upstream, its requests spread over the workers.
+        origin = Route(origin);
         // (C1's write side) A request with content of the four kept types is sent with the content's own memory lent to
         // the worker (since C2 httpasm_upstream_post_streamed's HTTPASM_UPSTREAM_STREAM_LENT, before it
         // httpasm_upstream_post_borrowed), whatever its size: C1's write side measured a lent body level with a copied
         // one from 1 to 16 KiB and ahead from 64 KiB (1.25x at 64 KiB, 2x at 1 MiB), so no size is copied. (C2: the
         // owner's pick of 2026-12-18, "The rest of C2") Any other content streams as it writes itself (an upload:
         // SendUploadAsync). A request without content posts as before, with no extra async level.
-        request.Content is { } content
+        return request.Content is { } content
             ? RequestBody.Keeps(content)
                 ? SendWithBodyAsync(request, origin, content, cancellationToken)
                 : SendUploadAsync(request, origin, content, cancellationToken)
             : PostAsync(request, origin, null, cancellationToken);
+    }
+
+    /// <summary>
+    /// (C3e) The origin a request goes to: an <see cref="ProtocolKind.Either"/> origin whose server chose HTTP/1.1
+    /// before (<see cref="_http11Chosen"/>, noted by <see cref="OnHead"/>) as <see cref="ProtocolKind.Http11"/> - an
+    /// upstream of its own, offering http/1.1 alone, its requests spread over the workers -, any other as it is.
+    /// </summary>
+    /// <param name="origin">The request's origin, its kind from the request's version and policy.</param>
+    /// <returns>The origin to send it to.</returns>
+    /// <remarks>Requests sent before the first answer came all take the Either upstream (on one worker); from the first
+    /// HTTP/1.1 answer on, none does. Either is only ever a request HTTP/1.1 may carry (2.0 under
+    /// <see cref="HttpVersionPolicy.RequestVersionOrLower"/>, 1.1 under <see cref="HttpVersionPolicy.RequestVersionOrHigher"/>),
+    /// so nothing that must be HTTP/2 is sent as HTTP/1.1 here.</remarks>
+    internal Origin Route(Origin origin) =>
+        origin.Kind == ProtocolKind.Either && _http11Chosen.ContainsKey(origin)
+            ? origin with { Kind = ProtocolKind.Http11 }
+            : origin;
+
+    /// <summary>(C3e) The origin a request's answer may show the server's choice for: its own when it is
+    /// <see cref="ProtocolKind.Either"/> (h2 and http/1.1 offered), else null - no choice to note
+    /// (<see cref="Pending.Either"/>).</summary>
+    /// <param name="origin">The request's routed origin.</param>
+    /// <returns>The origin, or null.</returns>
+    private static Origin? EitherOf(Origin origin) => origin.Kind == ProtocolKind.Either ? origin : null;
+
+    /// <summary>(C3e) head()'s note of the server's choice: an answer in HTTP/1.x to a request whose server could have
+    /// chosen h2 sends that origin's later requests as HTTP/1.1 (<see cref="Route"/>). Called on the worker; once per
+    /// origin it adds an entry, after that a lookup.</summary>
+    /// <param name="pending">The request.</param>
+    /// <param name="version">The answer's version (httpasm_response_head.version: 10 or 11, 20 over HTTP/2).</param>
+    private static void NoteChoice(Pending pending, byte version)
+    {
+        if (pending.Either is { } either && version < 20)
+            pending.Engine._http11Chosen.TryAdd(either, 0);
+    }
 
     /// <summary>Reads a request's body whole - the content's own memory for the types that keep it, else a pooled copy
     /// (<see cref="RequestBody.ReadAsync"/>) - and posts the request with it lent, the body given back only once the
@@ -332,7 +398,7 @@ internal sealed class WorkersEngine : IClientEngine
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(HttpAsmHandler));
         var declared = content.Headers.ContentLength;
-        var pending = new Pending(this, request, cancellationToken);
+        var pending = new Pending(this, request, cancellationToken) { Either = EitherOf(origin) };
         var handle = GCHandle.Alloc(pending);
         pending.Handle = handle;
         pending.Context = GCHandle.ToIntPtr(handle);
@@ -386,7 +452,7 @@ internal sealed class WorkersEngine : IClientEngine
     {
         // A lent body stays pinned until head() has run: the worker reads it from this address, a retry included.
         using var pin = body is { } lent ? lent.Pin() : default;
-        var pending = new Pending(this, request, cancellationToken);
+        var pending = new Pending(this, request, cancellationToken) { Either = EitherOf(origin) };
         var handle = GCHandle.Alloc(pending);
         pending.Handle = handle;
         var result = -1;                            // stays non-zero unless the post took the request
@@ -713,6 +779,8 @@ internal sealed class WorkersEngine : IClientEngine
     /// host's options. (C3c) The origin's protocol kind picks the member's kind and, over TLS, the configuration's
     /// ALPN list: one upstream per origin and kind; a kind that may speak HTTP/2 takes .NET's HTTP/2 options (more
     /// connections past the server's stream limit, the keep-alive ping), which an HTTP/1.1 upstream has no use for.
+    /// (C3e) Such an upstream is carried on one worker by default (one connection per origin), and then holds
+    /// <see cref="HttpAsmClientOptions.MaxConnectionsPerOrigin"/> whole on it rather than a worker's share.
     /// </summary>
     /// <param name="origin">The origin.</param>
     /// <returns>The upstream.</returns>
@@ -764,6 +832,10 @@ internal sealed class WorkersEngine : IClientEngine
             options.Flags |= _h2Flags;
             options.PingDelayMs = _pingDelayMs;
             options.PingTimeoutMs = _pingTimeoutMs;
+            // (C3e) Carried on one worker (one connection per origin, the default): every connection to the origin is
+            // that worker's, so it may hold the whole limit - a worker's share would divide it by the worker count.
+            if ((options.Flags & Native.UpstreamOneWorker) != 0)
+                options.MaxConnections = _connectionsPerOrigin;
         }
         int error;
         var upstream = Native.UpstreamCreate(&options, &error);
@@ -810,6 +882,10 @@ internal sealed class WorkersEngine : IClientEngine
         var pending = (Pending)GCHandle.FromIntPtr(context).Target!;
         try
         {
+            // (C3e) An answer shows which protocol the server chose where it had a choice: HTTP/1.1 sends the origin's
+            // later requests that way (Route), as .NET's handler stops offering h2 to it.
+            if (response is not null)
+                NoteChoice(pending, response->Head.Version);
             // (C2's uploads) The upload ends here: its last piece left (an answer), or it failed - no piece goes after.
             pending.Upload?.End(stream == 0 ? error : 0);
             if (stream == 0)
@@ -948,6 +1024,11 @@ internal sealed class WorkersEngine : IClientEngine
 
         /// <summary>The engine that posted it.</summary>
         internal WorkersEngine Engine { get; } = engine;
+
+        /// <summary>(C3e) The request's origin when its server chooses between h2 and http/1.1
+        /// (<see cref="ProtocolKind.Either"/>): head() notes an HTTP/1.x answer against it
+        /// (<see cref="WorkersEngine.NoteChoice"/>). Null for every other kind.</summary>
+        internal Origin? Either { get; init; }
 
         /// <summary>The request's GC handle (this object): the callbacks' context.</summary>
         internal GCHandle Handle { get; set; }

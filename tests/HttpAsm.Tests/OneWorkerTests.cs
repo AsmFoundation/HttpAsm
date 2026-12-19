@@ -8,15 +8,19 @@ namespace HttpAsm.Tests;
 /// (M5's client, C3c step 3: C3's plan, "the two connection models behind an internal switch for the measurement") An
 /// upstream made with HTTPASM_UPSTREAM_ONE_WORKER sends every post to one worker of the posting server - a turn it takes
 /// at its creation from a process-wide counter, modulo the server's worker count -, so an HTTP/2 member sees one
-/// connection where, without the flag, each worker that posts keeps its own; HttpAsmHandler's internal
-/// Http2OnOneWorker sets it on the upstreams that may speak HTTP/2, which C3e measures against the default. Proven on
+/// connection where, without the flag, each worker that posts keeps its own; HttpAsmHandler sets it on the upstreams
+/// that may speak HTTP/2 - by default since C3e's measurement, its internal Http2ConnectionPerWorker the other model. Proven on
 /// servers of four workers against a raw HTTP/2 origin that counts its connections, for each kind of post (whole,
 /// streamed, upload) and for the handler beside SocketsHttpHandler; the worker that ran each done() read by its
 /// managed thread.
 /// </summary>
-/// <remarks>Every test that makes a ONE_WORKER upstream is in this class, so none runs beside another (xUnit runs one
-/// class's tests in turn): the turns the spread test reads are consecutive, the counter being the process's.</remarks>
+/// <remarks>Every test that makes a ONE_WORKER upstream is in this class's collection (<see cref="OneWorkerCollection"/>),
+/// so none runs beside another (xUnit runs a collection's tests in turn): the turns the spread test reads are
+/// consecutive, the counter being the process's. (C3e) HttpAsmHandler sets the flag on every HTTP/2 upstream by
+/// default since C3e's measurement, so HttpClientHttp2Tests - the one other class whose handler speaks HTTP/2 - is in
+/// the collection too.</remarks>
 [Trait("Heap", "checked")]
+[Collection(nameof(OneWorkerCollection))]
 public sealed class OneWorkerTests
 {
     /// <summary>A raw HTTP/2 origin that answers every request "ok" on each connection until the client closes it.</summary>
@@ -102,8 +106,18 @@ public sealed class OneWorkerTests
 
             foreach (StreamCall call in pulled.Concat(uploads))
             {
-                Assert.Equal(1, call.ReadToEnd(1024));
-                Assert.Equal("ok"u8.ToArray(), call.Body);
+                // (C3e) An answer whose body came in the read that brought its head goes to head() whole
+                // (uh2_whole_ahead) - as an HTTP/1.1 one does -, else it streams: either way "ok", on the one worker.
+                call.WaitHead();
+                if (call.Stream == 0)
+                {
+                    Assert.Equal("ok", call.WholeBody);
+                }
+                else
+                {
+                    Assert.Equal(1, call.ReadToEnd(1024));
+                    Assert.Equal("ok"u8.ToArray(), call.Body);
+                }
             }
 
             Assert.Equal(1, origin.Connections);
@@ -151,21 +165,26 @@ public sealed class OneWorkerTests
     }
 
     /// <summary>
-    /// HttpAsmHandler's internal Http2OnOneWorker (C3e's switch): thirty-two HTTP/2 requests at once through a handler
-    /// of four workers reach the origin over one connection - as SocketsHttpHandler sends them -, where the default
-    /// spreads them over the workers, a connection each.
+    /// (C3e) HttpAsmHandler's default: thirty-two HTTP/2 requests at once through a handler of four workers reach the
+    /// origin over one connection - as SocketsHttpHandler sends them, and as RFC 9113 9.1 asks of a client (one connection
+    /// to a host and port; for one configuration, no more) -, where the internal Http2ConnectionPerWorker spreads them
+    /// over the workers, a connection each.
     /// </summary>
-    /// <param name="oneWorker">The switch.</param>
+    /// <param name="oneWorker">One connection per origin, the default (else the internal per-worker model).</param>
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task HandlersSwitchKeepsOneConnectionPerOrigin(bool oneWorker)
+    [Requirement("RFC9113-9.1-2")]
+    [Requirement("RFC9113-9.1-4#2")]
+    public async Task KeepsOneConnectionPerOriginByDefault(bool oneWorker)
     {
         Platform.RequireLinuxX64();
         var ct = TestContext.Current.CancellationToken;
         using var ours = AnsweringOrigin();
         using var theirs = AnsweringOrigin();
-        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 4, Http2OnOneWorker = oneWorker }))
+        using var client = new HttpClient(new HttpAsmHandler(oneWorker
+            ? new HttpAsmClientOptions { Workers = 4 }
+            : new HttpAsmClientOptions { Workers = 4, Http2ConnectionPerWorker = true }))
         {
             Timeout = TimeSpan.FromSeconds(30),
         };
@@ -191,3 +210,11 @@ public sealed class OneWorkerTests
         theirs.AssertNoFailures();
     }
 }
+
+/// <summary>
+/// (C3e) The test classes that make HTTPASM_UPSTREAM_ONE_WORKER upstreams - OneWorkerTests, and HttpClientHttp2Tests,
+/// whose handler sets the flag on every HTTP/2 upstream by default: run in turn, never beside each other, so the turns
+/// OneWorkerTests' spread test reads are its own (the counter is the process's).
+/// </summary>
+[CollectionDefinition(nameof(OneWorkerCollection))]
+public sealed class OneWorkerCollection;

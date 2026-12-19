@@ -11753,3 +11753,142 @@ timing-shaped tests once each, which this step's changes (the faults program, th
 `Http2FrameTests.SendsAnswersLongerThanTheIdleTimeout` and `FetchTests.TakesTheDefaultsForZeroTimeouts`. As a negative
 control, a library whose `uh2_hold` kept a NULL block when its malloc failed killed exactly the two children that fail
 that allocation (signal 11): step 32's pulled /huge and step 34's pulled body; the faults program exited 1.
+
+**C3d step 4 in CI** (2026-12-19). CI's run of 71ed8f08 met a fault of the faults program's own that this PC never
+did: a child of the allocation sweep was killed by signal 6 - the fifth call of `pool_find`'s allocation on the other
+threads in step 34, the fresh upstream of `origin_upload`'s connection. With that allocation failing, the worker ends
+the upload at once (head() hears -ENOMEM, the upload's final status) and frees its record, no piece lent yet; the
+harness lent its two pieces right after the post returned, and on CI's machine the worker took the post before those
+sends - a send after the final status, the footgun `httpasm.h` names (glibc's double free). The harness's fault, not
+the library's: the API asks a caller to serialize its sends with those callbacks. 0d6fdabc lends each piece under the
+`stream_outcome`'s lock, which head()'s callback takes too, and only while no final status was seen - the send counts
+its piece lent before head() can return, and the record waits for it (freed once no piece is lent), or head()'s end is
+seen and nothing is sent; the pulled reads the same way (`stream_read_lent`: a read lent under on_body's lock while
+the stream is open), the same race being open there. The coverage gate's run with C3e's library ran the faults program
+whole with it: every child ended by itself.
+
+**C3e, measured** (2026-12-19). C3's plan: both connection models against `SocketsHttpHandler`'s HTTP/2, the faster
+the default. On worker1 (the Xeon E5-2690 v2 of C0's runs; kernel 7.0.14-28-pve, with page-table isolation on, so each
+system call costs more there than on a newer CPU), with httpclient.sh's new `H2=on` - every request HTTP/2 alone,
+version 2.0 under `RequestVersionExact`, by prior knowledge in the clear - to httpasm-serve's HTTP/2 (100 streams a
+connection, `HA_H2_MAX_STREAMS`) on four other CPUs; five paired rounds of 8 s after a 2 s warm-up, the ratio
+`SocketsHttpHandler`'s CPU over the kind's (above 1, ours costs less). The plan's cases are httpclient.sh's scenarios:
+small (128-octet answers, 32 in flight: the plan's "32 streams at once" and "small requests in flight" both), large
+(1 MiB answers, 4 in flight: C0's, kept so the figures compare, for the plan's "one large download"), serial, and slow
+(256 in flight, each answered 50 ms after it came: 5,120 a second at most). On one core the client has one CPU and one
+worker, and the two models do the same work (their ratio is the run's noise); on four it has four CPUs and four
+workers (`WORKERS`, `HTTPCLIENT_BENCH_WORKERS`), where they part. The reports are `benchmarks/results/2026-12-19-1647`,
+`-1658`, `-1719`, `-1733`, `-1743` and `-1755` (`-httpclient.md`); each says what its kinds' labels were.
+
+- **The first measurement** (71ed8f08, whose default was one connection per worker; `-1647`, `-1658`). One core: small
+  0.203 (.NET's handler 7.9 µs a request, ours 38), large 1.226, serial 0.647, slow 0.742 - and one per origin, the
+  same work there, 0.212, 1.161, 0.643 and 0.759: within 5%, but for large, whose rounds spread from 0.936 to 1.621.
+  Four cores, one per worker and one per origin: small 0.401 (107,100 a second) and 0.343 (65,600; .NET's 245,800),
+  large 2.083 (1,739 a second) and 2.817 (1,450; .NET's 1,145), serial 0.979 and 1.014, slow 1.084 (5,089 a second)
+  and 1.313 (1,994: one connection's 100 streams, as .NET's).
+- **Where a small request's CPU went** (WSL, `strace -c`, and the reports' `getrusage`): ours made 0.91 `sendto`, 0.23
+  eventfd writes and 2.34 `sched_yield` a request (.NET's thread pool spinning for work), with 1.18 voluntary and 1.21
+  involuntary context switches (.NET's handler 0.03 and 0.48), where .NET's handler wrote about 25 requests' frames in
+  one `sendto`. Three costs: the worker settled an HTTP/2 connection for each request it took, so each HEADERS left
+  alone; a post's wake ran the worker at once on the poster's one CPU (the scheduler's wake-up preemption), so the
+  worker found one request where a batch could have waited; and the handler's every request is a streamed post, so a
+  128-octet body came back through head(), a read posted back to the worker and that read's completion - three
+  crossings where HTTP/1.1's answer, whose body came with its head, took one.
+- **The rivals**, each built on the one before, paired on one core (`-1719`; v3 beside v2 in `-1733`, where v2
+  measured 0.599, 1.251, 0.757 and 1.007):
+
+  | Build | small | serial | slow | large |
+  |---|---:|---:|---:|---:|
+  | v0, 71ed8f08 | 0.210 (26,700 a second) | 0.653 | 0.770 | 1.365 |
+  | v1: one settle per batch | 0.418 (53,000) | 0.658 | 0.792 | 1.180 |
+  | v2: v1 and `SCHED_BATCH` | 0.599 (76,000) | 0.758 | 1.036 | 1.235 |
+  | v3: v2 and whole answers | **0.947** (118,200) | **0.936** | **1.149** | **1.381** |
+
+  .NET's handler did about 125,000 small requests a second. **v1:** `ha_up_posted` takes a worker's posted requests
+  as a batch (`worker.up_batching`); a request that joins an HTTP/2 connection's queue during it links the connection
+  onto `worker.uh2_due` (`UH2F_DUE`, `uh2.due_next`) instead of settling it, and the batch's end settles each once
+  (`ha_uh2_settle_due`): their HEADERS in one flush. **v2:** a server created `HTTPASM_SERVER_NO_LISTEN` - a client
+  engine's - runs its workers under `SCHED_BATCH` (`worker_main`; a kernel without the policy changes nothing else):
+  woken by a post, a worker no longer preempts the thread that posted, which goes on posting, so the batch forms; an
+  idle CPU still runs it at once. **v3:** a streamed post's final head without END_STREAM, with its stream's DATA right
+  behind it in the same read - its data in one frame at most, the last frame with END_STREAM, every check of the
+  frame-by-frame path passing (the frame size, the padding, both windows, the content-length) - goes to head() whole
+  (`uh2_whole_ahead`, from `uh2.frame_end`: the body lent from the input, `UH2S_BORROWED`), as an HTTP/1.1 answer
+  whose body came with its head does; only once the request's own content has all gone (`UH2S_ENDED_LOCAL`), since
+  head() whole is the request's final status and an upload still sending pieces must keep its record. large's rounds
+  spread widely (1.04 to 1.90 across the builds), and no build moved it beyond that. All three are kept, by the
+  owner's rule (measure, keep the fastest, consider a combination): the combination is the fastest in small, serial
+  and slow.
+- **The models on v3** (`-1743`, four cores): one per origin small **1.393** (268,000 a second; .NET's 247,200), large
+  **2.525** (1,379 a second; .NET's 1,150), serial **1.137**, slow **1.627** (1,995 a second: one connection's 100
+  streams, as .NET's); one per worker 0.875 (233,600), 2.103 (1,773), 1.093 and 1.331 (5,102). One per origin costs
+  the least CPU in every scenario and now carries the most small requests a second too; one per worker carries 1 MiB
+  answers 1.29 times faster (four threads read them, not one) and reaches the slow origin's rate past one connection's
+  streams.
+- **Past the stream limit** (`-1755`, four cores, `EnableMultipleHttp2Connections` on both handlers): slow, .NET's at
+  5,098 a second (1.137 of its own one-connection CPU) and ours one per origin at 5,100 (1.413) - 1.243 times less CPU
+  than .NET's under the same option -, one per worker 1.294 at 5,104; under the option ours one per origin measured
+  large 2.570 at 1,403 a second (4 in flight stay within the stream limit: no second connection opens) and small
+  1.380. The same rounds' v3 models came within 3.1% of `-1743`'s.
+- **Decided** by the plan's rule. The three changes are the library's: every client engine has them. One connection
+  per origin is the handler's default: `WorkersEngine` sets `HTTPASM_UPSTREAM_ONE_WORKER` on its HTTP/2 upstreams
+  unless the internal `HttpAsmClientOptions.Http2ConnectionPerWorker` (which replaced C3c's `Http2OnOneWorker`, the
+  switch the other way round) asks for one per worker. The plan's other branch - one per worker winning, the
+  registry recording its cost - did not arise: RFC9113-9.1-2 (no more than one connection to a host and port) and
+  RFC9113-9.1-4#2 (no two of the same configuration) are proven by `OneWorkerTests.KeepsOneConnectionPerOriginByDefault`
+  (the default: four workers' 32 requests on one connection; the per-worker switch: four) and left `specs/deferred.tsv`.
+  "The other kept where it wins": one per worker wins 1 MiB answers' rate on four cores, and a slow origin's past the
+  stream limit, where `EnableMultipleHttp2Connections` reaches the same rate at less CPU. It stays internal (the bench's
+  `workers-perworker`, through `InternalsVisibleTo`) until the owner decides whether the handler offers it.
+- **What the new default changed elsewhere**, found before the commit and put back as it was before C3e (the owner's
+  rule: a default that every operation shares, only if it unaffects the others). The flag goes on every upstream that
+  may speak HTTP/2, and an https request that may go lower (2.0 under `RequestVersionOrLower`, 1.1 under
+  `RequestVersionOrHigher`) is one upstream offering h2 and http/1.1: a server that chose http/1.1 had all of the
+  origin's HTTP/1.1 requests on one worker, a connection each - where before C3e they spread over the workers. The
+  engine now follows .NET's rule (SocketsHttpHandler's connection pool, `HandleHttp11Downgrade`: "Server does not
+  support HTTP2. Disable further HTTP2 attempts", read in dotnet/runtime's release/10.0): from an origin's first
+  HTTP/1.x answer to such a request, its later ones go as HTTP/1.1 (`WorkersEngine.Route`, noted in head(): an upstream
+  of their own, offering http/1.1 alone, spread over the workers). And `max_connections` counts per worker: a one-worker
+  upstream held a worker's share of `MaxConnectionsPerOrigin` (2 of 8 on four workers, say) for every connection the
+  origin had; it now holds the whole. `httpasm.h` names the first as the flag's footgun for C callers.
+- **Not measured here:** C3a's two candidates for C3e - the head parsed back against its fields kept, and window sizes
+  against .NET's growing window. The cost C3e found lay elsewhere (the writes, the wakes, the crossings); after it,
+  small answers cost 5.6% more than .NET's on one core and large ones less, so they stay candidates.
+
+The tests (`UpstreamH2Tests`, both backends): an answer whose body came with its head goes to head() whole, pulled and
+pushed, with a content-length, an empty last DATA and padding (`AnswersWholeTheBodyThatCameWithItsHead`); what did not
+all come with it streams as before - the head alone in its read, the end not in the read, data in two frames, another
+stream's frame between, a content-length the body misses (failing as it did), a frame the read cuts
+(`StreamsABodyThatDidNotAllComeWithItsHead`); the refusals that end the connection stream too, nothing answered from
+what the frames refuse (`StreamsAndFailsWhatTheFramesRefuse`: a padded DATA with no room for its pad length, a pad as
+long as its payload, a frame past our maximum); an upload answered while its content is still to go streams
+(`StreamsTheAnswerToAnUploadStillGoing`); four posts made inside a done() - one batch, taken at that turn's end - all
+reach the origin before it answers any, and each is answered (`StartsABatchOfPostsTogether`); a client engine's worker
+runs under `SCHED_BATCH`, while a listening server's worker and the test's own thread keep `SCHED_OTHER`
+(`ClientEngineWorkersRunUnderBatchScheduling`). Two older tests now read a head alone before its body (`Sync`) where
+they test a streamed body's end, and `OneWorkerTests` accepts either delivery of its uploads' and pulled posts' "ok".
+`OneWorkerTests` and `HttpClientHttp2Tests` share an xUnit collection (`OneWorkerCollection`): the flag's turn counter
+is the process's, and the handler now sets the flag on every HTTP/2 upstream, so another class's upstreams moved the
+turns the spread test reads. `HttpClientHttp2Tests` proves the two handler changes: four workers with a limit of 2 and
+`EnableMultipleHttp2Connections` open two connections to a server of one stream a connection, two requests in flight at
+once (`HoldsTheWholeConnectionLimitOnTheOriginsWorker`); on the workers engine itself, against Kestrel over TLS speaking
+HTTP/1.1 alone, the routing turns at the first answer and twelve later requests are answered over HTTP/1.1 on other
+connections than the first answer's, while against Kestrel speaking both h2 is chosen and the routing stays
+(`SpeaksHttp11ToAnOriginWhoseServerChoseIt`). `tests/coverage/unreachable.tsv` lists three markers: `uh2_whole_ahead`'s
+two window checks (a streamed stream's window is 64 KiB at its final head, and the frames after the head lie in an input
+of 64 KiB with the head's frame, so their payloads stay below it; the connection's window never falls below 8 MiB less a
+read), and `ha_uh2_settle_due`'s skip of a connection the batch closed (rare: only a memory failure in another settle on
+the same connection closes one there).
+
+Run here (WSL). The library committed is the one measured as v3 (`-1733`, `-1743`) and in `-1755`: libhttpasm.so's
+SHA-256 is 776b54ad54da82fb... for all three. The handler's changes after the measurement - the default's flip (v3-one's
+flags), the routing of an origin whose server chose HTTP/1.1, the whole connection limit - change nothing those
+scenarios run (h2c by prior knowledge, no limit set). The coverage gate over the library's changes: green - the suite
+at v1, v2 and v3 on both backends (7,524 tests a pass, none failing), the faults program whole (every child ended by
+itself), the fuzz replay; 1,134 markers unrun, every one listed, none stale. After the handler's changes, every
+`HttpClient*Tests` class with `OneWorkerTests` and `UpstreamH2Tests`, 343 tests on each backend, green; the header
+compiled alone by gcc and clang. Negative controls: a library that never answered whole and never asked for
+`SCHED_BATCH` failed exactly `AnswersWholeTheBodyThatCameWithItsHead`'s two cases and
+`ClientEngineWorkersRunUnderBatchScheduling`; a handler that never routed a chosen HTTP/1.1 and gave one-worker
+upstreams a worker's share failed exactly `SpeaksHttp11ToAnOriginWhoseServerChoseIt(http2: false)` and
+`HoldsTheWholeConnectionLimitOnTheOriginsWorker` ("never two requests in flight at once (1 connections)").

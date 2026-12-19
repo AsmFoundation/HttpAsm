@@ -233,7 +233,8 @@ typedef struct httpasm_response_head {
     uint32_t flags;                 /* HTTPASM_RESPONSE_HEAD_* */
     uint32_t head_length;
     uint16_t status;                /* the 3DIGIT as received */
-    uint8_t version;                /* 10, 11 */
+    uint8_t version;                /* 10, 11; 20 over HTTP/2 (httpasm_h2_response), 30 over HTTP/3, 9 for
+                                       hq-interop's HTTP/0.9 */
     uint8_t reserved0;
     uint16_t error;                 /* HTTPASM_ERROR_* when parsing failed */
     uint16_t reserved1;
@@ -8191,7 +8192,12 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * httpasm_upstream_post hands them from any thread, sent over each worker's pooled upstream connections - an
  * asynchronous client engine. Create refuses it (-EINVAL) beside a handler, ring_slots, tls or quic: it serves
  * nothing, so nothing to serve with may be given. The address and port are not read; httpasm_server_port answers 0
- * and httpasm_server_listening no family. */
+ * and httpasm_server_listening no family. (C3e) Its workers run under SCHED_BATCH (sched(7)): woken by a post, a worker
+ * does not preempt the thread that posted, which goes on posting, so the worker takes a batch in one turn - and an
+ * HTTP/2 connection the batch gave requests to sends their HEADERS in one write. Measured on one CPU against .NET's
+ * handler over HTTP/2: a post's wake had cost a turn, a send and two context switches of its own each time.
+ * Footgun: a busy thread sharing the worker's CPU now holds a posted request until the scheduler's next tick moves it
+ * (an idle CPU runs the worker at once, as before). */
 #define HTTPASM_SERVER_NO_LISTEN    0x0040
 #define HTTPASM_SERVER_IO_NONE      0   /* httpasm_server_io: not running */
 #define HTTPASM_SERVER_IO_EPOLL     1   /* every worker on epoll */
@@ -9046,9 +9052,20 @@ typedef enum httpasm_upstream_flags {
                                            counter - upstreams spread over the workers -, modulo the
                                            server's worker count. Its members' HTTP/2 connections are
                                            then one per member (.NET's model, one per origin), where
-                                           without it each worker that posts keeps its own. Footgun:
-                                           that worker carries all of the upstream's requests - for
-                                           measurement and for upstreams with few requests in flight.
+                                           without it each worker that posts keeps its own. (C3e)
+                                           Measured on four workers against .NET's handler, one per
+                                           origin cost less CPU a request in every scenario; one per
+                                           worker carried 1 MiB answers faster (four threads, not
+                                           one) - HttpAsmHandler sets the flag by default. Footgun:
+                                           that worker carries all of the upstream's requests - its
+                                           thread their ceiling; past the server's stream limit add
+                                           HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS. HTTP/1.1
+                                           requests too: a TLS member offering h2 and http/1.1 whose
+                                           server chooses http/1.1 carries them all on that worker,
+                                           a connection each (HttpAsmHandler then sends the origin's
+                                           requests to an upstream without the flag, as .NET's
+                                           handler stops offering h2 to it); and max_connections
+                                           counts on that one worker, the member's every connection.
                                            httpasm_exchange_send stays on its exchange's worker */
 } httpasm_upstream_flags;
 
@@ -9282,6 +9299,10 @@ typedef int (*httpasm_upstream_body)(void *context, const uint8_t *octets, size_
  * whose end, or failure, came while its reader waited stays with the octets held: the reader gets them, then the end
  * - status 1 with the last ones, or the failure on its own (a fill read short of full gets the failure, its octets
  * dropped). A cancel after the body's end finds nothing to end: the answer is whole.
+ * (C3e) "Came with its head" over HTTP/2: the frames right after the head in the read that brought it are its stream's
+ * DATA alone, its data in one frame at most, the last with END_STREAM - and the request's own content has all gone (a
+ * GET's at its HEADERS): head() gets it whole, the body lent from the connection's input until it returns. Measured on
+ * small answers against .NET's handler, streaming such a body cost a read posted back and an on_body call each time.
  * Footgun: pushed, on_body's octets come as fast as the server sends - copy and return, or pause; a pause holds the
  * connection, which the server's own sending then waits on. */
 int httpasm_upstream_post_streamed(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,

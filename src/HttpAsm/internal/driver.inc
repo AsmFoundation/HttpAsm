@@ -30,6 +30,8 @@ SYS_getsockname     equ 51
 SYS_setsockopt      equ 54
 SYS_futex           equ 202 ; a ring's taker waits on its futex word (httpasm_ring_take)
 SYS_sched_getaffinity equ 204
+SYS_sched_setscheduler equ 144  ; (C3e) a client engine's workers take SCHED_BATCH (worker_main)
+SCHED_BATCH         equ 3       ; (C3e) sched(7): a woken thread of this policy does not preempt the running one
 SYS_epoll_wait      equ 232
 SYS_epoll_ctl       equ 233
 SYS_eventfd2        equ 290
@@ -529,6 +531,13 @@ struc worker
     ; opens it just before the thread is made: a post that finds it closed is refused, so none is
     ; ever pushed where nothing takes it.
     .up_posted:         resq 1
+    ; (M5's client, C3e) A batch of posts taken whole (ha_up_posted) lets each HTTP/2 connection it gives requests to
+    ; settle once, at the batch's end: while .up_batching is set, ha_uh2_take queues a request on such a connection
+    ; and links the connection here (uh2.due_next, UH2F_DUE) instead of settling it for each request - so the
+    ; batch's HEADERS leave in one flush, not one sendto each (C3e measured one a request at 32 streams in flight).
+    .uh2_due:           resq 1  ; uh2 blocks to settle at the batch's end (ha_uh2_settle_due), or 0
+    .up_batching:       resd 1  ; 1 while ha_up_posted starts a batch's requests
+    .up_batching_pad:   resd 1
     .date:              resb 32 ; IMF-fixdate, 29 octets
     .events:            resb HA_EVENTS * EPOLL_EVENT_SIZE
     .pad:               resd 1
@@ -1550,6 +1559,8 @@ UH2S_STARVED        equ 64      ; (C3b) an upload out of pieces before its last:
                                 ; connection for piece_take
 UH2S_PIECE          equ 128     ; (C3b) an upload's first piece (usend.piece_first) is being framed: .h2_data and
                                 ; .h2_data_left are its rest, and it goes back to its caller once that is 0
+UH2S_BORROWED       equ 256     ; (C3e) .h2_body points into the connection's input (uh2_whole_ahead: a body in one
+                                ; DATA frame of the same read): lent to head() as it lies, never freed
 ; (C3a) The connection's block of an HTTP/2 upstream connection (upx.h2: one calloc, with HPACK's two tables, the
 ; request head's records and the decoder's strings behind the structure; freed with the connection's memory by
 ; ha_conn_free, so a routine that closed the connection may still read it until the batch ends).
@@ -1587,6 +1598,9 @@ struc uh2
     .idle_due:          resq 1
     .sibling:           resq 1  ; (step 3) the member's next HTTP/2 connection on this worker (upool.h2's list:
                                 ; more than one only with HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS), or 0
+    .due_next:          resq 1  ; (C3e) the next connection on worker.uh2_due (UH2F_DUE: on it), or 0
+    .frame_end:         resq 1  ; (C3e) the input's offset past the frame being handled (uh2_frames): where the frames
+                                ; after a head start, for uh2_whole_ahead's look
     .output:            resb httpasm_hpack_output_size  ; the decoder's output record
     .flags:             resd 1  ; UH2F_*
     .active:            resd 1  ; streams open
@@ -1622,6 +1636,8 @@ UH2F_NO_TIMER       equ 512     ; (step 2) its timer is never: every open stream
                                 ; up_cancel and ha_up_free find every open upstream connection)
 UH2F_PING           equ 2048    ; (C3c) our keep-alive PING awaits its ACK (uh2.ping_sent_ms: since when): its end is
                                 ; among the timer's moments whatever the policy, and nothing more is sent before it
+UH2F_DUE            equ 4096    ; (C3e) on worker.uh2_due: a batch of posts queued requests on it, and the batch's end
+                                ; settles it once (ha_uh2_settle_due)
 ; ha_uh2_fail's kinds beyond up_fail's own - upstream.asm's UF_NONE (0), UF_DIAL (1) and UF_UNSENT (2), which it takes too
 UH2_TIMEOUT         equ 3       ; the response window passed: its streams fail (-ETIMEDOUT), its queue goes elsewhere
 UH2_ABORT           equ 4       ; the worker ends: every request on it fails with the error, none is sent again
@@ -1798,6 +1814,7 @@ extern ha_uh2_adopt         ; (rdi = conn) -> eax 0 or -ENOMEM: (C3a step 4) an 
 extern ha_uh2_downgrade     ; (rdi = conn) -> eax 0 (upx.send set) or 1 (none left): (C3a step 4) HTTP/1.1 chosen
 extern ha_uh2_piece         ; (rdi = conn, rsi = usend): (C3b) piece_take's - a piece came for an HTTP/2 upload
                             ; starved for one: its content pumped, the turn settled
+extern ha_uh2_settle_due    ; (rdi = worker): (C3e) a batch of posts ended: the connections it filled settle once
 
 ; ---- the C library ----
 extern malloc

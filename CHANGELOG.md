@@ -10,6 +10,25 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Changed: the client's HTTP/2, measured against .NET's (2026-12-19)
+
+M5's client, C3e: `HttpAsmHandler` against `SocketsHttpHandler` over HTTP/2 found small requests (32 in flight)
+costing 4.9 times .NET's CPU on one core - about a `sendto` and two context switches a request, where .NET's handler
+writes about 25 requests' frames at once. Three changes, each measured, close it: small requests now cost 1.06 times
+.NET's CPU on one core, and on four the new default 0.72 times it, where the old default cost 2.5 times:
+
+| What | Where |
+|---|---|
+| A batch of posts settles each HTTP/2 connection it filled once - its HEADERS in one write, not one a request | the library |
+| A client engine's workers (`HTTPASM_SERVER_NO_LISTEN`) run under `SCHED_BATCH`: a post's wake no longer preempts its poster | the library |
+| A streamed post's HTTP/2 answer whose body came with its head - its stream's DATA right behind it in the same read, in one frame at most, the request's own content all gone - goes to `head()` whole, as an HTTP/1.1 answer does | the library |
+| One HTTP/2 connection per origin by default (`HTTPASM_UPSTREAM_ONE_WORKER`): it cost less CPU than one per worker in every scenario measured on four workers (RFC 9113 9.1 asks it of a client) | HttpAsm.Net.Http |
+| An origin carried on one worker holds `MaxConnectionsPerOrigin` whole there, not a worker's share | HttpAsm.Net.Http |
+| An origin whose server chose HTTP/1.1 when offered h2 as well is spoken to in HTTP/1.1 from that answer on, offering `http/1.1` alone, as `SocketsHttpHandler` stops offering it h2 - its requests spread over the workers again | HttpAsm.Net.Http |
+
+The per-worker model carried 1 MiB answers faster on four workers (four threads); it stays behind an internal switch.
+Not released yet.
+
 ### Changed: no post-handshake authentication on HTTP/2 (2026-12-19)
 
 RFC 9113 9.2.3 in the TLS engine (M5's client, C3d step 1), both roles. A client refuses a post-handshake
@@ -25,8 +44,7 @@ A new `httpasm_upstream_flags` member (M5's client, C3c step 3): every post of t
 server, a turn the upstream takes at its creation from a process-wide counter (upstreams made one after another land
 on the workers in turn), modulo the server's worker count. An HTTP/2 member then sees one connection per upstream,
 where without the flag each worker that posts keeps its own. `httpasm_exchange_send` stays on its exchange's worker.
-HttpAsm.Net.Http sets it only under an internal switch, for C3e's measurement of the two models: no public option
-selects it. Not released yet.
+HttpAsm.Net.Http sets it on its HTTP/2 upstreams by default since C3e's measurement (above). Not released yet.
 
 ### Added: the keep-alive PING, and .NET's HTTP/2 options in the `HttpClient` handler (2026-12-19)
 

@@ -53,9 +53,17 @@ using var client = new HttpClient(new HttpAsmHandler())
 - **A request for 3.0** is refused unless its policy lets it go lower: HTTP/3 comes later.
 - **The blocking engine** speaks HTTP/1.1 alone: it sends a request that may go lower as HTTP/1.1, and refuses one
   that must be HTTP/2.
+- **One connection per origin**, as .NET's handler keeps: every HTTP/2 request to an origin goes to one worker, which
+  sends it on that origin's connection. Measured against a connection per worker, it cost less CPU a request in every
+  scenario; a connection per worker carried 1 MiB answers faster on four cores, four threads reading them instead of
+  one ([the measurement](../benchmarks/httpclient.md#http2)). Footgun: that worker's one thread carries every HTTP/2
+  request of the origin.
+- **A server that chooses HTTP/1.1** when offered `h2` as well is spoken to in HTTP/1.1 from its first such answer on,
+  offering `http/1.1` alone, as .NET's handler stops offering it `h2`; the origin's requests then spread over the
+  workers, as HTTP/1.1's do.
 - **Past the server's stream limit** (its `SETTINGS_MAX_CONCURRENT_STREAMS`) the requests wait for a stream on the
-  open connection; with `EnableMultipleHttp2Connections` another connection opens for them. Each worker holds HTTP/2
-  connections of its own, so an origin may see one per worker before the limit matters.
+  open connection; with `EnableMultipleHttp2Connections` another connection opens for them, on the same worker, up to
+  `MaxConnectionsPerOrigin`.
 - **Keep-alive pings:** with `KeepAlivePingDelay` set, a connection from which nothing came for that long sends a
   PING, and one whose ACK does not come within `KeepAlivePingTimeout` is taken for broken: its requests fail with an
   `HttpRequestException` - except an idempotent request (not a streamed upload) whose answer had not begun, on a
@@ -204,6 +212,10 @@ The handler copies the options when it is built: changing them afterwards change
 - **`KeepAlivePingDelay` under the default policy** pings every pooled HTTP/2 connection while it idles - a frame
   each way per delay, for as long as `IdleTimeout` keeps it. `WithActiveRequests` pings only connections carrying a
   request.
+- **One origin's HTTP/2 requests run on one worker**: its connection, and any more `EnableMultipleHttp2Connections`
+  opens, belong to one worker, whose one thread carries them all - several origins spread over the workers, one origin
+  does not. On four cores that worker read 1 MiB answers 1.29 times slower than four workers each with a connection of
+  its own, and cost less CPU for every answer.
 - **Redirects are returned, not followed**, until the phase that brings them: a 3xx answer is the response.
 
 What it costs against `SocketsHttpHandler`, measured: [the HttpClient handler's benchmarks](../benchmarks/httpclient.md).

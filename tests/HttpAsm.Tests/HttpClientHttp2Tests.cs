@@ -14,6 +14,7 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using HttpAsm.Net.Http;
+using HttpAsm.Net.Http.Internal;
 
 namespace HttpAsm.Tests;
 
@@ -29,6 +30,7 @@ namespace HttpAsm.Tests;
 /// none by default, a connection broken when its ping goes unanswered, and more connections past the server's stream
 /// limit only with EnableMultipleHttp2Connections.
 /// </summary>
+[Collection(nameof(OneWorkerCollection))]          // (C3e) its handler's HTTP/2 upstreams are ONE_WORKER ones by default
 public sealed class HttpClientHttp2Tests
 {
     /// <summary>A Kestrel server on 127.0.0.1 (its own port), and the protocol of every request it served.</summary>
@@ -529,6 +531,111 @@ public sealed class HttpClientHttp2Tests
             Assert.True(answers is ["1", var other] && other == (enable ? "2" : "1"), $"{who}: {string.Join(",", answers)}");
             Assert.True(limited.Connections == (enable ? 2 : 1), $"{who}: {limited.Connections} connections");
             limited.AssertNoFailures();
+        }
+    }
+
+    /// <summary>
+    /// (C3e) An origin carried on one worker - HTTP/2's default, one connection per origin - holds
+    /// MaxConnectionsPerOrigin whole there: with four workers, a limit of 2 and EnableMultipleHttp2Connections, a server
+    /// of one stream a connection gets two connections (a worker's share, 2 / 4, would have been one) and two requests
+    /// in flight at once, and a third request waits for a stream. The server holds each answer until two requests are in
+    /// flight (or 1.5 s); the first request goes alone, so the server's SETTINGS are read before the others (the client
+    /// sends its first requests without waiting for them).
+    /// </summary>
+    [Fact]
+    public async Task HoldsTheWholeConnectionLimitOnTheOriginsWorker()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        int inFlight = 0;
+        var held = new ManualResetEventSlim();
+        var two = new ManualResetEventSlim();
+        using var limited = new RawH2Origin((peer, index) =>
+        {
+            peer.Handshake((3, 1));                                 // SETTINGS_MAX_CONCURRENT_STREAMS: one stream
+            while (peer.ReadRequest() is { } request)
+            {
+                if (Interlocked.Increment(ref inFlight) >= 2)
+                {
+                    two.Set();
+                }
+
+                held.Set();
+                two.Wait(1_500);                                    // two in flight at once, if the client allows it
+                Interlocked.Decrement(ref inFlight);
+                peer.Respond(request.Stream, 200, Encoding.ASCII.GetBytes($"{index}"));
+            }
+        });
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions
+        {
+            Workers = 4,
+            MaxConnectionsPerOrigin = 2,
+            EnableMultipleHttp2Connections = true,
+        }))
+        {
+            Timeout = TimeSpan.FromSeconds(30),
+        };
+        Task<string> one = H2Get(client, limited.Port, ct);
+        Assert.True(held.Wait(10_000, ct), "the first request never came");
+        Pause.AtLeast(100);                                         // the server's SETTINGS read by now
+        string[] answers = await Task.WhenAll(one, H2Get(client, limited.Port, ct), H2Get(client, limited.Port, ct));
+        Assert.Equal(3, answers.Length);
+        Assert.True(two.IsSet, $"never two requests in flight at once ({limited.Connections} connections): the origin's limit was a worker's share");
+        Assert.Equal(2, limited.Connections);
+        limited.AssertNoFailures();
+    }
+
+    /// <summary>
+    /// (C3e) .NET's rule for an origin whose server chose HTTP/1.1 when offered h2 too (2.0 under RequestVersionOrLower
+    /// over TLS: the Either kind) - SocketsHttpHandler's pool "disables further HTTP2 attempts" -: from the first HTTP/1.1
+    /// answer on, the engine routes the origin's requests as HTTP/1.1 (its own upstream, offering http/1.1 alone, spread
+    /// over the workers), so they leave the one-worker upstream HTTP/2's model gives an Either origin. Proven on the
+    /// workers engine itself (four workers) against Kestrel over TLS: speaking HTTP/1.1 alone, the routing turns at the
+    /// first answer and every later request - twelve at once - is answered over HTTP/1.1 on connections other than the
+    /// first answer's; speaking both, h2 is chosen and the routing stays.
+    /// </summary>
+    /// <param name="http2">Whether Kestrel speaks HTTP/2 beside HTTP/1.1.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SpeaksHttp11ToAnOriginWhoseServerChoseIt(bool http2)
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using var pki = new TlsTestPki();
+        await using KestrelOrigin server = await Kestrel(http2 ? HttpProtocols.Http1AndHttp2 : HttpProtocols.Http1, pki.Server, ct);
+        // The handler's own copy of the options (Clone: the trusted roots read into DER, as the engine takes them).
+        using var engine = new WorkersEngine(new HttpAsmClientOptions
+        {
+            Workers = 4,
+            Tls = new HttpAsmTlsOptions { TrustedRoots = [pki.Root] },
+        }.Clone());
+        var origin = new Origin(IPAddress.Loopback, (ushort)server.Port, $"localhost:{server.Port}", Tls: true, Host: "localhost",
+                                Kind: ProtocolKind.Either);
+        Assert.Equal(ProtocolKind.Either, engine.Route(origin).Kind);
+
+        async Task<string> Get()
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"https://localhost:{server.Port}/protocol")
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+            };
+            using HttpResponseMessage response = await engine.SendAsync(request, origin, ct);
+            return $"{response.Version} {await response.Content.ReadAsStringAsync(ct)}";
+        }
+
+        string expected = http2 ? "2.0 HTTP/2" : "1.1 HTTP/1.1";
+        Assert.Equal(expected, await Get());
+        string first = Assert.Single(server.Connections);
+        Assert.Equal(http2 ? ProtocolKind.Either : ProtocolKind.Http11, engine.Route(origin).Kind);
+        string[] later = await Task.WhenAll(Enumerable.Range(0, 12).Select(_ => Get()));
+        Assert.All(later, answer => Assert.Equal(expected, answer));
+        if (!http2)
+        {
+            // Every later request went through the HTTP/1.1 upstream: the first answer's connection, idle in the Either
+            // upstream, carried none of them.
+            Assert.Equal(1, server.Connections.Count(id => id == first));
         }
     }
 }

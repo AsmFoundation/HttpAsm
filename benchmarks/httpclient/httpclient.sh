@@ -52,6 +52,16 @@
 # revocation check, HttpAsmHandler through HttpAsmTlsOptions.TrustedRoots), so both validate the same chain. Kept-alive
 # connections make the steady state's records the cost, the handshakes falling in the warm-up; raw has no TLS and is
 # refused in an https run.
+# H2=on (M5's client, C3e, 2026-12-19): every request HTTP/2 alone (HTTPCLIENT_BENCH_H2: version 2.0 under
+# RequestVersionExact) - by prior knowledge in the clear (httpasm-serve takes h2c on the same port), or with TLS=on over
+# ALPN's h2, which httpasm-serve then offers alone. KINDS defaults to "sockets workers workers-perworker":
+# SocketsHttpHandler's HTTP/2 (one connection per origin, its default) against the two connection models of
+# HttpAsmHandler's workers engine (one per origin, its default since C3e's measurement; one per worker,
+# workers-perworker); raw and blocking speak HTTP/1.1 alone and are refused (workers-multi and sockets-multi, not by
+# default, add EnableMultipleHttp2Connections). WORKERS (default 1, HTTPCLIENT_BENCH_WORKERS) is the workers kinds'
+# worker count: with one, on the client's
+# one CPU, the two models are the same work - their ratio is the run's own noise -, so they differ only when CLIENT_CPU
+# lists as many CPUs as WORKERS says (taskset takes a list: CLIENT_CPU=0-3 WORKERS=4).
 # The server: httpasm-serve (tests/interop/serve.c) in the clear, built here against the worktree's
 # Release library, its workers on SERVER_CPUS: four CPUs against the client's one, so it is never the
 # limit.
@@ -77,14 +87,32 @@ rounds="${ROUNDS:-5}"
 client_cpu="${CLIENT_CPU:-2}"
 server_cpus="${SERVER_CPUS:-8-11}"
 server_workers="${SERVER_WORKERS:-4}"
-kinds="${KINDS:-sockets alone raw blocking workers}"
 tls="${TLS:-off}"
 case "$tls" in on|off) ;; *) echo "httpclient.sh: TLS is on or off, not $tls" >&2; exit 2 ;; esac
+# (C3e) HTTP/2 alone, and the workers kinds' worker count (the header says when the two models differ)
+h2="${H2:-off}"
+case "$h2" in on|off) ;; *) echo "httpclient.sh: H2 is on or off, not $h2" >&2; exit 2 ;; esac
+workers="${WORKERS:-1}"
+case "$workers" in ''|*[!0-9]*|0) echo "httpclient.sh: WORKERS is a count of 1 or more, not $workers" >&2; exit 2 ;; esac
+if [ "$h2" = on ]; then
+  kinds="${KINDS:-sockets workers workers-perworker}"
+else
+  kinds="${KINDS:-sockets alone raw blocking workers}"
+fi
 if [ "$tls" = on ]; then
   for k in $kinds; do
     case "$k" in raw|*:raw@*) echo "httpclient.sh: raw has no TLS: leave it out of KINDS when TLS=on" >&2; exit 2 ;; esac
   done
 fi
+if [ "$h2" = on ]; then
+  for k in $kinds; do
+    case "$k" in raw|*:raw@*|blocking|*:blocking@*)
+      echo "httpclient.sh: $k speaks HTTP/1.1 alone: leave it out of KINDS when H2=on" >&2; exit 2 ;;
+    esac
+  done
+fi
+export HTTPCLIENT_BENCH_WORKERS="$workers"
+[ "$h2" = on ] && export HTTPCLIENT_BENCH_H2=1
 scenarios="${SCENARIOS:-small large serial slow}"
 dotnet="${DOTNET:-$HOME/.dotnet/dotnet}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -123,6 +151,12 @@ if [ "$tls" = on ]; then
   scheme=https
   serve_tls=(--cert "$work/tls/server.pem" --key "$work/tls/server.key" --alpn http/1.1)
   curl_tls=(--cacert "$work/tls/ca.pem")
+  # (C3e) H2=on over TLS: the server offers h2 alone, and the readiness probe below asks for it too (a curl offering
+  # http/1.1 alone would find no protocol in common)
+  if [ "$h2" = on ]; then
+    serve_tls=(--cert "$work/tls/server.pem" --key "$work/tls/server.key" --alpn h2)
+    curl_tls+=(--http2)
+  fi
   export HTTPCLIENT_BENCH_TRUST="$work/tls/ca.pem"
 fi
 taskset -c "$server_cpus" "$serve" --port "$port" --workers "$server_workers" "${serve_tls[@]}" > "$work/serve.log" 2>&1 &
@@ -227,7 +261,8 @@ done
 
 {
   echo "# httpclient.sh, $(date '+%F %H:%M')"
-  [ "$tls" = on ] && echo "- over TLS (TLS=on): https to httpasm-serve's P-256 leaf, http/1.1 over ALPN, every kind trusting the bench's root alone"
+  [ "$tls" = on ] && echo "- over TLS (TLS=on): https to httpasm-serve's P-256 leaf, $([ "$h2" = on ] && echo h2 || echo http/1.1) over ALPN, every kind trusting the bench's root alone"
+  [ "$h2" = on ] && echo "- over HTTP/2 alone (H2=on): version 2.0 under RequestVersionExact for every kind ($([ "$tls" = on ] && echo "ALPN's h2" || echo "prior knowledge in the clear")); the workers kinds with $workers worker(s) - workers one HTTP/2 connection per origin (its default), workers-perworker one per worker"
   echo "- tree: $repo ($measured); $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"
   echo "- the client on CPU $client_cpu, httpasm-serve's $server_workers workers on $server_cpus; $rounds rounds of $seconds s after a 2 s warm-up; $("$dotnet" --list-runtimes | grep -m1 'Microsoft.NETCore.App 10\.' | cut -d' ' -f1-2) (the bench's net10.0)"
   echo

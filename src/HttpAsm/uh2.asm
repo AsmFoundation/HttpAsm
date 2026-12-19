@@ -206,11 +206,24 @@ ha_uh2_take:
     jne     .taken                          ; still dialling: the dial's end starts the queue
     test    dword [r12 + uh2.flags], UH2F_BUSY
     jnz     .taken                          ; inside its own turn: the turn's end starts it
+    ; (C3e) Inside a batch of posts (ha_up_posted): the batch's end starts it (ha_uh2_settle_due), with every other
+    ; request the batch gives this connection - their HEADERS in one flush, where settling here sent each alone.
+    mov     rax, [rbx + upool.worker]
+    cmp     dword [rax + worker.up_batching], 0
+    jne     .due
     mov     rbx, r15                        ; (uh2_settle's registers: rbx = conn, r12 = uh2)
     call    uh2_settle                      ; started now, the output sent (a failure there is the request's done())
 .taken:
     xor     eax, eax
     jmp     .out
+.due:
+    test    dword [r12 + uh2.flags], UH2F_DUE
+    jnz     .taken                          ; on the batch's list already
+    or      dword [r12 + uh2.flags], UH2F_DUE
+    mov     rcx, [rax + worker.uh2_due]
+    mov     [r12 + uh2.due_next], rcx
+    mov     [rax + worker.uh2_due], r12
+    jmp     .taken
 .dial:
     mov     rdi, rbx
     mov     esi, r14d
@@ -258,6 +271,44 @@ ha_uh2_take:
     pop     r13
     pop     r12
     pop     rbp
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_uh2_settle_due: (C3e) the end of a batch of posts (ha_up_posted): every HTTP/2 connection the batch gave requests
+;   to (worker.uh2_due, through uh2.due_next: ha_uh2_take linked it instead of settling it for each request) settles
+;   once now - its queued requests' HEADERS and content written together and sent in one flush, where C3e measured a
+;   sendto a request at 32 streams in flight. A connection that closed during the batch (a cancel's, a failure's: its
+;   memory waits for the turn's reap, ha_conn_reap, so the list may still name it) is skipped: its requests were failed
+;   or sent elsewhere by its close. The list is emptied before the walk, so a settle that dispatches a request again
+;   (uh2_settle's failures: ha_uh2_fail) settles that request's new connection at once, outside the batch's rule.
+;   In: rdi = worker (worker.up_batching 0: the batch is over). Clobbers the caller-saved registers. Keeps rbx, rbp,
+;   r12-r15.
+; -----------------------------------------------------------------------------
+global ha_uh2_settle_due:function hidden (ha_uh2_settle_due.end - ha_uh2_settle_due)
+align 16
+ha_uh2_settle_due:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     r13, [rdi + worker.uh2_due]
+    mov     qword [rdi + worker.uh2_due], 0
+.each:
+    test    r13, r13
+    jz      .out
+    mov     r12, r13                        ; (uh2_settle's registers: rbx = conn, r12 = uh2)
+    mov     r13, [r12 + uh2.due_next]
+    mov     qword [r12 + uh2.due_next], 0
+    and     dword [r12 + uh2.flags], ~UH2F_DUE
+    mov     rbx, [r12 + uh2.conn]
+    test    dword [rbx + conn.flags], C_CLOSED | C_ZOMBIE
+    jnz     .each                           ; closed in the batch: nothing of it to settle
+    call    uh2_settle                      ; the queue started, the output sent (a failure there is the requests' done())
+    jmp     .each
+.out:
+    pop     r13
+    pop     r12
     pop     rbx
     ret
 .end:
@@ -1914,6 +1965,7 @@ uh2_frames:
     mov     r8d, r14d
     mov     esi, r15d
     lea     r13, [r13 + r14 + H2_FRAME_HEADER]  ; past it: the handlers never move the input
+    mov     [r12 + uh2.frame_end], r13      ; (C3e) where the frames after it start: uh2_whole_ahead looks there
     call    uh2_frame
     test    eax, eax
     jz      .frame
@@ -2559,6 +2611,12 @@ uh2_section:
     call    uh2_answer
     jmp     .out
 .streams:
+    ; (C3e) Its body whole in this read already: answered whole (uh2_whole_ahead), as an HTTP/1.1 answer whose body
+    ; came with its head is - else head() now, and the body streams.
+    mov     rdi, r13
+    call    uh2_whole_ahead                 ; eax = 1: answered, the stream gone
+    test    eax, eax
+    jnz     .done
     mov     rdi, r13
     call    uh2_stream_head                 ; (eax 0: the connection stays open)
     jmp     .out
@@ -2767,6 +2825,10 @@ uh2_answer:
     mov     rax, [r13 + usend.h2_head]
     mov     [rsp + AN_HEAD], rax
     mov     rax, [r13 + usend.h2_body]
+    test    dword [r13 + usend.h2_flags], UH2S_BORROWED
+    jz      .owned
+    xor     eax, eax                        ; (C3e) lent from the input (uh2_whole_ahead): nothing of ours to free
+.owned:
     mov     [rsp + AN_BODY], rax
     mov     r15, [r13 + usend.h2_trailers]
     mov     rdi, r13
@@ -2797,6 +2859,120 @@ uh2_answer:
 .done:
     xor     eax, eax
     add     rsp, 16
+    pop     r15
+    pop     r14
+    pop     r13
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_whole_ahead: (C3e) a streamed post's final head without END_STREAM (uh2_section's .streams). When the frames right
+;   after it in this read are its own stream's DATA alone, the last with END_STREAM, every one whole in the input, its
+;   data in one frame at most, and within what the frame-by-frame path checks them against - the frame size, the
+;   padding, the stream's and the connection's windows, the content-length -, the answer is whole already: it goes to
+;   head() whole (stream NULL) through uh2_answer, as an HTTP/1.1 answer whose body came with its head does - one
+;   callback, where streaming it took head(), a read posted back and on_body (C3e measured that round trip on every
+;   small answer). The body is lent from the input as it lies (UH2S_BORROWED: valid through head(), as every answer's
+;   octets are); the frames stay in the input, and uh2_frames then drops them as a gone stream's (uh2_data counts them
+;   against the connection's window there, as any). Anything else - a frame of another kind or stream between, one not
+;   whole yet, data in two frames or more, a check the frame-by-frame path would fail - leaves the body to stream as
+;   before, so nothing is answered here that the frames would refuse; and so does a request whose own content is still
+;   going (no END_STREAM of ours yet: an upload's pieces, a lent body being framed), whose caller may still touch it
+;   until the streamed body's end.
+;   In: rbx = conn, r12 = uh2 (frame_end: past the head's last frame), rdi = usend (open, UH2S_FINAL, its head kept, no
+;   body held yet). Out: eax = 1 (answered: the stream is gone), 0 (not whole in this read: stream it).
+;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+WA_DATA     equ 0       ; the data's first octet in the input (0: no data yet)
+WA_LENGTH   equ 8       ; its octets
+align 16
+uh2_whole_ahead:
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 32                         ; three pushes + 32: aligned for the call
+    mov     r13, rdi
+    ; Only a request whose own content has all gone (our END_STREAM: a GET's on its HEADERS, a body's on its last DATA):
+    ; head() whole is the request's final status, after which its caller may touch nothing of it - an upload still
+    ; sending its pieces, or a lent body still being framed, keeps its record until the streamed body's end, as before.
+    test    dword [r13 + usend.h2_flags], UH2S_ENDED_LOCAL
+    jz      .stream
+    xor     eax, eax
+    mov     [rsp + WA_DATA], rax
+    mov     [rsp + WA_LENGTH], rax
+    mov     r14, [r12 + uh2.frame_end]      ; the next frame's offset in the input
+    xor     r15d, r15d                      ; the frames' payloads so far (padding counts against the windows too)
+.frame:
+    mov     rsi, [rbx + conn.rbuf]
+    mov     rax, [rbx + conn.rlen]
+    sub     rax, r14
+    cmp     rax, H2_FRAME_HEADER
+    jb      .stream                         ; no whole header: the body has not all come
+    mov     ecx, [rsi + r14]
+    bswap   ecx                             ; the length's three octets, then the type
+    mov     edx, ecx
+    shr     edx, 8                          ; the payload's length
+    cmp     edx, UH2_FRAME_MAX
+    ja      .stream                         ; uh2_frames' FRAME_SIZE_ERROR: its to find
+    lea     r8, [rdx + H2_FRAME_HEADER]
+    cmp     rax, r8
+    jb      .stream                         ; not whole yet
+    cmp     cl, H2_DATA
+    jne     .stream                         ; another kind between: frame by frame
+    mov     eax, [rsi + r14 + 5]
+    bswap   eax
+    and     eax, H2_MAX_WINDOW
+    cmp     eax, [r13 + usend.h2_id]
+    jne     .stream                         ; another stream's between: frame by frame
+    movzx   r9d, byte [rsi + r14 + 4]       ; the flags
+    lea     r10, [rsi + r14 + H2_FRAME_HEADER]  ; the payload
+    mov     r11d, edx                       ; its data, less any padding
+    add     r15, rdx
+    cmp     r15, [r12 + uh2.recv_window]
+    ja      .stream                         ; past the connection's window (uh2_data's .flow)
+    mov     eax, [r13 + usend.h2_recv_window]
+    cmp     r15, rax
+    ja      .stream                         ; past the stream's (uh2_data's .stream_flow)
+    test    r9d, H2_FLAG_PADDED
+    jz      .unpadded
+    test    edx, edx
+    jz      .stream                         ; no room for the pad length (uh2_data's .protocol)
+    movzx   eax, byte [r10]
+    inc     r10
+    dec     r11d
+    cmp     eax, r11d
+    ja      .stream                         ; padding as long as the payload or longer
+    sub     r11d, eax
+.unpadded:
+    test    r11d, r11d
+    jz      .counted                        ; an empty DATA: no data of its own
+    cmp     qword [rsp + WA_DATA], 0
+    jne     .stream                         ; data in a second frame: streamed (one frame is lent, never copied)
+    mov     [rsp + WA_DATA], r10
+    mov     [rsp + WA_LENGTH], r11
+.counted:
+    add     r14, r8                         ; past it
+    test    r9d, H2_FLAG_END_STREAM
+    jz      .frame
+    ; The end: the content-length, when the head gave one, must be the body's (uh2_data's and uh2_answer's checks).
+    test    dword [r13 + usend.h2_response + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_CONTENT_LENGTH
+    jz      .whole
+    mov     rax, [rsp + WA_LENGTH]
+    cmp     rax, [r13 + usend.h2_response + httpasm_client_response.head + httpasm_response_head.content_length]
+    jne     .stream
+.whole:
+    mov     rax, [rsp + WA_DATA]
+    mov     [r13 + usend.h2_body], rax      ; (0 with no data: uh2_answer lends its empty body)
+    mov     rax, [rsp + WA_LENGTH]
+    mov     [r13 + usend.h2_body_length], rax
+    or      dword [r13 + usend.h2_flags], UH2S_BORROWED
+    mov     rdi, r13
+    call    uh2_answer                      ; head() whole, the stream gone (rbx = conn, r12 = uh2)
+    mov     eax, 1
+    jmp     .out
+.stream:
+    xor     eax, eax
+.out:
+    add     rsp, 32
     pop     r15
     pop     r14
     pop     r13

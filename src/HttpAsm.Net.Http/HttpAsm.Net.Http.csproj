@@ -34,5 +34,10 @@
     <!-- (M5's client, C2) The bench reached internals while C2's ways of handing a body over were an internal switch
          under measurement (2026-12-17 to 12-18); the measurement decided, the switch went, and the bench uses only the
          public API again. -->
+    <!-- (C3e, 2026-12-19) Again for a measurement: the bench's workers-perworker kind sets the internal
+         HttpAsmClientOptions.Http2ConnectionPerWorker (one HTTP/2 connection per worker) beside the default model,
+         which C3e's measurement made one per origin. When the owner picks, the switch goes public or goes, and so does
+         this line. -->
+    <InternalsVisibleTo Include="httpclient-bench" />
   </ItemGroup>
 </Project>

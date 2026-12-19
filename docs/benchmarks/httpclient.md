@@ -14,6 +14,42 @@ ratios, `SocketsHttpHandler`'s CPU over the engine's. Above 1, HttpAsm's handler
 | slow | 256 requests in flight, each answered 50 ms after it came: the server allows 5,120 a second |
 | connect | 128-octet answers, 8 in flight, each request on a connection of its own (`Connection: close`) |
 
+## HTTP/2
+
+**2026-12-19.** Every request HTTP/2 alone - version 2.0 under `RequestVersionExact` - in the clear by prior knowledge,
+to the server's own HTTP/2, which allows 100 streams on a connection. `Workers` on one core:
+
+| Scenario | `Workers` |
+|---|---:|
+| small | 0.947 (0.922-0.969) |
+| large | **1.381** (1.087-1.896) |
+| serial | 0.936 (0.918-0.950) |
+| slow | **1.149** (0.990-1.308), at one connection's 1,988 a second, as `SocketsHttpHandler` |
+
+On four cores - the client on four, with four workers, and the server on four others - an origin's HTTP/2 requests can
+share the workers two ways: all of them on one worker's one connection, as `SocketsHttpHandler` keeps one connection
+per origin (the handler's default), or each worker on a connection of its own (measured beside it, not offered):
+
+| Scenario | One connection (the default) | One per worker |
+|---|---:|---:|
+| small | **1.393** (1.355-1.430), 268,000 a second against .NET's 247,000 | 0.875 (0.858-0.893), 234,000 a second |
+| large | **2.525** (2.152-3.255), 1,379 a second against .NET's 1,150 | 2.103 (2.022-2.351), 1,773 a second |
+| serial | **1.137** (1.102-1.160) | 1.093 (1.084-1.101) |
+| slow | **1.627** (1.574-1.713), at one connection's 1,995 a second, as .NET's | 1.331 (1.239-1.440), 5,102 a second |
+
+- **One connection per origin costs the least CPU** in every scenario. A connection per worker carries 1 MiB answers
+  1.29 times faster (four threads read them, not one), and reaches the slow origin's 5,120 a second where one
+  connection stops at its 100 streams.
+- **Past the stream limit, `EnableMultipleHttp2Connections`** opens another connection for either handler: in the slow
+  scenario both then reach the server's rate, 5,100 a second, `Workers` at 1.24 times less CPU than
+  `SocketsHttpHandler` under the same option.
+- **The first build of the HTTP/2 client**, measured the same day, cost 4.9 times .NET's CPU on a small request on one
+  core (0.203). Each request woke the worker, which sent its HEADERS alone - a `sendto` a request, where .NET's handler
+  writes about 25 requests' frames in one - and a 128-octet body came back through a read of its own. Three changes
+  brought it to 0.947: the worker takes the requests posted while it ran as a batch, each connection sending the
+  batch's HEADERS in one write; a client's workers run under `SCHED_BATCH`, so a post no longer runs the worker ahead
+  of the thread still posting; and an answer whose body came in the same read as its head goes to the caller whole.
+
 ## Request bodies
 
 **2026-12-18.** Since the client's phase C2, `Workers` sends a content that is not one of the four kept types as it
@@ -104,3 +140,6 @@ worker rather than copied.
   thread for its whole exchange.
 - One request at a time in the clear, `Workers` costs more than `SocketsHttpHandler`: each request crosses to a worker
   and back, two thread switches against one.
+- Over HTTP/2 on one core, `Workers` costs 5.6% more than `SocketsHttpHandler` on 128-octet answers with many in flight
+  and 6.8% more one at a time, and less on 1 MiB answers and a slow origin; on four cores, with its one connection per
+  origin, less in every scenario.

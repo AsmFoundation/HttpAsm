@@ -1807,6 +1807,9 @@ public sealed unsafe class UpstreamH2Tests
             peer.SendData(open, body.AsSpan(0, 1000), false);       // delivered, and paused
             peer.SendData(open, body.AsSpan(1000), false);          // held
             peer.SendHeaders(ended, false, (":status", "200"), ("content-length", "2000"));
+            // (C3e) The head read alone first: a whole body right behind it in the same read goes to head() whole
+            // (uh2_whole_ahead), and this stream must stream and end while its reader waits.
+            peer.Sync();
             peer.SendData(ended, body, true);                       // held, ended: detached
             peer.Sync();
             ready.Set();
@@ -2255,6 +2258,9 @@ public sealed unsafe class UpstreamH2Tests
                 byte[] answer = Encoding.ASCII.GetBytes("body of " + path);
                 peer.SendHeaders(requests[path], false, (":status", "200"),
                     ("content-length", answer.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                // (C3e) the head read alone first, so the body streams and ends while its reader waits (a whole body
+                // behind it in the same read would go to head() whole: uh2_whole_ahead)
+                peer.Sync();
                 peer.SendData(requests[path], answer, true);
                 peer.Sync();
             }
@@ -4405,6 +4411,332 @@ public sealed unsafe class UpstreamH2Tests
         }
     }
 
+    /// <summary>
+    /// (C3e) A streamed post's answer whose body came in the read that brought its head goes to head() whole - no stream,
+    /// no on_body -, as an HTTP/1.1 answer whose body came with its head does (uh2_whole_ahead): one DATA frame and its
+    /// END_STREAM with a content-length; data, then an empty last DATA, with none; a padded DATA. Pulled and pushed alike,
+    /// one connection. Each answer is one write of the origin's, so one read of the client's takes it whole.
+    /// </summary>
+    /// <param name="pull">Pulled reads, or pushed chunks.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnswersWholeTheBodyThatCameWithItsHead(bool pull)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            for (int i = 0; i < 3; i++)
+            {
+                H2Request request = peer.Next();
+                int s = request.Stream;
+                byte[] answer = request.Pseudo(":path") switch
+                {
+                    "/length" => [.. H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders, s, peer.Block((":status", "200"), ("content-length", "5"))),
+                        .. H2Peer.Frame(H2Peer.Data, H2Peer.EndStream, s, "hello"u8.ToArray())],
+                    "/empty-end" => [.. H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders, s, peer.Block((":status", "200"))),
+                        .. H2Peer.Frame(H2Peer.Data, 0, s, "x"u8.ToArray()), .. H2Peer.Frame(H2Peer.Data, H2Peer.EndStream, s, [])],
+                    _ => [.. H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders, s, peer.Block((":status", "200"))),
+                        .. H2Peer.Frame(H2Peer.Data, H2Peer.Padded | H2Peer.EndStream, s, [2, (byte)'a', (byte)'b', 0, 0])],
+                };
+                peer.SendRaw(answer);
+            }
+
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            foreach ((string path, string body) in new[] { ("/length", "hello"), ("/empty-end", "x"), ("/padded", "ab") })
+            {
+                StreamCall call = streams.Post(upstream, path, pull, push: (_, _) => 0);
+                call.WaitHead();
+                Assert.Equal(0, call.HeadError);
+                Assert.Equal(200, call.Status);
+                Assert.Equal(0, call.Stream);                       // whole: no stream to read
+                Assert.Equal(body, call.WholeBody);
+                Assert.Empty(call.Calls);                           // and no on_body at all
+            }
+
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3e) What did not all come with its head streams as before - each of uh2_whole_ahead's refusals, one request
+    /// each on one connection: the head read alone (a PING behind it); the end not in the read; data in two frames;
+    /// another stream's frame between; a content-length the body misses (which then fails the body, as it always did); a
+    /// frame cut by the read. head() names a stream every time, and the body comes, or fails, through it. (The windows'
+    /// refusals cannot be met: a streamed stream's window is 64 KiB at its final head, and the frames after the head all
+    /// lie in an input of 64 KiB with the head's frame - their payloads stay below it; the connection's never falls below
+    /// 8 MiB less a read. tests/coverage/unreachable.tsv holds both.)
+    /// </summary>
+    [Fact]
+    public void StreamsABodyThatDidNotAllComeWithItsHead()
+    {
+        Platform.RequireLinuxX64();
+        var headSeen = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            byte[] Head(int s, params (string Name, string Value)[] block) => H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders, s, peer.Block(block));
+            byte[] Data(int s, int flags, byte[] payload) => H2Peer.Frame(H2Peer.Data, flags, s, payload);
+            H2Request request = peer.Next();                        // /apart: the head alone in its read
+            peer.SendRaw([.. Head(request.Stream, (":status", "200")), .. H2Peer.Frame(H2Peer.Ping, 0, 0, new byte[8])]);
+            peer.Sync();
+            peer.SendRaw(Data(request.Stream, H2Peer.EndStream, "apart"u8.ToArray()));
+            request = peer.Next();                                  // /open: the end not in the read
+            peer.SendRaw([.. Head(request.Stream, (":status", "200")), .. Data(request.Stream, 0, "op"u8.ToArray())]);
+            peer.Sync();
+            peer.SendRaw(Data(request.Stream, H2Peer.EndStream, "en"u8.ToArray()));
+            request = peer.Next();                                  // /two: data in two frames
+            peer.SendRaw([.. Head(request.Stream, (":status", "200")), .. Data(request.Stream, 0, "tw"u8.ToArray()),
+                .. Data(request.Stream, H2Peer.EndStream, "o"u8.ToArray())]);
+            H2Request a = peer.Next(), b = peer.Next();              // /other-a, /other-b: b's head between a's head and end
+            (a, b) = a.Pseudo(":path") == "/other-a" ? (a, b) : (b, a);
+            peer.SendRaw([.. Head(a.Stream, (":status", "200")), .. H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders | H2Peer.EndStream, b.Stream,
+                peer.Block((":status", "204"))), .. Data(a.Stream, H2Peer.EndStream, "aa"u8.ToArray())]);
+            request = peer.Next();                                  // /length: a body the content-length misses
+            peer.SendRaw([.. Head(request.Stream, (":status", "200"), ("content-length", "5")),
+                .. Data(request.Stream, H2Peer.EndStream, "hey"u8.ToArray())]);
+            request = peer.Next();                                  // /partial: a frame the read cuts
+            byte[] partial = Data(request.Stream, H2Peer.EndStream, "partial"u8.ToArray());
+            peer.SendRaw([.. Head(request.Stream, (":status", "200")), .. partial.AsSpan(0, FrameHeaderOctets + 3)]);
+            Assert.True(headSeen.Wait(10_000), "the partial answer's head never reached head()");
+            peer.SendRaw(partial.AsSpan(FrameHeaderOctets + 3));
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            foreach ((string path, string body) in new[] { ("/apart", "apart"), ("/open", "open"), ("/two", "two") })
+            {
+                StreamCall call = streams.Post(upstream, path, pull: true);
+                call.WaitHead();
+                Assert.NotEqual(0, call.Stream);                    // streamed, as before C3e
+                Assert.Equal(1, call.ReadToEnd(1024));
+                Assert.Equal(body, Encoding.ASCII.GetString(call.Body));
+            }
+
+            StreamCall otherA = streams.Post(upstream, "/other-a", pull: true);
+            StreamCall otherB = streams.Post(upstream, "/other-b", pull: true);
+            otherA.WaitHead();
+            otherB.WaitHead();
+            Assert.NotEqual(0, otherA.Stream);
+            Assert.Equal(1, otherA.ReadToEnd(1024));
+            Assert.Equal("aa", Encoding.ASCII.GetString(otherA.Body));
+            Assert.Equal(204, otherB.Status);                       // its head ended its stream: whole, as always
+
+            StreamCall length = streams.Post(upstream, "/length", pull: true);
+            length.WaitHead();
+            Assert.NotEqual(0, length.Stream);
+            Assert.Equal(-(Rule + 18), length.ReadToEnd(1024));     // HTTPASM_ERROR_CONTENT_LENGTH's rule, as before
+
+            StreamCall partial = streams.Post(upstream, "/partial", pull: true);
+            partial.WaitHead();
+            Assert.NotEqual(0, partial.Stream);
+            headSeen.Set();
+            Assert.Equal(1, partial.ReadToEnd(1024));
+            Assert.Equal("partial", Encoding.ASCII.GetString(partial.Body));
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>An HTTP/2 frame's header (RFC 9113 4.1): 9 octets - where a test cuts a frame after it.</summary>
+    private const int FrameHeaderOctets = 9;
+
+    /// <summary>
+    /// (C3e) The refusals that end the connection stream too, nothing answered from what the frames refuse: a padded DATA
+    /// with no room for its pad length, a pad as long as its payload, a frame past our SETTINGS_MAX_FRAME_SIZE - each right
+    /// behind the head, each a connection error of the client's (GOAWAY, PROTOCOL_ERROR or FRAME_SIZE_ERROR), the body
+    /// failing with -EPROTO after head() named its stream. One connection each.
+    /// </summary>
+    /// <param name="shape">Which refusal.</param>
+    [Theory]
+    [InlineData("padded-empty")]
+    [InlineData("pad-too-long")]
+    [InlineData("frame-too-large")]
+    public void StreamsAndFailsWhatTheFramesRefuse(string shape)
+    {
+        Platform.RequireLinuxX64();
+        uint goaway = uint.MaxValue;
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            H2Request request = peer.Next();
+            int s = request.Stream;
+            byte[] head = H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders, s, peer.Block((":status", "200")));
+            byte[] bad = shape switch
+            {
+                "padded-empty" => H2Peer.Frame(H2Peer.Data, H2Peer.Padded | H2Peer.EndStream, s, []),
+                "pad-too-long" => H2Peer.Frame(H2Peer.Data, H2Peer.Padded | H2Peer.EndStream, s, [5, (byte)'x', (byte)'y']),
+                _ => H2Peer.Frame(H2Peer.Data, H2Peer.EndStream, s, new byte[20000]),
+            };
+            peer.SendRaw([.. head, .. bad]);
+            goaway = peer.ExpectGoAway();
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/bad", pull: true);
+            call.WaitHead();
+            Assert.NotEqual(0, call.Stream);                        // streamed: nothing whole was taken from those frames
+            Assert.Equal(Eproto, call.ReadToEnd(1024));
+            origin.Dispose();
+            Assert.Equal(shape == "frame-too-large" ? H2Peer.FrameSizeError : H2Peer.ProtocolError, goaway);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3e) An upload whose answer comes, whole, while its own content is still to go - no piece sent yet - streams: head()
+    /// whole would be the upload's final status, after which its caller may send nothing, so its record stays until the
+    /// streamed body's end, as before (the stream reset with CANCEL there, its content cut short).
+    /// </summary>
+    [Fact]
+    public void StreamsTheAnswerToAnUploadStillGoing()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            // the upload's HEADERS, its body never coming (no piece is sent): answered at once - Next() would wait for
+            // the request's END_STREAM
+            H2Frame headers;
+            do
+            {
+                headers = peer.NextFrame();
+            }
+            while (headers.Type != H2Peer.Headers);
+            int s = headers.Stream;
+            peer.SendRaw([.. H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders, s, peer.Block((":status", "200"))),
+                .. H2Peer.Frame(H2Peer.Data, H2Peer.EndStream, s, "ok"u8.ToArray())]);
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall upload = streams.PostUpload(upstream, "/upload", 3);
+            upload.WaitHead();
+            Assert.NotEqual(0, upload.Stream);                      // its content still going: streamed
+            Assert.Equal(1, upload.ReadToEnd(1024));
+            Assert.Equal("ok", Encoding.ASCII.GetString(upload.Body));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3e) Requests that reach a worker in one batch of posts - posted from inside a done() on that worker, so all four
+    /// wait on its stack until its turn's end takes them together - join their HTTP/2 connection's queue and start
+    /// together when the batch ends (ha_uh2_settle_due: their HEADERS in one flush); each is answered.
+    /// </summary>
+    [Fact]
+    public void StartsABatchOfPostsTogether()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            H2Request first = peer.Next();
+            peer.Respond(first.Stream, 200, "first"u8.ToArray());
+            var batch = new List<H2Request>();
+            for (int i = 0; i < 4; i++)
+            {
+                batch.Add(peer.Next());                             // all four come before any is answered
+            }
+
+            foreach (H2Request request in batch)
+            {
+                peer.Respond(request.Stream, 200, Encoding.ASCII.GetBytes(request.Pseudo(":path")));
+            }
+
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            var more = new H2Call[4];
+            H2Call first = engine.Send(upstream, "GET", "/first", then: _ =>
+            {
+                for (int i = 0; i < more.Length; i++)
+                {
+                    more[i] = engine.Send(upstream, "GET", "/more/" + i);
+                }
+            });
+            first.Wait();
+            Assert.Equal("first", first.BodyText);
+            for (int i = 0; i < more.Length; i++)
+            {
+                more[i].Wait();
+                Assert.Equal("/more/" + i, more[i].BodyText);
+            }
+
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3e) A client engine's workers - a server that never listens - run under SCHED_BATCH, so a post's wake does not
+    /// preempt the thread that posted (the batch then leaves in one turn); a listening server's workers keep the default
+    /// policy, and so does the posting thread.
+    /// </summary>
+    [Fact]
+    public void ClientEngineWorkersRunUnderBatchScheduling()
+    {
+        Platform.RequireLinuxX64();
+        int serverPolicy = -1;
+        using var server = new TestServer(x =>
+        {
+            Volatile.Write(ref serverPolicy, H2Call.SchedGetScheduler(0));
+            x.Respond(200, "ok"u8.ToArray());
+        });
+        using var engine = new H2Engine(workers: 1);
+        nint upstream = Upstream(server.Port);
+        try
+        {
+            H2Call call = engine.Send(upstream, "GET", "/");
+            call.Wait();
+            Assert.Equal(200, call.Status);
+            Assert.Equal(3, call.Policy);                           // SCHED_BATCH: the client engine's worker
+            Assert.Equal(0, Volatile.Read(ref serverPolicy));       // SCHED_OTHER: the listening server's worker
+            Assert.Equal(0, H2Call.SchedGetScheduler(0));           // and the test's own thread
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
     /// <summary>An upstream of one member on 127.0.0.1, marked H2C.</summary>
     /// <param name="port">The member's port.</param>
     /// <param name="change">Changes the options (null: as they are).</param>
@@ -5439,12 +5771,16 @@ internal sealed unsafe class H2Engine : IDisposable
     /// <param name="fields">The request's fields.</param>
     /// <param name="requestFlags">The request's HTTPASM_REQUEST_* flags (CLOSE, say).</param>
     /// <param name="authority">The request's authority (Host), or null for none.</param>
+    /// <param name="then">(C3e) Runs inside done(), on the worker, after the outcome is recorded and before a waiter
+    /// wakes: a request posted from there waits on that worker's stack until its turn's end takes it (a batch of posts
+    /// made deterministic).</param>
     /// <returns>The call.</returns>
     /// <exception cref="InvalidOperationException">The post was refused.</exception>
     public H2Call Send(nint upstream, string method, string target, byte[]? body = null, bool borrowed = false,
-        (string Name, string Value)[]? fields = null, uint requestFlags = 0, string? authority = "post.test")
+        (string Name, string Value)[]? fields = null, uint requestFlags = 0, string? authority = "post.test",
+        Action<H2Call>? then = null)
     {
-        var call = new H2Call();
+        var call = new H2Call { Then = then };
         lock (calls)
         {
             calls.Add(call);
@@ -5562,6 +5898,20 @@ internal sealed unsafe class H2Call
     /// done() that worker runs: which worker carried the post.</summary>
     public int Thread { get; private set; }
 
+    /// <summary>(C3e) The scheduling policy of the thread done() ran on (sched_getscheduler(0): 0 SCHED_OTHER, 3
+    /// SCHED_BATCH), or -1 before done().</summary>
+    public int Policy { get; private set; } = -1;
+
+    /// <summary>(C3e) Runs inside done() on the worker, once the outcome is recorded (<see cref="H2Engine.Send"/>'s
+    /// then), before a waiter wakes.</summary>
+    public Action<H2Call>? Then { get; init; }
+
+    /// <summary>(C3e) sched_getscheduler(2): a thread's scheduling policy (0 for the calling one).</summary>
+    /// <param name="pid">The thread, or 0: the caller.</param>
+    /// <returns>Its policy (SCHED_OTHER 0, SCHED_BATCH 3, ...), or -1.</returns>
+    [DllImport("libc", EntryPoint = "sched_getscheduler")]
+    internal static extern int SchedGetScheduler(int pid);
+
     /// <summary>The answer's fields, "name: value".</summary>
     public List<string> Fields { get; } = [];
 
@@ -5621,6 +5971,7 @@ internal sealed unsafe class H2Call
 
         call.Error = error;
         call.Thread = Environment.CurrentManagedThreadId;
+        call.Policy = SchedGetScheduler(0);
         if (response is not null)
         {
             call.Status = response->Head.Status;
@@ -5638,6 +5989,9 @@ internal sealed unsafe class H2Call
             call.Body = new ReadOnlySpan<byte>(response->Body, (int)response->BodyLength).ToArray();
         }
 
+        // (C3e) The test's own step inside done(), on the worker - a post made here waits for the turn's end - before the
+        // waiter wakes, so what it posted is in place by then.
+        call.Then?.Invoke(call);
         call.done.Set();
     }
 

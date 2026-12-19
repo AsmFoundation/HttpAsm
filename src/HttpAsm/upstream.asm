@@ -1485,6 +1485,9 @@ ha_up_posted:
     push    r14                             ; three pushes: aligned for the calls
     xor     eax, eax
     xchg    rax, [rbx + worker.up_posted]   ; the whole stack at once, left open and empty
+    ; (C3e) The batch's HTTP/2 connections settle once, at its end (.done: ha_uh2_settle_due): each request only joins
+    ; its connection's queue here (ha_uh2_take), so the batch's HEADERS leave in one flush.
+    mov     dword [rbx + worker.up_batching], 1
     ; Newest first: reversed into posting order.
     xor     r12d, r12d
 .reverse:
@@ -1551,6 +1554,14 @@ ha_up_posted:
     call    piece_take
     jmp     .each
 .done:
+    ; (C3e) The batch is over: requests from here on (a done() below that sends again) settle as they come, and the
+    ; connections the batch filled send what they queued, each in one flush.
+    mov     dword [rbx + worker.up_batching], 0
+    cmp     qword [rbx + worker.uh2_due], 0
+    je      .settled
+    mov     rdi, rbx
+    call    ha_uh2_settle_due
+.settled:
     pop     r14
     pop     r13
     pop     r12
