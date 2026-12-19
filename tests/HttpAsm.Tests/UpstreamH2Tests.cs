@@ -19,8 +19,15 @@ namespace HttpAsm.Tests;
 /// HTTP/2 has them, content within the windows, trailers, interim answers, PING, GOAWAY, RST_STREAM, the stream limit,
 /// CONTINUATION both ways, padding, the connection's errors (GOAWAY sent, the requests failed) and the stream's
 /// (RST_STREAM sent, its request failed), the keep-alive and the response window, cancels, and what is refused until
-/// C3a's later steps and C3b (uploads, CONNECT, TLS with H2C).
+/// C3a's later steps and C3b (uploads, CONNECT, TLS with H2C). (C3a step 2) A streamed post's answer streams: pushed,
+/// paused and resumed, pulled and fill reads, the end before the reader (a detached record), failures behind the
+/// octets held, drains, cancels, the stop, many slow readers at once, the window granted at the reader's pace (every
+/// WINDOW_UPDATE checked) and raised to 1 MiB for an answer held whole, and no response window while a reader waits.
+/// Heap=checked (2026-12-19): CI runs the class again under glibc's checked allocator (tests/run-linux.sh's run_heap),
+/// every free checked - CI 50395704487's coverage pass aborted once with "double free or corruption (out)" on step 1's
+/// code, no test named, and three whole local rounds under that allocator found nothing.
 /// </summary>
+[Trait("Heap", "checked")]
 public sealed unsafe class UpstreamH2Tests
 {
     /// <summary>-ECONNRESET: the server reset the stream, or closed the connection under it.</summary>
@@ -155,7 +162,8 @@ public sealed unsafe class UpstreamH2Tests
     /// http, :authority from Host, :path -, every name lower-cased, Host and the one connection-specific field a head
     /// can hold left out (the writer's own Connection: close for HTTPASM_REQUEST_CLOSE: the writer refuses a caller's
     /// Connection, Keep-Alive, Proxy-Connection, TE and Upgrade), the rest as given; and the client's preface: SETTINGS
-    /// with push off, its stream window and header list limit, and the connection window raised to 16 MiB.
+    /// with push off, its stream window - (C3a step 2) 65,536 octets: httpasm.h's one input (64 KiB) of a streamed body -
+    /// and header list limit, and the connection window raised to 16 MiB.
     /// </summary>
     [Fact]
     public void SendsTheRequestsFieldsAsHttp2Has()
@@ -187,7 +195,7 @@ public sealed unsafe class UpstreamH2Tests
                  "x-mixed-case: Value Kept"],
                 request!.Fields.Select(f => f.ToString()));
             Assert.Equal(0u, settings![2]);                         // ENABLE_PUSH off
-            Assert.Equal(1u << 20, settings[4]);                    // INITIAL_WINDOW_SIZE: 1 MiB a stream
+            Assert.Equal(65536u, settings[4]);                      // INITIAL_WINDOW_SIZE: 64 KiB a stream (step 2)
             Assert.Equal(65536u, settings[6]);                      // MAX_HEADER_LIST_SIZE
             Assert.Equal((16u << 20) - 65535, connectionWindow);   // the connection's window raised to 16 MiB
         }
@@ -662,24 +670,1559 @@ public sealed unsafe class UpstreamH2Tests
     }
 
     /// <summary>
-    /// A streamed post (httpasm_upstream_post_streamed) over HTTP/2 gets its answer whole at the stream's end, as any
-    /// request does in this step: head() with no stream and the body in the response, on_body never called.
+    /// (C3a step 2) An answer whose HEADERS end its stream is whole at its head, whatever its status: a 200 with
+    /// content-length 0 and END_STREAM goes to a streamed post's head() whole - no stream named, its empty body in the
+    /// response, on_body never called - and to a whole post's done() as any answer; the stream's window is never
+    /// raised for it.
     /// </summary>
     [Fact]
-    public void DeliversAStreamedPostWhole()
+    public void AnswersWholeWhenTheHeadEndsTheStream()
     {
         Platform.RequireLinuxX64();
-        using var server = new TestServer(x => x.Respond(200, "streamed but whole"));
+        IReadOnlyList<uint> grants = [];
+        var done = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int streamed = peer.Next().Stream;
+            peer.SendHeaders(streamed, true, (":status", "200"), ("content-length", "0"));
+            int whole = peer.Next().Stream;
+            peer.SendHeaders(whole, true, (":status", "200"), ("content-length", "0"));
+            peer.Sync();
+            grants = [.. peer.Grants(streamed), .. peer.Grants(whole)];
+            done.Set();
+            peer.WaitForClose();
+        });
         using var streams = new StreamEngine(workers: 1);
-        nint upstream = Upstream(server.Port);
+        nint upstream = Upstream(origin.Port);
         try
         {
-            StreamCall call = streams.Post(upstream, "/s", pull: true);
+            StreamCall call = streams.Post(upstream, "/empty", pull: true);
             call.WaitHead();
             Assert.Equal(0, call.HeadError);
             Assert.Equal(0, call.Stream);
-            Assert.Equal("streamed but whole", call.WholeBody);
+            Assert.Equal(200, call.Status);
+            Assert.Equal("", call.WholeBody);
+            StreamCall second = streams.PostWhole(upstream, "/empty-whole");
+            second.WaitHead();
+            Assert.Equal(200, second.Status);
+            Assert.Equal("", second.WholeBody);
             Assert.Empty(call.Calls);
+            Assert.True(done.Wait(10_000, TestContext.Current.CancellationToken), "the origin never finished");
+            Assert.Empty(grants);
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A streamed post's answer streams over HTTP/2: head() names the stream at the final head - its body
+    /// NULL and 0 - and each DATA frame's octets go to on_body as the frame comes, an empty one skipped, status 1 with
+    /// the last frame's; every octet taken is granted back once a quarter of the 64 KiB window was: the origin sees one
+    /// WINDOW_UPDATE of 16,384 for each full frame taken before the last, none for the last (the stream ended), and none
+    /// on the connection beyond the preface's raise (the connection's window is granted as DATA comes, at 8 MiB).
+    /// </summary>
+    [Fact]
+    public void PushesAStreamedBodyFrameByFrame()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(40_000);
+        var synced = new ManualResetEventSlim();
+        IReadOnlyList<uint> grants = [];
+        uint connectionGrants = 0;
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "40000"));
+            peer.SendData(s, body.AsSpan(0, 16384), false);
+            peer.SendData(s, [], false);                            // an empty DATA: nothing to give
+            peer.SendData(s, body.AsSpan(16384, 16384), false);
+            peer.SendData(s, body.AsSpan(32768), true);
+            peer.Sync();
+            grants = peer.Grants(s);
+            connectionGrants = peer.ConnectionWindowGranted;
+            synced.Set();
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/pushed", pull: false);
+            call.WaitHead();
+            Assert.Equal(0, call.HeadError);
+            Assert.NotEqual(0, call.Stream);
+            Assert.True(call.HeadBodyWasNull);
+            Assert.Equal(200, call.Status);
+            Assert.Equal(1, call.WaitEnd());
+            Assert.Equal(body, call.Body);
+            Assert.Equal([(16384, 0), (16384, 0), (7232, 1)], call.Calls.Select(c => (c.Length, c.Status)));
+            Assert.True(synced.Wait(10_000, TestContext.Current.CancellationToken), "the origin never synced");
+            Assert.Equal([16384u, 16384u], grants);
+            Assert.Equal((16u << 20) - 65535, connectionGrants);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A pushed body that on_body pauses holds the server: no WINDOW_UPDATE goes for it while it is paused,
+    /// so the origin can send only the rest of the 64 KiB window - held in the stream's input - and the resume delivers
+    /// all of it in one call, granting back everything taken (the pausing call's octets with it) in one WINDOW_UPDATE;
+    /// the rest then flows frame by frame. A resume whose delivery pauses again grants nothing until the next resume,
+    /// which has nothing held and grants alone.
+    /// </summary>
+    /// <param name="pauseAgain">on_body pauses the resume's delivery too.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PausesAPushedBodyAndHoldsTheServer(bool pauseAgain)
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(100_000);
+        var held = new ManualResetEventSlim();
+        var pausedAgain = new ManualResetEventSlim();
+        var checkedPause = new ManualResetEventSlim();
+        var done = new ManualResetEventSlim();
+        IReadOnlyList<uint> whilePaused = [], afterResume = [], atTheEnd = [];
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "100000"));
+            for (int at = 0; at < 65536; at += 16384)
+            {
+                peer.SendData(s, body.AsSpan(at, 16384), false);    // the whole window: the first frame pauses it
+            }
+
+            peer.Sync();
+            whilePaused = peer.Grants(s);
+            held.Set();
+            if (pauseAgain)
+            {
+                Assert.True(pausedAgain.Wait(10_000), "the resume never paused again");
+                peer.Sync();
+                afterResume = peer.Grants(s);
+                checkedPause.Set();
+            }
+
+            peer.SendBody(s, body[65536..], true);                  // as the resume's grant opens the window
+            peer.Sync();
+            atTheEnd = peer.Grants(s);
+            done.Set();
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/paused", pull: false,
+                push: (_, index) => index == 0 || (pauseAgain && index == 1) ? 1 : 0);
+            call.WaitHead();
+            Assert.True(held.Wait(10_000, TestContext.Current.CancellationToken), "the origin never filled the window");
+            Assert.Equal([16384], call.Calls.Select(c => c.Length));    // paused at the first frame: the rest held
+            Assert.Equal(0, call.Resume());
+            if (pauseAgain)
+            {
+                call.WaitCalls(2);                                  // the three frames held, in one call: paused again
+                pausedAgain.Set();
+                Assert.True(checkedPause.Wait(10_000, TestContext.Current.CancellationToken), "the origin never checked");
+                Assert.Equal(0, call.Resume());                     // nothing held: its grant alone
+            }
+
+            Assert.Equal(1, call.WaitEnd());
+            Assert.Equal(body, call.Body);
+            Assert.Equal([(16384, 0), (49152, 0), (16384, 0), (16384, 0), (1696, 1)], call.Calls.Select(c => (c.Length, c.Status)));
+            Assert.True(done.Wait(10_000, TestContext.Current.CancellationToken), "the origin never finished");
+            Assert.Empty(whilePaused);
+            Assert.Empty(afterResume);
+            Assert.Equal([65536u, 16384u, 16384u], atTheEnd);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) The end of a paused body waits for its resume: the stream leaves the connection at END_STREAM and its
+    /// record waits detached with the last octets held - a cancel then finds nothing to end (the answer is whole) - and
+    /// the resume delivers them with status 1 in one call. The connection, unharmed, carries the next request.
+    /// </summary>
+    [Fact]
+    public void KeepsAPausedBodysEndForItsResume()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(30_000);
+        var ended = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "30000"));
+            peer.SendData(s, body.AsSpan(0, 16384), false);
+            peer.SendData(s, body.AsSpan(16384), true);
+            peer.Sync();
+            Assert.Empty(peer.Grants(s));                           // paused, then ended: nothing granted
+            ended.Set();
+            H2Request next = peer.Next();                           // the connection kept: the next request on it
+            peer.Respond(next.Stream, 200, "next"u8.ToArray());
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/ends", pull: false, push: (_, index) => index == 0 ? 1 : 0);
+            call.WaitHead();
+            Assert.True(ended.Wait(10_000, TestContext.Current.CancellationToken), "the origin never ended the body");
+            Assert.Equal(0, call.Cancel());                         // posted: it finds nothing to end
+            Assert.Equal(0, call.Resume());
+            Assert.Equal(1, call.WaitEnd());
+            Assert.Equal(body, call.Body);
+            Assert.Equal([(16384, 0), (13616, 1)], call.Calls.Select(c => (c.Length, c.Status)));
+            StreamCall next = streams.PostWhole(upstream, "/next");
+            next.WaitHead();
+            Assert.Equal("next", next.WholeBody);
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A pulled body goes into the buffers httpasm_upstream_read lends - every on_body call names the read's
+    /// own buffer, never more than its room - as the origin sends within the windows: the stream's 64 KiB, granted back
+    /// only for octets a read took, each grant a quarter of the window or more, all of them together no more than the
+    /// body and no less than what the origin needed past its first window.
+    /// </summary>
+    [Fact]
+    public void PullsAStreamedBodyIntoTheReadersBuffers()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(200_000);
+        var done = new ManualResetEventSlim();
+        IReadOnlyList<uint> grants = [];
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "200000"));
+            peer.SendBody(s, body, true);
+            peer.Sync();
+            grants = peer.Grants(s);
+            done.Set();
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/pulled", pull: true);
+            Assert.Equal(1, call.ReadToEnd(10_000));
+            Assert.Equal(body, call.Body);
+            Assert.All(call.Calls, c => Assert.True(c.InReadBuffer, "an on_body call outside the read's buffer"));
+            Assert.All(call.Calls, c => Assert.InRange(c.Length, 0, 10_000));
+            Assert.True(done.Wait(10_000, TestContext.Current.CancellationToken), "the origin never finished");
+            Assert.All(grants, g => Assert.True(g >= 16384, $"a grant of {g}"));
+            Assert.InRange(grants.Sum(g => (long)g), 200_000 - 65536, 200_000);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) Fill reads (HTTPASM_UPSTREAM_READ_FILL) are answered only once full or at the body's end: the first
+    /// takes what the stream held, waits on the server for the rest - its octets taken granted back at once - and is
+    /// answered when the frames that come straight into its buffer fill it; the last gets what is left with status 1.
+    /// </summary>
+    [Fact]
+    public void FillsReadsFromWhatIsHeldAndWhatComes()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(200_000);
+        var held = new ManualResetEventSlim();
+        var done = new ManualResetEventSlim();
+        IReadOnlyList<uint> grants = [];
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "200000"));
+            peer.SendData(s, body.AsSpan(0, 16384), false);        // held: no read yet
+            peer.Sync();
+            held.Set();
+            peer.ExpectFrame(H2Peer.WindowUpdate);                  // the first read took it, and waits for more
+            peer.SendBody(s, body[16384..], true);
+            peer.Sync();
+            grants = peer.Grants(s);
+            done.Set();
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/fill", pull: true);
+            call.WaitHead();
+            Assert.True(held.Wait(10_000, TestContext.Current.CancellationToken), "the origin never sent the first frame");
+            Assert.Equal((65536, 0), call.Read(65536, fill: true));
+            Assert.Equal((65536, 0), call.Read(65536, fill: true));
+            Assert.Equal((65536, 0), call.Read(65536, fill: true));
+            Assert.Equal((3392, 1), call.Read(65536, fill: true));
+            Assert.Equal(body, call.Body);
+            Assert.All(call.Calls, c => Assert.True(c.InReadBuffer, "an on_body call outside the read's buffer"));
+            Assert.True(done.Wait(10_000, TestContext.Current.CancellationToken), "the origin never finished");
+            Assert.Equal(16384u, grants[0]);                        // the held frame, taken by the first read
+            Assert.InRange(grants.Sum(g => (long)g), 200_000 - 65536, 200_000);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A body whose end came before its reader took it outlives its connection: at END_STREAM the stream
+    /// leaves the connection, which closes at the server's GOAWAY (nothing open on it), and the record waits detached
+    /// with what it holds - a cancel finds nothing to end - until the reads take it, the last with status 1.
+    /// </summary>
+    [Fact]
+    public void ReadsTheRestOfABodyThatEndedFirst()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(50_000);
+        var closed = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "50000"));
+            peer.SendData(s, body.AsSpan(0, 16384), false);
+            peer.SendData(s, body.AsSpan(16384, 16384), false);
+            peer.SendData(s, body.AsSpan(32768, 16384), false);    // (each frame within our 16,384-octet frame size)
+            peer.SendData(s, body.AsSpan(49152), true);
+            peer.SendGoAway(s, H2Peer.NoError);                      // no new stream: the client closes, nothing open
+            peer.WaitForClose();
+            closed.Set();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/ended", pull: true);
+            call.WaitHead();
+            Assert.True(closed.Wait(10_000, TestContext.Current.CancellationToken), "the connection stayed open");
+            Assert.Equal(0, call.Cancel());                         // the answer is whole: nothing to end
+            Assert.Equal((20000, 0), call.Read(20_000));
+            Assert.Equal((20000, 0), call.Read(20_000));
+            Assert.Equal((10000, 1), call.Read(20_000));
+            Assert.Equal(body, call.Body);
+            Assert.All(call.Calls, c => Assert.True(c.InReadBuffer, "an on_body call outside the read's buffer"));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A failure meets a streamed body's reader where it waits: one that waits on the server hears it at
+    /// once (pushed and running: on_body(NULL, 0, -ECONNRESET); a read taken: its buffer, no octets); one that waits on
+    /// its caller - paused, or no read taken - hears it after what the stream holds, as it would meet an HTTP/1.1
+    /// connection's reset behind the octets the kernel holds. Each mode: the server's RST_STREAM (CANCEL), or (closed)
+    /// its connection's end. A read that gets what it wants - any octet, or a fill read's whole room - is answered with
+    /// it and the failure left for the next; one short of it gets the failure (a fill read's octets dropped). A resume
+    /// delivers the held octets, then the failure on its own - or, paused again by them, at the next resume.
+    /// </summary>
+    /// <param name="mode">Where the reader waits, and how the failure comes.</param>
+    [Theory]
+    [InlineData("plain")]
+    [InlineData("fill")]
+    [InlineData("full-fill")]
+    [InlineData("closed")]
+    [InlineData("pushed")]
+    [InlineData("pushed-on")]
+    [InlineData("paused-empty")]
+    [InlineData("pushed-now")]
+    [InlineData("empty")]
+    [InlineData("reading")]
+    public void EndsAStreamWithItsFailureBehindItsOctets(string mode)
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(20_000);
+        var synced = new ManualResetEventSlim();
+        var held = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            peer.Handshake();
+            H2Request request = peer.Next();
+            if (index == 2)
+            {
+                peer.Respond(request.Stream, 200, "after"u8.ToArray());  // (closed) the next connection
+                peer.WaitForClose();
+                return;
+            }
+
+            int s = request.Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "100000"));
+            if (mode is "paused-empty" or "pushed-now")
+            {
+                peer.SendData(s, body.AsSpan(0, 16384), false);
+            }
+            else if (mode == "reading")
+            {
+                peer.SendData(s, body.AsSpan(0, 16384), false);    // held, then taken by a fill read that waits
+                peer.Sync();
+                held.Set();
+                Assert.Equal(16384u, BinaryPrimitives.ReadUInt32BigEndian(peer.ExpectFrame(H2Peer.WindowUpdate).Payload));
+            }
+            else if (mode != "empty")
+            {
+                peer.SendData(s, body.AsSpan(0, 16384), false);
+                peer.SendData(s, body.AsSpan(16384), false);
+            }
+
+            if (mode == "closed")
+            {
+                peer.Sync();
+                peer.Abort();                                       // the connection's end under the stream
+                synced.Set();
+                return;
+            }
+
+            peer.SendU32(H2Peer.RstStream, s, H2Peer.Cancel);
+            peer.Sync();
+            synced.Set();
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            bool pushed = mode.StartsWith("pushed", StringComparison.Ordinal) || mode == "paused-empty";
+            StreamCall call = streams.Post(upstream, "/failed", pull: !pushed, push: (_, index) => mode switch
+            {
+                "pushed" => index <= 1 ? 1 : 0,
+                "pushed-on" or "paused-empty" => index == 0 ? 1 : 0,
+                _ => 0,
+            });
+            call.WaitHead();
+            if (mode == "reading")
+            {
+                Assert.True(held.Wait(10_000, TestContext.Current.CancellationToken), "the origin never sent the frame");
+                Assert.Equal(0, call.StartRead(30_000, fill: true));
+            }
+
+            Assert.True(synced.Wait(10_000, TestContext.Current.CancellationToken), "the origin never synced");
+            if (mode == "closed")
+            {
+                // A request after the connection's end needs a new one: by its answer the end was met.
+                StreamCall after = streams.PostWhole(upstream, "/after");
+                after.WaitHead();
+                Assert.Equal("after", after.WholeBody);
+            }
+
+            switch (mode)
+            {
+                case "plain" or "closed":
+                    Assert.Equal((15000, 0), call.Read(15_000));
+                    Assert.Equal((5000, 0), call.Read(15_000));
+                    Assert.Equal((0, Econnreset), call.Read(15_000));
+                    break;
+                case "fill":
+                    Assert.Equal((0, Econnreset), call.Read(30_000, fill: true));
+                    break;
+                case "full-fill":
+                    Assert.Equal((20000, 0), call.Read(20_000, fill: true));
+                    Assert.Equal((0, Econnreset), call.Read(100));
+                    break;
+                case "pushed":
+                    Assert.Equal(0, call.Resume());
+                    call.WaitCalls(2);                              // the held octets: paused again by them
+                    Assert.Null(call.Final);
+                    Assert.Equal(0, call.Resume());
+                    break;
+                case "pushed-on" or "paused-empty":
+                    Assert.Equal(0, call.Resume());
+                    break;
+                case "empty":
+                    Assert.Equal((0, Econnreset), call.Read(100));
+                    break;
+                case "reading":
+                    Assert.Equal((0, Econnreset), call.WaitRead());
+                    break;
+            }
+
+            Assert.Equal(Econnreset, call.WaitEnd());
+            (int, int)[] expected = mode switch
+            {
+                "plain" or "closed" => [(15000, 0), (5000, 0), (0, Econnreset)],
+                "full-fill" => [(20000, 0), (0, Econnreset)],
+                "pushed" or "pushed-on" => [(16384, 0), (3616, 0), (0, Econnreset)],
+                "paused-empty" or "pushed-now" => [(16384, 0), (0, Econnreset)],
+                _ => [(0, Econnreset)],
+            };
+            Assert.Equal(expected, call.Calls.Select(c => (c.Length, c.Status)));
+            if (mode == "reading")
+            {
+                Assert.True(Assert.Single(call.Calls).InReadBuffer, "the read's buffer was not given back");
+            }
+
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A streamed body that ends short of its content-length is malformed (RFC 9113 8.1.1): its reader hears
+    /// -(HTTPASM_ERROR_RULE + CONTENT_LENGTH) - at once when it waits on the server (pushed), after what the stream
+    /// holds when it waits on its caller (pulled, no read taken) - and no RST_STREAM goes: the stream is closed both ways.
+    /// </summary>
+    /// <param name="pull">Pulled reads, or pushed chunks.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailsAStreamedBodyCutShortOfItsLength(bool pull)
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(20_000);
+        var synced = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "30000"));
+            peer.SendData(s, body.AsSpan(0, 16384), false);
+            peer.SendData(s, body.AsSpan(16384), false);
+            peer.SendData(s, [], true);                             // the end, 10,000 octets short
+            peer.Sync();
+            Assert.True(peer.NoFrameFor(H2Peer.RstStream, 200), "an RST_STREAM came for a closed stream");
+            synced.Set();
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/short", pull: pull);
+            call.WaitHead();
+            Assert.True(synced.Wait(10_000, TestContext.Current.CancellationToken), "the origin never synced");
+            if (pull)
+            {
+                Assert.Equal((20000, 0), call.Read(30_000));
+                Assert.Equal((0, -(Rule + 18)), call.Read(100));
+            }
+
+            Assert.Equal(-(Rule + 18), call.WaitEnd());
+            Assert.Equal(pull ? [(20000, 0), (0, -(Rule + 18))] : [(16384, 0), (3616, 0), (0, -(Rule + 18))],
+                call.Calls.Select(c => (c.Length, c.Status)));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A streamed body's trailers end it: checked, not delivered (as a chunked body's when it streams), their
+    /// END_STREAM the body's end - status 1 with the octets held to a pulled read, or (pushed, paused when they came, with
+    /// nothing held) on its own at the resume.
+    /// </summary>
+    /// <param name="pull">Pulled reads, or pushed chunks.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EndsAStreamedBodyAtItsTrailers(bool pull)
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(1000);
+        var synced = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"));
+            peer.SendData(s, body, false);
+            peer.SendHeaders(s, true, ("x-digest", "abc"));
+            peer.Sync();
+            synced.Set();
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/trailers", pull: pull, push: (_, _) => 1);
+            call.WaitHead();
+            Assert.True(synced.Wait(10_000, TestContext.Current.CancellationToken), "the origin never synced");
+            if (pull)
+            {
+                Assert.Equal((1000, 1), call.Read(5000));
+            }
+            else
+            {
+                Assert.Equal(0, call.Resume());
+            }
+
+            Assert.Equal(1, call.WaitEnd());
+            Assert.Equal(body, call.Body);
+            Assert.Equal(pull ? [(1000, 1)] : [(1000, 0), (0, 1)], call.Calls.Select(c => (c.Length, c.Status)));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A server that sends past a stream's window - 64 KiB while its reader takes nothing - breaks flow
+    /// control (RFC 9113 6.9.1): the stream is reset with FLOW_CONTROL_ERROR, and its reader gets what the window held,
+    /// then -EPROTO; the connection carries on.
+    /// </summary>
+    [Fact]
+    public void ResetsAStreamWhoseServerOverrunsItsWindow()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(81_920);
+        var synced = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "100000"));
+            for (int at = 0; at < body.Length; at += 16384)
+            {
+                peer.SendData(s, body.AsSpan(at, 16384), false);    // the fifth frame passes the window
+            }
+
+            H2Frame reset = peer.ExpectFrame(H2Peer.RstStream);
+            Assert.Equal(s, reset.Stream);
+            Assert.Equal(H2Peer.FlowControlError, BinaryPrimitives.ReadUInt32BigEndian(reset.Payload));
+            synced.Set();
+            H2Request next = peer.Next();
+            peer.Respond(next.Stream, 200, "next"u8.ToArray());
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/overrun", pull: true);
+            call.WaitHead();
+            Assert.True(synced.Wait(10_000, TestContext.Current.CancellationToken), "no RST_STREAM came");
+            Assert.Equal((65536, 0), call.Read(65536, fill: true));
+            Assert.Equal((0, Eproto), call.Read(100));
+            Assert.Equal(body[..65536], call.Body);
+            StreamCall next = streams.PostWhole(upstream, "/next");
+            next.WaitHead();
+            Assert.Equal("next", next.WholeBody);
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A drain (httpasm_upstream_drain) over HTTP/2 reads nothing: the stream is reset with CANCEL - what it
+    /// held dropped - and on_body's final status comes at once, 1, the connection kept for the next request (pulled, and
+    /// pushed while paused). A drain made while a read was taken ends the stream as a cancel does, that read answered
+    /// -ECANCELED with its buffer. A body whose end came first is only given up - 1, or the failure it waited with -, no
+    /// RST_STREAM of ours.
+    /// </summary>
+    /// <param name="mode">Where the stream is when the drain comes.</param>
+    [Theory]
+    [InlineData("pulled")]
+    [InlineData("pushed")]
+    [InlineData("reading")]
+    [InlineData("ended")]
+    [InlineData("failed")]
+    public void DrainsAStreamedBodyAndKeepsItsConnection(string mode)
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(20_000);
+        var ready = new ManualResetEventSlim();
+        var taken = new ManualResetEventSlim();
+        var resets = new ConcurrentQueue<int>();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.OnFrame = frame =>
+            {
+                if (frame.Type == H2Peer.RstStream)
+                {
+                    resets.Enqueue(frame.Stream);
+                }
+            };
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            switch (mode)
+            {
+                case "ended":
+                    peer.SendHeaders(s, false, (":status", "200"), ("content-length", "20000"));
+                    peer.SendData(s, body.AsSpan(0, 16384), false);    // (each frame within our frame size)
+                    peer.SendData(s, body.AsSpan(16384), true);
+                    break;
+                case "failed":
+                    peer.SendHeaders(s, false, (":status", "200"), ("content-length", "50000"));
+                    peer.SendData(s, body.AsSpan(0, 1000), false);
+                    peer.SendU32(H2Peer.RstStream, s, H2Peer.Cancel);
+                    break;
+                default:
+                    peer.SendHeaders(s, false, (":status", "200"), ("content-length", "1000000"));
+                    peer.SendData(s, body.AsSpan(0, 16384), false);
+                    break;
+            }
+
+            peer.Sync();
+            ready.Set();
+            if (mode == "reading")
+            {
+                peer.ExpectFrame(H2Peer.WindowUpdate);              // the fill read took what was held: it waits
+                taken.Set();
+            }
+
+            if (mode is "pulled" or "pushed" or "reading")
+            {
+                H2Frame reset = peer.ExpectFrame(H2Peer.RstStream);
+                Assert.Equal(s, reset.Stream);
+                Assert.Equal(H2Peer.Cancel, BinaryPrimitives.ReadUInt32BigEndian(reset.Payload));
+            }
+
+            H2Request next = peer.Next();
+            peer.Respond(next.Stream, 200, "next"u8.ToArray());
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/drain", pull: mode != "pushed", push: (_, _) => 1);
+            call.WaitHead();
+            Assert.True(ready.Wait(10_000, TestContext.Current.CancellationToken), "the origin never synced");
+            if (mode == "reading")
+            {
+                Assert.Equal(0, call.StartRead(30_000, fill: true));
+                Assert.True(taken.Wait(10_000, TestContext.Current.CancellationToken), "the read was never taken");
+            }
+
+            Assert.Equal(0, call.Drain(1 << 20, 1000));
+            int final = call.WaitEnd();
+            StreamCall next = streams.PostWhole(upstream, "/next");
+            next.WaitHead();
+            Assert.Equal("next", next.WholeBody);
+            Assert.Equal(1, origin.Connections);
+            switch (mode)
+            {
+                case "pushed":
+                    Assert.Equal([(16384, 0), (0, 1)], call.Calls.Select(c => (c.Length, c.Status)));
+                    break;
+                case "reading":
+                    Assert.Equal(Ecanceled, final);
+                    Assert.True(Assert.Single(call.Calls).InReadBuffer, "the read's buffer was not given back");
+                    break;
+                case "failed":
+                    Assert.Equal([(0, Econnreset)], call.Calls.Select(c => (c.Length, c.Status)));
+                    break;
+                default:
+                    Assert.Equal([(0, 1)], call.Calls.Select(c => (c.Length, c.Status)));
+                    break;
+            }
+
+            Assert.Equal(mode is "pulled" or "pushed" or "reading" ? 1 : 0, resets.Count);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A cancel (httpasm_upstream_cancel) after the head ends a streamed body at once whatever it holds -
+    /// pushed and paused, or pulled with no read taken -: on_body hears -ECANCELED with no octets, the stream is reset
+    /// with CANCEL, and the connection carries the next request.
+    /// </summary>
+    /// <param name="pull">Pulled reads, or pushed chunks.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CancelsAStreamedBodyAfterItsHead(bool pull)
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(3000);
+        var ready = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "1000000"));
+            peer.SendData(s, body.AsSpan(0, 1000), false);
+            peer.SendData(s, body.AsSpan(1000), false);
+            peer.Sync();
+            ready.Set();
+            H2Frame reset = peer.ExpectFrame(H2Peer.RstStream);
+            Assert.Equal(s, reset.Stream);
+            Assert.Equal(H2Peer.Cancel, BinaryPrimitives.ReadUInt32BigEndian(reset.Payload));
+            H2Request next = peer.Next();
+            peer.Respond(next.Stream, 200, "next"u8.ToArray());
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/cancel", pull: pull, push: (_, _) => 1);
+            call.WaitHead();
+            Assert.True(ready.Wait(10_000, TestContext.Current.CancellationToken), "the origin never synced");
+            Assert.Equal(0, call.Cancel());
+            Assert.Equal(Ecanceled, call.WaitEnd());
+            Assert.Equal(pull ? [(0, Ecanceled)] : [(1000, 0), (0, Ecanceled)], call.Calls.Select(c => (c.Length, c.Status)));
+            StreamCall next = streams.PostWhole(upstream, "/next");
+            next.WaitHead();
+            Assert.Equal("next", next.WholeBody);
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) The worker's end ends every streamed body still waiting - one paused on its connection (the stop's
+    /// grace lets it go on, then it ends with the connection), one whose end came first and waits detached with what it
+    /// holds -: each hears -ECANCELED, what it held dropped.
+    /// </summary>
+    [Fact]
+    public void TheStopEndsOpenAndEndedStreams()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(2000);
+        var ready = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            H2Request first = peer.Next(), second = peer.Next();
+            (int open, int ended) = first.Pseudo(":path") == "/open" ? (first.Stream, second.Stream) : (second.Stream, first.Stream);
+            peer.SendHeaders(open, false, (":status", "200"), ("content-length", "100000"));
+            peer.SendData(open, body.AsSpan(0, 1000), false);       // delivered, and paused
+            peer.SendData(open, body.AsSpan(1000), false);          // held
+            peer.SendHeaders(ended, false, (":status", "200"), ("content-length", "2000"));
+            peer.SendData(ended, body, true);                       // held, ended: detached
+            peer.Sync();
+            ready.Set();
+            peer.WaitForClose();
+        });
+        var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall open = streams.Post(upstream, "/open", pull: false, push: (_, _) => 1);
+            StreamCall ended = streams.Post(upstream, "/ended", pull: true);
+            open.WaitHead();
+            ended.WaitHead();
+            Assert.True(ready.Wait(10_000, TestContext.Current.CancellationToken), "the origin never synced");
+            streams.Dispose();
+            Assert.Equal(Ecanceled, open.Final);
+            Assert.Equal(Ecanceled, ended.Final);
+            Assert.Equal([(1000, 0), (0, Ecanceled)], open.Calls.Select(c => (c.Length, c.Status)));
+            Assert.Equal([(0, Ecanceled)], ended.Calls.Select(c => (c.Length, c.Status)));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            streams.Dispose();
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) Many streamed bodies on one connection at once, their readers slow and each on its own thread: the
+    /// origin sends them frame by frame in turn within every window, so a reader that waits holds only its own stream -
+    /// each body whole and in order, every grant a quarter of the window or more.
+    /// </summary>
+    [Fact]
+    public void AnswersManyStreamsAsTheirReadersCome()
+    {
+        Platform.RequireLinuxX64();
+        const int Count = 8;
+        byte[][] bodies = [.. Enumerable.Range(0, Count).Select(i => Pattern(300_000 + i * 1000))];
+        var done = new ManualResetEventSlim();
+        var grants = new List<uint>();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            var byStream = new Dictionary<int, byte[]>();
+            for (int i = 0; i < Count; i++)
+            {
+                H2Request request = peer.Next();
+                byte[] answer = bodies[int.Parse(request.Pseudo(":path")[3..], System.Globalization.CultureInfo.InvariantCulture)];
+                peer.SendHeaders(request.Stream, false, (":status", "200"),
+                    ("content-length", answer.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                byStream[request.Stream] = answer;
+            }
+
+            peer.SendBodies(byStream);
+            peer.Sync();
+            foreach (int s in byStream.Keys)
+            {
+                grants.AddRange(peer.Grants(s));
+            }
+
+            done.Set();
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall[] calls = [.. Enumerable.Range(0, Count).Select(i => streams.Post(upstream, $"/s/{i}", pull: true))];
+            int[] statuses = new int[Count];
+            var failures = new ConcurrentQueue<Exception>();
+            Thread[] readers = [.. calls.Select((call, i) => new Thread(() =>
+            {
+                try
+                {
+                    call.WaitHead();
+                    int status = 0;
+                    while (status == 0)
+                    {
+                        (_, status) = call.Read(1000 + i * 500);
+                        Thread.Sleep(1);                            // a slow reader
+                    }
+
+                    statuses[i] = status;
+                }
+                catch (Exception e)
+                {
+                    failures.Enqueue(e);                            // (never thrown on a thread of its own)
+                }
+            }) { IsBackground = true })];
+            foreach (Thread reader in readers)
+            {
+                reader.Start();
+            }
+
+            foreach (Thread reader in readers)
+            {
+                Assert.True(reader.Join(60_000), "a reader never finished");
+            }
+
+            Assert.Empty(failures);
+            for (int i = 0; i < Count; i++)
+            {
+                Assert.Equal(1, statuses[i]);
+                Assert.Equal(Digest(bodies[i]), Digest(calls[i].Body));
+            }
+
+            Assert.True(done.Wait(10_000, TestContext.Current.CancellationToken), "the origin never finished");
+            Assert.All(grants, g => Assert.True(g >= 16384, $"a grant of {g}"));
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A stream waiting on its caller holds no response window: while every open stream does (pulled, no
+    /// read taken), the connection has no timer at all - a reader idle for far longer than the window (300 ms) loses
+    /// nothing, and a read answered from what the stream holds starts none -, and only a read that waits on the server
+    /// starts it: a server that then sends nothing fails the read with -ETIMEDOUT once the window passed.
+    /// </summary>
+    [Fact]
+    public void HoldsNoResponseWindowWhileItsReaderWaits()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(10_000);
+        var ready = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "30000"));
+            peer.SendData(s, body, false);
+            peer.Sync();
+            ready.Set();
+            peer.WaitForClose();                                    // nothing more: the waiting read times out
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port, o => o with { ResponseTimeoutMs = 300 });
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/idle", pull: true);
+            call.WaitHead();
+            Assert.True(ready.Wait(10_000, TestContext.Current.CancellationToken), "the origin never synced");
+            Thread.Sleep(1000);
+            Assert.Null(call.Final);                                // no window while its reader waits
+            Assert.Equal((10000, 0), call.Read(30_000));            // from what it holds: still no window
+            Thread.Sleep(700);
+            Assert.Null(call.Final);
+            var clock = Stopwatch.StartNew();
+            Assert.Equal((0, Etimedout), call.Read(30_000));        // waits on the server: the window runs
+            Assert.InRange(clock.ElapsedMilliseconds, 250, 5000);
+            Assert.Equal(Etimedout, call.WaitEnd());
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) An answer held whole keeps step 1's pace: when its body may pass the stream's 64 KiB - no
+    /// content-length, or a longer one - its window is raised to 1 MiB at its head, in one WINDOW_UPDATE of 983,040,
+    /// so the origin sends it all without another; a body within 64 KiB gets no update at all.
+    /// </summary>
+    [Fact]
+    public void RaisesTheWindowOfAnAnswerHeldWhole()
+    {
+        Platform.RequireLinuxX64();
+        byte[] large = Pattern(200_000);
+        byte[] small = Pattern(1000);
+        var seen = new ConcurrentDictionary<string, uint[]>();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            for (int i = 0; i < 3; i++)
+            {
+                H2Request request = peer.Next();
+                string path = request.Pseudo(":path");
+                int s = request.Stream;
+                byte[] answer = path == "/small" ? small : large;
+                if (path == "/unsized")
+                {
+                    peer.SendHeaders(s, false, (":status", "200"));
+                }
+                else
+                {
+                    peer.SendHeaders(s, false, (":status", "200"),
+                        ("content-length", answer.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                }
+
+                peer.Sync();
+                uint[] atHead = [.. peer.Grants(s)];
+                peer.SendBody(s, answer, true);
+                peer.Sync();
+                seen[path] = [.. atHead, uint.MaxValue, .. peer.Grants(s).Skip(atHead.Length)];
+            }
+
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            foreach (string path in new[] { "/unsized", "/sized", "/small" })
+            {
+                H2Call call = engine.Send(upstream, "GET", path);
+                call.Wait();
+                Assert.Equal(0, call.Error);
+                Assert.Equal(path == "/small" ? small : large, call.Body);
+            }
+
+            Assert.True(SpinWait.SpinUntil(() => seen.Count == 3, 10_000), "the origin never finished");
+            Assert.Equal([983040u, uint.MaxValue], seen["/unsized"]);   // raised at the head, nothing after
+            Assert.Equal([983040u, uint.MaxValue], seen["/sized"]);
+            Assert.Equal([uint.MaxValue], seen["/small"]);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) An answer held whole is granted back at half of whatever window its stream has: one within 64 KiB
+    /// keeps the stream's first window, so a server that pads its frames - padding counts against the window (RFC 9113
+    /// 6.9.1) - needs grants before its 60,000 octets of content are through: 60 frames of 1,000 octets and 255 of
+    /// padding cost 75,360 octets of window. Granted only at the raised window's half (512 KiB), it would wait for one
+    /// that never comes; granted at its own half, it is answered whole.
+    /// </summary>
+    [Fact]
+    public void GrantsAPaddedAnswerAtHalfItsWindow()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(60_000);
+        var grants = new List<uint>();
+        var done = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "60000"));
+            long window = 65536;                                    // the client's SETTINGS_INITIAL_WINDOW_SIZE
+            for (int at = 0; at < body.Length; at += 1000)
+            {
+                const int Cost = 1 + 1000 + 255;                    // the pad length, the data, the padding
+                while (window < Cost)
+                {
+                    H2Frame update = peer.ExpectFrame(H2Peer.WindowUpdate);
+                    if (update.Stream == s)
+                    {
+                        uint increment = BinaryPrimitives.ReadUInt32BigEndian(update.Payload) & 0x7FFFFFFF;
+                        grants.Add(increment);
+                        window += increment;
+                    }
+                }
+
+                byte[] payload = new byte[Cost];
+                payload[0] = 255;
+                body.AsSpan(at, 1000).CopyTo(payload.AsSpan(1));
+                peer.SendFrame(H2Peer.Data, H2Peer.Padded | (at + 1000 == body.Length ? H2Peer.EndStream : 0), s, payload);
+                window -= Cost;
+            }
+
+            done.Set();
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            H2Call call = engine.Send(upstream, "GET", "/padded");
+            call.Wait();
+            Assert.Equal(0, call.Error);
+            Assert.Equal(body, call.Body);
+            Assert.True(done.Wait(10_000, TestContext.Current.CancellationToken), "the origin never finished");
+            Assert.NotEmpty(grants);
+            Assert.All(grants, g => Assert.InRange(g, 32768u, 65536u));    // half the stream's window, or more
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A fill read waiting on the server takes each frame straight into its buffer: one that does not fill
+    /// it leaves it waiting, one that fills it exactly answers it; a frame larger than the room left fills the read and
+    /// the rest waits in the stream's input - with END_STREAM, the stream leaves the connection and its record serves the
+    /// next read, status 1; and a frame that ends the stream within the room answers the read with status 1. Each read is
+    /// known to wait by the grant of what it took first (16,384 held).
+    /// </summary>
+    /// <param name="lastFits">The last frame fits the waiting read's room (else it overflows into the input).</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FillsAWaitingReadFromTheFramesThatCome(bool lastFits)
+    {
+        Platform.RequireLinuxX64();
+        int total = lastFits ? 16384 + 3616 + 16384 + 1000 : 16384 + 3616 + 16384 + 5000;
+        byte[] body = Pattern(total);
+        var held = new ManualResetEventSlim();
+        var firstAnswered = new ManualResetEventSlim();
+        var heldAgain = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"),
+                ("content-length", total.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            peer.SendData(s, body.AsSpan(0, 16384), false);        // held
+            peer.Sync();
+            held.Set();
+            Assert.Equal(16384u, BinaryPrimitives.ReadUInt32BigEndian(peer.ExpectFrame(H2Peer.WindowUpdate).Payload));
+            peer.SendData(s, body.AsSpan(16384, 2000), false);     // into the waiting read: not full yet
+            peer.SendData(s, body.AsSpan(18384, 1616), false);     // fills it exactly: answered
+            Assert.True(firstAnswered.Wait(10_000), "the first read was never answered");
+            peer.SendData(s, body.AsSpan(20000, 16384), false);    // held for the next read
+            peer.Sync();
+            heldAgain.Set();
+            peer.ExpectFrame(H2Peer.WindowUpdate);                  // the next read took it: it waits
+            peer.SendData(s, body.AsSpan(36384), true);             // the last: fits, or fills and overflows
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/waiting", pull: true);
+            call.WaitHead();
+            Assert.True(held.Wait(10_000, TestContext.Current.CancellationToken), "the origin never sent the first frame");
+            Assert.Equal((20000, 0), call.Read(20_000, fill: true));
+            firstAnswered.Set();
+            Assert.True(heldAgain.Wait(10_000, TestContext.Current.CancellationToken), "the origin never sent the third frame");
+            if (lastFits)
+            {
+                Assert.Equal((17384, 1), call.Read(20_000, fill: true));
+            }
+            else
+            {
+                Assert.Equal((17384, 0), call.Read(17_384, fill: true));    // full: the rest held, the end with it
+                Assert.Equal((4000, 1), call.Read(10_000));
+            }
+
+            Assert.Equal(1, call.WaitEnd());
+            Assert.Equal(body, call.Body);
+            Assert.All(call.Calls, c => Assert.True(c.InReadBuffer, "an on_body call outside the read's buffer"));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) What a stream holds moves down to its input's start when its end has no room: a read takes part of
+    /// it (the rest left at the input's end), the window it granted lets more frames come than the end has room for, and
+    /// every octet still comes out in order.
+    /// </summary>
+    [Fact]
+    public void MovesWhatAStreamHoldsWhenItsInputsEndIsFull()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(100_000);
+        var held = new ManualResetEventSlim();
+        var took = new ManualResetEventSlim();
+        var heldMore = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "100000"));
+            peer.SendData(s, body.AsSpan(0, 16384), false);
+            peer.SendData(s, body.AsSpan(16384, 16384), false);
+            peer.SendData(s, body.AsSpan(32768, 7232), false);     // 40,000 held
+            peer.Sync();
+            held.Set();
+            Assert.True(took.Wait(10_000), "the read never came");
+            Assert.Equal(30000u, BinaryPrimitives.ReadUInt32BigEndian(peer.ExpectFrame(H2Peer.WindowUpdate).Payload));
+            for (int at = 40_000; at < 40_000 + 49_152; at += 16384)
+            {
+                peer.SendData(s, body.AsSpan(at, 16384), false);    // the second one finds the input's end full
+            }
+
+            peer.Sync();
+            heldMore.Set();
+            peer.SendBody(s, body[89_152..], true);
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/moves", pull: true);
+            call.WaitHead();
+            Assert.True(held.Wait(10_000, TestContext.Current.CancellationToken), "the origin never sent");
+            Assert.Equal((30000, 0), call.Read(30_000));
+            took.Set();
+            Assert.True(heldMore.Wait(10_000, TestContext.Current.CancellationToken), "the origin never sent more");
+            int status = 0;
+            while (status == 0)
+            {
+                (_, status) = call.Read(65536);
+            }
+
+            Assert.Equal(1, status);
+            Assert.Equal(body, call.Body);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) Several bodies whose ends came first wait detached at once, each with its own octets, and leave in
+    /// any order as their readers take them: the oldest (last on the worker's list), the newest (its head, another
+    /// behind it), then the one left.
+    /// </summary>
+    [Fact]
+    public void KeepsSeveralEndedStreamsApart()
+    {
+        Platform.RequireLinuxX64();
+        string[] paths = ["/a", "/b", "/c"];
+        var ready = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            var requests = new Dictionary<string, int>();
+            for (int i = 0; i < paths.Length; i++)
+            {
+                H2Request request = peer.Next();
+                requests[request.Pseudo(":path")] = request.Stream;
+            }
+
+            foreach (string path in paths)                          // ended in this order: /c heads the list
+            {
+                byte[] answer = Encoding.ASCII.GetBytes("body of " + path);
+                peer.SendHeaders(requests[path], false, (":status", "200"),
+                    ("content-length", answer.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                peer.SendData(requests[path], answer, true);
+                peer.Sync();
+            }
+
+            ready.Set();
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            Dictionary<string, StreamCall> calls = paths.ToDictionary(p => p, p => streams.Post(upstream, p, pull: true));
+            foreach (StreamCall call in calls.Values)
+            {
+                call.WaitHead();
+            }
+
+            Assert.True(ready.Wait(10_000, TestContext.Current.CancellationToken), "the origin never ended them");
+            foreach (string path in new[] { "/a", "/c", "/b" })
+            {
+                Assert.Equal((10, 1), calls[path].Read(100));
+                Assert.Equal("body of " + path, Encoding.ASCII.GetString(calls[path].Body));
+            }
+
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A request whose answer streams is never sent again once its head went to head(): a REFUSED_STREAM, or
+    /// a GOAWAY below its stream after its head, ends it -ECONNRESET - its reader hears it at the next read - rather than
+    /// posting it again (a second head() would break the contract): the origin sees no second request.
+    /// </summary>
+    /// <param name="how">The server's word after the head: refused, or goaway.</param>
+    [Theory]
+    [InlineData("refused")]
+    [InlineData("goaway")]
+    public void NeverSendsAStreamedRequestAgainAfterItsHead(string how)
+    {
+        Platform.RequireLinuxX64();
+        var synced = new ManualResetEventSlim();
+        bool again = false;
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "1000"));
+            if (how == "refused")
+            {
+                peer.SendU32(H2Peer.RstStream, s, H2Peer.RefusedStream);
+            }
+            else
+            {
+                peer.SendGoAway(0, H2Peer.NoError);
+            }
+
+            peer.Sync();
+            again = peer.TryReadRequest(300) is not null;
+            synced.Set();
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/once", pull: true);
+            call.WaitHead();
+            Assert.True(synced.Wait(10_000, TestContext.Current.CancellationToken), "the origin never synced");
+            Assert.False(again, "the request was sent again");
+            Assert.Equal((0, Econnreset), call.Read(100));
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A server may answer before a request's content ended (RFC 9113 8.1): head() names the stream at once,
+    /// and the content left still goes - a lent body's rest copied into the request's own memory first, since head()
+    /// hands a lent body back (HTTPASM_UPSTREAM_STREAM_LENT): the caller overwrites its buffer inside head(), and the
+    /// origin still receives the original octets; a copied body's rest goes from the request's own copy.
+    /// </summary>
+    /// <param name="lent">Lend the body, or have it copied.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void KeepsTheContentGoingWhenItsAnswerComesFirst(bool lent)
+    {
+        Platform.RequireLinuxX64();
+        byte[] original = Pattern(200_000);
+        byte[] upload = GC.AllocateArray<byte>(original.Length, pinned: true);
+        original.CopyTo(upload, 0);
+        byte[]? received = null;
+        var done = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.ExpectFrame(H2Peer.Headers).Stream;        // the request's head: answered before its content
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "5"));
+            received = peer.Next().Body;                            // the content, granted as it comes
+            peer.SendData(s, "hello"u8, true);
+            done.Set();
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/early", pull: true, body: upload, lent: lent,
+                onStream: _ => Array.Fill(upload, (byte)0xEE));      // the caller's again inside head()
+            call.WaitHead();
+            Assert.Equal(1, call.ReadToEnd(100));
+            Assert.Equal("hello", Encoding.ASCII.GetString(call.Body));
+            Assert.True(done.Wait(10_000, TestContext.Current.CancellationToken), "the origin never finished");
+            Assert.Equal(Digest(original), Digest(received!));
+            origin.AssertNoFailures();
+            GC.KeepAlive(upload);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A streamed answer that ends while the request's content is still going is final: the stream is reset
+    /// with CANCEL - the rest of the content is not wanted - and the body's last octets come with status 1.
+    /// </summary>
+    [Fact]
+    public void ResetsTheContentWhenTheStreamedAnswerEndsFirst()
+    {
+        Platform.RequireLinuxX64();
+        byte[] upload = Pattern(200_000);
+        uint code = 0;
+        var done = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            peer.AutoGrant = false;                                 // the content stops at the first windows
+            int s = peer.ExpectFrame(H2Peer.Headers).Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "2"));
+            peer.SendData(s, "ok"u8, true);
+            H2Frame reset = peer.ExpectFrame(H2Peer.RstStream);
+            Assert.Equal(s, reset.Stream);
+            code = BinaryPrimitives.ReadUInt32BigEndian(reset.Payload);
+            done.Set();
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/first", pull: false, body: upload);
+            Assert.Equal(1, call.WaitEnd());
+            Assert.Equal([(2, 1)], call.Calls.Select(c => (c.Length, c.Status)));
+            Assert.True(done.Wait(10_000, TestContext.Current.CancellationToken), "no RST_STREAM came");
+            Assert.Equal(H2Peer.Cancel, code);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A streamed body is not bounded by the upstream's max_response_bytes (it bounds answers held whole: the
+    /// reader holds a streamed one): 300,000 octets stream through an upstream whose limit is 1,000.
+    /// </summary>
+    [Fact]
+    public void StreamsABodyPastMaxResponse()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(300_000);
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "300000"));
+            peer.SendBody(s, body, true);
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port, o => o with { MaxResponse = 1000 });
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/large", pull: true);
+            Assert.Equal(1, call.ReadToEnd(65536));
+            Assert.Equal(Digest(body), Digest(call.Body));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 2) A resume of a pushed stream that is not paused - the caller's slip (httpasm.h: once per pause) - is
+    /// harmless: the body goes on as it was.
+    /// </summary>
+    [Fact]
+    public void ResumesAStreamThatIsNotPausedHarmlessly()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(20_000);
+        var first = new ManualResetEventSlim();
+        var resumed = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.Next().Stream;
+            peer.SendHeaders(s, false, (":status", "200"), ("content-length", "20000"));
+            peer.SendData(s, body.AsSpan(0, 10000), false);
+            peer.Sync();
+            first.Set();
+            Assert.True(resumed.Wait(10_000), "the resume never came");
+            Thread.Sleep(200);                                      // the resume taken while the stream is open
+            peer.SendData(s, body.AsSpan(10000), true);
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall call = streams.Post(upstream, "/running", pull: false);
+            call.WaitHead();
+            Assert.True(first.Wait(10_000, TestContext.Current.CancellationToken), "the origin never sent");
+            Assert.Equal(0, call.Resume());
+            resumed.Set();
+            Assert.Equal(1, call.WaitEnd());
+            Assert.Equal(body, call.Body);
+            Assert.Equal([(10000, 0), (10000, 1)], call.Calls.Select(c => (c.Length, c.Status)));
+            origin.AssertNoFailures();
         }
         finally
         {
@@ -1656,6 +3199,10 @@ public sealed unsafe class UpstreamH2Tests
         {
             H2Call call = engine.Send(upstream, "GET", "/again");
             call.Wait();
+            // (Its error and the origin's failures first: a body missing says nothing of why - one class run under load
+            // on 2026-12-19 failed here with an empty body, and every run since passed.)
+            Assert.True(call.Error == 0, $"the request failed: {call.Error}; {origin.Connections} connections");
+            origin.AssertNoFailures();
             Assert.Equal("second", call.BodyText);
             Assert.Equal(2, origin.Connections);
             Assert.True(closed.Wait(5_000, TestContext.Current.CancellationToken), "the old connection stayed open");
@@ -2567,6 +4114,13 @@ internal sealed class H2Peer : IDisposable
     /// <summary>Each stream's window for this side's DATA once a WINDOW_UPDATE moved it (else the client's initial).</summary>
     private readonly Dictionary<int, long> streamWindows = [];
 
+    /// <summary>(C3a step 2) Every WINDOW_UPDATE increment the client sent for each stream, in order: what its reader
+    /// took, granted back. Read on the serving thread, so no lock.</summary>
+    private readonly Dictionary<int, List<uint>> streamGrants = [];
+
+    /// <summary>(C3a step 2) The PING payloads <see cref="Sync"/> sent, so each wait knows its own answer.</summary>
+    private long pings;
+
     /// <summary>The client's SETTINGS_INITIAL_WINDOW_SIZE: a stream's first window for this side's DATA.</summary>
     private long initialWindow = 65535;
 
@@ -2803,6 +4357,88 @@ internal sealed class H2Peer : IDisposable
             connectionWindow -= n;
             streamWindows[stream] = streamWindows.GetValueOrDefault(stream, initialWindow) - n;
             at += n;
+        }
+    }
+
+    /// <summary>(C3a step 2) One DATA frame as it is - not held to the client's windows (a test that overruns one sends
+    /// past it on purpose) but counted against them, so a <see cref="SendBody"/> after it keeps to what is left.</summary>
+    /// <param name="stream">The stream.</param>
+    /// <param name="data">The data (empty: an empty DATA).</param>
+    /// <param name="endStream">END_STREAM on it.</param>
+    public void SendData(int stream, ReadOnlySpan<byte> data, bool endStream)
+    {
+        SendFrame(Data, endStream ? EndStream : 0, stream, data);
+        connectionWindow -= data.Length;
+        streamWindows[stream] = streamWindows.GetValueOrDefault(stream, initialWindow) - data.Length;
+    }
+
+    /// <summary>(C3a step 2) Several streams' bodies at once, frame by frame in turn - each frame at most 16,384 octets and
+    /// within its stream's window and the connection's -, END_STREAM on each body's last; while no stream has room, the
+    /// client's frames are read (and kept) until its WINDOW_UPDATEs open one: what a server multiplexing slow readers
+    /// sends.</summary>
+    /// <param name="bodies">Each stream's body.</param>
+    /// <exception cref="IOException">The client closed while the bodies waited for their windows.</exception>
+    public void SendBodies(IReadOnlyDictionary<int, byte[]> bodies)
+    {
+        var sent = bodies.Keys.ToDictionary(s => s, _ => 0);
+        while (sent.Any(p => p.Value < bodies[p.Key].Length))
+        {
+            bool any = false;
+            foreach (int stream in bodies.Keys)
+            {
+                byte[] body = bodies[stream];
+                int at = sent[stream];
+                long room = Math.Min(connectionWindow, streamWindows.GetValueOrDefault(stream, initialWindow));
+                if (at >= body.Length || room <= 0)
+                {
+                    continue;
+                }
+
+                int n = (int)Math.Min(Math.Min(16384, body.Length - at), room);
+                SendFrame(Data, at + n == body.Length ? EndStream : 0, stream, body.AsSpan(at, n));
+                connectionWindow -= n;
+                streamWindows[stream] = streamWindows.GetValueOrDefault(stream, initialWindow) - n;
+                sent[stream] = at + n;
+                any = true;
+            }
+
+            if (!any)
+            {
+                kept.Enqueue(ReadRaw() ?? throw new IOException("The client closed while the bodies waited for their windows."));
+            }
+        }
+    }
+
+    /// <summary>(C3a step 2) Every WINDOW_UPDATE increment the client sent for a stream so far, in order (frames this side
+    /// has read: read on - <see cref="Sync"/>, say - before asking).</summary>
+    /// <param name="stream">The stream.</param>
+    /// <returns>The increments.</returns>
+    public IReadOnlyList<uint> Grants(int stream) => streamGrants.TryGetValue(stream, out List<uint>? grants) ? [.. grants] : [];
+
+    /// <summary>(C3a step 2) A round trip: a PING of this side's, then the client's frames read (and kept for later reads)
+    /// until its ACK comes - the client has taken every frame sent before it, and answered what it answers at once
+    /// (its WINDOW_UPDATEs among them) by then: frames are taken in order, and a turn's output leaves at its end.</summary>
+    /// <exception cref="IOException">The client closed first.</exception>
+    public void Sync()
+    {
+        byte[] payload = new byte[8];
+        BinaryPrimitives.WriteInt64BigEndian(payload, Interlocked.Increment(ref pings));
+        SendFrame(Ping, 0, 0, payload);
+        var skipped = new List<H2Frame>();
+        while (true)
+        {
+            H2Frame frame = ReadRaw() ?? throw new IOException("The client closed before its PING ACK.");
+            if (frame.Type == Ping && (frame.Flags & Ack) != 0 && frame.Payload.AsSpan().SequenceEqual(payload))
+            {
+                break;
+            }
+
+            skipped.Add(frame);
+        }
+
+        foreach (H2Frame frame in skipped)
+        {
+            kept.Enqueue(frame);
         }
     }
 
@@ -3049,6 +4685,12 @@ internal sealed class H2Peer : IDisposable
             else
             {
                 streamWindows[stream] = streamWindows.GetValueOrDefault(stream, initialWindow) + increment;
+                if (!streamGrants.TryGetValue(stream, out List<uint>? grants))
+                {
+                    grants = streamGrants[stream] = [];
+                }
+
+                grants.Add(increment);                              // (step 2) each grant, as the client's reader took
             }
         }
 

@@ -174,7 +174,11 @@ run_suite() {
 # HTTP/2 zombie at the first of its two queued answers - the second read the freed connection
 # and freed it again - and the suite passed so until 2026-12-07 (ServerTests.FreesAnHttp2Zombie-
 # OnceAfterItsLastAnswerAtDestroy). The tagged tests are the ones whose server frees what a
-# teardown left: the answers that outlived a stop and the zombies they were for. Native and WSL
+# teardown left: the answers that outlived a stop and the zombies they were for - and (M5's client,
+# 2026-12-19) the upstream client's HTTP/2 and streamed-answer classes (UpstreamH2Tests,
+# UpstreamStreamTests), whose records outlive their connections and cross the posts' stack: CI
+# 50395704487's coverage pass aborted once with "double free or corruption (out)", no test named,
+# where only this allocator names the free at fault. Native and WSL
 # runners only (docker's run is incomplete already, and its image's C library is not this one's);
 # a Linux side without the checked allocator fails the run rather than skip it. (M4 step 7c) Freed
 # memory is also filled with MALLOC_PERTURB_'s octet (165, 0xA5), so what reads memory after its

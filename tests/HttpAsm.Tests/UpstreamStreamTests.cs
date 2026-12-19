@@ -16,7 +16,11 @@ namespace HttpAsm.Tests;
 /// before its end (httpasm_upstream_drain: the rest dropped, the connection kept when that is cheap). Each answer is
 /// played out by <see cref="StreamOrigin"/> piece by piece at the test's word, so a pause, a read that waits, a cut or
 /// a reset lands exactly where the test means it to. Every test runs on both backends (tests/run-linux.sh).
+/// Heap=checked (2026-12-19): CI runs the class again under glibc's checked allocator (tests/run-linux.sh's run_heap),
+/// every free of a streamed body's record checked - CI 50395704487's coverage pass aborted once with "double free or
+/// corruption (out)", no test named.
 /// </summary>
+[Trait("Heap", "checked")]
 public sealed unsafe class UpstreamStreamTests
 {
     /// <summary>-EINVAL.</summary>

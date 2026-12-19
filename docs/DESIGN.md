@@ -10985,7 +10985,83 @@ buffers (plain and fill reads), a drain - fed from the stream's frames instead o
   cancels before and after the head, a stop, a lent body answered early, many streams at once with their readers
   slow), both backends, the raw origin checking every WINDOW_UPDATE it gets; step 1's two receive-window checks then
   run, and their entries leave tests/coverage/unreachable.tsv.
-Left for C3a's next steps: streamed deliveries (step 2: a streamed post gets its answer whole until then),
-per-stream timers and more connections past the limit where .NET's `EnableMultipleHttp2Connections` would (step 3),
-TLS with ALPN `h2` (step 4), the registry's client rows (step 5); C3b's uploads (`-EOPNOTSUPP` until then) and
-Expect: 100-continue held for the server's word (the content goes at once until then).
+
+**C3a step 2, built** (2026-12-19). A streamed post's answer streams over HTTP/2 as C2's does over HTTP/1.1, in
+`uh2.asm`: `uh2_stream_head` gives head() the record as its stream at a final head that does not end its stream,
+`uh2_deliver` gives each DATA frame's data to the reader - pushed from the connection's input (no copy), pulled straight
+into the read waiting (one copy) - or holds it in the stream's input (`uh2_hold`: 64 KiB, made on the first octet
+held), and `ha_uh2_control` and `ha_uh2_drain` take the reader's resumes, reads and drains from `stream_control`, which
+sends them a record whose `usend.h2_id` is set; `stream_finish` and `stream_release` (`ha_up_stream_release`) stay
+shared. Built as designed, with these choices:
+
+- **The windows.** Our `SETTINGS_INITIAL_WINDOW_SIZE` is 65,536. (The design called that .NET's starting window too;
+  .NET's handler starts at 65,535, the protocol's default, as `InitialHttp2StreamWindowSize` reads on .NET 11.) A
+  streamed body's octets are granted back once its reader took a quarter of the window (16,384: one WINDOW_UPDATE per
+  frame of the default size), never while it is paused. An answer held whole gets its window raised to 1 MiB at its
+  head when its body may pass 64 KiB, and is granted back at half of its own window, 64 KiB or 1 MiB. (The first draft
+  granted at a fixed half of 1 MiB, step 1's rule, which never comes for a 64 KiB window. A server padding its frames
+  can use that window up before its content ends, since padding counts against it; reading the code found it, and
+  `GrantsAPaddedAnswerAtHalfItsWindow` proves the fix.) The connection's window is granted as DATA comes,
+  whatever the stream does with it, as .NET's handler extends its own: the streams' windows bound what is held, and a
+  reader that waits never holds the other streams back. So only the stream's receive-window check runs now; the
+  connection's stays unreachable (16 MiB, granted back at 8 MiB at each read's end).
+- **A failure behind the octets.** The design covered the end (END_STREAM) before the reader. A failure meets a
+  reader that waits on its caller the same way: the server's RST_STREAM, a malformed or short body, a flow-control
+  overrun, the connection's end or its timeout. The stream leaves the connection, and the record waits detached with
+  what it holds and the failure (`uh2_end`, `uh2_detach`). The reader gets the octets first, as it would meet an
+  HTTP/1.1 connection's reset behind the octets the kernel holds:
+  - a read that gets what it wants (any octet; a fill read its whole room) is answered with it, and the next read
+    gets the failure;
+  - a read short of that gets the failure, a fill read's octets dropped as C2's `stream_finish` drops them;
+  - a resume delivers the octets, then the failure on its own, or at the next resume when the octets paused it again.
+
+  A reader that waits on the server hears a failure at once; a cancel and the worker's end end any stream at once.
+- **Detached records** wait on their worker's list (`worker.up_detached`, both ways through `usend.h2_next` and
+  `h2_prev`), on no connection. A connection's end, its GOAWAY or its keep-alive never touches them. A cancel finds
+  nothing: the answer is whole, or has failed. The worker's end ends them -ECANCELED (`ha_uh2_end_detached`, from
+  `ha_up_free`).
+- **Never sent again after head().** A streamed body's stream whose head went to head() is not sent again for a
+  REFUSED_STREAM or past GOAWAY's last id, since a second head() would break its contract: it ends -ECONNRESET.
+- **Timers.** A stream waits on its caller (`UH2S_CALLER`, counted in `uh2.held`) while paused or with no read
+  taken. While every open stream does and none is queued, the connection's timer is never (`UH2F_NO_TIMER`); it
+  stays on the heap, where `up_cancel` and `ha_up_free` find it. A read or resume that waits on the server starts
+  the response window from then.
+- **A lent body answered early:** the content left is copied into the request's own memory (`.bytes`) before head()
+  hands the body back. A copied body's rest goes from `.bytes`, kept until the record's release.
+- **Drain:** RST_STREAM(CANCEL) and status 1 at once; max and timeout_ms bound nothing over HTTP/2. A body that ended
+  first is only given up: 1, or the failure it waited with, and no reset of ours. A drain while a read is taken ends
+  the stream -ECANCELED, as C2's drain does.
+
+Proven by `UpstreamH2Tests` (153 cases, both backends: 46 new). The raw origin now syncs with a PING round trip and
+records every WINDOW_UPDATE. The new cases:
+
+- **Pushed:** frames delivered one by one, an empty one skipped, with a grant of 16,384 for each frame taken but
+  the last and none for the connection.
+- **Paused:** the server held (no grant while paused, the held 48 KiB in one call at the resume, its grant of 64 KiB;
+  paused again by the resume's own delivery); the end kept for the resume, a cancel finding nothing, and the next
+  request on the same connection.
+- **Pulled:** reads into the readers' buffers; fill reads from what is held and what comes; a fill read that waits
+  taking frames as they come (filling, full, overflowing into the input with the end); the input moved down when its
+  end is full; the rest of a body read after its connection closed at GOAWAY.
+- **Failures:** ten ways a failure meets its reader (plain, fill and full fill reads, the connection's end, pushed
+  with and without a second pause, paused with nothing held, pushed and running, nothing held, a read waiting); a
+  body short of its content-length; trailers ending a body (pushed and pulled); a window overrun (FLOW_CONTROL_ERROR,
+  the octets the window held, then -EPROTO).
+- **Endings:** five drains; cancels after the head; the stop, open and detached; three detached bodies leaving in
+  any order; streamed requests never sent again after their head; an answer whose HEADERS end its stream, whole
+  (streamed post and whole post).
+- **Scale and timers:** eight streams with slow readers at once; no response window while a reader waits, and
+  -ETIMEDOUT once a read waits on a silent server.
+- **The request's side:** the whole answer's raise (983,040 at the head for a long or unsized body, none for a short
+  one) and a padded answer granted at half its 64 KiB window; content kept going (lent and copied) and reset with
+  CANCEL around an answer that came first; a streamed body
+  past max_response; a resume of a stream that runs.
+
+Before the tests, three branches of the first draft that no input could reach were taken out (a grant asked while
+paused, a stream counted twice, a status of 1 in `uh2_end`), and one was made branch-free (`uh2_wait_server`, whose
+other side only a caller's slip could reach).
+
+Left for C3a's next steps: per-stream timers and more connections past the limit where .NET's
+`EnableMultipleHttp2Connections` would (step 3), TLS with ALPN `h2` (step 4), the registry's client rows (step 5); C3b's
+uploads (`-EOPNOTSUPP` until then) and Expect: 100-continue held for the server's word (the content goes at once until
+then).

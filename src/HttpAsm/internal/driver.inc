@@ -511,6 +511,10 @@ struc worker
     .up_later:          resq 1  ; requests whose failure was found inside httpasm_exchange_send:
                                 ; done() never runs inside send, so they are delivered at the
                                 ; end of the worker's turn (ha_up_expire), chained by usend.next
+    .up_detached:       resq 1  ; (M5's client, C3a step 2) HTTP/2 streams whose end came before
+                                ; their readers took what they hold (UH2S_DETACHED): on no
+                                ; connection, so the worker's end finds them here
+                                ; (ha_uh2_end_detached), chained both ways by usend.h2_next/h2_prev
     .cb_answered:       resd 1  ; set by httpasm_exchange_respond inside a done(): the exchange
                                 ; was answered there (and may be freed: HTTP/2 streams are)
     .in_send:           resd 1  ; > 0 while httpasm_exchange_send runs on this worker
@@ -1473,29 +1477,49 @@ struc usend
     ; gathered here until the stream's END_STREAM delivers them whole. Every field from .h2_next to the end is 0 for a
     ; request no HTTP/2 connection carries (up_prepare zeroes them; uh2_release puts them back before a retry), so a
     ; retry starts a stream afresh.
-    .h2_next:           resq 1  ; the connection's queue or open list
-    .h2_conn:           resq 1  ; the connection it is on, or 0
+    ; (C3a step 2) A streamed post's answer (.on_body set) is not gathered: head() names the record as its stream at
+    ; the final head (UST_HEAD), and the body goes to its reader as C2 delivers an HTTP/1.1 one - pushed from the
+    ; connection's input, or pulled into the read's buffer -, what the reader did not take yet held in .h2_body (the
+    ; stream's input: at most its 64 KiB window). A stream whose end came before its reader took everything leaves the
+    ; connection and waits detached, on its worker's list (worker.up_detached), with what it holds and its end (.h2_end).
+    .h2_next:           resq 1  ; the connection's queue or open list; (step 2) detached, its worker's list
+    .h2_prev:           resq 1  ; (step 2) detached: the worker's list backwards (0: the first), so any record leaves
+                                ; it at once
+    .h2_conn:           resq 1  ; the connection it is on, or 0 (detached too)
     .h2_head:           resq 1  ; the final head's kept section (its records, then their strings: uh2_keep), or 0
     .h2_trailers:       resq 1  ; the trailers' kept section, or 0
-    .h2_body:           resq 1  ; the answer's body, grown as DATA comes (realloc), or 0
-    .h2_body_length:    resq 1
+    .h2_body:           resq 1  ; the answer's body, grown as DATA comes (realloc), or 0; (step 2) a streamed body's
+                                ; input: UH2_STREAM_WINDOW octets made on the first held (uh2_hold)
+    .h2_body_length:    resq 1  ; the body's octets so far (a streamed body's: every one that came, taken or held -
+                                ; its content-length's check)
     .h2_body_capacity:  resq 1
+    .h2_from:           resq 1  ; (step 2) a streamed body's first octet held in .h2_body
+    .h2_held:           resq 1  ; (step 2) the octets held from there, waiting for the reader
     .h2_data:           resq 1  ; the request's content not sent yet: where it continues (after the head in .bytes,
-                                ; or in the lent .body)
+                                ; or in the lent .body; (step 2) in .bytes again once a streamed answer's head()
+                                ; handed a lent body back - its rest copied there first)
     .h2_data_left:      resq 1  ; its octets
     .h2_send_window:    resq 1  ; signed: what the server's window lets this stream send (a SETTINGS change may take
                                 ; it below 0: RFC 9113 6.9.2)
-    .h2_id:             resd 1  ; its stream's id (0 until it starts)
+    .h2_id:             resd 1  ; its stream's id (0 until it starts) - (step 2) nonzero from the head on for a
+                                ; streamed body carried by HTTP/2: stream_control's mark for uh2.asm
     .h2_recv_window:    resd 1  ; DATA octets the server may still send on it
     .h2_unacked:        resd 1  ; DATA octets taken and not granted again (WINDOW_UPDATE)
     .h2_flags:          resd 1  ; UH2S_*
     .h2_trailer_count:  resd 1
-    .h2_pad:            resd 1  ; (the response below stays 8-aligned)
+    .h2_end:            resd 1  ; (step 2) a detached stream's end: 1, or its failure (-errno, -HTTPASM_ERROR_*) - its
+                                ; reader hears it after what the stream holds (the response below stays 8-aligned)
     .h2_response:       resb httpasm_client_response_size  ; the answer done() gets, built here
 endstruc
 ; usend.h2_flags (uh2.asm)
 UH2S_FINAL          equ 1       ; the final head came: DATA and trailers may follow
 UH2S_ENDED_LOCAL    equ 2       ; our END_STREAM went: the request's content is all sent
+UH2S_CALLER_BIT     equ 2
+UH2S_CALLER         equ 1 << UH2S_CALLER_BIT    ; (step 2) open, its reader waits on its caller - pushed and paused,
+                                ; or pulled with no read taken: counted in uh2.held, so it holds no response window
+                                ; (uh2_timer)
+UH2S_DETACHED       equ 8       ; (step 2) its end came before its reader took what it holds: off the connection, on
+                                ; its worker's list (worker.up_detached) until the reader took the rest and the end
 ; (C3a) The connection's block of an HTTP/2 upstream connection (upx.h2: one calloc, with HPACK's two tables, the
 ; request head's records and the decoder's strings behind the structure; freed with the connection's memory by
 ; ha_conn_free, so a routine that closed the connection may still read it until the batch ends).
@@ -1517,6 +1541,8 @@ struc uh2
     .output:            resb httpasm_hpack_output_size  ; the decoder's output record
     .flags:             resd 1  ; UH2F_*
     .active:            resd 1  ; streams open
+    .held:              resd 1  ; (step 2) of those, the ones whose readers wait on their callers (UH2S_CALLER): while
+                                ; every open stream does and none is queued, the connection has no timer
     .next_id:           resd 1  ; the next stream's id (odd: a client's, RFC 9113 5.1.1)
     .last_id:           resd 1  ; GOAWAY's last stream id (2^31 - 1 until one came)
     .max_streams:       resd 1  ; the server's SETTINGS_MAX_CONCURRENT_STREAMS (no limit until it sets one)
@@ -1537,6 +1563,9 @@ UH2F_PROGRESS       equ 64      ; a head or DATA of one of its streams came sinc
 UH2F_ANSWERED       equ 128     ; it answered a stream: proven, so a failure of it may send idempotent requests again
 UH2F_MORE           equ 256     ; content was held back by the output's mark (UH2_OUTPUT_HIGH), not a window: once the
                                 ; socket took the output, the turn's end pumps again (uh2_settle)
+UH2F_NO_TIMER       equ 512     ; (step 2) its timer is never: every open stream waits on its caller and none is
+                                ; queued - as a paused HTTP/1.1 connection has none (it stays on the heap, where
+                                ; up_cancel and ha_up_free find every open upstream connection)
 ; ha_uh2_fail's kinds beyond up_fail's own - upstream.asm's UF_NONE (0), UF_DIAL (1) and UF_UNSENT (2), which it takes too
 UH2_TIMEOUT         equ 3       ; the response window passed: its streams fail (-ETIMEDOUT), its queue goes elsewhere
 UH2_ABORT           equ 4       ; the worker ends: every request on it fails with the error, none is sent again
@@ -1674,6 +1703,7 @@ extern ha_up_drive_client   ; (rdi = conn or 0): drives a client connection whos
 extern ha_up_pool_kick      ; (rdi = pool): the requests waiting on the pool are placed again
 extern ha_up_member_rest    ; (rdi = pool, esi = member): the member rests fail_ms
 extern ha_up_heap_set       ; (rdi = conn, rsi = monotonic ms): its one timer
+extern ha_up_stream_release ; (rdi = usend): (C3a step 2) a streamed body's final record freed unless queued
 ; uh2.asm's entries (HTTP/2 to an H2C member)
 extern ha_uh2_take          ; (rdi = pool, esi = member, rdx = usend) -> eax 0, or -errno with edx as ha_up_open's
 extern ha_uh2_connected     ; (rdi = conn): its dial ended well: the preface, the queued streams
@@ -1683,6 +1713,9 @@ extern ha_uh2_fail          ; (rdi = conn, esi = error, edx = kind UF_*): up_fai
 extern ha_uh2_closing       ; (rdi = conn): up_close's part: out of its slot, the gathered block freed
 extern ha_uh2_stop          ; (rdi = conn): the worker stops (or its upstream lost its owners)
 extern ha_uh2_cancel        ; (rdi = conn, rsi = context) -> eax 1: it carried the posted request, now cancelled
+extern ha_uh2_control       ; (rdi = usend): (C3a step 2) stream_control's resume or read of an HTTP/2 stream
+extern ha_uh2_drain         ; (rdi = usend): (C3a step 2) stream_control's drain of an HTTP/2 stream
+extern ha_uh2_end_detached  ; (rdi = worker): (C3a step 2) the worker ends: its detached streams end -ECANCELED
 
 ; ---- the C library ----
 extern malloc

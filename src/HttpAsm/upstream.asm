@@ -3338,6 +3338,9 @@ up_read:
 ; A drain (httpasm_upstream_drain, the owner's pick of 2026-12-18: "Drain, then reuse") is the caller giving the body
 ; up: stream_drain reads the connection again and drops what is decoded (stream_drop, from up_stream) within the
 ; drain's octets and window, so a body given up near its end leaves its connection in the pool rather than closed.
+; (C3a step 2) A body an HTTP/2 stream carries comes from its frames instead: uh2.asm delivers it (uh2_deliver) and
+; takes its resumes, reads and drains from stream_control (ha_uh2_control, ha_uh2_drain); stream_finish and
+; stream_release stay shared - its failures and its record's free.
 ; =============================================================================
 HA_UP_STREAM_INPUT  equ 65536               ; a streamed body's input: each recv brings up to this (a push's chunk)
 HA_UP_NEVER         equ -1                  ; a paused stream's timer: never - the latest in every unsigned comparison
@@ -3451,7 +3454,10 @@ stream_unpause:
 ; post_cancel at the worker's end), or (C2) an upload's pieces are still lent (usend.pieces_out): the last one's
 ; answer frees it (piece_answer).
 ;   In: rdi = usend. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+;   (C3a step 2: ha_up_stream_release to uh2.asm, an HTTP/2 stream's end - its HTTP/2 state freed first there.)
+global ha_up_stream_release:function hidden
 align 16
+ha_up_stream_release:
 stream_release:
     test    dword [rdi + usend.stream], UST_QUEUED
     jnz     .out
@@ -3500,7 +3506,8 @@ stream_finish:
 ; stream_control: a stream's resume or read taken off the posts' stack (ha_up_posted). UST_QUEUED clears first -
 ; another may be pushed from here on. A stream that ended meanwhile (a cancel: its final status went) is only freed;
 ; else a read goes to stream_read, a resume unpauses the connection and reads on (up_read: nothing new in the input,
-; so the socket).
+; so the socket). (C3a step 2) An HTTP/2 stream's (usend.h2_id set: uh2.asm's from its head on) goes to uh2.asm -
+; its resume, read and drain (ha_uh2_control, ha_uh2_drain) - once its read's buffer is the worker's, as here.
 ;   In: rdi = usend. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 align 16
 stream_control:
@@ -3527,6 +3534,8 @@ stream_control:
     mov     eax, [rbx + usend.stream]
     test    eax, UST_FINAL
     jnz     .release
+    cmp     dword [rbx + usend.h2_id], 0
+    jne     .h2                             ; (C3a step 2) an HTTP/2 stream: its frames are uh2.asm's
     mov     rdi, [rbx + usend.stream_conn]
     test    eax, UST_PULL
     jnz     .read
@@ -3537,6 +3546,10 @@ stream_control:
     jmp     .out
 .read:
     call    stream_read                     ; (rdi = conn)
+    jmp     .out
+.h2:
+    mov     rdi, rbx
+    call    ha_uh2_control                  ; (C3a step 2) the stream's resume or read, on its connection or detached
     jmp     .out
 .release:
     mov     rdi, rbx
@@ -3551,8 +3564,14 @@ stream_control:
     lock and dword [rbx + usend.stream], ~UST_QUEUED
     test    dword [rbx + usend.stream], UST_FINAL
     jnz     .release                        ; the body ended meanwhile (its end, a failure, a cancel): only freed
+    cmp     dword [rbx + usend.h2_id], 0
+    jne     .h2_drain                       ; (C3a step 2) an HTTP/2 stream: reset, its connection kept
     mov     rdi, [rbx + usend.stream_conn]
     call    stream_drain
+    jmp     .out
+.h2_drain:
+    mov     rdi, rbx
+    call    ha_uh2_drain
     jmp     .out
 
 ; stream_drain: (C2: the owner's pick of 2026-12-18, "Drain, then reuse") a drain taken - the caller gave the body
@@ -5802,7 +5821,8 @@ ha_up_stop:
 ; ha_up_free: the worker ends. No request may start any more (worker.up_closed: send answers
 ; -ECANCELED, also to a done() below). Failures still queued are delivered; every upstream
 ; connection still open (each has a timer: the heap holds them all) closes, and its request ends
-; with -ECANCELED, as do the requests still waiting; the pools and the heap are freed, each pool
+; with -ECANCELED, as do (C3a step 2) the HTTP/2 streams waiting detached for their readers
+; (ha_uh2_end_detached) and the requests still waiting; the pools and the heap are freed, each pool
 ; releasing its upstream (pool_free: an upstream no owner holds goes with its last pool). A done()
 ; that answers an exchange whose client is gone releases it, as any late answer does. (M5's client,
 ; C0) Last, its posts' stack closes - a post from then on is refused - and what was posted since
@@ -5830,7 +5850,7 @@ ha_up_free:
     jmp     .later
 .conns:
     cmp     qword [rbx + worker.uheap_count], 0
-    je      .pools
+    je      .detached
     mov     rax, [rbx + worker.uheap]
     mov     r12, [rax]
     cmp     qword [r12 + UPX + upx.h2], 0
@@ -5853,6 +5873,11 @@ ha_up_free:
     mov     edx, UH2_ABORT
     call    ha_uh2_fail
     jmp     .conns
+.detached:
+    ; (C3a step 2) HTTP/2 streams whose end came before their readers took what they hold are on no connection: they
+    ; end here, -ECANCELED, what they hold dropped - as the streams the connections above carried did.
+    mov     rdi, rbx
+    call    ha_uh2_end_detached
 .pools:
     mov     r12, [rbx + worker.pools]
     test    r12, r12

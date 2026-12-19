@@ -50,9 +50,12 @@ typedef enum httpasm_upstream_member_flags {
                                            as many at once as the server's MAX_CONCURRENT_STREAMS
                                            allows (the rest wait for a stream). Each answer comes
                                            whole to done() at its stream's end, as an HTTP/1.1
-                                           answer does - a streamed post's too, its head() called
-                                           with no stream - within max_response_bytes; a request's
-                                           content goes within the server's flow-control windows.
+                                           answer does, within max_response_bytes; (C3a step 2) a
+                                           streamed post's streams (httpasm_upstream_post_streamed:
+                                           head() at the final head, the body pushed or pulled from
+                                           the stream's frames, its 64 KiB window granted back only
+                                           as the reader takes octets). A request's content goes
+                                           within the server's flow-control windows.
                                            Not yet (C3a's later steps and C3b): uploads
                                            (httpasm_upstream_post_upload: -EOPNOTSUPP), CONNECT
                                            (-EOPNOTSUPP), Expect: 100-continue waiting for the server
@@ -373,6 +376,13 @@ typedef int (*httpasm_upstream_body)(void *context, const uint8_t *octets, size_
  * a stop lets it go on within its grace, then ends it (-ECANCELED). No resume or read may follow the stream's final
  * status: serialize them with on_body's final call - one racing it may touch the record after its free. Returns as
  * httpasm_upstream_post; -EINVAL also for a NULL head or on_body, or a flag not known.
+ * (C3a step 2) To an HTTP/2 member (HTTPASM_UPSTREAM_MEMBER_H2C) the body comes from its stream's frames: pushed, each
+ * DATA frame's octets as they came; pulled, straight into the read waiting (or held for the next). The stream's window
+ * (64 KiB) is granted back only as the reader takes octets, so a reader that waits - paused, or no read lent - holds
+ * that stream's server alone, the connection and its other streams going on, and holds no response timeout. A body
+ * whose end, or failure, came while its reader waited stays with the octets held: the reader gets them, then the end
+ * - status 1 with the last ones, or the failure on its own (a fill read short of full gets the failure, its octets
+ * dropped). A cancel after the body's end finds nothing to end: the answer is whole.
  * Footgun: pushed, on_body's octets come as fast as the server sends - copy and return, or pause; a pause holds the
  * connection, which the server's own sending then waits on. */
 int httpasm_upstream_post_streamed(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
@@ -428,7 +438,10 @@ int httpasm_upstream_read(httpasm_server *server, httpasm_upstream_stream *strea
  * first), or the error the connection met. Pulled or pushed; on_body gets no octets once the worker took the drain
  * (a pushed body's chunks may come until then). max 0 keeps only a connection whose body has nothing left;
  * SocketsHttpHandler's own limits are 1 MiB within 2 s (MaxResponseDrainSize, ResponseDrainTimeout). No call on the
- * stream may follow a drain. Returns 0; -EINVAL (a NULL argument); -EBUSY (a resume or read of this stream was posted and not taken yet);
+ * stream may follow a drain. (C3a step 2) Over HTTP/2 nothing is read: the connection stays whatever one stream does, so
+ * the stream is reset (RST_STREAM CANCEL), what it holds dropped, and the final status comes at once - 1 whatever max
+ * and timeout_ms, or the failure a body whose end came first waited with (a read taken: -ECANCELED, as above).
+ * Returns 0; -EINVAL (a NULL argument); -EBUSY (a resume or read of this stream was posted and not taken yet);
  * -ECANCELED (its worker ended: a caller's mistake, past the final status). */
 int httpasm_upstream_drain(httpasm_server *server, httpasm_upstream_stream *stream, size_t max, uint32_t timeout_ms);
 ```
