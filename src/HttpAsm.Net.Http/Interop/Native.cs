@@ -303,7 +303,8 @@ internal unsafe struct HttpAsmUploadPiece
     public uint Reserved;
 }
 
-/// <summary>An upstream's settings (httpasm_upstream_options, 80 octets); a zero field takes its default.</summary>
+/// <summary>An upstream's settings (httpasm_upstream_options, 88 octets since C3c's ping fields); a zero field takes its
+/// default.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct HttpAsmUpstreamOptions
 {
@@ -343,11 +344,19 @@ internal unsafe struct HttpAsmUpstreamOptions
     /// <summary>(C1) A connection older than this from its dial closes once its request is answered, never reused;
     /// 0: no limit.</summary>
     public uint LifetimeMs;
-    /// <summary>(C1) HTTPASM_UPSTREAM_*: <see cref="Native.UpstreamFailFast"/>, the handler's always.</summary>
+    /// <summary>(C1) HTTPASM_UPSTREAM_*: <see cref="Native.UpstreamFailFast"/>, the handler's always; (C3c) on an
+    /// upstream that may speak HTTP/2, <see cref="Native.UpstreamMultipleHttp2Connections"/> and
+    /// <see cref="Native.UpstreamPingAlways"/> as the options say.</summary>
     public uint Flags;
     /// <summary>(C2) How long a request that expects 100 (Continue) holds its body for the server's word
     /// (<see cref="HttpAsmClientOptions.Expect100ContinueTimeout"/>); 0: the library's 1000 ms.</summary>
     public uint ExpectTimeoutMs;
+    /// <summary>(C3c) An HTTP/2 connection silent this long sends a PING
+    /// (<see cref="HttpAsmClientOptions.KeepAlivePingDelay"/>); 0: no pings.</summary>
+    public uint PingDelayMs;
+    /// <summary>(C3c) The ping's ACK must come within this, or the connection breaks (-ETIMEDOUT)
+    /// (<see cref="HttpAsmClientOptions.KeepAlivePingTimeout"/>); 0: the library's 20000 ms.</summary>
+    public uint PingTimeoutMs;
     /// <summary>Zero (create refuses anything else).</summary>
     public uint Reserved;
 }
@@ -554,6 +563,16 @@ internal static unsafe partial class Native
     /// (as .NET's handler fails a request whose connect failed, and dials again for the next), where the upstream's
     /// default is a proxy's (the member rests, the request waits for another).</summary>
     internal const uint UpstreamFailFast = 1;
+
+    /// <summary>(C3c) HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS: .NET's EnableMultipleHttp2Connections - the requests
+    /// past an HTTP/2 server's MAX_CONCURRENT_STREAMS open another connection on the worker (within max_connections)
+    /// instead of waiting for a stream.</summary>
+    internal const uint UpstreamMultipleHttp2Connections = 2;
+
+    /// <summary>(C3c) HTTPASM_UPSTREAM_PING_ALWAYS: .NET's HttpKeepAlivePingPolicy.Always, its default - an HTTP/2
+    /// connection pings while idle too (with <see cref="HttpAsmUpstreamOptions.PingDelayMs"/> set); without it
+    /// (WithActiveRequests), only while a stream is open.</summary>
+    internal const uint UpstreamPingAlways = 4;
 
     /// <summary>(C1) HTTPASM_ERROR_TLS_ALERT: a TLS failure as an error code, -(this + the alert's description
     /// [+ <see cref="ErrorTlsPeer"/>]).</summary>

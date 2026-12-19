@@ -53,6 +53,15 @@ using var client = new HttpClient(new HttpAsmHandler())
 - **A request for 3.0** is refused unless its policy lets it go lower: HTTP/3 comes later.
 - **The blocking engine** speaks HTTP/1.1 alone: it sends a request that may go lower as HTTP/1.1, and refuses one
   that must be HTTP/2.
+- **Past the server's stream limit** (its `SETTINGS_MAX_CONCURRENT_STREAMS`) the requests wait for a stream on the
+  open connection; with `EnableMultipleHttp2Connections` another connection opens for them. Each worker holds HTTP/2
+  connections of its own, so an origin may see one per worker before the limit matters.
+- **Keep-alive pings:** with `KeepAlivePingDelay` set, a connection from which nothing came for that long sends a
+  PING, and one whose ACK does not come within `KeepAlivePingTimeout` is taken for broken: its requests fail with an
+  `HttpRequestException` - except an idempotent request (not a streamed upload) whose answer had not begun, on a
+  connection that had answered before, which goes again on a new one. `KeepAlivePingPolicy` says whether idle
+  connections ping too (`Always`, .NET's default) or only those carrying a request (`WithActiveRequests`). Pings
+  never keep an idle connection open: `IdleTimeout` still closes it.
 
 ## With IHttpClientFactory
 
@@ -161,6 +170,10 @@ with .NET's own handler:
 | `MaxResponseDrainSize` | 1 MiB | `MaxResponseDrainSize` |
 | `ResponseDrainTimeout` | two seconds | `ResponseDrainTimeout` |
 | `Expect100ContinueTimeout` | one second | `Expect100ContinueTimeout` |
+| `EnableMultipleHttp2Connections` | false | `EnableMultipleHttp2Connections` |
+| `KeepAlivePingDelay` | infinite (no pings) | `KeepAlivePingDelay` |
+| `KeepAlivePingTimeout` | 20 seconds | `KeepAlivePingTimeout` |
+| `KeepAlivePingPolicy` | `Always` | `KeepAlivePingPolicy` |
 
 The handler copies the options when it is built: changing them afterwards changes no handler.
 
@@ -188,6 +201,9 @@ The handler copies the options when it is built: changing them afterwards change
 - **A final answer before the 100 closes the connection**: the server may still wait for the body, so the next
   request dials. .NET's handler sends a small body, or any body after a success, to keep its connection. A 417
   (Expectation Failed) is returned as it came, not repeated without the expectation - as .NET's handler returns it.
+- **`KeepAlivePingDelay` under the default policy** pings every pooled HTTP/2 connection while it idles - a frame
+  each way per delay, for as long as `IdleTimeout` keeps it. `WithActiveRequests` pings only connections carrying a
+  request.
 - **Redirects are returned, not followed**, until the phase that brings them: a 3xx answer is the response.
 
 What it costs against `SocketsHttpHandler`, measured: [the HttpClient handler's benchmarks](../benchmarks/httpclient.md).

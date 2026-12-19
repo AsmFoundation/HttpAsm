@@ -648,6 +648,7 @@ HTTPASM_UPSTREAM_FAIL_FAST      equ 1   ; (C1) httpasm_upstream_options.flags: a
                                         ; with its own error, and no member rests
 HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS equ 2   ; (C3a step 3) the same flags: more HTTP/2 connections past the
                                         ; server's stream limit, within max_connections
+HTTPASM_UPSTREAM_PING_ALWAYS    equ 4   ; (C3c) the same flags: HTTP/2 connections ping while idle too
 ; (C2) httpasm_upstream_post_streamed's flags
 HTTPASM_UPSTREAM_STREAM_PULL    equ 1   ; pulled reads (httpasm_upstream_read); pushed chunks without it
 HTTPASM_UPSTREAM_STREAM_LENT    equ 2   ; the request's body lent until the answer's head, as _post_borrowed
@@ -673,7 +674,7 @@ struc httpasm_upstream_member
     .reserved:          resd 1  ; zero
 endstruc
 
-; httpasm_upstream_options (httpasm.h): 80 octets. A zero field takes its default.
+; httpasm_upstream_options (httpasm.h): 88 octets (C3c: 80 before the ping's two fields). A zero field takes its default.
 struc httpasm_upstream_options
     .members:               resq 1  ; const httpasm_upstream_member *
     .member_count:          resd 1  ; 1 to 64
@@ -691,6 +692,8 @@ struc httpasm_upstream_options
     .flags:                 resd 1  ; (C1) HTTPASM_UPSTREAM_FAIL_FAST, (C3a step 3) _MULTIPLE_HTTP2_CONNECTIONS;
                                     ; other bits: create's -EINVAL
     .expect_timeout_ms:     resd 1  ; (C2) how long a post expecting 100 (Continue) holds its body; default 1000
+    .ping_delay_ms:         resd 1  ; (C3c) an HTTP/2 connection silent this long sends a PING; 0: none
+    .ping_timeout_ms:       resd 1  ; (C3c) its ACK's window, else the connection fails -ETIMEDOUT; default 20000
     .reserved:              resd 1  ; 0 (create's -EINVAL otherwise)
 endstruc
 

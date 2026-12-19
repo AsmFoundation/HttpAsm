@@ -1,6 +1,9 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography;
+using System.Text;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -21,7 +24,10 @@ namespace HttpAsm.Tests;
 /// the clear (HTTP/1.1 and HTTP/2 by prior knowledge on one port) -, HttpResponseMessage.Version is the answer's own,
 /// and over HTTP/2 the handler streams answers, uploads, expects 100 (Continue) and multiplexes many requests on one
 /// connection. The blocking engine speaks HTTP/1.1 alone: a request that may go lower goes as HTTP/1.1 there, one that
-/// must be HTTP/2 is refused, as is HTTP/3 until C4.
+/// must be HTTP/2 is refused, as is HTTP/3 until C4. (C3c step 2) .NET's HTTP/2 options act as in SocketsHttpHandler,
+/// beside it against the same raw origin (<see cref="RawH2Origin"/>): the keep-alive ping after the delay's silence,
+/// none by default, a connection broken when its ping goes unanswered, and more connections past the server's stream
+/// limit only with EnableMultipleHttp2Connections.
 /// </summary>
 public sealed class HttpClientHttp2Tests
 {
@@ -315,5 +321,213 @@ public sealed class HttpClientHttp2Tests
         string[] answers = await Task.WhenAll(Enumerable.Range(0, 32).Select(_ => client.GetStringAsync(url, ct)));
         Assert.All(answers, a => Assert.Equal("HTTP/2", a));
         Assert.Single(origin.Connections.Distinct());
+    }
+
+    /// <summary>
+    /// (C3c step 2) A raw HTTP/2 origin in the clear for the keep-alive ping: each connection's first request is held
+    /// while the origin reads the client's frames - answering every PING of .NET's round-trip estimate (a negative
+    /// payload) - until a keep-alive PING (a payload of 0 or more) came: its silence before it (since the origin last
+    /// sent anything) recorded, then the PING answered and the request answered "pinged" - or, unacknowledged, neither
+    /// answered, the connection left to the client.
+    /// </summary>
+    /// <param name="acknowledge">Answer the keep-alive PING and the request.</param>
+    /// <param name="silences">Each keep-alive PING's silence before it, ms.</param>
+    /// <returns>The origin (dispose it).</returns>
+    private static RawH2Origin PingOrigin(bool acknowledge, ConcurrentQueue<long> silences) =>
+        new((peer, _) =>
+        {
+            peer.Handshake();
+            var quiet = Stopwatch.StartNew();                       // the client heard nothing from the origin since
+            H2Request request = peer.Next();
+            while (peer.ReadFrame() is { } frame)
+            {
+                if (frame.Type != H2Peer.Ping || (frame.Flags & H2Peer.Ack) != 0)
+                {
+                    continue;
+                }
+
+                if (BinaryPrimitives.ReadInt64BigEndian(frame.Payload) < 0)
+                {
+                    peer.SendFrame(H2Peer.Ping, H2Peer.Ack, 0, frame.Payload);  // .NET's round-trip ping: no keep-alive
+                    quiet.Restart();
+                    continue;
+                }
+
+                silences.Enqueue(quiet.ElapsedMilliseconds);
+                if (acknowledge)
+                {
+                    peer.SendFrame(H2Peer.Ping, H2Peer.Ack, 0, frame.Payload);
+                    peer.Respond(request.Stream, 200, "pinged"u8.ToArray());
+                }
+
+                break;
+            }
+
+            peer.WaitForClose();
+        });
+
+    /// <summary>A GET of / over HTTP/2 by prior knowledge (2.0, RequestVersionExact, in the clear).</summary>
+    /// <param name="client">The client.</param>
+    /// <param name="port">The origin's port.</param>
+    /// <param name="ct">Cancels the request.</param>
+    /// <returns>The answer's body.</returns>
+    /// <exception cref="HttpRequestException">The request failed.</exception>
+    private static async Task<string> H2Get(HttpClient client, int port, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{port}/")
+        {
+            Version = HttpVersion.Version20,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        using HttpResponseMessage response = await client.SendAsync(request, ct);
+        return await response.Content.ReadAsStringAsync(ct);
+    }
+
+    /// <summary>
+    /// (C3c step 2) KeepAlivePingDelay - 1 s, .NET's least - pings the connection of a request held by a silent server,
+    /// as SocketsHttpHandler does with the same option: a keep-alive PING after a second of silence or more, then the
+    /// answer once the origin acknowledged it, for both handlers. By default (an infinite delay) ours sends none.
+    /// </summary>
+    [Fact]
+    public async Task PingsAWaitingRequestsConnectionAsDotNetDoes()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        var ourSilences = new ConcurrentQueue<long>();
+        var theirSilences = new ConcurrentQueue<long>();
+        using RawH2Origin ourOrigin = PingOrigin(acknowledge: true, ourSilences);
+        using RawH2Origin theirOrigin = PingOrigin(acknowledge: true, theirSilences);
+        // (A client's timeout of 30 s rather than 100: a ping that never comes fails the test sooner.)
+        using var ours = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1, KeepAlivePingDelay = TimeSpan.FromSeconds(1) }))
+        {
+            Timeout = TimeSpan.FromSeconds(30),
+        };
+        using var theirs = new HttpClient(new SocketsHttpHandler { KeepAlivePingDelay = TimeSpan.FromSeconds(1) })
+        {
+            Timeout = TimeSpan.FromSeconds(30),
+        };
+        Assert.Equal("pinged", await H2Get(ours, ourOrigin.Port, ct));
+        Assert.Equal("pinged", await H2Get(theirs, theirOrigin.Port, ct));
+        Assert.InRange(Assert.Single(ourSilences), 900, 5_000);
+        Assert.InRange(Assert.Single(theirSilences), 900, 5_000);
+        ourOrigin.AssertNoFailures();
+        theirOrigin.AssertNoFailures();
+
+        // The default: no pings - the origin answers after 1.5 s without one.
+        using var quietOrigin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            H2Request request = peer.Next();
+            peer.Respond(request.Stream, 200, peer.NoFrameFor(H2Peer.Ping, 1_500) ? "quiet"u8.ToArray() : "pinged"u8.ToArray());
+            peer.WaitForClose();
+        });
+        using var plain = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }))
+        {
+            Timeout = TimeSpan.FromSeconds(30),
+        };
+        Assert.Equal("quiet", await H2Get(plain, quietOrigin.Port, ct));
+        quietOrigin.AssertNoFailures();
+    }
+
+    /// <summary>
+    /// (C3c step 2) A keep-alive ping that goes unanswered within KeepAlivePingTimeout (1 s, after a delay of 1 s)
+    /// breaks the connection, and the request held on it fails - an HttpRequestException from ours, as from
+    /// SocketsHttpHandler with the same options - after the delay and the timeout, not the caller's own timeout.
+    /// </summary>
+    [Fact]
+    public async Task BreaksAConnectionWhosePingGoesUnansweredAsDotNetDoes()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        var silences = new ConcurrentQueue<long>();
+        using RawH2Origin ourOrigin = PingOrigin(acknowledge: false, silences);
+        using RawH2Origin theirOrigin = PingOrigin(acknowledge: false, silences);
+        using var ours = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions
+        {
+            Workers = 1,
+            KeepAlivePingDelay = TimeSpan.FromSeconds(1),
+            KeepAlivePingTimeout = TimeSpan.FromSeconds(1),
+        }))
+        {
+            Timeout = TimeSpan.FromSeconds(30),                    // a break that never comes fails sooner
+        };
+        using var theirs = new HttpClient(new SocketsHttpHandler
+        {
+            KeepAlivePingDelay = TimeSpan.FromSeconds(1),
+            KeepAlivePingTimeout = TimeSpan.FromSeconds(1),
+        })
+        {
+            Timeout = TimeSpan.FromSeconds(30),
+        };
+        foreach ((HttpClient client, int port) in new[] { (ours, ourOrigin.Port), (theirs, theirOrigin.Port) })
+        {
+            var clock = Stopwatch.StartNew();
+            Exception failure = await Assert.ThrowsAnyAsync<Exception>(() => H2Get(client, port, ct));
+            Assert.True(failure is HttpRequestException, $"{(client == ours ? "ours" : "theirs")}: {failure}");
+            Assert.InRange(clock.ElapsedMilliseconds, 1_500, 10_000);
+        }
+
+        Assert.Equal(2, silences.Count);
+        ourOrigin.AssertNoFailures();
+        theirOrigin.AssertNoFailures();
+    }
+
+    /// <summary>
+    /// (C3c step 2) Past an HTTP/2 server's stream limit (SETTINGS_MAX_CONCURRENT_STREAMS 1, its first answer held for
+    /// up to 1.5 s): with EnableMultipleHttp2Connections the second request opens a second connection and is answered
+    /// there at once; without it, it waits for the first stream to end and goes on the one connection - for ours (one
+    /// worker) as for SocketsHttpHandler with the same option.
+    /// </summary>
+    /// <param name="enable">EnableMultipleHttp2Connections.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OpensMoreConnectionsPastTheStreamLimitAsDotNetDoes(bool enable)
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using var ours = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1, EnableMultipleHttp2Connections = enable }))
+        {
+            Timeout = TimeSpan.FromSeconds(30),
+        };
+        using var theirs = new HttpClient(new SocketsHttpHandler { EnableMultipleHttp2Connections = enable })
+        {
+            Timeout = TimeSpan.FromSeconds(30),
+        };
+        foreach (HttpClient client in new[] { ours, theirs })
+        {
+            var held = new ManualResetEventSlim();
+            RawH2Origin? origin = null;
+            using RawH2Origin limited = origin = new RawH2Origin((peer, index) =>
+            {
+                peer.Handshake((3, 1));                             // SETTINGS_MAX_CONCURRENT_STREAMS: one stream
+                bool first = index == 1;
+                while (peer.ReadRequest() is { } request)
+                {
+                    if (first)
+                    {
+                        held.Set();
+                        var wait = Stopwatch.StartNew();
+                        while (origin!.Connections < 2 && wait.ElapsedMilliseconds < 1_500)
+                        {
+                            Pause.AtLeast(10);
+                        }
+
+                        first = false;
+                    }
+
+                    peer.Respond(request.Stream, 200, Encoding.ASCII.GetBytes($"{index}"));
+                }
+            });
+            Task<string> one = H2Get(client, limited.Port, ct);
+            Assert.True(held.Wait(10_000, ct), "the first request never came");
+            Pause.AtLeast(100);                                     // the server's SETTINGS read by now
+            Task<string> two = H2Get(client, limited.Port, ct);
+            string[] answers = await Task.WhenAll(one, two);
+            string who = client == ours ? "ours" : "theirs";
+            Assert.True(answers is ["1", var second] && second == (enable ? "2" : "1"), $"{who}: {string.Join(",", answers)}");
+            Assert.True(limited.Connections == (enable ? 2 : 1), $"{who}: {limited.Connections} connections");
+            limited.AssertNoFailures();
+        }
     }
 }

@@ -135,6 +135,20 @@ internal sealed class WorkersEngine : IClientEngine
     /// which the library would read as its own default.</summary>
     private readonly uint _expectMs;
 
+    /// <summary>(C3c) The flags an upstream that may speak HTTP/2 adds to FAIL_FAST:
+    /// <see cref="Native.UpstreamMultipleHttp2Connections"/> with
+    /// <see cref="HttpAsmClientOptions.EnableMultipleHttp2Connections"/>, <see cref="Native.UpstreamPingAlways"/> under
+    /// <see cref="HttpKeepAlivePingPolicy.Always"/>.</summary>
+    private readonly uint _h2Flags;
+
+    /// <summary>(C3c) The keep-alive ping's delay, ms (<see cref="HttpAsmClientOptions.KeepAlivePingDelay"/>): 0 for its
+    /// infinite value - the library's "no pings".</summary>
+    private readonly uint _pingDelayMs;
+
+    /// <summary>(C3c) The ping's ACK window, ms (<see cref="HttpAsmClientOptions.KeepAlivePingTimeout"/>; infinite as
+    /// <see cref="uint.MaxValue"/>, about 49 days): never 0, which the library would read as its own 20 s.</summary>
+    private readonly uint _pingTimeoutMs;
+
     /// <summary>(C2) Read-ahead buffers given back by bodies that ended, pinned (the POH), at most
     /// <see cref="AheadKept"/> kept.</summary>
     private readonly ConcurrentQueue<byte[]> _ahead = new();
@@ -201,6 +215,16 @@ internal sealed class WorkersEngine : IClientEngine
         _expectMs = options.Expect100ContinueTimeout == Timeout.InfiniteTimeSpan
             ? uint.MaxValue
             : (uint)Math.Max(1, Math.Ceiling(options.Expect100ContinueTimeout.TotalMilliseconds));
+        // (C3c) .NET's HTTP/2 options, for the upstreams that may speak HTTP/2 (CreateUpstream). Both windows are a
+        // second or more (the options' check), so a fraction of a millisecond only rounds up.
+        _h2Flags = (options.EnableMultipleHttp2Connections ? Native.UpstreamMultipleHttp2Connections : 0u)
+                   | (options.KeepAlivePingPolicy == HttpKeepAlivePingPolicy.Always ? Native.UpstreamPingAlways : 0u);
+        _pingDelayMs = options.KeepAlivePingDelay == Timeout.InfiniteTimeSpan
+            ? 0u
+            : (uint)Math.Ceiling(options.KeepAlivePingDelay.TotalMilliseconds);
+        _pingTimeoutMs = options.KeepAlivePingTimeout == Timeout.InfiniteTimeSpan
+            ? uint.MaxValue
+            : (uint)Math.Ceiling(options.KeepAlivePingTimeout.TotalMilliseconds);
         _server = StartServer(workers, options.IoBackend);
     }
 
@@ -685,7 +709,8 @@ internal sealed class WorkersEngine : IClientEngine
     /// wait, and either ends the request in the worker at once. (C1) An https origin's member is a TLS one: its
     /// connections shake hands in the worker's loop, inside the dial timeout, under the engine's TLS setup and the
     /// host's options. (C3c) The origin's protocol kind picks the member's kind and, over TLS, the configuration's
-    /// ALPN list: one upstream per origin and kind.
+    /// ALPN list: one upstream per origin and kind; a kind that may speak HTTP/2 takes .NET's HTTP/2 options (more
+    /// connections past the server's stream limit, the keep-alive ping), which an HTTP/1.1 upstream has no use for.
     /// </summary>
     /// <param name="origin">The origin.</param>
     /// <returns>The upstream.</returns>
@@ -731,6 +756,13 @@ internal sealed class WorkersEngine : IClientEngine
         }
         else if (origin.Kind == ProtocolKind.Http2)
             member.Flags = Native.UpstreamMemberH2c;              // (C3c) HTTP/2 in the clear: prior knowledge
+        if (origin.Kind != ProtocolKind.Http11)
+        {
+            // (C3c) The server's choice may be HTTP/2, or it must be: the options that only HTTP/2 connections read.
+            options.Flags |= _h2Flags;
+            options.PingDelayMs = _pingDelayMs;
+            options.PingTimeoutMs = _pingTimeoutMs;
+        }
         int error;
         var upstream = Native.UpstreamCreate(&options, &error);
         return upstream != 0 ? upstream : throw new HttpRequestException($"HttpAsm's client engine: no upstream for {origin.Authority}: {Errors.Describe(error)}.");

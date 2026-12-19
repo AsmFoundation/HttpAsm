@@ -4251,8 +4251,8 @@ internal struct UpstreamMember
     public uint Reserved;
 }
 
-/// <summary>httpasm_upstream_options (httpasm.h, phase G): an upstream's settings, 80 octets; a zero
-/// setting takes its default.</summary>
+/// <summary>httpasm_upstream_options (httpasm.h, phase G): an upstream's settings, 88 octets since M5's C3c (the
+/// keep-alive ping's two fields); a zero setting takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct UpstreamOptions
 {
@@ -4300,12 +4300,20 @@ internal unsafe struct UpstreamOptions
     public uint LifetimeMs;
 
     /// <summary>(C1) httpasm_upstream_flags: <see cref="UpstreamAbi.FailFast"/>, (C3a step 3)
-    /// <see cref="UpstreamAbi.MultipleHttp2Connections"/>; any other bit is refused.</summary>
+    /// <see cref="UpstreamAbi.MultipleHttp2Connections"/>, (C3c) <see cref="UpstreamAbi.PingAlways"/>; any other bit
+    /// is refused.</summary>
     public uint Flags;
 
     /// <summary>(C2) How long a post that expects 100 (Continue) holds its body for the server's word (default
     /// 1000).</summary>
     public uint ExpectTimeoutMs;
+
+    /// <summary>(C3c) An HTTP/2 connection silent this long sends a PING - while a stream is open, or always with
+    /// <see cref="UpstreamAbi.PingAlways"/>; 0: no pings.</summary>
+    public uint PingDelayMs;
+
+    /// <summary>(C3c) The ping's ACK must come within this, or the connection fails -ETIMEDOUT (default 20000).</summary>
+    public uint PingTimeoutMs;
 
     /// <summary>(C2) Zero: create refuses anything else.</summary>
     public uint Reserved;
@@ -4341,6 +4349,11 @@ internal static class UpstreamAbi
     /// another connection on the worker, within max_connections; without it they wait for a stream (response_ms at
     /// most).</summary>
     public const uint MultipleHttp2Connections = 2;
+
+    /// <summary>(M5's client, C3c) HTTPASM_UPSTREAM_PING_ALWAYS (httpasm_upstream_options.flags): .NET's
+    /// HttpKeepAlivePingPolicy.Always - with ping_delay_ms set, an HTTP/2 connection pings while idle too; without it
+    /// only while a stream is open.</summary>
+    public const uint PingAlways = 4;
 
     /// <summary>httpasm_struct_size's index of httpasm_upstream_member.</summary>
     public const uint MemberStruct = 99;

@@ -117,9 +117,10 @@ httpasm_upstream_create:
     cmp     dword [rbx + httpasm_upstream_options.policy], HTTPASM_UPSTREAM_ROUND_ROBIN
     ja      .fail                           ; (unsigned: every other value is unknown)
     ; (C1) the last word: lifetime_ms (any value) and flags, only the ones this library knows
-    test    dword [rbx + httpasm_upstream_options.flags], ~(HTTPASM_UPSTREAM_FAIL_FAST | HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS)
+    test    dword [rbx + httpasm_upstream_options.flags], ~(HTTPASM_UPSTREAM_FAIL_FAST | HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS | HTTPASM_UPSTREAM_PING_ALWAYS)
     jnz     .fail
-    ; (C2) and after expect_timeout_ms (any value) the reserved word: 0, so a later library may give it a meaning
+    ; (C2) and after expect_timeout_ms, (C3c) ping_delay_ms and ping_timeout_ms (any values) the reserved word: 0, so a
+    ; later library may give it a meaning
     cmp     dword [rbx + httpasm_upstream_options.reserved], 0
     jne     .fail
     mov     rdx, [rbx + httpasm_upstream_options.members]
@@ -215,6 +216,9 @@ httpasm_upstream_create:
     UP_SETTING try_ms, try_duration_ms, HA_UP_TRY_MS
     UP_SETTING max_conns, max_connections, HA_UP_MAX_CONNS
     UP_SETTING expect_ms, expect_timeout_ms, HA_UP_EXPECT_MS
+    UP_SETTING ping_timeout_ms, ping_timeout_ms, HA_UP_PING_TIMEOUT_MS
+    mov     eax, [rbx + httpasm_upstream_options.ping_delay_ms]   ; (C3c) 0: no ping - no default of its own
+    mov     [r13 + upstream.ping_delay_ms], eax
     mov     rax, [rbx + httpasm_upstream_options.max_response]
     mov     ecx, HA_UP_MAX_RESPONSE
     test    rax, rax

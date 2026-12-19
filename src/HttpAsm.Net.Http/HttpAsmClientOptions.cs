@@ -8,8 +8,10 @@ namespace HttpAsm.Net.Http;
 /// <remarks>
 /// Phase C0 (docs/DESIGN.md, section 7, "M5's client") honours <see cref="MaxConnectionsPerOrigin"/>,
 /// <see cref="ConnectTimeout"/>, <see cref="Workers"/> and <see cref="Engine"/>, C1 adds <see cref="Tls"/>,
-/// <see cref="IdleTimeout"/>, <see cref="ConnectionLifetime"/> and <see cref="IoBackend"/>, and C2 adds
-/// <see cref="MaxResponseDrainSize"/> and <see cref="ResponseDrainTimeout"/>; the other options of the
+/// <see cref="IdleTimeout"/>, <see cref="ConnectionLifetime"/> and <see cref="IoBackend"/>, C2 adds
+/// <see cref="MaxResponseDrainSize"/>, <see cref="ResponseDrainTimeout"/> and <see cref="Expect100ContinueTimeout"/>,
+/// and C3c adds .NET's HTTP/2 options - <see cref="EnableMultipleHttp2Connections"/>, <see cref="KeepAlivePingDelay"/>,
+/// <see cref="KeepAlivePingTimeout"/> and <see cref="KeepAlivePingPolicy"/>; the other options of the
 /// design's list (redirects, decompression, cookies, credentials, pipelining) come with the phases that build them,
 /// each refused with the fix named until then rather than silently ignored. Like .NET's own handler, no option bounds
 /// a response's wait: <see cref="System.Net.Http.HttpClient.Timeout"/> and the request's token do, and either ends the
@@ -222,6 +224,99 @@ public sealed class HttpAsmClientOptions
 
     private TimeSpan _expect100ContinueTimeout = TimeSpan.FromSeconds(1);
 
+    /// <summary>
+    /// (C3c) Whether the workers engine may open more HTTP/2 connections to an origin once every one it has carries as
+    /// many streams as the server allows (its SETTINGS_MAX_CONCURRENT_STREAMS); default false, as .NET's
+    /// <c>SocketsHttpHandler.EnableMultipleHttp2Connections</c>: the requests past the server's limit wait on the open
+    /// connection for a stream to end. True: another connection opens for them, within
+    /// <see cref="MaxConnectionsPerOrigin"/>'s share.
+    /// </summary>
+    /// <remarks>Each of the engine's workers (<see cref="Workers"/>) holds HTTP/2 connections of its own - a connection
+    /// belongs to the event loop that dialled it -, so an origin may see one per worker before this option matters, and
+    /// the limit counts per worker. HTTP/1.1 requests take a connection each whatever it says.</remarks>
+    public bool EnableMultipleHttp2Connections { get; set; }
+
+    /// <summary>
+    /// (C3c) How long an HTTP/2 connection may stay silent - nothing at all read from it - before the workers engine
+    /// sends a PING to learn whether it still lives; default <see cref="Timeout.InfiniteTimeSpan"/>, no pings, as
+    /// .NET's <c>SocketsHttpHandler.KeepAlivePingDelay</c>. A ping whose ACK does not come within
+    /// <see cref="KeepAlivePingTimeout"/> breaks the connection, and <see cref="KeepAlivePingPolicy"/> says whether an
+    /// idle connection pings too.
+    /// </summary>
+    /// <remarks>
+    /// Pings find a connection the network lost without a word - an expired NAT entry, a peer that vanished - before a
+    /// request waits on it for the caller's whole timeout; they cost a frame each way per silent delay. Any frame from
+    /// the server restarts the delay. HTTP/1.1 connections never ping.
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">Set below one second other than
+    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    public TimeSpan KeepAlivePingDelay
+    {
+        get => _keepAlivePingDelay;
+        set => _keepAlivePingDelay = PingWindow(value);
+    }
+
+    private TimeSpan _keepAlivePingDelay = Timeout.InfiniteTimeSpan;
+
+    /// <summary>
+    /// (C3c) How long the workers engine waits for a keep-alive ping's ACK (<see cref="KeepAlivePingDelay"/>) before it
+    /// takes the connection for broken; default 20 s, as .NET's <c>SocketsHttpHandler.KeepAlivePingTimeout</c>.
+    /// <see cref="Timeout.InfiniteTimeSpan"/>: about 49 days, the most the library's window holds - in practice the ACK
+    /// is awaited without end, and no other ping goes meanwhile.
+    /// </summary>
+    /// <remarks>
+    /// Only the ping's ACK ends the wait, as in .NET's handler - other frames do not. A broken connection closes: its
+    /// requests fail with an <see cref="HttpRequestException"/>, except the ones a broken connection may send again -
+    /// a request of an idempotent method (GET, HEAD, PUT, DELETE, OPTIONS, TRACE), not a streamed upload, whose answer
+    /// had not begun, on a connection that had answered before -, which go on a new connection; new requests open one
+    /// too. Pings never keep
+    /// an unused connection open, and a ping that went is awaited whatever the policy: a connection whose last request
+    /// ended before the ACK still breaks when it does not come.
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">Set below one second other than
+    /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
+    public TimeSpan KeepAlivePingTimeout
+    {
+        get => _keepAlivePingTimeout;
+        set => _keepAlivePingTimeout = PingWindow(value);
+    }
+
+    private TimeSpan _keepAlivePingTimeout = TimeSpan.FromSeconds(20);
+
+    /// <summary>
+    /// (C3c) When an HTTP/2 connection pings (<see cref="KeepAlivePingDelay"/>): <see cref="HttpKeepAlivePingPolicy.Always"/>,
+    /// the default as .NET's <c>SocketsHttpHandler.KeepAlivePingPolicy</c>, while it waits in the pool too;
+    /// <see cref="HttpKeepAlivePingPolicy.WithActiveRequests"/> only while a request is open on it.
+    /// </summary>
+    /// <remarks>Footgun: with a delay set, the default keeps every pooled connection talking - a frame each way per
+    /// delay for as long as it idles - yet never keeps it open: <see cref="IdleTimeout"/> still closes it, counted from
+    /// its last request. <see cref="HttpKeepAlivePingPolicy.WithActiveRequests"/> spares idle connections the pings
+    /// (and finds one the network lost only when a request is on it).</remarks>
+    /// <exception cref="ArgumentOutOfRangeException">Set to a value <see cref="HttpKeepAlivePingPolicy"/> does not
+    /// define.</exception>
+    public HttpKeepAlivePingPolicy KeepAlivePingPolicy
+    {
+        get => _keepAlivePingPolicy;
+        set => _keepAlivePingPolicy = Enum.IsDefined(value)
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, "HttpKeepAlivePingPolicy.Always or .WithActiveRequests");
+    }
+
+    /// <summary>.NET's own default (its HttpConnectionSettings): C3c's design assumed WithActiveRequests, and this
+    /// class's test against SocketsHttpHandler found Always.</summary>
+    private HttpKeepAlivePingPolicy _keepAlivePingPolicy = HttpKeepAlivePingPolicy.Always;
+
+    /// <summary>(C3c) A keep-alive ping's window checked as .NET's handler checks its own - at least one second, or
+    /// infinite - and within what the library's millisecond fields hold.</summary>
+    /// <param name="value">The span.</param>
+    /// <returns><paramref name="value"/>.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">Below one second other than infinite, or past
+    /// <see cref="int.MaxValue"/> milliseconds.</exception>
+    private static TimeSpan PingWindow(TimeSpan value) =>
+        value == Timeout.InfiniteTimeSpan || (value >= TimeSpan.FromSeconds(1) && value.TotalMilliseconds <= int.MaxValue)
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, "at least one second, or Timeout.InfiniteTimeSpan");
+
     /// <summary>(C1) A window option's value checked: zero, infinite, or a positive span the library's millisecond
     /// fields hold.</summary>
     /// <param name="value">The span.</param>
@@ -254,6 +349,10 @@ public sealed class HttpAsmClientOptions
         _maxResponseDrainSize = _maxResponseDrainSize,
         _responseDrainTimeout = _responseDrainTimeout,
         _expect100ContinueTimeout = _expect100ContinueTimeout,
+        EnableMultipleHttp2Connections = EnableMultipleHttp2Connections,
+        _keepAlivePingDelay = _keepAlivePingDelay,
+        _keepAlivePingTimeout = _keepAlivePingTimeout,
+        _keepAlivePingPolicy = _keepAlivePingPolicy,
     };
 }
 

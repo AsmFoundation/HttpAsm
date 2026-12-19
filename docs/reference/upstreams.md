@@ -94,8 +94,8 @@ typedef enum httpasm_upstream_member_flags {
 ### `httpasm_upstream_flags`
 
 ```c
-/* (M5's client, C1) How an upstream treats its failures, and (C3a step 3) how many HTTP/2
- * connections it opens (httpasm_upstream_options.flags). */
+/* (M5's client, C1) How an upstream treats its failures, (C3a step 3) how many HTTP/2
+ * connections it opens, and (C3c) when its HTTP/2 connections ping (httpasm_upstream_options.flags). */
 typedef enum httpasm_upstream_flags {
     HTTPASM_UPSTREAM_FAIL_FAST = 1,     /* a failed dial - a connect refused or timed out, a TLS
                                            handshake cut short or timed out - fails its request at once
@@ -104,12 +104,16 @@ typedef enum httpasm_upstream_flags {
                                            (HttpAsmHandler's). Without it, a proxy's: the member rests
                                            fail_duration_ms and the request is tried elsewhere for
                                            try_duration_ms, then fails with -ECONNREFUSED */
-    HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS = 2 /* (M5's client, C3a step 3) .NET's
+    HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS = 2, /* (M5's client, C3a step 3) .NET's
                                            EnableMultipleHttp2Connections: an H2C member's requests
                                            past its server's MAX_CONCURRENT_STREAMS open another
                                            connection on the worker, within max_connections; without
                                            it they wait for a stream on the one connection, failing
                                            with -ETIMEDOUT after response_timeout_ms */
+    HTTPASM_UPSTREAM_PING_ALWAYS = 4    /* (C3c) .NET's HttpKeepAlivePingPolicy.Always (its
+                                           default): with ping_delay_ms set, an HTTP/2 connection
+                                           pings while idle too; without it (WithActiveRequests)
+                                           only while a stream is open */
 } httpasm_upstream_flags;
 ```
 
@@ -131,7 +135,8 @@ typedef struct httpasm_upstream_member {
 ### `httpasm_upstream_options`
 
 ```c
-/* An upstream's settings (72 octets). A zero field takes its default. */
+/* An upstream's settings (88 octets: 72 in M5's C1, 80 with C2's expectation window, 88 with C3c's ping).
+ * A zero field takes its default. */
 typedef struct httpasm_upstream_options {
     const httpasm_upstream_member *members;  /* copied by create */
     uint32_t member_count;              /* 1 to 64 */
@@ -190,6 +195,15 @@ typedef struct httpasm_upstream_options {
                                            Expect100ContinueTimeout. The server's 100 ends the wait at
                                            once; a server that never sends one (an HTTP/1.0 hop) costs
                                            every such request this much */
+    uint32_t ping_delay_ms;             /* (C3c) an HTTP/2 connection from which nothing came for
+                                           this long sends a PING (.NET's KeepAlivePingDelay) -
+                                           only while a stream is open, unless
+                                           HTTPASM_UPSTREAM_PING_ALWAYS; 0: no ping. HTTP/1.1
+                                           connections never ping */
+    uint32_t ping_timeout_ms;           /* (C3c) its ACK must come within this, else the connection
+                                           fails -ETIMEDOUT - its requests failing, or going again
+                                           where a broken connection's may (.NET's
+                                           KeepAlivePingTimeout); default 20000 */
     uint32_t reserved;                  /* 0 (create's -EINVAL otherwise) */
 } httpasm_upstream_options;
 ```

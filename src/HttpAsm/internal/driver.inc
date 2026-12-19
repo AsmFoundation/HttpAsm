@@ -1383,6 +1383,9 @@ struc upstream
     .flags:             resd 1  ; (C1) HTTPASM_UPSTREAM_FAIL_FAST, (C3a step 3) _MULTIPLE_HTTP2_CONNECTIONS
     .h2_alpn:           resd 1  ; (C3a step 4) 1 when the TLS configuration's ALPN list offers "h2": a TLS member's
                                 ; connections may speak HTTP/2, the server's choice deciding (create reads it once)
+    .ping_delay_ms:     resd 1  ; (C3c) httpasm_upstream_options.ping_delay_ms: an HTTP/2 connection silent this long
+                                ; pings (uh2_timer, ha_uh2_expire); 0: never
+    .ping_timeout_ms:   resd 1  ; (C3c) .ping_timeout_ms (0: HA_UP_PING_TIMEOUT_MS): its ACK's window
 endstruc
 ; One worker's dealings with one upstream (found by worker.pools on first use; freed with the
 ; worker, or once its upstream has no owner and it is empty): its idle connections, the requests
@@ -1574,6 +1577,12 @@ struc uh2
     .expecting:         resq 1
     .expecting_tail:    resq 1
     .heard_ms:          resq 1  ; worker.now_ms at the last octets read from the socket
+    ; (C3c) The keep-alive PING (upstream.ping_delay_ms): when ours went (read while UH2F_PING: one awaits its ACK),
+    ; the count its payload carries (the ACK names it back), and the keep-alive's end once its idle timer is set
+    ; (uh2_timer: a timer that comes for a ping before it must not close the connection, nor move that end).
+    .ping_sent_ms:      resq 1
+    .ping_count:        resq 1
+    .idle_due:          resq 1
     .sibling:           resq 1  ; (step 3) the member's next HTTP/2 connection on this worker (upool.h2's list:
                                 ; more than one only with HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS), or 0
     .output:            resb httpasm_hpack_output_size  ; the decoder's output record
@@ -1609,6 +1618,8 @@ UH2F_TLS_OUT        equ 1024    ; (step 4) over TLS: sealed records wait in the 
 UH2F_NO_TIMER       equ 512     ; (step 2) its timer is never: every open stream waits on its caller and none is
                                 ; queued - as a paused HTTP/1.1 connection has none (it stays on the heap, where
                                 ; up_cancel and ha_up_free find every open upstream connection)
+UH2F_PING           equ 2048    ; (C3c) our keep-alive PING awaits its ACK (uh2.ping_sent_ms: since when): its end is
+                                ; among the timer's moments whatever the policy, and nothing more is sent before it
 ; ha_uh2_fail's kinds beyond up_fail's own - upstream.asm's UF_NONE (0), UF_DIAL (1) and UF_UNSENT (2), which it takes too
 UH2_TIMEOUT         equ 3       ; the response window passed: its streams fail (-ETIMEDOUT), its queue goes elsewhere
 UH2_ABORT           equ 4       ; the worker ends: every request on it fails with the error, none is sent again
@@ -1735,6 +1746,7 @@ HA_UP_FAIL_MS       equ 30000
 HA_UP_TRY_MS        equ 5000
 HA_UP_MAX_CONNS     equ 64
 HA_UP_EXPECT_MS     equ 1000    ; (C2) .NET's SocketsHttpHandler.Expect100ContinueTimeout
+HA_UP_PING_TIMEOUT_MS equ 20000 ; (C3c) .NET's SocketsHttpHandler.KeepAlivePingTimeout
 HA_UP_MAX_RESPONSE  equ 64 * 1024 * 1024    ; the owner: past 8 MiB, grow rather than fail
 HA_UP_HEAP_INITIAL  equ 64      ; timer slots to start with; the heap doubles as it needs
 ; (M5's client, C0) worker.up_posted's value while no thread of the worker takes its posts: never a

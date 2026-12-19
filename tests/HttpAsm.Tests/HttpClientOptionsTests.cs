@@ -405,4 +405,37 @@ public sealed class HttpClientOptionsTests
         Assert.Throws<ArgumentOutOfRangeException>(() => options.Expect100ContinueTimeout = TimeSpan.FromMilliseconds(-2));
         Assert.Throws<ArgumentOutOfRangeException>(() => options.Expect100ContinueTimeout = TimeSpan.FromDays(30));
     }
+
+    /// <summary>(C3c step 2) .NET's HTTP/2 options keep SocketsHttpHandler's own defaults - one connection past the
+    /// server's stream limit, no pings, a 20 s ACK window, and the policy Always (C3c's design had assumed
+    /// WithActiveRequests: this comparison found .NET's own) - and its checks: a ping window of a second or more, or
+    /// infinite (and here no more than int.MaxValue milliseconds, the library's fields), a policy
+    /// HttpKeepAlivePingPolicy defines.</summary>
+    [Fact]
+    public void ChecksTheHttp2Options()
+    {
+        var options = new HttpAsmClientOptions();
+        using var dotnet = new SocketsHttpHandler();
+        Assert.Equal((dotnet.EnableMultipleHttp2Connections, dotnet.KeepAlivePingDelay, dotnet.KeepAlivePingTimeout, dotnet.KeepAlivePingPolicy),
+            (options.EnableMultipleHttp2Connections, options.KeepAlivePingDelay, options.KeepAlivePingTimeout, options.KeepAlivePingPolicy));
+        Assert.Equal((false, Timeout.InfiniteTimeSpan, TimeSpan.FromSeconds(20), HttpKeepAlivePingPolicy.Always),
+            (options.EnableMultipleHttp2Connections, options.KeepAlivePingDelay, options.KeepAlivePingTimeout, options.KeepAlivePingPolicy));
+
+        options.EnableMultipleHttp2Connections = true;
+        options.KeepAlivePingDelay = TimeSpan.FromSeconds(1);
+        options.KeepAlivePingDelay = TimeSpan.FromMilliseconds(int.MaxValue);
+        options.KeepAlivePingTimeout = Timeout.InfiniteTimeSpan;
+        options.KeepAlivePingTimeout = TimeSpan.FromSeconds(1);
+        options.KeepAlivePingPolicy = HttpKeepAlivePingPolicy.WithActiveRequests;
+        foreach (TimeSpan wrong in new[] { TimeSpan.Zero, TimeSpan.FromMilliseconds(999), TimeSpan.FromMilliseconds(-2) })
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => options.KeepAlivePingDelay = wrong);
+            Assert.Throws<ArgumentOutOfRangeException>(() => options.KeepAlivePingTimeout = wrong);
+            Assert.Throws<ArgumentOutOfRangeException>(() => dotnet.KeepAlivePingDelay = wrong);    // .NET's own alike
+        }
+
+        Assert.Throws<ArgumentOutOfRangeException>(() => options.KeepAlivePingDelay = TimeSpan.FromDays(30));
+        Assert.Throws<ArgumentOutOfRangeException>(() => options.KeepAlivePingTimeout = TimeSpan.FromDays(30));
+        Assert.Throws<ArgumentOutOfRangeException>(() => options.KeepAlivePingPolicy = (HttpKeepAlivePingPolicy)7);
+    }
 }

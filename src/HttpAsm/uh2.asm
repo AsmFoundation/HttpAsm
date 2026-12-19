@@ -451,6 +451,10 @@ ha_uh2_connected:
     ; (step 3) The requests that waited for the dial wait for a stream from now: the dial had its own timer.
     mov     rax, [rbx + conn.worker]
     mov     rcx, [rax + worker.now_ms]
+    ; (C3c) And the keep-alive ping's silence counts from now: nothing was read yet (heard_ms 0 would make the
+    ; first ping due at once), and a ping before the server's preface would prove nothing. A stream's silent window
+    ; reads it the same way as before: no stream starts earlier, so a window with nothing heard still ends silent.
+    mov     [r12 + uh2.heard_ms], rcx
     mov     rax, [rbx + UPX + upx.pool]
     mov     rax, [rax + upool.upstream]
     mov     eax, [rax + upstream.response_ms]
@@ -720,6 +724,12 @@ uh2_settle:
 ;   timer. None open: the keep-alive (keepalive_ms, ending no
 ;   later than the connection's lifetime - at once when that passed while it carried streams), set once when the last
 ;   ends.
+;   (C3c) With keep-alive pings (upstream.ping_delay_ms) the ping's moment comes first whenever it is earlier: while
+;   one awaits its ACK (UH2F_PING), that ACK's end - whatever the policy: a ping that went is answered, or the
+;   connection is broken -; else, while a stream is open or always (HTTPASM_UPSTREAM_PING_ALWAYS), the delay from the
+;   last octets heard. It turns "never" into that moment (a response window's kind: its expiry judges only windows
+;   that ended), and goes before the keep-alive's end, which stays as it was set (uh2.idle_due): pings never keep
+;   an unused connection open. Without pings every path below is as before, one compare more.
 ;   In: rbx = conn, r12 = uh2. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
@@ -729,6 +739,25 @@ uh2_timer:
     mov     rax, [rbx + conn.worker]
     mov     r9, [rax + worker.now_ms]
     mov     eax, [r12 + uh2.flags]
+    ; (C3c) The ping's moment, rdx (-1: none - later than any end, unsigned).
+    mov     rdx, -1
+    mov     ecx, [r8 + upstream.ping_delay_ms]
+    test    ecx, ecx
+    jz      .windows                        ; no pings
+    test    eax, UH2F_PING
+    jz      .ping_next
+    mov     edx, [r8 + upstream.ping_timeout_ms]
+    add     rdx, [r12 + uh2.ping_sent_ms]   ; its ACK's end (a 32-bit timeout: no overflow)
+    jmp     .windows
+.ping_next:
+    cmp     dword [r12 + uh2.active], 0
+    jne     .ping_at
+    test    dword [r8 + upstream.flags], HTTPASM_UPSTREAM_PING_ALWAYS
+    jz      .windows                        ; .NET's default policy: no ping while no stream is open
+.ping_at:
+    mov     rdx, [r12 + uh2.heard_ms]
+    add     rdx, rcx                        ; silent this long since the last octets heard
+.windows:
     mov     rsi, -1                         ; (step 3) the earliest window's end: none yet
     mov     rcx, [r12 + uh2.timed]
     test    rcx, rcx
@@ -752,7 +781,7 @@ uh2_timer:
     cmp     dword [r12 + uh2.active], 0
     jne     .no_timer                       ; (step 2) every open stream waits on its caller
     test    eax, UH2F_IDLE_TIMER
-    jnz     .out                            ; the keep-alive runs already
+    jnz     .idle                           ; the keep-alive runs already: its end as it was set
     and     eax, ~(UH2F_RESPONSE_TIMER | UH2F_NO_TIMER)
     or      eax, UH2F_IDLE_TIMER
     mov     [r12 + uh2.flags], eax
@@ -760,9 +789,9 @@ uh2_timer:
     mov     ecx, [r8 + upstream.lifetime_ms]
     test    ecx, ecx
     jz      .set
-    mov     rdx, r9
-    sub     rdx, [rbx + UPX + upx.born_ms]
-    sub     rcx, rdx                        ; what is left of its lifetime (signed: it may have passed)
+    mov     r10, r9                         ; (C3c: r10 - rdx holds the ping's moment)
+    sub     r10, [rbx + UPX + upx.born_ms]
+    sub     rcx, r10                        ; what is left of its lifetime (signed: it may have passed)
     jle     .now
     cmp     rsi, rcx
     cmova   rsi, rcx
@@ -771,13 +800,28 @@ uh2_timer:
     xor     esi, esi
 .set:
     add     rsi, r9
+    mov     [r12 + uh2.idle_due], rsi       ; (C3c) kept: a ping's timer before it must not move it
+    cmp     rsi, rdx
+    cmova   rsi, rdx                        ; (C3c) the ping's moment first, when earlier
     mov     rdi, rbx
     jmp     ha_up_heap_set                  ; (a tail call)
+.idle:
+    ; (C3c) Its end as it was set - without pings, the timer as it stands (the compare below finds it) -, or the
+    ; ping's moment when earlier.
+    mov     rsi, [r12 + uh2.idle_due]
+    cmp     rsi, rdx
+    cmova   rsi, rdx
+    jmp     .placed
 .response:
     ; (step 3) The earliest window's end, as it is now: set when it moved, or when the connection is off the heap.
+    ; (C3c) The ping's moment first, when earlier.
+    cmp     rsi, rdx
+    cmova   rsi, rdx
+.ping_timer:
     and     eax, ~(UH2F_IDLE_TIMER | UH2F_NO_TIMER)
     or      eax, UH2F_RESPONSE_TIMER
     mov     [r12 + uh2.flags], eax
+.placed:
     cmp     qword [rbx + UPX + upx.heap_index], -1
     je      .set_response
     cmp     rsi, [rbx + conn.deadline]
@@ -786,6 +830,12 @@ uh2_timer:
     mov     rdi, rbx
     jmp     ha_up_heap_set                  ; (a tail call)
 .no_timer:
+    ; (C3c) Every open stream waits on its caller, and a ping comes: its moment is the timer.
+    cmp     rdx, -1
+    je      .never
+    mov     rsi, rdx
+    jmp     .ping_timer
+.never:
     ; (step 2) Never, until a reader asks again (uh2_wait_server: its window from then): the connection stays on the
     ; heap - up_cancel and ha_up_free find every open upstream connection there - with the latest deadline of all.
     test    eax, UH2F_NO_TIMER
@@ -2955,8 +3005,9 @@ uh2_settings:
 
 ; -----------------------------------------------------------------------------
 ; uh2_ping: PING (6.7) - uh2_frame's handler contract. On a stream, PROTOCOL_ERROR; a length other than 8,
-;   FRAME_SIZE_ERROR. Answered with the same octets and ACK; an ACK answers a PING of ours (none sent in this step:
-;   ignored).
+;   FRAME_SIZE_ERROR. Answered with the same octets and ACK. (C3c) An ACK whose octets name our keep-alive ping's
+;   count (uh2_ping_send) ends that ping's wait (UH2F_PING off; the octets read just now restart the delay); any
+;   other ACK - none of ours awaited, another payload - is ignored: RFC 9113 6.7 makes no error of it.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_ping:
@@ -2967,7 +3018,7 @@ uh2_ping:
     jne     .frame_size
     xor     eax, eax
     test    esi, H2_FLAG_ACK
-    jnz     .out
+    jnz     .ack
     mov     rdi, rbx
     mov     esi, H2_FRAME_HEADER + 8
     call    ha_output_reserve
@@ -2985,6 +3036,16 @@ uh2_ping:
     add     qword [rbx + conn.wlen], H2_FRAME_HEADER + 8
     xor     eax, eax
     jmp     .out
+.ack:
+    ; (C3c) Ours? The count went big-endian, as .NET's handler writes its own.
+    test    dword [r12 + uh2.flags], UH2F_PING
+    jz      .out                            ; none awaited: ignored (eax 0)
+    mov     rcx, [r13]
+    bswap   rcx
+    cmp     rcx, [r12 + uh2.ping_count]
+    jne     .out                            ; another payload: not our ping's ACK, ignored
+    and     dword [r12 + uh2.flags], ~UH2F_PING
+    jmp     .out
 .no_memory:
     mov     edi, H2_INTERNAL_ERROR
     jmp     .error
@@ -2995,6 +3056,43 @@ uh2_ping:
     mov     edi, H2_PROTOCOL_ERROR
 .error:
     call    uh2_conn_error
+.out:
+    add     rsp, 8
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_ping_send: (C3c) our keep-alive PING (RFC 9113 6.7) into the output, for the turn's flush (uh2_settle): its
+;   payload the next count, big-endian - 1, 2, ... as .NET's handler counts its own -, which the server's ACK names
+;   back (uh2_ping); its ACK awaited from now (UH2F_PING, ping_sent_ms), so no other goes before it.
+;   In: rbx = conn (open), r12 = uh2. Out: eax = 0, or -ENOMEM (no room for the frame: the caller fails the
+;   connection, as any turn whose output cannot grow). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+uh2_ping_send:
+    sub     rsp, 8                          ; aligned for the call
+    mov     rdi, rbx
+    mov     esi, H2_FRAME_HEADER + 8
+    call    ha_output_reserve               ; (eax: 0, or -ENOMEM - returned as it is)
+    test    eax, eax
+    jnz     .out
+    mov     rdi, [rbx + conn.wbuf]
+    add     rdi, [rbx + conn.wlen]
+    mov     esi, 8
+    mov     edx, H2_PING
+    xor     ecx, ecx
+    xor     r8d, r8d
+    call    uh2_header
+    mov     rax, [r12 + uh2.ping_count]
+    inc     rax
+    mov     [r12 + uh2.ping_count], rax
+    bswap   rax
+    mov     [rdi], rax
+    add     qword [rbx + conn.wlen], H2_FRAME_HEADER + 8
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.now_ms]
+    mov     [r12 + uh2.ping_sent_ms], rax
+    or      dword [r12 + uh2.flags], UH2F_PING
+    xor     eax, eax
 .out:
     add     rsp, 8
     ret
@@ -3489,9 +3587,16 @@ ha_uh2_fail:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_uh2_expire: an HTTP/2 connection's timer came (ha_up_expire took it off the heap). The keep-alive: it closes, and a
-;   request waiting for room takes its place. (C3a step 3) A response window: the first stream's on the timer list, or
-;   the first queued request's (uh2_timer chose the earlier). (C3b) Or an expectation's window: every stream holding
+; ha_uh2_expire: an HTTP/2 connection's timer came (ha_up_expire took it off the heap). (C3c) The keep-alive ping first,
+;   with pings (upstream.ping_delay_ms): an ACK awaited past its end (UH2F_PING: ping_sent_ms + ping_timeout_ms) breaks
+;   the connection - ha_uh2_fail(-ETIMEDOUT, UF_NONE): its streams fail, or go again as a broken connection's may, its
+;   queue elsewhere -; else a ping whose moment came (silent for the delay since the last octets heard, while a stream
+;   is open or always under HTTPASM_UPSTREAM_PING_ALWAYS) goes (uh2_ping_send; the turn's settle sends it). Then:
+;   The keep-alive: it closes, and a request waiting for room takes its place - (C3c) once its end (uh2.idle_due)
+;   came: before it the timer was a ping's, and the turn settles (the ping out, the timer again). (C3a step 3) A
+;   response window: the first stream's on the timer list, or the first queued request's (uh2_timer chose the
+;   earlier); (C3c) or a ping's moment, before any window ended: nothing below ends then, and the turn settles.
+;   (C3b) Or an expectation's window: every stream holding
 ;   its content whose window ended releases it first (uh2_continue) - its content goes at the turn's end, its response
 ;   window from now -, then the response windows are judged as below.
 ;   - A stream's that ended with nothing heard on the connection since it began (uh2.heard_ms no later than its start:
@@ -3514,8 +3619,48 @@ ha_uh2_expire:
     push    r15                             ; five pushes: aligned for the calls
     mov     rbx, rdi
     mov     r12, [rbx + UPX + upx.h2]
+    mov     rax, [rbx + conn.worker]
+    mov     r13, [rax + worker.now_ms]      ; now
+    ; (C3c) The keep-alive ping, before anything the timer may have come for: an overdue ACK ends the connection
+    ; whatever else ended with it.
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    mov     ecx, [rax + upstream.ping_delay_ms]
+    test    ecx, ecx
+    jz      .kind                           ; no pings
+    test    dword [r12 + uh2.flags], UH2F_PING
+    jz      .ping_due
+    mov     ecx, [rax + upstream.ping_timeout_ms]
+    add     rcx, [r12 + uh2.ping_sent_ms]
+    cmp     rcx, r13
+    ja      .kind                           ; its ACK may still come
+    mov     rdi, rbx
+    mov     esi, -ETIMEDOUT
+    mov     edx, UF_NONE                    ; broken: its streams fail or go again where they may, the queue elsewhere
+    call    ha_uh2_fail
+    jmp     .out
+.ping_due:
+    cmp     dword [r12 + uh2.active], 0
+    jne     .ping_allowed
+    test    dword [rax + upstream.flags], HTTPASM_UPSTREAM_PING_ALWAYS
+    jz      .kind                           ; no stream open: the default policy sends none
+.ping_allowed:
+    add     rcx, [r12 + uh2.heard_ms]       ; (rcx: the delay) its moment
+    cmp     rcx, r13
+    ja      .kind                           ; something came since: not silent long enough
+    call    uh2_ping_send
+    test    eax, eax
+    jz      .kind
+    mov     rdi, rbx                        ; no room for it: the connection fails, as a turn's output that cannot grow
+    mov     esi, eax
+    mov     edx, UF_NONE
+    call    ha_uh2_fail
+    jmp     .out
+.kind:
     test    dword [r12 + uh2.flags], UH2F_IDLE_TIMER
     jz      .window
+    cmp     [r12 + uh2.idle_due], r13
+    ja      .settle                         ; (C3c) a ping's timer before the keep-alive's end: it runs on
     mov     r13, [rbx + UPX + upx.pool]
     mov     rdi, rbx
     call    ha_up_close
@@ -3523,8 +3668,7 @@ ha_uh2_expire:
     call    ha_up_pool_kick
     jmp     .out
 .window:
-    mov     rax, [rbx + conn.worker]
-    mov     r13, [rax + worker.now_ms]      ; now
+    ; (r13: now, read above)
     ; (C3b) Held contents whose expectation window ended go now - no failure: .NET's handler sends its content then -
     ; before the response windows are judged (uh2_continue: each released stream's response window runs from now).
 .expectation:

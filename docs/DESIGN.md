@@ -11487,3 +11487,58 @@ Proven by `HttpClientHttp2Tests` (seven tests, eighteen cases), beside `SocketsH
 Run here (WSL, Release): the new class and every handler class pass on both backends (173 tests). As a negative
 control, the handler before this step failed eleven of the eighteen cases; the seven it passed are the cases it
 already served the same way (HTTP/1.1, the refusals).
+
+**C3c step 2, built** (2026-12-19). As designed, but for one default: .NET's `SocketsHttpHandler.KeepAlivePingPolicy`
+is `Always`, not `WithActiveRequests` as the design read it - the options' test, which compares every default with
+SocketsHttpHandler's own, found it -, so `HttpAsmClientOptions.KeepAlivePingPolicy` is `Always` too. Under the
+default delay (infinite) nothing pings either way.
+
+- **The library:** `httpasm_upstream_options` gains `ping_delay_ms` and `ping_timeout_ms` (88 octets) and the flag
+  `HTTPASM_UPSTREAM_PING_ALWAYS`. The ping's moment joins the connection's one timer (`uh2_timer`): while a ping
+  awaits its ACK (`UH2F_PING`), the ACK's end - whatever the policy: a ping that went is answered, or the connection
+  is broken -; else, while a stream is open or always, the delay from the last octets heard. It comes before a
+  response window when earlier, turns "no timer" (every stream waiting on its caller) into its moment, and goes
+  before the keep-alive's end, which is now kept (`uh2.idle_due`) so that a ping's timer never moves it.
+  `ha_uh2_expire` judges the ping first: an overdue ACK fails the connection (`-ETIMEDOUT`, `UF_NONE`: its streams
+  fail, or go again as a broken connection's may, its queue elsewhere), and a due ping goes (`uh2_ping_send`: the
+  count, big-endian, as .NET writes its own). Only an ACK carrying the count ends the wait (`uh2_ping`); any other
+  ACK is ignored, as before. A new connection's silence counts from its dial's end (`ha_uh2_connected` sets
+  `heard_ms`): before, nothing set it until the first read, and a window's silence was judged the same way.
+- **The handler:** `HttpAsmClientOptions.EnableMultipleHttp2Connections`, `KeepAlivePingDelay`,
+  `KeepAlivePingTimeout` and `KeepAlivePingPolicy`, with .NET's names, defaults and checks (a ping window of a second
+  or more, or infinite); the workers engine sets them on the upstreams that may speak HTTP/2 - an infinite delay as
+  the library's 0, an infinite timeout as its largest window (about 49 days).
+
+Proven by `UpstreamH2PingTests` (seven tests, nine cases) against a raw origin that sees every PING, answers it or
+not, and times the silence before it:
+
+- pings only after the delay's silence, each ACK starting it again, carrying 1 then 2, on stream 0;
+- an unanswered ping breaking the connection (an ACK of another payload changing nothing), its request failing;
+- on a connection that had answered, the GET under it going again on a new connection, the POST failing;
+- idle connections pinging only under `ALWAYS`, the keep-alive closing them at its end either way;
+- a ping that went awaited after the last stream ended: the connection broken at its ACK's end, far within its
+  keep-alive;
+- a stream waiting on its caller pinged, still with no response window;
+- response windows ending as before, with a ping not yet due or one awaiting its ACK.
+
+And by `HttpClientHttp2Tests`, beside `SocketsHttpHandler` with the same options against the same raw origin: the
+keep-alive ping after a second's silence (and none by default), an unanswered ping failing the request with an
+`HttpRequestException` after the delay and the timeout, and past a stream limit of one a second connection only
+with `EnableMultipleHttp2Connections`. `HttpClientOptionsTests` compares every default with SocketsHttpHandler's.
+
+Run here (WSL, Release): the whole suite on both backends (7,506 tests each, none failed), and the local coverage gate
+green - its six suite passes (three CPU tiers, both backends) and the checked allocator's (283 Heap=checked tests, the
+new class among them) all passing; its first report named two markers, the ping's room failing for memory, now
+listed. As negative controls, five mutants each failed the tests that guard their rule, and no other:
+
+- the PING's frame never sent: seven of the nine cases (the two that pass expect no ping);
+- its ACK ignored: three (the tests that need an ACK to restart the pings);
+- any timer closing an idle connection: one (the keep-alive with pings);
+- the policy asked before the awaited ping: one (the ping awaited after the last stream ended);
+- the handler giving its HTTP/2 upstreams none of the options: three of four (the fourth needs none).
+
+A first mutant that skipped the ping and its bookkeeping hung its run: the moment stayed in the past, and the expiry
+loop fired again at once. That was the mutant's own hang, since the code always moves the moment (the ping goes, or
+the connection fails); the frame left unsent replaced it. On the way, review found the public header's enum missing
+the comma its new member needs - the assembly build never parses httpasm.h -, as in C3a step 3; gcc and clang now
+compile it alone, its size asserted.

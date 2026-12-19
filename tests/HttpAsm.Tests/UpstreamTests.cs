@@ -38,7 +38,7 @@ public sealed unsafe class UpstreamTests
     /// <summary>
     /// The ABI's two new structures have the sizes this binding uses: a member is 16 octets, the options 72 since
     /// M5's C1 added the TLS members' configuration and options (56 before; httpasm_struct_size 99 and 100), 80 since
-    /// C2 added expect_timeout_ms and a reserved word.
+    /// C2 added expect_timeout_ms and a reserved word, 88 since C3c added ping_delay_ms and ping_timeout_ms.
     /// </summary>
     [Fact]
     public void ReportsItsStructSizes()
@@ -47,14 +47,16 @@ public sealed unsafe class UpstreamTests
         Assert.Equal((uint)sizeof(UpstreamMember), Native.StructSize(UpstreamAbi.MemberStruct));
         Assert.Equal((uint)sizeof(UpstreamOptions), Native.StructSize(UpstreamAbi.OptionsStruct));
         Assert.Equal(32, sizeof(UpstreamMember));                        // (2026-12-18) an httpasm_address; 16 before
-        Assert.Equal(80, sizeof(UpstreamOptions));                       // (C1) + tls, tls_options; (C2) + expect, reserved
+        Assert.Equal(88, sizeof(UpstreamOptions));                       // (C1) + tls, tls_options; (C2) + expect, reserved;
+                                                                         // (C3c) + the ping's delay and timeout
     }
 
     /// <summary>
     /// httpasm_upstream_create refuses with -EINVAL what it cannot use: no options, no members, more than 64, a
     /// port of 0, an unknown policy or member kind, a reserved field set, (M5's client, C1) a flag it does not know.
     /// A good set is accepted and freed - (C1) with HTTPASM_UPSTREAM_FAIL_FAST and a lifetime too, (C3a step 3) with
-    /// HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS, alone and beside FAIL_FAST.
+    /// HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS, alone and beside FAIL_FAST, (C3c) with HTTPASM_UPSTREAM_PING_ALWAYS
+    /// and the ping's two windows, any values (the reserved word moved after them).
     /// </summary>
     [Fact]
     public void CreateRefusesWhatItCannotUse()
@@ -73,10 +75,11 @@ public sealed unsafe class UpstreamTests
         Assert.Equal(Einval, Create(members, 0, o => o));
         Assert.Equal(Einval, Create(members, 65, o => o));
         Assert.Equal(Einval, Create(members, 1, o => o with { Policy = 2 }));
-        Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 4 }));               // (C1) the word's old reserved check;
-                                                                                            // (C3a step 3) 2 is a flag now
+        Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 8 }));               // (C1) the word's old reserved check;
+                                                                                            // (C3a step 3) 2, (C3c) 4 are flags now
         Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 1u << 31 }));
-        Assert.Equal(Einval, Create(members, 1, o => o with { Reserved = 1 }));            // (C2) after expect_timeout_ms
+        Assert.Equal(Einval, Create(members, 1, o => o with { Reserved = 1 }));            // (C2) after expect_timeout_ms,
+                                                                                            // (C3c) after ping_timeout_ms
         members[0].Address.Port = 0;
         Assert.Equal(Einval, Create(members, 1, o => o));
         members[0].Address.Port = 9;
@@ -111,6 +114,13 @@ public sealed unsafe class UpstreamTests
         Assert.Equal(0, Create(members, 1, o => o with { Flags = UpstreamAbi.MultipleHttp2Connections }));
         Assert.Equal(0, Create(members, 1, o => o with { Flags = UpstreamAbi.FailFast | UpstreamAbi.MultipleHttp2Connections }));
         Assert.Equal(0, Create(members, 1, o => o with { ExpectTimeoutMs = 250 }));                // (C2) any window
+        Assert.Equal(0, Create(members, 1, o => o with { Flags = UpstreamAbi.PingAlways }));       // (C3c) alone, and beside the
+        Assert.Equal(0, Create(members, 1, o => o with                                             // others, with any windows
+        {
+            Flags = UpstreamAbi.FailFast | UpstreamAbi.MultipleHttp2Connections | UpstreamAbi.PingAlways,
+            PingDelayMs = 1,
+            PingTimeoutMs = uint.MaxValue,
+        }));
     }
 
     /// <summary>

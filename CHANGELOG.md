@@ -10,6 +10,30 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Added: the keep-alive PING, and .NET's HTTP/2 options in the `HttpClient` handler (2026-12-19)
+
+An HTTP/2 upstream connection may ping (M5's client, C3c step 2): with `httpasm_upstream_options.ping_delay_ms` set,
+one from which nothing came for that long sends a PING - while a stream is open, or always under the new flag
+`HTTPASM_UPSTREAM_PING_ALWAYS` -, its payload a count (big-endian, 1 first), and one whose ACK does not come within
+`ping_timeout_ms` (default 20000) breaks: its requests fail `-ETIMEDOUT`, or go again where a broken connection's
+may (an idempotent request, no upload, whose answer had not begun, on a connection that had answered before). Only
+the ping's own ACK ends the wait; a ping that went is awaited after the last stream ended too; pings never keep an
+idle connection open. HTTP/1.1 connections never ping. Not released yet.
+
+| `httpasm_upstream_options` before | Now |
+|---|---|
+| 80 octets, ending with `expect_timeout_ms` and `reserved` | 88 octets: `ping_delay_ms` and `ping_timeout_ms` between them (both 0: no pings) |
+
+HttpAsm.Net.Http: .NET's HTTP/2 options, with .NET's names, defaults and checks, for the requests that may speak
+HTTP/2:
+
+| Option | Default | What it does |
+|---|---|---|
+| `HttpAsmClientOptions.EnableMultipleHttp2Connections` | false | opens more connections past the server's stream limit |
+| `HttpAsmClientOptions.KeepAlivePingDelay` | infinite: no pings | the silence after which a connection pings (1 s or more) |
+| `HttpAsmClientOptions.KeepAlivePingTimeout` | 20 s | how long a ping's ACK may take (1 s or more, or infinite) |
+| `HttpAsmClientOptions.KeepAlivePingPolicy` | `Always` | whether idle connections ping too (`WithActiveRequests`: only those carrying a request) |
+
 ### Added: HTTP/2 in the `HttpClient` handler (2026-12-19)
 
 `HttpAsmHandler`'s workers engine speaks HTTP/2 (M5's client, C3c step 1) for a request whose version and policy ask
