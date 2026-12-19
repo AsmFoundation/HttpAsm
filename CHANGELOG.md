@@ -10,6 +10,14 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Changed: no post-handshake authentication on HTTP/2 (2026-12-19)
+
+RFC 9113 9.2.3 in the TLS engine (M5's client, C3d step 1), both roles. A client refuses a post-handshake
+CertificateRequest on a connection whose ALPN chose `h2` - `unexpected_message`, the connection failed - even
+when its configuration offered `post_handshake_auth` (`HTTPASM_TLS_CLIENT_POST_AUTH`); after another protocol
+it is answered as before. A server's `httpasm_tls13_request_certificate` refuses such a connection (-1,
+nothing sent), as it refuses a QUIC one. Not released yet.
+
 ### Added: `HTTPASM_UPSTREAM_ONE_WORKER` (2026-12-19)
 
 A new `httpasm_upstream_flags` member (M5's client, C3c step 3): every post of the upstream -

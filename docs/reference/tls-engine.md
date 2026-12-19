@@ -102,7 +102,11 @@ The TLS 1.3 engine (RFC 9846): a server's and a client's handshake and records, 
 #define HTTPASM_TLS_CLIENT_POST_AUTH    8   /* client config flags: offer post_handshake_auth
                                              * (RFC 9846 4.3.6); a server's later
                                              * CertificateRequest is then answered with the
-                                             * configured certificate, or declined without one */
+                                             * configured certificate, or declined without one -
+                                             * (M5's client, C3d) but on a connection whose ALPN
+                                             * chose "h2", refused with unexpected_message as
+                                             * when not offered (RFC 9113 9.2.3: a connection
+                                             * error), the connection failed */
 #define HTTPASM_TLS_CLIENT_TICKET_REQUEST 16 /* client config flags: send ticket_request (RFC
                                              * 9149) with tickets_new and tickets_resumed: the
                                              * tickets we want after a full and a resumed
@@ -1454,8 +1458,10 @@ int httpasm_tls13_key_update(httpasm_tls13_connection *c, int request);
  * connection started without client authentication configured (HTTPASM_TLS_CLIENT_AUTH_REQUEST,
  * _REQUIRE, or _POST to ask only after the handshake: its chain would have no span),
  * a request already outstanding, the random source failing, the output full, a client
- * connection (a client answers requests; it does not make them), or (M3 step 9) a TLS 1.2
- * connection (its only such request is a renegotiation, which the engine never makes). */
+ * connection (a client answers requests; it does not make them), (M3 step 9) a TLS 1.2
+ * connection (its only such request is a renegotiation, which the engine never makes), or (M5's
+ * client, C3d) a connection whose ALPN chose "h2" (RFC 9113 9.2.3: HTTP/2 servers MUST NOT -
+ * whether the client offered post_handshake_auth or not, as with a QUIC connection). */
 int httpasm_tls13_request_certificate(httpasm_tls13_connection *c);
 ```
 

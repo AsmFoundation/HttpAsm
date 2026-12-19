@@ -11623,3 +11623,33 @@ finding. Four steps, each committed and proven on its own:
    server's own HTTP/2 - so every allocation and system call on the client's HTTP/2 path fails in turn, as the HTTP/1.1
    member's do: each must end its request with an error and free what it held. The `rare:` entries of
    `tests/coverage/unreachable.tsv` that name C3d's sweeps then run, and leave the list.
+
+**C3d step 1, built** (2026-12-19). As designed:
+
+- **The engine:** `ha_tls_is_h2` (`tls/names.asm`, a leaf) reads whether a connection's negotiated protocol is
+  `h2`. The client's post-handshake path refuses a CertificateRequest on such a connection as one never offered
+  (`.unexpected`: unexpected_message, the connection failed), after QUIC's own refusal and before the offer is
+  read; `httpasm_tls13_request_certificate` refuses one (-1, nothing queued) after QUIC's check.
+- **The registry:** RFC9113-9.2.3-2#1 and #2 proven, their deferrals gone - #2's (C3a step 5's, to here), and the
+  M2 wildcard over 9.2.3, which held #1 (no test proved it: the library's HTTP/2 server never calls the request,
+  but the engine's API let any caller make it). RFC 9113: 228 proven, 74 deferred, 0 open.
+
+Proven by the engines against the tests' own TLS 1.3 peers: `TlsClientRulesTests.RefusesPostHandshakeRequestsOnHttp2`
+(`TlsTestServer` choosing h2, then h3 - two octets like h2 -, then http/1.1, and sending a post-handshake request:
+unexpected_message after h2, the server reading it; answered after the others, their Finished read) and
+`TlsServerEdgeTests.RequestsNoPostHandshakeAuthenticationOnHttp2` (our server engine under
+`HTTPASM_TLS_CLIENT_AUTH_POST`, `TlsTestClient` offering post_handshake_auth: refused after h2, nothing queued;
+made after h3 and http/1.1, the client reading it). And by interop (`tests/interop/run.sh`'s OpenSSL cases, the
+system's 3.0 and the pinned 3.5.9): `s_server` without `-www`, asking for post-handshake authentication from its
+standard input once the handshake is done, against `httpasm-peer` offering h2, http/1.1 and the extension - refused
+after h2 (`end=failed alert=10 alert_from=ours`); answered after http/1.1, `s_server` verifying our certificate's
+chain.
+
+Run here (WSL, Release): the whole suite on both backends (7,515 tests each, none failed); the OpenSSL interop cases
+(61, both versions) green; the local coverage gate's report green with no new entry. Its suite passes, on a PC half busy
+with other work, met two older timing-shaped tests outside TLS, each in passes where every other test passed:
+`FetchTests.TakesTheDefaultsForZeroTimeouts` (twice: its responder's 400 ms pause, a timed `WaitOne`, came back early -
+the WSL clock steps that made C3a's tests use `Pause.AtLeast`) and one IPv6 case of
+`ListenerTests.ListensOnTheFamiliesTheRuleNames` (an answer of "\0\n": another listener on the same port). As a
+negative control, the engine before this step failed both new tests in their h2 cases - the client answered the
+request, the server made it.

@@ -131,6 +131,7 @@ extern ha_tls_host_name_check               ; (4f: tls/names.asm)
 extern ha_tls_keylog                        ; (4f: tls/keylog.asm)
 extern ha_tls_name_hash
 extern ha_tls_alpn_find
+extern ha_tls_is_h2                         ; (M5's client, C3d step 1: RFC 9113 9.2.3)
 extern ha_tls_alpn_hash
 extern ha_tls_alpn_listed
 extern ha_tls_ech_choose                    ; (4f5: tls/ech.asm)
@@ -2771,6 +2772,15 @@ ha_tls_client_message:
     jne     .unexpected
     cmp     qword [rbx + httpasm_tls13_connection.quic], 0
     jne     .violation
+    ; (M5's client, C3d step 1) RFC 9113 9.2.3: "HTTP/2 clients MUST treat a TLS post-handshake
+    ; CertificateRequest message as a connection error of type PROTOCOL_ERROR" (RFC 8740 3 before it) -
+    ; refused as one never offered is, though the configuration offered post_handshake_auth for the
+    ; connections that choose another protocol: a connection error, TLS's fatal alert, after which no
+    ; HTTP/2 frame can follow (RFC 9113 5.4.1's GOAWAY is a SHOULD)
+    mov     rdi, rbx
+    call    ha_tls_is_h2                    ; (a leaf: rax, rdx)
+    test    eax, eax
+    jnz     .unexpected
     test    dword [rbx + httpasm_tls13_connection.flags], TF_POST_AUTH
     jz      .unexpected                     ; not offered (4.3.6-1#1 is the server's MUST NOT)
     lea     rdi, [rbp + CL_BLOCK]

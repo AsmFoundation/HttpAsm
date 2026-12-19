@@ -44,13 +44,14 @@ public sealed class TlsClientRulesTests
     /// <param name="flags">The client's configuration flags.</param>
     /// <param name="withKey">Give the client a P-256 key and certificate.</param>
     /// <returns>What happened.</returns>
-    private static Outcome Run(Action<TlsTestServer> knob, uint flags = 0, bool withKey = false)
+    private static Outcome Run(Action<TlsTestServer> knob, uint flags = 0, bool withKey = false, ClientConfigSetter? configure = null)
     {
         var server = new TlsTestServer();
         knob(server);
         TlsInteropTests.Credential ours = TlsClientTests.Credential("p384");
         var client = new TlsClientHarness(keyFile: withKey ? ours.Key : null, chain: withKey ? [ours.Certificate] : null,
-            groups: [TlsEngine.X25519, TlsEngine.Secp256r1], shareCount: 1, suites: [0x1301, 0x1302], flags: flags);
+            groups: [TlsEngine.X25519, TlsEngine.Secp256r1], shareCount: 1, suites: [0x1301, 0x1302], flags: flags,
+            configure: configure);
         Assert.Equal(0, client.InitAnswer);
         var answers = new List<TlsServerHarness.Received>();
         byte[] flight = server.Answer(client.TakeOutput());
@@ -420,6 +421,47 @@ public sealed class TlsClientRulesTests
             run.Client.TakeOutput();
             Assert.True(run.Client.Receive(run.Server.PostRequest([1])).Answer > 0);
             Assert.Equal(0, run.Client.Queued);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C3d step 1) RFC 9113 9.2.3 - "HTTP/2 clients MUST treat a TLS post-handshake CertificateRequest
+    /// message as a connection error of type PROTOCOL_ERROR" (RFC 8740 3 before it): on a connection whose ALPN chose
+    /// h2, the client refuses a post-handshake request as one never offered is - unexpected_message, the connection
+    /// failed, the alert read by the server -, though it offered post_handshake_auth (the configuration offering h2 and
+    /// http/1.1); the same request after another protocol was chosen is answered, its Finished read - http/1.1, and h3,
+    /// two octets like h2 (only h2's are refused).
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9113-9.2.3-2#2")]
+    public unsafe void RefusesPostHandshakeRequestsOnHttp2()
+    {
+        Platform.RequireLinuxX64();
+        using var list = new NativeOctets([2, (byte)'h', (byte)'2', 2, (byte)'h', (byte)'3', 8, .. "http/1.1"u8]);
+        ClientConfigSetter protocols = c =>
+        {
+            c->Alpn = list.Pointer;
+            c->AlpnLength = (uint)list.Length;
+        };
+        foreach (string chosen in new[] { "h2", "h3", "http/1.1" })
+        {
+            byte[] name = System.Text.Encoding.ASCII.GetBytes(chosen);
+            byte[] alpn = [0, (byte)(name.Length + 1), (byte)name.Length, .. name];    // ProtocolNameList: the one chosen
+            using Outcome run = Run(s => s.EncryptedExtensions.Add((16, alpn)), TlsEngine.ClientPostAuth, withKey: true, configure: protocols);
+            Assert.True(run.Connected);
+            Assert.Equal(chosen, run.Client.Alpn());
+            TlsServerHarness.Received r = run.Client.Receive(run.Server.PostRequest([1, 2]));
+            run.Server.Take(run.Client.TakeOutput());
+            if (chosen == "h2")
+            {
+                Assert.True(r.Answer == -1 && r.Event.Alert == 10, $"h2: {r.Answer}, alert {r.Event.Alert}");
+                Assert.Equal([(byte)10], run.Server.Alerts);
+            }
+            else
+            {
+                Assert.True(r.Answer > 0, $"http/1.1: {r.Answer}, alert {r.Event.Alert}");
+                Assert.True(run.Server.ClientFinished, "http/1.1: the answer's Finished");
+            }
         }
     }
 

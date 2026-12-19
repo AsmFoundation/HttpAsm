@@ -12,7 +12,8 @@
 #     servers: OpenSSL's s_server, GnuTLS's gnutls-serv, BoringSSL's bssl server, rustls's
 #     tlsserver-mio, nginx and h2o (both on the system's OpenSSL).
 # Each case is a handshake under one choice - a group, a suite, a key kind, client
-# authentication, a resumption, 0-RTT, a KeyUpdate, post-handshake authentication, ALPN - and an
+# authentication, a resumption, 0-RTT, a KeyUpdate, post-handshake authentication (and, M5's client C3d step 1, its
+# refusal after h2 - RFC 9113 9.2.3 - against s_server's request, answered after http/1.1), ALPN - and an
 # exchange over it, checked from both sides where both report: httpasm-serve's page names what
 # its connection chose (suite, group, scheme, resumed, 0-RTT), httpasm-peer prints what it chose.
 # And (M3 step 6f) the engines validating against the test PKI's CA: httpasm-peer --trust
@@ -654,6 +655,38 @@ openssl_with() {
   peer_case "openssl $tag: httpasm-peer's KeyUpdate asking s_server's" "connected=1" \
     --port "$port" --cert "$pki/client-ecdsa.crt" --key "$pki/client-ecdsa.key" --key-update on
   stop_peer
+  # (M5's client, C3d step 1) RFC 9113 9.2.3-2#2: "HTTP/2 clients MUST treat a TLS post-handshake CertificateRequest
+  # message as a connection error". s_server without -www, its stdin's "c" asking for post-handshake authentication
+  # (SSL_verify_client_post_handshake) two seconds in, once the handshake is done; httpasm-peer offering h2, http/1.1
+  # and post_handshake_auth. After h2 our client refuses the request (unexpected_message, ours: the connection error);
+  # after http/1.1 it answers it, and s_server, which asked for no certificate in the handshake, verifies the chain
+  # of our answer (its log read once it ended by itself, its stdin closed: killed, its buffered log would be lost).
+  local alpn log
+  for alpn in h2 http/1.1; do
+    port="$(free_port)"
+    log="$(logname "openssl-$tag-sserver-pha-${alpn//\//_}.server")"
+    { sleep 2; printf 'c\n'; sleep 4; } | env $env_lib "$bin" s_server -accept "$port" -cert "$pki/rsa.crt" -key "$pki/rsa.key" \
+      -tls1_3 -alpn "$alpn" > "$log" 2>&1 &
+    peer_pid=$!
+    wait_port "$port"
+    if [ "$alpn" = h2 ]; then
+      peer_case "openssl $tag: httpasm-peer refuses s_server's post-handshake CertificateRequest after h2 (RFC 9113 9.2.3)" \
+        "connected=1 alpn=h2 end=failed alert=10 alert_from=ours" --port "$port" --alpn h2,http/1.1 --post-auth on \
+        --request none --quiet-ms 4000 --cert "$pki/client-ecdsa.crt" --key "$pki/client-ecdsa.key"
+    else
+      peer_case "openssl $tag: httpasm-peer answers s_server's post-handshake CertificateRequest after http/1.1" \
+        "connected=1 alpn=http/1.1" --port "$port" --alpn h2,http/1.1 --post-auth on \
+        --request none --quiet-ms 4000 --cert "$pki/client-ecdsa.crt" --key "$pki/client-ecdsa.key"
+    fi
+    timeout 15 tail --pid="$peer_pid" -f /dev/null 2>/dev/null     # s_server ends by itself once its stdin closes
+    if [ "$alpn" = http/1.1 ]; then
+      # (the leaf as each version prints it: 3.0's "CN = localhost", 3.5's "CN=localhost")
+      grep -qE "^depth=0 CN ?= ?localhost" "$log" && grep -q "^SSL_do_handshake -> 1" "$log" && ! grep -qi "alert" "$log"
+      result "openssl $tag: s_server verifies httpasm-peer's post-handshake certificate after http/1.1" $? \
+        "$(grep -E 'depth=|do_handshake|alert' "$log" | head -c 300 | tr '\n' ' ')"
+    fi
+    stop_peer
+  done
 }
 
 # tls12_openssl: (M3 step 10c) openssl_tls12 for each OpenSSL there is (openssl_versions).

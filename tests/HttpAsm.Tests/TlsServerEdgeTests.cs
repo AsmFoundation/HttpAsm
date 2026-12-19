@@ -1060,6 +1060,48 @@ public sealed unsafe class TlsServerEdgeTests
     }
 
     /// <summary>
+    /// (M5's client, C3d step 1) RFC 9113 9.2.3-2#1 - "HTTP/2 servers MUST NOT send post-handshake TLS 1.3
+    /// CertificateRequest messages": on a connection whose ALPN chose h2, httpasm_tls13_request_certificate refuses
+    /// (-1, nothing queued) though the client offered post_handshake_auth and client authentication is configured
+    /// for after the handshake; after another protocol was chosen the same request goes (0, the client reads it) -
+    /// http/1.1, and h3, two octets like h2.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9113-9.2.3-2#1")]
+    public unsafe void RequestsNoPostHandshakeAuthenticationOnHttp2()
+    {
+        Platform.RequireLinuxX64();
+        using var list = new NativeOctets([2, (byte)'h', (byte)'2', 2, (byte)'h', (byte)'3', 8, .. "http/1.1"u8]);
+        foreach (string offered in new[] { "h2", "h3", "http/1.1" })
+        {
+            byte[] name = System.Text.Encoding.ASCII.GetBytes(offered);
+            using var server = new TlsServerHarness(P256.Key, [P256.Certificate], flags: TlsEngine.ClientAuthPost,
+                configure: c =>
+                {
+                    c->Alpn = list.Pointer;
+                    c->AlpnLength = (uint)list.Length;
+                });
+            using var client = new TlsTestClient();
+            client.Extra.Add((16, [0, (byte)(name.Length + 1), (byte)name.Length, .. name]));   // ALPN: one protocol
+            client.Extra.Add((49, []));                                                         // post_handshake_auth
+            TlsServerRulesTests.Complete(server, client);
+            int answer = server.RequestCertificate();
+            byte[] queued = server.TakeOutput();
+            if (offered == "h2")
+            {
+                Assert.Equal(-1, answer);
+                Assert.Empty(queued);
+            }
+            else
+            {
+                Assert.Equal(0, answer);
+                client.Take(queued);
+                Assert.NotEmpty(client.PostRequestExtensions);                  // the request read
+            }
+        }
+    }
+
+    /// <summary>
     /// Hello shapes the server takes: post_handshake_auth offered (noted for 4c5; nothing else
     /// yet), no server_name (the EncryptedExtensions then without one), two shares in either
     /// order (the better ranked of the server's order taken, no retry), the server's own

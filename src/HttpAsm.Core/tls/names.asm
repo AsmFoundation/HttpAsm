@@ -345,6 +345,29 @@ httpasm_tls13_server_name:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_tls_is_h2: (M5's client, C3d step 1) whether the connection's negotiated protocol is HTTP/2's "h2": RFC 9113
+;   9.2.3's rules hold on it - no post-handshake authentication either way (the client refuses a request, the
+;   server makes none). Before the protocol is known (a server's comes with the ClientHello, a client's with
+;   EncryptedExtensions) it is not "h2".
+;   In: rdi = the connection. Out: eax = 1 when "h2", else 0. A leaf: clobbers rax, rdx.
+; -----------------------------------------------------------------------------
+global ha_tls_is_h2:function hidden (ha_tls_is_h2.end - ha_tls_is_h2)
+align 16
+ha_tls_is_h2:
+    xor     eax, eax
+    mov     rdx, [rdi + httpasm_tls13_connection.alpn]
+    test    rdx, rdx
+    jz      .done                           ; none negotiated
+    cmp     byte [rdx], 2                   ; the entry's length octet, then its name
+    jne     .done
+    cmp     word [rdx + 1], 0x3268          ; "h2" (0x68 0x32) as a little-endian word
+    jne     .done
+    inc     eax
+.done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; size_t httpasm_tls13_alpn(const httpasm_tls13_connection *c, const uint8_t **name)
 ;   The application protocol the handshake negotiated (RFC 7301: definitive for the connection,
 ;   3.2), in *name (NULL allowed), not NUL-terminated: inside the configuration's own list, valid

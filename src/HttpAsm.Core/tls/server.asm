@@ -104,6 +104,7 @@ extern ha_tls_compress_take
 extern ha_tls12_server_hello              ; (M3 step 9: tls/server12.asm)
 extern ha_tls_quic_params_put               ; (M4 step 3: tls/tls_quic.asm)
 extern ha_tls_quic_params_take
+extern ha_tls_is_h2                         ; (M5's client, C3d step 1: RFC 9113 9.2.3, tls/names.asm)
 
 ; The frame (rbp-based: the local subroutines below are leaves but .put, which realigns)
 SV_HELLO        equ 0                               ; the ClientHello read (httpasm_tls13_hello)
@@ -461,8 +462,9 @@ ha_tls_server_start:
 ;   source failing, no room in the output (drain it and call again), a client's connection, or
 ;   a TLS 1.2 one (M3 step 9: TLS 1.2 has no post-handshake authentication - only a
 ;   renegotiation, which the engine refuses; a TLS 1.2 hello's post_handshake_auth is never
-;   taken, so TF_POST_AUTH is clear there), or (M4 step 3) a QUIC one (RFC 9001 4.4-5: QUIC's
-;   streams could not tie the request to the request that caused it).
+;   taken, so TF_POST_AUTH is clear there), (M4 step 3) a QUIC one (RFC 9001 4.4-5: QUIC's
+;   streams could not tie the request to the request that caused it), or (M5's client, C3d step 1) one
+;   whose ALPN chose h2 (RFC 9113 9.2.3-2#1: HTTP/2's streams could not either).
 ;   With HTTPASM_TLS_LEGACY_PKCS1 (4f2) the request lists RFC 9963's code points too, as the
 ;   handshake's does; with HTTPASM_TLS_DELEGATED_CREDENTIALS (4f3) it carries delegated_credential
 ;   (ha_tls_dc_offer: RFC 9345 4.1.2-1#1's SHALL); with .compression (4g) compress_certificate
@@ -505,6 +507,13 @@ httpasm_tls13_request_certificate:
     ; its configuration refuses HTTPASM_TLS_CLIENT_POST_AUTH), so this check comes first
     cmp     qword [rbx + httpasm_tls13_connection.quic], 0
     jne     .done
+    ; (M5's client, C3d step 1) RFC 9113 9.2.3-2#1: "HTTP/2 servers MUST NOT send post-handshake TLS 1.3
+    ; CertificateRequest messages" - a connection whose ALPN chose h2, whether the client offered it or not
+    mov     rdi, rbx
+    call    ha_tls_is_h2                    ; (a leaf: rax, rdx)
+    test    eax, eax
+    mov     eax, -1                         ; (the refusal's result, as every check's above)
+    jnz     .done
     test    dword [rbx + httpasm_tls13_connection.flags], TF_POST_AUTH
     jz      .done                           ; the client did not offer it (4.3.6-1#1)
     cmp     qword [rbx + httpasm_tls13_connection.peer], 0
