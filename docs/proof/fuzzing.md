@@ -1,7 +1,7 @@
 # Fuzzing
 
 Every parser in HttpAsm takes bytes from the network, a file or a peer it does not trust. Each one has a
-fuzzer, and so do the whole server and client: 63 fuzzers in `tests/fuzz/`.
+fuzzer, and so do the whole server and client: 64 fuzzers in `tests/fuzz/`.
 
 ## How a fuzzer runs
 
@@ -31,6 +31,7 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 |---|---|
 | `h1_request_diff` | llhttp 9.4.4 (Node.js's HTTP/1.1 parser) and picohttpparser (h2o's); every difference falls into a triaged class |
 | `hpack_nghttp2` | nghttp2 1.71.0's HPACK decoder |
+| `h2_client` | nghttp2 1.71.0's HPACK decoder and a frame reader written in the harness: every answer the upstream client accepts over HTTP/2 read again from the octets the server sent |
 | `qpack_nghttp3` | nghttp3 1.19.0's QPACK |
 | `zlib`, `brotli`, `zstd` | zlib 1.3.1, Brotli's and Zstandard's reference libraries: every stream decoded by both |
 | `xdp_frame` | A frame reader written in the harness from RFC 791, 768, 8200 and 1071: the same verdict on every input, the same view of every frame taken, and each frame built again from that view read back the same |
@@ -40,7 +41,7 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 | Area | Fuzzers |
 |---|---|
 | HTTP/1.1 | `h1_request`, `h1_request_diff`, `h1_response`, `h1_write`, `chunked`, `url` |
-| HTTP/2 and HPACK | `h2_request`, `hpack`, `hpack_nghttp2` |
+| HTTP/2 and HPACK | `h2_request`, `h2_client`, `hpack`, `hpack_nghttp2` |
 | HTTP/3 and QPACK | `h3_frame`, `h3_request`, `qpack`, `qpack_nghttp3` |
 | QUIC | `quic_codec`, `quic_protect`, `quic_conn`, `quic_heap`, `quic_table`, `quic_server`, `quic_client` |
 | AF_XDP | `xdp_frame` (the Ethernet, IP and UDP headers the datapath reads and writes) |
@@ -51,6 +52,8 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 
 The QUIC server and client fuzzers drive the whole program against a hostile peer built on HttpAsm's own
 QUIC core: `quic_server` feeds the server's datapath, `quic_client` plays a server to the HTTP/3 client.
+`h2_client` plays a hostile HTTP/2 server to the upstream client over a socket: the client must call its
+callback once, close every connection the server closed, and answer only what the octets say.
 
 ## In CI, and as tests
 

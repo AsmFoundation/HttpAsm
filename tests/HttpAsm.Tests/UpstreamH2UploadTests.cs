@@ -718,7 +718,8 @@ public sealed unsafe class UpstreamH2UploadTests
 
     /// <summary>
     /// A server that never sends a 100 gets the content once the expectation's window passed - 250 ms - and not sooner:
-    /// the origin times its first DATA from the HEADERS. An upload hears on_sent's pieceless call at the window's end.
+    /// the origin's first DATA timed from the post, after the HEADERS. An upload hears on_sent's pieceless call at the
+    /// window's end.
     /// </summary>
     /// <param name="mode">A whole body copied, or an upload in three pieces.</param>
     [Theory]
@@ -753,16 +754,20 @@ public sealed unsafe class UpstreamH2UploadTests
         nint upstream = Upstream(origin.Port, o => o with { ExpectTimeoutMs = 250 });
         try
         {
+            long postedAt = clock.ElapsedMilliseconds;
             StreamCall call = Post(streams, upstream, mode, body);
             call.WaitHead();
             Assert.Equal(0, call.HeadError);
             Assert.Equal($"{body.Length}|{Digest(body)}", AnswerOf(call));
-            // The window is 250 ms of the worker's clock from the stream's start; the origin times its own reads, and
-            // under load its read of the HEADERS lags their arrival - and the instrumented worker's clock, read once a
-            // turn, lags real time - by tens of ms (C3c step 3's coverage gate, the PC half busy: 211-239 ms in three of
-            // six passes, where 240 was the bound). Content sent at once comes within a few ms: 200 still tells them apart.
-            long waited = Volatile.Read(ref dataAt) - Volatile.Read(ref headAt);
-            Assert.True(waited >= 200, $"the content came {waited} ms after the HEADERS");
+            // The window is 250 ms of the worker's clock from the stream's start, which comes after the post: timed from
+            // the post on this process's clock, the content's arrival can only come later than the window's end - a late
+            // read of it lengthens the wait, never shortens it (10 ms of slack for the worker's clock, read once a turn).
+            // Timed from the origin's read of the HEADERS, as until C3d step 3, a late read of those shortened it: 186 to
+            // 239 ms in the local coverage gate's passes on a loaded PC, bounds of 240 and then 200 both met. Content
+            // sent at once comes within a few ms of the HEADERS.
+            long waited = Volatile.Read(ref dataAt) - postedAt;
+            Assert.True(Volatile.Read(ref headAt) >= 0 && Volatile.Read(ref dataAt) > Volatile.Read(ref headAt), "the HEADERS first");
+            Assert.True(waited >= 240, $"the content came {waited} ms after the post");
             if (mode == Mode.Upload)
             {
                 call.WaitSent(4);

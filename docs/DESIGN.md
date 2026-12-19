@@ -11674,3 +11674,35 @@ Run here (WSL, Release; nghttpd 1.59.0, h2o 2.2.5, nginx 1.24.0): the 27 cases p
 `httpasm-h2get` with an HTTP/1.1 member failed the 12 cases in the clear (HTTP/1.1 answers, or nghttpd's refusal).
 Its 12 over TLS passed: a TLS member whose configuration offers h2 alone speaks HTTP/2 whatever its H2C flag (C3a
 step 4).
+
+**C3d step 3, built** (2026-12-19). As designed:
+
+- **The fuzzer:** `tests/fuzz/h2_client.c`, `client.c`'s shape for HTTP/2. A server thread in the process takes the
+  client's connection, reads its preface and its GET's HEADERS, then sends the input's octets in the reads its hash
+  cuts - after an empty SETTINGS of its own, unless the input's first octet says it carries the server's preface
+  -, half-closes, and reads until the client closes. The client: a server of one worker that never listens, one
+  upstream of one H2C member (a 1 s response window, a 50 ms try window for GOAWAY's retries, which the thread
+  serves the same octets), one `httpasm_upstream_post`.
+- **Its checks:** done() exactly once within 4 s; every connection the client opened closed by the client after the
+  server's half-close; and an answer the client accepts read again from the octets sent - their frames walked by
+  the harness (each whole, PADDED's pad within its payload, CONTINUATIONs in a row), every header block decoded in
+  order by nghttp2 1.71.0's inflater, stream 1's interim heads skipped: the same status, fields in order, body
+  (DATA less padding) and trailers, ending with stream 1's END_STREAM before any frame the walk finds broken. A
+  failure is not judged against the octets: a harness that knew every rule of the client would be a second one.
+- **Its seeds** (`tests/fuzz/seeds/h2_client/`, fourteen): a whole answer, a head alone, CONTINUATION, padded DATA
+  and HEADERS, a 100 before the head, trailers, GOAWAY after and before the answer, RST_STREAM, PING, SETTINGS and
+  WINDOW_UPDATE between frames, the server's own preface, a body past one frame. Its corpus
+  (`tests/fuzz/corpus/h2_client/`): the minimized set of a 10-minute campaign.
+- **The builds:** `tests/fuzz/one.sh` and `replay.sh` link it with the whole library, as `client`, and with
+  nghttp2's HPACK objects, as `hpack_nghttp2`. CI's fuzzing step runs it with the others, and the replay runs its
+  seeds and corpus as tests. The knowledge base's fuzzing page lists it.
+
+Run here (WSL; the Fuzz build, libFuzzer with AddressSanitizer and UndefinedBehaviorSanitizer): a minute, then a
+10-minute campaign - 23,476 inputs (about 40 a second: each is a TCP connection and a thread), no finding, 253 inputs
+added - minimized to 129 (`tests/fuzz/run.sh merge`). The replay (`tests/fuzz/replay.sh`) passes its 143 inputs against
+the Release objects. As a negative control, a library that kept DATA's padding in the body failed the replay at the
+padded-DATA seed: "the body differs (8 and 4 octets)", nghttp2's reading against the client's. The local coverage
+gate's report is green with the replay among its runs (no new entry, none gone stale). One of its suite passes met
+C3b's `SendsTheContentWhenTheWindowPasses` again, 186 ms against a bound step 3 had lowered to 200. The test now times
+the content from the post on its own clock: the window starts after the post, so a late read can only lengthen the
+wait. It passed eight runs on both backends.

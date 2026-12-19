@@ -127,6 +127,13 @@ case "$name" in
     mapfile -t refs < <(codec_objects "$name" "$work/refs" clang "${refcflags[@]}")
     includes=(-I "$(codec_include "$name" "$work/refs")")
     ;;
+  h2_client)
+    # (M5's client, C3d step 3) the upstream client's HTTP/2 against a hostile server in the process: the whole
+    # library, as client's (the drivers, the upstream client, uh2.asm), and nghttp2's HPACK inflater - the
+    # independent reading of every answer the client accepts.
+    mapfile -t refs < <(find src/HttpAsm/obj/Fuzz -name '*.o' -not -path '*/stubs/*' -not -name 'cpu_abi.o' | sort; nghttp2_objects)
+    includes=(-I "$work/refs/nghttp2-1.71.0/lib/includes")
+    ;;
   server|client|server_tls|client_tls|fetch|crl_load|online|quic_server|quic_heap|quic_table|quic_client)
     # The whole library, not only cpu_abi.o: the drivers (server.c), the client (client.c), the
     # fetcher over it and the CRL file loader (fetch.c, crl_load.c: M3 step 7d), the online

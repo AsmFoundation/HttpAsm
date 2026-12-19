@@ -66,7 +66,7 @@ for name in "${names[@]}"; do
   # 6b), the HTTP/3 client's (M4 step 9d); and coverage_rt.o whenever the build has it (Coverage).
   if [ "$name" = server ] || [ "$name" = client ] || [ "$name" = server_tls ] || [ "$name" = client_tls ] || [ "$name" = fetch ] \
     || [ "$name" = crl_load ] || [ "$name" = online ] || [ "$name" = quic_server ] || [ "$name" = quic_heap ] \
-    || [ "$name" = quic_table ] || [ "$name" = quic_client ]; then
+    || [ "$name" = quic_table ] || [ "$name" = quic_client ] || [ "$name" = h2_client ]; then
     mapfile -t lib < <(find "src/HttpAsm/obj/$config" -name '*.o' -not -path '*/stubs/*' | sort)
   else
     mapfile -t lib < <(find "src/HttpAsm/obj/$config" \( -name 'cpu_abi.o' -o -name 'coverage_rt.o' \) | sort)
@@ -108,6 +108,18 @@ for name in "${names[@]}"; do
     zlib|brotli|zstd)
       mapfile -t refs < <(codec_objects "$name" "$out/refs" cc -O1 -g -w)
       includes=(-I "$(codec_include "$name" "$out/refs")")
+      ;;
+    h2_client)
+      # (M5's client, C3d step 3) the whole library (above) and nghttp2's HPACK, hpack_nghttp2's objects: the
+      # independent reading of the answers the client accepts. Its own seeds.
+      ng="$out/refs/nghttp2-1.71.0"
+      if [ ! -d "$ng/lib" ]; then
+        mkdir -p "$ng"
+        tar -xJf "$tools/nghttp2-1.71.0.tar.xz" -C "$ng" --strip-components=1
+      fi
+      mapfile -t refs < <(REFFLAGS="-DHAVE_ARPA_INET_H -DHAVE_NETINET_IN_H -I $ng/lib/includes" ref_objects nghttp2 "$ng/lib" \
+        nghttp2_hd nghttp2_hd_huffman nghttp2_hd_huffman_data nghttp2_buf nghttp2_rcbuf nghttp2_mem nghttp2_helper nghttp2_debug nghttp2_version)
+      includes=(-I "$ng/lib/includes")
       ;;
     server_tls|client_tls)
       # the HTTPS twins (M2 step 5) replay their cleartext twin's seeds (one.sh's rule)
