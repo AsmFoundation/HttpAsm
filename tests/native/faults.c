@@ -56,6 +56,13 @@
  * verification fetches both CRLs into the cache's store (its room allocated, the second CRL added
  * in place) - every allocation behind them failed in turn: the object's, a fetched body's, the
  * entries' array's growth, the store's room.
+ * (M5) And the upstream client (upstream_steps), its origin the cleartext server: posted GETs over
+ * HTTP/1.1, a cancel, /forward sent upstream by the server's own handler, G2's proxy; then (C3d
+ * step 4) its HTTP/2 - an H2C member on the same server (GETs of /, /large-head and /huge, a POST
+ * echoed, /huge streamed both ways: h2c_steps) and a scripted origin of this program's own whose
+ * bursts put each frame the client answers with where its output must grow (origin_steps) - and,
+ * on the HTTPS server, its TLS members (tls_member_steps; C3d step 4: one speaking h2 alone, one
+ * offering both protocols, downgraded and then adopted).
  *
  *   1. Allocation failures. This program defines malloc, calloc and realloc (they interpose on
  *      the C library's for the whole process, libhttpasm.so included) and counts the calls; the
@@ -144,6 +151,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
@@ -219,8 +227,10 @@ static _Atomic long other_allocations;
  * (upstream_steps) took it past 24, the room before - which had silently merged the last steps'
  * sites into one row (the sites listing showed /forward's allocations under "the trust stores'
  * loads"): 40 then - the scenario took 39 with the cancel's step (2026-12-14) -; 44 since the TLS member's step
- * (2026-12-16), which makes it 40, room for four more. */
-#define STEPS 44
+ * (2026-12-16), which makes it 40, room for four more; (C3d step 4) 56 since the client's HTTP/2 steps - the H2C
+ * member's four, the scripted origin's two, the TLS members' two that speak h2 -, which make it 48, room for eight
+ * more. */
+#define STEPS 56
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
  * server's threads are done with the step before: every step is one connection, and the next
@@ -917,6 +927,36 @@ static const uint8_t tls_server_protocols[] = "\x02h2\x08http/1.1";
 static const uint8_t tls_client_protocols[] = "\x08http/1.1";
 static const uint8_t tls_h2_protocols[] = "\x02h2";
 
+/* (C3d step 4) Two more for the upstream client's TLS members that speak HTTP/2 (tls_adopt_steps): a server
+ * configuration offering http/1.1 alone - the one faults_tls_select hands the HTTPS server's next connection once, so a
+ * member offering both protocols is answered HTTP/1.1 on its first connection and h2 on the next (the member downgraded
+ * on its worker, then a dial made the HTTP/1.1 way adopted as HTTP/2: ha_uh2_downgrade, ha_uh2_adopt, which no other
+ * server of the scenario could make it meet) - and a client configuration offering h2 and http/1.1, as .NET's handler
+ * offers them for RequestVersionOrLower. Built by build_tls with the others, under the same key, chain and ticket key. */
+static httpasm_tls13_server_config tls_server_h1_config;
+static httpasm_tls13_client_config tls_both_config;
+static uint8_t tls_server_h1_certificate[400], tls_both_certificate[8];
+static const uint8_t tls_server_h1_protocols[] = "\x08http/1.1";
+static const uint8_t tls_both_protocols[] = "\x02h2\x08http/1.1";
+
+/* select_h1_once: (C3d step 4) 1 makes the HTTPS server's next accepted connection start under tls_server_h1_config,
+ * so its ALPN chooses http/1.1; faults_tls_select takes it back to 0 on the server's worker. Set by tls_adopt_steps
+ * before its first request and cleared again after its last (a request a failure kept from dialling leaves it set, and
+ * the next connection - another step's - would otherwise take it). */
+static _Atomic int select_h1_once;
+
+/* faults_tls_select: (C3d step 4) the HTTPS server's httpasm_tls_select_fn: tls_server_h1_config for the one connection
+ * select_h1_once asks for, the options' configuration (NULL) for every other. One atomic exchange and no allocation, so
+ * the sweeps' counts of every other connection stay as they were; thread-safe, as the library requires of it (every
+ * worker calls it). context and peer are unused: the choice follows the scenario's order, not the client's address.
+ * Returns the configuration the connection's handshake starts under, or NULL for the server options' tls. */
+static const httpasm_tls13_server_config *faults_tls_select(void *context, const httpasm_address *peer)
+{
+    (void)context;
+    (void)peer;
+    return atomic_exchange(&select_h1_once, 0) ? &tls_server_h1_config : NULL;
+}
+
 /* scenario_https_first: 1 runs the HTTPS steps before the cleartext ones (a sweep entry's
  * choice: a system call's first SWEEP_LIMIT calls then include the TLS layers' own). */
 static int scenario_https_first;
@@ -937,7 +977,8 @@ static int scenario_h3_client_first;
  * would only lengthen each of the sweep's thousands of children by its three PTOs. */
 static int scenario_clock_wait;
 
-/* build_tls: the key loaded, the ticket key added, the three configurations initialized.
+/* build_tls: the key loaded, the ticket key added, the three configurations initialized - and (C3d step 4) the
+ * adoption's two (tls_server_h1_config, tls_both_config).
  * Returns 0, or -1 when the library refused one (the program cannot test HTTPS then). */
 static int build_tls(void)
 {
@@ -967,6 +1008,22 @@ static int build_tls(void)
     tls_h2_config.alpn_length = sizeof tls_h2_protocols - 1;
     if (httpasm_tls13_client_config_init(&tls_client_config, NULL, NULL, 0, tls_client_certificate, sizeof tls_client_certificate) != 0
         || httpasm_tls13_client_config_init(&tls_h2_config, NULL, NULL, 0, tls_h2_certificate, sizeof tls_h2_certificate) != 0)
+        return -1;
+    /* (C3d step 4) the adoption's pair (tls_adopt_steps): the server's http/1.1-alone configuration, under the same key,
+     * chain and ticket key as tls_server_config (faults_tls_select hands it out once), and the client's offering both */
+    tls_server_h1_config.key = &tls_key;
+    tls_server_h1_config.random = httpasm_tls_random;
+    tls_server_h1_config.time = httpasm_tls_time;
+    tls_server_h1_config.ticket_keys = &tls_ticket_keys;
+    tls_server_h1_config.alpn = tls_server_h1_protocols;
+    tls_server_h1_config.alpn_length = sizeof tls_server_h1_protocols - 1;
+    tls_both_config.random = httpasm_tls_random;
+    tls_both_config.time = httpasm_tls_time;
+    tls_both_config.alpn = tls_both_protocols;
+    tls_both_config.alpn_length = sizeof tls_both_protocols - 1;
+    if (httpasm_tls13_server_config_init(&tls_server_h1_config, chain, lengths, 1, tls_server_h1_certificate,
+                                         sizeof tls_server_h1_certificate) != 0
+        || httpasm_tls13_client_config_init(&tls_both_config, NULL, NULL, 0, tls_both_certificate, sizeof tls_both_certificate) != 0)
         return -1;
     return 0;
 }
@@ -1360,6 +1417,930 @@ static int post_wait(httpasm_server *server, httpasm_upstream *upstream, const c
     return o.error == 0 && o.status == 200 && o.length == expected ? 0 : 16;
 }
 
+/* ---- (C3d step 4) The upstream client's HTTP/2 under the sweeps: an H2C member on the scenario's own cleartext server
+ * (h2c_steps), a scripted origin whose bursts put each frame the client answers with where its output must grow
+ * (origin_steps), and TLS members that speak h2 (https_steps: tls_h2_member_steps, tls_adopt_steps). The helpers
+ * below post the requests of every kind the client streams and wait for their ends - with no time limit, as post_wait:
+ * each kind's last callback must come whatever fails (httpasm.h), and one that never comes holds the child until its
+ * alarm, which the sweep reports. */
+
+/* request_of: a request of method to target, Host "a" (every step's authority), no fields of its own - the shape whose
+ * HTTP/2 head the origin's arithmetic counts on (H2_ROOM). method and target must outlive the post call, which copies
+ * or serializes them; flags: HTTPASM_REQUEST_* (CLOSE for the adoption's first request, EXPECT_CONTINUE for the
+ * origin's upload). Returns the request by value. */
+static httpasm_request request_of(const char *method, const char *target, uint32_t flags)
+{
+    httpasm_request request;
+    memset(&request, 0, sizeof request);
+    request.method = (const uint8_t *)method;
+    request.method_length = (uint32_t)strlen(method);
+    request.target = (const uint8_t *)target;
+    request.target_length = (uint32_t)strlen(target);
+    request.authority = (const uint8_t *)"a";
+    request.authority_length = 1;
+    request.flags = flags;
+    return request;
+}
+
+/* post_expect: posts request with body[0..length) copied (httpasm_upstream_post) to server's worker and waits for its
+ * done(), as post_wait does. upstream: the upstream it goes to; error: the end expected - 0 an answer, whose status
+ * and body octets (expected) are then compared too, or done()'s error (< 0; status and expected unread: a failure
+ * carries no answer). Returns 0 when done() heard what was expected, else 16 - the post refused, or another end: a
+ * failure the sweeps made, reported as the API reported it (outcome 16, the upstream client's). */
+static int post_expect(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
+                       const uint8_t *body, size_t length, int error, int status, size_t expected)
+{
+    struct post_outcome o = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
+    if (httpasm_upstream_post(server, upstream, request, body, length, post_done, &o) != 0)
+        return 16;
+    pthread_mutex_lock(&o.lock);
+    while (!o.done)
+        pthread_cond_wait(&o.cond, &o.lock);
+    pthread_mutex_unlock(&o.lock);
+    if (o.error != error)
+        return 16;
+    return error != 0 || (o.status == status && o.length == expected) ? 0 : 16;
+}
+
+/* post_begin: posts request (no body) as post_expect does, without waiting: the caller waits with post_finish once the
+ * request's frames must be on their way (a marker the origin waits for: the worker takes its posts in the order they
+ * came, so this request's HEADERS leave after everything posted before it was taken). o: the outcome, on the caller's
+ * stack until post_finish returned. Returns 0 (posted: post_finish must follow), or 16 (refused: done() never comes). */
+static int post_begin(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
+                      struct post_outcome *o)
+{
+    return httpasm_upstream_post(server, upstream, request, NULL, 0, post_done, o) == 0 ? 0 : 16;
+}
+
+/* post_finish: waits for the done() of a request post_begin posted. o: its outcome; status, expected: the answer
+ * expected (an error never is, here). Returns 0 when it came as expected, else 16. */
+static int post_finish(struct post_outcome *o, int status, size_t expected)
+{
+    pthread_mutex_lock(&o->lock);
+    while (!o->done)
+        pthread_cond_wait(&o->cond, &o->lock);
+    pthread_mutex_unlock(&o->lock);
+    return o->error == 0 && o->status == status && o->length == expected ? 0 : 16;
+}
+
+/* A streamed post's or an upload's progress: stream_head, stream_body and stream_sent fill it on the worker, the
+ * scenario's thread waits on it. On the caller's stack, as post_outcome: every wait below returns only once the
+ * callbacks are done with it (a streamed body's final status is its last call; an upload's pieces all come back
+ * first, httpasm.h). */
+struct stream_outcome {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    httpasm_upstream_stream *stream;    /* head()'s handle, or NULL (nothing streams: the answer came whole, or failed) */
+    int headed;                         /* 1 once head() ran */
+    int status;                         /* the answer's status (head()'s response), or 0 */
+    int calls;                          /* on_body's calls so far (pulled: one for each read) */
+    int final;                          /* 1 once the end came: on_body's status != 0, or head() without a stream */
+    int final_status;                   /* that end: 1 the body whole, < 0 its failure (head()'s error, or the body's) */
+    size_t total;                       /* the body's octets: on_body's, or a whole answer's */
+    int sent;                           /* an upload's pieces given back (on_sent with a piece) */
+    int sent_failed;                    /* 1 once a piece came back with a status other than 0 */
+};
+#define STREAM_OUTCOME { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, 0, 0, 0, 0, 0, 0, 0, 0 }
+
+/* stream_head: httpasm_upstream_head of the steps' streamed posts and uploads, on the worker: records the head - its
+ * status, and the stream when a body follows -; an answer that came whole (stream NULL) ends here with its body
+ * counted, as does a failure (response NULL, error < 0). context: the stream_outcome; stream, response, error: as
+ * httpasm.h gives them. */
+static void stream_head(void *context, httpasm_upstream_stream *stream, const httpasm_client_response *response, int error)
+{
+    struct stream_outcome *o = context;
+    pthread_mutex_lock(&o->lock);
+    o->headed = 1;
+    o->stream = stream;
+    if (response != NULL) {
+        o->status = response->head.status;
+        if (stream == NULL)
+            o->total = response->body_length;
+    }
+    if (stream == NULL) {
+        o->final = 1;
+        o->final_status = response != NULL ? 1 : error;
+    }
+    pthread_cond_signal(&o->cond);
+    pthread_mutex_unlock(&o->lock);
+}
+
+/* stream_body: httpasm_upstream_body of the same, on the worker: counts the octets (a pushed body's as they come, a
+ * pulled one's read by read) and records the end - status 1, or a failure < 0. Never pauses: the steps take every
+ * body whole as it comes. context: the stream_outcome; octets: only counted (valid during the call alone); length,
+ * status: as httpasm.h gives them. Returns 0 (go on). */
+static int stream_body(void *context, const uint8_t *octets, size_t length, int status)
+{
+    struct stream_outcome *o = context;
+    (void)octets;
+    pthread_mutex_lock(&o->lock);
+    o->total += length;
+    o->calls++;
+    if (status != 0) {
+        o->final = 1;
+        o->final_status = status;
+    }
+    pthread_cond_signal(&o->cond);
+    pthread_mutex_unlock(&o->lock);
+    return 0;
+}
+
+/* stream_sent: httpasm_upstream_sent of the upload, on the worker: counts the pieces given back and whether one came
+ * back failed (status != 0: the upload ended without its octets). A call without a piece - Expect: 100-continue's
+ * go-ahead (uh2_continue) - is not counted. context: the stream_outcome; piece, status: as httpasm.h gives them. */
+static void stream_sent(void *context, httpasm_upstream_piece *piece, int status)
+{
+    struct stream_outcome *o = context;
+    pthread_mutex_lock(&o->lock);
+    if (piece != NULL) {
+        o->sent++;
+        if (status != 0)
+            o->sent_failed = 1;
+    }
+    pthread_cond_signal(&o->cond);
+    pthread_mutex_unlock(&o->lock);
+}
+
+/* stream_wait_head: waits for o's head() and returns the stream it named (NULL: nothing streams - the answer came whole,
+ * or failed). */
+static httpasm_upstream_stream *stream_wait_head(struct stream_outcome *o)
+{
+    pthread_mutex_lock(&o->lock);
+    while (!o->headed)
+        pthread_cond_wait(&o->cond, &o->lock);
+    httpasm_upstream_stream *stream = o->stream;
+    pthread_mutex_unlock(&o->lock);
+    return stream;
+}
+
+/* stream_wait_final: waits for o's end and for its pieces (an upload's: every one lent comes back, a failure's too,
+ * before the final status; 0 for a post). Returns the final status: 1 the body whole, < 0 its failure. */
+static int stream_wait_final(struct stream_outcome *o, int pieces)
+{
+    pthread_mutex_lock(&o->lock);
+    while (!o->final || o->sent < pieces)
+        pthread_cond_wait(&o->cond, &o->lock);
+    int status = o->final_status;
+    pthread_mutex_unlock(&o->lock);
+    return status;
+}
+
+/* stream_read_wait: lends buffer[0..capacity) for a pulled body's next octets (httpasm_upstream_read) and waits for its
+ * on_body - or, when the body already ended, lends nothing (no read may follow the final status, httpasm.h). server: the
+ * stream's; o: its outcome, whose stream head() named. Returns 1 when the body ended (o's final_status says how), 0 when
+ * the read was answered and more may come. A read refused (-EBUSY, -ECANCELED: only a caller's mistake makes either, and
+ * the steps make none) aborts: carrying on would leave a stream whose callbacks may still come into this stack's o. */
+static int stream_read_wait(httpasm_server *server, struct stream_outcome *o, uint8_t *buffer, size_t capacity)
+{
+    pthread_mutex_lock(&o->lock);
+    int final = o->final, calls = o->calls;
+    pthread_mutex_unlock(&o->lock);
+    if (final)
+        return 1;
+    if (httpasm_upstream_read(server, o->stream, buffer, capacity, 0) != 0) {
+        fprintf(stderr, "faults: httpasm_upstream_read refused a read of an open stream\n");
+        abort();
+    }
+    pthread_mutex_lock(&o->lock);
+    while (o->calls == calls && !o->final)
+        pthread_cond_wait(&o->cond, &o->lock);
+    final = o->final;
+    pthread_mutex_unlock(&o->lock);
+    return final;
+}
+
+/* stream_get: a GET of target posted streamed (httpasm_upstream_post_streamed) - pushed (flags 0: buffer unused), or
+ * pulled (HTTPASM_UPSTREAM_STREAM_PULL: read whole in reads of buffer[0..capacity), one at a time) - its body counted
+ * to its end. server, upstream: as post_expect's; status, expected: the answer's status and body octets expected.
+ * Returns 0 when the answer was status with expected octets and its end was whole, else 16 (the post refused too). */
+static int stream_get(httpasm_server *server, httpasm_upstream *upstream, const char *target, uint32_t flags, uint8_t *buffer,
+                      size_t capacity, int status, size_t expected)
+{
+    struct stream_outcome o = STREAM_OUTCOME;
+    httpasm_request request = request_of("GET", target, 0);
+    if (httpasm_upstream_post_streamed(server, upstream, &request, NULL, 0, flags, stream_head, stream_body, &o) != 0)
+        return 16;
+    if (stream_wait_head(&o) != NULL && (flags & HTTPASM_UPSTREAM_STREAM_PULL) != 0)
+        while (stream_read_wait(server, &o, buffer, capacity) == 0)
+            ;
+    int end = stream_wait_final(&o, 0);
+    return end == 1 && o.status == status && o.total == expected ? 0 : 16;
+}
+
+/* h2c_steps: the upstream client's HTTP/2 against the scenario's own cleartext server (port): an upstream of one H2C
+ * member (HTTP/2 by prior knowledge), posted from client (upstream_steps' server that never listens), in four steps:
+ *   - the upstream, and a GET of /: the dial with its block (ha_uh2_take, uh2_create: the structure and HPACK's tables
+ *     in one calloc, the input grown to 64 KiB), the preface and the first HEADERS (the output's two growths:
+ *     ha_uh2_connected, uh2_headers_out under uh2_start), the answer's head kept (uh2_keep) and its body (uh2_body_append);
+ *   - /large-head, its 64 KB head in a HEADERS and CONTINUATION frames, gathered (uh2_gather's growths), and /huge (2 MiB:
+ *     the body in one block of its content-length, the stream's window raised to 1 MiB and granted at half);
+ *   - a POST of 200,000 octets to /echo: the body's DATA frames within the server's windows (the output growing for
+ *     them: uh2_send_data under uh2_start and uh2_pump), the echo read back;
+ *   - /huge streamed - pushed (each DATA frame's octets to on_body where they lie), then pulled in 64 KiB reads (the
+ *     octets that come between reads held in the stream's input: uh2_hold's first block; granted back as read).
+ * Every allocation and system call on the way - the server's own HTTP/2 included - fails in turn under the sweeps.
+ * Each step is entered whether it runs or not (the steps after keep their numbers); each runs only while run is set
+ * and every request before it was answered (as upstream_steps': under a failure that keeps the server from answering,
+ * each would wait its whole window). Returns 0, or 16 when an API refused or a request ended otherwise than expected. */
+static int h2c_steps(uint16_t port, int run, httpasm_server *client)
+{
+    static uint8_t echo_body[200000];
+    static uint8_t pull_buffer[65536];
+    step_enter("the upstream client's H2C member: an upstream, and a posted GET of / over HTTP/2 by prior knowledge");
+    httpasm_upstream *h2c = NULL;
+    int result = run ? 0 : 16;
+    if (run) {
+        httpasm_upstream_member member;
+        memset(&member, 0, sizeof member);
+        member.address = loopback_address(port);
+        member.flags = HTTPASM_UPSTREAM_MEMBER_H2C;
+        httpasm_upstream_options uo;
+        memset(&uo, 0, sizeof uo);
+        uo.members = &member;
+        uo.member_count = 1;
+        uo.connect_timeout_ms = 500;            /* the windows upstream_steps' upstream has, for the same reason */
+        uo.response_timeout_ms = 1000;
+        uo.try_duration_ms = 300;
+        int error = 0;
+        h2c = httpasm_upstream_create(&uo, &error);
+        result = h2c != NULL ? post_wait(client, h2c, "/", 2) : 16;
+    }
+    step_enter("the H2C member: /large-head (a 64 KB head in CONTINUATION frames) and /huge (2 MiB) over HTTP/2");
+    if (result == 0)
+        result = post_wait(client, h2c, "/large-head", 2);
+    if (result == 0)
+        result = post_wait(client, h2c, "/huge", sizeof huge_body);
+    step_enter("the H2C member: a POST of 200,000 octets to /echo (DATA frames within the server's windows)");
+    if (result == 0) {
+        if (echo_body[0] == 0)
+            memset(echo_body, 'e', sizeof echo_body);
+        httpasm_request post = request_of("POST", "/echo", 0);
+        result = post_expect(client, h2c, &post, echo_body, sizeof echo_body, 0, 200, sizeof echo_body);
+    }
+    step_enter("the H2C member: /huge streamed, pushed and then pulled in 64 KiB reads (held between them)");
+    if (result == 0)
+        result = stream_get(client, h2c, "/huge", 0, NULL, 0, 200, sizeof huge_body);
+    if (result == 0)
+        result = stream_get(client, h2c, "/huge", HTTPASM_UPSTREAM_STREAM_PULL, pull_buffer, sizeof pull_buffer, 200,
+                            sizeof huge_body);
+    httpasm_upstream_destroy(h2c);              /* (NULL does nothing; its idle connection closes at the worker's turn) */
+    return result;
+}
+
+/* ---- The scripted origin: an HTTP/2 server of this program's own, one connection at a time, playing a script. */
+
+/* An HTTP/2 client's output (conn.wbuf) is allocated as it grows and never shrinks. On a fresh connection to an H2C
+ * member it grows twice - for the 64-octet preface (to 64 octets), then for the first request's HEADERS: room for the
+ * encoder's bound (httpasm_hpack_encode_bound: 12, plus each field's name and value and 18) and a frame header, at
+ * least twice what it held - and each turn's flush empties it. A frame the client writes later (a SETTINGS or PING
+ * ACK, a WINDOW_UPDATE, an RST_STREAM, a GOAWAY) needs a new allocation only when the frames written before it in the
+ * same turn - one read of the server's octets, every frame in it answered before the turn's flush - filled the room:
+ * and the sweeps can fail an allocation only where one is made. H2_ROOM is the room a GET of "/" with Host "a"
+ * (request_of) leaves: 64 + 9 + 12 + (7 + 3 + 18) + (7 + 4 + 18) + (10 + 1 + 18) + (5 + 1 + 18) = 195 octets (:method
+ * GET, :scheme http, :authority a, :path /). Each burst below sends, after its first SETTINGS (whose ACK is 9 octets),
+ * enough PINGs (17-octet ACKs) and SETTINGS (9) that the answers before its target frame end within H2_ROOM and the
+ * target's own would pass it. A change to those sizes moves the targets off the growth: the coverage gate then finds
+ * their failure paths unrun - which is this arithmetic's check. */
+#define H2_ROOM 195
+
+/* The frames' types and flags the scripts use (RFC 9113 6). */
+#define OF_DATA        0
+#define OF_HEADERS     1
+#define OF_SETTINGS    4
+#define OF_PING        6
+#define OF_END_STREAM  0x1                      /* DATA, HEADERS */
+#define OF_ACK         0x1                      /* SETTINGS, PING */
+#define OF_END_HEADERS 0x4                      /* HEADERS */
+
+/* origin_chunk: octets the origin sends in one write, once the client's frames so far (counted from its preface on)
+ * hold wait_count frames of wait_type whose flags include wait_flags. One write, so one read of the client's takes the
+ * burst whole and answers it in one turn (a few hundred octets on loopback arrive together). */
+struct origin_chunk {
+    uint8_t wait_type;
+    uint8_t wait_flags;
+    uint8_t wait_count;
+    const uint8_t *octets;
+    size_t length;
+};
+
+/* origin_script: one connection's chunks, in order. Every connection that comes while the script is set plays it from
+ * its start: a request a local failure sent again (a new dial) meets the same octets. */
+struct origin_script {
+    struct origin_chunk chunks[3];
+    int count;
+};
+
+/* The origin's state: its listener and the script the scenario's thread set for its next connection, under lock.
+ * cancel: an eventfd every wait of the origin's polls beside its socket - the scenario's thread writes it once its
+ * requests ended (origin_end), so a connection a failure left half-played never holds the step. */
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int listener;                       /* 127.0.0.1, any port, non-blocking; -1: none */
+    int cancel;                         /* the eventfd; -1: none */
+    uint16_t port;
+    const struct origin_script *script; /* the script being played, or NULL */
+    int busy;                           /* 1 from origin_begin until the origin let the script go */
+    int quit;                           /* 1: the thread ends (origin_stop) */
+} origin = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, -1, -1, 0, NULL, 0, 0 };
+
+/* ORIGIN_WAIT_MS: the longest the origin waits for a connection or for the client's next octets before it gives the
+ * connection up - only a client a failure stopped is that slow, and the cancel ends most such waits first. */
+#define ORIGIN_WAIT_MS 2000
+
+/* origin_reader: the client's octets as the origin reads them - the preface's magic skipped, then each frame's type and
+ * flags logged (its payload skipped), for origin_wait's counts. */
+struct origin_reader {
+    int fd;
+    size_t magic;                       /* the magic's octets still to skip (24 at first: RFC 9113 3.4) */
+    uint8_t header[9];
+    size_t header_have;
+    size_t skip;                        /* the frame's payload octets still to skip */
+    int logged;
+    uint8_t types[512];                 /* a connection of the scripts' sends a few dozen frames: room to spare */
+    uint8_t flags[512];
+};
+
+/* origin_parse: n octets of the client's, p[0..n), into r: past the magic, frame headers logged (their type and flags,
+ * while the log has room) and payloads skipped - across reads that cut a header or a payload anywhere. */
+static void origin_parse(struct origin_reader *r, const uint8_t *p, size_t n)
+{
+    while (n > 0) {
+        size_t k;
+        if (r->magic > 0) {
+            k = n < r->magic ? n : r->magic;
+            r->magic -= k;
+        } else if (r->skip > 0) {
+            k = n < r->skip ? n : r->skip;
+            r->skip -= k;
+        } else {
+            k = n < 9 - r->header_have ? n : 9 - r->header_have;
+            memcpy(r->header + r->header_have, p, k);
+            r->header_have += k;
+            if (r->header_have == 9) {
+                r->skip = (size_t)r->header[0] << 16 | (size_t)r->header[1] << 8 | r->header[2];
+                if (r->logged < (int)sizeof r->types) {
+                    r->types[r->logged] = r->header[3];
+                    r->flags[r->logged] = r->header[4];
+                    r->logged++;
+                }
+                r->header_have = 0;
+            }
+        }
+        p += k;
+        n -= k;
+    }
+}
+
+/* origin_poll: waits until fd - the listener, or a connection - is readable (a hang-up or an error counts: the read
+ * after it says which) or the cancel came. Returns 1 readable, 0 cancelled or ORIGIN_WAIT_MS passed (or the poll
+ * failed: under the sweeps, a failed poll gives the connection up, as a cancel does). */
+static int origin_poll(int fd)
+{
+    struct pollfd p[2] = { { fd, POLLIN, 0 }, { origin.cancel, POLLIN, 0 } };
+    if (poll(p, 2, ORIGIN_WAIT_MS) <= 0 || (p[1].revents & POLLIN) != 0)
+        return 0;
+    return (p[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+}
+
+/* origin_wait: reads the client's octets into r until its frames hold count frames of type whose flags include flags.
+ * Returns 0 once they do; -1 when the client closed, the read failed, or origin_poll gave up. */
+static int origin_wait(struct origin_reader *r, uint8_t type, uint8_t flags, uint8_t count)
+{
+    uint8_t buffer[16384];
+    for (;;) {
+        int seen = 0;
+        for (int i = 0; i < r->logged; i++)
+            if (r->types[i] == type && (r->flags[i] & flags) == flags)
+                seen++;
+        if (seen >= count)
+            return 0;
+        if (!origin_poll(r->fd))
+            return -1;
+        ssize_t n = recv(r->fd, buffer, sizeof buffer, 0);
+        if (n <= 0)
+            return -1;
+        origin_parse(r, buffer, (size_t)n);
+    }
+}
+
+/* origin_send: octets[0..length) to fd whole (MSG_NOSIGNAL: a client gone makes it fail, not the process). Returns 0, or
+ * -1 when the socket refused them. */
+static int origin_send(int fd, const uint8_t *octets, size_t length)
+{
+    while (length > 0) {
+        ssize_t w = send(fd, octets, length, MSG_NOSIGNAL);
+        if (w <= 0)
+            return -1;
+        octets += w;
+        length -= (size_t)w;
+    }
+    return 0;
+}
+
+/* origin_play: one accepted connection (fd) under script: each chunk once its wait is met, then the client's octets read
+ * and dropped until it closes or the origin gives up (the cancel). Closes fd. Its reader is on this thread's stack, not
+ * the heap: the origin allocates nothing, so the sweeps' children fail only the library's allocations in its steps. */
+static void origin_play(int fd, const struct origin_script *script)
+{
+    struct origin_reader r;
+    memset(&r, 0, sizeof r);
+    r.fd = fd;
+    r.magic = 24;
+    int played = 1;
+    for (int i = 0; i < script->count && played; i++) {
+        const struct origin_chunk *c = &script->chunks[i];
+        played = origin_wait(&r, c->wait_type, c->wait_flags, c->wait_count) == 0 && origin_send(fd, c->octets, c->length) == 0;
+    }
+    /* the rest of the client's octets, to its close: what it answers the last chunk with, unread (a frame type that
+     * never comes: read until the close, the cancel or ORIGIN_WAIT_MS of silence) */
+    if (played)
+        (void)origin_wait(&r, 0xff, 0, 1);
+    close(fd);
+}
+
+/* origin_main: the origin's thread. For each script set (origin_begin, which closed the connections an earlier script's
+ * retries left in the backlog), every connection that comes is played until the cancel (or ORIGIN_WAIT_MS without
+ * one); then the script is let go (busy 0) - the cancel stays readable until the next origin_begin takes it back.
+ * Ends at origin.quit. unused: pthread's argument. Returns NULL. */
+static void *origin_main(void *unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&origin.lock);
+    for (;;) {
+        while (origin.script == NULL && !origin.quit)
+            pthread_cond_wait(&origin.cond, &origin.lock);
+        if (origin.quit)
+            break;
+        const struct origin_script *script = origin.script;
+        pthread_mutex_unlock(&origin.lock);
+        while (origin_poll(origin.listener)) {
+            int fd = accept4(origin.listener, NULL, NULL, SOCK_CLOEXEC);
+            if (fd >= 0) {
+                origin_play(fd, script);
+            } else if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) {
+                /* this side's failure (EMFILE, ENOBUFS, ... - the sweeps' own): the connection stays in the backlog and
+                 * the listener readable, so polling again would spin until the cancel - the script is given up instead
+                 * (the request fails on its own window; the next script closes the connection unread) */
+                break;
+            }
+        }
+        pthread_mutex_lock(&origin.lock);
+        origin.script = NULL;
+        origin.busy = 0;
+        pthread_cond_broadcast(&origin.cond);
+    }
+    pthread_mutex_unlock(&origin.lock);
+    return NULL;
+}
+
+/* origin_start: the origin's listener (127.0.0.1, a port of the kernel's), its eventfd and its thread (into *thread).
+ * Returns 0, or -1 when any of them could not be made (a failure the sweeps made: the steps that need it do not run),
+ * everything made released. */
+static int origin_start(pthread_t *thread)
+{
+    origin.listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    origin.cancel = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof a;
+    origin.quit = 0;
+    if (origin.listener >= 0 && origin.cancel >= 0 && bind(origin.listener, (struct sockaddr *)&a, sizeof a) == 0
+        && listen(origin.listener, 16) == 0 && getsockname(origin.listener, (struct sockaddr *)&a, &length) == 0
+        && pthread_create(thread, NULL, origin_main, NULL) == 0) {
+        origin.port = ntohs(a.sin_port);
+        return 0;
+    }
+    if (origin.listener >= 0)
+        close(origin.listener);
+    if (origin.cancel >= 0)
+        close(origin.cancel);
+    origin.listener = origin.cancel = -1;
+    return -1;
+}
+
+/* origin_stop: the origin's thread (thread, origin_start's) ended - it waits for no script then: every origin_end
+ * returned - and joined, its listener and eventfd closed. */
+static void origin_stop(pthread_t thread)
+{
+    pthread_mutex_lock(&origin.lock);
+    origin.quit = 1;
+    pthread_cond_broadcast(&origin.cond);
+    pthread_mutex_unlock(&origin.lock);
+    pthread_join(thread, NULL);
+    close(origin.listener);
+    close(origin.cancel);
+    origin.listener = origin.cancel = -1;
+}
+
+/* origin_begin: script plays for the connections that come from now until origin_end. Called on the scenario's thread
+ * while the origin is idle (every origin_end returned) and before this script's request is posted, so two things an
+ * earlier script left are cleared here, where nothing races them: its cancel, taken back so it cannot end this
+ * script's waits; and the connections its retries left in the backlog (a request a local failure sent again after
+ * the origin had let its script go), closed unread - the origin's thread must not do it once the script is set, when
+ * this script's own connection may already be among them (it did: the client met ECONNRESET in 6 runs of 25 under the
+ * Coverage build, 2026-12-19). */
+static void origin_begin(const struct origin_script *script)
+{
+    uint64_t taken;
+    (void)!read(origin.cancel, &taken, sizeof taken);  /* (EAGAIN when none came: the eventfd is non-blocking) */
+    int stale;
+    while ((stale = accept4(origin.listener, NULL, NULL, SOCK_CLOEXEC)) >= 0)   /* (the listener is non-blocking) */
+        close(stale);
+    pthread_mutex_lock(&origin.lock);
+    origin.script = script;
+    origin.busy = 1;
+    pthread_cond_broadcast(&origin.cond);
+    pthread_mutex_unlock(&origin.lock);
+}
+
+/* origin_end: the requests of the script's connection ended: the origin gives the connection up (the cancel) and lets
+ * the script go; returns once it did, so the next script meets no octet of this one. */
+static void origin_end(void)
+{
+    uint64_t one = 1;
+    (void)!write(origin.cancel, &one, sizeof one);
+    pthread_mutex_lock(&origin.lock);
+    while (origin.busy)
+        pthread_cond_wait(&origin.cond, &origin.lock);
+    pthread_mutex_unlock(&origin.lock);
+}
+
+/* The scripts' octets (origin_build): frames written one after another into origin_octets, each chunk a range of it. */
+static uint8_t origin_octets[96 << 10];
+static size_t origin_used;
+
+/* origin_frame: one frame appended to origin_octets: its 9-octet header (RFC 9113 4.1: the payload's length, type,
+ * flags and stream) and length octets of payload - payload's, or zeros when payload is NULL (PING's opaque data,
+ * DATA's content). The scripts' sum stays far below origin_octets' room (origin_build's frames: about 60 KB). */
+static void origin_frame(uint8_t type, uint8_t flags, uint32_t stream, const void *payload, uint32_t length)
+{
+    uint8_t *p = origin_octets + origin_used;
+    p[0] = (uint8_t)(length >> 16);
+    p[1] = (uint8_t)(length >> 8);
+    p[2] = (uint8_t)length;
+    p[3] = type;
+    p[4] = flags;
+    p[5] = (uint8_t)(stream >> 24);
+    p[6] = (uint8_t)(stream >> 16);
+    p[7] = (uint8_t)(stream >> 8);
+    p[8] = (uint8_t)stream;
+    if (payload != NULL)
+        memcpy(p + 9, payload, length);
+    else
+        memset(p + 9, 0, length);
+    origin_used += 9 + (size_t)length;
+}
+
+/* origin_frames: count copies of one frame (origin_frame's arguments). */
+static void origin_frames(int count, uint8_t type, uint8_t flags, uint32_t stream, const void *payload, uint32_t length)
+{
+    for (int i = 0; i < count; i++)
+        origin_frame(type, flags, stream, payload, length);
+}
+
+/* origin_chunk_end: closes the chunk begun at mark (origin_used when it began) into c: its octets the frames written
+ * since, sent once the client's frames hold count frames of type whose flags include flags. */
+static void origin_chunk_end(struct origin_chunk *c, size_t mark, uint8_t type, uint8_t flags, uint8_t count)
+{
+    c->wait_type = type;
+    c->wait_flags = flags;
+    c->wait_count = count;
+    c->octets = origin_octets + mark;
+    c->length = origin_used - mark;
+}
+
+/* The scripts (origin_build). Their field blocks are HPACK's literals without indexing (RFC 7541 6.2.2), every name
+ * the static table's: :status 200 (index 8, indexed), content-length (index 28: 0x0f 0x0d), :status 100 (name 8). */
+static struct origin_script os_acks, os_goaway, os_reset, os_raise;         /* origin_steps' first step */
+static struct origin_script os_whole, os_grant, os_hold, os_lent, os_upload; /* its second */
+
+/* origin_build: every script's frames, once (the first origin_steps run: the count runs' parent makes them, and the
+ * children it forks inherit them). The arithmetic of each burst's target is in its comment; H2_ROOM's says why. */
+static void origin_build(void)
+{
+    static const uint8_t status_200[] = { 0x88 };
+    static const uint8_t status_200_length_1[] = { 0x88, 0x0f, 0x0d, 0x01, '1' };
+    static const uint8_t status_200_length_40000[] = { 0x88, 0x0f, 0x0d, 0x05, '4', '0', '0', '0', '0' };
+    static const uint8_t status_100[] = { 0x08, 0x03, '1', '0', '0' };
+    if (origin_used != 0)
+        return;
+    size_t mark;
+    /* acks: the 11th PING's ACK passes the room (9 + 11 * 17 = 196 > 195: uh2_ping's), and the room doubled to 390, the
+     * 5th SETTINGS' after the 20 PINGs (9 + 340 + 5 * 9 = 394 > 390: uh2_settings'); then the answer, whole */
+    mark = origin_used;
+    origin_frame(OF_SETTINGS, 0, 0, NULL, 0);
+    origin_frames(20, OF_PING, 0, 0, NULL, 8);
+    origin_frames(20, OF_SETTINGS, 0, 0, NULL, 0);
+    origin_frame(OF_HEADERS, OF_END_HEADERS | OF_END_STREAM, 1, status_200, sizeof status_200);
+    origin_chunk_end(&os_acks.chunks[0], mark, OF_HEADERS, 0, 1);
+    os_acks.count = 1;
+    /* goaway: after 10 PINGs (9 + 170 = 179) a DATA frame on stream 0 is a connection error: the GOAWAY's 17 octets
+     * pass the room (196 > 195: uh2_conn_error's own room) */
+    mark = origin_used;
+    origin_frame(OF_SETTINGS, 0, 0, NULL, 0);
+    origin_frames(10, OF_PING, 0, 0, NULL, 8);
+    origin_frame(OF_DATA, 0, 0, NULL, 1);
+    origin_chunk_end(&os_goaway.chunks[0], mark, OF_HEADERS, 0, 1);
+    os_goaway.count = 1;
+    /* reset: after 10 PINGs and a SETTINGS (9 + 170 + 9 = 188) a body past its content-length resets the stream: the
+     * RST_STREAM's 13 octets pass the room (201 > 195: uh2_control's, under uh2_stream_error) */
+    mark = origin_used;
+    origin_frame(OF_SETTINGS, 0, 0, NULL, 0);
+    origin_frames(10, OF_PING, 0, 0, NULL, 8);
+    origin_frame(OF_SETTINGS, 0, 0, NULL, 0);
+    origin_frame(OF_HEADERS, OF_END_HEADERS, 1, status_200_length_1, sizeof status_200_length_1);
+    origin_frame(OF_DATA, 0, 1, "ab", 2);
+    origin_chunk_end(&os_reset.chunks[0], mark, OF_HEADERS, 0, 1);
+    os_reset.count = 1;
+    /* raise: the same 188, then a head without a content-length, held whole: the WINDOW_UPDATE raising its window to 1 MiB
+     * passes the room (201 > 195: uh2_section's); then one octet ends the answer */
+    mark = origin_used;
+    origin_frame(OF_SETTINGS, 0, 0, NULL, 0);
+    origin_frames(10, OF_PING, 0, 0, NULL, 8);
+    origin_frame(OF_SETTINGS, 0, 0, NULL, 0);
+    origin_frame(OF_HEADERS, OF_END_HEADERS, 1, status_200, sizeof status_200);
+    origin_frame(OF_DATA, OF_END_STREAM, 1, "x", 1);
+    origin_chunk_end(&os_raise.chunks[0], mark, OF_HEADERS, 0, 1);
+    os_raise.count = 1;
+    /* whole: an answer of 40,000 octets (within the stream's 64 KiB: no raise), 32,384 of them first - taken whole, they
+     * are below what is left of the window (33,152), so no WINDOW_UPDATE goes -; once the client's SETTINGS ACK says that
+     * turn was flushed, 10 PINGs and 2 SETTINGS (170 + 18 = 188) and 1,000 octets more: 33,384 taken passes the 32,152
+     * left, and the stream's WINDOW_UPDATE passes the room (201 > 195: uh2_data's own); then the rest, the end */
+    mark = origin_used;
+    origin_frame(OF_SETTINGS, 0, 0, NULL, 0);
+    origin_frame(OF_HEADERS, OF_END_HEADERS, 1, status_200_length_40000, sizeof status_200_length_40000);
+    origin_frame(OF_DATA, 0, 1, NULL, 16384);
+    origin_frame(OF_DATA, 0, 1, NULL, 16000);
+    origin_chunk_end(&os_whole.chunks[0], mark, OF_HEADERS, 0, 1);
+    mark = origin_used;
+    origin_frames(10, OF_PING, 0, 0, NULL, 8);
+    origin_frames(2, OF_SETTINGS, 0, 0, NULL, 0);
+    origin_frame(OF_DATA, 0, 1, NULL, 1000);
+    origin_frame(OF_DATA, OF_END_STREAM, 1, NULL, 40000 - 16384 - 16000 - 1000);
+    origin_chunk_end(&os_whole.chunks[1], mark, OF_SETTINGS, OF_ACK, 1);
+    os_whole.count = 2;
+    /* grant: a streamed body (pushed) - 16,000 octets taken, under UH2_GRANT (16 KiB): nothing granted -; then, its
+     * turn flushed, the same 188 and 1,000 octets more: the WINDOW_UPDATE granting 17,000 passes the room (201 > 195:
+     * uh2_stream_grant's); then an empty DATA ends the body */
+    mark = origin_used;
+    origin_frame(OF_SETTINGS, 0, 0, NULL, 0);
+    origin_frame(OF_HEADERS, OF_END_HEADERS, 1, status_200, sizeof status_200);
+    origin_frame(OF_DATA, 0, 1, NULL, 16000);
+    origin_chunk_end(&os_grant.chunks[0], mark, OF_HEADERS, 0, 1);
+    mark = origin_used;
+    origin_frames(10, OF_PING, 0, 0, NULL, 8);
+    origin_frames(2, OF_SETTINGS, 0, 0, NULL, 0);
+    origin_frame(OF_DATA, 0, 1, NULL, 1000);
+    origin_frame(OF_DATA, OF_END_STREAM, 1, NULL, 0);
+    origin_chunk_end(&os_grant.chunks[1], mark, OF_SETTINGS, OF_ACK, 1);
+    os_grant.count = 2;
+    /* hold: a pulled body's head; once the second request's HEADERS came - posted after the first read, so the worker
+     * took that read before it (its posts go in order) -, 1,000 octets and the end: the read takes 100 and the rest is
+     * the stream's first held, from a read's frame (uh2_deliver's .pull, its uh2_hold block); the second answered */
+    mark = origin_used;
+    origin_frame(OF_SETTINGS, 0, 0, NULL, 0);
+    origin_frame(OF_HEADERS, OF_END_HEADERS, 1, status_200, sizeof status_200);
+    origin_chunk_end(&os_hold.chunks[0], mark, OF_HEADERS, 0, 1);
+    mark = origin_used;
+    origin_frame(OF_DATA, OF_END_STREAM, 1, NULL, 1000);
+    origin_frame(OF_HEADERS, OF_END_HEADERS | OF_END_STREAM, 3, status_200, sizeof status_200);
+    origin_chunk_end(&os_hold.chunks[1], mark, OF_HEADERS, 0, 2);
+    os_hold.count = 2;
+    /* lent: a POST whose 100,000 lent octets pass the default windows (65,535 sent, then it waits): the answer's head
+     * comes first, so the rest is copied before head() hands the body back (uh2_stream_head's block); "ok" ends it */
+    mark = origin_used;
+    origin_frame(OF_SETTINGS, 0, 0, NULL, 0);
+    origin_frame(OF_HEADERS, OF_END_HEADERS, 1, status_200, sizeof status_200);
+    origin_frame(OF_DATA, OF_END_STREAM, 1, "ok", 2);
+    origin_chunk_end(&os_lent.chunks[0], mark, OF_HEADERS, 0, 1);
+    os_lent.count = 1;
+    /* upload: Expect: 100-continue holds both pieces (16,384 octets, then an empty last one) until the 100, sent once the
+     * second request's HEADERS came (posted after both pieces: the worker held them first); in that turn the first
+     * piece's DATA frame grows the output to exactly what it holds (twice the room is less than 16,393 more), so the
+     * empty last piece's empty DATA frame passes it (uh2_send_data's room for it); both answered once the client's
+     * DATA ended the stream */
+    mark = origin_used;
+    origin_frame(OF_SETTINGS, 0, 0, NULL, 0);
+    origin_frame(OF_HEADERS, OF_END_HEADERS, 1, status_100, sizeof status_100);
+    origin_chunk_end(&os_upload.chunks[0], mark, OF_HEADERS, 0, 2);
+    mark = origin_used;
+    origin_frame(OF_HEADERS, OF_END_HEADERS | OF_END_STREAM, 1, status_200, sizeof status_200);
+    origin_frame(OF_HEADERS, OF_END_HEADERS | OF_END_STREAM, 3, status_200, sizeof status_200);
+    origin_chunk_end(&os_upload.chunks[1], mark, OF_DATA, OF_END_STREAM, 1);
+    os_upload.count = 2;
+}
+
+/* origin_upstream: an upstream of one H2C member - the origin - for one scripted connection: its own, so the dial is
+ * fresh (its output's room H2_ROOM after the first GET) and its idle connection closes when it is destroyed. FAIL_FAST:
+ * a dial a failure refused fails its request at once instead of resting the member for the steps after. Returns it, or
+ * NULL (a failure the sweeps made). */
+static httpasm_upstream *origin_upstream(void)
+{
+    httpasm_upstream_member member;
+    memset(&member, 0, sizeof member);
+    member.address = loopback_address(origin.port);
+    member.flags = HTTPASM_UPSTREAM_MEMBER_H2C;
+    httpasm_upstream_options uo;
+    memset(&uo, 0, sizeof uo);
+    uo.members = &member;
+    uo.member_count = 1;
+    uo.connect_timeout_ms = 500;
+    uo.response_timeout_ms = 1000;
+    uo.try_duration_ms = 300;
+    uo.flags = HTTPASM_UPSTREAM_FAIL_FAST;
+    int error = 0;
+    return httpasm_upstream_create(&uo, &error);
+}
+
+/* origin_get: one scripted connection carrying one GET of "/" (post_expect's error, status and expected): the script set,
+ * the upstream made, the request posted and waited for, the upstream released, the script let go. Returns post_expect's
+ * 0 or 16 (16 too when the upstream could not be made). */
+static int origin_get(httpasm_server *client, const struct origin_script *script, int error, int status, size_t expected)
+{
+    origin_begin(script);
+    httpasm_upstream *upstream = origin_upstream();
+    int result = 16;
+    if (upstream != NULL) {
+        httpasm_request get = request_of("GET", "/", 0);
+        result = post_expect(client, upstream, &get, NULL, 0, error, status, expected);
+        httpasm_upstream_destroy(upstream);
+    }
+    origin_end();
+    return result;
+}
+
+/* origin_hold: the hold script's connection: a pulled GET of "/" whose head comes first; a read of 100 octets lent,
+ * then a second GET posted - the origin's mark that the worker took the read - and the body read to its end (100, then
+ * the 900 held), the second GET's answer waited for. Returns 0 when the body was 1,000 octets ended whole and the
+ * second answered 200 with no body, else 16. */
+static int origin_hold(httpasm_server *client)
+{
+    static uint8_t buffer[100];
+    origin_begin(&os_hold);
+    httpasm_upstream *upstream = origin_upstream();
+    int result = 16;
+    if (upstream != NULL) {
+        struct stream_outcome o = STREAM_OUTCOME;
+        httpasm_request get = request_of("GET", "/", 0);
+        if (httpasm_upstream_post_streamed(client, upstream, &get, NULL, 0, HTTPASM_UPSTREAM_STREAM_PULL, stream_head,
+                                           stream_body, &o) == 0) {
+            struct post_outcome second = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
+            int posted = 16;
+            if (stream_wait_head(&o) != NULL) {
+                /* the first read, then the marker: not stream_read_wait, which waits for the read's answer - the
+                 * answer comes only after the origin saw the marker */
+                pthread_mutex_lock(&o.lock);
+                int calls = o.calls, final = o.final;
+                pthread_mutex_unlock(&o.lock);
+                if (!final) {
+                    if (httpasm_upstream_read(client, o.stream, buffer, sizeof buffer, 0) != 0) {
+                        fprintf(stderr, "faults: httpasm_upstream_read refused a read of an open stream\n");
+                        abort();
+                    }
+                    posted = post_begin(client, upstream, &get, &second);
+                    pthread_mutex_lock(&o.lock);
+                    while (o.calls == calls && !o.final)
+                        pthread_cond_wait(&o.cond, &o.lock);
+                    pthread_mutex_unlock(&o.lock);
+                    while (stream_read_wait(client, &o, buffer, sizeof buffer) == 0)
+                        ;
+                }
+            }
+            int end = stream_wait_final(&o, 0);
+            int answered = posted == 0 ? post_finish(&second, 200, 0) : 16;
+            result = end == 1 && o.status == 200 && o.total == 1000 && answered == 0 ? 0 : 16;
+        }
+        httpasm_upstream_destroy(upstream);
+    }
+    origin_end();
+    return result;
+}
+
+/* origin_lent: the lent script's connection: a POST of "/" posted streamed with its 100,000 octets lent
+ * (HTTPASM_UPSTREAM_STREAM_LENT), answered before they all left. Returns 0 when the answer was 200 with its 2 octets,
+ * ended whole, else 16. */
+static int origin_lent(httpasm_server *client)
+{
+    static uint8_t body[100000];
+    origin_begin(&os_lent);
+    httpasm_upstream *upstream = origin_upstream();
+    int result = 16;
+    if (upstream != NULL) {
+        struct stream_outcome o = STREAM_OUTCOME;
+        httpasm_request post = request_of("POST", "/", 0);
+        if (httpasm_upstream_post_streamed(client, upstream, &post, body, sizeof body, HTTPASM_UPSTREAM_STREAM_LENT,
+                                           stream_head, stream_body, &o) == 0) {
+            int end = stream_wait_final(&o, 0);
+            result = end == 1 && o.status == 200 && o.total == 2 ? 0 : 16;
+        }
+        httpasm_upstream_destroy(upstream);
+    }
+    origin_end();
+    return result;
+}
+
+/* origin_upload: the upload script's connection: a POST of "/" (Expect: 100-continue, content-length 16,384) uploaded
+ * in two pieces - 16,384 octets, then an empty last one - both lent at once, then a second GET posted (the origin's mark
+ * that the worker holds both). Returns 0 when both pieces came back sent, the upload's answer was 200 (whole, with its
+ * head) and the second's 200, else 16. */
+static int origin_upload(httpasm_server *client)
+{
+    static uint8_t first[16384];
+    origin_begin(&os_upload);
+    httpasm_upstream *upstream = origin_upstream();
+    int result = 16;
+    if (upstream != NULL) {
+        struct stream_outcome o = STREAM_OUTCOME;
+        httpasm_request post = request_of("POST", "/", HTTPASM_REQUEST_EXPECT_CONTINUE);
+        httpasm_upstream_stream *stream = NULL;
+        if (httpasm_upstream_post_upload(client, upstream, &post, sizeof first, 0, stream_head, stream_body, stream_sent, &o,
+                                         &stream) == 0) {
+            httpasm_upstream_piece pieces[2];
+            memset(pieces, 0, sizeof pieces);
+            pieces[0].octets = first;
+            pieces[0].length = sizeof first;
+            pieces[1].flags = HTTPASM_UPSTREAM_PIECE_LAST;
+            int lent = 0;
+            for (int i = 0; i < 2; i++)
+                if (httpasm_upstream_send(client, stream, &pieces[i]) == 0)
+                    lent++;
+            struct post_outcome second = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
+            httpasm_request get = request_of("GET", "/", 0);
+            int posted = post_begin(client, upstream, &get, &second);
+            int end = stream_wait_final(&o, lent);
+            int answered = posted == 0 ? post_finish(&second, 200, 0) : 16;
+            result = lent == 2 && !o.sent_failed && end == 1 && o.status == 200 && answered == 0 ? 0 : 16;
+        }
+        httpasm_upstream_destroy(upstream);
+    }
+    origin_end();
+    return result;
+}
+
+/* origin_stream: the grant script's connection: a GET of "/" posted streamed, pushed, its body counted to its end.
+ * Returns 0 when the answer was 200 with 17,000 octets ended whole, else 16. */
+static int origin_stream(httpasm_server *client)
+{
+    origin_begin(&os_grant);
+    httpasm_upstream *upstream = origin_upstream();
+    int result = 16;
+    if (upstream != NULL) {
+        result = stream_get(client, upstream, "/", 0, NULL, 0, 200, 17000);
+        httpasm_upstream_destroy(upstream);
+    }
+    origin_end();
+    return result;
+}
+
+/* origin_steps: the scripted origin's two steps, posted from client (upstream_steps' server that never listens), each
+ * scripted connection a fresh upstream's:
+ *   - the frames the client answers with, each where its output must grow: SETTINGS and PING ACKs (uh2_settings,
+ *     uh2_ping), the GOAWAY of a connection error (uh2_conn_error), the RST_STREAM of a stream's (uh2_control under
+ *     uh2_stream_error), the WINDOW_UPDATE raising an answer held whole (uh2_section);
+ *   - the windows granted - an answer held whole's (uh2_data's), a streamed body's (uh2_stream_grant) -, a pulled body's
+ *     octets held past its read (uh2_deliver's .pull), a lent body's rest copied when the answer came first
+ *     (uh2_stream_head), and an upload's empty last piece (its empty DATA frame's room, uh2_send_data).
+ * The origin (its listener, eventfd and thread) is made in the first step and ended in the second (whatever ran).
+ * Each step is entered whether it runs or not; each connection runs only while run is set and every one before it ended
+ * as expected. Returns 0, or 16 when the origin could not be made or a request ended otherwise than expected. */
+static int origin_steps(int run, httpasm_server *client)
+{
+    step_enter("a scripted HTTP/2 origin: the client's ACKs, GOAWAY, RST_STREAM and window raise where its output grows");
+    pthread_t thread;
+    int started = 0, result = run ? 0 : 16;
+    if (run) {
+        origin_build();
+        started = origin_start(&thread) == 0;
+        if (!started)
+            result = 16;
+    }
+    if (result == 0)
+        result = origin_get(client, &os_acks, 0, 200, 0);
+    if (result == 0)
+        result = origin_get(client, &os_goaway, -EPROTO, 0, 0);
+    if (result == 0)
+        result = origin_get(client, &os_reset, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_CONTENT_LENGTH), 0, 0);
+    if (result == 0)
+        result = origin_get(client, &os_raise, 0, 200, 1);
+    step_enter("a scripted HTTP/2 origin: windows granted, a pulled body held, a lent body's rest, an upload's empty last piece");
+    if (result == 0)
+        result = origin_get(client, &os_whole, 0, 200, 40000);
+    if (result == 0)
+        result = origin_stream(client);
+    if (result == 0)
+        result = origin_hold(client);
+    if (result == 0)
+        result = origin_lent(client);
+    if (result == 0)
+        result = origin_upload(client);
+    if (started)
+        origin_stop(thread);
+    return result;
+}
+
 /* upstream_steps: (M5's merge of phase G, 2026-12-12: the coverage gate's allocation and system-call paths of
  * upstream.asm) phase G's upstream client, its origin this same cleartext server (port): an upstream (its three
  * allocations; short windows, so a request a failure keeps from going out ends within the child's budget); a server
@@ -1368,7 +2349,9 @@ static int post_wait(httpasm_server *server, httpasm_upstream *upstream, const c
  * mremap and given back at once past 16 MiB (its fresh block's failure closes the connection); then / (on the kept
  * connection, or a new dial after that failure); then /forward, which the cleartext server's own handler sends upstream (httpasm_exchange_send: the record, the
  * exchange's worker's pool, its timer heap, the dial); then G2's proxy, its default route the same upstream, run by a
- * server of its own - its create, a request needing the handler's heap area, a live update. Every allocation and
+ * server of its own - its create, a request needing the handler's heap area, a live update; then (C3d step 4) the
+ * client's HTTP/2, from the same server that never listens: an H2C member on this server (h2c_steps) and a scripted
+ * origin's frames (origin_steps). Every allocation and
  * system call on the way fails in turn under the sweeps. Each step is entered whether it runs or not, so the steps after keep their numbers; only run (run != 0)
  * while the server answered every step before (as the fetches: under a failure that keeps it from answering, each wait
  * would run its whole window). Returns 0, or 16 when an API refused or a request failed. */
@@ -1493,6 +2476,14 @@ static int upstream_steps(uint16_t port, int run)
     step_enter("the upstream client: the proxy's live update (httpasm_proxy_update: a new table)");
     if (proxy != NULL && result == 0 && httpasm_proxy_update(proxy, &po) != 0)
         result = 16;
+    /* (C3d step 4) The client's HTTP/2: an H2C member on this server (h2c_steps), then the scripted origin's frames
+     * (origin_steps) - posted from the same server that never listens, their steps entered whether they run or not. */
+    int h2 = h2c_steps(port, client != NULL && result == 0, client);
+    if (result == 0)
+        result = h2;
+    h2 = origin_steps(client != NULL && result == 0, client);
+    if (result == 0)
+        result = h2;
     step_enter("the upstream client: the servers' stop and destroy, the proxy and the upstream released");
     if (front != NULL) {
         httpasm_server_stop(front);
@@ -1729,11 +2720,95 @@ static int tls_member_steps(uint16_t port, const httpasm_tls13_client_options *o
     return result;
 }
 
+/* tls_h2_client: (C3d step 4) an upstream of one member at the HTTPS server's port (flags: TLS, or TLS | H2C) under the
+ * client configuration tls and options (the server name, kept by pointer until the upstream goes), with upstream_steps'
+ * short windows; and a server that never listens, started, into *client. Returns the upstream, or NULL with nothing
+ * left made (a failure the sweeps made: the step's outcome 17). */
+static httpasm_upstream *tls_h2_client(uint16_t port, uint32_t flags, const httpasm_tls13_client_config *tls,
+                                       const httpasm_tls13_client_options *options, httpasm_server **client)
+{
+    httpasm_upstream_member member;
+    memset(&member, 0, sizeof member);
+    member.address = loopback_address(port);
+    member.flags = flags;
+    httpasm_upstream_options uo;
+    memset(&uo, 0, sizeof uo);
+    uo.members = &member;
+    uo.member_count = 1;
+    uo.connect_timeout_ms = 500;
+    uo.response_timeout_ms = 1000;
+    uo.try_duration_ms = 300;
+    uo.tls = tls;
+    uo.tls_options = options;
+    int error = 0;
+    httpasm_upstream *upstream = httpasm_upstream_create(&uo, &error);
+    if (upstream == NULL)
+        return NULL;
+    httpasm_server_options o;
+    memset(&o, 0, sizeof o);
+    o.flags = HTTPASM_SERVER_NO_LISTEN | (scenario_flags & HTTPASM_SERVER_URING);
+    o.workers = 1;
+    *client = httpasm_server_create(&o, &error);
+    if (*client != NULL && httpasm_server_start(*client) == 0)
+        return upstream;
+    if (*client != NULL)
+        httpasm_server_destroy(*client);
+    *client = NULL;
+    httpasm_upstream_destroy(upstream);
+    return NULL;
+}
+
+/* tls_h2_member_steps: (C3d step 4) the upstream client's HTTP/2 over TLS: a member of TLS | H2C (HTTP/2 alone, under
+ * tls_h2_config offering h2) at the HTTPS server's port, options its server name: its block made at the dial
+ * (ha_uh2_take), the handshake, the connection opened as HTTP/2 (ha_uh2_tls_open: the preface, then the records that
+ * came behind the server's Finished read), / and then /big (256 KiB: many records, many DATA frames) posted on it.
+ * Every allocation and system call on the way fails in turn under the sweeps. Returns 0, or 17 when an API refused or
+ * a request failed. */
+static int tls_h2_member_steps(uint16_t port, const httpasm_tls13_client_options *options)
+{
+    httpasm_server *client = NULL;
+    httpasm_upstream *upstream = tls_h2_client(port, HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H2C, &tls_h2_config,
+                                               options, &client);
+    if (upstream == NULL)
+        return 17;
+    int result = post_wait(client, upstream, "/", 2) == 0 && post_wait(client, upstream, "/big", sizeof big_body) == 0 ? 0 : 17;
+    httpasm_server_stop(client);
+    httpasm_server_destroy(client);
+    httpasm_upstream_destroy(upstream);
+    return result;
+}
+
+/* tls_adopt_steps: (C3d step 4) a TLS member offering h2 and http/1.1 (tls_both_config) at the HTTPS server's port: its
+ * first connection started under tls_server_h1_config (select_h1_once: faults_tls_select), so http/1.1 is chosen - the
+ * connection dialled for the member's HTTP/2 list leaves it, the member marked HTTP/1.1 on its worker (ha_uh2_downgrade)
+ * - and / (Connection: close) answered over HTTP/1.1; then / again, dialled the HTTP/1.1 way for the marked member, and
+ * the server, under its own configuration again, chooses h2: the connection adopted as HTTP/2 (ha_uh2_adopt: its block
+ * made then, the request its queue's first) and opened (ha_uh2_tls_open). select_h1_once is cleared at the end whatever
+ * came (a dial a failure kept from the server leaves it set). Returns 0, or 17 when an API refused or a request failed. */
+static int tls_adopt_steps(uint16_t port, const httpasm_tls13_client_options *options)
+{
+    httpasm_server *client = NULL;
+    httpasm_upstream *upstream = tls_h2_client(port, HTTPASM_UPSTREAM_MEMBER_TLS, &tls_both_config, options, &client);
+    if (upstream == NULL)
+        return 17;
+    atomic_store(&select_h1_once, 1);
+    httpasm_request close_get = request_of("GET", "/", HTTPASM_REQUEST_CLOSE);
+    httpasm_request get = request_of("GET", "/", 0);
+    int result = post_expect(client, upstream, &close_get, NULL, 0, 0, 200, 2) == 0
+                 && post_expect(client, upstream, &get, NULL, 0, 0, 200, 2) == 0 ? 0 : 17;
+    atomic_store(&select_h1_once, 0);
+    httpasm_server_stop(client);
+    httpasm_server_destroy(client);
+    httpasm_upstream_destroy(upstream);
+    return result;
+}
+
 /* https_steps: the scenario's HTTPS half (this file's header): a server under
  * tls_server_config and the connections to it, each a step. Returns 0, or how far it got as
  * scenario() reports it: 5 the server's create refused, 6 its start, 7 the client's TLS
  * connect (the handshake included), 8 a request over it, (M5's C1) 17 the upstream client's TLS
- * member (tls_member_steps). */
+ * member (tls_member_steps) - (C3d step 4) or its members that speak h2 (tls_h2_member_steps,
+ * tls_adopt_steps; the server's tls_select is faults_tls_select for the latter). */
 static int https_steps(void)
 {
     static const char h1[] = "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
@@ -1748,6 +2823,7 @@ static int https_steps(void)
     o.flags = scenario_flags;
     o.address4 = htonl(INADDR_LOOPBACK);
     o.tls = &tls_server_config;
+    o.tls_select = faults_tls_select;           /* (C3d step 4) the options' tls, but once for tls_adopt_steps */
     step_enter("the HTTPS server's create and start");
     int error = 0;
     httpasm_server *s = httpasm_server_create(&o, &error);
@@ -1781,6 +2857,13 @@ static int https_steps(void)
      * the client above (under a failure that keeps it from answering, the posts would wait their whole windows) */
     step_enter("HTTPS: the upstream client's TLS member (posted GETs of / and /big)");
     if (result == 0 && tls_member_steps(port, &options) != 0)
+        result = 17;
+    /* (C3d step 4) the client's HTTP/2 over TLS: entered, and run, as the TLS member's step above */
+    step_enter("HTTPS: the upstream client's TLS member speaking h2 alone (posted GETs of / and /big over HTTP/2)");
+    if (result == 0 && tls_h2_member_steps(port, &options) != 0)
+        result = 17;
+    step_enter("HTTPS: a TLS member offering h2 and http/1.1, downgraded (http/1.1 chosen), then a connection adopted (h2)");
+    if (result == 0 && tls_adopt_steps(port, &options) != 0)
         result = 17;
     step_enter("HTTPS: HTTP/2 GET / over TLS");
     tls_exchange(port, &tls_h2_config, h2, sizeof h2 - 1);

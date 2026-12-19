@@ -30,10 +30,20 @@ One run of the scenario is a whole life, through the public API as any caller dr
   4 KB cookie needs the handler's heap area, a live update. A posted request must reach its
   callback whatever fails, so the step waits for each with no time limit: a lost one would hold the child
   until its alarm.
+- **The upstream client over HTTP/2:** an upstream whose member speaks HTTP/2 in the clear, on the same
+  server - a request on a new connection (its HTTP/2 state and HPACK's tables made at the dial), a 64 KB
+  head in CONTINUATION frames, a 2 MiB answer, a 200,000-octet POST echoed, the 2 MiB answer streamed both
+  ways (pushed to a callback, and pulled read by read with the octets between reads held). Then an HTTP/2
+  origin of the program's own, which plays a script on each connection - bursts of SETTINGS and PING
+  frames, a frame that breaks the protocol, a body past its content-length, windows taken to their grant,
+  a pulled body's octets past its read, a lent body answered before it all left, an upload whose last
+  piece is empty.
 - **The stop and the destroy.**
 - **HTTPS:** a second server under a TLS configuration that issues tickets; the client's requests over
-  TLS with the sessions they give; HTTP/2 over TLS; a cleartext request on the TLS port, answered with an
-  alert.
+  TLS with the sessions they give; the upstream client's TLS members - one speaking HTTP/1.1, one speaking
+  HTTP/2 alone, and one offering both whose first connection the server answers with HTTP/1.1 and its next
+  with HTTP/2, so the member is marked HTTP/1.1 and then a connection dialled that way is taken over as
+  HTTP/2; HTTP/2 over TLS; a cleartext request on the TLS port, answered with an alert.
 - **Certificates:** trust stores and CRL stores loaded from files, directories and the system's paths;
   fetches over HTTP (a large body under the client's limit and deadline, a query too long for the fetch's
   frame, a name through the resolver, OCSP requests as GET and as POST); the online verification asking
@@ -80,7 +90,14 @@ the requests must still be served.
 - **Give every step a row of its own.** The worker threads' allocations are named by step, in tables with
   room for a fixed number of steps; past the last, steps share its row and their sites are named alike.
   The scenario had grown to 29 steps against room for 24 - found on 2026-12-12, when the upstream client's
-  steps listed their sites under "the trust stores' loads". The tables hold 40 now, for the scenario's 39.
+  steps listed their sites under "the trust stores' loads". The tables hold 56 now, for the scenario's 48.
+- **An allocation fails only where one is made.** An HTTP/2 connection's output grows when a frame does not
+  fit and never shrinks, and each turn's flush empties it; so a small frame the client answers with - an
+  acknowledgement, a window update, a reset, a GOAWAY - allocates only when the frames written before it in
+  the same turn filled the output. The scenario's own server never makes that happen, so the sweeps could
+  never fail those frames' room. The program's own HTTP/2 origin sends bursts measured to fill the output
+  of a new connection (195 octets after its first request) just short of its end, then the frame whose
+  answer must pass it - a burst for each kind of frame, the two acknowledgements sharing one.
 - **A partial load is a failure.** While only allocations fail, a store loaded from a directory must hold
   every entry its files hold or report the failure: a CRL store that quietly passed over a file would read
   "unknown" where it should read "revoked".

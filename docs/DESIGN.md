@@ -11706,3 +11706,50 @@ gate's report is green with the replay among its runs (no new entry, none gone s
 C3b's `SendsTheContentWhenTheWindowPasses` again, 186 ms against a bound step 3 had lowered to 200. The test now times
 the content from the post on its own clock: the window starts after the post, so a late read can only lengthen the
 wait. It passed eight runs on both backends.
+
+**C3d step 4, built** (2026-12-19). The design's H2C member, and two parts more that the list's entries asked for:
+
+- **The H2C member** (`tests/native/faults.c`'s `h2c_steps`, four steps, posted from upstream_steps' server that
+  never listens to the cleartext server's own HTTP/2): a GET of / on a new connection (the dial's block and HPACK's
+  tables, the input grown, the preface and the first HEADERS, the head kept, the body); /large-head (its 64 KB head
+  gathered from CONTINUATION frames) and /huge; a POST of 200,000 octets echoed (DATA frames within the windows);
+  /huge streamed, pushed and then pulled in 64 KiB reads (the octets between reads held).
+- **A scripted origin** (`origin_steps`, two steps): the member above reaches the allocations the scenario's own
+  server makes the client make, and no more. An HTTP/2 connection's output grows only when a frame does not fit,
+  never shrinks, and is emptied by each turn's flush - so a frame the client answers with (a SETTINGS or PING ACK, a
+  WINDOW_UPDATE, an RST_STREAM, a GOAWAY) allocates only when the frames written before it in the same turn filled
+  the output, which that server never makes happen. The program's own HTTP/2 origin (a thread, one connection at a
+  time, one fresh upstream for each) sends bursts measured to that end: a new connection's output holds 195 octets
+  after a GET of / (the preface's 64, then the HEADERS' room - the encoder's bound and a frame header), and each
+  burst's PINGs (17-octet ACKs) and SETTINGS (9) fill it just short of its end before the frame whose answer must
+  pass it. Nine scripts: SETTINGS and PING ACKs; a GOAWAY (DATA on stream 0); an RST_STREAM (a body past its
+  content-length); the window raised for an answer held whole; that answer's own WINDOW_UPDATE and a streamed
+  body's (sent in two chunks, the second once the client's SETTINGS ACK says the first turn was flushed); a pulled
+  body's octets past a read of 100 (the read taken before a second request the origin waits for: the worker takes its
+  posts in order); a lent body's rest when the answer comes before it all left; an upload whose pieces wait for the
+  origin's 100 (Continue), so its empty last piece's empty DATA frame comes in the same turn as the first piece's
+  16 KiB frame, which grows the output to exactly what it holds. The origin allocates nothing.
+- **TLS members that speak h2** (`https_steps`): one of TLS | H2C (HTTP/2 alone: its block made at the dial, the
+  connection opened as HTTP/2 after the handshake), and one offering h2 and http/1.1 whose first connection the
+  HTTPS server answers under an http/1.1-only configuration (its `tls_select`, once: `faults_tls_select`) - the
+  member downgraded - and its next under its own, h2 chosen: a connection dialled the HTTP/1.1 way, adopted.
+- **The tables:** room for 56 steps (44 before), for the scenario's 48 (40 before).
+
+Run here (WSL). The faults program whole, Release: 224 s - the scenario whole three times (48 steps; 942 allocations
+each, 317 on its own thread and about 643 on the others, from 370 call sites), then each of 319 allocations of the
+scenario's thread and 1,385 calls from the others' sites failed in turn, 28 system calls failed for good and 75 one call
+at a time (2,929 runs): every child ended by itself. The coverage gate's first run found a race of the origin's own: its
+thread closed the backlog's stale connections after the next script was set, and the script's own connection was
+sometimes among them - the client met ECONNRESET in 6 runs of 25 under the Coverage build, where a count run's outcome 16
+ended the faults program early. `origin_begin` closes them now, on the scenario's thread, before the request is posted:
+then 40 runs of the scenario three times under the Coverage build and 30 under Release, all whole. The gate's second
+run: the faults program whole under the Coverage build (no child failed); 38 listed entries ran, so their 43 lines left
+`tests/coverage/unreachable.tsv`; the five keys that stay say why - the cleartext read's and flush's EINTR retries (the
+sweeps fail a run's first 48 calls of a kind, all made before the H2C steps), the connection's WINDOW_UPDATE (written
+once 8 MiB were taken: the origin would send 8 MiB in every child), our keep-alive PING (the faults program sends none,
+and it goes in a turn of its own) and `uh2_settle`'s race exit, whose -ENOMEM half now runs in every coverage run; the
+report green against the new list (1,133 markers unrun, every one listed, none stale). Its suite passes met two older
+timing-shaped tests once each, which this step's changes (the faults program, the list) cannot reach:
+`Http2FrameTests.SendsAnswersLongerThanTheIdleTimeout` and `FetchTests.TakesTheDefaultsForZeroTimeouts`. As a negative
+control, a library whose `uh2_hold` kept a NULL block when its malloc failed killed exactly the two children that fail
+that allocation (signal 11): step 32's pulled /huge and step 34's pulled body; the faults program exited 1.
