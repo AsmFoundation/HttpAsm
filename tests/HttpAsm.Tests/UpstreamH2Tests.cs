@@ -27,7 +27,10 @@ namespace HttpAsm.Tests;
 /// every free checked - CI 50395704487's coverage pass aborted once with "double free or corruption (out)" on step 1's
 /// code, no test named; that allocator under gdb then named the cause, the tests' own (HpackTable.Dispose freed a
 /// table twice when RawH2Origin's serving thread and the test's thread disposed a peer at once - fixed in Hpack.cs).
-/// (C3a step 4) RawH2Origin serves over TLS too (<see cref="TlsBridge"/>): UpstreamH2TlsTests.
+/// (C3a step 4) RawH2Origin serves over TLS too (<see cref="TlsBridge"/>): UpstreamH2TlsTests. (C3a step 5) The tests name
+/// the RFC 9113 client rows of the registry they prove ([Requirement]), and three more prove the rest a test can: an
+/// answer kept when the server follows it with RST_STREAM(NO_ERROR) (8.1), several authorities and none on one
+/// connection (9.1.1, 8.3.1), and unprocessed POSTs sent again (8.7).
 /// </summary>
 [Trait("Heap", "checked")]
 public sealed unsafe class UpstreamH2Tests
@@ -168,6 +171,7 @@ public sealed unsafe class UpstreamH2Tests
     /// and header list limit, and the connection window raised to 16 MiB.
     /// </summary>
     [Fact]
+    [Requirement("RFC9113-8.3.1-2.3.2#1", "RFC9113-8.3.1-2.3.3#1")]
     public void SendsTheRequestsFieldsAsHttp2Has()
     {
         Platform.RequireLinuxX64();
@@ -365,6 +369,7 @@ public sealed unsafe class UpstreamH2Tests
     /// answered, the second connection's streams numbered from 1 again.
     /// </summary>
     [Fact]
+    [Requirement("RFC9113-8.7-4")]
     public void SendsTheStreamsGoAwayDidNotTakeAgain()
     {
         Platform.RequireLinuxX64();
@@ -424,6 +429,7 @@ public sealed unsafe class UpstreamH2Tests
     /// connection's other streams are answered as usual.
     /// </summary>
     [Fact]
+    [Requirement("RFC9113-8.7-4")]
     public void RetriesARefusedStreamAndFailsAResetOne()
     {
         Platform.RequireLinuxX64();
@@ -462,6 +468,152 @@ public sealed unsafe class UpstreamH2Tests
             Assert.Equal(Econnreset, resetCall.Error);
             Assert.Equal("plain", plainCall.BodyText);
             Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 5, RFC 9113 8.1) A server may answer before a request's content ended, then ask the client to stop
+    /// sending it with RST_STREAM(NO_ERROR): the answer stands - done() hears it whole, nothing discarded - and the
+    /// client has cut its own content short with RST_STREAM(CANCEL), the answer being final. 200,000 octets cannot all
+    /// go before the answer: the origin grants nothing past the first 65,535 until it has answered.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9113-8.1-11#2")]
+    public void KeepsAnAnswerTheServerFollowsWithNoError()
+    {
+        Platform.RequireLinuxX64();
+        var resets = new ConcurrentQueue<uint>();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.OnFrame = frame =>
+            {
+                if (frame.Type == H2Peer.RstStream && frame.Payload.Length == 4)
+                {
+                    resets.Enqueue(BinaryPrimitives.ReadUInt32BigEndian(frame.Payload));
+                }
+            };
+            peer.Handshake();
+            H2Frame head = peer.ExpectFrame(H2Peer.Headers);       // the request's head, its content still to come
+            peer.SendHeaders(head.Stream, false, (":status", "200"), ("content-length", "5"));
+            peer.SendData(head.Stream, "early"u8, true);
+            peer.SendU32(H2Peer.RstStream, head.Stream, H2Peer.NoError);
+            peer.WaitForClose();                                    // grants what came meanwhile: the stream is gone
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            H2Call call = engine.Send(upstream, "POST", "/upload", Pattern(200_000));
+            call.Wait();
+            Assert.Equal(0, call.Error);
+            Assert.Equal(200, call.Status);
+            Assert.Equal("early", call.BodyText);
+            Assert.True(SpinWait.SpinUntil(() => resets.Contains(H2Peer.Cancel), 5_000), "the client's RST_STREAM(CANCEL) never came");
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 5, RFC 9113 9.1.1, 8.3.1) One connection carries requests of several authorities, each stream with its
+    /// own: a.test and b.test go as :authority on the member's one connection, and a request naming none goes with no
+    /// :authority at all - never an empty one -, and no Host field beside any of them.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9113-9.1.1-1", "RFC9113-8.3.1-2.3.2#1", "RFC9113-8.3.1-2.3.2#2", "RFC9113-8.3.1-2.3.3#1")]
+    public void CarriesEveryAuthorityOnItsConnection()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                // What the stream named, as the origin decoded it: its :authority (or none), and whether a Host came too.
+                string named = request.Get(":authority") ?? "(none)";
+                peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes(named + (request.Get("host") is null ? "" : " +host")));
+            }
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            string?[] authorities = ["a.test", "b.test", null];
+            var answers = new List<string>();
+            foreach (string? authority in authorities)
+            {
+                H2Call call = engine.Send(upstream, "GET", "/", authority: authority);
+                call.Wait();
+                Assert.Equal(0, call.Error);
+                answers.Add(call.BodyText);
+            }
+
+            Assert.Equal(["a.test", "b.test", "(none)"], answers);
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 5, RFC 9113 8.7) Requests the server did not process have not failed, whatever their method: a POST
+    /// with content refused with RST_STREAM(REFUSED_STREAM) goes again as a new stream of the same connection and is
+    /// answered, its content whole; a POST on a stream past GOAWAY's last stream id goes again on a new connection and is
+    /// answered too.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9113-8.7-4")]
+    public void SendsUnprocessedRequestsAgainWhateverTheirMethod()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(5000);
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            peer.Handshake();
+            if (index == 1)
+            {
+                H2Request refused = peer.Next();                    // /refused: not processed
+                peer.SendU32(H2Peer.RstStream, refused.Stream, H2Peer.RefusedStream);
+                H2Request again = peer.Next();                      // the same request, a new stream
+                Assert.Equal("/refused", again.Pseudo(":path"));
+                Assert.True(again.Stream > refused.Stream);
+                peer.Respond(again.Stream, 200, Encoding.Latin1.GetBytes($"{again.Pseudo(":path")} {again.Body.Length}|{Digest(again.Body)}"));
+                H2Request past = peer.Next();                       // /past, then a last stream id short of it
+                Assert.Equal("/past", past.Pseudo(":path"));
+                peer.SendGoAway(again.Stream, H2Peer.NoError);
+                peer.WaitForClose();
+                return;
+            }
+
+            while (peer.ReadRequest() is { } request)
+            {
+                peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes($"{request.Pseudo(":path")} {request.Body.Length}|{Digest(request.Body)}"));
+            }
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            H2Call refused = engine.Send(upstream, "POST", "/refused", body);
+            refused.Wait();
+            Assert.Equal(0, refused.Error);
+            Assert.Equal($"/refused {body.Length}|{Digest(body)}", refused.BodyText);
+            H2Call past = engine.Send(upstream, "POST", "/past", body);
+            past.Wait();
+            Assert.Equal(0, past.Error);
+            Assert.Equal($"/past {body.Length}|{Digest(body)}", past.BodyText);
+            Assert.Equal(2, origin.Connections);
             origin.AssertNoFailures();
         }
         finally
@@ -2696,6 +2848,7 @@ public sealed unsafe class UpstreamH2Tests
     [InlineData("connection-window-overflow", 0x3u)]
     [InlineData("window-even-stream", 0x1u)]
     [InlineData("window-idle-stream", 0x1u)]
+    [Requirement("RFC9113-6.5.2-2.4.1#2", "RFC9113-6.6-9#2", "RFC9113-6.5.2-2.4.3#4")]
     public void EndsTheConnectionOnItsErrors(string fault, uint code)
     {
         Platform.RequireLinuxX64();
@@ -2902,6 +3055,7 @@ public sealed unsafe class UpstreamH2Tests
     [InlineData("strings-too-large", -(Rule + 13), 0x8u)]
     [InlineData("list-too-large", -(Rule + 13), 0x8u)]
     [InlineData("content-length-past-max", Emsgsize, 0x8u)]
+    [Requirement("RFC9113-8.1.1-4#2")]
     public void FailsAMalformedAnswerAlone(string fault, int error, uint rst)
     {
         Platform.RequireLinuxX64();
@@ -3372,6 +3526,7 @@ public sealed unsafe class UpstreamH2Tests
     /// "*" and is answered.
     /// </summary>
     [Fact]
+    [Requirement("RFC9113-8.3.1-2.3.2#2")]
     public void RefusesHeadsItCannotCarry()
     {
         Platform.RequireLinuxX64();

@@ -138,6 +138,7 @@ public sealed class HttpsServerTests
     /// </summary>
     /// <returns>The test.</returns>
     [Fact]
+    [Requirement("RFC9113-3.3-2")]
     public async Task FollowsWhatAlpnChose()
     {
         Platform.RequireLinuxX64();

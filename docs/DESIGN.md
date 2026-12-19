@@ -11263,3 +11263,49 @@ engine never sends. Its second run named two. The interest check now tests `UH2F
 while frames wait too, so in the other order its own edge never ran. And C2's upload flush race is listed: two of
 four local runs missed it, while CI's runs reach it. The HTTP/2, TLS and stream classes pass on both backends after
 the last change (246 tests).
+
+**C3a step 5, built** (2026-12-19). The registry's RFC 9113 rows the client answers, each now a test or a deferral
+with its reason, as C3's plan asked of C3a. Before it 28 rows were deferred to M5, most by one rule ("the HTTP/2
+client comes with the HttpClient handler"). RFC 9113 now has 226 rows proven by tests and 76 deferred, none open:
+
+- **Proven by tests that were there**, now naming their rows:
+  - the request's fields: `:authority` from the request's, and no Host beside it (8.3.1);
+  - the errors that end the connection: a PUSH_PROMISE once push is off and acknowledged, and ENABLE_PUSH 1 (6.5.2,
+    6.6);
+  - a malformed answer never taken (8.1.1);
+  - requests the server did not process sent again (8.7, the GET cases);
+  - HTTP/2 over TLS only when ALPN chose it, on both sides (3.3): step 4's tests and the server's
+    `FollowsWhatAlpnChose`.
+- **Proven by four new tests:**
+  - an answer kept when the server follows it with RST_STREAM(NO_ERROR), the 200,000-octet POST's content cut short
+    with CANCEL (8.1-11);
+  - two authorities on one connection, and a request naming none - no `:authority` at all, never an empty one - with
+    no Host beside any (9.1.1, 8.3.1);
+  - POSTs sent again after REFUSED_STREAM and past GOAWAY's last stream id, their content whole (8.7: "even those
+    with non-idempotent methods");
+  - the server name of the upstream's TLS options sent on a connection that speaks HTTP/2, as the origin's engine
+    read it (9.2; `TlsBridge.ServerName`).
+- **Deferred by design:**
+  - the fifteen rows a client that takes pushes would judge: "reserved (remote)" (5.1), the promise's checks (6.6),
+    promised requests and pushed responses (8.4), 10.4 and 10.5. The client disables push in its preface and ends
+    the connection at any PUSH_PROMISE, so none of their conditions can arise;
+  - several connections for different server names or certificates (9.1-4#1): each upstream keeps its own, under
+    one configuration.
+- **Deferred to later steps:**
+  - 9.1-2 and 9.1-4#2 to C3e, which measures one connection per member and worker against one per origin, as C3's
+    plan says;
+  - 9.2.3-2#2 to C3d, a finding of this step. A post-handshake CertificateRequest on an HTTP/2 connection ends it
+    with TLS's unexpected_message under the default configuration, not with HTTP/2's PROTOCOL_ERROR. A configuration
+    with `HTTPASM_TLS_CLIENT_POST_AUTH` answers it, which RFC 9113 9.2.3 forbids under HTTP/2 even when the client
+    offered it.
+- **Reasons that had gone stale** with M2 and M3 done:
+  - 3.2-2: `h2c` is never offered or chosen unless a configuration lists it ("app");
+  - 9.1.1-2: an upstream forms its connections for its one server name, and which requests share an upstream is its
+    caller's ("app"); the handler keeps one upstream per origin.
+
+Run here (WSL, Release): the registry's gates and the HTTP/2, TLS and HTTPS classes pass on both backends (199
+tests). As a negative control, a mutant library that sends a refused or GOAWAY-passed stream again only for an
+idempotent method - as `uh2_repeatable` judges a request whose connection broke - failed
+`SendsUnprocessedRequestsAgainWhateverTheirMethod` (the refused POST -ECONNRESET), while the two GET tests passed: the
+new test is the one that proves "whatever their method". No library code changed, so the coverage gate meets
+nothing new.

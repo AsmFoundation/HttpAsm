@@ -14,7 +14,8 @@ namespace HttpAsm.Tests;
 /// connections); a member requiring HTTP/2 refused by such a server, its requests failed, none sent again; an
 /// HTTP/1.1-dialled connection adopted when its server chooses h2; the server's KeyUpdate followed mid-connection; its
 /// close_notify ending the connection; a record that does not open failing it with the TLS failure's code; and create's
-/// rules for the new member.
+/// rules for the new member. (Step 5) The registry's rows these prove: HTTP/2 over TLS only by ALPN (RFC 9113 3.3), and
+/// the server name sent on such a connection (9.2).
 /// Heap=checked: CI runs the class again under glibc's checked allocator (tests/run-linux.sh's run_heap).
 /// </summary>
 [Trait("Heap", "checked")]
@@ -61,6 +62,7 @@ public sealed unsafe class UpstreamH2TlsTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    [Requirement("RFC9113-3.3-2")]
     public void SpeaksHttp2WhenTheServerChoosesH2(bool requireH2)
     {
         Platform.RequireLinuxX64();
@@ -93,6 +95,53 @@ public sealed unsafe class UpstreamH2TlsTests
         finally
         {
             Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 5, RFC 9113 9.2) A connection that speaks HTTP/2 over TLS sends the server name its upstream's TLS
+    /// options give (server_name, RFC 6066 3): the origin's engine hears "h2.example" in the hello of the connection that
+    /// then carries the request as HTTP/2 - the name a client must send when its server is named by a domain name. (The
+    /// handler gives an https origin's host here when it is a name, and none for an address.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9113-9.2-2#2")]
+    public void SendsTheServerNameItIsGiven()
+    {
+        Platform.RequireLinuxX64();
+        string? heard = null;
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            heard = peer.Tls!.ServerName;                           // what the hello carried, read at the handshake's end
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                peer.Respond(request.Stream, 200, "named"u8.ToArray());
+            }
+        }, tls: _ => Engine("h2"));
+        using var config = new HttpsClientConfig(["h2", "http/1.1"]);
+        byte[] name = "h2.example"u8.ToArray();
+        fixed (byte* text = name)
+        {
+            // The upstream reads its options by pointer at each dial: this frame's locals outlive the upstream, which
+            // the finally below destroys before the fixed block ends.
+            var options = new TlsClientOptions { ServerName = text, ServerNameLength = (nuint)name.Length };
+            using var engine = new H2Engine();
+            nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls, config.Pointer, options: &options);
+            try
+            {
+                H2Call call = engine.Send(upstream, "GET", "/named");
+                call.Wait();
+                Assert.Equal(0, call.Error);
+                Assert.Equal("named", call.BodyText);
+                Assert.Equal(["h2"], origin.Protocols);
+                Assert.Equal("h2.example", heard);
+                origin.AssertNoFailures();
+            }
+            finally
+            {
+                Native.UpstreamDestroy(upstream);
+            }
         }
     }
 
@@ -184,6 +233,7 @@ public sealed unsafe class UpstreamH2TlsTests
     /// connections - no fourth handshake, as there would be without the mark.
     /// </summary>
     [Fact]
+    [Requirement("RFC9113-3.3-2")]
     public void DowngradesWhenTheServerChoosesHttp11()
     {
         Platform.RequireLinuxX64();
@@ -234,6 +284,7 @@ public sealed unsafe class UpstreamH2TlsTests
     /// waited for its handshake, -EPROTO each, and neither goes again - the next connection would meet the same server.
     /// </summary>
     [Fact]
+    [Requirement("RFC9113-3.3-2")]
     public void FailsAMemberRequiringHttp2WhenTheServerChoosesHttp11()
     {
         Platform.RequireLinuxX64();
@@ -649,17 +700,21 @@ public sealed unsafe class UpstreamH2TlsTests
     /// <param name="config">The TLS configuration.</param>
     /// <param name="upstreamFlags">More upstream flags beside HTTPASM_UPSTREAM_FAIL_FAST (step 3's
     /// <see cref="UpstreamAbi.MultipleHttp2Connections"/>, say).</param>
+    /// <param name="options">(C3a step 5) Every TLS connection's options - the server name sent, say - or null for
+    /// none. Read by pointer at each dial: the caller keeps them until it destroys the upstream.</param>
     /// <returns>The upstream (the caller destroys it).</returns>
     /// <exception cref="InvalidOperationException">create refused.</exception>
-    private static nint Upstream(int port, uint flags, TlsClientConfig* config, uint upstreamFlags = 0)
+    private static nint Upstream(int port, uint flags, TlsClientConfig* config, uint upstreamFlags = 0,
+        TlsClientOptions* options = null)
     {
         var member = new UpstreamMember { Address = HttpAsmAddress.Loopback(port), Flags = flags };
-        var options = new UpstreamOptions
+        var settings = new UpstreamOptions
         {
             Members = &member, MemberCount = 1, Flags = UpstreamAbi.FailFast | upstreamFlags, Tls = config,
+            TlsOptions = options,
         };
         int error = 0;
-        nint upstream = Native.UpstreamCreate(&options, &error);
+        nint upstream = Native.UpstreamCreate(&settings, &error);
         return upstream != 0 ? upstream : throw new InvalidOperationException($"httpasm_upstream_create: {error}");
     }
 

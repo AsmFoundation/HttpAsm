@@ -49,6 +49,8 @@ internal sealed class TlsBridge : IDisposable
         tls = new EngineTlsPeer(accepted, engine);
         Connected = tls.Handshake();
         Protocol = Connected ? engine.Alpn() : null;
+        // (C3a step 5) Read here, on the handshake's thread, before the bridge's thread owns the engine.
+        ServerName = Connected ? engine.ServerName() : null;
         (Inner, outer) = Pair();
         thread = new Thread(Loop) { IsBackground = true, Name = "TlsBridge" };
         thread.Start();
@@ -60,6 +62,10 @@ internal sealed class TlsBridge : IDisposable
 
     /// <summary>The protocol ALPN chose, or null (none chosen, or not connected).</summary>
     public string? Protocol { get; }
+
+    /// <summary>(C3a step 5) The server_name the client's hello carried (SNI, RFC 6066 3), or null (none sent, or not
+    /// connected) - which name the client asked this server for.</summary>
+    public string? ServerName { get; }
 
     /// <summary>The pair's end a test's peer reads and writes the plaintext on (the peer's to close).</summary>
     public Socket Inner { get; }

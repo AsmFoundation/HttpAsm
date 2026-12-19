@@ -14,9 +14,10 @@
 #   M3      TLS 1.2 + certificates
 #   M4      QUIC + HTTP/3, and server push, built once for HTTP/2 and HTTP/3 (their shared
 #           stream logic, docs/DESIGN.md section 4)
-#   M5      the .NET interfaces: the HttpClient handler is the full client (HTTP/2, redirects,
-#           credentials, retries, pipelining, user-agent behavior); M1's C ABI client is one
-#           blocking HTTP/1.1 connection that sends what its caller writes
+#   M5      the .NET interfaces and the client under them: the upstream client's HTTP/2 (C3),
+#           the HttpClient handler the full client (redirects, credentials, retries, pipelining,
+#           user-agent behavior); M1's C ABI client is one blocking HTTP/1.1 connection that
+#           sends what its caller writes
 #   M6      the roles and extensions "complete" is decided to include (docs/DESIGN.md section 1,
 #           open): proxies, gateways, tunnels, caches, priorities, protocol upgrades
 #   app     semantics a server library hands to its application (the handler decides them:
@@ -28,9 +29,8 @@
 #   spec    addressed to authors of specifications or registrations, not to implementations
 #
 # match	actor	keyword	milestone	reason
-RFC9113-3.2-*			M2	h2 over TLS (the h2 ALPN token, the preface after the TLS handshake) comes with TLS; M1 serves h2c with prior knowledge
-RFC9113-3.3-2			M2	HTTP/2 over TLS is negotiated by ALPN, which comes with TLS
-RFC9113-9.1.1-2			M3	checking the server's certificate comes with certificates
+RFC9113-3.2-2			app	the protocols a connection offers (a client) or takes (a server) over ALPN are its TLS configuration's list, in its caller's order: the library adds none of its own, so "h2c" is sent or chosen only where a caller lists it; the HTTP/2 client speaks HTTP/2 over TLS only when "h2" was chosen, and fails any other protocol it does not know -EPROTO (UpstreamTlsTests.SpeaksHttp11OverTlsAndRefusesUnknownProtocols)
+RFC9113-9.1.1-2			app	an upstream forms every TLS connection for its one server name (its TLS options: the server_name sent and the identity its configuration's trust store judges each chain by, M3) and carries the requests its caller posts whatever their authority (RFC9113-9.1.1-1): which requests share an upstream is the caller's - the HttpClient handler keeps one upstream per origin (scheme, host, port), its host the server name, so a connection is never reused for a host it was not checked for
 RFC9113-9.2-*			M2	TLS under HTTP/2 (its version, SNI) comes with TLS
 RFC9113-9.2.1-1			option	no HTTP/2 connection falls short of 9.2's TLS requirements to be ended for it: the engine negotiates nothing below them - no compression, no renegotiation, ECDHE of 255 bits or more, no Appendix A suite (HttpsTls12Tests)
 RFC9113-9.2.1-4#1			option	renegotiation is never used, for client credentials or anything else: the engine refuses it both ways (HTTPASM_TLS_EVENT_RENEGOTIATION; under HTTP/2 a connection error, HttpsTls12Tests.TreatsRenegotiationAsAConnectionError)
@@ -39,27 +39,27 @@ RFC9113-9.2.1-4#3			option	a renegotiation request is never answered by asking f
 RFC9113-9.2.1-6#2			design	our clients offer ECDHE suites alone (each TLS 1.3 suite's two ECDHE twins): no DHE parameters ever come to them
 RFC9113-9.2.1-6#3			option	no key exchange under 255 bits is ever negotiated (X25519, X448, P-256, P-384, P-521; FFDHE in TLS 1.3 alone, 2048 bits and up): nothing smaller to end a connection for
 RFC9113-9.2.2-2			option	no Appendix A suite is ever negotiated - the engine implements ECDHE with AEADs alone (HttpsTls12Tests.ServesHttp2UnderEveryAllowedSuite) - so none is there to answer with INADEQUATE_SECURITY
+RFC9113-9.2.3-2#2			M5	C3d's (the client's faults): a post-handshake CertificateRequest on an HTTP/2 connection ends it as TLS does - without HTTPASM_TLS_CLIENT_POST_AUTH (the default; the HttpClient handler never sets it) the engine refuses it with unexpected_message, a connection error but a TLS alert rather than GOAWAY(PROTOCOL_ERROR); with the flag, the engine answers it. C3d makes either case HTTP/2's PROTOCOL_ERROR
 RFC9113-9.2.3-*			M2	HTTP/2's TLS 1.3 rules come with TLS 1.3
 RFC9113-A-1			option	as 9.2.2-2: none of the suites listed is ever negotiated (the engine implements none of them)
 RFC9113-10.6-3#*			design	the library compresses no content (no content coding of its own); HPACK keeps credentials out of its tables (RFC 7541 7.1, HpackTests)
-RFC9113-5.1-7.6.*			M5	"reserved (remote)" is a push's client side: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
-RFC9113-6.5.2-2.4.1#2			M5	a client that disabled push refuses a PUSH_PROMISE once acknowledged: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
-RFC9113-6.5.2-2.4.3#4			M5	a client's view of a server's SETTINGS_ENABLE_PUSH: the HTTP/2 client comes with the HttpClient handler
-RFC9113-6.6-4.8#2			M5	a PUSH_PROMISE's padding judged by its receiver: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
-RFC9113-6.6-6.4.2#2			M5	a PUSH_PROMISE's field block interrupted, judged by its receiver: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
-RFC9113-6.6-9#2			M5	an endpoint that disabled push refuses a PUSH_PROMISE (the server sets no SETTINGS_ENABLE_PUSH, and refuses every PUSH_PROMISE: RFC9113-8.4-10): the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
-RFC9113-6.6-12#*			M5	a PUSH_PROMISE's stream judged by its receiver: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
-RFC9113-6.6-13			M5	a promised stream id judged by its receiver: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
-RFC9113-6.6-14			M5	a PUSH_PROMISE's padding length judged by its recipient: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
+RFC9113-5.1-7.6.*			design	no stream is ever "reserved (remote)": our HTTP/2 client takes no push: its preface disables it (SETTINGS_ENABLE_PUSH 0: HttpClient has no pushed responses to give) and any PUSH_PROMISE ends the connection with PROTOCOL_ERROR (uh2.asm's uh2_frame; RFC9113-6.5.2-2.4.1#2, UpstreamH2Tests.EndsTheConnectionOnItsErrors); a server is never pushed to, and its side of push is M4 step 8's (H2PushTests)
+RFC9113-6.6-4.8#2			design	a PUSH_PROMISE's padding is never judged: our HTTP/2 client takes no push: its preface disables it (SETTINGS_ENABLE_PUSH 0: HttpClient has no pushed responses to give) and any PUSH_PROMISE ends the connection with PROTOCOL_ERROR (uh2.asm's uh2_frame; RFC9113-6.5.2-2.4.1#2, UpstreamH2Tests.EndsTheConnectionOnItsErrors)
+RFC9113-6.6-6.4.2#2			design	a PUSH_PROMISE's field block is never gathered, so nothing can interrupt it: our HTTP/2 client takes no push: its preface disables it (SETTINGS_ENABLE_PUSH 0: HttpClient has no pushed responses to give) and any PUSH_PROMISE ends the connection with PROTOCOL_ERROR (uh2.asm's uh2_frame; RFC9113-6.5.2-2.4.1#2, UpstreamH2Tests.EndsTheConnectionOnItsErrors) - at the PUSH_PROMISE itself
+RFC9113-6.6-12#*			design	a PUSH_PROMISE's stream is never judged: our HTTP/2 client takes no push: its preface disables it (SETTINGS_ENABLE_PUSH 0: HttpClient has no pushed responses to give) and any PUSH_PROMISE ends the connection with PROTOCOL_ERROR (uh2.asm's uh2_frame; RFC9113-6.5.2-2.4.1#2, UpstreamH2Tests.EndsTheConnectionOnItsErrors)
+RFC9113-6.6-13			design	a promised stream id is never judged: our HTTP/2 client takes no push: its preface disables it (SETTINGS_ENABLE_PUSH 0: HttpClient has no pushed responses to give) and any PUSH_PROMISE ends the connection with PROTOCOL_ERROR (uh2.asm's uh2_frame; RFC9113-6.5.2-2.4.1#2, UpstreamH2Tests.EndsTheConnectionOnItsErrors)
+RFC9113-6.6-14			design	a PUSH_PROMISE's padding length is never judged: our HTTP/2 client takes no push: its preface disables it (SETTINGS_ENABLE_PUSH 0: HttpClient has no pushed responses to give) and any PUSH_PROMISE ends the connection with PROTOCOL_ERROR (uh2.asm's uh2_frame; RFC9113-6.5.2-2.4.1#2, UpstreamH2Tests.EndsTheConnectionOnItsErrors)
 RFC9113-8.4-7#*			M6	what an HTTP cache stores of a pushed response is a cache's rule: caches are among M6's roles (HttpAsm keeps none)
-RFC9113-8.4-5#2			M5	a promised request judged by the client: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
-RFC9113-8.4-8#2			M5	a promise's authority judged by the client: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
-RFC9113-8.4.1-4#3			M5	a promised request judged by the client: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
-RFC9113-8.4.2-*			M5	a pushed response taken by the client: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
+RFC9113-8.4-5#2			design	a promised request is never judged: our HTTP/2 client takes no push: its preface disables it (SETTINGS_ENABLE_PUSH 0: HttpClient has no pushed responses to give) and any PUSH_PROMISE ends the connection with PROTOCOL_ERROR (uh2.asm's uh2_frame; RFC9113-6.5.2-2.4.1#2, UpstreamH2Tests.EndsTheConnectionOnItsErrors)
+RFC9113-8.4-8#2			design	a promise's authority is never judged: our HTTP/2 client takes no push: its preface disables it (SETTINGS_ENABLE_PUSH 0: HttpClient has no pushed responses to give) and any PUSH_PROMISE ends the connection with PROTOCOL_ERROR (uh2.asm's uh2_frame; RFC9113-6.5.2-2.4.1#2, UpstreamH2Tests.EndsTheConnectionOnItsErrors)
+RFC9113-8.4.1-4#3			design	a promised request is never judged: our HTTP/2 client takes no push: its preface disables it (SETTINGS_ENABLE_PUSH 0: HttpClient has no pushed responses to give) and any PUSH_PROMISE ends the connection with PROTOCOL_ERROR (uh2.asm's uh2_frame; RFC9113-6.5.2-2.4.1#2, UpstreamH2Tests.EndsTheConnectionOnItsErrors)
+RFC9113-8.4.2-*			design	no pushed response is ever taken: our HTTP/2 client takes no push: its preface disables it (SETTINGS_ENABLE_PUSH 0: HttpClient has no pushed responses to give) and any PUSH_PROMISE ends the connection with PROTOCOL_ERROR (uh2.asm's uh2_frame; RFC9113-6.5.2-2.4.1#2, UpstreamH2Tests.EndsTheConnectionOnItsErrors)
 RFC9113-10.4-3			app	a multi-tenant server bounds its tenants' pushes: the library promises for the authority its caller names (by default the request's own, httpasm.h), so which tenant may name which authority is the application's
-RFC9113-10.4-4			M5	pushed responses an origin is not authoritative for are a client's to refuse: the HTTP/2 client that receives pushes comes with the HttpClient handler (M5); the server's side is M4 step 8's (H2PushTests)
-RFC9113-10.5-2			M5	a client that accepts pushes limits them: the HTTP/2 client comes with the HttpClient handler
-RFC9113-9.1.1-1			M5	reusing a connection for several authorities is a client's choice: the HTTP/2 client comes with the HttpClient handler
+RFC9113-10.4-4			design	no pushed response is ever used or cached: our HTTP/2 client takes no push: its preface disables it (SETTINGS_ENABLE_PUSH 0: HttpClient has no pushed responses to give) and any PUSH_PROMISE ends the connection with PROTOCOL_ERROR (uh2.asm's uh2_frame; RFC9113-6.5.2-2.4.1#2, UpstreamH2Tests.EndsTheConnectionOnItsErrors)
+RFC9113-10.5-2			design	no stream is ever "reserved (remote)", so none is there to limit: our HTTP/2 client takes no push: its preface disables it (SETTINGS_ENABLE_PUSH 0: HttpClient has no pushed responses to give) and any PUSH_PROMISE ends the connection with PROTOCOL_ERROR (uh2.asm's uh2_frame; RFC9113-6.5.2-2.4.1#2, UpstreamH2Tests.EndsTheConnectionOnItsErrors)
+RFC9113-9.1-2			M5	C3e's (the client's measurement): the client opens one HTTP/2 connection per member and worker - a server of several workers one on each worker that sends to the origin, and more past the server's stream limit only under HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS (.NET's EnableMultipleHttp2Connections); C3e measures that model against one connection per origin, the faster the default, and this row then records why
+RFC9113-9.1-4#2			M5	as RFC9113-9.1-2: connections of one configuration to one address are one per member and worker until C3e's measurement decides between that and one per origin
+RFC9113-9.1-4#1			design	each upstream keeps its own connections under its one TLS configuration (its client certificate) and server name (its TLS options): upstreams naming different servers or certificates for one address never share a connection, and one upstream never mixes them
 RFC9113-8.3.1-2.3.3#3			M6	"other servers" than origin servers are intermediaries; an origin server may compare :authority and Host as it likes
 RFC9113-8.5-6#*			M6	frames on a CONNECT tunnel: tunnels come with the proxy role; the server refuses to start one (ServerTests.RefusesToStartATunnel)
 RFC9113-5.3.2-5#1			M6	streams are answered as their handlers finish; scheduling by priority comes with RFC 9218's extensible priorities, an extension still undecided
@@ -163,7 +163,6 @@ RFC91*	intermediary		M6	intermediaries are a role "complete" may include, still 
 RFC91*	gateway		M6	gateways are a role "complete" may include, still undecided
 RFC91*	tunnel		M6	tunnels (and the intermediaries the rule addresses) are a role "complete" may include, still undecided
 RFC91*	cache		M6	caches (RFC 9111) are a role "complete" may include, still undecided
-RFC9113-*	client		M5	the HTTP/2 client comes with the HttpClient handler; M1's C ABI client speaks HTTP/1.1
 RFC91*	user agent		M5	user-agent behavior (redirects, credentials, retries, preferences, what to show a user) belongs to the HttpClient handler; the C ABI client sends what its caller writes and returns what came
 RFC91*	client		M5	client behavior beyond framing (what to send, when to retry or pipeline, what to do with an answer) belongs to the HttpClient handler; the C ABI client sends what its caller writes and returns what came
 RFC9110-*	origin server		app	what an origin server decides about its resources (methods, representations, validators, conditions, ranges, redirects, authentication) is the handler's; the library carries its answer
