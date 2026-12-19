@@ -11065,3 +11065,36 @@ Left for C3a's next steps: per-stream timers and more connections past the limit
 `EnableMultipleHttp2Connections` would (step 3), TLS with ALPN `h2` (step 4), the registry's client rows (step 5); C3b's
 uploads (`-EOPNOTSUPP` until then) and Expect: 100-continue held for the server's word (the content goes at once until
 then).
+
+**C3a step 3's design** (2026-12-19, before its code). Step 1 gave each HTTP/2 connection one response window, set
+again by progress on any of its streams, and one connection per member and worker, the requests past the server's
+`MAX_CONCURRENT_STREAMS` waiting on its queue. Step 3 makes the window what httpasm.h promises per request, and opens
+more connections where .NET's handler would:
+
+- **A response window per stream.** `response_timeout_ms` is a request's (httpasm.h: "the response head must come
+  within this of the request leaving, and a body must keep moving within it"), as an HTTP/1.1 connection's is. Each
+  stream that waits on the server gets its own, from its HEADERS leaving, set again by each frame of its own: its
+  HEADERS, DATA and trailers, and a WINDOW_UPDATE for its content, which shows the server takes it. Those streams are
+  kept in the order their windows end: one list, each frame moving its stream to the list's end. Every window has
+  the same length, so the list's head is always the first to end, at no cost but two links a frame. A stream that
+  waits on its caller has none (step 2).
+- **A window for the queue.** A request waiting for a stream (the server's limit) waits no longer than
+  `response_timeout_ms` from its queueing, as an HTTP/1.1 request waiting for a connection does (httpasm.h: it fails
+  -ETIMEDOUT). The queue is in that order already.
+- **The connection's one timer** is the earliest of its first stream's window, its first queued request's, and its
+  keep-alive: none while every open stream waits on its caller, as in step 2.
+- **When a window ends,** the stream alone fails -ETIMEDOUT: RST_STREAM(CANCEL), and its reader hears it as step 2
+  says (`uh2_end`); the connection and its other streams go on. The exception is a connection on which nothing at
+  all came for the whole window: no frame of any stream, no PING, SETTINGS or WINDOW_UPDATE. That one is taken for
+  dead, as now (`UH2_TIMEOUT`: its streams fail -ETIMEDOUT, its queue goes elsewhere), so new requests dial anew
+  rather than waiting on it. A queued request whose window ended fails -ETIMEDOUT.
+- **More connections past the limit**, .NET's `EnableMultipleHttp2Connections` (false by default there): a new flag in
+  `httpasm_upstream_options.flags`, `HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS` (2). Without it, as now. With it,
+  the member's slot holds a list of connections: a request takes the first with a stream free, and when every one is
+  full (its open streams at the server's limit) another is dialled for it, within `max_connections` per member and
+  worker; past that it queues on the connection whose queue is shortest. A connection beyond the slot's first that
+  carries nothing closes at its keep-alive, as an idle HTTP/1.1 connection does.
+- **Proven by** a stalled stream timing out alone while another moves (the connection kept, its RST_STREAM(CANCEL)
+  seen); a silent connection failing whole, as before; a queued request timing out; the flag opening a second
+  connection once the first's streams are all taken (and none without it), within `max_connections`; and the extra
+  connections closing when idle. Both backends, against the raw origin.
