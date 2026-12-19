@@ -4246,10 +4246,7 @@ up_stream:
 ; answer) and is freed when it is final, not queued and has no piece out (stream_release), by whichever comes last.
 ; A failure ends an upload in upload_fail: the pieces it holds go back with the error, then head() hears it.
 ; =============================================================================
-PIECE_NEXT      equ httpasm_upstream_piece.library          ; the stack's link, then the upload's list's
-PIECE_UPLOAD    equ httpasm_upstream_piece.library + 8      ; the upload's record (httpasm_upstream_send)
-PIECE_MARK      equ httpasm_upstream_piece.library + 16     ; HA_POST_PIECE, where a post's record holds its done()
-HA_POST_PIECE   equ 1                                       ; no done() is at 1: a record whose done() this is, is a piece
+; (PIECE_NEXT, PIECE_UPLOAD, PIECE_MARK and HA_POST_PIECE are driver.inc's since C3b: uh2.asm reads the same layout.)
 ; A piece is read on the posts' stack as a post's record is: its link and its mark where a record has .next and .done.
 ; (Assembly-time checks, emitting nothing: a layout that breaks them fails the assembly.)
     times -(PIECE_NEXT != usend.next) nop
@@ -4259,7 +4256,10 @@ HA_POST_PIECE   equ 1                                       ; no done() is at 1:
 ; with no other piece out, is freed (stream_release: unless a read or drain of it is queued).
 ;   In: rdi = the upload's record, rsi = the piece, edx = the status. Clobbers the caller-saved registers. Keeps rbx,
 ;   rbp, r12-r15.
+;   (C3b: ha_up_piece_answer to uh2.asm - an HTTP/2 upload's pieces go back once framed, or at its stream's end.)
+global ha_up_piece_answer:function hidden
 align 16
+ha_up_piece_answer:
 piece_answer:
     push    rbx                             ; one push: aligned for the call
     mov     rbx, rdi
@@ -4279,7 +4279,8 @@ piece_answer:
 ; piece_take: an upload's piece taken off the posts' stack (ha_up_posted) - in posting order, after the upload's post. An
 ; upload already final (it failed, was cancelled, or its answer ended) gives it back at once, -ECANCELED; a piece after
 ; the last one taken is the caller's mistake, given back -EINVAL (the upload unharmed); else it joins the upload's list,
-; the last one marks the upload (UST_LAST), and an upload starved for pieces writes again (up_write).
+; the last one marks the upload (UST_LAST), and an upload starved for pieces writes again (up_write) - (C3b) or, carried
+; by an HTTP/2 stream, pumps its stream again (ha_uh2_piece): the connection reads on meanwhile, so it is never paused.
 ;   In: rdi = the piece. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 align 16
 piece_take:
@@ -4313,9 +4314,16 @@ piece_take:
     test    r13, r13
     jz      .out                            ; not starved: its connection writes it when it can, or it waits for one
     mov     qword [r12 + usend.upload_conn], 0
+    cmp     dword [r13 + conn.state], US_H2
+    je      .h2                             ; (C3b) a stream of an HTTP/2 connection
     and     dword [r13 + conn.flags], ~C_READ_PAUSED
     mov     rdi, r13
     call    up_write                        ; (OUT again if the socket fills; starved again if it was not the last)
+    jmp     .out
+.h2:
+    mov     rdi, r13
+    mov     rsi, r12
+    call    ha_uh2_piece                    ; (starved again if it was not the last)
     jmp     .out
 .give_back:
     mov     rdi, r12

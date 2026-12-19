@@ -654,7 +654,8 @@ HTTPASM_UPSTREAM_STREAM_LENT    equ 2   ; the request's body lent until the answ
 HTTPASM_UPSTREAM_READ_FILL      equ 1   ; (C2) httpasm_upstream_read's flag: answered once its buffer is full, the
                                         ; body ended or it failed
 HTTPASM_UPSTREAM_PIECE_LAST     equ 1   ; (C2) httpasm_upstream_piece's flag: the upload's body ends with this piece
-HTTPASM_UPSTREAM_LENGTH_UNKNOWN equ -1  ; (C2) httpasm_upstream_post_upload's length: the body goes chunked
+HTTPASM_UPSTREAM_LENGTH_UNKNOWN equ -1  ; (C2) httpasm_upstream_post_upload's length: the body goes chunked (C3b:
+                                        ; over HTTP/2, DATA frames to END_STREAM, no chunked framing)
 
 ; httpasm_upstream_piece (httpasm.h): 48 octets - (C2) an upload's piece, the caller's, lent until on_sent.
 struc httpasm_upstream_piece
@@ -706,7 +707,8 @@ extern httpasm_upstream_read        ; int (server, stream, buffer, capacity, fla
 extern httpasm_upstream_drain       ; int (server, stream, max, timeout_ms): (C2) a body given up: the rest dropped,
                                     ; its connection kept when that is cheap
 extern httpasm_upstream_post_upload ; int (server, upstream, request, length, flags, head, on_body, on_sent, context,
-                                    ;  stream): (C2) a post whose body follows in pieces
+                                    ;  stream): (C2) a post whose body follows in pieces; (C3b) to an HTTP/2 member
+                                    ;  a stream, its pieces copied into DATA frames and back once in them
 extern httpasm_upstream_send        ; int (server, stream, piece): (C2) an upload's next piece, lent until on_sent
 
 ; -----------------------------------------------------------------------------

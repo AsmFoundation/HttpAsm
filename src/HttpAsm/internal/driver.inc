@@ -1538,6 +1538,13 @@ UH2S_CALLER         equ 1 << UH2S_CALLER_BIT    ; (step 2) open, its reader wait
 UH2S_DETACHED       equ 8       ; (step 2) its end came before its reader took what it holds: off the connection, on
                                 ; its worker's list (worker.up_detached) until the reader took the rest and the end
 UH2S_TIMED          equ 16      ; (step 3) on its connection's timer list: it waits on the server, its window running
+UH2S_EXPECT         equ 32      ; (C3b) its content waits for the server's 100 (Continue) or its expectation window:
+                                ; on its connection's expectation list (uh2.expecting), not the timer list
+UH2S_STARVED        equ 64      ; (C3b) an upload out of pieces before its last: it waits on its caller - off the
+                                ; timer list until its answer's head came - and usend.upload_conn names its
+                                ; connection for piece_take
+UH2S_PIECE          equ 128     ; (C3b) an upload's first piece (usend.piece_first) is being framed: .h2_data and
+                                ; .h2_data_left are its rest, and it goes back to its caller once that is 0
 ; (C3a) The connection's block of an HTTP/2 upstream connection (upx.h2: one calloc, with HPACK's two tables, the
 ; request head's records and the decoder's strings behind the structure; freed with the connection's memory by
 ; ha_conn_free, so a routine that closed the connection may still read it until the batch ends).
@@ -1561,6 +1568,11 @@ struc uh2
     ; heard since it began finds the whole connection silent.
     .timed:             resq 1
     .timed_tail:        resq 1
+    ; (C3b) The streams whose content waits for the server's 100 (Continue) (UH2S_EXPECT), in the order their
+    ; expectation windows end (usend.h2_tnext/h2_tprev/h2_due, which such a stream does not use for the timer list):
+    ; every window is the upstream's expect_ms, so the first ends first.
+    .expecting:         resq 1
+    .expecting_tail:    resq 1
     .heard_ms:          resq 1  ; worker.now_ms at the last octets read from the socket
     .sibling:           resq 1  ; (step 3) the member's next HTTP/2 connection on this worker (upool.h2's list:
                                 ; more than one only with HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS), or 0
@@ -1624,7 +1636,19 @@ UST_LAST            equ 512     ; its last piece was taken: a piece after it is 
 UST_SENT            equ 1024    ; its last piece left (over TLS: sealed): the body is whole once the records are out
 UST_CHUNKED         equ 2048    ; its length unknown: chunked, each piece with octets framed as a chunk
 UST_UNWANTED        equ 4096    ; (C2: Expect) a final answer came before the server's 100 (Continue): the body
-                                ; never goes, and a piece taken from then on goes back at once, -ECANCELED
+                                ; never goes, and a piece taken from then on goes back at once, -ECANCELED.
+                                ; (C3b) Over HTTP/2 also every other end of an upload's stream while pieces were
+                                ; still to go: a failure, a cancel, a reset, its answer's end (uh2_upload_stop)
+UST_PIECED          equ 8192    ; (C3b) a piece of this upload went back to its caller: its body can no longer go
+                                ; again whole, so a refused HTTP/2 stream (REFUSED_STREAM, past GOAWAY's last id)
+                                ; fails -ECONNRESET rather than going again
+; (C2) An upload's piece (httpasm_upstream_piece) on the worker's posts' stack and the upload's list: its library
+; words. (C3b: here rather than in upstream.asm, so uh2.asm reads the same layout.)
+PIECE_NEXT          equ httpasm_upstream_piece.library          ; the stack's link, then the upload's list's
+PIECE_UPLOAD        equ httpasm_upstream_piece.library + 8      ; the upload's record (httpasm_upstream_send)
+PIECE_MARK          equ httpasm_upstream_piece.library + 16     ; HA_POST_PIECE, where a post's record holds its done()
+HA_POST_PIECE       equ 1                                       ; no done() is at 1: a record whose done() this is, is
+                                                                ; a piece
 HA_READ_DRAIN       equ 0x80000000  ; .read_flags' mark of a drain's post - never a read's flag: httpasm_upstream_read
                                 ; refuses every flag but HTTPASM_UPSTREAM_READ_FILL
 ; What follows a C_UPSTREAM conn in its block (UPX: its offset).
@@ -1741,6 +1765,8 @@ extern ha_up_heap_set       ; (rdi = conn, rsi = monotonic ms): its one timer
 extern ha_up_stream_release ; (rdi = usend): (C3a step 2) a streamed body's final record freed unless queued
 extern ha_up_tls_flush      ; (rdi = conn): (C3a step 4) utls_flush - a TLS connection's sealed records to the socket
 extern ha_up_tls_recv       ; (rdi = conn, rsi = where, rdx = room): (C3a step 4) utls_recv - plaintext into the input
+extern ha_up_piece_answer   ; (rdi = usend, rsi = piece, edx = status): (C3b) piece_answer - a lent piece back to its
+                            ; caller (on_sent), the record freed when final with no piece out
 ; uh2.asm's entries (HTTP/2 to an H2C member)
 extern ha_uh2_take          ; (rdi = pool, esi = member, rdx = usend) -> eax 0, or -errno with edx as ha_up_open's
 extern ha_uh2_connected     ; (rdi = conn): its dial ended well: the preface, the queued streams
@@ -1756,6 +1782,8 @@ extern ha_uh2_end_detached  ; (rdi = worker): (C3a step 2) the worker ends: its 
 extern ha_uh2_tls_open      ; (rdi = conn): (C3a step 4) its TLS handshake chose h2: open as HTTP/2, read what came
 extern ha_uh2_adopt         ; (rdi = conn) -> eax 0 or -ENOMEM: (C3a step 4) an HTTP/1.1-dialled one chose h2
 extern ha_uh2_downgrade     ; (rdi = conn) -> eax 0 (upx.send set) or 1 (none left): (C3a step 4) HTTP/1.1 chosen
+extern ha_uh2_piece         ; (rdi = conn, rsi = usend): (C3b) piece_take's - a piece came for an HTTP/2 upload
+                            ; starved for one: its content pumped, the turn settled
 
 ; ---- the C library ----
 extern malloc

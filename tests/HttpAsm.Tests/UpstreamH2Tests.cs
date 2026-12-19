@@ -30,7 +30,8 @@ namespace HttpAsm.Tests;
 /// (C3a step 4) RawH2Origin serves over TLS too (<see cref="TlsBridge"/>): UpstreamH2TlsTests. (C3a step 5) The tests name
 /// the RFC 9113 client rows of the registry they prove ([Requirement]), and three more prove the rest a test can: an
 /// answer kept when the server follows it with RST_STREAM(NO_ERROR) (8.1), several authorities and none on one
-/// connection (9.1.1, 8.3.1), and unprocessed POSTs sent again (8.7).
+/// connection (9.1.1, 8.3.1), and unprocessed POSTs sent again (8.7). (C3b) Uploads and Expect: 100-continue are
+/// carried now - UpstreamH2UploadTests -, CONNECT alone stays refused.
 /// </summary>
 [Trait("Heap", "checked")]
 public sealed unsafe class UpstreamH2Tests
@@ -915,23 +916,19 @@ public sealed unsafe class UpstreamH2Tests
     }
 
     /// <summary>
-    /// What HTTP/2's path does not carry yet is refused per request, the connection unharmed: an upload
-    /// (httpasm_upstream_post_upload, C3b) and CONNECT get -EOPNOTSUPP from head() and done(); a GET after them on the
-    /// same connection is answered.
+    /// CONNECT, which HTTP/2's path does not carry (RFC 9113 8.5: no tunnels here), is refused per request, the
+    /// connection unharmed: done() gets -EOPNOTSUPP, and a GET after it on the same connection is answered. (Until C3b
+    /// an upload was refused the same way; UpstreamH2UploadTests carries them now.)
     /// </summary>
     [Fact]
-    public void RefusesWhatItDoesNotCarryYet()
+    public void RefusesConnect()
     {
         Platform.RequireLinuxX64();
         using var server = new TestServer(x => x.Respond(200, "fine"));
         using var engine = new H2Engine();
-        using var streams = new StreamEngine(workers: 1);
         nint upstream = Upstream(server.Port);
         try
         {
-            StreamCall upload = streams.PostUpload(upstream, "/up", 10);
-            upload.WaitHead();
-            Assert.Equal(Eopnotsupp, upload.HeadError);
             H2Call connect = engine.Send(upstream, "CONNECT", "example.com:443");
             connect.Wait();
             Assert.Equal(Eopnotsupp, connect.Error);

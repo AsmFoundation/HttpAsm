@@ -99,6 +99,59 @@ public sealed unsafe class UpstreamH2TlsTests
     }
 
     /// <summary>
+    /// (C3b) An upload with Expect: 100-continue over TLS: the HEADERS alone until the origin's 100 - no DATA for 200 ms,
+    /// the window 30 s -, then the pieces as DATA frames sealed into records, on_sent's pieceless call first and each
+    /// piece back in order, the body arriving whole.
+    /// </summary>
+    [Fact]
+    public void UploadsWithAnExpectationOverTls()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = UpstreamH2Tests.Pattern(150_000);
+        bool quiet = false;
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int stream = peer.ExpectFrame(H2Peer.Headers).Stream;
+            quiet = peer.NoDataFor(200);
+            peer.SendHeaders(stream, false, (":status", "100"));
+            H2Request request = peer.Next();
+            peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes($"{request.Body.Length}|{UpstreamH2Tests.Digest(request.Body)}"));
+            peer.WaitForClose();
+        }, tls: _ => Engine("h2"));
+        using var config = new HttpsClientConfig(["h2", "http/1.1"]);
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls, config.Pointer, change: o => o with { ExpectTimeoutMs = 30_000 });
+        try
+        {
+            StreamCall call = streams.PostUpload(upstream, "/up", body.Length, expect: true);
+            Assert.Equal(0, call.Send(body.AsSpan(0, 100_000)));
+            Assert.Equal(0, call.Send(body.AsSpan(100_000), last: true));
+            call.WaitHead();
+            Assert.Equal(0, call.HeadError);
+            Assert.Equal(200, call.Status);
+            string answer = call.Stream == 0 ? call.WholeBody! : ReadAnswer(call);
+            Assert.Equal($"{body.Length}|{UpstreamH2Tests.Digest(body)}", answer);
+            call.WaitSent(3);
+            Assert.Equal([(-1, 0), (0, 0), (1, 0)], call.SentPieces);
+            Assert.True(quiet, "content came before the 100");
+            Assert.Equal(["h2"], origin.Protocols);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+
+        // A pulled answer whose body came after its head (over TLS often in a record of its own): read to its end.
+        static string ReadAnswer(StreamCall call)
+        {
+            Assert.Equal(1, call.ReadToEnd(65536));
+            return Encoding.ASCII.GetString(call.Body);
+        }
+    }
+
+    /// <summary>
     /// (C3a step 5, RFC 9113 9.2) A connection that speaks HTTP/2 over TLS sends the server name its upstream's TLS
     /// options give (server_name, RFC 6066 3): the origin's engine hears "h2.example" in the hello of the connection that
     /// then carries the request as HTTP/2 - the name a client must send when its server is named by a domain name. (The
@@ -702,10 +755,11 @@ public sealed unsafe class UpstreamH2TlsTests
     /// <see cref="UpstreamAbi.MultipleHttp2Connections"/>, say).</param>
     /// <param name="options">(C3a step 5) Every TLS connection's options - the server name sent, say - or null for
     /// none. Read by pointer at each dial: the caller keeps them until it destroys the upstream.</param>
+    /// <param name="change">(C3b) Changes the options last (an expectation's window, say), or null.</param>
     /// <returns>The upstream (the caller destroys it).</returns>
     /// <exception cref="InvalidOperationException">create refused.</exception>
     private static nint Upstream(int port, uint flags, TlsClientConfig* config, uint upstreamFlags = 0,
-        TlsClientOptions* options = null)
+        TlsClientOptions* options = null, Func<UpstreamOptions, UpstreamOptions>? change = null)
     {
         var member = new UpstreamMember { Address = HttpAsmAddress.Loopback(port), Flags = flags };
         var settings = new UpstreamOptions
@@ -713,6 +767,11 @@ public sealed unsafe class UpstreamH2TlsTests
             Members = &member, MemberCount = 1, Flags = UpstreamAbi.FailFast | upstreamFlags, Tls = config,
             TlsOptions = options,
         };
+        if (change is not null)
+        {
+            settings = change(settings);                            // (a copy: its pointers still name this frame's)
+        }
+
         int error = 0;
         nint upstream = Native.UpstreamCreate(&settings, &error);
         return upstream != 0 ? upstream : throw new InvalidOperationException($"httpasm_upstream_create: {error}");

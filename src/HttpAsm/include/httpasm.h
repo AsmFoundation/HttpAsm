@@ -8999,11 +8999,13 @@ typedef enum httpasm_upstream_member_flags {
                                            head() at the final head, the body pushed or pulled from
                                            the stream's frames, its 64 KiB window granted back only
                                            as the reader takes octets). A request's content goes
-                                           within the server's flow-control windows.
-                                           Not yet (C3a's later steps and C3b): uploads
-                                           (httpasm_upstream_post_upload: -EOPNOTSUPP), CONNECT
-                                           (-EOPNOTSUPP), and Expect: 100-continue waiting for the server
-                                           (the content goes at once). GOAWAY sends the streams the server
+                                           within the server's flow-control windows: (C3b) an upload's
+                                           pieces as DATA frames as they come, each back to on_sent once
+                                           in frames, the last ending the stream. With Expect:
+                                           100-continue the content waits for the server's 100 or
+                                           expect_timeout_ms; a final answer first refuses it, the stream
+                                           reset with CANCEL at the answer's end and the connection kept.
+                                           CONNECT is refused (-EOPNOTSUPP). GOAWAY sends the streams the server
                                            did not take again on a new connection, as does
                                            REFUSED_STREAM; any other RST_STREAM fails its request with
                                            -ECONNRESET; a malformed answer fails with
@@ -9306,12 +9308,13 @@ typedef struct httpasm_upstream_piece {
 #define HTTPASM_UPSTREAM_PIECE_LAST      1u            /* (C2) httpasm_upstream_piece's flag: the body's last piece */
 #define HTTPASM_UPSTREAM_LENGTH_UNKNOWN  ((size_t)-1)  /* (C2) httpasm_upstream_post_upload's length: chunked */
 
-/* (C2) A lent piece given back, on the worker: status 0 once its octets left (over TLS, once sealed into records), < 0
- * when the upload ended without them - the upload's failure, -ECANCELED for a piece that reached an upload already
- * ended (or one whose body a final answer refused), -EINVAL for one after the last piece. The piece and its octets
- * are the caller's again in this call. (C2: Expect: 100-continue) piece NULL, status 0: an upload that expects 100
- * (Continue) may send its body now - the server's 100 came, or expect_timeout_ms passed - called once, before any
- * piece's own on_sent, and never when a final answer came first. */
+/* (C2) A lent piece given back, on the worker: status 0 once its octets left (over TLS, once sealed into records; (C3b)
+ * over HTTP/2, once copied into the stream's DATA frames), < 0 when the upload ended without them - the upload's
+ * failure, -ECANCELED for a piece that reached an upload already ended (or one whose body a final answer refused, or
+ * (C3b) over HTTP/2 one held when the answer ended first), -EINVAL for one after the last piece. The piece and its
+ * octets are the caller's again in this call. (C2: Expect: 100-continue) piece NULL, status 0: an upload that
+ * expects 100 (Continue) may send its body now - the server's 100 came, or expect_timeout_ms passed - called once,
+ * before any piece's own on_sent, and never when a final answer came first. */
 typedef void (*httpasm_upstream_sent)(void *context, httpasm_upstream_piece *piece, int status);
 
 /* (C2: the owner's pick of 2026-12-18, "The rest of C2": streamed uploads) httpasm_upstream_post_streamed whose
@@ -9333,7 +9336,15 @@ typedef void (*httpasm_upstream_sent)(void *context, httpasm_upstream_piece *pie
  * server's 100 (Continue) or the upstream's expect_timeout_ms; then on_sent(context, NULL, 0) says the body may
  * come (a caller that makes its body only then, as .NET's handler serializes its content only then, makes none for
  * a server that refuses). A final answer first comes to head() with no such call: the pieces held go back with
- * -ECANCELED, as do any sent later, and the connection closes after the answer. */
+ * -ECANCELED, as do any sent later, and the connection closes after the answer.
+ * (C3b) To an HTTP/2 member the upload is a stream: no chunked framing (DATA frames carry the pieces, END_STREAM the
+ * last; a known length goes as content-length), each piece copied into frames within the stream's and the
+ * connection's windows and given back once in them, the connection carrying other streams while this one waits for
+ * pieces. The answer may come and stream while the upload still goes (the server's choice); if it ends first, the
+ * stream is reset with CANCEL and the pieces held go back with -ECANCELED. Refused by the server (REFUSED_STREAM, or
+ * past GOAWAY's last stream id) it goes again only while no piece went back - else it fails -ECONNRESET. With
+ * Expect: 100-continue a final answer first refuses the body as above, but the stream is reset with CANCEL and the
+ * connection kept. */
 int httpasm_upstream_post_upload(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
                                  size_t length, uint32_t flags, httpasm_upstream_head head,
                                  httpasm_upstream_body on_body, httpasm_upstream_sent on_sent, void *context,

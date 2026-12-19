@@ -11361,3 +11361,58 @@ step 1 sends it. The HTTP/1.1 path stays as C2 built it.
     answer first (nothing sent, the connection kept for the next request).
 
   The handler's uploads over HTTP/2 come with C3c.
+
+**C3b, built** (2026-12-19). As designed, with these choices:
+
+- **A piece's state is its stream's.** `UH2S_PIECE` marks the first piece being framed: `.h2_data` and `.h2_data_left`
+  are its rest. `uh2_piece_done` gives it back (on_sent 0, then `UST_PIECED`) and counts its octets against a known
+  length only then, so a stream that goes again restarts the piece it was framing from its first octet. A piece is
+  checked against the length as it is taken; a misfit fails its stream alone (`uh2_stream_error`: CANCEL,
+  -EMSGSIZE), the connection kept.
+- **Starving** (`UH2S_STARVED`) takes the stream off the timer list only until its answer's head came. After the head,
+  the reader's state times the stream, as step 2 set it. `piece_take` calls `ha_uh2_piece` for a starved stream's
+  connection (`US_H2`) and never pauses that connection: it reads on for its other streams.
+- **Every end gives the pieces back** through one routine, `uh2_upload_stop`, called wherever a stream's end passes:
+  `uh2_end` (before a reader detaches), `uh2_fail_request`, `uh2_close_stream` and `uh2_answer` (an answer that ended
+  while content went), `ha_uh2_drain`, and `uh2_refuse`.
+- **The expectation list shares the timer list's links** (`h2_tnext`, `h2_tprev`, `h2_due`): a stream is on one of
+  the two at most. `uh2_unlink` takes a stream off either, and `ha_uh2_fail` drops both lists whole.
+- **The piece's layout** (`PIECE_NEXT` and the other library words) moved from `upstream.asm` to `driver.inc`, so
+  `uh2.asm` reads the same words; `piece_answer` got a hidden alias, `ha_up_piece_answer`.
+
+Proven by `UpstreamH2UploadTests` (eighteen tests, twenty-eight cases; Heap=checked) and one test in
+`UpstreamH2TlsTests`, on both backends:
+
+- both framings, pieces larger than the windows, each piece back only once all of it is in frames;
+- a starved upload under a 300 ms response timeout, its next piece 800 ms later, while a GET on the same connection
+  is answered;
+- empty pieces (one before the last adds no frame; an empty last one sends an empty DATA frame with END_STREAM);
+- a length broken both ways (-EMSGSIZE, RST_STREAM CANCEL, the next request on the same connection);
+- every end with a piece held - a cancel, the server's reset, the connection's end -, each piece back with that end's
+  status; and after the answer's head, the server's reset and the caller's drain of the answer;
+- an answer streaming while its upload goes, each piece's echo read before the next piece is sent;
+- an answer that ends first, by its body or by its HEADERS (CANCEL, the held piece back -ECANCELED, and a later one
+  while the record waits for its reader; the connection kept);
+- REFUSED_STREAM before any piece went back (the server's window 0: the upload goes again, its body whole) and after
+  (-ECONNRESET, no second HEADERS);
+- Expect: the 100 releasing a whole body and an upload, the window releasing them (no sooner than 250 ms), a 103 that
+  is not the word, a final answer first (no DATA ever, even while its body is still to come; CANCEL at the answer's
+  end; the next request on the same connection), three expectations released by their own 100s out of order, and
+  one held through another stream's response timeout;
+- the library's own HTTP/2 server, which sends 100 for an expectation: a whole body and an upload with one, an upload
+  of known length without;
+- over TLS, an upload with an expectation.
+
+`UpstreamH2Tests`' test of what HTTP/2's path refuses is now `RefusesConnect`: CONNECT alone stays refused.
+
+Run here (WSL, Release): the HTTP/2, TLS, upload, expectation and stream classes pass on both backends (291 tests),
+and the HTTP/2 classes under glibc's checked allocator (208). As negative controls, step 5's library failed every
+one of the new test methods (uploads refused, an expectation's content sent at once), and two mutants each failed
+their test: a starved upload keeping its response window (-ETIMEDOUT at 300 ms) and a piece given back when taken,
+before its octets were in frames. On the way, two tests sent a piece after their upload's final status - the
+footgun httpasm.h names: the record is freed then - and glibc's "double free" named them; the tests send before
+it now. The local coverage gate's first run named ten markers: one was a branch no request could take (a stream
+whose HEADERS did not end it always has content: `uh2_start` now calls the content's sender at once), one a second
+allocation failure on the DATA path (listed), and eight were reached by the tests added for them (the refused
+upload's answer body 100 ms after its head, the answer ending at its HEADERS, the drain and the reset after a
+streamed head, three expectations, another stream's timeout). Its second run is green.

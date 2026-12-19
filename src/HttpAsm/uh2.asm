@@ -712,9 +712,11 @@ uh2_settle:
 ;   waiting for a stream: the earliest of their response windows - the first on the timer list (uh2.timed: the order
 ;   the windows end), or the first queued request's (the queue is in that order too) - set again whenever it moved (a
 ;   frame moved a stream to the list's end, a stream left, a request was queued or started) or the connection is off
-;   the heap (its timer came: ha_uh2_expire). (Step 2) Every open stream waiting on its caller (paused, or no read
-;   taken: off the timer list) and none queued: no timer at all (never, set once: UH2F_NO_TIMER) - a reader that waits
-;   holds the server, as a paused HTTP/1.1 connection has no timer. None open: the keep-alive (keepalive_ms, ending no
+;   the heap (its timer came: ha_uh2_expire). (C3b) The first stream holding its content for the server's 100 has its
+;   expectation window among them (uh2.expecting's first). (Step 2) Every open stream waiting on its caller (paused,
+;   no read taken, or - C3b - an upload starved for pieces: off the timer list) and none queued or holding: no timer at
+;   all (never, set once: UH2F_NO_TIMER) - a reader that waits holds the server, as a paused HTTP/1.1 connection has no
+;   timer. None open: the keep-alive (keepalive_ms, ending no
 ;   later than the connection's lifetime - at once when that passed while it carried streams), set once when the last
 ;   ends.
 ;   In: rbx = conn, r12 = uh2. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
@@ -734,9 +736,15 @@ uh2_timer:
 .queued:
     mov     rcx, [r12 + uh2.queue]
     test    rcx, rcx
-    jz      .chosen
+    jz      .expecting
     cmp     rsi, [rcx + usend.h2_due]
     cmova   rsi, [rcx + usend.h2_due]       ; (unsigned: "none" is later than any end)
+.expecting:
+    mov     rcx, [r12 + uh2.expecting]      ; (C3b) and the first held content's expectation window
+    test    rcx, rcx
+    jz      .chosen
+    cmp     rsi, [rcx + usend.h2_due]
+    cmova   rsi, [rcx + usend.h2_due]
 .chosen:
     cmp     rsi, -1
     jne     .response                       ; a window runs
@@ -868,11 +876,11 @@ uh2_flush:
 
 ; -----------------------------------------------------------------------------
 ; uh2_pump: what may go now goes into the output - first the content of open streams (uh2_send_data: within each
-;   stream's and the connection's send windows, while the output waiting stays under UH2_OUTPUT_HIGH), then queued
-;   requests become streams (uh2_start) while the server's MAX_CONCURRENT_STREAMS has room. None starts once GOAWAY
-;   came; past the last id a client may use (2^31 - 1, RFC 9113 5.1.1) the connection takes no new stream (GOAWAY's
-;   mark) and its queue goes elsewhere. A request uh2_start refuses (an upload, CONNECT, a head it cannot carry)
-;   fails alone: its done() hears why.
+;   stream's and the connection's send windows, while the output waiting stays under UH2_OUTPUT_HIGH; (C3b) an upload's
+;   pieces as they come, none of a stream whose content waits for the server's 100), then queued requests become
+;   streams (uh2_start) while the server's MAX_CONCURRENT_STREAMS has room. None starts once GOAWAY came; past the last
+;   id a client may use (2^31 - 1, RFC 9113 5.1.1) the connection takes no new stream (GOAWAY's mark) and its queue goes
+;   elsewhere. A request uh2_start refuses (CONNECT, a head it cannot carry) fails alone: its done() hears why.
 ;   In: rbx = conn, r12 = uh2. Out: eax = 0, or -ENOMEM (no room for content: the caller fails the connection).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -886,9 +894,16 @@ uh2_pump:
 .content:
     test    r13, r13
     jz      .queued
-    mov     r14, [r13 + usend.h2_next]      ; (uh2_send_data unlinks nothing)
+    mov     r14, [r13 + usend.h2_next]      ; (uh2_send_data unlinks only the stream it fails: never the next)
+    ; (C3b) Content held for the server's 100, all sent, or an upload waiting for its caller's next piece: nothing to
+    ; go now. An upload with no piece being framed takes its next (uh2_send_data); a whole body goes while it lasts.
+    test    dword [r13 + usend.h2_flags], UH2S_EXPECT | UH2S_ENDED_LOCAL | UH2S_STARVED
+    jnz     .next_content
     cmp     qword [r13 + usend.h2_data_left], 0
-    je      .next_content
+    jne     .send
+    test    dword [r13 + usend.stream], UST_UPLOAD
+    jz      .next_content
+.send:
     mov     rdi, r13
     call    uh2_send_data
     test    eax, eax
@@ -973,15 +988,18 @@ uh2_requeue:
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
-; uh2_start: a queued request becomes a stream. Refused here when HTTP/2's path cannot carry it yet: an upload (C3b),
-;   CONNECT (RFC 9113 8.5: no tunnels here), a target other than origin-form or "*". Its HTTP/1.1 head (up_prepare's,
-;   in .bytes) is parsed back (httpasm_h1_parse_request: our own writer's octets) and turned into HTTP/2's field list
-;   in conn.fields: :method, :scheme (http), :authority from Host, :path from the target (8.3.1), then every field but
-;   Host and the one connection-specific field the head can hold (the writer's Connection: 8.2.2 - the writer refuses
-;   the others from a caller), names lower-cased (8.2.1) into the block's space. The connection's encoder makes
-;   the block - into HEADERS, and CONTINUATION frames past the server's frame size (uh2_headers_out) - with
-;   END_STREAM when no content follows. The stream gets the next odd id, the server's initial window to send in and
-;   ours to receive in, joins the open list (counted in active), and its content starts (uh2_send_data).
+; uh2_start: a queued request becomes a stream. Refused here when HTTP/2's path cannot carry it: CONNECT (RFC 9113 8.5:
+;   no tunnels here), a target other than origin-form or "*". Its HTTP/1.1 head (up_prepare's, in .bytes) is parsed
+;   back (httpasm_h1_parse_request: our own writer's octets) and turned into HTTP/2's field list in conn.fields:
+;   :method, :scheme (http), :authority from Host, :path from the target (8.3.1), then every field but Host and the
+;   connection-specific fields the head can hold (the writer's Connection, and (C3b) its Transfer-Encoding for an upload
+;   of unknown length: 8.2.2 - the writer refuses both from a caller), names lower-cased (8.2.1) into the block's
+;   space. The connection's encoder makes the block - into HEADERS, and CONTINUATION frames past the server's frame
+;   size (uh2_headers_out) - with END_STREAM when no content follows: never for an upload, whose last piece ends it.
+;   The stream gets the next odd id, the server's initial window to send in and ours to receive in, joins the open list
+;   (counted in active), and its content starts (uh2_send_data: a whole body's, or (C3b) an upload's pieces) - unless
+;   (C3b) its writer wrote Expect: 100-continue (.hold): then the content waits for the server's 100 or its window,
+;   on the expectation list (uh2_expect) rather than the timer list.
 ;   In: rbx = conn, r12 = uh2, rdi = usend (off every list).
 ;   Out: eax = 0 (a stream), or -errno with nothing sent and the encoder's table untouched (every refusal comes before
 ;   the encoding): -EOPNOTSUPP, -(HTTPASM_ERROR_RULE + the rule) when the head did not parse back, or one of its
@@ -1004,8 +1022,6 @@ uh2_start:
     sub     rsp, ST_FRAME
     mov     r13, rdi
     mov     eax, -EOPNOTSUPP
-    test    dword [r13 + usend.stream], UST_UPLOAD
-    jnz     .out                            ; an upload's pieces within the windows: C3b's
     cmp     dword [r13 + usend.method], HTTPASM_METHOD_CONNECT
     je      .out
     ; The head, parsed back: no limit but the records' room (our writer made it; the server's own limit is the
@@ -1062,10 +1078,11 @@ uh2_start:
     mov     edx, 5
     mov     r8d, [rsp + ST_REQUEST + httpasm_request.target_length]
     call    uh2_pseudo
-    ; The regular fields, Host and the connection-specific ones left out. Of 8.2.2's list only one can be in the head:
-    ; the writer's own Connection (close, for HTTPASM_REQUEST_CLOSE). The writer refuses a request's Connection,
-    ; Keep-Alive, Proxy-Connection, TE, Transfer-Encoding and Upgrade from its caller (HTTPASM_ERROR_FRAMING_FIELD), and
-    ; writes Transfer-Encoding itself only for a chunked upload, which uh2_start refused above - none can come here.
+    ; The regular fields, Host and the connection-specific ones left out. Of 8.2.2's list only two can be in the head:
+    ; the writer's own Connection (close, for HTTPASM_REQUEST_CLOSE) and (C3b) its own Transfer-Encoding (chunked, for
+    ; an upload of unknown length: HTTP/2's DATA frames carry the content, END_STREAM its end). The writer refuses a
+    ; request's Connection, Keep-Alive, Proxy-Connection, TE, Transfer-Encoding and Upgrade from its caller
+    ; (HTTPASM_ERROR_FRAMING_FIELD). An upload of known length keeps its Content-Length.
     mov     rbp, [r12 + uh2.rfields]
     mov     ecx, [rsp + ST_REQUEST + httpasm_request.field_count]
 .field:
@@ -1075,6 +1092,8 @@ uh2_start:
     cmp     eax, HA_FIELD_HOST
     je      .skip                           ; :authority carries it
     cmp     eax, HA_FIELD_CONNECTION
+    je      .skip
+    cmp     eax, HA_FIELD_TRANSFER_ENCODING
     je      .skip
 .keep:
     ; Room for its lower-cased name in the space; a head whose names pass it is not sent.
@@ -1126,21 +1145,26 @@ uh2_start:
     mov     rcx, [r13 + usend.length]
     sub     rcx, [rsp + ST_HEAD]
 .content:
+    ; (An upload's head is all of .bytes - up_prepare's mode 2 - so its content here is none: its pieces come later.)
     mov     [r13 + usend.h2_data], rax
     mov     [r13 + usend.h2_data_left], rcx
-    ; The block, into HEADERS (and CONTINUATION): END_STREAM when no content follows.
+    ; The block, into HEADERS (and CONTINUATION): END_STREAM when no content follows - (C3b) never for an upload, even
+    ; one of length 0: its last piece ends the stream (an empty DATA frame for an empty one).
     xor     r8d, r8d
     test    rcx, rcx
     jnz     .with_content
+    test    dword [r13 + usend.stream], UST_UPLOAD
+    jnz     .with_content
     mov     r8d, H2_FLAG_END_STREAM
 .with_content:
+    mov     [rsp + ST_SCAN], r8d            ; (the parser's resume point is spent: END_STREAM, kept across the call)
     mov     rdi, r13
     mov     esi, [rsp + ST_COUNT]
     call    uh2_headers_out                 ; eax = 0 (the id taken), or -ENOMEM
     test    eax, eax
     jnz     .out
-    cmp     qword [r13 + usend.h2_data_left], 0
-    jne     .windows
+    test    dword [rsp + ST_SCAN], H2_FLAG_END_STREAM
+    jz      .windows
     or      dword [r13 + usend.h2_flags], UH2S_ENDED_LOCAL  ; the HEADERS ended the stream: nothing more of ours
 .windows:
     mov     eax, [r12 + uh2.peer_window]
@@ -1159,12 +1183,22 @@ uh2_start:
 .append:
     mov     [rax], r13
     inc     dword [r12 + uh2.active]
+    ; (C3b) Expect: 100-continue written - up_prepare sets .hold only when content follows: the content waits for the
+    ; server's 100 or the expectation's window, on the expectation list; nothing of it goes now.
+    cmp     qword [r13 + usend.hold], 0
+    je      .timed
+    mov     rdi, r13
+    call    uh2_expect
+    jmp     .started
+.timed:
     mov     rdi, r13
     call    uh2_time                        ; (step 3) its response window: from its HEADERS leaving
-    ; Its content, as far as the windows let it go now; the rest from the next pumps (a failure to make room recurs
-    ; there and fails the connection: the stream is open already).
-    cmp     qword [r13 + usend.h2_data_left], 0
-    je      .started
+    ; Its content, as far as the windows let it go now - a whole body's, or (C3b) an upload's pieces taken so far (out
+    ; of them, it starves) -; the rest from the next pumps (a failure to make room recurs there and fails the
+    ; connection: the stream is open already). HEADERS that did not end the stream had content after them (a body's
+    ; rest, or an upload): END_STREAM went on them exactly when neither was there.
+    test    dword [r13 + usend.h2_flags], UH2S_ENDED_LOCAL
+    jnz     .started
     mov     rdi, r13
     call    uh2_send_data
 .started:
@@ -1372,7 +1406,20 @@ uh2_header:
 ; uh2_send_data: a stream's content into the output as DATA frames - each at most the server's frame size, the
 ;   stream's send window and the connection's (6.9.1), END_STREAM on the last - while the output waiting stays under
 ;   UH2_OUTPUT_HIGH. What the windows hold back goes when WINDOW_UPDATE or SETTINGS open them (the next pump).
-;   In: rbx = conn, r12 = uh2, rdi = usend (open, with content left). Out: eax = 0, or -ENOMEM.
+;   (C3b) An upload's content is its pieces, one at a time (UH2S_PIECE: .h2_data and .h2_data_left are the first
+;   piece's rest), copied into frames as a lent body is:
+;   - a piece whose octets are all in frames goes back to its caller (uh2_piece_done: on_sent 0, UST_PIECED), its
+;     octets counted against a known length, and the next is taken - checked first against that length: past what is
+;     left, or a last piece short of it, the stream ends with RST_STREAM(CANCEL) and the upload fails -EMSGSIZE
+;     (uh2_stream_error), the connection unharmed;
+;   - END_STREAM rides on the last piece's last frame (UST_SENT, UH2S_ENDED_LOCAL); an empty last piece sends an empty
+;     DATA frame with it, whatever the windows hold - it takes nothing from them -; an empty piece before the last goes
+;     back at once;
+;   - out of pieces before the last, the stream starves (UH2S_STARVED, usend.upload_conn): it waits on its caller, off
+;     the timer list until its answer's head came (then its reader's state times it), and piece_take wakes it
+;     (ha_uh2_piece); an upload refused or ended (UST_UNWANTED) sends nothing more.
+;   In: rbx = conn, r12 = uh2, rdi = usend (open, with content left, or an upload's pieces to take). Out: eax = 0 (the
+;   stream may have failed alone, off the open list), or -ENOMEM (the caller fails the connection).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1384,7 +1431,77 @@ uh2_send_data:
 .frame:
     mov     r14, [r13 + usend.h2_data_left]
     test    r14, r14
-    jz      .done
+    jnz     .content
+    test    dword [r13 + usend.stream], UST_UPLOAD
+    jz      .done                           ; a whole body: all of it went
+    ; (C3b) An upload: the piece being framed is in frames whole - back to its caller -, then the next is taken.
+    test    dword [r13 + usend.h2_flags], UH2S_PIECE
+    jz      .take
+    mov     rdi, r13
+    call    uh2_piece_done                  ; eax = 1: it was the last (its END_STREAM went)
+    test    eax, eax
+    jnz     .done
+.take:
+    test    dword [r13 + usend.stream], UST_UNWANTED
+    jnz     .done                           ; refused, or its stream ended: nothing more of it goes
+    mov     r15, [r13 + usend.piece_first]
+    test    r15, r15
+    jz      .starved
+    ; A known length holds: a piece past what is left, or a last piece short of it, fails the upload (as over HTTP/1.1:
+    ; the length went in the head, so the server would wait for octets that never come, or read too many).
+    mov     rax, [r15 + httpasm_upstream_piece.length]
+    test    dword [r13 + usend.stream], UST_CHUNKED
+    jnz     .sized
+    cmp     rax, [r13 + usend.upload_left]
+    ja      .misfit
+    test    dword [r15 + httpasm_upstream_piece.flags], HTTPASM_UPSTREAM_PIECE_LAST
+    jz      .sized
+    cmp     rax, [r13 + usend.upload_left]
+    jne     .misfit
+.sized:
+    mov     rcx, [r15 + httpasm_upstream_piece.octets]
+    mov     [r13 + usend.h2_data], rcx
+    mov     [r13 + usend.h2_data_left], rax
+    or      dword [r13 + usend.h2_flags], UH2S_PIECE
+    test    rax, rax
+    jnz     .frame                          ; its octets, as DATA
+    test    dword [r15 + httpasm_upstream_piece.flags], HTTPASM_UPSTREAM_PIECE_LAST
+    jz      .frame                          ; empty, not the last: in frames whole already - back to its caller
+    ; The last piece, empty: END_STREAM on an empty DATA frame, which no window holds back.
+    mov     rdi, rbx
+    mov     esi, H2_FRAME_HEADER
+    call    ha_output_reserve
+    test    eax, eax
+    jnz     .out
+    mov     rdi, [rbx + conn.wbuf]
+    add     rdi, [rbx + conn.wlen]
+    xor     esi, esi
+    mov     edx, H2_DATA
+    mov     ecx, H2_FLAG_END_STREAM
+    mov     r8d, [r13 + usend.h2_id]
+    call    uh2_header
+    add     qword [rbx + conn.wlen], H2_FRAME_HEADER
+    or      dword [r13 + usend.h2_flags], UH2S_ENDED_LOCAL
+    lock or dword [r13 + usend.stream], UST_SENT
+    jmp     .frame                          ; (it finds the piece in frames whole: back, the last)
+.starved:
+    ; Out of pieces before the last (the last one's END_STREAM would have ended the content): the stream waits on its
+    ; caller. piece_take finds its connection here; until its answer's head came no response window runs (an HTTP/1.1
+    ; upload starved has no timer either) - after it, its reader's state times the stream as step 2 says.
+    or      dword [r13 + usend.h2_flags], UH2S_STARVED
+    mov     [r13 + usend.upload_conn], rbx
+    test    dword [r13 + usend.h2_flags], UH2S_FINAL
+    jnz     .done
+    mov     rdi, r13
+    call    uh2_untime
+    jmp     .done
+.misfit:
+    mov     rdi, r13
+    mov     esi, H2_CANCEL
+    mov     edx, -EMSGSIZE
+    call    uh2_stream_error                ; (its pieces back with the error, then head(): uh2_end)
+    jmp     .done
+.content:
     mov     rax, [rbx + conn.wlen]
     sub     rax, [rbx + conn.wsent]
     cmp     rax, UH2_OUTPUT_HIGH
@@ -1410,6 +1527,14 @@ uh2_send_data:
     xor     r15d, r15d                      ; its flags
     cmp     r14, [r13 + usend.h2_data_left]
     jne     .not_last
+    ; The content's last octets: the stream's end - for an upload (C3b) only in its last piece.
+    test    dword [r13 + usend.stream], UST_UPLOAD
+    jz      .ends
+    mov     rax, [r13 + usend.piece_first]
+    test    dword [rax + httpasm_upstream_piece.flags], HTTPASM_UPSTREAM_PIECE_LAST
+    jz      .not_last
+    lock or dword [r13 + usend.stream], UST_SENT
+.ends:
     mov     r15d, H2_FLAG_END_STREAM
     or      dword [r13 + usend.h2_flags], UH2S_ENDED_LOCAL
 .not_last:
@@ -1441,6 +1566,118 @@ uh2_send_data:
     pop     r14
     pop     r13
     ret
+
+; -----------------------------------------------------------------------------
+; uh2_piece_done: (C3b) an upload's piece being framed is in frames whole: off the upload's list, its octets counted
+;   against a known length (usend.upload_left: what the pieces still to come must make up), and back to its caller
+;   (on_sent(context, piece, 0)): its memory is the caller's again - the output holds copies, as TLS's records hold
+;   copies of a piece that goes back once sealed over HTTP/1.1. UST_PIECED from now on: the body can no longer go again
+;   whole.
+;   In: rdi = usend (UH2S_PIECE, .h2_data_left 0). Out: eax = 1 when that piece was the last (its END_STREAM went), else
+;   0. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+uh2_piece_done:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the call
+    mov     rbx, rdi
+    and     dword [rbx + usend.h2_flags], ~UH2S_PIECE
+    mov     r12, [rbx + usend.piece_first]
+    mov     rax, [r12 + PIECE_NEXT]
+    mov     [rbx + usend.piece_first], rax
+    test    rax, rax
+    jnz     .unlinked
+    mov     qword [rbx + usend.piece_last], 0
+.unlinked:
+    test    dword [rbx + usend.stream], UST_CHUNKED
+    jnz     .counted
+    mov     rax, [r12 + httpasm_upstream_piece.length]
+    sub     [rbx + usend.upload_left], rax
+.counted:
+    lock or dword [rbx + usend.stream], UST_PIECED
+    mov     r13d, [r12 + httpasm_upstream_piece.flags]      ; (read first: on_sent makes the piece the caller's)
+    mov     rdi, rbx
+    mov     rsi, r12
+    xor     edx, edx
+    call    ha_up_piece_answer              ; (not final: it never frees the record)
+    xor     eax, eax
+    test    r13d, HTTPASM_UPSTREAM_PIECE_LAST
+    setnz   al
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_upload_stop: (C3b) an upload's stream ends before its pieces all went - it failed, was cancelled or reset, its
+;   answer ended (RST_STREAM CANCEL: nothing more of ours is wanted), or a final answer refused its content: every
+;   piece it holds goes back to its caller with the status, UST_UNWANTED gives back those that come later (piece_take,
+;   -ECANCELED), and no connection waits for its pieces any more. Over HTTP/2 an answer may stream while its upload
+;   still goes (the server's choice), so pieces can outlive head(): every end of such a stream comes here - its
+;   failures through uh2_end and uh2_fail_request, its answer's end through uh2_close_stream and uh2_answer. Again
+;   for an upload already stopped: nothing (no piece held).
+;   In: rdi = usend (UST_UPLOAD), esi = the status (< 0). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+uh2_upload_stop:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the call
+    mov     rbx, rdi
+    mov     r12d, esi
+    lock or dword [rbx + usend.stream], UST_UNWANTED
+    mov     qword [rbx + usend.upload_conn], 0
+    and     dword [rbx + usend.h2_flags], ~(UH2S_STARVED | UH2S_PIECE)
+.piece:
+    mov     rsi, [rbx + usend.piece_first]
+    test    rsi, rsi
+    jz      .given
+    mov     rax, [rsi + PIECE_NEXT]
+    mov     [rbx + usend.piece_first], rax
+    lock or dword [rbx + usend.stream], UST_PIECED
+    mov     rdi, rbx
+    mov     edx, r12d
+    call    ha_up_piece_answer              ; (not final yet: it never frees the record)
+    jmp     .piece
+.given:
+    mov     qword [rbx + usend.piece_last], 0
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_uh2_piece: (C3b) piece_take's work for an HTTP/2 upload starved for pieces (usend.upload_conn named its
+;   connection): one came. The stream waits on the server again - its response window from now, unless its answer's
+;   head came (its reader's state times it then) -, its content is pumped (uh2_send_data takes the piece), and the turn
+;   settles: the frames out, the timer - BUSY meanwhile, as in any turn (on_sent may post more pieces: they come
+;   through the posts' stack, never into this turn).
+;   In: rdi = conn (US_H2), rsi = usend (UH2S_STARVED, still on the connection: every end of its stream clears
+;   upload_conn first). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_uh2_piece:function hidden (ha_uh2_piece.end - ha_uh2_piece)
+align 16
+ha_uh2_piece:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.h2]
+    mov     r13, rsi
+    or      dword [r12 + uh2.flags], UH2F_BUSY  ; (uh2_settle clears it)
+    and     dword [r13 + usend.h2_flags], ~UH2S_STARVED
+    test    dword [r13 + usend.h2_flags], UH2S_FINAL
+    jnz     .settle
+    mov     rdi, r13
+    call    uh2_time
+.settle:
+    call    uh2_settle                      ; (rbx = conn, r12 = uh2; it may close a failed connection)
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; uh2_control: a control frame with a 4-octet payload into the output - RST_STREAM's error code or WINDOW_UPDATE's
@@ -2135,6 +2372,8 @@ uh2_gather:
 ;   body streams, not bounded by max_response), and its trailers are checked but not delivered - their END_STREAM is
 ;   the body's end, to its reader (uh2_deliver) -; an answer held whole whose body may pass UH2_STREAM_WINDOW (no
 ;   content-length, or a longer one) gets its window raised to UH2_WHOLE_WINDOW in one WINDOW_UPDATE.
+;   (C3b) A stream holding its content for the server's 100 (UH2S_EXPECT): a 100 releases it (uh2_continue), a final
+;   head first refuses it (uh2_refuse: the content never goes), other interim answers leave it held.
 ;   A malformed section fails the request with its rule and resets the stream (PROTOCOL_ERROR: 8.1.1).
 ;   In: rbx = conn, r12 = uh2, edi = the stream, esi = the HEADERS' flags, rdx = the block, rcx = its octets.
 ;   Out: eax = 0, or 1 (closed). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
@@ -2202,8 +2441,23 @@ uh2_section:
     je      .malformed_status
     test    dword [rsp + SE_FLAGS], H2_FLAG_END_STREAM
     jnz     .malformed_status
+    ; (C3b) The server's 100 (Continue) to a stream holding its content: it goes now. Any other interim answer (103,
+    ; say) is no word on the content, and a 100 to a stream holding nothing is dropped as before.
+    cmp     r15d, 100
+    jne     .done
+    test    dword [r13 + usend.h2_flags], UH2S_EXPECT
+    jz      .done
+    mov     rdi, r13
+    call    uh2_continue
     jmp     .done
 .final:
+    ; (C3b) A final answer before the 100 to a stream holding its content: the content never goes (uh2_refuse), and the
+    ; answer is taken as any.
+    test    dword [r13 + usend.h2_flags], UH2S_EXPECT
+    jz      .final_head
+    mov     rdi, r13
+    call    uh2_refuse
+.final_head:
     mov     [r13 + usend.h2_head], r14
     or      dword [r13 + usend.h2_flags], UH2S_FINAL
     lea     rax, [r13 + usend.h2_response + httpasm_client_response.head]
@@ -2429,6 +2683,13 @@ uh2_answer:
     mov     esi, [r13 + usend.h2_id]
     mov     edx, H2_CANCEL
     call    uh2_control                     ; (no room: the server learns from the connection's end; the answer stands)
+    ; (C3b) An upload answered whole while pieces were still to go (a head that ended its stream): they go back,
+    ; -ECANCELED, before head() hears the answer.
+    test    dword [r13 + usend.stream], UST_UPLOAD
+    jz      .built
+    mov     rdi, r13
+    mov     esi, -ECANCELED
+    call    uh2_upload_stop
 .built:
     mov     rax, [r13 + usend.h2_body]
     test    rax, rax
@@ -2515,7 +2776,8 @@ uh2_priority:
 ;   it goes again (uh2_retry); any other code ends its request with -ECONNRESET (no RST of ours: 5.4.2).
 ;   (C3a step 2) A streamed body's stream (UST_HEAD: its head went to head()) never goes again, whatever the code - a
 ;   second head() would break its contract -: it ends -ECONNRESET, its reader hearing it after what the stream holds
-;   (uh2_end).
+;   (uh2_end). (C3b) Nor does an upload one of whose pieces went back to its caller (UST_PIECED): its body could not
+;   go again whole.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_rst:
@@ -2537,8 +2799,10 @@ uh2_rst:
     bswap   eax
     cmp     eax, H2_REFUSED_STREAM
     jne     .reset
-    test    dword [r15 + usend.stream], UST_HEAD
-    jnz     .reset                          ; (step 2) its head went to head(): never sent again
+    ; (Step 2) its head went to head(), or (C3b) a piece of its upload went back to its caller: never sent again - a
+    ; second head() would break its contract, and the body could no longer go whole.
+    test    dword [r15 + usend.stream], UST_HEAD | UST_PIECED
+    jnz     .reset
     mov     rdi, [rbx + UPX + upx.pool]
     mov     rsi, r15
     mov     edx, -ECONNRESET
@@ -2732,7 +2996,7 @@ uh2_ping:
 ;   queue does (uh2_retry, uh2_requeue); those at or below it finish here, and the connection closes when none is left
 ;   (uh2_settle). A later GOAWAY may only lower the last id. (C3a step 2) A streamed body's stream past it - a server
 ;   that answered a stream it says it did not process - is not sent again (its head went to head()): it ends
-;   -ECONNRESET (uh2_end).
+;   -ECONNRESET (uh2_end); (C3b) so does an upload one of whose pieces went back to its caller (UST_PIECED).
 ; -----------------------------------------------------------------------------
 align 16
 uh2_goaway:
@@ -2762,8 +3026,8 @@ uh2_goaway:
     jbe     .next
     mov     rdi, r13
     call    uh2_unlink
-    test    dword [r13 + usend.stream], UST_HEAD
-    jnz     .streamed                       ; (step 2) its head went to head(): never sent again
+    test    dword [r13 + usend.stream], UST_HEAD | UST_PIECED
+    jnz     .streamed                       ; (step 2) its head went to head(), (C3b) or a piece: never sent again
     mov     rdi, r14
     mov     rsi, r13
     mov     edx, -ECONNRESET
@@ -2886,8 +3150,8 @@ uh2_find:
 
 ; -----------------------------------------------------------------------------
 ; uh2_unlink: an open stream leaves the open list, one fewer active - (step 2) and one fewer held when its reader
-;   waited on its caller (UH2S_CALLER: uh2_timer's count), (step 3) off the timer list when it waited on the server.
-;   One that is not on it is left alone.
+;   waited on its caller (UH2S_CALLER: uh2_timer's count), (step 3) off the timer list when it waited on the server,
+;   (C3b) off the expectation list when its content waited for the server's 100. One that is not on it is left alone.
 ;   In: r12 = uh2, rdi = usend. Clobbers rax, rcx; keeps rdi.
 ; -----------------------------------------------------------------------------
 align 16
@@ -2911,7 +3175,8 @@ uh2_unlink:
     and     dword [rdi + usend.h2_flags], ~UH2S_CALLER
     dec     dword [r12 + uh2.held]
 .untime:
-    jmp     uh2_untime                      ; (step 3: a tail call) off the timer list too
+    call    uh2_untime                      ; (step 3) off the timer list too
+    jmp     uh2_unexpect                    ; (C3b: a tail call) or off the expectation list (on one at most)
 .out:
     ret
 
@@ -2919,13 +3184,16 @@ uh2_unlink:
 ; uh2_release: a request's HTTP/2 state goes - the answer's blocks it gathered freed, every h2_* field back to 0 - before
 ;   it fails or goes again on another stream (whose start sets them afresh). (Step 2) A detached record leaves its
 ;   worker's list first (uh2_undetach: its links are among the fields zeroed), and a streamed body's input goes with
-;   the body's blocks (.h2_body).
+;   the body's blocks (.h2_body). (C3b) An upload starved on this connection is no longer: usend.upload_conn goes, so a
+;   piece that comes waits for the next stream (its pieces stay on its list: a stream that goes again starts with the
+;   piece that was being framed, from its first octet - UH2S_PIECE goes with the h2_* fields).
 ;   In: rdi = usend. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_release:
     push    rbx                             ; one push: aligned for the calls
     mov     rbx, rdi
+    mov     qword [rbx + usend.upload_conn], 0
     call    uh2_undetach                    ; (rdi = usend; nothing for a record on no list)
     mov     rdi, [rbx + usend.h2_head]
     call    free wrt ..plt
@@ -2942,16 +3210,22 @@ uh2_release:
 
 ; -----------------------------------------------------------------------------
 ; uh2_fail_request: a request off every list of this connection fails: its HTTP/2 state goes (uh2_release), then done()
-;   hears the error (ha_up_fail_request: an upload's way too).
+;   hears the error (ha_up_fail_request: an upload's way too). (C3b) An upload's pieces held go back first, with the
+;   error (uh2_upload_stop): one whose head() went has no upload_fail to give them back - its failure is its body's.
 ;   In: rdi = usend, esi = the error. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_fail_request:
     push    rbx
     push    r12
-    sub     rsp, 8                          ; two pushes + 8: aligned for the call
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
     mov     rbx, rdi
     mov     r12d, esi
+    test    dword [rbx + usend.stream], UST_UPLOAD
+    jz      .release
+    call    uh2_upload_stop                 ; (rdi, esi: the record, the error)
+.release:
+    mov     rdi, rbx
     call    uh2_release
     mov     rdi, rbx
     mov     esi, r12d
@@ -3138,6 +3412,8 @@ ha_uh2_fail:
     mov     [r12 + uh2.queued], eax         ; (step 3: and the timer list, its marks likewise)
     mov     [r12 + uh2.timed], rax
     mov     [r12 + uh2.timed_tail], rax
+    mov     [r12 + uh2.expecting], rax      ; (C3b: and the expectation list, likewise)
+    mov     [r12 + uh2.expecting_tail], rax
     mov     rdi, rbx
     call    ha_up_close                     ; (out of its slot: ha_uh2_closing)
 .open:
@@ -3205,7 +3481,9 @@ ha_uh2_fail:
 ; -----------------------------------------------------------------------------
 ; ha_uh2_expire: an HTTP/2 connection's timer came (ha_up_expire took it off the heap). The keep-alive: it closes, and a
 ;   request waiting for room takes its place. (C3a step 3) A response window: the first stream's on the timer list, or
-;   the first queued request's (uh2_timer chose the earlier).
+;   the first queued request's (uh2_timer chose the earlier). (C3b) Or an expectation's window: every stream holding
+;   its content whose window ended releases it first (uh2_continue) - its content goes at the turn's end, its response
+;   window from now -, then the response windows are judged as below.
 ;   - A stream's that ended with nothing heard on the connection since it began (uh2.heard_ms no later than its start:
 ;     no frame of any stream, no PING, SETTINGS or WINDOW_UPDATE) finds the whole connection silent: it fails as step
 ;     1's window failed it - its streams -ETIMEDOUT, its queue elsewhere (ha_uh2_fail, UH2_TIMEOUT) -, so new requests
@@ -3237,6 +3515,18 @@ ha_uh2_expire:
 .window:
     mov     rax, [rbx + conn.worker]
     mov     r13, [rax + worker.now_ms]      ; now
+    ; (C3b) Held contents whose expectation window ended go now - no failure: .NET's handler sends its content then -
+    ; before the response windows are judged (uh2_continue: each released stream's response window runs from now).
+.expectation:
+    mov     r15, [r12 + uh2.expecting]      ; (the list's head each time: uh2_continue takes it off)
+    test    r15, r15
+    jz      .judge
+    cmp     [r15 + usend.h2_due], r13
+    ja      .judge
+    mov     rdi, r15
+    call    uh2_continue
+    jmp     .expectation
+.judge:
     mov     rax, [rbx + UPX + upx.pool]
     mov     rax, [rax + upool.upstream]
     mov     r14d, [rax + upstream.response_ms]
@@ -3689,8 +3979,9 @@ uh2_deliver:
 ; -----------------------------------------------------------------------------
 ; uh2_close_stream: a stream whose answer ended (END_STREAM: its body whole, or short of its content-length) leaves the
 ;   open list (uh2_unlink); when the request's content was still going, RST_STREAM with the code ends our side too -
-;   CANCEL (the answer is final: nothing more of ours is wanted), PROTOCOL_ERROR (a malformed one). No room for it: the
-;   stream ends here all the same, and the server learns from the connection's end.
+;   CANCEL (the answer is final: nothing more of ours is wanted), PROTOCOL_ERROR (a malformed one) - and (C3b) an
+;   upload's pieces go back (uh2_upload_stop, -ECANCELED). No room for the reset: the stream ends here all the same,
+;   and the server learns from the connection's end.
 ;   In: rbx = conn, r12 = uh2, rdi = usend (open), esi = the code. Clobbers the caller-saved registers. Keeps rbx, rbp,
 ;   r12-r15.
 ; -----------------------------------------------------------------------------
@@ -3698,7 +3989,7 @@ align 16
 uh2_close_stream:
     push    r13
     push    r14
-    push    r15                             ; three pushes: aligned for the call
+    push    r15                             ; three pushes: aligned for the calls
     mov     r13, rdi
     mov     r14d, esi
     call    uh2_unlink                      ; (rdi = usend)
@@ -3708,6 +3999,13 @@ uh2_close_stream:
     mov     esi, [r13 + usend.h2_id]
     mov     edx, r14d
     call    uh2_control
+    ; (C3b) An upload cut short by its answer's end: the pieces it holds go back, -ECANCELED (nothing more of them is
+    ; wanted), and those that come later too.
+    test    dword [r13 + usend.stream], UST_UPLOAD
+    jz      .out
+    mov     rdi, r13
+    mov     esi, -ECANCELED
+    call    uh2_upload_stop
 .out:
     pop     r15
     pop     r14
@@ -3962,6 +4260,119 @@ uh2_untime:
     ret
 
 ; -----------------------------------------------------------------------------
+; uh2_expect: (C3b) a stream whose writer wrote Expect: 100-continue starts holding its content (UH2S_EXPECT): last on
+;   its connection's expectation list, its window ending expect_ms from now (the upstream's expect_timeout_ms, 1000 by
+;   default: .NET's Expect100ContinueTimeout). Every expectation window is as long, so the list stays in the order they
+;   end, as the timer list does with the response windows. The links and the end are the timer list's own fields: a
+;   stream is on one of the two lists at most (uh2_continue, uh2_refuse move it to the timer list).
+;   In: r12 = uh2, rdi = usend (open, on no timer list). Clobbers rax, rcx, rdx and the flags; keeps rdi.
+; -----------------------------------------------------------------------------
+align 16
+uh2_expect:
+    mov     rax, [r12 + uh2.conn]
+    mov     rcx, [rax + conn.worker]
+    mov     rcx, [rcx + worker.now_ms]
+    mov     rax, [rax + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    mov     eax, [rax + upstream.expect_ms]
+    add     rax, rcx
+    mov     [rdi + usend.h2_due], rax
+    mov     qword [rdi + usend.h2_tnext], 0
+    mov     rdx, [r12 + uh2.expecting_tail]
+    mov     [rdi + usend.h2_tprev], rdx
+    test    rdx, rdx
+    jz      .first
+    mov     [rdx + usend.h2_tnext], rdi
+    jmp     .tail
+.first:
+    mov     [r12 + uh2.expecting], rdi
+.tail:
+    mov     [r12 + uh2.expecting_tail], rdi
+    or      dword [rdi + usend.h2_flags], UH2S_EXPECT
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_unexpect: (C3b) a stream off its connection's expectation list, when on it (UH2S_EXPECT): its expectation ended
+;   (a 100, its window, a final answer), or it leaves the connection (uh2_unlink).
+;   In: r12 = uh2, rdi = usend. Clobbers rax, rcx and the flags; keeps rdi.
+; -----------------------------------------------------------------------------
+align 16
+uh2_unexpect:
+    test    dword [rdi + usend.h2_flags], UH2S_EXPECT
+    jz      .out
+    and     dword [rdi + usend.h2_flags], ~UH2S_EXPECT
+    mov     rax, [rdi + usend.h2_tnext]
+    mov     rcx, [rdi + usend.h2_tprev]
+    test    rcx, rcx
+    jz      .first
+    mov     [rcx + usend.h2_tnext], rax
+    jmp     .back
+.first:
+    mov     [r12 + uh2.expecting], rax
+.back:
+    test    rax, rax
+    jz      .last
+    mov     [rax + usend.h2_tprev], rcx
+    ret
+.last:
+    mov     [r12 + uh2.expecting_tail], rcx
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_continue: (C3b) a held content goes - the server's 100 (Continue) for its stream came, or its expectation's window
+;   ended (ha_uh2_expire), as .NET's handler sends it then. .hold is 0 for good (a stream that goes again on another
+;   connection sends at once, as RFC 9110 10.1.1 lets a client), the stream waits on the server from now (its response
+;   window: uh2_time), and an upload's caller hears it may send its pieces (on_sent(context, NULL, 0), before any
+;   piece's own: pieces it sent meanwhile are held, in order). The content goes at the turn's pump (uh2_settle).
+;   In: r12 = uh2, rdi = usend (UH2S_EXPECT). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+uh2_continue:
+    push    r13                             ; one push: aligned for the call
+    mov     r13, rdi
+    call    uh2_unexpect
+    mov     qword [r13 + usend.hold], 0
+    mov     rdi, r13
+    call    uh2_time
+    test    dword [r13 + usend.stream], UST_UPLOAD
+    jz      .out
+    mov     rdi, [r13 + usend.context]
+    xor     esi, esi                        ; no piece: the body may come
+    xor     edx, edx
+    call    [r13 + usend.on_sent]
+.out:
+    pop     r13
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_refuse: (C3b) a final answer came for a stream holding its content, before the server's 100 and before the
+;   window ended: the content never goes. .hold is 0 for good, a whole body's rest is dropped (.h2_data_left 0), an
+;   upload's pieces go back -ECANCELED - and later ones too (uh2_upload_stop: UST_UNWANTED) -, and the stream waits on
+;   the server for the rest of its answer (uh2_time). At the answer's end the stream is reset with CANCEL, its content
+;   not ended (uh2_answer, uh2_close_stream), and the connection is kept - where HTTP/1.1 closes it (expect_refuse).
+;   In: r12 = uh2, rdi = usend (UH2S_EXPECT). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+uh2_refuse:
+    push    r13                             ; one push: aligned for the calls
+    mov     r13, rdi
+    call    uh2_unexpect
+    xor     eax, eax
+    mov     [r13 + usend.hold], rax
+    mov     [r13 + usend.h2_data_left], rax
+    mov     rdi, r13
+    call    uh2_time
+    test    dword [r13 + usend.stream], UST_UPLOAD
+    jz      .out
+    mov     rdi, r13
+    mov     esi, -ECANCELED
+    call    uh2_upload_stop
+.out:
+    pop     r13
+    ret
+
+; -----------------------------------------------------------------------------
 ; uh2_touch: (C3a step 3) a frame of a stream's own came - a head (interim ones too), DATA, trailers, a WINDOW_UPDATE
 ;   for its content -: one waiting on the server has its window run again from now (uh2_time); one waiting on its
 ;   caller has none to move (its frames are held).
@@ -3981,7 +4392,8 @@ uh2_touch:
 ;   held is dropped, as C2's stream_finish drops it) - both stream_finish's, through uh2_fail_request; else the record
 ;   waits detached with what it holds and the failure (uh2_detach) for the reader's next resume or read
 ;   (ha_uh2_control): a paused or idle reader meets it behind the octets, as it meets an HTTP/1.1 connection's end
-;   behind the kernel's.
+;   behind the kernel's. (C3b) An upload's pieces held go back first, with the failure (uh2_upload_stop), whichever
+;   way its reader hears it.
 ;   In: rdi = usend (off the connection's lists), esi = the failure (< 0). Clobbers the caller-saved registers. Keeps
 ;   rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -3989,6 +4401,18 @@ align 16
 uh2_end:
     test    dword [rdi + usend.stream], UST_HEAD
     jz      uh2_fail_request                ; (a tail call) an answer that did not stream
+    test    dword [rdi + usend.stream], UST_UPLOAD
+    jz      .streamed
+    ; (C3b) An upload whose answer streams: the pieces it holds are its caller's again now, with the failure - its
+    ; reader may hear the failure later (detached, behind what it holds), its pieces may not wait for that.
+    push    rdi
+    push    rsi
+    sub     rsp, 8                          ; two pushes + 8: aligned for the call
+    call    uh2_upload_stop
+    add     rsp, 8
+    pop     rsi
+    pop     rdi
+.streamed:
     and     dword [rdi + usend.h2_flags], ~UH2S_CALLER  ; (off the connection: its count went with its list's)
     cmp     qword [rdi + usend.h2_held], 0
     jne     uh2_detach                      ; (a tail call) octets wait for the reader: the failure behind them
@@ -4283,6 +4707,13 @@ ha_uh2_drain:
     call    uh2_control                     ; (no room: the stream ends here all the same)
     mov     rdi, r13
     call    uh2_unlink
+    ; (C3b) An upload whose answer is given up while its pieces still go: the reset ends them too - back, -ECANCELED.
+    test    dword [r13 + usend.stream], UST_UPLOAD
+    jz      .final
+    mov     rdi, r13
+    mov     esi, -ECANCELED
+    call    uh2_upload_stop
+.final:
     mov     rdi, r13
     mov     esi, r14d
     call    uh2_final

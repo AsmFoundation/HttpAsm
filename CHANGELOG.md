@@ -43,6 +43,18 @@ by create until now, is HTTP/2 over TLS alone (`RequestVersionExact` 2.0): creat
 configuration offers `h2`, and a server that chooses anything else fails its requests with `-EPROTO`. Before this a
 TLS member's server choosing `h2` failed the request with `-EPROTO`. Not released yet.
 
+(2026-12-19, C3b) Request bodies over HTTP/2 beyond a whole one. An upload (`httpasm_upstream_post_upload`) to an
+HTTP/2 member is a stream whose pieces go as DATA frames as they come: each copied into frames within the stream's
+and the connection's windows and given back to `on_sent` once in them, the last piece's END_STREAM ending the body
+(an empty DATA frame for an empty last piece). A known length goes as `content-length`; no `Transfer-Encoding` and
+no chunked framing are sent. The answer may stream while its upload still goes; one that ends first resets the
+stream with CANCEL and gives the pieces held back with `-ECANCELED`. A stream the server refused (REFUSED_STREAM,
+or past GOAWAY's last stream id) goes again only while none of its pieces went back, else it fails `-ECONNRESET`.
+Expect: 100-continue holds a whole body or an upload's pieces until the server's 100 or `expect_timeout_ms`; a
+final answer first refuses the content, the stream reset with CANCEL at the answer's end and the connection kept,
+where HTTP/1.1 closes it. Before this an upload to an HTTP/2 member failed with `-EOPNOTSUPP`, and an expectation's
+content went at once. Not released yet.
+
 ### Added: streamed answers for posted requests (2026-12-18)
 
 Six calls beside `httpasm_upstream_post` (httpasm.h, "Upstreams"; M5's client, phase C2):
