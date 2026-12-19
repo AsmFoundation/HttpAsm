@@ -2042,9 +2042,23 @@ public sealed unsafe class UpstreamH2Tests
                 peer.SendGoAway(0, H2Peer.NoError);
             }
 
-            peer.Sync();
-            again = peer.TryReadRequest(300) is not null;
-            synced.Set();
+            try
+            {
+                peer.Sync();
+                again = peer.TryReadRequest(300) is not null;
+            }
+            catch (Exception e) when (how == "goaway" && e is IOException or SocketException)
+            {
+                // After GOAWAY the client may close at once: its one stream ended with the head and GOAWAY lets the
+                // connection carry nothing new, so the PING can find it closed (the coverage run of 2026-12-19 met
+                // that, "the origin never synced"). Closed, it sent nothing again on it; a new connection would show
+                // in origin.Connections.
+            }
+            finally
+            {
+                synced.Set();
+            }
+
             peer.WaitForClose();
         });
         using var streams = new StreamEngine(workers: 1);
