@@ -712,6 +712,13 @@ internal sealed record UpstreamReply(byte[]? Bytes, bool Close = false, bool Sil
 /// </summary>
 internal sealed class ScriptedUpstream : IDisposable
 {
+    /// <summary>
+    /// The sockets holding <see cref="ClosedPort"/>'s ports, bound and never listening, kept for the process's life (a
+    /// few dozen in a whole suite): a test may dial its closed port until it ends, and a hold let go would free the port
+    /// for another test's listener again. The process's end closes them.
+    /// </summary>
+    private static readonly ConcurrentBag<Socket> HeldPorts = [];
+
     /// <summary>The listener.</summary>
     private readonly TcpListener listener = new(IPAddress.Loopback, 0);
 
@@ -753,16 +760,49 @@ internal sealed class ScriptedUpstream : IDisposable
     public ConcurrentQueue<UpstreamRequest> Requests { get; } = new();
 
     /// <summary>
-    /// A port on 127.0.0.1 nothing listens on (a listener's, closed): a dial to it is refused at once.
+    /// A port on 127.0.0.1 nothing listens on, and nothing can while the process runs: a dial to it is refused at once.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A socket bound to the port and never listening holds it (<see cref="HeldPorts"/>): a SYN to a port with no
+    /// listener is answered RST - the dial's ECONNREFUSED. The socket is bound without SO_REUSEADDR, so no other socket
+    /// can bind the port (Linux shares a port only between sockets that all set it), and no dial takes it as its
+    /// ephemeral source port (connect's own port choice passes over a port bound explicitly): neither another test's
+    /// listener nor a dial connecting to itself can answer on it.
+    /// </para>
+    /// <para>
+    /// The socket is made with <see cref="ProtocolType.Unspecified"/> (TCP all the same: protocol 0 of a stream socket),
+    /// because .NET's Bind sets SO_REUSEADDR on every socket made with <see cref="ProtocolType.Tcp"/> on Linux, whatever
+    /// was set before (as Windows lets a bind pass a TIME_WAIT): measured 2026-12-19, a Tcp holder - even with
+    /// ExclusiveAddressUse - let a TcpListener and a dual-stack listener bind and listen on its port, an Unspecified one
+    /// refused both (AddressAlreadyInUse).
+    /// </para>
+    /// <para>
+    /// Until 2026-12-19 the port was a listener's, closed at once - free again for the suite's parallel tests to take
+    /// in between: CI 50415829343 (the suite at v4 on epoll) answered ProxyTests.MapsUpstreamFailures' refused member
+    /// 504, a head that never came, where a refusal's 502 was due - its dial had reached a listener.
+    /// </para>
+    /// </remarks>
     /// <returns>The port.</returns>
+    /// <exception cref="SocketException">No port could be bound (none free).</exception>
     public static int ClosedPort()
     {
-        var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        return port;
+        // Unspecified, not Tcp: .NET's Bind would set SO_REUSEADDR on a Tcp socket (see the remarks).
+        var holder = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Unspecified);
+        try
+        {
+            // Explicitly off too: the hold must never be shareable.
+            holder.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, false);
+            holder.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        }
+        catch
+        {
+            holder.Dispose();
+            throw;
+        }
+
+        HeldPorts.Add(holder);
+        return ((IPEndPoint)holder.LocalEndPoint!).Port;
     }
 
     /// <summary>Stops listening and closes every connection (silent ones end now).</summary>
