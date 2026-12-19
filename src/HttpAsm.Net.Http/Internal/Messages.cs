@@ -24,8 +24,31 @@ namespace HttpAsm.Net.Http.Internal;
 /// <param name="Host">(C1) The URI's host as sent and judged (<see cref="Uri.IdnHost"/>: an IDN as its A-labels).</param>
 /// <param name="HostIsAddress">(C1) <paramref name="Host"/> is an address literal: no server name is sent for it
 /// (RFC 6066 3), and the certificate must name the address itself.</param>
+/// <param name="Kind">(C3c) The protocol the request asked for (<see cref="ProtocolKind"/>): part of the key, so the
+/// requests of each kind have connections of their own, as .NET's handler keeps its HTTP/1.1 and HTTP/2 ones apart.</param>
 internal readonly record struct Origin(IPAddress Address, ushort Port, string Authority, bool Tls = false, string Host = "",
-                                       bool HostIsAddress = false);
+                                       bool HostIsAddress = false, ProtocolKind Kind = ProtocolKind.Http11);
+
+/// <summary>
+/// (C3c) The protocols a request may be carried in, chosen from its version and policy as .NET's
+/// <see cref="SocketsHttpHandler"/> tries HTTP/2 (<see cref="HttpAsmHandler"/>'s KindOf): each is an upstream member's
+/// kind, and over TLS an ALPN list of its own.
+/// </summary>
+internal enum ProtocolKind : byte
+{
+    /// <summary>HTTP/1.1 alone: a plain member, or a TLS one offering "http/1.1" - HttpClient's default (1.1 under
+    /// <see cref="HttpVersionPolicy.RequestVersionOrLower"/>), and every request the blocking engine carries.</summary>
+    Http11,
+
+    /// <summary>The server's choice, over TLS only: a TLS member offering "h2" and "http/1.1" (2.0 under
+    /// <see cref="HttpVersionPolicy.RequestVersionOrLower"/>, or 1.1 under
+    /// <see cref="HttpVersionPolicy.RequestVersionOrHigher"/>); the answer's version says which it spoke.</summary>
+    Either,
+
+    /// <summary>HTTP/2 alone: in the clear by prior knowledge (an H2C member), over TLS offering "h2" alone (TLS with
+    /// H2C) - 2.0 with no lower version allowed. A TLS server that chooses anything else fails the request.</summary>
+    Http2,
+}
 
 /// <summary>
 /// One request's head encoded for the library's HTTP/1.1 writer: the method, target, authority and fields as octets
@@ -560,7 +583,15 @@ internal static class ResponseBuilder
         var response = new HttpResponseMessage((HttpStatusCode)head->Status)
         {
             RequestMessage = request,
-            Version = head->Version == 10 ? HttpVersion.Version10 : HttpVersion.Version11,
+            // The answer's own version, as .NET's handler sets it: (C3c) 20 from an HTTP/2 stream's head
+            // (httpasm_h2_response), 10 or 11 from an HTTP/1.1 head - the protocol the connection spoke, whatever the
+            // request asked for.
+            Version = head->Version switch
+            {
+                10 => HttpVersion.Version10,
+                20 => HttpVersion.Version20,
+                _ => HttpVersion.Version11,
+            },
         };
         response.Content = content;
         for (var i = 0; i < head->FieldCount; i++)

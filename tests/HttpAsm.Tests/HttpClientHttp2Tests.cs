@@ -1,0 +1,319 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using HttpAsm.Net.Http;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// (M5's client, C3c step 1) HTTP/2 through HttpAsmHandler's workers engine: a request's version and policy choose its
+/// protocol as .NET's SocketsHttpHandler does - checked case by case beside SocketsHttpHandler itself, against ASP.NET
+/// Core's Kestrel over TLS (HTTP/1.1 and HTTP/2 by ALPN: an independent HTTP/2 and TLS) and the library's own server in
+/// the clear (HTTP/1.1 and HTTP/2 by prior knowledge on one port) -, HttpResponseMessage.Version is the answer's own,
+/// and over HTTP/2 the handler streams answers, uploads, expects 100 (Continue) and multiplexes many requests on one
+/// connection. The blocking engine speaks HTTP/1.1 alone: a request that may go lower goes as HTTP/1.1 there, one that
+/// must be HTTP/2 is refused, as is HTTP/3 until C4.
+/// </summary>
+public sealed class HttpClientHttp2Tests
+{
+    /// <summary>A Kestrel server on 127.0.0.1 (its own port), and the protocol of every request it served.</summary>
+    /// <param name="App">The application (stop and dispose it).</param>
+    /// <param name="Port">Its port.</param>
+    /// <param name="Connections">Each request's connection id, for the multiplexing's count.</param>
+    private sealed record KestrelOrigin(WebApplication App, int Port, ConcurrentBag<string> Connections) : IAsyncDisposable
+    {
+        /// <summary>Stops the server and disposes it.</summary>
+        /// <returns>The work.</returns>
+        public async ValueTask DisposeAsync()
+        {
+            await App.StopAsync();
+            await App.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// Kestrel on 127.0.0.1 with these protocols, over TLS with the certificate when one is given: GET /protocol answers
+    /// the request's protocol ("HTTP/1.1", "HTTP/2"); POST /echo answers its protocol, the body's length and SHA-256;
+    /// GET /big streams 1 MiB in 64 KiB writes, flushed one by one.
+    /// </summary>
+    /// <param name="protocols">The protocols the endpoint takes.</param>
+    /// <param name="certificate">The server's certificate with its key, or null for the clear.</param>
+    /// <param name="ct">Cancels the start.</param>
+    /// <returns>The running origin.</returns>
+    private static async Task<KestrelOrigin> Kestrel(HttpProtocols protocols, X509Certificate2? certificate, CancellationToken ct)
+    {
+        var connections = new ConcurrentBag<string>();
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0, listen =>
+        {
+            listen.Protocols = protocols;
+            if (certificate is not null)
+            {
+                listen.UseHttps(certificate);
+            }
+        }));
+        builder.Logging.ClearProviders();
+        var app = builder.Build();
+        app.MapGet("/protocol", (HttpContext context) =>
+        {
+            connections.Add(context.Connection.Id);
+            return context.Request.Protocol;
+        });
+        app.MapPost("/echo", async (HttpContext context) =>
+        {
+            using var copy = new MemoryStream();
+            await context.Request.Body.CopyToAsync(copy, context.RequestAborted);
+            byte[] body = copy.ToArray();
+            await context.Response.WriteAsync($"{context.Request.Protocol} {body.Length}|{Convert.ToHexString(SHA256.HashData(body))}", context.RequestAborted);
+        });
+        app.MapGet("/big", async (HttpContext context) =>
+        {
+            context.Response.Headers["x-protocol"] = context.Request.Protocol;
+            byte[] piece = UpstreamH2Tests.Pattern(64 * 1024);
+            for (int i = 0; i < 16; i++)
+            {
+                await context.Response.Body.WriteAsync(piece, context.RequestAborted);
+                await context.Response.Body.FlushAsync(context.RequestAborted);
+            }
+        });
+        await app.StartAsync(ct);
+        int port = new Uri(app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First()).Port;
+        return new KestrelOrigin(app, port, connections);
+    }
+
+    /// <summary>HttpAsmHandler trusting the test root, one worker, the engine given.</summary>
+    /// <param name="root">The root its TLS trusts.</param>
+    /// <param name="engine">The engine.</param>
+    /// <returns>The client (dispose it).</returns>
+    private static HttpClient Ours(X509Certificate2 root, HttpAsmClientEngine engine = HttpAsmClientEngine.Workers) =>
+        new(new HttpAsmHandler(new HttpAsmClientOptions
+        {
+            Engine = engine,
+            Workers = 1,
+            Tls = new HttpAsmTlsOptions { TrustedRoots = [root] },
+        }));
+
+    /// <summary>.NET's own handler, the reference: it accepts the test server's certificate (the test's PKI is no
+    /// system anchor).</summary>
+    /// <returns>The client (dispose it).</returns>
+    private static HttpClient Theirs() =>
+        new(new SocketsHttpHandler
+        {
+            SslOptions = { RemoteCertificateValidationCallback = (_, _, _, _) => true },
+        });
+
+    /// <summary>A GET of /protocol with this version and policy: the answer's version and body, or the exception's
+    /// type.</summary>
+    /// <param name="client">The client.</param>
+    /// <param name="url">The URL.</param>
+    /// <param name="version">The request's version.</param>
+    /// <param name="policy">Its policy.</param>
+    /// <returns>"version body", or the exception's type name.</returns>
+    private static async Task<string> Probe(HttpClient client, string url, Version version, HttpVersionPolicy policy)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, url) { Version = version, VersionPolicy = policy };
+        try
+        {
+            using HttpResponseMessage response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+            return $"{response.Version} {await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken)}";
+        }
+        catch (Exception e) when (e is HttpRequestException or NotSupportedException)
+        {
+            return e.GetType().Name;
+        }
+    }
+
+    /// <summary>
+    /// Over https (Kestrel: HTTP/1.1 and HTTP/2 by ALPN) each version and policy is carried as SocketsHttpHandler carries
+    /// it, and the answer's version says so: 1.x under OrLower or Exact HTTP/1.1, under OrHigher HTTP/2; 2.0 under any
+    /// policy HTTP/2; 3.0 under OrLower HTTP/2 (HTTP/3 comes with C4). The server's own word (its request's protocol)
+    /// agrees with the version.
+    /// </summary>
+    /// <param name="major">The request's major version.</param>
+    /// <param name="policy">Its policy.</param>
+    /// <param name="expected">The answer's version and the server's protocol.</param>
+    [Theory]
+    [InlineData(1, HttpVersionPolicy.RequestVersionOrLower, "1.1 HTTP/1.1")]
+    [InlineData(1, HttpVersionPolicy.RequestVersionExact, "1.1 HTTP/1.1")]
+    [InlineData(1, HttpVersionPolicy.RequestVersionOrHigher, "2.0 HTTP/2")]
+    [InlineData(2, HttpVersionPolicy.RequestVersionOrLower, "2.0 HTTP/2")]
+    [InlineData(2, HttpVersionPolicy.RequestVersionExact, "2.0 HTTP/2")]
+    [InlineData(2, HttpVersionPolicy.RequestVersionOrHigher, "2.0 HTTP/2")]
+    [InlineData(3, HttpVersionPolicy.RequestVersionOrLower, "2.0 HTTP/2")]
+    public async Task ChoosesTheProtocolOverTlsAsDotNetDoes(int major, HttpVersionPolicy policy, string expected)
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using var pki = new TlsTestPki();
+        await using KestrelOrigin origin = await Kestrel(HttpProtocols.Http1AndHttp2, pki.Server, ct);
+        using HttpClient ours = Ours(pki.Root);
+        using HttpClient theirs = Theirs();
+        var version = new Version(major, major == 1 ? 1 : 0);
+        string url = $"https://localhost:{origin.Port}/protocol";
+        Assert.Equal(expected, await Probe(ours, url, version, policy));
+        if (major < 3)
+        {
+            // .NET's handler tries HTTP/3 for 3.0 (no QUIC here, so its fallback is its own matter): compared below 3.
+            Assert.Equal(expected, await Probe(theirs, url, version, policy));
+        }
+    }
+
+    /// <summary>
+    /// In the clear (the library's own server: HTTP/1.1, and HTTP/2 by prior knowledge, on one port) HTTP/2 is spoken
+    /// only where no lower version is allowed - 2.0 under Exact or OrHigher -, as SocketsHttpHandler does: every other
+    /// request is HTTP/1.1, 2.0 under OrLower included, and 1.1 under OrHigher (no h2c upgrade in either handler). The
+    /// server reads the version each request came in (11 or 20).
+    /// </summary>
+    /// <param name="major">The request's major version.</param>
+    /// <param name="policy">Its policy.</param>
+    /// <param name="expected">The answer's version and the version the server read.</param>
+    [Theory]
+    [InlineData(1, HttpVersionPolicy.RequestVersionOrLower, "1.1 11")]
+    [InlineData(1, HttpVersionPolicy.RequestVersionExact, "1.1 11")]
+    [InlineData(1, HttpVersionPolicy.RequestVersionOrHigher, "1.1 11")]
+    [InlineData(2, HttpVersionPolicy.RequestVersionOrLower, "1.1 11")]
+    [InlineData(2, HttpVersionPolicy.RequestVersionExact, "2.0 20")]
+    [InlineData(2, HttpVersionPolicy.RequestVersionOrHigher, "2.0 20")]
+    public async Task ChoosesTheProtocolInTheClearAsDotNetDoes(int major, HttpVersionPolicy policy, string expected)
+    {
+        Platform.RequireLinuxX64();
+        using var server = new TestServer(x => x.Respond(200, $"{x.Version}"));
+        using var pki = new TlsTestPki();
+        using HttpClient ours = Ours(pki.Root);
+        using HttpClient theirs = Theirs();
+        var version = new Version(major, major == 1 ? 1 : 0);
+        string url = $"http://127.0.0.1:{server.Port}/protocol";
+        Assert.Equal(expected, await Probe(ours, url, version, policy));
+        Assert.Equal(expected, await Probe(theirs, url, version, policy));
+    }
+
+    /// <summary>
+    /// HTTP/2 alone against a server that speaks HTTP/1.1 alone (Kestrel over TLS, Http1): 2.0 under Exact fails - the
+    /// server cannot choose h2 -, as it does for SocketsHttpHandler; 2.0 under OrLower is answered over HTTP/1.1.
+    /// </summary>
+    [Fact]
+    public async Task FailsHttp2AloneAgainstAnHttp11Server()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using var pki = new TlsTestPki();
+        await using KestrelOrigin origin = await Kestrel(HttpProtocols.Http1, pki.Server, ct);
+        using HttpClient ours = Ours(pki.Root);
+        using HttpClient theirs = Theirs();
+        string url = $"https://localhost:{origin.Port}/protocol";
+        Assert.Equal(nameof(HttpRequestException), await Probe(ours, url, HttpVersion.Version20, HttpVersionPolicy.RequestVersionExact));
+        Assert.Equal(nameof(HttpRequestException), await Probe(theirs, url, HttpVersion.Version20, HttpVersionPolicy.RequestVersionExact));
+        Assert.Equal("1.1 HTTP/1.1", await Probe(ours, url, HttpVersion.Version20, HttpVersionPolicy.RequestVersionOrLower));
+    }
+
+    /// <summary>
+    /// What cannot be carried is refused, never sent as something else: 3.0 with no lower version allowed (HTTP/3 comes
+    /// with C4), and on the blocking engine - HTTP/1.1 alone - a request that must be HTTP/2; one that may go lower is
+    /// answered over HTTP/1.1 there.
+    /// </summary>
+    [Fact]
+    public async Task RefusesWhatItCannotCarry()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using var pki = new TlsTestPki();
+        await using KestrelOrigin origin = await Kestrel(HttpProtocols.Http1AndHttp2, pki.Server, ct);
+        string url = $"https://localhost:{origin.Port}/protocol";
+        using HttpClient workers = Ours(pki.Root);
+        Assert.Equal(nameof(NotSupportedException), await Probe(workers, url, HttpVersion.Version30, HttpVersionPolicy.RequestVersionExact));
+        Assert.Equal(nameof(NotSupportedException), await Probe(workers, url, HttpVersion.Version30, HttpVersionPolicy.RequestVersionOrHigher));
+        using HttpClient blocking = Ours(pki.Root, HttpAsmClientEngine.Blocking);
+        Assert.Equal(nameof(NotSupportedException), await Probe(blocking, url, HttpVersion.Version20, HttpVersionPolicy.RequestVersionExact));
+        Assert.Equal("1.1 HTTP/1.1", await Probe(blocking, url, HttpVersion.Version20, HttpVersionPolicy.RequestVersionOrLower));
+    }
+
+    /// <summary>
+    /// Over HTTP/2 the handler's C2 paths hold: a 1 MiB answer read as a stream as it comes, a 3 MiB upload of unknown
+    /// length (a StreamContent: the library's pieces as DATA frames), a whole body (ByteArrayContent), and an upload that
+    /// expects 100 (Continue) - Kestrel over TLS with h2 chosen, every answer saying HTTP/2, every body whole.
+    /// </summary>
+    [Fact]
+    public async Task CarriesStreamsUploadsAndExpectationsOverHttp2()
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using var pki = new TlsTestPki();
+        await using KestrelOrigin origin = await Kestrel(HttpProtocols.Http1AndHttp2, pki.Server, ct);
+        using HttpClient client = Ours(pki.Root);
+        client.DefaultRequestVersion = HttpVersion.Version20;
+        client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact;
+        string baseUrl = $"https://localhost:{origin.Port}";
+
+        using (HttpResponseMessage big = await client.GetAsync($"{baseUrl}/big", HttpCompletionOption.ResponseHeadersRead, ct))
+        {
+            Assert.Equal("HTTP/2", big.Headers.GetValues("x-protocol").Single());
+            Assert.Equal(HttpVersion.Version20, big.Version);
+            await using Stream stream = await big.Content.ReadAsStreamAsync(ct);
+            using var copy = new MemoryStream();
+            await stream.CopyToAsync(copy, ct);
+            byte[] piece = UpstreamH2Tests.Pattern(64 * 1024);
+            Assert.Equal(Enumerable.Repeat(piece, 16).SelectMany(p => p).ToArray(), copy.ToArray());
+        }
+
+        byte[] upload = UpstreamH2Tests.Pattern(3 << 20);
+        using (var content = new StreamContent(new MemoryStream(upload, writable: false)))
+        {
+            content.Headers.ContentLength = null;                   // unknown length: the pieces end the stream
+            using HttpResponseMessage echoed = await client.PostAsync($"{baseUrl}/echo", content, ct);
+            Assert.Equal($"HTTP/2 {upload.Length}|{UpstreamH2Tests.Digest(upload)}", await echoed.Content.ReadAsStringAsync(ct));
+        }
+
+        byte[] whole = UpstreamH2Tests.Pattern(100_000);
+        using (HttpResponseMessage echoed = await client.PostAsync($"{baseUrl}/echo", new ByteArrayContent(whole), ct))
+        {
+            Assert.Equal($"HTTP/2 {whole.Length}|{UpstreamH2Tests.Digest(whole)}", await echoed.Content.ReadAsStringAsync(ct));
+        }
+
+        // A message of the caller's carries its own version (HttpClient's defaults are for the messages it makes).
+        using (var expecting = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/echo")
+        {
+            Content = new StreamContent(new MemoryStream(upload, writable: false)),
+            Version = HttpVersion.Version20,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        })
+        {
+            expecting.Headers.ExpectContinue = true;
+            using HttpResponseMessage echoed = await client.SendAsync(expecting, ct);
+            Assert.Equal(HttpVersion.Version20, echoed.Version);
+            Assert.Equal($"HTTP/2 {upload.Length}|{UpstreamH2Tests.Digest(upload)}", await echoed.Content.ReadAsStringAsync(ct));
+        }
+    }
+
+    /// <summary>
+    /// Thirty-two requests at once over HTTP/2 share one connection (one worker, EnableMultipleHttp2Connections off by
+    /// the library's default): Kestrel sees every one of them on a single connection, in the clear by prior knowledge
+    /// (Kestrel's HTTP/2-only endpoint) and over TLS.
+    /// </summary>
+    /// <param name="tls">Over TLS (h2 by ALPN), else in the clear (prior knowledge).</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MultiplexesRequestsOnOneConnection(bool tls)
+    {
+        Platform.RequireLinuxX64();
+        var ct = TestContext.Current.CancellationToken;
+        using var pki = new TlsTestPki();
+        await using KestrelOrigin origin = await Kestrel(tls ? HttpProtocols.Http1AndHttp2 : HttpProtocols.Http2, tls ? pki.Server : null, ct);
+        using HttpClient client = Ours(pki.Root);
+        client.DefaultRequestVersion = HttpVersion.Version20;
+        client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact;
+        string url = $"{(tls ? "https" : "http")}://{(tls ? "localhost" : "127.0.0.1")}:{origin.Port}/protocol";
+        string[] answers = await Task.WhenAll(Enumerable.Range(0, 32).Select(_ => client.GetStringAsync(url, ct)));
+        Assert.All(answers, a => Assert.Equal("HTTP/2", a));
+        Assert.Single(origin.Connections.Distinct());
+    }
+}

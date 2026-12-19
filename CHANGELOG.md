@@ -10,6 +10,23 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Added: HTTP/2 in the `HttpClient` handler (2026-12-19)
+
+`HttpAsmHandler`'s workers engine speaks HTTP/2 (M5's client, C3c step 1) for a request whose version and policy ask
+for it, as .NET's `SocketsHttpHandler` reads them: over https for 2.0 under any policy, or 1.1 under
+`RequestVersionOrHigher` - ALPN offering `h2` and `http/1.1` where a lower version is allowed, `h2` alone where it is
+not -, and in the clear by prior knowledge for 2.0 under `RequestVersionExact` or `RequestVersionOrHigher`.
+`HttpResponseMessage.Version` is the answer's own (2.0 over HTTP/2). An origin's requests of each kind (HTTP/1.1
+alone, the server's choice, HTTP/2 alone) have connections of their own. A request for 3.0 is refused unless it may go
+lower; the blocking engine sends a request that may go lower as HTTP/1.1 and refuses one that must be HTTP/2 (before
+this every request above 1.1 that could not go lower was refused). Not released yet.
+
+### Fixed: `:scheme` over TLS (2026-12-19)
+
+An HTTP/2 request over TLS to an upstream member now carries `:scheme: https`; C3a step 4 sent `http` on every
+connection, which Kestrel answers with RST_STREAM(PROTOCOL_ERROR) on every stream ("does not match the transport
+scheme"). Not released yet.
+
 ### Added: HTTP/2 to upstream members (2026-12-18)
 
 A member marked `HTTPASM_UPSTREAM_MEMBER_H2C` (2) is spoken to in HTTP/2 in the clear by prior knowledge (httpasm.h,

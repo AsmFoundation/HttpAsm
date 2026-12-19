@@ -269,8 +269,10 @@ internal struct HttpAsmUpstreamMember
     /// <summary>IPv4 or IPv6, and its port (not 0).</summary>
     public HttpAsmAddress Address;
     /// <summary>
-    /// HTTPASM_UPSTREAM_MEMBER_PLAIN (0): HTTP/1.1 in the clear; <see cref="Native.UpstreamMemberTls"/> (1): HTTP/1.1
-    /// over TLS, the handshake run in the worker's loop under <see cref="HttpAsmUpstreamOptions.Tls"/>.
+    /// HTTPASM_UPSTREAM_MEMBER_PLAIN (0): HTTP/1.1 in the clear; <see cref="Native.UpstreamMemberTls"/> (1): over TLS,
+    /// the handshake run in the worker's loop under <see cref="HttpAsmUpstreamOptions.Tls"/> - HTTP/1.1, or (C3c)
+    /// HTTP/2 when the configuration offers h2 and the server chooses it; <see cref="Native.UpstreamMemberH2c"/> (2):
+    /// HTTP/2 in the clear by prior knowledge, and with TLS (3) HTTP/2 over TLS alone.
     /// </summary>
     public uint Flags;
     /// <summary>Zero.</summary>
@@ -541,6 +543,11 @@ internal static unsafe partial class Native
     /// <summary>(C1) HTTPASM_UPSTREAM_MEMBER_TLS: a member spoken to over TLS (the upstream's
     /// <see cref="HttpAsmUpstreamOptions.Tls"/> configuration).</summary>
     internal const uint UpstreamMemberTls = 1;
+
+    /// <summary>(C3c) HTTPASM_UPSTREAM_MEMBER_H2C: a member spoken to in HTTP/2 - in the clear by prior knowledge, or with
+    /// <see cref="UpstreamMemberTls"/> over TLS alone (the configuration must offer h2; a server choosing anything else
+    /// fails the request, -EPROTO).</summary>
+    internal const uint UpstreamMemberH2c = 2;
 
     /// <summary>(C1) HTTPASM_UPSTREAM_FAIL_FAST: a failed dial - a connect refused or timed out, a TLS handshake cut
     /// short or timed out - fails its request at once with its own error, and no member rests: a client's semantics

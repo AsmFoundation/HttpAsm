@@ -17,8 +17,10 @@ namespace HttpAsm.Net.Http;
 /// Phase C0 (docs/DESIGN.md, section 7, "M5's client"): plain HTTP/1.1 to an IPv4 or (2026-12-18) IPv6 address, or a
 /// name that resolves to one (its first IPv4 address, else its first IPv6 one), whole bodies both ways, connections
 /// pooled per origin; C1 adds https - HTTP/1.1 over TLS 1.3 or 1.2, the handshake and every record HttpAsm's, each
-/// server's chain validated against the system's trust anchors or <see cref="HttpAsmClientOptions.Tls"/>'s roots.
-/// Everything else - HTTP/2 and HTTP/3, streaming, redirects,
+/// server's chain validated against the system's trust anchors or <see cref="HttpAsmClientOptions.Tls"/>'s roots;
+/// C2 streams bodies both ways; (C3c) the workers engine speaks HTTP/2 - over TLS when ALPN chooses it, in the clear by
+/// prior knowledge - for requests whose version and policy ask for it, as .NET's handler reads them.
+/// Everything else - HTTP/3, redirects,
 /// cookies, decompression, credentials, proxies - comes with the later phases and is refused until then with an
 /// exception naming the phase, never served some other way (the owner's rule for the server, kept for the client).
 /// </para>
@@ -138,8 +140,9 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     /// <returns>The response.</returns>
     /// <exception cref="InvalidOperationException">The request has no URI, or a relative one; or (an https request)
     /// a trusted root of the options is no anchor the library can use.</exception>
-    /// <exception cref="NotSupportedException">A scheme other than http and https, or a version above 1.1 that the
-    /// policy does not let go lower: each names the phase that brings it.</exception>
+    /// <exception cref="NotSupportedException">A scheme other than http and https; (C3c) version 3.0 with no lower
+    /// version allowed (C4), or a request that must be HTTP/2 to the blocking engine (which speaks HTTP/1.1): each
+    /// names its fix.</exception>
     /// <exception cref="HttpRequestException">The name did not resolve (or resolved to no IPv4 or IPv6 address), the
     /// system's trust anchors did not load (an
     /// https request), or the engine's exchange failed - a TLS failure with its alert named. (C1) A failure forgets the
@@ -154,10 +157,18 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         // (C1) https: HTTP/1.1 over TLS 1.3 or 1.2, by HttpAsm's engine in either of the handler's engines.
         if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
             throw new NotSupportedException($"HttpAsmHandler serves http:// and https://; '{uri.Scheme}' is not a scheme it speaks.");
-        // HTTP/1.1 is all C0 speaks: a request for a later version only when its policy allows going lower.
-        if (request.Version.Major > 1 && request.VersionPolicy != HttpVersionPolicy.RequestVersionOrLower)
-            throw new NotSupportedException($"HttpAsmHandler speaks HTTP/1.1 in phase C0; HTTP/{request.Version} with {request.VersionPolicy} comes with C3 (HTTP/2) and C4 (HTTP/3).");
-        var origin = await ResolveAsync(uri, names, cancellationToken).ConfigureAwait(false);
+        // (C3c) The protocol the request asks for, from its version and policy (KindOf: HTTP/3 refused until C4 unless
+        // it may go lower). The blocking engine speaks HTTP/1.1 alone: a request that may go lower goes as HTTP/1.1
+        // there, and one that must be HTTP/2 is refused with the fix named - never sent as something else.
+        var tls = uri.Scheme == Uri.UriSchemeHttps;
+        var kind = KindOf(request.Version, request.VersionPolicy, tls);
+        if (!engine.SpeaksHttp2)
+        {
+            if (kind == ProtocolKind.Http2)
+                throw new NotSupportedException($"HttpAsmHandler's blocking engine speaks HTTP/1.1 alone; HTTP/{request.Version} with {request.VersionPolicy} must be HTTP/2: use HttpAsmClientEngine.Workers.");
+            kind = ProtocolKind.Http11;
+        }
+        var origin = (await ResolveAsync(uri, names, cancellationToken).ConfigureAwait(false)) with { Kind = kind };
         // (C1) Over https, a request's own Host header names the server as .NET's handler takes it: the name sent
         // (SNI) and the one the certificate must carry - the connection still goes to the URI's address. Its port, if
         // any, is no part of the name; a header that does not read as a host leaves the URI's.
@@ -179,6 +190,39 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             names.Forget(uri.IdnHost);
             throw;
         }
+    }
+
+    /// <summary>
+    /// (C3c) The protocol a request asks for, as .NET's <see cref="SocketsHttpHandler"/> tries HTTP/2: for a version of
+    /// 2.0 or above under any policy, or a lower one under <see cref="HttpVersionPolicy.RequestVersionOrHigher"/> - the
+    /// latter over https alone -, and in the clear only when no lower version is allowed (prior knowledge: neither
+    /// handler upgrades h2c). Where HTTP/1.1 is allowed too, over TLS the server chooses (<see cref="ProtocolKind.Either"/>:
+    /// ALPN "h2" and "http/1.1"); where it is not, HTTP/2 alone (<see cref="ProtocolKind.Http2"/>).
+    /// </summary>
+    /// <param name="version">The request's version.</param>
+    /// <param name="policy">Its policy.</param>
+    /// <param name="tls">An https request.</param>
+    /// <returns>The kind.</returns>
+    /// <exception cref="NotSupportedException">Version 3.0 or above with no lower version allowed: HTTP/3 comes with C4
+    /// (under <see cref="HttpVersionPolicy.RequestVersionOrLower"/> it is served as 2.0 would be).</exception>
+    /// <remarks>
+    /// Every case, by version and policy (OrLower, Exact, OrHigher), https then http: 1.x - Http11, Http11, Either; and
+    /// Http11 in the clear for all three. 2.0 - Either, Http2, Http2; in the clear Http11, Http2, Http2. 3.0 - Either,
+    /// refused, refused; in the clear Http11, refused, refused. HttpClient's default request (1.1, OrLower) is Http11.
+    /// </remarks>
+    internal static ProtocolKind KindOf(Version version, HttpVersionPolicy policy, bool tls)
+    {
+        if (version.Major >= 3 && policy != HttpVersionPolicy.RequestVersionOrLower)
+            throw new NotSupportedException($"HttpAsmHandler speaks HTTP/1.1 and HTTP/2; HTTP/{version} with {policy} comes with C4 (HTTP/3).");
+        var http2 = version.Major >= 2 || (policy == HttpVersionPolicy.RequestVersionOrHigher && tls);
+        if (!http2)
+            return ProtocolKind.Http11;
+        // A lower version allowed: HTTP/1.1 may carry it - over TLS when the server chooses it, in the clear always
+        // (.NET's handler prefers HTTP/1.1 there when it may: no prior knowledge is assumed).
+        var lower = policy == HttpVersionPolicy.RequestVersionOrLower || version.Major < 2;
+        if (!tls)
+            return lower ? ProtocolKind.Http11 : ProtocolKind.Http2;
+        return lower ? ProtocolKind.Either : ProtocolKind.Http2;
     }
 
     /// <summary>The request's origin: its host's address (an IPv4 or IPv6 literal, or the address its name resolves to:

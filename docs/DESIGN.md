@@ -11457,3 +11457,33 @@ alone"). Three steps:
    upstream flag `HTTPASM_UPSTREAM_ONE_WORKER` - its posts all go to one worker: a turn the upstream takes at its
    creation (a process-wide counter, so upstreams spread over the workers), modulo the posting server's workers -
    and in the handler an internal switch, read by C3e's benchmark, that sets it on the HTTP/2 upstreams.
+
+**C3c step 1, built** (2026-12-19). As designed:
+
+- **The choice** is `HttpAsmHandler.KindOf(version, policy, tls)`, its every case listed in its remarks;
+  `ProtocolKind` (Http11, Either, Http2) joins `Origin`, so each kind has its own upstream and connections.
+- **The engines:** the workers engine's `CreateUpstream` makes the member a kind - TLS, TLS with H2C, H2C - and gives
+  a TLS one `TlsClient.ConfigFor(kind)`: the `http/1.1` configuration as before, and the two offering `h2` made at
+  their first use. The blocking engine reports `SpeaksHttp2` false, and the handler sends a request that may go lower
+  as HTTP/1.1 there, refusing one that must be HTTP/2.
+- **The answer's version:** `Build` maps the head's 20 to `HttpVersion.Version20`.
+
+**Found on the way:** C3a step 4 sent `:scheme: http` over TLS. Kestrel resets every such stream with PROTOCOL_ERROR
+("does not match the transport scheme 'https'"); neither the library's own server nor step 4's raw origin over TLS
+compares the scheme with its transport. Fixed first in a commit of its own, its test now asserting "https"; that
+test fails on the code before it.
+
+Proven by `HttpClientHttp2Tests` (seven tests, eighteen cases), beside `SocketsHttpHandler` for the same requests:
+
+- every version and policy over https, against Kestrel (HTTP/1.1 and HTTP/2 by ALPN), and in the clear, against the
+  library's own server - the answer's version and the server's own record of the protocol agreeing;
+- HTTP/2 alone against a server that speaks HTTP/1.1 alone (an HttpRequestException, for both handlers), and 2.0
+  under `RequestVersionOrLower` answered over HTTP/1.1 there;
+- the refusals: 3.0 with no lower version, and the blocking engine with a request that must be HTTP/2;
+- over HTTP/2: a 1 MiB answer read as a stream, a 3 MiB upload of unknown length, a whole body, and an upload that
+  expects 100 (Continue);
+- 32 requests at once on one connection, in the clear and over TLS (Kestrel counted one connection).
+
+Run here (WSL, Release): the new class and every handler class pass on both backends (173 tests). As a negative
+control, the handler before this step failed eleven of the eighteen cases; the seven it passed are the cases it
+already served the same way (HTTP/1.1, the refusals).

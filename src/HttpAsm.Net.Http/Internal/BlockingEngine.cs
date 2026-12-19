@@ -17,6 +17,11 @@ internal interface IClientEngine : IDisposable
     /// <param name="cancellationToken">Cancels the wait for a connection and the exchange.</param>
     /// <returns>The response, its body read whole.</returns>
     Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, CancellationToken cancellationToken);
+
+    /// <summary>(C3c) Whether the engine carries HTTP/2 (<see cref="ProtocolKind.Either"/> and
+    /// <see cref="ProtocolKind.Http2"/> origins): the workers engine does; the blocking one speaks HTTP/1.1 alone, so
+    /// the handler sends a request that may go lower as HTTP/1.1 there and refuses one that must be HTTP/2.</summary>
+    bool SpeaksHttp2 { get; }
 }
 
 /// <summary>
@@ -109,6 +114,11 @@ internal sealed class BlockingEngine : IClientEngine
                 Retire();
         }
     }
+
+    /// <inheritdoc/>
+    /// <remarks>(C3c) False: the library's blocking client is one HTTP/1.1 connection, as C0 decided ("HTTP/2 and HTTP/3
+    /// come to Workers alone").</remarks>
+    public bool SpeaksHttp2 => false;
 
     /// <inheritdoc/>
     /// <exception cref="ObjectDisposedException">The engine was disposed before the request took a connection.</exception>

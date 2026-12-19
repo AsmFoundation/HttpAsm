@@ -1,15 +1,17 @@
 # HttpClient
 
-`HttpAsm.Net.Http` is an `HttpMessageHandler` whose connections, TLS and HTTP/1.1 are HttpAsm's: give `HttpAsmHandler`
-to an `HttpClient` in place of .NET's `SocketsHttpHandler`, and the rest of the application stays as it is.
+`HttpAsm.Net.Http` is an `HttpMessageHandler` whose connections, TLS, HTTP/1.1 and HTTP/2 are HttpAsm's: give
+`HttpAsmHandler` to an `HttpClient` in place of .NET's `SocketsHttpHandler`, and the rest of the application stays as
+it is.
 
 > [!NOTE]
-> **Its first phases.** HTTP/1.1 in the clear and over TLS 1.3 or 1.2, to IPv4 and IPv6 addresses and to names that
-> resolve to one (a name's IPv4 address first when it has both), response bodies streamed as the caller reads them and
-> request bodies sent whole, connections pooled per origin. Streamed request bodies, HTTP/2 and HTTP/3, redirects,
-> cookies, decompression, credentials and proxies come next; a request that needs one is refused with an exception
-> naming what is missing, never served some other way. Linux x64 only: elsewhere the first request throws
-> `PlatformNotSupportedException`, and building the handler still works everywhere.
+> **Its phases so far.** HTTP/1.1 in the clear and over TLS 1.3 or 1.2, and HTTP/2 for the requests that ask for it
+> (below), to IPv4 and IPv6 addresses and to names that resolve to one (a name's IPv4 address first when it has both);
+> response bodies streamed as the caller reads them, request bodies sent whole or streamed as they are written,
+> connections pooled per origin. HTTP/3, redirects, cookies, decompression, credentials and proxies come next; a
+> request that needs one is refused with an exception naming what is missing, never served some other way. Linux x64
+> only: elsewhere the first request throws `PlatformNotSupportedException`, and building the handler still works
+> everywhere.
 
 ## Using it
 
@@ -20,6 +22,37 @@ string page = await client.GetStringAsync("https://example.com/");
 
 One handler for the application's life, as with .NET's own: its pools and its worker threads are its own, so a handler
 per request opens a connection - and starts workers - per request.
+
+## HTTP/2
+
+The workers engine, the default, speaks HTTP/2 for a request whose version and policy ask for it, as .NET's
+`SocketsHttpHandler` reads them:
+
+| The request | https | http |
+|---|---|---|
+| 1.1 under `RequestVersionOrLower` (HttpClient's default) or `RequestVersionExact` | HTTP/1.1 | HTTP/1.1 |
+| 1.1 under `RequestVersionOrHigher` | HTTP/2 when the server chooses it | HTTP/1.1 |
+| 2.0 under `RequestVersionOrLower` | HTTP/2 when the server chooses it | HTTP/1.1 |
+| 2.0 under `RequestVersionExact` or `RequestVersionOrHigher` | HTTP/2 alone | HTTP/2 by prior knowledge |
+
+```csharp
+using var client = new HttpClient(new HttpAsmHandler())
+{
+    DefaultRequestVersion = HttpVersion.Version20,
+    DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
+};
+```
+
+- **Over TLS** the server chooses between the protocols offered (ALPN): `h2` and `http/1.1` where HTTP/1.1 is allowed
+  too, `h2` alone where it is not - and a server that cannot speak HTTP/2 then fails the request.
+- **In the clear** HTTP/2 goes only where no lower version is allowed, by prior knowledge: like .NET's handler, this
+  one never upgrades a connection to `h2c`.
+- **`HttpResponseMessage.Version`** is the answer's own: 2.0 over HTTP/2, 1.1 or 1.0 over HTTP/1.1.
+- **The requests of each kind have connections of their own** (an origin's HTTP/1.1 requests never share one with its
+  HTTP/2 requests), and many HTTP/2 requests share one connection, each a stream.
+- **A request for 3.0** is refused unless its policy lets it go lower: HTTP/3 comes later.
+- **The blocking engine** speaks HTTP/1.1 alone: it sends a request that may go lower as HTTP/1.1, and refuses one
+  that must be HTTP/2.
 
 ## With IHttpClientFactory
 

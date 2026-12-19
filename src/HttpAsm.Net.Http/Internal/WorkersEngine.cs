@@ -232,6 +232,11 @@ internal sealed class WorkersEngine : IClientEngine
     }
 
     /// <inheritdoc/>
+    /// <remarks>(C3c) True: an origin's kind picks its upstream's member - HTTP/2 by prior knowledge in the clear, over
+    /// TLS by ALPN (<see cref="CreateUpstream"/>).</remarks>
+    public bool SpeaksHttp2 => true;
+
+    /// <inheritdoc/>
     /// <exception cref="ObjectDisposedException">The engine was disposed before the request was posted.</exception>
     /// <exception cref="HttpRequestException">The library refused the request (nothing posted), or head() failed it.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled while the request was on its way.</exception>
@@ -679,13 +684,15 @@ internal sealed class WorkersEngine : IClientEngine
     /// own (the field's largest, 49 days): as with .NET's handler, the caller's token and HttpClient.Timeout bound the
     /// wait, and either ends the request in the worker at once. (C1) An https origin's member is a TLS one: its
     /// connections shake hands in the worker's loop, inside the dial timeout, under the engine's TLS setup and the
-    /// host's options.
+    /// host's options. (C3c) The origin's protocol kind picks the member's kind and, over TLS, the configuration's
+    /// ALPN list: one upstream per origin and kind.
     /// </summary>
     /// <param name="origin">The origin.</param>
     /// <returns>The upstream.</returns>
     /// <exception cref="HttpRequestException">httpasm_upstream_create refused, or (https) the system's trust anchors did
     /// not load.</exception>
-    /// <exception cref="InvalidOperationException">(https) A trusted root is no anchor the library can use.</exception>
+    /// <exception cref="InvalidOperationException">(https) A trusted root is no anchor the library can use, or (C3c) the
+    /// library refused an h2 configuration.</exception>
     /// <remarks>Until C1 the upstream's own defaults held here: a 30 s response timeout (a long poll failed where .NET's
     /// handler waits), a 5 s keep-alive, and a failed dial resting the member for 30 s - every request in that time
     /// waiting 5 s, then failing with -ECONNREFUSED, without a dial even when the server was back.</remarks>
@@ -712,12 +719,18 @@ internal sealed class WorkersEngine : IClientEngine
         if (origin.Tls)
         {
             // The configuration and the host's options are kept by pointer in the upstream: both live in the setup,
-            // which Dispose frees only after the upstreams.
+            // which Dispose frees only after the upstreams. (C3c) The origin's kind picks the member and the ALPN list
+            // its configuration offers: HTTP/1.1 alone; the server's choice (h2 and http/1.1: a TLS member speaks h2
+            // when chosen); HTTP/2 alone (TLS with H2C, h2 offered: anything else chosen fails the request).
             var tls = TlsSetup();
-            member.Flags = Native.UpstreamMemberTls;
-            options.Tls = (nint)tls.Config;
+            member.Flags = origin.Kind == ProtocolKind.Http2
+                ? Native.UpstreamMemberTls | Native.UpstreamMemberH2c
+                : Native.UpstreamMemberTls;
+            options.Tls = (nint)tls.ConfigFor(origin.Kind);
             options.TlsOptions = (nint)tls.OptionsFor(origin);
         }
+        else if (origin.Kind == ProtocolKind.Http2)
+            member.Flags = Native.UpstreamMemberH2c;              // (C3c) HTTP/2 in the clear: prior knowledge
         int error;
         var upstream = Native.UpstreamCreate(&options, &error);
         return upstream != 0 ? upstream : throw new HttpRequestException($"HttpAsm's client engine: no upstream for {origin.Authority}: {Errors.Describe(error)}.");
