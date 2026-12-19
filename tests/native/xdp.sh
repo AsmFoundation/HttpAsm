@@ -593,8 +593,13 @@ fi
 # the first frame from the new MAC teaches the neighbour table (the entry's address the same, its MAC not: written
 # again), and the answers go to the new one, which alone the client takes. The MAC is given back after.
 if start_server "$work/moved.log" --bind 10.99.7.1 --xdp "$dev" --xdp-copy on --workers 4; then
-  moved_tail="${client_mac%:*:*}:5a:a5"
-  moved_head="02:${moved_tail#*:}"                     # 02: a locally administered unicast MAC
+  # (2026-12-19) Each move changes its octets whatever veth's random MAC is: the last two XORed with 0x5a and 0xa5, then
+  # the first with 0x04 - still a locally administered unicast address (its bits 0 and 1 kept). Fixed octets (5a:a5,
+  # then 02) left a move undone when the random MAC already had them - a first octet of 02 is 1 in 64 of veth's MACs -,
+  # and a coverage run then missed the learning of a MAC whose first octets changed (xdp_learn's jne .claim on them).
+  o1="${client_mac%%:*}"; o5="${client_mac%:*}"; o5="${o5##*:}"; o6="${client_mac##*:}"
+  moved_tail="${client_mac%:*:*}:$(printf '%02x:%02x' $(( 0x$o5 ^ 0x5a )) $(( 0x$o6 ^ 0xa5 )))"
+  moved_head="$(printf '%02x' $(( 0x$o1 ^ 0x04 ))):${moved_tail#*:}"
   for mac in "$client_mac" "$moved_tail" "$moved_head"; do
     [ "$mac" = "$client_mac" ] || set_client_mac "$mac" || fail moved "the client's MAC could not be set to $mac"
     timeout 30 ip netns exec "$cli" "$bin/h3get" --host 10.99.7.1 --port "$port" --get /bytes/20000 >> "$work/moved.h3get.log" 2>&1 \

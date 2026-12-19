@@ -11899,7 +11899,13 @@ before it fails the streams, but the origin's thread reads it on its own time, a
 every peer - as soon as the body failed, sometimes before that read: the code never set, the close's error swallowed.
 The test now waits for the code, as `EndsTheConnectionOnItsErrors` does. Made certain - the origin's thread sleeping
 100 ms before its read -, the version CI ran failed all three cases and the fix passed them; ten runs on each backend
-passed.
+passed. CI's run of the next commit (72f907af) failed its coverage gate on one marker of M4's code, not C3e's:
+`xdp_learn`'s `jne .claim` on a MAC whose first octets changed, reached as root by `tests/native/xdp.sh`'s moved case.
+That case moved the client's MAC to fixed octets - its last two to 5a:a5, then its first to 02 -, and veth's random MAC
+starts with 02 one time in 64: the last move then changed nothing (the same run's test pass, on another random MAC,
+served from 0a:ac:e1:bf:72:e3, 0a:ac:e1:bf:5a:a5 and 02:ac:e1:bf:5a:a5). Each move now changes its octets whatever the
+random MAC is - the last two XORed with 0x5a and 0xa5, then the first with 0x04, still a locally administered unicast
+address.
 
 **C3e, the owner's pick** (2026-12-19): "A public option" for the per-worker model, offered beside "Keep it internal"
 and "Remove from the handler", each page with the measurement. `HttpAsmClientOptions.Http2ConnectionPerWorker` is
