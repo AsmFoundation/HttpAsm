@@ -11309,3 +11309,55 @@ idempotent method - as `uh2_repeatable` judges a request whose connection broke 
 `SendsUnprocessedRequestsAgainWhateverTheirMethod` (the refused POST -ECONNRESET), while the two GET tests passed: the
 new test is the one that proves "whatever their method". No library code changed, so the coverage gate meets
 nothing new.
+
+**C3b's design** (2026-12-19, before its code). The request bodies C3a left out over HTTP/2: an upload's pieces
+(`httpasm_upstream_post_upload`, C2), and Expect: 100-continue for any body. A whole body, copied or lent, goes as
+step 1 sends it. The HTTP/1.1 path stays as C2 built it.
+
+- **An upload becomes a stream.** `uh2_start` stops refusing `UST_UPLOAD`. Its head, parsed back, leaves out
+  `Transfer-Encoding` - the writer's `chunked` for an unknown length: HTTP/2 frames the content itself (RFC 9113
+  8.2.2) - and keeps `Content-Length` for a known one. Its HEADERS never end the stream: its last piece does.
+- **The pieces go as DATA.** The stream's content is its first piece's rest, in `h2_data` and `h2_data_left` as a
+  whole body's is. `uh2_send_data` copies it into DATA frames within the stream's and the connection's windows and
+  the output's mark, as step 1 copies a lent body.
+  - A piece whose octets are all in frames goes back to its caller (`on_sent(piece, 0)`): its memory is the caller's
+    again, as a piece sealed into TLS records goes back over HTTP/1.1. Then the next piece is taken.
+  - A known length holds as over HTTP/1.1: `-EMSGSIZE` for a piece past the length left, or a last piece short of
+    it, judged as each piece is taken.
+  - The last piece's last frame carries END_STREAM. When the last piece has no octets, an empty DATA frame carries
+    it, sent whatever the windows hold (it takes nothing from them).
+- **Starved.** Out of pieces before the last, the stream waits on its caller. It leaves the timer list - no response
+  window, as an HTTP/1.1 upload starved has no timer - and `usend.upload_conn` names its connection. `piece_take`
+  then calls `ha_uh2_piece` rather than `up_write`: the stream's window runs from now, its content is pumped, and the
+  turn settles. The connection's other streams go on meanwhile.
+- **Ends.** Over HTTP/2 an answer may stream while its upload still goes: both ways at once, the server's choice. So
+  an upload's pieces can outlive its head(), and every end of its stream gives back the pieces it holds - a failure,
+  a cancel, a reset, or the answer's end while the content was still going (RST_STREAM CANCEL, as today) - with the
+  failure's status, or -ECANCELED for an answer that ended first. `UST_UNWANTED` then gives back the pieces that come
+  later (`piece_take`).
+- **Repeats.** A stream refused (REFUSED_STREAM) or past GOAWAY's last stream id goes again only while none of its
+  pieces went back - a new flag, `UST_PIECED`. A piece given back is its caller's, so the body could not go again
+  whole; such a stream fails -ECONNRESET. A broken connection never repeats an upload (`uh2_repeatable`, as now).
+- **Expect: 100-continue.** A request whose writer wrote the expectation - `usend.hold` nonzero, as `up_prepare`
+  sets it - sends its HEADERS, and its content waits (`UH2S_EXPECT`), a whole body or pieces.
+  - It waits on its connection's expectation list (`uh2.expecting`), not the timer list: every expectation window is
+    `expect_ms` long, so that list is in the order the windows end. The connection's timer is the earliest of three:
+    the timer list's first, the queue's first, the expectation list's first (`uh2_timer`).
+  - A 100 for the stream, or its window's end, releases the content. Other interim answers, 103 say, do not count.
+    `.hold` becomes 0 for good, so a repeat on another connection sends at once, as over HTTP/1.1. The stream's
+    response window runs from then, an upload's caller is told by `on_sent(NULL, 0)`, and the content goes.
+    `ha_uh2_expire` releases each expectation whose window ended before it judges the response windows.
+  - A final head first refuses the content: it never goes, an upload's pieces go back -ECANCELED (later ones too:
+    `UST_UNWANTED`), and the answer is delivered as any. At its end the stream is reset with CANCEL, its content not
+    ended, and the connection is kept - where HTTP/1.1 had to close it.
+- **Tests,** against a raw origin and the library's own server (its HTTP/2 side sends 100 for an expectation), in
+  the clear and over TLS:
+  - uploads of known and unknown length, pieces larger than the windows (held until WINDOW_UPDATE), each piece back
+    only once framed;
+  - a starved stream while another stream moves, an empty last piece, `-EMSGSIZE` both ways;
+  - a cancel and a failure with pieces held, an answer streaming while its upload goes, an answer ending first;
+  - REFUSED_STREAM before and after a piece went back;
+  - Expect: a 100 releasing a whole body and an upload, the window releasing them, a 103 not counting, and a final
+    answer first (nothing sent, the connection kept for the next request).
+
+  The handler's uploads over HTTP/2 come with C3c.
