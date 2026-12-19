@@ -56,7 +56,8 @@ public sealed unsafe class UpstreamH2TlsTests
     /// <summary>
     /// A server that chooses h2 is spoken to in HTTP/2 - by a TLS member whose configuration offers h2 beside
     /// http/1.1, and by one requiring HTTP/2 over TLS - and the three requests posted at once wait for the one handshake
-    /// the first began: one connection, each request a stream on it.
+    /// the first began: one connection, each request a stream on it, its :scheme "https" (C3c: step 4 sent "http",
+    /// which Kestrel resets as not its transport's).
     /// </summary>
     /// <param name="requireH2">The member is TLS with H2C (HTTP/2 alone), else TLS (the server's choice).</param>
     [Theory]
@@ -71,7 +72,7 @@ public sealed unsafe class UpstreamH2TlsTests
             peer.Handshake();
             while (peer.ReadRequest() is { } request)
             {
-                peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes("h2 " + request.Pseudo(":path")));
+                peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes($"h2 {request.Pseudo(":scheme")} {request.Pseudo(":path")}"));
             }
         }, tls: _ => Engine("h2"));
         using var config = new HttpsClientConfig(requireH2 ? ["h2"] : ["h2", "http/1.1"]);
@@ -87,7 +88,7 @@ public sealed unsafe class UpstreamH2TlsTests
                 Assert.Equal(0, call.Error);
             }
 
-            Assert.Equal(["h2 /a", "h2 /b", "h2 /c"], calls.Select(c => c.BodyText));
+            Assert.Equal(["h2 https /a", "h2 https /b", "h2 https /c"], calls.Select(c => c.BodyText));
             Assert.Equal(1, origin.Connections);
             Assert.Equal(["h2"], origin.Protocols);
             origin.AssertNoFailures();

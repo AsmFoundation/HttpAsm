@@ -105,6 +105,7 @@ s_scheme:       db ":scheme"
 s_authority:    db ":authority"
 s_path:         db ":path"
 s_http:         db "http"
+s_https:        db "https"                ; (:scheme over TLS: the connection's own security, RFC 9113 8.3.1)
 uh2_empty:      db 0                ; the body of an answer that has none: a valid pointer all the same
 
 section .text
@@ -991,10 +992,11 @@ uh2_requeue:
 ; uh2_start: a queued request becomes a stream. Refused here when HTTP/2's path cannot carry it: CONNECT (RFC 9113 8.5:
 ;   no tunnels here), a target other than origin-form or "*". Its HTTP/1.1 head (up_prepare's, in .bytes) is parsed
 ;   back (httpasm_h1_parse_request: our own writer's octets) and turned into HTTP/2's field list in conn.fields:
-;   :method, :scheme (http), :authority from Host, :path from the target (8.3.1), then every field but Host and the
-;   connection-specific fields the head can hold (the writer's Connection, and (C3b) its Transfer-Encoding for an upload
-;   of unknown length: 8.2.2 - the writer refuses both from a caller), names lower-cased (8.2.1) into the block's
-;   space. The connection's encoder makes the block - into HEADERS, and CONTINUATION frames past the server's frame
+;   :method, :scheme (http, or https over TLS), :authority from Host, :path from the target (8.3.1), then every field
+;   but Host and the connection-specific fields the head can hold (the writer's Connection, and (C3b) its
+;   Transfer-Encoding for an upload of unknown length: 8.2.2 - the writer refuses both from a caller), names
+;   lower-cased (8.2.1) into the block's space. The connection's encoder makes the block - into HEADERS, and
+;   CONTINUATION frames past the server's frame
 ;   size (uh2_headers_out) - with END_STREAM when no content follows: never for an upload, whose last piece ends it.
 ;   The stream gets the next odd id, the server's initial window to send in and ours to receive in, joins the open list
 ;   (counted in active), and its content starts (uh2_send_data: a whole body's, or (C3b) an upload's pieces) - unless
@@ -1057,10 +1059,18 @@ uh2_start:
     mov     edx, 7
     mov     r8d, [rsp + ST_REQUEST + httpasm_request.method_length]
     call    uh2_pseudo
+    ; :scheme says the connection's security, as a URI of the request would: "http" in the clear, "https" over TLS
+    ; (RFC 9113 8.3.1). (Step 4 left "http" over TLS too; a server that compares it with its transport - Kestrel
+    ; does - resets every such stream with PROTOCOL_ERROR.)
     lea     rax, [rel s_scheme]
-    lea     rcx, [rel s_http]               ; (C3a step 4: "https" over TLS)
-    mov     edx, 7
+    lea     rcx, [rel s_http]
     mov     r8d, 4
+    cmp     qword [rbx + UPX + upx.tls], 0
+    je      .scheme
+    lea     rcx, [rel s_https]
+    mov     r8d, 5
+.scheme:
+    mov     edx, 7
     call    uh2_pseudo
     ; :authority, Host's value. Host is always there (the parser refuses an HTTP/1.1 head without it), but empty when the
     ; request named no authority (the writer's "Host:", RFC 9112 3.2): then there is no authority to convey, and no
