@@ -32,6 +32,9 @@ internal sealed unsafe class HpackTable : IDisposable
     /// <summary>The table's memory, owned by this object.</summary>
     private byte* memory;
 
+    /// <summary>1 once <see cref="Dispose"/> began (Interlocked: the first caller alone frees the memory).</summary>
+    private int disposed;
+
     /// <summary>Allocates and initializes a table.</summary>
     /// <param name="limit">The limit (decoder: the SETTINGS value advertised; encoder: the most it uses).</param>
     /// <param name="flags">HTTPASM_HPACK_*.</param>
@@ -168,10 +171,14 @@ internal sealed unsafe class HpackTable : IDisposable
     /// <param name="limit">The setting.</param>
     public void EncoderLimit(uint limit) => Native.HpackEncoderLimit(memory, limit);
 
-    /// <summary>Frees the memory.</summary>
+    /// <summary>Frees the memory, once whatever the callers: the first to swap <see cref="disposed"/> to 1 frees it, so of
+    /// two threads disposing at the same moment only one does. (2026-12-19: a check of the pointer, then its free, let
+    /// RawH2Origin's serving thread and its test's thread - both disposing the same H2Peer as the test ended - free one
+    /// table twice: CI 50395704487's "double free or corruption (out)", reproduced under glibc's checked allocator as
+    /// "free(): invalid pointer".) A table is not used after its Dispose: the calls above read the memory unguarded.</summary>
     public void Dispose()
     {
-        if (memory != null)
+        if (Interlocked.Exchange(ref disposed, 1) == 0)
         {
             NativeMemory.Free(memory);
             memory = null;
