@@ -10,12 +10,27 @@ RFC 9002's loss recovery, both roles, each packet number space on its own.
   out, and one in each other space with packets in flight, each carrying the oldest unacknowledged packets'
   content - or a PING when there is none - and the next period doubles until an acknowledgment comes. A
   client keeps the doubling until it knows the server validated its address.
+- **Before the handshake is confirmed,** the Application space has no timeout, since the peer may not have
+  the keys to acknowledge its packets. A handshake space has one whenever it has something to get across: packets in
+  flight, or CRYPTO octets - a client's Finished - that a full congestion window holds back, timed as if they were in
+  flight. And a client keeps one until a Handshake packet of its own is acknowledged, whatever 0-RTT it has in
+  flight (RFC 9002 6.2.2.1).
 - **From the second PTO in a row,** a probe also carries each stream's head of line, which a receiver whose
   reassembly pool is full still takes (see [Streams](streams.md)).
 - **A client's ClientHello goes in both probes** when it fits one datagram, as an X25519 share alone does:
   rather than the hello and a PING, the pair carries the hello twice, at no extra octet, since an Initial
   datagram is padded to 1,200 either way. Either datagram then lets the server answer, where a PING alone tells
   it nothing. The hybrid share's two-datagram hello goes as its two halves, one in each probe.
+
+> [!NOTE]
+> A defect HTTP/3's client found under loss, in the rule before that one. A client's Finished goes with a window
+> of request data behind it, which the server can neither open nor acknowledge before it has the Finished. Lost
+> twice inside one recovery period, the Finished waited for room in a window that nothing could empty, and RFC
+> 9002's own pseudocode (A.8) sets no timer there: it looks at spaces with packets in flight, finds none in the
+> Handshake space, and stops at the Application space. Of 1,000 simulated connections that filled their window at once
+> and lost one datagram in seven each way, 10 of 500 full handshakes and 66 of 500 with 0-RTT stood still until
+> their idle timeout. With CRYPTO octets timed while the window holds them, and probes free to pass it (RFC 9002
+> 7.5), every one completes.
 
 ## Sending again
 

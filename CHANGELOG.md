@@ -10,6 +10,17 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Fixed: a QUIC handshake that stood still behind its own data (2026-12-22)
+
+Both roles, HTTP/3's clients above all. A client sends its Finished - the last message of the handshake - with a
+congestion window of request data behind it, which the server can neither open nor acknowledge before it has that
+message. Lost twice inside one recovery period, the Finished waited for room in a window that nothing could empty, with no timer
+set, until the idle timeout ended the connection: the case RFC 9002's own pseudocode leaves without one. Now the probe
+timeout covers it, and the probe passes the window (RFC 9002 7.5). A resuming client also keeps its timeout while only 0-RTT
+packets are in flight, as RFC 9002 6.2.2.1 asks. Measured on 1,000 simulated connections that fill their window at once
+and lose one datagram in seven each way: 10 of 500 full handshakes and 66 of 500 with 0-RTT stood still before, none
+now. Not released yet.
+
 ### Added: `HttpAsmClientOptions.Http2ConnectionPerWorker` (2026-12-19)
 
 The HTTP/2 connection model that lost the default in C3e's measurement (below), kept where it wins - the owner's pick,

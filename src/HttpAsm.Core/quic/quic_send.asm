@@ -75,8 +75,10 @@
 ; a recovery period's start allowed (B.6: it goes as the period starts, not whenever the application
 ; next fills the window). A DPLPMTUD probe is held to both like data (RFC 8899
 ; 3-3.7#1) - one the window cannot hold whole goes at the window's room when that still probes a step
-; past the PLPMTU. The burst's ECN mark (burst.ecn) is the active path's (quic_cc.asm's ha_quic_ecn_mark) -
-; another path's burst and a DPLPMTUD probe's go unmarked -, and every packet of a marked burst is
+; past the PLPMTU. (M5 step C4a) A call that ends with something held and no loss detection timer set asks
+; for one (quic_loss.asm's ha_quic_loss_timer): a client's Finished behind a window of 0-RTT or 1-RTT data
+; the server cannot acknowledge without it goes on a probe timeout, or never. The burst's ECN mark
+; (burst.ecn) is the active path's (quic_cc.asm's ha_quic_ecn_mark) - another path's burst and a DPLPMTUD probe's go unmarked -, and every packet of a marked burst is
 ; recorded QR_ECT0 and counted (ha_quic_ecn_sent), recorded or not.
 ;
 ; (5d) Careful Resume (quic/quic_resume.asm, RFC 9959): before the active path's first datagram a jump left
@@ -395,6 +397,15 @@ httpasm_quic_send:
     jnz     .datagram
     xor     eax, eax
     call    ha_quic_cc_limited
+    ; (M5 step C4a) Held with no loss detection timer set: before the handshake is confirmed the Application
+    ; space's packets have none (RFC 9002 6.2.1-7), and what the window holds may be the CRYPTO octets the
+    ; peer needs to acknowledge them at all - a client's Finished, queued since the timer was last judged (a
+    ; datagram received arms it for nothing but what an acknowledgment says). Judged again here, their probe
+    ; timeout is set (ha_quic_pto_time); held data alone leaves none. A timer set already stands: one that
+    ; counts from now would move on with every call, and never come.
+    cmp     qword [rbx + ha_quic_conn.loss_timer], 0
+    jne     .probe
+    call    ha_quic_loss_timer              ; (the caller-saved registers)
 .probe:
     ; (4c) A DPLPMTUD probe goes only in a call that had nothing else for the active path: probes
     ; fill idle time and never hold data back. Its own datagram and burst.

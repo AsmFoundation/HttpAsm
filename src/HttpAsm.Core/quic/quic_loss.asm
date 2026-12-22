@@ -22,12 +22,20 @@
 ;     It is armed where A.8 arms it - a packet in flight sent, an ACK that newly acknowledged, the
 ;     timer's own run, a space discarded, a datagram that may lift a server's limit - and kept, rather
 ;     than recomputed at each deadline, because the anti-deadlock PTO counts from the moment it was
-;     armed (A.8: now + the period);
+;     armed (A.8: now + the period).
+;     (M5 step C4a) Two cases A.8's pseudocode leaves without a timer have one here, each a connection that
+;     would otherwise stand still until its idle timeout, its peer waiting as it does: CRYPTO octets of a
+;     handshake space due with nothing of the space in flight - a client's Finished, declared lost or never
+;     sent, that the congestion window holds behind 0-RTT or 1-RTT data no peer can acknowledge before it has
+;     that Finished (RFC 9002 7-7 lets a packet past the window on a PTO alone) -; and a client's
+;     anti-deadlock PTO with nothing but 0-RTT packets in flight (6.2.2.1-3#1 asks for it until a Handshake
+;     packet is acknowledged, "even if there are no packets in flight"; A.8 looks for a space in flight
+;     first, finds the Application space, and stops there);
 ;   - the timer's run (A.9): a loss time due declares that space's losses; else the PTO ran out: the
 ;     backoff doubles, and probes are owed - two in the space whose PTO ran out, one in each other
-;     space with ack-eliciting packets in flight - each carrying what the space's oldest unreleased
-;     packets carried, queued again without declaring them lost (6.2-3); quic_send.asm turns a probe
-;     owed with nothing to carry into a PING - but for a client's Initial space (the owner's "Repeat the
+;     space with ack-eliciting packets in flight (or CRYPTO octets held) - each carrying what the space's
+;     oldest unreleased packets carried, queued again without declaring them lost (6.2-3); quic_send.asm
+;     turns a probe owed with nothing to carry into a PING - but for a client's Initial space (the owner's "Repeat the
 ;     hello", after M4): when its PTO's first probe takes the whole recovery window - a one-datagram
 ;     ClientHello - the second repeats it (conn.inc's .hello_again), so either datagram brings the whole
 ;     hello (6.2.4-4#2) and no server meets an Initial of ours without it.
@@ -623,12 +631,43 @@ ql_period:
     ret
 
 ; -----------------------------------------------------------------------------
+; ql_crypto_due - (M5 step C4a) whether a handshake space has CRYPTO octets to send: declared lost (its
+; recovery window) or never sent. Asked of a space with nothing ack-eliciting in flight, where they are held
+; - by the congestion window, else they would have gone with the last send call -, and where RFC 9002 A.8
+; sees nothing to time. The Application space's CRYPTO data (a server's tickets) never holds a handshake up,
+; and its PTO needs none of this: a full window is its own packets in flight. A space whose keys were
+; discarded sends nothing, whatever its buffer kept.
+;   In: rbx the connection, esi the space (rsi zero-extended). Out: the carry flag set when it has.
+;   Clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+align 16
+ql_crypto_due:
+    cmp     esi, QS_APPLICATION
+    je      .done                           ; (equal: the carry flag clear)
+    imul    eax, esi, ha_quic_space_size
+    test    dword [rbx + ha_quic_conn.spaces + rax + ha_quic_space.flags], SF_DISCARDED
+    jnz     .done                           ; (test clears the carry flag)
+    mov     rax, [rbx + ha_quic_conn.crypto_rec_next + rsi * 8]
+    cmp     rax, [rbx + ha_quic_conn.crypto_rec_end + rsi * 8]
+    jb      .done
+    imul    ecx, esi, ha_quic_crypto_size
+    mov     rax, [rbx + ha_quic_conn.crypto + rcx + ha_quic_crypto.send_next]
+    cmp     rax, [rbx + ha_quic_conn.crypto + rcx + ha_quic_crypto.send_length]
+.done:
+    ret
+
+; -----------------------------------------------------------------------------
 ; ha_quic_pto_time - RFC 9002 A.8's GetPtoTimeAndSpace: with nothing ack-eliciting in flight (a client's
 ; anti-deadlock PTO: ha_quic_loss_timer asks then alone), now + the period, in the Handshake space when
 ; the Handshake write key is there and else the Initial (6.2.2.1-3#2/#3); else the earliest of each
 ; space's last ack-eliciting send time + its period, over the spaces with ack-eliciting packets in flight
 ; - the Application space only once the handshake is confirmed (6.2.1-7: before that the peer may not
 ; have the keys to acknowledge it, and A.8 stops at it then, so the earlier spaces' time stands).
+;   (M5 step C4a) A handshake space with nothing in flight but CRYPTO octets due (ql_crypto_due: the window
+;   holds them) is timed like one in flight: from its last ack-eliciting packet - the timeout the lost packet
+;   would have had - or, none ever sent in it, from now (the moment the send call held them: the timer is
+;   kept). And with no handshake space timed, a client whose address the server may not have validated keeps
+;   its anti-deadlock PTO though 0-RTT packets are in flight (6.2.2.1-3#1).
 ;   In: rbx the connection. Out: rax the time (UINT64_MAX: none), edx the space. Clobbers rcx, rsi,
 ;   rdi, r8, r9.
 ; -----------------------------------------------------------------------------
@@ -639,6 +678,7 @@ ha_quic_pto_time:
     or      eax, [rbx + ha_quic_conn.eliciting_count + QS_HANDSHAKE * 4]
     or      eax, [rbx + ha_quic_conn.eliciting_count + QS_APPLICATION * 4]
     jnz     .spaces
+.unsure:
     mov     esi, QS_HANDSHAKE
     cmp     qword [rbx + ha_quic_conn.keys_tx + HTTPASM_QUIC_HANDSHAKE * 8], 0
     jne     .deadlock
@@ -658,14 +698,16 @@ ha_quic_pto_time:
     xor     esi, esi
 .space:
     cmp     dword [rbx + ha_quic_conn.eliciting_count + rsi * 4], 0
-    je      .next
+    je      .none_flying
     cmp     esi, QS_APPLICATION
     jne     .timed
     test    dword [rbx + ha_quic_conn.flags], QF_CONFIRMED
     jz      .found                          ; (the Application space is the last: stop there)
 .timed:
     call    ql_period                       ; (rsi, rdi, r8 kept)
-    add     rax, [rbx + ha_quic_conn.eliciting_time + rsi * 8]
+    mov     rcx, [rbx + ha_quic_conn.eliciting_time + rsi * 8]
+.based:
+    add     rax, rcx
     jnc     .compare
     mov     rax, -1
 .compare:
@@ -680,7 +722,26 @@ ha_quic_pto_time:
 .found:
     mov     rax, rdi
     mov     edx, r8d
+    cmp     rax, -1
+    jne     .timed_out
+    ; (M5 step C4a) No handshake space timed, and the Application space not to be: a client whose address the
+    ; server may not have validated keeps the anti-deadlock PTO, whatever 0-RTT packets it has in flight.
+    ; (A confirmed connection's time past the clock's range is none too: it counts as validated.)
+    call    ha_quic_peer_validated          ; (eax alone)
+    test    eax, eax
+    jz      .unsure
+    mov     rax, -1
+.timed_out:
     ret
+.none_flying:
+    call    ql_crypto_due                   ; (rax, rcx)
+    jnc     .next
+    call    ql_period
+    mov     rcx, [rbx + ha_quic_conn.eliciting_time + rsi * 8]
+    test    rcx, rcx
+    jnz     .based
+    mov     rcx, [rbx + ha_quic_conn.now]   ; nothing ack-eliciting ever sent in it: from now
+    jmp     .based
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -689,7 +750,9 @@ ha_quic_pto_time:
 ; amplification limit - it could send no probe (6.2.2.1-1); a datagram from the client sets the timer
 ; again (httpasm_quic_receive) -; none with nothing ack-eliciting in flight unless a client is unsure the
 ; server validated its address (6.2.2.1-3#1: the server may be the one its limit blocks, waiting for the
-; client); else the PTO's time (none when it lies past the clock's range).
+; client); else the PTO's time (none when it lies past the clock's range). (M5 step C4a) quic_send.asm asks for
+; it too when a call ends with something held and no timer set: CRYPTO octets queued since the timer was last
+; judged - a client's Finished - may be what the window holds (ha_quic_pto_time).
 ;   In: rbx the connection. Clobbers rax, rcx, rdx, rsi, rdi, r8, r9.
 ; -----------------------------------------------------------------------------
 global ha_quic_loss_timer:function hidden (ha_quic_loss_timer.end - ha_quic_loss_timer)
@@ -730,9 +793,11 @@ ha_quic_loss_timer:
 ; nothing ack-eliciting in flight, a client's anti-deadlock probe - one ack-eliciting packet, a Handshake
 ; one when it holds the Handshake write key, else an Initial, which its datagrams always pad to 1,200
 ; octets (6.2.2.1-3#2, #3) -; else two probes in the space whose PTO ran out and one in every other space
-; with ack-eliciting packets in flight (6.2.4-1, 6.2.4-2), each space's oldest unreleased packets'
-; content queued again to fill them (ql_reclaim: they stay in flight - a PTO declares nothing lost,
-; 6.2-3) - and (M4 step 9d) from the second PTO in a row, in the Application space, each stream's head of
+; with ack-eliciting packets in flight (6.2.4-1, 6.2.4-2) or, (M5 step C4a) none in flight, with CRYPTO
+; octets the window holds (ql_crypto_due: already queued, they need no reclaim) - and one, a PING, in the
+; space of a client's anti-deadlock PTO that ran out with 0-RTT packets alone in flight -, each space's
+; oldest unreleased packets' content queued again to fill them (ql_reclaim: they stay in flight - a PTO
+; declares nothing lost, 6.2-3) - and (M4 step 9d) from the second PTO in a row, in the Application space, each stream's head of
 ; line too, its first octets not acknowledged (quic_flow.asm's ha_quic_flow_heads: what a receiver with a
 ; full reassembly pool still takes) -; a probe left with nothing to carry is a PING (quic_send.asm:
 ; 6.2.4-5) - but (the owner's "Repeat the hello", after M4) a client's Initial space whose own PTO ran
@@ -776,9 +841,18 @@ ha_quic_loss_expire:
     mov     r12d, edx                       ; the space whose PTO ran out
     xor     r13d, r13d                      ; each space in turn
 .space:
-    cmp     dword [rbx + ha_quic_conn.eliciting_count + r13 * 4], 0
-    je      .space_next
     mov     r14d, 1
+    cmp     dword [rbx + ha_quic_conn.eliciting_count + r13 * 4], 0
+    jne     .due
+    ; (M5 step C4a) Nothing of the space in flight: its CRYPTO octets, when the window holds some, go on the
+    ; probes; else it has a probe only as the anti-deadlock PTO's own space.
+    mov     esi, r13d
+    call    ql_crypto_due                   ; (rax, rcx)
+    jc      .due
+    cmp     r13d, r12d
+    je      .owed
+    jmp     .space_next
+.due:
     cmp     r13d, r12d
     jne     .owed
     mov     r14d, QL_PTO_PROBES

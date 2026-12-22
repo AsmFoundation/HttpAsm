@@ -11960,3 +11960,26 @@ TLS server's first `recvfrom` in one run of four among them, whichever test cove
 system calls itself, and the kernel's notification names the instruction that made one: so after the numbered calls, every
 site the counting run met has one more child, failing the first call from there whatever its number. A site past the
 sweep's 48 numbers is reached that way too.
+
+**A handshake the congestion window held** (2026-12-22, found by C4a's HTTP/3 client under loss, fixed in the core). Sixty
+handshakes at once with one datagram in seven lost, each with a window of requests waiting: one to three never ended, in 21
+of 24 runs. The client believed itself connected and waited out its idle timeout; the server was still in its handshake.
+What each such pair held, read from both sides' memory: the client's Finished sent twice and lost twice, the second loss
+found by an acknowledgment and not by a timeout, inside a recovery period that had already spent its one datagram past the
+window - and the window full of 1-RTT packets that the server cannot open, so cannot acknowledge, before it has that
+Finished. RFC 9002 lets a packet past a full window only on a probe timeout (7-7), and its own pseudocode sets none
+there: A.8's GetPtoTimeAndSpace looks at spaces with packets in flight, finds none in the Handshake space, and stops at
+the Application space, which has no timeout before the handshake is confirmed. Nothing was left to move either side.
+
+- **Not only under loss of the Finished.** The same pseudocode leaves a resuming client without a timer while only 0-RTT
+  packets are in flight - although 6.2.2.1 says a client MUST keep one until a Handshake packet of its own is
+  acknowledged, "even if there are no packets in flight" - and holds a Finished never sent at all behind a window of 0-RTT data.
+  Over 1,000 simulated connections with one datagram in seven lost each way and the client's window full from its first
+  moment, 10 of 500 full handshakes and 66 of 500 with 0-RTT stood still.
+- **The rule now** (`quic_loss.asm`'s `ha_quic_pto_time`): CRYPTO octets due in a handshake space with nothing in flight
+  there are timed as if they were - from the space's last ack-eliciting packet, or, none ever sent in it, from the
+  moment the send call held them (`quic_send.asm` asks for the timer when it holds something and none is set) -, and
+  their probes carry them past the window. A client the server may not have validated keeps its anti-deadlock timeout
+  whatever 0-RTT it has in flight.
+- **Proven:** the 1,000 connections all complete, and so do 24 of 24 stress runs; four tests of the exact sequences,
+  each failing on the code before; every part of the change removed or bent in turn, 14 mutants, all caught.

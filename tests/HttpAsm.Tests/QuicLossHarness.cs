@@ -170,6 +170,13 @@ internal static unsafe class QuicLoss
     /// <returns>The bits.</returns>
     public static uint ConnOwed(QuicEndpoint e) => *(uint*)(e.Connection + ConnOwedAt);
 
+    /// <summary>The largest packet number of ours the peer acknowledged in a space (ha_quic_space.largest_acked): in a client's
+    /// Handshake space, what ends its anti-deadlock timeout (RFC 9002 6.2.2.1-3#1).</summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="space">The space.</param>
+    /// <returns>The number (-1: none acknowledged).</returns>
+    public static long PeerAcknowledged(QuicEndpoint e, int space) => *(long*)(e.Connection + SpacesAt + (space * SpaceSize) + 8);
+
     /// <summary>A space's CRYPTO recovery window.</summary>
     /// <param name="e">The connection.</param>
     /// <param name="space">The space.</param>
@@ -344,6 +351,49 @@ internal static unsafe class QuicLoss
             + $"{*(long*)(c + TxFirstPnAt)}, flags 0x{c[KuFlagsAt]:x}, failed opens {*(ulong*)(c + ForgedTotalAt)}; flow: "
             + $"received {*(ulong*)(c + RecvTotalAt)} of {*(ulong*)(c + RecvLimitAt)}; dcid "
             + Convert.ToHexString(new ReadOnlySpan<byte>(c + DcidAt, Math.Min((int)c[DcidLengthAt], 20)));
+    }
+
+    /// <summary>A connection's .crypto[] (4a): a level's CRYPTO stream, 72 octets each; in it .send_length, .send_next,
+    /// .recv_offset and .held_end.</summary>
+    private const int CryptoAt = 4472, CryptoSize = 72, CryptoLengthAt = 8, CryptoSentAt = 24, CryptoTakenAt = 32, CryptoHeldAt = 64;
+
+    /// <summary>
+    /// (M5 step C4a, the handshake a full window held) A connection's Initial and Handshake spaces in one line, for a failure
+    /// message: the packet numbers, what the peer acknowledged, the ranges we received, the records of what we sent with their
+    /// flags and CRYPTO octets, and the space's CRYPTO stream - sent of written, the recovery window, taken in order and held.
+    /// Beside <see cref="Describe"/>'s octets in flight it shows a handshake that stands still: CRYPTO octets in a recovery
+    /// window, nothing in flight in their space, and a window full of another space's packets.
+    /// </summary>
+    /// <param name="c">The connection's memory (httpasm_quic_connection).</param>
+    /// <returns>The line.</returns>
+    public static string Handshakes(byte* c)
+    {
+        var line = new System.Text.StringBuilder();
+        for (int space = Initial; space <= Handshake; space++)
+        {
+            byte* s = c + SpacesAt + (space * SpaceSize);
+            line.Append($"{(space == Initial ? "initial" : "; handshake")}: next {*(long*)s}, acked {*(long*)(s + 8)}, opened {*(long*)(s + 24)}, received");
+            long* ranges = *(long**)(s + 40);
+            for (uint i = 0; ranges is not null && i < *(uint*)(s + 48); i++)
+            {
+                line.Append($" {ranges[2 * i]}-{ranges[(2 * i) + 1]}");
+            }
+
+            byte* ring = *(byte**)(s + SentAt);
+            uint head = *(uint*)(s + SentHeadAt), count = *(uint*)(s + SentCountAt), capacity = *(uint*)(s + SentCapacityAt);
+            line.Append(", sent");
+            for (uint i = 0; ring is not null && i < count; i++)
+            {
+                byte* record = ring + ((nint)((head + i) % capacity) << 6);
+                line.Append($" {*(long*)record}(0x{*(ushort*)(record + 28):x}: {*(long*)(record + 16)}+{*(ushort*)(record + 24)})");
+            }
+
+            byte* k = c + CryptoAt + (space * CryptoSize);
+            line.Append($", CRYPTO {*(long*)(k + CryptoSentAt)} of {*(long*)(k + CryptoLengthAt)}, recovery [{*(ulong*)(c + CryptoNextAt + (space * 8))}, "
+                + $"{*(ulong*)(c + CryptoEndAt + (space * 8))}), taken {*(long*)(k + CryptoTakenAt)}, held to {*(long*)(k + CryptoHeldAt)}");
+        }
+
+        return line.ToString();
     }
 
     /// <summary>Sets the PTO's backoff (white-box): what a test of the period's saturation starts from - the dozens of
