@@ -27,8 +27,7 @@ public sealed unsafe partial class QuicRecoveryTests
         using var first = new QuicLink(client, server);
         first.Run();
         Assert.True(first.Client.State == QuicApi.StateConnected, first.Describe());
-        byte[]? session = first.Client.SaveSession(0);
-        Assert.NotNull(session);
+        byte[] session = first.Client.Sessions[0];
         world.Tickets.Server.Now += 1000;
         world.Tickets.Client.Now += 1000;
         return (session, first.Now + 1_000_000);
