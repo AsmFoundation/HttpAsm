@@ -4472,8 +4472,9 @@ public sealed unsafe class UpstreamH2Tests
     /// <summary>
     /// (C3e) What did not all come with its head streams as before - each of uh2_whole_ahead's refusals, one request
     /// each on one connection: the head read alone (a PING behind it); the end not in the read; data in two frames;
-    /// another stream's frame between; a content-length the body misses (which then fails the body, as it always did); a
-    /// frame cut by the read. head() names a stream every time, and the body comes, or fails, through it. (The windows'
+    /// another stream's frame between, a HEADERS and then a DATA (two checks: the kind's, and the stream's - CI's
+    /// coverage gate missed the second on 2026-12-20, only chance having put a DATA there before); a content-length
+    /// the body misses (which then fails the body, as it always did); a frame cut by the read. head() names a stream every time, and the body comes, or fails, through it. (The windows'
     /// refusals cannot be met: a streamed stream's window is 64 KiB at its final head, and the frames after the head all
     /// lie in an input of 64 KiB with the head's frame - their payloads stay below it; the connection's never falls below
     /// 8 MiB less a read. tests/coverage/unreachable.tsv holds both.)
@@ -4503,6 +4504,12 @@ public sealed unsafe class UpstreamH2Tests
             (a, b) = a.Pseudo(":path") == "/other-a" ? (a, b) : (b, a);
             peer.SendRaw([.. Head(a.Stream, (":status", "200")), .. H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders | H2Peer.EndStream, b.Stream,
                 peer.Block((":status", "204"))), .. Data(a.Stream, H2Peer.EndStream, "aa"u8.ToArray())]);
+            H2Request c = peer.Next(), d = peer.Next();              // /data-c, /data-d: d's DATA between c's head and end
+            (c, d) = c.Pseudo(":path") == "/data-c" ? (c, d) : (d, c);
+            peer.SendRaw(Head(d.Stream, (":status", "200")));       // d streams first: its head read alone
+            peer.Sync();
+            peer.SendRaw([.. Head(c.Stream, (":status", "200")), .. Data(d.Stream, H2Peer.EndStream, "dd"u8.ToArray()),
+                .. Data(c.Stream, H2Peer.EndStream, "cc"u8.ToArray())]);
             request = peer.Next();                                  // /length: a body the content-length misses
             peer.SendRaw([.. Head(request.Stream, (":status", "200"), ("content-length", "5")),
                 .. Data(request.Stream, H2Peer.EndStream, "hey"u8.ToArray())]);
@@ -4534,6 +4541,17 @@ public sealed unsafe class UpstreamH2Tests
             Assert.Equal(1, otherA.ReadToEnd(1024));
             Assert.Equal("aa", Encoding.ASCII.GetString(otherA.Body));
             Assert.Equal(204, otherB.Status);                       // its head ended its stream: whole, as always
+
+            StreamCall dataC = streams.Post(upstream, "/data-c", pull: true);
+            StreamCall dataD = streams.Post(upstream, "/data-d", pull: true);
+            dataC.WaitHead();
+            dataD.WaitHead();
+            Assert.NotEqual(0, dataC.Stream);                       // d's DATA came right behind its head: streamed
+            Assert.Equal(1, dataC.ReadToEnd(1024));
+            Assert.Equal("cc", Encoding.ASCII.GetString(dataC.Body));
+            Assert.NotEqual(0, dataD.Stream);
+            Assert.Equal(1, dataD.ReadToEnd(1024));
+            Assert.Equal("dd", Encoding.ASCII.GetString(dataD.Body));
 
             StreamCall length = streams.Post(upstream, "/length", pull: true);
             length.WaitHead();

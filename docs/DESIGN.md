@@ -11915,3 +11915,30 @@ flight) and the footgun (one connection per worker, against RFC 9113 9.1's "SHOU
 sets it through the public API, its `InternalsVisibleTo` gone; the guide's options table and HTTP/2 section name it;
 `HttpClientOptionsTests.ChecksTheConnectionModelOption` checks its default and its copy into the handler's options, and
 `OneWorkerTests.KeepsOneConnectionPerOriginByDefault` what it does (four connections where the default keeps one).
+
+**The coverage gate's single marks** (2026-12-22). Both of main's CI runs since C3 landed were red (50529005463 on
+0d6fdabc, 50560530510 on 4e612013), as two of the temporary branches' had been, every time on the coverage gate alone
+and on one mark: four runs, three marks, three causes. A mark is one octet stored by a plain `mov`, and a process's
+marks are written whole at its exit, so none was lost: each missed mark's code had not run.
+
+- **`xdp_learn`'s compare of a MAC's first four octets** (72f907af's run and 0d6fdabc's on main, started within a
+  minute of each other - which made the 1-in-64 cause recorded above look doubtful). What the two runs did reach
+  settles it: the mark beside it, the fall of the last two octets' compare, runs only when xdp.sh's client moves to its
+  second MAC, and it ran, and no case of xdp.sh failed. So the third MAC reached the table and its first four octets
+  were the second's: the random first octet was 02 in both. 4e612013's fix stands (each move changes its octets).
+- **`uh2_whole_ahead`'s stream check** (`uh2.asm`, 4e612013's run on main): C3e's own hole. Its test said "another
+  stream's frame between" and sent a HEADERS there, which leaves at the kind check one line earlier; only chance - some
+  other test's DATA read right behind a head - had run the stream check until then.
+  `StreamsABodyThatDidNotAllComeWithItsHead` now sends another stream's DATA there too, in one write, that stream
+  already streaming. Proven with the coverage build, this method alone: the mark ran in 10 of 10 runs (both backends).
+- **`httpasm_client_update_keys`' exit on a poll's own failure** (`client_quic.asm`, 4e612013's first run on its
+  branch): only the faults program's sweep "poll ENOMEM (the HTTP/3 client first)" reached it, in the children whose
+  own count of polls put one of the update's three at the number they fail. Measured with the children side by side on
+  four CPUs, as a runner has them: 2 to 26 polls came before the update, and 3, 4, 3 and 5 of 48 children met it in four
+  sweeps - so now and then none does. The faults program now fails that poll by its place (`update_poll_check`: the
+  supervisor is told right before the update to fail the next call, and the update must answer -ENOMEM): 40 of 40 runs
+  reached the exit under the same load.
+
+Looked for more of the kind in the last local run's 5,834 process dumps: the .NET suite reaches only two marks in some
+of its passes and not in others (`x509.asm`'s and `h1/request.asm`'s, one jump each), and both also run in the corpus's
+replay every time.

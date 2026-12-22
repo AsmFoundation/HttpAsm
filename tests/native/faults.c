@@ -91,7 +91,10 @@
  *      call go on (SECCOMP_USER_NOTIF_FLAG_CONTINUE) but the k-th, which it fails with an errno;
  *      a first run counts the calls, then k takes every value. So each call site meets its own
  *      failure, transient ones (EINTR, EAGAIN, ECONNABORTED) included, which a lasting filter
- *      could only turn into a spin.
+ *      could only turn into a spin. (M5, 2026-12-22) A numbered call is no way to a site whose
+ *      number the runs' timing moves: the QUIC client's key update makes three polls after 2 to
+ *      26 others, so 3 to 5 of the 48 children met one of them, and now and then a run's none -
+ *      so that call fails by its place instead (update_poll_check).
  * A child's exit status says how far its scenario got. A signal, a hang, or a child that spun
  * (more than CHILD_CPU_LIMIT seconds of CPU: a worker woken again and again by something it
  * cannot act on, such as a listener whose accept4 keeps failing) fails the test.
@@ -977,6 +980,16 @@ static int scenario_h3_client_first;
  * would only lengthen each of the sweep's thousands of children by its three PTOs. */
 static int scenario_clock_wait;
 
+/* scenario_update_poll: (M5, 2026-12-22) 1 makes hq_client_steps' first key update meet a failed poll: the supervisor
+ * is told right before the update to fail the next call (fail_next_call), so the failure lands in the update's first
+ * round whatever polls came before it, and the update must answer it (-ENOMEM, the poll's own error, not its
+ * timeout's). Set by update_poll_check alone. */
+static int scenario_update_poll;
+
+/* fail_next_call: the next call of the swept system call fails, whatever its number (defined with the supervisor,
+ * below: section 4). */
+static void fail_next_call(void);
+
 /* build_tls: the key loaded, the ticket key added, the three configurations initialized - and (C3d step 4) the
  * adoption's two (tls_server_h1_config, tls_both_config).
  * Returns 0, or -1 when the library refused one (the program cannot test HTTPS then). */
@@ -1321,7 +1334,7 @@ static int h3_client_steps(uint16_t port)
  * same server's UDP side, run after h3_client_steps in the same scenario step (a step of its own would renumber every
  * later step's sites, and the tables have no row to spare): a key update right after the connect
  * (httpasm_client_update_keys - the handshake not confirmed yet, so the core refuses it at first and its rounds run,
- * whose polls the system-call sweep fails), GET /big (256 KiB: the body grown from nothing by qc_request_data's
+ * whose first poll scenario_update_poll fails by its place, the update then answering that poll's error), GET /big (256 KiB: the body grown from nothing by qc_request_data's
  * appends), under the lasting clock failure alone a second key update (scenario_clock_wait: a wait only time ends), two
  * requests in one httpasm_client_send_many (each its own stream and block: qc_open_hq), the close. Every
  * allocation on the way (the client, its QUIC state and scratch, the slots, each request's block, the body's growth)
@@ -1347,7 +1360,16 @@ static int hq_client_steps(uint16_t port)
     /* (right after the connect the handshake is not confirmed yet - the server's HANDSHAKE_DONE answers the client's
        Finished, which the connect's return leaves to go - so the core refuses the update at first and its rounds run,
        polling, until it takes it) */
-    whole &= httpasm_client_update_keys(c) == 0;
+    if (scenario_update_poll)
+        fail_next_call();
+    int updated = httpasm_client_update_keys(c);
+    if (scenario_update_poll && updated != -ENOMEM) {
+        /* the check's own ground gone (the update taken without a round, or its answer another): said, and the child
+         * ended by a signal, which judge() reports - never passed over as an outcome */
+        fprintf(stderr, "faults: the key update whose first poll failed answered %d, not -ENOMEM\n", updated);
+        abort();
+    }
+    whole &= updated == 0;
     httpasm_client_response response;
     httpasm_request big = h3_request("GET", "/big");
     whole &= httpasm_client_send(c, &big, NULL, 0, &response) == 0 && response.body_length == sizeof big_body;
@@ -3641,9 +3663,19 @@ static void set_syscall(long packed)
 
 static int notify_nr = -1;                  /* the system call handed to the supervisor */
 static int notify_err;                      /* the errno of the call that fails */
-static long notify_fail_at;                 /* that call (1-based); 0: none fails, they are counted */
+static _Atomic long notify_fail_at;         /* that call (1-based); 0: none fails, they are counted; -1: none
+                                               fails until fail_next_call names one (the scenario's thread
+                                               writes it while the supervisor reads: atomic) */
 static _Atomic int notify_fd = -1;          /* the filter's listener, once installed */
 static _Atomic long notify_calls;           /* calls seen by this process's supervisor */
+/* fail_next_call: (M5, 2026-12-22) the next call the supervisor sees fails (its errno notify_err). For a site whose
+ * number the runs' timing moves; the caller makes that call next, no other thread making one meanwhile (the QUIC
+ * client's polls: the server's workers wait in epoll_wait). */
+static void fail_next_call(void)
+{
+    atomic_store(&notify_fail_at, atomic_load(&notify_calls) + 1);
+}
+
 static _Atomic long *notify_seen;           /* a counting run's calls, in memory shared with the
                                                parent (failing runs run side by side, so each
                                                counts in its own notify_calls) */
@@ -4147,9 +4179,34 @@ static void print_sites(int runs)
  *   "faults call NAME K"               part 4's entry NAME with its K-th call failing;
  *   "faults sweep NAME"                (M4 step 6b) part 4's entry NAME whole;
  *   "faults lasting NAME"              (M4 step 6b) part 2's call NAME;
+ *   "faults update-poll"               (M5, 2026-12-22) part 4's key update alone, its first poll failing;
  *   "faults gso", "faults eagain"      (M4 step 6b) part 5's send-path checks;
  *   "faults defer-nomem"               (M4 step 6b) part 5's deferred-answer check;
  *   "faults exhaustion"                (M4 step 6a) part 3 whole. */
+/* update_poll_check: (M5, 2026-12-22) section 4's one call failed by its place: the scenario, the QUIC client's step
+ * first, with the first poll of the hq client's key update failing (ENOMEM). The update must answer that error at once
+ * - httpasm_client_update_keys' "poll's own failure" -, and the scenario end by itself after it. CI's coverage run of
+ * 2026-12-19 is why: the sweep's "poll ENOMEM (the HTTP/3 client first)" reaches this site only in the children whose
+ * own count puts one of the update's three polls at their number (3 to 5 of 48, measured on four CPUs; the polls before
+ * them 2 to 26), and that run's had none. Returns 0, or -1 with the reason printed. */
+static int update_poll_check(void)
+{
+    char how[96];
+    scenario_h3_client_first = 1;
+    scenario_update_poll = 1;
+    notify_nr = SYS_poll;
+    notify_err = ENOMEM;
+    notify_fail_at = -1;                        /* nothing fails, and nothing is counted, until the update names it */
+    int result = in_child(start_supervised, 0, how, sizeof how);
+    if (result != 0)
+        fprintf(stderr, "faults: the key update's first poll failing: %s\n", how);
+    notify_fail_at = 0;
+    notify_nr = -1;
+    scenario_update_poll = 0;
+    scenario_h3_client_first = 0;
+    return result;
+}
+
 /* sweep_entries: section 4 of main's run, the k-th call of each system call the server, the
  * client and the scenario make, with the errnos those calls can see: the transient ones (EINTR,
  * EAGAIN, a peer gone) as well as the lasting ones section 2 tries. At file scope so that
@@ -4556,6 +4613,11 @@ int main(int argc, char **argv)
                "the HTTP/3 client's step unanswered: %ld\n", entry->name, runs, failed, outcomes[14], outcomes[15]);
         return failed == 0 ? 0 : 1;
     }
+    if (argc == 2 && strcmp(argv[1], "update-poll") == 0) {
+        int r = update_poll_check();
+        printf("faults: the key update's first poll failing: %s\n", r == 0 ? "answered -ENOMEM, the child ended by itself" : "FAILED");
+        return r == 0 ? 0 : 1;
+    }
     if (argc == 3 && strcmp(argv[1], "lasting") == 0) {
         /* faults lasting NAME: (M4 step 6b) one call of part 2 by its name, failing on every call
          * for a whole child's scenario, judged as part 2 judges it. Exit 0 when the child ended by
@@ -4658,6 +4720,9 @@ int main(int argc, char **argv)
         sweep_failures += sweep(&sweep_entries[i], &sweep_runs);
     printf("faults: %zu system calls failed one call at a time (%ld runs): %d children did not end by themselves\n",
            sizeof sweep_entries / sizeof sweep_entries[0], sweep_runs, sweep_failures);
+    int update_failure = update_poll_check() != 0;
+    printf("faults: the key update's first poll failed by its place: %s\n", update_failure ? "FAILED" : "answered with its error");
+    sweep_failures += update_failure;
     if (outcomes[100] != before_sweep) {
         fprintf(stderr, "faults: %ld supervised children could not install the filter\n", outcomes[100] - before_sweep);
         sweep_failures++;
