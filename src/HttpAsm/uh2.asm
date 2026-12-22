@@ -38,6 +38,12 @@
 ; reader waited on its caller leaves the connection and waits detached, on its worker's list, with what it holds and
 ; its end (uh2_end): the reader hears the end after the octets, as it would meet an HTTP/1.1 connection's end behind
 ; the octets the kernel holds.
+; (M5's client, C4a: "C4a's design", docs/DESIGN.md) HTTP/3's connections (uh3.asm) are carried by the same engine: their
+; block begins with this file's (struc uh3: struc uh2 first, UH2F_H3 set), and everything here that names no HTTP/2 frame -
+; the queue, the open streams, their windows, the readers, what outlives its connection, retries, cancels, stops - is theirs
+; as it is. The protocol's own work tests that bit and goes to uh3.asm: the dial (ha_uh2_take), a request's head
+; (uh2_headers_out), its content (uh2_send_data), the output (uh2_flush), a stream's reset (uh2_control), its credit
+; (uh2_stream_grant), its room (uh2_pump), a ping, an event, the close.
 ; Re-entry: done() runs inside the connection's own turn (an answer, a failure) and may send another request to the
 ; same member - an exchange's done() sending on (httpasm_exchange_send), a failure's retry. While the connection is
 ; inside its turn (UH2F_BUSY) such a request only joins its queue, and the turn's end (uh2_settle) starts it; a
@@ -70,10 +76,8 @@ UH2_GRANT           equ UH2_STREAM_WINDOW / 4   ; (step 2) a streamed body's oct
 UH2_NEVER           equ -1          ; (step 2) a timer that never comes (upstream.asm's HA_UP_NEVER): every open stream
                                     ; waits on its caller - the latest deadline in the heap's unsigned order
 UH2_CONN_WINDOW     equ 16777216    ; the connection's receive window (its one WINDOW_UPDATE goes in the preface)
-UH2_LIST_SIZE       equ 65536       ; our SETTINGS_MAX_HEADER_LIST_SIZE: .NET's MaxResponseHeadersLength, 64 KiB
-UH2_SPACE           equ 65536       ; the decoder's strings: a list within UH2_LIST_SIZE fits
-UH2_FIELDS          equ HTTPASM_CLIENT_FIELDS       ; a section's records (conn.fields' room)
-UH2_REQUEST_FIELDS  equ HTTPASM_CLIENT_FIELDS - 4   ; a request head's fields parsed back: room for 4 pseudo-fields
+                                    ; (UH2_LIST_SIZE, UH2_SPACE, UH2_FIELDS, UH2_REQUEST_FIELDS: driver.inc's since C4a,
+                                    ; HTTP/3's connections having the same)
 UH2_FRAME_MAX       equ H2_MIN_FRAME_SIZE   ; our SETTINGS_MAX_FRAME_SIZE, never raised: the largest payload we take
 UH2_INPUT           equ 65536       ; the input: a whole frame and its header, with room for the next ones
 UH2_OUTPUT_HIGH     equ 1048576     ; content stops going into the output while this much waits for the socket
@@ -189,7 +193,12 @@ ha_uh2_take:
     test    r12, r12
     jz      .dial
     mov     rax, [rbx + upool.upstream]
-    test    dword [rax + upstream.flags], HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS
+    mov     rcx, [r12 + UPX + upx.h2]
+    mov     edx, HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS
+    mov     esi, HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS
+    test    dword [rcx + uh2.flags], UH2F_H3
+    cmovnz  edx, esi                        ; (C4a) each protocol by its own flag
+    test    [rax + upstream.flags], edx
     jz      .shortest
     mov     rcx, [rbx + upool.open]
     mov     ecx, [rcx + r14 * 4]
@@ -225,6 +234,11 @@ ha_uh2_take:
     mov     [rax + worker.uh2_due], r12
     jmp     .taken
 .dial:
+    mov     rax, [rbx + upool.upstream]
+    mov     rax, [rax + upstream.members]
+    imul    ecx, r14d, httpasm_upstream_member_size
+    test    dword [rax + rcx + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_H3
+    jnz     .dial_h3
     mov     rdi, rbx
     mov     esi, r14d
     mov     rdx, r13
@@ -238,6 +252,7 @@ ha_uh2_take:
     jnz     .no_block
     ; The request waits on the block's queue, not in upx.send: an HTTP/2 connection never has a request of its own.
     mov     qword [r15 + UPX + upx.send], 0
+.on_list:
     ; Last on the member's list (step 3: one of several with the flag; the first, and only, without it).
     mov     rax, [rbx + upool.h2]
     lea     rax, [rax + r14 * 8]            ; the link to the first
@@ -255,6 +270,15 @@ ha_uh2_take:
     call    uh2_enqueue
     xor     eax, eax
     jmp     .out
+.dial_h3:
+    ; (C4a) Over QUIC: a UDP socket and its handshake (uh3.asm), the block made with the connection.
+    mov     rdi, rbx
+    mov     esi, r14d
+    call    ha_uh3_dial                     ; eax = 0 with rcx = the connection, or -errno with edx, as ha_up_open
+    test    eax, eax
+    jnz     .out
+    mov     r15, rcx
+    jmp     .on_list
 .no_block:
     ; No memory for the block: the connection goes before it was used (its block, if made, with its memory: not on
     ; the list, so nothing else finds it), and the request is the caller's again - a local failure, so it waits for a
@@ -367,6 +391,7 @@ uh2_create:
     mov     dword [r12 + uh2.peer_list], 0xFFFFFFFF
     mov     qword [r12 + uh2.send_window], H2_DEFAULT_WINDOW
     mov     qword [r12 + uh2.recv_window], H2_DEFAULT_WINDOW
+    call    uh2_settings_taken              ; (C4a) the keep-alive and the ping, the upstream's
     mov     rdi, [rbx + conn.rbuf]
     mov     esi, UH2_INPUT
     call    realloc wrt ..plt
@@ -382,6 +407,30 @@ uh2_create:
     pop     r13
     pop     r12
     pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_settings_taken: (C4a) a new connection takes the upstream's keep-alive and ping into its block (uh2.keep_ms,
+;   uh2.ping_ms, UH2F_PING_IDLE), where uh2_timer and ha_uh2_expire read them: HTTP/2's stay these, HTTP/3's are narrowed
+;   to what the QUIC idle timeout allows once it is known (uh3_connected).
+;   In: rbx = conn (upx.pool set), r12 = its block. Clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+global ha_uh2_settings:function hidden
+align 16
+ha_uh2_settings:
+uh2_settings_taken:
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    mov     ecx, [rax + upstream.keepalive_ms]
+    mov     [r12 + uh2.keep_ms], ecx
+    mov     ecx, [rax + upstream.ping_delay_ms]
+    mov     [r12 + uh2.ping_ms], ecx
+    test    ecx, ecx
+    jz      .out                            ; no pings: ALWAYS says nothing without a delay (httpasm.h)
+    test    dword [rax + upstream.flags], HTTPASM_UPSTREAM_PING_ALWAYS
+    jz      .out
+    or      dword [r12 + uh2.flags], UH2F_PING_IDLE
+.out:
     ret
 
 ; -----------------------------------------------------------------------------
@@ -499,25 +548,7 @@ ha_uh2_connected:
     rep     movsb
     add     qword [rbx + conn.wlen], UH2_PREFACE_LENGTH
     mov     qword [r12 + uh2.recv_window], UH2_CONN_WINDOW  ; what the preface's WINDOW_UPDATE grants
-    ; (step 3) The requests that waited for the dial wait for a stream from now: the dial had its own timer.
-    mov     rax, [rbx + conn.worker]
-    mov     rcx, [rax + worker.now_ms]
-    ; (C3c) And the keep-alive ping's silence counts from now: nothing was read yet (heard_ms 0 would make the
-    ; first ping due at once), and a ping before the server's preface would prove nothing. A stream's silent window
-    ; reads it the same way as before: no stream starts earlier, so a window with nothing heard still ends silent.
-    mov     [r12 + uh2.heard_ms], rcx
-    mov     rax, [rbx + UPX + upx.pool]
-    mov     rax, [rax + upool.upstream]
-    mov     eax, [rax + upstream.response_ms]
-    add     rcx, rax                        ; their windows' end
-    mov     rax, [r12 + uh2.queue]
-.queued:
-    test    rax, rax
-    jz      .settle
-    mov     [rax + usend.h2_due], rcx
-    mov     rax, [rax + usend.h2_next]
-    jmp     .queued
-.settle:
+    call    uh2_open
     call    uh2_settle                      ; the queued streams, the output, the timer, the events
     jmp     .out
 .failed:
@@ -532,6 +563,35 @@ ha_uh2_connected:
     pop     rbx
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; uh2_open: (C4a: ha_uh2_connected's, for uh3.asm too) the dial ended: the requests that waited for it wait for a stream
+;   from now - (step 3) the dial had its own timer - and (C3c) the keep-alive ping's silence counts from now: nothing was
+;   read yet (heard_ms 0 would make the first ping due at once), and a ping before the server's preface would prove
+;   nothing. A stream's silent window reads it the same way as before: no stream starts earlier, so a window with nothing
+;   heard still ends silent.
+;   In: rbx = conn, r12 = its block. Clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+global ha_uh2_open:function hidden
+align 16
+ha_uh2_open:
+uh2_open:
+    mov     rax, [rbx + conn.worker]
+    mov     rcx, [rax + worker.now_ms]
+    mov     [r12 + uh2.heard_ms], rcx
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    mov     eax, [rax + upstream.response_ms]
+    add     rcx, rax                        ; their windows' end
+    mov     rax, [r12 + uh2.queue]
+.queued:
+    test    rax, rax
+    jz      .out
+    mov     [rax + usend.h2_due], rcx
+    mov     rax, [rax + usend.h2_next]
+    jmp     .queued
+.out:
+    ret
 
 ; -----------------------------------------------------------------------------
 ; ha_uh2_tls_open: (C3a step 4) a TLS connection's handshake ended with h2 chosen (utls_handshake), its block made - at
@@ -706,7 +766,9 @@ ha_uh2_downgrade:
 ;   Out: eax = 0 (open), 1 (closed: done, or failed).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
+global ha_uh2_settle:function hidden
 align 16
+ha_uh2_settle:
 uh2_settle:
     push    r13                             ; one push: aligned for the calls
 .pump:
@@ -792,7 +854,7 @@ uh2_timer:
     mov     eax, [r12 + uh2.flags]
     ; (C3c) The ping's moment, rdx (-1: none - later than any end, unsigned).
     mov     rdx, -1
-    mov     ecx, [r8 + upstream.ping_delay_ms]
+    mov     ecx, [r12 + uh2.ping_ms]        ; (C4a: the connection's - HTTP/3's may come from its idle timeout)
     test    ecx, ecx
     jz      .windows                        ; no pings
     test    eax, UH2F_PING
@@ -803,8 +865,8 @@ uh2_timer:
 .ping_next:
     cmp     dword [r12 + uh2.active], 0
     jne     .ping_at
-    test    dword [r8 + upstream.flags], HTTPASM_UPSTREAM_PING_ALWAYS
-    jz      .windows                        ; .NET's default policy: no ping while no stream is open
+    test    eax, UH2F_PING_IDLE
+    jz      .windows                        ; HTTPASM_UPSTREAM_PING_ALWAYS not asked for: none while no stream is open
 .ping_at:
     mov     rdx, [r12 + uh2.heard_ms]
     add     rdx, rcx                        ; silent this long since the last octets heard
@@ -836,7 +898,7 @@ uh2_timer:
     and     eax, ~(UH2F_RESPONSE_TIMER | UH2F_NO_TIMER)
     or      eax, UH2F_IDLE_TIMER
     mov     [r12 + uh2.flags], eax
-    mov     esi, [r8 + upstream.keepalive_ms]
+    mov     esi, [r12 + uh2.keep_ms]
     mov     ecx, [r8 + upstream.lifetime_ms]
     test    ecx, ecx
     jz      .set
@@ -912,6 +974,8 @@ uh2_timer:
 ; -----------------------------------------------------------------------------
 align 16
 uh2_flush:
+    test    dword [r12 + uh2.flags], UH2F_H3    ; (C4a: r12 is the block at both its calls)
+    jnz     ha_uh3_flush                    ; (a tail call: the same contract) what QUIC may send now, as datagrams
     push    rbx                             ; (one push: aligned for the TLS path's calls)
     mov     rbx, rdi
     cmp     qword [rbx + UPX + upx.tls], 0
@@ -992,6 +1056,9 @@ uh2_pump:
     push    r14
     push    r15                             ; three pushes: aligned for the calls
     and     dword [r12 + uh2.flags], ~UH2F_MORE ; (set again by a stream's content the output's mark holds back)
+    test    dword [r12 + uh2.flags], UH2F_H3
+    jnz     .h3_room
+.room_known:
     mov     r13, [r12 + uh2.streams]
 .content:
     test    r13, r13
@@ -1040,6 +1107,9 @@ uh2_pump:
     mov     esi, eax
     call    uh2_fail_request
     jmp     .queued
+.h3_room:
+    call    ha_uh3_room                     ; (C4a) QUIC's limit counts streams ever opened: how many may open now, asked
+    jmp     .room_known
 .exhausted:
     ; 2^30 streams on one connection: it takes no new one, and its queue goes to a new connection.
     or      dword [r12 + uh2.flags], UH2F_GOAWAY
@@ -1166,8 +1236,11 @@ uh2_start:
     lea     rax, [rel s_scheme]
     lea     rcx, [rel s_http]
     mov     r8d, 4
+    test    dword [r12 + uh2.flags], UH2F_H3
+    jnz     .secure                         ; (C4a) QUIC is TLS 1.3 always
     cmp     qword [rbx + UPX + upx.tls], 0
     je      .scheme
+.secure:
     lea     rcx, [rel s_https]
     mov     r8d, 5
 .scheme:
@@ -1367,6 +1440,9 @@ HO_BOUND    equ 8       ; the encoder's bound
 HO_FRAME    equ 24      ; four pushes + 24: aligned for the calls
 align 16
 uh2_headers_out:
+    test    dword [r12 + uh2.flags], UH2F_H3
+    jnz     ha_uh3_headers                  ; (C4a: a tail call, the same contract; it may refuse a head past the server's
+                                            ; limit too)
     push    rbp
     push    r13
     push    r14
@@ -1535,6 +1611,8 @@ uh2_header:
 ; -----------------------------------------------------------------------------
 align 16
 uh2_send_data:
+    test    dword [r12 + uh2.flags], UH2F_H3
+    jnz     ha_uh3_content                  ; (C4a: a tail call, the same contract) lent to QUIC, not copied
     push    r13
     push    r14
     push    r15                             ; three pushes: aligned for the calls
@@ -1730,7 +1808,9 @@ uh2_piece_done:
 ;   for an upload already stopped: nothing (no piece held).
 ;   In: rdi = usend (UST_UPLOAD), esi = the status (< 0). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
+global ha_uh2_upload_stop:function hidden
 align 16
+ha_uh2_upload_stop:
 uh2_upload_stop:
     push    rbx
     push    r12
@@ -1798,6 +1878,9 @@ ha_uh2_piece:
 ; -----------------------------------------------------------------------------
 align 16
 uh2_control:
+    mov     rax, [rbx + UPX + upx.h2]
+    test    dword [rax + uh2.flags], UH2F_H3
+    jnz     ha_uh3_control                  ; (C4a: a tail call) a stream's reset, QUIC's both ways
     push    r13
     push    r14
     push    r15                             ; three pushes: aligned for the call
@@ -1840,6 +1923,9 @@ uh2_control:
 global ha_uh2_event:function hidden (ha_uh2_event.end - ha_uh2_event)
 align 16
 ha_uh2_event:
+    mov     rax, [rdi + UPX + upx.h2]
+    test    dword [rax + uh2.flags], UH2F_H3
+    jnz     ha_uh3_event                    ; (C4a: a tail call) datagrams
     push    rbx
     push    r12
     push    r13                             ; three pushes: aligned for the calls
@@ -2280,7 +2366,9 @@ uh2_data:
 ;   In: rdi = usend, rsi = the octets, ecx = their count (> 0). Out: eax = 0, or -ENOMEM (nothing appended).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
+global ha_uh2_body_append:function hidden
 align 16
+ha_uh2_body_append:
 uh2_body_append:
     push    r13
     push    r14
@@ -2711,7 +2799,9 @@ uh2_section:
 ;   In: rbx = conn, r12 = uh2. Out: rax = the block (malloc'd), or 0 (no memory).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
+global ha_uh2_keep:function hidden
 align 16
+ha_uh2_keep:
 uh2_keep:
     push    r13
     push    r14
@@ -2776,7 +2866,9 @@ uh2_keep:
 ; -----------------------------------------------------------------------------
 AN_HEAD     equ 0       ; the blocks freed after done()
 AN_BODY     equ 8
+global ha_uh2_answer:function hidden
 align 16
+ha_uh2_answer:
 uh2_answer:
     push    r13
     push    r14
@@ -3245,6 +3337,8 @@ uh2_ping:
 ; -----------------------------------------------------------------------------
 align 16
 uh2_ping_send:
+    test    dword [r12 + uh2.flags], UH2F_H3
+    jnz     ha_uh3_ping                     ; (C4a: a tail call) QUIC's PING: any datagram of the server's answers it
     sub     rsp, 8                          ; aligned for the call
     mov     rdi, rbx
     mov     esi, H2_FRAME_HEADER + 8
@@ -3292,6 +3386,35 @@ uh2_goaway:
     mov     eax, [r13]
     bswap   eax
     and     eax, H2_MAX_WINDOW              ; the last stream id (its reserved bit ignored)
+    call    uh2_going_away
+    xor     eax, eax
+    jmp     .out
+.frame_size:
+    mov     edi, H2_FRAME_SIZE_ERROR
+    call    uh2_conn_error
+    jmp     .out
+.protocol:
+    mov     edi, H2_PROTOCOL_ERROR
+    call    uh2_conn_error
+.out:
+    add     rsp, 8
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_going_away: (uh2_goaway's work, for HTTP/3's GOAWAY too: C4a) the server takes no stream past an id: no new one starts
+;   here from now on (UH2F_GOAWAY, the slot left), the open ones past it - never processed - go again elsewhere, or end
+;   -ECONNRESET where they may not (a head already delivered, a piece already given back), and so does the queue. Over
+;   HTTP/3 each of those is reset first (H3_REQUEST_CANCELLED): QUIC would go on sending its content.
+;   In: rbx = conn, r12 = its block, eax = the last usend.h2_id the server may have taken (a later call only lowers it).
+;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_uh2_goaway:function hidden
+align 16
+ha_uh2_goaway:
+uh2_going_away:
+    push    r13
+    push    r14
+    push    r15                             ; three pushes: aligned for the calls
     cmp     eax, [r12 + uh2.last_id]
     jae     .marked
     mov     [r12 + uh2.last_id], eax
@@ -3308,6 +3431,13 @@ uh2_goaway:
     mov     eax, [r13 + usend.h2_id]
     cmp     eax, [r12 + uh2.last_id]
     jbe     .next
+    test    dword [r12 + uh2.flags], UH2F_H3
+    jz      .unlink
+    mov     edi, H2_RST_STREAM
+    mov     esi, eax
+    mov     edx, H2_CANCEL
+    call    uh2_control
+.unlink:
     mov     rdi, r13
     call    uh2_unlink
     test    dword [r13 + usend.stream], UST_HEAD | UST_PIECED
@@ -3326,17 +3456,9 @@ uh2_goaway:
     jmp     .stream
 .queue:
     call    uh2_requeue
-    xor     eax, eax
-    jmp     .out
-.frame_size:
-    mov     edi, H2_FRAME_SIZE_ERROR
-    call    uh2_conn_error
-    jmp     .out
-.protocol:
-    mov     edi, H2_PROTOCOL_ERROR
-    call    uh2_conn_error
-.out:
-    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
     ret
 
 ; -----------------------------------------------------------------------------
@@ -3419,7 +3541,9 @@ uh2_window:
 ;   streams at once, which the server's MAX_CONCURRENT_STREAMS bounds (C3e measures whether a table pays).
 ;   In: r12 = uh2, edi = the id. Out: rax = the usend, or 0. Clobbers nothing else.
 ; -----------------------------------------------------------------------------
+global ha_uh2_find:function hidden
 align 16
+ha_uh2_find:
 uh2_find:
     mov     rax, [r12 + uh2.streams]
 .next:
@@ -3436,9 +3560,12 @@ uh2_find:
 ; uh2_unlink: an open stream leaves the open list, one fewer active - (step 2) and one fewer held when its reader
 ;   waited on its caller (UH2S_CALLER: uh2_timer's count), (step 3) off the timer list when it waited on the server,
 ;   (C3b) off the expectation list when its content waited for the server's 100. One that is not on it is left alone.
-;   In: r12 = uh2, rdi = usend. Clobbers rax, rcx; keeps rdi.
+;   In: r12 = uh2, rdi = usend; called with rsp 16-aligned (C4a: an HTTP/3 stream's leave calls on). Clobbers the
+;   caller-saved registers but rdi.
 ; -----------------------------------------------------------------------------
+global ha_uh2_unlink:function hidden
 align 16
+ha_uh2_unlink:
 uh2_unlink:
     lea     rax, [r12 + uh2.streams]
 .scan:
@@ -3460,7 +3587,11 @@ uh2_unlink:
     dec     dword [r12 + uh2.held]
 .untime:
     call    uh2_untime                      ; (step 3) off the timer list too
-    jmp     uh2_unexpect                    ; (C3b: a tail call) or off the expectation list (on one at most)
+    cmp     qword [rdi + usend.h3_stream], 0
+    je      uh2_unexpect                    ; (C3b: a tail call) or off the expectation list (on one at most)
+    ; (C4a) An HTTP/3 stream's own state: back to the pool, or kept until the server acknowledged the request's octets.
+    call    uh2_unexpect
+    jmp     ha_uh3_leave                    ; (a tail call; it keeps rdi)
 .out:
     ret
 
@@ -3479,6 +3610,9 @@ uh2_release:
     mov     rbx, rdi
     mov     qword [rbx + usend.upload_conn], 0
     call    uh2_undetach                    ; (rdi = usend; nothing for a record on no list)
+    cmp     qword [rbx + usend.h3_stream], 0
+    jne     .h3                             ; (C4a) taken off a connection that closed, not unlinked: its stream's state
+.blocks:
     mov     rdi, [rbx + usend.h2_head]
     call    free wrt ..plt
     mov     rdi, [rbx + usend.h2_trailers]
@@ -3491,6 +3625,10 @@ uh2_release:
     rep     stosb
     pop     rbx
     ret
+.h3:
+    mov     rdi, rbx
+    call    ha_uh3_leave
+    jmp     .blocks
 
 ; -----------------------------------------------------------------------------
 ; uh2_fail_request: a request off every list of this connection fails: its HTTP/2 state goes (uh2_release), then done()
@@ -3525,7 +3663,9 @@ uh2_fail_request:
 ;   In: rdi = pool, rsi = usend, edx = the error it reports if its window closed.
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
+global ha_uh2_retry:function hidden
 align 16
+ha_uh2_retry:
 uh2_retry:
     push    rbx
     push    r12
@@ -3572,7 +3712,9 @@ uh2_repeatable:
 ;   In: rbx = conn, r12 = uh2, rdi = usend (open), esi = the code, edx = the error. Out: eax = 0.
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
+global ha_uh2_stream_error:function hidden
 align 16
+ha_uh2_stream_error:
 uh2_stream_error:
     push    r13
     push    r14
@@ -3801,7 +3943,7 @@ ha_uh2_expire:
     ; whatever else ended with it.
     mov     rax, [rbx + UPX + upx.pool]
     mov     rax, [rax + upool.upstream]
-    mov     ecx, [rax + upstream.ping_delay_ms]
+    mov     ecx, [r12 + uh2.ping_ms]
     test    ecx, ecx
     jz      .kind                           ; no pings
     test    dword [r12 + uh2.flags], UH2F_PING
@@ -3818,7 +3960,7 @@ ha_uh2_expire:
 .ping_due:
     cmp     dword [r12 + uh2.active], 0
     jne     .ping_allowed
-    test    dword [rax + upstream.flags], HTTPASM_UPSTREAM_PING_ALWAYS
+    test    dword [r12 + uh2.flags], UH2F_PING_IDLE
     jz      .kind                           ; no stream open: the default policy sends none
 .ping_allowed:
     add     rcx, [r12 + uh2.heard_ms]       ; (rcx: the delay) its moment
@@ -3942,7 +4084,11 @@ ha_uh2_closing:
     mov     [rax + uh2.block_capacity], rcx
     mov     [rax + uh2.block_length], rcx
     call    free wrt ..plt
+    mov     rdi, rbx
     pop     rbx
+    mov     rax, [rdi + UPX + upx.h2]
+    test    dword [rax + uh2.flags], UH2F_H3
+    jnz     ha_uh3_closing                  ; (C4a: a tail call) QUIC's CONNECTION_CLOSE, its timer, its secrets
     ret
 .end:
 
@@ -4057,12 +4203,22 @@ ha_uh2_cancel:
 ;   Out: eax = 0 (the connection stays open: no memory for the copy fails this request alone - RST_STREAM
 ;   INTERNAL_ERROR, head() hears -ENOMEM). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
+global ha_uh2_stream_head:function hidden
 align 16
+ha_uh2_stream_head:
 uh2_stream_head:
     push    r13
     push    r14
     push    r15                             ; three pushes: aligned for the calls
     mov     r13, rdi
+    test    dword [r12 + uh2.flags], UH2F_H3
+    jz      .content
+    ; (C4a) QUIC reads a request's octets where they lie until they are acknowledged: what is still read of a lent body is
+    ; copied, a copied one's block kept with the stream, before either goes below.
+    call    ha_uh3_own                      ; eax = 0, or -ENOMEM (rdi = usend)
+    test    eax, eax
+    jnz     .no_memory
+.content:
     mov     r14, [r13 + usend.h2_data_left]
     test    r14, r14
     jz      .content_gone
@@ -4149,7 +4305,9 @@ DV_DATA     equ 0       ; the data
 DV_LENGTH   equ 8       ; its octets
 DV_END      equ 12      ; END_STREAM's flag
 DV_FRAME    equ 16      ; three pushes + 16: aligned for the calls
+global ha_uh2_deliver:function hidden
 align 16
+ha_uh2_deliver:
 uh2_deliver:
     push    r13
     push    r14
@@ -4381,6 +4539,26 @@ uh2_hold:
     mov     rcx, [r13 + usend.h2_held]
     rep     movsb
     mov     qword [r13 + usend.h2_from], 0
+    ; (C4a) Over HTTP/2 they fit now (the stream's window is the room). HTTP/3's window is its configuration's: the room
+    ; grows to twice, or what they need.
+    mov     rax, [r13 + usend.h2_held]
+    add     rax, r15
+    mov     rsi, [r13 + usend.h2_body_capacity]
+    cmp     rax, rsi
+    jbe     .append
+    add     rsi, rsi
+    cmp     rsi, rax
+    cmovb   rsi, rax
+    mov     [r13 + usend.h2_end], esi       ; (free until a detach writes it: the new room, kept across the call - at most
+                                            ; twice a stream's window, far below 2^32)
+    mov     rdi, [r13 + usend.h2_body]
+    call    realloc wrt ..plt
+    test    rax, rax
+    jz      .no_memory                      ; (the old room stays the stream's)
+    mov     [r13 + usend.h2_body], rax
+    mov     ecx, [r13 + usend.h2_end]
+    mov     [r13 + usend.h2_body_capacity], rcx
+    mov     dword [r13 + usend.h2_end], 0
 .append:
     mov     rdi, [r13 + usend.h2_body]
     add     rdi, [r13 + usend.h2_from]
@@ -4474,6 +4652,8 @@ uh2_answer_read:
 ; -----------------------------------------------------------------------------
 align 16
 uh2_stream_grant:
+    test    dword [r12 + uh2.flags], UH2F_H3
+    jnz     ha_uh3_grant                    ; (C4a: a tail call) told to QUIC, which moves the window itself
     xor     eax, eax
     cmp     dword [rdi + usend.h2_unacked], UH2_GRANT
     jb      .out
@@ -4657,7 +4837,9 @@ uh2_unexpect:
 ;   piece's own: pieces it sent meanwhile are held, in order). The content goes at the turn's pump (uh2_settle).
 ;   In: r12 = uh2, rdi = usend (UH2S_EXPECT). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
+global ha_uh2_continue:function hidden
 align 16
+ha_uh2_continue:
 uh2_continue:
     push    r13                             ; one push: aligned for the call
     mov     r13, rdi
@@ -4683,7 +4865,9 @@ uh2_continue:
 ;   not ended (uh2_answer, uh2_close_stream), and the connection is kept - where HTTP/1.1 closes it (expect_refuse).
 ;   In: r12 = uh2, rdi = usend (UH2S_EXPECT). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
+global ha_uh2_refuse:function hidden
 align 16
+ha_uh2_refuse:
 uh2_refuse:
     push    r13                             ; one push: aligned for the calls
     mov     r13, rdi
@@ -4708,7 +4892,9 @@ uh2_refuse:
 ;   caller has none to move (its frames are held).
 ;   In: r12 = uh2, rdi = usend (open). Clobbers rax, rcx, rdx and the flags; keeps rdi.
 ; -----------------------------------------------------------------------------
+global ha_uh2_touch:function hidden
 align 16
+ha_uh2_touch:
 uh2_touch:
     test    dword [rdi + usend.h2_flags], UH2S_TIMED
     jnz     uh2_time                        ; (a tail call)
@@ -4727,7 +4913,9 @@ uh2_touch:
 ;   In: rdi = usend (off the connection's lists), esi = the failure (< 0). Clobbers the caller-saved registers. Keeps
 ;   rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
+global ha_uh2_end:function hidden
 align 16
+ha_uh2_end:
 uh2_end:
     test    dword [rdi + usend.stream], UST_HEAD
     jz      uh2_fail_request                ; (a tail call) an answer that did not stream
@@ -4801,10 +4989,19 @@ uh2_free_stream:
 ;   of its worker's list (worker.up_detached) with its input and its end (.h2_end) for the reader's next resume or read
 ;   (ha_uh2_control); the worker's end finds it there (ha_uh2_end_detached). Its worker is the post's: only a post's
 ;   answer streams.
-;   In: rdi = usend (off the connection's lists), esi = the end. Clobbers rax, rcx.
+;   In: rdi = usend (off the connection's lists), esi = the end; called with rsp 16-aligned. Clobbers the caller-saved
+;   registers but rdi and rsi.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_detach:
+    cmp     qword [rdi + usend.h3_stream], 0
+    je      .left
+    ; (C4a) Its connection closed under it (ha_uh2_fail takes the lists, not each stream): the stream's state goes back to
+    ; the connection's pool before the record outlives the connection.
+    push    rsi                             ; one push: aligned for the call
+    call    ha_uh3_leave                    ; (keeps rdi)
+    pop     rsi
+.left:
     mov     [rdi + usend.h2_end], esi
     and     dword [rdi + usend.h2_flags], ~(UH2S_CALLER | UH2S_TIMED)  ; (off the connection: no list of its holds it)
     or      dword [rdi + usend.h2_flags], UH2S_DETACHED

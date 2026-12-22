@@ -669,7 +669,8 @@ struc ha_quic_conn
     .chunk_map:         resq 1      ; the pool's free map: a bit a chunk, set while free - taken lowest
                                     ; first, so a frame's blocks tend to lie side by side and are told as one
     .hash_shift:        resd 1      ; the ID index's home: the product's bits from this one up (HQ_HASH_LOW_BITS)
-    .pad4b:             resd 1      ; (the size a multiple of 8: httpasm.h's opaque array of uint64_t)
+    .local_free:        resd 1      ; (M5's client, C4a) slots free for streams of ours: .free_slots[SP_LOCAL]'s
+                                    ; length, kept as it is taken from and given to (httpasm_quic_streams_left)
     ; ---- 4c: connection IDs, paths, DPLPMTUD ----
     .our_ids:           resb HA_QUIC_OUR_IDS * HA_QUIC_ID_SIZE      ; ha_quic_ourid each
     .peer_ids:          resb HA_QUIC_PEER_IDS * HA_QUIC_ID_SIZE     ; ha_quic_peerid each

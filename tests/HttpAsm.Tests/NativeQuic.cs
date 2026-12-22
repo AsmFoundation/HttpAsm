@@ -627,6 +627,40 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_quic_max_datagram")]
     internal static partial nuint QuicMaxDatagram(byte* connection);
 
+    /// <summary>(M5's client, C4a) uint64_t httpasm_quic_streams_left(c, unidirectional): how many streams of ours may open
+    /// now - the peer's limit's rest, or the free slots when fewer; 0 once closing.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="unidirectional">0 for bidirectional streams.</param>
+    /// <returns>The count.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_streams_left")]
+    internal static partial ulong QuicStreamsLeft(byte* connection, int unidirectional);
+
+    /// <summary>(M5's client, C4a) int64_t httpasm_quic_stream_detach(c, stream, copy, capacity): the octets written and not
+    /// acknowledged copied into <paramref name="copy"/>, which the stream reads from then on; every buffer written before is
+    /// the caller's again.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="stream">The stream.</param>
+    /// <param name="copy">Where they are kept (the stream's until acknowledged), or null to count them alone.</param>
+    /// <param name="capacity">Its room.</param>
+    /// <returns>The octets not acknowledged, or -1 (nothing changed).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_stream_detach")]
+    internal static partial long QuicStreamDetach(byte* connection, ulong stream, byte* copy, nuint capacity);
+
+    /// <summary>(M5's client, C4a) uint64_t httpasm_quic_idle_timeout(c): the idle timeout in force, microseconds (0:
+    /// none).</summary>
+    /// <param name="connection">The connection.</param>
+    /// <returns>The timeout.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_idle_timeout")]
+    internal static partial ulong QuicIdleTimeout(byte* connection);
+
+    /// <summary>(M5's client, C4a) int httpasm_quic_config_h3_client(config, tls): an HTTP/3 client's configuration with the
+    /// library's own choices, initialized.</summary>
+    /// <param name="config">The configuration, written whole.</param>
+    /// <param name="tls">Its TLS configuration, a QUIC client's (kept by pointer).</param>
+    /// <returns>0, or -1.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_config_h3_client")]
+    internal static partial int QuicConfigH3Client(QuicConfig* config, TlsClientConfig* tls);
+
     /// <summary>int httpasm_quic_update_keys(c, now) (4d): our key update (RFC 9001 6) - refused (-1) until the handshake
     /// is confirmed, a packet of the current generation was acknowledged and three PTOs passed since, and while the
     /// previous generation is still read.</summary>

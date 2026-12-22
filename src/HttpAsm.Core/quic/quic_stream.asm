@@ -221,6 +221,8 @@ ha_quic_streams_setup:
     mov     dword [rbx + ha_quic_conn.dgram_urgency], HA_QUIC_URGENCY
     mov     eax, [r12 + httpasm_quic_config.segments]
     mov     [rbx + ha_quic_conn.segment_slots], eax
+    mov     eax, [r12 + httpasm_quic_config.streams]
+    mov     [rbx + ha_quic_conn.local_free], eax    ; (C4a) ours, every one free
     ; The slots, last first so that each pool's free list hands out its lowest slot first: slot i's
     ; pool by where i falls (the peer's bidi below peer_slots[0], its uni below both, ours after).
     mov     ecx, [rbx + ha_quic_conn.slot_count]
@@ -388,6 +390,7 @@ ha_quic_stream_new:
     cmp     r14d, SP_LOCAL
     jne     .kind
     mov     eax, SS_LOCAL
+    dec     dword [rbx + ha_quic_conn.local_free]
 .kind:
     test    r13d, 2
     jz      .bidi
@@ -679,11 +682,12 @@ ha_quic_stream_free:
     mov     [rbx + ha_quic_conn.free_slots + rdx * 4], ecx
     mov     dword [r12 + ha_quic_stream.state], 0
     cmp     edx, SP_LOCAL
-    je      .done
+    je      .local
     inc     qword [rbx + ha_quic_conn.retired + rdx * 8]
     mov     esi, edx
     jmp     ha_quic_credit_streams
-.done:
+.local:
+    inc     dword [rbx + ha_quic_conn.local_free]
     ret
 
 ; -----------------------------------------------------------------------------
@@ -1871,6 +1875,111 @@ httpasm_quic_stream_write:
     ret
 .refused:
     mov     eax, -1
+    jmp     .out
+.end:
+
+; -----------------------------------------------------------------------------
+; uint64_t httpasm_quic_streams_left(const httpasm_quic_connection *c, int unidirectional)
+;   (M5's client, C4a) How many streams of ours of the kind may open now (httpasm.h): what is left of the peer's
+;   MAX_STREAMS, or the slots left of config.streams - both kinds share them - when those are fewer; 0 once closing.
+;   Reads only: unlike an httpasm_quic_stream_open the limit refuses, it owes no STREAMS_BLOCKED.
+;   In: rdi, esi. Out: rax. A leaf: clobbers rcx.
+; -----------------------------------------------------------------------------
+global httpasm_quic_streams_left:function (httpasm_quic_streams_left.end - httpasm_quic_streams_left)
+align 16
+httpasm_quic_streams_left:
+    xor     eax, eax
+    cmp     dword [rdi + ha_quic_conn.state], QC_CLOSING
+    jae     .out
+    xor     ecx, ecx
+    test    esi, esi
+    setnz   cl                              ; the kind: 1 unidirectional
+    mov     rax, [rdi + ha_quic_conn.local_limit + rcx * 8]
+    sub     rax, [rdi + ha_quic_conn.local_opened + rcx * 8]    ; (never negative: an open past the limit is refused,
+                                            ; and a limit only grows - a refused 0-RTT's starts over with the count)
+    mov     ecx, [rdi + ha_quic_conn.local_free]
+    cmp     rax, rcx
+    cmova   rax, rcx
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int64_t httpasm_quic_stream_detach(httpasm_quic_connection *c, uint64_t stream, uint8_t *copy, size_t capacity)
+;   (M5's client, C4a) The stream's octets written and not acknowledged yet, copied in order into copy[0..capacity),
+;   which the stream reads from now on in place of the buffers they were written from (httpasm.h): every one of those is
+;   the caller's again. The kept segments become one - the copy's, from .send_acked on -, so the writes they held back
+;   (config.segments) may go on. Octets acknowledged out of order above the prefix are copied with the rest: the
+;   recovery window skips them where it reads (.acks), and one contiguous segment is what the offsets need. With copy
+;   NULL: the count alone, nothing changed.
+;   In: rdi, rsi, rdx, rcx. Out: rax = the octets not acknowledged (0: nothing is kept, copy not used), or -1: an
+;   unknown stream, one with no sending part or whose sending ended, a connection closing or closed, copy too small.
+; -----------------------------------------------------------------------------
+global httpasm_quic_stream_detach:function (httpasm_quic_stream_detach.end - httpasm_quic_stream_detach)
+align 16
+httpasm_quic_stream_detach:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r13, rdx                        ; copy
+    mov     r14, rcx                        ; capacity
+    call    ha_quic_call_stream
+    jz      .refused
+    test    dword [r12 + ha_quic_stream.state], SS_SEND_DONE | SS_RESET_OUT
+    jnz     .refused                        ; no sending part, or it ended: no buffer is the stream's
+    mov     r15, [r12 + ha_quic_stream.send_end]
+    sub     r15, [r12 + ha_quic_stream.send_acked]  ; written and not acknowledged
+    jz      .count                          ; (every segment left the ring with its acknowledgment)
+    test    r13, r13
+    jz      .count
+    cmp     r15, r14
+    ja      .refused
+    ; The segments from the one that holds .send_acked on: the first is copied from inside when part of it was
+    ; acknowledged. r9 = the offset into the kept segments, r10 = the segment's index, r8 = what is left.
+    mov     rdi, r13
+    mov     r8, r15
+    mov     r9, [r12 + ha_quic_stream.send_acked]
+    sub     r9, [r12 + ha_quic_stream.send_base]
+    mov     r10d, [r12 + ha_quic_stream.seg_head]
+.segment:
+    mov     eax, r10d
+    shl     rax, 4
+    add     rax, [r12 + ha_quic_stream.segments]
+    mov     rsi, [rax]
+    add     rsi, r9
+    mov     rcx, [rax + 8]
+    sub     rcx, r9                         ; (the first is never all acknowledged: such a one left the ring)
+    xor     r9d, r9d
+    sub     r8, rcx                         ; (the segments end where the stream's written octets do)
+    rep     movsb
+    inc     r10d
+    cmp     r10d, [rbx + ha_quic_conn.segment_slots]
+    jb      .copied
+    xor     r10d, r10d                      ; the ring's start again
+.copied:
+    test    r8, r8
+    jnz     .segment
+    ; One segment: the copy.
+    mov     rax, [r12 + ha_quic_stream.send_acked]
+    mov     [r12 + ha_quic_stream.send_base], rax
+    mov     dword [r12 + ha_quic_stream.seg_head], 0
+    mov     dword [r12 + ha_quic_stream.seg_count], 1
+    mov     rax, [r12 + ha_quic_stream.segments]
+    mov     [rax], r13
+    mov     [rax + 8], r15
+.count:
+    mov     rax, r15
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.refused:
+    mov     rax, -1
     jmp     .out
 .end:
 

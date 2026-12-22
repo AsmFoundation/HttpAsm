@@ -11983,3 +11983,100 @@ the Application space, which has no timeout before the handshake is confirmed. N
   whatever 0-RTT it has in flight.
 - **Proven:** the 1,000 connections all complete, and so do 24 of 24 stress runs; four tests of the exact sequences,
   each failing on the code before; every part of the change removed or bent in turn, 14 mutants, all caught.
+
+**C4's plan, HTTP/3 in the handler** (2026-12-22, the owner's "go" and two picks from pages). How a request that may
+use HTTP/3 or something lower gets there - "Race from the first request" (beside .NET's rule, which moves an origin to
+HTTP/3 only after an Alt-Svc answer and makes the next request wait for QUIC, and beside a background dial after
+Alt-Svc) with the comment "Do it smartly using our incredible assembly skills" -; and 0-RTT: "An option, off"
+(`HttpAsmClientOptions.EnableEarlyData`, false by default).
+
+What .NET does, read in dotnet/runtime's release/10.0 (`HttpConnectionPool.Http3.cs`, `ConnectHelper.cs`): HTTP/3 is
+tried when enabled and the request asks for 3.0 or, over https, for a version or higher; without Alt-Svc only for 3.0
+that is not OrLower; the first request after an Alt-Svc answer waits for the QUIC handshake and fails when it fails
+(msquic gives up after 10 s); an authority that failed is not tried for 10 minutes; Alt-Svc is `h3` alone, `clear`
+forgets it, `ma` less `Age` and at most 30 days, `persist` survives a network change; a 421 from an alternative goes
+again to the origin. RFC 7838 2.4 asks for less waiting: "The client does not need to block requests on any existing
+connection; it can be used until the alternative connection is established."
+
+- **One engine for both multiplexed protocols.** Most of `uh2.asm` never touches an HTTP/2 frame: the queue, the open
+  streams, their response and expectation windows, the pools, pushed and pulled bodies, what a reader did not take yet,
+  ends that come before their reader, retries, cancels, stops. An HTTP/3 connection is that same block (`uh2`) with
+  `UH2F_H3` set and its own state after it, so every hook `upstream.asm` has for HTTP/2 serves it unchanged; only the
+  protocol's own work - the dial, a request's head, its content, the flush, a stream's reset and credit, frames in, the
+  close - tests the flag once and goes to `uh3.asm`. Judged against a second engine beside the first: half the code, one
+  place for each rule, the C3 tests over the shared half; against it, one well-predicted test per piece of protocol
+  work on HTTP/2's path, which C4a measures ("only if it unaffects other operations").
+- **The race, in the library, inside the worker** (C4c). A request that may use HTTP/3 or lower starts a TCP connect
+  and a QUIC handshake together. The TCP SYN-ACK measures the round trip, and that is when QUIC's first flight is due
+  too - so the TLS handshake over TCP waits a short grace from then (a quarter of the measured round trip and a few
+  milliseconds): QUIC answering within it wins before either side spent a second handshake's cryptography on the loser;
+  silence starts TLS, and the first to finish takes the queue. A QUIC connection that finishes later still takes the
+  requests after it. An origin whose UDP port refused (ICMP: at once) or stayed silent is remembered and not raced for
+  .NET's 10 minutes; an Alt-Svc `h3` ends that early and may name another host or port. So the first request costs no
+  extra round trip whichever protocol the origin speaks, and never waits for a protocol it does not have.
+- **Which requests race:** 3.0 OrLower, and any version OrHigher over https. 3.0 Exact and OrHigher go to HTTP/3
+  alone; 1.1 and 2.0 OrLower never use it.
+- **The steps**, each tested on both backends, with its registry rows, coverage, docs and CI:
+  - **C4a, the connection:** HTTP/3 in the workers for members marked HTTP/3 alone (3.0 Exact's): requests multiplexed,
+    whole and streamed answers, cancels, GOAWAY, limits, timers.
+  - **C4b, request content:** uploads' pieces and Expect: 100-continue.
+  - **C4c, the race,** and Alt-Svc's parser (RFC 7838).
+  - **C4d, the handler:** `HttpVersionPolicy`, the HTTP/3 options, the origins not raced.
+  - **C4e, resumption,** and `EnableEarlyData` on top of it (GET, HEAD, OPTIONS and TRACE; a 425 sent again).
+  - **C4f, proof from outside:** other servers, fuzzing, the faults sweeps.
+  - **C4g, measured** on worker1 against `SocketsHttpHandler`'s HTTP/3, the connection models among the candidates.
+
+**C4a's design** (2026-12-22, before its code).
+
+- **The member and its configuration.** `HTTPASM_UPSTREAM_MEMBER_H3` (4) marks a member spoken to in HTTP/3 over QUIC by
+  prior knowledge, its address UDP's. The options gain `quic`, the client's `httpasm_quic_config` by pointer - its TLS
+  configuration offering "h3", its windows, idle timeout and controller the caller's -, and `tls_options` (the server's
+  name) serves QUIC's handshake as it serves TLS over TCP. `httpasm_quic_config_h3_client` fills one with the library's
+  own choices, so a caller that has no opinion writes one call. Alone in this step; TLS | H3 is the race's (C4c).
+- **The socket:** one connected UDP socket a connection, registered with the worker's wait as every upstream connection
+  is (both backends: io_uring only polls them). Connected, so the kernel takes the server's datagrams alone and reports
+  a refused port at once; don't-fragment for DPLPMTUD; the ECN mark and GRO's segment size read with each datagram. A
+  read takes a whole GRO batch (64 KiB) into the worker's one receive room; a burst leaves in one `sendmsg` with
+  `UDP_SEGMENT`. A full socket keeps the burst's rest for OUT - the server's driver drops it as a full queue would,
+  but a client's upload would pay for that with its window.
+- **Microseconds.** Upstream timers are the millisecond heap (`worker.uheap`), which every open upstream connection is
+  on; QUIC's pacer and acknowledgment delays need microseconds, or an upload runs at a burst a millisecond. A second
+  heap for QUIC upstreams (`timers.asm`'s, as the server's) joins the wait's timeout, and the wait goes the
+  microsecond way (`epoll_pwait2`, io_uring's timespec) on a worker with one. The connection's millisecond timer stays
+  what it is for HTTP/2: the dial's, the streams' windows', the keep-alive's.
+- **Content is lent to QUIC, not copied.** The core keeps pointers and reads them again after a loss, so octets must
+  stay until acknowledged - where HTTP/2 copies them into its output. A request's head and its DATA frame's head go in
+  one write from a block of the connection's pool, the body in a second, from where it lies: no copy but the
+  encryption's. What the answer finds unacknowledged is the case to get right, since done() gives a lent body back:
+  octets the library owns (the head, a copied body) stay with the block until their acknowledgment; a lent body's
+  unacknowledged rest is copied and the stream reads the copy from then on - a call of the core's own,
+  `httpasm_quic_stream_detach`, useful to any caller that lends. An answer that ends while more than 1 MiB is still
+  unacknowledged cancels the rest, as HTTP/2 cancels what its output had not taken. Acknowledgments are handled before
+  the same datagram's stream data, so the usual answer - the request acknowledged in the datagram that answers it -
+  copies nothing.
+- **Answers.** Each stream has its own reader (`httpasm_h3_read`); a section whole in its datagram is decoded where it
+  lies, one cut between datagrams gathered first. Heads, trailers and bodies follow HTTP/2's rules through the shared
+  half; the body goes to its reader from the datagram itself. A small answer whole in one datagram goes to head() whole,
+  C3e's rule. Octets count as consumed when their reader took them, so a reader that waits holds the server back -
+  up to the stream's window, which its held octets may fill (HTTP/2's is 64 KiB; here the configuration's, 1 MiB by
+  default, a block that grows with what it holds). The connection's window is as wide as every stream's together:
+  otherwise unread streams could fill it and starve the one being read.
+- **Errors** by RFC 9114: a frame out of place, a bad section, a critical stream's end - the connection closes with its
+  code, its requests -EPROTO; a malformed answer fails alone (H3_MESSAGE_ERROR); the server's reset fails its request
+  -ECONNRESET, but H3_REQUEST_REJECTED and what GOAWAY left untaken go again; the server's STOP_SENDING ends our content
+  and keeps its answer. The handshake's failures are the dial's: an ICMP refusal -ECONNREFUSED at once, TLS's alert its
+  code, silence -ETIMEDOUT.
+- **Kept alive while an answer is owed.** RFC 9114 5.1 expects a client to keep the transport open while responses are
+  outstanding, and QUIC's idle timeout (30 s here, the server's if shorter) would end a slow request's connection under
+  it. A connection with a stream open pings after a third of the timeout in silence; one with none is used no closer
+  than a second to the timeout's end, where the server may already have let it go.
+- **The server's unidirectional streams** - control, QPACK's, reserved ones - are the blocking client's code
+  (`client_quic.asm`), which this client shares: its state moves into a part both blocks begin with, and what it does
+  with an error becomes the owner's own.
+- **Three small calls in the core**, public as the rest of it: `httpasm_quic_stream_detach` (above),
+  `httpasm_quic_streams_left` (how many streams may open now, for a pool that must choose a connection) and
+  `httpasm_quic_idle_timeout` (the timeout in force once both sides said theirs).
+- **Proven by** HTTP/2's own cases where the half is shared, over the library's HTTP/3 server and `H3ScriptServer`, the
+  scripted one the blocking client's rules are tested with; the frames' and errors' cases of RFC 9114; loss - the
+  script server dropping datagrams both ways; both backends, the coverage gate, and HTTP/2's small answers measured
+  before and after on one core.

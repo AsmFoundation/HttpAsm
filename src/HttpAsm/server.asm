@@ -2747,6 +2747,7 @@ worker_main:
     mov     rbx, rdi
     mov     r12, [rbx + worker.server]
     mov     dword [rbx + worker.up_closed], 0   ; a start again after a stop: upstream calls may start
+    mov     dword [rbx + worker.no_pwait2], 0   ; (M5's client, C4a) epoll_pwait2 is tried again at each start
     ; (C3e) A client engine's worker (a server that never listens: its work is what other threads post) runs under
     ; SCHED_BATCH: woken by a post it no longer preempts the thread that posted, which goes on posting, so the worker
     ; finds a batch when it runs - one turn and one flush for the batch (ha_up_posted, ha_uh2_settle_due), where each post
@@ -2894,6 +2895,8 @@ worker_main:
 .sleep:
     cmp     qword [rbx + worker.quic], 0
     jne     .quic_wait                      ; (M4 step 6b) to the microsecond
+    cmp     qword [rbx + worker.uquic], 0
+    jne     .quic_wait                      ; (M5's client, C4a) as an HTTP/3 upstream's timers are
     cmp     dword [rbx + worker.uring], 0
     jne     .uring_wait
 .epoll_wait:
@@ -3021,20 +3024,30 @@ worker_main:
     ; is announced asleep (ha_notify_worker), so - as with the answers' queue - either the
     ; hand-over is seen here or the ring ends the wait.
     mov     r13, rdx                        ; ms (0x7FFFFFFF at most), or -1
-    call    ha_qd_timeout                   ; rax: us, 0, or -1 (clobbers rcx, rdx, rdi)
     cmp     r13, -1
-    je      .quic_timeout
+    je      .quic_timers
     imul    r13, r13, 1000                  ; the TCP side's, in us
-.quic_timeout:
+.quic_timers:
+    cmp     qword [rbx + worker.quic], 0
+    je      .upstream_timers
+    call    ha_qd_timeout                   ; rax: us, 0, or -1 (clobbers rcx, rdx, rdi)
     cmp     rax, r13
-    jae     .quic_earliest                  ; unsigned: -1 (none) is the latest of all
+    jae     .upstream_timers                ; unsigned: -1 (none) is the latest of all
+    mov     r13, rax
+.upstream_timers:
+    ; (M5's client, C4a) The HTTP/3 upstreams' (uh3.asm's heap), likewise.
+    cmp     qword [rbx + worker.uquic], 0
+    je      .quic_earliest
+    mov     rdi, rbx
+    call    ha_uh3_timeout                  ; rax: us, 0, or -1 (clobbers the caller-saved registers)
+    cmp     rax, r13
+    jae     .quic_earliest
     mov     r13, rax
 .quic_earliest:
     cmp     dword [rbx + worker.uring], 0
     jne     .quic_uring_wait
-    mov     rax, [rbx + worker.quic]
-    test    dword [rax + quicw.flags], QW_NO_PWAIT2
-    jnz     .quic_ms
+    cmp     dword [rbx + worker.no_pwait2], 0
+    jne     .quic_ms
     ; epoll_pwait2 (Linux 5.11): epoll_wait with a timespec, NULL for none.
     sub     rsp, 16                         ; the timespec (only a system call follows: no alignment needed)
     xor     r10d, r10d
@@ -3064,10 +3077,9 @@ worker_main:
     cmp     eax, -EINTR
     je      .woken
     ; Refused - ENOSYS before Linux 5.11, or EPERM / ENOSYS from a seccomp profile that does not
-    ; know the call: epoll_wait's milliseconds for the rest of this start (QW_NO_PWAIT2). This wait
+    ; know the call: epoll_wait's milliseconds for the rest of this start (worker.no_pwait2). This wait
     ; ends as one with no events; the next waits the other way.
-    mov     rax, [rbx + worker.quic]
-    or      dword [rax + quicw.flags], QW_NO_PWAIT2
+    mov     dword [rbx + worker.no_pwait2], 1
     jmp     .woken
 .quic_ms:
     ; epoll_wait's milliseconds: rounded up - a timer met early would wake the worker for nothing,

@@ -464,6 +464,7 @@ extern httpasm_xdp_frame_parse      ; int (frame, length, view): 0, -1 (M4 step 
 extern httpasm_xdp_frame_build      ; int64_t (frame, path, local_mac, remote_mac, payload_length, ecn, flow_label): headers' octets, -1
 extern httpasm_xdp_program          ; int (port, address4, address6, map_fd, out): HTTPASM_XDP_PROGRAM_LENGTH, -1 (M4 step 11b)
 extern httpasm_quic_config_init     ; int (config): 0, -1 (fills config->memory)
+extern httpasm_quic_config_h3_client ; int (config, tls): 0, -1: an HTTP/3 client's, the library's choices (M5 C4a)
 extern httpasm_quic_connect         ; int (c, config, memory, length, path, tls, now): 0, -1
 extern httpasm_quic_accept          ; int (c, config, memory, length, datagram, size, path, now): 0, -1, -2
 extern httpasm_quic_receive         ; int64_t (c, datagram, size, path, ecn, now, events, capacity): events, -1
@@ -480,6 +481,8 @@ extern httpasm_quic_set_token       ; int (c, token, length): 0, -1
 extern httpasm_quic_stream_open     ; int64_t (c, unidirectional): the stream's ID, -1 (6b: from here on the
                                     ; whole connection API is declared - hq-interop writes its streams)
 extern httpasm_quic_stream_write    ; int (c, stream, data, length, fin): 0, -1 (data not copied: kept until ACKED)
+extern httpasm_quic_streams_left    ; uint64_t (c, unidirectional): streams of ours that may open now (M5 C4a)
+extern httpasm_quic_stream_detach   ; int64_t (c, stream, copy, capacity): octets kept in copy, -1 (M5 C4a)
 extern httpasm_quic_stream_consumed ; int (c, stream, octets): 0, -1 (opens flow control)
 extern httpasm_quic_stream_reset    ; int (c, stream, error): 0, -1
 extern httpasm_quic_stream_stop     ; int (c, stream, error): 0, -1
@@ -488,6 +491,7 @@ extern httpasm_quic_datagram_send   ; int64_t (c, data, length): 0, -1
 extern httpasm_quic_probe           ; int (c, path, now): 0, -1
 extern httpasm_quic_migrate         ; int (c, path, now): 0, -1
 extern httpasm_quic_max_datagram    ; size_t (c): the active path's datagram octets
+extern httpasm_quic_idle_timeout    ; uint64_t (c): the idle timeout in force, us; 0 none (M5 C4a)
 extern httpasm_quic_update_keys     ; int (c, now): 0, -1
 extern httpasm_quic_ping            ; int (c): 0, -1
 extern httpasm_quic_wipe            ; void (c)
@@ -644,12 +648,16 @@ HTTPASM_UPSTREAM_MEMBER_TLS     equ 1   ; (M5's client, C1) HTTP/1.1 over TLS, u
 HTTPASM_UPSTREAM_MEMBER_H2C     equ 2   ; (M5's client, C3a) HTTP/2 in the clear by prior knowledge (uh2.asm); (C3a
                                         ; step 4) with TLS (3), HTTP/2 over TLS alone; TLS (1) speaks HTTP/2 too when
                                         ; its configuration offers h2 and the server chooses it
+HTTPASM_UPSTREAM_MEMBER_H3      equ 4   ; (M5's client, C4a) HTTP/3 over QUIC by prior knowledge, its address UDP's, under
+                                        ; the options' quic and tls_options (uh3.asm)
 HTTPASM_UPSTREAM_FAIL_FAST      equ 1   ; (C1) httpasm_upstream_options.flags: a failed dial fails its request at once
                                         ; with its own error, and no member rests
 HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS equ 2   ; (C3a step 3) the same flags: more HTTP/2 connections past the
                                         ; server's stream limit, within max_connections
 HTTPASM_UPSTREAM_PING_ALWAYS    equ 4   ; (C3c) the same flags: HTTP/2 connections ping while idle too
 HTTPASM_UPSTREAM_ONE_WORKER     equ 8   ; (C3c) the same flags: every post to the upstream's one worker (its turn)
+HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS equ 16  ; (C4a) the same flags: more HTTP/3 connections past the server's
+                                        ; stream limit, within max_connections
 ; (C2) httpasm_upstream_post_streamed's flags
 HTTPASM_UPSTREAM_STREAM_PULL    equ 1   ; pulled reads (httpasm_upstream_read); pushed chunks without it
 HTTPASM_UPSTREAM_STREAM_LENT    equ 2   ; the request's body lent until the answer's head, as _post_borrowed
@@ -675,7 +683,7 @@ struc httpasm_upstream_member
     .reserved:          resd 1  ; zero
 endstruc
 
-; httpasm_upstream_options (httpasm.h): 88 octets (C3c: 80 before the ping's two fields). A zero field takes its default.
+; httpasm_upstream_options (httpasm.h): 96 octets (C4a: 88 before .quic). A zero field takes its default.
 struc httpasm_upstream_options
     .members:               resq 1  ; const httpasm_upstream_member *
     .member_count:          resd 1  ; 1 to 64
@@ -696,6 +704,7 @@ struc httpasm_upstream_options
     .ping_delay_ms:         resd 1  ; (C3c) an HTTP/2 connection silent this long sends a PING; 0: none
     .ping_timeout_ms:       resd 1  ; (C3c) its ACK's window, else the connection fails -ETIMEDOUT; default 20000
     .reserved:              resd 1  ; 0 (create's -EINVAL otherwise)
+    .quic:                  resq 1  ; (C4a) const httpasm_quic_config *: the HTTP/3 members', a client's, or NULL
 endstruc
 
 extern httpasm_upstream_create      ; httpasm_upstream * (const httpasm_upstream_options *, int *error)

@@ -521,7 +521,13 @@ struc worker
                                 ; was answered there (and may be freed: HTTP/2 streams are)
     .in_send:           resd 1  ; > 0 while httpasm_exchange_send runs on this worker
     .up_closed:         resd 1  ; 1 once ha_up_free ran: no request may start (send: -ECANCELED)
-    .up_pad:            resd 1
+    .no_pwait2:         resd 1  ; (M5's client, C4a: here from quicw.flags, both of the wait's microsecond users
+                                ; reading it) 1 once epoll_pwait2 was refused (a kernel before 5.11, a seccomp
+                                ; profile without it): epoll_wait's milliseconds, rounded up, for the rest of this
+                                ; start
+    .uquic:             resq 1  ; (C4a) the worker's HTTP/3 upstream side (struc uqw, uh3.asm), made at its first
+                                ; HTTP/3 dial and freed as the worker ends, or 0: then nothing of a turn or a wait
+                                ; looks at microseconds for an upstream
     ; (M5's client, C0) Requests posted to this worker from other threads (httpasm_upstream_post): a
     ; lock-free stack of usend records, newest first - pushed with lock cmpxchg as answers are onto
     ; .queue, the worker rung only when it sleeps (ha_notify_worker), taken whole with an xchg by
@@ -835,11 +841,66 @@ HSF_PUSHED          equ 0x0200  ; (M4 step 8) a stream this side promised (serve
                                 ; error, STREAM_CLOSED after (RFC 9113 5.1)
 
 ; -----------------------------------------------------------------------------
+; (M5's client, C4a) HTTP/3's client side of one QUIC connection: what both of the library's HTTP/3 clients keep of it -
+; the blocking one, whose block begins with it (struc qclient, client_quic.asm), and an upstream connection's (struc uh3,
+; uh3.asm). Our control stream and the server's unidirectional streams - its control stream's SETTINGS and GOAWAY, the two
+; QPACK streams, any other - are then one code, client_quic.asm's ha_h3c_* (r12 = this structure, rbx the owner's own); what
+; an error or a GOAWAY means to the requests is the owner's, through .fail and .away.
+; -----------------------------------------------------------------------------
+HC_UNIS            equ 8       ; the server's unidirectional streams at once: our initial_max_streams_uni (RFC 9114 6.2
+                                ; asks for 3 at least: control and QPACK; the rest for reserved types)
+HC_TAIL            equ 64      ; a QPACK stream's instruction not yet whole (our decoder refuses one past 30 octets at
+                                ; capacity 0, our encoder takes none past 10: never full)
+HC_OPENING         equ 32      ; our control stream's octets: its type, then SETTINGS of two settings (23 at most)
+HC_FIELD_SECTION   equ HA_H1_DEFAULT_MAX_HEAD  ; our SETTINGS_MAX_FIELD_SECTION_SIZE: HTTP/1.1's head (64 KiB)
+HC_FAILED          equ 0x0008  ; h3c.flags: we closed the connection (the server broke a rule): .fail sets it, and what
+                                ; is still read of the server's streams is dropped. The other bits are the owner's
+
+; One of the server's unidirectional streams.
+struc h3cuni
+    .id:                resq 1      ; the stream's ID; 0: the slot is free (the server's are 3, 7, 11 ...)
+    .type:              resq 1      ; its type (RFC 9114 6.2), -1 until its header came whole
+    .reader:            resb HTTPASM_H3_READER_SIZE
+endstruc
+
+struc h3c
+    .conn:              resb HTTPASM_QUIC_CONNECTION_SIZE   ; first: the blocking client's block begins with its TLS
+                                                            ; state - the connection's own first member
+    .fail:              resq 1      ; edi = an HTTP/3 or QPACK error code of the server's making (RFC 9114 8, 9204 6), called
+                                    ; with rsp 16-aligned: a connection error - it sets HC_FAILED and closes, now or soon
+    .away:              resq 1      ; called with rsp 16-aligned once .goaway moved: the requests at or past it fail or go again
+    .h3event:           resb httpasm_h3_event_size          ; what the HTTP/3 reader found
+    .unis:              resb HC_UNIS * h3cuni_size         ; the server's unidirectional streams
+    .opening:           resb HC_OPENING                    ; our control stream's octets: read until acknowledged
+    .enc_tail:          resb HC_TAIL                       ; the server's encoder stream's instruction not yet whole
+    .dec_tail:          resb HC_TAIL                       ; its decoder stream's
+    .decoder:           resq 1      ; the QPACK decoder (no table: SETTINGS_QPACK_MAX_TABLE_CAPACITY's default)
+    .encoder:           resq 1      ; the QPACK encoder (the static table alone)
+    .control:           resq 1      ; our control stream (-1 until it opens)
+    .peer_control:      resq 1      ; the server's control stream (-1 until it comes)
+    .peer_encoder:      resq 1      ; its QPACK encoder stream (-1 until it comes)
+    .peer_decoder:      resq 1      ; its QPACK decoder stream (-1 until it comes)
+    .peer_field_limit:  resq 1      ; its SETTINGS_MAX_FIELD_SECTION_SIZE (UINT64_MAX until its SETTINGS say)
+    .peer_table:        resq 1      ; its SETTINGS_QPACK_MAX_TABLE_CAPACITY (0 until said)
+    .peer_blocked:      resq 1      ; its SETTINGS_QPACK_BLOCKED_STREAMS (0 until said)
+    .goaway:            resq 1      ; its GOAWAY's stream ID (UINT64_MAX until one came)
+    .enc_tail_length:   resd 1
+    .dec_tail_length:   resd 1
+    .opening_length:    resd 1      ; our control stream's octets (0 until made: qc_open_control)
+    .flags:             resd 1      ; HC_FAILED, and the owner's own bits
+endstruc
+; client_quic.asm's routines over it. Each: r12 = the h3c, called with rsp 16-aligned; keeps rbx, rbp, r12-r15.
+extern ha_h3c_open_control  ; -> eax 0, or -1 (no unidirectional stream may open now): our control stream and its SETTINGS
+extern ha_h3c_uni_data      ; (r15 = a STREAM event on a unidirectional stream of the server's): its octets read
+extern ha_h3c_uni_reset     ; (r15 = a STREAM_RESET event on one)
+
+; -----------------------------------------------------------------------------
 ; (M4 step 6b) QUIC on UDP beside TCP: the UDP datapath (udp.asm), the QUIC driver
 ; (quic_driver.asm), the timer heap (timers.asm) and hq-interop, the first application over QUIC
 ; (hq.asm). docs/DESIGN.md section 7, M4 step 6.
 ; -----------------------------------------------------------------------------
 SYS_sendmsg         equ 46
+SYS_recvmsg         equ 47      ; (M5's client, C4a: here from client_quic.asm, uh3.asm's too)
 SYS_recvmmsg        equ 299
 SYS_sendmmsg        equ 307
 SYS_epoll_pwait2    equ 441     ; Linux 5.11: epoll_wait with a timespec (QUIC's microsecond timers)
@@ -999,8 +1060,7 @@ endstruc
 
 QW_GSO_OFF          equ 0x01    ; a UDP_SEGMENT send failed (EIO: no checksum offload on the route): one
                                 ; datagram a message from then on, for this start
-QW_NO_PWAIT2        equ 0x02    ; epoll_pwait2 was refused (a kernel before 5.11, a seccomp profile without
-                                ; it): epoll_wait's milliseconds, rounded up, for the rest of this start
+                                ; (0x02: M4's QW_NO_PWAIT2, worker.no_pwait2 since M5's C4a)
 
 ; An ID table slot (40 octets): linear probing, a removal shifting the cluster back (no tombstones).
 ; A slot is indexed as index x 40 (QSLOT_SIZE, checked below against the struc): a QUIC ID's 20 octets,
@@ -1397,6 +1457,8 @@ struc upstream
     .ping_timeout_ms:   resd 1  ; (C3c) .ping_timeout_ms (0: HA_UP_PING_TIMEOUT_MS): its ACK's window
     .turn:              resd 1  ; (C3c) HTTPASM_UPSTREAM_ONE_WORKER: the upstream's turn among a server's workers
                                 ; (upstream.asm's up_turns at create); every post divides it by the server's count
+    .quic:              resq 1  ; (C4a) httpasm_upstream_options.quic: the HTTP/3 members' QUIC configuration, the
+                                ; caller's by pointer (every connection keeps it): 0 when no member speaks HTTP/3
 endstruc
 ; One worker's dealings with one upstream (found by worker.pools on first use; freed with the
 ; worker, or once its upstream has no owner and it is empty): its idle connections, the requests
@@ -1540,6 +1602,10 @@ struc usend
     .h2_trailer_count:  resd 1
     .h2_end:            resd 1  ; (step 2) a detached stream's end: 1, or its failure (-errno, -HTTPASM_ERROR_*) - its
                                 ; reader hears it after what the stream holds (the response below stays 8-aligned)
+    ; (C4a) Over HTTP/3 the same fields serve: .h2_id is the QUIC stream's ID + 1 (a client's first is 0, and 0 says "no
+    ; stream" here), .h2_data what QUIC was not given yet, the two windows unused (QUIC keeps its own).
+    .h3_stream:         resq 1  ; (C4a) an HTTP/3 stream's own state (struc uh3s: its reader, the octets QUIC still
+                                ; reads), or 0: HTTP/2's, or a stream that left its connection
     .h2_response:       resb httpasm_client_response_size  ; the answer done() gets, built here
 endstruc
 ; usend.h2_flags (uh2.asm)
@@ -1616,7 +1682,16 @@ struc uh2
     .peer_list:         resd 1  ; its SETTINGS_MAX_HEADER_LIST_SIZE (advisory: recorded)
     .block_stream:      resd 1  ; the stream whose field block is being gathered (0: none)
     .block_flags:       resd 1  ; that block's HEADERS flags (END_STREAM)
+    ; (C4a) What the upstream's settings say for this connection, so uh2_timer need not ask its protocol: HTTP/2's are
+    ; the upstream's own; HTTP/3's come from the QUIC idle timeout in force too (uh3_connected).
+    .ping_ms:           resd 1  ; silent this long, it pings (0: never)
+    .keep_ms:           resd 1  ; carrying nothing, it closes after this
 endstruc
+; Sizes of both multiplexed protocols (C4a: here from uh2.asm)
+UH2_LIST_SIZE       equ 65536       ; our SETTINGS_MAX_HEADER_LIST_SIZE: .NET's MaxResponseHeadersLength, 64 KiB
+UH2_SPACE           equ 65536       ; the decoder's strings: a list within UH2_LIST_SIZE fits
+UH2_FIELDS          equ HTTPASM_CLIENT_FIELDS       ; a section's records (conn.fields' room)
+UH2_REQUEST_FIELDS  equ HTTPASM_CLIENT_FIELDS - 4   ; a request head's fields parsed back: room for 4 pseudo-fields
 ; uh2.flags
 UH2F_SETTINGS_SEEN  equ 1       ; the server's preface (its first SETTINGS) came
 UH2F_GOAWAY         equ 2       ; GOAWAY came: no new stream; it closes once its streams end
@@ -1638,6 +1713,91 @@ UH2F_PING           equ 2048    ; (C3c) our keep-alive PING awaits its ACK (uh2.
                                 ; among the timer's moments whatever the policy, and nothing more is sent before it
 UH2F_DUE            equ 4096    ; (C3e) on worker.uh2_due: a batch of posts queued requests on it, and the batch's end
                                 ; settles it once (ha_uh2_settle_due)
+UH2F_H3             equ 8192    ; (C4a) HTTP/3 over QUIC: the block is a struc uh3, which begins with this one. uh2.asm's
+                                ; engine - queue, streams, windows, readers, retries - serves it as it is; the protocol's
+                                ; own work tests this bit and goes to uh3.asm
+UH2F_PING_IDLE      equ 16384   ; (C4a: from upstream.flags) its pings go on while no stream is open:
+                                ; HTTPASM_UPSTREAM_PING_ALWAYS with a ping_delay_ms of the caller's
+UH2F_REFUSED        equ 32768   ; (C4a) HTTP/3: the kernel reported an ICMP refusal while a datagram was sent - judged at the
+                                ; turn's end while the handshake runs (nothing listens there), ignored after it
+
+; -----------------------------------------------------------------------------
+; (M5's client, C4a) HTTP/3 in the upstream client (uh3.asm; docs/DESIGN.md section 7, "C4a's design"): a connection to a
+; member marked HTTPASM_UPSTREAM_MEMBER_H3, over QUIC on a UDP socket of its own. Its block (upx.h2) begins with the engine's
+; part (struc uh2, UH2F_H3 set), so every hook of upstream.asm and every routine of uh2.asm that names no HTTP/2 frame
+; takes it for what it is: a connection with streams.
+; -----------------------------------------------------------------------------
+UH3_HELD_MAX        equ 65536   ; a burst the socket had no room for, kept whole at most
+UH3S_BLOCK          equ 1024    ; a stream's block from the connection's pool: struc uh3s, then its head frames' room
+struc uh3
+    .engine:            resb uh2_size   ; first: uh2.asm's part
+    alignb 16
+    .side:              resb h3c_size   ; HTTP/3's client side, shared with the blocking client: the QUIC connection, our
+                                        ; control stream, the server's unidirectional ones (client_quic.asm)
+    .timer:             resb (qconn.flags + 7) & ~7     ; its place in the worker's microsecond heap (uqw.heap): the first fields
+                                        ; of a struc qconn, as far as timers.asm reads one (.deadline, .heap_index), .app
+                                        ; holding the connection
+    .path:              resb httpasm_quic_path_size     ; our socket's address and the server's
+    .burst:             resb httpasm_quic_burst_size    ; what httpasm_quic_send wrote
+    .blocks:            resq 1  ; struc uh3s blocks free for the next streams (uh3s.next)
+    .lingering:         resq 1  ; streams whose request ended with octets of theirs not acknowledged yet (uh3s.next):
+                                ; QUIC still reads them, so their blocks wait for the acknowledgment
+    .held:              resq 1  ; a burst the socket had no room for (malloc'd, UH3_HELD_MAX at most), or 0: nothing more
+                                ; is sealed until it left (UH2F_TLS_OUT asks for OUT)
+    .held_from:         resd 1  ; its next octet
+    .held_length:       resd 1  ; its octets
+    .held_size:         resd 1  ; its datagrams' size (the last possibly shorter)
+    .ecn_sent:          resd 1  ; the ECN codepoint the socket's IP_TOS / IPV6_TCLASS carries now (0: Not-ECT, the
+                                ; kernel's default): set again only when a burst asks for another
+    .error:             resd 1  ; the HTTP/3 or QPACK code a rule the server broke closes the connection with (uh3_failed;
+                                ; HC_FAILED set)
+    .grant:             resd 1  ; octets a streamed body's reader took that are told to QUIC at once (ha_uh3_grant): a
+                                ; quarter of the stream's window at most
+endstruc
+; An HTTP/3 stream's state (usend.h3_stream), a block of the connection's: its response's reader, and the octets of its
+; request QUIC reads until they are acknowledged - which may outlive the request (uh3.lingering).
+struc uh3s
+    .next:              resq 1  ; the pool's next, or the lingering list's
+    .id:                resq 1  ; the QUIC stream
+    .written:           resq 1  ; octets given to QUIC
+    .acked:             resq 1  ; of them, acknowledged
+    .received:          resq 1  ; the stream's octets QUIC delivered (frames' heads and sections among them)
+    .told:              resq 1  ; of them, told consumed (flow control moves with these)
+    .kept:              resq 1  ; content the stream still reads that its request gave up (malloc'd: a copied body, or
+                                ; httpasm_quic_stream_detach's copy of a lent one's rest), or 0
+    .section:           resq 1  ; a HEADERS frame's section cut between datagrams, gathered (malloc'd), or 0
+    .section_length:    resq 1  ; that frame's length
+    .gathered:          resq 1  ; its octets so far
+    .flags:             resd 1  ; UH3S_*
+    .pad:               resd 1
+    .reader:            resb HTTPASM_H3_READER_SIZE     ; the response's frames
+    .octets:                    ; HEADERS' head (written just before the section: 16 octets of room), the section, DATA's
+endstruc
+UH3S_SENT           equ 1       ; our side is over: its FIN acknowledged, or reset - no octet of it is QUIC's any more
+UH3S_LARGE          equ 2       ; a block of its own (malloc'd past UH3S_BLOCK), not the pool's
+UH3S_TRAILERS       equ 4       ; the trailers came: only the stream's end may follow
+UH3S_SECTION        equ 8       ; a HEADERS frame's section is on its way
+UH3S_COPIED         equ 16      ; QUIC reads its request's body from the record's own octets (usend.bytes)
+; A worker's HTTP/3 upstream side (worker.uquic): the microsecond timers and the rooms its connections' datagrams share -
+; one worker, one turn at a time, so one of each.
+UQ_ROOM             equ 65536   ; a receive's room: a whole GRO batch; and a burst's (httpasm_quic_send)
+UQ_EVENTS           equ 64      ; events one receive or expire reports at most
+UQ_CMSG             equ 128     ; a received datagram's control messages: its ECN mark, the batch's segment size
+struc uqw
+    .heap:              resb qheap_size ; the connections by their next QUIC deadline (timers.asm's heap)
+    .now:               resq 1  ; CLOCK_MONOTONIC in microseconds, as last read (uh3_clock)
+    .decoder:           resq 1  ; QPACK without a dynamic table keeps nothing of a connection's: one of each a worker
+    .encoder:           resq 1
+    .gso_off:           resd 1  ; 1 once a UDP_SEGMENT send failed (EIO: no checksum offload on the route; EINVAL: a kernel
+                                ; without it): one datagram a send from then on
+    .conns:             resd 1  ; HTTP/3 connections open on the worker: the heap has room for each
+    .h3event:           resb httpasm_h3_event_size
+    .events:            resb UQ_EVENTS * httpasm_quic_event_size
+    .cmsg:              resb UQ_CMSG
+    alignb 64
+    .in:                resb UQ_ROOM
+    .out:               resb UQ_ROOM
+endstruc
 ; ha_uh2_fail's kinds beyond up_fail's own - upstream.asm's UF_NONE (0), UF_DIAL (1) and UF_UNSENT (2), which it takes too
 UH2_TIMEOUT         equ 3       ; the response window passed: its streams fail (-ETIMEDOUT), its queue goes elsewhere
 UH2_ABORT           equ 4       ; the worker ends: every request on it fails with the error, none is sent again
@@ -1815,6 +1975,44 @@ extern ha_uh2_downgrade     ; (rdi = conn) -> eax 0 (upx.send set) or 1 (none le
 extern ha_uh2_piece         ; (rdi = conn, rsi = usend): (C3b) piece_take's - a piece came for an HTTP/2 upload
                             ; starved for one: its content pumped, the turn settled
 extern ha_uh2_settle_due    ; (rdi = worker): (C3e) a batch of posts ended: the connections it filled settle once
+; (M5's client, C4a) uh3.asm's entries - from upstream.asm, connection.asm and server.asm -, and what uh2.asm hands it
+extern ha_uh3_expire        ; (rdi = worker, with worker.uquic): the QUIC timers that are due run
+extern ha_uh3_timeout       ; (rdi = worker, with worker.uquic) -> rax us to the earliest QUIC timer, 0 due, -1 none
+extern ha_uh3_worker_free   ; (rdi = worker): its HTTP/3 side goes, its connections closed before
+extern ha_uh3_free          ; (rdi = an HTTP/3 connection's block): its streams' blocks freed, then the block
+extern ha_uh3_dial          ; (rdi = pool, esi = member) -> eax 0 with rcx = the conn and its block, or -errno, edx fault
+extern ha_uh3_event         ; (rdi = conn, esi = events): an HTTP/3 connection's readiness, its handshake's included
+extern ha_uh3_headers       ; uh2_headers_out's contract: a request's field list as its stream's HEADERS
+extern ha_uh3_content       ; uh2_send_data's contract: its content to QUIC
+extern ha_uh3_flush         ; uh2_flush's contract: what QUIC may send now, to the socket; its next deadline
+extern ha_uh3_control       ; uh2_control's contract: a stream's reset (H2_RST_STREAM) or credit (H2_WINDOW_UPDATE)
+extern ha_uh3_room          ; (rbx = conn, r12 = block): uh2.max_streams from what QUIC lets us open now
+extern ha_uh3_ping          ; uh2_ping_send's contract: a PING
+extern ha_uh3_grant         ; uh2_stream_grant's contract: the octets a reader took, told consumed
+extern ha_uh3_own           ; (rbx, r12, rdi = usend) -> eax 0 or -ENOMEM: its content no buffer of the caller's any more
+extern ha_uh3_leave         ; (rdi = usend with .h3_stream): its stream's block back to the pool, or lingering
+extern ha_uh3_closing       ; (rdi = conn): CONNECTION_CLOSE as far as the socket takes it, off the heap, secrets wiped
+; uh2.asm's routines uh3.asm takes its streams to (each keeps its contract there: rbx = conn, r12 = its block)
+extern ha_uh2_settle        ; -> eax 0 open, 1 closed: the turn's end
+extern ha_uh2_find          ; (edi = usend.h2_id) -> rax the open stream's record, or 0
+extern ha_uh2_unlink        ; (rdi = usend): off the open list
+extern ha_uh2_touch         ; (rdi = usend): its response window from now, when it waits on the server
+extern ha_uh2_keep          ; -> rax the section just decoded in a block of its own, or 0
+extern ha_uh2_body_append   ; (rdi = usend, rsi = octets, ecx = count) -> eax 0 or -ENOMEM
+extern ha_uh2_answer        ; (rdi = usend) -> eax 0: its answer is whole
+extern ha_uh2_stream_head   ; (rdi = usend) -> eax 0: a streamed answer's head to its caller
+extern ha_uh2_deliver       ; (rdi = usend, rsi = data, edx = octets, ecx = nonzero at the end) -> eax 0
+extern ha_uh2_stream_error  ; (rdi = usend, esi = code (H2_*), edx = error) -> eax 0
+extern ha_uh2_end           ; (rdi = usend off the lists, esi = error): its reader hears the failure
+extern ha_uh2_retry         ; (rdi = pool, rsi = usend off the lists, edx = error): it goes again
+extern ha_uh2_continue      ; (rdi = usend holding its content): the content goes
+extern ha_uh2_refuse        ; (rdi = usend holding its content): it never goes
+extern ha_uh2_upload_stop   ; (rdi = usend, esi = status): an upload's pieces back
+extern ha_uh2_goaway        ; (eax = the last stream's .h2_id the server took): no new stream; the ones past it go again
+extern ha_uh2_open          ; the queue's windows from now, the keep-alive's silence too: a dial ended
+extern ha_uh2_settings      ; the upstream's keep-alive and ping into a new connection's block
+; upstream.asm's, for uh3.asm's dial
+extern ha_up_heap_reserve   ; (rdi = worker) -> eax 0 or -ENOMEM: room for one more millisecond timer
 
 ; ---- the C library ----
 extern malloc

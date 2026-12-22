@@ -7632,6 +7632,17 @@ typedef struct httpasm_quic_connection {
  * outside HTTPASM_QUIC_FLIGHT_MIN-_MAX. */
 int httpasm_quic_config_init(httpasm_quic_config *config);
 
+/* (M5's client, C4a) Fills config whole with the library's own choices for an HTTP/3 client over tls (a client's,
+ * initialized with HTTPASM_TLS_QUIC and offering "h3": kept by pointer) and initializes it, ready for
+ * httpasm_upstream_options.quic: QUIC version 1 with version 2 offered; a 30 s idle timeout; up to 256 streams of ours at
+ * once, each with a receive window of 1 MiB, and a connection window as wide as all of them together - streams nobody
+ * reads can then never hold back one that is read -; 8 unidirectional streams for the server's control and QPACK
+ * streams; 1 MiB for octets that come out of order; 1,024 packets in flight; 32 writes a stream until acknowledged. A
+ * caller with an opinion changes a field and calls httpasm_quic_config_init again (keep initial_max_data at the streams'
+ * windows together, or unread answers can starve one another). Returns 0, or -1: config or tls NULL, or what
+ * httpasm_quic_config_init refuses (a tls without HTTPASM_TLS_QUIC). */
+int httpasm_quic_config_h3_client(httpasm_quic_config *config, const httpasm_tls13_client_config *tls);
+
 /* Starts a client connection in memory[0..length) (config->memory octets at least) towards the
  * path's remote address: its connection IDs drawn, its first flight - the ClientHello in an
  * Initial, padded to 1,200 octets - queued for httpasm_quic_send. tls: TLS's client options
@@ -7819,6 +7830,29 @@ int64_t httpasm_quic_stream_open(httpasm_quic_connection *c, int unidirectional)
 int httpasm_quic_stream_write(httpasm_quic_connection *c, uint64_t stream, const uint8_t *data,
                               size_t length, int fin);
 
+/* (M5's client, C4a) How many streams of ours - bidirectional, or unidirectional when unidirectional
+ * is non-zero - may be opened now: what is left of the peer's MAX_STREAMS, or the slots left of
+ * config.streams (both kinds share them) when those are fewer. 0 when none may, before the peer's
+ * limits are known (a client's handshake without 0-RTT), or once the connection is closing. For a
+ * pool choosing a connection: asking changes nothing, where an httpasm_quic_stream_open that fails
+ * at the peer's limit tells the peer so (STREAMS_BLOCKED). */
+uint64_t httpasm_quic_streams_left(const httpasm_quic_connection *c, int unidirectional);
+
+/* (M5's client, C4a) Detaches stream from the caller's buffers: the octets written to it and not
+ * acknowledged yet - what the connection may still read, to send them or to send them again - are
+ * copied, in order, into copy[0..capacity), and the stream reads them there from now on. Every
+ * buffer written to it before is the caller's again when this returns; copy is the stream's
+ * instead, on a buffer's terms: until an ACKED event's count passes its octets, the side is reset,
+ * or the connection closes. For a caller that lent a buffer and must give it back before the peer
+ * acknowledged it all - a client whose answer came first -, where resetting the stream would lose
+ * what is still on its way. The writes copied become one, so the segments they took
+ * (config.segments) are free for more. Returns the octets not acknowledged (0: nothing to keep,
+ * copy is not used), or -1, nothing changed: an unknown stream, one with no sending side or whose
+ * side was reset or done, a connection closing or closed, or a copy too small. With copy NULL it
+ * changes nothing and returns that count - the room to get. */
+int64_t httpasm_quic_stream_detach(httpasm_quic_connection *c, uint64_t stream, uint8_t *copy,
+                                   size_t capacity);
+
 /* (4b) Tells the connection the caller is done with `octets` more of stream's data (in the order
  * STREAM events gave it). This is what opens flow control: the stream's window and the
  * connection's move on with what is consumed, not with what arrived (MAX_STREAM_DATA and MAX_DATA
@@ -7887,6 +7921,14 @@ int httpasm_quic_migrate(httpasm_quic_connection *c, const httpasm_quic_path *pa
  * octets until a probe raises it - (5e) and again after a black hole -, config.mtu less the IP and
  * UDP headers at most. */
 size_t httpasm_quic_max_datagram(const httpasm_quic_connection *c);
+
+/* (M5's client, C4a) The idle timeout in force, in microseconds (RFC 9000 10.1): the smaller of the
+ * two sides' non-zero max_idle_timeout - ours alone until the peer's parameters came with the
+ * handshake -, or 0 when neither has one. A connection quiet this long ends at both sides without a
+ * word (never sooner; httpasm_quic_expire's raise to three probe timeouts may make it later), so a
+ * request sent near its end may reach a server that has let the connection go: use a quieter
+ * connection no closer to it than a second or so, and httpasm_quic_ping well before it to keep one. */
+uint64_t httpasm_quic_idle_timeout(const httpasm_quic_connection *c);
 
 /* (4d) Our key update (RFC 9001 6): from the next packet on, 1-RTT packets go under the next
  * generation of keys, its Key Phase bit flipped; the peer answers in kind, and the connection reads
@@ -8991,7 +9033,7 @@ typedef enum httpasm_upstream_member_flags {
                                            dial each; a server that chose HTTP/1.1 marks the member
                                            HTTP/1.1 on that worker, its requests going that way at once
                                            from then, until one of its connections chooses h2 again */
-    HTTPASM_UPSTREAM_MEMBER_H2C = 2     /* (M5's client, C3a) HTTP/2 in the clear by prior knowledge
+    HTTPASM_UPSTREAM_MEMBER_H2C = 2,    /* (M5's client, C3a) HTTP/2 in the clear by prior knowledge
                                            (RFC 9113 3.3): each worker keeps one connection to the
                                            member (C3a step 3: more past the server's stream limit
                                            with HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS) and
@@ -9023,6 +9065,29 @@ typedef enum httpasm_upstream_member_flags {
                                            -ECONNRESET; a malformed answer fails with
                                            -(HTTPASM_ERROR_RULE + the rule), and a connection error of
                                            the server's with -EPROTO (GOAWAY sent first) */
+    HTTPASM_UPSTREAM_MEMBER_H3 = 4      /* (M5's client, C4a) HTTP/3 (RFC 9114) over QUIC by prior
+                                           knowledge, the address's port UDP's, under the options'
+                                           quic and tls_options: .NET's RequestVersionExact 3.0. Each
+                                           worker keeps one connection to the member (more past the
+                                           server's stream limit with
+                                           HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS), its requests
+                                           streams on it, and everything said above of an H2C
+                                           member's - the wait for a stream, each stream's own response
+                                           timeout, whole and streamed answers, cancels, GOAWAY,
+                                           refused streams going again - holds for it. What differs:
+                                           the QUIC handshake is the dial, inside connect_timeout_ms (a
+                                           port nothing listens on is -ECONNREFUSED at once, where the
+                                           network reports it; TLS's alert its code); a streamed body's
+                                           window is the configuration's
+                                           (quic->params.initial_max_stream_data_bidi_local), and
+                                           octets a paused or absent reader left are held up to it; the
+                                           request's body is not copied but read by QUIC until
+                                           acknowledged - a lent one comes back as ever, what was not
+                                           acknowledged then copied -; and a connection with a stream
+                                           open pings within a third of QUIC's idle timeout, whatever
+                                           ping_delay_ms says, or the timeout would end a slow answer's
+                                           connection (RFC 9114 5.1). A connection quiet to within a
+                                           second of that timeout is not used again */
 } httpasm_upstream_member_flags;
 
 /* (M5's client, C1) How an upstream treats its failures, (C3a step 3) how many HTTP/2
@@ -9046,7 +9111,7 @@ typedef enum httpasm_upstream_flags {
                                            default): with ping_delay_ms set, an HTTP/2 connection
                                            pings while idle too; without it (WithActiveRequests)
                                            only while a stream is open */
-    HTTPASM_UPSTREAM_ONE_WORKER = 8     /* (C3c) every post of this upstream (httpasm_upstream_post
+    HTTPASM_UPSTREAM_ONE_WORKER = 8,    /* (C3c) every post of this upstream (httpasm_upstream_post
                                            and its kin) goes to one worker of the posting server: a
                                            turn the upstream takes at its creation from a process-wide
                                            counter - upstreams spread over the workers -, modulo the
@@ -9067,6 +9132,10 @@ typedef enum httpasm_upstream_flags {
                                            handler stops offering h2 to it); and max_connections
                                            counts on that one worker, the member's every connection.
                                            httpasm_exchange_send stays on its exchange's worker */
+    HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS = 16 /* (C4a) .NET's EnableMultipleHttp3Connections: an
+                                           HTTP/3 member's requests past its server's stream limit
+                                           (QUIC's MAX_STREAMS) open another connection on the worker,
+                                           within max_connections; without it they wait for a stream */
 } httpasm_upstream_flags;
 
 /* One server an upstream's requests may go to (32 octets; 2026-12-18: 16, IPv4 alone, before). */
@@ -9076,7 +9145,8 @@ typedef struct httpasm_upstream_member {
     uint32_t reserved;                  /* zero */
 } httpasm_upstream_member;
 
-/* An upstream's settings (88 octets: 72 in M5's C1, 80 with C2's expectation window, 88 with C3c's ping).
+/* An upstream's settings (96 octets: 72 in M5's C1, 80 with C2's expectation window, 88 with C3c's ping, 96 with
+ * C4a's quic).
  * A zero field takes its default. */
 typedef struct httpasm_upstream_options {
     const httpasm_upstream_member *members;  /* copied by create */
@@ -9146,6 +9216,13 @@ typedef struct httpasm_upstream_options {
                                            where a broken connection's may (.NET's
                                            KeepAlivePingTimeout); default 20000 */
     uint32_t reserved;                  /* 0 (create's -EINVAL otherwise) */
+    const httpasm_quic_config *quic;    /* (C4a) the QUIC configuration of the members marked
+                                           HTTPASM_UPSTREAM_MEMBER_H3 (required with one, NULL
+                                           without: create's -EINVAL): a client's, filled by
+                                           httpasm_quic_config_init - httpasm_quic_config_h3_client
+                                           writes the library's own choices -, its tls_client offering
+                                           "h3" over ALPN; kept by pointer, as tls. tls_options serve
+                                           QUIC's handshake as they serve TLS's */
 } httpasm_upstream_options;
 
 /* An upstream with these settings, shared by every worker of every server that uses it. NULL

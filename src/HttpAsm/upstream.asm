@@ -87,7 +87,7 @@ section .text
 ; -----------------------------------------------------------------------------
 ; httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *options, int *error)
 ;   An upstream with these settings (httpasm.h). Every member is checked: a port, its flags
-;   known (HTTPASM_UPSTREAM_MEMBER_PLAIN, _TLS, and - C3a - _H2C), its reserved fields zero; so are
+;   known (HTTPASM_UPSTREAM_MEMBER_PLAIN, _TLS, - C3a - _H2C and - C4a - _H3), its reserved fields zero; so are
 ;   the policy and the options' reserved field. The members are copied; a zero setting takes its default
 ;   (driver.inc's HA_UP_*). Each member's rest starts at 0 (not resting).
 ;   In: rdi = options, rsi = error (may be NULL).
@@ -117,7 +117,7 @@ httpasm_upstream_create:
     cmp     dword [rbx + httpasm_upstream_options.policy], HTTPASM_UPSTREAM_ROUND_ROBIN
     ja      .fail                           ; (unsigned: every other value is unknown)
     ; (C1) the last word: lifetime_ms (any value) and flags, only the ones this library knows
-    test    dword [rbx + httpasm_upstream_options.flags], ~(HTTPASM_UPSTREAM_FAIL_FAST | HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS | HTTPASM_UPSTREAM_PING_ALWAYS | HTTPASM_UPSTREAM_ONE_WORKER)
+    test    dword [rbx + httpasm_upstream_options.flags], ~(HTTPASM_UPSTREAM_FAIL_FAST | HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS | HTTPASM_UPSTREAM_PING_ALWAYS | HTTPASM_UPSTREAM_ONE_WORKER | HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS)
     jnz     .fail
     ; (C2) and after expect_timeout_ms, (C3c) ping_delay_ms and ping_timeout_ms (any values) the reserved word: 0, so a
     ; later library may give it a meaning
@@ -125,7 +125,7 @@ httpasm_upstream_create:
     jne     .fail
     mov     rdx, [rbx + httpasm_upstream_options.members]
     mov     ecx, r14d
-    xor     esi, esi                        ; (M5's client, C1) any member over TLS
+    xor     esi, esi                        ; (M5's client, C1) any member over TLS, (C4a) or over QUIC: its flag's bit
 .check:
     cmp     word [rdx + httpasm_upstream_member.address + httpasm_address.port], 0
     je      .fail
@@ -139,11 +139,12 @@ httpasm_upstream_create:
     jne     .fail
 .family_known:
     mov     eax, [rdx + httpasm_upstream_member.flags]
-    cmp     eax, HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H2C
-    ja      .fail                           ; (unsigned: PLAIN, TLS, H2C and - C3a step 4 - TLS with H2C, HTTP/2
-                                            ; over TLS alone, are known; that one needs h2 offered: below)
-    and     eax, HTTPASM_UPSTREAM_MEMBER_TLS
-    or      esi, eax                        ; (only TLS members need the configuration below)
+    cmp     eax, HTTPASM_UPSTREAM_MEMBER_H3
+    ja      .fail                           ; (unsigned: PLAIN, TLS, H2C, - C3a step 4 - TLS with H2C, HTTP/2 over
+                                            ; TLS alone, and - C4a - H3 alone are known; the last two need their
+                                            ; protocol offered: below)
+    and     eax, HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H3
+    or      esi, eax                        ; (only TLS and HTTP/3 members need the configurations below)
     cmp     dword [rdx + httpasm_upstream_member.reserved], 0
     jne     .fail
     add     rdx, httpasm_upstream_member_size
@@ -154,12 +155,36 @@ httpasm_upstream_create:
     ; options resume no session and send no early data: each connection shakes hands in full and
     ; sends its request after (a pool's connections are not one client's to resume).
     mov     rax, [rbx + httpasm_upstream_options.tls]
-    test    esi, esi
+    test    esi, HTTPASM_UPSTREAM_MEMBER_TLS
     jz      .plain_only
     test    rax, rax
     jz      .fail
     cmp     qword [rax + httpasm_tls13_client_config.memory], 0
     je      .fail
+.quic:
+    ; (C4a) HTTP/3 members need QUIC's configuration, a client's that httpasm_quic_config_init filled (its memory set),
+    ; its TLS configuration offering "h3" - the one protocol such a member speaks; without one, no configuration.
+    mov     rax, [rbx + httpasm_upstream_options.quic]
+    test    esi, HTTPASM_UPSTREAM_MEMBER_H3
+    jz      .no_quic
+    test    rax, rax
+    jz      .fail
+    cmp     qword [rax + httpasm_quic_config.memory], 0
+    je      .fail
+    mov     rcx, [rax + httpasm_quic_config.tls_client]
+    test    rcx, rcx
+    jz      .fail                           ; a server's
+    mov     rdi, [rcx + httpasm_tls13_client_config.alpn]
+    mov     edx, [rcx + httpasm_tls13_client_config.alpn_length]
+    lea     rsi, [rel up_alpn_h3]
+    call    ha_tls_alpn_find                ; rax = its entry, or 0 (an empty list: 0)
+    test    rax, rax
+    jz      .fail
+    jmp     .tls_options
+.no_quic:
+    test    rax, rax
+    jnz     .fail
+.tls_options:
     mov     rax, [rbx + httpasm_upstream_options.tls_options]
     test    rax, rax
     jz      .checked
@@ -171,6 +196,10 @@ httpasm_upstream_create:
 .plain_only:
     test    rax, rax
     jnz     .fail
+    test    esi, esi
+    jnz     .quic                           ; (C4a: no member over TLS, one over QUIC: tls_options is its)
+    cmp     qword [rbx + httpasm_upstream_options.quic], 0
+    jne     .fail
     cmp     qword [rbx + httpasm_upstream_options.tls_options], 0
     jne     .fail
 .checked:
@@ -229,6 +258,8 @@ httpasm_upstream_create:
     mov     [r13 + upstream.tls_config], rax
     mov     rax, [rbx + httpasm_upstream_options.tls_options]
     mov     [r13 + upstream.tls_options], rax
+    mov     rax, [rbx + httpasm_upstream_options.quic]     ; (C4a) the HTTP/3 members'
+    mov     [r13 + upstream.quic], rax
     ; (C3a step 4) Whether the configuration offers h2 over ALPN (its list, well-formed since its init): a TLS
     ; member's connections may then speak HTTP/2, the server's choice deciding each; a member requiring HTTP/2
     ; over TLS (TLS with H2C) is refused without the offer, as a configuration it can never use.
@@ -2056,8 +2087,8 @@ member_h2:
     mov     rdx, [rcx + upstream.members]
     imul    eax, esi, httpasm_upstream_member_size
     mov     eax, [rdx + rax + httpasm_upstream_member.flags]
-    test    eax, HTTPASM_UPSTREAM_MEMBER_H2C
-    jnz     .yes                            ; H2C, or TLS with H2C
+    test    eax, HTTPASM_UPSTREAM_MEMBER_H2C | HTTPASM_UPSTREAM_MEMBER_H3
+    jnz     .yes                            ; H2C, TLS with H2C, or (C4a) HTTP/3: streams on a connection either way
     and     eax, [rcx + upstream.h2_alpn]   ; TLS (1) and offered (1); PLAIN (0) never
     jz      .out
     mov     rdx, [rdi + upool.h1]
@@ -3201,6 +3232,8 @@ utls_free:
 ;   In: rdi = conn (C_UPSTREAM, open), esi = the events. Clobbers the caller-saved registers.
 ;   Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
+; (C4a) An HTTP/3 connection is in the handshake's state until its QUIC handshake completed: every event of it, then and
+; after, is uh3.asm's (through ha_uh2_event, which its block's flag sends there).
 global ha_up_event:function hidden (ha_up_event.end - ha_up_event)
 align 16
 ha_up_event:
@@ -3238,7 +3271,9 @@ ha_up_event:
     call    stream_quiet
     jmp     .out
 .handshake:
-    mov     rdi, rbx
+    mov     rdi, rbx                        ; (esi: the events, untouched since the entry)
+    cmp     qword [rbx + UPX + upx.tls], 0
+    je      .h2                             ; (C4a) QUIC's: no TLS layer over a socket - its block says whose it is
     call    utls_handshake
     jmp     .out
 .h2:
@@ -4702,6 +4737,7 @@ upw_hex:    db "0123456789abcdef"            ; a chunk's size in hex (RFC 9112 7
 upw_crlf:   db 13, 10                        ; a chunk's data's end
 upw_end:    db "0", 13, 10, 13, 10           ; the last chunk, and the empty trailer section's CRLF
 up_alpn_h2: db 2, "h2"                       ; (C3a step 4) HTTP/2 over TLS as an ALPN list holds it (RFC 9113 3.2)
+up_alpn_h3: db 2, "h3"                       ; (C4a) HTTP/3 (RFC 9114 3.1)
 section .text
 
 ; -----------------------------------------------------------------------------
@@ -5608,8 +5644,10 @@ response_timer:
 ; -----------------------------------------------------------------------------
 
 ; heap_reserve: room for one more timer. In: rdi = worker. Out: eax = 0 or -ENOMEM.
-; Clobbers the caller-saved registers.
+; Clobbers the caller-saved registers. (C4a: ha_up_heap_reserve to uh3.asm's dial.)
+global ha_up_heap_reserve:function hidden
 align 16
+ha_up_heap_reserve:
 heap_reserve:
     mov     rax, [rdi + worker.uheap_count]
     cmp     rax, [rdi + worker.uheap_cap]
@@ -5823,6 +5861,14 @@ ha_up_expire:
     call    up_fail_request
     jmp     .later
 .timers:
+    ; (C4a) The HTTP/3 connections' QUIC timers first - an acknowledgment, a loss, the pacer: what they bring may answer a
+    ; stream whose millisecond window ends in the same turn. (Again after each millisecond timer: nothing due costs one
+    ; look at the clock, and only a worker with HTTP/3 looks.)
+    cmp     qword [rbx + worker.uquic], 0
+    je      .milliseconds
+    mov     rdi, rbx
+    call    ha_uh3_expire
+.milliseconds:
     cmp     qword [rbx + worker.uheap_count], 0
     je      .ticks
     mov     rax, [rbx + worker.uheap]
@@ -6098,6 +6144,12 @@ ha_up_free:
     mov     [rbx + worker.uheap], rax
     mov     [rbx + worker.uheap_count], rax
     mov     [rbx + worker.uheap_cap], rax
+    ; (C4a) Its HTTP/3 side: every connection of it closed above.
+    cmp     qword [rbx + worker.uquic], 0
+    je      .posts
+    mov     rdi, rbx
+    call    ha_uh3_worker_free
+.posts:
     ; (M5's client, C0) The posts' stack, closed with what it holds - after every done() above, so
     ; a post one of them made is ended here; a done() in here that posts again finds it closed.
     mov     rdi, rbx

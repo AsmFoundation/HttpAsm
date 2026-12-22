@@ -16,7 +16,7 @@
 ; table and literals alone, and our encoder uses the static table alone: RFC 9204 4.2 lets an endpoint skip each
 ; stream then, and neither would ever carry an instruction.
 ;
-; The server's unidirectional streams (qcuni) are read from their first octet by the core's reader (httpasm_h3_read,
+; The server's unidirectional streams (h3cuni) are read from their first octet by the core's reader (httpasm_h3_read,
 ; HTTPASM_H3_READ_FROM_SERVER): the control stream's SETTINGS (the field section limit our requests keep, RFC 9114
 ; 4.2.2), GOAWAY (its IDs never rising, RFC 9114 5.2; a request at or past it is not processed, so it fails as one safe
 ; to retry); the QPACK encoder stream fed to our decoder (whose empty table refuses any insertion), the QPACK decoder
@@ -75,7 +75,6 @@ extern ha_client_free                       ; client.asm: (rdi = client) the soc
 SYS_connect         equ 42
 SYS_poll            equ 7
 SYS_clock_gettime   equ 228
-SYS_recvmsg         equ 47              ; (12c) a datagram with its ECN mark (qc_run's .drain)
 CMSG_LEVEL          equ 8               ; (12c) struct cmsghdr, as udp.asm reads it: cmsg_len (8), cmsg_level, cmsg_type,
 CMSG_TYPE           equ 12              ;   then the data
 CMSG_DATA           equ 16
@@ -91,14 +90,9 @@ QC_EVENTS           equ 64          ; events one receive or expire reports at mo
 QC_DATAGRAM         equ 65536       ; the receive room: any UDP datagram whole (65,507 octets over IPv4)
 QC_OUT              equ 65536       ; httpasm_quic_send's room: a burst
 QC_DRAIN            equ 64          ; datagrams taken in a row before what is owed for them goes out
-QC_UNIS             equ 8           ; the server's unidirectional streams at once: our initial_max_streams_uni (RFC
-                                    ; 9114 6.2 asks for 3 at least: control and QPACK; the rest for reserved types)
-QC_TAIL             equ 64          ; a QPACK stream's instruction not yet whole (our decoder refuses one past 30
-                                    ; octets at capacity 0, our encoder takes none past 10: never full)
-QC_OPENING          equ 32          ; our control stream's octets: its type, then SETTINGS of two settings (23 at most)
 QC_NAME             equ 256         ; the connect's server_name (253 octets at most: a DNS name)
 QC_SECTION          equ 65536       ; a HEADERS frame's field section at most, gathered whole before it is decoded
-QC_FIELD_SECTION    equ HA_H1_DEFAULT_MAX_HEAD      ; our SETTINGS_MAX_FIELD_SECTION_SIZE: HTTP/1.1's head (64 KiB)
+QC_FIELD_SECTION    equ HC_FIELD_SECTION           ; our SETTINGS_MAX_FIELD_SECTION_SIZE: HTTP/1.1's head (64 KiB)
 QC_SPACE            equ 2 * QC_FIELD_SECTION        ; wbuf: the head's decoded strings, then the trailers'
 QC_HEAD_RECORDS     equ HA_H1_DEFAULT_MAX_FIELDS + 1 ; a head's records: :status and HTTP/1.1's 128 fields
 QC_BUFFER           equ 16384       ; the body's room to start with (it grows as the body arrives)
@@ -117,11 +111,11 @@ QUIC_NO_ERROR               equ 0x00    ; RFC 9000 20.1's transport error codes,
 QUIC_INTERNAL_ERROR         equ 0x01
 QUIC_NO_APPLICATION_PROTOCOL equ HTTPASM_QUIC_CRYPTO_ERROR + 120    ; CRYPTO_ERROR + TLS's no_application_protocol
 
-; The block's flags (qclient.flags).
+; The block's flags (h3c.flags: the shared part's word, M5's C4a; one bit of it is the shared code's, QC_FAILED).
 QC_STARTED          equ 0x0001      ; httpasm_quic_connect took the connection: it is wiped at the end
 QC_CONNECTED        equ 0x0002      ; CONNECTED came
 QC_ENDED            equ 0x0004      ; the connection is over (CLOSED came, or the core answered -1)
-QC_FAILED           equ 0x0008      ; we closed it (the server broke a rule; a protocol other than h3; a socket error)
+QC_FAILED           equ HC_FAILED  ; we closed it (the server broke a rule; a protocol other than h3; a socket error)
 QC_PROGRESS         equ 0x0010      ; a request settled, or a stream may open now (STREAMS, ACKED): an exchange's wait
                                     ; ends to open what it can and to count what is left
 QC_REFUSED          equ 0x0040      ; the socket reported an ICMP error (ECONNREFUSED) since qc_run last looked
@@ -141,13 +135,6 @@ QR_SECTION          equ 4           ; (or'ed) a HEADERS frame's section is being
 QB_NEXT             equ 0           ; the next block on qclient.blocks
 QB_STREAM           equ 8           ; the stream it was written to
 QB_DATA             equ 32          ; HEADERS' head (written just before the section: 16 octets of room), the section
-
-; One of the server's unidirectional streams.
-struc qcuni
-    .id:                resq 1      ; the stream's ID; 0: the slot is free (the server's are 3, 7, 11 ...)
-    .type:              resq 1      ; its type (RFC 9114 6.2), -1 until its header came whole
-    .reader:            resb HTTPASM_H3_READER_SIZE
-endstruc
 
 ; One request of an exchange that opened its stream (qclient.slots: the call's k-th stream opened, first_stream + 4k,
 ; is slot k - the core gives a client's bidirectional streams in order and we open no others, so a stream's slot is
@@ -176,32 +163,19 @@ endstruc
 
 ; The QUIC block (client.quic): everything the connection is, allocated 64-aligned and zeroed at the connect.
 struc qclient
-    .conn:              resb HTTPASM_QUIC_CONNECTION_SIZE   ; first: httpasm_client_tls answers its TLS state - the
-                                                            ; connection's own first member
+    .side:              resb h3c_size                       ; (M5's client, C4a) first: HTTP/3's client side, shared with
+                                                            ; the upstream client (driver.inc's struc h3c), whose own
+                                                            ; first member is the connection - httpasm_client_tls
+                                                            ; answers its TLS state, the connection's first member
     .config:            resb httpasm_quic_config_size       ; ours: the connection keeps it by pointer
     .path:              resb httpasm_quic_path_size         ; our socket's address and the server's
     .burst:             resb httpasm_quic_burst_size        ; what httpasm_quic_send wrote
-    .h3event:           resb httpasm_h3_event_size          ; what the HTTP/3 reader found
     .output:            resb httpasm_hpack_output_size      ; the QPACK decoder's output record
     .events:            resb QC_EVENTS * httpasm_quic_event_size
-    .unis:              resb QC_UNIS * qcuni_size           ; the server's unidirectional streams
-    .opening:           resb QC_OPENING                     ; our control stream's octets: read until acknowledged
-    .enc_tail:          resb QC_TAIL                        ; the server's encoder stream's instruction not yet whole
-    .dec_tail:          resb QC_TAIL                        ; its decoder stream's
     .name:              resb QC_NAME                        ; the connect's server_name: the default :authority
     .memory:            resq 1      ; the connection's memory (config.memory octets)
     .qpack:             resq 1      ; the QPACK block (posix_memalign'd): the decoder, then the encoder
-    .decoder:           resq 1
-    .encoder:           resq 1
     .blocks:            resq 1      ; requests whose FIN is not acknowledged yet (QB_*), newest first
-    .control:           resq 1      ; our control stream (-1 until it opens)
-    .peer_control:      resq 1      ; the server's control stream (-1 until it comes)
-    .peer_encoder:      resq 1      ; its QPACK encoder stream (-1 until it comes)
-    .peer_decoder:      resq 1      ; its QPACK decoder stream (-1 until it comes)
-    .peer_field_limit:  resq 1      ; its SETTINGS_MAX_FIELD_SECTION_SIZE (UINT64_MAX until its SETTINGS say)
-    .peer_table:        resq 1      ; its SETTINGS_QPACK_MAX_TABLE_CAPACITY (0 until said)
-    .peer_blocked:      resq 1      ; its SETTINGS_QPACK_BLOCKED_STREAMS (0 until said)
-    .goaway:            resq 1      ; its GOAWAY's stream ID (UINT64_MAX until one came)
     .next_request:      resq 1      ; the stream the next request opens (0, 4, 8 ...: the core's order)
     .slots:             resq 1      ; the last exchange's requests that opened a stream (qcslot[], calloc'd), kept
                                     ; with their buffers until the next call (the caller's answers point into them)
@@ -217,11 +191,7 @@ struc qclient
     .clock_floor:       resq 1      ; (12e) what qc_clock_us reads at least (us): the end of the last wait that ran out
                                     ; (qc_run) - how a clock the kernel will not read still moves (0: none yet)
     .name_length:       resd 1
-    .enc_tail_length:   resd 1
-    .dec_tail_length:   resd 1
-    .flags:             resd 1      ; QC_*
     .error:             resd 1      ; the connection's end as the client's -errno (0 while it lives)
-    .opening_length:    resd 1      ; our control stream's octets (0 until made: qc_open_control)
     .ecn_sent:          resd 1      ; (12c) the ECN codepoint the socket's IP_TOS / IPV6_TCLASS carries now (0: Not-ECT,
                                     ; the kernel's own default): qc_flush sets the burst's when it differs
     .cmsg:              resb QC_CMSG    ; (12c) a received datagram's control messages (its ECN mark)
@@ -233,7 +203,7 @@ endstruc
 ; httpasm_client_tls answers client.quic for a QUIC client: the block's start must be the connection's, whose first
 ; member is its TLS state. Checked when the file is assembled (client.asm's way: 0 while it holds, -1 refused).
 [absolute 0]
-    times (qclient.conn == 0) - 1 resb 1
+    times (qclient.side == 0 && h3c.conn == 0) - 1 resb 1
 __SECT__
 
 ; (12c) qc_request_data's hq-interop answer zeroes the caller's response head eight octets at a time: its size must be
@@ -373,13 +343,18 @@ httpasm_client_connect_quic:
     lea     rdi, [r12 + qclient.name]
     mov     rsi, [rsp + CQ_NAME]
     rep     movsb                           ; (none: rcx 0 moves nothing, a NULL name never read)
+    ; (M5's client, C4a) What the shared code does with the server's errors and its GOAWAY is this client's.
+    lea     rax, [rel qc_fail]
+    mov     [r12 + h3c.fail], rax
+    lea     rax, [rel qc_goaway_slots]
+    mov     [r12 + h3c.away], rax
     mov     rax, -1
-    mov     [r12 + qclient.control], rax
-    mov     [r12 + qclient.peer_control], rax
-    mov     [r12 + qclient.peer_encoder], rax
-    mov     [r12 + qclient.peer_decoder], rax
-    mov     [r12 + qclient.peer_field_limit], rax   ; unlimited until the server's SETTINGS say (RFC 9114 7.2.4.1)
-    mov     [r12 + qclient.goaway], rax             ; no GOAWAY: every stream may still be processed
+    mov     [r12 + h3c.control], rax
+    mov     [r12 + h3c.peer_control], rax
+    mov     [r12 + h3c.peer_encoder], rax
+    mov     [r12 + h3c.peer_decoder], rax
+    mov     [r12 + h3c.peer_field_limit], rax   ; unlimited until the server's SETTINGS say (RFC 9114 7.2.4.1)
+    mov     [r12 + h3c.goaway], rax             ; no GOAWAY: every stream may still be processed
     mov     [r12 + qclient.hq_stream], rax          ; (12c) no probe stream yet
     ; (M4 step 12c) hq-interop when the configuration offers it alone - exactly its one-protocol list: QC_HQ from the
     ; start, so a 0-RTT connect knows what its first flight carries (a list offering more speaks HTTP/3, as before).
@@ -392,7 +367,7 @@ httpasm_client_connect_quic:
     mov     ecx, [rax + 7]                  ; (octets 7-10: the last four, overlapping the first eight's end)
     cmp     ecx, [rel s_hq_alpn + 7]
     jne     .protocol_known
-    or      dword [r12 + qclient.flags], QC_HQ
+    or      dword [r12 + h3c.flags], QC_HQ
 .protocol_known:
     ; The client's scratch: wbuf for a request's field list, then for a section's decoded names and values; fields for
     ; its records (each request's own blocks keep what it answers: qc_section_done). rbuf stays 0: every response's
@@ -528,8 +503,8 @@ httpasm_client_connect_quic:
     mov     qword [rdi + httpasm_quic_params.initial_max_data], QC_WINDOW
     mov     qword [rdi + httpasm_quic_params.initial_max_stream_data_bidi_local], QC_STREAM_WINDOW
     mov     qword [rdi + httpasm_quic_params.initial_max_stream_data_uni], QC_UNI_WINDOW
-    mov     qword [rdi + httpasm_quic_params.initial_max_streams_uni], QC_UNIS
-    test    dword [r12 + qclient.flags], QC_HQ
+    mov     qword [rdi + httpasm_quic_params.initial_max_streams_uni], HC_UNIS
+    test    dword [r12 + h3c.flags], QC_HQ
     jz      .uni_streams
     ; (12c) hq-interop has no unidirectional stream: the server may open none (one it tries is STREAM_LIMIT_ERROR).
     mov     qword [rdi + httpasm_quic_params.initial_max_streams_uni], 0
@@ -564,14 +539,14 @@ httpasm_client_connect_quic:
     test    eax, eax
     jnz     .no_memory_client               ; (its answer left 0: the free frees nothing)
     mov     rdi, [r12 + qclient.qpack]
-    mov     [r12 + qclient.decoder], rdi
+    mov     [r12 + h3c.decoder], rdi
     mov     rsi, [rsp + CQ_DSIZE]
     lea     rax, [rdi + rsi]
-    mov     [r12 + qclient.encoder], rax
+    mov     [r12 + h3c.encoder], rax
     xor     edx, edx
     xor     ecx, ecx
     call    httpasm_qpack_decoder_init      ; (its own size and limits: it cannot refuse)
-    mov     rdi, [r12 + qclient.encoder]
+    mov     rdi, [r12 + h3c.encoder]
     mov     rsi, [rsp + CQ_ESIZE]
     xor     edx, edx
     xor     ecx, ecx
@@ -618,7 +593,7 @@ httpasm_client_connect_quic:
     mov     dword [rsp + CQ_OPTIONS + httpasm_tls13_client_options.flags], HTTPASM_TLS_RESUME_EARLY_DATA
 .options_made:
     call    qc_clock_us
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     lea     rsi, [r12 + qclient.config]
     mov     rdx, [r12 + qclient.memory]
     mov     rcx, [r12 + qclient.config + httpasm_quic_config.memory]
@@ -646,8 +621,8 @@ httpasm_client_connect_quic:
     mov     [r12 + qclient.resume_length], rax
     jmp     .start
 .started:
-    or      dword [r12 + qclient.flags], QC_STARTED
-    test    dword [r12 + qclient.flags], QC_HQ
+    or      dword [r12 + h3c.flags], QC_STARTED
+    test    dword [r12 + h3c.flags], QC_HQ
     jnz     .hq_probe
     ; (9c) 0-RTT: our control stream opens at once when the connection knows stream limits before its handshake - the
     ; ones a 0-RTT session remembers (RFC 9000 7.4.1; a full handshake knows none yet). Then the connect returns now,
@@ -666,7 +641,7 @@ httpasm_client_connect_quic:
     ; instead - again only within a 0-RTT session's remembered limits - and kept for that request (qc_open_hq takes it).
     ; Opened, the connect returns now as HTTP/3's does (nothing of the stream is sent until the request is written);
     ; not, the handshake first.
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     xor     esi, esi
     call    httpasm_quic_stream_open
     test    rax, rax
@@ -688,7 +663,7 @@ httpasm_client_connect_quic:
     test    eax, eax
     jnz     .free_client
     mov     ebp, [r12 + qclient.error]
-    test    dword [r12 + qclient.flags], QC_OVER
+    test    dword [r12 + h3c.flags], QC_OVER
     jnz     .free_client                    ; the handshake failed, or the protocol is not h3: its error kept
     mov     dword [rbx + client.open], 1
     mov     rax, rbx
@@ -743,11 +718,11 @@ ha_qc_free:
     sub     rsp, 8                          ; two pushes + 8: aligned for the calls
     mov     rbx, rdi
     mov     r12, [rbx + client.quic]
-    test    dword [r12 + qclient.flags], QC_STARTED
+    test    dword [r12 + h3c.flags], QC_STARTED
     jz      .memory
-    test    dword [r12 + qclient.flags], QC_ENDED
+    test    dword [r12 + h3c.flags], QC_ENDED
     jnz     .wipe
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     mov     esi, HTTPASM_H3_NO_ERROR
     mov     edx, 1                          ; an application's close
     xor     ecx, ecx
@@ -755,7 +730,7 @@ ha_qc_free:
     call    httpasm_quic_close              ; (-1 when closing already: ours went, nothing more is said)
     call    qc_flush
 .wipe:
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     call    httpasm_quic_wipe
 .memory:
     call    qc_release                      ; the last exchange's answers: their bodies and blocks
@@ -840,7 +815,7 @@ qc_flush:
     push    r15                             ; three pushes: rsp aligned for the calls
 .burst:
     call    qc_clock_us
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     lea     rsi, [r12 + qclient.out]
     mov     edx, QC_OUT
     mov     rcx, rax
@@ -877,7 +852,7 @@ qc_flush:
     je      .send
     cmp     rax, -ECONNREFUSED
     jne     .sent
-    or      dword [r12 + qclient.flags], QC_REFUSED
+    or      dword [r12 + h3c.flags], QC_REFUSED
 .sent:
     add     r14, r15
     cmp     r14, r13
@@ -969,27 +944,27 @@ qc_run:
     call    .idle_from
 .top:
     call    qc_flush
-    test    dword [r12 + qclient.flags], QC_REFUSED
+    test    dword [r12 + h3c.flags], QC_REFUSED
     jz      .judge
-    and     dword [r12 + qclient.flags], ~QC_REFUSED
-    test    dword [r12 + qclient.flags], QC_CONNECTED
+    and     dword [r12 + h3c.flags], ~QC_REFUSED
+    test    dword [r12 + h3c.flags], QC_CONNECTED
     jnz     .judge
     mov     edi, -ECONNREFUSED
     mov     esi, QUIC_NO_ERROR
     call    qc_abandon
 .judge:
     mov     eax, [rsp + RN_MASK]
-    test    [r12 + qclient.flags], eax
+    test    [r12 + h3c.flags], eax
     jnz     .met
     call    qc_clock_us
     mov     r13, rax                        ; now
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     call    httpasm_quic_deadline
     mov     r14, rax                        ; the connection's next timer
     cmp     r14, r13
     ja      .wait_time
     ; A timer due, or events an earlier call's array had no room for (the deadline 0): run now.
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     mov     rsi, r13
     lea     rdx, [r12 + qclient.events]
     mov     ecx, QC_EVENTS
@@ -1125,7 +1100,7 @@ qc_run:
     call    qc_clock_us
     mov     r13, rax
     call    .idle_from                      ; the server is there: the per-wait timeout starts again
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     lea     rsi, [r12 + qclient.in]
     mov     rdx, r14
     xor     ecx, ecx                        ; the path: the active one's (the socket is connected to it)
@@ -1142,7 +1117,7 @@ qc_run:
     jnz     .drain
     jmp     .top
 .icmp:
-    or      dword [r12 + qclient.flags], QC_REFUSED
+    or      dword [r12 + h3c.flags], QC_REFUSED
     jmp     .drain                          ; (told once: the next read finds the datagrams, or none)
 .socket_failed:
     mov     edi, eax
@@ -1211,7 +1186,7 @@ qc_events:
     mov     eax, [r15 + httpasm_quic_event.kind]
     cmp     eax, HTTPASM_QUIC_EVENT_CLOSED
     je      .closed
-    test    dword [r12 + qclient.flags], QC_FAILED
+    test    dword [r12 + h3c.flags], QC_FAILED
     jnz     .skip
     cmp     eax, HTTPASM_QUIC_EVENT_STREAM
     je      .stream
@@ -1236,7 +1211,7 @@ qc_events:
     call    qc_connected
     jmp     .skip
 .credit:
-    or      dword [r12 + qclient.flags], QC_PROGRESS    ; more streams may open: an exchange waiting for one goes on
+    or      dword [r12 + h3c.flags], QC_PROGRESS    ; more streams may open: an exchange waiting for one goes on
     jmp     .skip
 .acked:
     call    qc_acked
@@ -1256,7 +1231,7 @@ qc_events:
     mov     rdx, [r15 + httpasm_quic_event.length]
     test    rdx, rdx
     jz      .skip
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     mov     rsi, [r15 + httpasm_quic_event.a]
     call    httpasm_quic_stream_consumed    ; (a stream stopped since: every octet counted already, nothing changes)
     jmp     .skip
@@ -1272,7 +1247,7 @@ qc_events:
     jmp     .skip
 .stop:
     mov     rax, [r15 + httpasm_quic_event.a]
-    cmp     rax, [r12 + qclient.control]
+    cmp     rax, [r12 + h3c.control]
     jne     .request_stopped
     ; Our control stream may not end (RFC 9114 6.2.1): the server's STOP_SENDING ends it.
     mov     edi, HTTPASM_H3_CLOSED_CRITICAL_STREAM
@@ -1307,8 +1282,8 @@ qc_events:
 align 16
 qc_connected:
     sub     rsp, 8
-    or      dword [r12 + qclient.flags], QC_CONNECTED | QC_PROGRESS
-    test    dword [r12 + qclient.flags], QC_HQ
+    or      dword [r12 + h3c.flags], QC_CONNECTED | QC_PROGRESS
+    test    dword [r12 + h3c.flags], QC_HQ
     jnz     .hq
     cmp     qword [r15 + httpasm_quic_event.length], 2
     jne     .not_h3
@@ -1319,7 +1294,7 @@ qc_connected:
     jz      .control
     call    qc_rejected                     ; everything HTTP/3 had on the connection starts again
 .control:
-    cmp     qword [r12 + qclient.control], -1
+    cmp     qword [r12 + h3c.control], -1
     jne     .out                            ; opened in 0-RTT, and the server took it (or qc_rejected opened it again)
     call    qc_open_control
     test    eax, eax
@@ -1366,16 +1341,18 @@ CN_SETTINGS         equ 0       ; httpasm_h3_setting[2]
 CN_RANDOM           equ 32      ; the reserved setting's random octets (8)
 CN_FRAME            equ 40      ; the return address + 40: aligned for the calls
 
+global ha_h3c_open_control:function hidden
 align 16
+ha_h3c_open_control:
 qc_open_control:
     sub     rsp, CN_FRAME
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     mov     esi, 1
     call    httpasm_quic_stream_open
     test    rax, rax
     js      .none
-    mov     [r12 + qclient.control], rax
-    cmp     dword [r12 + qclient.opening_length], 0
+    mov     [r12 + h3c.control], rax
+    cmp     dword [r12 + h3c.opening_length], 0
     jne     .write
     mov     qword [rsp + CN_SETTINGS + httpasm_h3_setting.id], HTTPASM_H3_SETTING_MAX_FIELD_SECTION_SIZE
     mov     qword [rsp + CN_SETTINGS + httpasm_h3_setting.value], QC_FIELD_SECTION
@@ -1389,19 +1366,19 @@ qc_open_control:
     mov     [rsp + CN_SETTINGS + httpasm_h3_setting_size + httpasm_h3_setting.id], rax
     mov     eax, [rsp + CN_RANDOM + 4]
     mov     [rsp + CN_SETTINGS + httpasm_h3_setting_size + httpasm_h3_setting.value], rax
-    mov     byte [r12 + qclient.opening], HTTPASM_H3_STREAM_CONTROL
-    lea     rdi, [r12 + qclient.opening + 1]
-    mov     esi, QC_OPENING - 1
+    mov     byte [r12 + h3c.opening], HTTPASM_H3_STREAM_CONTROL
+    lea     rdi, [r12 + h3c.opening + 1]
+    mov     esi, HC_OPENING - 1
     lea     rdx, [rsp + CN_SETTINGS]
     mov     ecx, 2
     call    httpasm_h3_write_settings       ; (two valid identifiers, values below 2^62: 23 octets, it cannot refuse)
     inc     eax                             ; and the stream's type before it
-    mov     [r12 + qclient.opening_length], eax
+    mov     [r12 + h3c.opening_length], eax
 .write:
-    lea     rdi, [r12 + qclient.conn]
-    mov     rsi, [r12 + qclient.control]
-    lea     rdx, [r12 + qclient.opening]
-    mov     ecx, [r12 + qclient.opening_length]
+    lea     rdi, [r12 + h3c.conn]
+    mov     rsi, [r12 + h3c.control]
+    lea     rdx, [r12 + h3c.opening]
+    mov     ecx, [r12 + h3c.opening_length]
     xor     r8d, r8d                        ; never a FIN: the control stream lasts as long as the connection
     call    httpasm_quic_stream_write       ; (a fresh stream takes its first write)
     xor     eax, eax
@@ -1436,18 +1413,18 @@ qc_rejected:
 .state:
     xor     eax, eax
     mov     [r12 + qclient.next_request], rax
-    mov     [r12 + qclient.enc_tail_length], eax
-    mov     [r12 + qclient.dec_tail_length], eax
-    lea     rdi, [r12 + qclient.unis]
-    mov     ecx, QC_UNIS * qcuni_size / 8
+    mov     [r12 + h3c.enc_tail_length], eax
+    mov     [r12 + h3c.dec_tail_length], eax
+    lea     rdi, [r12 + h3c.unis]
+    mov     ecx, HC_UNIS * h3cuni_size / 8
     rep     stosq                           ; every slot free (id 0)
     mov     rax, -1
-    mov     [r12 + qclient.control], rax
-    mov     [r12 + qclient.peer_control], rax
-    mov     [r12 + qclient.peer_encoder], rax
-    mov     [r12 + qclient.peer_decoder], rax
+    mov     [r12 + h3c.control], rax
+    mov     [r12 + h3c.peer_control], rax
+    mov     [r12 + h3c.peer_encoder], rax
+    mov     [r12 + h3c.peer_decoder], rax
     mov     [r12 + qclient.hq_stream], rax          ; (12c) the probe stream was reset with the others
-    or      dword [r12 + qclient.flags], QC_REJECTED | QC_PROGRESS
+    or      dword [r12 + h3c.flags], QC_REJECTED | QC_PROGRESS
     add     rsp, 8
     ret
 
@@ -1465,7 +1442,7 @@ qc_rejected:
 align 16
 qc_closed:
     sub     rsp, 8
-    or      dword [r12 + qclient.flags], QC_ENDED
+    or      dword [r12 + h3c.flags], QC_ENDED
     ; (Mutation testing's CL5 dropped this jne: the CLOSED's end would replace the one our failure named. Rare, as
     ; tests/coverage/unreachable.tsv's entry for it says: our failure ends every wait, so a CLOSED after it is read only
     ; when the server's CONNECTION_CLOSE came in the very receive that held the packet we failed on.)
@@ -1514,7 +1491,7 @@ qc_closed:
 ; -----------------------------------------------------------------------------
 align 16
 qc_gone:
-    or      dword [r12 + qclient.flags], QC_ENDED
+    or      dword [r12 + h3c.flags], QC_ENDED
     cmp     dword [r12 + qclient.error], 0
     jne     .out
     mov     dword [r12 + qclient.error], -ECONNRESET
@@ -1532,13 +1509,13 @@ qc_gone:
 align 16
 qc_fail:
     sub     rsp, 8
-    or      dword [r12 + qclient.flags], QC_FAILED
+    or      dword [r12 + h3c.flags], QC_FAILED
     cmp     dword [r12 + qclient.error], 0
     jne     .close
     mov     dword [r12 + qclient.error], -EPROTO
 .close:
     mov     esi, edi
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     mov     edx, 1                          ; an application's error
     xor     ecx, ecx                        ; no reason phrase
     xor     r8d, r8d
@@ -1557,12 +1534,12 @@ qc_fail:
 align 16
 qc_abandon:
     sub     rsp, 8
-    or      dword [r12 + qclient.flags], QC_FAILED
+    or      dword [r12 + h3c.flags], QC_FAILED
     cmp     dword [r12 + qclient.error], 0
     jne     .close
     mov     [r12 + qclient.error], edi
 .close:
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     xor     edx, edx                        ; a transport's close (esi: its code)
     xor     ecx, ecx
     xor     r8d, r8d
@@ -1580,7 +1557,7 @@ align 16
 qc_goodbye:
     sub     rsp, 8
     mov     dword [rbx + client.open], 0
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     mov     esi, HTTPASM_H3_NO_ERROR
     mov     edx, 1
     xor     ecx, ecx
@@ -1605,7 +1582,7 @@ qc_save_session:
     push    r13
     push    r14
     sub     rsp, 8                          ; two pushes + 8: aligned for the calls
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     mov     rsi, [r15 + httpasm_quic_event.a]
     dec     rsi                             ; the newest
     lea     rdx, [r12 + qclient.out]
@@ -1668,6 +1645,8 @@ qc_drop_session:
 
 ; =============================================================================
 ; The server's unidirectional streams
+; (M5's client, C4a: the upstream client's too - uh3.asm -, whose block holds the same part, struc h3c. Every routine here
+; and qc_open_control take r12 = that part and leave rbx to its owner; what an error does is .fail's: qc_fail here.)
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
@@ -1676,12 +1655,12 @@ qc_drop_session:
 ; -----------------------------------------------------------------------------
 align 16
 qc_uni_find:
-    lea     rax, [r12 + qclient.unis]
-    lea     rcx, [rax + QC_UNIS * qcuni_size]
+    lea     rax, [r12 + h3c.unis]
+    lea     rcx, [rax + HC_UNIS * h3cuni_size]
 .next:
-    cmp     [rax + qcuni.id], rdi
+    cmp     [rax + h3cuni.id], rdi
     je      .out
-    add     rax, qcuni_size
+    add     rax, h3cuni_size
     cmp     rax, rcx
     jb      .next
     xor     eax, eax
@@ -1694,14 +1673,16 @@ qc_uni_find:
 ;   then the control stream's frames and settings (SETTINGS' values kept, its end handing the QPACK ones to our encoder;
 ;   GOAWAY), or a QPACK stream's instructions (qc_qpack_input) - and its FIN is judged: a critical stream's is a
 ;   connection error (the reader's H3_CLOSED_CRITICAL_STREAM), any other's frees the slot. A reader's error is a
-;   connection error. The slots never run out: the server may open QC_UNIS unidirectional streams at once (our
+;   connection error. The slots never run out: the server may open HC_UNIS unidirectional streams at once (our
 ;   initial_max_streams_uni, raised only as they end), and each holds a slot only while it lives.
 ;   GOAWAY (RFC 9114 5.2): its ID never rises (H3_ID_ERROR), and every request in flight at or past it will not be
 ;   processed - each fails at once with -EAGAIN (safe to retry, on another connection; qc_goaway_slots).
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
+global ha_h3c_uni_data:function hidden
 align 16
+ha_h3c_uni_data:
 qc_uni_data:
     push    rbp
     push    r13
@@ -1716,9 +1697,9 @@ qc_uni_data:
     jz      .no_slot
     mov     r13, rax
     mov     rcx, [r15 + httpasm_quic_event.a]
-    mov     [r13 + qcuni.id], rcx
-    mov     qword [r13 + qcuni.type], -1
-    lea     rdi, [r13 + qcuni.reader]
+    mov     [r13 + h3cuni.id], rcx
+    mov     qword [r13 + h3cuni.type], -1
+    lea     rdi, [r13 + h3cuni.reader]
     mov     esi, HTTPASM_H3_READ_UNI | HTTPASM_H3_READ_FROM_SERVER
     call    httpasm_h3_reader_init
     jmp     .input
@@ -1728,16 +1709,16 @@ qc_uni_data:
     mov     r14, [r15 + httpasm_quic_event.data]
     mov     rbp, [r15 + httpasm_quic_event.length]
 .read:
-    lea     rdi, [r13 + qcuni.reader]
+    lea     rdi, [r13 + h3cuni.reader]
     mov     rsi, r14
     mov     rdx, rbp
-    lea     rcx, [r12 + qclient.h3event]
+    lea     rcx, [r12 + h3c.h3event]
     call    httpasm_h3_read
     test    rax, rax
     js      .error
     add     r14, rax
     sub     rbp, rax
-    mov     eax, [r12 + qclient.h3event + httpasm_h3_event.event]
+    mov     eax, [r12 + h3c.h3event + httpasm_h3_event.event]
     cmp     eax, HTTPASM_H3_EVENT_NONE
     je      .taken
     cmp     eax, HTTPASM_H3_EVENT_PAYLOAD
@@ -1750,45 +1731,45 @@ qc_uni_data:
     je      .type
     ; END: the control stream's SETTINGS whole (its one frame with an end here). Our encoder takes the QPACK settings:
     ; it uses the static table alone, so they bound nothing it does; once - the reader refuses a second SETTINGS.
-    mov     rdi, [r12 + qclient.encoder]
-    mov     rsi, [r12 + qclient.peer_table]
-    mov     rdx, [r12 + qclient.peer_blocked]
+    mov     rdi, [r12 + h3c.encoder]
+    mov     rsi, [r12 + h3c.peer_table]
+    mov     rdx, [r12 + h3c.peer_blocked]
     call    httpasm_qpack_encoder_settings
     jmp     .read
 .type:
-    mov     rsi, [r12 + qclient.h3event + httpasm_h3_event.type]
+    mov     rsi, [r12 + h3c.h3event + httpasm_h3_event.type]
     call    qc_uni_type
     test    eax, eax
     jnz     .out                            ; stopped and forgotten: the rest is dropped
     jmp     .judged
 .payload:
-    mov     rsi, [r12 + qclient.h3event + httpasm_h3_event.data]
-    mov     rdx, [r12 + qclient.h3event + httpasm_h3_event.size]
+    mov     rsi, [r12 + h3c.h3event + httpasm_h3_event.data]
+    mov     rdx, [r12 + h3c.h3event + httpasm_h3_event.size]
     xor     edi, edi                        ; the encoder stream's: our decoder takes them
-    cmp     qword [r13 + qcuni.type], HTTPASM_H3_STREAM_QPACK_ENCODER
+    cmp     qword [r13 + h3cuni.type], HTTPASM_H3_STREAM_QPACK_ENCODER
     je      .qpack
     mov     edi, 1                          ; the decoder stream's: our encoder does
 .qpack:
     call    qc_qpack_input
     jmp     .judged
 .setting:
-    mov     rdi, [r12 + qclient.h3event + httpasm_h3_event.id]
-    mov     rsi, [r12 + qclient.h3event + httpasm_h3_event.value]
+    mov     rdi, [r12 + h3c.h3event + httpasm_h3_event.id]
+    mov     rsi, [r12 + h3c.h3event + httpasm_h3_event.value]
     cmp     rdi, HTTPASM_H3_SETTING_QPACK_MAX_TABLE_CAPACITY
     je      .table
     cmp     rdi, HTTPASM_H3_SETTING_MAX_FIELD_SECTION_SIZE
     je      .limit
-    mov     [r12 + qclient.peer_blocked], rsi   ; HTTPASM_H3_SETTING_QPACK_BLOCKED_STREAMS (the reader reports three)
+    mov     [r12 + h3c.peer_blocked], rsi   ; HTTPASM_H3_SETTING_QPACK_BLOCKED_STREAMS (the reader reports three)
     jmp     .read
 .table:
-    mov     [r12 + qclient.peer_table], rsi
+    mov     [r12 + h3c.peer_table], rsi
     jmp     .read
 .limit:
-    mov     [r12 + qclient.peer_field_limit], rsi
+    mov     [r12 + h3c.peer_field_limit], rsi
     jmp     .read
 .frame:
-    mov     rsi, [r12 + qclient.h3event + httpasm_h3_event.value]
-    mov     rax, [r12 + qclient.h3event + httpasm_h3_event.type]
+    mov     rsi, [r12 + h3c.h3event + httpasm_h3_event.value]
+    mov     rax, [r12 + h3c.h3event + httpasm_h3_event.type]
     cmp     rax, HTTPASM_H3_FRAME_GOAWAY
     je      .goaway
     cmp     rax, HTTPASM_H3_FRAME_SETTINGS
@@ -1797,40 +1778,40 @@ qc_uni_data:
     ; MAX_PUSH_ID, so no push ID is within ours (RFC 9114 7.2.3).
     jmp     .id_error
 .goaway:
-    cmp     rsi, [r12 + qclient.goaway]
+    cmp     rsi, [r12 + h3c.goaway]
     ja      .id_error                       ; rising (RFC 9114 5.2)
-    mov     [r12 + qclient.goaway], rsi
-    call    qc_goaway_slots                 ; the requests in flight at or past it
+    mov     [r12 + h3c.goaway], rsi
+    call    [r12 + h3c.away]                ; the requests in flight at or past it
     jmp     .read
 .judged:
     ; After a connection error nothing on these streams matters: the closing connection never uses their state again.
     ; (Mutation testing's U12 read on regardless: the stream's later instructions and frames then change only that
     ; unused state - a second failure names nothing, the first end standing - so it is equivalent; the stop is kept as
     ; it saves the work.)
-    test    dword [r12 + qclient.flags], QC_FAILED
+    test    dword [r12 + h3c.flags], QC_FAILED
     jz      .read
     jmp     .out
 .taken:
     test    dword [r15 + httpasm_quic_event.flags], HTTPASM_QUIC_EF_FIN
     jz      .out
-    lea     rdi, [r13 + qcuni.reader]
+    lea     rdi, [r13 + h3cuni.reader]
     call    httpasm_h3_reader_end
     test    eax, eax
     jnz     .error
-    mov     qword [r13 + qcuni.id], 0       ; ended cleanly: the slot is free
+    mov     qword [r13 + h3cuni.id], 0       ; ended cleanly: the slot is free
     jmp     .out
 .no_slot:
     mov     edi, HTTPASM_H3_INTERNAL_ERROR
-    call    qc_fail
+    call    [r12 + h3c.fail]
     jmp     .out
 .id_error:
     mov     edi, HTTPASM_H3_ID_ERROR
-    call    qc_fail
+    call    [r12 + h3c.fail]
     jmp     .out
 .error:
     neg     eax                             ; the reader's -code: the code
     mov     edi, eax
-    call    qc_fail
+    call    [r12 + h3c.fail]
 .out:
     pop     r14
     pop     r13
@@ -1848,40 +1829,40 @@ qc_uni_data:
 align 16
 qc_uni_type:
     sub     rsp, 8
-    mov     [r13 + qcuni.type], rsi
-    lea     rax, [r12 + qclient.peer_control]
+    mov     [r13 + h3cuni.type], rsi
+    lea     rax, [r12 + h3c.peer_control]
     cmp     rsi, HTTPASM_H3_STREAM_CONTROL
     je      .critical
-    lea     rax, [r12 + qclient.peer_encoder]
+    lea     rax, [r12 + h3c.peer_encoder]
     cmp     rsi, HTTPASM_H3_STREAM_QPACK_ENCODER
     je      .critical
-    lea     rax, [r12 + qclient.peer_decoder]
+    lea     rax, [r12 + h3c.peer_decoder]
     cmp     rsi, HTTPASM_H3_STREAM_QPACK_DECODER
     je      .critical
     cmp     rsi, HTTPASM_H3_STREAM_PUSH
     je      .push
-    lea     rdi, [r12 + qclient.conn]
-    mov     rsi, [r13 + qcuni.id]
+    lea     rdi, [r12 + h3c.conn]
+    mov     rsi, [r13 + h3cuni.id]
     mov     edx, HTTPASM_H3_STREAM_CREATION_ERROR
     call    httpasm_quic_stream_stop
-    mov     qword [r13 + qcuni.id], 0
+    mov     qword [r13 + h3cuni.id], 0
     mov     eax, 1
     jmp     .out
 .critical:
     cmp     qword [rax], -1
     jne     .second
-    mov     rcx, [r13 + qcuni.id]
+    mov     rcx, [r13 + h3cuni.id]
     mov     [rax], rcx
     xor     eax, eax
     jmp     .out
 .second:
     mov     edi, HTTPASM_H3_STREAM_CREATION_ERROR
-    call    qc_fail
+    call    [r12 + h3c.fail]
     xor     eax, eax
     jmp     .out
 .push:
     mov     edi, HTTPASM_H3_ID_ERROR
-    call    qc_fail
+    call    [r12 + h3c.fail]
     xor     eax, eax
 .out:
     add     rsp, 8
@@ -1894,7 +1875,9 @@ qc_uni_type:
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
+global ha_h3c_uni_reset:function hidden
 align 16
+ha_h3c_uni_reset:
 qc_uni_reset:
     mov     rdi, [r15 + httpasm_quic_event.a]
     call    qc_uni_find
@@ -1902,12 +1885,12 @@ qc_uni_reset:
     jz      .out
     ; A critical type: control (0), or QPACK's (2, 3) - a push stream (1) failed the connection when it said its type,
     ; and a stream of another type was stopped and forgotten then; -1, no type yet, is past them all unsigned.
-    cmp     qword [rax + qcuni.type], HTTPASM_H3_STREAM_QPACK_DECODER
+    cmp     qword [rax + h3cuni.type], HTTPASM_H3_STREAM_QPACK_DECODER
     ja      .free
     mov     edi, HTTPASM_H3_CLOSED_CRITICAL_STREAM
-    jmp     qc_fail                         ; (a tail call)
+    jmp     [r12 + h3c.fail]                ; (a tail call)
 .free:
-    mov     qword [rax + qcuni.id], 0
+    mov     qword [rax + h3cuni.id], 0
 .out:
     ret
 
@@ -1933,18 +1916,18 @@ qc_qpack_input:
     mov     ebp, edi
     mov     r14, rsi
     mov     r15, rdx
-    lea     r13, [r12 + qclient.enc_tail]
+    lea     r13, [r12 + h3c.enc_tail]
     test    ebp, ebp
     jz      .round
-    lea     r13, [r12 + qclient.dec_tail]
+    lea     r13, [r12 + h3c.dec_tail]
 .round:
     ; As many of the new octets as the tail has room for.
-    mov     eax, [r12 + qclient.enc_tail_length]
+    mov     eax, [r12 + h3c.enc_tail_length]
     test    ebp, ebp
     jz      .length
-    mov     eax, [r12 + qclient.dec_tail_length]
+    mov     eax, [r12 + h3c.dec_tail_length]
 .length:
-    mov     ecx, QC_TAIL
+    mov     ecx, HC_TAIL
     sub     ecx, eax
     cmp     rcx, r15
     jbe     .room
@@ -1962,30 +1945,30 @@ qc_qpack_input:
     mov     rsi, r13
     test    ebp, ebp
     jnz     .encoder
-    mov     [r12 + qclient.enc_tail_length], edx
-    mov     rdi, [r12 + qclient.decoder]
+    mov     [r12 + h3c.enc_tail_length], edx
+    mov     rdi, [r12 + h3c.decoder]
     call    httpasm_qpack_decoder_feed
     jmp     .fed
 .encoder:
-    mov     [r12 + qclient.dec_tail_length], edx
-    mov     rdi, [r12 + qclient.encoder]
+    mov     [r12 + h3c.dec_tail_length], edx
+    mov     rdi, [r12 + h3c.encoder]
     call    httpasm_qpack_encoder_feed
 .fed:
     test    rax, rax
     js      .refused
     mov     ecx, [rsp]                      ; the tail's octets
     jnz     .taken
-    cmp     ecx, QC_TAIL
+    cmp     ecx, HC_TAIL
     je      .refused                        ; full, and no instruction whole in it: none is that long
 .taken:
     ; The octets taken leave the tail; the rest moves to its start (a forward copy down: safe over the overlap).
     sub     ecx, eax
     test    ebp, ebp
     jnz     .decoder_tail
-    mov     [r12 + qclient.enc_tail_length], ecx
+    mov     [r12 + h3c.enc_tail_length], ecx
     jmp     .move
 .decoder_tail:
-    mov     [r12 + qclient.dec_tail_length], ecx
+    mov     [r12 + h3c.dec_tail_length], ecx
 .move:
     mov     rdi, r13
     lea     rsi, [r13 + rax]
@@ -1998,7 +1981,7 @@ qc_qpack_input:
     mov     eax, QPACK_DECODER_STREAM_ERROR
     test    ebp, ebp
     cmovnz  edi, eax
-    call    qc_fail
+    call    [r12 + h3c.fail]
 .out:
     add     rsp, 8
     pop     r15
@@ -2108,7 +2091,7 @@ httpasm_client_update_keys:
     lea     r13, [rax + rcx]
 .try:
     call    qc_clock_us
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     mov     rsi, rax
     call    httpasm_quic_update_keys
     test    eax, eax
@@ -2127,7 +2110,7 @@ httpasm_client_update_keys:
     test    eax, eax
     jnz     .out                            ; poll's own failure
 .round_done:
-    test    dword [r12 + qclient.flags], QC_OVER
+    test    dword [r12 + h3c.flags], QC_OVER
     jz      .try
     ; The connection ended meanwhile: the client takes no more (as an exchange's end leaves it), and the end is the
     ; answer.
@@ -2208,13 +2191,13 @@ qc_exchange:
     ; Before the handshake completed (a 0-RTT connect's first call) there is no round: no close or GOAWAY of the
     ; server's can have come yet, and the safe requests go out in 0-RTT before anything is read - a round first would
     ; take the server's handshake and send them in 1-RTT, 0-RTT's time lost.
-    test    dword [r12 + qclient.flags], QC_CONNECTED
+    test    dword [r12 + h3c.flags], QC_CONNECTED
     jz      .slots
     xor     edi, edi
     xor     esi, esi
     call    qc_run
-    and     dword [r12 + qclient.flags], ~QC_REJECTED
-    test    dword [r12 + qclient.flags], QC_OVER
+    and     dword [r12 + h3c.flags], ~QC_REJECTED
+    test    dword [r12 + h3c.flags], QC_OVER
     jnz     .connection_over
 .slots:
     ; The slots: one a request at most.
@@ -2233,7 +2216,7 @@ qc_exchange:
     jae     .all_opened
     ; A GOAWAY takes no request from here on (RFC 9114 5.2): the rest go unsent and the connection closes.
     mov     rcx, [r12 + qclient.next_request]
-    cmp     rcx, [r12 + qclient.goaway]
+    cmp     rcx, [r12 + h3c.goaway]
     jae     .goaway
     imul    rsi, rax, httpasm_request_size
     add     rsi, r13
@@ -2241,7 +2224,7 @@ qc_exchange:
     add     rdx, [rsp + EX_RESPONSES]
     mov     rcx, r14
     mov     r8, r15
-    test    dword [r12 + qclient.flags], QC_HQ
+    test    dword [r12 + h3c.flags], QC_HQ
     jnz     .open_hq
     call    qc_open
     jmp     .opened
@@ -2256,19 +2239,19 @@ qc_exchange:
     cmp     qword [r12 + qclient.unsettled], 0
     je      .done
 .wait:
-    and     dword [r12 + qclient.flags], ~QC_PROGRESS
+    and     dword [r12 + h3c.flags], ~QC_PROGRESS
     mov     edi, QC_PROGRESS
     mov     rsi, [rsp + EX_DEADLINE]
     call    qc_run
     test    eax, eax
     jnz     .expired
-    test    dword [r12 + qclient.flags], QC_OVER
+    test    dword [r12 + h3c.flags], QC_OVER
     jnz     .connection_over
-    test    dword [r12 + qclient.flags], QC_REJECTED
+    test    dword [r12 + h3c.flags], QC_REJECTED
     jz      .round
     ; (9c) The server refused our 0-RTT (RFC 9001 4.6.2): the requests sent in it are gone with their streams, the
     ; numbering back at 0 (qc_rejected) - every one opens again, in 1-RTT, from the first.
-    and     dword [r12 + qclient.flags], ~QC_REJECTED
+    and     dword [r12 + h3c.flags], ~QC_REJECTED
     mov     rdi, [rsp + EX_COUNT]
     call    qc_restart
     mov     qword [rsp + EX_NEXT], 0
@@ -2326,7 +2309,7 @@ qc_exchange:
     cmp     dword [rbx + client.open], 0
     je      .answer
     mov     rax, [r12 + qclient.next_request]
-    cmp     rax, [r12 + qclient.goaway]
+    cmp     rax, [r12 + h3c.goaway]
     jae     .close
     xor     ecx, ecx
 .close_asked:
@@ -2583,7 +2566,7 @@ qc_open:
     jmp     .caller_field
 .listed:
     mov     rax, [rsp + OP_SIZE]
-    cmp     rax, [r12 + qclient.peer_field_limit]
+    cmp     rax, [r12 + h3c.peer_field_limit]
     ja      .too_large
     mov     rdi, [rbx + client.wbuf]
     mov     esi, [rsp + OP_ITEMS]
@@ -2594,7 +2577,7 @@ qc_open:
     ; (9c) Before the handshake completes a stream goes in 0-RTT, replayable: only a safe method's request is sent so
     ; (GET, HEAD, OPTIONS, TRACE: RFC 9110 9.2.1 - RFC 8470's advice, which RFC 9114 10.9 makes HTTP/3's); any other
     ; waits for the handshake, as one waits for a stream (CONNECTED's QC_PROGRESS opens it).
-    test    dword [r12 + qclient.flags], QC_CONNECTED
+    test    dword [r12 + h3c.flags], QC_CONNECTED
     jnz     .may_open
     mov     eax, [rsp + OP_METHOD]
     cmp     eax, HTTPASM_METHOD_GET
@@ -2607,7 +2590,7 @@ qc_open:
     jne     .no_stream
 .may_open:
     ; The stream: none now leaves everything as it was (the exchange waits for one, then builds the list again).
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     xor     esi, esi
     call    httpasm_quic_stream_open
     test    rax, rax
@@ -2641,7 +2624,7 @@ qc_open:
     test    rax, rax
     jz      .no_memory_opened
     mov     [rsp + OP_BLOCK], rax
-    mov     rdi, [r12 + qclient.encoder]
+    mov     rdi, [r12 + h3c.encoder]
     mov     rsi, [rbp + qcslot.stream]
     mov     rdx, [rbx + client.wbuf]
     mov     ecx, [rsp + OP_ITEMS]
@@ -2680,7 +2663,7 @@ qc_open:
     add     [rsp + OP_SIZE], rcx
     rep     movsb
 .write:
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     mov     rsi, [rbp + qcslot.stream]
     mov     rdx, [rsp + OP_START]
     mov     rcx, [rsp + OP_SIZE]
@@ -2825,7 +2808,7 @@ qc_open_hq:
     mov     rax, [r12 + qclient.hq_stream]
     test    rax, rax
     jns     .probe
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     xor     esi, esi
     call    httpasm_quic_stream_open
     test    rax, rax
@@ -2859,7 +2842,7 @@ qc_open_hq:
     mov     ecx, [r13 + httpasm_request.target_length]
     rep     movsb
     mov     word [rdi], 0x0A0D              ; CR LF
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     mov     rsi, [rbp + qcslot.stream]
     lea     rdx, [r15 + QB_DATA]
     mov     ecx, [r13 + httpasm_request.target_length]
@@ -2947,7 +2930,7 @@ qc_slot_settle:
     mov     [rax + httpasm_client_response.result], esi
     mov     dword [rdi + qcslot.settled], 1
     dec     qword [r12 + qclient.unsettled]
-    or      dword [r12 + qclient.flags], QC_PROGRESS
+    or      dword [r12 + h3c.flags], QC_PROGRESS
     ret
 
 ; -----------------------------------------------------------------------------
@@ -2967,11 +2950,11 @@ qc_slot_fail:
     mov     r13, rdi
     mov     r14d, esi
     mov     r15d, edx
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     mov     rsi, [r13 + qcslot.stream]
     mov     edx, r15d
     call    httpasm_quic_stream_stop
-    lea     rdi, [r12 + qclient.conn]
+    lea     rdi, [r12 + h3c.conn]
     mov     rsi, [r13 + qcslot.stream]
     mov     edx, r15d
     call    httpasm_quic_stream_reset
@@ -2986,7 +2969,7 @@ qc_slot_fail:
     ret
 
 ; -----------------------------------------------------------------------------
-; qc_goaway_slots: a GOAWAY came (qclient.goaway its ID): every request in flight at or past it will not be processed
+; qc_goaway_slots: a GOAWAY came (h3c.goaway its ID): every request in flight at or past it will not be processed
 ;   (RFC 9114 5.2) - each fails at once with -EAGAIN (safe to retry, on another connection), cancelled. Requests below it
 ;   go on. In: rbx, r12; called with rsp 16-aligned. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -3003,7 +2986,7 @@ qc_goaway_slots:
     cmp     dword [r13 + qcslot.settled], 0
     jne     .next
     mov     rax, [r13 + qcslot.stream]
-    cmp     rax, [r12 + qclient.goaway]
+    cmp     rax, [r12 + h3c.goaway]
     jb      .next                           ; below it: the server goes on with it
     mov     rdi, r13
     mov     esi, -EAGAIN
@@ -3142,7 +3125,7 @@ qc_block_free:
 ; -----------------------------------------------------------------------------
 align 16
 qc_acked:
-    or      dword [r12 + qclient.flags], QC_PROGRESS
+    or      dword [r12 + h3c.flags], QC_PROGRESS
     test    dword [r15 + httpasm_quic_event.flags], HTTPASM_QUIC_EF_FIN
     jz      .out
     mov     rdi, [r15 + httpasm_quic_event.a]
@@ -3220,19 +3203,19 @@ qc_request_data:
     jne     .out
     mov     r14, [r15 + httpasm_quic_event.data]
     mov     rbp, [r15 + httpasm_quic_event.length]
-    test    dword [r12 + qclient.flags], QC_HQ
+    test    dword [r12 + h3c.flags], QC_HQ
     jnz     .hq                             ; (12c) no frames: the octets are the body
 .read:
     lea     rdi, [r13 + qcslot.reader]
     mov     rsi, r14
     mov     rdx, rbp
-    lea     rcx, [r12 + qclient.h3event]
+    lea     rcx, [r12 + h3c.h3event]
     call    httpasm_h3_read
     test    rax, rax
     js      .connection_error
     add     r14, rax
     sub     rbp, rax
-    mov     eax, [r12 + qclient.h3event + httpasm_h3_event.event]
+    mov     eax, [r12 + h3c.h3event + httpasm_h3_event.event]
     cmp     eax, HTTPASM_H3_EVENT_NONE
     je      .taken
     cmp     eax, HTTPASM_H3_EVENT_PAYLOAD
@@ -3246,12 +3229,12 @@ qc_request_data:
     call    qc_section_done
     cmp     dword [r13 + qcslot.settled], 0
     jne     .out
-    test    dword [r12 + qclient.flags], QC_OVER
+    test    dword [r12 + h3c.flags], QC_OVER
     jz      .read
     jmp     .out
 .frame:
-    mov     rcx, [r12 + qclient.h3event + httpasm_h3_event.type]
-    mov     rdx, [r12 + qclient.h3event + httpasm_h3_event.value]
+    mov     rcx, [r12 + h3c.h3event + httpasm_h3_event.type]
+    mov     rdx, [r12 + h3c.h3event + httpasm_h3_event.value]
     cmp     rcx, HTTPASM_H3_FRAME_DATA
     je      .data
     cmp     rcx, HTTPASM_H3_FRAME_HEADERS
@@ -3296,8 +3279,8 @@ qc_request_data:
     jc      .out
     jmp     .read
 .payload:
-    mov     rsi, [r12 + qclient.h3event + httpasm_h3_event.data]
-    mov     rcx, [r12 + qclient.h3event + httpasm_h3_event.size]
+    mov     rsi, [r12 + h3c.h3event + httpasm_h3_event.data]
+    mov     rcx, [r12 + h3c.h3event + httpasm_h3_event.size]
     test    dword [r13 + qcslot.state], QR_SECTION
     jz      .body
     ; A section's octets (the reader never gives more than the frame's length, the room's size).
@@ -3549,7 +3532,7 @@ qc_section_done:
     mov     [rdx + httpasm_hpack_output.space_used], rax
     mov     [rdx + httpasm_hpack_output.list_size], rax
     mov     [rdx + httpasm_hpack_output.count], eax
-    mov     rdi, [r12 + qclient.decoder]
+    mov     rdi, [r12 + h3c.decoder]
     mov     rsi, [r13 + qcslot.stream]
     mov     rdx, [r13 + qcslot.section]
     mov     rcx, [r13 + qcslot.gathered]

@@ -303,8 +303,8 @@ internal unsafe struct HttpAsmUploadPiece
     public uint Reserved;
 }
 
-/// <summary>An upstream's settings (httpasm_upstream_options, 88 octets since C3c's ping fields); a zero field takes its
-/// default.</summary>
+/// <summary>An upstream's settings (httpasm_upstream_options, 96 octets since C4a's QUIC configuration); a zero field takes
+/// its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct HttpAsmUpstreamOptions
 {
@@ -359,6 +359,9 @@ internal unsafe struct HttpAsmUpstreamOptions
     public uint PingTimeoutMs;
     /// <summary>Zero (create refuses anything else).</summary>
     public uint Reserved;
+    /// <summary>(C4a) The HTTP/3 members' QUIC configuration (httpasm_quic_config); null: no member of the handler's
+    /// upstreams speaks HTTP/3 yet (C4d).</summary>
+    public nint Quic;
 }
 
 /// <summary>

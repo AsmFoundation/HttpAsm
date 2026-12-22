@@ -2874,6 +2874,20 @@ ha_quic_idle_end:
 .end:
 
 ; -----------------------------------------------------------------------------
+; uint64_t httpasm_quic_idle_timeout(const httpasm_quic_connection *c)
+;   (M5's client, C4a) The idle timeout in force (httpasm.h; RFC 9000 10.1): the smaller of the two sides' non-zero
+;   max_idle_timeout - ours alone until the peer's parameters came -, in microseconds, or 0 when neither has one.
+;   ha_quic_idle_end raises it to three PTOs as they stand when it is used, so a connection never ends sooner than this.
+;   In: rdi. Out: rax. A leaf: clobbers nothing else.
+; -----------------------------------------------------------------------------
+global httpasm_quic_idle_timeout:function (httpasm_quic_idle_timeout.end - httpasm_quic_idle_timeout)
+align 16
+httpasm_quic_idle_timeout:
+    mov     rax, [rdi + ha_quic_conn.idle_timeout]
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_quic_blocked_at - (M4 step 12a) when a sender blocked by flow control says so again (RFC 9000
 ; 4.1-10#2): half the idle timeout - as ha_quic_idle_end has it, three PTOs at least - after the idle
 ; timer's start, while a BLOCKED frame went (QF_BLOCKED_TOLD) and nothing ack-eliciting is in flight in

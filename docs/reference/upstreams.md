@@ -54,7 +54,7 @@ typedef enum httpasm_upstream_member_flags {
                                            dial each; a server that chose HTTP/1.1 marks the member
                                            HTTP/1.1 on that worker, its requests going that way at once
                                            from then, until one of its connections chooses h2 again */
-    HTTPASM_UPSTREAM_MEMBER_H2C = 2     /* (M5's client, C3a) HTTP/2 in the clear by prior knowledge
+    HTTPASM_UPSTREAM_MEMBER_H2C = 2,    /* (M5's client, C3a) HTTP/2 in the clear by prior knowledge
                                            (RFC 9113 3.3): each worker keeps one connection to the
                                            member (C3a step 3: more past the server's stream limit
                                            with HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS) and
@@ -86,6 +86,29 @@ typedef enum httpasm_upstream_member_flags {
                                            -ECONNRESET; a malformed answer fails with
                                            -(HTTPASM_ERROR_RULE + the rule), and a connection error of
                                            the server's with -EPROTO (GOAWAY sent first) */
+    HTTPASM_UPSTREAM_MEMBER_H3 = 4      /* (M5's client, C4a) HTTP/3 (RFC 9114) over QUIC by prior
+                                           knowledge, the address's port UDP's, under the options'
+                                           quic and tls_options: .NET's RequestVersionExact 3.0. Each
+                                           worker keeps one connection to the member (more past the
+                                           server's stream limit with
+                                           HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS), its requests
+                                           streams on it, and everything said above of an H2C
+                                           member's - the wait for a stream, each stream's own response
+                                           timeout, whole and streamed answers, cancels, GOAWAY,
+                                           refused streams going again - holds for it. What differs:
+                                           the QUIC handshake is the dial, inside connect_timeout_ms (a
+                                           port nothing listens on is -ECONNREFUSED at once, where the
+                                           network reports it; TLS's alert its code); a streamed body's
+                                           window is the configuration's
+                                           (quic->params.initial_max_stream_data_bidi_local), and
+                                           octets a paused or absent reader left are held up to it; the
+                                           request's body is not copied but read by QUIC until
+                                           acknowledged - a lent one comes back as ever, what was not
+                                           acknowledged then copied -; and a connection with a stream
+                                           open pings within a third of QUIC's idle timeout, whatever
+                                           ping_delay_ms says, or the timeout would end a slow answer's
+                                           connection (RFC 9114 5.1). A connection quiet to within a
+                                           second of that timeout is not used again */
 } httpasm_upstream_member_flags;
 ```
 
@@ -115,7 +138,7 @@ typedef enum httpasm_upstream_flags {
                                            default): with ping_delay_ms set, an HTTP/2 connection
                                            pings while idle too; without it (WithActiveRequests)
                                            only while a stream is open */
-    HTTPASM_UPSTREAM_ONE_WORKER = 8     /* (C3c) every post of this upstream (httpasm_upstream_post
+    HTTPASM_UPSTREAM_ONE_WORKER = 8,    /* (C3c) every post of this upstream (httpasm_upstream_post
                                            and its kin) goes to one worker of the posting server: a
                                            turn the upstream takes at its creation from a process-wide
                                            counter - upstreams spread over the workers -, modulo the
@@ -136,6 +159,10 @@ typedef enum httpasm_upstream_flags {
                                            handler stops offering h2 to it); and max_connections
                                            counts on that one worker, the member's every connection.
                                            httpasm_exchange_send stays on its exchange's worker */
+    HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS = 16 /* (C4a) .NET's EnableMultipleHttp3Connections: an
+                                           HTTP/3 member's requests past its server's stream limit
+                                           (QUIC's MAX_STREAMS) open another connection on the worker,
+                                           within max_connections; without it they wait for a stream */
 } httpasm_upstream_flags;
 ```
 
@@ -157,7 +184,8 @@ typedef struct httpasm_upstream_member {
 ### `httpasm_upstream_options`
 
 ```c
-/* An upstream's settings (88 octets: 72 in M5's C1, 80 with C2's expectation window, 88 with C3c's ping).
+/* An upstream's settings (96 octets: 72 in M5's C1, 80 with C2's expectation window, 88 with C3c's ping, 96 with
+ * C4a's quic).
  * A zero field takes its default. */
 typedef struct httpasm_upstream_options {
     const httpasm_upstream_member *members;  /* copied by create */
@@ -227,6 +255,13 @@ typedef struct httpasm_upstream_options {
                                            where a broken connection's may (.NET's
                                            KeepAlivePingTimeout); default 20000 */
     uint32_t reserved;                  /* 0 (create's -EINVAL otherwise) */
+    const httpasm_quic_config *quic;    /* (C4a) the QUIC configuration of the members marked
+                                           HTTPASM_UPSTREAM_MEMBER_H3 (required with one, NULL
+                                           without: create's -EINVAL): a client's, filled by
+                                           httpasm_quic_config_init - httpasm_quic_config_h3_client
+                                           writes the library's own choices -, its tls_client offering
+                                           "h3" over ALPN; kept by pointer, as tls. tls_options serve
+                                           QUIC's handshake as they serve TLS's */
 } httpasm_upstream_options;
 ```
 

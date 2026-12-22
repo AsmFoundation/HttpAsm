@@ -4251,8 +4251,8 @@ internal struct UpstreamMember
     public uint Reserved;
 }
 
-/// <summary>httpasm_upstream_options (httpasm.h, phase G): an upstream's settings, 88 octets since M5's C3c (the
-/// keep-alive ping's two fields); a zero setting takes its default.</summary>
+/// <summary>httpasm_upstream_options (httpasm.h, phase G): an upstream's settings, 96 octets since M5's C4a (the HTTP/3
+/// members' QUIC configuration); a zero setting takes its default.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct UpstreamOptions
 {
@@ -4317,6 +4317,10 @@ internal unsafe struct UpstreamOptions
 
     /// <summary>(C2) Zero: create refuses anything else.</summary>
     public uint Reserved;
+
+    /// <summary>(C4a) The HTTP/3 members' QUIC configuration (httpasm_quic_config, a client's, initialized): required
+    /// with a <see cref="UpstreamAbi.MemberH3"/> member, null without one; kept by pointer.</summary>
+    public QuicConfig* Quic;
 }
 
 /// <summary>Phase G's constants (httpasm.h, "Upstreams").</summary>
@@ -4340,6 +4344,10 @@ internal static class UpstreamAbi
     /// Not with <see cref="MemberTls"/> yet (create refuses 3).</summary>
     public const uint MemberH2c = 2;
 
+    /// <summary>(M5's client, C4a) HTTPASM_UPSTREAM_MEMBER_H3: HTTP/3 over QUIC by prior knowledge, under
+    /// <see cref="UpstreamOptions.Quic"/>. Alone: create refuses it with another kind's bit (5 to 7).</summary>
+    public const uint MemberH3 = 4;
+
     /// <summary>(M5's client, C1) HTTPASM_UPSTREAM_FAIL_FAST (httpasm_upstream_options.flags): a failed dial fails
     /// its request at once with its own error, and no member rests.</summary>
     public const uint FailFast = 1;
@@ -4359,6 +4367,11 @@ internal static class UpstreamAbi
     /// the upstream goes to one worker of the posting server - a turn taken at create from a process-wide counter,
     /// modulo the server's worker count.</summary>
     public const uint OneWorker = 8;
+
+    /// <summary>(M5's client, C4a) HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS (httpasm_upstream_options.flags): an HTTP/3
+    /// member's requests past its server's MAX_STREAMS open another connection on the worker, within
+    /// max_connections.</summary>
+    public const uint MultipleHttp3Connections = 16;
 
     /// <summary>httpasm_struct_size's index of httpasm_upstream_member.</summary>
     public const uint MemberStruct = 99;

@@ -470,6 +470,13 @@ ha_conn_free:
     test    dword [rbx + conn.flags], C_UPSTREAM
     jz      .heap_input
     mov     rdi, [rbx + UPX + upx.h2]       ; (C3a: 0 for HTTP/1.1's: free takes NULL)
+    test    rdi, rdi
+    jz      .free_block
+    test    dword [rdi + uh2.flags], UH2F_H3
+    jz      .free_block
+    call    ha_uh3_free                     ; (C4a) its streams' blocks first, then the block
+    jmp     .heap_input                     ; (an HTTP/3 connection has no input of its own: never a mapping)
+.free_block:
     call    free wrt ..plt
     cmp     dword [rbx + UPX + upx.mapped], 0
     je      .heap_input
