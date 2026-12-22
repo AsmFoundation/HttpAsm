@@ -11942,3 +11942,21 @@ marks are written whole at its exit, so none was lost: each missed mark's code h
 Looked for more of the kind in the last local run's 5,834 process dumps: the .NET suite reaches only two marks in some
 of its passes and not in others (`x509.asm`'s and `h1/request.asm`'s, one jump each), and both also run in the corpus's
 replay every time.
+
+**A fifth red run, and the cause behind the kind** (2026-12-22). The very run that was to carry those fixes to `main`
+(51119306531 on c9a382ed) failed the gate too, on `httpasm_client_connect_tls`' answer to a failed allocation. That
+site is reached by one child of the faults program, the one that fails that allocation - named by its number among the
+scenario thread's, which was taken to allocate in one order every run. It does not: in 3 of 48 runs measured, eight at
+once on four CPUs, the upstream client's cancel had the dynamic loader allocate once more, and from there on every number
+named the next allocation. A site that one child alone reaches was then missed in about one run of seventeen, and there
+are dozens of them. The other threads' allocations had met the same thing on 2026-11-26 and are named by step, call site and
+which call of the site ever since; the scenario's own thread is now too (513 step sites, 1,988 children, where it was
+370 and the thread's 291 numbers). The allocation the run missed, failed by its name: met in 80 of 80 runs beside a whole
+faults run on the same machine.
+
+The system calls' sweep numbers its calls the same way, and there the sites moved more: over 24 counting runs of each of
+its 75 entries, 16 pairs of site and error fell outside every child's number now and then - 5.5 of them a gate run, the
+TLS server's first `recvfrom` in one run of four among them, whichever test covered it otherwise. The library makes its
+system calls itself, and the kernel's notification names the instruction that made one: so after the numbered calls, every
+site the counting run met has one more child, failing the first call from there whatever its number. A site past the
+sweep's 48 numbers is reached that way too.

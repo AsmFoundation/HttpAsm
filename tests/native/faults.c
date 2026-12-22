@@ -69,16 +69,20 @@
  *      scenario runs to count them, then once per allocation in a child process where that
  *      allocation returns NULL. Every child must end by itself - the scenario succeeding, or
  *      an API call reporting the failure - never by a signal, and within 20 s. An allocation
- *      is named so that it is the same one in every run: on the scenario's own thread (the
- *      server's create, start, stop and destroy, the client), by its ordinal, as that thread
- *      allocates in one order; on the others (the worker, the threads that answer deferred
- *      requests), by the scenario's step (each connection is one), its call site (the return
- *      address into the code that asked) and which call of that site it is. Ordinals over
- *      threads that run at once named a different site from run to run, and some were never
- *      failed: a count shared by both roles missed the client's third (the worker accepts while
- *      the client allocates), and a count over the other threads missed the HTTP/2 answer's
- *      copy (an earlier output grew in one step or two as the socket took the octets), both
- *      2026-11-26. "faults sites" prints the steps' sites, with their calls over three runs.
+ *      is named so that it is the same one in every run: by its thread's role - the scenario's
+ *      own thread (the server's create, start, stop and destroy, the client), or any other (the
+ *      worker, the threads that answer deferred requests) -, the scenario's step (each
+ *      connection is one), its call site (the return address into the code that asked) and
+ *      which call of that site it is. Ordinals named a different site from run to run, and some
+ *      were never failed: a count shared by both roles missed the client's third (the worker
+ *      accepts while the client allocates), and a count over the other threads missed the
+ *      HTTP/2 answer's copy (an earlier output grew in one step or two as the socket took the
+ *      octets), both 2026-11-26. The scenario's own thread kept its ordinals then, taken to
+ *      allocate in one order - it does not: in 3 of 48 runs (2026-12-22, eight at once on four
+ *      CPUs) the upstream client's cancel had the dynamic loader allocate once more, and every
+ *      later ordinal named the next allocation, so a site one child alone reaches went unfailed
+ *      in about one run of seventeen: the TLS client's block, in the coverage gate's CI run
+ *      51119306531. "faults sites" prints the steps' sites, with their calls over three runs.
  *   2. System-call failures, lasting. For each system call the server and the client make, a
  *      child installs a seccomp filter that fails every call of it with an errno (EMFILE,
  *      ENOMEM, ENOBUFS, ...), then runs the scenario; again it must end by itself. (M4 step 9d)
@@ -94,7 +98,12 @@
  *      could only turn into a spin. (M5, 2026-12-22) A numbered call is no way to a site whose
  *      number the runs' timing moves: the QUIC client's key update makes three polls after 2 to
  *      26 others, so 3 to 5 of the 48 children met one of them, and now and then a run's none -
- *      so that call fails by its place instead (update_poll_check).
+ *      so that call fails by its place instead (update_poll_check). And over 24 counting runs of
+ *      each call, 16 sites fell outside every child's number now and then - the TLS server's
+ *      first recvfrom, call 1 or 2 as the client's own went before or after it, in one gate run
+ *      of four -, so after the numbered calls every site the counting run met has one more
+ *      child, which fails the first call from there whatever its number: the notification
+ *      names the instruction that made the call, and the library makes its calls itself.
  * A child's exit status says how far its scenario got. A signal, a hang, or a child that spun
  * (more than CHILD_CPU_LIMIT seconds of CPU: a worker woken again and again by something it
  * cannot act on, such as a listener whose accept4 keeps failing) fails the test.
@@ -208,18 +217,18 @@ static _Atomic long allocations;     /* every allocation so far, both roles */
  * requests). A child inherits 1: fork copies only the calling thread, main's. */
 static _Thread_local int main_thread;
 
-/* The scenario's own thread: its allocations so far, and the one of them that fails (1-based;
- * -1: none). Touched by that thread alone, and in one order every run, so an ordinal names
- * one allocation. */
+/* The scenario's own thread's allocations so far, and the other threads': the count's report
+ * only. Their order is no identity (an ordinal over the others named a different allocation
+ * from run to run: the h2_send_out copy of the HTTP/2 window step came 80th, 81st or 82nd in
+ * the instrumented build, and the three children failing those met it in none of them,
+ * 2026-11-26; the scenario's own thread's moved by one when the loader allocated in the
+ * cancel's step, 2026-12-22); fails() keys them by role, step and call site instead (below). */
 static long main_allocations;
-static long main_fail_at = -1;
-
-/* The other threads' allocations so far: the count's report only. Their order is no identity
- * (an ordinal over them named a different allocation from run to run: the h2_send_out copy
- * of the HTTP/2 window step came 80th, 81st or 82nd in the instrumented build, and the three
- * children failing those met it in none of them, 2026-11-26); fails() keys them by step and
- * call site instead (below). */
 static _Atomic long other_allocations;
+
+/* The roles an allocation's thread has (the first key of its name): the server's threads and
+ * any other the scenario or the library starts, or the scenario's own. */
+enum { ROLE_OTHERS, ROLE_SCENARIO, ROLES };
 
 /* STEPS: the scenario steps the site tables have room for (step 0 is before the first; a step
  * past the last would share its row, and its sites would be named alike). The scenario takes 21:
@@ -249,22 +258,24 @@ static const char *step_names[STEPS];
  * thread it would show is gone. */
 static _Atomic int notify_gone;
 
-/* SITES: the call sites one step's table holds. A step's other threads allocate from about a
- * dozen; a call no slot can take is not counted and the count run fails (sites_full). */
+/* SITES: the call sites one role's table holds in one step. The other threads allocate from about a
+ * dozen, the scenario's own from up to 30 (the fetches' step: the resolver's); a call no slot can take
+ * is not counted and the count run fails (sites_full). */
 #define SITES 48
 
-/* site: one call site of the other threads in one step: its return address (0: a free slot),
+/* site: one call site of one role's threads in one step: its return address (0: a free slot),
  * set once by whichever thread meets it first, and how many calls came from it so far. */
 struct site {
     _Atomic uintptr_t address;
     _Atomic long calls;
 };
-static struct site sites[STEPS][SITES];
+static struct site sites[ROLES][STEPS][SITES];
 static _Atomic int sites_full;
 
-/* The other threads' allocation that fails: call fail_call (1-based) from the call site
- * fail_site, in step fail_step (-1: none). Set in a child before its scenario, read by the
- * server's threads, which start after it. */
+/* The allocation that fails: call fail_call (1-based) from the call site fail_site, in step
+ * fail_step (-1: none), on a thread of role fail_role. Set in a child before its scenario, read
+ * by the server's threads, which start after it. */
+static int fail_role = ROLE_OTHERS;
 static int fail_step = -1;
 static uintptr_t fail_site;
 static long fail_call;
@@ -275,24 +286,26 @@ static long fail_call;
  * fails, whatever the worker allocates meanwhile. */
 static _Thread_local int fail_next_here;
 
-/* site_call: counts one call from the return address `address` in step s's table, and returns
- * which call of that site this is (1-based), or 0 when the table is full. Lock-free: the worker
- * and an answering thread allocate at once. A slot is claimed by compare-and-swap from 0, so
+/* site_call: counts one call from the return address `address` in the role's table of step s, and
+ * returns which call of that site this is (1-based), or 0 when the table is full. Lock-free: the
+ * worker and an answering thread allocate at once. A slot is claimed by compare-and-swap from 0, so
  * two threads meeting one new site share one slot, and a thread whose claim lost to another
  * site moves on to the next. Per site, calls come in one order whatever the threads' interleaving:
- * the one thread that makes them makes them in its own order. */
-static long site_call(int s, uintptr_t address)
+ * the one thread that makes them makes them in its own order. (A table a role: the scenario's
+ * thread and the worker may ask from one site at once - the C library's own, above all.) */
+static long site_call(int role, int s, uintptr_t address)
 {
+    struct site *table = sites[role][s];
     for (int i = 0; i < SITES; i++) {
-        uintptr_t seen = atomic_load(&sites[s][i].address);
+        uintptr_t seen = atomic_load(&table[i].address);
         if (seen == 0) {
             uintptr_t expected = 0;
-            if (atomic_compare_exchange_strong(&sites[s][i].address, &expected, address))
-                return atomic_fetch_add(&sites[s][i].calls, 1) + 1;
+            if (atomic_compare_exchange_strong(&table[i].address, &expected, address))
+                return atomic_fetch_add(&table[i].calls, 1) + 1;
             seen = expected;
         }
         if (seen == address)
-            return atomic_fetch_add(&sites[s][i].calls, 1) + 1;
+            return atomic_fetch_add(&table[i].calls, 1) + 1;
     }
     atomic_store(&sites_full, 1);
     return 0;
@@ -300,9 +313,9 @@ static long site_call(int s, uintptr_t address)
 
 /* fails: counts an allocation under its thread's role, and says whether this one is to fail
  * (errno is then ENOMEM, as a real allocator's failure leaves it: glibc's pthread_create
- * asserts that it does). The scenario's thread fails its main_fail_at-th allocation; the
- * others fail call fail_call from fail_site in step fail_step, which names one allocation in
- * every run however the worker, the answering threads and the socket's pace interleave.
+ * asserts that it does): call fail_call from fail_site in step fail_step on a thread of
+ * fail_role, which names one allocation in every run however the worker, the answering threads
+ * and the socket's pace interleave, and whatever the C library allocated before it.
  *   caller  the return address of the allocator's caller: its call site. */
 static int fails(const void *caller)
 {
@@ -313,22 +326,21 @@ static int fails(const void *caller)
         errno = ENOMEM;
         return 1;
     }
-    if (main_thread) {
-        if (++main_allocations != main_fail_at)
-            return 0;
-    } else {
+    if (main_thread)
+        main_allocations++;
+    else
         atomic_fetch_add(&other_allocations, 1);
-        int s = atomic_load(&step);
-        long call = site_call(s, (uintptr_t)caller);
-        if (s != fail_step || (uintptr_t)caller != fail_site || call != fail_call)
-            return 0;
-    }
+    int role = main_thread ? ROLE_SCENARIO : ROLE_OTHERS;
+    int s = atomic_load(&step);
+    long call = site_call(role, s, (uintptr_t)caller);
+    if (role != fail_role || s != fail_step || (uintptr_t)caller != fail_site || call != fail_call)
+        return 0;
     errno = ENOMEM;
     return 1;
 }
 
-/* debug_alloc: 1 in the debug modes ("faults alloc-main N", "faults alloc-other STEP SITE
- * CALL"), which print the code that made the failing allocation (failed_from). */
+/* debug_alloc: 1 in the debug modes ("faults alloc-main STEP SITE CALL", "faults alloc-other STEP
+ * SITE CALL"), which print the code that made the failing allocation (failed_from). */
 static int debug_alloc;
 
 /* site_lookup: one dl_iterate_phdr walk's question and answer, for site_name (an address in,
@@ -421,8 +433,7 @@ static void failed_from(const void *caller)
 
 /* The allocator's entry points, interposed on the C library's for the whole process (the
  * executable's definitions come first in symbol lookup, libhttpasm.so's calls included). Each
- * passes its caller's return address to fails(): the call site that keys the other threads'
- * allocations. */
+ * passes its caller's return address to fails(): the call site that keys an allocation. */
 void *malloc(size_t n)
 {
     if (!fails(__builtin_return_address(0)))
@@ -469,10 +480,12 @@ int posix_memalign(void **p, size_t alignment, size_t n)
  * its own calls from zero. Only the scenario's thread is running then. */
 static void step_reset(void)
 {
-    for (int s = 0; s < STEPS; s++) {
-        for (int i = 0; i < SITES; i++) {
-            atomic_store(&sites[s][i].address, 0);
-            atomic_store(&sites[s][i].calls, 0);
+    for (int role = 0; role < ROLES; role++) {
+        for (int s = 0; s < STEPS; s++) {
+            for (int i = 0; i < SITES; i++) {
+                atomic_store(&sites[role][s][i].address, 0);
+                atomic_store(&sites[role][s][i].calls, 0);
+            }
         }
     }
     step_names[0] = "the server's create and start";
@@ -3680,6 +3693,34 @@ static _Atomic long *notify_seen;           /* a counting run's calls, in memory
                                                parent (failing runs run side by side, so each
                                                counts in its own notify_calls) */
 
+/* CALL_SITES: the places one system call is made from that a counting run records: the library's own
+ * instructions, a few of the C library's. More than these fail the sweep (call_sites_over). */
+#define CALL_SITES 64
+
+/* call_sites: (M5, 2026-12-22) in memory shared with the parent, as notify_seen: the places the counting run's calls
+ * came from, in the order it met them - each the address after its syscall instruction, which every child
+ * shares, forked with the same mappings - and how many there are ([CALL_SITES], past the table when it
+ * overflowed). NULL: not recorded (part 5's checks, which count nothing by place). */
+static _Atomic long *call_sites;
+
+/* notify_site: the place whose next call fails (its errno notify_err), once; 0: none. Set in a child before its
+ * scenario, then the supervisor's alone. */
+static uintptr_t notify_site;
+
+/* call_site_seen: records a counting run's call from the address `from`, once a place. The supervisor's alone. */
+static void call_site_seen(uintptr_t from)
+{
+    if (call_sites == NULL)
+        return;
+    long n = atomic_load(&call_sites[CALL_SITES]);
+    for (long i = 0; i < n && i < CALL_SITES; i++)
+        if ((uintptr_t)atomic_load(&call_sites[i]) == from)
+            return;
+    if (n < CALL_SITES)
+        atomic_store(&call_sites[n], (long)from);
+    atomic_store(&call_sites[CALL_SITES], n + 1);
+}
+
 /* (M4 step 6b) Part 5's send-path checks: the supervisor answers sendmmsg by a rule instead of by
  * count. notify_gso: a call whose first message carries UDP_SEGMENT fails with EIO, as a route
  * that cannot segment refuses it (the kernel's udp_send_skb: a device without checksum offload,
@@ -3872,14 +3913,19 @@ static void *supervise(void *unused)
             return NULL;                            /* the listener is gone: the process ends */
         }
         long k = atomic_fetch_add(&notify_calls, 1) + 1;
-        if (notify_fail_at == 0)
+        uintptr_t from = (uintptr_t)request->data.instruction_pointer;
+        if (notify_fail_at == 0) {
             atomic_store(notify_seen, k);           /* counting: the parent reads it */
+            call_site_seen(from);
+        }
         memset(response, 0, sizes.seccomp_notif_resp);
         response->id = request->id;
         if (notify_gso)
             gso_answer(request, response);          /* (M4 step 6b) part 5: by the send-path rule */
-        else if (k == notify_fail_at)
+        else if (k == notify_fail_at || (notify_site != 0 && from == notify_site)) {
             response->error = -notify_err;
+            notify_site = 0;                        /* (a site's first call alone) */
+        }
         else
             response->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
         /* ENOENT when the caller was interrupted meanwhile: its call is gone, nothing to do. */
@@ -3916,9 +3962,22 @@ static void start_supervised(long unused)
     atomic_store(&notify_fd, fd);
 }
 
+/* shared_longs: count longs in memory this process shares with the children it forks after (a
+ * check's counts, written by a child's threads, read here once it ended). Returns them zeroed, or
+ * NULL (printed) when the kernel refuses the mapping. */
+static _Atomic long *shared_longs(int count)
+{
+    void *p = mmap(NULL, sizeof(_Atomic long) * (size_t)count, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        perror("faults: mmap");
+        return NULL;
+    }
+    return p;                                   /* (an anonymous mapping starts zeroed) */
+}
+
 /* SWEEP_LIMIT: the most calls of one system call failed in turn. A scenario makes some calls
- * hundreds of times (recvfrom, sendto); their sites are all among the first ones, and every
- * child costs a whole scenario. */
+ * hundreds of times (recvfrom, sendto); their sites are nearly all among the first ones (the rest fail by
+ * place, sweep), and every child costs a whole scenario. */
 #define SWEEP_LIMIT 48
 
 /* sweep_entry: one system call, the errno its failing call returns, and the scenario's server
@@ -3953,6 +4012,15 @@ static long sweep_count_now;
 static void configure_call(long i)
 {
     notify_fail_at = i + 1;
+    notify_site = 0;
+}
+
+/* configure_site: before failing run i's fork: its call to fail is the first from the counting run's place i,
+ * whatever its number. */
+static void configure_site(long i)
+{
+    notify_fail_at = -1;
+    notify_site = (uintptr_t)atomic_load(&call_sites[i]);
 }
 
 /* report_call: prints failing run i of the current entry, which did not end by itself. */
@@ -3962,10 +4030,20 @@ static void report_call(long i, const char *how)
             sweep_count_now, how, sweep_entry_now->name, i + 1);
 }
 
+/* report_site: prints failing run i of the current entry's sites, which did not end by itself. */
+static void report_site(long i, const char *how)
+{
+    char where[160];
+    site_name((uintptr_t)atomic_load(&call_sites[i]), where, sizeof where);
+    fprintf(stderr, "faults: %s, the first call from %s failing: %s; again: faults call-from '%s' %s\n", sweep_entry_now->name,
+            where, how, sweep_entry_now->name, where);
+}
+
 /* sweep: counts entry's calls in one supervised run, then fails each of the first
- * SWEEP_LIMIT in a run of its own (run_parallel). Returns the runs whose child did not end by
- * itself (each printed; with the entry's quic set, one whose QUIC steps went unserved too), and
- * adds the runs made to *runs. */
+ * SWEEP_LIMIT in a run of its own (run_parallel), then the first call from each place the counting run
+ * met - a place whose number moves from run to run, or past SWEEP_LIMIT, fails there. Returns the runs whose
+ * child did not end by itself (each printed; with the entry's quic set, one whose QUIC steps went unserved
+ * too), and adds the runs made to *runs. */
 static int sweep(const struct sweep_entry *entry, long *runs)
 {
     char how[128];
@@ -3979,7 +4057,11 @@ static int sweep(const struct sweep_entry *entry, long *runs)
     notify_nr = entry->nr;
     notify_err = entry->err;
     notify_fail_at = 0;
+    notify_site = 0;
     atomic_store(notify_seen, 0);
+    if (call_sites == NULL && (call_sites = shared_longs(CALL_SITES + 1)) == NULL)
+        return 1;
+    atomic_store(&call_sites[CALL_SITES], 0);
     int failed = 0;
     if (in_child(start_supervised, 0, how, sizeof how) != 0) {
         fprintf(stderr, "faults: %s, counting: %s\n", entry->name, how);
@@ -3987,10 +4069,19 @@ static int sweep(const struct sweep_entry *entry, long *runs)
     }
     long count = atomic_load(notify_seen);
     long last = count < SWEEP_LIMIT ? count : SWEEP_LIMIT;
+    long places = atomic_load(&call_sites[CALL_SITES]);
+    if (places > CALL_SITES) {
+        fprintf(stderr, "faults: %s: its calls came from more than %d places (raise CALL_SITES: one would go unfailed)\n",
+                entry->name, CALL_SITES);
+        places = CALL_SITES;
+        failed++;
+    }
     sweep_entry_now = entry;
     sweep_count_now = count;
     failed += run_parallel(last, configure_call, start_supervised, report_call);
-    *runs += 1 + last;
+    failed += run_parallel(places, configure_site, start_supervised, report_site);
+    *runs += 1 + last + places;
+    notify_site = 0;
     scenario_workers = 1;
     scenario_flags = 0;
     scenario_https_first = 0;
@@ -4000,43 +4091,26 @@ static int sweep(const struct sweep_entry *entry, long *runs)
     return failed;
 }
 
-/* set_main_fail_index: a failing allocation run's setup in the child: the (i + 1)-th allocation
- * its scenario makes on its own thread fails (the child's count, at its fork, is the parent's). */
-static void set_main_fail_index(long i)
-{
-    main_fail_at = main_allocations + i + 1;
-}
-
 /* configure_nothing: the allocation runs need no state set before their fork. */
 static void configure_nothing(long i)
 {
     (void)i;
 }
 
-/* The scenario's own thread's allocation runs, for its reports. */
-static long main_allocation_count;
-
-/* report_main_allocation: prints failing allocation run i of the scenario's own thread, which
- * did not end by itself, with the command that repeats it in one process (for a debugger). */
-static void report_main_allocation(long i, const char *how)
-{
-    fprintf(stderr, "faults: allocation %ld of %ld on the scenario's thread failing: %s; in one process: faults alloc-main %ld\n",
-            i + 1, main_allocation_count, how, i + 1);
-}
-
-/* COUNT_RUNS: the whole runs of the scenario whose other threads' sites make the sweep's plan,
- * each site at the most calls it made in any of them: a site whose calls follow the socket's
- * pace (an output grown once more when the peer happened to read later) shows its most in one
- * of them more surely than in one run. */
+/* COUNT_RUNS: the whole runs of the scenario whose sites make the sweep's plan, each site at the
+ * most calls it made in any of them: a site whose calls follow the socket's pace (an output grown
+ * once more when the peer happened to read later) shows its most in one of them more surely than in
+ * one run. */
 #define COUNT_RUNS 3
 
 /* SITE_MARGIN: the calls past each site's most that the sweep fails too: a pace no count run
  * met may grow a buffer once or twice more. A child whose extra call never comes runs whole. */
 #define SITE_MARGIN 2
 
-/* seen_site: one call site of one step of the other threads over the count runs: the fewest
+/* seen_site: one call site of one step of one role's threads over the count runs: the fewest
  * and the most calls it made in a run, and in how many runs it was met. */
 struct seen_site {
+    int role;
     int step;
     uintptr_t site;
     long least;
@@ -4044,8 +4118,9 @@ struct seen_site {
     int runs;
 };
 
-/* SEEN: the step sites the count runs may meet in all (the scenario meets about 45). */
-#define SEEN 512
+/* SEEN: the step sites the count runs may meet in all (the scenario meets about 510: 370 on the other
+ * threads, 140 on its own). */
+#define SEEN 1024
 static struct seen_site seen[SEEN];
 static long seen_count;
 
@@ -4055,25 +4130,27 @@ static long seen_count;
 static int merge_sites(void)
 {
     int last = atomic_load(&step);
-    for (int s = 0; s <= last; s++) {
-        for (int i = 0; i < SITES; i++) {
-            uintptr_t address = atomic_load(&sites[s][i].address);
-            if (address == 0)
-                continue;
-            long calls = atomic_load(&sites[s][i].calls);
-            long k = 0;
-            while (k < seen_count && (seen[k].step != s || seen[k].site != address))
-                k++;
-            if (k == seen_count) {
-                if (seen_count == SEEN)
-                    return -1;
-                seen[seen_count++] = (struct seen_site){ s, address, calls, calls, 0 };
+    for (int role = 0; role < ROLES; role++) {
+        for (int s = 0; s <= last; s++) {
+            for (int i = 0; i < SITES; i++) {
+                uintptr_t address = atomic_load(&sites[role][s][i].address);
+                if (address == 0)
+                    continue;
+                long calls = atomic_load(&sites[role][s][i].calls);
+                long k = 0;
+                while (k < seen_count && (seen[k].role != role || seen[k].step != s || seen[k].site != address))
+                    k++;
+                if (k == seen_count) {
+                    if (seen_count == SEEN)
+                        return -1;
+                    seen[seen_count++] = (struct seen_site){ role, s, address, calls, calls, 0 };
+                }
+                if (calls < seen[k].least)
+                    seen[k].least = calls;
+                if (calls > seen[k].most)
+                    seen[k].most = calls;
+                seen[k].runs++;
             }
-            if (calls < seen[k].least)
-                seen[k].least = calls;
-            if (calls > seen[k].most)
-                seen[k].most = calls;
-            seen[k].runs++;
         }
     }
     return atomic_load(&sites_full) ? -1 : 0;
@@ -4081,15 +4158,15 @@ static int merge_sites(void)
 
 /* count_runs: runs the scenario `runs` times in this process, merging each run's sites (seen).
  * Returns 0; the first run's result when a run did not go whole (the plan needs whole runs);
- * or -1 when the tables overflowed. The scenario's own thread's allocations of the first run
- * go to *main_count (they come in one order every run). */
+ * or -1 when the tables overflowed. The scenario's own thread's allocations of the last run
+ * go to *main_count, for the report (the first makes the C library's own one-time ones too: the
+ * resolver's, the loader's). */
 static int count_runs(int runs, long *main_count)
 {
     for (int run = 0; run < runs; run++) {
         long main_before = main_allocations;
         int r = scenario();
-        if (run == 0)
-            *main_count = main_allocations - main_before;
+        *main_count = main_allocations - main_before;
         if (r != 0)
             return r;
         if (merge_sites() != 0)
@@ -4098,56 +4175,61 @@ static int count_runs(int runs, long *main_count)
     return 0;
 }
 
-/* planned_call: one child of the other threads' sweep: call `call` from `site` in `step` fails. */
+/* planned_call: one child of the allocations' sweep: call `call` from `site` in `step`, on a thread of
+ * `role`, fails. */
 struct planned_call {
+    int role;
     int step;
     uintptr_t site;
     long call;
 };
 
-/* PLANNED: the children the other threads' sweep has room for (the scenario needs about 180:
- * its 90 calls and SITE_MARGIN past each of its 45 step sites). */
-#define PLANNED 2048
+/* PLANNED: the children the sweep has room for (the scenario needs about 2,000: the calls of its 510 step
+ * sites, and SITE_MARGIN past each one's). */
+#define PLANNED 4096
 static struct planned_call plan[PLANNED];
 static long planned;
 
-/* plan_other_calls: the other threads' sweep from seen: every call of every step site, up to
- * its most plus SITE_MARGIN. Returns 0, or -1 when the plan overflowed (raise PLANNED). */
-static int plan_other_calls(void)
+/* plan_calls: the sweep from seen: every call of every step site, up to its most plus SITE_MARGIN.
+ * Returns 0, or -1 when the plan overflowed (raise PLANNED). */
+static int plan_calls(void)
 {
     planned = 0;
     for (long k = 0; k < seen_count; k++) {
         for (long call = 1; call <= seen[k].most + SITE_MARGIN; call++) {
             if (planned == PLANNED)
                 return -1;
-            plan[planned++] = (struct planned_call){ seen[k].step, seen[k].site, call };
+            plan[planned++] = (struct planned_call){ seen[k].role, seen[k].step, seen[k].site, call };
         }
     }
     return 0;
 }
 
-/* set_other_fail_call: a failing allocation run's setup in the child: plan[i]'s call fails. The
+/* set_fail_call: a failing allocation run's setup in the child: plan[i]'s call fails. The
  * child's scenario counts its own calls from zero (step_reset), so the call is that run's. */
-static void set_other_fail_call(long i)
+static void set_fail_call(long i)
 {
+    fail_role = plan[i].role;
     fail_step = plan[i].step;
     fail_site = plan[i].site;
     fail_call = plan[i].call;
 }
 
-/* report_other_allocation: prints failing allocation run i of the other threads, which did not
- * end by itself: its step, call and site, and the command that repeats it in one process. */
-static void report_other_allocation(long i, const char *how)
+/* report_allocation: prints failing allocation run i, which did not end by itself: its thread's
+ * role, its step, call and site, and the command that repeats it in one process (for a debugger). */
+static void report_allocation(long i, const char *how)
 {
     char where[160];
+    int own = plan[i].role == ROLE_SCENARIO;
     site_name(plan[i].site, where, sizeof where);
-    fprintf(stderr, "faults: call %ld from %s on the other threads in step %d (%s) failing: %s; in one process: faults "
-            "alloc-other %d %s %ld\n", plan[i].call, where, plan[i].step, step_names[plan[i].step], how, plan[i].step, where,
-            plan[i].call);
+    fprintf(stderr, "faults: call %ld from %s on %s in step %d (%s) failing: %s; in one process: faults %s %d %s %ld\n",
+            plan[i].call, where, own ? "the scenario's thread" : "the other threads", plan[i].step, step_names[plan[i].step], how,
+            own ? "alloc-main" : "alloc-other", plan[i].step, where, plan[i].call);
 }
 
 /* print_sites: the count runs' step sites (seen), by step: each site as OBJECT+OFFSET with its
- * fewest and most calls in a run (0 fewest: a run that never met it), for "faults sites". */
+ * fewest and most calls in a run (0 fewest: a run that never met it), one of the scenario's own thread
+ * marked so, for "faults sites". */
 static void print_sites(int runs)
 {
     int last = atomic_load(&step);
@@ -4159,10 +4241,11 @@ static void print_sites(int runs)
             char where[160];
             site_name(seen[k].site, where, sizeof where);
             long least = seen[k].runs < runs ? 0 : seen[k].least;
+            const char *who = seen[k].role == ROLE_SCENARIO ? " (the scenario's thread)" : "";
             if (least == seen[k].most)
-                printf("  %s: %ld\n", where, seen[k].most);
+                printf("  %s: %ld%s\n", where, seen[k].most, who);
             else
-                printf("  %s: %ld to %ld\n", where, least, seen[k].most);
+                printf("  %s: %ld to %ld%s\n", where, least, seen[k].most, who);
         }
     }
 }
@@ -4171,12 +4254,14 @@ static void print_sites(int runs)
  * each call of each system call in turn, then exhausts the descriptors. Exit status: 0 when
  * every child ended by itself and every check held, 1 otherwise.
  * Debug modes, each in this one process (no child; for a debugger, or to see a site's code):
- *   "faults alloc-main N"              the N-th allocation of the scenario's thread fails;
- *   "faults alloc-other STEP SITE N"   call N from SITE (OBJECT+OFFSET) in step STEP fails,
- *                                      as a failing child's report names it;
+ *   "faults alloc-main STEP SITE N"    call N from SITE (OBJECT+OFFSET) on the scenario's thread in step
+ *                                      STEP fails, as a failing child's report names it;
+ *   "faults alloc-other STEP SITE N"   the same on the other threads;
  *   "faults sites"                     the count runs' step sites, with their calls.
  * Modes that run children as the whole run does, one part's piece alone:
  *   "faults call NAME K"               part 4's entry NAME with its K-th call failing;
+ *   "faults call-from NAME SITE"       (M5) part 4's entry NAME with the first call from SITE (OBJECT+OFFSET)
+ *                                      failing;
  *   "faults sweep NAME"                (M4 step 6b) part 4's entry NAME whole;
  *   "faults lasting NAME"              (M4 step 6b) part 2's call NAME;
  *   "faults update-poll"               (M5, 2026-12-22) part 4's key update alone, its first poll failing;
@@ -4369,19 +4454,6 @@ static int exhaustion_all(void)
            + stop_while_resting(0, "epoll") + stop_while_resting(HTTPASM_SERVER_URING, "io_uring");
 }
 
-/* shared_longs: count longs in memory this process shares with the children it forks after (a
- * check's counts, written by a child's threads, read here once it ended). Returns them zeroed, or
- * NULL (printed) when the kernel refuses the mapping. */
-static _Atomic long *shared_longs(int count)
-{
-    void *p = mmap(NULL, sizeof(_Atomic long) * (size_t)count, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) {
-        perror("faults: mmap");
-        return NULL;
-    }
-    return p;                                   /* (an anonymous mapping starts zeroed) */
-}
-
 /* datapath_check: (M4 step 6b) part 5's send-path check: the scenario whole in one supervised
  * child whose sendmmsg calls meet a route that cannot segment (notify_gso: every message asking
  * for GSO refused with EIO, as the kernel refuses it) - and with eagain, one run of two messages
@@ -4539,14 +4611,8 @@ int main(int argc, char **argv)
     if (build_trust() != 0)
         return 1;
     atexit(remove_trust);
-    if (argc == 3 && strcmp(argv[1], "alloc-main") == 0) {
-        main_fail_at = main_allocations + atol(argv[2]);    /* from the scenario's start, as a child's */
-        debug_alloc = 1;
-        int r = scenario();
-        printf("faults: the scenario with allocation %s of its own thread failing returned %d\n", argv[2], r);
-        return 0;
-    }
-    if (argc == 5 && strcmp(argv[1], "alloc-other") == 0) {
+    if (argc == 5 && (strcmp(argv[1], "alloc-main") == 0 || strcmp(argv[1], "alloc-other") == 0)) {
+        fail_role = strcmp(argv[1], "alloc-main") == 0 ? ROLE_SCENARIO : ROLE_OTHERS;
         fail_step = atoi(argv[2]);
         fail_site = site_address(argv[3]);
         fail_call = atol(argv[4]);
@@ -4556,13 +4622,14 @@ int main(int argc, char **argv)
         }
         debug_alloc = 1;
         int r = scenario();
-        printf("faults: the scenario with call %s from %s in step %s failing returned %d\n", argv[4], argv[3], argv[2], r);
+        printf("faults: the scenario with call %s from %s in step %s on %s failing returned %d\n", argv[4], argv[3], argv[2],
+               fail_role == ROLE_SCENARIO ? "its own thread" : "the other threads", r);
         return 0;
     }
-    if (argc == 4 && strcmp(argv[1], "call") == 0) {
-        /* faults call NAME K: one run of the sweep (section 4) by its entry's name, the K-th call
-         * failing, in a supervised child as the sweep runs it (its 20 s alarm too), the verdict
-         * printed: what a sweep report names, repeated alone (a CI log's "again:" line). */
+    if (argc == 4 && (strcmp(argv[1], "call") == 0 || strcmp(argv[1], "call-from") == 0)) {
+        /* faults call NAME K, faults call-from NAME SITE: one run of the sweep (section 4) by its entry's name, the
+         * K-th call - or the first from SITE - failing, in a supervised child as the sweep runs it (its 20 s alarm
+         * too), the verdict printed: what a sweep report names, repeated alone (a CI log's "again:" line). */
         const struct sweep_entry *entry = NULL;
         for (size_t i = 0; i < sizeof sweep_entries / sizeof sweep_entries[0]; i++)
             if (strcmp(sweep_entries[i].name, argv[2]) == 0)
@@ -4584,7 +4651,16 @@ int main(int argc, char **argv)
         quic_must_serve = entry->quic;     /* judged as the sweep judges it */
         notify_nr = entry->nr;
         notify_err = entry->err;
-        notify_fail_at = atol(argv[3]);
+        if (strcmp(argv[1], "call-from") == 0) {
+            notify_fail_at = -1;
+            notify_site = site_address(argv[3]);
+            if (notify_site == 0) {
+                fprintf(stderr, "faults: no loaded object is named as in %s (OBJECT+OFFSET, as a report prints it)\n", argv[3]);
+                return 1;
+            }
+        } else {
+            notify_fail_at = atol(argv[3]);
+        }
         int r = in_child(start_supervised, 0, how, sizeof how);
         printf("faults: %s, call %s failing: %s\n", entry->name, argv[3], r == 0 ? "the child ended by itself" : how);
         return r == 0 ? 0 : 1;
@@ -4672,18 +4748,15 @@ int main(int argc, char **argv)
     printf("faults: the scenario runs whole (%d) %d times with %ld allocations each, %ld on its own thread and about %ld on the "
            "others, from %ld call sites of %d steps\n", r, COUNT_RUNS, (allocations - before) / COUNT_RUNS, main_count, other_count,
            seen_count, atomic_load(&step) + 1);
-    if (r != 0 || plan_other_calls() != 0) {
+    if (r != 0 || plan_calls() != 0) {
         if (r == -1 || r == 0)
             fprintf(stderr, "faults: the site tables overflowed (SITES %d, SEEN %d, PLANNED %d): sites would go unfailed\n", SITES,
                     SEEN, PLANNED);
         return 1;
     }
-    /* The scenario's own thread allocates in one order every run: two past its count is plenty. */
-    main_allocation_count = main_count + 2;
-    failures += run_parallel(main_allocation_count, configure_nothing, set_main_fail_index, report_main_allocation);
-    failures += run_parallel(planned, configure_nothing, set_other_fail_call, report_other_allocation);
-    printf("faults: each of %ld allocations of the scenario's thread failed in turn, and each of %ld calls from the others' "
-           "%ld step sites: %d children did not end by themselves\n", main_allocation_count, planned, seen_count, failures);
+    failures += run_parallel(planned, configure_nothing, set_fail_call, report_allocation);
+    printf("faults: each of %ld calls from the %ld step sites failed in turn: %d children did not end by themselves\n", planned,
+           seen_count, failures);
 
     int syscall_failures = 0;
     for (size_t i = 0; i < sizeof lasting_calls / sizeof lasting_calls[0]; i++) {

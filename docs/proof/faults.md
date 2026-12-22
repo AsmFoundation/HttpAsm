@@ -51,19 +51,21 @@ One run of the scenario is a whole life, through the public API as any caller dr
 
 ## What fails, and what must hold
 
-1. **Every allocation, in turn.** The program defines `malloc`, `calloc` and `realloc`, which replace the
-   C library's for the whole process, the library included. One run counts the allocations; then each
-   one returns NULL in a child process of its own. An allocation is named so it is the same one in every
-   run - by its order on the scenario's own thread, and by step, call site and call count on the worker
-   threads, where threads running at once would make plain ordinals name different sites from run to
-   run.
+1. **Every allocation, in turn.** The program defines `malloc`, `calloc`, `realloc` and `posix_memalign`,
+   which replace the C library's for the whole process, the library included. Three runs count the
+   allocations; then each one returns NULL in a child process of its own. An allocation is named so it is
+   the same one in every run: by the scenario's step, the place in the code that asked, and which call from
+   that place it is, on the scenario's own thread and on the others apart. A number in one sequence would
+   name another allocation from run to run.
 2. **System calls, lastingly.** For each system call the server and the client make, a child installs a
    seccomp filter that fails every call of it with an error (`EMFILE`, `ENOMEM`, `ENOBUFS`, ...), then runs
    the scenario.
 3. **System calls, one at a time.** A filter that fails every call reaches only the first place that
    makes it. Here a seccomp user-notification filter hands each call to a supervisor thread, which lets
-   every call through but the k-th; one run counts the calls, then k takes every value. Each call site
-   meets its own failure, the transient ones (`EINTR`, `EAGAIN`, `ECONNABORTED`) included.
+   every call through but one. One run counts the calls; then the k-th fails, k from the first to the 48th,
+   a child each; then, for every place the counting run saw a call come from, the first call from there,
+   whatever its number. So each call site meets its own failure in every run, the transient ones (`EINTR`,
+   `EAGAIN`, `ECONNABORTED`) included.
 4. **Descriptor exhaustion, on each backend:** a server whose process can open only four more descriptors,
    and twelve connections from another process. Accepting must stop at the limit, the server must rest
    (its CPU over a second near zero, where a spinning worker uses all of it), then take the waiting
@@ -82,9 +84,16 @@ the requests must still be served.
 
 ## Lessons kept in the program
 
-- **Name allocations by call site on threads that run at once.** Counting them in one sequence across
-  threads named a different allocation from run to run, and some were never failed: on 2026-11-26 the
-  client's third allocation and the copy of an HTTP/2 answer were found missed that way.
+- **Name what fails by its place, never by its number.** Counting allocations in one sequence across threads
+  named a different one from run to run, and some were never failed: on 2026-11-26 the client's third
+  allocation and the copy of an HTTP/2 answer were found missed that way. The scenario's own thread kept its
+  numbers until 2026-12-22, taken to allocate in one order every run. It does not: in 3 of 48 runs the
+  dynamic loader allocated once more in the middle, every later number named the next allocation, and a
+  site that one child alone reaches went unfailed in about one run of seventeen. The coverage gate noticed,
+  as a branch that had always run and one day did not. The system calls' numbers moved more: over 24 counting
+  runs of each entry, 16 pairs of site and error fell outside every child's number now and then, the TLS
+  server's first `recvfrom` in one run of four, which is why each site's first call now fails by its place
+  too.
 - **Fail every call one at a time, not only lastingly.** A filter that fails every call of a system call
   reaches only the first place that makes it; transient errors failed lastingly can only become a spin.
 - **Give every step a row of its own.** The worker threads' allocations are named by step, in tables with
