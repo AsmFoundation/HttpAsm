@@ -646,7 +646,7 @@ public sealed unsafe class QuicStreamTests
         using var first = new QuicLink(client, server);
         first.Run();
         Assert.True(first.Client.State == QuicApi.StateConnected, first.Describe());
-        byte[] session = first.Client.SaveSession(0)!;
+        byte[] session = first.Client.Sessions[0];
         Assert.NotNull(session);
         world.Tickets.Server.Now += 1000;
         world.Tickets.Client.Now += 1000;

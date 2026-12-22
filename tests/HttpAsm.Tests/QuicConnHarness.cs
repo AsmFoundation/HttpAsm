@@ -797,11 +797,25 @@ internal sealed unsafe class QuicEndpoint : IDisposable
 
     /// <summary>httpasm_quic_session_save of one ticket, now. Footgun: after the call that reported the SESSION event has
     /// returned, the ticket's octets are freed memory (<see cref="Sessions"/>): only the refusals - an index past the
-    /// count, a server connection, too little room, none of which reads the ticket - are safe to test this way later.</summary>
+    /// count, a server connection, too little room, none of which reads the ticket - are safe to test this way later, and a
+    /// save that succeeds then throws. (2026-12-22: nine tests resumed with one saved late. They passed while the allocator
+    /// left the freed datagram alone, failed under the checked one, and on the coverage build one of them now and then, its
+    /// ticket the runtime's own octets.)</summary>
     /// <param name="index">The ticket's index.</param>
     /// <param name="capacity">The room given.</param>
     /// <returns>The session, or null when refused.</returns>
+    /// <exception cref="InvalidOperationException">A session came, outside the call that reported its ticket.</exception>
     public byte[]? SaveSession(int index, int capacity = 1 << 14)
+    {
+        byte[]? session = SaveNow(index, capacity);
+        return session is null ? null : throw new InvalidOperationException("the ticket's memory is freed by now: use Sessions");
+    }
+
+    /// <summary><see cref="SaveSession"/> while the ticket's datagram is still there: for the call that reports its event.</summary>
+    /// <param name="index">The ticket's index.</param>
+    /// <param name="capacity">The room given.</param>
+    /// <returns>The session, or null when refused.</returns>
+    private byte[]? SaveNow(int index, int capacity = 1 << 14)
     {
         byte[] out_ = new byte[capacity];
         fixed (byte* o = out_)
@@ -1037,7 +1051,7 @@ internal sealed unsafe class QuicEndpoint : IDisposable
         {
             // 128 KiB: room for the largest ticket a NewSessionTicket carries (2^16 - 1 octets) with the session's header
             // and the server's transport parameters - so no room is never why a ticket is missing here
-            byte[]? session = SaveSession((int)i, capacity: 1 << 17);
+            byte[]? session = SaveNow((int)i, capacity: 1 << 17);
             if (session is not null)
             {
                 Sessions.Add(session);

@@ -912,7 +912,7 @@ public sealed unsafe class QuicConnRulesTests
         {
             first.Run();
             Assert.True(first.Client.State == QuicApi.StateConnected, first.Describe());
-            session = first.Client.SaveSession(0)!;
+            session = first.Client.Sessions[0];
             world.Tickets.Server.Now += 1000;
             world.Tickets.Client.Now += 1000;
             later = first.Now + 1_000_000;

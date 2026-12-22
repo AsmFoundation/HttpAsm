@@ -11961,6 +11961,20 @@ system calls itself, and the kernel's notification names the instruction that ma
 site the counting run met has one more child, failing the first call from there whatever its number. A site past the
 sweep's 48 numbers is reached that way too.
 
+**A sixth red run, for what ran** (2026-12-22). 51153828865 on fedf6f8a: every test passed and no unlisted marker was
+missed, but three listed ones had run. Two are the `EINTR`s of the HTTP/2 client's flush and read, which their entries
+said the faults program's first 48 calls never reach: each site's first call fails by its place now. The third is
+persistent congestion's look across packet number spaces (RFC 9002 7.6.2), which the thousand held handshakes below
+reach in every run. The three left the list.
+
+Checking the third found a fault of the tests' own. On the coverage build one of the thousand failed whenever its case
+ran alone: the server refused the client's ticket, whose 240 octets were a table of the .NET runtime's. The test had
+saved the session after the call that reported its ticket had returned, and a ticket's octets are read where they came,
+in the datagram - freed memory by then (`httpasm_quic_session_save`'s Footgun). Nine tests had saved theirs so since M4.
+They passed as long as the allocator left the datagram alone; under the checked allocator, which scribbles over what is
+freed, 29 cases failed, which had stood as an open question. They now resume with the session the harness saves as its
+ticket comes, and a save that succeeds later throws. All 37 QUIC and HTTP/3 classes pass under the checked allocator.
+
 **A handshake the congestion window held** (2026-12-22, found by C4a's HTTP/3 client under loss, fixed in the core). Sixty
 handshakes at once with one datagram in seven lost, each with a window of requests waiting: one to three never ended, in 21
 of 24 runs. The client believed itself connected and waited out its idle timeout; the server was still in its handshake.
