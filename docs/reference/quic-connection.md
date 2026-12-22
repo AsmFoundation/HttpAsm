@@ -222,7 +222,9 @@ typedef struct httpasm_quic_config {
                                            _uni slots, each raised again (MAX_STREAMS) only as one
                                            of its streams ends */
     uint32_t segments;                  /* (4b) writes a stream keeps until acknowledged (0: 8): a
-                                           write past them is refused until ACKED frees one */
+                                           write past them is refused until ACKED frees one. (C4b)
+                                           Writes whose octets lie in memory one right behind another
+                                           count as one (httpasm_quic_stream_write) */
     uint32_t reassembly;                /* (4b) octets of stream data held - out of order, or past a
                                            full event array - in blocks of HTTPASM_QUIC_POOL_BLOCK
                                            (0: 32,768; rounded up to a block) */
@@ -774,7 +776,9 @@ int64_t httpasm_quic_stream_open(httpasm_quic_connection *c, int unidirectional)
  * what was written before, and a FIN after it when fin is non-zero (nothing may be written after
  * a FIN). The octets are NOT copied: they must stay as they are until an ACKED event's count
  * passes them, the stream's side is reset (httpasm_quic_stream_reset, a STOP_SENDING event) or the
- * connection closes. length may be 0 with fin. Returns 0, or -1: an unknown or ended stream, the
+ * connection closes. (M5's client, C4b) Octets that lie in memory right behind the last write's join
+ * it: a caller that fills one buffer in many small writes takes one of config.segments, however many
+ * they are. length may be 0 with fin. Returns 0, or -1: an unknown or ended stream, the
  * peer's unidirectional stream (receive-only), a FIN or a reset already, every segment in use
  * (config.segments: an ACKED event frees them), more than 2^62 - 1 octets written in all, length 0
  * without fin, or a connection closing or closed. */

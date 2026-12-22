@@ -82,7 +82,6 @@ public sealed unsafe partial class UpstreamH3Tests
     /// <summary>A hundred requests in flight at once on one connection, of bodies from none to 200 KB both ways, each
     /// answered with its own.</summary>
     [Fact]
-    [Requirement("RFC9114-4.1-1")]
     public void MultiplexesRequestsOnOneConnection()
     {
         Platform.RequireLinuxX64();

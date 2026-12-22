@@ -56,6 +56,8 @@ where the code could be wrong and the suite would stay green.
 | The ClientHello in both probes | `quic_loss.asm`'s repeat, written at every probe timeout, and `quic_send.asm`'s, which arms the window again for a probe that would carry nothing | 13 | 11 caught, one by a case written for it; 2 equivalent |
 | The handshake a full window holds | `quic_loss.asm`'s timeout for CRYPTO octets the congestion window holds and for a client with 0-RTT alone in flight, and `quic_send.asm`'s, which asks for it as it holds them | 14 | All caught, 2 by cases written for them (a discarded space's octets; the timer staying where it was set) |
 
+| Content over HTTP/3 (the upstream client) | `uh3.asm`'s request heads, an upload's pieces lent and copied, their way back, answers that end first, STOP_SENDING; `quic_stream.asm`'s writes that join the last one's segment | 66 | 49 caught at once, 12 by tests written or widened for them, 2 equivalent; 3 retired with the state they mutated, which nothing read. One survivor showed a fault, fixed: a stopped upload that waited for ever |
+
 ## What the mutants found
 
 Beyond the tests they asked for, rounds found defects the suite had not:
@@ -65,6 +67,10 @@ Beyond the tests they asked for, rounds found defects the suite had not:
 - **Server push:** an HTTP/3 answer that the core refused for want of a segment was lost, behind an
   unacknowledged 100 Continue, PUSH_PROMISE or CANCEL_PUSH; the write now waits for the stream's next
   acknowledgment.
+- **The upstream client's stopped uploads:** an upload out of pieces waits on its caller with no timer. A mutant that
+  dropped what the client does at a server's STOP_SENDING passed every test, so one was written for a server that stops
+  such an upload and never answers - and it hung on the code as it was. The stream now waits on the server, within its
+  response window, from the stop.
 - **The HTTP/3 client:** chasing version 2's survivor showed the client's switch to QUIC version 2
   stalling whenever the server acknowledged the first datagram of a two-datagram first flight before the
   second came. The client had taken any server packet as settling the version; RFC 9369 4 settles it

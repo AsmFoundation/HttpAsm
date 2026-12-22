@@ -684,7 +684,7 @@ public sealed class H3ClientEdgesTests
     /// back twice (the second to a connection draining already).</summary>
     /// <param name="socket">The responder's bound socket.</param>
     /// <returns>The packet's octets (-1: the library made none; 0: no datagram came).</returns>
-    private static unsafe long Negotiate(System.Net.Sockets.Socket socket)
+    internal static unsafe long Negotiate(System.Net.Sockets.Socket socket)
     {
         byte[] buffer = new byte[65536];
         byte[] answer = new byte[1500];

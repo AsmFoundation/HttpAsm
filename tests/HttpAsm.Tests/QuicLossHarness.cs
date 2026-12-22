@@ -177,6 +177,27 @@ internal static unsafe class QuicLoss
     /// <returns>The number (-1: none acknowledged).</returns>
     public static long PeerAcknowledged(QuicEndpoint e, int space) => *(long*)(e.Connection + SpacesAt + (space * SpaceSize) + 8);
 
+    /// <summary>
+    /// Takes the connection's next 1-RTT packet number for a packet a test forges in its name (white-box): the connection
+    /// counts it as sent, so the peer's acknowledgment of it is of a packet that went - one of a number never sent would
+    /// close the connection (RFC 9000 13.1: PROTOCOL_VIOLATION). It has no record: a loss of it is never noticed.
+    /// </summary>
+    /// <param name="c">The connection's memory.</param>
+    /// <returns>The number.</returns>
+    public static ulong TakeNumber(byte* c)
+    {
+        ulong* space = (ulong*)(c + SpacesAt + (Application * SpaceSize));  // .next_pn, .largest_acked, .largest_sent
+        ulong pn = space[0];
+        space[0] = pn + 1;
+        space[2] = pn;
+        return pn;
+    }
+
+    /// <summary>The ID the connection's packets carry now (.dcid): one of its peer's.</summary>
+    /// <param name="c">The connection's memory.</param>
+    /// <returns>The ID.</returns>
+    public static byte[] PeerId(byte* c) => new ReadOnlySpan<byte>(c + DcidAt, Math.Min((int)c[DcidLengthAt], 20)).ToArray();
+
     /// <summary>A space's CRYPTO recovery window.</summary>
     /// <param name="e">The connection.</param>
     /// <param name="space">The space.</param>

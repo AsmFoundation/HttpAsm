@@ -10,6 +10,28 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Added: HTTP/3 in the asynchronous upstream client (2026-12-23)
+
+M5's client, C4a and C4b: `httpasm_upstream_*` speaks HTTP/3 (RFC 9114) over QUIC to a member marked
+`HTTPASM_UPSTREAM_MEMBER_H3` (4) - by prior knowledge, its address's port UDP's -, inside a server's worker loops on epoll and
+io_uring alike:
+
+- each worker keeps one connection to the member, every request a stream on it; past the server's stream limit requests
+  wait, or open more connections with `HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS` (16);
+- answers whole or streamed, pushed or pulled; request bodies copied, lent, or uploaded in pieces of a known or unknown
+  length; Expect: 100-continue; cancels, drains, response windows, retries of what the server did not process: each as
+  over HTTP/2;
+- a request's octets are read by QUIC where they lie until the server acknowledged them, not copied. An upload's piece so
+  comes back an acknowledgment later than over HTTP/2, unless it is small (8 KiB at most), when it is copied and comes back at
+  once (`httpasm_upstream_post_upload` says when).
+
+`httpasm_upstream_options` gains `quic`, those members' QUIC configuration (96 octets now); `httpasm_quic_config_h3_client` fills
+one with the library's own choices. For any caller of the QUIC core: `httpasm_quic_stream_detach` gives a lent buffer back
+before its acknowledgment by moving what is unacknowledged to a copy, `httpasm_quic_streams_left` says how many streams may
+open, `httpasm_quic_idle_timeout` the timeout in force; and a write whose octets lie in memory right behind the last write's
+joins it, so many small writes from one buffer take one of `config.segments`. The .NET handler does not use it yet. Not
+released yet.
+
 ### Fixed: a QUIC handshake that stood still behind its own data (2026-12-22)
 
 Both roles, HTTP/3's clients above all. A client sends its Finished - the last message of the handshake - with a

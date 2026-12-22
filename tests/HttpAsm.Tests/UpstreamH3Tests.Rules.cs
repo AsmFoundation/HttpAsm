@@ -60,13 +60,14 @@ public sealed unsafe partial class UpstreamH3Tests
     /// <summary>
     /// A request on the wire (RFC 9114 4.1-4.3.1): HEADERS - the pseudo-fields first, :scheme https, :authority from Host,
     /// names lower-cased, HTTP/1.1's connection-specific fields left behind - then the body in one DATA frame, then the
-    /// FIN, on the client's first bidirectional stream; a request without content is its HEADERS alone, one without an
-    /// authority conveys none. The client's control stream opens with SETTINGS - MAX_FIELD_SECTION_SIZE 65,536 and one
-    /// reserved setting - before any frame, and no QPACK stream opens: neither side of ours ever says anything there.
+    /// FIN, on the client's first bidirectional stream, the next request on a stream of its own; a request without content is
+    /// its HEADERS alone, one without an authority conveys none. The client's control stream carries SETTINGS -
+    /// MAX_FIELD_SECTION_SIZE 65,536 and one reserved setting - once and nothing else, and no QPACK stream opens: neither side of
+    /// ours ever says anything there.
     /// </summary>
     [Fact]
-    [Requirement("RFC9114-4.1-13#1", "RFC9114-4.1-13#2", "RFC9114-4.1-11")]
-    [Requirement("RFC9114-3.2-4", "RFC9114-6.2.1-2#1", "RFC9114-7.2.4.1-3#1", "RFC9204-4.2-3#1")]
+    [Requirement("RFC9114-4.1-1", "RFC9114-4.1-13#1", "RFC9114-4.1-13#2", "RFC9114-4.1-11", "RFC9114-4.2-3#1")]
+    [Requirement("RFC9114-3.2-4", "RFC9114-6.2.1-2#1", "RFC9114-7.2.4-2#2", "RFC9114-7.2.4.1-3#1", "RFC9204-4.2-3#1")]
     public void SendsARequestAsHttp3HasIt()
     {
         Platform.RequireLinuxX64();
@@ -380,7 +381,8 @@ public sealed unsafe partial class UpstreamH3Tests
     [InlineData("decoder-acknowledges", 0x202)]
     [InlineData("encoder-ends", H3Codes.ClosedCriticalStream)]
     [InlineData("stops-our-control", H3Codes.ClosedCriticalStream)]
-    [Requirement("RFC9114-4.1-7", "RFC9114-7.1-5#2", "RFC9114-7.2.4-2#2", "RFC9114-6.2.1-2#2", "RFC9114-6.2.1-2#3", "RFC9114-7.2.8-3#2")]
+    [Requirement("RFC9114-4.1-7", "RFC9114-7.1-5#2", "RFC9114-7.2.4-2#3", "RFC9114-6.2.1-2#2", "RFC9114-6.2.1-2#3", "RFC9114-6.2.1-2#6")]
+    [Requirement("RFC9114-7.2.8-3#2")]
     public void EndsTheConnectionOnWhatHttp3Forbids(string breach, int code)
     {
         Platform.RequireLinuxX64();
@@ -544,13 +546,14 @@ public sealed unsafe partial class UpstreamH3Tests
     }
 
     /// <summary>An answer's head past what we take ends its request alone, the stream cancelled: more fields than our
-    /// records, a list past our SETTINGS_MAX_FIELD_SECTION_SIZE (in one frame, and as trailers), a HEADERS frame past any
-    /// such list's encoding.</summary>
+    /// records, a list past our SETTINGS_MAX_FIELD_SECTION_SIZE (in one frame, and as trailers) - by its octets, and by the 32
+    /// each field counts beside them (RFC 9114 4.2.2) -, a HEADERS frame past any such list's encoding.</summary>
     /// <param name="head">The head's shape.</param>
     /// <param name="rule">The rule.</param>
     [Theory]
     [InlineData("fields", (int)ParseError.TooManyFields)]
     [InlineData("list", (int)ParseError.HeadTooLarge)]
+    [InlineData("overhead", (int)ParseError.HeadTooLarge)]
     [InlineData("trailers", (int)ParseError.HeadTooLarge)]
     [InlineData("frame", (int)ParseError.HeadTooLarge)]
     [Requirement("RFC9114-4.2.2-1")]
@@ -559,6 +562,7 @@ public sealed unsafe partial class UpstreamH3Tests
         Platform.RequireLinuxX64();
         (string, string)[] many = [(":status", "200"), .. Enumerable.Range(0, 700).Select(i => ($"x-{i}", "1"))];
         (string, string)[] large = [(":status", "200"), .. Enumerable.Range(0, 7).Select(i => ($"x-{i}", new string('v', 10_000)))];
+        (string, string)[] overhead = [(":status", "200"), .. Enumerable.Range(0, 100).Select(i => ($"x-{i}", new string('v', 640)))];
         using var origin = new RawH3Origin((peer, request) =>
         {
             ulong id = request.Stream;
@@ -572,6 +576,7 @@ public sealed unsafe partial class UpstreamH3Tests
             {
                 "fields" => peer.Head(id, many),
                 "list" => peer.Head(id, large),
+                "overhead" => peer.Head(id, overhead),
                 "trailers" => [.. peer.Head(id, (":status", "200")), .. peer.Head(id, large[1..])],
                 _ => [.. H3Wire.Head(H3.Headers, 200_000), .. new byte[1000]],
             }, fin: false);
@@ -712,11 +717,11 @@ public sealed unsafe partial class UpstreamH3Tests
 
     /// <summary>
     /// A stream the server resets (RFC 9114 4.1.1): H3_REQUEST_REJECTED was not processed and goes again - a POST with its
-    /// body too -; any other code ends the request -ECONNRESET, before its head and in the middle of a streamed body, whose
-    /// reader first gets what came.
+    /// body too -; any other code ends the request -ECONNRESET, a GET's and a POST's alike, neither sent a second time: before
+    /// its head, and in the middle of a streamed body, whose reader first gets what came.
     /// </summary>
     [Fact]
-    [Requirement("RFC9114-4.1.1-6#2", "RFC9114-4.1.1-6#3", "RFC9114-4.1.1-5#3")]
+    [Requirement("RFC9114-4.1.1-6#2", "RFC9114-4.1.1-6#3")]
     public void SendsARejectedRequestAgain()
     {
         Platform.RequireLinuxX64();
@@ -749,12 +754,16 @@ public sealed unsafe partial class UpstreamH3Tests
             post.Wait();
             Assert.Equal((0, "kept"), (post.Error, post.BodyText));
             Assert.Equal(Econnreset, Get(engine, upstream, "/reset").Error);
+            H2Call once = engine.Send(upstream, "POST", "/reset", "once"u8.ToArray());
+            once.Wait();
+            Assert.Equal(Econnreset, once.Error);
             using var streams = new StreamEngine(1);
             StreamCall call = streams.Post(upstream, "/middle", pull: true);
             call.WaitHead();
             Assert.Equal((0, 200), (call.HeadError, call.Status));
             Assert.Equal(Econnreset, call.ReadToEnd(100));
-            Assert.Single(origin.Peers(), p => p.Requests.Exists(r => r.Path == "/reset"));
+            Assert.Equal(["/rejected", "/rejected", "/rejected", "/reset", "/reset", "/middle"],
+                origin.Peers().SelectMany(p => p.Requests).Select(r => r.Path));     // (a connection for each engine's worker)
         });
     }
 

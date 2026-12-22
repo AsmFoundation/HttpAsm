@@ -38,6 +38,13 @@ One run of the scenario is a whole life, through the public API as any caller dr
   frames, a frame that breaks the protocol, a body past its content-length, windows taken to their grant,
   a pulled body's octets past its read, a lent body answered before it all left, an upload whose last
   piece is empty.
+- **The upstream client over HTTP/3:** an upstream over IPv6 and one over IPv4, whose member speaks HTTP/3 on
+  the same server's UDP side - a request on each (the worker's HTTP/3 side made at the first dial), a 64 KB
+  head cut between datagrams, a 2 MiB answer, a 200,000-octet POST echoed, an upload in pieces small (copied)
+  and large (lent until acknowledged), the 2 MiB answer streamed both ways. Then a QUIC server of the program's
+  own, on the library's core, that answers a request as soon as it begins, while its content is still on the
+  way: a lent body, whole and streamed, and an upload's pieces, whose rest the client must copy to give them
+  back.
 - **The stop and the destroy.**
 - **HTTPS:** a second server under a TLS configuration that issues tickets; the client's requests over
   TLS with the sessions they give; the upstream client's TLS members - one speaking HTTP/1.1, one speaking
@@ -65,7 +72,9 @@ One run of the scenario is a whole life, through the public API as any caller dr
    every call through but one. One run counts the calls; then the k-th fails, k from the first to the 48th,
    a child each; then, for every place the counting run saw a call come from, the first call from there,
    whatever its number. So each call site meets its own failure in every run, the transient ones (`EINTR`,
-   `EAGAIN`, `ECONNABORTED`) included.
+   `EAGAIN`, `ECONNABORTED`) included. Two entries fail a pair, for paths that only two failures reach: a send into
+   a full socket and the next one from the same place, and a send into a full socket and the allocation that would
+   have kept what it did not take.
 4. **Descriptor exhaustion, on each backend:** a server whose process can open only four more descriptors,
    and twelve connections from another process. Accepting must stop at the limit, the server must rest
    (its CPU over a second near zero, where a spinning worker uses all of it), then take the waiting
@@ -73,7 +82,7 @@ One run of the scenario is a whole life, through the public API as any caller dr
 5. **The datapath's own rules,** under the conditions they answer: a route that cannot segment (every
    send asking for GSO refused with `EIO`, as the kernel does), and the like.
 
-The sweep table holds 75 system-call failures over 31 system calls, among them `socket`, `bind`,
+The sweep table holds 81 system-call failures over 31 system calls, among them `socket`, `bind`,
 `listen`, `accept4`, `epoll_ctl`, `epoll_wait`, `epoll_pwait2`, `io_uring_setup`, `recvmmsg`, `sendmmsg`,
 `mremap`, `clone3`, `clock_gettime` and `sched_getaffinity`.
 
@@ -99,14 +108,17 @@ the requests must still be served.
 - **Give every step a row of its own.** The worker threads' allocations are named by step, in tables with
   room for a fixed number of steps; past the last, steps share its row and their sites are named alike.
   The scenario had grown to 29 steps against room for 24 - found on 2026-12-12, when the upstream client's
-  steps listed their sites under "the trust stores' loads". The tables hold 56 now, for the scenario's 48.
+  steps listed their sites under "the trust stores' loads". The tables hold 64 now, for the scenario's 54.
 - **An allocation fails only where one is made.** An HTTP/2 connection's output grows when a frame does not
   fit and never shrinks, and each turn's flush empties it; so a small frame the client answers with - an
   acknowledgement, a window update, a reset, a GOAWAY - allocates only when the frames written before it in
   the same turn filled the output. The scenario's own server never makes that happen, so the sweeps could
   never fail those frames' room. The program's own HTTP/2 origin sends bursts measured to fill the output
   of a new connection (195 octets after its first request) just short of its end, then the frame whose
-  answer must pass it - a burst for each kind of frame, the two acknowledgements sharing one.
+  answer must pass it - a burst for each kind of frame, the two acknowledgements sharing one. HTTP/3 has the
+  same gap elsewhere: its client copies what the server has not acknowledged only when an answer ends first,
+  and a server that reads a request before it answers acknowledges it on the way. So the program's own QUIC
+  server answers at the first octet of a request.
 - **A partial load is a failure.** While only allocations fail, a store loaded from a directory must hold
   every entry its files hold or report the failure: a CRL store that quietly passed over a file would read
   "unknown" where it should read "revoked".

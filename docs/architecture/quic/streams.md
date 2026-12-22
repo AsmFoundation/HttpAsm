@@ -7,8 +7,17 @@ peer has it; then the buffers below the acknowledged offset are the caller's aga
 `config.segments` writes outstanding (8 by default); a write past them is refused until an acknowledgment
 frees one. The FIN is a write's flag; a reset (`httpasm_quic_stream_reset`) abandons the stream's side.
 
+**Writes in a row are one.** Octets that lie in memory right behind the last write's join it, so a caller that
+fills one buffer in many small writes takes one of `config.segments`, however many they are. A write from anywhere
+else, and one behind an earlier write with another between, takes a segment of its own.
+
 **Footgun:** the buffers must stay as they are until acknowledged: the connection reads them again for every
 retransmission.
+
+**To have a buffer back sooner,** `httpasm_quic_stream_detach` copies what the peer has not acknowledged into memory of
+the caller's and the stream reads it there from then on: every buffer written before is the caller's again at once.
+A client whose answer came before the last acknowledgment gives its caller's body back this way; resetting the
+stream instead would lose what is still on its way.
 
 ## Reading
 

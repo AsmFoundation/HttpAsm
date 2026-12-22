@@ -12094,3 +12094,65 @@ connection; it can be used until the alternative connection is established."
   scripted one the blocking client's rules are tested with; the frames' and errors' cases of RFC 9114; loss - the
   script server dropping datagrams both ways; both backends, the coverage gate, and HTTP/2's small answers measured
   before and after on one core.
+
+**C4a, built** (d81635bd, 2026-12-22; on `main` with C4b, as its uploads needed it). As designed: `uh3.asm` beside
+`uh2.asm`, one engine, the flag tested where the protocols part. What building it added to the design:
+
+- A connection that closes says why once (`CONNECTION_CLOSE`, as far as the socket takes it), then its keys are wiped; the
+  octets that only waited for an acknowledgment go with it.
+- A server that allows no unidirectional stream cannot have HTTP/3 spoken to it (RFC 9114 6.2.1): refused at once, -EPROTO,
+  where the client had dialled again until its window ended.
+- Its stress under loss found the handshake above, which stood still behind a full window; that fix is the core's own.
+
+**C4b's design, content in pieces and held content** (2026-12-22/23, built).
+
+- **When a piece goes back.** Over HTTP/2 a piece is copied into the output and back at once. Over HTTP/3 it is lent to
+  QUIC, which reads it again after a loss, so it is its caller's only once acknowledged: a round trip later. For large
+  pieces that is right - no copy, and as much on its way as the caller lends. For small ones it is not: .NET's handler has
+  four pieces out at most, so an application that flushes a few octets at a time would get four flushes a round trip.
+- **So small pieces are copied:** up to 8 KiB, with no larger one lent before it (pieces go back in order) and no more than
+  256 KiB of the stream unacknowledged, a piece goes into a 16 KiB block of the stream's and back to its caller at once.
+  Past 256 KiB the server is far behind, and lending makes its pace the caller's. The three sizes are first choices, C4g's to
+  measure.
+- **A run of small pieces is one write.** QUIC keeps a bounded number of writes a stream until acknowledged
+  (`config.segments`), which a few dozen small pieces would exhaust. Copies in a block lie in a row, so
+  `httpasm_quic_stream_write` lets octets right behind the last write's in memory join it: one segment however many the
+  pieces, for this client and for any other caller that fills one buffer. The general form was as short as a special
+  one: the ring's last segment is compared and grown, and a division went.
+- **Framing** (RFC 9114 7.2.1): a declared length is one DATA frame from the start, its head in the write that carries the
+  request's, the pieces its octets; an unknown one is a DATA frame a piece, the head in the piece's own library words when
+  it is lent, so that nothing is allocated.
+- **Expect: 100-continue** holds the frame's head with the content: the server sees HEADERS alone, and a refusal leaves no
+  frame begun.
+- **An answer that ends first** gives every lent piece back sent, what is unacknowledged copied as for a whole body; past 1 MiB,
+  or without memory, the rest is cancelled and they come back -ECANCELED. STOP_SENDING gives them back -ECANCELED and
+  the answer still comes - but one with H3_REQUEST_REJECTED gives back none, for it may be read before the reset it
+  belongs to, and an upload that gave no piece back can go again.
+
+**What proving C4b found:**
+
+- **A refused content still sent its frame's head.** After a final answer refused a held upload, the pump sent the DATA
+  frame's head it had held, announcing octets that never came. Found by a coverage entry that ran and should not have.
+- **A stopped upload could wait for ever.** An upload out of pieces waits on its caller with no response window; a server
+  that then stopped it (STOP_SENDING) and never answered left it so. Mutation testing asked what one line did, and the test
+  written for it hung on the code as it was. The stream waits on the server from the stop now.
+- **66 mutants** over the pieces, the copies, the joined writes and the ends: 49 caught at once, 12 more by tests written or
+  widened for what the survivors showed - a piece's last octet unacknowledged, copying that resumes, a frame's head that
+  went alone, a server that takes content slowly, two held requests one of which is stopped, a heap that must not grow -,
+  two equivalent, and three that mutated state nothing reads, which left the code.
+- **The faults program** has six steps more: an H3 member over both families on the scenario's own server, and a QUIC server
+  of the program's own, on the library's core, that answers at a request's first octet, since a server that reads a request
+  before it answers never leaves the client anything to copy. Two of its sweeps fail a pair now - a full socket met twice,
+  a full socket and no memory -, for the two paths only that reaches. 2,310 allocations failed in turn, 28 system calls for
+  good and 81 kinds of failure one call at a time in 3,650 runs: none ended in a crash, a hang or a spin.
+
+**What HTTP/3 costs the others.** One engine for two protocols was chosen against a second engine at the price of a flag
+tested where they part, on HTTP/2's path too. Counted with callgrind on a C client posting `GET /bytes/128` in the clear, the
+instructions of the whole process a request, `main`'s library against this one (exact: every round gave the same):
+
+| Requests in flight | HTTP/2 before | HTTP/2 now | HTTP/1.1 before | HTTP/1.1 now |
+|---:|---:|---:|---:|---:|
+| 1 | 6,277 | 6,305 (+28) | 2,896 | 2,908 (+12) |
+| 32 | 5,663 | 5,676 (+13) | 2,757 | 2,766 (+9) |
+
+A few nanoseconds of a request that costs microseconds in the kernel alone: it unaffects them.

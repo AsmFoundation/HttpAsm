@@ -1762,10 +1762,13 @@ uh2_send_data:
 ;   (on_sent(context, piece, 0)): its memory is the caller's again - the output holds copies, as TLS's records hold
 ;   copies of a piece that goes back once sealed over HTTP/1.1. UST_PIECED from now on: the body can no longer go again
 ;   whole.
-;   In: rdi = usend (UH2S_PIECE, .h2_data_left 0). Out: eax = 1 when that piece was the last (its END_STREAM went), else
-;   0. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+;   (C4b: ha_uh2_piece_done to uh3.asm, whose pieces go back once copied or acknowledged.)
+;   In: rdi = usend (its first piece the one that is done). Out: eax = 1 when that piece was the last (its END_STREAM
+;   went), else 0. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
+global ha_uh2_piece_done:function hidden
 align 16
+ha_uh2_piece_done:
 uh2_piece_done:
     push    rbx
     push    r12
@@ -1805,7 +1808,8 @@ uh2_piece_done:
 ;   -ECANCELED), and no connection waits for its pieces any more. Over HTTP/2 an answer may stream while its upload
 ;   still goes (the server's choice), so pieces can outlive head(): every end of such a stream comes here - its
 ;   failures through uh2_end and uh2_fail_request, its answer's end through uh2_close_stream and uh2_answer. Again
-;   for an upload already stopped: nothing (no piece held).
+;   for an upload already stopped: nothing (no piece held). (C4b) Over HTTP/3 its stream's sending side ended first
+;   (reset by us or stopped by the server, or the connection closed), or none of its content went: QUIC reads no piece.
 ;   In: rdi = usend (UST_UPLOAD), esi = the status (< 0). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_uh2_upload_stop:function hidden
@@ -4713,10 +4717,13 @@ uh2_wait_server:
 ; uh2_time: (C3a step 3) a stream starts waiting on the server - its HEADERS went, or its reader asks again -, or a frame
 ;   of its own came while it waits: its response window runs from now (response_ms), and it moves to its connection's
 ;   timer list's end. Every window is as long, so the list stays in the order the windows end and its first ends first
-;   (uh2_timer, ha_uh2_expire) - two links a frame, no search.
+;   (uh2_timer, ha_uh2_expire) - two links a frame, no search. (C4b: ha_uh2_time to uh3.asm, whose server may stop a stream
+;   that waited on its caller.)
 ;   In: r12 = uh2, rdi = usend (open). Clobbers rax, rcx, rdx and the flags; keeps rdi.
 ; -----------------------------------------------------------------------------
+global ha_uh2_time:function hidden
 align 16
+ha_uh2_time:
 uh2_time:
     call    uh2_untime                      ; off the list when on it (rdi kept)
     mov     rax, [r12 + uh2.conn]
@@ -4746,7 +4753,9 @@ uh2_time:
 ;   now, or it leaves the connection (uh2_unlink).
 ;   In: r12 = uh2, rdi = usend. Clobbers rax, rcx and the flags; keeps rdi.
 ; -----------------------------------------------------------------------------
+global ha_uh2_untime:function hidden
 align 16
+ha_uh2_untime:
 uh2_untime:
     test    dword [rdi + usend.h2_flags], UH2S_TIMED
     jz      .out

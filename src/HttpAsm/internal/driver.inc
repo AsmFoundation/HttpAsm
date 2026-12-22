@@ -1769,7 +1769,16 @@ struc uh3s
     .section_length:    resq 1  ; that frame's length
     .gathered:          resq 1  ; its octets so far
     .flags:             resd 1  ; UH3S_*
-    .pad:               resd 1
+    .data_head:         resd 1  ; (C4b) octets of the content's DATA frame head not given to QUIC yet, or 0: a content
+                                ; held for the server's 100 (Continue) holds it too
+    .data_at:           resq 1  ; (C4b) where they lie: behind the request's head, in .octets
+    ; (C4b) An upload's pieces (usend.piece_first's list): the first of them are QUIC's - lent, read until acknowledged -,
+    ; the rest not given to it yet.
+    .piece_out:         resq 1  ; the last piece QUIC still reads, or 0: none is lent
+    .piece_from:        resq 1  ; the stream's offset where the first piece not given back begins (its DATA head, chunked)
+    .copies:            resq 1  ; blocks of small pieces' octets, copied and their pieces given back at once (struc uh3k),
+                                ; in the stream's order, or 0
+    .copies_last:       resq 1  ; the one the next small piece goes in, or 0
     .reader:            resb HTTPASM_H3_READER_SIZE     ; the response's frames
     .octets:                    ; HEADERS' head (written just before the section: 16 octets of room), the section, DATA's
 endstruc
@@ -1778,6 +1787,24 @@ UH3S_LARGE          equ 2       ; a block of its own (malloc'd past UH3S_BLOCK),
 UH3S_TRAILERS       equ 4       ; the trailers came: only the stream's end may follow
 UH3S_SECTION        equ 8       ; a HEADERS frame's section is on its way
 UH3S_COPIED         equ 16      ; QUIC reads its request's body from the record's own octets (usend.bytes)
+UH3S_FRAMED         equ 32      ; (C4b) the next piece's DATA head went, its octets not yet (QUIC had no segment for them)
+; (C4b) A block of an upload's small pieces, their DATA heads among them, as the stream carries them: pieces written one
+; after another lie one after another, so QUIC holds them as one segment. A piece this small goes back to its caller at
+; once - lent until its acknowledgment, a caller of few pieces would wait a round trip for each one it flushed.
+struc uh3k
+    .next:              resq 1  ; the block after it, or 0
+    .end:               resq 1  ; the stream's offset after its last octet
+    .used:              resd 1  ; its octets written
+    .pad:               resd 1
+    .octets:
+endstruc
+UH3_COPY_ROOM       equ 16384   ; a block's octets
+UH3_COPY_PIECE      equ 8192    ; a piece up to this many octets is copied
+UH3_COPY_MAX        equ 262144  ; octets a stream may have unacknowledged and still copy: past them its pieces are lent, so
+                                ; the server's pace is the caller's
+UH3_DATA_HEAD       equ 16      ; a DATA frame head's room (9 octets at most), and an upload piece's words for one:
+PIECE_DATA_HEAD     equ PIECE_UPLOAD    ; its own (chunked), over its library words - free once it was taken (piece_take) -,
+PIECE_DATA_SIZE     equ PIECE_UPLOAD + 15   ; and the head's octets in the last of them
 ; A worker's HTTP/3 upstream side (worker.uquic): the microsecond timers and the rooms its connections' datagrams share -
 ; one worker, one turn at a time, so one of each.
 UQ_ROOM             equ 65536   ; a receive's room: a whole GRO batch; and a burst's (httpasm_quic_send)

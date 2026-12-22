@@ -1819,6 +1819,10 @@ httpasm_quic_stream_open:
 ; int httpasm_quic_stream_write(httpasm_quic_connection *c, uint64_t stream, const uint8_t *data,
 ;                               size_t length, int fin)
 ;   data referenced in the stream's segment ring, after what was written (httpasm.h). 0 or -1.
+;   (M5's client, C4b) Octets that lie in memory right behind the last write's join its segment: a writer that fills
+;   one buffer in many small writes holds one segment, however many they are. A segment is no more than where octets
+;   lie (offsets alone say what was sent and acknowledged), so growing the last one, sent in part or not, changes
+;   nothing for the octets before.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_stream_write:function (httpasm_quic_stream_write.end - httpasm_quic_stream_write)
 align 16
@@ -1841,24 +1845,45 @@ httpasm_quic_stream_write:
     jz      .refused                        ; nothing at all
     jmp     .fin
 .octets:
-    mov     eax, [r12 + ha_quic_stream.seg_count]
-    cmp     eax, [rbx + ha_quic_conn.segment_slots]
-    jae     .refused                        ; every segment in use until ACKED frees one
     mov     rcx, [r12 + ha_quic_stream.send_end]
     add     rcx, r14
     jc      .refused
     mov     rdx, rcx
     shr     rdx, 62
     jnz     .refused                        ; past 2^62 - 1 octets in all (no offset holds it)
-    mov     [r12 + ha_quic_stream.send_end], rcx
-    add     eax, [r12 + ha_quic_stream.seg_head]
-    xor     edx, edx
-    div     dword [rbx + ha_quic_conn.segment_slots]
+    mov     esi, [rbx + ha_quic_conn.segment_slots]
+    mov     eax, [r12 + ha_quic_stream.seg_head]
+    mov     edi, [r12 + ha_quic_stream.seg_count]
+    test    edi, edi
+    jz      .segment                        ; every octet before was acknowledged: no segment to join
+    lea     edx, [rax + rdi - 1]            ; the last one's place in the ring (below twice its slots)
+    cmp     edx, esi
+    jb      .last
+    sub     edx, esi
+.last:
+    shl     rdx, 4
+    add     rdx, [r12 + ha_quic_stream.segments]
+    mov     r8, [rdx]
+    add     r8, [rdx + 8]
+    cmp     r8, r13
+    jne     .segment
+    add     [rdx + 8], r14                  ; (C4b) right behind it: it grows
+    jmp     .written
+.segment:
+    cmp     edi, esi
+    jae     .refused                        ; every segment in use until ACKED frees one
+    lea     edx, [rax + rdi]
+    cmp     edx, esi
+    jb      .place
+    sub     edx, esi
+.place:
     shl     rdx, 4
     add     rdx, [r12 + ha_quic_stream.segments]
     mov     [rdx], r13
     mov     [rdx + 8], r14
     inc     dword [r12 + ha_quic_stream.seg_count]
+.written:
+    mov     [r12 + ha_quic_stream.send_end], rcx
     test    r15d, r15d
     jz      .queued
 .fin:

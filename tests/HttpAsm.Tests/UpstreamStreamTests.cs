@@ -1900,6 +1900,12 @@ internal sealed unsafe class StreamEngine : IDisposable
         }
     }
 
+    /// <summary>(C4b) Lets go of a call that is over - its final status heard, every piece of its back - before the engine
+    /// does: its handle and the native memory it lent, for a test that watches the heap. Footgun: a callback still to come
+    /// would find no call (<see cref="StreamCall.Orphans"/>).</summary>
+    /// <param name="call">The call.</param>
+    public void Retire(StreamCall call) => Forget(call);
+
     /// <summary>Releases a call whose post was refused at once (no callback will ever name it).</summary>
     /// <param name="call">The call.</param>
     private void Forget(StreamCall call)
@@ -2119,6 +2125,11 @@ internal sealed unsafe class StreamCall
     /// <summary>The final on_body's status, or null before it.</summary>
     public int? Final { get; private set; }
 
+    /// <summary>(C4b) The call heard its final status: head() with an error or an answer whole, or the final on_body. Read
+    /// and written under <see cref="calls"/>, which <see cref="Send"/> holds: an upload's handle is gone once the callback
+    /// that ends it returned.</summary>
+    private bool over;
+
     /// <summary>The body's octets so far.</summary>
     public byte[] Body
     {
@@ -2206,10 +2217,14 @@ internal sealed unsafe class StreamCall
         Assert.True(SpinWait.SpinUntil(() => SentPieces.Count >= count, 20_000), $"on_sent ran {SentPieces.Count} times, {count} awaited");
 
     /// <summary>(C2's uploads) Lends a piece of these octets (httpasm_upstream_send): the piece and a copy of the octets
-    /// in native memory, named the call's before the send (on_sent may run before it returns) and freed with the call.</summary>
+    /// in native memory, named the call's before the send (on_sent may run before it returns) and freed with the call.
+    /// (C4b) Serialized with the callbacks that end the upload, as httpasm.h asks of a caller: a test whose origin may
+    /// answer before the last send must hold it until then (the send would name a freed record: a double free, in one
+    /// process of four).</summary>
     /// <param name="octets">The piece's octets (empty: a piece of none, its octets NULL).</param>
     /// <param name="last">The body's last piece.</param>
     /// <returns>The send's result.</returns>
+    /// <exception cref="InvalidOperationException">The upload ended already: the test's own race.</exception>
     public int Send(ReadOnlySpan<byte> octets, bool last = false)
     {
         var piece = (UploadPiece*)NativeMemory.AllocZeroed((nuint)sizeof(UploadPiece));
@@ -2236,7 +2251,13 @@ internal sealed unsafe class StreamCall
             }
         }
 
-        return Native.UpstreamSend(engine.Server, Upload, piece);
+        lock (calls)
+        {
+            // (The worker's callback waits here, never the other way round: a send only pushes the piece and wakes it.)
+            return over
+                ? throw new InvalidOperationException("the test sent a piece after its upload's final status")
+                : Native.UpstreamSend(engine.Server, Upload, piece);
+        }
     }
 
     /// <summary>Waits for the final status.</summary>
@@ -2352,8 +2373,8 @@ internal sealed unsafe class StreamCall
         }
     }
 
-    /// <summary>(C2's uploads) on_sent: records which piece came back and its status - (C2: Expect: 100-continue) or,
-    /// with no piece, that the body may come. On the worker; never throws.</summary>
+    /// <summary>(C2's uploads) on_sent: records which piece came back and its status, (C4b) its octets written over - (C2:
+    /// Expect: 100-continue) or, with no piece, that the body may come. On the worker; never throws.</summary>
     /// <param name="context">The call's handle.</param>
     /// <param name="piece">The piece given back, or null: the body may come.</param>
     /// <param name="status">0 sent, below 0 the upload's end without it.</param>
@@ -2384,6 +2405,9 @@ internal sealed unsafe class StreamCall
                     throw new InvalidOperationException("on_sent gave back a piece never sent");
                 }
 
+                // (C4b) The caller's again: written over at once, as its next use would - an octet of it the library reads
+                // from here on (a retransmission's, a frame's not yet built) reaches the origin wrong and fails the digest.
+                new Span<byte>(piece->Octets, (int)piece->Length).Fill(0xEE);
                 call.sent.Add((index, status));
             }
         }
@@ -2412,6 +2436,7 @@ internal sealed unsafe class StreamCall
             lock (call.calls)
             {
                 call.threads.Add(Environment.CurrentManagedThreadId);
+                call.over |= stream == 0;                                   // (an error, or the answer whole: the only callback)
             }
 
             call.Stream = stream;
@@ -2468,6 +2493,7 @@ internal sealed unsafe class StreamCall
                 call.threads.Add(Environment.CurrentManagedThreadId);
                 call.body.Write(new ReadOnlySpan<byte>(octets, (int)length));
                 call.calls.Add(new Delivery((int)length, status, octets != null && octets == call.reading));
+                call.over |= status != 0;
                 index = call.calls.Count - 1;
             }
 

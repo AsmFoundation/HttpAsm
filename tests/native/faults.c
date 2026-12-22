@@ -62,7 +62,12 @@
  * echoed, /huge streamed both ways: h2c_steps) and a scripted origin of this program's own whose
  * bursts put each frame the client answers with where its output must grow (origin_steps) - and,
  * on the HTTPS server, its TLS members (tls_member_steps; C3d step 4: one speaking h2 alone, one
- * offering both protocols, downgraded and then adopted).
+ * offering both protocols, downgraded and then adopted). (C4b) And its HTTP/3, right after its
+ * HTTP/2: an H3 member on the same server's UDP side (h3_member_steps: GETs over both families, a
+ * 64 KB head, 2 MiB bodies whole and streamed, a POST echoed, an upload in pieces small and large)
+ * and a scripted QUIC origin of this program's own that answers a request while its content is
+ * still on its way (h3_origin_steps: what the server had not acknowledged is copied then, so a lent
+ * body can go back - the one allocation of the client's that no sound server makes it need).
  *
  *   1. Allocation failures. This program defines malloc, calloc and realloc (they interpose on
  *      the C library's for the whole process, libhttpasm.so included) and counts the calls; the
@@ -193,6 +198,17 @@ static httpasm_address loopback_address(uint16_t port)
     return a;
 }
 
+/* loopback6_address: (C4b) ::1 with a port, as loopback_address gives 127.0.0.1. */
+static httpasm_address loopback6_address(uint16_t port)
+{
+    httpasm_address a;
+    memset(&a, 0, sizeof a);
+    a.family = AF_INET6;
+    a.port = port;
+    memcpy(a.address, &in6addr_loopback, sizeof in6addr_loopback);
+    return a;
+}
+
 /* (M4 step 6b) A QUIC step's whole time (quic_peer.h's qp_get): a loopback handshake and request take milliseconds;
  * under a lasting failure that keeps QUIC from serving, each step waits this long, within the child's 20 s. */
 #define QUIC_STEP_MS 2000
@@ -240,9 +256,9 @@ enum { ROLE_OTHERS, ROLE_SCENARIO, ROLES };
  * sites into one row (the sites listing showed /forward's allocations under "the trust stores'
  * loads"): 40 then - the scenario took 39 with the cancel's step (2026-12-14) -; 44 since the TLS member's step
  * (2026-12-16), which makes it 40, room for four more; (C3d step 4) 56 since the client's HTTP/2 steps - the H2C
- * member's four, the scripted origin's two, the TLS members' two that speak h2 -, which make it 48, room for eight
- * more. */
-#define STEPS 56
+ * member's four, the scripted origin's two, the TLS members' two that speak h2 -, which make it 48; (C4b) 64 since its
+ * HTTP/3 steps - the H3 member's four, the scripted QUIC origin's two -, which make it 54, room for ten more. */
+#define STEPS 64
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
  * server's threads are done with the step before: every step is one connection, and the next
@@ -286,6 +302,10 @@ static long fail_call;
  * fails, whatever the worker allocates meanwhile. */
 static _Thread_local int fail_next_here;
 
+/* starved_thread: (C4b) the thread (its kernel ID) whose next allocation is to fail, once, or 0: the one whose system call
+ * the supervisor just failed under an entry marked STARVED - set before that call returns, so the thread meets it. */
+static _Atomic int starved_thread;
+
 /* site_call: counts one call from the return address `address` in the role's table of step s, and
  * returns which call of that site this is (1-based), or 0 when the table is full. Lock-free: the
  * worker and an answering thread allocate at once. A slot is claimed by compare-and-swap from 0, so
@@ -323,6 +343,12 @@ static int fails(const void *caller)
     if (fail_next_here) {
         /* (M4 step 6b) part 5's deferred answer: its thread's next allocation fails, once (respond_later) */
         fail_next_here = 0;
+        errno = ENOMEM;
+        return 1;
+    }
+    int starved = atomic_load(&starved_thread);
+    if (starved != 0 && starved == (int)syscall(SYS_gettid)) {
+        atomic_store(&starved_thread, 0);
         errno = ENOMEM;
         return 1;
     }
@@ -2388,6 +2414,385 @@ static int origin_steps(int run, httpasm_server *client)
     return result;
 }
 
+/* ---- (C4b) The upstream client's HTTP/3 under the sweeps: an H3 member on the scenario's own server's UDP side
+ * (h3_member_steps), and a scripted QUIC origin that answers while a request's content is still on its way
+ * (h3_origin_steps). */
+
+/* h3_upstream_quic: the H3 members' QUIC configuration: the library's own choices for such a client
+ * (httpasm_quic_config_h3_client) over quic_peer.h's TLS client that offers "h3". h3_upstream_tls: the handshakes' TLS
+ * options, the test certificate's name. An upstream keeps both by pointer: built once by main (build_h3_upstream),
+ * before anything is counted, and never changed after. */
+static httpasm_quic_config h3_upstream_quic;
+static httpasm_tls13_client_options h3_upstream_tls;
+
+/* h3_origin: the scripted QUIC origin's state (h3_origin_main says what it does). The scenario's thread sets it up while
+ * no thread of the origin runs, but for wait, which each request's step sets before it posts. */
+static struct {
+    int fd;                             /* its UDP socket: 127.0.0.1, any port, non-blocking; -1: none */
+    int cancel;                         /* an eventfd: written, the thread ends; -1: none */
+    uint16_t port;
+    _Atomic int wait;                   /* the requests that must have begun on the connection before any is answered */
+    uint8_t *memory;                    /* its connection's memory (qp_server.memory octets), made by main */
+} h3_origin = { -1, -1, 0, 0, NULL };
+
+/* build_h3_upstream: h3_upstream_quic, h3_upstream_tls and the origin's memory, made once by main after qp_setup and
+ * before any count (children inherit them; the memory lives as long as the process). Returns 0, or -1: a configuration
+ * the library refused, or no memory. */
+static int build_h3_upstream(void)
+{
+    static const char name[] = "fuzz";
+    h3_upstream_tls.server_name = name;
+    h3_upstream_tls.server_name_length = sizeof name - 1;
+    h3_origin.memory = malloc(qp_server_config()->memory);
+    return h3_origin.memory != NULL && httpasm_quic_config_h3_client(&h3_upstream_quic, &qp_tls_client_h3) == 0 ? 0 : -1;
+}
+
+/* h3_upstream: an upstream of one H3 member at address (HTTP/3 by prior knowledge). Its dial's window holds one QUIC
+ * probe timeout (1 s before a round trip is known), so a flight a failure kept from going out goes again inside it and
+ * the steps after still run; FAIL_FAST, as origin_upstream's: a dial that fails fails its request at once. Returns it, or
+ * NULL (a failure the sweeps made). */
+static httpasm_upstream *h3_upstream(httpasm_address address)
+{
+    httpasm_upstream_member member;
+    memset(&member, 0, sizeof member);
+    member.address = address;
+    member.flags = HTTPASM_UPSTREAM_MEMBER_H3;
+    httpasm_upstream_options uo;
+    memset(&uo, 0, sizeof uo);
+    uo.members = &member;
+    uo.member_count = 1;
+    uo.connect_timeout_ms = 1500;
+    uo.response_timeout_ms = 1000;
+    uo.try_duration_ms = 300;
+    uo.flags = HTTPASM_UPSTREAM_FAIL_FAST;
+    uo.quic = &h3_upstream_quic;
+    uo.tls_options = &h3_upstream_tls;
+    int error = 0;
+    return httpasm_upstream_create(&uo, &error);
+}
+
+/* upload_lend: lends an upload's pieces[0..count) in order (httpasm_upstream_send), under o's lock, which head() and
+ * on_body take too, and only while the upload has not ended: origin_upload says why no piece may follow its final status.
+ * Returns the pieces lent - stream_wait_final waits for as many to come back. */
+static int upload_lend(httpasm_server *server, httpasm_upstream_stream *stream, struct stream_outcome *o,
+                       httpasm_upstream_piece *pieces, int count)
+{
+    int lent = 0;
+    pthread_mutex_lock(&o->lock);
+    for (int i = 0; i < count && !o->final; i++)
+        if (httpasm_upstream_send(server, stream, &pieces[i]) == 0)
+            lent++;
+    pthread_mutex_unlock(&o->lock);
+    return lent;
+}
+
+/* h3_member_upload: an upload of unknown length to /echo, in three pieces: two of 100 octets - copied by the client and
+ * given back at once: its first block of copies - and one of 30,000, the last - lent until the server acknowledged it,
+ * its DATA frame's head in the piece itself. Returns 0 when every piece came back sent and the echo was whole, else 16. */
+static int h3_member_upload(httpasm_server *client, httpasm_upstream *upstream)
+{
+    static uint8_t octets[30000];
+    struct stream_outcome o = STREAM_OUTCOME;
+    httpasm_request post = request_of("POST", "/echo", 0);
+    httpasm_upstream_stream *stream = NULL;
+    if (httpasm_upstream_post_upload(client, upstream, &post, HTTPASM_UPSTREAM_LENGTH_UNKNOWN, 0, stream_head, stream_body,
+                                     stream_sent, &o, &stream) != 0)
+        return 16;
+    httpasm_upstream_piece pieces[3];
+    memset(pieces, 0, sizeof pieces);
+    for (int i = 0; i < 3; i++) {
+        pieces[i].octets = octets;
+        pieces[i].length = i < 2 ? 100 : sizeof octets;
+    }
+    pieces[2].flags = HTTPASM_UPSTREAM_PIECE_LAST;
+    int lent = upload_lend(client, stream, &o, pieces, 3);
+    int end = stream_wait_final(&o, lent);
+    return lent == 3 && !o.sent_failed && end == 1 && o.status == 200 && o.total == sizeof octets + 200 ? 0 : 16;
+}
+
+/* h3_member_steps: the upstream client's HTTP/3 against the scenario's own server's UDP side (port): upstreams of one H3
+ * member, posted from client (upstream_steps' server that never listens), in four steps:
+ *   - an upstream over IPv6 and a GET of / on it, posted from a server of its own that never listens, so that its dial is that
+ *     worker's first of all (the millisecond timers' heap made for it: ha_up_heap_reserve; from client earlier steps made
+ *     it); then the upstream over IPv4 every step after uses, and a GET of /: a worker's HTTP/3 side at its first such dial
+ *     (uh3_worker: its rooms and QPACK codecs, the microsecond timers' heap), each dial's socket, options, registration and
+ *     blocks (ha_uh3_dial), the request's block (uh3_take), the first flight's sends and the answer's reads;
+ *   - /large-head, its 64 KB section cut between datagrams and gathered (uh3_section), and /huge (2 MiB);
+ *   - a POST of 200,000 octets to /echo - trains of datagrams (uh3_send's sendmsg) that a full socket holds back
+ *     (ha_uh3_flush) -, the echo read back; then an upload in pieces (h3_member_upload);
+ *   - /huge streamed - pushed, then pulled in 64 KiB reads, what comes between them held.
+ * Every allocation and system call on the way fails in turn under the sweeps. Each step is entered whether it runs or not,
+ * and runs only while run is set and every request before it was answered (as h2c_steps'). Returns 0, or 16 when an API
+ * refused or a request ended otherwise than expected. */
+static int h3_member_steps(uint16_t port, int run, httpasm_server *client)
+{
+    static uint8_t echo_body[200000];
+    static uint8_t pull_buffer[65536];
+    step_enter("the upstream client's H3 member: an upstream over IPv6 and one over IPv4, a posted GET of / on each over HTTP/3");
+    httpasm_upstream *h3 = NULL;
+    int result = run ? 0 : 16;
+    if (run) {
+        httpasm_server_options o;
+        memset(&o, 0, sizeof o);
+        o.flags = HTTPASM_SERVER_NO_LISTEN | (scenario_flags & HTTPASM_SERVER_URING);
+        o.workers = 1;
+        int error = 0;
+        httpasm_upstream *six = h3_upstream(loopback6_address(port));
+        httpasm_server *own = six != NULL ? httpasm_server_create(&o, &error) : NULL;
+        result = 16;
+        if (own != NULL && httpasm_server_start(own) == 0) {
+            result = post_wait(own, six, "/", 2);
+            httpasm_server_stop(own);           /* (its connection closes in the stop: H3_NO_ERROR) */
+        }
+        if (own != NULL)
+            httpasm_server_destroy(own);
+        httpasm_upstream_destroy(six);          /* (NULL does nothing) */
+    }
+    if (result == 0) {
+        h3 = h3_upstream(loopback_address(port));
+        result = h3 != NULL ? post_wait(client, h3, "/", 2) : 16;
+    }
+    step_enter("the H3 member: /large-head (a 64 KB section cut between datagrams) and /huge (2 MiB) over HTTP/3");
+    if (result == 0)
+        result = post_wait(client, h3, "/large-head", 2);
+    if (result == 0)
+        result = post_wait(client, h3, "/huge", sizeof huge_body);
+    step_enter("the H3 member: a POST of 200,000 octets to /echo, then an upload in pieces small (copied) and large (lent)");
+    if (result == 0) {
+        if (echo_body[0] == 0)
+            memset(echo_body, 'e', sizeof echo_body);
+        httpasm_request post = request_of("POST", "/echo", 0);
+        result = post_expect(client, h3, &post, echo_body, sizeof echo_body, 0, 200, sizeof echo_body);
+    }
+    if (result == 0)
+        result = h3_member_upload(client, h3);
+    step_enter("the H3 member: /huge streamed, pushed and then pulled in 64 KiB reads (held between them)");
+    if (result == 0)
+        result = stream_get(client, h3, "/huge", 0, NULL, 0, 200, sizeof huge_body);
+    if (result == 0)
+        result = stream_get(client, h3, "/huge", HTTPASM_UPSTREAM_STREAM_PULL, pull_buffer, sizeof pull_buffer, 200,
+                            sizeof huge_body);
+    httpasm_upstream_destroy(h3);               /* (NULL does nothing) */
+    return result;
+}
+
+/* h3_origin_send: what the origin's connection may send now, datagram by datagram to its client (a send refused is a
+ * datagram lost, which QUIC sends again). On the origin's thread alone. */
+static void h3_origin_send(httpasm_quic_connection *c, const struct sockaddr_in *to)
+{
+    static uint8_t out[65536];
+    httpasm_quic_burst burst;
+    int64_t n;
+    while ((n = httpasm_quic_send(c, out, sizeof out, qp_now(), &burst)) > 0) {
+        for (uint64_t at = 0; at < (uint64_t)n; at += burst.size) {
+            size_t size = (uint64_t)n - at < burst.size ? (size_t)((uint64_t)n - at) : (size_t)burst.size;
+            (void)sendto(h3_origin.fd, out + at, size, 0, (const struct sockaddr *)to, sizeof *to);
+        }
+    }
+}
+
+/* h3_origin_main: the scripted QUIC origin: an HTTP/3 server on the library's own QUIC core, one connection at a time (a
+ * new client's Initial takes the place of the one before). Once h3_origin.wait requests have begun on the connection - any
+ * octet of theirs came - it answers each: a HEADERS frame (:status 200, QPACK's static index 25) in a datagram, two octets of
+ * DATA and the FIN in the next, whatever of the request's content is still on its way; the content is then taken as it
+ * comes, and acknowledged. The step's request thus ends while the client has octets the server never acknowledged - only a
+ * lost acknowledgment does that against a server that reads a request before it answers. It allocates nothing (its
+ * memory is main's), so the sweeps fail only the library's allocations. Ends at the cancel, or when a poll or a read of its own
+ * fails for good (the sweeps': tried again at once it would spin; its requests then end on their windows). unused:
+ * pthread's argument. Returns NULL. */
+static void *h3_origin_main(void *unused)
+{
+    static const uint8_t head[] = { 0x01, 0x03, 0x00, 0x00, 0xD9 };
+    static const uint8_t body[] = { 0x00, 0x02, 'o', 'k' };
+    static httpasm_quic_connection c __attribute__((aligned(16)));
+    static uint8_t in[65536];
+    static httpasm_quic_event events[64];
+    struct sockaddr_in client;                  /* the connection's */
+    int live = 0;                               /* 1 while c is a connection */
+    int begun = 0, answered = 0;                /* its request streams that began, and those answered */
+    (void)unused;
+    memset(&client, 0, sizeof client);
+    for (;;) {
+        int wait_ms = -1;
+        if (live) {
+            h3_origin_send(&c, &client);
+            uint64_t now = qp_now(), deadline = httpasm_quic_deadline(&c);
+            uint64_t left = deadline > now ? deadline - now : 0;
+            wait_ms = left > 1000000 ? 1000 : (int)((left + 999) / 1000);   /* (a longer one is asked for again) */
+        }
+        struct pollfd p[2] = { { h3_origin.fd, POLLIN, 0 }, { h3_origin.cancel, POLLIN, 0 } };
+        int ready = poll(p, 2, wait_ms);
+        if ((ready < 0 && errno != EINTR) || (ready > 0 && (p[1].revents & POLLIN) != 0))
+            break;
+        int64_t count = 0;
+        if (ready > 0) {
+            struct sockaddr_in from;
+            socklen_t from_length = sizeof from;
+            ssize_t n = recvfrom(h3_origin.fd, in, sizeof in, 0, (struct sockaddr *)&from, &from_length);
+            if (n < 0 && errno != EAGAIN && errno != EINTR)
+                break;
+            if (n <= 0)
+                continue;
+            httpasm_quic_path path;
+            memset(&path, 0, sizeof path);
+            path.local = loopback_address(h3_origin.port);
+            path.remote = loopback_address(ntohs(from.sin_port));
+            if (live && from.sin_port == client.sin_port) {
+                count = httpasm_quic_receive(&c, in, (size_t)n, &path, 0, qp_now(), events, sizeof events / sizeof events[0]);
+            } else if (n >= 1200 && (in[0] & 0xF0) == 0xC0) {
+                /* a version 1 Initial from another client: the connection before it is over (each upstream is released
+                 * before the next is made), and what else comes from an old one is dropped */
+                if (live)
+                    httpasm_quic_wipe(&c);
+                memset(&c, 0, sizeof c);
+                live = httpasm_quic_accept(&c, qp_server_config(), h3_origin.memory, qp_server_config()->memory, in, (size_t)n,
+                                           &path, 0, qp_now()) == 0;
+                client = from;
+                begun = answered = 0;
+            }
+        } else if (live) {
+            count = httpasm_quic_expire(&c, qp_now(), events, sizeof events / sizeof events[0]);
+        }
+        for (int64_t i = 0; i < count; i++) {
+            httpasm_quic_event *e = &events[i];
+            if (e->kind == HTTPASM_QUIC_EVENT_STREAM) {
+                (void)httpasm_quic_stream_consumed(&c, e->a, e->length);    /* (its window moves on: the content all comes) */
+                if ((e->a & 3) == 0 && (int)(e->a / 4) >= begun)
+                    begun = (int)(e->a / 4) + 1;
+            } else if (e->kind == HTTPASM_QUIC_EVENT_CLOSED) {
+                httpasm_quic_wipe(&c);
+                live = 0;
+                break;
+            }
+        }
+        for (; live && begun >= atomic_load(&h3_origin.wait) && answered < begun; answered++) {
+            (void)httpasm_quic_stream_write(&c, (uint64_t)answered * 4, head, sizeof head, 0);
+            h3_origin_send(&c, &client);
+            (void)httpasm_quic_stream_write(&c, (uint64_t)answered * 4, body, sizeof body, 1);
+        }
+    }
+    if (live)
+        httpasm_quic_wipe(&c);
+    return NULL;
+}
+
+/* h3_origin_start: the origin's socket, eventfd and thread (into *thread), as origin_start's. Returns 0, or -1 when any of
+ * them could not be made (a failure the sweeps made), everything made released. */
+static int h3_origin_start(pthread_t *thread)
+{
+    h3_origin.fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    h3_origin.cancel = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof a;
+    if (h3_origin.fd >= 0 && h3_origin.cancel >= 0 && bind(h3_origin.fd, (struct sockaddr *)&a, sizeof a) == 0
+        && getsockname(h3_origin.fd, (struct sockaddr *)&a, &length) == 0) {
+        h3_origin.port = ntohs(a.sin_port);
+        if (pthread_create(thread, NULL, h3_origin_main, NULL) == 0)
+            return 0;
+    }
+    if (h3_origin.fd >= 0)
+        close(h3_origin.fd);
+    if (h3_origin.cancel >= 0)
+        close(h3_origin.cancel);
+    h3_origin.fd = h3_origin.cancel = -1;
+    return -1;
+}
+
+/* h3_origin_stop: the origin's thread (h3_origin_start's) ended and joined, its socket and eventfd closed. */
+static void h3_origin_stop(pthread_t thread)
+{
+    uint64_t one = 1;
+    (void)!write(h3_origin.cancel, &one, sizeof one);
+    pthread_join(thread, NULL);
+    close(h3_origin.fd);
+    close(h3_origin.cancel);
+    h3_origin.fd = h3_origin.cancel = -1;
+}
+
+/* h3_origin_lent: a POST of 100,000 octets lent, answered while nearly all of them are on their way: whole
+ * (httpasm_upstream_post_borrowed: the body goes back in done(), so what is not acknowledged is copied as the answer ends) or,
+ * streamed non-zero, streamed (HTTPASM_UPSTREAM_STREAM_LENT: it goes back in head(), copied before it). Without the memory for
+ * the copy the first request's rest is cancelled, and the second fails (-ENOMEM): the lent octets are never read after they
+ * went back. Returns 0 when the answer was 200 with its 2 octets, else 16. */
+static int h3_origin_lent(httpasm_server *client, httpasm_upstream *upstream, int streamed)
+{
+    static uint8_t body[100000];
+    httpasm_request post = request_of("POST", "/", 0);
+    if (!streamed) {
+        struct post_outcome whole = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
+        if (httpasm_upstream_post_borrowed(client, upstream, &post, body, sizeof body, post_done, &whole) != 0)
+            return 16;
+        return post_finish(&whole, 200, 2);
+    }
+    struct stream_outcome o = STREAM_OUTCOME;
+    if (httpasm_upstream_post_streamed(client, upstream, &post, body, sizeof body, HTTPASM_UPSTREAM_STREAM_LENT, stream_head,
+                                       stream_body, &o) != 0)
+        return 16;
+    int end = stream_wait_final(&o, 0);
+    return end == 1 && o.status == 200 && o.total == 2 ? 0 : 16;
+}
+
+/* h3_origin_upload: an upload of 80,000 octets in two pieces, both lent (past the size the client copies) and both given to
+ * QUIC when its answer comes: a GET posted after them is the origin's mark (wait 2), for the worker takes its posts in the
+ * order they came. The answer's end copies what is not acknowledged and gives the pieces back sent - or, without the
+ * memory, cancels the rest and gives them back -ECANCELED. Returns 0 when both came back sent and both requests were
+ * answered 200 with their 2 octets, else 16. */
+static int h3_origin_upload(httpasm_server *client, httpasm_upstream *upstream)
+{
+    static uint8_t octets[40000];
+    struct stream_outcome o = STREAM_OUTCOME;
+    httpasm_request post = request_of("POST", "/", 0), get = request_of("GET", "/", 0);
+    httpasm_upstream_stream *stream = NULL;
+    if (httpasm_upstream_post_upload(client, upstream, &post, 2 * sizeof octets, 0, stream_head, stream_body, stream_sent, &o,
+                                     &stream) != 0)
+        return 16;
+    httpasm_upstream_piece pieces[2];
+    memset(pieces, 0, sizeof pieces);
+    pieces[0].octets = pieces[1].octets = octets;
+    pieces[0].length = pieces[1].length = sizeof octets;
+    pieces[1].flags = HTTPASM_UPSTREAM_PIECE_LAST;
+    int lent = upload_lend(client, stream, &o, pieces, 2);
+    struct post_outcome mark = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
+    int posted = post_begin(client, upstream, &get, &mark);
+    int end = stream_wait_final(&o, lent);
+    int answered = posted == 0 ? post_finish(&mark, 200, 2) : 16;
+    return lent == 2 && !o.sent_failed && end == 1 && o.status == 200 && o.total == 2 && answered == 0 ? 0 : 16;
+}
+
+/* h3_origin_steps: the scripted QUIC origin's two steps, posted from client (upstream_steps' server that never listens),
+ * each on an upstream of its own: a lent body answered early, whole and then streamed (h3_origin_lent); an upload answered
+ * early (h3_origin_upload). The origin is made in the first step and ended in the second, whatever ran; each step is
+ * entered whether it runs or not. Returns 0, or 16 when the origin could not be made or a request ended otherwise than
+ * expected. */
+static int h3_origin_steps(int run, httpasm_server *client)
+{
+    step_enter("a scripted HTTP/3 origin: a lent body answered before its acknowledgment, whole and streamed (its rest copied)");
+    pthread_t thread;
+    int started = run && h3_origin_start(&thread) == 0;
+    int result = started ? 0 : 16;
+    if (result == 0) {
+        atomic_store(&h3_origin.wait, 1);
+        httpasm_upstream *upstream = h3_upstream(loopback_address(h3_origin.port));
+        result = upstream != NULL ? h3_origin_lent(client, upstream, 0) : 16;
+        if (result == 0)
+            result = h3_origin_lent(client, upstream, 1);
+        httpasm_upstream_destroy(upstream);
+    }
+    step_enter("a scripted HTTP/3 origin: an upload answered before its pieces' acknowledgment (their rest copied)");
+    if (result == 0) {
+        atomic_store(&h3_origin.wait, 2);
+        httpasm_upstream *upstream = h3_upstream(loopback_address(h3_origin.port));
+        result = upstream != NULL ? h3_origin_upload(client, upstream) : 16;
+        httpasm_upstream_destroy(upstream);
+    }
+    if (started)
+        h3_origin_stop(thread);
+    return result;
+}
+
 /* upstream_steps: (M5's merge of phase G, 2026-12-12: the coverage gate's allocation and system-call paths of
  * upstream.asm) phase G's upstream client, its origin this same cleartext server (port): an upstream (its three
  * allocations; short windows, so a request a failure keeps from going out ends within the child's budget); a server
@@ -2398,11 +2803,12 @@ static int origin_steps(int run, httpasm_server *client)
  * exchange's worker's pool, its timer heap, the dial); then G2's proxy, its default route the same upstream, run by a
  * server of its own - its create, a request needing the handler's heap area, a live update; then (C3d step 4) the
  * client's HTTP/2, from the same server that never listens: an H2C member on this server (h2c_steps) and a scripted
- * origin's frames (origin_steps). Every allocation and
+ * origin's frames (origin_steps); then (C4b) its HTTP/3: an H3 member on this server's UDP side (h3_member_steps) and a
+ * scripted QUIC origin (h3_origin_steps), only while quic says that side served every step before. Every allocation and
  * system call on the way fails in turn under the sweeps. Each step is entered whether it runs or not, so the steps after keep their numbers; only run (run != 0)
  * while the server answered every step before (as the fetches: under a failure that keeps it from answering, each wait
  * would run its whole window). Returns 0, or 16 when an API refused or a request failed. */
-static int upstream_steps(uint16_t port, int run)
+static int upstream_steps(uint16_t port, int run, int quic)
 {
     static const char h1_forward[] = "GET /forward HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
     step_enter("the upstream client: an upstream, and a server that never listens");
@@ -2531,6 +2937,13 @@ static int upstream_steps(uint16_t port, int run)
     h2 = origin_steps(client != NULL && result == 0, client);
     if (result == 0)
         result = h2;
+    /* (C4b) Its HTTP/3, the same way: skipped, and no failure of this client's, when QUIC did not serve before. */
+    int h3 = h3_member_steps(port, client != NULL && result == 0 && quic, client);
+    if (result == 0 && quic)
+        result = h3;
+    h3 = h3_origin_steps(client != NULL && result == 0 && quic, client);
+    if (result == 0 && quic)
+        result = h3;
     step_enter("the upstream client: the servers' stop and destroy, the proxy and the upstream released");
     if (front != NULL) {
         httpasm_server_stop(front);
@@ -2701,9 +3114,9 @@ static int cleartext_steps(void)
         h3_client |= hq_client_steps(port);
     }
     /* (M5's merge of phase G, 2026-12-12) Phase G's upstream client, this server its origin (upstream_steps): run only
-     * while the server answered every step before it, its steps entered either way. Outcome 16 when it failed, reported
-     * after the others as QUIC's 14 is. */
-    int upstream = upstream_steps(port, result == 0);
+     * while the server answered every step before it, its steps entered either way - (C4b) its HTTP/3 steps only when
+     * QUIC served its own. Outcome 16 when it failed, reported after the others as QUIC's 14 is. */
+    int upstream = upstream_steps(port, result == 0, quic_result == 0 && h3_client == 0);
     step_enter("the fetches");
     if (fetch_steps(port) != 0 && result == 0)
         result = 12;
@@ -3676,6 +4089,15 @@ static void set_syscall(long packed)
 
 static int notify_nr = -1;                  /* the system call handed to the supervisor */
 static int notify_err;                      /* the errno of the call that fails */
+
+/* TWICE, STARVED: (C4b) or-ed to a sweep entry's errno (sweep_entry.err): what fails besides, for paths that only two
+ * failures reach. TWICE: the next call from the same place too - a socket full again when it is tried again. STARVED: the
+ * caller's next allocation too - no memory to keep what a full socket did not take. */
+#define TWICE   0x10000
+#define STARVED 0x20000
+static int notify_besides;                  /* the entry's TWICE and STARVED */
+static uintptr_t notify_again;              /* TWICE: the place whose next call fails too, once its first did; the
+                                             * supervisor's alone */
 static _Atomic long notify_fail_at;         /* that call (1-based); 0: none fails, they are counted; -1: none
                                                fails until fail_next_call names one (the scenario's thread
                                                writes it while the supervisor reads: atomic) */
@@ -3700,24 +4122,33 @@ static _Atomic long *notify_seen;           /* a counting run's calls, in memory
 /* call_sites: (M5, 2026-12-22) in memory shared with the parent, as notify_seen: the places the counting run's calls
  * came from, in the order it met them - each the address after its syscall instruction, which every child
  * shares, forked with the same mappings - and how many there are ([CALL_SITES], past the table when it
- * overflowed). NULL: not recorded (part 5's checks, which count nothing by place). */
+ * overflowed); (C4b) then, by the same index, how many calls came from each ([CALL_SITES + 1 + i]) and the number of its
+ * first ([2 * CALL_SITES + 1 + i]), for "faults places". NULL: not recorded (part 5's checks, which count nothing by
+ * place). */
 static _Atomic long *call_sites;
+#define CALL_SITES_LONGS (3 * CALL_SITES + 1)
 
 /* notify_site: the place whose next call fails (its errno notify_err), once; 0: none. Set in a child before its
  * scenario, then the supervisor's alone. */
 static uintptr_t notify_site;
 
-/* call_site_seen: records a counting run's call from the address `from`, once a place. The supervisor's alone. */
-static void call_site_seen(uintptr_t from)
+/* call_site_seen: records a counting run's k-th call, from the address `from`: a new place, or one call more from its
+ * own. The supervisor's alone. */
+static void call_site_seen(uintptr_t from, long k)
 {
     if (call_sites == NULL)
         return;
     long n = atomic_load(&call_sites[CALL_SITES]);
     for (long i = 0; i < n && i < CALL_SITES; i++)
-        if ((uintptr_t)atomic_load(&call_sites[i]) == from)
+        if ((uintptr_t)atomic_load(&call_sites[i]) == from) {
+            atomic_fetch_add(&call_sites[CALL_SITES + 1 + i], 1);
             return;
-    if (n < CALL_SITES)
+        }
+    if (n < CALL_SITES) {
         atomic_store(&call_sites[n], (long)from);
+        atomic_store(&call_sites[CALL_SITES + 1 + n], 1);
+        atomic_store(&call_sites[2 * CALL_SITES + 1 + n], k);
+    }
     atomic_store(&call_sites[CALL_SITES], n + 1);
 }
 
@@ -3916,7 +4347,7 @@ static void *supervise(void *unused)
         uintptr_t from = (uintptr_t)request->data.instruction_pointer;
         if (notify_fail_at == 0) {
             atomic_store(notify_seen, k);           /* counting: the parent reads it */
-            call_site_seen(from);
+            call_site_seen(from, k);
         }
         memset(response, 0, sizes.seccomp_notif_resp);
         response->id = request->id;
@@ -3925,6 +4356,14 @@ static void *supervise(void *unused)
         else if (k == notify_fail_at || (notify_site != 0 && from == notify_site)) {
             response->error = -notify_err;
             notify_site = 0;                        /* (a site's first call alone) */
+            if (notify_besides & TWICE)
+                notify_again = from;
+            if (notify_besides & STARVED)
+                atomic_store(&starved_thread, (int)request->pid);   /* (the calling thread's ID; it still waits here) */
+        }
+        else if (notify_again != 0 && from == notify_again) {
+            response->error = -notify_err;
+            notify_again = 0;
         }
         else
             response->flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
@@ -3980,7 +4419,8 @@ static _Atomic long *shared_longs(int count)
  * place, sweep), and every child costs a whole scenario. */
 #define SWEEP_LIMIT 48
 
-/* sweep_entry: one system call, the errno its failing call returns, and the scenario's server
+/* sweep_entry: one system call, the errno its failing call returns - (C4b) or-ed with TWICE or STARVED, what fails besides
+ * (above) -, and the scenario's server
  * options for it (thread creation is swept with two workers, so the second one's failure
  * leaves a server partly started; the CPU count with workers 0; io_uring's calls on a server
  * asking for io_uring), whether the HTTPS steps run first (https: a call the cleartext
@@ -4007,6 +4447,14 @@ struct sweep_entry {
 /* The entry sweep() is running, and its count: for configure_call and report_call. */
 static const struct sweep_entry *sweep_entry_now;
 static long sweep_count_now;
+
+/* notify_entry: the supervisor's call and errno for an entry, before its runs' forks. */
+static void notify_entry(const struct sweep_entry *entry)
+{
+    notify_nr = entry->nr;
+    notify_err = entry->err & 0xFFFF;
+    notify_besides = entry->err & (TWICE | STARVED);
+}
 
 /* configure_call: before failing run i's fork: its call to fail is the (i + 1)-th. */
 static void configure_call(long i)
@@ -4054,12 +4502,11 @@ static int sweep(const struct sweep_entry *entry, long *runs)
     scenario_h3_client_first = entry->h3client;
     /* the counting run fails nothing, so its QUIC steps must be served whatever the entry */
     quic_must_serve = entry->quic;
-    notify_nr = entry->nr;
-    notify_err = entry->err;
+    notify_entry(entry);
     notify_fail_at = 0;
     notify_site = 0;
     atomic_store(notify_seen, 0);
-    if (call_sites == NULL && (call_sites = shared_longs(CALL_SITES + 1)) == NULL)
+    if (call_sites == NULL && (call_sites = shared_longs(CALL_SITES_LONGS)) == NULL)
         return 1;
     atomic_store(&call_sites[CALL_SITES], 0);
     int failed = 0;
@@ -4082,6 +4529,7 @@ static int sweep(const struct sweep_entry *entry, long *runs)
     failed += run_parallel(places, configure_site, start_supervised, report_site);
     *runs += 1 + last + places;
     notify_site = 0;
+    notify_besides = 0;
     scenario_workers = 1;
     scenario_flags = 0;
     scenario_https_first = 0;
@@ -4118,8 +4566,7 @@ struct seen_site {
     int runs;
 };
 
-/* SEEN: the step sites the count runs may meet in all (the scenario meets about 510: 370 on the other
- * threads, 140 on its own). */
+/* SEEN: the step sites the count runs may meet in all (the scenario meets about 600 since C4b's HTTP/3 steps). */
 #define SEEN 1024
 static struct seen_site seen[SEEN];
 static long seen_count;
@@ -4184,7 +4631,7 @@ struct planned_call {
     long call;
 };
 
-/* PLANNED: the children the sweep has room for (the scenario needs about 2,000: the calls of its 510 step
+/* PLANNED: the children the sweep has room for (the scenario needs about 2,300: the calls of its 600 step
  * sites, and SITE_MARGIN past each one's). */
 #define PLANNED 4096
 static struct planned_call plan[PLANNED];
@@ -4263,6 +4710,8 @@ static void print_sites(int runs)
  *   "faults call-from NAME SITE"       (M5) part 4's entry NAME with the first call from SITE (OBJECT+OFFSET)
  *                                      failing;
  *   "faults sweep NAME"                (M4 step 6b) part 4's entry NAME whole;
+ *   "faults places NAME"               (C4b) part 4's entry NAME counted, nothing failing: each place its calls come from, how
+ *                                      many, and the number of the first;
  *   "faults lasting NAME"              (M4 step 6b) part 2's call NAME;
  *   "faults update-poll"               (M5, 2026-12-22) part 4's key update alone, its first poll failing;
  *   "faults gso", "faults eagain"      (M4 step 6b) part 5's send-path checks;
@@ -4320,6 +4769,18 @@ static const struct sweep_entry sweep_entries[] = {
     { SYS_sendmsg, EINTR, 1, 0, "sendmsg EINTR", 0, 0, 0, 0 },
     { SYS_sendmsg, EAGAIN, 1, 0, "sendmsg EAGAIN", 0, 0, 0, 0 },
     { SYS_sendmsg, EPIPE, 1, 0, "sendmsg EPIPE", 0, 0, 0, 0 },
+    /* (C4b) What the upstream client's connected UDP socket answers besides (uh3.asm's uh3_send): an ICMP refusal of an
+     * earlier datagram, reported by the send that meets it - noted, and the same datagrams sent again -, a route that
+     * cannot segment (EIO, as sendmmsg's below) and a kernel that does not know UDP_SEGMENT (EINVAL): both send the train
+     * datagram by datagram from then on. */
+    { SYS_sendto, ECONNREFUSED, 1, 0, "sendto ECONNREFUSED", 0, 0, 0, 0 },
+    { SYS_sendmsg, ECONNREFUSED, 1, 0, "sendmsg ECONNREFUSED", 0, 0, 0, 0 },
+    { SYS_sendmsg, EIO, 1, 0, "sendmsg EIO (a route without GSO)", 0, 0, 0, 0 },
+    { SYS_sendmsg, EINVAL, 1, 0, "sendmsg EINVAL (a kernel without UDP_SEGMENT)", 0, 0, 0, 0 },
+    /* and a train a full socket holds back meeting it full again, or no memory to hold it (dropped, as a queue on the way
+     * would drop it): the client's HTTP/3 trains are among the scenario's first 48 sendmsg calls ("faults places") */
+    { SYS_sendmsg, EAGAIN | TWICE, 1, 0, "sendmsg EAGAIN twice", 0, 0, 0, 0 },
+    { SYS_sendmsg, EAGAIN | STARVED, 1, 0, "sendmsg EAGAIN and no memory", 0, 0, 0, 0 },
     { SYS_connect, ECONNREFUSED, 1, 0, "connect ECONNREFUSED", 0, 0, 0, 0 },
     { SYS_poll, EINTR, 1, 0, "poll EINTR", 0, 0, 0, 0 },
     { SYS_poll, ENOMEM, 1, 0, "poll ENOMEM", 0, 0, 0, 0 },
@@ -4604,7 +5065,7 @@ int main(int argc, char **argv)
     }
     qp_tls_server.ticket_keys = &quic_ticket_keys;
     /* (M4 step 6b) QUIC's configurations, once, before any count (children inherit them as made) */
-    if (qp_setup() != 0) {
+    if (qp_setup() != 0 || build_h3_upstream() != 0) {      /* ((C4b) and the upstream client's own, over quic_peer.h's) */
         fprintf(stderr, "faults: the library refused the QUIC configurations\n");
         return 1;
     }
@@ -4649,8 +5110,7 @@ int main(int argc, char **argv)
         scenario_trust_first = entry->trust;
         scenario_h3_client_first = entry->h3client;
         quic_must_serve = entry->quic;     /* judged as the sweep judges it */
-        notify_nr = entry->nr;
-        notify_err = entry->err;
+        notify_entry(entry);
         if (strcmp(argv[1], "call-from") == 0) {
             notify_fail_at = -1;
             notify_site = site_address(argv[3]);
@@ -4663,6 +5123,40 @@ int main(int argc, char **argv)
         }
         int r = in_child(start_supervised, 0, how, sizeof how);
         printf("faults: %s, call %s failing: %s\n", entry->name, argv[3], r == 0 ? "the child ended by itself" : how);
+        return r == 0 ? 0 : 1;
+    }
+    if (argc == 3 && strcmp(argv[1], "places") == 0) {
+        /* faults places NAME: (C4b) one supervised run of an entry's scenario with nothing failing: whether a place's calls lie
+         * among the sweep's numbers, for a path only a later call from it reaches. Exit 0 when the scenario ended by itself. */
+        const struct sweep_entry *entry = NULL;
+        for (size_t i = 0; i < sizeof sweep_entries / sizeof sweep_entries[0]; i++)
+            if (strcmp(sweep_entries[i].name, argv[2]) == 0)
+                entry = &sweep_entries[i];
+        if (entry == NULL) {
+            fprintf(stderr, "faults: no sweep entry is named '%s'\n", argv[2]);
+            return 1;
+        }
+        notify_seen = shared_longs(1);
+        call_sites = shared_longs(CALL_SITES_LONGS);
+        if (notify_seen == NULL || call_sites == NULL)
+            return 1;
+        scenario_workers = entry->workers;
+        scenario_flags = entry->flags;
+        scenario_https_first = entry->https;
+        scenario_trust_first = entry->trust;
+        scenario_h3_client_first = entry->h3client;
+        notify_entry(entry);
+        notify_fail_at = 0;
+        int r = in_child(start_supervised, 0, how, sizeof how);
+        long places = atomic_load(&call_sites[CALL_SITES]);
+        for (long i = 0; i < places && i < CALL_SITES; i++) {
+            char where[160];
+            site_name((uintptr_t)atomic_load(&call_sites[i]), where, sizeof where);
+            printf("  %s: %ld calls, the first number %ld\n", where, atomic_load(&call_sites[CALL_SITES + 1 + i]),
+                   atomic_load(&call_sites[2 * CALL_SITES + 1 + i]));
+        }
+        printf("faults: %s: %ld calls from %ld places; %s\n", entry->name, atomic_load(notify_seen), places,
+               r == 0 ? "the scenario ended by itself" : how);
         return r == 0 ? 0 : 1;
     }
     if (argc == 3 && strcmp(argv[1], "sweep") == 0) {

@@ -159,6 +159,18 @@ internal sealed unsafe class RawH3Origin : IDisposable
     /// <returns>Its CLOSED event's code.</returns>
     public ulong CloseCode(int peer = 1) => Await(e => e.Kind == QuicApi.EventClosed, $"connection {peer}'s close", peer).A;
 
+    /// <summary>The codes the clients' RESET_STREAM and STOP_SENDING frames carried so far, on every connection. From any
+    /// thread.</summary>
+    /// <returns>One for each stream's direction ended so, in the order they came, a connection after the other.</returns>
+    public List<ulong> CancelCodes()
+    {
+        lock (gate)
+        {
+            return [.. peers.SelectMany(p => p.Connection.Events)
+                .Where(e => e.Kind is QuicApi.EventStreamReset or QuicApi.EventStopSending).Select(e => e.B)];
+        }
+    }
+
     /// <summary>Runs a test's own work on a connection from the test's thread, under the lock the origin's thread holds for
     /// every call it makes, and sends what it left due.</summary>
     /// <param name="work">The work.</param>
@@ -206,6 +218,11 @@ internal sealed unsafe class RawH3Origin : IDisposable
         side.Dispose();
         world.Dispose();
     }
+
+    /// <summary>Whether what comes is consumed at once, so that the windows move on (the default); false: only what a test
+    /// consumes itself. Set with the origin: a connection's first requests come in the same turn as its handshake's end, so a
+    /// script that turned consuming off when it connected would find octets consumed already.</summary>
+    public bool Consumes { get; init; } = true;
 
     /// <summary>Sends one datagram to a client, unless the test loses it.</summary>
     /// <param name="datagram">The datagram.</param>
@@ -277,8 +294,12 @@ internal sealed unsafe class RawH3Origin : IDisposable
     /// <param name="from">The client's address.</param>
     private void Take(byte[] datagram, IPEndPoint from)
     {
-        H3Peer? peer = peers.FirstOrDefault(p => p.Client.Equals(from));
-        if (peer is not null)
+        // The newest of that address. A new client's socket may draw the port of one whose connection is over - once in some
+        // 28,000 dials, the ephemeral ports' number -: its Initial begins a connection of its own, where the old one would drop
+        // it and the dial time out.
+        H3Peer? peer = peers.LastOrDefault(p => p.Client.Equals(from));
+        bool reused = peer?.Connection.State >= QuicApi.StateDraining && datagram.Length >= 1200 && (datagram[0] & 0xC0) == 0xC0;
+        if (peer is not null && !reused)
         {
             peer.Connection.Receive(datagram, Now);
             return;
@@ -292,7 +313,7 @@ internal sealed unsafe class RawH3Origin : IDisposable
             return;
         }
 
-        accepted.AutoConsume = true;
+        accepted.AutoConsume = Consumes;
         peers.Add(new H3Peer(this, peers.Count + 1, accepted, from));
     }
 
@@ -315,6 +336,10 @@ internal sealed unsafe class RawH3Origin : IDisposable
 
     /// <summary>Whether requests are handed over at their HEADERS.</summary>
     internal bool Early => early;
+
+    /// <summary>The lock the origin's thread holds for every call it makes: what a peer's reads for a test's thread take too
+    /// (the same thread may take it again).</summary>
+    internal Lock Gate => gate;
 }
 
 /// <summary>
@@ -338,6 +363,9 @@ internal sealed class H3Peer : IDisposable
 
     /// <summary>The requests handed to the script already.</summary>
     private readonly HashSet<ulong> given = [];
+
+    /// <summary>The request streams whose FIN came, their octets all in <see cref="octets"/>.</summary>
+    private readonly HashSet<ulong> ended = [];
 
     /// <summary>The events handled so far.</summary>
     private int handled;
@@ -438,21 +466,54 @@ internal sealed class H3Peer : IDisposable
         }
     }
 
-    /// <summary>The octets a request stream carried so far, as they came.</summary>
+    /// <summary>Sends the client one datagram of the test's own - no packet at all, say - past the connection.</summary>
+    /// <param name="datagram">Its octets (none: an empty datagram).</param>
+    public void SendRaw(byte[] datagram) => origin.SendOne(datagram, Client);
+
+    /// <summary>Sends the client a 1-RTT packet of frames the library's own server would never write, sealed under the
+    /// connection's real key, the next of its own numbers.</summary>
+    /// <param name="frames">The frames (padded to 32 octets).</param>
+    /// <exception cref="InvalidOperationException">The connection has no 1-RTT key yet.</exception>
+    public unsafe void Forge(byte[] frames)
+    {
+        (byte[] secret, int suite) = Connection.Secret(3, write: true) ?? throw new InvalidOperationException("no 1-RTT secret yet");
+        SendRaw(QuicWire.Short(QuicApi.V1, QuicLoss.PeerId(Connection.Connection), QuicLoss.TakeNumber(Connection.Connection),
+            [.. frames, .. new byte[Math.Max(0, 32 - frames.Length)]], suite, secret));
+    }
+
+    /// <summary>The octets a request stream carried so far, as they came. From any thread.</summary>
     /// <param name="stream">The stream.</param>
     /// <returns>A copy.</returns>
-    public byte[] Raw(ulong stream) => octets.TryGetValue(stream, out List<byte>? so) ? [.. so] : [];
+    public byte[] Raw(ulong stream)
+    {
+        lock (origin.Gate)
+        {
+            return octets.TryGetValue(stream, out List<byte>? so) ? [.. so] : [];
+        }
+    }
 
-    /// <summary>The request a stream carried so far: its HEADERS decoded, its DATA joined.</summary>
+    /// <summary>The request a stream carried so far: its HEADERS decoded, its DATA joined. From any thread.</summary>
     /// <param name="stream">The stream.</param>
     /// <returns>The request (no fields until its HEADERS came whole).</returns>
-    public H3ScriptRequest Request(ulong stream) => Parse(stream, Raw(stream));
+    public H3ScriptRequest Request(ulong stream)
+    {
+        lock (origin.Gate)
+        {
+            return Parse(stream, Raw(stream));
+        }
+    }
 
-    /// <summary>Whether a request stream's FIN came.</summary>
+    /// <summary>Whether a request stream's FIN came, and every octet before it can be read (<see cref="Raw"/>): the
+    /// connection's own events say so a moment sooner, before the origin's thread kept their octets. From any thread.</summary>
     /// <param name="stream">The stream.</param>
     /// <returns>True once it did.</returns>
-    public bool Ended(ulong stream) =>
-        Connection.Events.Exists(e => e.Kind == QuicApi.EventStream && e.A == stream && (e.Flags & QuicApi.EfFin) != 0);
+    public bool Ended(ulong stream)
+    {
+        lock (origin.Gate)
+        {
+            return ended.Contains(stream);
+        }
+    }
 
     /// <summary>The request streams that began and whose FIN has not come.</summary>
     /// <returns>Each one's number and octets so far.</returns>
@@ -478,6 +539,11 @@ internal sealed class H3Peer : IDisposable
 
                 so.AddRange(e.Data ?? []);
                 bool fin = (e.Flags & QuicApi.EfFin) != 0;
+                if (fin)
+                {
+                    ended.Add(e.A);
+                }
+
                 if (given.Contains(e.A) || (!fin && !origin.Early))
                 {
                     continue;

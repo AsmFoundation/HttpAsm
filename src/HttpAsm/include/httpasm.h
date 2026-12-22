@@ -7395,7 +7395,9 @@ typedef struct httpasm_quic_config {
                                            _uni slots, each raised again (MAX_STREAMS) only as one
                                            of its streams ends */
     uint32_t segments;                  /* (4b) writes a stream keeps until acknowledged (0: 8): a
-                                           write past them is refused until ACKED frees one */
+                                           write past them is refused until ACKED frees one. (C4b)
+                                           Writes whose octets lie in memory one right behind another
+                                           count as one (httpasm_quic_stream_write) */
     uint32_t reassembly;                /* (4b) octets of stream data held - out of order, or past a
                                            full event array - in blocks of HTTPASM_QUIC_POOL_BLOCK
                                            (0: 32,768; rounded up to a block) */
@@ -7823,7 +7825,9 @@ int64_t httpasm_quic_stream_open(httpasm_quic_connection *c, int unidirectional)
  * what was written before, and a FIN after it when fin is non-zero (nothing may be written after
  * a FIN). The octets are NOT copied: they must stay as they are until an ACKED event's count
  * passes them, the stream's side is reset (httpasm_quic_stream_reset, a STOP_SENDING event) or the
- * connection closes. length may be 0 with fin. Returns 0, or -1: an unknown or ended stream, the
+ * connection closes. (M5's client, C4b) Octets that lie in memory right behind the last write's join
+ * it: a caller that fills one buffer in many small writes takes one of config.segments, however many
+ * they are. length may be 0 with fin. Returns 0, or -1: an unknown or ended stream, the
  * peer's unidirectional stream (receive-only), a FIN or a reset already, every segment in use
  * (config.segments: an ACKED event frees them), more than 2^62 - 1 octets written in all, length 0
  * without fin, or a connection closing or closed. */
@@ -9083,11 +9087,12 @@ typedef enum httpasm_upstream_member_flags {
                                            octets a paused or absent reader left are held up to it; the
                                            request's body is not copied but read by QUIC until
                                            acknowledged - a lent one comes back as ever, what was not
-                                           acknowledged then copied -; and a connection with a stream
-                                           open pings within a third of QUIC's idle timeout, whatever
-                                           ping_delay_ms says, or the timeout would end a slow answer's
-                                           connection (RFC 9114 5.1). A connection quiet to within a
-                                           second of that timeout is not used again */
+                                           acknowledged then copied, an upload's pieces as
+                                           httpasm_upstream_post_upload says -; and a connection with a
+                                           stream open pings within a third of QUIC's idle timeout,
+                                           whatever ping_delay_ms says, or the timeout would end a slow
+                                           answer's connection (RFC 9114 5.1). A connection quiet to
+                                           within a second of that timeout is not used again */
 } httpasm_upstream_member_flags;
 
 /* (M5's client, C1) How an upstream treats its failures, (C3a step 3) how many HTTP/2
@@ -9439,7 +9444,8 @@ typedef struct httpasm_upstream_piece {
 #define HTTPASM_UPSTREAM_LENGTH_UNKNOWN  ((size_t)-1)  /* (C2) httpasm_upstream_post_upload's length: chunked */
 
 /* (C2) A lent piece given back, on the worker: status 0 once its octets left (over TLS, once sealed into records; (C3b)
- * over HTTP/2, once copied into the stream's DATA frames), < 0 when the upload ended without them - the upload's
+ * over HTTP/2, once copied into the stream's DATA frames; (C4b) over HTTP/3, once the server acknowledged them, but a
+ * small piece's once copied: httpasm_upstream_post_upload), < 0 when the upload ended without them - the upload's
  * failure, -ECANCELED for a piece that reached an upload already ended (or one whose body a final answer refused, or
  * (C3b) over HTTP/2 one held when the answer ended first), -EINVAL for one after the last piece. The piece and its
  * octets are the caller's again in this call. (C2: Expect: 100-continue) piece NULL, status 0: an upload that
@@ -9474,7 +9480,16 @@ typedef void (*httpasm_upstream_sent)(void *context, httpasm_upstream_piece *pie
  * stream is reset with CANCEL and the pieces held go back with -ECANCELED. Refused by the server (REFUSED_STREAM, or
  * past GOAWAY's last stream id) it goes again only while no piece went back - else it fails -ECONNRESET. With
  * Expect: 100-continue a final answer first refuses the body as above, but the stream is reset with CANCEL and the
- * connection kept. */
+ * connection kept.
+ * (C4b) To an HTTP/3 member it is a stream the same way, and a piece comes back later: QUIC reads its octets where they
+ * lie, to send them again if they are lost, until the server acknowledged them - a round trip, or as long as the
+ * server's windows hold them back. So a caller that wants the path kept full lends as many octets as it holds (its
+ * bandwidth times its round trip), not one piece at a time. A small piece (8 KiB at most, no larger one out before it)
+ * is copied instead and comes back at once, while no more than 256 KiB of the upload wait for their acknowledgment: a
+ * caller that flushes a little at a time waits for no round trip. Pieces still out when the answer ends come back 0,
+ * what the server had not acknowledged copied and still on its way - past 1 MiB of it, or without the memory, the rest
+ * is cancelled and they come back -ECANCELED. A server that asks for no more of the body (STOP_SENDING) gives them
+ * back -ECANCELED too, and its answer still comes. */
 int httpasm_upstream_post_upload(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
                                  size_t length, uint32_t flags, httpasm_upstream_head head,
                                  httpasm_upstream_body on_body, httpasm_upstream_sent on_sent, void *context,

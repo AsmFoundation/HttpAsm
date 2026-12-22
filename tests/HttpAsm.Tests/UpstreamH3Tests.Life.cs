@@ -50,6 +50,8 @@ public sealed unsafe partial class UpstreamH3Tests
         Assert.Equal(Einval, Create(o => o with { Quic = other.Config }));                       // no h3 offered
         Assert.Equal(Einval, Create(o => o with { Quic = client.Config, Tls = tcp.Pointer }));   // TLS over TCP: no such member
         Assert.Equal(Einval, Create(o => o with { Quic = client.Config }, UpstreamAbi.MemberPlain));
+        Assert.Equal(0, Create(o => o with { Tls = tcp.Pointer }, UpstreamAbi.MemberTls));
+        Assert.Equal(Einval, Create(o => o with { Quic = client.Config, Tls = tcp.Pointer }, UpstreamAbi.MemberTls));   // none over QUIC
         Assert.Equal(Einval, Create(o => o with { TlsOptions = client.Options }, UpstreamAbi.MemberH2c));
         for (uint flags = 5; flags <= 9; flags++)
         {
@@ -88,6 +90,9 @@ public sealed unsafe partial class UpstreamH3Tests
         clock.Restart();
         Assert.Equal(Etimedout, Once(engine, client.Upstream(nobody, o => o with { ConnectTimeoutMs = 300 })));
         Assert.InRange(clock.ElapsedMilliseconds, 290, 5_000);
+        using var other = new RawH3Origin((_, _) => { }, protocols: ["h9"]);         // (as long as "h3")
+        using var alike = new H3UpstreamConfig(protocols: ["h3", "h9"]);
+        Assert.Equal(Eproto, Once(engine, alike.Upstream(other.Port)));
         using var hq = new RawH3Origin((_, _) => { }, protocols: ["hq-interop"]);
         Assert.Equal(-(0x1000 + 0x0100 + 120), Once(engine, client.Upstream(hq.Port)));
         Assert.Equal(Eproto, Once(engine, both.Upstream(hq.Port)));
@@ -197,7 +202,6 @@ public sealed unsafe partial class UpstreamH3Tests
     /// </summary>
     [Fact]
     [Requirement("RFC9114-5.1-1")]
-    [Requirement("RFC9000-10.1.2-2")]
     public void KeepsAConnectionThatOwesAnAnswer()
     {
         Platform.RequireLinuxX64();
@@ -284,10 +288,11 @@ public sealed unsafe partial class UpstreamH3Tests
     /// <summary>
     /// Cancels (httpasm_upstream_cancel), each -ECANCELED at once: a request still waiting for the handshake, one waiting
     /// for a stream, one whose answer never came (its stream cancelled both ways: H3_REQUEST_CANCELLED), a streamed body in
-    /// the middle - the connection serving on -, and one whose answer already came, which finds nothing.
+    /// the middle - the connection serving on -, and one whose answer already came, which finds nothing. No stream ends with
+    /// H3_REQUEST_REJECTED: that code is the server's.
     /// </summary>
     [Fact]
-    [Requirement("RFC9114-4.1.1-5#1", "RFC9114-4.1.1-2", "RFC9114-4.1.1-1#1")]
+    [Requirement("RFC9114-4.1.1-5#1", "RFC9114-4.1.1-5#3", "RFC9114-4.1.1-2", "RFC9114-4.1.1-1#1")]
     public void CancelsARequestWhereverItIs()
     {
         Platform.RequireLinuxX64();
@@ -335,6 +340,7 @@ public sealed unsafe partial class UpstreamH3Tests
             engine.Cancel(done);
             Assert.Equal("ok", Get(engine, upstream, "/ok").BodyText);
             Assert.Equal("ok", done.BodyText);
+            Assert.All(origin.CancelCodes(), code => Assert.Equal((ulong)H3Codes.RequestCancelled, code));
             Native.UpstreamDestroy(nobody);
         });
     }
@@ -515,10 +521,9 @@ public sealed unsafe partial class UpstreamH3Tests
     public void ShakesHandsThroughLoss()
     {
         Platform.RequireLinuxX64();
-        var random = new Random(1);
         using var origin = new RawH3Origin((peer, request) => peer.Answer(request.Stream, request.Body))
         {
-            Lose = (_, _) => random.Next(7) == 0,
+            Lose = OneInSeven(1),
         };
         using var client = new H3UpstreamConfig();
         nint[] upstreams = [.. Enumerable.Range(0, 60).Select(_ => client.Upstream(origin.Port, Patient))];
@@ -545,6 +550,20 @@ public sealed unsafe partial class UpstreamH3Tests
         }
     }
 
+    /// <summary>
+    /// A network that loses one datagram in seven each way, a generator of its own for each direction: the n-th datagram of a
+    /// direction meets the same fate in every run. Footgun: a formula of the count is easily no chance at all - one that
+    /// stepped by nearly a multiple of seven lost seven in a row, then none for forty, and a run of lost acknowledgments costs
+    /// a probe timeout each, every one twice the last.
+    /// </summary>
+    /// <param name="seed">The pattern's seed.</param>
+    /// <returns>The origin's <see cref="RawH3Origin.Lose"/>.</returns>
+    private static Func<bool, int, bool> OneInSeven(int seed)
+    {
+        Random fromClients = new(seed), toClients = new(seed + 1000);
+        return (fromClient, _) => (fromClient ? fromClients : toClients).Next(7) == 0;
+    }
+
     /// <summary>An upstream's times for a network that loses datagrams: a minute for the dial and for each answer. The default
     /// dial, 3 s, ends with the second first flight lost: QUIC's timeouts for it are 1 s, then 2 s more (RFC 9002 6.2.2).</summary>
     /// <param name="o">The options.</param>
@@ -561,7 +580,7 @@ public sealed unsafe partial class UpstreamH3Tests
         Platform.RequireLinuxX64();
         using var origin = new RawH3Origin((peer, request) => peer.Answer(request.Stream, request.Body))
         {
-            Lose = (fromClient, n) => (n * 2654435761 >> 7) % 7 == (fromClient ? 3 : 5),
+            Lose = OneInSeven(3),
         };
         Against(origin, upstream =>
         {

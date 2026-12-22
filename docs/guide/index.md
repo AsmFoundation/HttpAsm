@@ -13,7 +13,7 @@ and calls it through one C ABI.
 | Part | Built |
 |---|---|
 | A server | HTTP/1.1 and HTTP/2 (cleartext with prior knowledge, or over TLS by ALPN), HTTP/3 over QUIC beside them on the same port; per-CPU workers on epoll or io_uring; handlers, deferred answers from any thread, or rings taken in batches; server push |
-| A client | HTTP/1.1 in the clear or over TLS; HTTP/2 to upstream members - in the clear by prior knowledge, or over TLS when ALPN chooses h2 - many requests on one connection (or more past the server's stream limit), their answers whole or streamed, each with its own timeout, their bodies whole or in pieces as they come, Expect: 100-continue held for the server's word (not released yet); HTTP/3 over QUIC with many requests at once and 0-RTT; IPv4 and IPv6 alike |
+| A client | HTTP/1.1 in the clear or over TLS; HTTP/2 and HTTP/3 to upstream members - HTTP/2 in the clear by prior knowledge, or over TLS when ALPN chooses h2; HTTP/3 over QUIC by prior knowledge - many requests on one connection (or more past the server's stream limit), their answers whole or streamed, each with its own timeout, their bodies whole or in pieces as they come, Expect: 100-continue held for the server's word (not released yet); a blocking client for HTTP/3 too, with many requests at once and 0-RTT; IPv4 and IPv6 alike |
 | TLS | TLS 1.3 and 1.2, both roles, as an engine any program can drive: resumption, 0-RTT, post-quantum hybrids, ECH, certificate compression, delegated credentials, client certificates |
 | QUIC | versions 1 and 2, both roles, as a connection any program can drive: streams, datagrams, migration, path MTU discovery, loss recovery, CUBIC, NewReno, HyStart++, Careful Resume |
 | Certificates | X.509 validation and path building, server identity, CRLs, OCSP, fetching, Certificate Transparency, PKCS #12 |
@@ -24,7 +24,7 @@ and calls it through one C ABI.
 
 - **Other platforms:** Linux x64 alone, until the protocols are complete.
 - **HTTP/2 in the blocking client** (`httpasm_client_*`): the asynchronous upstream client speaks HTTP/2, in the
-  clear by prior knowledge or over TLS by ALPN; the blocking client speaks HTTP/1.1.
+  clear by prior knowledge or over TLS by ALPN; the blocking client speaks HTTP/1.1 and HTTP/3.
 - **Streaming bodies:** a server reads a request's body whole before its handler runs, within `max_body`.
 - **A host's own event loop driving HttpAsm's** through one waitable descriptor: designed, not built.
 - **The `HttpClient` handler's later phases:** HTTP/3, redirects, cookies, decompression, credentials and proxies.

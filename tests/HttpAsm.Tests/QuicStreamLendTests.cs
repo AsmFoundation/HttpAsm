@@ -8,7 +8,8 @@ namespace HttpAsm.Tests;
 /// The three calls M5's client asks of the QUIC core (C4a; quic_stream.asm, quic_conn.asm), over the I/O-free link:
 /// httpasm_quic_stream_detach, which gives a lent buffer back before the peer acknowledged its octets by moving them to a copy;
 /// httpasm_quic_streams_left, how many streams may open now, asked without telling the peer anything; and
-/// httpasm_quic_idle_timeout, the timeout in force once both sides said theirs.
+/// httpasm_quic_idle_timeout, the timeout in force once both sides said theirs. And what C4b asks of httpasm_quic_stream_write:
+/// octets that lie in memory right behind the last write's join its segment.
 /// </summary>
 public sealed unsafe class QuicStreamLendTests
 {
@@ -168,8 +169,132 @@ public sealed unsafe class QuicStreamLendTests
     }
 
     /// <summary>
+    /// Writes in a row, each one's octets right behind the last one's in memory, are one segment however many they are: with a
+    /// single segment a stream takes a buffer in a hundred writes, some of them after its first octets were sent and
+    /// acknowledged, and refuses one octet from anywhere else - which it takes once the segment's every octet is acknowledged,
+    /// as it then takes the buffer's own next octets in a segment of their own. What is unacknowledged counts them all, and the
+    /// peer receives them in the order written.
+    /// </summary>
+    [Fact]
+    public void JoinsWritesThatLieInARow()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.Side(world, true);
+        using QuicSide client = QuicPaths.Side(world, false, more: c => c->Segments = 1);
+        using QuicLink link = Connected(client, server);
+        QuicEndpoint c = link.Client;
+        byte[] data = [.. Enumerable.Range(0, 30_000).Select(i => (byte)((i * 13) ^ (i >> 7)))];
+        using var buffer = new Lent(data);
+        using var other = new Lent([0xAA]);
+        Assert.Equal(0, c.OpenStream());
+        for (int i = 0; i < 50; i++)
+        {
+            Assert.Equal(0, c.WriteNative(0, buffer.Pointer + (i * 200), 200));
+        }
+
+        Assert.Equal(-1, c.WriteNative(0, other.Pointer, 1));                       // the one segment is in use
+        Assert.Equal(-1, c.WriteNative(0, buffer.Pointer + 10_001, 1));             // a gap of one octet is not a row
+        Assert.Equal(-1, c.WriteNative(0, buffer.Pointer, 200));                    // nor is what came before
+        Assert.Equal(10_000, Unacknowledged(c, 0));
+
+        // its first two datagrams arrive and are acknowledged, the rest of them wait: the segment, sent in part and acknowledged
+        // in part, grows on
+        List<(byte[] Datagram, QuicPath Path)> window = c.SendAll(link.Now);
+        Assert.True(window.Count > 4, link.Describe());
+        link.Cross(true, window[0].Datagram, window[0].Path);
+        link.Cross(true, window[1].Datagram, window[1].Path);
+        link.Now += link.Delay;
+        foreach ((byte[] d, QuicPath p) in link.Server!.SendAll(link.Now))
+        {
+            link.Cross(false, d, p);
+        }
+
+        link.Now += link.Delay;
+        Assert.InRange(Unacknowledged(c, 0), 10_000 - (2 * QuicApi.MinDatagram), 9_000);
+        for (int i = 50; i < 100; i++)
+        {
+            Assert.Equal(0, c.WriteNative(0, buffer.Pointer + (i * 200), 200));
+        }
+
+        Assert.Equal(-1, c.WriteNative(0, other.Pointer, 1));
+        foreach ((byte[] d, QuicPath p) in window.Skip(2))
+        {
+            link.Cross(true, d, p);
+        }
+
+        QuicPaths.Drive(link, rounds: 400);
+        Assert.Equal(0, Unacknowledged(c, 0));
+
+        // all of it acknowledged, the segment is free: the next octets in the buffer take it anew, then nothing else may
+        Assert.Equal(0, c.WriteNative(0, buffer.Pointer + 20_000, 5_000));
+        Assert.Equal(-1, c.WriteNative(0, other.Pointer, 1));
+        Assert.Equal(0, c.WriteNative(0, buffer.Pointer + 25_000, 5_000, fin: true));   // (the FIN with octets that join)
+        QuicPaths.Drive(link, rounds: 400);
+        (byte[] got, bool fin) = link.Server.Delivered(0);
+        Assert.True(fin && got.AsSpan().SequenceEqual(data), $"{got.Length} of {data.Length}, fin {fin}");
+    }
+
+    /// <summary>
+    /// Only the last write's segment grows: octets right behind an earlier one's, with another write between, take a segment of
+    /// their own - joined to the earlier one they would reach the peer out of the order written -, wherever in the ring of
+    /// segments the last one lies: six rounds of three segments each start at every place of the ring's four.
+    /// </summary>
+    [Fact]
+    public void JoinsTheLastWriteAlone()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.Side(world, true);
+        using QuicSide client = QuicPaths.Side(world, false, more: c => c->Segments = 4);
+        using QuicLink link = Connected(client, server);
+        QuicEndpoint c = link.Client;
+        Assert.Equal(0, c.OpenStream());
+        var expected = new List<byte>();
+        var buffers = new List<Lent>();
+        for (int round = 0; round < 6; round++)
+        {
+            var a = new Lent([.. Enumerable.Range(0, 300).Select(i => (byte)(i + round))]);
+            var b = new Lent([.. Enumerable.Range(0, 300).Select(i => (byte)(200 - i - round))]);
+            buffers.AddRange([a, b]);
+            void Write(Lent from, int at)
+            {
+                Assert.Equal(0, c.WriteNative(0, from.Pointer + at, 100));
+                expected.AddRange(new ReadOnlySpan<byte>(from.Pointer + at, 100).ToArray());
+            }
+
+            Write(a, 0);
+            Write(b, 0);
+            Write(b, 100);                                                          // behind the last: b's segment
+            Write(a, 100);                                                          // behind a's, b's between: a third
+            Write(a, 200);                                                          // behind the last again
+            QuicPaths.Drive(link, rounds: 60);
+            Assert.Equal(0, Unacknowledged(c, 0));                                  // (every segment free: the next round's begin
+        }                                                                           // three places on in the ring)
+
+        // four at once fill the ring; the fifth is refused, and the last one's row still grows
+        Lent[] four = [.. Enumerable.Range(0, 4).Select(i => new Lent([.. Enumerable.Repeat((byte)(0x10 + i), 200)]))];
+        buffers.AddRange(four);
+        foreach (Lent lent in four)
+        {
+            Assert.Equal(0, c.WriteNative(0, lent.Pointer, 100));
+            expected.AddRange(new ReadOnlySpan<byte>(lent.Pointer, 100).ToArray());
+        }
+
+        Assert.Equal(-1, c.WriteNative(0, four[0].Pointer + 100, 100));
+        Assert.Equal(0, c.WriteNative(0, four[3].Pointer + 100, 100, fin: true));
+        expected.AddRange(new ReadOnlySpan<byte>(four[3].Pointer + 100, 100).ToArray());
+        QuicPaths.Drive(link, rounds: 60);
+        (byte[] got, bool fin) = link.Server!.Delivered(0);
+        Assert.True(fin && got.AsSpan().SequenceEqual(expected.ToArray()),
+            $"{got.Length} of {expected.Count}, fin {fin}, first difference at {got.AsSpan().CommonPrefixLength(expected.ToArray())}");
+        buffers.ForEach(b => b.Dispose());
+    }
+
+    /// <summary>
     /// Detached at random moments over a link that loses one datagram in seven, 60 patterns a case: a client writes a stream
-    /// of 1 to 100,000 octets in lent buffers of random sizes, and now and then detaches it, every buffer it had lent
+    /// of 1 to 100,000 octets in lent buffers of random sizes - (C4b) each in one write or in parts one behind another, which
+    /// join a segment -, and now and then detaches it, every buffer it had lent
     /// scribbled over at once and the copy lent in their place. Whatever was in flight, acknowledged out of order or lost,
     /// the server receives the stream as it was written, whole.
     /// </summary>
@@ -193,18 +318,32 @@ public sealed unsafe class QuicStreamLendTests
             random.NextBytes(data);
             Assert.Equal(0, c.OpenStream());
             var lent = new List<Lent>();
+            Lent? parts = null;                                     // (C4b) the buffer written in part, and how far
+            int partsAt = 0;
             int written = 0, detached = 0;
             bool Deliver(bool fromClient, byte[] d, QuicPath p) => random.Next(7) != 0;
             for (int round = 0; round < 3000 && !link.Server!.Delivered(0).Fin; round++)
             {
-                if (written < data.Length && random.Next(3) == 0)
+                if (parts is not null && random.Next(2) == 0)
+                {
+                    int length = random.Next(3) == 0 ? parts.Length - partsAt : random.Next(1, parts.Length - partsAt + 1);
+                    if (c.WriteNative(0, parts.Pointer + partsAt, (nuint)length, written + length == data.Length) == 0)
+                    {
+                        written += length;
+                        partsAt += length;
+                        parts = partsAt == parts.Length ? null : parts;
+                    }
+                }
+                else if (parts is null && written < data.Length && random.Next(3) == 0)
                 {
                     var buffer = new Lent(data.AsSpan(written, Math.Min(random.Next(1, 30_000), data.Length - written)));
-                    bool last = written + buffer.Length == data.Length;
-                    if (c.WriteNative(0, buffer.Pointer, (nuint)buffer.Length, last) == 0)
+                    int length = random.Next(2) == 0 ? buffer.Length : random.Next(1, buffer.Length + 1);
+                    bool last = written + length == data.Length;
+                    if (c.WriteNative(0, buffer.Pointer, (nuint)length, last) == 0)
                     {
-                        written += buffer.Length;
+                        written += length;
                         lent.Add(buffer);
+                        (parts, partsAt) = length < buffer.Length ? (buffer, length) : (null, 0);
                     }
                     else
                     {
@@ -217,7 +356,7 @@ public sealed unsafe class QuicStreamLendTests
                 {
                     var copy = new Lent(new byte[left]);
                     Assert.Equal(left, Native.QuicStreamDetach(c.Connection, 0, copy.Pointer, (nuint)left));
-                    foreach (Lent buffer in lent)
+                    foreach (Lent buffer in lent.Where(b => b != parts))
                     {
                         buffer.Scribble();
                         buffer.Dispose();
@@ -225,6 +364,12 @@ public sealed unsafe class QuicStreamLendTests
 
                     lent.Clear();
                     lent.Add(copy);
+                    if (parts is not null)
+                    {
+                        new Span<byte>(parts.Pointer, partsAt).Fill(0xEE);          // (C4b) what of it was written; the rest is to go
+                        lent.Add(parts);
+                    }
+
                     detached++;
                 }
 

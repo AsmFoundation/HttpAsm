@@ -28,6 +28,12 @@
 ; the rest is cancelled, as HTTP/2 cancels what its output had not taken. Each datagram's acknowledgments are handled before
 ; its streams' octets, so the usual answer - the request acknowledged in the datagram that answers it - keeps nothing.
 ;
+; (C4b) An upload's pieces (httpasm_upstream_send) are lent the same way: each goes back to its caller once the server
+; acknowledged its octets. A small one (UH3_COPY_PIECE) with none lent before it is copied into a block of the stream's
+; instead, and goes back at once: its caller may have few pieces, and a flush of a few octets should not cost it one for a
+; round trip. A known length is one DATA frame from the start, its pieces the frame's octets; an unknown one is a DATA frame
+; a piece, its head in the piece's own words. A content held for the server's 100 (Continue) holds its frame's head too.
+;
 ; An answer: each stream's octets go through a reader of its own (httpasm_h3_read). A section whole in its datagram is
 ; decoded where it lies, one cut between datagrams gathered first (uh3s.section); heads, trailers and bodies then follow
 ; uh2.asm's rules through its routines. What a reader took is told to QUIC as consumed, which moves the stream's window
@@ -47,6 +53,9 @@ default rel
 %include "internal/driver.inc"
 
 extern ha_tls_random                        ; random.asm: httpasm_tls_random, hidden - its address taken PC-relatively
+extern ha_uh2_piece_done                    ; uh2.asm (C4b): an upload's first piece back to its caller
+extern ha_uh2_untime                        ;   a stream that waits on its caller has no window running
+extern ha_uh2_time                          ;   one that waits on the server has, from now
 extern ha_heap_set                          ; timers.asm: (rdi = heap, rsi = item, rdx = us, -1 none)
 extern ha_heap_remove                       ;   (rdi = heap, rsi = item)
 extern ha_heap_top                          ;   (rdi = heap) -> rax the earliest item, or 0
@@ -1049,8 +1058,9 @@ uh3_read:
     mov     r15, rax                        ; the batch's octets left
     lea     r14, [r13 + uqw.in]             ; the next datagram
     mov     [rsp + RD_SIZE], eax            ; one datagram, unless UDP_GRO says a batch
-    ; The control messages: the ECN mark (IP_TOS one octet, IPV6_TCLASS an int, their low two bits; none: Not-ECT) and
-    ; UDP_GRO's segment size. The walk ends at the control's end, or at a header that claims less than itself.
+    ; The control messages, those the socket asked for alone (ha_uh3_dial), so their level tells them apart: UDP_GRO's segment
+    ; size, and the ECN mark - IP_TOS's one octet, or over IPv6 IPV6_TCLASS's int, whose first octet holds the same bits; the
+    ; low two of them (none: Not-ECT). The walk ends at the control's end, or at a header that claims less than itself.
     xor     ebp, ebp
     lea     rsi, [r13 + uqw.cmsg]
     mov     rdx, [rsp + RD_MSG + MH_CONTROLLEN]
@@ -1062,29 +1072,15 @@ uh3_read:
     mov     rcx, [rsi]                      ; cmsg_len
     cmp     rcx, CMSG_DATA
     jb      .heard
-    mov     eax, [rsi + CMSG_LEVEL]
-    mov     edi, [rsi + CMSG_TYPE]
-    cmp     eax, SOL_UDP
+    cmp     dword [rsi + CMSG_LEVEL], SOL_UDP
     je      .udp
-    cmp     eax, IPPROTO_IP
-    jne     .mark6
-    cmp     edi, IP_TOS
-    jne     .next_cmsg
     movzx   ebp, byte [rsi + CMSG_DATA]
     and     ebp, 3
     jmp     .next_cmsg
-.mark6:
-    cmp     edi, IPV6_TCLASS                ; (the one other level asked for: IPPROTO_IPV6)
-    jne     .next_cmsg
-    mov     ebp, [rsi + CMSG_DATA]
-    and     ebp, 3
-    jmp     .next_cmsg
 .udp:
-    cmp     edi, UDP_GRO
-    jne     .next_cmsg
     mov     eax, [rsi + CMSG_DATA]
     test    eax, eax
-    jz      .next_cmsg
+    cmovz   eax, [rsp + RD_SIZE]            ; (never 0; a size of none would never end the batch)
     mov     [rsp + RD_SIZE], eax
 .next_cmsg:
     add     rcx, 7
@@ -1229,9 +1225,7 @@ uh3_events:
     add     r12, uh3.side
     call    ha_h3c_uni_data                 ; (r12 = the shared part, r15 = the event)
     sub     r12, uh3.side
-    mov     rdx, [r15 + httpasm_quic_event.length]
-    test    rdx, rdx
-    jz      .broken
+    mov     rdx, [r15 + httpasm_quic_event.length]  ; (0, a FIN alone: nothing told)
     lea     rdi, [r12 + uh3.side + h3c.conn]
     mov     rsi, [r15 + httpasm_quic_event.a]
     call    httpasm_quic_stream_consumed    ; (a stream stopped since: every octet counted already, nothing changes)
@@ -1286,8 +1280,9 @@ uh3_events:
 ; uh3_connected: the handshake completed (CONNECTED: the protocol ALPN chose). "h3" is the one this client speaks: another
 ;   the configuration offered beside it is refused, as TLS over TCP refuses a protocol its member cannot use (UH2_REFUSED,
 ;   -EPROTO, QUIC's no_application_protocol: RFC 9001 8.1). Then our control stream (RFC 9114 6.2.1) - a server that lets us
-;   open no unidirectional stream leaves HTTP/3 none: H3_GENERAL_PROTOCOL_ERROR -, and the connection is the engine's
-;   (US_H2): its queue's windows run from now, and the turn's end starts it.
+;   open no unidirectional stream leaves HTTP/3 none: refused alike, H3_GENERAL_PROTOCOL_ERROR, for the next connection
+;   would meet the same -, and the connection is the engine's (US_H2): its queue's windows run from now, and the turn's
+;   end starts it.
 ;   The QUIC idle timeout in force narrows the keep-alive: a connection with a stream open pings after a third of it in
 ;   silence - RFC 9114 5.1 expects a client to keep the transport open while an answer is owed -, whatever the upstream's own
 ;   delay when that is longer; one carrying nothing closes a second before it (a quarter of a short one), past which the
@@ -1347,13 +1342,14 @@ uh3_connected:
     xor     eax, eax
     jmp     .out
 .no_control:
-    mov     edi, HTTPASM_H3_GENERAL_PROTOCOL_ERROR
-    call    uh3_conn_error
-    jmp     .out
+    mov     esi, HTTPASM_H3_GENERAL_PROTOCOL_ERROR
+    mov     edx, 1                          ; an application's close
+    jmp     .refused
 .not_h3:
-    lea     rdi, [r12 + uh3.side + h3c.conn]
     mov     esi, QUIC_NO_APPLICATION_PROTOCOL
-    xor     edx, edx                        ; a transport's close
+    xor     edx, edx                        ; a transport's
+.refused:
+    lea     rdi, [r12 + uh3.side + h3c.conn]
     xor     ecx, ecx
     xor     r8d, r8d
     call    httpasm_quic_close
@@ -1416,17 +1412,14 @@ uh3_closed:
 
 ; -----------------------------------------------------------------------------
 ; uh3_failed: h3c.fail, what the shared code (client_quic.asm) does with a rule the server broke on its unidirectional
-;   streams: the first code kept, HC_FAILED set. The connection closes once that code returned (uh3_events' .broken): it
-;   still reads the shared part it was called with.
+;   streams: the code kept, HC_FAILED set. That code reads no further once it is, and the connection closes when it
+;   returned (uh3_events' .broken; not here: it still reads the shared part it was called with), so one is all there ever is.
 ;   In: r12 = the shared part, edi = the code. A leaf: clobbers nothing.
 ; -----------------------------------------------------------------------------
 align 16
 uh3_failed:
-    test    dword [r12 + h3c.flags], HC_FAILED
-    jnz     .out
     or      dword [r12 + h3c.flags], HC_FAILED
     mov     [r12 - uh3.side + uh3.error], edi
-.out:
     ret
 
 ; -----------------------------------------------------------------------------
@@ -1630,8 +1623,8 @@ uh3_take:
     ret
 
 ; -----------------------------------------------------------------------------
-; uh3_give: a stream's block is done with: the section it was gathering and the content it kept go, and the block back to
-;   the pool (or freed, when it is one of its own).
+; uh3_give: a stream's block is done with: the section it was gathering, the content it kept and (C4b) the blocks of its
+;   copied pieces go, and the block back to the pool (or freed, when it is one of its own).
 ;   In: r12, rdi = the block; called with rsp 16-aligned. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1645,8 +1638,16 @@ uh3_give:
 .kept:
     mov     rdi, [r14 + uh3s.kept]
     test    rdi, rdi
-    jz      .block
+    jz      .copies
     call    free wrt ..plt
+.copies:
+    mov     rdi, [r14 + uh3s.copies]
+    test    rdi, rdi
+    jz      .block
+    mov     rax, [rdi + uh3k.next]
+    mov     [r14 + uh3s.copies], rax
+    call    free wrt ..plt
+    jmp     .copies
 .block:
     test    dword [r14 + uh3s.flags], UH3S_LARGE
     jnz     .large
@@ -1663,8 +1664,10 @@ uh3_give:
 ; -----------------------------------------------------------------------------
 ; ha_uh3_headers: (uh2_headers_out's place, its contract) a request's field list (conn.fields) as its stream's HEADERS: a
 ;   new QUIC stream, the section encoded against the static table alone (RFC 9204: our encoder never inserts), its frame's
-;   head written just before it - and behind it the head of the DATA frame its whole body will be, so head and frame head
-;   are one write -, given to QUIC with the FIN when no content follows.
+;   head written just before it, given to QUIC with the FIN when no content follows. Content whose length is known - a
+;   whole body, or (C4b) an upload of a declared length - is one DATA frame: its head is written behind the section, so
+;   both heads are one write, but for a content that waits for the server's 100 (usend.hold), which its frame's head waits
+;   with (uh3s.data_head).
 ;   A list past the server's SETTINGS_MAX_FIELD_SECTION_SIZE is not sent (RFC 9114 4.2.2: a client that knows the limit
 ;   should not) - the request fails with HEAD_TOO_LARGE, as one past our own room.
 ;   In: rbx = conn, r12 = its block, rdi = usend, esi = the list's records, r8d = H2_FLAG_END_STREAM (no content) or 0;
@@ -1689,11 +1692,6 @@ ha_uh3_headers:
     mov     r13, rdi
     mov     [rsp + HD_COUNT], esi
     mov     [rsp + HD_END], r8d
-    mov     eax, -95                        ; TEMPORARY (C4b): -EOPNOTSUPP
-    test    dword [r13 + usend.stream], UST_UPLOAD
-    jnz     .out
-    cmp     qword [r13 + usend.hold], 0
-    jne     .out
     ; The list's size as the limit counts it (RFC 9114 4.2.2: each field's name, value and 32), when the server gave one.
     cmp     qword [r12 + uh3.side + h3c.peer_field_limit], -1
     je      .within
@@ -1751,13 +1749,30 @@ ha_uh3_headers:
     rep     movsb
     cmp     dword [rsp + HD_END], 0
     jne     .write
-    ; The whole body follows in one DATA frame: its head goes with ours (its octets from where they lie: ha_uh3_content).
-    lea     rdi, [r15 + rbp]
-    mov     esi, 16
-    xor     edx, edx                        ; HTTPASM_H3_FRAME_DATA
+    ; Content follows. Its length known, it is one DATA frame, whose head goes with ours - or waits with the content for the
+    ; server's 100 - (its octets from where they lie: ha_uh3_content); (C4b) an upload of unknown length is a DATA frame a
+    ; piece, one of length 0 none. (Mutation testing: without the unknown length's test nothing changes, by luck: .upload_left
+    ; is -1 then, a length no frame's head can hold, and the writer writes none.)
     mov     rcx, [r13 + usend.h2_data_left]
+    test    dword [r13 + usend.stream], UST_UPLOAD
+    jz      .length_known
+    test    dword [r13 + usend.stream], UST_CHUNKED
+    jnz     .write
+    mov     rcx, [r13 + usend.upload_left]  ; (all of it: a request that goes again gave no piece back)
+    test    rcx, rcx
+    jz      .write
+.length_known:
+    lea     rdi, [r15 + rbp]
+    mov     [r14 + uh3s.data_at], rdi
+    mov     esi, UH3_DATA_HEAD
+    xor     edx, edx                        ; HTTPASM_H3_FRAME_DATA
     call    httpasm_h3_write_head
+    cmp     qword [r13 + usend.hold], 0
+    jne     .held
     add     rbp, rax
+    jmp     .write
+.held:
+    mov     [r14 + uh3s.data_head], eax
 .write:
     lea     rdi, [r12 + uh3.side + h3c.conn]
     mov     rsi, [r14 + uh3s.id]
@@ -1766,6 +1781,7 @@ ha_uh3_headers:
     mov     r8d, [rsp + HD_END]             ; the FIN with it when no content follows
     call    httpasm_quic_stream_write       ; (a fresh stream takes its first write)
     mov     [r14 + uh3s.written], rbp
+    mov     [r14 + uh3s.piece_from], rbp    ; (C4b) an upload's first piece begins here - a held one's past its frame's head
     mov     [r13 + usend.h3_stream], r14
     mov     rax, [r14 + uh3s.id]
     lea     ecx, [rax + 1]
@@ -1797,10 +1813,17 @@ ha_uh3_headers:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_uh3_content: (uh2_send_data's place, its contract) a request's content given to QUIC: a whole body in one write, from
-;   where it lies - the caller's memory or the record's - with the FIN. QUIC sends it as its windows let it and reads it
-;   again after a loss, until it is acknowledged.
-;   In: rbx = conn, r12 = its block, rdi = usend (open, with content left); called with rsp 16-aligned. Out: eax = 0.
+; ha_uh3_content: (uh2_send_data's place, its contract) a request's content given to QUIC, which sends it as its windows let it
+;   and reads it again after a loss, until it is acknowledged:
+;   - first the DATA frame's head a content held for the server's 100 waited with;
+;   - a whole body in one write, from where it lies - the caller's memory or the record's -, with the FIN;
+;   - (C4b) an upload's pieces taken and not given yet, in order, the last with the FIN: a small one copied and back to its
+;     caller at once (uh3_copy), any other lent until its acknowledgment (uh3_pieces_back). One past a known length's rest,
+;     or a last one short of it, fails the upload (-EMSGSIZE), as over HTTP/2. Out of pieces, the stream waits on its caller:
+;     piece_take finds its connection by usend.upload_conn, and its window runs only while the server has pieces to
+;     acknowledge.
+;   What QUIC has no segment for (config.segments) stays, and goes in the turn of the acknowledgment that frees one.
+;   In: rbx = conn, r12 = its block, rdi = usend (open, with content to go); called with rsp 16-aligned. Out: eax = 0.
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_uh3_content:function hidden (ha_uh3_content.end - ha_uh3_content)
@@ -1811,19 +1834,132 @@ ha_uh3_content:
     push    r15                             ; three pushes: aligned for the calls
     mov     r13, rdi
     mov     r14, [r13 + usend.h3_stream]
-    mov     r15, [r13 + usend.h2_data_left]
-    lea     rdi, [r12 + uh3.side + h3c.conn]
-    mov     rsi, [r14 + uh3s.id]
+    test    dword [r13 + usend.stream], UST_UNWANTED
+    jnz     .out                            ; an upload refused, or whose stream ended: nothing of it goes, no frame's head
+    mov     ecx, [r14 + uh3s.data_head]
+    test    ecx, ecx
+    jz      .framed
+    mov     rdx, [r14 + uh3s.data_at]
+    xor     r8d, r8d
+    call    uh3_write                       ; (right behind the request's head, whose segment it joins: refused only by a
+    test    eax, eax                        ; connection closing)
+    jnz     .out
+    mov     dword [r14 + uh3s.data_head], 0
+    mov     rax, [r14 + uh3s.written]
+    mov     [r14 + uh3s.piece_from], rax    ; (an upload's: its first piece begins behind it)
+.framed:
+    test    dword [r13 + usend.stream], UST_UPLOAD
+    jnz     .piece
     mov     rdx, [r13 + usend.h2_data]
-    mov     rcx, r15
+    mov     rcx, [r13 + usend.h2_data_left]
     mov     r8d, 1
-    call    httpasm_quic_stream_write       ; (its second write: refused only by a connection closing, whose end is told next)
-    add     [r14 + uh3s.written], r15
+    call    uh3_write
+    test    eax, eax
+    jnz     .out
     mov     qword [r13 + usend.h2_data_left], 0
     or      dword [r13 + usend.h2_flags], UH2S_ENDED_LOCAL
     cmp     qword [r13 + usend.body], 0
     jne     .out                            ; lent: the caller's
     or      dword [r14 + uh3s.flags], UH3S_COPIED
+    jmp     .out
+.piece:
+    ; The next piece: behind the last one QUIC still reads, or the list's first when it reads none.
+    lea     rax, [r13 + usend.piece_first]
+    mov     rcx, [r14 + uh3s.piece_out]
+    test    rcx, rcx
+    jz      .next
+    lea     rax, [rcx + PIECE_NEXT]
+.next:
+    mov     r15, [rax]
+    test    r15, r15
+    jz      .starved
+    mov     rcx, [r15 + httpasm_upstream_piece.length]
+    test    dword [r13 + usend.stream], UST_CHUNKED
+    jnz     .sized
+    ; A known length holds, counted from the pieces that went back (usend.upload_left) and the ones QUIC still reads.
+    mov     rax, [r13 + usend.upload_left]
+    add     rax, [r14 + uh3s.piece_from]
+    sub     rax, [r14 + uh3s.written]
+    cmp     rcx, rax
+    ja      .misfit
+    je      .sized
+    test    dword [r15 + httpasm_upstream_piece.flags], HTTPASM_UPSTREAM_PIECE_LAST
+    jnz     .misfit
+.sized:
+    ; Small, and nothing lent before it - pieces go back in their order -: copied, unless the server is far behind already,
+    ; or its own head went before QUIC ran out of segments (a second one would frame it twice).
+    cmp     qword [r14 + uh3s.piece_out], 0
+    jne     .lend
+    test    dword [r14 + uh3s.flags], UH3S_FRAMED
+    jnz     .lend
+    cmp     rcx, UH3_COPY_PIECE
+    ja      .lend
+    mov     rax, [r14 + uh3s.written]
+    sub     rax, [r14 + uh3s.acked]
+    cmp     rax, UH3_COPY_MAX
+    ja      .lend
+    call    uh3_copy                        ; eax = 0: its octets went, from our copy
+    test    eax, eax
+    jnz     .lend                           ; no memory for a copy, or no segment: lent, or it waits
+    mov     rax, [r14 + uh3s.written]
+    mov     [r14 + uh3s.piece_from], rax    ; the next piece begins there
+    mov     rdi, r13
+    call    ha_uh2_piece_done               ; its caller's again; eax = 1: it was the last
+    test    eax, eax
+    jz      .piece
+    or      dword [r13 + usend.h2_flags], UH2S_ENDED_LOCAL
+    jmp     .out
+.lend:
+    mov     rcx, [r15 + httpasm_upstream_piece.length]
+    test    rcx, rcx
+    jz      .octets                         ; (no octets: no frame)
+    test    dword [r13 + usend.stream], UST_CHUNKED
+    jz      .octets
+    test    dword [r14 + uh3s.flags], UH3S_FRAMED
+    jnz     .octets                         ; its head went in an earlier turn
+    lea     rdi, [r15 + PIECE_DATA_HEAD]
+    mov     esi, UH3_DATA_HEAD
+    xor     edx, edx                        ; HTTPASM_H3_FRAME_DATA
+    call    httpasm_h3_write_head
+    mov     [r15 + PIECE_DATA_SIZE], al
+    lea     rdx, [r15 + PIECE_DATA_HEAD]
+    mov     ecx, eax
+    xor     r8d, r8d
+    call    uh3_write
+    test    eax, eax
+    jnz     .out
+    or      dword [r14 + uh3s.flags], UH3S_FRAMED
+.octets:
+    mov     rdx, [r15 + httpasm_upstream_piece.octets]
+    mov     rcx, [r15 + httpasm_upstream_piece.length]
+    mov     r8d, [r15 + httpasm_upstream_piece.flags]
+    and     r8d, HTTPASM_UPSTREAM_PIECE_LAST
+    mov     rax, rcx
+    or      rax, r8
+    jz      .given                          ; neither octets nor the end: nothing to write
+    call    uh3_write
+    test    eax, eax
+    jnz     .out
+.given:
+    and     dword [r14 + uh3s.flags], ~UH3S_FRAMED
+    mov     [r14 + uh3s.piece_out], r15
+    test    dword [r15 + httpasm_upstream_piece.flags], HTTPASM_UPSTREAM_PIECE_LAST
+    jz      .piece
+    or      dword [r13 + usend.h2_flags], UH2S_ENDED_LOCAL
+    jmp     .settled
+.starved:
+    or      dword [r13 + usend.h2_flags], UH2S_STARVED
+    mov     [r13 + usend.upload_conn], rbx
+.settled:
+    mov     rdi, r13
+    mov     rsi, [r14 + uh3s.acked]
+    call    uh3_pieces_back                 ; (one with no octets waits for no acknowledgment)
+    jmp     .out
+.misfit:
+    mov     rdi, r13
+    mov     esi, H2_CANCEL
+    mov     edx, -EMSGSIZE
+    call    ha_uh2_stream_error             ; (its pieces back with the error, then head(): ha_uh2_end)
 .out:
     xor     eax, eax
     pop     r15
@@ -1831,6 +1967,188 @@ ha_uh3_content:
     pop     r13
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; uh3_write: octets given to QUIC on a request's stream, and counted.
+;   In: r12, r14 = the stream's state, rdx = the octets, rcx = their count, r8d = nonzero for the FIN with them (then the
+;   count may be 0); called with rsp 16-aligned. Out: eax = 0, or -1 - QUIC has no segment free, or the connection is
+;   closing -, nothing taken. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+uh3_write:
+    push    rcx                             ; one push: aligned for the call
+    lea     rdi, [r12 + uh3.side + h3c.conn]
+    mov     rsi, [r14 + uh3s.id]
+    call    httpasm_quic_stream_write
+    pop     rcx
+    test    eax, eax
+    jnz     .out
+    add     [r14 + uh3s.written], rcx
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; uh3_copy: (C4b) a small piece's octets - with a DATA head before them when the length is unknown - copied behind the ones
+;   before, into the stream's last block or a new one, and given to QUIC from there, the FIN with the last piece's. Pieces
+;   copied in a row are one segment of QUIC's, for they lie in a row (httpasm_quic_stream_write). A piece of no octets
+;   needs no copy: the FIN alone, or nothing.
+;   In: r12, r13 = usend, r14 = the stream's state, r15 = the piece (UH3_COPY_PIECE octets at most); called with rsp
+;   16-aligned. Out: eax = 0, or nonzero: nothing written (no memory, or QUIC took nothing). Clobbers the caller-saved
+;   registers.
+; -----------------------------------------------------------------------------
+CP_BLOCK    equ 0
+CP_COUNT    equ 8       ; the octets, their DATA head counted
+CP_FRAME    equ 24      ; + 24: aligned for the calls
+align 16
+uh3_copy:
+    sub     rsp, CP_FRAME
+    mov     rcx, [r15 + httpasm_upstream_piece.length]
+    test    rcx, rcx
+    jz      .empty
+    ; Room for the octets and a head: the last block's, or a new one's.
+    mov     rax, [r14 + uh3s.copies_last]
+    test    rax, rax
+    jz      .new
+    mov     edx, [rax + uh3k.used]
+    lea     rdx, [rdx + rcx + UH3_DATA_HEAD]
+    cmp     rdx, UH3_COPY_ROOM
+    jbe     .room
+.new:
+    mov     edi, uh3k.octets + UH3_COPY_ROOM
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .refused
+    xor     ecx, ecx
+    mov     [rax + uh3k.next], rcx
+    mov     [rax + uh3k.end], rcx
+    mov     [rax + uh3k.used], ecx
+    mov     rdx, [r14 + uh3s.copies_last]
+    test    rdx, rdx
+    jz      .first
+    mov     [rdx + uh3k.next], rax
+    jmp     .linked
+.first:
+    mov     [r14 + uh3s.copies], rax
+.linked:
+    mov     [r14 + uh3s.copies_last], rax
+.room:
+    mov     [rsp + CP_BLOCK], rax
+    mov     edx, [rax + uh3k.used]
+    lea     rdi, [rax + uh3k.octets + rdx]
+    xor     eax, eax                        ; no head: the octets of the one frame its length began
+    test    dword [r13 + usend.stream], UST_CHUNKED
+    jz      .octets
+    mov     esi, UH3_DATA_HEAD
+    xor     edx, edx                        ; HTTPASM_H3_FRAME_DATA
+    mov     rcx, [r15 + httpasm_upstream_piece.length]
+    call    httpasm_h3_write_head
+.octets:
+    mov     rcx, [r15 + httpasm_upstream_piece.length]
+    lea     rdx, [rax + rcx]
+    mov     [rsp + CP_COUNT], rdx
+    mov     r8, [rsp + CP_BLOCK]
+    mov     edi, [r8 + uh3k.used]
+    lea     rdx, [r8 + uh3k.octets + rdi]   ; where these begin
+    lea     rdi, [rdx + rax]
+    mov     rsi, [r15 + httpasm_upstream_piece.octets]
+    rep     movsb
+    mov     rcx, [rsp + CP_COUNT]
+    mov     r8d, [r15 + httpasm_upstream_piece.flags]
+    and     r8d, HTTPASM_UPSTREAM_PIECE_LAST
+    call    uh3_write
+    test    eax, eax
+    jnz     .out
+    mov     r8, [rsp + CP_BLOCK]
+    mov     ecx, [rsp + CP_COUNT]
+    add     [r8 + uh3k.used], ecx
+    mov     rcx, [r14 + uh3s.written]
+    mov     [r8 + uh3k.end], rcx
+    jmp     .out
+.empty:
+    xor     eax, eax
+    mov     r8d, [r15 + httpasm_upstream_piece.flags]
+    and     r8d, HTTPASM_UPSTREAM_PIECE_LAST
+    jz      .out
+    xor     edx, edx
+    call    uh3_write
+    jmp     .out
+.refused:
+    mov     eax, -1
+.out:
+    add     rsp, CP_FRAME
+    ret
+
+; -----------------------------------------------------------------------------
+; uh3_pieces_back: (C4b) the pieces QUIC reads no more go back to their caller, in order (on_sent, 0: ha_uh2_piece_done) -
+;   those whose octets, their DATA head counted, all lie before an offset: what the server acknowledged, or all that was
+;   written once a copy took their place (ha_uh3_own) -, and the blocks of copied pieces acknowledged whole are done with:
+;   freed, or the last one empty again. A piece of no octets waits for nothing. Then a stream out of pieces and with none
+;   lent waits on its caller alone: no window of its runs, unless its answer began (its reader's state times it then).
+;   In: rbx, r12, rdi = usend (an upload's, its stream open), rsi = the offset; called with rsp 16-aligned. Clobbers the
+;   caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+uh3_pieces_back:
+    push    r13
+    push    r14
+    push    r15                             ; three pushes: aligned for the calls
+    mov     r13, rdi
+    mov     r14, [r13 + usend.h3_stream]
+    mov     r15, rsi
+.piece:
+    cmp     qword [r14 + uh3s.piece_out], 0
+    je      .copies
+    mov     rsi, [r13 + usend.piece_first]
+    mov     rax, [rsi + httpasm_upstream_piece.length]
+    test    rax, rax
+    jz      .back
+    test    dword [r13 + usend.stream], UST_CHUNKED
+    jz      .sized
+    movzx   ecx, byte [rsi + PIECE_DATA_SIZE]
+    add     rax, rcx
+.sized:
+    add     rax, [r14 + uh3s.piece_from]    ; its end
+    cmp     rax, r15
+    ja      .copies                         ; not all of it: nor any behind it
+    mov     [r14 + uh3s.piece_from], rax
+.back:
+    cmp     rsi, [r14 + uh3s.piece_out]
+    jne     .others
+    mov     qword [r14 + uh3s.piece_out], 0 ; it was the last one lent
+.others:
+    mov     rdi, r13
+    call    ha_uh2_piece_done
+    jmp     .piece
+.copies:
+    mov     rdi, [r14 + uh3s.copies]
+    test    rdi, rdi
+    jz      .waits
+    cmp     [rdi + uh3k.end], r15
+    ja      .waits
+    mov     rax, [rdi + uh3k.next]
+    test    rax, rax
+    jz      .empty
+    mov     [r14 + uh3s.copies], rax
+    call    free wrt ..plt
+    jmp     .copies
+.empty:
+    ; The last: the next small pieces' again. (Mutation testing: without it that block is freed once a new one follows it - an
+    ; allocation for each 16 KiB of small pieces, nothing else.)
+    mov     dword [rdi + uh3k.used], 0
+.waits:
+    test    dword [r13 + usend.h2_flags], UH2S_STARVED
+    jz      .out
+    cmp     qword [r14 + uh3s.piece_out], 0
+    jne     .out
+    test    dword [r13 + usend.h2_flags], UH2S_FINAL
+    jnz     .out
+    mov     rdi, r13
+    call    ha_uh2_untime
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    ret
 
 ; -----------------------------------------------------------------------------
 ; uh3_state: the state of one of our request streams, wherever it is: its request's (open), or lingering.
@@ -1863,7 +2181,7 @@ uh3_state:
 ; -----------------------------------------------------------------------------
 ; uh3_acked: the server acknowledged a stream's first b octets (ACKED; EF_FIN: the FIN too, our side done). An open
 ;   request's window runs from now while some are still to go - the server is taking its content, as an HTTP/2 WINDOW_UPDATE
-;   says -; a lingering stream's block goes once all are.
+;   says -, and (C4b) an upload's pieces among them go back to their caller; a lingering stream's block goes once all are.
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1879,7 +2197,7 @@ uh3_acked:
     jz      .more
     or      dword [rax + uh3s.flags], UH3S_SENT
     test    rdx, rdx
-    jnz     .out
+    jnz     .open
     mov     rdi, [rax + uh3s.next]
     mov     [rcx], rdi                      ; off the lingering list
     mov     rdi, rax
@@ -1889,7 +2207,14 @@ uh3_acked:
     test    rdx, rdx
     jz      .out
     mov     rdi, rdx
-    call    ha_uh2_touch
+    call    ha_uh2_touch                    ; (keeps rdi, not rdx)
+    mov     rdx, rdi
+.open:
+    test    dword [rdx + usend.stream], UST_UPLOAD
+    jz      .out
+    mov     rdi, rdx
+    mov     rsi, [r15 + httpasm_quic_event.b]
+    call    uh3_pieces_back
 .out:
     add     rsp, 8
     ret
@@ -1898,7 +2223,8 @@ uh3_acked:
 ; ha_uh3_own: a request's content is about to leave its caller's memory or its record's - head() gives a lent body back
 ;   (uh2_stream_head), an answer's end frees the record (uh3_finish): what QUIC may still read of it moves to the stream's
 ;   block first. A copied body's octets (the record's .bytes) go with it as they are; a lent one's rest is copied, and the
-;   stream reads the copy (httpasm_quic_stream_detach). Nothing to do when all of it was acknowledged, or the side was reset.
+;   stream reads the copy (httpasm_quic_stream_detach). Nothing to do when all of it was acknowledged, or the side was reset -
+;   nor (C4b) for an upload, whose pieces are lent past head() and settled at the answer's end alone (uh3_finish).
 ;   In: rbx, r12, rdi = usend (open); called with rsp 16-aligned. Out: eax = 0, or -ENOMEM (nothing changed). Clobbers the
 ;   caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -1918,7 +2244,32 @@ ha_uh3_own:
     test    dword [r14 + uh3s.flags], UH3S_COPIED
     jnz     .copied
     cmp     qword [r13 + usend.body], 0
-    je      .owned                          ; no content but the head, which is the block's
+    je      .owned                          ; no content but the head, which is the block's - or an upload's
+    call    uh3_detach
+    jmp     .out
+.copied:
+    and     dword [r14 + uh3s.flags], ~UH3S_COPIED
+    mov     rax, [r13 + usend.bytes]
+    mov     [r14 + uh3s.kept], rax
+    mov     qword [r13 + usend.bytes], 0    ; the block's now
+.owned:
+    xor     eax, eax
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; uh3_detach: what a stream still has unacknowledged is copied into a block the stream's state keeps (uh3s.kept), and QUIC
+;   reads the copy from now on: every buffer lent to the stream is its caller's again.
+;   In: r12, r14 = the stream's state (.kept 0), r15 = the octets (> 0: written less acknowledged); called with rsp
+;   16-aligned. Out: eax = 0, or -ENOMEM (nothing changed). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+uh3_detach:
+    sub     rsp, 8
     mov     rdi, r15
     call    malloc wrt ..plt
     test    rax, rax
@@ -1929,30 +2280,21 @@ ha_uh3_own:
     mov     rdx, rax
     mov     rcx, r15
     call    httpasm_quic_stream_detach      ; (the count is the core's own: it fits; refused by a connection closing, which
-    jmp     .owned                          ; reads nothing any more)
-.copied:
-    and     dword [r14 + uh3s.flags], ~UH3S_COPIED
-    mov     rax, [r13 + usend.bytes]
-    mov     [r14 + uh3s.kept], rax
-    mov     qword [r13 + usend.bytes], 0    ; the block's now
-.owned:
-    xor     eax, eax
-    jmp     .out
+    xor     eax, eax                        ; reads nothing any more)
+    add     rsp, 8
+    ret
 .no_memory:
     mov     eax, -ENOMEM
-.out:
-    pop     r15
-    pop     r14
-    pop     r13
+    add     rsp, 8
     ret
-.end:
 
 ; -----------------------------------------------------------------------------
 ; uh3_finish: a stream's answer is about to end (its FIN came, everything before it read): what its request still has on the
 ;   way is settled first, for the engine's routines free the record. All given to QUIC: up to UH3_KEEP octets not
 ;   acknowledged yet are kept for their acknowledgment (ha_uh3_own) and the stream lingers - RFC 9114 4.1 asks a client whose
 ;   request was not aborted to go on sending it; more, or no memory to keep them, are cancelled: UH2S_ENDED_LOCAL goes, and
-;   the engine resets our side with H3_REQUEST_CANCELLED, as it does for content never given to QUIC.
+;   the engine resets our side with H3_REQUEST_CANCELLED, as it does for content never given to QUIC. (C4b) An upload's
+;   pieces still lent are copied the same way and go back, sent (on_sent, 0); cancelled, they go back -ECANCELED.
 ;   In: rbx, r12, rdi = usend (open); called with rsp 16-aligned. Clobbers the caller-saved registers but rdi.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1966,6 +2308,8 @@ uh3_finish:
     sub     rcx, [rax + uh3s.acked]
     cmp     rcx, UH3_KEEP
     ja      .cancel
+    cmp     qword [rax + uh3s.piece_out], 0
+    jne     .pieces
     push    rdi                             ; one push: aligned for the call
     call    ha_uh3_own
     pop     rdi
@@ -1975,6 +2319,27 @@ uh3_finish:
     and     dword [rdi + usend.h2_flags], ~UH2S_ENDED_LOCAL
 .out:
     ret
+.pieces:
+    push    r14
+    push    r15
+    push    rdi                             ; three pushes: aligned for the calls
+    mov     r14, rax
+    mov     r15, rcx
+    call    uh3_detach
+    test    eax, eax
+    jnz     .kept_none
+    mov     rdi, [rsp]
+    mov     rsi, [r14 + uh3s.written]
+    call    uh3_pieces_back                 ; all of them: QUIC reads the copy
+    pop     rdi
+    pop     r15
+    pop     r14
+    ret
+.kept_none:
+    pop     rdi
+    pop     r15
+    pop     r14
+    jmp     .cancel
 
 ; -----------------------------------------------------------------------------
 ; ha_uh3_control: (uh2_control's place, its contract) the engine ends a stream - RST_STREAM in HTTP/2: over QUIC both its
@@ -2092,7 +2457,12 @@ ha_uh3_leave:
 ; uh3_stopped: the server asked one of our request streams to stop (STOP_SENDING: the core reset our side already and gave
 ;   its buffers back): nothing more of the request goes - a content still held for the server's 100 never does, an upload's
 ;   pieces come back -, and the answer may still come: RFC 9114 4.1 lets a server answer early and stop the rest with
-;   H3_NO_ERROR, and forbids discarding that answer.
+;   H3_NO_ERROR, and forbids discarding that answer. (C4b) A server that rejects a request unprocessed stops both its
+;   directions, with H3_REQUEST_REJECTED (RFC 9114 4.1.1), and either may be read first: its STOP_SENDING gives no piece
+;   back, for with none back the upload goes again at the reset (uh3_reset). Whatever the stream waited on before - an
+;   upload out of pieces waits on its caller, with no window -, it waits on the server from now, unless its answer began
+;   (its reader's state times it then). No acknowledgment is told of a side that was reset, so nothing looks at the pieces
+;   that were out (uh3s.piece_out) again.
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -2113,8 +2483,15 @@ uh3_stopped:
 .content:
     or      dword [r14 + usend.h2_flags], UH2S_ENDED_LOCAL
     mov     qword [r14 + usend.h2_data_left], 0
+    test    dword [r14 + usend.h2_flags], UH2S_FINAL
+    jnz     .upload
+    mov     rdi, r14
+    call    ha_uh2_time
+.upload:
     test    dword [r14 + usend.stream], UST_UPLOAD
     jz      .out
+    cmp     qword [r15 + httpasm_quic_event.b], HTTPASM_H3_REQUEST_REJECTED
+    je      .out
     mov     rdi, r14
     mov     esi, -ECANCELED
     call    ha_uh2_upload_stop
@@ -2408,8 +2785,6 @@ uh3_stream:
     jmp     .out
 .stray:
     ; No request awaits it (answered, failed, cancelled): counted, so the window the server sends in moves on.
-    test    rbp, rbp
-    jz      .open
     lea     rdi, [r12 + uh3.side + h3c.conn]
     mov     rsi, [r15 + httpasm_quic_event.a]
     mov     rdx, rbp
