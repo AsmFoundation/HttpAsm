@@ -182,7 +182,10 @@ public sealed unsafe partial class UpstreamH3Tests
         using var origin = new RawH3Origin((peer, request) =>
         {
             peer.Answer(request.Stream, "early"u8.ToArray());
-            Volatile.Write(ref deaf, request.Path == "/early");                     // (it hears nothing of the content from here on)
+            if (request.Stream == 0)
+            {
+                Volatile.Write(ref deaf, true);     // It hears nothing of the content from here on, until the test lets it: the others' heads
+            }                                       // may come only then, and must not make it deaf again.
         }, early: true)
         {
             Lose = (fromClient, _) => fromClient && Volatile.Read(ref deaf),

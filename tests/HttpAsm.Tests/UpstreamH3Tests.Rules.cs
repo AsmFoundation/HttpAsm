@@ -593,8 +593,8 @@ public sealed unsafe partial class UpstreamH3Tests
 
     /// <summary>
     /// The server's stream limit (MAX_STREAMS): requests past it wait for a stream and go as the server raises it - it does
-    /// as streams end -, all on one connection; with HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS they open another, within
-    /// max_connections.
+    /// as streams end -, all on one connection; with HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS they open others, one after
+    /// another, within max_connections.
     /// </summary>
     /// <param name="multiple">The flag.</param>
     [Theory]
@@ -634,8 +634,203 @@ public sealed unsafe partial class UpstreamH3Tests
                 Assert.Equal((0, "ok"), (call.Error, call.BodyText));
             }
 
-            Assert.Equal(multiple ? 2 : 1, origin.Peers().Count);         // (a new connection takes the rest: its limit not known yet)
+            Assert.InRange(origin.Peers().Count, multiple ? 2 : 1, multiple ? 3 : 1);   // (as many as were needed before streams ended)
         }, o => o with { Flags = o.Flags | (multiple ? UpstreamAbi.MultipleHttp3Connections : 0), MaxConnections = 3 });
+    }
+
+    /// <summary>
+    /// Requests that all came before the first connection opened, when its server's limit was not known: with the flag what the limit
+    /// leaves waiting goes on to another connection when each opens, two streams each here, up to max_connections; without it they
+    /// wait, each answered as a stream ends.
+    /// </summary>
+    /// <param name="multiple">The flag.</param>
+    /// <param name="most">max_connections.</param>
+    /// <param name="connections">The connections at the origin while none of the seven is answered.</param>
+    [Theory]
+    [InlineData(true, 64, 4)]
+    [InlineData(true, 3, 3)]
+    [InlineData(true, 1, 1)]
+    [InlineData(false, 64, 1)]
+    public void SpreadsWhatWaitedForTheFirstConnection(bool multiple, uint most, int connections)
+    {
+        Platform.RequireLinuxX64();
+        var held = new List<(H3Peer Peer, ulong Stream)>();
+        bool released = false;
+        using var origin = new RawH3Origin((peer, request) =>
+        {
+            if (Volatile.Read(ref released))
+            {
+                peer.Answer(request.Stream, "ok"u8.ToArray());
+            }
+            else
+            {
+                held.Add((peer, request.Stream));
+            }
+        }, parameters: p => p with { InitialMaxStreamsBidi = 2 });
+        origin.Asleep = true;
+        Against(origin, upstream =>
+        {
+            using var engine = new H2Engine();
+            H2Call[] calls = [.. Enumerable.Range(0, 7).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
+            Pause.AtLeast(50);
+            origin.Asleep = false;
+            int streams = Math.Min(7, connections * 2);
+            Until(() => origin.Peers().Sum(p => p.Requests.Count) == streams, $"{streams} streams");
+            Pause.AtLeast(100);
+            Assert.Equal((connections, streams), (origin.Peers().Count, origin.Peers().Sum(p => p.Requests.Count)));
+            origin.Do(_ =>
+            {
+                Volatile.Write(ref released, true);
+                foreach ((H3Peer peer, ulong stream) in held)
+                {
+                    peer.Answer(stream, "ok"u8.ToArray());
+                    peer.Flush();
+                }
+            });
+            foreach (H2Call call in calls)
+            {
+                call.Wait();
+                Assert.Equal((0, "ok"), (call.Error, call.BodyText));
+            }
+
+            Assert.Equal(connections, origin.Peers().Count);
+        }, o => o with
+        {
+            Flags = o.Flags | (multiple ? UpstreamAbi.MultipleHttp3Connections : 0), MaxConnections = most, ConnectTimeoutMs = 9_000,
+            TryDurationMs = 20,                                 // (past when they are placed again: they were tried nowhere yet)
+        });
+    }
+
+    /// <summary>A server that allows no stream at first is not asked for one over another connection: its requests wait, though the
+    /// flag is there.</summary>
+    [Fact]
+    public void DialsNoOtherWhereNoStreamIsAllowed()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH3Origin((_, _) => { }, RawH3Origin.NoSettings, p => p with { InitialMaxStreamsBidi = 0 });
+        Against(origin, upstream =>
+        {
+            using var engine = new H2Engine();
+            H2Call[] calls = [.. Enumerable.Range(0, 3).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
+            Until(() => origin.Peers() is [{ Control: not null }, ..], "the handshake");
+            Pause.AtLeast(150);
+            Assert.Single(origin.Peers());
+            foreach (H2Call call in calls)
+            {
+                Assert.Equal(0, engine.Cancel(call));
+                call.Wait();
+                Assert.Equal(-125, call.Error);
+            }
+        }, o => o with { Flags = o.Flags | UpstreamAbi.MultipleHttp3Connections });
+    }
+
+    /// <summary>
+    /// A connection more that its server will not have - no answer to its handshake within connect_timeout_ms, 300 ms here - costs
+    /// the request nothing: it waits for a stream on the one that serves, and is answered there. Nor does the member rest for it: a
+    /// request that comes after goes there too, a dial of its own refused likewise.
+    /// </summary>
+    /// <param name="failFast">HTTPASM_UPSTREAM_FAIL_FAST, a client's; else a proxy's, whose member rests for a failed dial.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WaitsWhereItIsServedWhenOneMoreIsRefused(bool failFast)
+    {
+        Platform.RequireLinuxX64();
+        var held = new List<(H3Peer Peer, ulong Stream)>();
+        using var origin = new RawH3Origin((peer, request) =>
+        {
+            if (request.Path == "/held")
+            {
+                held.Add((peer, request.Stream));
+            }
+            else
+            {
+                peer.Answer(request.Stream, Encoding.Latin1.GetBytes($"{peer.Number} {request.Path}"));
+            }
+        }, parameters: p => p with { InitialMaxStreamsBidi = 1 });
+        Against(origin, upstream =>
+        {
+            using var engine = new H2Engine();
+            H2Call first = engine.Send(upstream, "GET", "/held");
+            Until(() => origin.Peers() is [{ Requests.Count: 1 }], "the only stream");
+            origin.Only = origin.Peers()[0].Client;                 // every other client is met with silence
+            H2Call more = engine.Send(upstream, "GET", "/more");
+            Pause.AtLeast(500);
+            H2Call after = engine.Send(upstream, "GET", "/after");
+            Pause.AtLeast(500);
+            Assert.Equal((-1, -1), (more.Status, after.Status));    // (both wait: neither failed)
+            origin.Do(_ => held[0].Peer.Answer(held[0].Stream, "last"u8.ToArray()));
+            foreach ((H2Call call, string body) in new[] { (first, "last"), (more, "1 /more"), (after, "1 /after") })
+            {
+                call.Wait();
+                Assert.Equal((0, body), (call.Error, call.BodyText));
+            }
+
+            Assert.Single(origin.Peers());
+        }, o => o with { Flags = (failFast ? UpstreamAbi.FailFast : 0) | UpstreamAbi.MultipleHttp3Connections, ConnectTimeoutMs = 300, TryDurationMs = 100 });
+    }
+
+    /// <summary>
+    /// Past max_connections, two here of one stream each, a request waits on one of them, but for either: the first stream that ends takes it,
+    /// though the one it waits behind goes on. (An answer may stream for hours.) And where the other connection closes instead, its
+    /// request lost with it, one is dialled in its place.
+    /// </summary>
+    /// <param name="closes">The second connection closes.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TakesWhatWaitsBehindAnotherConnectionsStream(bool closes)
+    {
+        Platform.RequireLinuxX64();
+        var held = new Dictionary<string, (H3Peer Peer, ulong Stream)>();
+        using var origin = new RawH3Origin((peer, request) =>
+        {
+            if (request.Path is "/1" or "/2")
+            {
+                held[request.Path] = (peer, request.Stream);
+            }
+            else
+            {
+                peer.Answer(request.Stream, Encoding.Latin1.GetBytes($"{peer.Number} {request.Path}"));
+            }
+        }, parameters: p => p with { InitialMaxStreamsBidi = 1 });
+        Against(origin, upstream =>
+        {
+            using var engine = new H2Engine();
+            H2Call one = engine.Send(upstream, "GET", "/1");
+            Until(() => origin.Peers() is [{ Requests.Count: 1 }], "the first connection's stream");
+            H2Call two = engine.Send(upstream, "GET", "/2");
+            Until(() => origin.Peers() is [_, { Requests.Count: 1 }], "the second's");
+            H2Call[] wait = [.. Enumerable.Range(3, 3).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
+            Pause.AtLeast(100);
+            Assert.All(wait, call => Assert.Equal(-1, call.Status));
+            origin.Do(_ =>
+            {
+                (H3Peer peer, ulong stream) = held["/2"];
+                if (closes)
+                {
+                    peer.Connection.Close(H3Codes.InternalError, application: true);
+                }
+                else
+                {
+                    peer.Answer(stream, "2 /2"u8.ToArray());
+                }
+
+                peer.Flush();
+            });
+            two.Wait();
+            Assert.Equal(closes ? (-104, "") : (0, "2 /2"), (two.Error, two.BodyText));
+            for (int i = 0; i < 3; i++)
+            {
+                wait[i].Wait();
+                Assert.Equal((0, $"{(closes ? 3 : 2)} /{i + 3}"), (wait[i].Error, wait[i].BodyText));
+            }
+
+            Assert.Equal((-1, closes ? 3 : 2), (one.Status, origin.Peers().Count));
+            origin.Do(_ => held["/1"].Peer.Answer(held["/1"].Stream, "last"u8.ToArray()));
+            one.Wait();
+            Assert.Equal((0, "last"), (one.Error, one.BodyText));
+        }, o => o with { Flags = o.Flags | UpstreamAbi.MultipleHttp3Connections, MaxConnections = 2 });
     }
 
     /// <summary>A first request answered, so the connection is open and its limit known.</summary>

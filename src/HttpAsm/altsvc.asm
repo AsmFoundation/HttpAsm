@@ -93,7 +93,9 @@ ha_alt_target:
     times -(httpasm_upstream_member.address != 0) db 0  ; (an assembly-time check: a member is its address first)
 
 ; -----------------------------------------------------------------------------
-; ha_alt_dial: where a raced member's HTTP/3 is dialled now, for the connection that dials it (uh3.asm's ha_uh3_dial).
+; ha_alt_dial: where a raced member's HTTP/3 is dialled now, for the connection that dials it (uh3.asm's ha_uh3_dial: not for one more
+;   beside a full one, which goes where that one is). (C4d) A dial after a rest - none comes here during one (race.asm) - finds out for
+;   every worker whether it is over: it goes on for the others until this one opened.
 ;   In: rdi = pool, esi = member, rdx = the connection's block (struc uh3). Out: its path's remote endpoint, its Alt-Used value
 ;   (none for the member's own address) and the count it saw (uh2.known_at). Clobbers rax, rcx, rdx, rsi, rdi, r8-r11.
 ; -----------------------------------------------------------------------------
@@ -110,6 +112,15 @@ ha_alt_dial:
     mov     rdi, r10
     mov     rdx, r8
     call    ha_alt_target
+    cmp     qword [rax + uknown.until], 0
+    je      .count
+    mov     r11, r9
+    mov     r9, r10
+    mov     r10, rax
+    call    alt_rest                        ; (r10, rcx, rdx, r9) as if it had failed there already
+    mov     rax, r10
+    mov     r9, r11
+.count:
     mov     edx, [rax + uknown.lock]
     and     edx, ~1
     mov     [r9 + uh2.known_at], edx

@@ -731,13 +731,336 @@ public sealed unsafe class UpstreamH2Tests
     }
 
     /// <summary>
-    /// (C3a step 3) The flag's extra connections stay within max_connections (2), and a request past them waits on the
-    /// shortest queue: past a limit of one stream each, a second request opens a second connection; a third and a fourth
-    /// - both connections full, their limits known - open none: the third waits on the first's queue (both empty: the
-    /// first of a tie), the fourth on the second's (now the shorter). Each is answered on its connection once the stream
-    /// ahead of it ended, and every connection carrying nothing then closes at its keep-alive (300 ms). The origin holds
-    /// the first two streams open until both queued requests were placed, so the connections are full whatever the
-    /// machine's pace.
+    /// (C4d) Past max_connections, two here of one stream each, a request waits on one of them, but for either: the first stream that ends
+    /// takes it, though the one it waits behind goes on. (An answer may stream for hours.) And where the other connection closes instead,
+    /// its request answered or lost with it, one is dialled in its place. Then all of it once more, over the queues that were taken from.
+    /// </summary>
+    /// <param name="second">What becomes of the second connection: "answers", "goes away" once it answered, or "closes".</param>
+    [Theory]
+    [InlineData("answers")]
+    [InlineData("goes away")]
+    [InlineData("closes")]
+    public void TakesWhatWaitsBehindAnotherConnectionsStream(string second)
+    {
+        Platform.RequireLinuxX64();
+        using var held = new Holds();
+        using var origin = new RawH2Origin((peer, index) => ServeHeld(peer, index, held, request =>
+        {
+            if (second == "goes away" && request.Pseudo(":path") == "/held/2")
+            {
+                peer.SendGoAway(request.Stream, H2Peer.NoError);
+            }
+
+            return second != "closes" || request.Pseudo(":path") != "/held/2";
+        }));
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with { Flags = o.Flags | UpstreamAbi.MultipleHttp2Connections, MaxConnections = 2 });
+        try
+        {
+            int by = second == "answers" ? 2 : 3;                   // the connection that takes what waits
+            H2Call one = engine.Send(upstream, "GET", "/held/1");
+            Assert.Equal(1, held.Arrived("/held/1"));
+            H2Call two = engine.Send(upstream, "GET", "/held/2");
+            Assert.Equal(2, held.Arrived("/held/2"));
+            H2Call[] wait = [.. Enumerable.Range(3, 3).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
+            Pause.AtLeast(100);
+            Assert.All(wait, call => Assert.Equal(-1, call.Status));
+            held.Release("/held/2");
+            two.Wait();
+            Assert.Equal(second == "closes" ? (-104, "") : (0, "2 /held/2"), (two.Error, two.BodyText));
+            for (int i = 0; i < 3; i++)
+            {
+                wait[i].Wait();
+                Assert.Equal((0, $"{by} /{i + 3}"), (wait[i].Error, wait[i].BodyText));
+            }
+
+            Assert.Equal((-1, by), (one.Status, origin.Connections));
+            held.Release("/held/1");
+            one.Wait();
+            Assert.Equal((0, "1 /held/1"), (one.Error, one.BodyText));
+
+            // Again, over the same two connections: the first is the first again, and what waits behind it is not lost.
+            H2Call three = engine.Send(upstream, "GET", "/held/3");
+            Assert.Equal(1, held.Arrived("/held/3"));
+            H2Call four = engine.Send(upstream, "GET", "/held/4");
+            Assert.Equal(by, held.Arrived("/held/4"));
+            wait = [.. Enumerable.Range(6, 2).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
+            Pause.AtLeast(100);
+            Assert.All(wait, call => Assert.Equal(-1, call.Status));
+            held.Release("/held/4");
+            for (int i = 0; i < 2; i++)
+            {
+                wait[i].Wait();
+                Assert.Equal((0, $"{by} /{i + 6}"), (wait[i].Error, wait[i].BodyText));
+            }
+
+            four.Wait();
+            Assert.Equal(-1, three.Status);
+            held.Release("/held/3");
+            three.Wait();
+            Assert.Equal((0, $"{by} /held/4", 0, "1 /held/3", by), (four.Error, four.BodyText, three.Error, three.BodyText, origin.Connections));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C4d) ... whichever connection they wait on: three of one stream each here, nothing waiting behind the first any more - that request
+    /// was cancelled -, one behind the second, when the third's stream ends, or it closes.
+    /// </summary>
+    /// <param name="closes">The third connection closes.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TakesWhatWaitsBehindTheSecondConnection(bool closes)
+    {
+        Platform.RequireLinuxX64();
+        using var held = new Holds();
+        using var origin = new RawH2Origin((peer, index) => ServeHeld(peer, index, held, request => !closes || request.Pseudo(":path") != "/held/3"));
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with { Flags = o.Flags | UpstreamAbi.MultipleHttp2Connections, MaxConnections = 3 });
+        try
+        {
+            var streams = new List<H2Call>();
+            for (int i = 1; i <= 3; i++)
+            {
+                streams.Add(engine.Send(upstream, "GET", $"/held/{i}"));
+                Assert.Equal(i, held.Arrived($"/held/{i}"));
+            }
+
+            H2Call first = engine.Send(upstream, "GET", "/first"), second = engine.Send(upstream, "GET", "/second");
+            Pause.AtLeast(50);
+            Assert.Equal(0, engine.Cancel(first));
+            first.Wait();
+            Assert.Equal((-125, -1), (first.Error, second.Status));
+            held.Release("/held/3");
+            second.Wait();
+            Assert.Equal((0, $"{(closes ? 4 : 3)} /second"), (second.Error, second.BodyText));
+            Assert.Equal((-1, -1, closes ? 4 : 3), (streams[0].Status, streams[1].Status, origin.Connections));
+            held.Release("/held/1");
+            held.Release("/held/2");
+            Assert.All(streams, call => call.Wait());
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C4d) A connection past its lifetime takes no request more, one that waits on another connection among them: when its last stream
+    /// ends it closes, and what waited gets a new one in the room it leaves.
+    /// </summary>
+    [Fact]
+    public void ClosesWhatIsPastItsLifetimeThoughOthersWait()
+    {
+        Platform.RequireLinuxX64();
+        using var held = new Holds();
+        using var origin = new RawH2Origin((peer, index) => ServeHeld(peer, index, held, _ => true));
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with { Flags = o.Flags | UpstreamAbi.MultipleHttp2Connections, MaxConnections = 2, LifetimeMs = 500 });
+        try
+        {
+            H2Call one = engine.Send(upstream, "GET", "/held/1");
+            Assert.Equal(1, held.Arrived("/held/1"));
+            Pause.AtLeast(300);
+            H2Call two = engine.Send(upstream, "GET", "/held/2");
+            Assert.Equal(2, held.Arrived("/held/2"));
+            Pause.AtLeast(250);                                     // (the first past it, the second not)
+            H2Call three = engine.Send(upstream, "GET", "/3");
+            Pause.AtLeast(50);
+            Assert.Equal(-1, three.Status);
+            held.Release("/held/1");
+            one.Wait();
+            three.Wait();
+            Assert.Equal((0, "1 /held/1", 0, "3 /3"), (one.Error, one.BodyText, three.Error, three.BodyText));
+            Assert.Equal(-1, two.Status);
+            held.Release("/held/2");
+            two.Wait();
+            Assert.Equal((0, "2 /held/2"), (two.Error, two.BodyText));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>(C4d) Requests a scripted server holds until the test lets each go.</summary>
+    internal sealed class Holds : IDisposable
+    {
+        /// <summary>The connection each came on, by its target.</summary>
+        private readonly BlockingDictionary arrived = new();
+
+        /// <summary>What each waits for.</summary>
+        private readonly ConcurrentDictionary<string, ManualResetEventSlim> released = new();
+
+        /// <summary>A server's thread: tells which connection the request came on, and waits until it may be answered (at most ten
+        /// seconds: a test that failed meanwhile lets go of nothing).</summary>
+        /// <param name="target">The request's target.</param>
+        /// <param name="connection">The connection's number.</param>
+        public void Hold(string target, int connection)
+        {
+            arrived.Set(target, connection);
+            released.GetOrAdd(target, _ => new ManualResetEventSlim()).Wait(10_000);
+        }
+
+        /// <summary>The test: waits until the server holds the request.</summary>
+        /// <param name="target">Its target.</param>
+        /// <returns>The connection it came on.</returns>
+        public int Arrived(string target) => arrived.Wait(target);
+
+        /// <summary>The test: the request may be answered.</summary>
+        /// <param name="target">Its target.</param>
+        public void Release(string target) => released.GetOrAdd(target, _ => new ManualResetEventSlim()).Set();
+
+        /// <summary>Lets every one go.</summary>
+        public void Dispose()
+        {
+            foreach (ManualResetEventSlim each in released.Values)
+            {
+                each.Set();                                         // (not disposed: a server's thread may still look at it)
+            }
+        }
+
+        /// <summary>A dictionary whose reader waits for a key.</summary>
+        private sealed class BlockingDictionary
+        {
+            /// <summary>What was set.</summary>
+            private readonly Dictionary<string, int> values = [];
+
+            /// <summary>Sets a key's value.</summary>
+            /// <param name="key">The key.</param>
+            /// <param name="value">The value.</param>
+            public void Set(string key, int value)
+            {
+                lock (values)
+                {
+                    values[key] = value;
+                    Monitor.PulseAll(values);
+                }
+            }
+
+            /// <summary>Waits until the key is set, ten seconds at most.</summary>
+            /// <param name="key">The key.</param>
+            /// <returns>Its value.</returns>
+            /// <exception cref="TimeoutException">It was not set.</exception>
+            public int Wait(string key)
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                lock (values)
+                {
+                    int value;
+                    while (!values.TryGetValue(key, out value))
+                    {
+                        if (clock.ElapsedMilliseconds > 10_000 || !Monitor.Wait(values, 10_000))
+                        {
+                            throw new TimeoutException($"{key} never came");
+                        }
+                    }
+
+                    return value;
+                }
+            }
+        }
+    }
+
+    /// <summary>(C4d) Serves a connection of one stream at a time: a request for "/held/..." is held until the test lets it go; each answer
+    /// is the connection's number and the target.</summary>
+    /// <param name="peer">The connection.</param>
+    /// <param name="index">Its number.</param>
+    /// <param name="held">What holds them.</param>
+    /// <param name="answers">Runs before each answer: false closes the connection instead.</param>
+    internal static void ServeHeld(H2Peer peer, int index, Holds held, Func<H2Request, bool> answers)
+    {
+        peer.Handshake((3, 1));                                     // SETTINGS_MAX_CONCURRENT_STREAMS 1 ...
+        peer.Sync();                                                // ... which the client knows from here on
+        while (peer.ReadRequest() is { } request)
+        {
+            string path = request.Pseudo(":path")!;
+            if (path.StartsWith("/held", StringComparison.Ordinal))
+            {
+                held.Hold(path, index);
+            }
+
+            if (!answers(request))
+            {
+                return;
+            }
+
+            peer.Respond(request.Stream, 200, Encoding.ASCII.GetBytes($"{index} {path}"));
+        }
+    }
+
+    /// <summary>
+    /// (C4d) A second connection that the server refuses - nothing listens at its port any more - fails no request and rests no
+    /// member: what it was dialled for waits for a stream on the first, whose only one is held here, and is answered there.
+    /// </summary>
+    /// <param name="failFast">HTTPASM_UPSTREAM_FAIL_FAST, a client's; else a proxy's.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void WaitsWhereItIsServedWhenOneMoreIsRefused(bool failFast)
+    {
+        Platform.RequireLinuxX64();
+        using var release = new ManualResetEventSlim();
+        var origin = new RawH2Origin((peer, index) =>
+        {
+            peer.Handshake((3, 1));
+            while (peer.ReadRequest() is { } request)
+            {
+                if (request.Pseudo(":path") == "/held")
+                {
+                    release.Wait(10_000);
+                }
+
+                peer.Respond(request.Stream, 200, Encoding.ASCII.GetBytes($"{index} {request.Pseudo(":path")}"));
+            }
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with
+        {
+            Flags = (failFast ? UpstreamAbi.FailFast : 0) | UpstreamAbi.MultipleHttp2Connections, TryDurationMs = 400,
+        });
+        try
+        {
+            H2Call warm = engine.Send(upstream, "GET", "/warm");
+            warm.Wait();
+            Assert.Equal("1 /warm", warm.BodyText);
+            origin.Refuse();
+            H2Call held = engine.Send(upstream, "GET", "/held");
+            H2Call more = engine.Send(upstream, "GET", "/more");
+            Pause.AtLeast(300);
+            H2Call after = engine.Send(upstream, "GET", "/after");
+            Pause.AtLeast(300);
+            Assert.Equal((-1, -1), (more.Status, after.Status));    // (both wait: neither failed)
+            release.Set();
+            foreach ((H2Call call, string body) in new[] { (held, "1 /held"), (more, "1 /more"), (after, "1 /after") })
+            {
+                call.Wait();
+                Assert.Equal((0, body), (call.Error, call.BodyText));
+            }
+
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+            origin.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// (C3a step 3) The flag's extra connections stay within max_connections (2): past a limit of one stream each, a second request
+    /// opens a second connection; a third and a fourth - both connections full, their limits known - open none, and wait. Each is
+    /// answered once by a stream that ended - (C4d) whichever of the two did so first -, and every connection carrying nothing then
+    /// closes at its keep-alive (300 ms). The origin holds the first two streams open until both waiting requests were placed, so the
+    /// connections are full whatever the machine's pace.
     /// </summary>
     [Fact]
     public void KeepsExtraConnectionsWithinMaxConnections()
@@ -794,8 +1117,9 @@ public sealed unsafe class UpstreamH2Tests
 
             Assert.Equal(["/1", "/2", "/3", "/4"], new[] { first, second, third, fourth }.Select(c => c.BodyText));
             Assert.Equal(2, origin.Connections);
-            Assert.Equal(["/warm", "/1", "/3"], served.Where(s => s.Connection == 1).Select(s => s.Path));
-            Assert.Equal(["/2", "/4"], served.Where(s => s.Connection == 2).Select(s => s.Path));
+            Assert.Equal(["/warm", "/1"], served.Where(s => s.Connection == 1).Select(s => s.Path).Take(2));
+            Assert.Equal("/2", served.First(s => s.Connection == 2).Path);
+            Assert.Equal(["/1", "/2", "/3", "/4", "/warm"], served.Select(s => s.Path).Order(StringComparer.Ordinal));
             Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref closed) == 2, 5_000), "the idle connections stayed open");
             origin.AssertNoFailures();
         }

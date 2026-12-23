@@ -22,7 +22,7 @@ public sealed unsafe partial class UpstreamRaceTests
     /// <param name="streams">HTTP/2's SETTINGS_MAX_CONCURRENT_STREAMS.</param>
     /// <param name="once">Each connection answers one request and closes.</param>
     /// <returns>The origin.</returns>
-    private static RawH2Origin Numbered(Func<int, string> protocol, ManualResetEventSlim? released = null, Action<int>? hold = null,
+    internal static RawH2Origin Numbered(Func<int, string> protocol, ManualResetEventSlim? released = null, Action<int>? hold = null,
         uint streams = 100, bool once = false) =>
         new((peer, index) =>
         {
@@ -1075,6 +1075,114 @@ public sealed unsafe partial class UpstreamRaceTests
                 Assert.Equal((0, 20), (one.Error, one.Version));
                 Assert.Equal(1, Volatile.Read(ref seen));
             }, o => o with { ConnectTimeoutMs = 9_000 }, udp: udp);
+        }
+    }
+
+    /// <summary>
+    /// (C4d) TCP's connections take requests though HTTP/3 shakes hands in the background, which counts for none of them: here two, as many
+    /// as may be, one stream each, the first of them closed and another dialled in its place meanwhile. A request that finds
+    /// both full waits for a stream there, and has the first.
+    /// </summary>
+    [Fact]
+    public void QueuesOnTcpsConnectionsWhileHttp3DialsBehindThem()
+    {
+        Platform.RequireLinuxX64();
+        using var held = new UpstreamH2Tests.Holds();
+        (RawH2Origin tcp, UdpProbe udp) = OnePort(() => Tcp("h2", (peer, index) => UpstreamH2Tests.ServeHeld(peer, index, held, request =>
+        {
+            if (request.Pseudo(":path") == "/held/1")
+            {
+                peer.SendGoAway(request.Stream, H2Peer.NoError);                // (it closes once this was answered)
+            }
+
+            return true;
+        })), t => t.Port, port => new UdpProbe(port));
+        using (tcp)
+        using (udp)
+        {
+            Race(tcp.Port, upstream =>
+            {
+                using var engine = new H2Engine();
+                Assert.Equal("1 /a", Get(engine, upstream, "/a").BodyText);     // TCP won: HTTP/3's dial goes on behind it
+                H2Call one = engine.Send(upstream, "GET", "/held/1");
+                Assert.Equal(1, held.Arrived("/held/1"));
+                H2Call two = engine.Send(upstream, "GET", "/held/2");
+                Assert.Equal(2, held.Arrived("/held/2"));
+                held.Release("/held/1");
+                one.Wait();
+                Pause.AtLeast(50);                                              // the first connection is gone
+                H2Call three = engine.Send(upstream, "GET", "/held/3");
+                Assert.Equal(3, held.Arrived("/held/3"));
+                H2Call waits = engine.Send(upstream, "GET", "/waits");
+                Pause.AtLeast(50);
+                Assert.Equal(-1, waits.Status);
+                held.Release("/held/2");
+                waits.Wait();
+                Assert.Equal((0, "2 /waits"), (waits.Error, waits.BodyText));
+                held.Release("/held/3");
+                two.Wait();
+                three.Wait();
+                Assert.Equal((3, 1), (tcp.Connections, udp.Clients));           // (HTTP/3's one dial still under way)
+            }, o => o with { Flags = o.Flags | UpstreamAbi.MultipleHttp2Connections, MaxConnections = 2, ConnectTimeoutMs = 9_000 });
+        }
+    }
+
+    /// <summary>
+    /// (C4d) What was sent lower and waits for TCP, whose only stream is taken, is not HTTP/3's to take, though that has streams free and the
+    /// member may have several connections, one's free stream taking what waits on another.
+    /// </summary>
+    [Fact]
+    public void LeavesWhatWaitsForTcpToTcp()
+    {
+        Platform.RequireLinuxX64();
+        using var go = new ManualResetEventSlim();
+        int seen = 0;
+        (RawH2Origin tcp, RawH3Origin udp) = OnePort(() => Tcp("h2", (peer, _) =>
+        {
+            peer.Handshake((3, 1));                                             // SETTINGS_MAX_CONCURRENT_STREAMS 1
+            while (peer.ReadRequest() is { } request)
+            {
+                if (request.Pseudo(":path") == "/lower/1")
+                {
+                    go.Wait(10_000);
+                }
+
+                peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes("h2 " + request.Pseudo(":path")));
+            }
+        }), t => t.Port, port => Udp(port, (peer, request) =>
+        {
+            if (request.Path.StartsWith("/lower", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref seen);
+                peer.Connection.ResetStream(request.Stream, VersionFallback);
+            }
+            else
+            {
+                peer.Answer(request.Stream, Encoding.Latin1.GetBytes("h3 " + request.Path));
+            }
+        }));
+        using (tcp)
+        using (udp)
+        {
+            Race(tcp.Port, upstream =>
+            {
+                using var engine = new H2Engine();
+                Until(() => Get(engine, upstream, "/x").Version == 30, "HTTP/3");
+                Assert.Equal("h2 /lower/0", Get(engine, upstream, "/lower/0").BodyText);
+                H2Call one = engine.Send(upstream, "GET", "/lower/1"), two = engine.Send(upstream, "GET", "/lower/2");
+                Until(() => Volatile.Read(ref seen) == 3, "both sent lower");
+                Pause.AtLeast(100);
+                for (int i = 0; i < 5; i++)
+                {
+                    Assert.Equal("h3 /x", Get(engine, upstream, "/x").BodyText);
+                }
+
+                Assert.Equal((3, -1, -1), (Volatile.Read(ref seen), one.Status, two.Status));
+                go.Set();
+                one.Wait();
+                two.Wait();
+                Assert.Equal(("h2 /lower/1", "h2 /lower/2", 3), (one.BodyText, two.BodyText, Volatile.Read(ref seen)));
+            }, o => o with { Flags = o.Flags | UpstreamAbi.MultipleHttp2Connections | UpstreamAbi.MultipleHttp3Connections }, udp: udp);
         }
     }
 

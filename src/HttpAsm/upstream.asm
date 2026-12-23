@@ -343,6 +343,9 @@ httpasm_upstream_create:
     mov     eax, 1
     lock xadd [up_turns], eax
     mov     [r13 + upstream.turn], eax
+    ; (C4d) With a raced member the flag may go and come back, as its server speaks in streams or not (ha_race_spread).
+    mov     eax, [r13 + upstream.max_conns]
+    mov     [r13 + upstream.one_worker], eax
 .no_turn:
     mov     rax, UP_OWNER                   ; the caller's reference: one owner, no pool yet
     mov     [r13 + upstream.refs], rax

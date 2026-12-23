@@ -59,6 +59,7 @@ where the code could be wrong and the suite would stay green.
 | Content over HTTP/3 (the upstream client) | `uh3.asm`'s request heads, an upload's pieces lent and copied, their way back, answers that end first, STOP_SENDING; `quic_stream.asm`'s writes that join the last one's segment | 66 | 49 caught at once, 12 by tests written or widened for them, 2 equivalent; 3 retired with the state they mutated, which nothing read. One survivor showed a fault, fixed: a stopped upload that waited for ever |
 | HTTP/3 raced against TCP (the upstream client) | `race.asm`, and the places in `uh2.asm`, `uh3.asm` and `upstream.asm` a raced connection passes | 117 | 107 caught. 61 of the first 111 at once: the other 50 answered every request all the same, over another connection, with a dial more or a quarter of a second later, so 26 tests were written that look from the origin's side. 10 explained, 4 of which need this process's own memory or sockets to fail. One survivor showed a fault, fixed: a member that rested for its TCP side's failure while HTTP/3 served it |
 | Alt-Svc in the upstream client | `altsvc.asm`, the reader `alt_svc.asm`, and each place in the race, the engine and the response parser that meets them | 187 | 179 caught. 149 of the first 185 at once; 28 more by 12 tests written and 10 sharpened for them (a later alternative on another host, a port that is one only modulo 2^32, an IPv6 address whose first ten octets are zeros, what the end of a dial to an old place says). 8 change nothing a request shows - an extra look, a longer wait, a read that stays inside its buffer by luck -, each said beside its code |
+| Workers and further connections (the upstream client) | `race.asm`'s spreading and gathering of an upstream's workers, the one dial after a rest, and `uh2.asm`'s connections past a server's stream limit: dialled, failed, shared, closed | 57 | 50 caught. Of the first 42 tests caught 27; the rest showed three checks that decided nothing, a further HTTP/3 connection dialled where the origin's had moved, and requests that waited behind one connection's streams while another had room. 7 change no answer, each said beside its code |
 
 ## What the mutants found
 
@@ -77,6 +78,11 @@ Beyond the tests they asked for, rounds found defects the suite had not:
   asked what follows when TCP's server hangs up on it, and the test written for it found the whole member resting for 30
   seconds, though its HTTP/3 connection was open and served. TCP rests by itself now, and only requests sent lower wait
   for it.
+- **The upstream client's further connections:** past a server's stream limit an upstream may open more connections. Mutants of
+  that code asked two questions no test had: where a further HTTP/3 connection goes once the origin has named another place
+  for it, and what becomes of a request that waits behind one connection's streams when another's end first. It went to the
+  new place, though that place had failed and the first connection served; and it waited on, behind answers that may stream
+  for hours. A further connection goes where the full one is now, and a stream that ends takes what waits on any of them.
 - **The HTTP/3 client:** chasing version 2's survivor showed the client's switch to QUIC version 2
   stalling whenever the server acknowledged the first datagram of a two-datagram first flight before the
   second came. The client had taken any server packet as settling the version; RFC 9369 4 settles it

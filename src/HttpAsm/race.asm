@@ -251,6 +251,7 @@ ha_race_dial:
     jne     .tcp
     mov     rdi, rbx
     mov     esi, r12d
+    xor     edx, edx                        ; (beside none)
     call    ha_uh3_dial                     ; eax = 0 with rcx = the connection, or -errno with edx
     test    eax, eax
     jnz     .no_quic
@@ -417,6 +418,7 @@ race_late:
     sub     rsp, 8                          ; aligned for the calls
     mov     rdi, rbx
     mov     esi, r12d
+    xor     edx, edx                        ; (beside none that it is like: it goes where HTTP/3 is now)
     call    ha_uh3_dial
     test    eax, eax
     jnz     .failed
@@ -663,7 +665,8 @@ race_front:
 ;   nothing): the requests that waited on the other are its own from here.
 ;   - QUIC's: how long it took is remembered, for the next dial. Every TCP connection of the member, and every HTTP/3 one to an
 ;     endpoint the origin has left, leaves the list and gives up what waits there - but a request sent lower, which TCP's stays
-;     for -: one still dialling closes, one with streams as they end. The member rests no longer, should TCP's failure have begun
+;     for -: one still dialling closes, one with streams as they end. (C4d) Not the dial in the background, when this one was one
+;     more beside a full one: it goes where HTTP/3 is now. The member rests no longer, should TCP's failure have begun
 ;     that. Requests waiting on the pool - for an HTTP/1.1 connection, for the rest's end - become streams here.
 ;   - TCP's: it goes first on the member's list, before QUIC's side, which goes on in the background - or closes, when a stop
 ;     or its lifetime retired it already.
@@ -699,6 +702,8 @@ ha_race_opened:
                                             ; Before that only the kick below asks for it, for requests that wait because the
                                             ; member has all its connections: no other would be dialled for them either)
     mov     rdi, rbx
+    call    ha_race_gather
+    mov     rdi, rbx
     call    ha_alt_opened
     mov     rax, [rbx + UPX + upx.pool]
     mov     rax, [rax + upool.upstream]
@@ -722,6 +727,8 @@ ha_race_opened:
     mov     r13, [rdx + uh2.sibling]
     test    dword [rdx + uh2.flags], UH2F_H3
     jz      .leaves
+    test    dword [rdx + uh2.flags], UH2F_LATE
+    jnz     .other
     HA_ENDPOINTS_DIFFER rdx + uh3.path + httpasm_quic_path.remote, r12 + uh3.path + httpasm_quic_path.remote
     jz      .other                          ; this one, or another beside it
 .leaves:
@@ -758,6 +765,59 @@ ha_race_opened:
     pop     r12
     pop     rbx
 .none:
+    ret
+.end:
+
+; =============================================================================
+; On one worker, or on all
+; =============================================================================
+
+; -----------------------------------------------------------------------------
+; ha_race_spread: (C4d) a raced member's server chose HTTP/1.1, in an upstream kept on one worker (HTTPASM_UPSTREAM_ONE_WORKER) for its
+;   streams' sake: one connection for all requests. HTTP/1.1 takes a connection a request, and one thread would carry them all for
+;   nothing. So its posts go to every worker in turn from here on, each worker within its share of max_connections: what an upstream
+;   made without the flag has, and just that is written - the flag's bit, and the limit -, for a post and a dispatch read no more
+;   than those. Two workers that learn at once leave either's words.
+;   In: rdi = conn. Clobbers rax, rcx, rdx, r8.
+; -----------------------------------------------------------------------------
+global ha_race_spread:function hidden (ha_race_spread.end - ha_race_spread)
+align 16
+ha_race_spread:
+    mov     rdx, [rdi + UPX + upx.pool]
+    mov     rcx, [rdx + upool.upstream]
+    test    dword [rcx + upstream.flags], HTTPASM_UPSTREAM_ONE_WORKER
+    jz      .out                            ; on all of them already, or never asked for one
+    mov     eax, [rcx + upstream.one_worker]
+    mov     r8, [rdx + upool.worker]
+    mov     r8, [r8 + worker.server]
+    xor     edx, edx
+    div     dword [r8 + server.worker_count]
+    cmp     eax, 1
+    adc     eax, 0                          ; (one connection each at least)
+    mov     [rcx + upstream.max_conns], eax
+    lock and dword [rcx + upstream.flags], ~HTTPASM_UPSTREAM_ONE_WORKER
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_race_gather: (C4d) ... and speaks in streams again: HTTP/3 opened, or TLS chose h2. The posts go to the upstream's one worker, which
+;   holds the whole limit; connections other workers have serve what is theirs, and close as they idle.
+;   In: rdi = conn. Clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+global ha_race_gather:function hidden (ha_race_gather.end - ha_race_gather)
+align 16
+ha_race_gather:
+    mov     rcx, [rdi + UPX + upx.pool]
+    mov     rcx, [rcx + upool.upstream]
+    mov     eax, [rcx + upstream.one_worker]
+    test    eax, eax
+    jz      .out
+    test    dword [rcx + upstream.flags], HTTPASM_UPSTREAM_ONE_WORKER
+    jnz     .out                            ; there already: the usual case (mutation testing: the same words written again)
+    mov     [rcx + upstream.max_conns], eax
+    lock or dword [rcx + upstream.flags], HTTPASM_UPSTREAM_ONE_WORKER
+.out:
     ret
 .end:
 

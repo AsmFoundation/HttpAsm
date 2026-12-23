@@ -465,19 +465,21 @@ public sealed unsafe partial class UpstreamRaceTests
     }
 
     /// <summary>
-    /// What was learned of a dial is of the place it went to, and of the network it crossed: at a new place, and after a change of
-    /// network, HTTP/3 is raced again from the first, where a known origin's dial goes alone.
+    /// What was learned of a dial is of the place it went to, and of the network it crossed: at a new place, back where it was once its
+    /// origin names that place no more, and after a change of network, HTTP/3 is raced again from the first, where a known origin's dial
+    /// goes alone.
     /// </summary>
     /// <param name="change">What changed.</param>
     /// <param name="dials">TCP's connections after the second dial.</param>
     [Theory]
     [InlineData("nothing", 1)]
     [InlineData("the place", 2)]
+    [InlineData("the place forgotten", 2)]
     [InlineData("the network", 2)]
     public void RacesAnewWhatItDoesNotKnow(string change, int dials)
     {
         Platform.RequireLinuxX64();
-        using RawH3Origin alt = At("alt");
+        using RawH3Origin alt = At("alt", fields: change == "the place forgotten" ? _ => Says("h3=\"other.example:443\"") : null);  // (no one resolves it)
         (TcpProbe tcp, RawH3Origin own) = OnePort(() => new TcpProbe(), p => p.Port, port => At("own", port));
         using (tcp)
         using (own)
@@ -485,8 +487,19 @@ public sealed unsafe partial class UpstreamRaceTests
             Race(tcp.Port, upstream =>
             {
                 using var engine = new H2Engine();
-                Assert.Equal((0, "own /1|"), Outcome(engine, upstream, "/1"));
-                EndHttp3(own, 1);
+                RawH3Origin at = change == "the place forgotten" ? alt : own;
+                if (at == alt)
+                {
+                    Assert.Equal(0, Give(upstream, Alternative("", alt.Port), IPAddress.Loopback, alt.Port));
+                }
+
+                at.Asleep = true;
+                H2Call first = engine.Send(upstream, "GET", "/1");
+                Pause.AtLeast(100);                                 // (remembered: TCP would join a known origin's dial after 150 ms)
+                at.Asleep = false;
+                first.Wait();
+                Assert.Equal((0, at == alt ? "alt /1|" : "own /1|"), (first.Error, first.BodyText));
+                EndHttp3(at, 1);
                 if (change == "the place")
                 {
                     Assert.Equal(0, Give(upstream, Alternative("", alt.Port), IPAddress.Loopback, alt.Port));
@@ -739,6 +752,59 @@ public sealed unsafe partial class UpstreamRaceTests
     }
 
     /// <summary>
+    /// (C4d) One connection more, for what finds the only stream of the first taken, goes where that one is and works, by the same name. Its
+    /// origin names another place by now: one without HTTP/3, or one still shaking hands - whose dial goes on, and is made once.
+    /// </summary>
+    /// <param name="fails">The other place has no HTTP/3; else it says nothing.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DialsOneMoreWhereTheFullOneIs(bool fails)
+    {
+        Platform.RequireLinuxX64();
+        var held = new List<(H3Peer Peer, ulong Stream)>();
+        string? says = null;
+        using RawH3Origin own = new((peer, request) =>
+        {
+            if (request.Path.StartsWith("/held", StringComparison.Ordinal))
+            {
+                held.Add((peer, request.Stream));
+                return;
+            }
+
+            peer.Answer(request.Stream, Encoding.Latin1.GetBytes($"{peer.Number} {request.Path}|{request.Field("alt-used")}"), 200, Says(Volatile.Read(ref says)));
+        }, RawH3Origin.NoSettings, p => p with { InitialMaxStreamsBidi = 1 });
+        using var silent = new UdpProbe();
+        using var alt = new RawH3Origin((_, _) => { }, RawH3Origin.NoSettings, protocols: ["hq-interop"]);
+        using RawH2Origin tcp = Tcp("h2");
+        Race(tcp.Port, upstream =>
+        {
+            using var engine = new H2Engine();
+            Assert.Equal(0, Give(upstream, Alternative("first.example", own.Port), IPAddress.Loopback, own.Port));
+            string used = $"first.example:{own.Port}";
+            Until(() => Get(engine, upstream, "/a").Version == 30, "HTTP/3 where its caller said");
+            Volatile.Write(ref says, $"h3=\":{(fails ? alt.Port : silent.Port)}\"");
+            Pause.AtLeast(50);                                                  // (each time: its one stream allowed again)
+            Assert.Equal($"1 /b|{used}", Get(engine, upstream, "/b").BodyText);
+            Pause.AtLeast(50);
+            Assert.Equal($"1 /c|{used}", Get(engine, upstream, "/c").BodyText);        // (it looks: the dial elsewhere begins)
+            Until(() => fails ? alt.Peers().Count == 1 : silent.Clients == 1, "the dial to the other place");
+            Pause.AtLeast(100);                                                 // (and its failure)
+            H2Call first = engine.Send(upstream, "GET", "/held");
+            Until(() => own.Peers()[0].Requests[^1].Path == "/held", "the only stream taken");
+            for (int i = 0; i < 3; i++)
+            {
+                Assert.Equal($"2 /{i}|{used}", Get(engine, upstream, $"/{i}").BodyText);
+            }
+
+            Assert.Equal((2, 1), (own.Peers().Count, fails ? alt.Peers().Count : silent.Clients));
+            own.Do(_ => held[0].Peer.Answer(held[0].Stream, "last"u8.ToArray()));
+            first.Wait();
+            Assert.Equal((0, "last"), (first.Error, first.BodyText));
+        }, o => o with { Flags = o.Flags | UpstreamAbi.MultipleHttp3Connections, MaxConnections = 2, ConnectTimeoutMs = 9_000 }, udp: own);
+    }
+
+    /// <summary>
     /// "clear": the origin wants its clients off every alternative. An open HTTP/3 connection takes no new request and closes, TCP
     /// carries them, and HTTP/3 is not tried again, however often the origin repeats itself - until it names an "h3", its own address
     /// among them.
@@ -873,6 +939,8 @@ public sealed unsafe partial class UpstreamRaceTests
             Pause.AtLeast(named ? 20 : 350);
             Assert.StartsWith("own /until|", UntilFrom(engine, upstream, "own"), StringComparison.Ordinal);
             Assert.Equal(dialled, wrong.Clients);
+            EndHttp3(own, 1);
+            Assert.StartsWith("own /again|", Outcome(engine, upstream, "/again").Body, StringComparison.Ordinal);  // it works: no rest
         }, o => o with { QuicRestMs = named ? 0u : 300u });
     }
 
@@ -1248,6 +1316,7 @@ public sealed unsafe partial class UpstreamRaceTests
             peer.SendFrame(0x0a, 0, 0, [0, (byte)ours.Length, .. ours, (byte)'=']);
             peer.Sync();
             peer.SendFrame(0x0a, 0, 0, [0, (byte)ours.Length, .. "https://"u8]);
+            Pause.AtLeast(50);                                      // (a frame behind it in the same read would write over what is left)
             peer.Sync();
         });
         Volatile.Write(ref port, tcp.Port);

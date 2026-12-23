@@ -373,9 +373,10 @@ ha_uh3_expire:
 ;   an ICMP refusal of ours), its options - don't-fragment for DPLPMTUD, the ECN mark of each datagram, GRO -, the QUIC
 ;   connection under the upstream's configuration and TLS options, the registration with the worker's wait, the dial's
 ;   timer, and the first flight sent. The handshake ends in uh3_connected or uh3_closed.
-;   In: rdi = pool, esi = member.
+;   In: rdi = pool, esi = member, rdx = (C4d) the open HTTP/3 connection of the member's it is one more beside, or 0.
 ;   (C4c) To a raced member it is one side of a race (UH2F_RACE), its handshake's window race.asm's (ha_race_window), its
-;   endpoint what is known of the member's HTTP/3 (ha_alt_dial): the alternative its origin named, or its own address.
+;   endpoint what is known of the member's HTTP/3 (ha_alt_dial): the alternative its origin named, or its own address. (C4d) One more
+;   goes where the one beside it is, by the same name: HTTP/3 may be elsewhere by now, or be said to be, where it does not work.
 ;   Out: eax = 0 with rcx = the connection (its block made, no request on it), or -errno with edx = 1 when the member is at
 ;   fault (an address no route leads to; -EINVAL: TLS options QUIC's handshake refuses) or 0 when this side is (no memory,
 ;   no descriptor) - as ha_up_open answers; on failure nothing is left.
@@ -386,7 +387,8 @@ DI_LOCAL    equ 32      ; getsockname's answer (likewise)
 DI_OPTION   equ 64      ; an option's int, getsockname's length, epoll_event (12)
 DI_LENGTH   equ 76      ; the sockaddr's length: 16 or 28
 DI_FAULT    equ 80      ; whose fault a failure is
-DI_FRAME    equ 88      ; six pushes + 88: aligned for the calls
+DI_BESIDE   equ 88      ; (C4d) the connection it is one more beside, or 0
+DI_FRAME    equ 104     ; six pushes + 104: aligned for the calls
 %macro DIAL_OPTION 3    ; level, name, value: setsockopt(fd, level, name, &value, 4); eax = its answer
     mov     dword [rsp + DI_OPTION], %3
     mov     edi, [rbx + conn.fd]
@@ -411,6 +413,7 @@ ha_uh3_dial:
     mov     r15d, esi                       ; member
     xor     ebx, ebx                        ; the connection, once allocated
     mov     dword [rsp + DI_FAULT], 0
+    mov     [rsp + DI_BESIDE], rdx
     mov     rdi, [r14 + upool.worker]
     call    ha_up_heap_reserve              ; the millisecond timer's room, as every upstream connection's
     test    eax, eax
@@ -506,10 +509,27 @@ ha_uh3_dial:
     jmp     .address
 .raced:
     or      dword [r12 + uh2.flags], UH2F_RACE
+    mov     rdx, [rsp + DI_BESIDE]
+    test    rdx, rdx
+    jnz     .beside
     mov     rdi, r14
     mov     esi, r15d
     mov     rdx, r12
     call    ha_alt_dial
+    jmp     .address
+.beside:
+    mov     rdx, [rdx + UPX + upx.h2]
+    mov     eax, [rdx + uh2.known_at]
+    mov     [r12 + uh2.known_at], eax       ; (it has seen what that one saw; mutation testing: it would look once more)
+    lea     rsi, [rdx + uh3.path + httpasm_quic_path.remote]
+    lea     rdi, [r12 + uh3.path + httpasm_quic_path.remote]
+    mov     ecx, httpasm_address_size
+    rep     movsb
+    mov     ecx, [rdx + uh3.alt_used_length]
+    mov     [r12 + uh3.alt_used_length], ecx
+    lea     rsi, [rdx + uh3.alt_used]
+    lea     rdi, [r12 + uh3.alt_used]
+    rep     movsb
 .address:
     lea     rsi, [r12 + uh3.path + httpasm_quic_path.remote]
     movzx   eax, word [rsi + httpasm_address.port]

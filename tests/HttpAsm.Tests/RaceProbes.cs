@@ -48,6 +48,17 @@ internal static class OriginPorts
             }
         }
     }
+
+    /// <summary>A port nothing holds at this moment, over TCP or UDP: for a server that makes its own sockets from a number. No other
+    /// caller of this process is given it; another process's would have to begin at the same place.</summary>
+    /// <returns>Its number.</returns>
+    /// <exception cref="SocketException">No port of two hundred would do.</exception>
+    public static ushort Free() => Bind(port =>
+    {
+        using var tcp = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        tcp.Bind(new IPEndPoint(IPAddress.Loopback, port));
+        return (ushort)port;
+    });
 }
 
 /// <summary>

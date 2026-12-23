@@ -1,0 +1,267 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using static HttpAsm.Tests.UpstreamRaceTests;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// (M5's client, C4d) Which of a server's workers carry a raced member's requests. An upstream kept on one worker
+/// (HTTPASM_UPSTREAM_ONE_WORKER) is so for streams, one connection for all of them; where the member's server speaks HTTP/1.1, a
+/// connection a request, every worker takes its part, until streams are spoken again. And what one worker finds out of HTTP/3 whose
+/// rest is over, the others wait for. (A class of its own beside <see cref="UpstreamRaceTests"/>, whose pieces it uses: the turns
+/// that choose an upstream's one worker are the process's, and another class counts them.)
+/// </summary>
+[Trait("Heap", "checked")]
+[Collection(nameof(OneWorkerCollection))]
+public sealed unsafe class UpstreamRaceWorkersTests
+{
+    /// <summary>The threads some requests were answered on: one a worker.</summary>
+    /// <param name="engine">The engine.</param>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="version">The version every answer must have come over.</param>
+    /// <returns>How many.</returns>
+    private static int Workers(H2Engine engine, nint upstream, int version)
+    {
+        H2Call[] calls = [.. Enumerable.Range(0, 40).Select(i => Get(engine, upstream, $"/{i}"))];
+        Assert.All(calls, c => Assert.Equal((0, version), (c.Error, c.Version)));
+        return calls.Select(c => c.Thread).Distinct().Count();
+    }
+
+    /// <summary>
+    /// An upstream kept on one worker: TCP's server speaks HTTP/2, and that worker carries every request; it speaks HTTP/1.1, and all
+    /// four do from its first answer on. Without the flag they do in any case.
+    /// </summary>
+    /// <param name="protocol">What TCP speaks.</param>
+    /// <param name="version">Its version.</param>
+    /// <param name="one">HTTPASM_UPSTREAM_ONE_WORKER.</param>
+    /// <param name="workers">The workers that carry requests.</param>
+    [Theory]
+    [InlineData("h2", 20, true, 1)]
+    [InlineData("h2", 20, false, 4)]
+    [InlineData("http/1.1", 11, true, 4)]
+    [InlineData("http/1.1", 11, false, 4)]
+    public void GoesToEveryWorkerWhereTcpSpeaksHttp11(string protocol, int version, bool one, int workers)
+    {
+        Platform.RequireLinuxX64();
+        using RawH2Origin tcp = Tcp(protocol);
+        Race(tcp.Port, upstream =>
+        {
+            using var engine = new H2Engine(workers: 4);
+            Assert.Equal(version, Get(engine, upstream).Version);
+            Assert.Equal(workers, Workers(engine, upstream, version));
+        }, o => one ? o with { Flags = o.Flags | UpstreamAbi.OneWorker } : o);
+    }
+
+    /// <summary>
+    /// max_connections counts on the one worker, whole, while it carries everything; spread, each worker has its share of it, one at
+    /// least: 8 connections of 8 allowed serve 24 requests at once, and 4 of the 2 allowed, one a worker. An upstream that was never kept on
+    /// one worker allows each of them the whole: 24 connections, of the 32 its four workers may have.
+    /// </summary>
+    /// <param name="most">max_connections.</param>
+    /// <param name="one">HTTPASM_UPSTREAM_ONE_WORKER.</param>
+    /// <param name="open">The connections open at once.</param>
+    [Theory]
+    [InlineData(8u, true, 8)]
+    [InlineData(2u, true, 4)]
+    [InlineData(8u, false, 24)]
+    public void SharesTheLimitWhenItSpreads(uint most, bool one, int open)
+    {
+        Platform.RequireLinuxX64();
+        using var released = new ManualResetEventSlim();
+        using RawH2Origin tcp = Numbered(_ => "http/1.1", released);
+        Race(tcp.Port, upstream =>
+        {
+            using var engine = new H2Engine(workers: 4);
+            Assert.Equal(11, Get(engine, upstream).Version);
+            H2Call[] calls = [.. Enumerable.Range(0, 24).Select(_ => engine.Send(upstream, "GET", "/held"))];
+            Until(() => tcp.Connections >= open, "every connection it may have");
+            Pause.AtLeast(150);
+            Assert.Equal(open, tcp.Connections);
+            released.Set();
+            foreach (H2Call call in calls)
+            {
+                call.Wait();
+                Assert.Equal((0, 11), (call.Error, call.Version));
+            }
+        }, o => o with { Flags = o.Flags | (one ? UpstreamAbi.OneWorker : 0), MaxConnections = most });
+    }
+
+    /// <summary>
+    /// What a member that is not raced speaks moves nothing: the caller chose it for one protocol, and the workers with it. Here such a
+    /// member takes over from a raced one that is gone - on the one worker, though it speaks HTTP/1.1; on all four, which that one's
+    /// HTTP/1.1 had spread the requests over, though it speaks HTTP/2.
+    /// </summary>
+    /// <param name="raced">What the raced member's TCP speaks.</param>
+    /// <param name="other">What the other's TLS chooses.</param>
+    /// <param name="version">Its version.</param>
+    /// <param name="workers">The workers that carry requests, before and after.</param>
+    [Theory]
+    [InlineData("h2", "http/1.1", 11, 1)]
+    [InlineData("http/1.1", "h2", 20, 4)]
+    public void LeavesItsWorkersToRacedMembers(string raced, string other, int version, int workers)
+    {
+        Platform.RequireLinuxX64();
+        using RawH2Origin second = Tcp(other);
+        RawH2Origin? first = Tcp(raced);
+        var members = (UpstreamMember*)NativeMemory.AllocZeroed(2, (nuint)sizeof(UpstreamMember));
+        try
+        {
+            members[0] = new UpstreamMember { Address = HttpAsmAddress.Loopback(first.Port), Flags = UpstreamAbi.MemberRaced };
+            members[1] = new UpstreamMember { Address = HttpAsmAddress.Loopback(second.Port), Flags = UpstreamAbi.MemberTls };
+            Race(second.Port, upstream =>
+            {
+                using var engine = new H2Engine(workers: 4);
+                int before = raced == "h2" ? 20 : 11;
+                Assert.Equal(before, Get(engine, upstream).Version);
+                Assert.Equal(workers, Workers(engine, upstream, before));
+                first.Dispose();
+                first = null;
+                Assert.Equal(version, Get(engine, upstream).Version);       // refused: the first member rests
+                Assert.Equal(workers, Workers(engine, upstream, version));
+            }, o => o with { Members = members, MemberCount = 2, Flags = UpstreamAbi.OneWorker, FailDurationMs = 60_000 });
+        }
+        finally
+        {
+            first?.Dispose();
+            NativeMemory.Free(members);
+        }
+    }
+
+    /// <summary>
+    /// Streams spoken again gather the requests on the one worker: HTTP/3 opened behind TCP's HTTP/1.1, or TLS chose h2 where it had chosen
+    /// http/1.1 - for a request of its own, the member marked so.
+    /// </summary>
+    /// <param name="version">What it speaks then: 30 or 20.</param>
+    [Theory]
+    [InlineData(30)]
+    [InlineData(20)]
+    public void ComesBackToOneWorkerWithStreams(int version)
+    {
+        Platform.RequireLinuxX64();
+        int streams = 0;
+        (RawH2Origin tcp, IDisposable udp) = OnePort<RawH2Origin, IDisposable>(
+            () => Numbered(_ => Volatile.Read(ref streams) == 1 && version == 20 ? "h2" : "http/1.1"), t => t.Port,
+            port => version == 30 ? Udp(port) : new MemoryStream());
+        using (tcp)
+        using (udp)
+        {
+            if (udp is RawH3Origin sleeps)
+            {
+                sleeps.Asleep = true;
+            }
+
+            Race(tcp.Port, upstream =>
+            {
+                using var engine = new H2Engine(workers: 4);
+                Assert.Equal(11, Get(engine, upstream).Version);
+                Assert.Equal(4, Workers(engine, upstream, 11));
+                Volatile.Write(ref streams, 1);
+                if (udp is RawH3Origin wakes)
+                {
+                    wakes.Asleep = false;
+                }
+
+                // (a connection older than its lifetime is not used again: TCP dials anew)
+                var clock = Stopwatch.StartNew();
+                while (Get(engine, upstream).Version != version)
+                {
+                    Assert.True(clock.ElapsedMilliseconds < 10_000, $"no answer over version {version}");
+                    Pause.AtLeast(10);
+                }
+
+                Pause.AtLeast(50);
+                Assert.Equal(1, Workers(engine, upstream, version));
+            }, o => o with { Flags = o.Flags | UpstreamAbi.OneWorker, ConnectTimeoutMs = 9_000, LifetimeMs = version == 20 ? 300u : 0u }, udp: udp as RawH3Origin);
+        }
+    }
+
+    /// <summary>... and that worker holds the whole of max_connections again, not the share it had while they were spread: eight requests at
+    /// once over eight connections of one stream each.</summary>
+    [Fact]
+    public void HoldsTheWholeLimitOnceItCameBack()
+    {
+        Platform.RequireLinuxX64();
+        using var released = new ManualResetEventSlim();
+        int streams = 0, held = 0;
+        var spoken = new System.Collections.Concurrent.ConcurrentDictionary<int, bool>();
+        using var tcp = new RawH2Origin((peer, index) =>
+        {
+            if (!spoken[index])
+            {
+                string target = peer.ReadHttp11Head().Split(' ', 3)[1];         // one request a connection
+                peer.SendRaw(System.Text.Encoding.Latin1.GetBytes($"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {target.Length}\r\n\r\n{target}"));
+                return;
+            }
+
+            peer.Handshake((3, 1));                                             // SETTINGS_MAX_CONCURRENT_STREAMS 1 ...
+            peer.Sync();                                                        // ... which the client knows from here on
+            while (peer.ReadRequest() is { } request)
+            {
+                if (request.Pseudo(":path") == "/held")
+                {
+                    Interlocked.Increment(ref held);
+                    released.Wait(60_000);                                      // (longer than the test waits for the next)
+                }
+
+                peer.Respond(request.Stream, 200, "h2"u8.ToArray());
+            }
+        }, tls: index => UpstreamH2TlsTests.Engine((spoken[index] = Volatile.Read(ref streams) == 1) ? "h2" : "http/1.1"));
+        Race(tcp.Port, upstream =>
+        {
+            using var engine = new H2Engine(workers: 4);
+            Assert.Equal(11, Get(engine, upstream).Version);
+            Assert.Equal(4, Workers(engine, upstream, 11));
+            Volatile.Write(ref streams, 1);
+            Until(() => Get(engine, upstream).Version == 20, "HTTP/2");
+            var calls = new List<H2Call>();
+            for (int i = 1; i <= 8; i++)
+            {
+                calls.Add(engine.Send(upstream, "GET", "/held"));
+                Until(() => Volatile.Read(ref held) == i, $"{i} requests held at once");
+            }
+
+            released.Set();
+            Assert.All(calls, call =>
+            {
+                call.Wait();
+                Assert.Equal((0, 20), (call.Error, call.Version));
+            });
+            Assert.Single(calls.Select(call => call.Thread).Distinct());
+        }, o => o with { Flags = o.Flags | UpstreamAbi.OneWorker | UpstreamAbi.MultipleHttp2Connections, MaxConnections = 8 });
+    }
+
+    /// <summary>
+    /// HTTP/3's rest over, one dial finds out for all the workers whether it is back: 32 requests over four of them start one, where each
+    /// dialled for itself at first, knowing nothing. (In one of five tries at least: they have to come within that dial's time.)
+    /// </summary>
+    [Fact]
+    public void TriesHttp3AgainByOneDial()
+    {
+        Platform.RequireLinuxX64();
+        for (int attempt = 1; ; attempt++)
+        {
+            (RawH2Origin tcp, UdpProbe udp) = OnePort(() => Tcp("h2"), t => t.Port, port => new UdpProbe(port));
+            using (tcp)
+            using (udp)
+            {
+                int first = 0, second = 0;
+                Race(tcp.Port, upstream =>
+                {
+                    using var engine = new H2Engine(workers: 4);
+                    Assert.Equal(4, Workers(engine, upstream, 20));
+                    Pause.AtLeast(500);                                             // every dial given up
+                    first = udp.Clients;
+                    Pause.AtLeast(1_000);                                           // and the rest over
+                    Assert.Equal(4, Workers(engine, upstream, 20));
+                    second = udp.Clients;
+                }, o => o with { ConnectTimeoutMs = 400, QuicRestMs = 1_000 });
+                if (second == first + 1)
+                {
+                    return;
+                }
+
+                Assert.True(attempt < 5, $"{first} dials, then {second - first} more");
+            }
+        }
+    }
+}

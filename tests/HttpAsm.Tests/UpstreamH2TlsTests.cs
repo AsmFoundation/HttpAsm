@@ -707,6 +707,59 @@ public sealed unsafe class UpstreamH2TlsTests
         }
     }
 
+    /// <summary>
+    /// (C4d) A connection more whose handshake fails - its server speaks none of the member's protocols - is dialled once for each
+    /// request past the first one's only stream, not again and again while they wait there; and each is answered on the first, in
+    /// the order they came.
+    /// </summary>
+    [Fact]
+    public void DialsOneMoreOnceForEachRequest()
+    {
+        Platform.RequireLinuxX64();
+        using var release = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((3, 1));                                 // SETTINGS_MAX_CONCURRENT_STREAMS 1
+            while (peer.ReadRequest() is { } request)
+            {
+                if (request.Pseudo(":path") == "/held")
+                {
+                    release.Wait(10_000);
+                }
+
+                peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes(request.Pseudo(":path")));
+            }
+        }, tls: index => Engine(index == 1 ? "h2" : "http/1.1"));
+        using var config = new HttpsClientConfig(["h2"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer, UpstreamAbi.MultipleHttp2Connections);
+        try
+        {
+            H2Call warm = engine.Send(upstream, "GET", "/warm");
+            warm.Wait();
+            Assert.Equal("/warm", warm.BodyText);
+            var calls = new List<H2Call> { engine.Send(upstream, "GET", "/held") };
+            for (int i = 0; i < 3; i++)
+            {
+                calls.Add(engine.Send(upstream, "GET", $"/{i}"));
+                Pause.AtLeast(100);                                 // (its dial over before the next comes)
+            }
+
+            Pause.AtLeast(200);
+            Assert.Equal(4, origin.Connections);
+            Assert.All(calls, call => Assert.Equal(-1, call.Status));
+            release.Set();
+            Assert.All(calls, call => call.Wait());
+            Assert.Equal(["/held", "/0", "/1", "/2"], calls.Select(call => call.BodyText));
+            Assert.Equal(4, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
     /// <summary>Serves a connection whose server chose http/1.1: each request's head read raw and answered "h1 " and its
     /// target, kept alive, until the client closes.</summary>
     /// <param name="peer">The connection.</param>

@@ -1464,7 +1464,9 @@ struc upstream
                                 ; or 0: no member is raced
     .quic_rest_ms:      resd 1  ; (C4c) httpasm_upstream_options.quic_rest_ms (0: HA_UP_QUIC_REST_MS): how long HTTP/3
                                 ; that failed on a raced member is not tried again there
-    .pad:               resd 1
+    .one_worker:        resd 1  ; (C4d) HTTPASM_UPSTREAM_ONE_WORKER: max_connections as given, which the one worker holds whole and
+                                ; all of them share while a raced member's server speaks HTTP/1.1 (race.asm's ha_race_spread
+                                ; takes the flag's bit away meanwhile); 0: made without the flag
     .on_alternative:    resq 1  ; (C4c) httpasm_upstream_options.on_alternative: hears of an alternative on another host
                                 ; than the origin's, to resolve it; 0: such alternatives are passed over
     .alternative_context: resq 1
@@ -1778,6 +1780,8 @@ UH2F_LATE           equ 131072  ; (C4c) HTTP/3 shaking hands in the background: 
 UH2F_HOLD           equ 262144  ; (C4c) a TCP side: its TLS handshake waits for QUIC's answer once it connected (US_HELD);
                                 ; cleared when it held once (one more round trip then, if the server was heard)
 UH2F_RIVAL_DUE      equ 524288  ; (C4c) HTTP/3's handshake runs alone, and its timer is the moment TCP's side is dialled
+UH2F_SPREADS        equ 1048576 ; (C4d) it opened, or another closed: requests that wait here and find its server's streams taken are
+                                ; placed again, once (uh2_spread)
 
 ; -----------------------------------------------------------------------------
 ; (M5's client, C4a) HTTP/3 in the upstream client (uh3.asm; docs/DESIGN.md section 7, "C4a's design"): a connection to a
@@ -1887,6 +1891,8 @@ struc uqw
     .in:                resb UQ_ROOM
     .out:               resb UQ_ROOM
 endstruc
+; (C4d) The flags with which a member may have several connections for streams on one worker
+UP_MULTIPLE         equ HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS | HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS
 ; ha_uh2_fail's kinds beyond up_fail's own - upstream.asm's UF_NONE (0), UF_DIAL (1) and UF_UNSENT (2), which it takes too
 UH2_TIMEOUT         equ 3       ; the response window passed: its streams fail (-ETIMEDOUT), its queue goes elsewhere
 UH2_ABORT           equ 4       ; the worker ends: every request on it fails with the error, none is sent again
@@ -1922,6 +1928,8 @@ UST_PIECED          equ 8192    ; (C3b) a piece of this upload went back to its 
                                 ; fails -ECONNRESET rather than going again
 UST_LOWER           equ 16384   ; (C4c) HTTP/3 could not serve it - H3_VERSION_FALLBACK, or a connection that ended
                                 ; unanswered -: it goes over TCP, past a raced member's HTTP/3 connections (race.asm)
+UST_STAYS           equ 32768   ; (C4d) a connection more was dialled for it beside full ones, and was not to be had: it waits
+                                ; for a stream on those, and has none dialled for it again (ha_uh2_take)
 ; (C2) An upload's piece (httpasm_upstream_piece) on the worker's posts' stack and the upload's list: its library
 ; words. (C3b: here rather than in upstream.asm, so uh2.asm reads the same layout.)
 PIECE_NEXT          equ httpasm_upstream_piece.library          ; the stack's link, then the upload's list's
@@ -2091,6 +2099,8 @@ extern ha_race_timer        ; (rdi = conn, dialling, off the heap) -> eax 1: the
 extern ha_race_opened       ; (rdi = conn): its handshake ended well: the winner's work (nothing without UH2F_RACE)
 extern ha_race_failed       ; (ha_uh2_fail's registers) -> eax 1: its requests are the other side's, 0: ha_uh2_fail's
 extern ha_race_lowered      ; (rbx = conn, r12 = block): HTTP/3 cannot serve this member: it rests
+extern ha_race_spread       ; (rdi = conn): (C4d) its server speaks HTTP/1.1: the upstream's posts go to every worker
+extern ha_race_gather       ; (rdi = conn): (C4d) it speaks in streams: they go to one again, where that was asked for
 extern ha_uh2_dial          ; (rdi = pool, esi = member) -> as ha_up_open: a TCP connection with its block, on no list
 extern ha_uh2_link          ; (rdi = conn): onto its member's list, last (but before one UH2F_LATE)
 extern ha_uh2_leave         ; (rdi = conn): off it

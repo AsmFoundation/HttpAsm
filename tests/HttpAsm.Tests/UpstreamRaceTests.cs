@@ -16,7 +16,8 @@ namespace HttpAsm.Tests;
 /// no dial for nothing after; the hold's length, from the round trip and from what came over QUIC; HTTP/3 that opens late, comes
 /// back, stops working; every failure on either side, and whose error a request gets; servers that send a request lower; what
 /// a stop, a cancel and an upstream's end do to a race. Which side is dialled when, and what the next request finds
-/// remembered: UpstreamRaceTests.Decisions.cs. What the origin itself says of its HTTP/3: UpstreamRaceTests.AltSvc.cs.
+/// remembered: UpstreamRaceTests.Decisions.cs. What the origin itself says of its HTTP/3: UpstreamRaceTests.AltSvc.cs. Which of
+/// a server's workers carry its requests: <see cref="UpstreamRaceWorkersTests"/>.
 /// Heap=checked: CI runs the class again under glibc's checked allocator (tests/run-linux.sh's run_heap).
 /// </summary>
 [Trait("Heap", "checked")]
@@ -50,7 +51,7 @@ public sealed unsafe partial class UpstreamRaceTests
     /// <param name="serve">Serves an h2 connection instead (null: as above).</param>
     /// <param name="hold">Runs before each connection's handshake - what makes TCP slow -, or null.</param>
     /// <returns>The origin.</returns>
-    private static RawH2Origin Tcp(string protocol, Action<H2Peer, int>? serve = null, Action<int>? hold = null) =>
+    internal static RawH2Origin Tcp(string protocol, Action<H2Peer, int>? serve = null, Action<int>? hold = null) =>
         new((peer, index) =>
         {
             if (serve is not null)
@@ -82,7 +83,7 @@ public sealed unsafe partial class UpstreamRaceTests
     /// <param name="connected">Runs as each handshake ends.</param>
     /// <param name="parameters">Changes the server's transport parameters.</param>
     /// <returns>The origin.</returns>
-    private static RawH3Origin Udp(int port, Action<H3Peer, H3ScriptRequest>? answer = null, Func<bool, int, bool>? lose = null,
+    internal static RawH3Origin Udp(int port, Action<H3Peer, H3ScriptRequest>? answer = null, Func<bool, int, bool>? lose = null,
         Action<H3Peer>? connected = null, Func<QuicParams, QuicParams>? parameters = null) =>
         new(answer ?? ((peer, request) => peer.Answer(request.Stream, Encoding.Latin1.GetBytes("h3 " + request.Path))),
             RawH3Origin.NoSettings, parameters, connected, port: port)
@@ -123,7 +124,7 @@ public sealed unsafe partial class UpstreamRaceTests
     /// <param name="udp">The scripted QUIC server, whose own failure is told before the test's: the cause, not its echo.</param>
     /// <param name="quic">HTTP/3's configurations, the test's own (null: made here).</param>
     /// <exception cref="InvalidOperationException">The scripted server's thread met something.</exception>
-    private static void Race(int port, Action<nint> test, Func<UpstreamOptions, UpstreamOptions>? change = null,
+    internal static void Race(int port, Action<nint> test, Func<UpstreamOptions, UpstreamOptions>? change = null,
         uint flags = UpstreamAbi.MemberRaced, RawH3Origin? udp = null, H3UpstreamConfig? quic = null)
     {
         using H3UpstreamConfig? made = quic is null ? new H3UpstreamConfig() : null;
@@ -154,7 +155,7 @@ public sealed unsafe partial class UpstreamRaceTests
     /// <param name="upstream">The upstream.</param>
     /// <param name="target">The target.</param>
     /// <returns>The call, done.</returns>
-    private static H2Call Get(H2Engine engine, nint upstream, string target = "/")
+    internal static H2Call Get(H2Engine engine, nint upstream, string target = "/")
     {
         H2Call call = engine.Send(upstream, "GET", target);
         call.Wait();
@@ -164,7 +165,7 @@ public sealed unsafe partial class UpstreamRaceTests
     /// <summary>Waits until a condition holds, or fails the test.</summary>
     /// <param name="condition">The condition.</param>
     /// <param name="what">What was awaited, for the failure.</param>
-    private static void Until(Func<bool> condition, string what) =>
+    internal static void Until(Func<bool> condition, string what) =>
         Assert.True(SpinWait.SpinUntil(condition, 10_000), $"waited 10 s for {what}");
 
     /// <summary>Sends requests until one is answered over a version.</summary>

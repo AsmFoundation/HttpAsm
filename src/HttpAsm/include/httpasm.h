@@ -9179,13 +9179,22 @@ typedef enum httpasm_upstream_flags {
                                            semantics, one origin and a dial per request that needs one
                                            (HttpAsmHandler's). Without it, a proxy's: the member rests
                                            fail_duration_ms and the request is tried elsewhere for
-                                           try_duration_ms, then fails with -ECONNREFUSED */
+                                           try_duration_ms, then fails with -ECONNREFUSED. (C4d) A
+                                           connection more, beside others that serve, does neither
+                                           when it fails (the two flags below) */
     HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS = 2, /* (M5's client, C3a step 3) .NET's
                                            EnableMultipleHttp2Connections: an H2C member's requests
                                            past its server's MAX_CONCURRENT_STREAMS open another
                                            connection on the worker, within max_connections; without
                                            it they wait for a stream on the one connection, failing
-                                           with -ETIMEDOUT after response_timeout_ms */
+                                           with -ETIMEDOUT after response_timeout_ms. (C4d) One more
+                                           is dialled at a time: requests that all came before the
+                                           first opened go on from each to the next. A server that
+                                           will not have it - it refuses, or is silent for
+                                           connect_timeout_ms - costs them nothing more: they wait
+                                           for a stream after all. Past max_connections the first
+                                           stream that ends on any of them takes the oldest that
+                                           waits, and one that closes makes room for another */
     HTTPASM_UPSTREAM_PING_ALWAYS = 4,   /* (C3c) .NET's HttpKeepAlivePingPolicy.Always (its
                                            default): with ping_delay_ms set, an HTTP/2 connection
                                            pings while idle too; without it (WithActiveRequests)
@@ -9208,7 +9217,10 @@ typedef enum httpasm_upstream_flags {
                                            server chooses http/1.1 carries them all on that worker,
                                            a connection each (HttpAsmHandler then sends the origin's
                                            requests to an upstream without the flag, as .NET's
-                                           handler stops offering h2 to it); and max_connections
+                                           handler stops offering h2 to it); (C4d) a raced member's
+                                           (H3 beside TLS) go to every worker by themselves from
+                                           then on, each within its share of max_connections, until
+                                           the member speaks HTTP/2 or HTTP/3; and max_connections
                                            counts on that one worker, the member's every connection.
                                            httpasm_exchange_send stays on its exchange's worker */
     HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS = 16 /* (C4a) .NET's EnableMultipleHttp3Connections: an

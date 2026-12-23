@@ -134,6 +134,8 @@ section .text
 ;   (C4c) A raced member's list holds HTTP/3's connections and TCP's: one of HTTP/3's in the background (UH2F_LATE) is
 ;   passed by, another connection beside full ones speaks what they speak, and with none at all the dial is the race's
 ;   (ha_race_dial). A request marked UST_LOWER takes TCP's alone (ha_race_lower).
+;   (C4d) A connection more that cannot be dialled, beside ones that serve, is no failure: the request waits for a stream on
+;   those, as one does that had such a dial already (UST_STAYS).
 ;   In: rdi = pool, esi = member, rdx = usend (on no list).
 ;   Out: eax = 0 (the request is a connection's now), or -errno with edx = 1 when the member is at fault (the dial was
 ;   refused at once: it rests, unless the upstream fails fast) or 0 when this side is (no memory, no descriptor) - as
@@ -201,23 +203,12 @@ ha_uh2_take:
     ; while the member has room under max_connections; without it, or at that limit, the shortest queue.
     test    r12, r12
     jz      .dial
-    mov     rax, [rbx + upool.upstream]
-    mov     rcx, [r12 + UPX + upx.h2]
-    mov     edx, HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS
-    mov     esi, HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS
-    test    dword [rcx + uh2.flags], UH2F_H3
-    cmovnz  edx, esi                        ; (C4a) each protocol by its own flag
-    test    [rax + upstream.flags], edx
-    jz      .shortest
-    mov     rcx, [rbx + upool.open]
-    mov     ecx, [rcx + r14 * 4]
-    mov     edx, [rbp + uh2.flags]          ; (C4c) the walk's last: HTTP/3's in the background, if there is one, counts for
-    and     edx, UH2F_LATE | UH2F_CLOSING   ; no connection here either (member_pick) - unless the walk just retired it
-    cmp     edx, UH2F_LATE
-    sete    dl
-    movzx   edx, dl
-    sub     ecx, edx
-    cmp     ecx, [rax + upstream.max_conns]
+    test    dword [r13 + usend.stream], UST_STAYS
+    jnz     .shortest
+    mov     rdi, rbx
+    mov     esi, r14d
+    mov     rdx, [r12 + UPX + upx.h2]
+    call    uh2_may_dial
     jb      .dial
 .shortest:
     mov     r15, r12
@@ -260,7 +251,7 @@ ha_uh2_take:
     mov     esi, r14d
     call    ha_uh2_dial                     ; eax = 0 with rcx = the connection, or -errno with edx
     test    eax, eax
-    jnz     .out
+    jnz     .not_dialled
     mov     r15, rcx
 .on_list:
     ; Last on the member's list (step 3: one of several with the flag; the first, and only, without it), and the
@@ -279,11 +270,17 @@ ha_uh2_take:
     ; (C4a) Over QUIC: a UDP socket and its handshake (uh3.asm), the block made with the connection.
     mov     rdi, rbx
     mov     esi, r14d
+    mov     rdx, r12                        ; (C4d) one more beside this full one, or beside none
     call    ha_uh3_dial                     ; eax = 0 with rcx = the connection, or -errno with edx, as ha_up_open
     test    eax, eax
-    jnz     .out
+    jnz     .not_dialled
     mov     r15, rcx
     jmp     .on_list
+.not_dialled:
+    test    r12, r12
+    jz      .out                            ; none beside it serves: the caller's to judge
+    lock or dword [r13 + usend.stream], UST_STAYS
+    jmp     .shortest
 .raced:
     ; (C4c) Beside full ones, another of their protocol; else the race's dial, whose answer is this routine's.
     test    r12, r12
@@ -307,6 +304,39 @@ ha_uh2_take:
     pop     rbx
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; uh2_may_dial: whether the member may have another connection beside its full ones on this worker: the flag of the protocol
+;   they speak is set (HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS or _HTTP3_), and there is room under max_connections -
+;   where HTTP/3's dial in the background counts for none (C4c: as for member_pick).
+;   In: rdi = pool, esi = member, rdx = the block of a full one. Out: CF set: it may. A leaf: clobbers rax, rcx, rdx, r8.
+; -----------------------------------------------------------------------------
+align 16
+uh2_may_dial:
+    mov     rax, [rdi + upool.upstream]
+    mov     ecx, HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS
+    mov     r8d, HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS
+    test    dword [rdx + uh2.flags], UH2F_H3
+    cmovnz  ecx, r8d                        ; (C4a) each protocol by its own flag
+    test    [rax + upstream.flags], ecx
+    jz      .out                            ; (test cleared CF)
+    mov     r8d, esi
+    mov     rcx, [rdi + upool.open]
+    mov     ecx, [rcx + r8 * 4]
+    mov     rdx, [rdi + upool.h2]
+    mov     rdx, [rdx + r8 * 8]
+.each:
+    test    rdx, rdx
+    jz      .counted
+    mov     r8, [rdx + UPX + upx.h2]
+    mov     rdx, [r8 + uh2.sibling]
+    test    dword [r8 + uh2.flags], UH2F_LATE
+    jz      .each
+    dec     ecx                             ; (one at most, the list's last)
+.counted:
+    cmp     ecx, [rax + upstream.max_conns]
+.out:
+    ret
 
 ; -----------------------------------------------------------------------------
 ; ha_uh2_attach: (C4c: ha_race_lower's) a request to the connection chosen for it, as ha_uh2_take attaches one: on its queue,
@@ -686,13 +716,14 @@ ha_uh2_connected:
 ;   from now - (step 3) the dial had its own timer - and (C3c) the keep-alive ping's silence counts from now: nothing was
 ;   read yet (heard_ms 0 would make the first ping due at once), and a ping before the server's preface would prove
 ;   nothing. A stream's silent window reads it the same way as before: no stream starts earlier, so a window with nothing
-;   heard still ends silent.
+;   heard still ends silent. (C4d) What its server's stream limit leaves of them is spread at the turn's end (uh2_spread).
 ;   In: rbx = conn, r12 = its block. Clobbers rax, rcx.
 ; -----------------------------------------------------------------------------
 global ha_uh2_open:function hidden
 align 16
 ha_uh2_open:
 uh2_open:
+    or      dword [r12 + uh2.flags], UH2F_SPREADS
     mov     rax, [rbx + conn.worker]
     mov     rcx, [rax + worker.now_ms]
     mov     [r12 + uh2.heard_ms], rcx
@@ -727,6 +758,11 @@ ha_uh2_tls_open:
     push    r13                             ; three pushes: aligned for the calls
     mov     rbx, rdi
     mov     r12, [rbx + UPX + upx.h2]
+    test    dword [r12 + uh2.flags], UH2F_RACE
+    jz      .connected
+    call    ha_race_gather                  ; (C4d: rdi) streams: its upstream's one worker, where it asked for one
+    mov     rdi, rbx
+.connected:
     call    ha_uh2_connected                ; (rdi = conn) the preface, the queue, the settle - or it failed there
     test    dword [rbx + conn.flags], C_CLOSED | C_ZOMBIE
     jnz     .out                            ; no room for the preface: closed, its queue elsewhere
@@ -814,6 +850,10 @@ ha_uh2_downgrade:
     push    r15                             ; five pushes: aligned for the calls
     mov     rbx, rdi
     mov     r12, [rbx + UPX + upx.h2]
+    test    dword [r12 + uh2.flags], UH2F_RACE
+    jz      .member
+    call    ha_race_spread                  ; (C4d: rdi) every worker's, though one was asked for
+.member:
     mov     rdi, rbx
     call    uh2_leave_slot
     mov     r15, [rbx + UPX + upx.pool]
@@ -865,7 +905,9 @@ ha_uh2_downgrade:
 ;   one). The bodies and the queued requests go as far as the windows and the server's stream limit let them
 ;   (uh2_pump), the output to the socket (uh2_flush) - again and again while the socket takes all of it and content the
 ;   output's 1 MiB mark held back waits (UH2F_MORE): nothing else would wake the connection for it, since OUT is asked
-;   for only while output waits and the server may send nothing -; then a connection that may take no new stream (GOAWAY, CLOSING,
+;   for only while output waits and the server may send nothing -; (C4d) the first time, requests its server's stream limit left
+;   waiting go to other connections, where the upstream may have more (uh2_spread); then a connection that may take no new
+;   stream (GOAWAY, CLOSING,
 ;   the worker stopping) and carries nothing closes - a request waiting on the pool may take its room - and any other
 ;   gets its timer (uh2_timer) and the events its state waits for (ha_set_interest). A failure on the way - no memory
 ;   for output, a send that failed - fails the connection (ha_uh2_fail, UF_NONE).
@@ -898,6 +940,9 @@ uh2_settle:
     cmp     qword [rbx + conn.wlen], 0
     je      .pump
 .placed:
+    test    dword [r12 + uh2.flags], UH2F_SPREADS
+    jnz     .spread
+.spread_out:
     cmp     dword [r12 + uh2.active], 0
     jne     .timer
     cmp     qword [r12 + uh2.queue], 0
@@ -915,13 +960,19 @@ uh2_settle:
     jmp     .out
 .finish:
     ; Nothing on it, and nothing more may come: it closes (out of its slot already, or now), and a request waiting for
-    ; room takes its place.
+    ; room takes its place - (C4d) or one that waits on another connection.
     mov     r13, [rbx + UPX + upx.pool]
     mov     rdi, rbx
     call    ha_up_close
     mov     rdi, r13
     call    ha_up_pool_kick
+    mov     rdi, r13
+    mov     esi, [rbx + UPX + upx.member]
+    call    uh2_room_made
     jmp     .closed
+.spread:
+    call    uh2_spread
+    jmp     .spread_out
 .fail:
     mov     rdi, rbx
     mov     esi, eax
@@ -930,6 +981,56 @@ uh2_settle:
 .closed:
     mov     eax, 1
 .out:
+    pop     r13
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_spread: (C4d) the requests that waited for this connection to open and find every stream its server allows taken. While it was
+;   dialled no limit was known, so all that came joined its queue; now, where the upstream may have another connection, they are
+;   placed again as if they came at this moment (ha_uh2_take): a stream free elsewhere, a connection on its way, or one more. That
+;   one takes them all in turn, and spreads what its own limit leaves: one connection more at a time, as .NET's pool opens them. A
+;   server that allows no stream at all yet would answer another connection likewise: they wait, until it allows some. And again when
+;   another connection closed (uh2_room_made).
+;   (Mutation testing: three things here change no answer. Without asking uh2_may_dial first, ha_uh2_take would ask it for each request
+;   and put each back; with the mark left at the end, every turn would do so; and BUSY left, the next turn clears it, before which no
+;   request could use the connection: its streams are all taken. BUSY set, though, matters where the dial fails at once, which only
+;   tests/native/faults.c makes happen: the request comes back here, and a turn inside this one would spread it for ever.)
+;   In: rbx = conn (open, UH2F_SPREADS, not BUSY), r12 = uh2. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+uh2_spread:
+    push    r13
+    push    r14
+    push    r15                             ; three pushes: aligned for the calls (r15 for that alone)
+    mov     r13, [r12 + uh2.queue]
+    test    r13, r13
+    jz      .over                           ; every one is a stream
+    cmp     dword [r12 + uh2.active], 0
+    je      .out
+    mov     r14, [rbx + UPX + upx.pool]
+    mov     rdi, r14
+    mov     esi, [rbx + UPX + upx.member]
+    mov     rdx, r12
+    call    uh2_may_dial
+    jae     .over
+    xor     eax, eax
+    mov     [r12 + uh2.queue], rax
+    mov     [r12 + uh2.queue_tail], rax
+    mov     [r12 + uh2.queued], eax
+    or      dword [r12 + uh2.flags], UH2F_BUSY  ; (one that comes back only joins the queue: no turn inside this one)
+.each:
+    mov     rsi, r13
+    mov     r13, [r13 + usend.h2_next]
+    mov     rdi, r14
+    call    uh2_place
+    test    r13, r13
+    jnz     .each
+    and     dword [r12 + uh2.flags], ~UH2F_BUSY
+.over:
+    and     dword [r12 + uh2.flags], ~UH2F_SPREADS
+.out:
+    pop     r15
+    pop     r14
     pop     r13
     ret
 
@@ -1155,6 +1256,7 @@ uh2_flush:
 ;   streams (uh2_start) while the server's MAX_CONCURRENT_STREAMS has room. None starts once GOAWAY came; past the last
 ;   id a client may use (2^31 - 1, RFC 9113 5.1.1) the connection takes no new stream (GOAWAY's mark) and its queue goes
 ;   elsewhere. A request uh2_start refuses (CONNECT, a head it cannot carry) fails alone: its done() hears why.
+;   (C4d) With none waiting here and room for one, what waits on another connection of the member's comes here (uh2_share).
 ;   In: rbx = conn, r12 = uh2. Out: eax = 0, or -ENOMEM (no room for content: the caller fails the connection).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -1193,7 +1295,8 @@ uh2_pump:
     jnz     .done
     mov     r13, [r12 + uh2.queue]
     test    r13, r13
-    jz      .done
+    jz      .none_waits
+.waits:
     mov     eax, [r12 + uh2.active]
     cmp     eax, [r12 + uh2.max_streams]
     jae     .done                           ; the server's limit: the rest wait for a stream to end
@@ -1218,6 +1321,16 @@ uh2_pump:
 .h3_room:
     call    ha_uh3_room                     ; (C4a) QUIC's limit counts streams ever opened: how many may open now, asked
     jmp     .room_known
+.none_waits:
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    test    dword [rax + upstream.flags], UP_MULTIPLE
+    jz      .done                           ; no other connection a request could wait on (mutation testing: none is found either)
+    call    uh2_share
+    mov     r13, rax
+    test    rax, rax
+    jnz     .waits
+    jmp     .done
 .exhausted:
     ; 2^30 streams on one connection: it takes no new one, and its queue goes to a new connection.
     or      dword [r12 + uh2.flags], UH2F_GOAWAY
@@ -1230,6 +1343,83 @@ uh2_pump:
     pop     r15
     pop     r14
     pop     r13
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_share: (C4d) the oldest request that waits on another connection of the member's - for a stream there, every one of which may be
+;   an answer that goes on for hours, or for its handshake - waits here from now on, where a stream is free. Where a member may have
+;   several connections, a request joins one of their queues when it comes; without this it would stay behind that one's streams
+;   whichever connection had room first. One of the same protocol: what waits on a raced member's TCP is not HTTP/3's to take.
+;   In: rbx = conn (open), r12 = uh2 (no request waits on it, no GOAWAY came). Out: rax = the request, now first on this queue, or 0: none waits, or
+;   this connection has no stream for it. Clobbers rcx, rdx, rsi, rdi.
+; -----------------------------------------------------------------------------
+align 16
+uh2_share:
+    mov     eax, [r12 + uh2.active]
+    cmp     eax, [r12 + uh2.max_streams]
+    jae     .none
+    test    dword [r12 + uh2.flags], UH2F_CLOSING
+    jnz     .none                           ; it left the member's list: it takes no request but its own
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     rax, [rax + upool.h2]
+    mov     ecx, [rbx + UPX + upx.member]
+    mov     rax, [rax + rcx * 8]
+.each:
+    test    rax, rax
+    jz      .out
+    mov     rcx, [rax + UPX + upx.h2]
+    mov     rax, [rcx + uh2.sibling]
+    mov     rsi, [rcx + uh2.queue]
+    test    rsi, rsi
+    jz      .each
+    mov     edx, [rcx + uh2.flags]
+    xor     edx, [r12 + uh2.flags]
+    test    edx, UH2F_H3
+    jnz     .each
+    mov     rdx, [rsi + usend.h2_next]      ; off that queue's head
+    mov     [rcx + uh2.queue], rdx
+    test    rdx, rdx
+    jnz     .off
+    mov     [rcx + uh2.queue_tail], rdx
+.off:
+    dec     dword [rcx + uh2.queued]
+    mov     rdi, r12
+    call    uh2_enqueue                     ; (a leaf: rax, rcx)
+    mov     rax, rsi
+.out:
+    ret
+.none:
+    xor     eax, eax
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_room_made: (C4d) a connection of the member's closed, so one more may be dialled under max_connections: what waits on another of
+;   them, for a stream of its own, is placed again as when that one opened (uh2_spread) - at the end of a turn of that connection's, which its
+;   timer begins now (this may be the inside of one). (A member that may have one connection alone finds nothing there: uh2_may_dial.)
+;   In: rdi = pool, esi = member. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+uh2_room_made:
+    mov     rdx, [rdi + upool.worker]
+    mov     rax, [rdi + upool.h2]
+    mov     ecx, esi
+    mov     rdi, [rax + rcx * 8]
+.each:
+    test    rdi, rdi
+    jz      .out
+    mov     rcx, [rdi + UPX + upx.h2]
+    cmp     qword [rcx + uh2.queue], 0
+    je      .next
+    cmp     dword [rdi + conn.state], US_H2
+    je      .waits
+.next:
+    mov     rdi, [rcx + uh2.sibling]
+    jmp     .each
+.waits:
+    or      dword [rcx + uh2.flags], UH2F_SPREADS
+    mov     rsi, [rdx + worker.now_ms]
+    jmp     ha_up_heap_set                  ; (a tail call)
+.out:
     ret
 
 ; -----------------------------------------------------------------------------
@@ -3826,19 +4016,22 @@ global ha_uh2_retry:function hidden
 align 16
 ha_uh2_retry:
 uh2_retry:
+    inc     dword [rsi + usend.attempts]
+    mov     [rsi + usend.error], edx
+    ; ... and falls into uh2_place.
+
+; uh2_place: (C4d) ... or it is placed anew without an attempt counted: it was tried nowhere. In: rdi = pool, rsi = usend.
+uh2_place:
     push    rbx
     push    r12
-    push    r13                             ; three pushes: aligned for the call
+    sub     rsp, 8                          ; two pushes + 8: aligned for the call
     mov     rbx, rdi
     mov     r12, rsi
-    mov     r13d, edx
-    mov     rdi, r12
+    mov     rdi, rsi
     call    uh2_release
-    inc     dword [r12 + usend.attempts]
-    mov     [r12 + usend.error], r13d
     mov     rdi, rbx
     mov     rsi, r12
-    pop     r13
+    add     rsp, 8
     pop     r12
     pop     rbx
     jmp     ha_up_dispatch                  ; (a tail call)
@@ -3946,12 +4139,15 @@ uh2_conn_error:
 ;   cannot use (UH2_REFUSED). Every request on it is taken off first - the open streams, the queue -
 ;   and it closes (out of its slot: ha_uh2_closing), so a done() below that sends to the member dials anew. Then:
 ;   - a dial: the member rests (unless the upstream fails fast: then every request fails with the dial's error, none
-;     goes again, no member rests - up_fail's rule);
+;     goes again, no member rests - up_fail's rule). (C4d) But beside a connection of the member's that is open for the same
+;     streams, one more than its server would have says nothing of the member: its requests wait for a stream there
+;     (UST_STAYS), whatever the kind but UH2_ABORT;
 ;   - the open streams fail with the error - or, under UF_NONE and UF_UNSENT, on a connection that answered before (it
 ;     was good: a close under a request, as with a kept-alive HTTP/1.1 connection), a stream with no head of its
 ;     answer whose method may be repeated goes again (uh2_retry, bounded by its try window);
 ;   - the queue (never sent) goes again elsewhere, unless UH2_ABORT or (step 4) UH2_REFUSED: it fails too;
-;   - a request waiting on the pool may take the closed connection's room (not under UH2_ABORT).
+;   - a request waiting on the pool may take the closed connection's room (not under UH2_ABORT), (C4d) or one that waits on another
+;     of the member's connections, by a dial of its own (uh2_room_made).
 ;   (C3a step 2) An open stream's failure goes through uh2_end: a streamed body's reader that waits on its caller
 ;   hears it after what the stream holds, the record waiting detached - but at the worker's end (UH2_ABORT) every
 ;   stream ends now, what it holds dropped.
@@ -3979,6 +4175,14 @@ ha_uh2_fail:
     test    eax, eax                        ; ebp and r15d as it left them
     jnz     .out
 .judge:
+    cmp     dword [rbx + conn.state], US_H2
+    je      .judged                         ; it was open: what fails is what it carried
+    cmp     r15d, UH2_ABORT
+    je      .judged                         ; the worker ends (mutation testing: placed again, they would end with the rest)
+    call    uh2_beside
+    test    eax, eax
+    jnz     .stay
+.judged:
     cmp     r15d, UF_DIAL
     jne     .detach
     mov     rax, [r14 + upool.upstream]
@@ -4059,6 +4263,9 @@ ha_uh2_fail:
     je      .out
     mov     rdi, r14
     call    ha_up_pool_kick
+    mov     rdi, r14
+    mov     esi, [rbx + UPX + upx.member]
+    call    uh2_room_made
 .out:
     add     rsp, 8
     pop     r15
@@ -4068,7 +4275,45 @@ ha_uh2_fail:
     pop     rbp
     pop     rbx
     ret
+.stay:
+    mov     r13, [r12 + uh2.queue]
+    xor     eax, eax
+    mov     [r12 + uh2.queue], rax
+    mov     [r12 + uh2.queue_tail], rax
+    mov     [r12 + uh2.queued], eax
+    mov     rdi, rbx
+    call    ha_up_close
+.stays:
+    test    r13, r13
+    jz      .kick
+    mov     rsi, r13
+    mov     r13, [r13 + usend.h2_next]
+    lock or dword [rsi + usend.stream], UST_STAYS
+    mov     rdi, r14
+    call    uh2_place
+    jmp     .stays
 .end:
+
+; uh2_beside: (C4d) whether a member has a connection open on this worker for what waits on this one, which is not: of the same
+; protocol - a raced member's HTTP/3 serves nothing that was sent lower. The first on its list says it: one more is dialled only beside
+; full ones, which are open and before it there. In: rbx = conn, r12 = its block, r14 = pool. Out: eax = 1 or 0. Clobbers rcx, rdx.
+align 16
+uh2_beside:
+    mov     rcx, [r14 + upool.h2]
+    mov     edx, [rbx + UPX + upx.member]
+    mov     rcx, [rcx + rdx * 8]
+    xor     eax, eax
+    test    rcx, rcx
+    jz      .out
+    cmp     dword [rcx + conn.state], US_H2
+    jne     .out
+    mov     rcx, [rcx + UPX + upx.h2]
+    mov     edx, [rcx + uh2.flags]
+    xor     edx, [r12 + uh2.flags]
+    test    edx, UH2F_H3
+    setz    al
+.out:
+    ret
 
 ; -----------------------------------------------------------------------------
 ; ha_uh2_expire: an HTTP/2 connection's timer came (ha_up_expire took it off the heap). (C3c) The keep-alive ping first,
