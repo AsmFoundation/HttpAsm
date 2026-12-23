@@ -62,10 +62,11 @@ internal sealed unsafe class RawH3Origin : IDisposable
     /// FIN.</param>
     /// <param name="protocols">The protocols the server's TLS chooses from (null: "h3").</param>
     /// <param name="ipv6">Listen on ::1 instead of 127.0.0.1.</param>
+    /// <param name="streams">The streams a connection has room for (config.streams).</param>
     /// <exception cref="InvalidOperationException">The library refused the server's configuration.</exception>
     public RawH3Origin(Action<H3Peer, H3ScriptRequest> answer, (ulong Id, ulong Value)[]? settings = null,
         Func<QuicParams, QuicParams>? parameters = null, Action<H3Peer>? connected = null, bool early = false,
-        IReadOnlyList<string>? protocols = null, bool ipv6 = false)
+        IReadOnlyList<string>? protocols = null, bool ipv6 = false, uint streams = 64)
     {
         this.answer = answer;
         this.settings = settings;
@@ -75,7 +76,7 @@ internal sealed unsafe class RawH3Origin : IDisposable
         QuicParams given = parameters?.Invoke(QuicSide.DefaultParams()) ?? QuicSide.DefaultParams();
         side = new QuicSide(world, server: true, parameters: given, configure: c =>
         {
-            c->Streams = 64;
+            c->Streams = streams;
             c->Segments = 1024;                                     // an answer written octet by octet
             c->Mtu = 1500;
         });

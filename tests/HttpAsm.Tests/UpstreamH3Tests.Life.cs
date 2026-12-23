@@ -240,7 +240,8 @@ public sealed unsafe partial class UpstreamH3Tests
 
     /// <summary>The upstream's own keep-alive settings: an idle connection closes after keepalive_ms (H3_NO_ERROR); with
     /// ping_delay_ms and HTTPASM_UPSTREAM_PING_ALWAYS an idle one pings; a ping nobody answers breaks the connection,
-    /// its request -ETIMEDOUT; past lifetime_ms no new request uses it.</summary>
+    /// its request -ETIMEDOUT; past lifetime_ms no new request uses it. (A ping has a second to be answered: with 300 ms the
+    /// coverage build once let its origin's thread wait longer, 2026-12-23, and a connection that lived was broken.)</summary>
     [Fact]
     public void KeepsToTheUpstreamsOwnTimes()
     {
@@ -274,7 +275,7 @@ public sealed unsafe partial class UpstreamH3Tests
             Assert.Equal(Etimedout, never.Error);
             Assert.Equal("ok", Get(engine, upstream).BodyText);
             Assert.Equal(3, origin.Peers().Count);
-        }, o => o with { PingDelayMs = 100, PingTimeoutMs = 300, Flags = o.Flags | UpstreamAbi.PingAlways });
+        }, o => o with { PingDelayMs = 100, PingTimeoutMs = 1_000, Flags = o.Flags | UpstreamAbi.PingAlways });
         Against(origin, upstream =>
         {
             using var engine = new H2Engine();

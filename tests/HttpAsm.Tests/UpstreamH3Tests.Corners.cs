@@ -346,6 +346,41 @@ public sealed unsafe partial class UpstreamH3Tests
     }
 
     /// <summary>
+    /// A datagram that says more than one read has room to tell - a hundred answers of a head each, some nine octets, where a
+    /// read tells 64 events - is told to its end: the rest comes with the turn's timers, at once, and every request is answered.
+    /// </summary>
+    [Fact]
+    public void TakesMoreAnswersFromADatagramThanAReadTells()
+    {
+        Platform.RequireLinuxX64();
+        const int Count = 100;
+        var streams = new List<ulong>();
+        using var origin = new RawH3Origin((peer, request) =>
+        {
+            streams.Add(request.Stream);
+            if (streams.Count == Count)
+            {
+                foreach (ulong stream in streams)
+                {
+                    peer.Answer(stream, []);                                        // sent together, once the last is written
+                }
+            }
+        }, parameters: p => p with { InitialMaxStreamsBidi = Count }, streams: Count + 8);
+        Against(origin, upstream =>
+        {
+            using var engine = new H2Engine();
+            H2Call[] calls = [.. Enumerable.Range(0, Count).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
+            foreach (H2Call call in calls)
+            {
+                call.Wait();
+                Assert.Equal((0, 200, 30), (call.Error, call.Status, call.Version));
+            }
+
+            Assert.Single(origin.Peers());
+        });
+    }
+
+    /// <summary>
     /// A server that answers the first flight with Version Negotiation of no version we speak (RFC 9000 6.2) refuses the dial:
     /// -ECONNREFUSED, at once.
     /// </summary>
