@@ -7,12 +7,15 @@ runner's own network, files and judgement of the capture, under the runner's nam
 the test case each endpoint is told:
 
     the server  "http3", so that it serves HTTP/3 as in the runner's own case, whatever else it does in that mode; but its
-                own "retry" and "v2", where the case is about what the server does - a server that speaks only HTTP/0.9
-                there answers "no application protocol", and its result says nothing about the client. 0-RTT is asked
-                both ways, for some servers allow it only when told "zerortt" and some speak no HTTP/3 then: a client
-                that sends it is shown by either ("h3-zerortt", the server told "http3"; "h3-zerortt-asked");
+                own "retry" and "v2", where the case is about what the server does. 0-RTT is asked both ways, for some
+                servers allow it only when told "zerortt" and some speak no HTTP/3 then: a client that sends it is shown by
+                either ("h3-zerortt", the server told "http3"; "h3-zerortt-asked");
     the client  "http3" where one connection carries every request, else a name of tests/interop/qns/endpoint.c's:
                 "http3multiconnect", "http3resumption", "http3zerortt".
+
+What a server does not offer is "unsupported", as the runner has it for the server's own word: HTTP/3 in that mode (it ends the
+handshake with no_application_protocol, and endpoint.c exits 127), a session ticket (nothing to resume), a ticket that allows
+early data (nothing to send in 0-RTT), ECN (told "http3", it is not asked whether it knows the case).
 
 It takes run.py's place and arguments, from the runner's folder (tests/interop/qns/run.sh upstream):
 
@@ -71,6 +74,73 @@ def over_http3(case, client="http3", server="http3", suffix=""):
     return OverHTTP3
 
 
+def tickets(trace):
+    """The session tickets the server gave.
+
+    Args:
+        trace: the runner's reader of the client's capture.
+
+    Returns:
+        list: for each, the early data it allows, in octets (RFC 9846 4.6.1; 0 for a ticket that names none).
+    """
+    return [
+        packet.get("tls.early_data.max_early_data_size", 0)
+        for packet in trace.get_1rtt(Direction.FROM_SERVER)
+        if 4 in packet.get_all("tls.handshake.type")
+    ]
+
+
+def early_streams(trace):
+    """How many requests may go in early data: a connection that resumes keeps to the stream limit of the one its ticket came from
+    (RFC 9000 7.4.1) until the server raises it, which it can only once it has answered.
+
+    Args:
+        trace: the runner's reader of the client's capture.
+
+    Returns:
+        int: initial_max_streams_bidi as the server's first handshake gave it, or 0 where it gave none.
+    """
+    limits = (packet.get("tls.quic.parameter.initial_max_streams_bidi") for packet in trace.get_handshake(Direction.FROM_SERVER))
+    return next((limit for limit in limits if limit is not None), 0)
+
+
+class ResumptionOverHTTP3(over_http3(cases.TestCaseResumption, client="http3resumption")):
+    """A file on a first connection, another on one that resumes its session: for a server that gave one."""
+
+    def check(self):
+        """The runner's own judgement, where there was a ticket.
+
+        Returns:
+            TestResult: SUCCEEDED, FAILED, or UNSUPPORTED without a ticket, the reason logged.
+        """
+        if self._keylog_file() and not tickets(self._client_trace()):
+            logging.info("The server gave no session ticket.")
+            return TestResult.UNSUPPORTED
+        return super().check()
+
+
+class ECNOverHTTP3(over_http3(cases.TestCaseECN)):
+    """ECN marks and counts both ways: for a server that does ECN."""
+
+    def check(self):
+        """The runner's own judgement; where it fails, whether the server took any part: one that marked no packet and
+        counted none of ours, which were marked, does no ECN.
+
+        Returns:
+            TestResult: SUCCEEDED, FAILED, or UNSUPPORTED for such a server, the reason logged.
+        """
+        result = super().check()
+        if result != TestResult.FAILED or not self._check_version_and_files():
+            return result
+        ours = self._client_trace().get_fields(fields=cases.ECN_FIELDS, direction=Direction.FROM_CLIENT)
+        theirs = self._server_trace().get_fields(fields=cases.ECN_FIELDS, direction=Direction.FROM_SERVER)
+        takes_part = self._check_ecn_any(self._count_ecn(theirs)) or self._check_ack_ecn(theirs)
+        if takes_part or not self._check_ecn_any(self._count_ecn(ours)):
+            return result
+        logging.info("The server does no ECN.")
+        return TestResult.UNSUPPORTED
+
+
 class MultiplexingOverHTTP3(over_http3(cases.TestCaseMultiplexing)):
     """1,999 files of 32 octets asked for at once on one connection: the client waits for the server's stream limit to
     rise. The runner also fails a server whose first limit is past 1,000; that is the server's to answer for in the
@@ -112,13 +182,17 @@ def zero_rtt(server="http3", suffix=""):
 
         def check(self):
             """Two handshakes, every file whole, and more than half of the requests in 0-RTT packets and in no 1-RTT packet: one
-            the server did not take goes again after the handshake, on the same stream.
+            the server did not take goes again after the handshake, on the same stream. Of all 39, or of as many as the server lets go
+            there: neqo's allows 16 streams at first.
 
             Returns:
-                TestResult: SUCCEEDED or FAILED, the reason logged.
+                TestResult: SUCCEEDED, FAILED, or UNSUPPORTED where no ticket allows early data, the reason logged.
             """
             trace = self._client_trace()
             self._server_trace()
+            if not any(tickets(trace)):
+                logging.info("No session ticket of the server's allows early data.")
+                return TestResult.UNSUPPORTED
             handshakes = self._count_handshakes()
             if handshakes != 2:
                 logging.info("Expected exactly 2 handshakes. Got: %d", handshakes)
@@ -135,8 +209,9 @@ def zero_rtt(server="http3", suffix=""):
                 for packets in (trace.get_0rtt(), trace.get_1rtt(Direction.FROM_CLIENT))
             )
             taken = len(early - late)       # (stream 0 never counts: the first connection's was in a 1-RTT packet)
-            logging.info("%d requests went in 0-RTT packets, %d of them there alone.", len(early), taken)
-            return TestResult.SUCCEEDED if 2 * taken > self.NUM_FILES else TestResult.FAILED
+            allowed = min(self.NUM_FILES - 1, early_streams(trace))
+            logging.info("%d requests went in 0-RTT packets, %d of them there alone; the server let %d.", len(early), taken, allowed)
+            return TestResult.SUCCEEDED if 2 * taken > allowed else TestResult.FAILED
 
     return ZeroRTTOverHTTP3
 
@@ -146,11 +221,11 @@ CASES = [
     over_http3(cases.TestCaseLongRTT),
     MultiplexingOverHTTP3,
     over_http3(cases.TestCaseRetry, server="retry"),
-    over_http3(cases.TestCaseResumption, client="http3resumption"),
+    ResumptionOverHTTP3,
     zero_rtt(),
     zero_rtt(server="zerortt", suffix="-asked"),
     over_http3(cases.TestCaseBlackhole),
-    over_http3(cases.TestCaseECN),
+    ECNOverHTTP3,
     over_http3(cases.TestCaseAmplificationLimit),
     over_http3(cases.TestCaseHandshakeLoss, client="http3multiconnect"),
     over_http3(cases.TestCaseTransferLoss),

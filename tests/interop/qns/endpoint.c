@@ -46,6 +46,8 @@
  *   http3resumption     the first request on a connection of its own, the rest at once on a second that resumes its session
  *   http3zerortt        the same with HTTPASM_UPSTREAM_EARLY_DATA: the rest in 0-RTT where the server's ticket allows it
  *   anything else   exit 127
+ * It exits 127 too where every request failed for the server's no_application_protocol: some servers speak HTTP/0.9 alone when
+ * told a case such as "retry", and that says nothing of a client that speaks HTTP/3.
  *
  * Environment: ROLE, TESTCASE, REQUESTS (the client's), SSLKEYLOGFILE (both: the TLS secrets as SSLKEYLOGFILE lines,
  * which the runner's capture decryption needs - NEVER in production), and for runs outside the runner's containers
@@ -735,6 +737,11 @@ static struct answer {
  * so they dial. */
 enum { RESUME_IDLE_MS = 500, RESUME_PAUSE_MS = 1500 };
 
+/* NO_PROTOCOL: the error of a request whose dial the server ended with TLS's alert 120, no_application_protocol (RFC 7301 3.2);
+ * and how many requests failed so, and how many failed at all (upstream_get). */
+enum { NO_PROTOCOL = -(HTTPASM_ERROR_TLS_ALERT + HTTPASM_ERROR_TLS_PEER + 120) };
+static size_t without_protocol, failures;
+
 /* on_answer: a request's whole answer or its failure, on the worker (httpasm_upstream_done).
  *   context  its struct answer; exchange  unused; response  valid during the call alone, NULL on failure; error  0, or why. */
 static void on_answer(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
@@ -778,6 +785,8 @@ static int upstream_get(httpasm_server *server, httpasm_upstream *upstream, cons
             ;
         if (a->error != 0 || a->status != 200 || a->version != 30) {
             fprintf(stderr, "%s: %s: error %d status %u version %u\n", self, urls[i].path, a->error, a->status, a->version);
+            without_protocol += a->error == NO_PROTOCOL;
+            failures++;
             failed = 1;
         } else if (save(downloads, &urls[i], a->body, a->length) != 0) {
             fprintf(stderr, "%s: %s: the download could not be written\n", self, urls[i].path);
@@ -864,6 +873,10 @@ static int run_upstream(const char *testcase)
     httpasm_trust_store_free(trust);
     if (keylog_file != NULL)
         fclose(keylog_file);
+    if (failures > 0 && failures == without_protocol) {
+        fprintf(stderr, "%s: the server speaks no HTTP/3 in this case (no_application_protocol)\n", self);
+        return EXIT_UNSUPPORTED;
+    }
     return failed;
 }
 

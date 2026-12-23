@@ -230,6 +230,41 @@ The runner's two measurements passed against every server: the goodput of a down
 > the client keeps of its sent packets, and with no record free it could not send the stream credit the server waited
 > for. See [Loss recovery](../architecture/quic/loss-recovery.md), "Acknowledging".
 
+### The upstream client against the runner's servers
+
+`HttpAsmHandler`'s HTTP/3 is the upstream client's, which speaks no HTTP/0.9, and the runner asks for that in every case but one. So
+`tests/interop/qns/http3_cases.py` gives 17 cases an HTTP/3 form: the runner's networks, files and judgement of the capture, the server told
+to serve HTTP/3, or its own Retry or version 2 where the case is about those. 0-RTT is asked for twice, because some servers allow it only when
+told so, and some speak no HTTP/3 then. The other four - the handshake alone, ChaCha20, the key update, connection migration - are the C client's
+above, over the same QUIC connection.
+
+Run on 2026-12-23 against the 17 servers of the pinned list. go-x-net and msquic have no HTTP/3 there; the table is the other 15.
+
+| Case | Passed | Failed | The server does not take it |
+|---|---:|---:|---:|
+| HTTP/3 (the runner's own), transfer, long round trip, multiplexing, blackhole, transfer loss and corruption, IPv6 | 15 each | 0 | 0 |
+| resumption | 14 | 0 | 1 |
+| port rebinding | 13 | 2 | 0 |
+| amplification limit, handshake loss, handshake corruption, address rebinding | 12 each | 3 each | 0 |
+| 0-RTT, the server told to serve HTTP/3 | 10 | 1 | 4 |
+| ECN | 8 | 0 | 7 |
+| 0-RTT, the server told 0-RTT | 7 | 1 | 7 |
+| Retry | 6 | 2 | 7 |
+| version 2 | 0 | 3 | 12 |
+
+- **Handshake loss and corruption:** one handshake of 50 ran out of its 10 seconds against kwik (in both cases), quiche and picoquic, which is
+  what a hello of two datagrams costs under such loss (see above); against lsquic 18 and 7 did, where the C client lost 17 and 12.
+- **The amplification limit:** the client's second datagram carries the connection ID that xquic or picoquic chose, 12 and 8 octets, and a server may
+  take that for a validated address (RFC 9000 8.1). Both then send past three times what came; the runner counts octets alone. mvfst
+  passes the limit by itself, before it hears from the client again.
+- **Rebinding** fails against nginx and haproxy, and mvfst's first packet on the new address's path carried no PATH_CHALLENGE, all as with the C client.
+- **0-RTT against kwik:** kwik accepts the early data, then closes the connection with H3_CLOSED_CRITICAL_STREAM, though the client's control
+  stream stands open.
+- **lsquic told anything but HTTP/3's own case** (Retry, 0-RTT, version 2) ends every HTTP/3 request's stream without an answer; s2n-quic told
+  Retry refuses the handshake (handshake_failure).
+- **Version 2:** haproxy and picoquic follow the client's preference and stay in version 1. The other 12 do not take the case, or speak no
+  HTTP/3 in it.
+
 ### The key share, measured
 
 The client's default key shares, X25519MLKEM768 beside X25519, make a ClientHello of two datagrams. The runner

@@ -12409,10 +12409,12 @@ tests, the first round asked for two changes:
   in pieces, connections that resume the one before with their GETs in early data, a server of QUIC version 2 alone, the race where TCP
   answers nothing. What resumed and what came early is the server's word (`h3serve.py`'s `/handshake`), not the client's.
 - **The QUIC interop runner, over HTTP/3.** Its networks - lossy, corrupting, slow, silent, a client that moves - are asked for in HTTP/0.9 but
-  for one case, and the upstream client speaks none. `tests/interop/qns/http3_cases.py` gives 18 of the runner's cases HTTP/3 in its
+  for one case, and the upstream client speaks none. `tests/interop/qns/http3_cases.py` gives 17 of the runner's cases (0-RTT asked in two ways) HTTP/3 in its
   place, the networks, files and judgement the runner's own, and `tests/interop/qns/run.sh upstream` runs them against its 17 servers. 0-RTT is judged by
   the requests: the runner counts every octet a client sends after its handshake, and two connections' path-MTU probes and
-  acknowledgments come to its limit with every request in early data.
+  acknowledgments come to its limit with every request in early data. Of the 15 servers that speak HTTP/3 there, 285 cells: 226 passed, 38 the server does not
+  take, 21 failed, each cause found (`docs/proof/interop.md`): handshakes out of time under 30% loss - one of 50, but 18 and 7 against lsquic -, servers
+  that take their connection ID in the client's datagram for its address validated, version 1 preferred as decided, and servers' own conduct.
 - **A fuzzer of the client's input**, `tests/fuzz/h3_client.c`, the 66th: the upstream client against a hostile server in the process, which it
   shares with the blocking client's (`h3_hostile.h`). An input has several connections, for this client dials again as it likes and
   resumes, with requests in early data, and the server's script goes on from one to the next. Requests go whole, streamed and as
