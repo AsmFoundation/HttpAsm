@@ -15,6 +15,11 @@ RFC 9002's loss recovery, both roles, each packet number space on its own.
   flight, or CRYPTO octets - a client's Finished - that a full congestion window holds back, timed as if they were in
   flight. And a client keeps one until a Handshake packet of its own is acknowledged, whatever 0-RTT it has in
   flight (RFC 9002 6.2.2.1).
+- **A path-MTU probe has none,** since its loss says only that its size did not fit (see [Paths](paths.md)). It
+  takes its octets of the congestion window all the same, so a lost one could hold data back for good once
+  everything else was acknowledged, with no acknowledgment left to come and widen the window. Then the data goes
+  in what room the window has, from 256 octets on, or with less room on a probe timeout of its own, past the
+  window. Either way the acknowledgment finds the lost probe and gives its octets back.
 - **From the second PTO in a row,** a probe also carries each stream's head of line, which a receiver whose
   reassembly pool is full still takes (see [Streams](streams.md)).
 - **A client's ClientHello goes in both probes** when it fits one datagram, as an X25519 share alone does:
@@ -23,14 +28,20 @@ RFC 9002's loss recovery, both roles, each packet number space on its own.
   it nothing. The hybrid share's two-datagram hello goes as its two halves, one in each probe.
 
 > [!NOTE]
-> A defect HTTP/3's client found under loss, in the rule before that one. A client's Finished goes with a window
-> of request data behind it, which the server can neither open nor acknowledge before it has the Finished. Lost
-> twice inside one recovery period, the Finished waited for room in a window that nothing could empty, and RFC
-> 9002's own pseudocode (A.8) sets no timer there: it looks at spaces with packets in flight, finds none in the
-> Handshake space, and stops at the Application space. Of 1,000 simulated connections that filled their window at once
-> and lost one datagram in seven each way, 10 of 500 full handshakes and 66 of 500 with 0-RTT stood still until
-> their idle timeout. With CRYPTO octets timed while the window holds them, and probes free to pass it (RFC 9002
-> 7.5), every one completes.
+> A defect HTTP/3's client found under loss, in the rule for the time before the handshake is confirmed. A
+> client's Finished goes with a window of request data behind it, which the server can neither open nor
+> acknowledge before it has the Finished. Lost twice inside one recovery period, the Finished waited for room in a
+> window that nothing could empty, and RFC 9002's own pseudocode (A.8) sets no timer there: it looks at spaces with
+> packets in flight, finds none in the Handshake space, and stops at the Application space. Of 1,000 simulated
+> connections that filled their window at once and lost one datagram in seven each way, 10 of 500 full handshakes
+> and 66 of 500 with 0-RTT stood still until their idle timeout. With CRYPTO octets timed while the window holds
+> them, and probes free to pass it (RFC 9002 7.5), every one completes.
+
+> [!NOTE]
+> The rule for a path-MTU probe comes from a defect too, one that needed much loss: the window at its least, two
+> datagrams, and the probe lost with it. An upload's last octets then waited until the idle timeout, in CI once and
+> here in 3 of 300 runs that lost one datagram in three. A simulated link that plays such an upload in a millisecond
+> showed it in 10 of 144,000, and in none since.
 
 ## Sending again
 

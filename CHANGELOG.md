@@ -10,6 +10,17 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Fixed: a QUIC stream's last octets that waited for the idle timeout behind a lost probe (2026-12-23)
+
+Both roles, on paths that lose many packets. Path MTU discovery sends a probe as large as the link may carry (RFC 8899). It
+takes its octets of the congestion window as any packet does, but the probe timeout does not watch it, since its loss says
+only that its size did not fit. With the window at its least, two datagrams, a lost probe left less room beside it than the
+1,200 octets a sender waits for - and the acknowledgment it waited for could no longer come, everything else having been
+acknowledged. A stream's last octets then stood until the idle timeout ended the connection. Now, with no acknowledgment on
+its way, a datagram as large as the room goes, from 256 octets; with less room the data goes past the window on a probe
+timeout, as RFC 9002 7.5 lets a probe go. Either one's acknowledgment finds the lost probe and gives its octets back. Of
+144,000 simulated uploads with one datagram in three lost, 10 stood still before and none now. Not released yet.
+
 ### Added: HTTP/3 in the asynchronous upstream client (2026-12-23)
 
 M5's client, C4a and C4b: `httpasm_upstream_*` speaks HTTP/3 (RFC 9114) over QUIC to a member marked

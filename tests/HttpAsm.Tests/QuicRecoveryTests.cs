@@ -135,7 +135,7 @@ public sealed unsafe partial class QuicRecoveryTests
     /// <param name="space">The space.</param>
     /// <param name="peerMaxAckDelayMs">The peer's max_ack_delay, milliseconds.</param>
     /// <returns>Microseconds.</returns>
-    private static ulong Period(QuicEndpoint e, int space, ulong peerMaxAckDelayMs)
+    internal static ulong Period(QuicEndpoint e, int space, ulong peerMaxAckDelayMs)
     {
         ulong smoothed = QuicPaths.RttFlags(e) != 0 ? QuicPaths.SmoothedRtt(e) : 333_000;
         ulong variance = QuicPaths.RttFlags(e) != 0 ? QuicPaths.RttVar(e) : 166_500;

@@ -37,7 +37,8 @@ paths at once, validated or being validated.
 
 DPLPMTUD (RFC 8899) raises the active path's datagrams from 1,200 octets toward the link's MTU
 (`config.mtu`, 1,500 by default, less the IP and UDP headers) and the peer's `max_udp_payload_size`. Its
-probes go only in a call with nothing else to send, and are congestion-controlled like data.
+probes go only in a call with nothing else to send, and are congestion-controlled like data. A lost one brings no
+probe timeout by itself, and holds no data back for long (see [Loss recovery](loss-recovery.md)).
 
 **Black holes:** the second probe timeout in a row with the path above 1,200 octets returns it to 1,200, and
 the search starts again below the size that vanished (RFC 8899 4.3). The IP layer's own path-MTU discovery is

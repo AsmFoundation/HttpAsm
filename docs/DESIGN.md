@@ -11998,6 +11998,32 @@ the Application space, which has no timeout before the handshake is confirmed. N
 - **Proven:** the 1,000 connections all complete, and so do 24 of 24 stress runs; four tests of the exact sequences,
   each failing on the code before; every part of the change removed or bent in turn, 14 mutants, all caught.
 
+**A stream's tail that a lost probe held** (2026-12-23, found by C4b's CI run 51201372686, fixed in the core). One upload -
+600 KB lent at once, one datagram in three lost, the answer early - waited ten seconds for its last octets, and the run
+went red. Here it came in 9 of 400 processes under load and in 3 of 300 without. What each stalled client held, read from
+its memory: everything acknowledged but one packet, a DPLPMTUD probe of 1,472 octets; the congestion window at its least,
+2,400; some hundred octets of content waiting; and no timer but the idle timeout's.
+
+Three rules, each sound alone. A probe is congestion-controlled like data (RFC 8899 3-3.7#1), so its octets count against
+the window. It arms no probe timeout: its loss says only "too large", its own PROBE_TIMER decides its fate, and an idle
+connection must not start probing over it. And the send call does not cut a datagram of less than 1,200 octets from a window
+that an acknowledgment is about to widen. With the probe lost and everything else acknowledged no acknowledgment comes, and
+the 928 octets left were too few for good. RFC 9002 6.2.1 would have timed the probe as any ack-eliciting packet;
+leaving it out was this library's choice (M4 step 4c), so the stall was older than M5 and in both roles.
+
+- **The rule now, in two parts.** With nothing ack-eliciting in recovery's count, in any space, the window's room is
+  taken from 256 octets on (`quic_cc.asm`'s gate). With less - a jumbo probe fills the least window by itself, or the
+  window was cut under the probe - what the send call holds gets a probe timeout from the moment it was held
+  (`quic_loss.asm`'s `ha_quic_held_timer`), and its probe, free to pass the window, carries the data. Either one's
+  acknowledgment declares the lost probe lost. What the pacer holds needs neither: its own time comes.
+- **Found again by simulation, not by the network.** The real test takes seconds and stalls once in 45 to 100 runs. A
+  simulated link in virtual time (`QuicTailTests`) plays an upload in a millisecond or two, its whole course its seed's:
+  10 of 144,000 stood still, with probes for an MTU of 1,500, of 3,000 - one that fills the least window - and of 9,000,
+  each again from its seed. None does now, nor did any of 480,000 more. The seeds that stood still are the test's cases.
+- **Proven:** eight cases at the window's edges and the four rules beside them, exact to the octet and the microsecond;
+  800 of 800 runs of the real test, the slowest 1.9 seconds where a stalled one took 15; and 17 mutants, all caught, four
+  of them by cases written once they had survived.
+
 **C4's plan, HTTP/3 in the handler** (2026-12-22, the owner's "go" and two picks from pages). How a request that may
 use HTTP/3 or something lower gets there - "Race from the first request" (beside .NET's rule, which moves an origin to
 HTTP/3 only after an Alt-Svc answer and makes the next request wait for QUIC, and beside a background dial after

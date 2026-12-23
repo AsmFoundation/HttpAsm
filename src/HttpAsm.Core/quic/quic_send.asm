@@ -76,8 +76,9 @@
 ; next fills the window). A DPLPMTUD probe is held to both like data (RFC 8899
 ; 3-3.7#1) - one the window cannot hold whole goes at the window's room when that still probes a step
 ; past the PLPMTU. (M5 step C4a) A call that ends with something held and no loss detection timer set asks
-; for one (quic_loss.asm's ha_quic_loss_timer): a client's Finished behind a window of 0-RTT or 1-RTT data
-; the server cannot acknowledge without it goes on a probe timeout, or never. The burst's ECN mark
+; for one (quic_loss.asm's ha_quic_held_timer): a client's Finished behind a window of 0-RTT or 1-RTT data
+; the server cannot acknowledge without it goes on a probe timeout, or never - and so does data behind a window
+; that a lost DPLPMTUD probe fills (2026-12-23). The burst's ECN mark
 ; (burst.ecn) is the active path's (quic_cc.asm's ha_quic_ecn_mark) - another path's burst and a DPLPMTUD probe's go unmarked -, and every packet of a marked burst is
 ; recorded QR_ECT0 and counted (ha_quic_ecn_sent), recorded or not.
 ;
@@ -128,6 +129,7 @@ extern ha_quic_pmtu_sent
 extern ha_quic_ku_limit
 extern ha_quic_numbers_spent             ; (M4 step 12a) quic_conn.asm: a space at 2^62 - 1
 extern ha_quic_loss_timer
+extern ha_quic_held_timer
 extern ha_quic_cc_gate
 extern ha_quic_cc_paced
 extern ha_quic_cc_limited
@@ -401,11 +403,12 @@ httpasm_quic_send:
     ; space's packets have none (RFC 9002 6.2.1-7), and what the window holds may be the CRYPTO octets the
     ; peer needs to acknowledge them at all - a client's Finished, queued since the timer was last judged (a
     ; datagram received arms it for nothing but what an acknowledgment says). Judged again here, their probe
-    ; timeout is set (ha_quic_pto_time); held data alone leaves none. A timer set already stands: one that
-    ; counts from now would move on with every call, and never come.
+    ; timeout is set; and data behind a window that only a DPLPMTUD probe fills has one too. A timer set
+    ; already stands: one that counts from now would move on with every call, and never come.
     cmp     qword [rbx + ha_quic_conn.loss_timer], 0
     jne     .probe
-    call    ha_quic_loss_timer              ; (the caller-saved registers)
+    mov     edx, [rsp + 32]                 ; the gate's verdict: the window's hold, or the pacer's
+    call    ha_quic_held_timer              ; (the caller-saved registers)
 .probe:
     ; (4c) A DPLPMTUD probe goes only in a call that had nothing else for the active path: probes
     ; fill idle time and never hold data back. Its own datagram and burst.

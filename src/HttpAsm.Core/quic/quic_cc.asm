@@ -97,6 +97,8 @@ QC_INITIAL_PACKETS  equ 10                  ; kInitialWindow: ten datagrams (7.2
 QC_INITIAL_FLOOR    equ 14720               ; ... held to max(14,720 octets, two datagrams)
 QC_INITIAL_RTT      equ 333000              ; kInitialRtt, microseconds (6.2.2), the pacer's RTT before a sample
 QC_PACE_QUANTUM     equ 1000                ; the pacer's quantum: 1 ms of its rate (see the header)
+QC_LEAST_ROOM       equ 256                 ; a window's room worth a packet of its own where no acknowledgment is
+                                            ; coming to widen it (ha_quic_cc_gate): its headers take some 50
 QC_RTT_MAX          equ 1 << 40             ; the pacer's RTT at most (12 days): 4 x it and products of it
                                             ; with an elapsed time below it stay within 64 bits
 ; (5c) The window's ceiling, any controller's: 2^48 octets (281 TB in flight - a round trip of 37
@@ -953,7 +955,10 @@ qc_pto:
 ; flight all the same, 7.5-1#2); else the window must hold the octets in flight and the datagram (7-7)
 ; - the burst's size, or the window's room when that is less but 1,200 octets or more (smaller would be
 ; a silly window: wait for acknowledgments), or past the window the one datagram a recovery period's
-; start lets go (CC_ONE_MORE, spent here once the pacer lets it go too: held, it stays owed) -, and the
+; start lets go (CC_ONE_MORE, spent here once the pacer lets it go too: held, it stays owed); or a smaller
+; room too, QC_LEAST_ROOM at least, when no acknowledgment is coming (2026-12-23): nothing ack-eliciting is
+; in recovery's count, so what fills the window is a DPLPMTUD probe (or another path's packet), which frees
+; nothing by itself once it was lost - a tail of data beside it waited for the idle timeout -, and the
 ; pacer must hold tokens for the datagram (7.7; filled to now first). One held back by the pacer names
 ; when it may go (.pace_next, CC_PACED). (5c) Before the window, CUBIC's ECN hold (RFC 9438 4.6-7#2,
 ; qc_ecn_hold): until its time nothing but probes and a close goes - held as the pacer holds, its time
@@ -1013,6 +1018,15 @@ ha_quic_cc_gate:
     mov     edx, 2
     ret
 .window:
+    cmp     rcx, QC_LEAST_ROOM              ; (signed: the window may be past already)
+    jl      .full
+    mov     eax, [rbx + ha_quic_conn.eliciting_count + QS_INITIAL * 4]
+    or      eax, [rbx + ha_quic_conn.eliciting_count + QS_HANDSHAKE * 4]
+    or      eax, [rbx + ha_quic_conn.eliciting_count + QS_APPLICATION * 4]
+    jnz     .full                           ; an acknowledgment, or a probe timeout, opens it
+    mov     rsi, rcx
+    jmp     .paced
+.full:
     xor     eax, eax
     mov     edx, 1
     ret

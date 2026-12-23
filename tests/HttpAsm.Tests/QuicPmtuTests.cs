@@ -341,6 +341,159 @@ public sealed unsafe class QuicPmtuTests
     }
 
     /// <summary>
+    /// A lost probe all that is in flight, and the window near its minimum (2026-12-23: an upload's last octets waited behind
+    /// one until the idle timeout, CI run 51201372686). Recovery times no probe, and an idle connection sends nothing for it;
+    /// but data written then is not held for good. It goes at once in a datagram of the window's room, 256 octets or more,
+    /// though smaller than the 1,200 the window waits for while an acknowledgment may widen it - no larger, however much there
+    /// is to send; with less room it goes past the window on a probe timeout, one period from the call that held it. Either way
+    /// its acknowledgment finds the probe lost, and the window is the data's again.
+    /// </summary>
+    /// <param name="server">The server's data, else the client's.</param>
+    /// <param name="room">What the window leaves beside the probe (below 0: the window was cut under it).</param>
+    /// <param name="octets">The data written.</param>
+    [Theory]
+    [InlineData(false, 928, 30)]
+    [InlineData(true, 928, 5_000)]
+    [InlineData(false, 256, 30)]
+    [InlineData(false, 256, 5_000)]
+    [InlineData(false, 255, 30)]
+    [InlineData(true, 255, 5_000)]
+    [InlineData(false, 0, 30)]
+    [InlineData(true, -500, 30)]
+    [Requirement("RFC9002-7-7")]
+    public void HoldsNoDataBehindALostProbe(bool server, int room, int octets)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide client, QuicSide own) = Linked(world, 1500, pathMtu: 1400);
+        using (client)
+        using (own)
+        using (link)
+        {
+            QuicEndpoint e = server ? link.Server! : link.Client;
+            Assert.Equal((Searching, 1472UL, 0UL), (Pmtu(e).State, QuicLoss.BytesInFlight(e), QuicLoss.Timer(e)));  // the first probe
+            long stream = e.OpenStream();
+            QuicCc.SetWindow(e, (ulong)(1472 + room));
+            Assert.Equal(0, e.Write((ulong)stream, new byte[octets]));
+            List<(byte[] Datagram, QuicPath Path)> sent = [.. e.SendAll(link.Now)];
+            ulong held = link.Now;
+            if (room < 256)
+            {
+                Assert.Empty(sent);
+                ulong period = QuicLoss.Timer(e) - held;
+                Assert.Equal(QuicRecoveryTests.Period(e, QuicLoss.Application, (server ? client : own).Config->Params.MaxAckDelay), period);
+                link.Now = held + (period / 2);
+                Assert.Empty(e.SendAll(link.Now));
+                Assert.Equal(held + period, QuicLoss.Timer(e));     // from the call that held it, whatever is called after
+                link.Now = held + period;
+                e.Expire(link.Now);
+                sent = [.. e.SendAll(link.Now)];
+            }
+
+            (byte[] datagram, QuicPath path) = Assert.Single(sent);
+            int most = room < 256 ? 1200 : room;
+            Assert.InRange(datagram.Length, octets > most ? most - 4 : octets, most);   // (a frame's length field may cost a few)
+            int at = link.Wire.Count;
+            link.Cross(!server, datagram, path);
+            link.Capture();
+            Assert.Contains(QuicPaths.Packets(link, at)[0].Packet.Frames, f => f.Type is >= 0x08 and <= 0x0f && f.Data!.Length > 0);
+            link.Run(rounds: 16, horizon: 200_000);
+            Assert.Equal(octets, (server ? link.Client : link.Server!).Delivered((ulong)stream).Data.Length);
+            Assert.InRange(QuicLoss.BytesInFlight(e), 0UL, 1471UL); // (the next probe's, at most: the first left flight)
+        }
+    }
+
+    /// <summary>Held data's probe timeout that would lie past the clock's end (its backoff at 62 doublings: white-box) is none,
+    /// never a wrapped one in the past.</summary>
+    [Fact]
+    public void SetsNoTimeoutPastTheClocksEndForHeldData()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.Side(world, true, mtu: 1500), client = QuicPaths.Side(world, false, mtu: 1500);
+        using var link = new QuicLink(client, server, now: ulong.MaxValue - (1UL << 61)) { PathMtu = 1400 };
+        link.Run();
+        QuicEndpoint c = link.Client;
+        Assert.Equal((1472UL, 0UL), (QuicLoss.BytesInFlight(c), QuicLoss.Timer(c)));
+        QuicCc.SetWindow(c, 1472);
+        long stream = c.OpenStream();
+        Assert.Equal(0, c.Write((ulong)stream, new byte[30]));
+        QuicLoss.SetPtoCount(c, 62);
+        Assert.Empty(c.SendAll(link.Now));
+        Assert.Equal(0UL, QuicLoss.Timer(c));
+        QuicLoss.SetPtoCount(c, 0);
+        Assert.Empty(c.SendAll(link.Now));
+        Assert.Equal(link.Now + QuicRecoveryTests.Period(c, QuicLoss.Application, server.Config->Params.MaxAckDelay), QuicLoss.Timer(c));
+    }
+
+    /// <summary>A small room waits while an acknowledgment is coming, the handshake's too: a client connected, its Finished in
+    /// flight and the window 928 octets past it, holds 30 octets of data - which the acknowledgment then lets go.</summary>
+    [Fact]
+    public void WaitsForTheHandshakesAcknowledgmentWithASmallRoom()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using QuicSide server = QuicPaths.Side(world, true), client = QuicPaths.Side(world, false);
+        using var link = new QuicLink(client, server);
+        QuicEndpoint c = link.Client;
+        for (int i = 0; i < 4 && c.State != QuicApi.StateConnected; i++)
+        {
+            foreach ((byte[] d, QuicPath p) in c.SendAll(link.Now))
+            {
+                link.Cross(true, d, p);
+            }
+
+            link.Now += link.Delay;
+            foreach ((byte[] d, QuicPath p) in link.Server!.SendAll(link.Now))
+            {
+                link.Cross(false, d, p);
+            }
+
+            link.Now += link.Delay;
+        }
+
+        Assert.Equal(QuicApi.StateConnected, c.State);
+        List<(byte[] Datagram, QuicPath Path)> finished = [.. c.SendAll(link.Now)];
+        Assert.Equal((1u, 0u), (QuicLoss.ElicitingCount(c, QuicLoss.Handshake), QuicLoss.ElicitingCount(c, QuicLoss.Application)));
+        QuicCc.SetWindow(c, QuicLoss.BytesInFlight(c) + 928);
+        long stream = c.OpenStream();
+        Assert.Equal(0, c.Write((ulong)stream, new byte[30]));
+        Assert.Empty(c.SendAll(link.Now));
+        foreach ((byte[] d, QuicPath p) in finished)
+        {
+            link.Cross(true, d, p);
+        }
+
+        link.Run(rounds: 8, horizon: 200_000);
+        Assert.Equal(30, link.Server!.Delivered((ulong)stream).Data.Length);
+    }
+
+    /// <summary>What the pacer holds waits for the pacer alone: no probe timeout is set for data behind an empty bucket with
+    /// nothing in flight, its time the pacer's.</summary>
+    [Fact]
+    public void SetsNoProbeTimeoutForWhatThePacerHolds()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        (QuicLink link, QuicSide client, QuicSide server) = Linked(world, 1228);
+        using (client)
+        using (server)
+        using (link)
+        {
+            QuicEndpoint c = link.Client;
+            long stream = c.OpenStream();
+            Assert.Equal(0UL, QuicLoss.BytesInFlight(c));
+            QuicCc.SetTokens(c, 0, link.Now);
+            Assert.Equal(0, c.Write((ulong)stream, new byte[30]));
+            Assert.Empty(c.SendAll(link.Now));
+            Assert.Equal(0UL, QuicLoss.Timer(c));
+            Assert.InRange(c.Deadline() - link.Now, 1UL, 20_000UL);
+            link.Run(rounds: 8, horizon: 100_000);
+            Assert.Equal(30, link.Server!.Delivered((ulong)stream).Data.Length);
+        }
+    }
+
+    /// <summary>
     /// SEARCH_COMPLETE below MAX_PLPMTU keeps the PMTU_RAISE_TIMER (RFC 8899 5.1.1, 3-5.6: whether the path changed is
     /// measured again): when it runs out a new search starts from the PLPMTU held, trying MAX_PLPMTU first - and the path
     /// having grown meanwhile, the probe of 1,472 is acknowledged and the PLPMTU rises there, with no timer left after.

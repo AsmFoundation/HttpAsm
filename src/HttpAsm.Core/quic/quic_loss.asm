@@ -102,7 +102,8 @@ section .text
 ;   14.4) - but does not count toward the PTO, as ngtcp2 keeps its probes from PTO's count: RFC 8899's
 ;   PROBE_TIMER decides a probe's fate (4c's quic_path.asm), its loss says only "too large", and a
 ;   probe that its size lost on an idle connection would otherwise bring PTO probes the connection never
-;   needed (an idle connection probes nothing: RFC8899-4.3-6#1). Another path's probing packet
+;   needed (an idle connection probes nothing: RFC8899-4.3-6#1) - but data the window holds behind it alone has
+;   one (ha_quic_held_timer). Another path's probing packet
 ;   (QR_ALTERNATE) neither: path validation times its own challenges (RFC 9000 8.2.1-3, 8.2.4), and a
 ;   PTO probe on the active path could answer for nothing lost on another. ha_quic_record_release counts
 ;   alike. (5d) Careful Resume's packet numbers follow every in-flight Application packet
@@ -745,14 +746,47 @@ ha_quic_pto_time:
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_quic_held_timer - (2026-12-23) a send call ended with something held back and no loss detection timer set
+; (quic_send.asm). Judged again, for what was queued since the timer last was: CRYPTO octets the window holds
+; (M5 step C4a; ha_quic_pto_time). And when that sets none, the window holds the data, and the connection is
+; confirmed: a probe timeout from now, in the Application space. Nothing ack-eliciting is in recovery's count
+; then: the window is filled by a DPLPMTUD probe, or another path's packet - ack-eliciting packets both, which
+; RFC 9002 6.2.1 would time, and which this library leaves to timers of their own (ha_quic_loss_sent says why)
+; that free no window. Lost, they would hold the data until the idle timeout; the probe that goes past the
+; window instead (7.5-1#1) carries it, and its acknowledgment finds them lost.
+;   In: rbx the connection, edx why the last datagram was held (ha_quic_cc_gate's: 1 the window). Clobbers rax,
+;   rcx, rdx, rsi, rdi, r8, r9.
+; -----------------------------------------------------------------------------
+global ha_quic_held_timer:function hidden (ha_quic_held_timer.end - ha_quic_held_timer)
+align 16
+ha_quic_held_timer:
+    push    rdx                             ; one push: aligned for the calls
+    call    ha_quic_loss_timer
+    pop     rdx
+    cmp     qword [rbx + ha_quic_conn.loss_timer], 0
+    jne     .out
+    cmp     edx, 1
+    jne     .out                            ; the pacer's hold ends by itself
+    test    dword [rbx + ha_quic_conn.flags], QF_CONFIRMED
+    jz      .out                            ; (6.2.1-7: no Application probe timeout before)
+    mov     esi, QS_APPLICATION
+    call    ql_period
+    xor     ecx, ecx
+    add     rax, [rbx + ha_quic_conn.now]
+    cmovc   rax, rcx                        ; past the clock's range: none, as ha_quic_pto_time says
+    mov     [rbx + ha_quic_conn.loss_timer], rax
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_quic_loss_timer - RFC 9002 A.8's SetLossDetectionTimer, into .loss_timer (httpasm_quic_deadline's):
 ; the earliest loss time when one is set (6.2.1-12: no PTO then); else none for a server at its
 ; amplification limit - it could send no probe (6.2.2.1-1); a datagram from the client sets the timer
 ; again (httpasm_quic_receive) -; none with nothing ack-eliciting in flight unless a client is unsure the
 ; server validated its address (6.2.2.1-3#1: the server may be the one its limit blocks, waiting for the
-; client); else the PTO's time (none when it lies past the clock's range). (M5 step C4a) quic_send.asm asks for
-; it too when a call ends with something held and no timer set: CRYPTO octets queued since the timer was last
-; judged - a client's Finished - may be what the window holds (ha_quic_pto_time).
+; client); else the PTO's time (none when it lies past the clock's range). A send call that ends with something
+; held and no timer set asks for more (ha_quic_held_timer).
 ;   In: rbx the connection. Clobbers rax, rcx, rdx, rsi, rdi, r8, r9.
 ; -----------------------------------------------------------------------------
 global ha_quic_loss_timer:function hidden (ha_quic_loss_timer.end - ha_quic_loss_timer)
@@ -826,6 +860,11 @@ ha_quic_loss_expire:
     or      eax, [rbx + ha_quic_conn.eliciting_count + QS_HANDSHAKE * 4]
     or      eax, [rbx + ha_quic_conn.eliciting_count + QS_APPLICATION * 4]
     jnz     .probes
+    ; Nothing counted in flight: a confirmed connection's timer is ha_quic_held_timer's, its one probe the
+    ; Application space's, for the data the window holds; else it is a client's anti-deadlock PTO.
+    mov     r12d, QS_APPLICATION
+    test    dword [rbx + ha_quic_conn.flags], QF_CONFIRMED
+    jnz     .each
     mov     esi, QS_HANDSHAKE
     cmp     qword [rbx + ha_quic_conn.keys_tx + HTTPASM_QUIC_HANDSHAKE * 8], 0
     jne     .deadlock
@@ -839,6 +878,7 @@ ha_quic_loss_expire:
 .probes:
     call    ha_quic_pto_time
     mov     r12d, edx                       ; the space whose PTO ran out
+.each:
     xor     r13d, r13d                      ; each space in turn
 .space:
     mov     r14d, 1

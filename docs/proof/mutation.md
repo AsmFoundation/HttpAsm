@@ -55,7 +55,7 @@ where the code could be wrong and the suite would stay green.
 | ACK-only packets' records | `quic_ack.asm`'s rule that a packet that elicits nothing takes at most half of the Application space's records | 7 | 6 caught by the test written for the defect, 1 equivalent |
 | The ClientHello in both probes | `quic_loss.asm`'s repeat, written at every probe timeout, and `quic_send.asm`'s, which arms the window again for a probe that would carry nothing | 13 | 11 caught, one by a case written for it; 2 equivalent |
 | The handshake a full window holds | `quic_loss.asm`'s timeout for CRYPTO octets the congestion window holds and for a client with 0-RTT alone in flight, and `quic_send.asm`'s, which asks for it as it holds them | 14 | All caught, 2 by cases written for them (a discarded space's octets; the timer staying where it was set) |
-
+| Data a lost path-MTU probe holds | `quic_cc.asm`'s gate, which takes a small room once no acknowledgment is coming, and `quic_loss.asm`'s timeout for what is held without one | 17 | All caught, 4 by cases written for them (a datagram cut to the room; the timeout's length; the clock's end; the handshake's acknowledgment still on its way) |
 | Content over HTTP/3 (the upstream client) | `uh3.asm`'s request heads, an upload's pieces lent and copied, their way back, answers that end first, STOP_SENDING; `quic_stream.asm`'s writes that join the last one's segment | 66 | 49 caught at once, 12 by tests written or widened for them, 2 equivalent; 3 retired with the state they mutated, which nothing read. One survivor showed a fault, fixed: a stopped upload that waited for ever |
 
 ## What the mutants found
