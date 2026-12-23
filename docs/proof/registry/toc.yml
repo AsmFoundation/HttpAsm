@@ -183,6 +183,8 @@
     href: rfc9959.md
   - name: "RFC 7838, HTTP Alternative Services"
     href: rfc7838.md
+  - name: "RFC 8470, Using Early Data in HTTP"
+    href: rfc8470.md
   - name: "RFC 9931, Security Considerations for Optimistic Protocol Transitions in HTTP/1.1"
     href: rfc9931.md
   - name: "RFC 5756, Updates for RSAES-OAEP and RSASSA-PSS Algorithm Parameters"

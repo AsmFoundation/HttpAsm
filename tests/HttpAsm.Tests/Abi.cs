@@ -4416,6 +4416,14 @@ internal static class UpstreamAbi
     /// max_connections.</summary>
     public const uint MultipleHttp3Connections = 16;
 
+    /// <summary>(M5's client, C4e) HTTPASM_UPSTREAM_NO_RESUMPTION (httpasm_upstream_options.flags): nothing a connection is given for a
+    /// later one is kept - every HTTP/3 handshake is a full one.</summary>
+    public const uint NoResumption = 32;
+
+    /// <summary>(M5's client, C4e) HTTPASM_UPSTREAM_EARLY_DATA (httpasm_upstream_options.flags): safe requests without content go in a
+    /// resumed HTTP/3 connection's early data.</summary>
+    public const uint EarlyData = 64;
+
     /// <summary>httpasm_struct_size's index of httpasm_upstream_member.</summary>
     public const uint MemberStruct = 99;
 

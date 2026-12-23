@@ -24,9 +24,13 @@ such fault loud.
   corrupting the heap quietly, and freed memory reads back as `0xA5`, so a use after free shows as wrong
   data or a fault. It was adopted after the plain allocator let a double free pass with the suite green
   (an HTTP/2 connection freed at the first of its two queued answers, 2026-12-07).
-- **Leaks.** LeakSanitizer ends every fuzzing run; it found a leak in HTTP/2's answer to a stream answered
-  early (see [Fuzzing](fuzzing.md)). Tests that must free per request count the process's heap with
-  `mallinfo2` before and after many requests.
+- **Leaks.** Three judges. LeakSanitizer ends every fuzzing run; it found a leak in HTTP/2's answer to a stream answered
+  early (see [Fuzzing](fuzzing.md)). The `Heap=checked` tests run with a tracker in front of that allocator
+  (`tests/native/leaks.c`), which follows every block the library asks for: once the tests have destroyed their
+  servers, clients and upstreams, none may be left, and what is left is named by the function that asked for it.
+  And the fault program asks the same of every run in which something failed (see [Faults](faults.md)): it found the
+  copy of an HTTP/2 answer's rest forgotten when the output could not grow. Tests that must free per request count the
+  process's heap with `mallinfo2` before and after many requests.
 - **Bounded memory under attack.** The flood program interposes `malloc` and `free` and holds the peak
   heap of a server whose peer never reads under a fixed limit (see [Floods and smuggling](floods.md)).
 

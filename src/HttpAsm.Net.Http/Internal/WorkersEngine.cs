@@ -170,7 +170,9 @@ internal sealed class WorkersEngine : IClientEngine
     private readonly uint _h2Flags;
 
     /// <summary>(C4d) What an upstream that may speak HTTP/3 adds to those: <see cref="Native.UpstreamMultipleHttp3Connections"/>
-    /// with <see cref="HttpAsmClientOptions.EnableMultipleHttp3Connections"/>, else nothing.</summary>
+    /// with <see cref="HttpAsmClientOptions.EnableMultipleHttp3Connections"/>, (C4e) <see cref="Native.UpstreamNoResumption"/> without
+    /// <see cref="HttpAsmTlsOptions.AllowTlsResume"/>, and <see cref="Native.UpstreamEarlyData"/> with
+    /// <see cref="HttpAsmClientOptions.EnableEarlyData"/>.</summary>
     private readonly uint _h3Flags;
 
     /// <summary>
@@ -297,9 +299,11 @@ internal sealed class WorkersEngine : IClientEngine
                    // (C3e) one connection per origin by default: it cost less CPU a request than one per worker in
                    // every scenario C3e measured on four workers; one per worker where Http2ConnectionPerWorker asks
                    | (options.Http2ConnectionPerWorker ? 0u : Native.UpstreamOneWorker);
-        // (C4d) HTTP/3's: more connections past a server's streams, a handshake's limit where none was asked for, and
-        // QUIC's idle timeout beside the pool's.
-        _h3Flags = options.EnableMultipleHttp3Connections ? Native.UpstreamMultipleHttp3Connections : 0u;
+        // (C4d) HTTP/3's: more connections past a server's streams, (C4e) sessions resumed and requests in early data, a
+        // handshake's limit where none was asked for, and QUIC's idle timeout beside the pool's.
+        _h3Flags = (options.EnableMultipleHttp3Connections ? Native.UpstreamMultipleHttp3Connections : 0u)
+                   | (options.Tls.AllowTlsResume ? 0u : Native.UpstreamNoResumption)
+                   | (options.EnableEarlyData ? Native.UpstreamEarlyData : 0u);
         _h3ConnectTimeoutMs = HandshakeWindow(_connectTimeoutMs);
         _quicIdleMs = QuicIdleTimeout(_keepaliveMs);
         _pingDelayMs = options.KeepAlivePingDelay == Timeout.InfiniteTimeSpan

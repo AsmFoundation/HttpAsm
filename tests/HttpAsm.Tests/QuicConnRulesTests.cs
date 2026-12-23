@@ -640,6 +640,66 @@ public sealed unsafe class QuicConnRulesTests
     }
 
     /// <summary>
+    /// (M5's client, C4e) What a client asked of TLS holds for the attempt a Version Negotiation begins: its new ClientHello names
+    /// the server as the first did - without the name no server of many could choose its certificate, and no client with a trust
+    /// store would start. It takes nothing else over: no session and no early data, which were the connection's that is over (RFC 9368
+    /// 6-4), and no address token, which is the first version's (RFC 9369 5). What went early is reset, as a server's refusal
+    /// resets it.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9368-6-4", "RFC9369-5-1")]
+    public void AsksForTheSameServerInItsNewAttempt()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var store = new TicketStore();                        // (both servers', and it tells which ticket a hello named)
+        using var both = new QuicSide(world, true, versions: [QuicApi.V1, QuicApi.V2], maxEarlyData: 16384, serverTls: UpstreamH3Tests.Storing(store, 1));
+        using var alone = new QuicSide(world, true, versions: [QuicApi.V2], maxEarlyData: 16384, serverTls: UpstreamH3Tests.Storing(store, 1));
+        using var client = new QuicSide(world, false, versions: [QuicApi.V1, QuicApi.V2]);
+        byte[] session;
+        ulong later;
+        using (var first = new QuicLink(client, both))
+        {
+            first.Run();
+            session = first.Client.Sessions[0];
+            later = first.Now + 1_000_000;
+        }
+
+        world.Tickets.Server.Now += 1000;
+        world.Tickets.Client.Now += 1000;
+        using var link = new QuicLink(client, alone, now: later, session: session, early: true);
+        Assert.Equal(0, link.Client.SetToken([1, 2, 3, 4]));
+        Assert.Equal(0, link.Client.OpenStream());
+        Assert.Equal(0, link.Client.Write(0, "early"u8.ToArray(), fin: true));
+        link.Gate = d => QuicConnTests.VersionGate(d, QuicApi.V2);
+        link.Run(rounds: 1);                                        // (the Version Negotiation came)
+        Assert.Equal(4, link.Client.OpenStream());
+        Assert.Equal(0, link.Client.Write(4, "later"u8.ToArray(), fin: true));
+        link.Run();
+        Assert.True(link.Server is not null && link.Client.State == QuicApi.StateConnected
+            && link.Server.State == QuicApi.StateConnected, link.Describe());
+        Assert.Equal("localhost", TlsServerHarness.NameOf(link.Server!.Tls, &Native.Tls13ServerName));
+        QuicSeen connected = Assert.Single(link.Client.Events, e => e.Kind == QuicApi.EventConnected);
+        Assert.Equal((QuicApi.V2, QuicApi.EfRejected), (connected.A, connected.Flags));
+        Assert.DoesNotContain(link.Server.Events, e => e.Kind == QuicApi.EventStream);
+        Assert.Empty(store.Asked);
+        // each attempt's packets: the first's Initials with the token, its 0-RTT packets with the early data; the second's Initials without
+        // one, and no 0-RTT packet under the key of a session it did not offer
+        List<QuicModel.Header> packets = [.. link.Wire.Where(w => w.FromClient).SelectMany(w => Packets(w.Datagram))];
+        Assert.All(packets.Where(h => h.Type == 0), h => Assert.Equal(h.Version == QuicApi.V1 ? "01020304" : "", Convert.ToHexString(h.Token)));
+        Assert.Equal([QuicApi.V1, QuicApi.V2], packets.Where(h => h.Type == 0).Select(h => h.Version).Distinct());
+        Assert.Equal([QuicApi.V1], packets.Where(h => h.Type == 1).Select(h => h.Version).Distinct());
+
+        static IEnumerable<QuicModel.Header> Packets(byte[] datagram)
+        {
+            for (int at = 0; at < datagram.Length && (datagram[at] & 0x80) != 0 && QuicModel.ReadHeader(datagram.AsSpan(at), 8) is { } header; at += header.Length)
+            {
+                yield return header;
+            }
+        }
+    }
+
+    /// <summary>
     /// (M4 step 12a) Version Negotiation goes one way alone (RFC 9368 2.1-5): a server's connection ignores one - a Version
     /// Negotiation addressed to its ID in the handshake, listing version 1, changes nothing, no event, nothing to send -
     /// and a client answers a packet of a version it does not know with nothing, never a Version Negotiation of its own

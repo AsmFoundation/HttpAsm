@@ -151,12 +151,13 @@ public sealed class RegistryTests(ITestOutputHelper output)
     /// (RFC 9001), loss recovery and congestion control (RFC 9002), HTTP/3 (RFC 9114) and QPACK (RFC 9204); QUIC's
     /// invariants (RFC 8999), version negotiation and version 2 (RFC 9368, 9369), the greased QUIC bit (RFC 9287),
     /// DATAGRAM frames (RFC 9221), DPLPMTUD (RFC 8899), CUBIC (RFC 9438) and HyStart++ (RFC 9406), Careful Resume (RFC
-    /// 9959), Alt-Svc (RFC 7838), HTTP's optimistic transitions (RFC 9931), and the certificate profile updates the QUIC
-    /// stacks' certificates meet (RFC 5756, 8813, 9295) - every document specs/documents.json assigns to M4.
+    /// 9959), Alt-Svc (RFC 7838), early data in HTTP (RFC 8470, pinned on 2026-12-23, when M5's client came to send it by itself),
+    /// HTTP's optimistic transitions (RFC 9931), and the certificate profile updates the QUIC stacks' certificates meet (RFC 5756, 8813,
+    /// 9295) - every document specs/documents.json assigns to M4.
     /// </summary>
     private static readonly string[] M4Documents =
         ["RFC9000", "RFC9001", "RFC9002", "RFC9114", "RFC9204", "RFC8999", "RFC9368", "RFC9369", "RFC9287", "RFC9221", "RFC8899",
-         "RFC9438", "RFC9406", "RFC9959", "RFC7838", "RFC9931", "RFC5756", "RFC8813", "RFC9295"];
+         "RFC9438", "RFC9406", "RFC9959", "RFC7838", "RFC8470", "RFC9931", "RFC5756", "RFC8813", "RFC9295"];
 
     /// <summary>
     /// M4's gate (step 12a), as M3's: every row of <see cref="M4Documents"/> is proven by a test that names it, or

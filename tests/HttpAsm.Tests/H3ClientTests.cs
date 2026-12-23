@@ -273,7 +273,9 @@ public sealed class H3ClientTests
 
         Assert.Equal(-97, AsmClient.ConnectQuic(server.Port, config, family: 1).Error);            // -EAFNOSUPPORT
         Assert.Equal(-22, AsmClient.ConnectQuic(server.Port, config, serverName: new string('a', 254)).Error);
-        Assert.Equal(0, AsmClient.ConnectQuic(server.Port, config, serverName: new string('a', 63)).Error);
+        (AsmClient? named, error) = AsmClient.ConnectQuic(server.Port, config, serverName: new string('a', 63));
+        Assert.Equal(0, error);
+        named!.Dispose();
         // Port 1 on loopback: nothing listens (a test cannot bind below 1024), so the kernel answers the first Initial
         // with an ICMP port unreachable, which the connected socket reports - to the read that follows the poll it wakes
         // (qc_run's .icmp). (M4 step 9d, mutation testing's R1) Within 500 ms: the first PTO's two probes come about a
@@ -437,11 +439,13 @@ public sealed class H3ClientTests
         Platform.RequireLinuxX64();
         using var tickets = new TlsTickets();
         using QuicServerConfig quic = ServerConfig(tickets);
+        Exchange? held = null;
         using var server = new TestServer(x =>
         {
             if (x.Target == "/never")
             {
-                x.Defer();                                                  // never answered: the stop drops it
+                x.Defer();                                                  // (answered below, once its client gave up: a deferred
+                Volatile.Write(ref held, x);                                // exchange is held until it is answered)
                 return;
             }
 
@@ -459,6 +463,7 @@ public sealed class H3ClientTests
         ClientResult after = client.Send("GET", "/?n=20");
         Assert.Equal(0, after.Result);
         Assert.Equal(HttpsServerTests.Pattern(20), after.Body);
+        Volatile.Read(ref held)!.Respond(200, "too late"u8.ToArray());
     }
 
     /// <summary>

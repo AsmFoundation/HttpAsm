@@ -38,11 +38,13 @@ public sealed class HttpClientHttp3Tests
         /// <param name="handler">Its handler (null: "VERSION TARGET", the version it read: 11, 20 or 30).</param>
         /// <param name="http3">With HTTP/3.</param>
         /// <param name="protocols">What TLS over TCP chooses from (null: h2 and http/1.1).</param>
-        public Http3Origin(TlsTestPki pki, Action<Exchange>? handler = null, bool http3 = true, IReadOnlyList<string>? protocols = null)
+        /// <param name="configure">Changes QUIC's configuration, its versions say (null: as it is).</param>
+        public Http3Origin(TlsTestPki pki, Action<Exchange>? handler = null, bool http3 = true, IReadOnlyList<string>? protocols = null,
+            QuicConfigSetter? configure = null)
         {
             TlsInteropTests.Credential credential = CredentialOf(pki);
             tls = new HttpsConfig(credential.Key, [credential.Certificate], protocols ?? ["h2", "http/1.1"]);
-            quic = http3 ? new QuicServerConfig(protocols: H3ClientTests.H3, credential: credential) : null;
+            quic = http3 ? new QuicServerConfig(protocols: H3ClientTests.H3, configure: configure, credential: credential) : null;
             server = new TestServer(handler ?? (x => x.Respond(200, $"{x.Version} {x.Target}")), workers: 2, maxBody: 16 << 20, tls: tls,
                 edit: quic?.Options() ?? ((ref ServerOptions o) => o.Port = OriginPorts.Free()));    // (its UDP port is nobody's)
         }
@@ -467,6 +469,95 @@ public sealed class HttpClientHttp3Tests
             return parsed.MaxIdleTimeout;
         }
     }
+
+    /// <summary>
+    /// A server of QUIC version 2: one that speaks version 1 too and prefers 2 moves the connection there, and one that speaks 2 alone answers
+    /// the first packet with a Version Negotiation, upon which the handshake begins anew - its certificate judged by the origin's name
+    /// all the same.
+    /// </summary>
+    /// <param name="alone">Version 2 alone.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReachesAServerOfVersion2(bool alone)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        using Http3Origin origin = OfVersion2(pki, alone);
+        using HttpClient client = Ours(pki.Root, o => o.IdleTimeout = TimeSpan.FromMilliseconds(50));
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.Equal($"3.0 30 /{i}", await Probe(client, $"https://localhost:{origin.Port}/{i}", HttpVersion.Version30, HttpVersionPolicy.RequestVersionExact));
+            await Task.Delay(150, TestContext.Current.CancellationToken);       // (each on a connection of its own)
+        }
+    }
+
+    /// <summary>The library's own server, of QUIC version 2.</summary>
+    /// <param name="pki">The PKI.</param>
+    /// <param name="alone">Version 2 alone, else before 1.</param>
+    /// <returns>The origin.</returns>
+    private static unsafe Http3Origin OfVersion2(TlsTestPki pki, bool alone) => new(pki, configure: c =>
+    {
+        c->Versions[0] = QuicApi.V2;
+        c->Versions[1] = alone ? 0 : QuicApi.V1;
+    });
+
+    // ------------------------------------------------------------------------------------------------- sessions, early data
+
+    /// <summary>
+    /// (C4e) A later connection to an origin resumes the session an earlier one was given, unless Tls.AllowTlsResume says no; and with
+    /// EnableEarlyData, alone, a GET that waits for it goes in its early data, the POST beside it after the handshake. Every request is
+    /// answered whatever the options say.
+    /// </summary>
+    /// <param name="resume">AllowTlsResume.</param>
+    /// <param name="early">EnableEarlyData.</param>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task ResumesSessionsAndSendsEarlyDataWhereAsked(bool resume, bool early)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        var seen = new ConcurrentQueue<string>();
+        using RawH3Origin udp = Resumable(pki, (peer, request) =>
+        {
+            bool came = peer.Connection.Events.Any(e => e.Kind == QuicApi.EventStream && e.A == request.Stream && (e.Flags & QuicApi.EfEarly) != 0);
+            seen.Enqueue($"{(came ? "early " : "")}{peer.Number} {request.Field(":method")}");
+            peer.Answer(request.Stream, "ok"u8.ToArray());
+        });
+        using HttpClient client = Ours(pki.Root, o =>
+        {
+            o.Tls.AllowTlsResume = resume;
+            o.EnableEarlyData = early;
+        });
+        client.DefaultRequestVersion = HttpVersion.Version30;
+        client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact;
+        string url = $"https://localhost:{udp.Port}/";
+        Assert.Equal("ok", await client.GetStringAsync(url, TestContext.Current.CancellationToken));
+        UpstreamH3Tests.End(udp, 1);
+        udp.Asleep = true;                                          // (both wait for the one handshake)
+        Task<HttpResponseMessage> post = client.PostAsync(url, new StringContent("content"), TestContext.Current.CancellationToken);
+        Task<string> get = client.GetStringAsync(url, TestContext.Current.CancellationToken);
+        await Task.Delay(50, TestContext.Current.CancellationToken);
+        udp.Asleep = false;
+        Assert.Equal("ok", await get);
+        using (HttpResponseMessage response = await post)
+        {
+            Assert.Equal("ok", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        }
+
+        Assert.Equal(resume, (udp.Await(e => e.Kind == QuicApi.EventConnected, "the second handshake", 2).Flags & QuicApi.EfResumed) != 0);
+        Assert.Equal(resume && early ? ["1 GET", "2 POST", "early 2 GET"] : ["1 GET", "2 GET", "2 POST"], seen.Order(StringComparer.Ordinal));
+        udp.AssertNoFailure();
+    }
+
+    /// <summary>A scripted origin of the PKI's whose tickets allow early data.</summary>
+    /// <param name="pki">The PKI.</param>
+    /// <param name="answer">The script.</param>
+    /// <returns>The origin.</returns>
+    private static unsafe RawH3Origin Resumable(TlsTestPki pki, Action<H3Peer, H3ScriptRequest> answer) =>
+        new(answer, RawH3Origin.NoSettings, tls: c => c->MaxEarlyData = uint.MaxValue, credential: CredentialOf(pki));
 
     // --------------------------------------------------------------------------------------------- where HTTP/3 is (RFC 7838)
 

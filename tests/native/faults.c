@@ -71,7 +71,8 @@
  * (C4c) And its race of HTTP/3 and TCP, each side alone in turn: a raced member on the HTTPS server,
  * where nothing answers over UDP (tls_race_steps), and one on the scripted QUIC origin, where nothing
  * answers over TCP (h3_origin_race). (C4d) And a second connection beside a full one, over HTTP/2 and
- * over HTTP/3 (more_gets), whose every failure leaves its request to the first.
+ * over HTTP/3 (more_gets), whose every failure leaves its request to the first. (C4e) And HTTP/3 connections that resume the
+ * session of the one before, a GET in their early data (h3_origin_early_gets).
  *
  *   1. Allocation failures. This program defines malloc, calloc and realloc (they interpose on
  *      the C library's for the whole process, libhttpasm.so included) and counts the calls; the
@@ -98,6 +99,9 @@
  *      Such a request shares its step with the next one (upstream_steps), and "faults sites MS" finds such
  *      allocations: it enters each step after MS milliseconds of rest, and a site its listing holds under another
  *      step than the plain listing does is one.
+ *      (M5's client, C4e, 2026-12-23) And nothing leaks: free is interposed too, every block the library asked for is
+ *      followed (blocks), and at a scenario's end - its servers, clients, upstreams and stores destroyed - none may be
+ *      left, in this part and in the others: a child that leaves one prints where it was asked for and fails.
  *   2. System-call failures, lasting. For each system call the server and the client make, a
  *      child installs a seccomp filter that fails every call of it with an errno (EMFILE,
  *      ENOMEM, ENOBUFS, ...), then runs the scenario; again it must end by itself. (M4 step 9d)
@@ -235,6 +239,7 @@ extern void *__libc_malloc(size_t);
 extern void *__libc_calloc(size_t, size_t);
 extern void *__libc_realloc(void *, size_t);
 extern void *__libc_memalign(size_t, size_t);
+extern void __libc_free(void *);
 
 static _Atomic long allocations;     /* every allocation so far, both roles */
 
@@ -269,7 +274,7 @@ enum { ROLE_OTHERS, ROLE_SCENARIO, ROLES };
  * member's four, the scripted origin's two, the TLS members' two that speak h2 -, which make it 48; (C4b) 64 since its
  * HTTP/3 steps - the H3 member's four, the scripted QUIC origin's two -, which make it 54, room for ten more; (C4c)
  * the race's two make it 56, and 55 since /vast and the request after it are one step (2026-12-23); (C4d) 57 with one
- * connection more beside a full one, over HTTP/2 and over HTTP/3. */
+ * connection more beside a full one, over HTTP/2 and over HTTP/3; (C4e) 58 with sessions resumed. */
 #define STEPS 64
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
@@ -473,31 +478,166 @@ static void failed_from(const void *caller)
         return;
 }
 
+/* ---- The library's blocks (M5's client, C4e): each one it asked for and has not freed yet, with where it asked. */
+
+/* BLOCKS: the slots of the table, a power of two well past the blocks a scenario asks for in all (some 5,000): a slot freed is
+ * not empty again before the next scenario (BLOCK_GONE), so that a search goes on past it. */
+#define BLOCKS 65536
+#define BLOCK_GONE ((uintptr_t)1)
+
+/* blocks: open addressing by the block's address, lock-free: the scenario's thread, the workers and the answering threads ask and free at
+ * once. A block has one owner, so nothing else touches its slot between its making and its freeing. */
+static struct block {
+    _Atomic uintptr_t address;          /* 0: never used; BLOCK_GONE: freed; else the block */
+    _Atomic uintptr_t site;             /* the return address into the library */
+} blocks[BLOCKS];
+static _Atomic int blocks_full;         /* non-zero: a block found no slot: raise BLOCKS */
+
+/* The library's code, [library_start, library_end): a block asked for from there is the library's own (library_find). Others - the C
+ * library's, this program's - are not followed. */
+static uintptr_t library_start, library_end;
+
+/* library_segments: dl_iterate_phdr's callback for library_find: takes the loaded extent of libhttpasm.so, and ends the walk there. */
+static int library_segments(struct dl_phdr_info *info, size_t size, void *unused)
+{
+    (void)size;
+    (void)unused;
+    if (strstr(info->dlpi_name, "libhttpasm.so") == NULL)
+        return 0;
+    library_start = UINTPTR_MAX;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        uintptr_t start = info->dlpi_addr + ph->p_vaddr, end = start + ph->p_memsz;
+        if (ph->p_type != PT_LOAD)
+            continue;
+        library_start = start < library_start ? start : library_start;
+        library_end = end > library_end ? end : library_end;
+    }
+    return 1;
+}
+
+/* library_find: where the library lies, before anything is followed. Returns 0, or -1: it is not loaded under its name (nothing would
+ * be followed, and every scenario pass). */
+static int library_find(void)
+{
+    return dl_iterate_phdr(library_segments, NULL) == 1 ? 0 : -1;
+}
+
+/* block_slot: where a search for a block begins (the addresses are multiples of 16; the multiplier is 2^64 over the golden ratio). */
+static size_t block_slot(uintptr_t address)
+{
+    return (size_t)((uint64_t)address * 0x9E3779B97F4A7C15u >> 48) & (BLOCKS - 1);
+}
+
+/* block_made: follows a block the library asked for: p, from caller; nothing for a NULL or another's. */
+static void block_made(void *p, const void *caller)
+{
+    if (p == NULL || (uintptr_t)caller < library_start || (uintptr_t)caller >= library_end)
+        return;
+    size_t at = block_slot((uintptr_t)p);
+    for (size_t tried = 0; tried < BLOCKS; tried++, at = (at + 1) & (BLOCKS - 1)) {
+        uintptr_t held = atomic_load(&blocks[at].address);
+        if (held > BLOCK_GONE)
+            continue;
+        if (atomic_compare_exchange_strong(&blocks[at].address, &held, (uintptr_t)p)) {
+            atomic_store(&blocks[at].site, (uintptr_t)caller);
+            return;
+        }
+    }
+    atomic_store(&blocks_full, 1);
+}
+
+/* block_gone: p is about to be freed, or moved by realloc: no longer followed. Returns the site it was asked for from, or 0: a block
+ * nobody follows. Before the free, not after: the address may be another thread's new block the moment it is free. */
+static uintptr_t block_gone(void *p)
+{
+    size_t at = block_slot((uintptr_t)p);
+    for (size_t tried = 0; p != NULL && tried < BLOCKS; tried++, at = (at + 1) & (BLOCKS - 1)) {
+        uintptr_t held = atomic_load(&blocks[at].address);
+        if (held == 0)
+            break;
+        if (held == (uintptr_t)p) {
+            uintptr_t site = atomic_load(&blocks[at].site);
+            atomic_store(&blocks[at].address, BLOCK_GONE);
+            return site;
+        }
+    }
+    return 0;
+}
+
+/* blocks_reset: a scenario begins: what was asked for before it (main's configurations, a run before) is not its to free. Only the
+ * scenario's thread is running. */
+static void blocks_reset(void)
+{
+    for (size_t i = 0; i < BLOCKS; i++)
+        atomic_store(&blocks[i].address, 0);
+}
+
+/* blocks_left: a scenario ended: prints every block of the library's that is still there, by where it was asked for. Returns how many (1
+ * at least when the table was too small to tell). Only the scenario's thread is running. */
+static long blocks_left(void)
+{
+    long left = 0;
+    for (size_t i = 0; i < BLOCKS; i++) {
+        if (atomic_load(&blocks[i].address) <= BLOCK_GONE)
+            continue;
+        char where[160];
+        site_name(atomic_load(&blocks[i].site), where, sizeof where);
+        if (left++ < 8)
+            fprintf(stderr, "faults: a block asked for at %s was never freed\n", where);
+    }
+    if (atomic_load(&blocks_full)) {
+        fprintf(stderr, "faults: more than %d blocks: raise BLOCKS\n", BLOCKS);
+        left++;
+    }
+    return left;
+}
+
 /* The allocator's entry points, interposed on the C library's for the whole process (the
  * executable's definitions come first in symbol lookup, libhttpasm.so's calls included). Each
- * passes its caller's return address to fails(): the call site that keys an allocation. */
+ * passes its caller's return address to fails(): the call site that keys an allocation; and what it gives
+ * the library is followed until it is freed (blocks). */
 void *malloc(size_t n)
 {
-    if (!fails(__builtin_return_address(0)))
-        return __libc_malloc(n);
+    if (!fails(__builtin_return_address(0))) {
+        void *p = __libc_malloc(n);
+        block_made(p, __builtin_return_address(0));
+        return p;
+    }
     failed_from(__builtin_return_address(0));
     return NULL;
 }
 
 void *calloc(size_t count, size_t n)
 {
-    if (!fails(__builtin_return_address(0)))
-        return __libc_calloc(count, n);
+    if (!fails(__builtin_return_address(0))) {
+        void *p = __libc_calloc(count, n);
+        block_made(p, __builtin_return_address(0));
+        return p;
+    }
     failed_from(__builtin_return_address(0));
     return NULL;
 }
 
 void *realloc(void *p, size_t n)
 {
-    if (!fails(__builtin_return_address(0)))
-        return __libc_realloc(p, n);
+    if (!fails(__builtin_return_address(0))) {
+        uintptr_t site = block_gone(p);
+        void *q = __libc_realloc(p, n);
+        if (q != NULL)
+            block_made(q, __builtin_return_address(0));
+        else if (site != 0 && n != 0)
+            block_made(p, (const void *)site);      /* (it stayed as it was) */
+        return q;
+    }
     failed_from(__builtin_return_address(0));
     return NULL;
+}
+
+void free(void *p)
+{
+    block_gone(p);
+    __libc_free(p);
 }
 
 /* posix_memalign: the TLS blocks' allocator (the server's connections, the client's), counted
@@ -513,6 +653,7 @@ int posix_memalign(void **p, size_t alignment, size_t n)
     void *q = __libc_memalign(alignment, n);
     if (q == NULL)
         return ENOMEM;
+    block_made(q, __builtin_return_address(0));
     *p = q;
     return 0;
 }
@@ -571,26 +712,23 @@ static int defer_nomem;
 static _Atomic long *defer_counts;
 
 /* respond_later: a deferred exchange's answer of 200, from its own thread (answer_later,
- * answer_big_later). Its result is ignored: under injection the answer may be refused, and the
- * connection then ends with the server. (M4 step 6b) Under defer_nomem the call's first
- * allocation fails (fail_next_here), and an answer refused for memory (-ENOMEM) is given again,
- * as a pool that retries would: a refusal that posted nothing must leave the exchange answerable
- * (exchange.asm), so the second call must succeed - defer_check counts both.
+ * answer_big_later). An answer refused for memory (-ENOMEM) posted nothing and leaves the exchange
+ * answerable (exchange.asm), and the exchange - its connection with it - is held until it is answered: so it is
+ * given again, as whoever defers an exchange owes it an answer (until 2026-12-23 it was given up, and the leak check
+ * told). (M4 step 6b) Under defer_nomem the call's first allocation fails (fail_next_here), and the second call must
+ * succeed: defer_check counts both.
  *   exchange  the deferred exchange; fields, count  its fields; body, length  its body. */
 static void respond_later(httpasm_exchange *exchange, const httpasm_field *fields, size_t count, const uint8_t *body,
                           size_t length)
 {
-    if (!defer_nomem) {
-        httpasm_exchange_respond(exchange, 200, fields, count, body, length);
-        return;
-    }
-    fail_next_here = 1;
+    fail_next_here = defer_nomem;
     int r = httpasm_exchange_respond(exchange, 200, fields, count, body, length);
     fail_next_here = 0;                         /* (a call that allocated nothing leaves it armed) */
     if (r != -ENOMEM)
         return;
-    atomic_fetch_add(&defer_counts[0], 1);
-    if (httpasm_exchange_respond(exchange, 200, fields, count, body, length) == 0)
+    if (defer_nomem)
+        atomic_fetch_add(&defer_counts[0], 1);
+    if (httpasm_exchange_respond(exchange, 200, fields, count, body, length) == 0 && defer_nomem)
         atomic_fetch_add(&defer_counts[1], 1);
 }
 
@@ -673,15 +811,15 @@ static uint8_t vast_body[17 << 20];
 static httpasm_upstream *forward_upstream;
 
 /* forward_done: /forward's done() (httpasm_exchange_send's), on the exchange's worker: relays the upstream's status and
- * body, or answers 502 with no answer (a failure the sweeps made, or the upstream's). */
+ * body, or answers 502 with no answer (a failure the sweeps made, or the upstream's) - and so when the relayed answer is
+ * refused for memory: the exchange is held until one is taken. */
 static void forward_done(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
 {
     (void)context;
     (void)error;
-    if (response == NULL)
+    if (response == NULL
+        || httpasm_exchange_respond(exchange, response->head.status, NULL, 0, response->body, response->body_length) == -ENOMEM)
         httpasm_exchange_respond(exchange, 502, NULL, 0, NULL, 0);
-    else
-        httpasm_exchange_respond(exchange, response->head.status, NULL, 0, response->body, response->body_length);
 }
 
 /* forward: /forward's handling - the exchange's request sent upstream as a GET of /big (its 256 KiB answer relayed by
@@ -2557,8 +2695,8 @@ static httpasm_tls13_client_options h3_upstream_tls;
 enum { H3O_ANSWER, H3O_LOWER, H3O_CLOSE, H3O_HOLD };
 
 /* What an HTTP/3 upstream of the steps is (h3_upstream): HTTP/3 by prior knowledge; (C4c) raced against TCP; (C4d) prior
- * knowledge again, a second connection allowed beside a full one. */
-enum { H3U_PLAIN, H3U_RACED, H3U_MORE };
+ * knowledge again, a second connection allowed beside a full one; (C4e) or requests allowed in early data. */
+enum { H3U_PLAIN, H3U_RACED, H3U_MORE, H3U_EARLY };
 
 /* h3_origin: the scripted QUIC origin's state (h3_origin_main says what it does). The scenario's thread sets it up while
  * no thread of the origin runs, but for wait and how, which each request's step sets before it posts. */
@@ -2568,15 +2706,51 @@ static struct {
     uint16_t port;
     _Atomic int wait;                   /* the requests that must have begun on the connection before any is answered */
     _Atomic int how;                    /* H3O_*: what is done with each of them */
-    _Atomic int one;                    /* (C4d) non-zero: a connection accepted from now on allows one stream at a time */
+    _Atomic(const httpasm_quic_config *) config;    /* (C4d) of the connections accepted from now on: one of these, or
+                                         * NULL: quic_peer.h's */
     uint8_t *memory;                    /* its connection's memory (qp_server.memory octets), made by main */
-} h3_origin = { -1, -1, 0, 0, H3O_ANSWER, 0, NULL };
+} h3_origin = { -1, -1, 0, 0, H3O_ANSWER, NULL, NULL };
 
-/* h3_origin_one: (C4d) quic_peer.h's server configuration with one request stream at a time (h3_origin.one), made by main; its
- * connections need no more memory than the others. */
-static httpasm_quic_config h3_origin_one;
+/* The scripted origin's other configurations (h3_origin.config), made by main; their connections need no more memory than
+ * quic_peer.h's. h3_origin_one: (C4d) one request stream at a time. h3_origin_early: (C4e) [0] gives session tickets and takes
+ * early data with them, [1] honours the same tickets and takes none. */
+static httpasm_quic_config h3_origin_one, h3_origin_early[2];
 
-/* build_h3_upstream: h3_upstream_quic, h3_upstream_tls, h3_origin_one and the origin's memory, made once by main after
+/* build_h3_early: (C4e) h3_origin_early and what they keep by pointer: TLS as quic_peer.h's server has it, with ticket keys and - early
+ * data's - a replay filter, which begins two generations ago, for a filter takes none in its first. Returns 0, or -1. */
+static int build_h3_early(void)
+{
+    static httpasm_tls13_server_config tls[2];
+    static uint8_t certificates[2][sizeof qp_certificate];
+    static httpasm_tls13_ticket_keys keys;
+    static union { httpasm_tls13_replay filter; uint8_t octets[4096]; } replay;
+    static const uint8_t *chain[1] = { qp_cert_der };
+    static const size_t lengths[1] = { sizeof qp_cert_der };
+    const uint64_t tolerance = 10000;
+    uint8_t secret[48];
+    if (httpasm_tls_random(NULL, secret, sizeof secret) != 0 || httpasm_tls13_ticket_keys_add(&keys, secret, secret + 16) != 0
+        || httpasm_tls13_replay_init(&replay.filter, sizeof replay, tolerance, httpasm_tls_time(NULL) - 4 * tolerance) != 0)
+        return -1;
+    for (int i = 0; i < 2; i++) {
+        tls[i].key = &qp_key;
+        tls[i].random = httpasm_tls_random;
+        tls[i].time = httpasm_tls_time;
+        tls[i].flags = HTTPASM_TLS_QUIC;
+        tls[i].alpn = qp_alpn_server;
+        tls[i].alpn_length = sizeof qp_alpn_server;
+        tls[i].ticket_keys = &keys;
+        tls[i].replay = &replay.filter;
+        tls[i].max_early_data = i == 0 ? 0xFFFFFFFF : 0;
+        h3_origin_early[i] = *qp_server_config();
+        h3_origin_early[i].tls_server = &tls[i];
+        if (httpasm_tls13_server_config_init(&tls[i], chain, lengths, 1, certificates[i], sizeof certificates[i]) != 0
+            || httpasm_quic_config_init(&h3_origin_early[i]) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* build_h3_upstream: h3_upstream_quic, h3_upstream_tls, the origin's configurations and its memory, made once by main after
  * qp_setup and before any count (children inherit them; the memory lives as long as the process). Returns 0, or -1: a
  * configuration the library refused, or no memory. */
 static int build_h3_upstream(void)
@@ -2587,13 +2761,13 @@ static int build_h3_upstream(void)
     h3_origin_one = *qp_server_config();
     h3_origin_one.params.initial_max_streams_bidi = 1;
     h3_origin.memory = malloc(qp_server_config()->memory);
-    return h3_origin.memory != NULL && httpasm_quic_config_init(&h3_origin_one) == 0
+    return h3_origin.memory != NULL && httpasm_quic_config_init(&h3_origin_one) == 0 && build_h3_early() == 0
         && httpasm_quic_config_h3_client(&h3_upstream_quic, &qp_tls_client_h3) == 0 ? 0 : -1;
 }
 
 /* h3_upstream: an upstream of one member at address, what kind says (H3U_*): H3 (HTTP/3 by prior knowledge), (C4d) with a
- * second connection beside a full one, or (C4c) TLS | H3 - HTTP/3, or what TLS over TCP chooses of h2 and http/1.1 -, whose
- * HTTP/3 may be tried again 1 ms after it failed. Its
+ * second connection beside a full one, (C4e) with requests in early data, or (C4c) TLS | H3 - HTTP/3, or what TLS over TCP
+ * chooses of h2 and http/1.1 -, whose HTTP/3 may be tried again 1 ms after it failed. Its
  * dial's window holds one QUIC probe timeout (1 s before a round trip is known), so a flight a failure kept from going out
  * goes again inside it and the steps after still run; FAIL_FAST, as origin_upstream's: a dial that fails fails its request
  * at once. Returns it, or NULL (a failure the sweeps made). */
@@ -2610,7 +2784,8 @@ static httpasm_upstream *h3_upstream(httpasm_address address, int kind)
     uo.connect_timeout_ms = 1500;
     uo.response_timeout_ms = 1000;
     uo.try_duration_ms = 300;
-    uo.flags = HTTPASM_UPSTREAM_FAIL_FAST | (kind == H3U_MORE ? HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS : 0);
+    uo.flags = HTTPASM_UPSTREAM_FAIL_FAST | (kind == H3U_MORE ? HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS : 0)
+        | (kind == H3U_EARLY ? HTTPASM_UPSTREAM_EARLY_DATA : 0);
     uo.max_connections = kind == H3U_MORE ? 2 : 0;
     uo.quic = &h3_upstream_quic;
     uo.quic_rest_ms = 1;
@@ -2794,7 +2969,9 @@ static void *h3_origin_main(void *unused)
                 /* a version 1 Initial from another client: the connection before it is over (each upstream is released
                  * before the next is made; (C4d) or its one request had its head), and what else comes from an old one is
                  * dropped */
-                const httpasm_quic_config *config = atomic_load(&h3_origin.one) ? &h3_origin_one : qp_server_config();
+                const httpasm_quic_config *config = atomic_load(&h3_origin.config);
+                if (config == NULL)
+                    config = qp_server_config();
                 if (live)
                     httpasm_quic_wipe(&c);
                 memset(&c, 0, sizeof c);
@@ -2950,12 +3127,30 @@ static int h3_origin_race(httpasm_server *client, httpasm_upstream *upstream, pt
     return result;
 }
 
-/* h3_origin_steps: the scripted QUIC origin's four steps, posted from client (upstream_steps' server that never listens),
+/* h3_origin_early_gets: (C4e) three GETs in turn, each on a connection of its own, for the origin closes each after its answer: a full
+ * handshake, whose tickets and address token are kept (ha_kept_keep's blocks); one that resumes with the GET in its early
+ * data; and one whose early data the origin refuses, so that its GET goes again after the handshake. What cannot be kept, or offered,
+ * makes a handshake a full one and no request fail. Returns 0 when each was answered 200 with its 2 octets, else 16. */
+static int h3_origin_early_gets(httpasm_server *client, httpasm_upstream *upstream)
+{
+    httpasm_request get = request_of("GET", "/", 0);
+    int result = 0;
+    atomic_store(&h3_origin.wait, 1);
+    atomic_store(&h3_origin.how, H3O_CLOSE);
+    for (int i = 0; i < 3 && result == 0; i++) {
+        atomic_store(&h3_origin.config, &h3_origin_early[i == 2]);
+        result = post_expect(client, upstream, &get, NULL, 0, 0, 200, 2);
+    }
+    atomic_store(&h3_origin.config, NULL);
+    return result;
+}
+
+/* h3_origin_steps: the scripted QUIC origin's five steps, posted from client (upstream_steps' server that never listens),
  * each on an upstream of its own: a lent body answered early, whole and then streamed (h3_origin_lent); an upload answered
- * early (h3_origin_upload); (C4d) one connection more beside a full one (more_gets, both posted together); (C4c) a raced
- * member (h3_origin_race). The origin is made in the first step and ended in the
- * last, whatever ran; each step is entered whether it runs or not. Returns 0, or 16 when the origin could not be made or a
- * request ended otherwise than expected. */
+ * early (h3_origin_upload); (C4d) one connection more beside a full one (more_gets, both posted together); (C4e) connections
+ * that resume, with early data (h3_origin_early_gets); (C4c) a raced member (h3_origin_race). The origin is made in the first
+ * step and ended in the last, whatever ran; each step is entered whether it runs or not. Returns 0, or 16 when the origin
+ * could not be made or a request ended otherwise than expected. */
 static int h3_origin_steps(int run, httpasm_server *client)
 {
     step_enter("a scripted HTTP/3 origin: a lent body answered before its acknowledgment, whole and streamed (its rest copied)");
@@ -2982,11 +3177,17 @@ static int h3_origin_steps(int run, httpasm_server *client)
     if (result == 0) {
         atomic_store(&h3_origin.wait, 1);
         atomic_store(&h3_origin.how, H3O_HOLD);
-        atomic_store(&h3_origin.one, 1);
+        atomic_store(&h3_origin.config, &h3_origin_one);
         httpasm_upstream *upstream = h3_upstream(loopback_address(h3_origin.port), H3U_MORE);
         result = upstream != NULL ? more_gets(client, upstream, 1, 2) : 16;
         httpasm_upstream_destroy(upstream);
-        atomic_store(&h3_origin.one, 0);
+        atomic_store(&h3_origin.config, NULL);
+    }
+    step_enter("a scripted HTTP/3 origin: a connection after another resumes its session, the GET in its early data, taken and then refused");
+    if (result == 0) {
+        httpasm_upstream *upstream = h3_upstream(loopback_address(h3_origin.port), H3U_EARLY);
+        result = upstream != NULL ? h3_origin_early_gets(client, upstream) : 16;
+        httpasm_upstream_destroy(upstream);
     }
     step_enter("a scripted HTTP/3 origin: a raced member - a GET sent lower, one answered, one once the origin is gone (TCP refused)");
     if (result == 0) {
@@ -3600,6 +3801,10 @@ static int syscalls_fail;
  * while only allocations failed - judged a failure (judge), never an outcome. */
 #define SCENARIO_PARTIAL 99
 
+/* SCENARIO_LEAK: (M5's client, C4e) scenario's answer when a block the library asked for in it is left at its end: a failure (judge)
+ * whatever was failing, never an outcome. */
+#define SCENARIO_LEAK 98
+
 /* trust_pem: der as one PEM block labelled label (RFC 7468: base64, 64 characters a line) into
  * out. Returns its length. */
 static size_t trust_pem(char *out, const uint8_t *der, size_t der_length, const char *label)
@@ -3754,15 +3959,19 @@ static int trust_steps(void)
  * then the trust stores' step (first when scenario_trust_first is set), from step 0. Returns 0
  * when all went whole, else the first failure code (1-4, 12 and 13 the cleartext steps' - 12 the
  * fetches', 13 the online verification's -, 5-8 and 17 the HTTPS steps', 9-11 the trust and CRL
- * stores'), as cleartext_steps, https_steps and trust_steps report them. */
+ * stores'), as cleartext_steps, https_steps and trust_steps report them - (M5's client, C4e) but SCENARIO_LEAK whatever they
+ * say when a block the library asked for is left (blocks_left prints which). */
 static int scenario(void)
 {
     step_reset();
+    blocks_reset();
     int trusted = scenario_trust_first ? trust_steps() : 0;
     int first = scenario_https_first ? https_steps() : cleartext_steps();
     int second = scenario_https_first ? cleartext_steps() : https_steps();
     if (!scenario_trust_first)
         trusted = trust_steps();
+    if (blocks_left() != 0)
+        return SCENARIO_LEAK;
     return first != 0 ? first : second != 0 ? second : trusted;
 }
 
@@ -3825,6 +4034,10 @@ static int judge(int status, const struct rusage *usage, char *how, size_t how_s
     }
     if (WEXITSTATUS(status) == SCENARIO_PARTIAL) {
         snprintf(how, how_size, "a trust or CRL load succeeded without an entry its files hold (memory's failure passed over)");
+        return -1;
+    }
+    if (WEXITSTATUS(status) == SCENARIO_LEAK) {
+        snprintf(how, how_size, "it left memory of the library's behind (its own lines say from where)");
         return -1;
     }
     double cpu = (double)(usage->ru_utime.tv_sec + usage->ru_stime.tv_sec) + (usage->ru_utime.tv_usec + usage->ru_stime.tv_usec) / 1e6;
@@ -4364,9 +4577,10 @@ static _Atomic long *notify_seen;           /* a counting run's calls, in memory
 static _Atomic long *call_sites;
 #define CALL_SITES_LONGS (3 * CALL_SITES + 1)
 
-/* notify_site: the place whose next call fails (its errno notify_err), once; 0: none. Set in a child before its
- * scenario, then the supervisor's alone. */
+/* notify_site: the place one of whose calls fails (its errno notify_err), once; 0: none. notify_site_passes: how many of its calls go
+ * through before that one. Set in a child before its scenario, then the supervisor's alone. */
 static uintptr_t notify_site;
+static long notify_site_passes;
 
 /* call_site_seen: records a counting run's k-th call, from the address `from`: a new place, or one call more from its
  * own. The supervisor's alone. */
@@ -4589,9 +4803,9 @@ static void *supervise(void *unused)
         response->id = request->id;
         if (notify_gso)
             gso_answer(request, response);          /* (M4 step 6b) part 5: by the send-path rule */
-        else if (k == notify_fail_at || (notify_site != 0 && from == notify_site)) {
+        else if (k == notify_fail_at || (notify_site != 0 && from == notify_site && notify_site_passes-- == 0)) {
             response->error = -notify_err;
-            notify_site = 0;                        /* (a site's first call alone) */
+            notify_site = 0;                        /* (one call of the site's alone) */
             if (notify_besides & TWICE)
                 notify_again = from;
             if (notify_besides & STARVED)
@@ -4699,12 +4913,39 @@ static void configure_call(long i)
     notify_site = 0;
 }
 
-/* configure_site: before failing run i's fork: its call to fail is the first from the counting run's place i,
- * whatever its number. */
+/* SITE_CALLS: the most calls from one place that fail, a run each, where the entry's calls are more than SWEEP_LIMIT: spread evenly
+ * from the first to the last. What the library does at a place depends on how far a connection has come: a dial that has a
+ * session to resume is neither the scenario's first nor its last (M5's client, C4e: a session leaked there, and a sweep of first calls
+ * alone passed). Eight cost some 2,000 runs more over the whole table, a third of the sweep's time. */
+#define SITE_CALLS 8
+
+/* site_plan: the current entry's runs by place (plan_sites): the place's index in call_sites, and which of its calls fails, from 1. */
+static struct { long place; long call; } site_plan[CALL_SITES * SITE_CALLS];
+
+/* plan_sites: fills site_plan from the counting run's places: each one's first call - a place whose number moves from run to run, or
+ * past SWEEP_LIMIT, fails there -, and up to SITE_CALLS spread over all of them where the numbered runs fail not every call.
+ *   places  the counting run's places; count  its calls. Returns the plan's runs. */
+static long plan_sites(long places, long count)
+{
+    long runs = 0;
+    for (long i = 0; i < places; i++) {
+        long calls = atomic_load(&call_sites[CALL_SITES + 1 + i]);
+        long failing = count <= SWEEP_LIMIT ? 1 : calls < SITE_CALLS ? calls : SITE_CALLS;
+        for (long j = 0; j < failing; j++) {
+            site_plan[runs].place = i;
+            site_plan[runs++].call = failing == 1 ? 1 : 1 + j * (calls - 1) / (failing - 1);
+        }
+    }
+    return runs;
+}
+
+/* configure_site: before failing run i's fork: its call to fail is site_plan[i]'s, by its place, whatever its number; a run whose
+ * scenario makes fewer calls there fails none. */
 static void configure_site(long i)
 {
     notify_fail_at = -1;
-    notify_site = (uintptr_t)atomic_load(&call_sites[i]);
+    notify_site = (uintptr_t)atomic_load(&call_sites[site_plan[i].place]);
+    notify_site_passes = site_plan[i].call - 1;
 }
 
 /* report_call: prints failing run i of the current entry, which did not end by itself. */
@@ -4714,18 +4955,18 @@ static void report_call(long i, const char *how)
             sweep_count_now, how, sweep_entry_now->name, i + 1);
 }
 
-/* report_site: prints failing run i of the current entry's sites, which did not end by itself. */
+/* report_site: prints failing run i of the current entry's runs by place, which did not end by itself. */
 static void report_site(long i, const char *how)
 {
     char where[160];
-    site_name((uintptr_t)atomic_load(&call_sites[i]), where, sizeof where);
-    fprintf(stderr, "faults: %s, the first call from %s failing: %s; again: faults call-from '%s' %s\n", sweep_entry_now->name,
-            where, how, sweep_entry_now->name, where);
+    site_name((uintptr_t)atomic_load(&call_sites[site_plan[i].place]), where, sizeof where);
+    fprintf(stderr, "faults: %s, call %ld from %s failing: %s; again: faults call-from '%s' %s %ld\n", sweep_entry_now->name,
+            site_plan[i].call, where, how, sweep_entry_now->name, where, site_plan[i].call);
 }
 
 /* sweep: counts entry's calls in one supervised run, then fails each of the first
- * SWEEP_LIMIT in a run of its own (run_parallel), then the first call from each place the counting run
- * met - a place whose number moves from run to run, or past SWEEP_LIMIT, fails there. Returns the runs whose
+ * SWEEP_LIMIT in a run of its own (run_parallel), then calls by the places the counting run met them from
+ * (plan_sites). Returns the runs whose
  * child did not end by itself (each printed; with the entry's quic set, one whose QUIC steps went unserved
  * too), and adds the runs made to *runs. */
 static int sweep(const struct sweep_entry *entry, long *runs)
@@ -4762,9 +5003,11 @@ static int sweep(const struct sweep_entry *entry, long *runs)
     sweep_entry_now = entry;
     sweep_count_now = count;
     failed += run_parallel(last, configure_call, start_supervised, report_call);
-    failed += run_parallel(places, configure_site, start_supervised, report_site);
-    *runs += 1 + last + places;
+    long by_place = plan_sites(places, count);
+    failed += run_parallel(by_place, configure_site, start_supervised, report_site);
+    *runs += 1 + last + by_place;
     notify_site = 0;
+    notify_site_passes = 0;
     notify_besides = 0;
     scenario_workers = 1;
     scenario_flags = 0;
@@ -4945,8 +5188,8 @@ static void print_sites(int runs)
  *                                      under another step here than there is an allocation named by the machine's timing.
  * Modes that run children as the whole run does, one part's piece alone:
  *   "faults call NAME K"               part 4's entry NAME with its K-th call failing;
- *   "faults call-from NAME SITE"       (M5) part 4's entry NAME with the first call from SITE (OBJECT+OFFSET)
- *                                      failing;
+ *   "faults call-from NAME SITE [K]"   (M5) part 4's entry NAME with the first call from SITE (OBJECT+OFFSET), or the
+ *                                      K-th from there, failing;
  *   "faults sweep NAME"                (M4 step 6b) part 4's entry NAME whole;
  *   "faults places NAME"               (C4b) part 4's entry NAME counted, nothing failing: each place its calls come from, how
  *                                      many, and the number of the first;
@@ -5284,6 +5527,10 @@ int main(int argc, char **argv)
     int failures = 0;
     char how[128];
     main_thread = 1;
+    if (library_find() != 0) {
+        fprintf(stderr, "faults: libhttpasm.so is not loaded under that name: its blocks could not be followed\n");
+        return 1;
+    }
     build_messages();
     if (build_tls() != 0) {
         fprintf(stderr, "faults: the library refused the HTTPS configurations\n");
@@ -5325,9 +5572,10 @@ int main(int argc, char **argv)
                fail_role == ROLE_SCENARIO ? "its own thread" : "the other threads", r);
         return 0;
     }
-    if (argc == 4 && (strcmp(argv[1], "call") == 0 || strcmp(argv[1], "call-from") == 0)) {
-        /* faults call NAME K, faults call-from NAME SITE: one run of the sweep (section 4) by its entry's name, the
-         * K-th call - or the first from SITE - failing, in a supervised child as the sweep runs it (its 20 s alarm
+    if ((argc == 4 && (strcmp(argv[1], "call") == 0 || strcmp(argv[1], "call-from") == 0))
+        || (argc == 5 && strcmp(argv[1], "call-from") == 0)) {
+        /* faults call NAME K, faults call-from NAME SITE [K]: one run of the sweep (section 4) by its entry's name, the
+         * K-th call - or the first, or K-th, from SITE - failing, in a supervised child as the sweep runs it (its 20 s alarm
          * too), the verdict printed: what a sweep report names, repeated alone (a CI log's "again:" line). */
         const struct sweep_entry *entry = NULL;
         for (size_t i = 0; i < sizeof sweep_entries / sizeof sweep_entries[0]; i++)
@@ -5352,6 +5600,7 @@ int main(int argc, char **argv)
         if (strcmp(argv[1], "call-from") == 0) {
             notify_fail_at = -1;
             notify_site = site_address(argv[3]);
+            notify_site_passes = argc == 5 ? atol(argv[4]) - 1 : 0;
             if (notify_site == 0) {
                 fprintf(stderr, "faults: no loaded object is named as in %s (OBJECT+OFFSET, as a report prints it)\n", argv[3]);
                 return 1;

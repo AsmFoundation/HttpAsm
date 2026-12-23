@@ -155,14 +155,12 @@ httpasm_quic_config_h3_client:
 .end:
 
 ; -----------------------------------------------------------------------------
-; uh3_worker: the worker's HTTP/3 side (worker.uquic), made on the first dial - the rooms its connections' datagrams share
-;   and QPACK's two codecs, which keep nothing of a connection's without a dynamic table -, and room on its heap for one
-;   connection more than are open, so no later timer of this one can fail for memory.
+; uh3_worker: the worker's HTTP/3 side (worker.uquic), made on the first dial - the rooms its connections' datagrams share -, and
+;   room on its heap for one connection more than are open, so no later timer of this one can fail for memory.
 ;   In: rdi = worker. Out: eax = 0, or -ENOMEM (what was made stays the worker's). Clobbers the caller-saved registers.
 ;   Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 WK_BLOCK    equ 0       ; posix_memalign's answer
-WK_ENCODER  equ 8       ; the encoder's octets
 align 16
 uh3_worker:
     push    rbx
@@ -173,19 +171,9 @@ uh3_worker:
     mov     r12, [rbx + worker.uquic]
     test    r12, r12
     jnz     .heap
-    xor     edi, edi
-    xor     esi, esi
-    call    httpasm_qpack_decoder_size
-    add     rax, 63
-    and     rax, -64
-    mov     r13, rax                        ; the decoder's room
-    xor     edi, edi
-    xor     esi, esi
-    call    httpasm_qpack_encoder_size
-    mov     [rsp + WK_ENCODER], rax
     lea     rdi, [rsp + WK_BLOCK]
     mov     esi, 64
-    lea     rdx, [rax + r13 + uqw_size]
+    mov     edx, uqw_size
     call    posix_memalign wrt ..plt
     test    eax, eax
     jnz     .no_memory
@@ -194,19 +182,16 @@ uh3_worker:
     xor     eax, eax
     mov     ecx, uqw.in / 8                 ; (the two rooms are written before they are read)
     rep     stosq
-    lea     rdi, [r12 + uqw_size]
-    mov     [r12 + uqw.decoder], rdi
-    mov     rsi, r13
-    xor     edx, edx
-    xor     ecx, ecx
-    call    httpasm_qpack_decoder_init      ; (its own size and limits: it cannot refuse)
-    lea     rdi, [r12 + r13 + uqw_size]
-    mov     [r12 + uqw.encoder], rdi
-    mov     rsi, [rsp + WK_ENCODER]
-    xor     edx, edx
-    xor     ecx, ecx
-    mov     r8d, HTTPASM_QPACK_HUFFMAN      ; strings Huffman-coded where that is shorter: a head crosses networks
-    call    httpasm_qpack_encoder_init      ; (likewise)
+    xor     edi, edi
+    xor     esi, esi
+    call    httpasm_qpack_decoder_size
+    add     rax, 63
+    and     rax, -64                        ; (on cache lines of its own)
+    mov     [r12 + uqw.decoder_size], rax
+    xor     edi, edi
+    xor     esi, esi
+    call    httpasm_qpack_encoder_size
+    mov     [r12 + uqw.encoder_size], rax
     mov     [rbx + worker.uquic], r12
 .heap:
     mov     eax, [r12 + uqw.conns]
@@ -373,10 +358,15 @@ ha_uh3_expire:
 ;   an ICMP refusal of ours), its options - don't-fragment for DPLPMTUD, the ECN mark of each datagram, GRO -, the QUIC
 ;   connection under the upstream's configuration and TLS options, the registration with the worker's wait, the dial's
 ;   timer, and the first flight sent. The handshake ends in uh3_connected or uh3_closed.
-;   In: rdi = pool, esi = member, rdx = (C4d) the open HTTP/3 connection of the member's it is one more beside, or 0.
+;   In: rdi = pool, esi = member, rdx = (C4d) the open HTTP/3 connection of the member's it is one more beside, or 0, ecx = (C4e)
+;   non-zero when a request waits for it: under HTTPASM_UPSTREAM_EARLY_DATA its session is offered with early data then. Where the
+;   session takes that (UH2F_EARLY) nothing was sent yet: the caller puts the request on its queue and calls ha_uh2_early, and the
+;   hello leaves with the requests that may go early.
 ;   (C4c) To a raced member it is one side of a race (UH2F_RACE), its handshake's window race.asm's (ha_race_window), its
 ;   endpoint what is known of the member's HTTP/3 (ha_alt_dial): the alternative its origin named, or its own address. (C4d) One more
 ;   goes where the one beside it is, by the same name: HTTP/3 may be elsewhere by now, or be said to be, where it does not work.
+;   (C4e) Its hello offers the newest session that endpoint gave the upstream, and its first packets carry the newest address token
+;   (sessions.asm): each is this connection's alone from here on.
 ;   Out: eax = 0 with rcx = the connection (its block made, no request on it), or -errno with edx = 1 when the member is at
 ;   fault (an address no route leads to; -EINVAL: TLS options QUIC's handshake refuses) or 0 when this side is (no memory,
 ;   no descriptor) - as ha_up_open answers; on failure nothing is left.
@@ -388,7 +378,11 @@ DI_OPTION   equ 64      ; an option's int, getsockname's length, epoll_event (12
 DI_LENGTH   equ 76      ; the sockaddr's length: 16 or 28
 DI_FAULT    equ 80      ; whose fault a failure is
 DI_BESIDE   equ 88      ; (C4d) the connection it is one more beside, or 0
-DI_FRAME    equ 104     ; six pushes + 104: aligned for the calls
+DI_WAITS    equ 84      ; (C4e) a request waits for it
+DI_NOW      equ 96      ; QUIC's clock; then the address token
+DI_TLS      equ 104     ; (C4e) TLS's options for this connection: the upstream's, and the session it offers
+DI_FRAME    equ 184     ; six pushes + 184: aligned for the calls
+    times -(DI_TLS + httpasm_tls13_client_options_size > DI_FRAME) db 0 ; (an assembly-time check: emits nothing)
 %macro DIAL_OPTION 3    ; level, name, value: setsockopt(fd, level, name, &value, 4); eax = its answer
     mov     dword [rsp + DI_OPTION], %3
     mov     edi, [rbx + conn.fd]
@@ -413,6 +407,7 @@ ha_uh3_dial:
     mov     r15d, esi                       ; member
     xor     ebx, ebx                        ; the connection, once allocated
     mov     dword [rsp + DI_FAULT], 0
+    mov     [rsp + DI_WAITS], ecx
     mov     [rsp + DI_BESIDE], rdx
     mov     rdi, [r14 + upool.worker]
     call    ha_up_heap_reserve              ; the millisecond timer's room, as every upstream connection's
@@ -443,11 +438,17 @@ ha_uh3_dial:
     mov     [rbx + conn.fields], rax
     test    rax, rax
     jz      .no_memory
-    ; The block: the structure zeroed, the rest written before it is read (QUIC's memory by httpasm_quic_connect).
+    ; The block: the structure zeroed, the rest written before it is read (QUIC's memory by httpasm_quic_connect); behind that
+    ; QPACK's two codecs, on a cache line's boundary. They are the connection's own though they have no dynamic table, for they do keep one thing
+    ; of it: that its server sent what they refuse, after which they take and give no more. (Fuzzing found one pair a worker,
+    ; 2026-12-23: such a server ended HTTP/3 to every other. Mutation testing: without a table neither writes past its header, so
+    ; a block short of the boundary's 63 octets, or the two in one place, would show in no answer: the sizes are theirs to say.)
     mov     rbp, [r14 + upool.upstream]
     mov     rax, [rbp + upstream.quic]
     mov     rdi, [rax + httpasm_quic_config.memory]
-    add     rdi, UH3_FIXED
+    add     rdi, [r13 + uqw.decoder_size]
+    add     rdi, [r13 + uqw.encoder_size]
+    add     rdi, UH3_FIXED + 63
     call    malloc wrt ..plt
     test    rax, rax
     jz      .no_memory
@@ -480,10 +481,23 @@ ha_uh3_dial:
     mov     [r12 + uh3.side + h3c.peer_decoder], rax
     mov     [r12 + uh3.side + h3c.peer_field_limit], rax
     mov     [r12 + uh3.side + h3c.goaway], rax
-    mov     rax, [r13 + uqw.decoder]
-    mov     [r12 + uh3.side + h3c.decoder], rax
-    mov     rax, [r13 + uqw.encoder]
+    mov     rax, [rbp + upstream.quic]
+    mov     rax, [rax + httpasm_quic_config.memory]
+    lea     rdi, [r12 + rax + UH3_FIXED + 63]
+    and     rdi, -64
+    mov     rsi, [r13 + uqw.decoder_size]
+    lea     rax, [rdi + rsi]
+    mov     [r12 + uh3.side + h3c.decoder], rdi
     mov     [r12 + uh3.side + h3c.encoder], rax
+    xor     edx, edx
+    xor     ecx, ecx
+    call    httpasm_qpack_decoder_init      ; (its own size and limits: it cannot refuse)
+    mov     rdi, [r12 + uh3.side + h3c.encoder]
+    mov     rsi, [r13 + uqw.encoder_size]
+    xor     edx, edx
+    xor     ecx, ecx
+    mov     r8d, HTTPASM_QPACK_HUFFMAN      ; strings Huffman-coded where that is shorter: a head crosses networks
+    call    httpasm_qpack_encoder_init      ; (likewise)
     mov     [r12 + uh3.timer + qconn.app], rbx
     mov     qword [r12 + uh3.timer + qconn.deadline], -1
     mov     dword [r12 + uh3.timer + qconn.heap_index], HA_HEAP_NONE
@@ -613,19 +627,85 @@ ha_uh3_dial:
     mov     [rdi + httpasm_address.scope_id], eax
 .connect:
     call    uh3_clock
+    mov     [rsp + DI_NOW], rax
+.offer:
+    mov     rdi, r14
+    mov     esi, r15d
+    lea     rdx, [r12 + uh3.path + httpasm_quic_path.remote]
+    mov     r10d, ukept.sessions
+    call    ha_kept_take
+    mov     [r12 + uh3.session], rax
+    mov     rdx, rax
+    lea     rdi, [rsp + DI_TLS]
+    mov     ecx, httpasm_tls13_client_options_size / 8
+    mov     rsi, [rbp + upstream.tls_options]
+    test    rsi, rsi
+    jz      .no_options
+    rep     movsq
+    jmp     .options
+.no_options:
+    xor     eax, eax
+    rep     stosq
+.options:
+    test    rdx, rdx
+    jz      .begin
+    lea     rax, [rdx + ukeep.octets]
+    mov     [rsp + DI_TLS + httpasm_tls13_client_options.session], rax
+    mov     rax, [rdx + ukeep.length]
+    mov     [rsp + DI_TLS + httpasm_tls13_client_options.session_length], rax
+    cmp     dword [rsp + DI_WAITS], 0
+    je      .begin
+    test    dword [rbp + upstream.flags], HTTPASM_UPSTREAM_EARLY_DATA
+    jz      .begin
+    or      dword [rsp + DI_TLS + httpasm_tls13_client_options.flags], HTTPASM_TLS_RESUME_EARLY_DATA
+.begin:
     lea     rdi, [r12 + uh3.side + h3c.conn]
     mov     rsi, [rbp + upstream.quic]
     lea     rdx, [r12 + UH3_FIXED]
     mov     rcx, [rsi + httpasm_quic_config.memory]
     lea     r8, [r12 + uh3.path]
-    mov     r9, [rbp + upstream.tls_options]
+    lea     r9, [rsp + DI_TLS]              ; (read during the call alone; the session until the handshake ended)
     sub     rsp, 8                          ; (16-aligned at the call with the seventh pushed)
-    push    rax                             ; now, the seventh argument
+    push    qword [rsp + 8 + DI_NOW]        ; now, the seventh argument
     call    httpasm_quic_connect
     add     rsp, 16
     test    eax, eax
-    mov     eax, -EINVAL                    ; TLS's options it refuses: a trust store and no name to judge by, say
-    jnz     .member_fault
+    jz      .begun
+    ; Refused: a session that cannot be offered any more - its lifetime is over, say - makes way for the next, and the last for none;
+    ; without one it is TLS's options: a trust store and no name to judge by, say.
+    mov     rdi, [r12 + uh3.session]
+    test    rdi, rdi
+    mov     eax, -EINVAL
+    jz      .member_fault
+    mov     qword [r12 + uh3.session], 0
+    call    ha_kept_drop
+    jmp     .offer
+.begun:
+    mov     rdi, r14
+    mov     esi, r15d
+    lea     rdx, [r12 + uh3.path + httpasm_quic_path.remote]
+    mov     r10d, ukept.tokens
+    call    ha_kept_take
+    test    rax, rax
+    jz      .no_token
+    mov     [rsp + DI_NOW], rax
+    lea     rdi, [r12 + uh3.side + h3c.conn]
+    lea     rsi, [rax + ukeep.octets]
+    mov     rdx, [rax + ukeep.length]
+    call    httpasm_quic_set_token          ; (a copy is taken; one past its limit is refused: the hello goes without)
+    mov     rdi, [rsp + DI_NOW]
+    call    ha_kept_drop
+.no_token:
+    ; (C4e) HTTP/3 keeps to the settings its session remembers in early data, as QUIC does to its limits (RFC 9000 7.4.1). A session that
+    ; takes none is found out by the first stream, our control stream's: it cannot open (ha_uh3_early).
+    test    dword [rsp + DI_TLS + httpasm_tls13_client_options.flags], HTTPASM_TLS_RESUME_EARLY_DATA
+    jz      .no_early
+    or      dword [r12 + uh2.flags], UH2F_EARLY
+    mov     rax, [r12 + uh3.session]
+    mov     rax, [rax + ukeep.field_limit]
+    mov     [r12 + uh3.side + h3c.peer_field_limit], rax
+    mov     [r12 + uh3.promised], rax
+.no_early:
 
     ; The worker's wait has it: IN from the start (the handshake is the server's datagrams).
     mov     rax, [r14 + upool.worker]
@@ -667,8 +747,11 @@ ha_uh3_dial:
 .race_window:
     call    ha_race_window
 .first_flight:
+    test    dword [r12 + uh2.flags], UH2F_EARLY
+    jnz     .dialled                        ; (it waits for the requests: ha_uh2_early)
     mov     rdi, rbx
     call    ha_uh3_flush                    ; the ClientHello
+.dialled:
     xor     eax, eax
     xor     edx, edx
     mov     rcx, rbx
@@ -698,6 +781,12 @@ ha_uh3_dial:
     mov     eax, SYS_close
     syscall
 .no_socket:
+    mov     rax, [rbx + UPX + upx.h2]
+    test    rax, rax
+    jz      .no_block
+    mov     rdi, [rax + uh3.session]
+    call    ha_kept_drop                    ; (C4e: taken, so no other connection's; its hello may have gone)
+.no_block:
     mov     rdi, [rbx + UPX + upx.h2]
     call    free wrt ..plt
     mov     rdi, [rbx + conn.fields]
@@ -1204,8 +1293,9 @@ uh3_gone:
 ;   wherever they stand: the core tells a datagram's streams as it reads them and its acknowledgments after, and an answer
 ;   that ends its request must find that request's own octets acknowledged (this file's header). A rule the server broke on
 ;   its unidirectional streams (HC_FAILED) closes the connection.
-;   Nothing is done with SESSION and NEW_TOKEN yet (C4e), with DATAGRAM (none asked for), nor with the path's and the IDs'
-;   events (no migration is asked for).
+;   (C4e) Session tickets and address tokens are kept for the member's next connections, unless this one left its list - HTTP/3 may be
+;   somewhere else by now - or runs in another QUIC version than they will begin in (HC_ANOTHER).
+;   Nothing is done with DATAGRAM (none asked for), nor with the path's and the IDs' events (no migration is asked for).
 ;   In: rbx, r12, r13, rcx = the count (1 at least); called with rsp 16-aligned. Out: eax = 0 (open), 1 (closed). Clobbers the
 ;   caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1238,6 +1328,10 @@ uh3_events:
     je      .reset
     cmp     eax, HTTPASM_QUIC_EVENT_STOP_SENDING
     je      .stop
+    cmp     eax, HTTPASM_QUIC_EVENT_SESSION
+    je      .session
+    cmp     eax, HTTPASM_QUIC_EVENT_NEW_TOKEN
+    je      .token
 .skip:
     add     r15, httpasm_quic_event_size
     cmp     r15, r14
@@ -1261,10 +1355,31 @@ uh3_events:
     lea     rdi, [r12 + uh3.side + h3c.conn]
     mov     rsi, [r15 + httpasm_quic_event.a]
     call    httpasm_quic_stream_consumed    ; (a stream stopped since: every octet counted already, nothing changes)
+    test    dword [r12 + uh3.side + h3c.flags], HC_SETTLED
+    jnz     .settled
 .broken:
     test    dword [r12 + uh3.side + h3c.flags], HC_FAILED
     jz      .skip
     mov     edi, [r12 + uh3.error]
+    call    uh3_conn_error
+    jmp     .judged
+.settled:
+    ; (C4e) The server's SETTINGS came (once: the reader refuses a second): the sessions it gave before them go by them.
+    and     dword [r12 + uh3.side + h3c.flags], ~HC_SETTLED     ; (mutation testing: heard again, they would say the same, under a lock)
+    mov     rdi, rbx
+    call    ha_kept_limit
+    ; It may have taken early data that went by a limit it had told with the session. It may raise that, not lower it, nor leave it out:
+    ; "this MUST be treated as a connection error of type H3_SETTINGS_ERROR" (RFC 9114 7.2.4.2).
+    mov     rax, [r12 + uh3.promised]
+    cmp     rax, -1
+    je      .broken
+    mov     qword [r12 + uh3.promised], -1
+    test    dword [r12 + uh3.side + h3c.flags], HC_LIMITED
+    jz      .taken_back
+    cmp     [r12 + uh3.side + h3c.peer_field_limit], rax
+    jae     .broken
+.taken_back:
+    mov     edi, HTTPASM_H3_SETTINGS_ERROR
     call    uh3_conn_error
     jmp     .judged
 .connected:
@@ -1293,6 +1408,24 @@ uh3_events:
 .request_stopped:
     call    uh3_stopped
     jmp     .skip
+.session:
+    test    dword [r12 + uh2.flags], UH2F_CLOSING
+    jnz     .skip
+    test    dword [r12 + uh3.side + h3c.flags], HC_ANOTHER
+    jnz     .skip                           ; (mutation testing: kept, the core would pass it over at the dial that took it)
+    call    uh3_tickets
+    jmp     .skip
+.token:
+    test    dword [r12 + uh2.flags], UH2F_CLOSING
+    jnz     .skip
+    test    dword [r12 + uh3.side + h3c.flags], HC_ANOTHER
+    jnz     .skip
+    mov     rdi, rbx
+    mov     rsi, [r15 + httpasm_quic_event.data]
+    mov     rdx, [r15 + httpasm_quic_event.length]
+    mov     ecx, ukept.tokens
+    call    ha_kept_keep
+    jmp     .skip
 .closed:
     call    uh3_closed
 .judged:
@@ -1302,6 +1435,134 @@ uh3_events:
     add     rsp, 8
     pop     r15
     pop     r14
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_uh3_early: (C4e) the requests that wait for a connection whose handshake runs, on a session that takes early data, go in it: a
+;   round trip sooner than the handshake's end, and before anything of the server's is heard. Who watches the network can record
+;   early data and send it again (RFC 9001 9.2), so only what may be processed twice without harm goes: GET, HEAD, OPTIONS and TRACE
+;   (safe: RFC 9110 9.2.1; RFC 8470 asks no less of a client), without content, and nothing the server would not have early before
+;   (UST_LATER). The others wait for the handshake, one that cannot start now among them - it has content, or a head past the
+;   session's field section limit: it is tried again then. Our control stream opens first (RFC 9114 6.2.1), as within the session's
+;   limits; one whose tickets take no early data lets none open, and the hello goes alone. What goes is a stream like any other from here
+;   on (UH2S_EARLY), but that its connection may yet give it back (ha_uh2_unstart). Then everything leaves, the hello with it.
+;   In: rdi = conn (HTTP/3, UH2F_EARLY). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_uh3_early:function hidden (ha_uh3_early.end - ha_uh3_early)
+align 16
+ha_uh3_early:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15                             ; five pushes: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.h2]
+    cmp     qword [r12 + uh3.side + h3c.control], -1
+    jne     .walk
+    add     r12, uh3.side
+    call    ha_h3c_open_control
+    sub     r12, uh3.side
+    test    eax, eax
+    jnz     .unused                         ; (mutation testing: a server that lets requests go early and no control stream had its first
+                                            ; connection end at that, before a request)
+.walk:
+    lea     r14, [r12 + uh2.queue]          ; the link to the request looked at
+    xor     r15d, r15d                      ; the one before it, or 0
+.each:
+    mov     r13, [r14]
+    test    r13, r13
+    jz      .walked
+    mov     ecx, [r13 + usend.method]       ; (HTTPASM_METHOD_*: 0 for one the library has no number of)
+    mov     eax, (1 << HTTPASM_METHOD_GET) | (1 << HTTPASM_METHOD_HEAD) | (1 << HTTPASM_METHOD_OPTIONS) | (1 << HTTPASM_METHOD_TRACE)
+    bt      eax, ecx
+    jnc     .next
+    test    dword [r13 + usend.stream], UST_UPLOAD | UST_LATER
+    jnz     .next
+    lea     rdi, [r12 + uh3.side + h3c.conn]
+    xor     esi, esi
+    call    httpasm_quic_streams_left
+    test    rax, rax
+    jz      .walked                         ; as many as the session remembers: the rest wait (mutation testing: each would be refused
+                                            ; its stream in turn, its head written for nothing)
+    mov     rax, [r13 + usend.h2_next]      ; off the queue
+    mov     [r14], rax
+    cmp     [r12 + uh2.queue_tail], r13
+    jne     .off
+    mov     [r12 + uh2.queue_tail], r15
+.off:
+    dec     dword [r12 + uh2.queued]
+    mov     qword [r13 + usend.h2_next], 0
+    mov     rdi, r13
+    call    ha_uh2_start                    ; eax = 0: a stream; or -errno, nothing sent
+    test    eax, eax
+    jnz     .refused
+    test    dword [r13 + usend.stream], UST_RELAYED
+    jnz     .each                           ; (a 425 is its answer)
+    or      dword [r13 + usend.h2_flags], UH2S_EARLY
+    jmp     .each                           ; (the link leads to the next now)
+.refused:
+    lock or dword [r13 + usend.stream], UST_LATER
+    mov     rdi, r12                        ; behind the others, none of which waits for it
+    mov     rsi, r13
+    call    ha_uh2_enqueue
+    jmp     .each                           ; (the link leads to the next, or to this one, passed by now)
+.next:
+    mov     r15, r13
+    lea     r14, [r13 + usend.h2_next]
+    jmp     .each
+.unused:
+    and     dword [r12 + uh2.flags], ~UH2F_EARLY    ; (mutation testing: left, each later request would ask for the stream again, in vain)
+.walked:
+    mov     rdi, rbx
+    call    ha_uh3_flush
+    mov     rdi, rbx
+    call    ha_set_interest                 ; (a flight the socket did not take waits to be written; mutation testing: a new socket has
+                                            ; room for more than a first flight, and the probe timeout would send it too)
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; uh3_tickets: (C4e) session tickets came (SESSION: a of them): each one's session is kept (ha_kept_keep), the last the newest - now, for
+;   a ticket's octets lie in the datagram that brought it (httpasm_quic_session_save). Each is written into the worker's send room
+;   first, where nothing of a burst's is while events are handled, and which is wiped after it: a session holds a key.
+;   In: rbx, r12, r13, r15 = the event; called with rsp 16-aligned. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+uh3_tickets:
+    push    rbp
+    push    r14                             ; two pushes, and the room below: aligned for the calls
+    sub     rsp, 8
+    xor     ebp, ebp
+.each:
+    cmp     rbp, [r15 + httpasm_quic_event.a]
+    jae     .out
+    lea     rdi, [r12 + uh3.side + h3c.conn]
+    mov     rsi, rbp
+    lea     rdx, [r13 + uqw.out]
+    mov     ecx, UQ_ROOM
+    call    httpasm_quic_session_save       ; rax = its octets (a ticket of this event's, and room for the largest session there is, for TLS
+    mov     r14, rax                        ; keeps no ticket past 4,096 octets: it cannot refuse)
+    mov     rdi, rbx
+    lea     rsi, [r13 + uqw.out]
+    mov     rdx, rax
+    mov     ecx, ukept.sessions
+    call    ha_kept_keep
+    lea     rdi, [r13 + uqw.out]            ; (mutation testing: nothing reads it again: no test can miss the wipe)
+    mov     rcx, r14
+    xor     eax, eax
+    rep     stosb
+    inc     rbp
+    jmp     .each
+.out:
+    add     rsp, 8
+    pop     r14
+    pop     rbp
     ret
 
 ; =============================================================================
@@ -1315,6 +1576,12 @@ uh3_events:
 ;   open no unidirectional stream leaves HTTP/3 none: refused alike, H3_GENERAL_PROTOCOL_ERROR, for the next connection
 ;   would meet the same -, and the connection is the engine's (US_H2): its queue's windows run from now, and the turn's
 ;   end starts it.
+;   (C4e) After early data: the server took it (EF_EARLY), and its streams are the connection's as they are, their windows running from
+;   now; or it did not (EF_REJECTED: the core reset them all), and HTTP/3 starts over - the control stream, and the requests from the
+;   queue's head, before those that waited -, by the server's new settings alone (RFC 9001 4.6.2).
+;   The QUIC version in force may be another than the configuration's, which every dial begins in: a server may prefer version 2, or speak
+;   it alone. "Clients MUST NOT use a session ticket or token from a QUIC version 1 connection to initiate a QUIC version 2 connection,
+;   and vice versa" (RFC 9369 5): such a connection's are not kept (HC_ANOTHER).
 ;   The QUIC idle timeout in force narrows the keep-alive: a connection with a stream open pings after a third of it in
 ;   silence - RFC 9114 5.1 expects a client to keep the transport open while an answer is owed -, whatever the upstream's own
 ;   delay when that is longer; one carrying nothing closes a second before it (a quarter of a short one), past which the
@@ -1325,18 +1592,41 @@ uh3_events:
 align 16
 uh3_connected:
     sub     rsp, 8                          ; aligned for the calls
+    mov     rdi, [r12 + uh3.session]        ; (C4e) read to its end
+    mov     qword [r12 + uh3.session], 0
+    call    ha_kept_drop
     cmp     qword [r15 + httpasm_quic_event.length], 2
     jne     .not_h3
     mov     rax, [r15 + httpasm_quic_event.data]
     cmp     word [rax], 'h3'
     jne     .not_h3
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    mov     rax, [rax + upstream.quic]
+    mov     eax, [rax + httpasm_quic_config.version]
+    cmp     [r15 + httpasm_quic_event.a], rax
+    je      .version
+    or      dword [r12 + uh3.side + h3c.flags], HC_ANOTHER
+.version:
+    test    dword [r15 + httpasm_quic_event.flags], HTTPASM_QUIC_EF_EARLY
+    jnz     .early
+    ; None went early, or none was taken: nothing of HTTP/3 is on the connection. (The blocks a stream leaves: ha_uh2_unstart.)
+    call    ha_uh2_unstart
+    mov     rax, -1
+    mov     [r12 + uh3.side + h3c.control], rax
+    mov     [r12 + uh3.side + h3c.peer_field_limit], rax
+    mov     [r12 + uh3.promised], rax
+.early:
+    cmp     qword [r12 + uh3.side + h3c.control], -1
+    jne     .controlled                     ; opened in early data
     add     r12, uh3.side
     call    ha_h3c_open_control
     sub     r12, uh3.side
     test    eax, eax
     jnz     .no_control
+.controlled:
     mov     dword [rbx + conn.state], US_H2
-    and     dword [r12 + uh2.flags], ~UH2F_REFUSED
+    and     dword [r12 + uh2.flags], ~(UH2F_REFUSED | UH2F_EARLY)
     mov     rdi, rbx
     call    ha_race_opened                  ; (C4c) a race's: it won what waits, and goes first (before the windows start)
     call    ha_uh2_open
@@ -1402,7 +1692,7 @@ uh3_connected:
 ;   5.2.2: a server too busy to accept) and no version in common -ECONNREFUSED; our own core's close -EPROTO: the server
 ;   broke QUIC's rules. TLS's alert (CRYPTO_ERROR + the alert, RFC 9001 4.8) its code, -(HTTPASM_ERROR_TLS_ALERT + alert [+
 ;   HTTPASM_ERROR_TLS_PEER for the server's]): the next connection would meet the same, so every request on this one fails
-;   with it (UH2_REFUSED), as TLS over TCP does.
+;   with it (UH2_REFUSED), as TLS over TCP does - (C4e) and no session of the member's is offered again (ha_kept_forget).
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Out: eax = 1 (closed). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1446,7 +1736,11 @@ uh3_closed:
     test    ecx, HTTPASM_QUIC_EF_PEER
     cmovnz  esi, eax                        ; the server's alert: it refused something of ours
     neg     esi
-    sub     rsp, 8                          ; aligned for the call
+    sub     rsp, 8                          ; aligned for the calls
+    mov     [rsp], esi
+    mov     rdi, rbx
+    call    ha_kept_forget
+    mov     esi, [rsp]
     mov     rdi, rbx
     mov     edx, UH2_REFUSED
     call    ha_uh2_fail
@@ -1544,6 +1838,9 @@ ha_uh3_closing:
     dec     dword [r13 + uqw.conns]
     lea     rdi, [r12 + uh3.side + h3c.conn]
     call    httpasm_quic_wipe
+    mov     rdi, [r12 + uh3.session]        ; (C4e) its handshake never ended
+    mov     qword [r12 + uh3.session], 0
+    call    ha_kept_drop
 .lingering:
     mov     rdi, [r12 + uh3.lingering]
     test    rdi, rdi
@@ -1777,7 +2074,8 @@ ha_uh3_headers:
     mov     ecx, [rsp + HD_COUNT]
     lea     r8, [r14 + uh3s.octets + 16]
     mov     r9, [rsp + HD_BOUND]
-    call    httpasm_qpack_encode            ; (the bound's room, the static table: it neither falls short nor refuses)
+    call    httpasm_qpack_encode            ; (the bound's room, the static table: it does not fall short; and it is this connection's own:
+                                            ; it refuses once its server's stream was, and that ended the connection)
     mov     rbp, rax                        ; the section's octets
     lea     rdi, [rsp + HD_HEAD]
     mov     esi, 16
@@ -1845,6 +2143,9 @@ ha_uh3_headers:
     ret
 .too_large:
     mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
+    cmp     qword [r12 + uh3.promised], -1
+    je      .out
+    mov     eax, -EAGAIN                    ; (C4e) the limit is a remembered one: the server's SETTINGS, on their way, may raise it
     jmp     .out
 .no_memory:
     mov     eax, -ENOMEM
@@ -3008,7 +3309,9 @@ uh3_data:
 ;   - a head (httpasm_h3_response): 1xx is interim and dropped - a 100 releases a content held for it (ha_uh2_continue) -, but
 ;     101 (no Upgrade in HTTP/3: RFC 9114 4.5), or one the stream ends with, malformed; a final one is kept, a content held
 ;     for a 100 that never came refused (ha_uh2_refuse), HEAD's answer without content whatever it says (RFC 9110 9.3.2). (C4c)
-;     On a raced member's connection its Alt-Svc is heard (ha_alt_heard), and a 421 goes again over TCP (ha_alt_misdirected);
+;     On a raced member's connection its Alt-Svc is heard (ha_alt_heard), and a 421 goes again over TCP (ha_alt_misdirected). (C4e) A
+;     425 (Too Early) to a request that went in early data is no answer: it goes again, now that the handshake is done (RFC 8470 5.2) -
+;     but an intermediary's that carries Early-Data, whose client is to hear it;
 ;   - after the final head, trailers (httpasm_h3_trailers): kept for an answer held whole, checked alone for a streamed one.
 ;   Where the final head leaves the answer: ended with it, whole now; a streamed post's whose rest of this event is its whole
 ;   body and the end - one DATA frame to the FIN, within its content-length, the request's own content all given -, lent
@@ -3049,7 +3352,7 @@ uh3_section:
     mov     rcx, rdx                        ; its octets
     mov     rdx, rsi
     mov     rsi, [r15 + httpasm_quic_event.a]
-    mov     rdi, [r13 + uqw.decoder]
+    mov     rdi, [r12 + uh3.side + h3c.decoder]
     call    httpasm_qpack_decode
     test    rax, rax
     js      .undecoded
@@ -3091,6 +3394,9 @@ uh3_section:
     call    ha_uh2_continue
     jmp     .goes_on
 .final:
+    test    dword [rdi + usend.h2_flags], UH2S_EARLY
+    jnz     .went_early
+.in_time:
     test    dword [r12 + uh2.flags], UH2F_RACE
     jnz     .raced
 .heard:
@@ -3192,6 +3498,23 @@ uh3_section:
 .gone:
     mov     eax, 1
     jmp     .out
+.went_early:
+    cmp     ecx, 425
+    jne     .in_time
+    mov     rdi, [rsp + SE_BLOCK]
+    call    free wrt ..plt
+    mov     rax, [rsp + SE_USEND]
+    mov     edi, H2_RST_STREAM
+    mov     esi, [rax + usend.h2_id]
+    mov     edx, H2_CANCEL
+    call    ha_uh3_control                  ; its stream ends, both ways
+    mov     rdi, [rsp + SE_USEND]
+    call    ha_uh2_unlink
+    mov     rsi, [rsp + SE_USEND]
+    lock or dword [rsi + usend.stream], UST_LATER   ; (never early again: a 425 then is its answer)
+    mov     rdi, [rbx + UPX + upx.pool]
+    call    ha_uh2_place
+    jmp     .gone
 .raced:
     ; (C4c) Where the member's HTTP/3 is, if the answer says so.
     cmp     ecx, 421

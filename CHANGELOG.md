@@ -10,6 +10,34 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Added: sessions resumed, and early data as an option, over HTTP/3 (2026-12-23)
+
+M5's client, C4e, in the asynchronous upstream client and the .NET handler. A later HTTP/3 connection to a server resumes the TLS session an
+earlier one was given, so that no certificate travels or is checked again, and brings the address token it was given (NEW_TOKEN).
+Sessions and tokens stay in memory, eight of each a member at most, and each is used once.
+
+- `HTTPASM_UPSTREAM_NO_RESUMPTION`, and in the handler `HttpAsmTlsOptions.AllowTlsResume`, .NET's name and default (true): each handshake a full
+  one.
+- `HTTPASM_UPSTREAM_EARLY_DATA`, and in the handler `HttpAsmClientOptions.EnableEarlyData`, off by default: the GET, HEAD, OPTIONS and TRACE
+  requests without content that wait for a connection to resume go in its first packets (0-RTT), their answers a round trip sooner. **Footgun:**
+  early data can be replayed by whoever watches the network. Early data a server does not take, a 425 (Too Early), a dial that fails or
+  loses its race: the requests go again by themselves. A request that carries Early-Data, a proxy's, has its 425 handed on (RFC 8470
+  5.2).
+
+For any caller of the QUIC core: what `httpasm_quic_connect`'s TLS options point at - the server's name, the identity, the ECH configs - must stay
+valid until the handshake ended, as the session's octets had to already (the next entry says why). Not released yet.
+
+### Fixed: a QUIC client that a Version Negotiation sent to another version forgot the server's name (2026-12-23)
+
+Its second attempt carried no server name and no identity, so a client with a trust store failed with an internal error, and one without
+could be shown another site's certificate. It asks for the same server now, and leaves the first version's address token behind. Only servers
+that do not speak QUIC version 1 answer so. Not released yet.
+
+### Fixed: an HTTP/2 answer whose rest found no memory leaked, and left its client waiting (2026-12-23)
+
+When a window opened for an answer that waited and the connection's output could not grow, the server lost the copy of its rest and sent
+nothing more until the idle timeout. The stream is reset with INTERNAL_ERROR at once now, and its memory freed. Not released yet.
+
 ### Added: HTTP/3 in the `HttpClient` handler (2026-12-23)
 
 M5's client, C4d. HttpAsm.Net.Http: `HttpAsmHandler` speaks HTTP/3 over https, for a request of version 3.0 under any policy

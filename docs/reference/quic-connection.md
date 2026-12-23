@@ -516,8 +516,12 @@ int httpasm_quic_config_h3_client(httpasm_quic_config *config, const httpasm_tls
  * path's remote address: its connection IDs drawn, its first flight - the ClientHello in an
  * Initial, padded to 1,200 octets - queued for httpasm_quic_send. tls: TLS's client options
  * (server_name, a session httpasm_quic_session_save wrote, HTTPASM_TLS_RESUME_EARLY_DATA, ECH ...),
- * or NULL. Returns 0, or -1 (nothing started): a server configuration, too little memory, or what
- * httpasm_tls13_quic_client_init refuses. */
+ * or NULL. Footgun: tls itself is read during the call alone, but what it points at - the name, the
+ * session, the identity, the ECH configs - must stay as it is until the handshake ended (CONNECTED,
+ * or CLOSED): a second hello names the session's ticket again, and a server that answers with a
+ * Version Negotiation has the handshake begun anew in another version, asking for the same name, identity
+ * and ECH, with no session. Returns 0, or -1 (nothing started): a server configuration, too little
+ * memory, or what httpasm_tls13_quic_client_init refuses. */
 int httpasm_quic_connect(httpasm_quic_connection *c, const httpasm_quic_config *config,
                          uint8_t *memory, size_t length, const httpasm_quic_path *path,
                          const httpasm_tls13_client_options *tls, uint64_t now);

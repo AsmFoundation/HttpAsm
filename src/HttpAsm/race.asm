@@ -252,6 +252,7 @@ ha_race_dial:
     mov     rdi, rbx
     mov     esi, r12d
     xor     edx, edx                        ; (beside none)
+    mov     ecx, 1                          ; (C4e) for this request
     call    ha_uh3_dial                     ; eax = 0 with rcx = the connection, or -errno with edx
     test    eax, eax
     jnz     .no_quic
@@ -262,6 +263,8 @@ ha_race_dial:
     mov     rdi, [r15 + UPX + upx.h2]
     mov     rsi, r13
     call    ha_uh2_enqueue
+    mov     rdi, r15
+    call    ha_uh2_early
     mov     rdi, r15
     mov     esi, UH2F_HOLD                  ; nothing is known: TCP at once, holding its handshake for QUIC's answer
     test    r14, r14
@@ -419,6 +422,7 @@ race_late:
     mov     rdi, rbx
     mov     esi, r12d
     xor     edx, edx                        ; (beside none that it is like: it goes where HTTP/3 is now)
+    xor     ecx, ecx                        ; (C4e) no request goes in its early data
     call    ha_uh3_dial
     test    eax, eax
     jnz     .failed
@@ -603,7 +607,7 @@ ha_race_timer:
 
 ; -----------------------------------------------------------------------------
 ; race_take_queue: the requests waiting on one connection wait on another, in their order - but one marked UST_LOWER never
-;   for HTTP/3: it stays.
+;   for HTTP/3: it stays. (C4e) What went in the early data of one still shaking hands waits, too (ha_uh2_unstart).
 ;   In: rdi = the connection that takes them, rsi = the one that gives them. Clobbers the caller-saved registers. Keeps rbx,
 ;   rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -612,8 +616,14 @@ race_take_queue:
     push    rbx
     push    r12
     push    r13                             ; three pushes: aligned for the calls
-    mov     rbx, [rdi + UPX + upx.h2]
-    mov     r12, [rsi + UPX + upx.h2]
+    mov     r13, rdi
+    mov     rbx, rsi
+    mov     r12, [rbx + UPX + upx.h2]
+    test    dword [r12 + uh2.flags], UH2F_EARLY
+    jz      .waiting
+    call    ha_uh2_unstart
+.waiting:
+    mov     rbx, [r13 + UPX + upx.h2]
     xor     eax, eax
     mov     r13, [r12 + uh2.queue]
     mov     [r12 + uh2.queue], rax

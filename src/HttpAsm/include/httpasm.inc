@@ -659,6 +659,8 @@ HTTPASM_UPSTREAM_PING_ALWAYS    equ 4   ; (C3c) the same flags: HTTP/2 connectio
 HTTPASM_UPSTREAM_ONE_WORKER     equ 8   ; (C3c) the same flags: every post to the upstream's one worker (its turn)
 HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS equ 16  ; (C4a) the same flags: more HTTP/3 connections past the server's
                                         ; stream limit, within max_connections
+HTTPASM_UPSTREAM_NO_RESUMPTION  equ 32  ; (C4e) the same flags: every HTTP/3 connection shakes hands in full
+HTTPASM_UPSTREAM_EARLY_DATA     equ 64  ; (C4e) the same flags: safe requests go in a resumed HTTP/3 connection's early data
 ; (C2) httpasm_upstream_post_streamed's flags
 HTTPASM_UPSTREAM_STREAM_PULL    equ 1   ; pulled reads (httpasm_upstream_read); pushed chunks without it
 HTTPASM_UPSTREAM_STREAM_LENT    equ 2   ; the request's body lent until the answer's head, as _post_borrowed

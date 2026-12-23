@@ -346,6 +346,87 @@ public sealed unsafe partial class UpstreamH3Tests
     }
 
     /// <summary>
+    /// A request's strings are Huffman-coded where that is shorter (RFC 9204 4.1.2) and sent as they are where it is not: a path of 1,000 'a's, five
+    /// bits each, takes 625 octets, and one of 1,000 '~'s, thirteen each, its 1,000.
+    /// </summary>
+    /// <param name="character">What the path repeats.</param>
+    /// <param name="octets">What the path takes.</param>
+    [Theory]
+    [InlineData('a', 625)]
+    [InlineData('~', 1_000)]
+    public void CodesItsStringsWhereThatIsShorter(char character, int octets)
+    {
+        Platform.RequireLinuxX64();
+        int came = 0;
+        using var origin = new RawH3Origin((peer, request) =>
+        {
+            came = peer.Raw(request.Stream).Length;
+            peer.Answer(request.Stream, "ok"u8.ToArray());
+        }, RawH3Origin.NoSettings);
+        Against(origin, upstream =>
+        {
+            using var engine = new H2Engine();
+            Assert.Equal("ok", Ask(engine, upstream, "/" + new string(character, 1_000)));
+            Assert.InRange(came, octets, octets + 60);              // (the frame's head, the method, the scheme and the authority)
+        });
+    }
+
+    /// <summary>
+    /// What one server does wrong ends its own connection and nobody else's. A QPACK stream or a field section that a connection's codecs refuse
+    /// leaves them taking nothing more (the encoder encodes nothing more either): another server's open connection goes on, a new one to
+    /// it opens, and so does the next to the server that failed. (Fuzzing found the connections of a worker sharing one pair of codecs,
+    /// 2026-12-23: one such server ended HTTP/3 to every other for as long as the process ran.)
+    /// </summary>
+    /// <param name="breach">What it does: an instruction on its QPACK encoder stream or its decoder stream, a section that does not decode, or one
+    /// that refers to a table there is none of.</param>
+    [Theory]
+    [InlineData("encoder")]
+    [InlineData("decoder")]
+    [InlineData("section")]
+    [InlineData("reference")]
+    public void KeepsOneServersFaultFromTheOthers(string breach)
+    {
+        Platform.RequireLinuxX64();
+        bool broken = true;
+        using var bad = new RawH3Origin((peer, request) =>
+        {
+            if (!broken)
+            {
+                peer.Answer(request.Stream, Encoding.Latin1.GetBytes($"{peer.Number} {request.Path}"));
+            }
+            else if (breach is "encoder" or "decoder")
+            {
+                peer.OpenUni(breach == "encoder" ? [.. H3Wire.Varint(H3.EncoderStream), 0x3F, 0xE1, 0x1F] : [.. H3Wire.Varint(H3.DecoderStream), 0x80]);
+            }
+            else
+            {
+                peer.Write(request.Stream, H3Wire.Frame(H3.Headers, breach == "section" ? [0x00, 0x00, 0xFF, 0xFF, 0xFF] : [0x02, 0x00, 0x80]));
+            }
+        }, RawH3Origin.NoSettings);
+        using RawH3Origin good = Numbering();
+        using var client = new H3UpstreamConfig();
+        nint toBad = client.Upstream(bad.Port), toGood = client.Upstream(good.Port);
+        try
+        {
+            using var engine = new H2Engine();
+            Assert.Equal("1 /before", Ask(engine, toGood, "/before"));
+            Assert.Equal(Eproto, Get(engine, toBad).Error);
+            Assert.Equal("1 /after", Ask(engine, toGood, "/after"));
+            End(good, 1);
+            Assert.Equal("2 /new", Ask(engine, toGood, "/new"));
+            bad.Do(_ => broken = false);
+            Assert.Equal("2 /mended", Ask(engine, toBad, "/mended"));
+            bad.AssertNoFailure();
+            good.AssertNoFailure();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(toBad);
+            Native.UpstreamDestroy(toGood);
+        }
+    }
+
+    /// <summary>
     /// A server that breaks HTTP/3's framing, its streams' rules or QPACK's ends the connection with the code RFC 9114 or
     /// 9204 gives it - the origin reads it in the client's CONNECTION_CLOSE -, and the request -EPROTO.
     /// </summary>

@@ -856,6 +856,10 @@ HC_OPENING         equ 32      ; our control stream's octets: its type, then SET
 HC_FIELD_SECTION   equ HA_H1_DEFAULT_MAX_HEAD  ; our SETTINGS_MAX_FIELD_SECTION_SIZE: HTTP/1.1's head (64 KiB)
 HC_FAILED          equ 0x0008  ; h3c.flags: we closed the connection (the server broke a rule): .fail sets it, and what
                                 ; is still read of the server's streams is dropped. The other bits are the owner's
+HC_SETTLED         equ 0x0020  ; (C4e) h3c.flags: the server's SETTINGS came whole (uh3.asm takes the bit away as it acts on it)
+HC_LIMITED         equ 0x0200  ; (C4e) h3c.flags: they named a field section limit
+HC_ANOTHER         equ 0x0400  ; (C4e) h3c.flags, uh3.asm's own: the connection runs another QUIC version than the dials begin in, so nothing
+                                ; its server gives is any later one's
 
 ; One of the server's unidirectional streams.
 struc h3cuni
@@ -1470,6 +1474,32 @@ struc upstream
     .on_alternative:    resq 1  ; (C4c) httpasm_upstream_options.on_alternative: hears of an alternative on another host
                                 ; than the origin's, to resolve it; 0: such alternatives are passed over
     .alternative_context: resq 1
+    .kept:              resq 1  ; (C4e) what its HTTP/3 members' connections were given for later ones (struc ukept[member_count]:
+                                ; sessions.asm), or 0: none speaks HTTP/3, or HTTPASM_UPSTREAM_NO_RESUMPTION
+endstruc
+; (C4e) One member's keeping place, every worker's: TLS sessions and address tokens, each used once, the newest first. All are of the
+; endpoint that gave the newest.
+US_KEPT             equ 8       ; of each kind at most: a server gives one or two a connection, and each later connection - one a
+                                ; worker, or several at once - takes one
+struc ukinds
+    .first:             resq 1  ; struc ukeep, or 0
+    .count:             resd 1
+    .pad:               resd 1
+endstruc
+struc ukept
+    .place:             resb httpasm_address_size
+    .lock:              resd 1  ; bit 0: a thread holds it (ha_known_lock)
+    .pad:               resd 1
+    .givers:            resq 1  ; the connections that gave something so far: each one's number (uh3.giver)
+    .sessions:          resb ukinds_size
+    .tokens:            resb ukinds_size
+endstruc
+struc ukeep                     ; one of them, a block of its own; a session is a secret (ha_kept_drop wipes it)
+    .next:              resq 1  ; the next older, or 0
+    .length:            resq 1  ; its octets
+    .giver:             resq 1  ; the number of the connection it came on: its server's SETTINGS may come later (ha_kept_limit)
+    .field_limit:       resq 1  ; a session's: the SETTINGS_MAX_FIELD_SECTION_SIZE its server told on that connection (-1: none)
+    .octets:
 endstruc
 HA_ALT_USED         equ 264     ; (C4c) an Alt-Used value's room: a host of 255 octets, and ":65535" written as eight
 ; (C4c) One alternative service of a raced member's (RFC 7838): where its HTTP/3 is while it is fresh (altsvc.asm).
@@ -1672,6 +1702,7 @@ UH2S_PIECE          equ 128     ; (C3b) an upload's first piece (usend.piece_fir
                                 ; .h2_data_left are its rest, and it goes back to its caller once that is 0
 UH2S_BORROWED       equ 256     ; (C3e) .h2_body points into the connection's input (uh2_whole_ahead: a body in one
                                 ; DATA frame of the same read): lent to head() as it lies, never freed
+UH2S_EARLY          equ 512     ; (C4e) it went in early data (0-RTT): a 425 (Too Early) is not its answer, it goes again
 ; (C3a) The connection's block of an HTTP/2 upstream connection (upx.h2: one calloc, with HPACK's two tables, the
 ; request head's records and the decoder's strings behind the structure; freed with the connection's memory by
 ; ha_conn_free, so a routine that closed the connection may still read it until the batch ends).
@@ -1782,6 +1813,8 @@ UH2F_HOLD           equ 262144  ; (C4c) a TCP side: its TLS handshake waits for 
 UH2F_RIVAL_DUE      equ 524288  ; (C4c) HTTP/3's handshake runs alone, and its timer is the moment TCP's side is dialled
 UH2F_SPREADS        equ 1048576 ; (C4d) it opened, or another closed: requests that wait here and find its server's streams taken are
                                 ; placed again, once (uh2_spread)
+UH2F_EARLY          equ 2097152 ; (C4e) HTTP/3 shaking hands with a session that takes early data: the requests that may go in it do
+                                ; (ha_uh3_early), streams already; until the handshake's end, or another takes them
 
 ; -----------------------------------------------------------------------------
 ; (M5's client, C4a) HTTP/3 in the upstream client (uh3.asm; docs/DESIGN.md section 7, "C4a's design"): a connection to a
@@ -1819,6 +1852,12 @@ struc uh3
                                 ; 0: none, the member's own address
     .alt_pad:           resd 1
     .alt_used:          resb HA_ALT_USED
+    .session:           resq 1  ; (C4e) the session its hello offers (struc ukeep), which TLS reads until the handshake ended; 0: a
+                                ; full handshake, or one that ended
+    .promised:          resq 1  ; (C4e) the field section limit its early data went by, the session's: the server took that data, so its
+                                ; SETTINGS must name one no lower (RFC 9114 7.2.4.2); -1: nothing to hold it to. Set at a dial that
+                                ; may send early data, else as the handshake ends; nothing reads it between
+    .giver:             resq 1  ; (C4e) its number among those that gave its member something to keep (ukept.givers); 0: it gave nothing
 endstruc
 ; An HTTP/3 stream's state (usend.h3_stream), a block of the connection's: its response's reader, and the octets of its
 ; request QUIC reads until they are acknowledged - which may outlive the request (uh3.lingering).
@@ -1879,8 +1918,8 @@ UQ_CMSG             equ 128     ; a received datagram's control messages: its EC
 struc uqw
     .heap:              resb qheap_size ; the connections by their next QUIC deadline (timers.asm's heap)
     .now:               resq 1  ; CLOCK_MONOTONIC in microseconds, as last read (uh3_clock)
-    .decoder:           resq 1  ; QPACK without a dynamic table keeps nothing of a connection's: one of each a worker
-    .encoder:           resq 1
+    .decoder_size:      resq 1  ; what a connection's QPACK decoder and encoder take, without a dynamic table: room behind its block
+    .encoder_size:      resq 1  ; (each connection has its own: a codec that refused its server's octets takes and gives no more)
     .gso_off:           resd 1  ; 1 once a UDP_SEGMENT send failed (EIO: no checksum offload on the route; EINVAL: a kernel
                                 ; without it): one datagram a send from then on
     .conns:             resd 1  ; HTTP/3 connections open on the worker: the heap has room for each
@@ -1930,6 +1969,10 @@ UST_LOWER           equ 16384   ; (C4c) HTTP/3 could not serve it - H3_VERSION_F
                                 ; unanswered -: it goes over TCP, past a raced member's HTTP/3 connections (race.asm)
 UST_STAYS           equ 32768   ; (C4d) a connection more was dialled for it beside full ones, and was not to be had: it waits
                                 ; for a stream on those, and has none dialled for it again (ha_uh2_take)
+UST_LATER           equ 65536   ; (C4e) not for early data: it has content, or a head past the limit its session remembers, or its
+                                ; server answered 425 (Too Early)
+UST_RELAYED         equ 131072  ; (C4e) it carries Early-Data (an intermediary's, whose client sent it in early data: RFC 8470 5.1): a 425
+                                ; is its answer
 ; (C2) An upload's piece (httpasm_upstream_piece) on the worker's posts' stack and the upload's list: its library
 ; words. (C3b: here rather than in upstream.asm, so uh2.asm reads the same layout.)
 PIECE_NEXT          equ httpasm_upstream_piece.library          ; the stack's link, then the upload's list's
@@ -2116,6 +2159,18 @@ extern ha_alt_failed        ; (rdi = pool, esi = member, rdx = conn or 0): it fa
 extern ha_alt_misdirected   ; (rdi = conn): a 421 came over it: the alternative forgotten, HTTP/3 rests, it retires
 extern ha_alt_heard         ; (rdi = conn, rsi = httpasm_response_head): a final answer's Alt-Svc, if any
 extern ha_alt_frame         ; (rbx = conn, r12 = block, rdi = payload, esi = octets, edx = stream): an ALTSVC frame
+; (M5's client, C4e) sessions.asm's entries: what QUIC connections were given for later ones, under a lock of its own
+extern ha_kept_take         ; (rdi = pool, esi = member, rdx = endpoint, r10d = ukept.sessions or .tokens) -> rax the newest, or 0
+extern ha_kept_keep         ; (rdi = conn, rsi = octets, rdx = their count, ecx = the kind): a copy is kept
+extern ha_kept_limit        ; (rdi = conn): its server's SETTINGS came: the sessions it gave before them go by them
+extern ha_kept_forget       ; (rdi = conn): its member's sessions go
+extern ha_kept_free         ; (rdi = upstream): everything goes
+extern ha_kept_drop         ; (rdi = struc ukeep or 0): wiped and freed
+extern ha_uh3_early         ; (rdi = conn): what waits for its handshake and may go in its early data goes (UH2F_EARLY)
+extern ha_uh2_early         ; (rdi = conn, dialling): the same, now or at the end of a batch of posts
+extern ha_uh2_unstart       ; (rbx = conn, r12 = block): what went in it waits on the queue again
+extern ha_uh2_start         ; (rbx, r12, rdi = usend, off the queue) -> eax 0: a stream, or -errno
+extern ha_uh2_place         ; (rdi = pool, rsi = usend, off every list): placed anew, no attempt counted
 extern ha_ieq               ; proxy.asm's ieq: (rsi, rdi, ecx = octets) -> eax 1: equal but for case; clobbers rcx, rdx
 extern ha_monotonic_ms      ; server.asm's monotonic_ms -> rax: worker.now_ms's clock; clobbers the caller-saved registers
 ; (M5's client, C4a) uh3.asm's entries - from upstream.asm, connection.asm and server.asm -, and what uh2.asm hands it

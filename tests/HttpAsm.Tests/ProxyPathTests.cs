@@ -71,6 +71,7 @@ public sealed unsafe class ProxyPathTests
     /// client's own Early-Data goes on as it came, once (RFC 8470 5.1: the proxy adds none of its own over it).
     /// </summary>
     [Fact]
+    [Requirement("RFC8470-5.1-p7#1", "RFC8470-5.1-p10#1")]
     public void JoinsRepeatedCookieLinesAndKeepsTheClientsEarlyData()
     {
         Platform.RequireLinuxX64();
@@ -96,6 +97,7 @@ public sealed unsafe class ProxyPathTests
     /// keeps that one, with none added; a request after the handshake carries none.
     /// </summary>
     [Fact]
+    [Requirement("RFC8470-3-p13", "RFC8470-5.1-p6#1", "RFC8470-5.1-p6#2")]
     public void MarksEarlyRequestsForTheOrigin()
     {
         Platform.RequireLinuxX64();

@@ -36,7 +36,8 @@
 #   (M4 step 6b) Between them, the tests tagged Heap=checked - answers and zombie connections
 #   left to a stop, a restart or a destroy - once more on each backend under glibc's checked
 #   allocator (run_heap: libc_malloc_debug.so, MALLOC_CHECK_=3), where a double free or a free
-#   of a pointer the allocator never gave aborts the run instead of corrupting the heap quietly.
+#   of a pointer the allocator never gave aborts the run instead of corrupting the heap quietly - and
+#   (M5's client, C4e) under tests/native/leaks.c, where a block of the library's left at the end fails it.
 #
 # Why Linux at all: libhttpasm.so is a Linux ELF file. The native tests skip themselves
 # elsewhere, and HTTPASM_REQUIRE_LINUX=1 makes such a skip a failure here, so this run can only
@@ -185,6 +186,8 @@ run_suite() {
 # free reads that, not the old contents a large freed block keeps: the QUIC core sends a lost
 # write again from the caller's memory, and an HTTP/3 decoder stream chunk freed before all its
 # octets were acknowledged would go out as 0xA5s (H3ServerTests' loss test; mutation testing's A1).
+# (M5's client, C4e) In front of that allocator goes the leak tracker (tests/native/leaks.sh): every block the library asked for must
+# be free when the tests end, all of whose servers, clients and upstreams are destroyed by then.
 run_heap() {
   local io="$1" test_io="" dotnet=dotnet first="${cpus%% *}"
   if [ "$io" = uring ]; then test_io=uring; fi
@@ -192,7 +195,7 @@ run_heap() {
   echo "run-linux.sh: the Heap=checked tests at $first under glibc's checked allocator, servers on $io" >&2
   on_linux "$linux_env m=''; for f in /lib/x86_64-linux-gnu/libc_malloc_debug.so.0 /usr/lib/x86_64-linux-gnu/libc_malloc_debug.so.0 /usr/lib64/libc_malloc_debug.so.0; do [ -f \$f ] && m=\$f && break; done; \
     if [ -z \"\$m\" ]; then echo 'run-linux.sh: no libc_malloc_debug.so.0 (glibc 2.34 or later) on the Linux side' >&2; exit 1; fi; \
-    cd '$(lpath "$out")' && LD_PRELOAD=\$m MALLOC_CHECK_=3 MALLOC_PERTURB_=165 HTTPASM_CPU=$first HTTPASM_REQUIRE_LINUX=1 HTTPASM_REQUIRE_URING=1 HTTPASM_TEST_IO=$test_io DOTNET_NOLOGO=1 $dotnet HttpAsm.Tests.dll -trait Heap=checked"
+    cd '$(lpath "$out")' && HTTPASM_LEAKS_OVER=\$m MALLOC_CHECK_=3 MALLOC_PERTURB_=165 HTTPASM_CPU=$first HTTPASM_REQUIRE_LINUX=1 HTTPASM_REQUIRE_URING=1 HTTPASM_TEST_IO=$test_io DOTNET_NOLOGO=1 bash '$(lpath "$here/tests/native/leaks.sh")' $dotnet HttpAsm.Tests.dll -trait Heap=checked"
 }
 
 # run_native: the native programs. tests/native/fallback (a seccomp filter refuses io_uring;

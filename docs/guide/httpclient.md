@@ -71,6 +71,11 @@ using var client = new HttpClient(new HttpAsmHandler())
   gone; the certificate there must name the origin's own host, as everywhere.
 - **`RequestVersionExact` 3.0** makes no TCP connection at all, and fails where HTTP/3 cannot be had - after ten seconds, or
   `ConnectTimeout`, where nothing answers.
+- **Later connections resume.** A connection to an origin resumes the TLS session an earlier one was given: keys are exchanged as always, but no
+  certificate is sent or checked again. `Tls.AllowTlsResume` turns that off, as in .NET's handler.
+- **Early data, if you ask for it.** With `EnableEarlyData` the requests that wait for such a connection go in its very first packets, and their
+  answers come a round trip sooner: GET, HEAD, OPTIONS and TRACE without content; every other request waits for the handshake.
+  A server that does not want them early gets them again by itself. Read the footgun below first.
 - **Past the server's stream limit** requests wait for a stream; `EnableMultipleHttp3Connections` opens more connections for
   them, as its HTTP/2 counterpart does.
 
@@ -196,7 +201,7 @@ with .NET's own handler:
 | `ConnectTimeout` | infinite (the caller's timeout bounds it) | `ConnectTimeout` |
 | `IdleTimeout` | one minute | `PooledConnectionIdleTimeout` |
 | `ConnectionLifetime` | infinite | `PooledConnectionLifetime` |
-| `Tls` | the system's trusted roots | `SslOptions` |
+| `Tls` | the system's trusted roots; HTTP/3 sessions resumed (`AllowTlsResume`) | `SslOptions` |
 | `Engine` | `Workers` | - |
 | `Workers` | one per CPU the process may use | - |
 | `IoBackend` | `Epoll` (or `IoUring`) | - |
@@ -205,6 +210,7 @@ with .NET's own handler:
 | `Expect100ContinueTimeout` | one second | `Expect100ContinueTimeout` |
 | `EnableMultipleHttp2Connections` | false | `EnableMultipleHttp2Connections` |
 | `EnableMultipleHttp3Connections` | false | `EnableMultipleHttp3Connections` |
+| `EnableEarlyData` | false | - |
 | `Http2ConnectionPerWorker` | false (one HTTP/2 or HTTP/3 connection per origin) | - |
 | `KeepAlivePingDelay` | infinite (no pings) | `KeepAlivePingDelay` |
 | `KeepAlivePingTimeout` | 20 seconds | `KeepAlivePingTimeout` |
@@ -243,6 +249,9 @@ The handler copies the options when it is built: changing them afterwards change
   or `EnableMultipleHttp3Connections` opens, belong to one worker, whose one thread carries them all - several origins spread over the workers, one origin
   does not. On four cores that worker read 1 MiB answers 1.29 times slower than four workers each with a connection of
   its own, and cost less CPU for every answer; `Http2ConnectionPerWorker` gives each worker its own.
+- **`EnableEarlyData` lets a stranger repeat a GET.** Whoever watches the network can record a connection's first packets and send them to the
+  server again, which may answer the request twice, or later than it was meant. Turn it on only for origins where a repeated GET changes
+  nothing that matters.
 - **Redirects are returned, not followed**, until the phase that brings them: a 3xx answer is the response.
 
 What it costs against `SocketsHttpHandler`, measured: [the HttpClient handler's benchmarks](../benchmarks/httpclient.md).

@@ -3126,8 +3126,10 @@ h2_send_out:
     xor     eax, eax
     jmp     .out
 .no_memory:
-    mov     qword [r13 + h2stream.out], 0   ; nothing of the caller's is kept
     mov     eax, -ENOMEM
+    test    r15d, r15d
+    jz      .out                            ; our own copy goes with its stream (h2_send_data)
+    mov     qword [r13 + h2stream.out], 0   ; nothing of the caller's is kept
 .out:
     pop     r15
     pop     r14
@@ -3135,17 +3137,28 @@ h2_send_out:
     ret
 
 ; -----------------------------------------------------------------------------
-; h2_send_data: resumes a stream's waiting body (h2_send_out on its own copy).
+; h2_send_data: resumes a stream's waiting body (h2_send_out on its own copy). When the output has no memory to grow, the
+;   answer cannot go on: the client hears so at once - the stream reset, INTERNAL_ERROR (RFC 9113 5.4.2) - and the copy goes with
+;   the stream. (Until 2026-12-23 the copy was forgotten, never freed, and the client left to wait for the rest until the idle
+;   timeout: tests/native/faults.c found it once it looked for leaks.)
 ;   In: rbx = conn, r12 = h2, rdi = stream. Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
 h2_send_data:
     cmp     qword [rdi + h2stream.out], 0
     je      .none
+    push    rdi                             ; one push: aligned for the call
     xor     esi, esi
-    jmp     h2_send_out
+    call    h2_send_out
+    pop     rdi                             ; (gone when it went whole; still there when it failed)
+    test    eax, eax
+    jnz     .failed
 .none:
     ret
+.failed:
+    mov     edi, [rdi + h2stream.id]
+    mov     esi, H2_INTERNAL_ERROR
+    jmp     h2_stream_error                 ; (a tail call)
 
 ; -----------------------------------------------------------------------------
 ; h2_resume: every active stream with a waiting body sends what the windows now allow. A stream

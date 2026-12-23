@@ -1440,7 +1440,9 @@ ha_quic_vn_in:
 ; a new Destination ID drawn (8 octets, unpredictable: 7.2-3), Initial keys from it under the new
 ; version, our parameters encoded naming it, TLS started again (its first hello forgotten) and its
 ; new ClientHello in a fresh Initial stream; (5a) recovery started over in the Initial space (RFC 9002
-; 6.3: the first flight's packets will never be acknowledged).
+; 6.3: the first flight's packets will never be acknowledged). TLS is asked for what it was asked for
+; first - the server's name, the identity its certificate must prove, ECH - without the session and its early
+; data (RFC9368-6-4: a new connection); and an address token stays behind, the other version's (RFC9369-5-1).
 ;   In: rbx the connection (.version the new version). Out: eax 0 or -error. Clobbers the
 ;   caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1473,6 +1475,7 @@ ha_quic_restart:
     mov     qword [rax + ha_quic_crypto.send_length], 0
     mov     qword [rax + ha_quic_crypto.send_next], 0
     mov     qword [rbx + ha_quic_conn.keys_tx + HTTPASM_QUIC_EARLY * 8], 0
+    mov     qword [rbx + ha_quic_conn.token_length], 0
     mov     esi, QS_INITIAL
     call    ha_quic_loss_forget             ; (its CRYPTO window too: the new stream starts at 0)
     mov     rax, [rbx + ha_quic_conn.config]
@@ -1480,7 +1483,10 @@ ha_quic_restart:
     mov     rsi, [rax + httpasm_quic_config.tls_client]
     mov     rdx, [rbx + ha_quic_conn.memory]
     mov     rcx, [rsi + httpasm_tls13_client_config.memory]
-    xor     r8d, r8d                        ; (no session: a new connection, RFC9368-6-4)
+    lea     r8, [rbx + ha_quic_conn.tls_options]    ; (all zero when connect was given none: the same to TLS)
+    xor     eax, eax
+    mov     [r8 + httpasm_tls13_client_options.session], rax    ; (without one, TLS offers no early data either)
+    mov     [r8 + httpasm_tls13_client_options.session_length], rax
     mov     r9, [rbx + ha_quic_conn.params]
     sub     rsp, 8
     push    qword [rbx + ha_quic_conn.params_length]

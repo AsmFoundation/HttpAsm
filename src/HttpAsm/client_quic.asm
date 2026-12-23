@@ -1735,6 +1735,7 @@ qc_uni_data:
     mov     rsi, [r12 + h3c.peer_table]
     mov     rdx, [r12 + h3c.peer_blocked]
     call    httpasm_qpack_encoder_settings
+    or      dword [r12 + h3c.flags], HC_SETTLED     ; (C4e: for uh3.asm)
     jmp     .read
 .type:
     mov     rsi, [r12 + h3c.h3event + httpasm_h3_event.type]
@@ -1766,6 +1767,7 @@ qc_uni_data:
     jmp     .read
 .limit:
     mov     [r12 + h3c.peer_field_limit], rsi
+    or      dword [r12 + h3c.flags], HC_LIMITED     ; (C4e: for uh3.asm)
     jmp     .read
 .frame:
     mov     rsi, [r12 + h3c.h3event + httpasm_h3_event.value]

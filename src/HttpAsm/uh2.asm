@@ -218,7 +218,7 @@ ha_uh2_take:
     mov     rsi, r13
     call    uh2_enqueue
     cmp     dword [r15 + conn.state], US_H2
-    jne     .taken                          ; still dialling: the dial's end starts the queue
+    jne     .dialling
     test    dword [r12 + uh2.flags], UH2F_BUSY
     jnz     .taken                          ; inside its own turn: the turn's end starts it
     ; (C3e) Inside a batch of posts (ha_up_posted): the batch's end starts it (ha_uh2_settle_due), with every other
@@ -231,6 +231,10 @@ ha_uh2_take:
 .taken:
     xor     eax, eax
     jmp     .out
+.dialling:
+    mov     rdi, r15                        ; the dial's end starts the queue - (C4e) or its early data what may go in it
+    call    ha_uh2_early
+    jmp     .taken
 .due:
     test    dword [r12 + uh2.flags], UH2F_DUE
     jnz     .taken                          ; on the batch's list already
@@ -261,8 +265,7 @@ ha_uh2_take:
     mov     rdi, [r15 + UPX + upx.h2]
     mov     rsi, r13
     call    uh2_enqueue
-    xor     eax, eax
-    jmp     .out
+    jmp     .dialling
 .dial_h3:
     test    eax, HTTPASM_UPSTREAM_MEMBER_TLS
     jnz     .raced
@@ -271,6 +274,7 @@ ha_uh2_take:
     mov     rdi, rbx
     mov     esi, r14d
     mov     rdx, r12                        ; (C4d) one more beside this full one, or beside none
+    mov     ecx, 1                          ; (C4e) for this request
     call    ha_uh3_dial                     ; eax = 0 with rcx = the connection, or -errno with edx, as ha_up_open
     test    eax, eax
     jnz     .not_dialled
@@ -431,7 +435,8 @@ ha_uh2_link:
 ;   sendto a request at 32 streams in flight. A connection that closed during the batch (a cancel's, a failure's: its
 ;   memory waits for the turn's reap, ha_conn_reap, so the list may still name it) is skipped: its requests were failed
 ;   or sent elsewhere by its close. The list is emptied before the walk, so a settle that dispatches a request again
-;   (uh2_settle's failures: ha_uh2_fail) settles that request's new connection at once, outside the batch's rule.
+;   (uh2_settle's failures: ha_uh2_fail) settles that request's new connection at once, outside the batch's rule. (C4e) One still
+;   dialling has its early data to fill (ha_uh2_early).
 ;   In: rdi = worker (worker.up_batching 0: the batch is over). Clobbers the caller-saved registers. Keeps rbx, rbp,
 ;   r12-r15.
 ; -----------------------------------------------------------------------------
@@ -453,7 +458,13 @@ ha_uh2_settle_due:
     mov     rbx, [r12 + uh2.conn]
     test    dword [rbx + conn.flags], C_CLOSED | C_ZOMBIE
     jnz     .each                           ; closed in the batch: nothing of it to settle
+    cmp     dword [rbx + conn.state], US_H2
+    jne     .dialling
     call    uh2_settle                      ; the queue started, the output sent (a failure there is the requests' done())
+    jmp     .each
+.dialling:
+    mov     rdi, rbx
+    call    ha_uh3_early
     jmp     .each
 .out:
     pop     r13
@@ -716,7 +727,8 @@ ha_uh2_connected:
 ;   from now - (step 3) the dial had its own timer - and (C3c) the keep-alive ping's silence counts from now: nothing was
 ;   read yet (heard_ms 0 would make the first ping due at once), and a ping before the server's preface would prove
 ;   nothing. A stream's silent window reads it the same way as before: no stream starts earlier, so a window with nothing
-;   heard still ends silent. (C4d) What its server's stream limit leaves of them is spread at the turn's end (uh2_spread).
+;   heard still ends silent - (C4e) but one that went in early data, whose window begins now too: all of them alike, so the timer list
+;   keeps its order. (C4d) What its server's stream limit leaves of them is spread at the turn's end (uh2_spread).
 ;   In: rbx = conn, r12 = its block. Clobbers rax, rcx.
 ; -----------------------------------------------------------------------------
 global ha_uh2_open:function hidden
@@ -731,6 +743,14 @@ uh2_open:
     mov     rax, [rax + upool.upstream]
     mov     eax, [rax + upstream.response_ms]
     add     rcx, rax                        ; their windows' end
+    mov     rax, [r12 + uh2.timed]
+.early:
+    test    rax, rax
+    jz      .waiting
+    mov     [rax + usend.h2_due], rcx
+    mov     rax, [rax + usend.h2_tnext]
+    jmp     .early
+.waiting:
     mov     rax, [r12 + uh2.queue]
 .queued:
     test    rax, rax
@@ -1255,7 +1275,8 @@ uh2_flush:
 ;   pieces as they come, none of a stream whose content waits for the server's 100), then queued requests become
 ;   streams (uh2_start) while the server's MAX_CONCURRENT_STREAMS has room. None starts once GOAWAY came; past the last
 ;   id a client may use (2^31 - 1, RFC 9113 5.1.1) the connection takes no new stream (GOAWAY's mark) and its queue goes
-;   elsewhere. A request uh2_start refuses (CONNECT, a head it cannot carry) fails alone: its done() hears why.
+;   elsewhere. A request uh2_start refuses (CONNECT, a head it cannot carry) fails alone: its done() hears why. (C4e) One whose head is
+;   past the limit HTTP/3's session remembers waits, first in the queue, for the server's SETTINGS, which come behind its handshake.
 ;   (C4d) With none waiting here and room for one, what waits on another connection of the member's comes here (uh2_share).
 ;   In: rbx = conn, r12 = uh2. Out: eax = 0, or -ENOMEM (no room for content: the caller fails the connection).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
@@ -1314,10 +1335,21 @@ uh2_pump:
     call    uh2_start                       ; eax = 0: a stream; or -errno, nothing sent
     test    eax, eax
     jz      .queued
+    cmp     eax, -EAGAIN
+    je      .not_yet
     mov     rdi, r13
     mov     esi, eax
     call    uh2_fail_request
     jmp     .queued
+.not_yet:
+    mov     rax, [r12 + uh2.queue]          ; back in front of the others, its window running on
+    mov     [r13 + usend.h2_next], rax
+    mov     [r12 + uh2.queue], r13
+    inc     dword [r12 + uh2.queued]
+    test    rax, rax
+    jnz     .done
+    mov     [r12 + uh2.queue_tail], r13
+    jmp     .done
 .h3_room:
     call    ha_uh3_room                     ; (C4a) QUIC's limit counts streams ever opened: how many may open now, asked
     jmp     .room_known
@@ -1423,6 +1455,83 @@ uh2_room_made:
     ret
 
 ; -----------------------------------------------------------------------------
+; ha_uh2_early: (C4e) a request joined the queue of a connection that is not open: where its handshake takes early data (UH2F_EARLY) and
+;   the request may go in it, it goes - with the others of its batch, when it came in one (as uh2_settle's .due).
+;   In: rdi = conn (dialling). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_uh2_early:function hidden (ha_uh2_early.end - ha_uh2_early)
+align 16
+ha_uh2_early:
+    mov     rcx, [rdi + UPX + upx.h2]
+    test    dword [rcx + uh2.flags], UH2F_EARLY
+    jz      .out
+    mov     rax, [rdi + conn.worker]
+    cmp     dword [rax + worker.up_batching], 0
+    je      ha_uh3_early                    ; (a tail call)
+    test    dword [rcx + uh2.flags], UH2F_DUE
+    jnz     .out                            ; on the batch's list already
+    or      dword [rcx + uh2.flags], UH2F_DUE
+    mov     rdx, [rax + worker.uh2_due]
+    mov     [rcx + uh2.due_next], rdx
+    mov     [rax + worker.uh2_due], rcx
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_uh2_unstart: (C4e) the requests an HTTP/3 connection sent in its early data wait on its queue again, before those that waited there,
+;   all in their order: the server did not take the data, the dial failed, or the other side of a race takes what waits - a handshake
+;   that goes on after that takes others early yet (UH2F_EARLY stays), should it lead again. No answer to
+;   one was read, which only the handshake's end would allow; what the server may have made of one it may make again
+;   (ha_uh3_early's choice of them). Their streams end, where the connection still knows them.
+;   In: rbx = conn (HTTP/3, not open), r12 = its block. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_uh2_unstart:function hidden (ha_uh2_unstart.end - ha_uh2_unstart)
+align 16
+ha_uh2_unstart:
+    cmp     qword [r12 + uh2.streams], 0
+    je      .none
+    push    r13
+    push    r14
+    push    r15                             ; three pushes: aligned for the calls (r15 for that alone)
+    mov     r14, [r12 + uh2.queue]
+    xor     eax, eax
+    mov     [r12 + uh2.queue], rax
+    mov     [r12 + uh2.queue_tail], rax
+    mov     [r12 + uh2.queued], eax
+.stream:
+    mov     r13, [r12 + uh2.streams]
+    test    r13, r13
+    jz      .waited
+    mov     edi, H2_RST_STREAM
+    mov     esi, [r13 + usend.h2_id]
+    mov     edx, H2_CANCEL
+    call    uh2_control                     ; (its block goes back to the pool with it)
+    mov     rdi, r13
+    call    uh2_unlink
+    mov     rdi, r13
+    call    uh2_release
+    mov     rdi, r12
+    mov     rsi, r13
+    call    uh2_enqueue
+    jmp     .stream
+.waited:
+    test    r14, r14
+    jz      .out
+    mov     rsi, r14
+    mov     r14, [r14 + usend.h2_next]
+    mov     rdi, r12
+    call    uh2_enqueue
+    jmp     .waited
+.out:
+    pop     r15
+    pop     r14
+    pop     r13
+.none:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; uh2_requeue: the requests waiting for a stream go elsewhere (uh2_retry: ha_up_dispatch places each again, counted
 ;   as an attempt so its try window bounds it): no new stream may start on this connection.
 ;   In: rbx = conn, r12 = uh2. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
@@ -1459,7 +1568,8 @@ uh2_requeue:
 
 ; -----------------------------------------------------------------------------
 ; uh2_start: a queued request becomes a stream. Refused here when HTTP/2's path cannot carry it: CONNECT (RFC 9113 8.5:
-;   no tunnels here), a target other than origin-form or "*". Its HTTP/1.1 head (up_prepare's, in .bytes) is parsed
+;   no tunnels here), a target other than origin-form or "*" - (C4e) and, on a connection whose early data it would go in, one with
+;   content (-EAGAIN: it waits for the handshake). Its HTTP/1.1 head (up_prepare's, in .bytes) is parsed
 ;   back (httpasm_h1_parse_request: our own writer's octets) and turned into HTTP/2's field list in conn.fields:
 ;   :method, :scheme (http, or https over TLS), :authority from Host, :path from the target (8.3.1), then every field
 ;   but Host and the connection-specific fields the head can hold (the writer's Connection, and (C3b) its
@@ -1484,7 +1594,9 @@ ST_HEAD     equ ST_SCAN + 8                         ; the head's octets
 ST_COUNT    equ ST_HEAD + 8                         ; the list's records
 ST_FRAME    equ ((ST_COUNT + 8 + 15) & ~15) + 8     ; four pushes + this: aligned for the calls
     times -((32 + 8 + ST_FRAME) % 16 != 0) db 0     ; (an assembly-time check: emits nothing)
+global ha_uh2_start:function hidden
 align 16
+ha_uh2_start:
 uh2_start:
     push    rbp
     push    r13
@@ -1633,6 +1745,9 @@ uh2_start:
     sub     rcx, [rsp + ST_HEAD]
 .content:
     ; (An upload's head is all of .bytes - up_prepare's mode 2 - so its content here is none: its pieces come later.)
+    test    dword [r12 + uh2.flags], UH2F_EARLY
+    jnz     .early
+.its_time:
     mov     [r13 + usend.h2_data], rax
     mov     [r13 + usend.h2_data_left], rcx
     ; The block, into HEADERS (and CONTINUATION): END_STREAM when no content follows - (C3b) never for an upload, even
@@ -1690,6 +1805,24 @@ uh2_start:
     call    uh2_send_data
 .started:
     xor     eax, eax
+    jmp     .out
+.early:
+    test    rcx, rcx
+    jnz     .not_now
+    ; "Intermediaries MUST forward a 425 (Too Early) status code if the request that it received and forwarded contained an Early-Data
+    ; header field" (RFC 8470 5.2): one that carries it says that it is such a request.
+    mov     rdx, [r12 + uh2.rfields]
+    mov     r8d, [rsp + ST_REQUEST + httpasm_request.field_count]
+.relayed:
+    dec     r8d
+    js      .its_time
+    cmp     word [rdx + httpasm_field.id], HA_FIELD_EARLY_DATA
+    lea     rdx, [rdx + httpasm_field_size] ; (the flags stay)
+    jne     .relayed
+    lock or dword [r13 + usend.stream], UST_RELAYED
+    jmp     .its_time
+.not_now:
+    mov     eax, -EAGAIN
     jmp     .out
 .alternative:
     ; (C4c) "When using an alternative service, clients SHOULD include an Alt-Used header field in all requests" (RFC 7838 5) -
@@ -4020,7 +4153,10 @@ uh2_retry:
     mov     [rsi + usend.error], edx
     ; ... and falls into uh2_place.
 
-; uh2_place: (C4d) ... or it is placed anew without an attempt counted: it was tried nowhere. In: rdi = pool, rsi = usend.
+; uh2_place: (C4d) ... or it is placed anew without an attempt counted: it was tried nowhere, (C4e) or too early. In: rdi = pool, rsi =
+; usend.
+global ha_uh2_place:function hidden
+ha_uh2_place:
 uh2_place:
     push    rbx
     push    r12
@@ -4169,6 +4305,17 @@ ha_uh2_fail:
     mov     ebp, esi                        ; the error
     mov     r15d, edx                       ; the kind
     mov     r14, [rbx + UPX + upx.pool]
+    ; (C4e) HTTP/3's handshake failed, a session offered with it: whatever it failed for, the member's next dial has none to offer.
+    test    dword [r12 + uh2.flags], UH2F_H3
+    jz      .whose
+    cmp     qword [r12 + uh3.session], 0    ; (0 from the handshake's end on)
+    je      .whose
+    cmp     r15d, UH2_ABORT
+    je      .whose                          ; the worker ends: no failure of the handshake's
+    mov     rdi, rbx
+    call    ha_kept_forget
+    call    ha_uh2_unstart                  ; what went in its early data goes on as if it had waited
+.whose:
     test    dword [r12 + uh2.flags], UH2F_RACE
     jz      .judge
     call    ha_race_failed                  ; (C4c) eax = 1: its requests are the other side's; 0: they fail as below, with

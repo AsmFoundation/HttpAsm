@@ -172,7 +172,7 @@ public sealed unsafe partial class UpstreamRaceTests
     /// <param name="engine">The engine.</param>
     /// <param name="upstream">The upstream.</param>
     /// <param name="version">The version (30: HTTP/3).</param>
-    private static void UntilOver(H2Engine engine, nint upstream, int version)
+    internal static void UntilOver(H2Engine engine, nint upstream, int version)
     {
         var clock = Stopwatch.StartNew();
         while (Get(engine, upstream, "/until") is var call && call.Version != version)

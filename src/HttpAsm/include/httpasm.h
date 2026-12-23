@@ -7692,8 +7692,12 @@ int httpasm_quic_config_h3_client(httpasm_quic_config *config, const httpasm_tls
  * path's remote address: its connection IDs drawn, its first flight - the ClientHello in an
  * Initial, padded to 1,200 octets - queued for httpasm_quic_send. tls: TLS's client options
  * (server_name, a session httpasm_quic_session_save wrote, HTTPASM_TLS_RESUME_EARLY_DATA, ECH ...),
- * or NULL. Returns 0, or -1 (nothing started): a server configuration, too little memory, or what
- * httpasm_tls13_quic_client_init refuses. */
+ * or NULL. Footgun: tls itself is read during the call alone, but what it points at - the name, the
+ * session, the identity, the ECH configs - must stay as it is until the handshake ended (CONNECTED,
+ * or CLOSED): a second hello names the session's ticket again, and a server that answers with a
+ * Version Negotiation has the handshake begun anew in another version, asking for the same name, identity
+ * and ECH, with no session. Returns 0, or -1 (nothing started): a server configuration, too little
+ * memory, or what httpasm_tls13_quic_client_init refuses. */
 int httpasm_quic_connect(httpasm_quic_connection *c, const httpasm_quic_config *config,
                          uint8_t *memory, size_t length, const httpasm_quic_path *path,
                          const httpasm_tls13_client_options *tls, uint64_t now);
@@ -9223,10 +9227,41 @@ typedef enum httpasm_upstream_flags {
                                            the member speaks HTTP/2 or HTTP/3; and max_connections
                                            counts on that one worker, the member's every connection.
                                            httpasm_exchange_send stays on its exchange's worker */
-    HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS = 16 /* (C4a) .NET's EnableMultipleHttp3Connections: an
+    HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS = 16, /* (C4a) .NET's EnableMultipleHttp3Connections: an
                                            HTTP/3 member's requests past its server's stream limit
                                            (QUIC's MAX_STREAMS) open another connection on the worker,
                                            within max_connections; without it they wait for a stream */
+    HTTPASM_UPSTREAM_NO_RESUMPTION = 32, /* (C4e) every HTTP/3 connection shakes hands in full and names
+                                           no earlier one. Without it an upstream keeps what an HTTP/3
+                                           member's connections are given for later ones - TLS's session
+                                           tickets, QUIC's address tokens: in memory alone, eight of
+                                           each a member at most, each used once -, and a later
+                                           connection resumes a session: neither side signs or
+                                           checks a certificate again (the server proved its own when
+                                           the session began, seven days ago at most), the key
+                                           exchange is made all the same, and a server that wants
+                                           its client's address proven has the proof at once. For a
+                                           client whose connections a server must not link: a ticket
+                                           says that they are one client's. .NET's AllowTlsResume,
+                                           false. TLS over TCP resumes nothing either way */
+    HTTPASM_UPSTREAM_EARLY_DATA = 64    /* (C4e) requests that wait for an HTTP/3 connection to resume a
+                                           session go in its early data (0-RTT), where the server's
+                                           tickets allow that: their answers come a round trip sooner.
+                                           GET, HEAD, OPTIONS and TRACE alone, and none with content.
+                                           Footgun: early data can be replayed. Who watches the network
+                                           can record it and send it to the server again, which may
+                                           then process the request twice, or later than it was meant
+                                           (RFC 9001 9.2, RFC 8470): set this where a GET changes
+                                           nothing that matters; a proxy that sets it says so for
+                                           every such request it forwards (RFC 8470 4). Nothing else
+                                           changes: early data the server does not take is sent again
+                                           after the handshake, a 425 (Too Early) answer never
+                                           reaches the caller but has its request sent again then,
+                                           and a dial that fails or loses its race gives its requests
+                                           back. Only a request that carries Early-Data, which a
+                                           proxy forwards for a client that sent it early, has the
+                                           425 as its answer: it is that client's to send again
+                                           (RFC 8470 5.2) */
 } httpasm_upstream_flags;
 
 /* One server an upstream's requests may go to (32 octets; 2026-12-18: 16, IPv4 alone, before). */
@@ -9294,8 +9329,9 @@ typedef struct httpasm_upstream_options {
                                            server name sent (SNI) and the certificate must carry;
                                            kept by pointer, read at each dial; NULL: none (then a
                                            configuration with a trust store refuses to start:
-                                           there is no name to judge the certificate by). No
-                                           session is resumed: its session fields must be zero */
+                                           there is no name to judge the certificate by). Its
+                                           session fields must be zero: TLS over TCP resumes no
+                                           session, (C4e) HTTP/3's connections the upstream's own */
     uint32_t lifetime_ms;               /* (C1) a connection older than this from its dial closes once
                                            its answer came, never reused - kept idle no longer than
                                            its lifetime, and never taken from idle past it; 0: no

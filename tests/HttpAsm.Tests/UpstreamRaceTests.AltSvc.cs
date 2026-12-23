@@ -1781,6 +1781,57 @@ public sealed unsafe partial class UpstreamRaceTests
         });
     }
 
+    /// <summary>
+    /// (C4e) What an origin gives for later connections is of one place, where its HTTP/3 is now. A connection to the place it left, whose last
+    /// answer still runs, brings a session ticket or an address token: neither is kept, and the next connection to the new place resumes
+    /// the session that one gave.
+    /// </summary>
+    /// <param name="ticket">A ticket; else a token.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void KeepsNothingFromAPlaceItLeft(bool ticket)
+    {
+        Platform.RequireLinuxX64();
+        using RawH3Origin alt = At("alt");
+        (RawH2Origin tcp, RawH3Origin own) = OnePort(() => Saying("h2", _ => []), t => t.Port, port => new RawH3Origin((peer, request) =>
+        {
+            if (request.Path != "/held")
+            {
+                peer.Answer(request.Stream, Encoding.Latin1.GetBytes("own " + request.Path));
+            }
+        }, RawH3Origin.NoSettings, port: port, tls: c => c->TicketKeys = null));     // (no ticket of its own: the test's is TLS's first message there)
+        using (tcp)
+        using (own)
+        {
+            Race(tcp.Port, upstream =>
+            {
+                using var engine = new H2Engine();
+                UntilFrom(engine, upstream, "own");
+                H2Call held = engine.Send(upstream, "GET", "/held");
+                Until(() => own.Peers() is [{ Requests: [.., { Path: "/held" }] }], "the held request");     // (others follow it there)
+                Assert.Equal(0, Give(upstream, Alternative("", alt.Port), IPAddress.Loopback, alt.Port));
+                UntilFrom(engine, upstream, "alt");
+
+                // NewSessionTicket (RFC 9846 4.7.1): an hour, a number, a nonce of 1 octet, a ticket of 16 and no extension, in CRYPTO; or NEW_TOKEN.
+                byte[] body = [0, 0, 0x0E, 0x10, 1, 2, 3, 4, 1, 0, 0, 16, .. new byte[16], 0, 0];
+                byte[] message = [4, 0, 0, (byte)body.Length, .. body];
+                own.Do(peer =>
+                {
+                    peer.Forge(ticket ? [0x06, 0, (byte)message.Length, .. message] : [0x07, 4, 1, 2, 3, 4]);
+                    peer.Answer(peer.Requests.Single(r => r.Path == "/held").Stream, "held"u8.ToArray());
+                });
+                held.Wait();
+                Assert.Equal((0, "held"), (held.Error, held.BodyText));
+                EndHttp3(alt, 1);
+                UntilFrom(engine, upstream, "alt");
+                Assert.NotEqual(0u, alt.Await(e => e.Kind == QuicApi.EventConnected, "the next handshake there", 2).Flags & QuicApi.EfResumed);
+                Assert.NotEqual("", UpstreamH3Tests.Token(alt, 2));
+            }, udp: own);
+            alt.AssertNoFailure();
+        }
+    }
+
     // -------------------------------------------------------------------------------------------------- another network
 
     /// <summary>
@@ -1952,6 +2003,44 @@ public sealed unsafe partial class UpstreamRaceTests
                 lower.Wait();
                 Assert.Equal((0, 20, "h2"), (lower.Error, lower.Version, lower.BodyText));
             }, o => o with { Flags = 0, TryDurationMs = 10_000 }, udp: udp);
+        }
+    }
+
+    /// <summary>
+    /// (C4e) What a server gave its connections for later ones is of the endpoint they went to: the first dial of the place its origin names now
+    /// brings no ticket and no token, and the second resumes what that place gave. Back where it was, nothing is left of the first.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-8.1.3-6#2")]
+    public void OffersAPlaceWhatThatPlaceGave()
+    {
+        Platform.RequireLinuxX64();
+        using RawH3Origin first = At("first"), second = At("second");
+        using RawH2Origin tcp = Tcp("h2");
+        Race(tcp.Port, upstream =>
+        {
+            using var engine = new H2Engine();
+            Assert.Equal(0, Give(upstream, Alternative("a.example", first.Port), IPAddress.Loopback, first.Port));
+            UntilFrom(engine, upstream, "first");
+            UpstreamH3Tests.End(first, 1);
+            UntilFrom(engine, upstream, "first");
+            Assert.True(Brought(first, 2));
+            Assert.Equal(0, Give(upstream, Alternative("b.example", second.Port), IPAddress.Loopback, second.Port));
+            UntilFrom(engine, upstream, "second");
+            Assert.False(Brought(second, 1));
+            UpstreamH3Tests.End(second, 1);
+            UntilFrom(engine, upstream, "second");
+            Assert.True(Brought(second, 2));
+            Assert.Equal(0, Give(upstream, Alternative("a.example", first.Port), IPAddress.Loopback, first.Port));
+            UntilFrom(engine, upstream, "first");
+            Assert.False(Brought(first, 3));
+        });
+
+        static bool Brought(RawH3Origin origin, int peer)
+        {
+            bool resumed = (origin.Await(e => e.Kind == QuicApi.EventConnected, $"connection {peer}'s handshake", peer).Flags & QuicApi.EfResumed) != 0;
+            Assert.Equal(resumed, UpstreamH3Tests.Token(origin, peer) != "");
+            return resumed;
         }
     }
 

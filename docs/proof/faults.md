@@ -44,7 +44,9 @@ One run of the scenario is a whole life, through the public API as any caller dr
   and large (lent until acknowledged), the 2 MiB answer streamed both ways. Then a QUIC server of the program's
   own, on the library's core, that answers a request as soon as it begins, while its content is still on the
   way: a lent body, whole and streamed, and an upload's pieces, whose rest the client must copy to give them
-  back.
+  back. It allows one request at a time, so that a second connection is made beside a full one. And it closes each connection after its
+  answer, so that the next one resumes the session of the one before, with the request in its early data, which the server takes once and
+  refuses once.
 - **The upstream client's race of HTTP/3 and TCP,** each side alone in turn: a member the program's own QUIC server serves,
   where TCP is refused - a request the server sends to a lower version, one it answers and then closes the connection, one
   once it is gone -, and a member the HTTPS server serves, where nothing answers over UDP, whose HTTP/3 is dialled again in the
@@ -74,8 +76,9 @@ One run of the scenario is a whole life, through the public API as any caller dr
 3. **System calls, one at a time.** A filter that fails every call reaches only the first place that
    makes it. Here a seccomp user-notification filter hands each call to a supervisor thread, which lets
    every call through but one. One run counts the calls; then the k-th fails, k from the first to the 48th,
-   a child each; then, for every place the counting run saw a call come from, the first call from there,
-   whatever its number. So each call site meets its own failure in every run, the transient ones (`EINTR`,
+   a child each; then, for every place the counting run saw a call come from, up to eight of the calls from
+   there, spread from the first to the last, whatever their numbers. So each call site meets its own failure
+   in every run, early in a connection's life and late, the transient ones (`EINTR`,
    `EAGAIN`, `ECONNABORTED`) included. Two entries fail a pair, for paths that only two failures reach: a send into
    a full socket and the next one from the same place, and a send into a full socket and the allocation that would
    have kept what it did not take.
@@ -95,6 +98,10 @@ by a signal, within 20 seconds, and without spinning past a CPU limit. A child's
 its scenario got. Where QUIC recovers from a failure (one send the kernel refused, one receive interrupted),
 the requests must still be served.
 
+**And it must leave nothing behind.** The program defines `free` too, follows every block the library asks for, and at the scenario's
+end, when every server, client and store is destroyed, none may be left, whatever failed on the way. The first run found a leak in the
+HTTP/2 server: the copy of an answer's rest that waited for a window, when the output then found no memory to grow (2026-12-23).
+
 ## Lessons kept in the program
 
 - **Name what fails by its place, never by its number.** Counting allocations in one sequence across threads
@@ -112,7 +119,7 @@ the requests must still be served.
 - **Give every step a row of its own.** The worker threads' allocations are named by step, in tables with
   room for a fixed number of steps; past the last, steps share its row and their sites are named alike.
   The scenario had grown to 29 steps against room for 24 - found on 2026-12-12, when the upstream client's
-  steps listed their sites under "the trust stores' loads". The tables hold 64 now, for the scenario's 57.
+  steps listed their sites under "the trust stores' loads". The tables hold 64 now, for the scenario's 58.
 - **End a step where nothing allocates after it.** A step ends when its request is answered, and the upstream client gives a
   large input back after it told the answer: the small block that replaces it was named by whichever thread was quicker, and
   a sweep whose counting runs and child disagreed never failed it. On 2026-12-23 the coverage gate showed the branch

@@ -29,9 +29,6 @@ internal sealed unsafe class RawH3Origin : IDisposable
     /// <summary>The script: each request taken whole (or at its HEADERS, for an early origin).</summary>
     private readonly Action<H3Peer, H3ScriptRequest> answer;
 
-    /// <summary>The control stream's SETTINGS (null: no control stream at all).</summary>
-    private readonly (ulong Id, ulong Value)[]? settings;
-
     /// <summary>The test's own work at a handshake's end (null: none).</summary>
     private readonly Action<H3Peer>? connected;
 
@@ -66,12 +63,13 @@ internal sealed unsafe class RawH3Origin : IDisposable
     /// <param name="streams">The streams a connection has room for (config.streams).</param>
     /// <param name="tls">(C4c) Changes the server's TLS configuration before it is initialized (null: as it is).</param>
     /// <param name="credential">(C4c) Its key and certificate (null: the tests' P-256).</param>
+    /// <param name="versions">(C4e) The QUIC versions it speaks, the one it prefers first (null: version 1 alone).</param>
     /// <exception cref="InvalidOperationException">The library refused the server's configuration.</exception>
     /// <exception cref="SocketException">The port is taken.</exception>
     public RawH3Origin(Action<H3Peer, H3ScriptRequest> answer, (ulong Id, ulong Value)[]? settings = null,
         Func<QuicParams, QuicParams>? parameters = null, Action<H3Peer>? connected = null, bool early = false,
         IReadOnlyList<string>? protocols = null, bool ipv6 = false, int port = 0, uint streams = 64, ConfigSetter? tls = null,
-        TlsInteropTests.Credential? credential = null)
+        TlsInteropTests.Credential? credential = null, uint[]? versions = null)
     {
         // The port first: a test that finds it taken makes another origin, and nothing here was made for this one yet.
         socket = new Socket(ipv6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
@@ -89,12 +87,12 @@ internal sealed unsafe class RawH3Origin : IDisposable
         }
 
         this.answer = answer;
-        this.settings = settings;
+        Settings = settings;
         this.connected = connected;
         this.early = early;
         world = new QuicWorld(Protocols.List([.. protocols ?? H3ClientTests.H3]));
         QuicParams given = parameters?.Invoke(QuicSide.DefaultParams()) ?? QuicSide.DefaultParams();
-        side = new QuicSide(world, server: true, parameters: given, configure: c =>
+        side = new QuicSide(world, server: true, versions: versions, parameters: given, configure: c =>
         {
             c->Streams = streams;
             c->Segments = 1024;                                     // an answer written octet by octet
@@ -109,6 +107,15 @@ internal sealed unsafe class RawH3Origin : IDisposable
         thread = new Thread(Run) { IsBackground = true, Name = "h3-origin" };
         thread.Start();
     }
+
+    /// <summary>The SETTINGS its control stream carries, opened as a handshake ends (null: no control stream - a test may open one itself,
+    /// <see cref="H3Peer.Tell"/>). Changed under <see cref="Do"/>: the origin's thread reads it.</summary>
+    public (ulong Id, ulong Value)[]? Settings { get; set; }
+
+    /// <summary>(C4e) Its control stream opens as soon as the client's hello came whole, so that <see cref="Settings"/> goes in the server's
+    /// first flight (RFC 9001 5.7: a server may send before the handshake ends) and reaches the client before any ticket does; else
+    /// it opens as the handshake ends, and a ticket comes first. Set it before the connection it is for begins.</summary>
+    public bool TellsEarly { get; set; }
 
     /// <summary>The empty SETTINGS most tests' control stream carries.</summary>
     public static (ulong Id, ulong Value)[] NoSettings { get; } = [];
@@ -398,10 +405,12 @@ internal sealed unsafe class RawH3Origin : IDisposable
         if (peer is not null && !reused)
         {
             peer.Connection.Receive(datagram, Now);
+            TellEarly(peer);
             return;
         }
 
         QuicPath path = QuicUdpClient.MakePath((IPEndPoint)socket.LocalEndPoint!, from);
+        byte[] first = [.. datagram];                               // (opened in place)
         QuicEndpoint accepted = QuicEndpoint.Accept(side, datagram, Now, path);
         if (accepted.StartAnswer == -1)
         {
@@ -410,7 +419,21 @@ internal sealed unsafe class RawH3Origin : IDisposable
         }
 
         accepted.AutoConsume = Consumes;
-        peers.Add(new H3Peer(this, peers.Count + 1, accepted, from));
+        peer = new H3Peer(this, peers.Count + 1, accepted, from, first);
+        peers.Add(peer);
+        TellEarly(peer);
+    }
+
+    /// <summary>A connection's SETTINGS before its handshake ends, when they are asked for so (<see cref="TellsEarly"/>): with the datagram that
+    /// ends the client's hello, for no stream opens before it.</summary>
+    /// <param name="peer">The connection.</param>
+    private void TellEarly(H3Peer peer)
+    {
+        if (TellsEarly && Settings is not null && peer.Control is null && peer.Connection.OpenStream(unidirectional: true) is >= 0 and var stream)
+        {
+            peer.Control = (ulong)stream;
+            peer.Write((ulong)stream, [.. H3Wire.Varint(H3.ControlStream), .. H3Wire.Settings(Settings)], fin: false);
+        }
     }
 
     /// <summary>A connection's handshake ended: its control stream, then the test's own work - unless the client left again
@@ -423,9 +446,9 @@ internal sealed unsafe class RawH3Origin : IDisposable
             return;
         }
 
-        if (settings is not null)
+        if (Settings is not null && peer.Control is null)
         {
-            peer.Control = peer.OpenUni([.. H3Wire.Varint(H3.ControlStream), .. H3Wire.Settings(settings)]);
+            peer.Tell(Settings);
         }
 
         connected?.Invoke(peer);
@@ -477,12 +500,14 @@ internal sealed class H3Peer : IDisposable
     /// <param name="number">Its number, from 1.</param>
     /// <param name="connection">The connection (disposed with this).</param>
     /// <param name="client">The client's address.</param>
-    public H3Peer(RawH3Origin origin, int number, QuicEndpoint connection, IPEndPoint client)
+    /// <param name="first">Its first datagram.</param>
+    public H3Peer(RawH3Origin origin, int number, QuicEndpoint connection, IPEndPoint client, byte[] first)
     {
         this.origin = origin;
         Number = number;
         Connection = connection;
         Client = client;
+        First = first;
     }
 
     /// <summary>Its number, from 1 in the order the connections came.</summary>
@@ -493,6 +518,14 @@ internal sealed class H3Peer : IDisposable
 
     /// <summary>The client's address.</summary>
     public IPEndPoint Client { get; }
+
+    /// <summary>(C4e) The client's first datagram as it came: its Initial packet's header says which address token it brought.</summary>
+    public byte[] First { get; }
+
+    /// <summary>Opens its control stream, SETTINGS first (RFC 9114 6.2.1).</summary>
+    /// <param name="settings">The settings.</param>
+    public void Tell((ulong Id, ulong Value)[] settings) =>
+        Control = OpenUni([.. H3Wire.Varint(H3.ControlStream), .. H3Wire.Settings(settings)]);
 
     /// <summary>Our control stream (null until the handshake ended, or without one).</summary>
     public ulong? Control { get; set; }
@@ -591,6 +624,19 @@ internal sealed class H3Peer : IDisposable
         lock (origin.Gate)
         {
             return octets.TryGetValue(stream, out List<byte>? so) ? [.. so] : [];
+        }
+    }
+
+    /// <summary>(C4e) What each of the client's unidirectional streams of a type (RFC 9114 6.2) carried so far, its type left out: one entry a
+    /// stream, so a second control stream shows. From any thread.</summary>
+    /// <param name="type">The type, one octet's (<see cref="H3.ControlStream"/>).</param>
+    /// <returns>The octets, in the order the streams began.</returns>
+    public List<byte[]> Unidirectional(ulong type)
+    {
+        lock (origin.Gate)
+        {
+            return [.. Connection.Events.Where(e => e.Kind == QuicApi.EventStream && e.A % 4 == 2).GroupBy(e => e.A)
+                .Select(stream => stream.SelectMany(e => e.Data ?? []).ToArray()).Where(sent => sent.Length > 0 && sent[0] == type).Select(sent => sent[1..])];
         }
     }
 

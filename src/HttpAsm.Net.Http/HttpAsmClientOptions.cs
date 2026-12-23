@@ -12,8 +12,8 @@ namespace HttpAsm.Net.Http;
 /// <see cref="MaxResponseDrainSize"/>, <see cref="ResponseDrainTimeout"/> and <see cref="Expect100ContinueTimeout"/>,
 /// C3c adds .NET's HTTP/2 options - <see cref="EnableMultipleHttp2Connections"/>, <see cref="KeepAlivePingDelay"/>,
 /// <see cref="KeepAlivePingTimeout"/> and <see cref="KeepAlivePingPolicy"/> -, C3e
-/// <see cref="Http2ConnectionPerWorker"/>, the HTTP/2 connection model that lost the default, and C4d .NET's
-/// <see cref="EnableMultipleHttp3Connections"/>; the other options of the
+/// <see cref="Http2ConnectionPerWorker"/>, the HTTP/2 connection model that lost the default, C4d .NET's
+/// <see cref="EnableMultipleHttp3Connections"/>, and C4e <see cref="EnableEarlyData"/>; the other options of the
 /// design's list (redirects, decompression, cookies, credentials, pipelining) come with the phases that build them,
 /// each refused with the fix named until then rather than silently ignored. Like .NET's own handler, no option bounds
 /// a response's wait: <see cref="System.Net.Http.HttpClient.Timeout"/> and the request's token do, and either ends the
@@ -256,6 +256,23 @@ public sealed class HttpAsmClientOptions
     public bool EnableMultipleHttp3Connections { get; set; }
 
     /// <summary>
+    /// (C4e: the owner's pick of 2026-12-22, "An option, off") Whether an HTTP/3 connection that resumes a session sends the requests that
+    /// wait for it in its very first packets - TLS's early data, 0-RTT -, where the server's tickets allow it: their answers come a
+    /// round trip sooner. Default false. Only GET, HEAD, OPTIONS and TRACE without content go so; any other request waits for the
+    /// handshake. No counterpart in <see cref="System.Net.Http.SocketsHttpHandler"/>.
+    /// </summary>
+    /// <remarks>
+    /// Footgun: early data can be replayed. Whoever watches the network can record a connection's first packets and send them to the
+    /// server again, which may then answer the request twice, or later than it was meant (RFC 8470 2). Set this only for origins where a
+    /// GET repeated by a stranger changes nothing that matters. For the rest the caller sees no difference: a server that does not take
+    /// the early data has its requests sent again after the handshake; an answer 425 (Too Early) is not returned, its request goes
+    /// again then; and where HTTP/3 turns out to be gone the requests go over TCP. It needs
+    /// <see cref="HttpAsmTlsOptions.AllowTlsResume"/>, for only a resumed session can carry early data. The blocking engine speaks
+    /// HTTP/1.1 alone and ignores it.
+    /// </remarks>
+    public bool EnableEarlyData { get; set; }
+
+    /// <summary>
     /// (C3c) How long an HTTP/2 connection may stay silent - nothing at all read from it - before the workers engine
     /// sends a PING to learn whether it still lives; default <see cref="Timeout.InfiniteTimeSpan"/>, no pings, as
     /// .NET's <c>SocketsHttpHandler.KeepAlivePingDelay</c>. A ping whose ACK does not come within
@@ -395,6 +412,7 @@ public sealed class HttpAsmClientOptions
         _expect100ContinueTimeout = _expect100ContinueTimeout,
         EnableMultipleHttp2Connections = EnableMultipleHttp2Connections,
         EnableMultipleHttp3Connections = EnableMultipleHttp3Connections,
+        EnableEarlyData = EnableEarlyData,
         _keepAlivePingDelay = _keepAlivePingDelay,
         _keepAlivePingTimeout = _keepAlivePingTimeout,
         _keepAlivePingPolicy = _keepAlivePingPolicy,

@@ -653,6 +653,14 @@ internal static unsafe partial class Native
     /// waiting for one.</summary>
     internal const uint UpstreamMultipleHttp3Connections = 16;
 
+    /// <summary>(C4e) HTTPASM_UPSTREAM_NO_RESUMPTION: .NET's AllowTlsResume, false - an HTTP/3 member's connections keep nothing of
+    /// what their server gives them for later ones (tickets, address tokens), and each handshake is a full one.</summary>
+    internal const uint UpstreamNoResumption = 32;
+
+    /// <summary>(C4e) HTTPASM_UPSTREAM_EARLY_DATA: safe requests without content that wait for an HTTP/3 connection to resume go in its
+    /// early data (<see cref="HttpAsmClientOptions.EnableEarlyData"/>). Footgun: early data can be replayed.</summary>
+    internal const uint UpstreamEarlyData = 64;
+
     /// <summary>(C1) HTTPASM_ERROR_TLS_ALERT: a TLS failure as an error code, -(this + the alert's description
     /// [+ <see cref="ErrorTlsPeer"/>]).</summary>
     internal const int ErrorTlsAlert = 0x1000;

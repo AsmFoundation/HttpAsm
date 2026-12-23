@@ -34,6 +34,20 @@ public sealed class HttpAsmTlsOptions
     /// handler - a public site's certificate then fails (unknown_ca). Use one handler per trust.</remarks>
     public X509Certificate2Collection? TrustedRoots { get; set; }
 
+    /// <summary>
+    /// (C4e) Whether an HTTP/3 connection may resume the TLS session that an earlier one of this handler's to the same origin was given;
+    /// default true, as .NET's <c>SslClientAuthenticationOptions.AllowTlsResume</c>. A resumed handshake exchanges keys as any does but
+    /// carries no certificate, which neither side signs or checks again: the server proved its own when the session began, seven days
+    /// ago at most. False: each connection's handshake is a full one, its certificate judged anew, and QUIC's address tokens are not
+    /// brought back either.
+    /// </summary>
+    /// <remarks>
+    /// Sessions stay in the handler's memory, eight an origin at most, each used once, and go with it. Turn it off where a server must
+    /// not learn that two connections are one client's (a ticket tells it), or where a certificate that was replaced or revoked must be
+    /// noticed at the next connection. Over HTTP/1.1 and HTTP/2 no session is resumed, whatever this says.
+    /// </remarks>
+    public bool AllowTlsResume { get; set; } = true;
+
     /// <summary>The roots' DER octets as the handler's copy holds them (null: the system's anchors); set only on the
     /// copy <see cref="Snapshot"/> makes.</summary>
     internal IReadOnlyList<byte[]>? TrustedRootsDer { get; private init; }
@@ -54,6 +68,7 @@ public sealed class HttpAsmTlsOptions
             TrustedRootsDer = TrustedRoots is { } roots
                 ? roots.Select(static c => c.RawDataMemory.ToArray()).ToArray()
                 : TrustedRootsDer,
+            AllowTlsResume = AllowTlsResume,
         };
     }
 }

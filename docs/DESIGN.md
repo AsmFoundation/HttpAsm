@@ -8036,7 +8036,8 @@ picks and the approved architecture review of that day, section 1):
           counting what the library still holds after `httpasm_server_destroy` would see EN2's class and the frees
           mutation testing leaves out; and a memcheck judge - valgrind's memcheck sees reads and writes of freed memory in
           hand-written assembly (the ct program already runs under it): native HTTP/3 scenarios under it would see DS9,
-          and the loss-only frees (O10, L5) in a scenario that loses packets.
+          and the loss-only frees (O10, L5) in a scenario that loses packets. (The leak judge exists since 2026-12-23: the fault
+          program follows the library's blocks in every run, tests/native/leaks.c in the test suite's - M5's client, C4e.)
         - *Found beside 7c, not 7c's:* HTTP/2 drops a caller's NEVER_INDEXED - `ha_h2_respond`'s field records write a
           dword of 0 over the id and the flags together - fixed in a commit of its own.
         - *Found by 7c's CI run, not 7c's: a whole flight lost hung the sender for good.* CI run 48102622921 hung 600 s in
@@ -11602,8 +11603,8 @@ finding. Four steps, each committed and proven on its own:
    - Proven by the engines in memory (the server's refusal, an HTTP/1.1 connection's request still made), and by
      interop: OpenSSL 3.5.9's `s_server` asking for post-handshake authentication after choosing `h2` (refused by
      `httpasm-peer`) and `http/1.1` (answered).
-2. **Interop.** A program of the upstream client, `httpasm-h2get` (`tests/interop/h2get.c`, `h3get.c`'s shape): a
-   server that never listens, one upstream of one member - H2C by prior knowledge in the clear, or TLS offering `h2`
+2. **Interop.** A program of the upstream client, `httpasm-upget` (`tests/interop/upget.c`, `h3get.c`'s shape;
+   `httpasm-h2get` until C4f gave it HTTP/3): a server that never listens, one upstream of one member - H2C by prior knowledge in the clear, or TLS offering `h2`
    alone -, GETs, HEADs and POSTs (whole bodies and uploads in pieces) posted one by one or all at once, each answer's
    status, length and pattern printed as KEY=VALUE lines for `tests/interop/run.sh`. Its peers, each in the clear and
    over TLS: nghttpd (nghttp2's server; CI installs `nghttp2-server`), h2o, nginx and `httpasm-serve`. Each case:
@@ -11656,14 +11657,14 @@ request, the server made it.
 
 **C3d step 2, built** (2026-12-19). As designed:
 
-- **The program:** `httpasm-h2get` (`tests/interop/h2get.c`). A server that never listens, one upstream of one H2C
+- **The program:** `httpasm-upget` (`tests/interop/upget.c`). A server that never listens, one upstream of one H2C
   member - TLS with H2C under `--tls on`, its configuration offering h2 alone, the chain validated under
   `--trust`. GETs, HEADs, whole POSTs (`httpasm_upstream_post`) and uploads in three pieces
   (`httpasm_upstream_post_upload`, each send serialized with the upload's final status under a lock: httpasm.h's
   footgun), one at a time or all at once. A line of KEY=VALUE pairs per request: the result, status, version,
   length, whether the body is the pattern, and the pieces given back sent.
-- **The peer "h2get"** of `tests/interop/run.sh`, in its default list. nghttpd, h2o and nginx serving the pattern's
-  files, and `httpasm-serve`, each in the clear and over TLS 1.3; `tls12_h2get`: nginx held to TLS 1.2. Against
+- **The peer "up_h2"** of `tests/interop/run.sh`, in its default list. nghttpd, h2o and nginx serving the pattern's
+  files, and `httpasm-serve`, each in the clear and over TLS 1.3; `tls12_up_h2`: nginx held to TLS 1.2. Against
   each: the sizes 0, 1, 16,384, 16,385 and 1,048,576 and a HEAD; 32 requests at once; a whole POST and an upload.
   `httpasm-serve` echoes them (every piece back sent); the others answer a POST to a file as each does - nghttpd
   200 with the file, h2o 405, nginx 405 after the upload's first piece (the client resets the stream and gives the
@@ -11671,7 +11672,7 @@ request, the server made it.
 - **The knowledge base's interop page** lists the client's HTTP/2 servers, and step 1's refusal against `s_server`.
 
 Run here (WSL, Release; nghttpd 1.59.0, h2o 2.2.5, nginx 1.24.0): the 27 cases pass. As a negative control,
-`httpasm-h2get` with an HTTP/1.1 member failed the 12 cases in the clear (HTTP/1.1 answers, or nghttpd's refusal).
+`httpasm-upget` with an HTTP/1.1 member failed the 12 cases in the clear (HTTP/1.1 answers, or nghttpd's refusal).
 Its 12 over TLS passed: a TLS member whose configuration offers h2 alone speaks HTTP/2 whatever its H2C flag (C3a
 step 4).
 
@@ -12335,3 +12336,88 @@ connection's or the request's. What building and proving it added:
     second connection beside a full one, over HTTP/2 and over HTTP/3: whatever its dial fails for, its request is answered on the first.
 - **What it costs the others**, counted as C4c's: HTTP/2 12 instructions a request with one in flight (6,320 to 6,332) and none with 32
   (5,691), HTTP/1.1 none (2,912 and 2,770).
+
+**C4e, sessions, address tokens and early data, built** (2026-12-23). The owner's pick for early data: "An option, off".
+
+- **What a server gives a connection for later ones is the member's, every worker's** (`sessions.asm`). TLS's tickets become sessions, a later
+  handshake without a certificate; NEW_TOKEN's tokens prove the client's address at once, so a server that asks for a Retry has no need
+  to. Eight of each, the newest first, in blocks wiped before they are freed, under one small lock a member that is held for a few
+  instructions at a dial and when something comes to be kept. Each is used once (RFC 9846 C.4, RFC 9000 8.1.3): who watches the network
+  could tell the connections for one client's.
+- **They are of one place and of one QUIC version.** What another endpoint gave goes when a new one gives something: an origin that moved
+  its HTTP/3 (Alt-Svc) has another server's tickets there. And what a connection of version 2 gave is kept for none, for every dial begins
+  in version 1 (RFC 9369 5).
+- **A handshake that failed with a session offered takes the member's other sessions with it,** whatever it failed for, and so does TLS's
+  alert on an open connection (RFC 9846 6): the next dial does not try the next ticket on. Tokens stay: they say where we are.
+- **`HTTPASM_UPSTREAM_NO_RESUMPTION`** is .NET's `AllowTlsResume`, false: `HttpAsmTlsOptions.AllowTlsResume`. TLS over TCP resumes nothing yet,
+  where .NET's `SslStream` does: a candidate to measure, for the same store would serve it.
+- **Early data, `HTTPASM_UPSTREAM_EARLY_DATA`, the handler's `EnableEarlyData`.** A dial that has a request waiting and a session that allows
+  it sends its hello together with the requests that may be processed twice: GET, HEAD, OPTIONS and TRACE, none with content, as many
+  as the server allowed streams last time. The rest wait for the handshake. A request in early data is a stream like any other but
+  that its connection may give it back:
+  - *the server does not take it* (RFC 9001 4.6.2): every request goes again after the handshake, before those that waited, under the new
+    settings;
+  - *the dial fails, or TCP wins the race*: they are where they would have been had they waited;
+  - *it answers 425 (Too Early)*: the caller never sees that. The request goes again on the same connection, after the handshake and never
+    early again (RFC 8470 5.2). One that carries Early-Data is a proxy's, for a client that sent it early itself, and has the 425 as its
+    answer: only that client may send it again.
+- **The settings a session remembers.** Early data goes by the field section limit the server told on the connection that gave the session
+  (RFC 9114 7.2.4.2), which may have come after the ticket: each connection that gives something has a number, and its SETTINGS fill the limit
+  into the sessions of that number. A server that took the data and then names a lower limit, or none, broke a promise: H3_SETTINGS_ERROR. A
+  request past the remembered limit waits at the queue's head for the server's own SETTINGS, which may have raised it. QPACK's two settings
+  are not remembered: the encoder uses the static table alone.
+- **RFC 8470 is the 93rd pinned document.** Early data was the caller's until now, one request at a time; a client that sends it by itself has
+  that RFC's rules to keep. Its 28 rows were read when the code stood, and one of them - the 425 of a relayed request - was not kept.
+
+What building it found, beside that:
+
+- **A Version Negotiation made a client forget whom it was calling** (M4's, `ha_quic_restart`). The second attempt gave TLS none of the first one's
+  options: no server name, no identity. A server of many names could not choose its certificate, and a client with a trust store failed
+  with an internal error: `HttpClient` reached no server that speaks version 2 alone. What `httpasm_quic_connect` is given stays
+  valid until the handshake ended now, as the session's octets had to already, and the second attempt asks for the same name, identity and
+  ECH. The address token stays behind, being the first version's.
+- **Memory left behind on a failure.** The fault program follows every block the library asks for and wants each one freed at a scenario's end,
+  whatever failed. Of its 1,317 allocation failures, eight left a block of the HTTP/2 server's: the copy of an answer's rest that waited
+  for a window, forgotten when the output found no memory to grow - and its client heard nothing more until the idle timeout. The copy goes
+  with the stream now, which is reset (INTERNAL_ERROR) at once.
+- **The same question asked of the whole test suite.** `tests/native/leaks.c`, preloaded, follows the library's blocks in any process. The
+  mutants that make a session or a token leak changed no answer; it catches each one.
+
+**What its mutants found.** 133 in two rounds, each judged by the tests, by that tracker, and for what a failure does by the fault program:
+119 caught, 9 that change no answer, each said beside its code, and 5 gone with the checks they removed, which had decided nothing. Beyond
+tests, the first round asked for two changes:
+
+- *QUIC's side of a race takes early data again when it leads again.* Once TCP had won, that side gave its early requests back and sent no
+  more, though its handshake went on in the background: when TCP's connection then ended first, the next request waited for the handshake with
+  a session at hand that takes it.
+- *The fault program fails more than each place's first call.* A session that a dial leaks when its socket's registration fails was seen by no
+  run, for the first registration of a scenario offers no session. Each place now fails for up to eight of its calls, spread from the first
+  to the last.
+
+**What it costs the others**, counted as before: HTTP/2 4 instructions a request with one in flight (6,332 to 6,336) and 2 with 32 (5,691 to
+5,693), HTTP/1.1 none (2,912 and 2,770).
+
+**C4f, proof from outside, built** (2026-12-23).
+
+- **Other servers.** `tests/interop/run.sh`'s peer "up_h3": `httpasm-upget`, C3d's program, which now takes `--http 2|3|race`, rounds of a
+  connection each, resumption, early data and a QUIC version, against aioquic 1.7.2's HTTP/3 server and OpenSSL 3.5.9's demo server with
+  nghttp3. 17 cases: bodies of 0 to 3,000,000 octets with every octet checked, HEAD, 204, trailers, 100 requests at once, content whole and
+  in pieces, connections that resume the one before with their GETs in early data, a server of QUIC version 2 alone, the race where TCP
+  answers nothing. What resumed and what came early is the server's word (`h3serve.py`'s `/handshake`), not the client's.
+- **The QUIC interop runner, over HTTP/3.** Its networks - lossy, corrupting, slow, silent, a client that moves - are asked for in HTTP/0.9 but
+  for one case, and the upstream client speaks none. `tests/interop/qns/http3_cases.py` gives 18 of the runner's cases HTTP/3 in its
+  place, the networks, files and judgement the runner's own, and `tests/interop/qns/run.sh upstream` runs them against its 17 servers. 0-RTT is judged by
+  the requests: the runner counts every octet a client sends after its handshake, and two connections' path-MTU probes and
+  acknowledgments come to its limit with every request in early data.
+- **A fuzzer of the client's input**, `tests/fuzz/h3_client.c`, the 66th: the upstream client against a hostile server in the process, which it
+  shares with the blocking client's (`h3_hostile.h`). An input has several connections, for this client dials again as it likes and
+  resumes, with requests in early data, and the server's script goes on from one to the next. Requests go whole, streamed and as
+  uploads in pieces, some given up on their way. Each must end once; an answer taken is one the server wrote, read again apart from the
+  client; what may not go twice is seen again only where the server said it did not process it.
+- **What it found** within 400 inputs: *every HTTP/3 connection of a worker shared one QPACK decoder and one encoder*. Without a dynamic table they
+  keep nothing of a connection's, C4a had reasoned, so one pair a worker would do. They do keep one thing: that they refused their
+  peer's octets, after which they take and give no more. A server that sent one malformed field section, or one instruction out of place,
+  ended HTTP/3 to every other server of that worker for as long as the process ran. Each connection has its own pair now, some
+  800 octets behind its block. No test had two servers in one engine of which one was wrong; one has now, for each of the four ways. Since
+  then 178,146 inputs found nothing more.
+- **The fault program fails each place's later calls too**, as C4e's mutants asked.

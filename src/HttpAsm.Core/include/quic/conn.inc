@@ -590,7 +590,8 @@ struc ha_quic_conn
     .token:             resq 1      ; a client's token to send in its Initials (a Retry's or a
                                     ; NEW_TOKEN's), in the caller's memory
     .token_length:      resq 1
-    .tls_options:       resb httpasm_tls13_client_options_size  ; a client's, its session split off
+    .tls_options:       resb httpasm_tls13_client_options_size  ; a client's, its session split off: read again when
+                                    ; a Version Negotiation begins another attempt (ha_quic_restart)
     .remembered:        resq 1      ; a client resuming: the server's remembered parameters (in
                                     ; the session), for 0-RTT's limits (7.4.1)
     .remembered_length: resq 1

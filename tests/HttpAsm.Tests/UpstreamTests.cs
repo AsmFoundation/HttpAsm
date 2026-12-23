@@ -59,7 +59,8 @@ public sealed unsafe class UpstreamTests
     /// A good set is accepted and freed - (C1) with HTTPASM_UPSTREAM_FAIL_FAST and a lifetime too, (C3a step 3) with
     /// HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS, alone and beside FAIL_FAST, (C3c) with HTTPASM_UPSTREAM_PING_ALWAYS
     /// and the ping's two windows, any values, (C4a) with HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS whatever its members
-    /// speak, (C4c) with any quic_rest_ms (the reserved word before).
+    /// speak, (C4c) with any quic_rest_ms (the reserved word before), (C4e) with HTTPASM_UPSTREAM_NO_RESUMPTION and
+    /// HTTPASM_UPSTREAM_EARLY_DATA.
     /// </summary>
     [Fact]
     public void CreateRefusesWhatItCannotUse()
@@ -78,8 +79,8 @@ public sealed unsafe class UpstreamTests
         Assert.Equal(Einval, Create(members, 0, o => o));
         Assert.Equal(Einval, Create(members, 65, o => o));
         Assert.Equal(Einval, Create(members, 1, o => o with { Policy = 2 }));
-        Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 32 }));              // (C1) the word's old reserved check;
-                                                                                            // (C3a step 3) 2, (C3c) 4 and 8, (C4a) 16 are flags now
+        Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 128 }));             // (C1) the word's old reserved check; (C3a step 3) 2,
+                                                                                            // (C3c) 4 and 8, (C4a) 16, (C4e) 32 and 64 are flags now
         Assert.Equal(Einval, Create(members, 1, o => o with { Flags = 1u << 31 }));
         members[0].Address.Port = 0;
         Assert.Equal(Einval, Create(members, 1, o => o));

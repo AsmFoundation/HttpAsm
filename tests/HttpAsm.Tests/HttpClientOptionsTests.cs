@@ -439,17 +439,24 @@ public sealed class HttpClientOptionsTests
         Assert.Throws<ArgumentOutOfRangeException>(() => options.KeepAlivePingPolicy = (HttpKeepAlivePingPolicy)7);
     }
 
-    /// <summary>(C4d) .NET's option of HTTP/3 keeps SocketsHttpHandler's own default, one connection whatever the server's stream limit,
-    /// and rides into the handler's copy of the options, either way.</summary>
+    /// <summary>(C4d) .NET's options of HTTP/3 keep SocketsHttpHandler's own defaults - one connection whatever the server's stream limit,
+    /// (C4e) sessions resumed -, early data, for which it has no option, is off, and each rides into the handler's copy of the options, either
+    /// way.</summary>
     [Fact]
     public void ChecksTheHttp3Options()
     {
         var options = new HttpAsmClientOptions();
         using var dotnet = new SocketsHttpHandler();
         Assert.Equal(dotnet.EnableMultipleHttp3Connections, options.EnableMultipleHttp3Connections);
-        Assert.False(options.Clone().EnableMultipleHttp3Connections);
+        Assert.Equal(dotnet.SslOptions.AllowTlsResume, options.Tls.AllowTlsResume);
+        Assert.False(options.EnableEarlyData);
+        HttpAsmClientOptions copy = options.Clone();
+        Assert.Equal((false, true, false), (copy.EnableMultipleHttp3Connections, copy.Tls.AllowTlsResume, copy.EnableEarlyData));
         options.EnableMultipleHttp3Connections = true;
-        Assert.True(options.Clone().EnableMultipleHttp3Connections);
+        options.Tls.AllowTlsResume = false;
+        options.EnableEarlyData = true;
+        copy = options.Clone();
+        Assert.Equal((true, false, true), (copy.EnableMultipleHttp3Connections, copy.Tls.AllowTlsResume, copy.EnableEarlyData));
     }
 
     /// <summary>

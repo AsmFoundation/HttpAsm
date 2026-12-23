@@ -117,7 +117,7 @@ httpasm_upstream_create:
     cmp     dword [rbx + httpasm_upstream_options.policy], HTTPASM_UPSTREAM_ROUND_ROBIN
     ja      .fail                           ; (unsigned: every other value is unknown)
     ; (C1) the last word: lifetime_ms (any value) and flags, only the ones this library knows
-    test    dword [rbx + httpasm_upstream_options.flags], ~(HTTPASM_UPSTREAM_FAIL_FAST | HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS | HTTPASM_UPSTREAM_PING_ALWAYS | HTTPASM_UPSTREAM_ONE_WORKER | HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS)
+    test    dword [rbx + httpasm_upstream_options.flags], ~(HTTPASM_UPSTREAM_FAIL_FAST | HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS | HTTPASM_UPSTREAM_PING_ALWAYS | HTTPASM_UPSTREAM_ONE_WORKER | HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS | HTTPASM_UPSTREAM_NO_RESUMPTION | HTTPASM_UPSTREAM_EARLY_DATA)
     jnz     .fail
     mov     rdx, [rbx + httpasm_upstream_options.members]
     mov     ecx, r14d
@@ -331,6 +331,19 @@ httpasm_upstream_create:
     test    rax, rax
     jz      .fail
 .settled:
+    ; (C4e) With a member over QUIC, unless told not to, a keeping place for what each one's connections are given. (Mutation testing:
+    ; without one nothing is ever given, and the place would only take its room.)
+    cmp     qword [r13 + upstream.quic], 0
+    je      .keeps_nothing
+    test    dword [rbx + httpasm_upstream_options.flags], HTTPASM_UPSTREAM_NO_RESUMPTION
+    jnz     .keeps_nothing
+    mov     edi, r14d
+    mov     esi, ukept_size
+    call    calloc wrt ..plt
+    mov     [r13 + upstream.kept], rax
+    test    rax, rax
+    jz      .fail
+.keeps_nothing:
     ; (C1) the lifetime (0: no limit, no default) and the flags, as given
     mov     eax, [rbx + httpasm_upstream_options.lifetime_ms]
     mov     [r13 + upstream.lifetime_ms], eax
@@ -426,6 +439,8 @@ upstream_free:
     call    free wrt ..plt
     mov     rdi, [rbx + upstream.known]     ; (C4c)
     call    free wrt ..plt
+    mov     rdi, rbx
+    call    ha_kept_free                    ; (C4e)
     mov     rdi, rbx
     call    free wrt ..plt
     pop     rbx
