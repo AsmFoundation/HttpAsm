@@ -339,6 +339,7 @@ extern httpasm_tls13_new_session_ticket_read ; int (ext, body, length, uint64_t 
 extern httpasm_tls13_key_update_read ; int (body, length): 0, 1, -alert
 extern httpasm_tls_random            ; int (context, out, length): getrandom as the engine's random source
 extern httpasm_tls_time              ; uint64_t (context): CLOCK_REALTIME's milliseconds as the engine's clock (4e)
+extern httpasm_quic_room             ; void * (context, memory, octets): the heap as a QUIC connection's room (C4g)
 extern httpasm_tls13_binder          ; int (hash, psk, psk_length, external, transcript_hash, binder): 0, -1
 extern httpasm_tls13_ticket_keys_add ; int (httpasm_tls13_ticket_keys *keys, name[16], secret[32]): 0, -1
 extern httpasm_tls13_replay_init     ; int (httpasm_tls13_replay *filter, size, tolerance, now): 0, -1

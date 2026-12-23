@@ -287,6 +287,32 @@ public sealed class H3ClientEdgesTests
     }
 
     /// <summary>
+    /// (M5's client, C4g) An answer of 512 KiB whose first packet the network loses, every copy of it, until the client acknowledged 500,000 octets
+    /// behind it: the client holds them, as its flow control let them come (RFC 9000 2.2), and answers whole once the first octets
+    /// came.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-2.2-2")]
+    public void HoldsAnAnswerBehindALostPacket()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = HttpsServerTests.Pattern(512 * 1024);
+        FirstLost? lost = null;
+        using var server = new H3ScriptServer((s, r) =>
+        {
+            lost = new FirstLost(s.Connection, false, r.Stream, 500_000);
+            s.LoseSent = lost.Judge;
+            s.Write(r.Stream, [.. s.Head(r.Stream, (":status", "200")), .. H3Wire.Frame(0, body)]);
+        }, settings: []);
+        using HttpsClientConfig config = H3ClientTests.ClientConfig();
+        using AsmClient client = Connect(server, config);
+        ClientResult answer = client.Send("GET", "/large");
+        Assert.True(answer.Result == 0, $"{answer.Result}: {server.Describe()}");
+        Assert.True(body.AsSpan().SequenceEqual(answer.Body), $"the body differs at {body.AsSpan().CommonPrefixLength(answer.Body)}");
+        Assert.True(lost is { Passed: true, Lost: > 0 }, $"{lost?.Lost} lost, passed: {lost?.Passed}");
+    }
+
+    /// <summary>
     /// QPACK's encoder stream through the client's tail: a hundred Set Dynamic Table Capacity 0 instructions in one write
     /// - more than the tail's 64 octets: taken in rounds, every one allowed - and the connection serves; an instruction
     /// cut across two requests' answers (Set Dynamic Table Capacity's first octet, 0x3F, with one; then 0x00 - capacity
@@ -479,6 +505,33 @@ public sealed class H3ClientEdgesTests
         using AsmClient poster = Connect(early, config);
         ClientResult answered = poster.Send("POST", "/", new byte[1 << 20]);
         Assert.Equal((0, "ok"), (answered.Result, answered.Text));
+    }
+
+    /// <summary>
+    /// (M5's client, C4g) A server that breaks QUIC's own rules, below HTTP/3's - a frame of a type no one defined (RFC 9000 12.4) -: the client's
+    /// transport closes the connection with FRAME_ENCODING_ERROR, the request under way ends -EPROTO, and a later one finds no connection.
+    /// </summary>
+    [Fact]
+    public void ClosesWhatBreaksQuicsOwnRules()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new H3ScriptServer((s, r) =>
+        {
+            if (r.Path == "/ok")
+            {
+                Ok(s, r);
+                return;
+            }
+
+            s.Forge([0x21]);
+        }, settings: []);
+        using HttpsClientConfig config = H3ClientTests.ClientConfig();
+        using AsmClient client = Connect(server, config);
+        AssertOk(client);
+        Assert.Equal(Eproto, client.Send("GET", "/").Result);
+        server.Await(e => e.Kind == QuicApi.EventClosed && e.A == 0x07 && (e.Flags & QuicApi.EfPeer) != 0 && (e.Flags & QuicApi.EfApplication) == 0,
+            "the client's transport close with FRAME_ENCODING_ERROR");
+        Assert.Equal(Enotconn, client.Send("GET", "/ok").Result);
     }
 
     /// <summary>

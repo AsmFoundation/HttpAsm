@@ -20,6 +20,12 @@
 ; (blocks of HTTPASM_QUIC_POOL_BLOCK octets, one chunk record each, kept per stream by ascending
 ; offset) and are told from it once the gap fills. Data that finds the caller's event array full is
 ; copied into the pool as well and told by the report pass, at the end of this call or a later one.
+; (C4g) The pool starts in the connection's own memory (config.reassembly) and moves into the caller's
+; (config.room) as it fills, up to what our flow control lets the peer have on its way: a stream's order
+; "requires that an endpoint buffer any data that is received out of order, up to the advertised flow
+; control limit" (RFC 9000 2.2). A pool that stays small is worse than slow: a peer that sends new data
+; before what it lost, as msquic does, has every later packet dropped, hears no acknowledgment, and
+; never comes to what the pool waits for (found 2026-12-23: .NET's uploads, for good, after one loss).
 ; A pool with no room drops the packet (ha_quic_frames' "drop" answer: it is never acknowledged, so
 ; the peer sends its frames again - RFC 9000 13.1). The frames of that packet before the one that
 ; found no room were acted on: every stream frame's effect is idempotent (offsets, limits that only
@@ -65,6 +71,15 @@ HQ_HASH_K           equ 0x9E3779B97F4A7C15  ; the index's multiplier (2^64 / the
 HQ_STREAM_SHIFT     equ HA_QUIC_STREAM_SHIFT    ; (conn.inc: the memory walk shares it)
 HQ_CHUNK_SHIFT      equ 5
 HQ_BLOCK_SHIFT      equ 8                   ; HTTPASM_QUIC_POOL_BLOCK (256)
+HQ_WALK             equ 4096                ; (C4g) the steps a call takes along the held chunks at most, whatever its
+                                            ; datagram asks: a frame's place is found from the last chunk or the
+                                            ; first, and one further in than this is dropped, for the peer to send again
+                                            ; - by when the gap before it is filled
+HQ_POOL_MORE        equ 512                 ; (C4g) blocks beside four times the last ones, as the pool grows: twice what the
+                                            ; longest datagram's octets fill in order (65,527: 256), so one move a call is
+                                            ; enough (one cut into thousands of pieces apart may find it is not: dropped, and
+                                            ; the next call moves again)
+HQ_WINDOW_MOST      equ 1 << 30             ; (C4g) a receive window past it counts as that for the pool's bound
 HQ_MAX_FRAME_DATAGRAM equ HTTPASM_QUIC_MIN_DATAGRAM - (1 + HTTPASM_QUIC_CID_MAX + 4) - HTTPASM_QUIC_TAG
                                             ; the longest DATAGRAM frame a 1,200-octet 1-RTT packet
                                             ; holds whatever the peer's ID (1,159): what
@@ -201,7 +216,9 @@ ha_quic_hash_remove:
 ; ha_quic_streams_setup - a connection's stream state from its configuration (ha_quic_setup, after
 ; the carve): every slot free in its pool (the peer's bidi, its uni, ours: lower slots first), each
 ; with its segment ring; the index empty; the pool's chunks free; the limits we advertise (our
-; parameters' initial_max_streams_* and initial_max_data); the datagrams' urgency.
+; parameters' initial_max_streams_* and initial_max_data); the datagrams' urgency. (Run again when a server
+; refuses 0-RTT: its word comes before the first packet a client could open with stream data in it, so
+; the pool is where it was, in the connection's own memory, and empty.)
 ;   In: rbx the connection (carved). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_streams_setup:function hidden (ha_quic_streams_setup.end - ha_quic_streams_setup)
@@ -267,11 +284,31 @@ ha_quic_streams_setup:
     inc     ecx
     xor     eax, eax
     rep     stosd
-    ; The chunks, each free: the map's first `chunks` bits set, the rest of its last qword clear (no
-    ; chunk there to take).
-    mov     ecx, [r12 + httpasm_quic_config.reassembly]
-    shr     ecx, HQ_BLOCK_SHIFT             ; the chunks (config_init rounded the pool to blocks)
-    mov     rdi, [rbx + ha_quic_conn.chunk_map]
+    mov     [rbx + ha_quic_conn.spent_chunks], eax
+    pop     r12
+    ; (falls through: the pool)
+
+; -----------------------------------------------------------------------------
+; ha_quic_pool_home - the reassembly pool in the connection's own memory, every block free: where it starts, and
+; where it comes back to from memory of config.room's (ha_quic_pool_settle).
+;   In: rbx the connection, .pool_taken 0. Clobbers rax, rcx, rdx, rdi, r8.
+; -----------------------------------------------------------------------------
+ha_quic_pool_home:
+    mov     rdi, [rbx + ha_quic_conn.pool_own]
+    mov     [rbx + ha_quic_conn.pool], rdi
+    mov     r8, [rbx + ha_quic_conn.config]
+    mov     ecx, [r8 + httpasm_quic_config.reassembly]
+    add     rdi, rcx                        ; the blocks' records, right behind them (ha_quic_layout)
+    mov     [rbx + ha_quic_conn.chunks], rdi
+    mov     edx, ecx
+    shr     edx, HQ_BLOCK_SHIFT - HQ_CHUNK_SHIFT
+    add     rdi, rdx                        ; and their free map
+    mov     [rbx + ha_quic_conn.chunk_map], rdi
+    shr     ecx, HQ_BLOCK_SHIFT             ; the blocks (config_init rounded the pool to them)
+    mov     [rbx + ha_quic_conn.pool_blocks], ecx
+    mov     dword [rbx + ha_quic_conn.pool_walk], HQ_WALK
+    mov     dword [rbx + ha_quic_conn.chunk_hint], 0    ; (as it is by now: no free block lies below the hint, and all are)
+    ; Each chunk free: the map's first ones set, the rest of its last qword clear (no chunk there to take).
 .map:
     cmp     ecx, 64
     jb      .map_tail
@@ -287,23 +324,161 @@ ha_quic_streams_setup:
     dec     rax                             ; the low ecx bits
     mov     [rdi], rax
 .mapped:
-    mov     dword [rbx + ha_quic_conn.chunk_hint], 0
-    mov     dword [rbx + ha_quic_conn.spent_chunks], 0
-    pop     r12
+    ret
+ha_quic_streams_setup.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_pool_settle - (C4g) memory of config.room's that no event points into any more goes back to it: what the pool left
+; during the last call and, once nothing is held, what the pool is in - it is in the connection's own again.
+;   In: rbx the connection (.pool_grown not 0), the last call's events done with. Clobbers rax, rcx, rdx,
+;   r8-r11 and the vector registers (config.room's); keeps rsi, which httpasm_quic_expire's time is in.
+; -----------------------------------------------------------------------------
+global ha_quic_pool_settle:function hidden (ha_quic_pool_settle.end - ha_quic_pool_settle)
+align 16
+ha_quic_pool_settle:
+    push    rsi
+    push    rdi
+    mov     rsi, [rbx + ha_quic_conn.pool_left]
+    mov     qword [rbx + ha_quic_conn.pool_left], 0
+    test    rsi, rsi
+    jz      .now
+    call    .give
+.now:
+    cmp     dword [rbx + ha_quic_conn.pool_taken], 0
+    jne     .out
+    mov     rsi, [rbx + ha_quic_conn.pool_grown]
+    mov     qword [rbx + ha_quic_conn.pool_grown], 0
+    call    .give
+    call    ha_quic_pool_home
+.out:
+    pop     rdi
+    pop     rsi
+    ret
+
+; .give: rsi, memory of config.room's, back to it.
+.give:
+    push    rbp
+    mov     rbp, rsp
+    mov     rax, [rbx + ha_quic_conn.config]
+    mov     rdi, [rax + httpasm_quic_config.room_context]
+    xor     edx, edx                        ; no octets: taken back
+    and     rsp, -16                        ; (the core's own calls keep no alignment)
+    call    [rax + httpasm_quic_config.room]
+    mov     rsp, rbp
+    pop     rbp
     ret
 .end:
 
 ; -----------------------------------------------------------------------------
+; ha_quic_pool_grow - (C4g) every block is taken: the pool moves, whole, into memory of config.room's with four times its blocks
+; and HQ_POOL_MORE, within what our flow control lets the peer have on its way: the receive window, a quarter more
+; for blocks that are not full, and HQ_POOL_MORE. The chunks keep their numbers, so every list stays as it is. The last call's
+; and this one's events may point into what it leaves: the connection's own memory stays as it is, and config.room's
+; goes back in the next call (ha_quic_pool_settle).
+;   In: rbx the connection, no chunk free. Out: CF clear, new chunks free; or CF set, the pool as it was: there is no
+;   config.room, it gave nothing, the bound is reached, or the pool left memory of config.room's in this call already
+;   (.pool_left keeps one). Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+ha_quic_pool_grow:
+    push    r12
+    push    r13
+    push    r14
+    push    rbp
+    mov     rbp, rsp
+    mov     r12, [rbx + ha_quic_conn.config]
+    cmp     qword [r12 + httpasm_quic_config.room], 0
+    je      .stays
+    cmp     qword [rbx + ha_quic_conn.pool_left], 0
+    jne     .stays
+    mov     rdx, [rbx + ha_quic_conn.recv_window]
+    mov     eax, HQ_WINDOW_MOST
+    cmp     rdx, rax
+    cmova   rdx, rax
+    lea     rdx, [rdx + rdx * 4]
+    shr     rdx, 2 + HQ_BLOCK_SHIFT         ; five quarters of the window, in blocks
+    add     edx, HQ_POOL_MORE
+    mov     r13d, [rbx + ha_quic_conn.pool_blocks]
+    lea     r14d, [r13 * 4 + HQ_POOL_MORE]
+    cmp     r14d, edx
+    cmova   r14d, edx
+    and     r14d, -64                       ; (whole qwords of the map)
+    cmp     r14d, r13d
+    jbe     .stays
+    ; The memory: the blocks, a record for each, their map.
+    mov     edx, r14d
+    imul    rdx, rdx, HTTPASM_QUIC_POOL_BLOCK + ha_quic_chunk_size
+    mov     eax, r14d
+    shr     eax, 3
+    add     rdx, rax
+    mov     rdi, [r12 + httpasm_quic_config.room_context]
+    xor     esi, esi                        ; (none taken back)
+    and     rsp, -16                        ; (the core's own calls keep no alignment)
+    call    [r12 + httpasm_quic_config.room]
+    mov     rsp, rbp
+    test    rax, rax
+    jz      .stays
+    mov     r8, rax
+    mov     rdi, r8
+    mov     rsi, [rbx + ha_quic_conn.pool]
+    mov     ecx, r13d
+    shl     rcx, HQ_BLOCK_SHIFT
+    rep     movsb
+    mov     edi, r14d
+    shl     rdi, HQ_BLOCK_SHIFT
+    add     rdi, r8
+    mov     rsi, [rbx + ha_quic_conn.chunks]
+    mov     [rbx + ha_quic_conn.chunks], rdi
+    mov     ecx, r13d
+    shl     rcx, HQ_CHUNK_SHIFT
+    rep     movsb
+    ; The map: the old chunks taken, the new ones free.
+    mov     edi, r14d
+    imul    rdi, rdi, HTTPASM_QUIC_POOL_BLOCK + ha_quic_chunk_size
+    add     rdi, r8
+    mov     [rbx + ha_quic_conn.chunk_map], rdi
+    mov     ecx, r13d
+    shr     ecx, 6                          ; the qwords of old chunks alone
+    mov     edx, ecx
+    xor     eax, eax
+    rep     stosq
+    mov     ecx, r13d
+    or      rax, -1
+    shl     rax, cl                         ; (by the old chunks past the last whole qword: cl's low six bits)
+    stosq
+    mov     ecx, r14d
+    shr     ecx, 6
+    sub     ecx, edx
+    dec     ecx
+    or      rax, -1
+    rep     stosq
+    mov     [rbx + ha_quic_conn.chunk_hint], edx
+    mov     rax, [rbx + ha_quic_conn.pool_grown]
+    mov     [rbx + ha_quic_conn.pool_left], rax     ; (0 when it was the connection's own)
+    mov     [rbx + ha_quic_conn.pool_grown], r8
+    mov     [rbx + ha_quic_conn.pool], r8
+    mov     [rbx + ha_quic_conn.pool_blocks], r14d
+    clc
+.out:
+    pop     rbp
+    pop     r14
+    pop     r13
+    pop     r12
+    ret
+.stays:
+    stc
+    jmp     .out
+
+; -----------------------------------------------------------------------------
 ; ha_quic_chunk_take - a free chunk, the lowest (so the blocks one frame takes lie side by side when
-; the pool's free space does): its map bit cleared, the search's hint moved to its qword.
+; the pool's free space does): its map bit cleared, the search's hint moved to its qword. (C4g) With none free, the pool
+; grows where it may.
 ;   In: rbx the connection. Out: eax the chunk's index, CF clear; or CF set when every chunk is taken.
-;   Clobbers rcx, rdx, r8, r9.
+;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 ha_quic_chunk_take:
-    mov     r8, [rbx + ha_quic_conn.config]
-    mov     r9d, [r8 + httpasm_quic_config.reassembly]
-    shr     r9d, HQ_BLOCK_SHIFT
+    mov     r9d, [rbx + ha_quic_conn.pool_blocks]
     add     r9d, 63
     shr     r9d, 6                          ; the map's qwords
     mov     r8, [rbx + ha_quic_conn.chunk_map]
@@ -318,6 +493,7 @@ ha_quic_chunk_take:
     jmp     .scan
 .found:
     mov     [rbx + ha_quic_conn.chunk_hint], ecx
+    inc     dword [rbx + ha_quic_conn.pool_taken]
     bsf     rdx, rax
     btr     qword [r8 + rcx * 8], rdx
     mov     eax, ecx
@@ -327,8 +503,9 @@ ha_quic_chunk_take:
     ret
 .none:
     mov     [rbx + ha_quic_conn.chunk_hint], ecx
-    stc
-    ret
+    call    ha_quic_pool_grow
+    jnc     ha_quic_chunk_take
+    ret                                     ; (CF set)
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_chunk_put - chunk eax free again: its map bit set, the hint moved back to its qword when
@@ -337,6 +514,7 @@ ha_quic_chunk_take:
 ; -----------------------------------------------------------------------------
 align 16
 ha_quic_chunk_put:
+    dec     dword [rbx + ha_quic_conn.pool_taken]
     mov     ecx, eax
     shr     ecx, 6
     mov     rdx, [rbx + ha_quic_conn.chunk_map]
@@ -802,6 +980,7 @@ align 16
 ha_quic_chunks_free:
     mov     eax, [r12 + ha_quic_stream.held]
     mov     dword [r12 + ha_quic_stream.held], 0
+    mov     dword [r12 + ha_quic_stream.held_last], 0   ; (never read again as it stands: such a stream holds nothing more)
     and     byte [r12 + ha_quic_stream.news], ~SN_DATA
 .chunk:
     test    eax, eax
@@ -820,13 +999,16 @@ ha_quic_chunks_free:
 ; -----------------------------------------------------------------------------
 ; ha_quic_reclaim - the chunks told during the previous call (their events pointed into them, valid
 ; until this call) back to the pool; (4c) the IDs of ours whose RETIRED_ID the previous call told
-; freed likewise. Called first by httpasm_quic_receive and _expire.
-;   In: rbx the connection. Clobbers rax, rcx, rdx.
+; freed likewise; (C4g) then what config.room gave and nothing needs any more (ha_quic_pool_settle), and
+; this call's steps along the held chunks. Called first by httpasm_quic_receive and _expire.
+;   In: rbx the connection. Clobbers rax, rcx, rdx, and with memory of config.room's r8-r11 and the
+;   vector registers.
 ; -----------------------------------------------------------------------------
 global ha_quic_reclaim:function hidden (ha_quic_reclaim.end - ha_quic_reclaim)
 align 16
 ha_quic_reclaim:
     call    ha_quic_ids_reclaim
+    mov     dword [rbx + ha_quic_conn.pool_walk], HQ_WALK
     mov     eax, [rbx + ha_quic_conn.spent_chunks]
     mov     dword [rbx + ha_quic_conn.spent_chunks], 0
 .chunk:
@@ -841,19 +1023,25 @@ ha_quic_reclaim:
     pop     rax
     jmp     .chunk
 .done:
+    cmp     qword [rbx + ha_quic_conn.pool_grown], 0
+    jne     ha_quic_pool_settle             ; (a tail call)
     ret
 .end:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_hold - octets of a stream copied into the pool (RFC 9000 2.2: data past the delivered
-; offset, or in order with no event room), a block per chunk taken lowest first - so a frame's
-; blocks lie side by side when the pool's free space allows, and are told as one - each chunk put
-; into the stream's list by ascending offset; a block another chunk of the stream already holds
-; whole is not copied again (a retransmission). Overlaps are kept: ha_quic_flush tells each octet
-; once.
+; offset, or in order with no event room), a block per chunk taken lowest first - so octets that follow
+; each other lie side by side when the pool's free space allows, and are told as one - each chunk put
+; into the stream's list by ascending offset. (C4g) What the list holds already is not copied again, however it
+; was cut (a retransmission): no two chunks of a stream hold the same octet. What follows a chunk's octets goes on in
+; its block while that has room: small frames in order behind a gap fill the blocks they take, where a block each would
+; meet the pool's bound long before flow control's. The place is looked for from the list's last chunk when that starts at
+; or before the octets, else from its first, and each block's from the one before it: what comes in order behind a gap
+; finds its own at once, however much waits.
 ;   In: rbx the connection, r12 the stream, rsi the octets, rdx their stream offset, rcx their
-;   count, r8d CF_* flags. Out: eax 0, or 1 when the pool ran out (the packet must be dropped; the
-;   chunks already made stay, as good as any). Clobbers the caller-saved registers.
+;   count, r8d CF_* flags. Out: eax 0, or 1 when the pool ran out, or (C4g) the call's steps along the held
+;   chunks (the packet must be dropped; the chunks already made stay, as good as any). Clobbers the
+;   caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 ha_quic_hold:
@@ -866,36 +1054,77 @@ ha_quic_hold:
     mov     r14, rdx                        ; their offset
     mov     r15, rcx                        ; their count
     mov     [rsp], r8d
+    xor     r9d, r9d                        ; the chunk before the place (+1; 0: the head)
+    mov     eax, [r12 + ha_quic_stream.held_last]
+    test    eax, eax
+    jz      .block                          ; (nothing held)
+    lea     ecx, [rax - 1]
+    shl     rcx, HQ_CHUNK_SHIFT
+    add     rcx, [rbx + ha_quic_conn.chunks]
+    cmp     r14, [rcx + ha_quic_chunk.offset]
+    jae     .block
+    mov     eax, [r12 + ha_quic_stream.held]
 .block:
     test    r15, r15
     jz      .held
-    mov     rbp, r15
-    cmp     rbp, HTTPASM_QUIC_POOL_BLOCK
-    jbe     .sized
-    mov     ebp, HTTPASM_QUIC_POOL_BLOCK
-.sized:
-    ; The place in the list: after every chunk that starts at or before it; on the way, a chunk
-    ; that holds [offset, offset + n) whole makes the copy needless.
-    xor     r9d, r9d                        ; the chunk before the place (+1; 0: the head)
-    mov     eax, [r12 + ha_quic_stream.held]
+    ; The place in the list: after every chunk that starts at or before the octets, those of them such a chunk
+    ; holds passed over on the way.
 .walk:
+    mov     rdx, r15                        ; (no chunk after them bounds what goes into a block)
     test    eax, eax
     jz      .place
+    dec     dword [rbx + ha_quic_conn.pool_walk]
+    js      .full
     lea     ecx, [rax - 1]
     shl     rcx, HQ_CHUNK_SHIFT
     add     rcx, [rbx + ha_quic_conn.chunks]
     mov     rdx, [rcx + ha_quic_chunk.offset]
-    cmp     rdx, r14
-    ja      .place
-    movzx   r10d, word [rcx + ha_quic_chunk.length]
-    add     rdx, r10
-    lea     r11, [r14 + rbp]
-    cmp     rdx, r11
-    jae     .next_block                     ; held whole already
+    sub     rdx, r14
+    ja      .place                          ; it starts past them: they go up to it
     mov     r9d, eax
     mov     eax, [rcx + ha_quic_chunk.next]
+    movzx   r10d, word [rcx + ha_quic_chunk.length]
+    add     rdx, r10                        ; what it holds of them (signed: it may end before them)
+    jle     .walk
+    cmp     rdx, r15
+    jae     .held                           ; all there is left
+    add     r13, rdx
+    add     r14, rdx
+    sub     r15, rdx
     jmp     .walk
 .place:
+    ; rbp octets for one block: up to the next chunk's (rdx), to a block's end, to theirs.
+    mov     ebp, HTTPASM_QUIC_POOL_BLOCK
+    cmp     rbp, rdx
+    cmova   rbp, rdx
+    cmp     rbp, r15
+    cmova   rbp, r15
+    ; The block of the chunk before them, where they follow its octets and it has room (0-RTT's and 1-RTT's octets
+    ; apart: an event says which it tells).
+    test    r9d, r9d
+    jz      .take
+    lea     edi, [r9 - 1]
+    mov     r10, rdi
+    shl     r10, HQ_CHUNK_SHIFT
+    add     r10, [rbx + ha_quic_conn.chunks]
+    movzx   ecx, word [r10 + ha_quic_chunk.length]
+    mov     rdx, [r10 + ha_quic_chunk.offset]
+    add     rdx, rcx
+    cmp     rdx, r14
+    jne     .take
+    mov     edx, [rsp]
+    cmp     dx, [r10 + ha_quic_chunk.flags]
+    jne     .take
+    mov     edx, HTTPASM_QUIC_POOL_BLOCK
+    sub     edx, ecx
+    jz      .take
+    cmp     rbp, rdx
+    cmova   rbp, rdx
+    add     [r10 + ha_quic_chunk.length], bp
+    shl     rdi, HQ_BLOCK_SHIFT
+    add     rdi, rcx
+    jmp     .copy
+.take:
     push    r9
     push    rax                             ; the chunk after the place (+1; 0: none)
     call    ha_quic_chunk_take
@@ -921,16 +1150,23 @@ ha_quic_hold:
     shl     rdx, HQ_CHUNK_SHIFT
     add     rdx, [rbx + ha_quic_conn.chunks]
     mov     [rdx + ha_quic_chunk.next], ecx
-    jmp     .copy
+    jmp     .linked
 .head:
     mov     [r12 + ha_quic_stream.held], ecx
-.copy:
+.linked:
+    test    r10d, r10d
+    jnz     .behind
+    mov     [r12 + ha_quic_stream.held_last], ecx
+.behind:
+    mov     r9d, ecx                        ; (the next block's place is looked for from here)
+    mov     eax, r10d
     shl     rdi, HQ_BLOCK_SHIFT
+.copy:
+    ; (rdi: where in the pool; eax the chunk after the place, r9d the one before what is left)
     add     rdi, [rbx + ha_quic_conn.pool]
     mov     rsi, r13
     mov     rcx, rbp
     rep     movsb
-.next_block:
     add     r13, rbp
     add     r14, rbp
     sub     r15, rbp
@@ -952,7 +1188,7 @@ ha_quic_hold:
 ; ha_quic_flush - the stream's held data that is in order now, told from the pool while the array
 ; has room (each octet once: a chunk's part below the delivered offset skipped, a chunk wholly
 ; below it freed untold), then - every octet told and the final size reached - the FIN alone.
-; Chunks whose blocks lie side by side and whose octets follow on (a frame held whole, its blocks
+; Chunks whose blocks lie side by side and whose octets follow on (what came in order behind a gap: its blocks
 ; full but the last) are told as one event. A chunk told goes to the spent list (its event points
 ; into its block until the next call).
 ;   In: rbx the connection, r12 the stream. Out: eax 0 when nothing in order is left untold, 1 when
@@ -984,7 +1220,7 @@ ha_quic_flush:
     ja      .tell
     ; Wholly told already (an overlap of what came before): freed untold.
     mov     eax, [r14 + ha_quic_chunk.next]
-    mov     [r12 + ha_quic_stream.held], eax
+    call    .begins
     mov     eax, r13d
     call    ha_quic_chunk_put
     jmp     .chunk
@@ -1060,7 +1296,7 @@ ha_quic_flush:
     mov     eax, edx
     jmp     .spend
 .spent:
-    mov     [r12 + ha_quic_stream.held], ebp
+    call    .begins
     jmp     .chunk
 .fin:
     ; Every octet told: the FIN by itself when it was not told with the last of them.
@@ -1097,6 +1333,15 @@ ha_quic_flush:
     call    ha_quic_news
     mov     eax, 1
     jmp     .out
+
+; .begins: the stream's held chunks begin with eax (+1; 0: none is left, nor a last one).
+.begins:
+    mov     [r12 + ha_quic_stream.held], eax
+    test    eax, eax
+    jnz     .begun
+    mov     [r12 + ha_quic_stream.held_last], eax
+.begun:
+    ret
 
 ; .flags: edx |= EF_OPENED (a peer's stream not told yet) and EF_FIN (rax, the event's end, is the
 ; final size). Clobbers nothing else.

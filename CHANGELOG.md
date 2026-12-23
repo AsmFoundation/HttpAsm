@@ -10,6 +10,32 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Fixed: one refused clock read could stop the blocking HTTP/3 client for hours (2026-12-23)
+
+Where a seccomp filter refuses `clock_gettime`, the client over QUIC counts time by its own waits. A read refused once, between a deadline and
+the wait for it, made that wait as long as the machine had been up. A refused read now repeats the last one. Found by the fault sweep, which
+fails every read of that clock from now on. Not released yet.
+
+### Fixed: a connection ended by its first datagram never told CLOSED (2026-12-23)
+
+A client's first datagram may carry a CONNECTION_CLOSE. `httpasm_quic_accept` answered -2 as documented, but no later call told
+`HTTPASM_QUIC_EVENT_CLOSED`, on which a program of the C API frees what it keeps for a connection. The next `httpasm_quic_receive` or `_expire`
+tells it now, as it did where the server itself had closed. The library's own server ends such a connection by the answer and was not
+affected. Found by fuzzing. An events array with no slot left keeps CLOSED for the next call too, whatever its size. Not released yet.
+
+### Fixed: an HTTP/3 upload could stop for good after one lost packet (2026-12-23)
+
+A server held 32 KiB of what came past a lost packet and dropped every later one, though its flow control had let megabytes come. A client that
+sends new data before what it lost, as msquic does and so .NET's `HttpClient`, then never came to the packet the server waited for: uploads of
+1 MiB, four at once, hung in seconds. Servers and clients now hold what their flow control lets come (RFC 9000 2.2), in memory taken as it is
+needed and given back once nothing waits.
+
+- `httpasm_quic_config.room` and `room_context`, an `httpasm_quic_room_fn`: that memory's source. The library's own servers and clients take
+  `httpasm_quic_room`, the heap, where a configuration names none. A connection of the caller's own, with neither, holds
+  `config.reassembly`'s octets as before.
+- `httpasm_quic_config` grew to 488 octets and `HTTPASM_QUIC_CONNECTION_SIZE` to 9,024. `httpasm_quic_config_h3_client` keeps 32 KiB in each
+  connection where it kept 1 MiB. Not released yet.
+
 ### Added: sessions resumed, and early data as an option, over HTTP/3 (2026-12-23)
 
 M5's client, C4e, in the asynchronous upstream client and the .NET handler. A later HTTP/3 connection to a server resumes the TLS session an

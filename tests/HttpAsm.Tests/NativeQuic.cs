@@ -680,6 +680,14 @@ internal static unsafe partial class Native
     /// <param name="connection">The connection.</param>
     [LibraryImport(Library, EntryPoint = "httpasm_quic_wipe")]
     internal static partial void QuicWipe(byte* connection);
+
+    /// <summary>(M5's client, C4g) void *httpasm_quic_room(context, memory, octets): the heap as an httpasm_quic_room_fn.</summary>
+    /// <param name="context">Unused.</param>
+    /// <param name="memory">What goes back, or null.</param>
+    /// <param name="octets">What is asked for, or 0.</param>
+    /// <returns>The memory, or null when there is none; nothing that means anything where memory went back.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_room")]
+    internal static partial void* QuicRoom(void* context, void* memory, nuint octets);
 }
 
 /// <summary>httpasm_address (httpasm.h; httpasm_quic_address of M4 step 4a-2 until 2026-12-18, when the owner's "one
@@ -778,7 +786,7 @@ internal struct QuicPath
 
 /// <summary>httpasm_quic_config (httpasm.h, M4 step 4a-2; 4b's stream fields; 4c's IDs, MTU and steering; 5d's Careful
 /// Resume, 7c's application context, M4 step 12a's NEW_TOKEN claims register), 472 octets: what a role's connections
-/// share, kept by pointer while they live.</summary>
+/// share, kept by pointer while they live; (M5's client, C4g) then the room for what comes out of order: 488.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct QuicConfig
 {
@@ -834,7 +842,7 @@ internal unsafe struct QuicConfig
     /// <summary>(4b) The writes a stream keeps until acknowledged (0: 8; 4,096 at most).</summary>
     public uint Segments;
 
-    /// <summary>(4b) The reassembly pool's octets, in blocks of 1,024 (0: 32,768; 64 MiB at most).</summary>
+    /// <summary>(4b) The reassembly pool's octets in the connection's own memory, in blocks of 256 (0: 32,768; 64 MiB at most).</summary>
     public uint Reassembly;
 
     /// <summary>(4b) The DATAGRAM queue's octets (0: 4,096 when the parameters take DATAGRAM frames, else none).</summary>
@@ -897,6 +905,13 @@ internal unsafe struct QuicConfig
     /// connections' now in milliseconds - each token that validates is claimed as of its making, so it validates once (RFC
     /// 9000 8.1.4-5#3); null: no register.</summary>
     public Replay* TokenClaims;
+
+    /// <summary>(M5's client, C4g) Memory for stream data that waits past <see cref="Reassembly"/>'s octets, an httpasm_quic_room_fn: null
+    /// for none (what finds no place is dropped, unacknowledged), <see cref="RoomContext"/> its first argument.</summary>
+    public delegate* unmanaged<void*, void*, nuint, void*> Room;
+
+    /// <summary>(C4g) <see cref="Room"/>'s context.</summary>
+    public void* RoomContext;
 }
 
 /// <summary>httpasm_quic_event (httpasm.h, M4 step 4a-2), 40 octets.</summary>

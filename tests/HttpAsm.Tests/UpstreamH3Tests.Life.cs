@@ -549,6 +549,33 @@ public sealed unsafe partial class UpstreamH3Tests
     }
 
     /// <summary>
+    /// (C4g) An answer of 512 KiB whose first packet the network loses, every copy of it, until the client acknowledged 500,000 octets behind it: the
+    /// client holds them, as its flow control let them come (RFC 9000 2.2), and tells the answer whole once the first octets came.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9000-2.2-2")]
+    public void HoldsAnAnswerBehindALostPacket()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = HttpsServerTests.Pattern(512 * 1024);
+        FirstLost? lost = null;
+        RawH3Origin? running = null;
+        using var origin = new RawH3Origin((peer, request) =>
+        {
+            lost = new FirstLost(peer.Connection, false, request.Stream, 500_000);
+            running!.LoseSent = lost.Judge;
+            peer.Answer(request.Stream, body);
+        });
+        running = origin;
+        Against(origin, upstream =>
+        {
+            using var engine = new H2Engine();
+            Assert.True(body.AsSpan().SequenceEqual(Get(engine, upstream).Body), $"the body differs, {origin.Describe()}");
+            Assert.True(lost is { Passed: true, Lost: > 0 }, $"{lost?.Lost} lost, passed: {lost?.Passed}");
+        });
+    }
+
+    /// <summary>
     /// A network that loses one datagram in seven each way, a generator of its own for each direction: the n-th datagram of a
     /// direction meets the same fate in every run. Footgun: a formula of the count is easily no chance at all - one that
     /// stepped by nearly a multiple of seven lost seven in a row, then none for forty, and a run of lost acknowledgments costs

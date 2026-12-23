@@ -53,4 +53,26 @@ state is zeroed). Now only a slot the stream index finds under its ID counts - a
   acknowledged. Without the call it fails.
 - The stress script: **0 stalls in 400 runs** after the fix, against 23 in about 250 before.
 
+## Two weeks later: .NET's client
+
+The fix was a sender's, and it cured HttpAsm's own. The receiver's rule stood: 32 KiB for what comes past a gap, whatever
+flow control had let come. On 2026-12-23 the client's benchmark ran .NET's `HttpClient` against the server over HTTP/3:
+uploads of 1 MiB, four at once, stopped after 5, 31, 88, 569 requests, and never went on.
+
+A capture, decrypted with the server's keys, showed why. msquic, which .NET speaks QUIC through, hands its streams' data out
+first come, first served: what a stream lost waits behind the new data of the streams after it. RFC 9000 13.3 would have it
+the other way round ("Endpoints SHOULD prioritize retransmission of data over sending new data"), but it is no more than a
+SHOULD.
+
+1. One packet of stream A was lost. The next 21 were held and acknowledged, and the pool was full.
+2. msquic knew at once that the packet was lost, and queued its octets behind stream B's.
+3. Every packet of B's went past gaps into the full pool and was dropped, unacknowledged. The congestion window filled.
+4. Its probes carried B's next octets, never A's lost ones. No acknowledgment came, so nothing moved again.
+
+**The receiver was wrong.** RFC 9000 2.2 says what it owes: "Delivering an ordered byte stream requires that an endpoint
+buffer any data that is received out of order, up to the advertised flow control limit." So the pool now grows as far as
+flow control lets data come, from memory taken when a gap needs it and given back once nothing waits. The same uploads ran
+through at 1,100 a second, and .NET's client and server are among the interop suite's peers now, over a relay that loses
+packets.
+
 See [Loss recovery](../architecture/quic/loss-recovery.md) and [Streams](../architecture/quic/streams.md).

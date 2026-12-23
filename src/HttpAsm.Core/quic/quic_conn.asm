@@ -59,6 +59,7 @@ extern ha_quic_early_check
 extern ha_quic_early_rejected
 extern ha_quic_pending
 extern ha_quic_reclaim
+extern ha_quic_pool_settle
 extern ha_quic_report
 extern ha_quic_cid_draw
 extern ha_quic_ids_start
@@ -122,8 +123,8 @@ ha_quic_pow2:
 ;   (QC_REASON_MAX octets), the CRYPTO streams' areas, rings and rooms, the received ranges, the
 ;   sent rings with their capacities, the held packets' slots, and (4b) the stream slots (.streams,
 ;   .slot_count; their segment rings after them), the ID index (.stream_hash, .hash_mask), the
-;   pool, its chunks and their free map (.chunk_map), the frame records, the DATAGRAM queue (.dgram,
-;   .dgram_room).
+;   pool (.pool_own; its chunks and their free map right behind it: ha_quic_pool_home), the frame
+;   records, the DATAGRAM queue (.dgram, .dgram_room).
 ;   Clobbers rcx, rdx, r8-r11.
 ; -----------------------------------------------------------------------------
 global ha_quic_layout:function hidden (ha_quic_layout.end - ha_quic_layout)
@@ -328,9 +329,7 @@ ha_quic_layout:
     test    r13, r13
     jz      .pool
     lea     rcx, [r13 + r14]
-    mov     [rbx + ha_quic_conn.pool], rcx
-    add     rcx, rax
-    mov     [rbx + ha_quic_conn.chunks], rcx
+    mov     [rbx + ha_quic_conn.pool_own], rcx
 .pool:
     add     r14, rax
     shr     eax, 8                          ; (a chunk per HTTPASM_QUIC_POOL_BLOCK)
@@ -338,11 +337,6 @@ ha_quic_layout:
     shl     eax, 5                          ; (32 octets a chunk record)
     add     r14, rax
     ; The chunks' free map: a bit a chunk, in whole qwords.
-    test    r13, r13
-    jz      .map
-    lea     rax, [r13 + r14]
-    mov     [rbx + ha_quic_conn.chunk_map], rax
-.map:
     lea     eax, [rcx + 63]
     shr     eax, 6
     shl     eax, 3
@@ -1892,7 +1886,9 @@ httpasm_quic_send_refusal:
 ; connection is CONNECTED and CLOSED once, and a later SESSION (its count the latest) or NEW_TOKEN
 ; (the client keeps the latest token) replaces the call's earlier one - so the four kinds fit
 ; HTTPASM_QUIC_EVENTS_MIN events, and a burst of tickets or NEW_TOKEN frames cannot push the CLOSED
-; that follows them out of a full array. Dropped only when the array is smaller than that.
+; that follows them out of a full array. Dropped only when the array is smaller than their
+; HTTPASM_QUIC_EVENTS_RESERVE slots, and CLOSED not even then: its callers owe it to the next call
+; (QF_CLOSED_OWED) when the array has no room.
 ;   In: rbx the connection, esi the kind, edx the flags, rcx a, r8 b, r9 data, [rsp+8] length (a
 ;   seventh argument). Clobbers rax, rdi, r10, r11.
 ; -----------------------------------------------------------------------------
@@ -1929,9 +1925,11 @@ ha_quic_event:
 ; -----------------------------------------------------------------------------
 ; ha_quic_fail - the connection closed by an error we found (RFC 9000 10.2, 11): CLOSING, our
 ; CONNECTION_CLOSE owed with the error and frame type, the CLOSED event given - or, (4d) in a call
-; with no events array (httpasm_quic_send, which clears it: an AES-GCM limit's close), owed to the
-; next call's report pass (QF_CLOSED_OWED; ha_quic_closed_told). Only the first failure counts (a
-; connection closing or closed keeps its first error).
+; with no events array (httpasm_quic_send, which clears it: an AES-GCM limit's close) or (C4g) with a
+; full one, owed to the next call's report pass (QF_CLOSED_OWED; ha_quic_closed_told). Only the first
+; failure counts (a connection closing or closed keeps its first error). (Mutation testing: owed every
+; time, nothing would show - the report pass is each call's last step, tells the debt first and nothing
+; after it.)
 ;   In: rbx the connection, esi the error code (a transport error, or CRYPTO_ERROR + an alert), edx
 ;   the frame type that caused it (0: none). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1947,8 +1945,9 @@ ha_quic_fail:
     mov     qword [rbx + ha_quic_conn.reason_length], 0 ; (our failures give no reason)
     or      dword [rbx + ha_quic_conn.flags], QF_CLOSE_OWED
     call    ha_quic_close_deadline
-    cmp     qword [rbx + ha_quic_conn.event_capacity], 0
-    jne     .tell
+    mov     rax, [rbx + ha_quic_conn.event_count]
+    cmp     rax, [rbx + ha_quic_conn.event_capacity]
+    jb      .tell
     or      dword [rbx + ha_quic_conn.flags], QF_CLOSED_OWED
     jmp     .done
 .tell:
@@ -1966,10 +1965,12 @@ ha_quic_fail:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_closed_told - (4d) the CLOSED event a failure in httpasm_quic_send owes (ha_quic_fail had no
-; array to give it in), given now by the report pass: the connection's error and frame type, no flags
-; or reason (our failures give none), the debt cleared - unless the array has no room left (a CLOSED
-; fits the reserve of every array of HTTPASM_QUIC_EVENTS_MIN, so only a smaller one), when it stays
-; owed.
+; array to give it in), or (M5's client, C4g) a CONNECTION_CLOSE in a server's first datagram (ha_quic_drain, in
+; httpasm_quic_accept, had none either), or either one's that found its array full, given now by the report pass:
+; the connection's error, frame type and
+; flags (a failure of ours has none), no reason (our failures give none; the peer's went with its datagram), the
+; debt cleared - unless the array has no room left (a CLOSED fits the reserve of every array of
+; HTTPASM_QUIC_EVENTS_MIN, so only a smaller one), when it stays owed.
 ;   In: rbx the connection (the call's array set). Out: CF set when it stays owed. Clobbers the
 ;   caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1983,7 +1984,7 @@ ha_quic_closed_told:
     mov     rcx, [rbx + ha_quic_conn.error]
     mov     r8, [rbx + ha_quic_conn.error_frame]
     mov     esi, HTTPASM_QUIC_EVENT_CLOSED
-    xor     edx, edx
+    mov     edx, [rbx + ha_quic_conn.error_flags]
     xor     r9d, r9d
     push    0                               ; length (the seventh)
     call    ha_quic_event
@@ -2064,7 +2065,9 @@ ha_quic_close_deadline:
 ; -----------------------------------------------------------------------------
 ; ha_quic_drain - the peer ended the connection (its CONNECTION_CLOSE, or a stateless reset):
 ; DRAINING (RFC 9000 10.2.2: nothing more is sent), the CLOSED event with its error, frame type,
-; flags and reason.
+; flags and reason - or, in a server's first datagram (httpasm_quic_accept has no events array) or in a call
+; whose array is full, owed to the next call's report pass (QF_CLOSED_OWED), without the reason, which goes with
+; the datagram.
 ;   In: rbx the connection, rsi the error, rdx the frame type, ecx HTTPASM_QUIC_EF_* flags, r8 the
 ;   reason, r9 its octets. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -2087,12 +2090,21 @@ ha_quic_drain:
     mov     rcx, [rsp]                      ; error
     mov     r8, [rsp + 8]                   ; frame type
     mov     edx, [rsp + 16]                 ; flags
+    mov     rax, [rbx + ha_quic_conn.event_count]
+    cmp     rax, [rbx + ha_quic_conn.event_capacity]
+    jae     .owed
     mov     r9, [rsp + 24]                  ; reason
     mov     rax, [rsp + 32]                 ; its octets
     mov     esi, HTTPASM_QUIC_EVENT_CLOSED
     push    rax
     call    ha_quic_event
     add     rsp, 8
+    jmp     .told
+.owed:
+    mov     [rbx + ha_quic_conn.error], rcx
+    mov     [rbx + ha_quic_conn.error_frame], r8
+    mov     [rbx + ha_quic_conn.error_flags], edx
+    or      dword [rbx + ha_quic_conn.flags], QF_CLOSED_OWED
 .told:
     add     rsp, 40
 .done:
@@ -3046,13 +3058,19 @@ ha_quic_scrub:
 ; -----------------------------------------------------------------------------
 ; void httpasm_quic_wipe(httpasm_quic_connection *c)
 ;   Wipes the connection's secrets: TLS's (httpasm_tls13_wipe), the memory it was given (the keys,
-;   the streams), its own octets; CLOSED.
+;   the streams), its own octets; CLOSED. (C4g) What config.room gave goes back to it, unwiped: it held
+;   the application's data, not the connection's secrets.
 ; -----------------------------------------------------------------------------
 global httpasm_quic_wipe:function (httpasm_quic_wipe.end - httpasm_quic_wipe)
 align 16
 httpasm_quic_wipe:
     push    rbx
     mov     rbx, rdi
+    cmp     qword [rbx + ha_quic_conn.pool_grown], 0
+    je      .roomless
+    mov     dword [rbx + ha_quic_conn.pool_taken], 0    ; (whatever still waits in it)
+    call    ha_quic_pool_settle
+.roomless:
     lea     rdi, [rbx + ha_quic_conn.tls]
     call    httpasm_tls13_wipe
     mov     rdi, [rbx + ha_quic_conn.memory]

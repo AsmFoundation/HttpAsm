@@ -53,6 +53,7 @@ default rel
 %include "internal/driver.inc"
 
 extern ha_tls_random                        ; random.asm: httpasm_tls_random, hidden - its address taken PC-relatively
+extern ha_quic_room                         ; and httpasm_quic_room
 extern ha_uh2_piece_done                    ; uh2.asm (C4b): an upload's first piece back to its caller
 extern ha_uh2_untime                        ;   a stream that waits on its caller has no window running
 extern ha_uh2_time                          ;   one that waits on the server has, from now
@@ -104,7 +105,6 @@ UH3C_STREAMS        equ 256
 UH3C_STREAM_WINDOW  equ 1 << 20
 UH3C_WINDOW         equ UH3C_STREAMS * UH3C_STREAM_WINDOW
 UH3C_UNI_WINDOW     equ 65536
-UH3C_REASSEMBLY     equ 1 << 20
 UH3C_FLIGHT         equ 1024
 UH3C_SEGMENTS       equ 32
 UH3C_PRESENT        equ (1 << HTTPASM_QUIC_TP_MAX_IDLE_TIMEOUT) | (1 << HTTPASM_QUIC_TP_MAX_DATA) | (1 << HTTPASM_QUIC_TP_BIDI_LOCAL) | (1 << HTTPASM_QUIC_TP_UNI) | (1 << HTTPASM_QUIC_TP_STREAMS_UNI)
@@ -137,7 +137,8 @@ httpasm_quic_config_h3_client:
     mov     [rdx + httpasm_quic_config.random], rax
     mov     dword [rdx + httpasm_quic_config.versions], HTTPASM_QUIC_V1
     mov     dword [rdx + httpasm_quic_config.versions + 4], HTTPASM_QUIC_V2
-    mov     dword [rdx + httpasm_quic_config.reassembly], UH3C_REASSEMBLY
+    lea     rax, [rel ha_quic_room]
+    mov     [rdx + httpasm_quic_config.room], rax
     mov     dword [rdx + httpasm_quic_config.streams], UH3C_STREAMS
     mov     dword [rdx + httpasm_quic_config.segments], UH3C_SEGMENTS
     mov     dword [rdx + httpasm_quic_config.flight], UH3C_FLIGHT

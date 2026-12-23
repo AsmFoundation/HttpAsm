@@ -130,6 +130,10 @@ internal sealed unsafe class RawH3Origin : IDisposable
     /// before the first request; null: none is.</summary>
     public Func<bool, int, bool>? Lose { get; set; }
 
+    /// <summary>(C4g) Judges each datagram to a client by its octets, besides <see cref="Lose"/>: true loses it. It runs on the origin's thread, so a
+    /// script may set it for the answer it is about to write. Null: none is lost so.</summary>
+    public Func<byte[], bool>? LoseSent { get; set; }
+
     /// <summary>(C4c) The origin hears nothing and says nothing while this is set, as behind a network that broke - what waits in its socket
     /// as this ends included. A <see cref="Lose"/> that a test flips judges a datagram when the origin's thread gets to it, which may
     /// be after the flip: the last datagrams of a dial that was given up then made a connection of their own
@@ -322,7 +326,7 @@ internal sealed unsafe class RawH3Origin : IDisposable
     internal void SendOne(byte[] datagram, EndPoint client)
     {
         toClients++;
-        if (!deaf && Lose?.Invoke(false, toClients) != true)
+        if (!deaf && Lose?.Invoke(false, toClients) != true && LoseSent?.Invoke(datagram) != true)
         {
             socket.SendTo(datagram, client);
         }

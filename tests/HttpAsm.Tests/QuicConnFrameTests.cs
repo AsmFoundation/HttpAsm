@@ -395,6 +395,107 @@ public sealed unsafe class QuicConnFrameTests
     }
 
     /// <summary>
+    /// (M5's client, C4g) A client's first datagram may end the connection it begins: its Initial carries a CONNECTION_CLOSE.
+    /// httpasm_quic_accept has no events array and answers -2, started and over; the next call, due at once, tells CLOSED with the
+    /// client's error, the frame it blames and whose close it is - once, its reason gone with the datagram. Nothing is sent to a peer that
+    /// left, and the connection is closed when its draining ends. (Until 2026-12-23 that CLOSED was never told, for all that a program of the C
+    /// API frees a connection's state on it: the connection fuzzer's finding.)
+    /// </summary>
+    /// <param name="application">The close is the application's (0x1d), which RFC 9000 10.2.3 lets no Initial carry: our own error,
+    /// told the same way.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TellsTheCloseItsFirstDatagramBrought(bool application)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true);
+        byte[] dcid = [9, 8, 7, 6, 5, 4, 3, 2];
+        byte[] close = application ? [0x1d, 0x07, 0x03, (byte)'b', (byte)'y', (byte)'e'] : [0x1c, 0x07, 0x06, 0x03, (byte)'b', (byte)'y', (byte)'e'];
+        byte[] datagram = QuicWire.Long(0, QuicApi.V1, dcid, [1, 2, 3, 4, 5, 6, 7, 8], [], 0, [.. close, .. new byte[1200 - 44 - close.Length]],
+            QuicProtectTests.Aes128, QuicWire.InitialSecrets(QuicApi.V1, dcid).Client);
+        ulong now = 1_000_000;
+        using QuicEndpoint e = QuicEndpoint.Accept(server, datagram, now);
+        Assert.Equal((-2, application ? QuicApi.StateClosing : QuicApi.StateDraining), (e.StartAnswer, e.State));
+        Assert.Equal(0UL, e.Deadline());
+        QuicSeen closed = Assert.Single(e.Expire(now));
+        Assert.Equal((QuicApi.EventClosed, application ? 0U : QuicApi.EfPeer, application ? 0x0aUL : 7UL, application ? 0x1dUL : 6UL, 0UL),
+            (closed.Kind, closed.Flags, closed.A, closed.B, closed.Length));
+        Assert.Empty(e.Expire(now));
+        Assert.Equal(application ? 1 : 0, e.Send(now).Count);
+        Assert.Empty(e.Expire(now = e.Deadline()));
+        Assert.Equal(QuicApi.StateClosed, e.State);
+    }
+
+    /// <summary>
+    /// (M5's client, C4g) An events array of one slot, fewer than the four events told once a call may need (HTTPASM_QUIC_EVENTS_RESERVE; a
+    /// caller is asked for HTTPASM_QUIC_EVENTS_MIN): what has no slot is not written behind the array. A token or a session is then lost, which
+    /// the connection does without; CLOSED, on which a program frees the connection's state, is owed to the next call - the peer's close and our
+    /// own failure alike -, its error, frame and flags kept.
+    /// </summary>
+    /// <param name="ours">The datagram ends in a frame no frame is, our failure; not in the server's CONNECTION_CLOSE.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void KeepsTheCloseAFullArrayHadNoRoomFor(bool ours)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true);
+        using var client = new QuicSide(world, false);
+        using var link = new QuicLink(client, server);
+        link.Client.Capacity = 1;
+        link.Run();
+        Assert.Equal((QuicApi.StateConnected, QuicApi.StateConnected), (link.Client.State, link.Server!.State));
+
+        (byte[] secret, int suite) = link.SealedUnder(false, 3)!.Value;
+        byte[] token = [0x07, 0x02, 0xaa, 0xbb];
+        byte[] end = ours ? [0x21] : [0x1c, 0x07, 0x06, 0x03, (byte)'b', (byte)'y', (byte)'e'];
+        byte[] datagram = QuicWire.Short(QuicApi.V1, link.Client.Scid, 1000, [.. token, .. end, .. new byte[32]], suite, secret);
+        QuicEvent* events = stackalloc QuicEvent[2];
+        new Span<byte>(events, 2 * sizeof(QuicEvent)).Fill(0xA5);
+        QuicPath path = QuicPaths.SlotPath(link.Client, QuicPaths.ActiveSlot(link.Client));
+        fixed (byte* d = datagram)
+        {
+            Assert.Equal(1, Native.QuicReceive(link.Client.Connection, d, (nuint)datagram.Length, &path, 0, link.Now, events, 1));
+        }
+
+        Assert.Equal((QuicApi.EventNewToken, 2UL), (events[0].Kind, events[0].Length));
+        Assert.Equal(-1, new ReadOnlySpan<byte>(events + 1, sizeof(QuicEvent)).IndexOfAnyExcept((byte)0xA5));
+        Assert.Equal(ours ? QuicApi.StateClosing : QuicApi.StateDraining, link.Client.State);
+        Assert.Equal(0UL, link.Client.Deadline());
+        QuicSeen closed = Assert.Single(link.Client.Expire(link.Now));
+        Assert.Equal((QuicApi.EventClosed, ours ? 0U : QuicApi.EfPeer, 7UL, ours ? 0x21UL : 6UL, 0UL),
+            (closed.Kind, closed.Flags, closed.A, closed.B, closed.Length));
+        Assert.Empty(link.Client.Expire(link.Now));
+    }
+
+    /// <summary>
+    /// (M5's client, C4g) The same array of one slot through a handshake whose server gives a token and a session in one datagram: the client
+    /// is told of one of them, and the connection stands and carries data.
+    /// </summary>
+    [Fact]
+    public void GoesOnWithoutTheEventAFullArrayHadNoRoomFor()
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true);
+        using var client = new QuicSide(world, false);
+        using var roomy = new QuicLink(client, server);
+        roomy.Run();
+        Assert.Contains(roomy.Client.Events, e => e.Kind == QuicApi.EventNewToken);
+        Assert.Contains(roomy.Client.Events, e => e.Kind == QuicApi.EventSession);
+
+        using var link = new QuicLink(client, server);
+        link.Client.Capacity = 1;
+        link.Run();
+        Assert.Equal((QuicApi.StateConnected, QuicApi.StateConnected), (link.Client.State, link.Server!.State));
+        Assert.Single(link.Client.Events, e => e.Kind == QuicApi.EventConnected);
+        Assert.Single(link.Client.Events, e => e.Kind is QuicApi.EventNewToken or QuicApi.EventSession);
+    }
+
+    /// <summary>
     /// Version Negotiation in the shapes a client discards (RFC 9000 6.2, RFC 8999 6): its Source ID not our first
     /// Destination ID, no version listed, a list cut inside a version, and one coalesced after another packet (it is only
     /// ever a datagram's first and only) - each leaves the client as it was; and a server discards any Version Negotiation.

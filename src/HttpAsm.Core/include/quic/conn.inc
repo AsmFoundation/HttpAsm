@@ -275,7 +275,9 @@ struc ha_quic_stream
     ; empty window has .rec_next == .rec_end.
     .rec_next:          resq 1
     .rec_end:           resq 1
-    .pad5a:             resb 512 - 256 - 16     ; (the slot is 512 octets: HA_QUIC_STREAM_SHIFT)
+    .held_last:         resd 1      ; (C4g) the last of its held chunks (chunk + 1; 0: none held): what comes past a
+                                    ; gap comes in order, so its place is nearly always behind this one
+    .pad5a:             resb 512 - 256 - 16 - 4 ; (the slot is 512 octets: HA_QUIC_STREAM_SHIFT)
 endstruc
 HA_QUIC_STREAM_SHIFT equ 9          ; a stream slot's octets, as a shift (quic_stream.asm's checks hold
                                     ; ha_quic_stream_size to it): every slot index multiplies by it
@@ -600,7 +602,8 @@ struc ha_quic_conn
     .event_capacity:    resq 1
     .error:             resq 1      ; the close's error code
     .error_frame:       resq 1      ; its frame type (a transport error's)
-    .error_flags:       resd 1      ; HTTPASM_QUIC_EF_APPLICATION
+    .error_flags:       resd 1      ; HTTPASM_QUIC_EF_APPLICATION - or, (C4g) of the peer's close while its CLOSED is
+                                    ; owed, that event's flags
     .tickets:           resd 1      ; a client's: tickets TLS holds
     .reason:            resq 1      ; the close's reason phrase (httpasm_quic_close's, QC_REASON_MAX
                                     ; octets carved), sent in its CONNECTION_CLOSE
@@ -902,6 +905,16 @@ struc ha_quic_conn
                                     ; the path's - quic_ack.asm), while its acknowledgment's ACK Delay counts
                                     ; it (13.2.5-2#2: ha_quic_received); ha_quic_release sets it around each held
                                     ; packet it takes and puts it back to 0 after
+    ; ---- (M5's client, C4g) the reassembly pool that grows past the connection's own memory (quic/quic_stream.asm's
+    ; ha_quic_pool_grow; the connection grew to 9,024): .pool, .chunks and .chunk_map say where it is now
+    .pool_own:          resq 1      ; the pool in the connection's own memory, where it starts and comes back to
+    .pool_grown:        resq 1      ; the memory of config.room's that holds it now (0: its own)
+    .pool_left:         resq 1      ; memory of config.room's that it left during the current call, whose events may
+                                    ; point into it: the next call gives it back (0: none)
+    .pool_blocks:       resd 1      ; its blocks now
+    .pool_taken:        resd 1      ; those that hold octets: waiting, or told by the current call
+    .pool_walk:         resd 1      ; the steps the current call may still take along the streams' held chunks (HQ_WALK)
+    .pad_c4g:           resd 3
 endstruc
 
 ; (M4 step 10) The send call's list of 1-RTT packets waiting for their header protection (.hp_batch): its places,

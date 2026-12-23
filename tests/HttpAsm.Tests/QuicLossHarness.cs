@@ -6,7 +6,7 @@ namespace HttpAsm.Tests;
 /// White-box reads of a connection's loss recovery state (M4 step 5a; include/quic/conn.inc's tail from .loss_time on, and
 /// the sent records' rings of 4a-2): what the tests of RFC 9002 5-6 check beside what goes on the wire - the loss times,
 /// the PTO's base and backoff, the bytes in flight, the probes owed, each record's flags. The offsets follow conn.inc's
-/// layout, which the connection's size pins (QuicConnTests checks HTTPASM_QUIC_CONNECTION_SIZE, 8,976; 5b's, 5c's and 5d's tails
+/// layout, which the connection's size pins (QuicConnTests checks HTTPASM_QUIC_CONNECTION_SIZE, 9,024; 5b's, 5c's and 5d's tails
 /// follow 5a's - QuicCc reads them): a field added before them moves the size, and the tests that read them fail loudly
 /// rather than read the wrong octets.
 /// </summary>
@@ -248,18 +248,21 @@ internal static unsafe class QuicLoss
     private const int RxPhaseAt = 0x2098, TxPhaseAt = 0x2099, KuFlagsAt = 0x209a;
 
     /// <summary>(M4 step 9d, the HTTP/3 upload stall) The reassembly pool's and the streams' fields <see cref="Pool"/>
-    /// reads: .chunk_map (a set bit a free chunk), .chunks, .streams, .slot_count, .news_head; a stream's slot is 512
-    /// octets (HA_QUIC_STREAM_SHIFT 9), a chunk's record 32.</summary>
-    private const int ChunkMapAt = 0x1668, ChunksAt = 0x1618, StreamsAt = 0x14d0, SlotCountAt = 0x14cc, NewsHeadAt = 0x14f0;
+    /// reads: .chunks, .streams, .slot_count, .news_head; a stream's slot is 512 octets (HA_QUIC_STREAM_SHIFT 9), a chunk's
+    /// record 32.</summary>
+    private const int ChunksAt = 0x1618, StreamsAt = 0x14d0, SlotCountAt = 0x14cc, NewsHeadAt = 0x14f0;
 
     /// <summary>A stream's .id, .state, .news, .held (its first held chunk + 1), .recv_next (delivered up to),
     /// .recv_highest and .consumed.</summary>
     private const int StreamIdAt = 0, StreamStateAt = 8, StreamNewsAt = 12, StreamHeldAt = 0x1c, StreamRecvNextAt = 0x20,
         StreamRecvHighestAt = 0x28, StreamConsumedAt = 0x48;
 
+    /// <summary>(M5's client, C4g) .pool_grown (0: the pool is in the connection's own memory), .pool_blocks and .pool_taken.</summary>
+    private const int PoolGrownAt = 0x2318, PoolBlocksAt = 0x2328, PoolTakenAt = 0x232c;
+
     /// <summary>
-    /// (M4 step 9d, the HTTP/3 upload stall) The reassembly pool as it stands, read white-box: its free chunks out of the
-    /// map's (the default 32,768 octets: 128 blocks of 256, two qwords of the map), the news list's head, and every
+    /// (M4 step 9d, the HTTP/3 upload stall) The reassembly pool as it stands, read white-box: how many of its blocks are
+    /// taken, (C4g) whether it grew into config.room's memory, the news list's head, and every
     /// stream slot that holds data or has news - its ID, delivered offset, highest offset received, octets consumed,
     /// news bits (SN_DATA 1: held data in order and untold), state, and its held chunks: how many and where the first
     /// starts. A stall where the pool stays full shows here as no free chunk and a stream whose first held chunk lies
@@ -269,12 +272,11 @@ internal static unsafe class QuicLoss
     /// <returns>The line.</returns>
     public static string Pool(byte* c)
     {
-        ulong* map = *(ulong**)(c + ChunkMapAt);
-        int free = map is null ? -1 : System.Numerics.BitOperations.PopCount(map[0]) + System.Numerics.BitOperations.PopCount(map[1]);
         byte* chunks = *(byte**)(c + ChunksAt);
         byte* streams = *(byte**)(c + StreamsAt);
         uint slots = *(uint*)(c + SlotCountAt);
-        var line = new System.Text.StringBuilder($"pool: {free} of 128 chunks free, news head {*(uint*)(c + NewsHeadAt)}");
+        var line = new System.Text.StringBuilder($"pool: {*(uint*)(c + PoolTakenAt)} of {*(uint*)(c + PoolBlocksAt)} blocks taken in "
+            + $"{(*(ulong*)(c + PoolGrownAt) == 0 ? "its own memory" : "the room's")}, news head {*(uint*)(c + NewsHeadAt)}");
         for (uint i = 0; streams is not null && i < slots; i++)
         {
             byte* s = streams + ((nint)i << 9);
@@ -347,6 +349,32 @@ internal static unsafe class QuicLoss
         }
 
         return line.ToString();
+    }
+
+    /// <summary>(M5's client, C4g) The octets of a stream the peer acknowledged behind the first ones it has not, read white-box.</summary>
+    /// <param name="c">The connection's memory.</param>
+    /// <param name="stream">The stream.</param>
+    /// <returns>How many, or 0 when the stream has no slot (or nothing behind a gap).</returns>
+    public static ulong AckedBehind(byte* c, ulong stream)
+    {
+        byte* streams = *(byte**)(c + StreamsAt);
+        uint slots = *(uint*)(c + SlotCountAt);
+        for (uint i = 0; streams is not null && i < slots; i++)
+        {
+            byte* s = streams + ((nint)i << 9);
+            if (*(ulong*)(s + StreamIdAt) == stream && *(uint*)(s + StreamStateAt) != 0)
+            {
+                ulong octets = 0;
+                for (uint r = 0; r < *(uint*)(s + AckCountAt); r++)
+                {
+                    octets += *(ulong*)(s + AcksAt + (r * 16) + 8) - *(ulong*)(s + AcksAt + (r * 16));
+                }
+
+                return octets;
+            }
+        }
+
+        return 0;
     }
 
     /// <summary>

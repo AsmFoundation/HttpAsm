@@ -473,8 +473,8 @@ public sealed unsafe partial class QuicStreamEdgeTests
     /// receive given <see cref="QuicApi.EventsMin"/> events (4 for data) with five frames of 10 octets on stream 1 tells
     /// the first four; the fifth finds no event (it waits in the pool); a sixth frame - a retransmission of octets 40-59,
     /// starting where the stream's told octets end, as in-place octets do - must not be told before the fifth's, so it
-    /// waits too; the next expire tells 40-49, then 50-59 (the overlap told once), and the stream delivered its 60 octets
-    /// once, in order.
+    /// waits too, its new octets behind the fifth's in one block; the next expire tells 40-59 (the overlap once), and the
+    /// stream delivered its 60 octets once, in order.
     /// </summary>
     [Fact]
     public void HoldsInPlaceDataBehindDataThatWaited()
@@ -494,7 +494,7 @@ public sealed unsafe partial class QuicStreamEdgeTests
         payload.AddRange(StreamFrame(1, 40, all[40..]));
         List<QuicSeen> told = Forge(link, [.. payload], capacity: QuicApi.EventsMin);
         Assert.Equal([0UL, 10UL, 20UL, 30UL], told.Where(e => e.Kind == QuicApi.EventStream).Select(e => e.B));
-        Assert.Equal([40UL, 50UL], link.Client.Expire(link.Now).Where(e => e.Kind == QuicApi.EventStream).Select(e => e.B));
+        Assert.Equal([(40UL, 20UL)], link.Client.Expire(link.Now).Where(e => e.Kind == QuicApi.EventStream).Select(e => (e.B, e.Length)));
         Assert.Equal(all, link.Client.Delivered(1).Data);
     }
 
@@ -1043,6 +1043,57 @@ public sealed unsafe partial class QuicStreamEdgeTests
         List<QuicSeen> told = [.. link.Server!.Events.Where(e => e.Kind == QuicApi.EventStream && e.A == 0)];
         Assert.True(told.Count >= 3, $"{told.Count} events");
         Assert.All(told, e => Assert.Equal(QuicApi.EfEarly, e.Flags & QuicApi.EfEarly));
+        (byte[] got, bool fin) = link.Server.Delivered(0);
+        Assert.True(fin);
+        Assert.Equal(data, got);
+    }
+
+    /// <summary>
+    /// (M5's client, C4g) The 0-RTT mark is no other octets': a server holds octets of stream 0 that came in 0-RTT past a gap and, once the handshake
+    /// ended, those that follow them in 1-RTT; the gap filled, it tells the first ones marked and the others not. The two never
+    /// share a block, where the first ones leave room in their last (300 octets), nor an event, where they leave none (512). The packets
+    /// are the test's own, under the client's keys; the client hears nothing more of the server once they went, for their
+    /// acknowledgments would name packets it never sent.
+    /// </summary>
+    /// <param name="early">The octets that came in 0-RTT.</param>
+    [Theory]
+    [InlineData(300)]
+    [InlineData(512)]
+    public void TellsEarlyOctetsApartFromThoseBehindThem(int early)
+    {
+        Platform.RequireLinuxX64();
+        using var world = new QuicWorld();
+        using var server = new QuicSide(world, true, maxEarlyData: 16384);
+        using var client = new QuicSide(world, false);
+        (byte[] session, ulong later, _) = EarlySession(world, server, client);
+        using var link = new QuicLink(client, server, now: later, session: session, early: true);
+        foreach ((byte[] d, QuicPath path) in link.Client.SendAll(link.Now))
+        {
+            link.Cross(true, d, path);
+        }
+
+        foreach ((byte[] d, QuicPath path) in link.Server!.SendAll(link.Now))
+        {
+            link.Cross(false, d, path);
+        }
+
+        byte[] data = Pattern(100 + early + 50, 5);
+        (byte[] secret, int suite) = link.Server.Secret(1, false)!.Value;
+        link.Server.Receive(QuicWire.Long(1, QuicApi.V1, link.Server.Scid, link.Client.Scid, [], 500,
+            [.. StreamFrame(0, 100, data[100..(100 + early)])], suite, secret), link.Now);
+        foreach ((byte[] d, QuicPath path) in link.Client.SendAll(link.Now))
+        {
+            link.Cross(true, d, path);                              // (the client's Finished)
+        }
+
+        Assert.True(link.Server.State == QuicApi.StateConnected, link.Describe());
+        (secret, suite) = link.Server.Secret(3, false)!.Value;
+        link.Server.Receive(QuicWire.Short(QuicApi.V1, link.Server.Scid, 1_000, [.. StreamFrame(0, (ulong)(100 + early), data[(100 + early)..], fin: true)],
+            suite, secret), link.Now);
+        Assert.Empty(link.Server.Delivered(0).Data);
+        List<QuicSeen> told = link.Server.Receive(QuicWire.Short(QuicApi.V1, link.Server.Scid, 1_001, [.. StreamFrame(0, 0, data[..100])], suite, secret), link.Now);
+        Assert.Equal([(0UL, 100UL, 0U), (100UL, (ulong)early, QuicApi.EfEarly), ((ulong)(100 + early), 50UL, 0U)],
+            told.Where(e => e.Kind == QuicApi.EventStream).Select(e => (e.B, e.Length, e.Flags & QuicApi.EfEarly)));
         (byte[] got, bool fin) = link.Server.Delivered(0);
         Assert.True(fin);
         Assert.Equal(data, got);

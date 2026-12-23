@@ -7,6 +7,57 @@ namespace HttpAsm.Tests;
 /// second instance of one, streams of unknown types, and what the peer's transport parameters must allow.</summary>
 public sealed partial class H3ServerTests
 {
+    /// <summary>
+    /// (M5's client, C4g) An upload of 512 KiB whose first packet the network loses, every copy of it, until the server acknowledged 500,000 octets
+    /// behind it: the server holds them, sixteen times what config.reassembly has for them, in memory of its configuration's room, or of the
+    /// heap where that names none, and the handler sees the body whole once the first octets came. (Until 2026-12-23 a server held 32 KiB and
+    /// dropped the rest unacknowledged: .NET's client, which sends new data before what it lost, waited for ever.)
+    /// </summary>
+    /// <param name="own">The configuration names a room of its own.</param>
+    /// <returns>A task.</returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Requirement("RFC9000-2.2-2")]
+    public async Task HoldsAnUploadBehindALostPacket(bool own)
+    {
+        Platform.RequireLinuxX64();
+        using var room = new RoomKeeper();
+        using QuicServerConfig quic = OfOneMiB(own ? room : null);
+        byte[] body = HttpsServerTests.Pattern(512 * 1024);
+        byte[]? seen = null;
+        using (var server = new TestServer(x =>
+        {
+            seen = x.Body;
+            x.Respond(200, "whole");
+        }, workers: 1, edit: quic.Options()))
+        {
+            using var client = new H3Client(server.Port);
+            Assert.True(client.Connect());
+            var lost = new FirstLost(client.Quic.Connection, true, 0, 500_000);
+            client.Quic.DropOutgoing = lost.Judge;
+            Assert.Equal(0UL, client.Send(H3Client.Request("POST", "/up"), body));
+            Assert.Equal("whole", client.Await(0).Text);
+            Assert.True(lost.Passed && lost.Lost > 0, $"{lost.Lost} lost, passed: {lost.Passed}");
+            Assert.True(body.AsSpan().SequenceEqual(seen), $"the body differs at {body.AsSpan().CommonPrefixLength(seen)}");
+            await StopPromptly(server, client, TestContext.Current.CancellationToken);
+        }
+
+        Assert.Equal(own, room.Asked.Count > 0);
+        Assert.Equal(0, room.Out);
+        Assert.Empty(room.Failures);
+    }
+
+    /// <summary>A configuration that lets 1 MiB of a request, and of a connection, come before it is read.</summary>
+    /// <param name="room">Its room (null: it names none).</param>
+    /// <returns>The configuration.</returns>
+    private static unsafe QuicServerConfig OfOneMiB(RoomKeeper? room) => H3Config(c =>
+    {
+        c->Params.InitialMaxData = 1 << 20;
+        c->Params.InitialMaxStreamDataBidiRemote = 1 << 20;
+        room?.Settings(c);
+    });
+
     /// <summary>A second control stream, QPACK encoder stream or QPACK decoder stream from the client is a connection error
     /// (H3_STREAM_CREATION_ERROR: RFC9114-6.2.1-2#3, RFC9204-4.2-3#2), as is a push stream from a client
     /// (RFC9114-6.2.2-3).</summary>

@@ -328,7 +328,7 @@ RFC9000-21.5.6-3			design	a client refuses no address on its own but a server's 
 RFC9000-21.5.6-4			option	not taken: a client's Initials carry the NEW_TOKEN token its caller gave (httpasm_quic_set_token), and its first packets are not limited to probing frames
 RFC9000-21.5.6-5#*			option	not taken: no port or ID pattern is judged
 RFC9000-21.6-2			app	a deployment's mitigations: the driver gives its own - a connection cap per worker (quic_connections), Retry past quic_retry_above handshakes, the idle timeout - and a deployment adds the rest
-RFC9000-21.7-4			design	stream fragmentation is bounded: out-of-order octets wait in the reassembly pool (config.reassembly), and a packet whose data finds it full is dropped unacknowledged (quic_stream.asm)
+RFC9000-21.7-4			design	stream fragmentation is bounded: out-of-order octets wait in the reassembly pool, which grows to five quarters of the receive window and 512 blocks at most, however small the pieces (QuicRoomTests.AsksForNoMoreThanItsWindow), a datagram's pieces take 4,096 steps along what is held at most (TakesSoManyStepsADatagram), and a packet whose data finds no place is dropped unacknowledged (quic_stream.asm)
 RFC9000-21.11-*			app	a deployment that shares a static reset key routes each ID's packets to the instance that holds its connection (within a server the driver's steering does: config.steer)
 RFC9000-21.12-1			spec	addressed to future versions
 RFC9000-22.*			spec	IANA's registries and the rules for registering in them

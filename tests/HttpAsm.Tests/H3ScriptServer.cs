@@ -228,6 +228,17 @@ internal sealed unsafe class H3ScriptServer : IDisposable
     /// <param name="datagram">The datagram's octets (empty: a datagram of none).</param>
     public void SendRaw(byte[] datagram) => SendOne(datagram);
 
+    /// <summary>(M5's client, C4g) Sends the client a 1-RTT packet of frames the library's own server would never write, sealed under the connection's
+    /// real key, the next of its own numbers. From the script, or under <see cref="Do"/>.</summary>
+    /// <param name="frames">The frames (padded to 32 octets).</param>
+    /// <exception cref="InvalidOperationException">The connection has no 1-RTT key yet.</exception>
+    public unsafe void Forge(byte[] frames)
+    {
+        (byte[] secret, int suite) = Connection.Secret(3, write: true) ?? throw new InvalidOperationException("no 1-RTT secret yet");
+        SendRaw(QuicWire.Short(QuicApi.V1, QuicLoss.PeerId(Connection.Connection), QuicLoss.TakeNumber(Connection.Connection),
+            [.. frames, .. new byte[Math.Max(0, 32 - frames.Length)]], suite, secret));
+    }
+
     /// <summary>(M4 step 9d, the HTTP/3 upload stall) What the server's side held, for a test's failure message: the
     /// connection's state, the datagrams that came and went and how long ago the last of each did, its recovery (probe
     /// backoff, octets in flight, the Application space's numbers - what it acknowledged and opened last), its timer
@@ -253,10 +264,19 @@ internal sealed unsafe class H3ScriptServer : IDisposable
         }
     }
 
-    /// <summary>Sends one datagram to the client and counts it (<see cref="Describe"/>).</summary>
+    /// <summary>(M5's client, C4g) Judges each datagram to the client by its octets: true loses it. It runs on the server's thread, so a script may
+    /// set it for the answer it is about to write. Null: none is lost.</summary>
+    public Func<byte[], bool>? LoseSent { get; set; }
+
+    /// <summary>Sends one datagram to the client, unless <see cref="LoseSent"/> loses it, and counts it (<see cref="Describe"/>).</summary>
     /// <param name="datagram">The datagram.</param>
     private void SendOne(byte[] datagram)
     {
+        if (LoseSent?.Invoke(datagram) == true)
+        {
+            return;
+        }
+
         socket.SendTo(datagram, client!);
         datagramsOut++;
         lastOut = Now;

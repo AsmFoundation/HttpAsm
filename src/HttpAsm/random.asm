@@ -1,5 +1,6 @@
 ; =============================================================================
-; random.asm - the C ABI's httpasm_random: octets from the kernel's random number generator,
+; random.asm - what the core asks of its caller, as the library gives it: random octets, the wall clock and (M5's client,
+; C4g) memory. The C ABI's httpasm_random: octets from the kernel's random number generator,
 ; for TLS's randoms, ephemeral keys and ticket keys: getrandom(2) with no flags (the urandom
 ; source, which blocks only until the kernel's pool is first initialized at boot, then never).
 ;
@@ -108,4 +109,25 @@ httpasm_tls_time:
 .done:
     add     rsp, 24
     ret
+.end:
+
+; -----------------------------------------------------------------------------
+; void *httpasm_quic_room(void *context, void *memory, size_t octets)
+;   (M5's client, C4g) The heap as a QUIC connection's memory for stream data that comes out of order (httpasm_quic_room_fn: the
+;   core allocates nothing, so a configuration carries its source; this is the library's). memory NULL: malloc's answer
+;   for the octets; else memory goes to free, and the answer means nothing. context is not used. Clobbers the
+;   caller-saved registers. ha_quic_room is the same entry, hidden, as ha_tls_random is.
+; -----------------------------------------------------------------------------
+global httpasm_quic_room:function (httpasm_quic_room.end - httpasm_quic_room)
+global ha_quic_room:function hidden (httpasm_quic_room.end - ha_quic_room)
+align 16
+ha_quic_room:
+httpasm_quic_room:
+    mov     rdi, rsi
+    test    rsi, rsi
+    jnz     .back
+    mov     rdi, rdx
+    jmp     malloc wrt ..plt                ; (tail calls, both)
+.back:
+    jmp     free wrt ..plt
 .end:

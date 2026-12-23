@@ -4881,7 +4881,9 @@ static _Atomic long *shared_longs(int count)
  * recover from, by its retransmissions or the server's own retry: a child whose QUIC steps then
  * failed - outcome 14 - fails the sweep, as a hang does); (M4 step 9d) and whether the HTTP/3
  * client's step runs first (h3client: scenario_h3_client_first - its own calls among each one's
- * first SWEEP_LIMIT; with quic set its step must then be answered too, outcome 15 failing the child). */
+ * first SWEEP_LIMIT; with quic set its step must then be answered too, outcome 15 failing the child); (M5's client, C4g)
+ * and whether every call from each place fails, a run each, up to EVERY_CALLS of them (every: what a failed call does then
+ * hangs on the one before it - a clock's read between a deadline and the wait for it - and no sample need hit that one). */
 struct sweep_entry {
     int nr;
     int err;
@@ -4892,6 +4894,7 @@ struct sweep_entry {
     int trust;
     int quic;
     int h3client;
+    int every;
 };
 
 /* The entry sweep() is running, and its count: for configure_call and report_call. */
@@ -4919,18 +4922,22 @@ static void configure_call(long i)
  * alone passed). Eight cost some 2,000 runs more over the whole table, a third of the sweep's time. */
 #define SITE_CALLS 8
 
+/* EVERY_CALLS: the most calls from one place that fail for an entry that asks for every one (sweep_entry.every): the blocking QUIC
+ * client reads its clock some 400 times in a scenario; one that reads it more often has them spread, as SITE_CALLS' are. */
+#define EVERY_CALLS 600
+
 /* site_plan: the current entry's runs by place (plan_sites): the place's index in call_sites, and which of its calls fails, from 1. */
-static struct { long place; long call; } site_plan[CALL_SITES * SITE_CALLS];
+static struct { long place; long call; } site_plan[CALL_SITES * EVERY_CALLS];
 
 /* plan_sites: fills site_plan from the counting run's places: each one's first call - a place whose number moves from run to run, or
  * past SWEEP_LIMIT, fails there -, and up to SITE_CALLS spread over all of them where the numbered runs fail not every call.
- *   places  the counting run's places; count  its calls. Returns the plan's runs. */
-static long plan_sites(long places, long count)
+ *   places  the counting run's places; count  its calls; most  SITE_CALLS, or EVERY_CALLS. Returns the plan's runs. */
+static long plan_sites(long places, long count, long most)
 {
     long runs = 0;
     for (long i = 0; i < places; i++) {
         long calls = atomic_load(&call_sites[CALL_SITES + 1 + i]);
-        long failing = count <= SWEEP_LIMIT ? 1 : calls < SITE_CALLS ? calls : SITE_CALLS;
+        long failing = count <= SWEEP_LIMIT ? 1 : calls < most ? calls : most;
         for (long j = 0; j < failing; j++) {
             site_plan[runs].place = i;
             site_plan[runs++].call = failing == 1 ? 1 : 1 + j * (calls - 1) / (failing - 1);
@@ -5003,7 +5010,7 @@ static int sweep(const struct sweep_entry *entry, long *runs)
     sweep_entry_now = entry;
     sweep_count_now = count;
     failed += run_parallel(last, configure_call, start_supervised, report_call);
-    long by_place = plan_sites(places, count);
+    long by_place = plan_sites(places, count, entry->every ? EVERY_CALLS : SITE_CALLS);
     failed += run_parallel(by_place, configure_site, start_supervised, report_site);
     *runs += 1 + last + by_place;
     notify_site = 0;
@@ -5227,95 +5234,95 @@ static int update_poll_check(void)
  * EAGAIN, a peer gone) as well as the lasting ones section 2 tries. At file scope so that
  * `faults call NAME K` (main) can repeat one of their runs by its name. */
 static const struct sweep_entry sweep_entries[] = {
-    { SYS_socket, EMFILE, 1, 0, "socket EMFILE", 0, 0, 0, 0 },
-    { SYS_setsockopt, ENOMEM, 1, 0, "setsockopt ENOMEM", 0, 0, 0, 0 },
-    { SYS_bind, EADDRINUSE, 1, 0, "bind EADDRINUSE", 0, 0, 0, 0 },
-    { SYS_listen, ENOBUFS, 1, 0, "listen ENOBUFS", 0, 0, 0, 0 },
-    { SYS_getsockname, ENOBUFS, 1, 0, "getsockname ENOBUFS", 0, 0, 0, 0 },
-    { SYS_epoll_create1, EMFILE, 1, 0, "epoll_create1 EMFILE", 0, 0, 0, 0 },
-    { SYS_epoll_ctl, ENOMEM, 1, 0, "epoll_ctl ENOMEM", 0, 0, 0, 0 },
-    { SYS_epoll_wait, EINTR, 1, 0, "epoll_wait EINTR", 0, 0, 0, 0 },
-    { SYS_eventfd2, EMFILE, 1, 0, "eventfd2 EMFILE", 0, 0, 0, 0 },
-    { SYS_accept4, ECONNABORTED, 1, 0, "accept4 ECONNABORTED", 0, 0, 0, 0 },
-    { SYS_accept4, EINTR, 1, 0, "accept4 EINTR", 0, 0, 0, 0 },
-    { SYS_accept4, ENFILE, 1, 0, "accept4 ENFILE", 0, 0, 0, 0 },
-    { SYS_accept4, ENOBUFS, 1, 0, "accept4 ENOBUFS", 0, 0, 0, 0 },
-    { SYS_accept4, ENOMEM, 1, 0, "accept4 ENOMEM", 0, 0, 0, 0 },
-    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR", 0, 0, 0, 0 },
-    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN", 0, 0, 0, 0 },
-    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET", 0, 0, 0, 0 },
-    { SYS_sendto, EINTR, 1, 0, "sendto EINTR", 0, 0, 0, 0 },
-    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN", 0, 0, 0, 0 },
-    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE", 0, 0, 0, 0 },
-    { SYS_sendmsg, EINTR, 1, 0, "sendmsg EINTR", 0, 0, 0, 0 },
-    { SYS_sendmsg, EAGAIN, 1, 0, "sendmsg EAGAIN", 0, 0, 0, 0 },
-    { SYS_sendmsg, EPIPE, 1, 0, "sendmsg EPIPE", 0, 0, 0, 0 },
+    { SYS_socket, EMFILE, 1, 0, "socket EMFILE", 0, 0, 0, 0, 0 },
+    { SYS_setsockopt, ENOMEM, 1, 0, "setsockopt ENOMEM", 0, 0, 0, 0, 0 },
+    { SYS_bind, EADDRINUSE, 1, 0, "bind EADDRINUSE", 0, 0, 0, 0, 0 },
+    { SYS_listen, ENOBUFS, 1, 0, "listen ENOBUFS", 0, 0, 0, 0, 0 },
+    { SYS_getsockname, ENOBUFS, 1, 0, "getsockname ENOBUFS", 0, 0, 0, 0, 0 },
+    { SYS_epoll_create1, EMFILE, 1, 0, "epoll_create1 EMFILE", 0, 0, 0, 0, 0 },
+    { SYS_epoll_ctl, ENOMEM, 1, 0, "epoll_ctl ENOMEM", 0, 0, 0, 0, 0 },
+    { SYS_epoll_wait, EINTR, 1, 0, "epoll_wait EINTR", 0, 0, 0, 0, 0 },
+    { SYS_eventfd2, EMFILE, 1, 0, "eventfd2 EMFILE", 0, 0, 0, 0, 0 },
+    { SYS_accept4, ECONNABORTED, 1, 0, "accept4 ECONNABORTED", 0, 0, 0, 0, 0 },
+    { SYS_accept4, EINTR, 1, 0, "accept4 EINTR", 0, 0, 0, 0, 0 },
+    { SYS_accept4, ENFILE, 1, 0, "accept4 ENFILE", 0, 0, 0, 0, 0 },
+    { SYS_accept4, ENOBUFS, 1, 0, "accept4 ENOBUFS", 0, 0, 0, 0, 0 },
+    { SYS_accept4, ENOMEM, 1, 0, "accept4 ENOMEM", 0, 0, 0, 0, 0 },
+    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR", 0, 0, 0, 0, 0 },
+    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN", 0, 0, 0, 0, 0 },
+    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET", 0, 0, 0, 0, 0 },
+    { SYS_sendto, EINTR, 1, 0, "sendto EINTR", 0, 0, 0, 0, 0 },
+    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN", 0, 0, 0, 0, 0 },
+    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE", 0, 0, 0, 0, 0 },
+    { SYS_sendmsg, EINTR, 1, 0, "sendmsg EINTR", 0, 0, 0, 0, 0 },
+    { SYS_sendmsg, EAGAIN, 1, 0, "sendmsg EAGAIN", 0, 0, 0, 0, 0 },
+    { SYS_sendmsg, EPIPE, 1, 0, "sendmsg EPIPE", 0, 0, 0, 0, 0 },
     /* (C4b) What the upstream client's connected UDP socket answers besides (uh3.asm's uh3_send): an ICMP refusal of an
      * earlier datagram, reported by the send that meets it - noted, and the same datagrams sent again -, a route that
      * cannot segment (EIO, as sendmmsg's below) and a kernel that does not know UDP_SEGMENT (EINVAL): both send the train
      * datagram by datagram from then on. */
-    { SYS_sendto, ECONNREFUSED, 1, 0, "sendto ECONNREFUSED", 0, 0, 0, 0 },
-    { SYS_sendmsg, ECONNREFUSED, 1, 0, "sendmsg ECONNREFUSED", 0, 0, 0, 0 },
-    { SYS_sendmsg, EIO, 1, 0, "sendmsg EIO (a route without GSO)", 0, 0, 0, 0 },
-    { SYS_sendmsg, EINVAL, 1, 0, "sendmsg EINVAL (a kernel without UDP_SEGMENT)", 0, 0, 0, 0 },
+    { SYS_sendto, ECONNREFUSED, 1, 0, "sendto ECONNREFUSED", 0, 0, 0, 0, 0 },
+    { SYS_sendmsg, ECONNREFUSED, 1, 0, "sendmsg ECONNREFUSED", 0, 0, 0, 0, 0 },
+    { SYS_sendmsg, EIO, 1, 0, "sendmsg EIO (a route without GSO)", 0, 0, 0, 0, 0 },
+    { SYS_sendmsg, EINVAL, 1, 0, "sendmsg EINVAL (a kernel without UDP_SEGMENT)", 0, 0, 0, 0, 0 },
     /* and a train a full socket holds back meeting it full again, or no memory to hold it (dropped, as a queue on the way
      * would drop it): the client's HTTP/3 trains are among the scenario's first 48 sendmsg calls ("faults places") */
-    { SYS_sendmsg, EAGAIN | TWICE, 1, 0, "sendmsg EAGAIN twice", 0, 0, 0, 0 },
-    { SYS_sendmsg, EAGAIN | STARVED, 1, 0, "sendmsg EAGAIN and no memory", 0, 0, 0, 0 },
-    { SYS_connect, ECONNREFUSED, 1, 0, "connect ECONNREFUSED", 0, 0, 0, 0 },
-    { SYS_poll, EINTR, 1, 0, "poll EINTR", 0, 0, 0, 0 },
-    { SYS_poll, ENOMEM, 1, 0, "poll ENOMEM", 0, 0, 0, 0 },
-    { SYS_clock_gettime, EINVAL, 1, 0, "clock_gettime EINVAL (the system call: the library's deadlines)", 0, 0, 0, 0 },
-    { SYS_getsockopt, ENOBUFS, 1, 0, "getsockopt ENOBUFS", 0, 0, 0, 0 },
-    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN", 0, 0, 0, 0 },
-    { SYS_read, EAGAIN, 1, 0, "read EAGAIN", 0, 0, 0, 0 },
-    { SYS_clone3, EAGAIN, 2, 0, "clone3 EAGAIN (two workers)", 0, 0, 0, 0 },
-    { SYS_sched_getaffinity, EINVAL, 0, 0, "sched_getaffinity EINVAL (one worker per CPU)", 0, 0, 0, 0 },
-    { SYS_io_uring_setup, ENOMEM, 1, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM", 0, 0, 0, 0 },
-    { SYS_io_uring_setup, ENOMEM, 2, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM (two workers: one on epoll)", 0, 0, 0, 0 },
-    { SYS_mmap, ENOMEM, 1, HTTPASM_SERVER_URING, "mmap ENOMEM (io_uring)", 0, 0, 0, 0 },
+    { SYS_sendmsg, EAGAIN | TWICE, 1, 0, "sendmsg EAGAIN twice", 0, 0, 0, 0, 0 },
+    { SYS_sendmsg, EAGAIN | STARVED, 1, 0, "sendmsg EAGAIN and no memory", 0, 0, 0, 0, 0 },
+    { SYS_connect, ECONNREFUSED, 1, 0, "connect ECONNREFUSED", 0, 0, 0, 0, 0 },
+    { SYS_poll, EINTR, 1, 0, "poll EINTR", 0, 0, 0, 0, 0 },
+    { SYS_poll, ENOMEM, 1, 0, "poll ENOMEM", 0, 0, 0, 0, 0 },
+    { SYS_clock_gettime, EINVAL, 1, 0, "clock_gettime EINVAL (the system call: the library's deadlines)", 0, 0, 0, 0, 1 },
+    { SYS_getsockopt, ENOBUFS, 1, 0, "getsockopt ENOBUFS", 0, 0, 0, 0, 0 },
+    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN", 0, 0, 0, 0, 0 },
+    { SYS_read, EAGAIN, 1, 0, "read EAGAIN", 0, 0, 0, 0, 0 },
+    { SYS_clone3, EAGAIN, 2, 0, "clone3 EAGAIN (two workers)", 0, 0, 0, 0, 0 },
+    { SYS_sched_getaffinity, EINVAL, 0, 0, "sched_getaffinity EINVAL (one worker per CPU)", 0, 0, 0, 0, 0 },
+    { SYS_io_uring_setup, ENOMEM, 1, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM", 0, 0, 0, 0, 0 },
+    { SYS_io_uring_setup, ENOMEM, 2, HTTPASM_SERVER_URING, "io_uring_setup ENOMEM (two workers: one on epoll)", 0, 0, 0, 0, 0 },
+    { SYS_mmap, ENOMEM, 1, HTTPASM_SERVER_URING, "mmap ENOMEM (io_uring)", 0, 0, 0, 0, 0 },
     /* (M5's merge of phase G, 2026-12-12) the upstream client's mapped input growing (upstream.asm's input_grow: since
      * 2026-12-14 /vast's 17 MiB answer growing /huge's kept 2 MiB mapping, upstream_steps) - the one mremap the scenario
      * makes itself; glibc's realloc may make others for its own mapped blocks, whose failure it answers by moving the
      * block */
-    { SYS_mremap, ENOMEM, 1, 0, "mremap ENOMEM (the upstream client's mapped input)", 0, 0, 0, 0 },
+    { SYS_mremap, ENOMEM, 1, 0, "mremap ENOMEM (the upstream client's mapped input)", 0, 0, 0, 0, 0 },
     /* (M4 step 6b) QUIC's datapath: the UDP sockets' batched receives and sends (udp.asm: EINTR retried, EAGAIN the
      * socket drained or full, ENOBUFS a full queue dropped, EIO a route without GSO - its message sent again datagram
      * by datagram and segmentation off for the start -, EMSGSIZE one message dropped), the workers' microsecond waits
      * (EINTR no events, ENOSYS epoll_wait from then on), and two workers' steering program attached to their groups */
-    { SYS_recvmmsg, EINTR, 1, 0, "recvmmsg EINTR", 0, 0, 1, 0 },
-    { SYS_recvmmsg, EAGAIN, 1, 0, "recvmmsg EAGAIN", 0, 0, 1, 0 },
-    { SYS_recvmmsg, ENOMEM, 1, 0, "recvmmsg ENOMEM", 0, 0, 1, 0 },
-    { SYS_sendmmsg, EINTR, 1, 0, "sendmmsg EINTR", 0, 0, 1, 0 },
-    { SYS_sendmmsg, EAGAIN, 1, 0, "sendmmsg EAGAIN", 0, 0, 1, 0 },
-    { SYS_sendmmsg, ENOBUFS, 1, 0, "sendmmsg ENOBUFS", 0, 0, 1, 0 },
-    { SYS_sendmmsg, EIO, 1, 0, "sendmmsg EIO (a route without GSO)", 0, 0, 1, 0 },
-    { SYS_sendmmsg, EMSGSIZE, 1, 0, "sendmmsg EMSGSIZE", 0, 0, 1, 0 },
-    { SYS_epoll_pwait2, EINTR, 1, 0, "epoll_pwait2 EINTR", 0, 0, 1, 0 },
-    { SYS_epoll_pwait2, ENOSYS, 1, 0, "epoll_pwait2 ENOSYS (a kernel before 5.11)", 0, 0, 1, 0 },
-    { SYS_setsockopt, ENOMEM, 2, 0, "setsockopt ENOMEM (two workers: the steering program)", 0, 0, 0, 0 },
-    { SYS_recvmmsg, EINTR, 1, HTTPASM_SERVER_URING, "recvmmsg EINTR (io_uring)", 0, 0, 1, 0 },
-    { SYS_recvmmsg, ENOMEM, 1, HTTPASM_SERVER_URING, "recvmmsg ENOMEM (io_uring)", 0, 0, 1, 0 },
+    { SYS_recvmmsg, EINTR, 1, 0, "recvmmsg EINTR", 0, 0, 1, 0, 0 },
+    { SYS_recvmmsg, EAGAIN, 1, 0, "recvmmsg EAGAIN", 0, 0, 1, 0, 0 },
+    { SYS_recvmmsg, ENOMEM, 1, 0, "recvmmsg ENOMEM", 0, 0, 1, 0, 0 },
+    { SYS_sendmmsg, EINTR, 1, 0, "sendmmsg EINTR", 0, 0, 1, 0, 0 },
+    { SYS_sendmmsg, EAGAIN, 1, 0, "sendmmsg EAGAIN", 0, 0, 1, 0, 0 },
+    { SYS_sendmmsg, ENOBUFS, 1, 0, "sendmmsg ENOBUFS", 0, 0, 1, 0, 0 },
+    { SYS_sendmmsg, EIO, 1, 0, "sendmmsg EIO (a route without GSO)", 0, 0, 1, 0, 0 },
+    { SYS_sendmmsg, EMSGSIZE, 1, 0, "sendmmsg EMSGSIZE", 0, 0, 1, 0, 0 },
+    { SYS_epoll_pwait2, EINTR, 1, 0, "epoll_pwait2 EINTR", 0, 0, 1, 0, 0 },
+    { SYS_epoll_pwait2, ENOSYS, 1, 0, "epoll_pwait2 ENOSYS (a kernel before 5.11)", 0, 0, 1, 0, 0 },
+    { SYS_setsockopt, ENOMEM, 2, 0, "setsockopt ENOMEM (two workers: the steering program)", 0, 0, 0, 0, 0 },
+    { SYS_recvmmsg, EINTR, 1, HTTPASM_SERVER_URING, "recvmmsg EINTR (io_uring)", 0, 0, 1, 0, 0 },
+    { SYS_recvmmsg, ENOMEM, 1, HTTPASM_SERVER_URING, "recvmmsg ENOMEM (io_uring)", 0, 0, 1, 0, 0 },
     /* HTTPS first: the TLS layers' own calls among each one's first SWEEP_LIMIT (records read
      * into tlsc.tin and the client's, sent from tout and the engine's output, close_notify's
      * shutdown, the handshakes' draws) */
-    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR (HTTPS first)", 1, 0, 0, 0 },
-    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN (HTTPS first)", 1, 0, 0, 0 },
-    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET (HTTPS first)", 1, 0, 0, 0 },
-    { SYS_sendto, EINTR, 1, 0, "sendto EINTR (HTTPS first)", 1, 0, 0, 0 },
-    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN (HTTPS first)", 1, 0, 0, 0 },
-    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE (HTTPS first)", 1, 0, 0, 0 },
-    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN (HTTPS first)", 1, 0, 0, 0 },
-    { SYS_getrandom, EINTR, 1, 0, "getrandom EINTR", 1, 0, 0, 0 },
-    { SYS_getrandom, EIO, 1, 0, "getrandom EIO", 1, 0, 0, 0 },
-    { SYS_recvfrom, EINTR, 1, HTTPASM_SERVER_URING, "recvfrom EINTR (HTTPS first, io_uring)", 1, 0, 0, 0 },
+    { SYS_recvfrom, EINTR, 1, 0, "recvfrom EINTR (HTTPS first)", 1, 0, 0, 0, 0 },
+    { SYS_recvfrom, EAGAIN, 1, 0, "recvfrom EAGAIN (HTTPS first)", 1, 0, 0, 0, 0 },
+    { SYS_recvfrom, ECONNRESET, 1, 0, "recvfrom ECONNRESET (HTTPS first)", 1, 0, 0, 0, 0 },
+    { SYS_sendto, EINTR, 1, 0, "sendto EINTR (HTTPS first)", 1, 0, 0, 0, 0 },
+    { SYS_sendto, EAGAIN, 1, 0, "sendto EAGAIN (HTTPS first)", 1, 0, 0, 0, 0 },
+    { SYS_sendto, EPIPE, 1, 0, "sendto EPIPE (HTTPS first)", 1, 0, 0, 0, 0 },
+    { SYS_shutdown, ENOTCONN, 1, 0, "shutdown ENOTCONN (HTTPS first)", 1, 0, 0, 0, 0 },
+    { SYS_getrandom, EINTR, 1, 0, "getrandom EINTR", 1, 0, 0, 0, 0 },
+    { SYS_getrandom, EIO, 1, 0, "getrandom EIO", 1, 0, 0, 0, 0 },
+    { SYS_recvfrom, EINTR, 1, HTTPASM_SERVER_URING, "recvfrom EINTR (HTTPS first, io_uring)", 1, 0, 0, 0, 0 },
     /* the trust stores' loaders (M3 step 6b), their step first */
-    { SYS_openat, EMFILE, 1, 0, "openat EMFILE (trust stores first)", 0, 1, 0, 0 },
-    { SYS_openat, ENOENT, 1, 0, "openat ENOENT (trust stores first)", 0, 1, 0, 0 },
-    { SYS_read, EINTR, 1, 0, "read EINTR (trust stores first)", 0, 1, 0, 0 },
-    { SYS_read, EIO, 1, 0, "read EIO (trust stores first)", 0, 1, 0, 0 },
-    { SYS_getdents64, EINTR, 1, 0, "getdents64 EINTR (trust stores first)", 0, 1, 0, 0 },
-    { SYS_getdents64, EIO, 1, 0, "getdents64 EIO (trust stores first)", 0, 1, 0, 0 },
+    { SYS_openat, EMFILE, 1, 0, "openat EMFILE (trust stores first)", 0, 1, 0, 0, 0 },
+    { SYS_openat, ENOENT, 1, 0, "openat ENOENT (trust stores first)", 0, 1, 0, 0, 0 },
+    { SYS_read, EINTR, 1, 0, "read EINTR (trust stores first)", 0, 1, 0, 0, 0 },
+    { SYS_read, EIO, 1, 0, "read EIO (trust stores first)", 0, 1, 0, 0, 0 },
+    { SYS_getdents64, EINTR, 1, 0, "getdents64 EINTR (trust stores first)", 0, 1, 0, 0, 0 },
+    { SYS_getdents64, EIO, 1, 0, "getdents64 EIO (trust stores first)", 0, 1, 0, 0, 0 },
     /* (M4 step 9d) The HTTP/3 client's own calls (client_quic.asm), its step first: its socket's opening (socket,
      * setsockopt's don't-fragment, connect, getsockname: each a connect's failure, -errno), its waits (poll EINTR made
      * again; ENOMEM ends the wait with its error), its datagrams' reads (recvmsg EINTR read again; ENOMEM gives the
@@ -5324,16 +5331,16 @@ static const struct sweep_entry sweep_entries[] = {
      * which brings each datagram's ECN mark - recvfrom's entries here met nothing of the client's after that change, and
      * only the coverage gate's unrun .drain and .socket_failed told; no other code of the library calls recvmsg, and
      * the harness's own recv() is recvfrom.) */
-    { SYS_socket, EMFILE, 1, 0, "socket EMFILE (the HTTP/3 client first)", 0, 0, 0, 1 },
-    { SYS_setsockopt, ENOMEM, 1, 0, "setsockopt ENOMEM (the HTTP/3 client first)", 0, 0, 0, 1 },
-    { SYS_connect, ENETUNREACH, 1, 0, "connect ENETUNREACH (the HTTP/3 client first)", 0, 0, 0, 1 },
-    { SYS_getsockname, ENOBUFS, 1, 0, "getsockname ENOBUFS (the HTTP/3 client first)", 0, 0, 0, 1 },
-    { SYS_poll, EINTR, 1, 0, "poll EINTR (the HTTP/3 client first)", 0, 0, 1, 1 },
-    { SYS_poll, ENOMEM, 1, 0, "poll ENOMEM (the HTTP/3 client first)", 0, 0, 0, 1 },
-    { SYS_recvmsg, EINTR, 1, 0, "recvmsg EINTR (the HTTP/3 client first)", 0, 0, 1, 1 },
-    { SYS_recvmsg, ENOMEM, 1, 0, "recvmsg ENOMEM (the HTTP/3 client first)", 0, 0, 0, 1 },
-    { SYS_sendto, EINTR, 1, 0, "sendto EINTR (the HTTP/3 client first)", 0, 0, 1, 1 },
-    { SYS_sendto, ENOBUFS, 1, 0, "sendto ENOBUFS (the HTTP/3 client first)", 0, 0, 1, 1 },
+    { SYS_socket, EMFILE, 1, 0, "socket EMFILE (the HTTP/3 client first)", 0, 0, 0, 1, 0 },
+    { SYS_setsockopt, ENOMEM, 1, 0, "setsockopt ENOMEM (the HTTP/3 client first)", 0, 0, 0, 1, 0 },
+    { SYS_connect, ENETUNREACH, 1, 0, "connect ENETUNREACH (the HTTP/3 client first)", 0, 0, 0, 1, 0 },
+    { SYS_getsockname, ENOBUFS, 1, 0, "getsockname ENOBUFS (the HTTP/3 client first)", 0, 0, 0, 1, 0 },
+    { SYS_poll, EINTR, 1, 0, "poll EINTR (the HTTP/3 client first)", 0, 0, 1, 1, 0 },
+    { SYS_poll, ENOMEM, 1, 0, "poll ENOMEM (the HTTP/3 client first)", 0, 0, 0, 1, 0 },
+    { SYS_recvmsg, EINTR, 1, 0, "recvmsg EINTR (the HTTP/3 client first)", 0, 0, 1, 1, 0 },
+    { SYS_recvmsg, ENOMEM, 1, 0, "recvmsg ENOMEM (the HTTP/3 client first)", 0, 0, 0, 1, 0 },
+    { SYS_sendto, EINTR, 1, 0, "sendto EINTR (the HTTP/3 client first)", 0, 0, 1, 1, 0 },
+    { SYS_sendto, ENOBUFS, 1, 0, "sendto ENOBUFS (the HTTP/3 client first)", 0, 0, 1, 1, 0 },
 };
 
 /* lasting_call: one system call failed on every call for a whole child's scenario (part 2 of

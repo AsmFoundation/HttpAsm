@@ -20,7 +20,9 @@
  * hostile peer), its application writing a 192 KiB response on a stream of its own once CONNECTED, so its window fills
  * and the jump comes; a client's variant is the same as without - and (5e) with (its value / 48) odd, a flight of 16
  * (config.flight: the Application space's ring of 16 sent records, its frame ring of 32, full again and again, every
- * release path wrapping them); then segments until the input ends, each one
+ * release path wrapping them) - and (C4g) from 96 on, a reassembly pool of one block (config.reassembly) that grows into
+ * config.room's memory, the harness's own (below: "The room"), which from 192 on refuses every other request; then
+ * segments until the input ends, each one
  * datagram given to the connection under test, after which it sends what it owes and runs its timers. A segment's
  * first octet h says what the datagram is:
  *   h < 0x80          raw: a 2-octet big-endian length and that many octets (cut to what remains); (4c) a length of 0
@@ -113,10 +115,13 @@
  *     on IPv6; httpasm_quic_max_datagram 1,200 to 1,472 while open;
  *   - the same answers, events, states and output octets at every tier;
  *   - no read past a datagram (each placed against an inaccessible page, copied afresh: packets are opened in place)
- *     and no write past the connection's memory or the output (each ends against an inaccessible page).
+ *     and no write past the connection's memory or the output (each ends against an inaccessible page);
+ *   - (C4g) of the room's memory: no write past what was asked for (it ends against an inaccessible page), no touch of it once it
+ *     was given back (inaccessible from then on), two blocks out at most (the pool's and the one it left, told from until
+ *     the next call), and none once the connection was wiped.
  * With HTTPASM_FUZZ_SEEDS set to a directory, setup also writes the seeds there: for each mode its recorded continuation
  * spelled out as raw segments, and its 0xC0 form - (5c) under CUBIC with HyStart++ too, and (5d) the server modes' with
- * Careful Resume.
+ * Careful Resume - and (C4g) a stream's pieces that make the pool of one block grow, for each connected mode.
  */
 #include "fuzz.h"
 
@@ -175,9 +180,10 @@ static httpasm_quic_config server_config, client_config;
  * (NewReno, the standard slow start), [1] CUBIC and HyStart++, [2] CUBIC and the standard slow start, [3] NewReno and
  * HyStart++ - config_init's copies of server_config and client_config (the same memory: congestion control's state is a
  * connection's whatever the controller) - and (5d) [4] to [7] the same with Careful Resume on the server (first octet / 24
- * odd), and (5e) [8] to [15] the first eight with a flight of 16 (first octet / 48 odd: less memory - the room holds it).
- * test_config: the current input's, for the role under test. */
-static httpasm_quic_config server_variants[16], client_variants[16];
+ * odd), and (5e) [8] to [15] the first eight with a flight of 16 (first octet / 48 odd: less memory - memory_room holds
+ * it), and (C4g) [16] to [31] the first sixteen with a pool of one block and config.room (first octet 96 or more: less
+ * memory again). test_config: the current input's, for the role under test. */
+static httpasm_quic_config server_variants[32], client_variants[32];
 static const httpasm_quic_config *test_config;
 static const uint32_t variant_cc[4] = { HTTPASM_QUIC_CC_NEWRENO, HTTPASM_QUIC_CC_CUBIC, HTTPASM_QUIC_CC_CUBIC,
                                         HTTPASM_QUIC_CC_NEWRENO };
@@ -246,6 +252,63 @@ static uint8_t *guarded(size_t size)
         || mprotect(map + (pages + 1) * FUZZ_PAGE, FUZZ_PAGE, PROT_NONE) != 0)
         abort();
     return map + (pages + 1) * FUZZ_PAGE - size;
+}
+
+/* (C4g) The room: config.room of the variants whose pool is one block. What it gives ends against an inaccessible page and is
+ * itself inaccessible from the moment it comes back, so a write past it or a use of what was given back ends the process
+ * there. The blocks are kept for the next request of their size: the pool asks for few sizes. */
+enum { ROOM_BLOCKS = 16 };
+static struct { uint8_t *at; size_t size; int out; } room_blocks[ROOM_BLOCKS];
+static int room_asked, room_refuses;                /* this input's requests; whether it refuses every other one */
+
+/* room_pages: a block's pages, inaccessible or not.
+ *   i  the block; access  mprotect's. Aborts when the kernel refuses. */
+static void room_pages(size_t i, int access)
+{
+    size_t length = (room_blocks[i].size + FUZZ_PAGE - 1) / FUZZ_PAGE * FUZZ_PAGE;
+    if (mprotect(room_blocks[i].at + room_blocks[i].size - length, length, access) != 0)
+        abort();
+}
+
+/* room: gives memory, or takes it back (httpasm_quic_room_fn).
+ *   context  unused; given  what comes back, or NULL; octets  what is asked for, or 0.
+ *   Returns the memory asked for, NULL when it has none for this request, or when it took some back. */
+static void *room(void *context, void *given, size_t octets)
+{
+    (void)context;
+    size_t i = 0;
+    int out = 0;
+    if (given != NULL) {
+        while (i < ROOM_BLOCKS && room_blocks[i].at != given)
+            i++;
+        FUZZ_CHECK(octets == 0 && i < ROOM_BLOCKS && room_blocks[i].out, "given back what was not out (%zu octets)", octets);
+        room_pages(i, PROT_NONE);
+        room_blocks[i].out = 0;
+        return NULL;
+    }
+    FUZZ_CHECK(octets != 0 && octets < (64u << 20), "asked for %zu octets", octets);
+    for (size_t j = 0; j < ROOM_BLOCKS; j++)
+        out += room_blocks[j].out;
+    FUZZ_CHECK(out < 2, "more asked for with %d blocks out", out);
+    if (room_asked++ % 2 == 0 && room_refuses)
+        return NULL;
+    while (i < ROOM_BLOCKS && room_blocks[i].at != NULL && (room_blocks[i].out || room_blocks[i].size != octets))
+        i++;
+    FUZZ_CHECK(i < ROOM_BLOCKS, "a seventeenth block or size: %zu octets", octets);
+    if (room_blocks[i].at == NULL) {
+        room_blocks[i].at = guarded(octets);
+        room_blocks[i].size = octets;
+    }
+    room_pages(i, PROT_READ | PROT_WRITE);
+    room_blocks[i].out = 1;
+    return room_blocks[i].at;
+}
+
+/* room_empty: every block came back (the connection wiped, or never made). */
+static void room_empty(void)
+{
+    for (size_t i = 0; i < ROOM_BLOCKS; i++)
+        FUZZ_CHECK(!room_blocks[i].out, "%zu octets of the room's never came back", room_blocks[i].size);
 }
 
 /* The path every datagram comes on (its remote address the address tokens bind). */
@@ -596,6 +659,29 @@ static void write_seeds(const char *dir)
                 abort();
         }
     }
+    /* (C4g) the connected modes' pool of one block, by a room that gives and by one that refuses every other request: a stream's
+     * three pieces with holes between them ask for the room at the second; the same in another packet (the refused one's again); one
+     * frame over the holes; an expire, before which the pool is home again; then another stream's pieces, left waiting for the wipe */
+    for (int m = 2; m <= 5; m += 3) {
+        uint8_t s = m == 2 ? 4 : 1, t = (uint8_t)(s + 4);   /* the peer's streams */
+        const uint8_t pieces[] = {
+            0x81, 0x01, 0x00, 0, 24, 0x0e, s, 10, 4, 'k', 'l', 'm', 'n', 0x0e, s, 20, 4, 'u', 'v', 'w', 'x', 0x0e, s, 30, 4, 'E', 'F', 'G', 'H',
+            0x81, 0x01, 0x01, 0, 24, 0x0e, s, 10, 4, 'k', 'l', 'm', 'n', 0x0e, s, 20, 4, 'u', 'v', 'w', 'x', 0x0e, s, 30, 4, 'E', 'F', 'G', 'H',
+            0x81, 0x01, 0x02, 0, 44, 0x0f, s, 0, 40, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's',
+            't', 'u', 'v', 'w', 'x', 'y', 'z', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N',
+            0x07, 0, 0,
+            0x81, 0x01, 0x03, 0, 16, 0x0e, t, 10, 4, 'k', 'l', 'm', 'n', 0x0e, t, 20, 4, 'u', 'v', 'w', 'x',
+            0x81, 0x01, 0x04, 0, 16, 0x0e, t, 10, 4, 'k', 'l', 'm', 'n', 0x0e, t, 20, 4, 'u', 'v', 'w', 'x' };
+        for (int refuses = 0; refuses < 2; refuses++) {
+            seed[0] = (uint8_t)(m + (refuses ? 192 : 96));
+            memcpy(seed + 1, pieces, sizeof pieces);
+            char path[512];
+            snprintf(path, sizeof path, "%s/mode%d-room-%s.bin", dir, m, refuses ? "refuses" : "gives");
+            FILE *f = fopen(path, "wb");
+            if (f == NULL || fwrite(seed, 1, sizeof pieces + 1, f) != sizeof pieces + 1 || fclose(f) != 0)
+                abort();
+        }
+    }
 }
 
 /* setup: the keys, the configurations, the recording and the modes, once. Aborts on any refusal. */
@@ -659,7 +745,7 @@ static void setup(void)
      * which refuses everything, long past) */
     if (httpasm_tls13_replay_init((httpasm_tls13_replay *)resume_claims, sizeof resume_claims, 10000, 0) != 0)
         abort();
-    for (int v = 0; v < 16; v++) {
+    for (int v = 0; v < 32; v++) {
         server_variants[v] = server_config;
         client_variants[v] = client_config;
         server_variants[v].cc = client_variants[v].cc = variant_cc[v % 4];
@@ -670,9 +756,14 @@ static void setup(void)
         }
         if (v & 8)                                  /* (5e) the small flight: the rings full again and again */
             server_variants[v].flight = client_variants[v].flight = 16;
-        /* the default flight's variants take the recording's memory exactly; a small flight's less (the room holds it) */
+        if (v & 16) {                               /* (C4g) one block, and the room behind it */
+            server_variants[v].reassembly = client_variants[v].reassembly = HTTPASM_QUIC_POOL_BLOCK;
+            server_variants[v].room = client_variants[v].room = room;
+        }
+        /* the variants of the default flight and pool take the recording's memory exactly; the others less (memory_room holds
+         * it) */
         if (httpasm_quic_config_init(&server_variants[v]) != 0 || httpasm_quic_config_init(&client_variants[v]) != 0
-            || ((v & 8) == 0 && (server_variants[v].memory != server_config.memory
+            || ((v & 24) == 0 && (server_variants[v].memory != server_config.memory
                                  || client_variants[v].memory != client_config.memory))
             || server_variants[v].memory > server_config.memory || client_variants[v].memory > client_config.memory)
             abort();
@@ -860,7 +951,7 @@ enum { CONN_SPACES = 4160, SPACE_SIZE = 104, SPACE_SENT = 72, SPACE_HEAD = 80, S
        SAVED_CWND = 400 * MIN_DATAGRAM, SAVED_RTT = 1500 };
 /* (M4 step 10 grew the connection at its end - the send call's header protection list after .sframe_mask - so every
  * offset above stands) */
-_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8976, "conn.inc's layout moved: update recovery_rules' offsets");
+_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 9024, "conn.inc's layout moved: update recovery_rules' offsets");
 
 /* recovery_rules: (5a) recovery's counts against the records they count, after a call returned: the bytes in flight
  * exactly the octets of the in-flight records not released - (5b) of those sent under the current path generation: a move
@@ -1215,8 +1306,10 @@ static size_t seal(const struct peer *p, int to_server, int level, int generatio
 static uint64_t run(const uint8_t *data, size_t size)
 {
     const struct mode *m = &modes[data[0] % 6];
-    /* (5c) the controller and slow start; (5d) resuming; (5e) the small flight */
-    int variant = (data[0] / 6) % 4 + ((data[0] / 24) % 2) * 4 + ((data[0] / 48) % 2) * 8;
+    /* (5c) the controller and slow start; (5d) resuming; (5e) the small flight; (C4g) the pool of one block */
+    int variant = (data[0] / 6) % 4 + ((data[0] / 24) % 2) * 4 + ((data[0] / 48) % 2) * 8 + (data[0] >= 96) * 16;
+    room_asked = 0;
+    room_refuses = data[0] >= 192;
     test_config = m->server ? &server_variants[variant] : &client_variants[variant];
     resuming = m->server && (variant & 4) != 0;
     const struct peer *p = m->server ? &of_client : &of_server;
@@ -1315,6 +1408,7 @@ static uint64_t run(const uint8_t *data, size_t size)
     }
     if (l.started)
         httpasm_quic_wipe(&under_test);
+    room_empty();
     return l.hash;
 }
 

@@ -22,9 +22,25 @@ stream instead would lose what is still on its way.
 ## Reading
 
 What comes is handed over inside the datagram as STREAM events, in order, a frame's new octets at a time.
-Data that arrives out of order waits in the reassembly pool (`config.reassembly`, 32,768 octets by default,
-in blocks of 256). When the pool is full, the packet is dropped unacknowledged, for the peer to send again
-(RFC 9000 2.2, 13.1).
+Data that arrives out of order waits in the reassembly pool, in blocks of 256 octets, and is told once the gap
+before it fills. What comes in order behind a gap finds its place at once, however much waits there, and fills the blocks it
+takes, however small its frames: a megabyte behind one lost packet is told as one event where the pool had it in one piece.
+
+**The pool grows as far as flow control lets data come.** RFC 9000 2.2 asks a receiver to "buffer any data that is
+received out of order, up to the advertised flow control limit". A connection's own memory has `config.reassembly`
+octets for that, 32,768 by default. Past them the whole pool moves into memory of `config.room`'s, four times its size at
+a step, up to the receive window and a quarter more, and goes back once nothing waits: a connection that loses nothing
+costs nothing more. The library's servers and clients take that memory from the heap (`httpasm_quic_room`) unless
+the configuration names a source of its own.
+
+**What finds no place is dropped,** its packet unacknowledged, for the peer to send again (RFC 9000 13.1): where there is
+no memory, at that bound, or where a peer cuts a stream into so many pieces that finding a frame's place would take a
+datagram more than 4,096 steps.
+
+> [!WARNING]
+> A connection of your own without `config.room` holds `config.reassembly`'s octets and no more. A peer that sends new
+> data before what it lost then stops for good at the first loss that more than those octets follow. msquic does, and
+> with it .NET. See [The HTTP/3 upload that stopped](../../articles/upload-stall.md).
 
 **Flow control opens as the caller consumes,** not as data arrives (`httpasm_quic_stream_consumed`): a slow
 reader holds back its own stream, never the connection's memory. MAX_DATA and MAX_STREAM_DATA follow
@@ -59,7 +75,7 @@ the caller's again. RESET_STREAM from the peer ends its side; data held for it i
 
 ## The head of line under loss
 
-A receiver whose reassembly pool is full drops every packet past a gap, and a probe timeout's probes carry the
+A receiver with no place left for what comes past a gap drops every such packet, and a probe timeout's probes carry the
 oldest packets in flight. When the gap's retransmission was lost too, every original after it went into the
 full pool and was dropped, no acknowledgment came, and each probe timeout reclaimed the next oldest originals
 past the gap: the stream stalled for good. So **from the second probe timeout in a row, a probe carries each

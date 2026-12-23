@@ -21,9 +21,9 @@ internal static class QuicApi
     /// register.</summary>
     public const uint CfResume = 0x0008;
 
-    /// <summary>HTTPASM_QUIC_CONNECTION_SIZE: a connection's octets (8,976 since M4 step 10 added the send call's header
-    /// protection list at its end; every offset before it as it was).</summary>
-    public const int ConnectionSize = 8976;
+    /// <summary>HTTPASM_QUIC_CONNECTION_SIZE: a connection's octets (9,024 since M5's client, C4g, added the reassembly pool that
+    /// grows at its end; every offset before it as it was).</summary>
+    public const int ConnectionSize = 9024;
 
     /// <summary>HTTPASM_QUIC_IDS_MAX (4c): the most connection IDs each side holds of the other's.</summary>
     public const int IdsMax = 8;
@@ -1997,7 +1997,30 @@ internal static class QuicWire
     /// <param name="track">What the datagrams before this one left (updated as packets open).</param>
     /// <returns>The packets in order.</returns>
     public static List<Packet> Read(byte[] datagram, bool fromClient, QuicLink? link, IReadOnlyList<byte[]> initialIds, int cidLength,
-        Track track)
+        Track track) => Read(datagram, fromClient, level => link?.SealedUnder(fromClient, level), initialIds, cidLength, track);
+
+    /// <summary>(M5's client, C4g) <see cref="Read(byte[], bool, QuicLink?, IReadOnlyList{byte[]}, int, Track)"/> for a datagram an endpoint on a
+    /// real socket just made: its own write secrets open it - Initial packets apart, and those of a level whose secret TLS forgot already, which
+    /// come back without frames.</summary>
+    /// <param name="datagram">The datagram.</param>
+    /// <param name="fromClient">The client made it.</param>
+    /// <param name="sender">The endpoint that made it.</param>
+    /// <param name="cidLength">The receiver's connection ID length (for short headers).</param>
+    /// <param name="track">What the datagrams before this one left (updated as packets open).</param>
+    /// <returns>The packets in order.</returns>
+    public static List<Packet> Sent(byte[] datagram, bool fromClient, QuicEndpoint sender, int cidLength, Track track) =>
+        Read(datagram, fromClient, level => sender.Secret(level, true), [], cidLength, track);
+
+    /// <summary>What both readers do, the secrets asked for by level.</summary>
+    /// <param name="datagram">The datagram.</param>
+    /// <param name="fromClient">The client sent it.</param>
+    /// <param name="sealedUnder">The secret and suite of a level (1 0-RTT, 2 Handshake, 3 1-RTT), or null.</param>
+    /// <param name="initialIds">The IDs Initial keys may come from.</param>
+    /// <param name="cidLength">The receiver's connection ID length.</param>
+    /// <param name="track">What the datagrams before this one left.</param>
+    /// <returns>The packets in order.</returns>
+    private static List<Packet> Read(byte[] datagram, bool fromClient, Func<int, (byte[] Secret, int Suite)?> sealedUnder,
+        IReadOnlyList<byte[]> initialIds, int cidLength, Track track)
     {
         List<Packet> packets = [];
         int at = 0;
@@ -2027,7 +2050,7 @@ internal static class QuicWire
                     }
                 }
             }
-            else if (link?.SealedUnder(fromClient, h.Type) is { } k)
+            else if (sealedUnder(h.Type) is { } k)
             {
                 // (4d) A 1-RTT packet of any key generation: each tried in turn (the AEAD tells which), the header masked with
                 // the first generation's key throughout (RFC 9001 6) - and the generation that opens it must be the one its

@@ -2606,7 +2606,7 @@ static uint8_t quic_resume_from_client[QUIC_DATAGRAMS][QUIC_DATAGRAM];
 static size_t quic_resume_from_client_n[QUIC_DATAGRAMS], quic_resume_from_client_count;
 enum { QUIC_CR_PHASE = 8952 };                      /* (5d) conn.inc's .cr_phase: 1, the Reconnaissance Phase */
 /* (M4 step 10 grew the connection at its end: the offset above stands) */
-_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 8976, "conn.inc's layout moved: update QUIC_CR_PHASE");
+_Static_assert(HTTPASM_QUIC_CONNECTION_SIZE == 9024, "conn.inc's layout moved: update QUIC_CR_PHASE");
 static size_t quic_from_client_n[QUIC_DATAGRAMS], quic_from_server_n[QUIC_DATAGRAMS], quic_from_client_count, quic_from_server_count;
 static uint8_t quic_datagram[QUIC_DATAGRAM], quic_burst_out[16384];
 static const uint8_t quic_reset_key[32] = { 's', 't', 'a', 'c', 'k', ' ', 'r', 'e', 's', 'e', 't', ' ', 'k', 'e', 'y', '.',

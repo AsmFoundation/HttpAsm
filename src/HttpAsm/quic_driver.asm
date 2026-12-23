@@ -48,6 +48,7 @@ default rel
 %include "httpasm.inc"
 %include "internal/driver.inc"
 
+extern ha_quic_room                         ; random.asm: httpasm_quic_room, hidden - its address taken PC-relatively
 extern ha_heap_set
 extern ha_heap_remove
 extern ha_heap_top
@@ -830,6 +831,12 @@ ha_qd_start:
     mov     eax, [rbx + server.h3_context_length]
     mov     [r12 + quicw.config + httpasm_quic_config.context_length], eax
     mov     dword [r12 + quicw.config + httpasm_quic_config.cid_length], HTTPASM_QUIC_DEFAULT_CID
+    ; (M5's client, C4g) Memory for what comes out of order: the heap's, where the caller named none.
+    cmp     qword [r12 + quicw.config + httpasm_quic_config.room], 0
+    jne     .roomy
+    lea     rax, [rel ha_quic_room]
+    mov     [r12 + quicw.config + httpasm_quic_config.room], rax
+.roomy:
     mov     eax, [rbx + server.steer]
     mov     [r12 + quicw.config + httpasm_quic_config.steer], eax
     mov     eax, [rbx + server.steer_shift]

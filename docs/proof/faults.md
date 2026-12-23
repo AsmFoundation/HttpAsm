@@ -79,7 +79,8 @@ One run of the scenario is a whole life, through the public API as any caller dr
    a child each; then, for every place the counting run saw a call come from, up to eight of the calls from
    there, spread from the first to the last, whatever their numbers. So each call site meets its own failure
    in every run, early in a connection's life and late, the transient ones (`EINTR`,
-   `EAGAIN`, `ECONNABORTED`) included. Two entries fail a pair, for paths that only two failures reach: a send into
+   `EAGAIN`, `ECONNABORTED`) included. The blocking client's clock fails at every one of its reads, some 400:
+   what a refused read does depends on the read before it. Two entries fail a pair, for paths that only two failures reach: a send into
    a full socket and the next one from the same place, and a send into a full socket and the allocation that would
    have kept what it did not take.
 4. **Descriptor exhaustion, on each backend:** a server whose process can open only four more descriptors,
@@ -143,4 +144,6 @@ HTTP/2 server: the copy of an answer's rest that waited for a window, when the o
   A wait that only the clock ends then never ends: on 2026-12-11 the client's key update, which waits in
   rounds until the core takes it, hung for good under a lasting `clock_gettime` failure. Each wait that
   times out now moves the client's clock to at least that wait's end, so every deadline ends in about its
-  time whether the kernel answers or not.
+  time whether the kernel answers or not. **Nor may it go back:** on 2026-12-23 a single refused read, between a
+  deadline and the wait for it, made that wait as long as the machine had been up, for a deadline less 0 is the
+  deadline. One read of some 400 does it, and no sweep had drawn that one before. A refused read repeats the last.

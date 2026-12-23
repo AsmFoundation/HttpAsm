@@ -2100,7 +2100,8 @@ struc httpasm_quic_config
     .crypto_room:       resd 1      ; in: out-of-order CRYPTO octets kept per level (0: 4,096)
     .streams:           resd 1      ; in (4b): our own streams open at once (0: 16)
     .segments:          resd 1      ; in (4b): writes a stream keeps until acknowledged (0: 8)
-    .reassembly:        resd 1      ; in (4b): held stream data's octets, in pool blocks (0: 32,768)
+    .reassembly:        resd 1      ; in (4b): held stream data's octets in the connection's own memory, in
+                                    ; pool blocks (0: 32,768); past them .room's
     .datagram_room:     resd 1      ; in (4b): DATAGRAM payloads queued to send, octets (0: 4,096
                                     ; when .params advertises max_datagram_frame_size, else none)
     .mtu:               resd 1      ; in (4c): the local link's MTU, IP octets (0: 1,500): a path's
@@ -2142,6 +2143,10 @@ struc httpasm_quic_config
     .token_claims:      resq 1      ; in (M4 step 12a, a server's, optional): an httpasm_tls13_replay
                                     ; filter where each NEW_TOKEN token that validates is claimed, so
                                     ; it validates once (RFC 9000 8.1.4-5#3; 0: no register)
+    .room:              resq 1      ; in (M5's client, C4g; optional): httpasm_quic_room_fn: memory for what comes
+                                    ; out of order past .reassembly, up to the receive window and a quarter more
+                                    ; (0: none - what finds no block is dropped, unacknowledged)
+    .room_context:      resq 1      ; in (C4g): its first argument
 endstruc
 
 ; An event httpasm_quic_receive (and _expire) reports (40 octets).
@@ -2227,7 +2232,7 @@ endstruc
 ; A connection's octets (httpasm_quic_connection, opaque to callers): quic/quic_conn.asm stops
 ; the build unless its layout (include/quic/conn.inc's ha_quic_conn) is exactly this size, and
 ; httpasm_struct_size(92) reports it, so httpasm.h's HTTPASM_QUIC_CONNECTION_SIZE is checked too.
-HTTPASM_QUIC_CONNECTION_SIZE    equ 8976        ; (M4 step 10: 8,960 until the send call's header protection list)
+HTTPASM_QUIC_CONNECTION_SIZE    equ 9024        ; (C4g: 8,976 until the reassembly pool that grows)
 
 ; httpasm_quic_state's answers (httpasm.h's HTTPASM_QUIC_STATE_*; the core's conn.inc names them QC_*): the
 ; driver (M4 step 6b) frees a connection once it is CLOSED.

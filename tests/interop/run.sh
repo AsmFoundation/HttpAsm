@@ -140,9 +140,15 @@
 # suite, every group OpenSSL 3.5.9 and the server share (the hybrids and the largest FFDHE ones among them, ClientHellos
 # of two Initial packets) and each key kind's scheme. TLS 1.3 alone, as quictls.
 #
+# And (M5's client, C4g) .NET's own HTTP/3, both ways: the peer "dotnet_h3" (tests/interop/dotnet_h3.cs: HttpClient over
+# SocketsHttpHandler against httpasm-serve, and Kestrel against httpasm-upget), which is Microsoft's msquic. Megabytes up
+# and down, many requests at once, and both again through a relay that loses every fiftieth datagram (lossy.py): msquic
+# sends new data before what it lost, so a receiver that holds less than it advertised stalls it for good, as our server
+# did until 2026-12-23. It needs dotnet and libmsquic (Microsoft's package of that name, or its folder in HTTPASM_MSQUIC).
+#
 # Usage: tests/interop/run.sh [Release|Debug] [PEER...]   (PEER: curl openssl gnutls bssl rustls
 #   browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic aioquic_server ossl_server browsers_h3 curl_h3,
-#   (M5's client, C3d step 2, C4f) up_h2 up_h3,
+#   (M5's client, C3d step 2, C4f, C4g) up_h2 up_h3 dotnet_h3,
 #   default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
 #   10c) names the versions whose cases run: "1.3 1.2" (default), "1.3" (each peer's peer_*
 #   function) or "1.2" (its tls12_*). HTTPASM_DOTNET_EXE: the schannel cases' dotnet.exe (default
@@ -166,7 +172,7 @@ if [ "${1:-}" = "Release" ] || [ "${1:-}" = "Debug" ]; then
 fi
 peers=("$@")
 [ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic
-                                   aioquic_server ossl_server browsers_h3 curl_h3 up_h2 up_h3)
+                                   aioquic_server ossl_server browsers_h3 curl_h3 up_h2 up_h3 dotnet_h3)
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cache="${HTTPASM_CACHE:-$HOME/.cache/httpasm}"
 work="$cache/interop"
@@ -271,7 +277,7 @@ start_serve() {
   serve_pid=$!
   local i
   for i in $(seq 1 400); do grep -q listening "$work/serve.out" && break; sleep 0.05; done
-  serve_port="$(sed -n 's/.*listening on [0-9.]*:\([0-9]*\).*/\1/p' "$work/serve.out" | head -1)"
+  serve_port="$(sed -n 's/.*listening on [^ ]*:\([0-9]*\).*/\1/p' "$work/serve.out" | head -1)"
   if [ -z "$serve_port" ]; then
     echo "interop: httpasm-serve $* said no listening line within 20 s; its output:" >&2
     head -c 2000 "$work/serve.out" >&2
@@ -2687,10 +2693,118 @@ peer_up_h3() {
 # tls12_up_h3: nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
 tls12_up_h3() { :; }
 
+# ===== (M5's client, C4g) .NET's own HTTP/3 (tests/interop/dotnet_h3.cs), which is msquic's QUIC, both ways
+
+# The peer's command, set by dotnet_h3_ready: dotnet and the built program, msquic's folder on the loader's path.
+dotnet_h3=()
+
+# dotnet_h3_ready: builds the program and asks it whether .NET finds a msquic. Returns 1, the reason reported, when it
+# cannot run.
+dotnet_h3_ready() {
+  local dotnet log
+  dotnet="$(command -v dotnet || echo "$HOME/.dotnet/dotnet")"
+  [ -x "$dotnet" ] || { skip dotnet_h3 "no dotnet"; return 1; }
+  log="$(logname dotnet_h3-build)"
+  if ! "$dotnet" build "$here/tests/interop/dotnet_h3.cs" -o "$work/dotnet_h3" > "$log" 2>&1; then
+    result "dotnet_h3: the program builds" 1 "$(tail -c 400 "$log" | tr '\n' ' ')"
+    return 1
+  fi
+  dotnet_h3=(env ${HTTPASM_MSQUIC:+LD_LIBRARY_PATH="$HTTPASM_MSQUIC"} "$dotnet" "$work/dotnet_h3/dotnet_h3.dll")
+  "${dotnet_h3[@]}" supported && return 0
+  skip dotnet_h3 ".NET finds no msquic: Microsoft's package libmsquic, or the folder of its libmsquic.so.2 in HTTPASM_MSQUIC"
+  return 1
+}
+
+# lossy_start TO EVERY up|down [ADDRESS]: the relay (lossy.py) before port TO of the address (127.0.0.1): its port in lossy_port,
+# its process in lossy_pid.
+lossy_pid=""; lossy_port=""
+lossy_start() {
+  local i
+  python3 "$here/tests/interop/lossy.py" "$@" > "$work/lossy.out" 2>&1 &
+  lossy_pid=$!
+  for i in $(seq 1 200); do grep -q "^ready " "$work/lossy.out" && break; sleep 0.05; done
+  lossy_port="$(sed -n 's/^ready //p' "$work/lossy.out")"
+}
+
+# lossy_stop: it ends.
+lossy_stop() {
+  [ -n "$lossy_pid" ] && kill -TERM "$lossy_pid" 2>/dev/null && wait "$lossy_pid" 2>/dev/null
+  lossy_pid=""
+}
+
+# dotnet_case NAME TOTAL CLIENT-ARGS...: .NET's HttpClient against httpasm-serve (dotnet_h3.cs's client mode, its arguments
+# from the port on); passes when all TOTAL requests were answered as they should be, over HTTP/3.
+dotnet_case() {
+  local name="$1" total="$2" log
+  shift 2
+  log="$(logname "$name")"
+  "${dotnet_h3[@]}" client "$@" > "$log" 2>&1
+  local status=$?
+  [ "$status" = 0 ] && ! grep -qx "answered=$total of=$total version=3.0" "$log" && status=1
+  result "$name" "$status" "exit $status: $(tr '\n' ' ' < "$log" | head -c 400)"
+}
+
+peer_dotnet_h3() {
+  local ca="$pki/ca.crt" i at common=()
+  dotnet_h3_ready || return
+  # .NET's client: its QUIC dials the first address localhost has and no other - ::1 on some hosts, CI's runners among them -,
+  # so the server and the relay listen on that one
+  at="$(getent ahosts localhost | awk 'NR == 1 { print $1 }')"
+  start_serve --cert "$pki/rsa.crt" --key "$pki/rsa.key" --h3 on --bind "$at"
+  if [ -n "$serve_port" ]; then
+    dotnet_case "dotnet_h3: HttpClient - 4,000 small answers, 32 at once" 4000 "$serve_port" "$ca" GET 128 32 4000 60
+    dotnet_case "dotnet_h3: HttpClient - 100 answers of 1 MiB, four at once" 100 "$serve_port" "$ca" GET 1048576 4 100 60
+    dotnet_case "dotnet_h3: HttpClient - 400 uploads of 1 MiB, four at once" 400 "$serve_port" "$ca" POST 1048576 4 400 60
+    dotnet_case "dotnet_h3: HttpClient - 400 uploads of 1 MiB, 32 at once" 400 "$serve_port" "$ca" POST 1048576 32 400 60
+    lossy_start "$serve_port" 50 up "$at"
+    dotnet_case "dotnet_h3: HttpClient - 60 uploads of 1 MiB, four at once, one datagram of 50 lost" 60 "$lossy_port" "$ca" POST 1048576 4 60 60
+    lossy_stop
+    lossy_start "$serve_port" 50 down "$at"
+    dotnet_case "dotnet_h3: HttpClient - 60 answers of 1 MiB, four at once, one datagram of 50 lost" 60 "$lossy_port" "$ca" GET 1048576 4 60 60
+    lossy_stop
+  else
+    result "dotnet_h3: httpasm-serve started" 1
+  fi
+  stop_serve
+  # Kestrel
+  local port
+  port="$(free_port)"
+  "${dotnet_h3[@]}" server "$port" "$pki/rsa.crt" "$pki/rsa.key" > "$work/dotnet_h3.out" 2>&1 &
+  peer_pid=$!
+  for i in $(seq 1 400); do grep -q "^ready " "$work/dotnet_h3.out" && break; sleep 0.05; done
+  if ! grep -q "^ready " "$work/dotnet_h3.out"; then
+    result "dotnet_h3: Kestrel started" 1 "$(head -c 300 "$work/dotnet_h3.out" | tr '\n' ' ')"
+    stop_peer
+    return
+  fi
+  common=(--http 3 --trust "$ca")
+  up_case "dotnet_h3: Kestrel - bodies of 0 to 3,000,000 octets, on one connection" 30 "answered=6~of=6~patterns=5" \
+    "${common[@]}" --port "$port" --get /size/0 --get /size/1 --get /size/1000 --get /size/100000 --get /size/3000000 --get /size/16385
+  up_case "dotnet_h3: Kestrel - 100 requests at once, each answer its own" 30 "answered=100~of=100~patterns=100" \
+    "${common[@]}" --port "$port" --many on --repeat 50 --get /size/1000 --get /size/70000
+  up_case "dotnet_h3: Kestrel - 3,000,000 octets posted whole and uploaded in pieces, echoed" 30 \
+    "answered=2~of=2~patterns=2 request=1~.*~length=3000000~pattern=ok~text=-~sent=3~trailers=0" \
+    "${common[@]}" --port "$port" --post /echo:3000000 --upload /echo:3000000
+  up_case "dotnet_h3: Kestrel - a connection after another, resuming where Kestrel lets it" 30 "answered=3~of=3~patterns=3" \
+    "${common[@]}" --port "$port" --rounds 3 --get /size/1000
+  lossy_start "$port" 50 down
+  up_case "dotnet_h3: Kestrel - 32 answers of 1 MiB at once, one datagram of 50 lost" 30 "answered=32~of=32~patterns=32" \
+    "${common[@]}" --port "$lossy_port" --many on --repeat 32 --get /size/1048576
+  lossy_stop
+  lossy_start "$port" 50 up
+  up_case "dotnet_h3: Kestrel - 16 posts of 1 MiB at once, one datagram of 50 lost, echoed" 30 "answered=16~of=16~patterns=16" \
+    "${common[@]}" --port "$lossy_port" --many on --repeat 16 --post /echo:1048576
+  lossy_stop
+  stop_peer
+}
+
+# tls12_dotnet_h3: nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
+tls12_dotnet_h3() { :; }
+
 for p in "${peers[@]}"; do
   case "$p" in
     curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|hqossl|h3ossl|nghttp|aioquic|aioquic_server) ;;
-    ossl_server|schannel|browsers_h3|curl_h3|up_h2|up_h3) ;;
+    ossl_server|schannel|browsers_h3|curl_h3|up_h2|up_h3|dotnet_h3) ;;
     *) echo "run.sh: unknown peer $p" >&2; exit 2 ;;
   esac
   # (10c) each peer's TLS 1.3 cases, then its TLS 1.2 cases, as HTTPASM_INTEROP_TLS names them -

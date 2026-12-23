@@ -15,9 +15,10 @@ socket, the clock and the memory, and the connection is a state machine fed data
 | `httpasm_quic_expire` | at that time | the timers due run; waiting events delivered |
 
 Times are microseconds on one monotonic clock, the caller's. A connection's memory is sized by its
-configuration (`httpasm_quic_config_init` writes `config.memory`) and never grows: the connection's own
-structure is 8,976 octets, and the rest - packets in flight, stream slots, reassembly, datagrams - follows
-the configuration's numbers.
+configuration (`httpasm_quic_config_init` writes `config.memory`): the connection's own structure is 9,024
+octets, and the rest - packets in flight, stream slots, reassembly, datagrams - follows the configuration's
+numbers. It never grows but for one thing: stream data that waits past a gap may take more, for as long as
+it waits, from the source `config.room` names (see [Streams](streams.md)).
 
 Events carry what the application needs: the handshake's end (CONNECTED, with resumption and 0-RTT's
 outcome), stream data in order, resets, acknowledgments of what was written, the peer's stream credit,

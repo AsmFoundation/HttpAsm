@@ -33,6 +33,8 @@ behind a balancer, say. See [Alt-Svc](../architecture/http/alt-svc.md).
 | `config.cc`, `config.slow_start` | CUBIC with HyStart++ | the default measured best across 216 simulated networks |
 | `config.flight` | 256 packets | paths whose bandwidth times round trip passes what 256 datagrams carry (about 30 Mbit/s at 80 ms) |
 | `HTTPASM_QUIC_CF_RESUME` | off | Careful Resume: returning clients start near the rate they had |
+| `params.initial_max_data` | none: yours to set | it bounds what a connection may hold when packets are lost: up to that and a quarter more, from the heap, for as long as a gap is open |
+| `config.room` | the heap | that memory's source: a pool of your own, or a budget over all connections (answer NULL and the packet is dropped, for the client to send again) |
 
 ## What the server does over HTTP/3
 

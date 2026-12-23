@@ -72,6 +72,17 @@ before its handshake completed. So a connection that resumes sends its GET in ea
 after the handshake where it was not, a POST goes early never, and a server of QUIC version 2 alone, met in version 1,
 is given no session of another version's.
 
+**.NET's own HTTP/3, both ways:** `HttpClient` over .NET's `SocketsHttpHandler` against `httpasm-serve`, and ASP.NET Core's
+Kestrel against the upstream client (`tests/interop/dotnet_h3.cs`). Both speak QUIC through msquic, Microsoft's
+implementation, from its own package. 12 cases: small answers and megabytes either way, many at once, content echoed, and
+each way again through a relay that loses every fiftieth datagram (`tests/interop/lossy.py`).
+
+> [!NOTE]
+> These cases came of a defect they hold now. msquic sends new data before what it lost, and until 2026-12-23 the server held
+> 32 KiB of what arrives past a loss and dropped the rest. So the first lost packet of a fast upload could stop .NET's
+> client for good. The server holds what its flow control lets come now. See
+> [Streams](../architecture/quic/streams.md), "Reading".
+
 ## The QUIC interop runner
 
 The QUIC interop runner is the QUIC community's shared matrix: each implementation is a Docker image, a

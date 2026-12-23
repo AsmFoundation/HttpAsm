@@ -70,6 +70,7 @@ default rel
 
 extern ha_method_lookup                     ; the core's: (rdi = method, rsi = its octets) -> ax = HTTPASM_METHOD_*, 0
 extern ha_tls_random                        ; random.asm: httpasm_tls_random, hidden - its address taken PC-relatively
+extern ha_quic_room                         ; and httpasm_quic_room
 extern ha_client_free                       ; client.asm: (rdi = client) the socket closed, its memory freed
 
 SYS_connect         equ 42
@@ -100,7 +101,6 @@ QC_IDLE_MS          equ 30000       ; max_idle_timeout (RFC 9000 10.1)
 QC_WINDOW           equ 16 << 20    ; initial_max_data: the connection's receive window
 QC_STREAM_WINDOW    equ 4 << 20     ; initial_max_stream_data_bidi_local: each response's
 QC_UNI_WINDOW       equ 65536       ; initial_max_stream_data_uni: the server's control and QPACK streams
-QC_REASSEMBLY       equ 1 << 20     ; config.reassembly: out-of-order octets held (a lost packet's followers)
 QC_STREAMS          equ 128         ; config.streams: our own streams open at once - the control stream and up to 127
                                     ; requests of an exchange in flight (the server's MAX_STREAMS is the other bound)
 QC_PARAMS_PRESENT   equ (1 << HTTPASM_QUIC_TP_MAX_IDLE_TIMEOUT) | (1 << HTTPASM_QUIC_TP_MAX_DATA) | (1 << HTTPASM_QUIC_TP_BIDI_LOCAL) | (1 << HTTPASM_QUIC_TP_UNI) | (1 << HTTPASM_QUIC_TP_STREAMS_UNI)
@@ -188,8 +188,8 @@ struc qclient
     .resume_length:     resq 1
     .hq_stream:         resq 1      ; (12c) hq-interop's 0-RTT probe: the first request's stream, opened by the connect
                                     ; and not used yet (-1: none - a full handshake's, or once a request took it)
-    .clock_floor:       resq 1      ; (12e) what qc_clock_us reads at least (us): the end of the last wait that ran out
-                                    ; (qc_run) - how a clock the kernel will not read still moves (0: none yet)
+    .clock_floor:       resq 1      ; (12e) what qc_clock_us reads at least (us): the last time it read, or the end of the last
+                                    ; wait that ran out (qc_run) - how a clock the kernel will not read still moves (0: none yet)
     .name_length:       resd 1
     .error:             resd 1      ; the connection's end as the client's -errno (0 while it lives)
     .ecn_sent:          resd 1      ; (12c) the ECN codepoint the socket's IP_TOS / IPV6_TCLASS carries now (0: Not-ECT,
@@ -494,9 +494,10 @@ httpasm_client_connect_quic:
     mov     [r12 + qclient.config + httpasm_quic_config.tls_client], r15
     lea     rax, [rel ha_tls_random]
     mov     [r12 + qclient.config + httpasm_quic_config.random], rax
+    lea     rax, [rel ha_quic_room]
+    mov     [r12 + qclient.config + httpasm_quic_config.room], rax
     mov     dword [r12 + qclient.config + httpasm_quic_config.versions], HTTPASM_QUIC_V1
     mov     dword [r12 + qclient.config + httpasm_quic_config.versions + 4], HTTPASM_QUIC_V2
-    mov     dword [r12 + qclient.config + httpasm_quic_config.reassembly], QC_REASSEMBLY
     mov     dword [r12 + qclient.config + httpasm_quic_config.streams], QC_STREAMS
     lea     rdi, [r12 + qclient.config + httpasm_quic_config.params]
     mov     qword [rdi + httpasm_quic_params.max_idle_timeout], QC_IDLE_MS
@@ -774,7 +775,9 @@ ha_qc_free:
 ;   already (poll waited that long at least), and one the kernel will not read still moves by the waits that ran out,
 ;   so every deadline of the client's - each wait's, an exchange's, a key update's - ends in about its time. Without it
 ;   the fault sweep's lasting clock_gettime failure hung httpasm_client_update_keys for good: nothing but the clock ends
-;   its rounds, nor qc_run under them, and a clock that reads 0 every time never gets there.
+;   its rounds, nor qc_run under them, and a clock that reads 0 every time never gets there. (M5's client, C4g) Nor less
+;   than it read last: one read refused between a wait's deadline and its length made that wait as long as the machine
+;   had been up, for a deadline less 0 is the deadline (the sweep's call 315 of some 400, 2026-12-23).
 ;   In: r12 = the client's block. Clobbers rcx, rdx, rsi, rdi, r11 and the flags.
 ; -----------------------------------------------------------------------------
 align 16
@@ -794,7 +797,8 @@ qc_clock_us:
     div     rsi
     add     rax, rcx
     cmp     rax, [r12 + qclient.clock_floor]
-    cmovb   rax, [r12 + qclient.clock_floor]    ; (12e) never before the last wait that ran out
+    cmovb   rax, [r12 + qclient.clock_floor]    ; (12e) never before the last wait that ran out, or the last read
+    mov     [r12 + qclient.clock_floor], rax
     add     rsp, 24
     ret
 
