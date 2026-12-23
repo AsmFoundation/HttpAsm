@@ -2,7 +2,7 @@
 
 Upstreams (phase G): an asynchronous HTTP/1.1 client inside the server's own workers. A handler sends its exchange's request to an upstream (httpasm\_exchange\_send) and returns; the worker that read the request drives the upstream connection in its own loop and, when the answer is whole, calls the caller's done() on that same worker, where httpasm\_exchange\_respond answers the exchange at once: no other thread, no post, no wake. Connections to each member are kept alive and reused per worker; a member whose dial fails rests, and requests go to the others. Linux, like the server.
 
-**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_flags`](#httpasm_upstream_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post) · [`httpasm_upstream_post_borrowed`](#httpasm_upstream_post_borrowed) · [`httpasm_upstream_cancel`](#httpasm_upstream_cancel) · [`httpasm_upstream_stream`](#httpasm_upstream_stream) · [`httpasm_upstream_head`](#httpasm_upstream_head) · [`httpasm_upstream_body`](#httpasm_upstream_body) · [`httpasm_upstream_post_streamed`](#httpasm_upstream_post_streamed) · [`httpasm_upstream_resume`](#httpasm_upstream_resume) · [`httpasm_upstream_read`](#httpasm_upstream_read) · [`httpasm_upstream_drain`](#httpasm_upstream_drain) · [`httpasm_upstream_piece`](#httpasm_upstream_piece) · [`httpasm_upstream_sent`](#httpasm_upstream_sent) · [`httpasm_upstream_post_upload`](#httpasm_upstream_post_upload) · [`httpasm_upstream_send`](#httpasm_upstream_send)
+**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_flags`](#httpasm_upstream_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_alternative_fn`](#httpasm_upstream_alternative_fn) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_alternative`](#httpasm_upstream_alternative) · [`httpasm_upstream_network_changed`](#httpasm_upstream_network_changed) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post) · [`httpasm_upstream_post_borrowed`](#httpasm_upstream_post_borrowed) · [`httpasm_upstream_cancel`](#httpasm_upstream_cancel) · [`httpasm_upstream_stream`](#httpasm_upstream_stream) · [`httpasm_upstream_head`](#httpasm_upstream_head) · [`httpasm_upstream_body`](#httpasm_upstream_body) · [`httpasm_upstream_post_streamed`](#httpasm_upstream_post_streamed) · [`httpasm_upstream_resume`](#httpasm_upstream_resume) · [`httpasm_upstream_read`](#httpasm_upstream_read) · [`httpasm_upstream_drain`](#httpasm_upstream_drain) · [`httpasm_upstream_piece`](#httpasm_upstream_piece) · [`httpasm_upstream_sent`](#httpasm_upstream_sent) · [`httpasm_upstream_post_upload`](#httpasm_upstream_post_upload) · [`httpasm_upstream_send`](#httpasm_upstream_send)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -51,9 +51,16 @@ typedef enum httpasm_upstream_policy {
  *     250 ms at the latest;
  *   - once it failed - a port nothing listens on, no answer within 10 s (or connect_timeout_ms), a handshake that
  *     broke, a connection that ended before it answered anything - TCP carries everything for quic_rest_ms, on every
- *     worker; then HTTP/3 is tried again in the background, no request waiting for it;
+ *     worker, or until the origin names another place for its HTTP/3; then HTTP/3 is tried again in the background, no
+ *     request waiting for it;
  *   - an HTTP/3 connection that opens while TCP serves takes the requests from then on, and those still waiting for a
- *     stream; TCP's close as their streams end.
+ *     stream; TCP's close as their streams end;
+ *   - where its HTTP/3 is the origin says in its answers (RFC 7838) - Alt-Svc over any version, HTTP/2's ALTSVC frame -, and
+ *     every worker goes by it: to another port of its own host by itself, to another host once the caller resolved it
+ *     (on_alternative, httpasm_upstream_alternative). The place is dialled in the background and takes the requests, each
+ *     with Alt-Used, when it opened; TLS asks for the origin's name there too and judges the certificate by it. "clear"
+ *     ends HTTP/3 until the origin names it again; naming the place that failed ends no rest. A 421 (Misdirected Request)
+ *     over HTTP/3 forgets the place it came from, and its request goes again over TCP.
  * HTTP/3's failure neither fails a request nor rests the member while TCP can carry it, and when both fail the error is
  * TCP's. A request its server would serve over a lower version alone (H3_VERSION_FALLBACK, RFC 9114 8.1) goes again
  * over TCP. A member rests (fail_duration_ms) when neither side has an answer: a dial of TCP's that fails while HTTP/3 is
@@ -204,13 +211,31 @@ typedef struct httpasm_upstream_member {
 } httpasm_upstream_member;
 ```
 
+<a id="httpasm_upstream_alternative_fn"></a>
+
+### `httpasm_upstream_alternative_fn`
+
+```c
+/* (M5's client, C4c) An answer of a raced member's named an alternative on another host for its HTTP/3
+ * (RFC 7838: Alt-Svc, or HTTP/2's ALTSVC frame): the first "h3" of the value, its max_age already less
+ * the answer's Age and 30 days at most, its host not empty. The library has no resolver to ask in a
+ * worker, so the caller resolves the host as it did the origin's and gives its address to
+ * httpasm_upstream_alternative, at once or from any thread later; until then HTTP/3 goes to the
+ * member's own address. Called on the worker that read the answer, with alternative valid during the
+ * call alone: be quick. An origin says the same on every answer: a connection asks again after a
+ * second at the earliest, and not while the alternative given is the one named, so remember what is
+ * being resolved. context: the options' alternative_context. */
+typedef void (*httpasm_upstream_alternative_fn)(void *context, httpasm_upstream *upstream, uint32_t member,
+                                                const httpasm_alt_svc *alternative);
+```
+
 <a id="httpasm_upstream_options"></a>
 
 ### `httpasm_upstream_options`
 
 ```c
-/* An upstream's settings (96 octets: 72 in M5's C1, 80 with C2's expectation window, 88 with C3c's ping, 96 with
- * C4a's quic).
+/* An upstream's settings (112 octets: 72 in M5's C1, 80 with C2's expectation window, 88 with C3c's ping, 96 with
+ * C4a's quic, 112 with C4c's on_alternative).
  * A zero field takes its default. */
 typedef struct httpasm_upstream_options {
     const httpasm_upstream_member *members;  /* copied by create */
@@ -291,6 +316,12 @@ typedef struct httpasm_upstream_options {
                                            writes the library's own choices -, its tls_client offering
                                            "h3" over ALPN; kept by pointer, as tls. tls_options serve
                                            QUIC's handshake as they serve TLS's */
+    httpasm_upstream_alternative_fn on_alternative;  /* (C4c) hears of an HTTP/3 alternative on another
+                                           host than the origin's, to resolve it; NULL: such
+                                           alternatives are passed over. Those on the origin's own
+                                           host - another port - need no resolver, and are used
+                                           either way */
+    void *alternative_context;          /* its first argument */
 } httpasm_upstream_options;
 ```
 
@@ -321,6 +352,40 @@ httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *option
  * after this call (httpasm_exchange_send on a released upstream may use freed memory). NULL does
  * nothing. */
 void httpasm_upstream_destroy(httpasm_upstream *upstream);
+```
+
+<a id="httpasm_upstream_alternative"></a>
+
+### `httpasm_upstream_alternative`
+
+```c
+/* (M5's client, C4c) Where a raced member's HTTP/3 is (RFC 7838), said by the caller: at address, for the
+ * alternative's max_age (30 days at most), in place of the member's own address - what an answer's
+ * Alt-Svc says by itself of the origin's own host - none named, or tls_options' identity, its server_name where that
+ * is NULL -, and the answer to on_alternative for another's.
+ * alternative: its protocol "h3"; its host and port are what Alt-Used says of it; address: where its
+ * host resolved to, with the port to dial. TLS goes on sending the origin's name (tls_options) and
+ * judging the certificate by it, whatever the host: an alternative that cannot prove itself the origin
+ * is not used. Requests under way go on where they are; the next one starts a dial to the new address in
+ * the background, and HTTP/3's connections to the one before close as their streams end. Both NULL: there
+ * is no alternative, HTTP/3 is at the member's own address again.
+ * From any thread, while the caller holds its reference. Returns 0, or -EINVAL: a NULL upstream or one
+ * argument without the other, a member that is not raced, a protocol other than "h3", a port of 0 or
+ * a family other than AF_INET and AF_INET6. */
+int httpasm_upstream_alternative(httpasm_upstream *upstream, uint32_t member, const httpasm_alt_svc *alternative,
+                                 const httpasm_address *address);
+```
+
+<a id="httpasm_upstream_network_changed"></a>
+
+### `httpasm_upstream_network_changed`
+
+```c
+/* (M5's client, C4c) The machine's network changed: what the upstream learned on the one before goes.
+ * Alternatives that did not say "persist=1" (RFC 7838 2.2), HTTP/3's rests - UDP may pass now -, and the
+ * members' rests after failed dials. Open connections stay: one that broke with the network fails by its own
+ * windows. From any thread, while the caller holds its reference; NULL does nothing. */
+void httpasm_upstream_network_changed(httpasm_upstream *upstream);
 ```
 
 <a id="httpasm_upstream_done"></a>

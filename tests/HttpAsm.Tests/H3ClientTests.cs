@@ -126,9 +126,10 @@ public sealed class H3ClientTests
 
     /// <summary>A client configuration of HTTP/3: HTTPASM_TLS_QUIC, "h3" offered (or the protocols given).</summary>
     /// <param name="protocols">The protocols (null: "h3").</param>
+    /// <param name="configure">Changes it before it is initialized (null: as it is).</param>
     /// <returns>The configuration.</returns>
-    internal static HttpsClientConfig ClientConfig(IReadOnlyList<string>? protocols = null) =>
-        new(protocols ?? H3, flags: TlsEngine.Quic);
+    internal static HttpsClientConfig ClientConfig(IReadOnlyList<string>? protocols = null, ClientConfigSetter? configure = null) =>
+        new(protocols ?? H3, flags: TlsEngine.Quic, configure: configure);
 
     /// <summary>A connect that must succeed.</summary>
     /// <param name="port">The server's port.</param>

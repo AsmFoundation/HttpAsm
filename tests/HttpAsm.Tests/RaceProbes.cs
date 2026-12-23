@@ -6,6 +6,51 @@ using System.Net.Sockets;
 namespace HttpAsm.Tests;
 
 /// <summary>
+/// (M5's client, C4c) Ports for the TCP side of an origin. A raced member dials QUIC at the same number, where a test means its own UDP
+/// side to be, or nobody: refused, as an origin without HTTP/3 refuses it. A socket bound to port 0 gets a number of the kernel's
+/// ephemeral range (32768 and up), and so do the QUIC servers of every test that runs beside this one, in this process or another: once
+/// in some thousands of tests one of them had an origin's number, and answered its client (HearsAnAltsvcFrameOfItsOrigin, on both
+/// backends at once - each was the other's stranger -, 2026-12-23). These numbers lie below that range.
+/// </summary>
+internal static class OriginPorts
+{
+    /// <summary>The first of them.</summary>
+    private const int First = 10_240;
+
+    /// <summary>How many there are.</summary>
+    private const int Count = 20_000;
+
+    /// <summary>The last one given, from <see cref="First"/>: a place of its own for each process at first.</summary>
+    private static int last = Random.Shared.Next(Count);
+
+    /// <summary>Binds something to a port that nothing else holds, over TCP or UDP.</summary>
+    /// <typeparam name="T">What is bound.</typeparam>
+    /// <param name="bind">Binds it to a port, or throws <see cref="SocketException"/> with nothing left behind.</param>
+    /// <returns>It.</returns>
+    /// <exception cref="SocketException">No port of two hundred would do.</exception>
+    public static T Bind<T>(Func<int, T> bind)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            int port = First + (int)((uint)Interlocked.Increment(ref last) % Count);
+            try
+            {
+                using (var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp))
+                {
+                    udp.Bind(new IPEndPoint(IPAddress.Loopback, port));         // (a machine's service may be there)
+                }
+
+                return bind(port);
+            }
+            catch (SocketException) when (attempt < 200)
+            {
+                // taken: the next
+            }
+        }
+    }
+}
+
+/// <summary>
 /// (M5's client, C4c) The TCP side of an origin that never says a word (<see cref="UpstreamRaceTests"/>): it accepts, reads,
 /// and keeps for each connection when it came, when its first octet did, how many there were, and that the client closed it -
 /// what a race's TCP side spends on an origin whose HTTP/3 answers. With <see cref="Fill"/> its queue is full, so the kernel
@@ -42,23 +87,24 @@ internal sealed class TcpProbe : IDisposable
     private readonly ConcurrentBag<Socket> sockets = [];
 
     /// <summary>Listens on 127.0.0.1, and accepts unless told not to.</summary>
-    /// <param name="port">The port (0: one the kernel chooses).</param>
     /// <param name="accept">Accept at once; false: <see cref="Fill"/>, then <see cref="Accept"/>, are the test's.</param>
-    /// <exception cref="SocketException">The port is taken.</exception>
-    public TcpProbe(int port = 0, bool accept = true)
+    public TcpProbe(bool accept = true)
     {
-        listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-        try
+        listener = OriginPorts.Bind(port =>
         {
-            listener.Bind(new IPEndPoint(IPAddress.Loopback, port));
-            listener.Listen(accept ? 128 : 0);
-        }
-        catch (SocketException)
-        {
-            listener.Dispose();
-            throw;
-        }
-
+            var made = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            try
+            {
+                made.Bind(new IPEndPoint(IPAddress.Loopback, port));
+                made.Listen(accept ? 128 : 0);
+                return made;
+            }
+            catch (SocketException)
+            {
+                made.Dispose();
+                throw;
+            }
+        });
         Port = ((IPEndPoint)listener.LocalEndPoint!).Port;
         if (accept)
         {
@@ -179,14 +225,15 @@ internal sealed class UdpProbe : IDisposable
     /// <summary>Binds and reads.</summary>
     /// <param name="port">The port (0: one the kernel chooses).</param>
     /// <param name="answers">Answer each datagram with one octet.</param>
+    /// <param name="ipv6">On ::1 instead of 127.0.0.1.</param>
     /// <exception cref="SocketException">The port is taken.</exception>
-    public UdpProbe(int port = 0, bool answers = false)
+    public UdpProbe(int port = 0, bool answers = false, bool ipv6 = false)
     {
         this.answers = answers;
-        socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        socket = new Socket(ipv6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
         try
         {
-            socket.Bind(new IPEndPoint(IPAddress.Loopback, port));
+            socket.Bind(new IPEndPoint(ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback, port));
         }
         catch (SocketException)
         {
@@ -225,7 +272,7 @@ internal sealed class UdpProbe : IDisposable
         {
             try
             {
-                EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+                EndPoint from = new IPEndPoint(socket.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, 0);
                 socket.ReceiveFrom(buffer, ref from);
                 lock (clients)
                 {
@@ -262,23 +309,25 @@ internal sealed class UdpProbe : IDisposable
 internal sealed class TcpClosedPort : IDisposable
 {
     /// <summary>The socket: bound, never listening.</summary>
-    private readonly Socket socket = new(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+    private readonly Socket socket;
 
     /// <summary>Binds.</summary>
-    /// <param name="port">The port (0: one the kernel chooses).</param>
-    /// <exception cref="SocketException">The port is taken.</exception>
-    public TcpClosedPort(int port = 0)
+    public TcpClosedPort()
     {
-        try
+        socket = OriginPorts.Bind(port =>
         {
-            socket.Bind(new IPEndPoint(IPAddress.Loopback, port));
-        }
-        catch (SocketException)
-        {
-            socket.Dispose();
-            throw;
-        }
-
+            var made = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            try
+            {
+                made.Bind(new IPEndPoint(IPAddress.Loopback, port));
+                return made;
+            }
+            catch (SocketException)
+            {
+                made.Dispose();
+                throw;
+            }
+        });
         Port = ((IPEndPoint)socket.LocalEndPoint!).Port;
     }
 

@@ -374,7 +374,8 @@ ha_uh3_expire:
 ;   connection under the upstream's configuration and TLS options, the registration with the worker's wait, the dial's
 ;   timer, and the first flight sent. The handshake ends in uh3_connected or uh3_closed.
 ;   In: rdi = pool, esi = member.
-;   (C4c) To a raced member it is one side of a race (UH2F_RACE), its handshake's window race.asm's (ha_race_window).
+;   (C4c) To a raced member it is one side of a race (UH2F_RACE), its handshake's window race.asm's (ha_race_window), its
+;   endpoint what is known of the member's HTTP/3 (ha_alt_dial): the alternative its origin named, or its own address.
 ;   Out: eax = 0 with rcx = the connection (its block made, no request on it), or -errno with edx = 1 when the member is at
 ;   fault (an address no route leads to; -EINVAL: TLS options QUIC's handshake refuses) or 0 when this side is (no memory,
 ;   no descriptor) - as ha_up_open answers; on failure nothing is left.
@@ -497,13 +498,19 @@ ha_uh3_dial:
     mov     rcx, [rbp + upstream.members]
     imul    eax, r15d, httpasm_upstream_member_size
     test    dword [rcx + rax + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_TLS
-    jz      .address                        ; HTTP/3 alone
-    or      dword [r12 + uh2.flags], UH2F_RACE
-.address:
-    lea     rsi, [rcx + rax + httpasm_upstream_member.address]
+    jnz     .raced
+    lea     rsi, [rcx + rax + httpasm_upstream_member.address]  ; HTTP/3 alone
     lea     rdi, [r12 + uh3.path + httpasm_quic_path.remote]
     mov     ecx, httpasm_address_size
     rep     movsb
+    jmp     .address
+.raced:
+    or      dword [r12 + uh2.flags], UH2F_RACE
+    mov     rdi, r14
+    mov     esi, r15d
+    mov     rdx, r12
+    call    ha_alt_dial
+.address:
     lea     rsi, [r12 + uh3.path + httpasm_quic_path.remote]
     movzx   eax, word [rsi + httpasm_address.port]
     xchg    al, ah                          ; network byte order
@@ -2980,7 +2987,8 @@ uh3_data:
 ;     (TOO_MANY_FIELDS, HEAD_TOO_LARGE) and cancels the stream;
 ;   - a head (httpasm_h3_response): 1xx is interim and dropped - a 100 releases a content held for it (ha_uh2_continue) -, but
 ;     101 (no Upgrade in HTTP/3: RFC 9114 4.5), or one the stream ends with, malformed; a final one is kept, a content held
-;     for a 100 that never came refused (ha_uh2_refuse), HEAD's answer without content whatever it says (RFC 9110 9.3.2);
+;     for a 100 that never came refused (ha_uh2_refuse), HEAD's answer without content whatever it says (RFC 9110 9.3.2). (C4c)
+;     On a raced member's connection its Alt-Svc is heard (ha_alt_heard), and a 421 goes again over TCP (ha_alt_misdirected);
 ;   - after the final head, trailers (httpasm_h3_trailers): kept for an answer held whole, checked alone for a streamed one.
 ;   Where the final head leaves the answer: ended with it, whole now; a streamed post's whose rest of this event is its whole
 ;   body and the end - one DATA frame to the FIN, within its content-length, the request's own content all given -, lent
@@ -3063,6 +3071,9 @@ uh3_section:
     call    ha_uh2_continue
     jmp     .goes_on
 .final:
+    test    dword [r12 + uh2.flags], UH2F_RACE
+    jnz     .raced
+.heard:
     test    dword [rdi + usend.h2_flags], UH2S_EXPECT
     jz      .final_head
     call    ha_uh2_refuse
@@ -3161,6 +3172,39 @@ uh3_section:
 .gone:
     mov     eax, 1
     jmp     .out
+.raced:
+    ; (C4c) Where the member's HTTP/3 is, if the answer says so.
+    cmp     ecx, 421
+    je      .misdirected
+    lea     rsi, [rdi + usend.h2_response + httpasm_client_response.head]
+    mov     rdi, rbx
+    call    ha_alt_heard
+    mov     rdi, [rsp + SE_USEND]
+    jmp     .heard
+.misdirected:
+    ; (C4c) 421 (Misdirected Request): this server does not speak for the origin (RFC 7838 6, RFC 9110 15.5.20). TCP's does: the
+    ; request goes there, "regardless of the idempotency of the request method" - unless a piece of its content went back to its
+    ; caller: then the 421 is its answer.
+    mov     rdi, rbx
+    call    ha_alt_misdirected
+    mov     rdi, [rsp + SE_USEND]
+    test    dword [rdi + usend.stream], UST_PIECED
+    jnz     .heard
+    mov     rdi, [rsp + SE_BLOCK]
+    call    free wrt ..plt
+    mov     rax, [rsp + SE_USEND]
+    mov     edi, H2_RST_STREAM
+    mov     esi, [rax + usend.h2_id]
+    mov     edx, H2_CANCEL
+    call    ha_uh3_control                  ; its stream ends, both ways
+    mov     rdi, [rsp + SE_USEND]
+    call    ha_uh2_unlink
+    mov     rsi, [rsp + SE_USEND]
+    lock or dword [rsi + usend.stream], UST_LOWER
+    mov     rdi, [rbx + UPX + upx.pool]
+    mov     edx, -ECONNRESET
+    call    ha_uh2_retry
+    jmp     .gone
 .malformed_block:
     ; eax = -rule: the request answers -(HTTPASM_ERROR_RULE + rule)
     mov     [rsp + SE_COUNT], eax

@@ -205,12 +205,13 @@ internal sealed unsafe class H3UpstreamConfig : IDisposable
     /// <param name="configure">Changes the QUIC configuration, which is then initialized again (null: the library's own
     /// choices as they are).</param>
     /// <param name="protocols">The protocols offered (null: "h3").</param>
+    /// <param name="tls">Changes the TLS configuration before it is initialized - a trust store, say (null: as it is).</param>
     /// <exception cref="InvalidOperationException">The library refused one of them.</exception>
-    public H3UpstreamConfig(QuicConfigSetter? configure = null, IReadOnlyList<string>? protocols = null)
+    public H3UpstreamConfig(QuicConfigSetter? configure = null, IReadOnlyList<string>? protocols = null, ClientConfigSetter? tls = null)
     {
-        tls = H3ClientTests.ClientConfig(protocols);
+        this.tls = H3ClientTests.ClientConfig(protocols, tls);
         Config = (QuicConfig*)NativeMemory.AllocZeroed((nuint)sizeof(QuicConfig));
-        int made = Native.QuicConfigH3Client(Config, (TlsClientConfig*)tls.Pointer);
+        int made = Native.QuicConfigH3Client(Config, (TlsClientConfig*)this.tls.Pointer);
         if (made == 0 && configure is not null)
         {
             configure(Config);

@@ -24,6 +24,7 @@ SYS_accept4         equ 288
 SYS_sendto          equ 44
 SYS_recvfrom        equ 45
 SYS_shutdown        equ 48
+SYS_sched_yield     equ 24      ; a lock's holder, or a reader, is off its CPU: it gets ours (proxy.asm; C4c: altsvc.asm)
 SYS_bind            equ 49
 SYS_listen          equ 50
 SYS_getsockname     equ 51
@@ -1464,17 +1465,44 @@ struc upstream
     .quic_rest_ms:      resd 1  ; (C4c) httpasm_upstream_options.quic_rest_ms (0: HA_UP_QUIC_REST_MS): how long HTTP/3
                                 ; that failed on a raced member is not tried again there
     .pad:               resd 1
+    .on_alternative:    resq 1  ; (C4c) httpasm_upstream_options.on_alternative: hears of an alternative on another host
+                                ; than the origin's, to resolve it; 0: such alternatives are passed over
+    .alternative_context: resq 1
 endstruc
-; (C4c) What an upstream's workers know of a raced member's HTTP/3 (race.asm: how a dial goes depends on it). Each word is
-; written whole and read alone, by any worker: two workers that learn at once leave one's word, and either is right.
+HA_ALT_USED         equ 264     ; (C4c) an Alt-Used value's room: a host of 255 octets, and ":65535" written as eight
+; (C4c) One alternative service of a raced member's (RFC 7838): where its HTTP/3 is while it is fresh (altsvc.asm).
+struc alt_service
+    .endpoint:          resb httpasm_address_size   ; what its family leaves unused is zero, so that two compare whole
+    .until:             resq 1  ; monotonic ms: fresh until then; 0: there is none
+    .persist:           resd 1  ; 1: it outlives a change of network ("persist=1")
+    .used_length:       resd 1  ; 0: its host is the origin's own, which TLS has no name for
+    .used:              resb HA_ALT_USED        ; uri-host [ ":" port ]: what Alt-Used says of it
+endstruc
+; (C4c) What an upstream's workers know of a raced member's HTTP/3: how a dial goes depends on it (race.asm), and where to
+; (altsvc.asm). Written under its lock but for .tcp_until; .until, .took and .tcp_until are read without it, each word alone.
 struc uknown
-    .until:             resq 1  ; monotonic ms: HTTP/3 failed, and is not tried before then; 0: nothing failed since it
-                                ; last worked
-    .took:              resd 1  ; ms its last handshake took, and one more; 0: none ended well, or it failed since
-    .pad:               resd 1
+    .until:             resq 1  ; monotonic ms: HTTP/3 failed - .failed says where -, or its origin said "clear", and it is not
+                                ; tried before then; 0: neither, since it last worked
+    .took:              resd 1  ; ms its last handshake there took, and one more; 0: none ended well, or it failed since
+    .lock:              resd 1  ; bit 0: a thread holds it (ha_known_lock); above it a count that moves on when an open
+                                ; HTTP/3 connection has something to look at (uh2.known_at)
     .tcp_until:         resq 1  ; monotonic ms: TCP rests - it failed a dial while HTTP/3 carried the member's requests, or was
                                 ; about to, so the member does not (upstream.down_until) -; requests sent lower wait for it
+    .failed:            resb httpasm_address_size   ; the endpoint .until is about; of family 0: none, the origin said "clear"
+    .alt:               resb alt_service_size       ; the alternative: HTTP/3's while it is fresh, in place of the member's address
 endstruc
+; HA_ENDPOINTS_DIFFER a, b: ZF set when two endpoints (24 octets, the unused ones zero) are one. Clobbers rax, r8.
+%macro HA_ENDPOINTS_DIFFER 2
+    mov     rax, [%1]
+    xor     rax, [%2]
+    mov     r8, [%1 + 8]
+    xor     r8, [%2 + 8]
+    or      rax, r8
+    mov     r8, [%1 + 16]
+    xor     r8, [%2 + 16]
+    or      rax, r8
+%endmacro
+    times -(httpasm_address_size != 24) db 0    ; (an assembly-time check: emits nothing)
 ; One worker's dealings with one upstream (found by worker.pools on first use; freed with the
 ; worker, or once its upstream has no owner and it is empty): its idle connections, the requests
 ; waiting for one, the connections open per member. It holds one of the upstream's references.
@@ -1708,7 +1736,7 @@ struc uh2
     .rival_error:       resd 1
     .rival_kind:        resd 1
     .race_rtt:          resd 1
-    .race_pad:          resd 1
+    .known_at:          resd 1  ; (C4c) HTTP/3 to a raced member: uknown.lock's count when it last looked what is known
 endstruc
 ; Sizes of both multiplexed protocols (C4a: here from uh2.asm)
 UH2_LIST_SIZE       equ 65536       ; our SETTINGS_MAX_HEADER_LIST_SIZE: .NET's MaxResponseHeadersLength, 64 KiB
@@ -1743,8 +1771,8 @@ UH2F_PING_IDLE      equ 16384   ; (C4a: from upstream.flags) its pings go on whi
                                 ; HTTPASM_UPSTREAM_PING_ALWAYS with a ping_delay_ms of the caller's
 UH2F_REFUSED        equ 32768   ; (C4a) HTTP/3: the kernel reported an ICMP refusal while a datagram was sent - judged at the
                                 ; turn's end while the handshake runs (nothing listens there), ignored after it
-UH2F_RACE           equ 65536   ; (C4c) a raced member's: every HTTP/3 connection to one, and the TCP side dialled beside
-                                ; it. Its dial's timer, its opening and its failure are race.asm's first
+UH2F_RACE           equ 65536   ; (C4c) a raced member's, over QUIC or TCP. Its dial's timer, its opening and its failure are
+                                ; race.asm's first, and its answers may say where the member's HTTP/3 is (altsvc.asm)
 UH2F_LATE           equ 131072  ; (C4c) HTTP/3 shaking hands in the background: TCP serves, no request waits for it (its
                                 ; .max_streams is 0 too), and it is the last on its member's list
 UH2F_HOLD           equ 262144  ; (C4c) a TCP side: its TLS handshake waits for QUIC's answer once it connected (US_HELD);
@@ -1783,6 +1811,10 @@ struc uh3
                                 ; HC_FAILED set)
     .grant:             resd 1  ; octets a streamed body's reader took that are told to QUIC at once (ha_uh3_grant): a
                                 ; quarter of the stream's window at most
+    .alt_used_length:   resd 1  ; (C4c) connected to an alternative service: the Alt-Used its requests carry (RFC 7838 5);
+                                ; 0: none, the member's own address
+    .alt_pad:           resd 1
+    .alt_used:          resb HA_ALT_USED
 endstruc
 ; An HTTP/3 stream's state (usend.h3_stream), a block of the connection's: its response's reader, and the octets of its
 ; request QUIC reads until they are acknowledged - which may outlive the request (uh3.lingering).
@@ -1934,6 +1966,10 @@ struc upx
     ; the connection's memory's end (ha_conn_free); 0 for every HTTP/1.1 connection. Such a connection never has a
     ; request in .send: its requests are its streams, on the block's lists.
     .h2:                resq 1
+    ; (C4c) A raced member's: the Alt-Svc values it heard last (their hash) and when, so that the same ones again, as on every
+    ; answer of an origin with HTTP/3, are read once a second (altsvc.asm).
+    .alt_hash:          resq 1
+    .alt_ms:            resq 1
 endstruc
 ; An answer whose input passes this moves once into a mapping of its own, which then grows with
 ; mremap: the kernel moves page tables, not octets, so a 64 MiB answer is never copied as it grows
@@ -2060,6 +2096,18 @@ extern ha_uh2_link          ; (rdi = conn): onto its member's list, last (but be
 extern ha_uh2_leave         ; (rdi = conn): off it
 extern ha_uh2_enqueue       ; (rdi = block, rsi = usend): it waits there, its window from now; clobbers rax, rcx
 extern ha_uh2_attach        ; (rdi = pool, rsi = conn, rdx = usend) -> eax 0: it waits there, started when it can be
+; (M5's client, C4c) altsvc.asm's entries: what is known of a raced member's HTTP/3, under its lock
+extern ha_known_lock        ; (rdi = struc uknown): its lock taken; clobbers rax, rcx, r11 alone
+extern ha_alt_target        ; (rdi = upstream, esi = member, rdx = now, locked) -> rcx = its endpoint, rax = the struc uknown
+extern ha_alt_dial          ; (rdi = pool, esi = member, rdx = block): the endpoint, Alt-Used and count of a dial now
+extern ha_alt_look          ; (rdi = conn) -> eax 0: it goes on, 1: the origin said "clear", 2: HTTP/3 is elsewhere now
+extern ha_alt_opened        ; (rdi = conn): HTTP/3 works there, and how long it took
+extern ha_alt_failed        ; (rdi = pool, esi = member, rdx = conn or 0): it failed there: HTTP/3 rests
+extern ha_alt_misdirected   ; (rdi = conn): a 421 came over it: the alternative forgotten, HTTP/3 rests, it retires
+extern ha_alt_heard         ; (rdi = conn, rsi = httpasm_response_head): a final answer's Alt-Svc, if any
+extern ha_alt_frame         ; (rbx = conn, r12 = block, rdi = payload, esi = octets, edx = stream): an ALTSVC frame
+extern ha_ieq               ; proxy.asm's ieq: (rsi, rdi, ecx = octets) -> eax 1: equal but for case; clobbers rcx, rdx
+extern ha_monotonic_ms      ; server.asm's monotonic_ms -> rax: worker.now_ms's clock; clobbers the caller-saved registers
 ; (M5's client, C4a) uh3.asm's entries - from upstream.asm, connection.asm and server.asm -, and what uh2.asm hands it
 extern ha_uh3_expire        ; (rdi = worker, with worker.uquic): the QUIC timers that are due run
 extern ha_uh3_timeout       ; (rdi = worker, with worker.uquic) -> rax us to the earliest QUIC timer, 0 due, -1 none

@@ -4861,7 +4861,8 @@ internal sealed class RawH2Origin : IDisposable
     /// <summary>Connections accepted.</summary>
     private int connections;
 
-    /// <summary>Listens on an ephemeral port and accepts in the background.</summary>
+    /// <summary>Listens on a port of its own (<see cref="OriginPorts"/>: no other test's QUIC server has its number) and accepts in
+    /// the background.</summary>
     /// <param name="serve">Serves one connection: the peer and its number (1 for the first).</param>
     /// <param name="receiveBuffer">The accepted sockets' receive buffer, set on the listener (0: the kernel's).</param>
     /// <param name="tls">(C3a step 4) Each connection's TLS engine by its number (the protocols it takes over ALPN
@@ -4871,13 +4872,25 @@ internal sealed class RawH2Origin : IDisposable
     {
         this.serve = serve;
         this.tls = tls;
-        listener = new TcpListener(IPAddress.Loopback, 0);
-        if (receiveBuffer > 0)
+        listener = OriginPorts.Bind(port =>
         {
-            listener.Server.ReceiveBufferSize = receiveBuffer;   // before the listen: what accepted sockets offer
-        }
+            var made = new TcpListener(IPAddress.Loopback, port);
+            try
+            {
+                if (receiveBuffer > 0)
+                {
+                    made.Server.ReceiveBufferSize = receiveBuffer;  // before the listen: what accepted sockets offer
+                }
 
-        listener.Start();
+                made.Start();
+                return made;
+            }
+            catch (SocketException)
+            {
+                made.Dispose();
+                throw;
+            }
+        });
         Task.Factory.StartNew(Accept, TaskCreationOptions.LongRunning);
     }
 

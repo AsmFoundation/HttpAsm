@@ -362,6 +362,12 @@ internal unsafe struct HttpAsmUpstreamOptions
     /// <summary>(C4a) The HTTP/3 members' QUIC configuration (httpasm_quic_config); null: no member of the handler's
     /// upstreams speaks HTTP/3 yet (C4d).</summary>
     public nint Quic;
+    /// <summary>(C4c) httpasm_upstream_alternative_fn: hears, on a worker's thread, that a server serves its origin over
+    /// HTTP/3 on another host, whose name the handler must resolve; null: such an alternative is passed over, as it is for
+    /// every upstream without an HTTP/3 member (C4d).</summary>
+    public nint OnAlternative;
+    /// <summary>(C4c) <see cref="OnAlternative"/>'s first argument; null with it.</summary>
+    public nint AlternativeContext;
 }
 
 /// <summary>

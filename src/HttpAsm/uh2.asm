@@ -110,6 +110,8 @@ s_authority:    db ":authority"
 s_path:         db ":path"
 s_http:         db "http"
 s_https:        db "https"                ; (:scheme over TLS: the connection's own security, RFC 9113 8.3.1)
+s_alt_used:     db "alt-used"             ; (C4c) over HTTP/3 to an alternative service (RFC 7838 5)
+S_ALT_USED      equ $ - s_alt_used
 uh2_empty:      db 0                ; the body of an answer that has none: a valid pointer all the same
 
 section .text
@@ -485,6 +487,16 @@ uh2_create:
     mov     qword [r12 + uh2.send_window], H2_DEFAULT_WINDOW
     mov     qword [r12 + uh2.recv_window], H2_DEFAULT_WINDOW
     call    uh2_settings_taken              ; (C4a) the keep-alive and the ping, the upstream's
+    ; (C4c) A raced member's is race.asm's to judge, and its answers altsvc.asm's to hear - one dialled for streams, and one
+    ; dialled the HTTP/1.1 way whose server chose h2 (ha_uh2_adopt).
+    mov     rcx, [rbx + UPX + upx.pool]
+    mov     rcx, [rcx + upool.upstream]
+    imul    eax, [rbx + UPX + upx.member], httpasm_upstream_member_size
+    add     rax, [rcx + upstream.members]
+    test    dword [rax + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_H3
+    jz      .input
+    or      dword [r12 + uh2.flags], UH2F_RACE
+.input:
     mov     rdi, [rbx + conn.rbuf]
     mov     esi, UH2_INPUT
     call    realloc wrt ..plt
@@ -1412,6 +1424,11 @@ uh2_start:
     dec     ecx
     jmp     .field
 .listed:
+    test    dword [r12 + uh2.flags], UH2F_H3
+    jz      .counted
+    cmp     dword [r12 + uh3.alt_used_length], 0
+    jne     .alternative
+.counted:
     sub     r14, [rbx + conn.fields]
     shr     r14, 5
     mov     [rsp + ST_COUNT], r14
@@ -1484,6 +1501,29 @@ uh2_start:
 .started:
     xor     eax, eax
     jmp     .out
+.alternative:
+    ; (C4c) "When using an alternative service, clients SHOULD include an Alt-Used header field in all requests" (RFC 7838 5) -
+    ; unless the caller sent one: that one stands. (Room for it: Host left the records and :authority took its place.)
+    mov     rcx, [rel s_alt_used]
+    mov     rax, [rbx + conn.fields]
+.used:
+    cmp     rax, r14
+    jae     .name_it
+    cmp     dword [rax + httpasm_field.name_length], S_ALT_USED
+    jne     .used_next
+    mov     rdx, [rax + httpasm_field.name]
+    cmp     [rdx], rcx
+    je      .counted
+.used_next:
+    add     rax, httpasm_field_size
+    jmp     .used
+.name_it:
+    lea     rax, [rel s_alt_used]
+    lea     rcx, [r12 + uh3.alt_used]
+    mov     edx, S_ALT_USED
+    mov     r8d, [r12 + uh3.alt_used_length]
+    call    uh2_pseudo                      ; (the list's next record, a regular field's as well)
+    jmp     .counted
 .too_large:
     mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
     jmp     .out
@@ -2254,8 +2294,19 @@ uh2_frame:
     je      .window
     cmp     edi, H2_CONTINUATION
     je      .protocol
+    cmp     edi, H2_ALTSVC
+    je      .altsvc
+.ignored:
     xor     eax, eax                        ; an extension's: ignored
     jmp     .out
+.altsvc:
+    test    dword [r12 + uh2.flags], UH2F_RACE
+    jz      .ignored
+    mov     rdi, r13                        ; (C4c) a raced member's HTTP/3, named by a frame (RFC 7838 4)
+    mov     esi, r14d
+    mov     edx, r15d
+    call    ha_alt_frame
+    jmp     .ignored
 .data:
     call    uh2_data
     jmp     .out
@@ -2758,6 +2809,9 @@ uh2_section:
     mov     rdi, r13
     call    uh2_refuse
 .final_head:
+    test    dword [r12 + uh2.flags], UH2F_RACE
+    jnz     .raced
+.heard:
     mov     [r13 + usend.h2_head], r14
     or      dword [r13 + usend.h2_flags], UH2S_FINAL
     lea     rax, [r13 + usend.h2_response + httpasm_client_response.head]
@@ -2808,6 +2862,11 @@ uh2_section:
     mov     rdi, r13
     call    uh2_stream_head                 ; (eax 0: the connection stays open)
     jmp     .out
+.raced:
+    mov     rdi, rbx                        ; (C4c) where the member's HTTP/3 is, if the answer says so
+    lea     rsi, [r13 + usend.h2_response + httpasm_client_response.head]
+    call    ha_alt_heard
+    jmp     .heard
 .trailers:
     test    dword [rsp + SE_FLAGS], H2_FLAG_END_STREAM
     jz      .open_trailers

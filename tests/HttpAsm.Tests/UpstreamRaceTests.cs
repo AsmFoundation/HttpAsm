@@ -16,7 +16,7 @@ namespace HttpAsm.Tests;
 /// no dial for nothing after; the hold's length, from the round trip and from what came over QUIC; HTTP/3 that opens late, comes
 /// back, stops working; every failure on either side, and whose error a request gets; servers that send a request lower; what
 /// a stop, a cancel and an upstream's end do to a race. Which side is dialled when, and what the next request finds
-/// remembered: UpstreamRaceTests.Decisions.cs.
+/// remembered: UpstreamRaceTests.Decisions.cs. What the origin itself says of its HTTP/3: UpstreamRaceTests.AltSvc.cs.
 /// Heap=checked: CI runs the class again under glibc's checked allocator (tests/run-linux.sh's run_heap).
 /// </summary>
 [Trait("Heap", "checked")]
@@ -121,13 +121,14 @@ public sealed unsafe partial class UpstreamRaceTests
     /// <param name="change">Changes the options last (null: as they are).</param>
     /// <param name="flags">The member's kind.</param>
     /// <param name="udp">The scripted QUIC server, whose own failure is told before the test's: the cause, not its echo.</param>
+    /// <param name="quic">HTTP/3's configurations, the test's own (null: made here).</param>
     /// <exception cref="InvalidOperationException">The scripted server's thread met something.</exception>
     private static void Race(int port, Action<nint> test, Func<UpstreamOptions, UpstreamOptions>? change = null,
-        uint flags = UpstreamAbi.MemberRaced, RawH3Origin? udp = null)
+        uint flags = UpstreamAbi.MemberRaced, RawH3Origin? udp = null, H3UpstreamConfig? quic = null)
     {
-        using var quic = new H3UpstreamConfig();
+        using H3UpstreamConfig? made = quic is null ? new H3UpstreamConfig() : null;
         using var tls = new HttpsClientConfig(["h2", "http/1.1"]);
-        nint upstream = quic.Upstream(port, o =>
+        nint upstream = (quic ?? made!).Upstream(port, o =>
         {
             o.Members->Flags = flags;
             o = o with { Tls = tls.Pointer };
@@ -302,7 +303,7 @@ public sealed unsafe partial class UpstreamRaceTests
                     Assert.Single(tcp.Connections());
                     Assert.Single(udp.Peers());
                 });
-                    if (octets == 0)
+                if (octets == 0)
                 {
                     return;
                 }

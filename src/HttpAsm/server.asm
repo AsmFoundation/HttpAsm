@@ -89,7 +89,9 @@ section .text
 ;   Out: rax. Clobbers every caller-saved register. Called with rsp 16-byte aligned; the
 ;   24-octet frame keeps it aligned for clock_gettime.
 ; -----------------------------------------------------------------------------
+global ha_monotonic_ms:function hidden
 align 16
+ha_monotonic_ms:                            ; (C4c: altsvc.asm's too)
 monotonic_ms:
     sub     rsp, 24
     mov     edi, CLOCK_MONOTONIC_COARSE

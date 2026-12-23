@@ -36,7 +36,6 @@ default rel
 ETIMEDOUT           equ 110
 ; (ECANCELED comes from driver.inc since phase G's merge into M5's branch, 2026-12-12: M4 defined it
 ; there for httpasm_ring_take, and the assembler refuses a second definition, even an identical one.)
-SYS_sched_yield     equ 24
 HA_PROXY_MAX_ROUTES equ 1024
 HA_PROXY_MAX_RULES  equ 256
 HA_PROXY_MAX_PRINTS equ 65536
@@ -1118,7 +1117,9 @@ route_find:
 ;   In: rsi, rdi = the strings, ecx = their octets. Out: eax = 1 or 0. Clobbers rcx, rdx.
 ;   Keeps rsi, rdi and every other register.
 ; -----------------------------------------------------------------------------
+global ha_ieq:function hidden
 align 16
+ha_ieq:                                     ; (C4c: altsvc.asm's too)
 ieq:
     test    ecx, ecx
     jz      .equal

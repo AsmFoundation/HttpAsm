@@ -6134,6 +6134,49 @@ uint32_t httpasm_field_id(const uint8_t *name, size_t n);
  * 0 for an id that is not a known field's. length may be NULL. */
 const uint8_t *httpasm_field_name(uint32_t id, size_t *length);
 
+/* (M5's client, C4c) One alternative service of an Alt-Svc field value (RFC 7838 3), as
+ * httpasm_alt_svc_next reads it (528 octets; struct id 105): a protocol, a host and a port at
+ * which an origin says it is served too, and for how long that may be believed. Neither name is
+ * NUL-terminated; what lies past their lengths means nothing. */
+typedef struct httpasm_alt_svc {
+    uint32_t max_age;                   /* the seconds it may be used for new connections, counted
+                                           from when its answer was generated - the answer's Age
+                                           counts against them -: "ma", 2147483648 at most (RFC
+                                           9111 1.2.2), 86400 when the value names none (3.1).
+                                           0: not at all */
+    uint16_t port;                      /* 1 to 65535 */
+    uint8_t persist;                    /* 1: "persist=1", it outlives a change of network; 0:
+                                           a client that notices one forgets it (2.2) */
+    uint8_t protocol_length;            /* 1 to 255 */
+    uint8_t host_length;                /* 0: the origin's own host */
+    uint8_t reserved[7];
+    uint8_t protocol[256];              /* its ALPN protocol name, the percent-encoding undone:
+                                           "h3", "h2", "http/1.1", ... */
+    uint8_t host[256];                  /* a uri-host (RFC 3986 3.2.2): a name, an IPv4 address,
+                                           or an IPv6 one in its brackets */
+} httpasm_alt_svc;
+
+/* The next alternative of an Alt-Svc field value (or of an ALTSVC frame's), value[0..length) -
+ * the server's preferred one first -, from *offset on: 0 for the first call, moved past what was
+ * read by each. An answer with several Alt-Svc fields has one list spread over them, in their
+ * order. Returns:
+ *   1   an alternative, in *alternative;
+ *   2   "clear": the origin wants every alternative known for it forgotten, those of the same
+ *       answer included, wherever it stands among them (3);
+ *   0   the value's end;
+ *   -1  a malformed member: *offset stays there, so each later call answers so again. What came
+ *       before it stands; what follows cannot be told apart, for a quoted-string may hold commas.
+ * Passed over, for they name nothing a client could reach: a port of 0, none, or one past 65535;
+ * a host that is no uri-host or longer than 255 octets; a protocol's name past ALPN's 255 octets
+ * or with a "%" that starts no escape; and an "ma" that is no number, whose lifetime would be a
+ * guess. Ignored: unknown parameters, a "persist" other than 1, empty members. *alternative is
+ * written only as scratch for every answer but 1.
+ * Footgun: this reads, it does not judge. An alternative is the origin's only once it presents a
+ * certificate for the ORIGIN's name (RFC 7838 2.1), whatever host it names here; the request's
+ * URI, its Host and its :authority stay the origin's too. */
+int httpasm_alt_svc_next(const uint8_t *value, size_t length, size_t *offset,
+                         httpasm_alt_svc *alternative);
+
 /* ------------------------------------------------------------------------------------------
  * HTTP/1.1 (RFC 9112), sans-I/O
  * ------------------------------------------------------------------------------------------ */
@@ -9034,9 +9077,16 @@ typedef enum httpasm_upstream_policy {
  *     250 ms at the latest;
  *   - once it failed - a port nothing listens on, no answer within 10 s (or connect_timeout_ms), a handshake that
  *     broke, a connection that ended before it answered anything - TCP carries everything for quic_rest_ms, on every
- *     worker; then HTTP/3 is tried again in the background, no request waiting for it;
+ *     worker, or until the origin names another place for its HTTP/3; then HTTP/3 is tried again in the background, no
+ *     request waiting for it;
  *   - an HTTP/3 connection that opens while TCP serves takes the requests from then on, and those still waiting for a
- *     stream; TCP's close as their streams end.
+ *     stream; TCP's close as their streams end;
+ *   - where its HTTP/3 is the origin says in its answers (RFC 7838) - Alt-Svc over any version, HTTP/2's ALTSVC frame -, and
+ *     every worker goes by it: to another port of its own host by itself, to another host once the caller resolved it
+ *     (on_alternative, httpasm_upstream_alternative). The place is dialled in the background and takes the requests, each
+ *     with Alt-Used, when it opened; TLS asks for the origin's name there too and judges the certificate by it. "clear"
+ *     ends HTTP/3 until the origin names it again; naming the place that failed ends no rest. A 421 (Misdirected Request)
+ *     over HTTP/3 forgets the place it came from, and its request goes again over TCP.
  * HTTP/3's failure neither fails a request nor rests the member while TCP can carry it, and when both fail the error is
  * TCP's. A request its server would serve over a lower version alone (H3_VERSION_FALLBACK, RFC 9114 8.1) goes again
  * over TCP. A member rests (fail_duration_ms) when neither side has an answer: a dial of TCP's that fails while HTTP/3 is
@@ -9174,8 +9224,20 @@ typedef struct httpasm_upstream_member {
     uint32_t reserved;                  /* zero */
 } httpasm_upstream_member;
 
-/* An upstream's settings (96 octets: 72 in M5's C1, 80 with C2's expectation window, 88 with C3c's ping, 96 with
- * C4a's quic).
+/* (M5's client, C4c) An answer of a raced member's named an alternative on another host for its HTTP/3
+ * (RFC 7838: Alt-Svc, or HTTP/2's ALTSVC frame): the first "h3" of the value, its max_age already less
+ * the answer's Age and 30 days at most, its host not empty. The library has no resolver to ask in a
+ * worker, so the caller resolves the host as it did the origin's and gives its address to
+ * httpasm_upstream_alternative, at once or from any thread later; until then HTTP/3 goes to the
+ * member's own address. Called on the worker that read the answer, with alternative valid during the
+ * call alone: be quick. An origin says the same on every answer: a connection asks again after a
+ * second at the earliest, and not while the alternative given is the one named, so remember what is
+ * being resolved. context: the options' alternative_context. */
+typedef void (*httpasm_upstream_alternative_fn)(void *context, httpasm_upstream *upstream, uint32_t member,
+                                                const httpasm_alt_svc *alternative);
+
+/* An upstream's settings (112 octets: 72 in M5's C1, 80 with C2's expectation window, 88 with C3c's ping, 96 with
+ * C4a's quic, 112 with C4c's on_alternative).
  * A zero field takes its default. */
 typedef struct httpasm_upstream_options {
     const httpasm_upstream_member *members;  /* copied by create */
@@ -9256,6 +9318,12 @@ typedef struct httpasm_upstream_options {
                                            writes the library's own choices -, its tls_client offering
                                            "h3" over ALPN; kept by pointer, as tls. tls_options serve
                                            QUIC's handshake as they serve TLS's */
+    httpasm_upstream_alternative_fn on_alternative;  /* (C4c) hears of an HTTP/3 alternative on another
+                                           host than the origin's, to resolve it; NULL: such
+                                           alternatives are passed over. Those on the origin's own
+                                           host - another port - need no resolver, and are used
+                                           either way */
+    void *alternative_context;          /* its first argument */
 } httpasm_upstream_options;
 
 /* An upstream with these settings, shared by every worker of every server that uses it. NULL
@@ -9274,6 +9342,28 @@ httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *option
  * after this call (httpasm_exchange_send on a released upstream may use freed memory). NULL does
  * nothing. */
 void httpasm_upstream_destroy(httpasm_upstream *upstream);
+
+/* (M5's client, C4c) Where a raced member's HTTP/3 is (RFC 7838), said by the caller: at address, for the
+ * alternative's max_age (30 days at most), in place of the member's own address - what an answer's
+ * Alt-Svc says by itself of the origin's own host - none named, or tls_options' identity, its server_name where that
+ * is NULL -, and the answer to on_alternative for another's.
+ * alternative: its protocol "h3"; its host and port are what Alt-Used says of it; address: where its
+ * host resolved to, with the port to dial. TLS goes on sending the origin's name (tls_options) and
+ * judging the certificate by it, whatever the host: an alternative that cannot prove itself the origin
+ * is not used. Requests under way go on where they are; the next one starts a dial to the new address in
+ * the background, and HTTP/3's connections to the one before close as their streams end. Both NULL: there
+ * is no alternative, HTTP/3 is at the member's own address again.
+ * From any thread, while the caller holds its reference. Returns 0, or -EINVAL: a NULL upstream or one
+ * argument without the other, a member that is not raced, a protocol other than "h3", a port of 0 or
+ * a family other than AF_INET and AF_INET6. */
+int httpasm_upstream_alternative(httpasm_upstream *upstream, uint32_t member, const httpasm_alt_svc *alternative,
+                                 const httpasm_address *address);
+
+/* (M5's client, C4c) The machine's network changed: what the upstream learned on the one before goes.
+ * Alternatives that did not say "persist=1" (RFC 7838 2.2), HTTP/3's rests - UDP may pass now -, and the
+ * members' rests after failed dials. Open connections stay: one that broke with the network fails by its own
+ * windows. From any thread, while the caller holds its reference; NULL does nothing. */
+void httpasm_upstream_network_changed(httpasm_upstream *upstream);
 
 /* The answer to httpasm_exchange_send, on the exchange's own worker. response: the whole
  * answer (1xx skipped; the body decoded, a chunked body's trailers apart), its pointers valid

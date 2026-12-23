@@ -64,11 +64,14 @@ internal sealed unsafe class RawH3Origin : IDisposable
     /// <param name="ipv6">Listen on ::1 instead of 127.0.0.1.</param>
     /// <param name="port">(C4c) The UDP port, a TCP side's own (0: one the kernel chooses).</param>
     /// <param name="streams">The streams a connection has room for (config.streams).</param>
+    /// <param name="tls">(C4c) Changes the server's TLS configuration before it is initialized (null: as it is).</param>
+    /// <param name="credential">(C4c) Its key and certificate (null: the tests' P-256).</param>
     /// <exception cref="InvalidOperationException">The library refused the server's configuration.</exception>
     /// <exception cref="SocketException">The port is taken.</exception>
     public RawH3Origin(Action<H3Peer, H3ScriptRequest> answer, (ulong Id, ulong Value)[]? settings = null,
         Func<QuicParams, QuicParams>? parameters = null, Action<H3Peer>? connected = null, bool early = false,
-        IReadOnlyList<string>? protocols = null, bool ipv6 = false, int port = 0, uint streams = 64)
+        IReadOnlyList<string>? protocols = null, bool ipv6 = false, int port = 0, uint streams = 64, ConfigSetter? tls = null,
+        TlsInteropTests.Credential? credential = null)
     {
         // The port first: a test that finds it taken makes another origin, and nothing here was made for this one yet.
         socket = new Socket(ipv6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
@@ -96,7 +99,7 @@ internal sealed unsafe class RawH3Origin : IDisposable
             c->Streams = streams;
             c->Segments = 1024;                                     // an answer written octet by octet
             c->Mtu = 1500;
-        });
+        }, credential: credential, serverTls: tls);
         if (side.TlsAnswer != 0 || side.Answer != 0)
         {
             throw new InvalidOperationException($"the origin's configuration: TLS {side.TlsAnswer}, QUIC {side.Answer}");

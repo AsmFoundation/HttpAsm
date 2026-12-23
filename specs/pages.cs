@@ -1,7 +1,10 @@
 // =============================================================================
 // pages.cs - the knowledge base's registry pages (docs/proof/registry/): one page for each document
 // specs/documents.json pins, every row of the requirement registry on it with its status, and an
-// index of them all - written from the registry itself, so the pages say what the gate says.
+// index of them all - written from the registry itself, so the pages say what the gate says. And the
+// registry's counts in the two hand-written pages that state them: docs/proof/index.md's row on the
+// registry, docs/proof/registry.md's table of the milestones; and, the same way, the coverage gate's in
+// docs/proof/coverage.md: the marks no test runs, by the kind of their reasons and by what they mark.
 //
 // A row's status is the gate's: proven when a test names it ([Requirement("RFC9001-5.2-8")]);
 // otherwise deferred when its document belongs to a milestone's gate (RegistryTests' M1Documents,
@@ -10,11 +13,12 @@
 // it, as in the gate; otherwise open (a document no gate has taken yet: HTTP caching's).
 //
 // Commands (a .NET 10 file-based app; run them from the repository root):
-//   dotnet run specs/pages.cs -- write    write docs/proof/registry/ (index.md, toc.yml, a page a document)
+//   dotnet run specs/pages.cs -- write    write docs/proof/registry/ (index.md, toc.yml, a page a document),
+//                                         and the counts into the three pages beside it
 //   dotnet run specs/pages.cs -- check    exit 1 when a page differs from what write would make, or one
 //                                         is missing or left over (for CI, as specs.cs extract --check)
 //
-// Inputs: specs/documents.json, specs/requirements.tsv, the four deferral files, the gates' document
+// Inputs: specs/documents.json, specs/requirements.tsv, the four deferral files, tests/coverage/unreachable.tsv, the gates' document
 // lists read out of tests/HttpAsm.Tests/RegistryTests.cs (a gate added or renamed there makes this tool
 // fail rather than guess), and every tests/HttpAsm.Tests/*.cs for the [Requirement] names and the test
 // method each belongs to. The pages name no other .md file (the knowledge base's rule): a deferral reason's pointer to
@@ -46,7 +50,8 @@ try
     Registry registry = Registry.Load(root);
     IReadOnlyDictionary<string, string> pages = Pages.Make(registry);
     string folder = Path.Combine(root, "docs", "proof", "registry");
-    return args[0] == "write" ? Pages.Write(folder, pages) : Pages.Check(folder, pages);
+    IReadOnlyDictionary<string, string> counted = Pages.Counted(registry, root);
+    return args[0] == "write" ? Pages.Write(folder, pages, counted) : Pages.Check(folder, pages, counted);
 }
 catch (InvalidDataException e)
 {
@@ -393,7 +398,6 @@ internal static class Pages
         }
 
         var pages = new SortedDictionary<string, string>(StringComparer.Ordinal);
-        var summary = new List<(Document Document, int Rows, int Proven, int Deferred, int Open)>();
         foreach (Document document in registry.Documents)
         {
             List<Row> rows = byDocument.GetValueOrDefault(document.Id) ?? [];
@@ -402,13 +406,10 @@ internal static class Pages
                 throw new InvalidDataException($"{document.Id} gives no rows and has no sentence saying what proves it: add one to ProvenByData");
             }
 
-            var statuses = rows.Select(r => StatusOf(registry, r)).ToList();
-            summary.Add((document, rows.Count, statuses.Count(s => s.Kind == "Proven"), statuses.Count(s => s.Kind == "Deferred"),
-                statuses.Count(s => s.Kind == "Open")));
-            pages[FileOf(document)] = DocumentPage(document, rows, statuses);
+            pages[FileOf(document)] = DocumentPage(document, rows, rows.Select(r => StatusOf(registry, r)).ToList());
         }
 
-        pages["index.md"] = IndexPage(summary);
+        pages["index.md"] = IndexPage(Summary(registry));
         pages["toc.yml"] = Menu(registry.Documents);
 
         // The knowledge base names no .md file but its own: any "name.md" a page holds must be one of these pages (the
@@ -428,15 +429,106 @@ internal static class Pages
         return pages;
     }
 
+    /// <summary>Every document's counts, in documents.json's order: what the index page tells and the hand-written pages
+    /// repeat.</summary>
+    /// <param name="registry">The registry.</param>
+    /// <returns>A document's rows, and how many of them are proven, deferred and open.</returns>
+    private static List<(Document Document, int Rows, int Proven, int Deferred, int Open)> Summary(Registry registry)
+    {
+        ILookup<string, string> kinds = registry.Rows.ToLookup(r => r.Document, r => StatusOf(registry, r).Kind, StringComparer.Ordinal);
+        return registry.Documents.Select(d => (d, kinds[d.Id].Count(), kinds[d.Id].Count(k => k == "Proven"),
+            kinds[d.Id].Count(k => k == "Deferred"), kinds[d.Id].Count(k => k == "Open"))).ToList();
+    }
+
+    /// <summary>
+    /// The three hand-written pages that state the registry's counts and the coverage list's, with the counts as they are now
+    /// and every other character - line endings too - as it was. A sentence or a table row this tool no longer finds stops it,
+    /// rather than leave figures nobody keeps: on 2026-12-23 the overview's were 48 rows behind the registry, though it says that
+    /// a figure without a date holds for the code as it stands, and the coverage page's 137 marks behind the list.
+    /// </summary>
+    /// <param name="registry">The registry.</param>
+    /// <param name="root">The repository's root.</param>
+    /// <returns>Each file's path and its text.</returns>
+    /// <exception cref="InvalidDataException">A page or the list is missing, a page does not say its counts the way it did, once,
+    /// or a listed mark's reason begins with no kind the coverage page explains.</exception>
+    public static IReadOnlyDictionary<string, string> Counted(Registry registry, string root)
+    {
+        var summary = Summary(registry);
+        string proof = Path.Combine(root, "docs", "proof");
+        string index = Path.Combine(proof, "index.md"), table = Path.Combine(proof, "registry.md"), coverage = Path.Combine(proof, "coverage.md");
+
+        // The marks no test runs: file, mark (taken, fall, block), function, branch, reason - "KIND: why", or "KIND (which of
+        // several): why".
+        string list = Path.Combine(root, "tests", "coverage", "unreachable.tsv");
+        string[][] marks = Text(list).Replace("\r\n", "\n").Split('\n').Where(l => l.Length > 0 && l[0] != '#').Select(l => l.Split('\t')).ToArray();
+        string covered = Text(coverage);
+        string[] kinds = ["unreachable", "rare", "race", "kernel", "root"];
+        foreach (string kind in kinds)
+        {
+            covered = Put(coverage, covered, $@"(?<=^\| `{kind}` \|[^|]*\| )[\d,]+(?= \|\r?$)", N(marks.Count(m => KindOf(m) == kind)));
+        }
+
+        if (marks.FirstOrDefault(m => m.Length != 5 || !kinds.Contains(KindOf(m))) is { } odd)
+        {
+            throw new InvalidDataException($"{list}: a mark whose reason begins with none of {string.Join(", ", kinds)}: {string.Join(' ', odd)}");
+        }
+
+        covered = Put(coverage, covered, @"^[\d,]+ marks are listed in all: [\d,]+ taken edges, [\d,]+ fall-through edges and [\d,]+ blocks",
+            $"{N(marks.Length)} marks are listed in all: {N(marks.Count(m => m[1] == "taken"))} taken edges, "
+            + $"{N(marks.Count(m => m[1] == "fall"))} fall-through edges and {N(marks.Count(m => m[1] == "block"))} blocks");
+        string milestones = Text(table);
+        foreach ((string milestone, string label) in new[] { ("M1", "1: "), ("M2", "2: "), ("M3", "3: "), ("M4", "4: "), ("open", "Not taken yet") })
+        {
+            var part = summary.Where(s => s.Document.Milestone == milestone).ToList();
+            int rowless = part.Count(s => s.Rows == 0);
+            milestones = Put(table, milestones, $@"(?<=^\| {label}[^|]*\| )[^|]*\|[^|]*\|[^|]*\|[^|]*\|[^|]*(?=\|\r?$)",
+                $"{N(part.Count)}{(rowless > 0 ? $" ({N(rowless)} without rows)" : "")} | {N(part.Sum(s => s.Rows))} | {N(part.Sum(s => s.Proven))} | "
+                + $"{N(part.Sum(s => s.Deferred))} | {N(part.Sum(s => s.Open))} ");
+        }
+
+        return new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [index] = Put(index, Text(index),
+                @"\b[\d,]+ documents pinned by SHA-256; [\d,]+ rows: [\d,]+ proven by tests that name them, [\d,]+ deferred each with its reason, [\d,]+ open",
+                $"{N(summary.Count)} documents pinned by SHA-256; {N(summary.Sum(s => s.Rows))} rows: {N(summary.Sum(s => s.Proven))} proven by "
+                + $"tests that name them, {N(summary.Sum(s => s.Deferred))} deferred each with its reason, {N(summary.Sum(s => s.Open))} open"),
+            [table] = milestones,
+            [coverage] = covered,
+        };
+
+        // A listed mark's kind: its reason's first word.
+        static string KindOf(string[] mark) => Regex.Match(mark[^1], "^[a-z]+").Value;
+
+        // A page's text, its line endings kept.
+        static string Text(string path) => File.Exists(path) ? File.ReadAllText(path) : throw new InvalidDataException($"{path} was not found");
+
+        // The one place the pattern matches, written anew.
+        static string Put(string path, string text, string pattern, string counts)
+        {
+            int found = Regex.Matches(text, pattern, RegexOptions.Multiline).Count;
+            return found == 1
+                ? Regex.Replace(text, pattern, _ => counts, RegexOptions.Multiline)
+                : throw new InvalidDataException($"{path}: its counts are told {found} times the way this tool knows ({pattern}): teach pages.cs the new way");
+        }
+    }
+
     /// <summary>
     /// Writes the pages into <paramref name="folder"/>, and removes the .md and .yml files there that the pages no
-    /// longer include (a document unpinned): the folder holds what this tool makes and nothing else.
+    /// longer include (a document unpinned): the folder holds what this tool makes and nothing else. The hand-written pages
+    /// beside it are written only when a count in them changed.
     /// </summary>
     /// <param name="folder">docs/proof/registry.</param>
     /// <param name="pages">The pages.</param>
+    /// <param name="counted">The hand-written pages with their counts (<see cref="Counted"/>).</param>
     /// <returns>0.</returns>
-    public static int Write(string folder, IReadOnlyDictionary<string, string> pages)
+    public static int Write(string folder, IReadOnlyDictionary<string, string> pages, IReadOnlyDictionary<string, string> counted)
     {
+        foreach ((string path, string content) in counted.Where(c => File.ReadAllText(c.Key) != c.Value))
+        {
+            File.WriteAllText(path, content, new UTF8Encoding(false));
+            Console.WriteLine($"pages: wrote the counts into {path}");
+        }
+
         Directory.CreateDirectory(folder);
         foreach (string stale in Directory.EnumerateFiles(folder).Where(f => !pages.ContainsKey(Path.GetFileName(f))))
         {
@@ -454,14 +546,17 @@ internal static class Pages
 
     /// <summary>
     /// Compares the folder with the pages, line endings aside (a Windows checkout may hold CRLF): every page present
-    /// and equal, nothing else there.
+    /// and equal, nothing else there - and the hand-written pages' counts with the registry's and the coverage list's.
     /// </summary>
     /// <param name="folder">docs/proof/registry.</param>
     /// <param name="pages">The pages.</param>
+    /// <param name="counted">The hand-written pages with their counts (<see cref="Counted"/>).</param>
     /// <returns>0 when they match; 1, each difference named on stderr, when not.</returns>
-    public static int Check(string folder, IReadOnlyDictionary<string, string> pages)
+    public static int Check(string folder, IReadOnlyDictionary<string, string> pages, IReadOnlyDictionary<string, string> counted)
     {
         var problems = new List<string>();
+        problems.AddRange(counted.Where(c => File.ReadAllText(c.Key) != c.Value)
+            .Select(c => $"{Path.GetFileName(c.Key)}: its counts are not the registry's, or the coverage list's"));
         foreach ((string name, string content) in pages)
         {
             string path = Path.Combine(folder, name);

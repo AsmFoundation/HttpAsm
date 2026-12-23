@@ -3997,6 +3997,36 @@ internal unsafe struct Url
     public ushort Flags;
 }
 
+/// <summary>httpasm_alt_svc (httpasm.h, M5's client C4c): one alternative of an Alt-Svc value, 528 octets. Neither name is
+/// NUL-terminated; what lies past their lengths means nothing.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct AltSvc
+{
+    /// <summary>The seconds it stays fresh, 2^31 at most; 86400 when the value names none.</summary>
+    public uint MaxAge;
+
+    /// <summary>1 to 65535.</summary>
+    public ushort Port;
+
+    /// <summary>1: it outlives a change of network.</summary>
+    public byte Persist;
+
+    /// <summary>The protocol name's octets, 1 to 255.</summary>
+    public byte ProtocolLength;
+
+    /// <summary>The host's octets; 0: the origin's own host.</summary>
+    public byte HostLength;
+
+    /// <summary>Not written.</summary>
+    public fixed byte Reserved[7];
+
+    /// <summary>The ALPN protocol name, its percent-encoding undone.</summary>
+    public fixed byte Protocol[256];
+
+    /// <summary>A uri-host.</summary>
+    public fixed byte Host[256];
+}
+
 /// <summary>httpasm_fetch_options (httpasm.h, M3 step 7d): how a fetch reaches a URI, 32 octets. Zero fields take
 /// their defaults (the libc resolver, HTTPASM_FETCH_TIMEOUT_MS, HTTPASM_FETCH_TOTAL_MS, no range opened).</summary>
 [StructLayout(LayoutKind.Sequential)]
@@ -4321,6 +4351,13 @@ internal unsafe struct UpstreamOptions
     /// <summary>(C4a) The HTTP/3 members' QUIC configuration (httpasm_quic_config, a client's, initialized): required
     /// with a <see cref="UpstreamAbi.MemberH3"/> member, null without one; kept by pointer.</summary>
     public QuicConfig* Quic;
+
+    /// <summary>(C4c) void (*)(void *context, httpasm_upstream *, uint32_t member, const httpasm_alt_svc *): hears of an HTTP/3
+    /// alternative on another host, on a worker; null: such alternatives are passed over.</summary>
+    public delegate* unmanaged[Cdecl]<nint, nint, uint, AltSvc*, void> OnAlternative;
+
+    /// <summary>(C4c) Its first argument.</summary>
+    public nint AlternativeContext;
 }
 
 /// <summary>Phase G's constants (httpasm.h, "Upstreams").</summary>

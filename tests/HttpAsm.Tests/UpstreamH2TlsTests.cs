@@ -736,11 +736,16 @@ public sealed unsafe class UpstreamH2TlsTests
     /// library's own random source).</summary>
     /// <param name="protocols">The protocols, in its order of preference.</param>
     /// <returns>The engine (the bridge's to dispose).</returns>
-    internal static TlsServerHarness Engine(params string[] protocols)
+    internal static TlsServerHarness Engine(params string[] protocols) => Engine(TlsClientTests.Credential("p256"), protocols);
+
+    /// <summary>The same with a credential of the test's own: a certificate its client will judge.</summary>
+    /// <param name="credential">The key and the certificate.</param>
+    /// <param name="protocols">The protocols, in its order of preference.</param>
+    /// <returns>The engine (the bridge's to dispose).</returns>
+    internal static TlsServerHarness Engine(TlsInteropTests.Credential credential, params string[] protocols)
     {
         NativeOctets list = Lists.GetOrAdd(string.Join(",", protocols), _ => new NativeOctets(Protocols.List(protocols)));
-        TlsInteropTests.Credential c = TlsClientTests.Credential("p256");
-        return new TlsServerHarness(c.Key, [c.Certificate], libraryRandom: true, configure: cfg =>
+        return new TlsServerHarness(credential.Key, [credential.Certificate], libraryRandom: true, configure: cfg =>
         {
             cfg->Alpn = list.Pointer;
             cfg->AlpnLength = (uint)list.Length;

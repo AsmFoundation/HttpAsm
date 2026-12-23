@@ -218,6 +218,21 @@ httpasm_upstream_create:
     mov     rsi, [rbx + httpasm_upstream_options.members]
     imul    ecx, r14d, httpasm_upstream_member_size
     rep     movsb
+    ; (C4c) What IPv4 leaves unused of an address may hold anything in the caller's: zero in ours, so that two endpoints
+    ; compare whole (altsvc.asm).
+    mov     rdx, [r13 + upstream.members]
+    mov     ecx, r14d
+    xor     eax, eax
+.unused:
+    cmp     word [rdx + httpasm_upstream_member.address + httpasm_address.family], AF_INET
+    jne     .all_used
+    mov     [rdx + httpasm_upstream_member.address + httpasm_address.scope_id], eax
+    mov     [rdx + httpasm_upstream_member.address + httpasm_address.address + 4], eax
+    mov     [rdx + httpasm_upstream_member.address + httpasm_address.address + 8], rax
+.all_used:
+    add     rdx, httpasm_upstream_member_size
+    dec     ecx
+    jnz     .unused
     mov     edi, r14d
     mov     esi, 8
     call    calloc wrt ..plt
@@ -259,6 +274,10 @@ httpasm_upstream_create:
     mov     [r13 + upstream.tls_options], rax
     mov     rax, [rbx + httpasm_upstream_options.quic]     ; (C4a) the HTTP/3 members'
     mov     [r13 + upstream.quic], rax
+    mov     rax, [rbx + httpasm_upstream_options.on_alternative]    ; (C4c)
+    mov     [r13 + upstream.on_alternative], rax
+    mov     rax, [rbx + httpasm_upstream_options.alternative_context]
+    mov     [r13 + upstream.alternative_context], rax
     ; (C3a step 4) Whether the configuration offers h2 over ALPN (its list, well-formed since its init): a TLS
     ; member's connections may then speak HTTP/2, the server's choice deciding each; a member requiring HTTP/2
     ; over TLS (TLS with H2C) is refused without the offer, as a configuration it can never use.
@@ -5042,6 +5061,11 @@ up_parse:
     mov     [rbx + UPX + upx.head_length], rax
     mov     rcx, [rbx + conn.rbuf]
     mov     [rbx + UPX + upx.base], rcx
+    mov     rdx, [rbx + UPX + upx.pool]
+    mov     rdx, [rdx + upool.upstream]
+    cmp     qword [rdx + upstream.known], 0
+    jne     .raced
+.heard:
     mov     qword [rbx + UPX + upx.response + httpasm_client_response.trailers], 0
     mov     qword [rbx + UPX + upx.response + httpasm_client_response.trailer_count], 0 ; (and .reserved)
     mov     edx, [rbx + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.flags]
@@ -5056,6 +5080,19 @@ up_parse:
     jnz     .chunked
     mov     dword [rbx + conn.state], US_UNTIL_CLOSE
     jmp     .until_close
+.raced:
+    ; (C4c) One of the upstream's members is raced: this one, and the answer may say where its HTTP/3 is.
+    imul    ecx, [rbx + UPX + upx.member], httpasm_upstream_member_size
+    add     rcx, [rdx + upstream.members]
+    mov     ecx, [rcx + httpasm_upstream_member.flags]
+    not     ecx
+    test    ecx, HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H3
+    jnz     .heard
+    mov     rdi, rbx
+    lea     rsi, [rbx + UPX + upx.response + httpasm_client_response.head]
+    call    ha_alt_heard
+    mov     rax, [rbx + UPX + upx.head_length]
+    jmp     .heard
 .no_body:
     mov     [rbx + UPX + upx.body_end], rax
     mov     [rbx + UPX + upx.consumed], rax

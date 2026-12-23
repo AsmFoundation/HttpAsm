@@ -16,6 +16,7 @@ H2_PING                 equ 0x6
 H2_GOAWAY               equ 0x7
 H2_WINDOW_UPDATE        equ 0x8
 H2_CONTINUATION         equ 0x9
+H2_ALTSVC               equ 0xA         ; an extension's (RFC 7838 4)
 
 ; Frame flags
 H2_FLAG_END_STREAM      equ 0x01    ; DATA, HEADERS

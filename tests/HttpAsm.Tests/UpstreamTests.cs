@@ -39,7 +39,7 @@ public sealed unsafe class UpstreamTests
     /// The ABI's two new structures have the sizes this binding uses: a member is 16 octets, the options 72 since
     /// M5's C1 added the TLS members' configuration and options (56 before; httpasm_struct_size 99 and 100), 80 since
     /// C2 added expect_timeout_ms and a reserved word, 88 since C3c added ping_delay_ms and ping_timeout_ms, 96 since C4a
-    /// added quic.
+    /// added quic, 112 since C4c added on_alternative and its context.
     /// </summary>
     [Fact]
     public void ReportsItsStructSizes()
@@ -48,9 +48,9 @@ public sealed unsafe class UpstreamTests
         Assert.Equal((uint)sizeof(UpstreamMember), Native.StructSize(UpstreamAbi.MemberStruct));
         Assert.Equal((uint)sizeof(UpstreamOptions), Native.StructSize(UpstreamAbi.OptionsStruct));
         Assert.Equal(32, sizeof(UpstreamMember));                        // (2026-12-18) an httpasm_address; 16 before
-        Assert.Equal(96, sizeof(UpstreamOptions));                       // (C1) + tls, tls_options; (C2) + expect, reserved;
+        Assert.Equal(112, sizeof(UpstreamOptions));                      // (C1) + tls, tls_options; (C2) + expect, reserved;
                                                                          // (C3c) + the ping's delay and timeout; (C4a) +
-                                                                         // quic
+                                                                         // quic; (C4c) + on_alternative, its context
     }
 
     /// <summary>

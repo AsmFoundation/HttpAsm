@@ -10,6 +10,25 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Added: Alt-Svc in the asynchronous upstream client (2026-12-23)
+
+M5's client, C4c's second half (RFC 7838). An origin says where its HTTP/3 is in its answers: Alt-Svc over any version, or
+HTTP/2's ALTSVC frame. A raced member learns from both, on the worker that reads them and for all of them:
+
+- another port of the origin's own host is dialled at once, in the background, and HTTP/3's requests move there when it opened,
+  each with Alt-Used; `ma` counts less the answer's Age, 30 days at most. A place that failed is not tried again because the
+  origin repeats itself; one it had not named before is;
+- another host is the caller's to resolve: `on_alternative` in `httpasm_upstream_options` (now 112 octets) hears of it, and
+  `httpasm_upstream_alternative` gives its address. TLS judges the certificate by the origin's name wherever the connection
+  goes;
+- `clear` ends HTTP/3 until the origin names it again. A 421 (Misdirected Request) over HTTP/3 forgets the alternative and sends
+  its request again over TCP, whatever its method;
+- `httpasm_upstream_network_changed` forgets what the machine's last network taught: alternatives that do not persist, and
+  every failure;
+- `httpasm_alt_svc_next` reads an Alt-Svc value one alternative at a time, for any program that wants to.
+
+Not released yet.
+
 ### Added: HTTP/3 raced against TCP in the asynchronous upstream client (2026-12-23)
 
 M5's client, C4c's first half. A member marked `TLS | H3` (5) is spoken to in HTTP/3, or in what TLS over TCP chooses, HTTP/2

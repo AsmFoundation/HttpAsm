@@ -112,7 +112,13 @@ the requests must still be served.
 - **Give every step a row of its own.** The worker threads' allocations are named by step, in tables with
   room for a fixed number of steps; past the last, steps share its row and their sites are named alike.
   The scenario had grown to 29 steps against room for 24 - found on 2026-12-12, when the upstream client's
-  steps listed their sites under "the trust stores' loads". The tables hold 64 now, for the scenario's 56.
+  steps listed their sites under "the trust stores' loads". The tables hold 64 now, for the scenario's 55.
+- **End a step where nothing allocates after it.** A step ends when its request is answered, and the upstream client gives a
+  large input back after it told the answer: the small block that replaces it was named by whichever thread was quicker, and
+  a sweep whose counting runs and child disagreed never failed it. On 2026-12-23 the coverage gate showed the branch
+  that had not run. That request shares its step with the next one now, which the worker takes only once it is done; and
+  the program lists its call sites with every step entered after a rest, so that a site listed under another step than
+  usual shows the next such case.
 - **An allocation fails only where one is made.** An HTTP/2 connection's output grows when a frame does not
   fit and never shrinks, and each turn's flush empties it; so a small frame the client answers with - an
   acknowledgement, a window update, a reset, a GOAWAY - allocates only when the frames written before it in

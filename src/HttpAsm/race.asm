@@ -17,6 +17,7 @@
 ;     as long again and HA_RACE_GRACE_MS more, or HA_RACE_JOIN_MS (UH2F_RIVAL_DUE), and then holding nothing;
 ;   - it failed (.until: when it may be tried again, upstream.quic_rest_ms later): TCP alone, as for a TLS member;
 ;   - that time came: TCP as if alone, and QUIC beside it in the background.
+; Where QUIC's side goes is known there too: the member's own address, or the alternative its origin named (altsvc.asm).
 ; In the background (UH2F_LATE) a QUIC side takes no request and is last on the list: TCP serves meanwhile. It gets there
 ; when TCP opens first, too; when it opens in turn it goes first on the list, takes what still waits for a stream, and the
 ; TCP connections close as their streams end (RFC 7838 2.4: requests are not to wait for an alternative).
@@ -55,8 +56,9 @@ section .text
 ;   or the HTTP/1.1 way (up_dispatch: an idle connection, or a dial of its own). What is open serves first - HTTP/3 before
 ;   HTTP/2 (the list's order), an idle HTTP/1.1 connection before any handshake -, then what is on its way. An HTTP/1.1
 ;   connection is dialled only where TCP's server chose HTTP/1.1 (upool.h1) and QUIC rests or shakes hands in the background.
-;   A request TCP serves starts QUIC's dial beside it when that may be tried again (race_background). One marked UST_LOWER
-;   sees TCP's side alone: a connection there is, or a dial unless TCP rests (uknown.tcp_until).
+;   A request TCP serves starts QUIC's dial beside it when that may be tried again (race_background). HTTP/3's connection looks,
+;   when something changed, whether it still is where the origin has HTTP/3 (race_moved). One marked UST_LOWER sees TCP's side
+;   alone: a connection there is, or a dial unless TCP rests (uknown.tcp_until).
 ;   In: rdi = pool, esi = member (raced), rdx = usend. Out: eax = 1 (a stream), 0, or 2: it waits for a tick, TCP resting.
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -68,11 +70,12 @@ ha_race_route:
     push    r13                             ; three pushes: aligned for the calls
     mov     rbx, rdi
     mov     r12d, esi
+    test    dword [rdx + usend.stream], UST_LOWER
+    jnz     .lower
+.again:
     mov     rax, [rbx + upool.h2]
     mov     r13, [rax + r12 * 8]            ; its first connection, or 0
     mov     rcx, [rbx + upool.idle]
-    test    dword [rdx + usend.stream], UST_LOWER
-    jnz     .lower
     test    r13, r13
     jz      .none
     cmp     dword [r13 + conn.state], US_H2
@@ -91,9 +94,22 @@ ha_race_route:
 .open:
     mov     rax, [r13 + UPX + upx.h2]
     test    dword [rax + uh2.flags], UH2F_H3
-    jnz     .stream
+    jnz     .http3
     call    race_background
     jmp     .stream
+.http3:
+    mov     rdi, rbx
+    mov     esi, r12d
+    call    race_known
+    mov     eax, [rax + uknown.lock]
+    and     eax, ~1
+    mov     rcx, [r13 + UPX + upx.h2]
+    cmp     eax, [rcx + uh2.known_at]
+    je      .stream
+    call    race_moved
+    test    eax, eax
+    jz      .stream
+    jmp     .again                          ; it left the list
 .none:
     cmp     qword [rcx + r12 * 8], 0
     jne     .beside
@@ -115,8 +131,11 @@ ha_race_route:
     pop     rbx
     ret
 .lower:
+    mov     rcx, [rbx + upool.idle]
     cmp     qword [rcx + r12 * 8], 0
     jne     .http1                          ; an idle HTTP/1.1 connection
+    mov     rax, [rbx + upool.h2]
+    mov     r13, [rax + r12 * 8]
 .lower_each:
     test    r13, r13
     jz      .lower_dial
@@ -328,7 +347,6 @@ race_tcp:
     call    ha_uh2_dial
     test    eax, eax
     jnz     .failed
-    or      r13d, UH2F_RACE
     mov     rax, [rcx + UPX + upx.h2]
     or      [rax + uh2.flags], r13d
     mov     [rax + uh2.rival], rbx
@@ -386,6 +404,17 @@ race_background:
     mov     rax, [rax + uh2.sibling]
     jmp     .look
 .dial:
+    add     rsp, 8
+    jmp     race_late                       ; (a tail call)
+.out:
+    add     rsp, 8
+    ret
+
+; race_late: a dial of HTTP/3's that no request waits for, last on the list; its failure is only remembered. In: rbx = pool, r12d =
+; member; called with rsp 16-aligned. Clobbers the caller-saved registers.
+align 16
+race_late:
+    sub     rsp, 8                          ; aligned for the calls
     mov     rdi, rbx
     mov     esi, r12d
     call    ha_uh3_dial
@@ -407,6 +436,44 @@ race_background:
     xor     edx, edx
     call    race_quic_failed
     jmp     .out
+
+; -----------------------------------------------------------------------------
+; race_moved: what is known of the member changed since its first connection, HTTP/3's and open, last looked (uh2.known_at). When the
+;   origin has HTTP/3 elsewhere, a dial goes there in the background; this connection serves on, and leaves when that one opened
+;   (ha_race_opened): "The client does not need to block requests on any existing connection" (RFC 7838 2.4). When it said
+;   "clear", this one leaves the list, and closes as its streams end.
+;   In: rbx = pool, r12d = member, r13 = conn; called with rsp 16-aligned. Out: eax = 1: it left the list; 0: it serves.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+race_moved:
+    sub     rsp, 8                          ; aligned for the calls
+    mov     rax, [r13 + UPX + upx.h2]
+.look:
+    test    dword [rax + uh2.flags], UH2F_LATE
+    jnz     .serves                         ; a dial in the background already: what comes of it is what there will be to see
+    mov     rax, [rax + uh2.sibling]
+    test    rax, rax
+    jz      .none
+    mov     rax, [rax + UPX + upx.h2]
+    jmp     .look
+.none:
+    mov     rdi, r13
+    call    ha_alt_look
+    cmp     eax, 1
+    jb      .serves
+    je      .cleared
+    call    race_late
+.serves:
+    xor     eax, eax
+    add     rsp, 8
+    ret
+.cleared:
+    mov     rdi, r13
+    call    ha_uh2_stop
+    mov     eax, 1
+    add     rsp, 8
+    ret
 
 ; =============================================================================
 ; The timers
@@ -594,10 +661,10 @@ race_front:
 ; -----------------------------------------------------------------------------
 ; ha_race_opened: a connection's handshake ended well, its protocol one its member may speak. One of a race's sides (else
 ;   nothing): the requests that waited on the other are its own from here.
-;   - QUIC's: how long it took is remembered, for the next dial. Every TCP connection of the member leaves the list and gives
-;     up what waits there - but a request sent lower, which it stays for -: one still dialling closes, one with streams as they
-;     end. The member rests no longer, should TCP's failure have begun that. Requests waiting on the pool - for an HTTP/1.1
-;     connection, for the rest's end - become streams here.
+;   - QUIC's: how long it took is remembered, for the next dial. Every TCP connection of the member, and every HTTP/3 one to an
+;     endpoint the origin has left, leaves the list and gives up what waits there - but a request sent lower, which TCP's stays
+;     for -: one still dialling closes, one with streams as they end. The member rests no longer, should TCP's failure have begun
+;     that. Requests waiting on the pool - for an HTTP/1.1 connection, for the rest's end - become streams here.
 ;   - TCP's: it goes first on the member's list, before QUIC's side, which goes on in the background - or closes, when a stop
 ;     or its lifetime retired it already.
 ;   In: rdi = conn (US_H2, or TCP's before its protocol starts). Clobbers the caller-saved registers. Keeps rbx, rbp,
@@ -631,15 +698,8 @@ ha_race_opened:
     mov     dword [r12 + uh2.max_streams], -1   ; (0 in the background; from the first pump on QUIC's own: ha_uh3_room.
                                             ; Before that only the kick below asks for it, for requests that wait because the
                                             ; member has all its connections: no other would be dialled for them either)
-    mov     rdi, [rbx + UPX + upx.pool]
-    mov     esi, [rbx + UPX + upx.member]
-    call    race_known
-    mov     rcx, [rbx + conn.worker]
-    mov     rcx, [rcx + worker.now_ms]
-    sub     rcx, [rbx + UPX + upx.born_ms]
-    inc     ecx                             ; (at least 1: it worked)
-    mov     [rax + uknown.took], ecx
-    mov     qword [rax + uknown.until], 0
+    mov     rdi, rbx
+    call    ha_alt_opened
     mov     rax, [rbx + UPX + upx.pool]
     mov     rax, [rax + upool.upstream]
     mov     rax, [rax + upstream.down_until]
@@ -657,11 +717,14 @@ ha_race_opened:
 .other:
     test    r13, r13
     jz      .kick
-    mov     rax, [r13 + UPX + upx.h2]
-    test    dword [rax + uh2.flags], UH2F_H3
+    mov     rdx, [r13 + UPX + upx.h2]
     mov     rcx, r13
-    mov     r13, [rax + uh2.sibling]
-    jnz     .other                          ; (the test's flags: moves change none)
+    mov     r13, [rdx + uh2.sibling]
+    test    dword [rdx + uh2.flags], UH2F_H3
+    jz      .leaves
+    HA_ENDPOINTS_DIFFER rdx + uh3.path + httpasm_quic_path.remote, r12 + uh3.path + httpasm_quic_path.remote
+    jz      .other                          ; this one, or another beside it
+.leaves:
     push    rcx
     sub     rsp, 8                          ; aligned
     mov     rdi, rbx
@@ -677,7 +740,7 @@ ha_race_opened:
     jmp     .out
 .tcp:
     test    r13, r13
-    jz      .tcp_front
+    jz      .out                            ; it raced no one: dialled where TCP alone would do, or its rival failed
     mov     rax, [r13 + UPX + upx.h2]
     test    dword [rax + uh2.flags], UH2F_CLOSING
     jnz     .no_use
@@ -703,37 +766,35 @@ ha_race_opened:
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
-; race_quic_failed: a member's HTTP/3 failed: no dial of it for upstream.quic_rest_ms, on any worker - unless another of its
-;   HTTP/3 connections is open here: then the failure says nothing of the origin (a second connection it would not take).
-;   In: rdi = pool, esi = member, rdx = the connection that failed (0: it was never made). Clobbers rax, rcx, r8.
+; race_quic_failed: a member's HTTP/3 failed: no dial of it for upstream.quic_rest_ms, on any worker (ha_alt_failed) - unless
+;   another of its HTTP/3 connections to that endpoint is open here: then the failure says nothing of the origin (a second
+;   connection it would not take).
+;   In: rdi = pool, esi = member, rdx = the connection that failed (0: it was never made).
+;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
 race_quic_failed:
-    mov     rax, [rdi + upool.h2]
-    mov     ecx, esi
-    mov     rax, [rax + rcx * 8]
+    test    rdx, rdx
+    jz      ha_alt_failed                   ; (a tail call) none beside it is there: it would have carried the request
+    mov     r11, [rdx + UPX + upx.h2]
+    mov     rcx, [rdi + upool.h2]
+    mov     eax, esi
+    mov     rcx, [rcx + rax * 8]
 .look:
-    test    rax, rax
-    jz      .note
-    mov     r8, [rax + UPX + upx.h2]
-    cmp     rax, rdx
-    je      .next
-    cmp     dword [rax + conn.state], US_H2
+    test    rcx, rcx
+    jz      ha_alt_failed                   ; (a tail call)
+    mov     r10, [rcx + UPX + upx.h2]
+    cmp     r10, r11
+    je      .next                           ; itself
+    cmp     dword [rcx + conn.state], US_H2
     jne     .next
-    test    dword [r8 + uh2.flags], UH2F_H3
-    jnz     .out
+    test    dword [r10 + uh2.flags], UH2F_H3
+    jz      .next
+    HA_ENDPOINTS_DIFFER r10 + uh3.path + httpasm_quic_path.remote, r11 + uh3.path + httpasm_quic_path.remote
+    jz      .out
 .next:
-    mov     rax, [r8 + uh2.sibling]
+    mov     rcx, [r10 + uh2.sibling]
     jmp     .look
-.note:
-    call    race_known
-    mov     rcx, [rdi + upool.worker]
-    mov     rcx, [rcx + worker.now_ms]
-    mov     r8, [rdi + upool.upstream]
-    mov     r8d, [r8 + upstream.quic_rest_ms]
-    add     rcx, r8
-    mov     [rax + uknown.until], rcx
-    mov     dword [rax + uknown.took], 0
 .out:
     ret
 

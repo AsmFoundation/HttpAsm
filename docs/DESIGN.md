@@ -12221,8 +12221,8 @@ through, each behind a flag only raced connections carry.
 - **The reader, public:** `httpasm_alt_svc_next` walks a field value one alternative at a time - the protocol's name
   percent-decoded, the authority's quoted-string unescaped (3-p27), `ma`, `persist` only when it is 1 (3.1-p17), unknown
   parameters skipped (3-p25) -, or says `clear`.
-- **What the upstream does with it:** the first `h3` on the origin's own host (none named, or TLS's server name) becomes where Q
-  is dialled, for `ma` less the answer's Age and 30 days at most, as .NET. A new value replaces the old; `clear` forgets
+- **What the upstream does with it:** the first `h3` on the origin's own host (none named, or the name its certificate is judged
+  by) becomes where Q is dialled, for `ma` less the answer's Age and 30 days at most, as .NET. A new value replaces the old; `clear` forgets
   it. An alternative that names an endpoint which failed does not end its rest - an origin says the same on every answer,
   also to a client whose network drops UDP -; one that names another endpoint does.
 - **Another host** needs a resolver, which a worker has not: `httpasm_upstream_alternative` takes the address from the
@@ -12256,3 +12256,33 @@ connection's or the request's. What building and proving it added:
   or a pair: none ended in a crash, a hang or a spin.
 - **What it costs the others**, counted as before: HTTP/1.1 nothing (2,908 instructions a request with one in flight, 2,765 with
   32), HTTP/2 ten (6,305 to 6,315, and 5,676 to 5,687).
+
+**C4c, Alt-Svc, built** (2026-12-23). As designed: `altsvc.asm` beside the race, over a reader of the core's
+(`semantics/alt_svc.asm`). What building and proving it added:
+
+- **One alternative a member, all workers', behind a small lock of its own**, held for some dozen instructions: at HTTP/3's dials and
+  their ends, and when a connection hears a value it did not hear within the last second (the values' XXH64: an origin says the
+  same on every answer). The lock's word counts, above its bit, the changes an open HTTP/3 connection has to look at, so a
+  request compares one number and takes no lock. A count that moves for nothing costs a look; one that does not move for a change
+  would leave a connection where the origin no longer wants it.
+- **An open connection follows.** At its next request after a change it looks: HTTP/3 is elsewhere now - a dial goes there in the
+  background and this connection serves on until that one opened -; the origin said "clear" - it leaves at once, and closes as its
+  streams end -; or the same place has another name, which its requests say from then on. (That last was missing: the test of four
+  threads naming places while two workers send found it on GitHub's machines.)
+- **What a dial's end says is of the place it went to.** A connection to a place HTTP/3 has left ends no rest of the new place's by
+  opening, and begins none by failing. How long a handshake took is forgotten with the place, and with a rest.
+- **"clear" is a rest that names no place**, so any `h3` the origin names later ends it, its own address among them; a failure's
+  rest ends only by another place than the one that failed.
+- **Every connection of a raced member's hears**, one dialled for a single HTTP/1.1 request among them whose server chose h2.
+- **The origin's name is the one its certificate is judged by**: the URI's host (`tls_options.identity`), an address too, and TLS's
+  server name only where that is both. It is what an alternative must name to be the origin's own, what Alt-Used says and what an
+  ALTSVC frame's Origin must be.
+- **A misdirected request goes over TCP at once**, whatever its method, past another HTTP/3 connection to the same place if there is
+  one: that speaks for the origin no better. An upload that gave a piece back takes the 421 as its answer.
+- **187 mutants**, the reader's among them. 149 of the first 185 were caught at once; 28 of the rest by 12 tests written and 10
+  sharpened for them - a later alternative on another host, a port that is one only modulo 2^32, an IPv6 address whose first ten
+  octets are zeros, what an old place's dial says, two workers of which one looked during the rest -; 8 change nothing a request
+  shows, each said beside its code. The reader agrees with the grammar, written out as regular expressions, on every octet
+  in every place of a value and on 40,000 mutated ones; its fuzzer is the 65th.
+- **What it costs the others**, counted as before and with the race's: HTTP/2 15 instructions a request (6,305 to 6,320, and 5,676 to
+  5,691), HTTP/1.1 4 or 5 (2,907 to 2,912, and 2,766 to 2,770).

@@ -383,6 +383,7 @@ extern httpasm_token_length         ; size_t (const uint8_t *p, size_t n)
 extern httpasm_field_value_scan     ; size_t (const uint8_t *p, size_t n)
 extern httpasm_field_id             ; uint32_t (const uint8_t *name, size_t n)
 extern httpasm_field_name           ; const uint8_t * (uint32_t id, size_t *length)
+extern httpasm_alt_svc_next         ; int (value, length, offset, httpasm_alt_svc *): 1, 2 "clear", 0, -1 (C4c)
 extern httpasm_h1_parse_request     ; int64_t (buf, len, scan_from, limits, request, fields)
 extern httpasm_h1_parse_response    ; int64_t (buf, len, scan_from, limits, request_method, head, fields)
 extern httpasm_h1_chunked_decode    ; int64_t (state, in, len, produced)
@@ -705,10 +706,15 @@ struc httpasm_upstream_options
     .ping_timeout_ms:       resd 1  ; (C3c) its ACK's window, else the connection fails -ETIMEDOUT; default 20000
     .quic_rest_ms:          resd 1  ; (C4c) HTTP/3 that failed on a raced member is not tried for this; default 600000
     .quic:                  resq 1  ; (C4a) const httpasm_quic_config *: the HTTP/3 members', a client's, or NULL
+    .on_alternative:        resq 1  ; (C4c) httpasm_upstream_alternative_fn: hears of an HTTP/3 alternative on another host, or NULL
+    .alternative_context:   resq 1
 endstruc
 
 extern httpasm_upstream_create      ; httpasm_upstream * (const httpasm_upstream_options *, int *error)
 extern httpasm_upstream_destroy     ; void (upstream): releases the caller's reference (freed once no proxy or worker holds it)
+extern httpasm_upstream_alternative ; int (upstream, member, httpasm_alt_svc *, httpasm_address *): (C4c) a raced member's HTTP/3 is
+                                    ;  there, or (NULL, NULL) at its own address again; from any thread
+extern httpasm_upstream_network_changed ; void (upstream): (C4c) alternatives that do not persist, and every failure, forgotten
 extern httpasm_exchange_send        ; int (exchange, upstream, request, body, length, done, context)
 extern httpasm_upstream_post        ; int (server, upstream, request, body, length, done, context): from any thread (M5's client)
 extern httpasm_upstream_post_borrowed ; int (server, upstream, request, body, length, done, context): the body lent until done() (M5's client, C1)

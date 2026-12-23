@@ -1245,6 +1245,19 @@ struc httpasm_url
     .flags:                         resw 1  ; HTTPASM_URL_*
 endstruc
 
+; (M5's client, C4c) One alternative of an Alt-Svc field value as httpasm_alt_svc_next reads it (528 octets, struct id
+; 105). httpasm.h documents each field.
+struc httpasm_alt_svc
+    .max_age:                       resd 1  ; seconds it stays fresh, 2^31 at most
+    .port:                          resw 1  ; 1 to 65535
+    .persist:                       resb 1  ; 1: it outlives a change of network
+    .protocol_length:               resb 1
+    .host_length:                   resb 1  ; 0: the origin's own host
+    .reserved:                      resb 7
+    .protocol:                      resb 256        ; its ALPN name, the percent-encoding undone
+    .host:                          resb 256        ; a uri-host
+endstruc
+
 ; httpasm_x509_crl_extensions: what httpasm_crl_extensions read (176 octets, struct id 56). The
 ; authority key identifier's three fields keep httpasm_x509_extensions' spacing (ex_p_aki).
 struc httpasm_x509_crl_extensions

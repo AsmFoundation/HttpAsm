@@ -120,7 +120,7 @@ public sealed unsafe class UrlTests
 
     /// <summary>An authority without userinfo: host [ ":" port ], the host an IP-literal or a reg-name (an
     /// IPv4address is a reg-name too, syntactically).</summary>
-    private static readonly Regex Authority = new(
+    internal static readonly Regex Authority = new(
         $@"\A(?<host>\[(?:{Ipv6Address}|v[0-9A-Fa-f]+\.[{Unreserved}{SubDelims}:]+)\]|(?:[{Unreserved}{SubDelims}]|{Pct})*)(?::(?<port>[0-9]*))?\z",
         RegexOptions.CultureInvariant);
 

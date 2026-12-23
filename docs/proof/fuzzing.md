@@ -1,7 +1,7 @@
 # Fuzzing
 
 Every parser in HttpAsm takes bytes from the network, a file or a peer it does not trust. Each one has a
-fuzzer, and so do the whole server and client: 64 fuzzers in `tests/fuzz/`.
+fuzzer, and so do the whole server and client: 65 fuzzers in `tests/fuzz/`.
 
 ## How a fuzzer runs
 
@@ -40,7 +40,7 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 
 | Area | Fuzzers |
 |---|---|
-| HTTP/1.1 | `h1_request`, `h1_request_diff`, `h1_response`, `h1_write`, `chunked`, `url` |
+| HTTP/1.1 | `h1_request`, `h1_request_diff`, `h1_response`, `h1_write`, `chunked`, `url`, `alt_svc` |
 | HTTP/2 and HPACK | `h2_request`, `h2_client`, `hpack`, `hpack_nghttp2` |
 | HTTP/3 and QPACK | `h3_frame`, `h3_request`, `qpack`, `qpack_nghttp3` |
 | QUIC | `quic_codec`, `quic_protect`, `quic_conn`, `quic_heap`, `quic_table`, `quic_server`, `quic_client` |

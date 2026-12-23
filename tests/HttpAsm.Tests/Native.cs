@@ -1547,6 +1547,17 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_url_read")]
     internal static partial int UrlRead(Url* url, byte* uri, nuint length);
 
+    /// <summary>int httpasm_alt_svc_next(const uint8_t *value, size_t length, size_t *offset, httpasm_alt_svc *alternative)
+    /// (M5's client, C4c): the next alternative of an Alt-Svc field value.</summary>
+    /// <param name="value">The value's octets (null for none).</param>
+    /// <param name="length">Their count.</param>
+    /// <param name="offset">Where to read on: 0 for the first call; moved past what was read, but not past a malformed
+    /// member.</param>
+    /// <param name="alternative">Receives the alternative; scratch for every answer but 1.</param>
+    /// <returns>1: an alternative; 2: "clear"; 0: the value's end; -1: a malformed member, the walk's end.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_alt_svc_next")]
+    internal static partial int AltSvcNext(byte* value, nuint length, nuint* offset, AltSvc* alternative);
+
     /// <summary>int64_t httpasm_ocsp_request_write(out, capacity, certificate, issuer, hash, nonce, nonce_length)
     /// (M3 step 7b): the OCSPRequest RFC 9919 3.1 profiles for the certificate's status.</summary>
     /// <param name="output">Receives the request at its start.</param>
@@ -3408,6 +3419,22 @@ internal static unsafe partial class Native
     /// <param name="upstream">The upstream.</param>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_destroy")]
     internal static partial void UpstreamDestroy(nint upstream);
+
+    /// <summary>int httpasm_upstream_alternative(upstream, member, const httpasm_alt_svc *, const httpasm_address *) (M5's client, C4c):
+    /// a raced member's HTTP/3 is at this address; both null: at its own again. From any thread.</summary>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="member">The member's index.</param>
+    /// <param name="alternative">The alternative, its protocol "h3".</param>
+    /// <param name="address">Where its host is, with the port.</param>
+    /// <returns>0 or -EINVAL.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_alternative")]
+    internal static partial int UpstreamAlternative(nint upstream, uint member, AltSvc* alternative, HttpAsmAddress* address);
+
+    /// <summary>void httpasm_upstream_network_changed(upstream) (C4c): alternatives that do not persist, and every failure,
+    /// forgotten. From any thread; 0 does nothing.</summary>
+    /// <param name="upstream">The upstream.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_network_changed")]
+    internal static partial void UpstreamNetworkChanged(nint upstream);
 
     /// <summary>httpasm_proxy *httpasm_proxy_create(options, int *error) (phase G2).</summary>
     /// <param name="options">The routes, rules and fingerprints (copied).</param>

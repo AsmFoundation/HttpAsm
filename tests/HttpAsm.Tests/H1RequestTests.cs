@@ -25,7 +25,7 @@ public sealed class H1RequestTests
         // The table's end: phase G's five ids (99-103, renumbered past M4's at their merge into M5's branch,
         // 2026-12-12) are UpstreamTests' and ProxyTests' to check, and C2's upload piece (104) UpstreamUploadTests',
         // so the first id past them answers 0.
-        Assert.Equal(0u, Native.StructSize(105));
+        Assert.Equal(0u, Native.StructSize(106));
     }
 
     /// <summary>A plain GET: every part reported, pointers into the buffer, fields with their ids.</summary>
