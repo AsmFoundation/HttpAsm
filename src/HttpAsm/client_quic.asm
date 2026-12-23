@@ -427,6 +427,8 @@ httpasm_client_connect_quic:
     mov     r8d, 4
     mov     eax, SYS_setsockopt
     syscall
+    mov     edi, [rbx + client.fd]
+    call    ha_udp_room                     ; (C4g) room for what comes while the caller's thread is elsewhere
     ; The server's socket address.
     movzx   eax, word [r13 + httpasm_address.port]
     xchg    al, ah                          ; network order

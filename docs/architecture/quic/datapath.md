@@ -10,6 +10,7 @@ TCP listener, on the same port, in the port's SO_REUSEPORT group.
 | SO_REUSEPORT, with the steering program | every worker's socket in the port's group; datagrams reach the worker that owns their connection |
 | IPV6_V6ONLY | as the TCP listeners: IPv4 never reaches the IPv6 socket as a mapped address |
 | UDP_GRO | one flow's datagrams come as one message, their size in a control message |
+| SO_RCVBUF, 4 MiB | what comes while the worker is busy or off its CPU waits there; what finds no room is lost, and its sender takes that for congestion. The kernel grants `net.core.rmem_max` at most; a larger `net.core.rmem_default` stays |
 | IP_RECVTOS / IPV6_RECVTCLASS | each datagram's ECN mark (RFC 9000 13.4) |
 | IP_PKTINFO / IPV6_RECVPKTINFO | the local address a datagram came to, so a wildcard socket answers from the address the client used |
 | IP_MTU_DISCOVER = PROBE | the don't-fragment bit set and the kernel's path-MTU cache not consulted: the transport's DPLPMTUD sizes datagrams |

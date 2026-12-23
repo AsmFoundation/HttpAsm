@@ -2750,20 +2750,18 @@ worker_main:
     mov     r12, [rbx + worker.server]
     mov     dword [rbx + worker.up_closed], 0   ; a start again after a stop: upstream calls may start
     mov     dword [rbx + worker.no_pwait2], 0   ; (M5's client, C4a) epoll_pwait2 is tried again at each start
-    ; (C3e) A client engine's worker (a server that never listens: its work is what other threads post) runs under
-    ; SCHED_BATCH: woken by a post it no longer preempts the thread that posted, which goes on posting, so the worker
-    ; finds a batch when it runs - one turn and one flush for the batch (ha_up_posted, ha_uh2_settle_due), where each post
-    ; woke it at once and cost a turn, a send and two switches of its own (C3e measured them on one CPU). It still runs at
-    ; once on an idle CPU. A failure (a kernel without the policy) changes nothing else: the result is not read.
-    test    dword [r12 + server.flags], HTTPASM_SERVER_NO_LISTEN
-    jz      .policy_set
-    mov     qword [rsp], 0                  ; struct sched_param: sched_priority 0 (the policy's only one)
+    ; (C3e; C4g) A client engine's worker starts as any thread does and schedules itself by what it does (upstream.asm's up_schedule). A
+    ; thread inherits its starter's policy: one the program chose, whatever it is, is the program's, and SCHED_BATCH is then never tried.
+    mov     dword [rbx + worker.policy], SCHED_OTHER
+    mov     qword [rbx + worker.sched_from], 0  ; (as the last wait of a run before left it, ha_up_awake: mutation testing's US26 of C4g)
+    mov     dword [rbx + worker.sched_rest], HA_SCHED_REST_MS
     xor     edi, edi                        ; this thread
-    mov     esi, SCHED_BATCH
-    mov     rdx, rsp
-    mov     eax, SYS_sched_setscheduler
+    mov     eax, SYS_sched_getscheduler
     syscall
-.policy_set:
+    cmp     eax, 1                          ; (CF: 0, SCHED_OTHER; a refusal, -errno, is no SCHED_OTHER either)
+    cmc
+    sbb     rax, rax
+    mov     [rbx + worker.sched_at], rax    ; 0, or -1
     call    refresh_clock
     cmp     dword [rbx + worker.uring], 0
     je      .wait
@@ -2882,6 +2880,14 @@ worker_main:
     je      .timeout_ok
     mov     edx, 0x7FFFFFFF
 .timeout_ok:
+    ; (M5's client, C4g) Under SCHED_BATCH a wait is timed now and then: whether the worker is woken late.
+    cmp     dword [rbx + worker.policy], SCHED_BATCH
+    jne     .announce
+    mov     rdi, rbx
+    mov     rsi, rdx
+    call    ha_up_look
+    mov     rdx, rax
+.announce:
     ; Wake only when asleep (ha_notify_worker): announce the sleep first - xchg is a full
     ; barrier, so the look at the queue below cannot happen before the store - then look at the
     ; answers' stack once more. One posted meanwhile turns the wait into a poll that returns at
@@ -2917,6 +2923,11 @@ worker_main:
     ; rang the eventfd once more, which only makes a later wait return at once).
     mov     dword [rbx + worker.sleeping], 0
     call    refresh_clock
+    cmp     qword [rbx + worker.sched_from], 0
+    je      .events
+    mov     rdi, rbx
+    call    ha_up_awake                     ; (C4g) the wait was timed
+.events:
     xor     r15d, r15d
 .event:
     cmp     r15d, ebp
@@ -3119,6 +3130,10 @@ worker_main:
 .uring_entered:
     mov     dword [rbx + worker.sleeping], 0    ; awake: as after epoll_wait
     call    refresh_clock
+    cmp     qword [rbx + worker.sched_from], 0
+    je      .completion
+    mov     rdi, rbx
+    call    ha_up_awake                     ; (C4g) the wait was timed
 .completion:
     mov     rdi, rbx
     call    ha_uring_cqe                    ; rax = user_data (0: none left), edx = res, ecx = flags

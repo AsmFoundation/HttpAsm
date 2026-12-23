@@ -50,6 +50,10 @@ the static table alone, so its answers never block a stream.
 
 ## Footguns
 
+- **The kernel's limit on a socket's receive buffer.** Each QUIC socket asks for 4 MiB, and the kernel grants `net.core.rmem_max` at most, 208 KiB
+  on many systems as installed. What finds no room is dropped, and its sender slows down. That is enough for a client uploading alone. With
+  eight at once a busy server took 474 uploads of 1 MiB a second with all it asks for, and 328 with 208 KiB:
+  `sysctl -w net.core.rmem_max=4194304` where clients upload over HTTP/3.
 - **One server per port:** another program's SO_REUSEPORT UDP socket on the port, under the same user, joins the group
   and takes a share of the datagrams.
 - **A fork keeps a copy of the UDP sockets** until it execs; HttpAsm takes its sockets out of the port's group when it

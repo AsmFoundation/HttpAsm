@@ -1,0 +1,141 @@
+# The upstream client
+
+The asynchronous client is the server's workers turned outward. A request comes from a handler that sends its own
+exchange on, as a proxy does, or is posted from any thread; a worker sends it over connections it keeps and calls back
+with the answer. `HttpAsmHandler`, the handler for .NET's `HttpClient`, runs on it (see
+[HttpClient](../../guide/httpclient.md)).
+
+| Send with | From | The answer |
+|---|---|---|
+| `httpasm_exchange_send` | a request's handler: the worker that read the request sends it on | `done()` on that worker, where the exchange is answered at once |
+| `httpasm_upstream_post` | any thread | whole, to `done()` on the worker |
+| `httpasm_upstream_post_borrowed` | any thread, the body lent rather than copied | the same |
+| `httpasm_upstream_post_streamed` | any thread | the head first, then the body: pushed as it comes, or pulled into buffers the caller lends |
+| `httpasm_upstream_post_upload` | any thread, the content following in pieces | as a streamed post's |
+
+A program that only sends creates a server that opens no listener (`HTTPASM_SERVER_NO_LISTEN`), whose workers run for
+the posts alone.
+
+## Its parts
+
+| File | What it does |
+|---|---|
+| `upstream.asm` | Members, pools, dials, HTTP/1.1, TLS over TCP, streamed answers and uploads |
+| `uh2.asm` | The engine for connections that carry many requests at once - the queue, the open streams, their windows, readers, retries and cancels - and HTTP/2's half of one |
+| `uh3.asm` | HTTP/3's half: the UDP socket, QUIC's timers, requests as QUIC streams |
+| `race.asm` | Which of HTTP/3 and TCP carries an origin's requests |
+| `altsvc.asm` | Where an origin's HTTP/3 is, as its answers say |
+| `sessions.asm` | The TLS sessions and address tokens kept for later HTTP/3 connections |
+| `proxy.asm` | The proxy: a handler that routes by host to upstreams and relays |
+
+## An upstream
+
+An upstream is a list of members - addresses, IPv4 or IPv6 - with a policy (the first that is up, or one after
+another), the bounds of its waits, and a TLS and a QUIC configuration where its members need them. Every worker shares
+it, and each worker keeps connections of its own to the members: nothing in a worker's pool is shared, so nothing there
+takes a lock. A member whose dial fails rests, by a stamp all workers read, and requests go to the others; with
+`HTTPASM_UPSTREAM_FAIL_FAST`, a client's way, the request fails at once with the dial's own error.
+
+What a member speaks is its flags':
+
+| `HTTPASM_UPSTREAM_MEMBER_` | Speaks |
+|---|---|
+| `PLAIN` | HTTP/1.1 in the clear |
+| `TLS` | over TLS, HTTP/2 where the configuration offers `h2` and the server takes it, else HTTP/1.1 |
+| `H2C` | HTTP/2 in the clear by prior knowledge |
+| `TLS`, `H2C` | HTTP/2 over TLS alone |
+| `H3` | HTTP/3 alone |
+| `TLS`, `H3` | HTTP/3, or what TLS over TCP chooses: found out by a race |
+| `TLS`, `H2C`, `H3` | HTTP/3 or HTTP/2, by the same race |
+
+## A post's path
+
+1. **On the caller's thread** the request's head is written as HTTP/1.1 writes it, whatever will carry it, and its body
+   copied or lent.
+2. **Pushed** onto a worker's lock-free stack. The worker's eventfd is written only if it sleeps.
+3. **The worker takes the stack whole.** Requests of one batch that go to the same HTTP/2 or HTTP/3 connection leave in
+   one write.
+4. **Placed.** HTTP/1.1 takes an idle connection, the newest first, or dials. HTTP/2 and HTTP/3 make a stream of it: the
+   head is read back and encoded with HPACK or QPACK on the worker, for that state is the connection's.
+5. **Answered.** The callbacks run on the worker with pointers into its buffers, valid until they return.
+
+A request goes again on another connection only when it provably never left, when the server said it did not take it
+(HTTP/2's REFUSED_STREAM, HTTP/3's H3_REQUEST_REJECTED, a GOAWAY), or when it is idempotent and a connection that had
+answered before closed without an octet of its answer.
+
+## Connections
+
+- **HTTP/1.1:** one request at a time on each, `max_connections` a member and worker at most (64), kept idle for
+  `keepalive_ms` (5 seconds).
+- **HTTP/2 and HTTP/3:** one connection to a member on each worker that sends to it. With `HTTPASM_UPSTREAM_ONE_WORKER`
+  every post of the upstream goes to one worker, so there is one connection per origin, as .NET's handler keeps:
+  `HttpAsmHandler`'s default, cheaper a request in every scenario measured. Requests past the server's stream limit
+  wait for a stream, or open another connection (`HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS`, `_HTTP3_`).
+- **A stream the server stalls fails alone,** at its own response window; a connection silent through a whole window is
+  taken for dead, and its waiting requests go to a new one.
+- **A reader that waits holds back its own stream:** a streamed body's window is granted back as its reader takes octets,
+  while the connection's other streams go on.
+
+## HTTP/3
+
+Each connection has a UDP socket of its own, connected, whose reads take a whole GRO batch and whose writes are trains of
+equal datagrams (see [The datapath](../quic/datapath.md)). QUIC's deadlines are microseconds - the pacer's, the
+acknowledgments' -, so they sit in a heap of their own beside the worker's millisecond timers.
+
+A request's octets are lent to QUIC, which reads them where they lie until the server acknowledged them. So an upload's
+piece comes back a round trip after it left, and small ones are copied instead: 8 KiB at most, up to 256 KiB of an upload at a
+time. What an answer's end finds unacknowledged is copied, so that a lent body is always the caller's again by then.
+
+### Which of HTTP/3 and TCP
+
+A member that may speak HTTP/3 or something over TCP finds out with its first request (`race.asm`):
+
+- **Nothing known:** both are dialled at once. TLS holds its handshake from the SYN-ACK for a quarter of the round trip that
+  measured and 4 ms, since QUIC's first answer is due then too, and a round trip more once the server was heard over
+  QUIC. Whichever opens first takes the requests that waited. An origin with HTTP/3 computes one handshake, and one
+  without costs its first request a few milliseconds.
+- **HTTP/3 worked before:** QUIC alone, joined by TCP when it takes half as long again as last time, after 250 ms at the
+  latest.
+- **HTTP/3 failed:** TCP carries everything for ten minutes (`quic_rest_ms`), on every worker; then HTTP/3 is tried again in
+  the background, no request waiting for it. A change of network ends the rest (`httpasm_upstream_network_changed`).
+
+A failure of HTTP/3's fails no request while TCP can carry it, and when both fail the error is TCP's, which says what is
+wrong with the origin.
+
+### Where an origin's HTTP/3 is
+
+`Alt-Svc` in any answer, and HTTP/2's ALTSVC frame, may move an origin's HTTP/3 to another port or host (`altsvc.asm`). One
+of the origin's own host is used by itself; another host's name goes to the caller (`on_alternative`), for the library
+resolves no names. The new place is dialled in the background and takes the requests once it is open, each with
+`Alt-Used`. TLS asks for the origin's name there and judges the certificate by it, so an alternative that cannot prove itself the
+origin is never used.
+
+### Later connections
+
+Up to eight TLS sessions and eight address tokens a member are kept in memory (`sessions.asm`), each used once, the newest first.
+A resumed handshake sends and checks no certificate; the keys are exchanged as always. With
+`HTTPASM_UPSTREAM_EARLY_DATA` the waiting requests that are safe to repeat and carry no content - GET, HEAD, OPTIONS, TRACE - go
+in 0-RTT where a ticket allows it. **Footgun:** early data can be replayed by whoever watches the network. What the server
+does not take, and what it answers 425 (Too Early), goes again after the handshake.
+
+## How its workers are scheduled
+
+A worker of a server that listens to nothing often shares its CPU with the threads that post to it, and Linux decides what a post's wake does there:
+
+- **Under the usual policy** (`SCHED_OTHER`) the woken worker runs at once, ahead of the thread that was about to post more. Each request then costs a
+  turn, a write and two switches of its own.
+- **Under `SCHED_BATCH`** it waits until the CPU is free, and finds requests and answers gathered. On one quiet CPU that is up to twice as many
+  small requests a second, over every protocol. But nothing wakes it in time either where another program keeps that CPU busy: each answer, each of QUIC's timers
+  waits for the other's time slice, some 3 ms.
+
+So a worker takes `SCHED_BATCH` while 64 requests or more come in 10 ms, and measures what it costs: every 10 ms it bounds one wait to a
+millisecond and looks at the clock. A wait half a millisecond too long means that another thread had the CPU, and the worker is back under the usual
+policy, for a second at first and twice as long each time after, a minute at most. A program that starts the engine from a thread with a policy of its own keeps
+that: a worker inherits its starter's policy, and changes none but the usual one.
+
+## Not built
+
+- **An exchange that came over QUIC cannot be sent on:** `httpasm_exchange_send` answers `-EOPNOTSUPP` for it.
+- **TLS over TCP resumes no session.** HTTP/3's connections do.
+- **CONNECT and server push are refused.**
+- **No resolver:** members are addresses. `HttpAsmHandler` resolves names, and dials one address of each.

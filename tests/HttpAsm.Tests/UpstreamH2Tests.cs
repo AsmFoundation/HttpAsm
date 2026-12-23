@@ -5050,38 +5050,6 @@ public sealed unsafe class UpstreamH2Tests
         }
     }
 
-    /// <summary>
-    /// (C3e) A client engine's workers - a server that never listens - run under SCHED_BATCH, so a post's wake does not
-    /// preempt the thread that posted (the batch then leaves in one turn); a listening server's workers keep the default
-    /// policy, and so does the posting thread.
-    /// </summary>
-    [Fact]
-    public void ClientEngineWorkersRunUnderBatchScheduling()
-    {
-        Platform.RequireLinuxX64();
-        int serverPolicy = -1;
-        using var server = new TestServer(x =>
-        {
-            Volatile.Write(ref serverPolicy, H2Call.SchedGetScheduler(0));
-            x.Respond(200, "ok"u8.ToArray());
-        });
-        using var engine = new H2Engine(workers: 1);
-        nint upstream = Upstream(server.Port);
-        try
-        {
-            H2Call call = engine.Send(upstream, "GET", "/");
-            call.Wait();
-            Assert.Equal(200, call.Status);
-            Assert.Equal(3, call.Policy);                           // SCHED_BATCH: the client engine's worker
-            Assert.Equal(0, Volatile.Read(ref serverPolicy));       // SCHED_OTHER: the listening server's worker
-            Assert.Equal(0, H2Call.SchedGetScheduler(0));           // and the test's own thread
-        }
-        finally
-        {
-            Native.UpstreamDestroy(upstream);
-        }
-    }
-
     /// <summary>An upstream of one member on 127.0.0.1, marked H2C.</summary>
     /// <param name="port">The member's port.</param>
     /// <param name="change">Changes the options (null: as they are).</param>
@@ -6204,6 +6172,59 @@ internal sealed unsafe class H2Engine : IDisposable
     /// <param name="call">The call.</param>
     /// <returns>What the cancel returned.</returns>
     public int Cancel(H2Call call) => Native.UpstreamCancel(Server, call.Context);
+
+    /// <summary>
+    /// (M5's client, C4g) Holds the engine's one worker inside a callback until the result is disposed: what is posted meanwhile waits on its stack, and
+    /// it takes all of it as one batch. For a test whose requests must reach their connection together: a worker may run between two posts, and does
+    /// on a CPU of its own.
+    /// </summary>
+    /// <returns>What lets the worker go on when disposed.</returns>
+    /// <exception cref="InvalidOperationException">The upstream that goes nowhere could not be made, or the post was refused.</exception>
+    public IDisposable Gather()
+    {
+        // (A member no TCP connects to, a multicast address: the dial is refused at once, on the worker, and its done() is where it is held.)
+        var member = new UpstreamMember { Address = HttpAsmAddress.FromIpv4(0x010000E0, 80) };
+        var options = new UpstreamOptions { Members = &member, MemberCount = 1, Flags = UpstreamAbi.FailFast };
+        int error = 0;
+        nint nowhere = Native.UpstreamCreate(&options, &error);
+        if (nowhere == 0)
+        {
+            throw new InvalidOperationException($"httpasm_upstream_create: {error}");
+        }
+
+        var held = new Held(nowhere);
+        Send(nowhere, "GET", "/", then: _ => held.Stay());
+        held.Await();
+        return held;
+    }
+
+    /// <summary>A worker held by <see cref="Gather"/>.</summary>
+    /// <param name="nowhere">The upstream whose request holds it, destroyed when the worker goes on.</param>
+    private sealed class Held(nint nowhere) : IDisposable
+    {
+        /// <summary>Set once the worker is in the callback.</summary>
+        private readonly ManualResetEventSlim held = new();
+
+        /// <summary>Set when it may go on.</summary>
+        private readonly ManualResetEventSlim released = new();
+
+        /// <summary>The callback: the worker waits here, 20 seconds at most, so that a test that fails meanwhile ends all the same.</summary>
+        public void Stay()
+        {
+            held.Set();
+            released.Wait(20_000);
+        }
+
+        /// <summary>Waits until the worker is held.</summary>
+        public void Await() => Assert.True(held.Wait(20_000), "the worker was never held");
+
+        /// <summary>Lets the worker go on.</summary>
+        public void Dispose()
+        {
+            released.Set();
+            Native.UpstreamDestroy(nowhere);
+        }
+    }
 
     /// <summary>Stops and destroys the server, then frees every call.</summary>
     public void Dispose()

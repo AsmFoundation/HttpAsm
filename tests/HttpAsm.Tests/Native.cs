@@ -3797,6 +3797,52 @@ internal static unsafe partial class Native
     [LibraryImport(Libc, EntryPoint = "sendmsg", SetLastError = true)]
     internal static partial nint SendMessage(int fd, byte* message, int flags);
 
+    /// <summary>int socket(int domain, int type, int protocol) - (M5's client, C4g) a socket with the kernel's own defaults: .NET's Socket sets
+    /// options of its own.</summary>
+    /// <param name="domain">AF_*.</param>
+    /// <param name="type">SOCK_*.</param>
+    /// <param name="protocol">0: the type's own.</param>
+    /// <returns>Its descriptor, which the caller closes, or -1 with errno set.</returns>
+    [LibraryImport(Libc, EntryPoint = "socket", SetLastError = true)]
+    internal static partial int Socket(int domain, int type, int protocol);
+
+    /// <summary>int getsockopt(int fd, int level, int optname, void *optval, socklen_t *optlen) - (M5's client, C4g) of any descriptor of this
+    /// process: the library's sockets are not .NET's.</summary>
+    /// <param name="fd">The descriptor.</param>
+    /// <param name="level">SOL_*.</param>
+    /// <param name="name">SO_*.</param>
+    /// <param name="value">Receives an int option's value.</param>
+    /// <param name="length">4 in; the octets written out.</param>
+    /// <returns>0, or -1 with errno set (ENOTSOCK, EBADF: no socket).</returns>
+    [LibraryImport(Libc, EntryPoint = "getsockopt", SetLastError = true)]
+    internal static partial int GetSocketOption(int fd, int level, int name, out int value, ref int length);
+
+    /// <summary>int setsockopt(int fd, int level, int optname, const void *optval, socklen_t optlen).</summary>
+    /// <param name="fd">The socket.</param>
+    /// <param name="level">SOL_*.</param>
+    /// <param name="name">SO_*.</param>
+    /// <param name="value">An int option's value.</param>
+    /// <param name="length">4.</param>
+    /// <returns>0, or -1 with errno set.</returns>
+    [LibraryImport(Libc, EntryPoint = "setsockopt", SetLastError = true)]
+    internal static partial int SetSocketOption(int fd, int level, int name, in int value, int length);
+
+    /// <summary>int getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen): what a socket is bound to.</summary>
+    /// <param name="fd">The socket.</param>
+    /// <param name="address">Receives the address (a sockaddr_storage's 128 octets hold any).</param>
+    /// <param name="length">The room in; the address's length out.</param>
+    /// <returns>0, or -1 with errno set.</returns>
+    [LibraryImport(Libc, EntryPoint = "getsockname", SetLastError = true)]
+    internal static partial int SocketName(int fd, byte* address, ref int length);
+
+    /// <summary>int getpeername(int fd, struct sockaddr *addr, socklen_t *addrlen): what a socket is connected to.</summary>
+    /// <param name="fd">The socket.</param>
+    /// <param name="address">Receives the address (a sockaddr_storage's 128 octets hold any).</param>
+    /// <param name="length">The room in; the address's length out.</param>
+    /// <returns>0, or -1 with errno set (ENOTCONN: to nothing).</returns>
+    [LibraryImport(Libc, EntryPoint = "getpeername", SetLastError = true)]
+    internal static partial int PeerName(int fd, byte* address, ref int length);
+
     /// <summary>struct mallinfo2 mallinfo2(void) (glibc 2.33) - (M4 step 6b) the C library's heap in use, every arena's
     /// (the server's workers allocate from arenas of their own): a test that bounds what a server keeps after it answered
     /// reads it before and after.</summary>

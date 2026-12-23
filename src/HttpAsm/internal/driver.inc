@@ -29,9 +29,12 @@ SYS_bind            equ 49
 SYS_listen          equ 50
 SYS_getsockname     equ 51
 SYS_setsockopt      equ 54
+SYS_getsockopt      equ 55
 SYS_futex           equ 202 ; a ring's taker waits on its futex word (httpasm_ring_take)
 SYS_sched_getaffinity equ 204
-SYS_sched_setscheduler equ 144  ; (C3e) a client engine's workers take SCHED_BATCH (worker_main)
+SYS_sched_setscheduler equ 144  ; (C3e) a client engine's workers take SCHED_BATCH, (C4g) and leave it (upstream.asm's up_schedule)
+SYS_sched_getscheduler equ 145  ; (C4g) the policy a worker started under
+SCHED_OTHER         equ 0       ; (C4g) sched(7): the policy a thread has unless it asks for another
 SCHED_BATCH         equ 3       ; (C3e) sched(7): a woken thread of this policy does not preempt the running one
 SYS_epoll_wait      equ 232
 SYS_epoll_ctl       equ 233
@@ -99,6 +102,8 @@ HA_DEFAULT_MIN_RATE equ 240         ; octets a second a transfer keeps to earn a
                                     ; (ha_conn_expire; ASP.NET Core Kestrel's MinRequestBodyDataRate)
 HA_LINGER_MS        equ 2000        ; after a closing response: read and discard this long, then close
 HA_STOP_GRACE_MS    equ 5000        ; httpasm_server_stop waits this long for in-flight exchanges
+HA_SCHED_REST_MS    equ 1000        ; (C4g) SCHED_BATCH rests this long once a client engine's worker was woken late under it, and
+                                    ; twice as long each time after (upstream.asm)
 HA_LISTEN_BACKLOG   equ 4096
 HA_ACCEPT_PAUSE_MS  equ 100         ; accept4 out of descriptors or memory: the listener rests this
                                     ; long (the connection waits in the backlog), instead of a
@@ -544,7 +549,14 @@ struc worker
     ; batch's HEADERS leave in one flush, not one sendto each (C3e measured one a request at 32 streams in flight).
     .uh2_due:           resq 1  ; uh2 blocks to settle at the batch's end (ha_uh2_settle_due), or 0
     .up_batching:       resd 1  ; 1 while ha_up_posted starts a batch's requests
-    .up_batching_pad:   resd 1
+    ; (M5's client, C4g) How the worker is scheduled (upstream.asm's up_schedule, ha_up_look, ha_up_awake; worker_main starts them).
+    .policy:            resd 1  ; SCHED_OTHER, or a client engine's SCHED_BATCH
+    .sched_at:          resq 1  ; monotonic ms: under SCHED_BATCH, when a wait is next timed; else when SCHED_BATCH may be tried
+                                ; (again): -1 never, the program gave the thread a policy of its own
+    .sched_from:        resq 1  ; the timed wait's start (monotonic us), or 0: the wait is not timed
+    .sched_since:       resq 1  ; monotonic ms: since when .sched_count counts
+    .sched_count:       resd 1  ; the requests taken from the posts' stack since then
+    .sched_rest:        resd 1  ; ms SCHED_BATCH rests once a wake came late
     .date:              resb 32 ; IMF-fixdate, 29 octets
     .events:            resb HA_EVENTS * EPOLL_EVENT_SIZE
     .pad:               resd 1
@@ -914,6 +926,12 @@ IPPROTO_IP          equ 0
 SOL_UDP             equ 17
 UDP_SEGMENT         equ 103     ; a send's segment size: one sendmsg, many datagrams (GSO)
 UDP_GRO             equ 104     ; receive one flow's datagrams as one message, their size in a cmsg
+SO_RCVBUF           equ 8       ; a socket's receive buffer in octets: asked for V, the kernel lets it have the lesser of V and
+                                ; net.core.rmem_max, and counts and reports twice that (its own overhead is in the count)
+UDP_RCVBUF          equ 4 << 20 ; (M5's client, C4g) what each QUIC socket of ours asks for at least (ha_udp_room). The default
+                                ; (net.core.rmem_default, 208 KiB with the overhead) holds a few GSO trains: what comes while the thread
+                                ; is off its CPU, or busy with the train before, is dropped, and each such loss costs the sender
+                                ; three tenths of its window (CUBIC's)
 IP_TOS              equ 1       ; the ECN field's carrier (its low two bits): a send's cmsg, a receive's
 IP_PKTINFO          equ 8       ; the local address a datagram came to / goes from
 IP_MTU_DISCOVER     equ 10
@@ -2173,6 +2191,9 @@ extern ha_uh2_start         ; (rbx, r12, rdi = usend, off the queue) -> eax 0: a
 extern ha_uh2_place         ; (rdi = pool, rsi = usend, off every list): placed anew, no attempt counted
 extern ha_ieq               ; proxy.asm's ieq: (rsi, rdi, ecx = octets) -> eax 1: equal but for case; clobbers rcx, rdx
 extern ha_monotonic_ms      ; server.asm's monotonic_ms -> rax: worker.now_ms's clock; clobbers the caller-saved registers
+extern ha_up_look           ; upstream.asm: (rdi = worker, under SCHED_BATCH, rsi = its wait's ms or -1) -> rax the wait, timed where one is due
+extern ha_up_awake          ; (rdi = worker, worker.sched_from set): the timed wait is over, and says how it is scheduled from here on
+extern ha_udp_room          ; udp.asm: (edi = a UDP socket) its receive buffer made what QUIC needs; clobbers rax, rcx, rdx, rsi, rdi, r8, r10, r11
 ; (M5's client, C4a) uh3.asm's entries - from upstream.asm, connection.asm and server.asm -, and what uh2.asm hands it
 extern ha_uh3_expire        ; (rdi = worker, with worker.uquic): the QUIC timers that are due run
 extern ha_uh3_timeout       ; (rdi = worker, with worker.uquic) -> rax us to the earliest QUIC timer, 0 due, -1 none

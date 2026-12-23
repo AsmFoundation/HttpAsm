@@ -206,8 +206,8 @@ public sealed unsafe partial class QuicCongestionTests
     }
 
     /// <summary>
-    /// (M4 step 10, the owner's pick of 2026-12-09) The bucket passes the initial window only on a path under 1 ms of
-    /// smoothed RTT (qc_bucket: RFC 9002 7.7-2#3's MAY, the measured RTT standing for the knowledge it asks), and there it
+    /// (M4 step 10, the owner's pick of 2026-12-09) The bucket passes the initial window only on a path under 1 ms
+    /// (qc_bucket: RFC 9002 7.7-2#3's MAY, the measured RTT standing for the knowledge it asks), and there it
     /// holds a GSO train at most (65,535 octets): with the window opened wide white-box, after a quiet second the bucket
     /// is full - over a one-way delay of 400 us (an 800 us round trip) what goes at once is 54 datagrams of 1,200 octets
     /// (64,800 octets: a 55th would pass the train), over 600 us (1.2 ms) ten, the initial window (7.7-2#2) - and the
@@ -242,7 +242,7 @@ public sealed unsafe partial class QuicCongestionTests
     }
 
     /// <summary>
-    /// (M4 step 10) Under 1 ms of smoothed RTT the bucket is never less than the initial window: at a window of two
+    /// (M4 step 10) Under 1 ms the bucket is never less than the initial window: at a window of two
     /// datagrams and a 900 us round trip, 1 ms of the rate is 1.25 x 2,400 x 1,000 / 900 = 3,333 octets - under the
     /// initial window - and the bucket filled through a quiet second holds the initial window all the same (qc_bucket's
     /// floor), so once the window opens wide (white-box, within the same microsecond: no fill between) ten datagrams go at
@@ -309,13 +309,14 @@ public sealed unsafe partial class QuicCongestionTests
     }
 
     /// <summary>
-    /// (M4 step 10) The gate is the smoothed RTT's own, to the microsecond: on one connection whose estimate is set
-    /// white-box, 999 us lets the train go and 1,000 us holds the burst to the initial window - each after a quiet second
+    /// (M4 step 10; M5's client, C4g) The gate is the least RTT's, to the microsecond, on one connection whose estimates are set white-box: 999 us
+    /// lets the train go though the smoothed RTT is milliseconds, a queue at the receiver; 1,000 us holds the burst to the initial
+    /// window; and from 20 ms of smoothed RTT on the path is no longer near, whatever its least once was - each after a quiet second
     /// with the window opened wide (so the bucket, not the window, decides).
     /// </summary>
     [Fact]
     [Requirement("RFC9002-7.7-2#3")]
-    public void GatesTheTrainAtOneMillisecondOfSmoothedRtt()
+    public void GatesTheTrainByThePathsLeastRtt()
     {
         Platform.RequireLinuxX64();
         using var world = new QuicWorld();
@@ -328,8 +329,12 @@ public sealed unsafe partial class QuicCongestionTests
             QuicCc.SetWindow(c, Plenty);
             Assert.Equal(0, c.OpenStream());
             Assert.Equal(0, c.Write(0, new byte[400_000]));
-            foreach ((ulong srtt, int burst) in new[] { (999UL, 54), (1_000UL, 10), (999UL, 54) })
+            foreach ((ulong least, ulong srtt, int burst) in new[]
             {
+                (999UL, 999UL, 54), (1_000UL, 1_000UL, 10), (999UL, 19_999UL, 54), (999UL, 20_000UL, 10), (0UL, 5_000UL, 54),
+            })
+            {
+                QuicCc.SetMinRtt(c, least);
                 QuicPaths.SetSmoothedRtt(c, srtt);
                 link.Now += 1_000_000;
                 Assert.Equal(burst, Drain(link).Count);

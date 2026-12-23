@@ -8256,8 +8256,13 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * owns its connection after a migration or a NAT rebinding too; a datagram that still reaches
  * another worker - its 4-tuple coalesced with another connection's, say - is handed over to its
  * owner). Datagrams are read a batch at a time (recvmmsg, each message a GRO batch of one flow's
- * datagrams), with their ECN marks and the local address they came to (the reply's source), and
- * each connection's bursts are sent as one datagram train each (UDP_SEGMENT), several connections'
+ * datagrams), with their ECN marks and the local address they came to (the reply's source), from
+ * a receive buffer of 4 MiB ((M5's client, C4g) SO_RCVBUF, asked for by each QUIC socket of the
+ * library's, a client's too, unless net.core.rmem_default gives it more: what comes while the worker is
+ * busy or off its CPU waits there, and what finds no room is lost, which its sender takes for
+ * congestion. The kernel lets a socket have net.core.rmem_max at most - 208 KiB on many systems as
+ * installed: raise it where HTTP/3 carries uploads), and each connection's bursts are sent as one
+ * datagram train each (UDP_SEGMENT), several connections'
  * in one sendmmsg; the IP layer's own path-MTU discovery is off (IP_PMTUDISC_PROBE): the
  * transport's DPLPMTUD sizes datagrams. A client's first datagram starts a connection (a Version
  * Negotiation answers a version the configuration does not accept; a Retry comes first under
@@ -8317,12 +8322,13 @@ uint32_t httpasm_server_workers(const httpasm_server *server);
  * httpasm_upstream_post hands them from any thread, sent over each worker's pooled upstream connections - an
  * asynchronous client engine. Create refuses it (-EINVAL) beside a handler, ring_slots, tls or quic: it serves
  * nothing, so nothing to serve with may be given. The address and port are not read; httpasm_server_port answers 0
- * and httpasm_server_listening no family. (C3e) Its workers run under SCHED_BATCH (sched(7)): woken by a post, a worker
- * does not preempt the thread that posted, which goes on posting, so the worker takes a batch in one turn - and an
- * HTTP/2 connection the batch gave requests to sends their HEADERS in one write. Measured on one CPU against .NET's
- * handler over HTTP/2: a post's wake had cost a turn, a send and two context switches of its own each time.
- * Footgun: a busy thread sharing the worker's CPU now holds a posted request until the scheduler's next tick moves it
- * (an idle CPU runs the worker at once, as before). */
+ * and httpasm_server_listening no family. (C3e, C4g) How its workers are scheduled follows what they do (sched(7)). While
+ * many requests come, 64 in 10 ms, a worker runs under SCHED_BATCH: woken, it does not preempt the thread that posts, which
+ * goes on posting, and finds requests and answers in batches - one turn and one write each - where every post had cost
+ * a turn, a write and two context switches of its own. But it then waits for whichever thread has its CPU, so it times a wait
+ * every 10 ms, and once one was half a millisecond too long it is back under SCHED_OTHER, for a second at first and twice as
+ * long each time after. A worker inherits the policy of the thread that calls httpasm_server_start, and keeps one other than
+ * SCHED_OTHER whatever it does. */
 #define HTTPASM_SERVER_NO_LISTEN    0x0040
 #define HTTPASM_SERVER_IO_NONE      0   /* httpasm_server_io: not running */
 #define HTTPASM_SERVER_IO_EPOLL     1   /* every worker on epoll */

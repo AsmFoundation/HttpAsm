@@ -54,7 +54,7 @@ extern ha_qc_free                        ; client_quic.asm: (rdi = client) its Q
 SYS_connect         equ 42
 ; SYS_sendmsg (46): driver.inc's since M4 step 6b, which the UDP datapath shares
 SYS_poll            equ 7       ; an interrupted connect is waited for with these
-SYS_getsockopt      equ 55
+; SYS_getsockopt (55): driver.inc's since C4g, which ha_udp_room shares
 SYS_clock_gettime   equ 228
 ; CLOCK_MONOTONIC (1): driver.inc's since M4 step 6b (QUIC's clock)
 POLLOUT             equ 4

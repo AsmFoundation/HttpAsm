@@ -10,6 +10,22 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Fixed: a client's requests waited for other programs on a busy host (2026-12-23)
+
+Since C3e the workers behind `HttpAsmHandler` ran under Linux's `SCHED_BATCH`, which gathers requests into batches. On a CPU that another program
+keeps busy it also held back every answer for that program's time slice, 3 ms or so: requests one at a time went at half of
+`SocketsHttpHandler`'s rate, over HTTP/1.1 and HTTP/2 alike. A worker takes that policy now only while many requests come and it finds itself woken in time.
+On a quiet CPU nothing is lost: small requests gather as before, over HTTP/1.1, HTTP/2 and HTTP/3.
+
+- A worker keeps the scheduling policy its starter's thread has, when that is not the usual one (`HTTPASM_SERVER_NO_LISTEN`). Not released yet.
+
+### Changed: QUIC's sockets ask for room, and its pacer reads the path's least RTT (2026-12-23)
+
+- Every QUIC socket, a server's and a client's, asks for a receive buffer of 4 MiB (`SO_RCVBUF`), where the kernel's default dropped what came while a thread was off its
+  CPU. The kernel grants `net.core.rmem_max` at most: raise it where clients upload over HTTP/3.
+- The pacer sends trains of up to 64 KiB on paths whose least round trip is under 1 ms, not the smoothed one, which a queue at the receiver raises: a 1 MiB upload to
+  the same host costs the client 19% less CPU. Not released yet.
+
 ### Fixed: one refused clock read could stop the blocking HTTP/3 client for hours (2026-12-23)
 
 Where a seccomp filter refuses `clock_gettime`, the client over QUIC counts time by its own waits. A read refused once, between a deadline and

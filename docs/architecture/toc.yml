@@ -148,3 +148,5 @@
     href: engine/timers.md
   - name: The client
     href: engine/client.md
+  - name: The upstream client
+    href: engine/upstream.md

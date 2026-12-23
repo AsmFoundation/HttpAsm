@@ -595,6 +595,8 @@ ha_uh3_dial:
 .gro:
     DIAL_OPTION SOL_UDP, UDP_GRO, 1
     mov     edi, [rbx + conn.fd]
+    call    ha_udp_room
+    mov     edi, [rbx + conn.fd]
     lea     rsi, [rsp + DI_ADDRESS]
     mov     edx, [rsp + DI_LENGTH]
     mov     eax, SYS_connect

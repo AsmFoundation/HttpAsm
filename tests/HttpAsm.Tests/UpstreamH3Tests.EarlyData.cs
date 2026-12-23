@@ -600,8 +600,8 @@ public sealed unsafe partial class UpstreamH3Tests
 
     /// <summary>
     /// A request counts once among its connection's streams, whether it went early, waited for the server's settings or came later. With
-    /// HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS and a server that allows eight streams - it raises that when half are left -, one of either
-    /// kind leaves six, which six of the next seven take, and the seventh goes on another connection.
+    /// HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS and a server that allows eight streams - it raises that when half are left, so the seven come to
+    /// their connection as one batch -, one of either kind leaves six, which six of the next seven take, and the seventh goes on another connection.
     /// </summary>
     [Fact]
     public void CountsAnEarlyOrWaitingRequestOnce()
@@ -622,9 +622,12 @@ public sealed unsafe partial class UpstreamH3Tests
             origin.Origin.Do(peer => peer.Tell([(0x06, 4_000)]), 2);
             large.Wait();
             Assert.Equal((0, "2 /large"), (large.Error, large.BodyText));
-            for (int i = 0; i < 7; i++)
+            using (engine.Gather())
             {
-                engine.Send(upstream, "GET", $"/held/{i}");
+                for (int i = 0; i < 7; i++)
+                {
+                    engine.Send(upstream, "GET", $"/held/{i}");
+                }
             }
 
             Until(() => origin.Requests().Length == 10, "the seven held");
@@ -1026,7 +1029,8 @@ public sealed unsafe partial class UpstreamH3Tests
 
     /// <summary>
     /// The library's own server, on either backend: a connection that idled away is followed by one that resumes its session, and the
-    /// requests that waited for it reach the handler marked HTTPASM_REQUEST_EARLY_DATA, a POST beside them unmarked.
+    /// requests that waited for it reach the handler marked HTTPASM_REQUEST_EARLY_DATA, a POST beside them unmarked. (Posted as one batch: a
+    /// handshake on this host may be done before a test's thread has posted three.)
     /// </summary>
     [Fact]
     [Requirement("RFC8470-3-p14")]
@@ -1048,8 +1052,13 @@ public sealed unsafe partial class UpstreamH3Tests
             using var engine = new H2Engine();
             for (int round = 0; round < 3; round++)
             {
-                H2Call[] calls = [engine.Send(upstream, "GET", $"/{round}/get"), engine.Send(upstream, "POST", $"/{round}/post", "content"u8.ToArray()),
-                    engine.Send(upstream, "HEAD", $"/{round}/head")];
+                H2Call[] calls;
+                using (engine.Gather())
+                {
+                    calls = [engine.Send(upstream, "GET", $"/{round}/get"), engine.Send(upstream, "POST", $"/{round}/post", "content"u8.ToArray()),
+                        engine.Send(upstream, "HEAD", $"/{round}/head")];
+                }
+
                 foreach (H2Call call in calls)
                 {
                     call.Wait();

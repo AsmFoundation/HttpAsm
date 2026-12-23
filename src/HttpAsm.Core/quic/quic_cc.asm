@@ -69,8 +69,8 @@
 ;
 ; The pacer (7.7): a bucket of tokens - octets - filled at 1.25 windows per smoothed RTT (kInitialRtt
 ; before a sample; (5d) 1.0 while a Careful Resume jump is unvalidated: qc_gain), up to the initial window (7.7-2#2: bursts no larger)
-; - or, (M4 step 10, the owner's pick of 2026-12-09) on a path whose smoothed RTT is under 1 ms, up to 1 ms of the
-; rate, a GSO train at most (qc_bucket: 7.7-2#3's MAY, the measured RTT the path's knowledge) -, filled lazily as each send
+; - or, (M4 step 10, the owner's pick of 2026-12-09) on a path under 1 ms - (M5's client, C4g) by its least RTT -, up to
+; 1 ms of the rate, a GSO train at most (qc_bucket: 7.7-2#3's MAY, the measured RTT the path's knowledge) -, filled lazily as each send
 ; asks. A datagram in flight takes its octets; ACK-only datagrams none. One held back names the time
 ; the bucket holds the datagram, or 1 ms of the rate if that is more (the quantum - at most the
 ; bucket: a fast connection wakes about a thousand times a second, not once a packet; to be measured
@@ -1058,7 +1058,7 @@ qc_gain:
 
 ; -----------------------------------------------------------------------------
 ; qc_bucket - (M4 step 10) the pacer's bucket: the initial window (RFC 9002 7.7-2#2: bursts no larger) - but on a
-; path whose smoothed RTT is under QC_BURST_RTT, 1 ms of the pacing rate when that is more, a GSO train at most
+; path whose least RTT is under QC_BURST_RTT, 1 ms of the pacing rate when that is more, a GSO train at most
 ; (QC_BURST_MAX): 7.7-2#3's MAY ("A sender with knowledge that the network path to the receiver can absorb larger
 ; bursts MAY use a higher limit"), the measured RTT standing for that knowledge. The owner's pick of 2026-12-09, of four
 ; measured options (DESIGN.md's decision log): on loopback the burst of 10 datagrams made every GSO train 10 datagrams,
@@ -1068,15 +1068,24 @@ qc_gain:
 ; 231 - so they go only where the path is local (the host, the rack, a LAN). 1 ms of the rate is Linux TCP's own burst
 ; size (tcp_tso_autosize's pacing shift of 10); a connection's first round trips use kInitialRtt (333 ms: no sample yet),
 ; so its first bursts are the initial window whatever the path.
+; (M5's client, C4g) The least RTT says how far the path goes; the smoothed one, which the gate read until then, says how long
+; its queues are too. A receiver with room for more than its thread has taken yet holds milliseconds of octets, and a sender on
+; its own host was cut to bursts of 10 datagrams for it: 1 MiB uploads cost 19% less CPU by the least, and a fifth more of them went
+; a second (worker1, 2026-12-23; answers as before or a little more). Linux TCP sizes its trains by the least RTT too, since 5.18
+; (tcp_tso_rtt_log). It remembers the least for five minutes; ours stands until a migration or persistent congestion, so
+; a path that grew long under the same addresses - a tunnel that moved - is told by QC_BURST_SRTT, where the grid's harm begins.
 ;   In: rbx the connection, r9 the RTT qc_srtt answers (1 .. QC_RTT_MAX). Out: rax the bucket's size in octets.
 ;   Clobbers rcx, rdx.
 ; -----------------------------------------------------------------------------
-QC_BURST_RTT        equ 1000                    ; the smoothed RTT under which bursts pass the initial window, us
+QC_BURST_RTT        equ 1000                    ; the least RTT under which bursts pass the initial window, us
+QC_BURST_SRTT       equ 20000                   ; and the smoothed one from which they do not, whatever the least, us
 QC_BURST_MAX        equ 65535                   ; a burst's octets at most there: a GSO train (UDP's 64 KB datagram)
 align 16
 qc_bucket:
     call    qc_initial                      ; rax: the initial window (rcx, rdx)
-    cmp     r9, QC_BURST_RTT
+    cmp     r9, QC_BURST_SRTT
+    jae     .done                           ; no sample yet (kInitialRtt), or a path no longer near
+    cmp     qword [rbx + ha_quic_conn.min_rtt], QC_BURST_RTT
     jae     .done                           ; 1 ms or more: the initial window alone
     push    rax
     call    qc_gain                         ; edx: g quarters of the window an RTT

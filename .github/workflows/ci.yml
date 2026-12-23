@@ -236,6 +236,18 @@ jobs:
           HTTPASM_RUNNER: native
         run: bash tests/run-linux.sh Release
 
+      - name: QUIC's receive buffers under an administrator's own limits (room for all it asks for; a default above that, which stays)
+        # (M5's client, C4g) QuicSocketTests ran above within the runner's own net.core.rmem_max, 208 KiB, where a socket that asks for less
+        # than it should gets as much: once more with room for what it asks for, and once with a larger default. Both tests must run each time
+        run: |
+          app=tests/HttpAsm.Tests/bin/Release/net10.0/HttpAsm.Tests.dll
+          own_default="$(cat /proc/sys/net/core/rmem_default)"; own_max="$(cat /proc/sys/net/core/rmem_max)"
+          sudo sysctl -q -w net.core.rmem_max=8388608
+          dotnet "$app" -class HttpAsm.Tests.QuicSocketTests | tee /dev/stderr | grep -q 'Total: 2, Errors: 0, Failed: 0, Skipped: 0'
+          sudo sysctl -q -w net.core.rmem_max=16777216 net.core.rmem_default=16777216
+          dotnet "$app" -class HttpAsm.Tests.QuicSocketTests | tee /dev/stderr | grep -q 'Total: 2, Errors: 0, Failed: 0, Skipped: 0'
+          sudo sysctl -q -w net.core.rmem_max="$own_max" net.core.rmem_default="$own_default"
+
       - name: BoGo - BoringSSL's TLS test runner against tests/bogo/shim.c (every test it runs passes; config.json's disabled ones each say why)
         # tests/bogo/run.sh fetches BoringSSL's source at its pinned commit (the runner alone, a Go
         # test package; nothing of BoringSSL's C is built), compiles the runner with the Go

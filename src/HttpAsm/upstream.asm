@@ -52,7 +52,7 @@ extern httpasm_tls13_alpn                   ; (M5's client, C1) the protocol a T
 extern ha_tls_alpn_find                     ; (C3a step 4) a name in a well-formed ALPN list (names.asm): the h2 offer
 
 SYS_connect         equ 42
-SYS_getsockopt      equ 55
+; SYS_getsockopt (55): driver.inc's since C4g, which ha_udp_room shares
 SYS_mmap            equ 9
 SYS_munmap          equ 11
 SYS_mremap          equ 25
@@ -1614,6 +1614,7 @@ ha_up_posted:
     call    httpasm_upstream_destroy        ; the post's reference: the pool holds its own now
     test    r14, r14                        ; (no pool: the upstream may be gone with that release -
     jz      .no_memory                      ; the record no longer names it)
+    inc     dword [rbx + worker.sched_count]    ; (C4g) up_schedule's
     mov     rdi, r14
     mov     rsi, r13
     call    up_dispatch
@@ -1653,12 +1654,181 @@ ha_up_posted:
     mov     rdi, rbx
     call    ha_uh2_settle_due
 .settled:
+    mov     rdi, rbx
+    call    up_schedule                     ; (C4g) how the worker is scheduled from here on
     pop     r14
     pop     r13
     pop     r12
 .none:
     ret
 .end:
+
+; =============================================================================
+; How a client engine's worker is scheduled (M5's client, C3e and C4g)
+;
+; Woken under SCHED_OTHER, the policy every thread has, a worker preempts the thread that woke it, at once and on its CPU: a post's thread, which was about to post more.
+; Under SCHED_BATCH it preempts nobody. It runs when the CPU is free, and finds the posts, and the answers that came meanwhile, as one batch: one
+; turn, one send. But then nothing wakes it in time either where another thread keeps that CPU busy, not the network, not QUIC's timers: every
+; wait is as long as that thread's slice, 3 ms or so. Measured on one CPU (2026-12-23, docs/DESIGN.md section 7, "C4g"), SCHED_OTHER and SCHED_BATCH, requests a second:
+;                                                     a CPU of its own            one that another program keeps busy
+;   HTTP/2, 128-octet answers, 32 at once             108,000   147,000           16,400   16,600 (at 1.4 times the CPU)
+;   HTTP/2, one at a time                              20,600    17,600              510      262
+;   HTTP/2, 1 MiB answers, 4 at once                      871       609              129       74
+;   HTTP/3, 128-octet answers, 32 at once              76,000   124,000           17,700    1,800
+;   HTTP/3, one at a time                              21,500    20,900              504       30
+;   HTTP/3, 1 MiB answers, 4 at once                      537       508              195       39
+; What SCHED_BATCH earns it earns by the request, so a worker takes it while it is given many of them, and only while it is woken in time, which it
+; measures: now and then it bounds a wait to a millisecond and looks at the clock. A wait that lasted half as long again was
+; another thread's, and SCHED_BATCH rests, a second at first and twice as long each time it goes wrong again.
+; =============================================================================
+HA_SCHED_LOOK_MS    equ 10      ; the requests are counted, and SCHED_BATCH's waits timed, once in this long
+HA_SCHED_MANY       equ 64      ; requests in that time from which SCHED_BATCH is taken (6,400 a second)
+HA_SCHED_WAIT_MS    equ 1       ; a timed wait's bound
+HA_SCHED_SLEPT_US   equ 20      ; one that was shorter found something there already: it says nothing of how the worker is woken
+HA_SCHED_LATE_US    equ 1500    ; one that lasted this long was not woken in time
+HA_SCHED_REST_MOST  equ 64000   ; ms SCHED_BATCH rests at most (HA_SCHED_REST_MS, driver.inc: at first); two minutes of late wakes away, so no
+                                ; test waits for it (mutation testing's US17 of C4g)
+
+; -----------------------------------------------------------------------------
+; up_schedule: a batch of posts ends (ha_up_posted). Once in HA_SCHED_LOOK_MS the requests taken since the last time decide: SCHED_BATCH
+;   for HA_SCHED_MANY of them in that long, unless a late wake has it rest, else SCHED_OTHER. Asked for only when it changes: a system call. A
+;   listening server's worker answers clients and keeps SCHED_OTHER whatever is posted to it.
+;   In: rdi = the calling thread's worker. Clobbers rax, rcx, rdx, rsi, rdi, r11.
+; -----------------------------------------------------------------------------
+align 16
+up_schedule:
+    mov     rcx, [rdi + worker.now_ms]
+    mov     rdx, rcx
+    sub     rdx, [rdi + worker.sched_since]
+    cmp     rdx, HA_SCHED_LOOK_MS
+    jb      .kept
+    mov     rax, [rdi + worker.server]
+    test    dword [rax + server.flags], HTTPASM_SERVER_NO_LISTEN
+    jz      .kept
+    ; As many in proportion: a worker that was idle has long been counting.
+    imul    rdx, rdx, HA_SCHED_MANY
+    imul    eax, [rdi + worker.sched_count], HA_SCHED_LOOK_MS
+    mov     [rdi + worker.sched_since], rcx
+    mov     dword [rdi + worker.sched_count], 0
+    cmp     rax, rdx
+    jae     .many
+    cmp     dword [rdi + worker.policy], SCHED_OTHER
+    je      .kept
+    mov     esi, SCHED_OTHER
+    jmp     up_policy
+.many:
+    cmp     dword [rdi + worker.policy], SCHED_BATCH
+    je      .kept
+    cmp     rcx, [rdi + worker.sched_at]
+    jb      .kept                           ; it rests
+    mov     esi, SCHED_BATCH                ; (.sched_at has passed: the first wait under it is timed)
+    jmp     up_policy
+.kept:
+    ret
+
+; -----------------------------------------------------------------------------
+; up_policy: the calling worker under a policy from here on. A refusal (a filter, a kernel without it) changes nothing else: the answer is not
+;   read, and the policy not asked for again until it changes.
+;   In: rdi = the worker, esi = SCHED_OTHER or SCHED_BATCH. Clobbers rax, rcx, rdx, rdi, r11.
+; -----------------------------------------------------------------------------
+align 16
+up_policy:
+    mov     [rdi + worker.policy], esi
+    push    0                               ; struct sched_param: priority 0, the only one either policy takes
+    xor     edi, edi                        ; this thread
+    mov     rdx, rsp
+    mov     eax, SYS_sched_setscheduler
+    syscall
+    pop     rax
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_up_look: a worker under SCHED_BATCH is about to wait (worker_main). Its first wait, then one every HA_SCHED_LOOK_MS, is timed: bounded to
+;   HA_SCHED_WAIT_MS, its start noted for ha_up_awake. A wait that is as short by itself is no look: a poll made one would sleep that
+;   millisecond with work due (once in ten, too little for a test to see: mutation testing's US11 of C4g). A worker with nothing to do is not kept
+;   awake by it: the wait after a timed one is as long as it would have been, and only something that happened ends it.
+;   In: rdi = worker, rsi = the wait (ms; -1: no end; 0: a poll); called with rsp 16-aligned. Out: rax = the wait. Clobbers the
+;   caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_up_look:function hidden (ha_up_look.end - ha_up_look)
+align 16
+ha_up_look:
+    mov     rax, [rdi + worker.now_ms]
+    cmp     rax, [rdi + worker.sched_at]
+    jb      .as_it_is
+    cmp     rsi, HA_SCHED_WAIT_MS
+    jbe     .as_it_is                       ; (unsigned: no end is the longest)
+    push    rdi                             ; one push: aligned for the call
+    call    up_clock
+    pop     rdi
+    mov     [rdi + worker.sched_from], rax
+    mov     eax, HA_SCHED_WAIT_MS
+    ret
+.as_it_is:
+    mov     rax, rsi
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_up_awake: a timed wait is over, whatever ended it (worker_main, both backends). One that never slept leaves the next to be timed (taken for
+;   one in time it would put the next look off by HA_SCHED_LOOK_MS, no more: mutation testing's US14 of C4g). Woken in
+;   time, the next look comes HA_SCHED_LOOK_MS from now, and a rest halves, to its least, so that one bad moment is forgotten. Late,
+;   SCHED_OTHER from here on, and SCHED_BATCH rests: twice as long as the time before, HA_SCHED_REST_MOST at most.
+;   In: rdi = worker (worker.sched_from set, worker.now_ms fresh); called with rsp 16-aligned. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_up_awake:function hidden (ha_up_awake.end - ha_up_awake)
+align 16
+ha_up_awake:
+    push    rdi                             ; one push: aligned for the call
+    call    up_clock
+    pop     rdi
+    sub     rax, [rdi + worker.sched_from]
+    mov     qword [rdi + worker.sched_from], 0
+    cmp     rax, HA_SCHED_SLEPT_US
+    jb      .nothing
+    mov     rdx, [rdi + worker.now_ms]
+    mov     ecx, [rdi + worker.sched_rest]
+    cmp     rax, HA_SCHED_LATE_US
+    jae     .late
+    add     rdx, HA_SCHED_LOOK_MS
+    mov     [rdi + worker.sched_at], rdx
+    shr     ecx, 1
+    mov     eax, HA_SCHED_REST_MS
+    cmp     ecx, eax
+    cmovb   ecx, eax
+    mov     [rdi + worker.sched_rest], ecx
+.nothing:
+    ret
+.late:
+    add     rdx, rcx
+    mov     [rdi + worker.sched_at], rdx
+    add     ecx, ecx
+    mov     eax, HA_SCHED_REST_MOST
+    cmp     ecx, eax
+    cmova   ecx, eax
+    mov     [rdi + worker.sched_rest], ecx
+    mov     esi, SCHED_OTHER
+    jmp     up_policy                       ; (a tail call)
+.end:
+
+; -----------------------------------------------------------------------------
+; up_clock: CLOCK_MONOTONIC in microseconds (the vDSO's, no system call). Called with rsp 16-aligned. Out: rax. Clobbers the
+;   caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+up_clock:
+    sub     rsp, 24                         ; a timespec; aligned for the call
+    mov     edi, CLOCK_MONOTONIC
+    mov     rsi, rsp
+    call    clock_gettime wrt ..plt
+    mov     rax, [rsp + 8]                  ; nanoseconds
+    xor     edx, edx
+    mov     ecx, 1000
+    div     rcx
+    imul    rcx, [rsp], 1000000
+    add     rax, rcx
+    add     rsp, 24
+    ret
 
 ; -----------------------------------------------------------------------------
 ; ha_up_cancel_posts: (M5's client, C0) closes a worker's posts' stack - HA_POSTS_CLOSED, so a later

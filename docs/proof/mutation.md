@@ -64,6 +64,9 @@ where the code could be wrong and the suite would stay green.
 | Memory for what comes out of order | `quic_stream.asm`'s reassembly pool as it grows and comes home, each waiting octet's place, the wipe, and the memory each of the library's connections is given | 60 | 57 caught: 54 at once, 3 by tests written for them (a third move of the pool in one call, a frame that begins where the last held octets do, the caller's time across a return of memory). 1 retired with a line that decided nothing, 2 change no answer, each said beside its code |
 | An HTTP/3 connection's own QPACK codecs (the upstream client) | `uh3.asm`'s block for them, after fuzzing found the connections of a worker sharing one pair | 9 | 6 caught, one by a test written for it (strings Huffman-coded where that is shorter); 3 change no answer: without a table neither codec writes past its header |
 | CLOSED where its call had no room for it | `quic_conn.asm`: a server's first datagram, which has no events array, and an array that is full | 10 | 9 caught, 1 equivalent |
+| The pacer's gate by the least RTT | `quic_cc.asm`'s `qc_bucket`: both bounds, and which RTT each reads | 6 | All caught |
+| How a client's workers are scheduled | `upstream.asm`'s rule for `SCHED_BATCH` - the count, the timed waits, the rest - and what `worker_main` asks when a worker starts | 27 | 23 caught: 17 at once, 6 by tests written or put right for them. 4 change nothing a test could see - a millisecond once in ten, a rest's bound two minutes away -, each said beside its code |
+| QUIC's receive buffers | `udp.asm`'s `ha_udp_room` and the three places that call it, under a kernel limit that grants what it asks and under a default larger than that | 9 | All caught |
 
 ## What the mutants found
 
@@ -100,6 +103,10 @@ Beyond the tests they asked for, rounds found defects the suite had not:
 
 Some rounds found what the tests could not see, though the code was right:
 
+- **A client's workers under `SCHED_BATCH`:** the test of a burst that is no rate posted its hundred requests from behind a held worker, which
+  took them by the clock of before the pause, so no threshold could have failed it; the test of a policy the program chose used `SCHED_IDLE`,
+  which the kernel itself lets nobody leave; and nothing asked whether an idle worker sleeps, where one that timed every wait would wake a
+  thousand times a second for as long as the client lives. Each has a test that says it now.
 - **AF_XDP's datapath:** in copy mode, the only mode the tests' veth pairs have, the kernel sends what waits
   on an AF_XDP socket whenever an arriving datagram polls it, so a send path that never woke the kernel
   passed every case; and QUIC sends a lost datagram again, so frames shared between the receive and send

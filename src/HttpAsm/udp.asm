@@ -4,7 +4,8 @@
 ;
 ; The sockets: SO_REUSEPORT (every worker's socket in the port's group, one group per family; the steering program on
 ; the group maps a datagram to the worker its connection ID names: quic_driver.asm), IPV6_V6ONLY for IPv6's (as the
-; TCP listeners'), UDP_GRO (one flow's datagrams come as one message, their size in a cmsg), IP_RECVTOS /
+; TCP listeners'), UDP_GRO (one flow's datagrams come as one message, their size in a cmsg), (C4g) SO_RCVBUF
+; (ha_udp_room: what waits while the worker is busy), IP_RECVTOS /
 ; IPV6_RECVTCLASS (each datagram's ECN mark, RFC 9000 13.4), IP_PKTINFO / IPV6_RECVPKTINFO (the local address it came
 ; to: a wildcard socket answers from the address the client used), and IP_MTU_DISCOVER / IPV6_MTU_DISCOVER =
 ; PROBE (don't-fragment set, the kernel's own path-MTU cache not consulted: the transport's DPLPMTUD sizes datagrams,
@@ -192,6 +193,8 @@ ha_udp_open:
     mov     [rsp + UO_FD], eax
     UDP_OPTION SOL_SOCKET, SO_REUSEPORT, 1
     UDP_OPTION SOL_UDP, UDP_GRO, 1
+    mov     edi, [rsp + UO_FD]
+    call    ha_udp_room
     mov     eax, [r12 + server.port]
     xchg    al, ah                          ; network order, at 2 in either family's address
     cmp     dword [rsp + UO_FAMILY], AF_INET6
@@ -253,6 +256,43 @@ ha_udp_open:
     syscall
     mov     eax, [rsp + UO_ERROR]
     jmp     .out
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_udp_room: (M5's client, C4g) a QUIC socket's receive buffer - the server's, the worker client's (uh3.asm) or the
+; blocking client's (client_quic.asm) - made UDP_RCVBUF, or left at what it has when that is more: an administrator's
+; larger net.core.rmem_default stays. A limit, not an allocation: the kernel takes memory for what waits alone. Refused
+; (a sandbox's filter), the socket serves with the buffer it has: a loss is repaired, at a cost.
+;   In: edi = the socket. Out: nothing. Clobbers rax, rcx, rdx, rsi, rdi, r8, r10, r11 and the flags.
+; -----------------------------------------------------------------------------
+RO_VALUE    equ 0       ; an int option value
+RO_LENGTH   equ 4       ; its length, which getsockopt writes back
+RO_FRAME    equ 24      ; entered at 8 past 16: 24 more is 16-aligned (system calls alone: kept for any later call)
+
+global ha_udp_room:function hidden (ha_udp_room.end - ha_udp_room)
+align 16
+ha_udp_room:
+    sub     rsp, RO_FRAME
+    mov     dword [rsp + RO_VALUE], 0       ; (refused, it has none to keep)
+    mov     dword [rsp + RO_LENGTH], 4
+    mov     esi, SOL_SOCKET
+    mov     edx, SO_RCVBUF
+    lea     r10, [rsp + RO_VALUE]
+    lea     r8, [rsp + RO_LENGTH]
+    mov     eax, SYS_getsockopt
+    syscall
+    ; The greater of the two, asked for either way: what a socket has is counted twice, and asked for once.
+    mov     eax, [rsp + RO_VALUE]
+    shr     eax, 1
+    mov     ecx, UDP_RCVBUF
+    cmp     eax, ecx
+    cmovb   eax, ecx
+    mov     [rsp + RO_VALUE], eax
+    mov     r8d, 4
+    mov     eax, SYS_setsockopt             ; (edi, esi, edx and r10 as they were: a system call keeps them)
+    syscall
+    add     rsp, RO_FRAME
+    ret
 .end:
 
 ; -----------------------------------------------------------------------------

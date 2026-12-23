@@ -36,8 +36,8 @@ packets, and made the packets in flight the caller's to size.
 ## The pacer
 
 A bucket of octets filled at 1.25 windows per smoothed RTT spreads each window over the round trip. A burst
-is at most the initial window - except **on a path whose smoothed RTT is under 1 ms, where a burst may hold
-1 ms of the pacing rate, a GSO train (65,535 octets) at most**, Linux TCP's own burst size, as RFC 9002 7.7
+is at most the initial window - except **on a path under 1 ms, where a burst may hold 1 ms of the pacing rate, a GSO
+train (65,535 octets) at most**, Linux TCP's own burst size, as RFC 9002 7.7
 lets a sender that knows the path can absorb it. A datagram held back names the time it may go
 (`httpasm_quic_deadline`), at least 1 ms of the rate, so a fast connection wakes about a thousand times a
 second, not once a packet.
@@ -46,6 +46,12 @@ The 1 ms rule was chosen from four measured options (2026-12-10). On loopback, w
 workers, it took the server's CPU from 1.636 ns an octet to 0.861 and its throughput from 1,625 to 3,486 MB/s.
 The same rule on every path took a simulated 1 Gbit/s, 20 ms path with a shallow queue from 891 Mbit/s to 231,
 so wide-area paths - fast ones included - keep the initial window.
+
+What counts is the path's **least** RTT, as in Linux's TCP since 5.18 (2026-12-23; the smoothed one before). A receiver
+that has room for more than its thread has read yet holds milliseconds of octets, and the smoothed RTT takes that queue for
+distance: a sender on the same host then paced its uploads 10 datagrams at a time. By the least RTT a 1 MiB upload cost the client 19%
+less CPU on one core, and a fifth more of them went a second. A smoothed RTT of 20 ms closes the gate all the same: the path may have
+grown long under addresses that stayed, as a tunnel's does when its outer path moves.
 
 ## ECN
 
