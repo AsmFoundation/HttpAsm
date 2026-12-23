@@ -257,7 +257,7 @@ jobs:
         # (M4 step 12d) libnss3-tools' certutil makes the NSS databases through which Chromium and
         # Firefox trust the test CA - neither engine's QUIC takes Playwright's ignoring of
         # certificate errors, so without it neither speaks HTTP/3 to the server at all); (M5's client, C3d step 2)
-        # nghttp2-server's nghttpd, one of the HTTP/2 servers httpasm-h2get - the upstream client - is run against
+        # nghttp2-server's nghttpd, one of the HTTP/2 servers httpasm-upget - the upstream client - is run against
         run: sudo apt-get update -q && sudo apt-get install -y -q gnutls-bin nginx h2o ninja-build nghttp2-client nghttp2-server libnss3-tools
 
       - name: Interop peers' builds (BoringSSL's bssl, rustls's examples, Playwright's browsers), cached by their pins

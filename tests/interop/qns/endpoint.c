@@ -36,6 +36,17 @@
  *               in 0-RTT whenever they can)
  *   anything else   exit 127
  *
+ * The client over the asynchronous upstream client (QNS_ENGINE=upstream; M5's client, C4f): the same downloads through
+ * httpasm_upstream_post on a server that never listens, one worker, one HTTPASM_UPSTREAM_MEMBER_H3 member - the engine
+ * HttpClient's handler and the proxy speak HTTP/3 through, whose sockets, timers and sessions are its own, not
+ * httpasm_client's. It speaks HTTP/3 alone, so of the runner's cases it takes http3, and tests/interop/qns/http3_cases.py
+ * gives it the others' networks and checks over HTTP/3. Per TESTCASE:
+ *   http3       every request at once on one connection
+ *   http3multiconnect   a connection for each request, one after another, each shaking hands in full
+ *   http3resumption     the first request on a connection of its own, the rest at once on a second that resumes its session
+ *   http3zerortt        the same with HTTPASM_UPSTREAM_EARLY_DATA: the rest in 0-RTT where the server's ticket allows it
+ *   anything else   exit 127
+ *
  * Environment: ROLE, TESTCASE, REQUESTS (the client's), SSLKEYLOGFILE (both: the TLS secrets as SSLKEYLOGFILE lines,
  * which the runner's capture decryption needs - NEVER in production), and for runs outside the runner's containers
  * QNS_WWW, QNS_DOWNLOADS, QNS_CERTS and QNS_PORT. QNS_HOST (the client's) replaces every URL's host for the address,
@@ -43,7 +54,7 @@
  * names the key shares' groups instead of the library's order: NamedGroup numbers, comma-separated, as C reads them
  * (0x001d alone: X25519, a one-datagram ClientHello) - the measurement of 2026-12-11 that set the library's default
  * hybrid hello (two datagrams) beside X25519 alone in the runner's loss and 0-RTT cases (build.sh's QNS_GROUPS makes
- * such an image).
+ * such an image). QNS_ENGINE (the client's): "upstream" for the asynchronous upstream client, else httpasm_client.
  * Exit status: 0 the role succeeded (the server: stopped by SIGTERM or SIGINT); 1 it failed; 2 a setup or usage error;
  * 127 the test case is not supported (the runner's convention).
  */
@@ -53,6 +64,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -561,25 +573,18 @@ static int exchange(const httpasm_address *address, const httpasm_tls13_client_c
     return failed;
 }
 
-/* run_client: the client for the test case.
- *   testcase  TESTCASE. Returns the exit status (0 every file downloaded; 1 any failed; 127 an unsupported case).
- * Exits 2 on a setup error (REQUESTS, the address, the configuration). */
-static int run_client(const char *testcase)
+/* client_setup: what both of the client's engines start from: REQUESTS split into urls and requests, the server's
+ * address, and QUIC's TLS configuration. Exits 2 on any error in them.
+ *   http3     non-zero: "h3" is offered, else "hq-interop"
+ *   chacha20  non-zero: TLS_CHACHA20_POLY1305_SHA256 alone
+ *   address   filled: where the URLs' host resolves to
+ *   tls       (static memory, zero) filled and initialized; its pointers name memory of this function's own, kept for the
+ *             program's life, and *trust
+ *   trust     the runner's CA, the caller's to free (httpasm_trust_store_free) once no connection uses tls
+ * Returns the number of requests, 1 at least. */
+static size_t client_setup(int http3, int chacha20, httpasm_address *address, httpasm_tls13_client_config *tls,
+                           httpasm_trust_store **trust)
 {
-    int http3 = strcmp(testcase, "http3") == 0;
-    int chacha20 = strcmp(testcase, "chacha20") == 0;
-    int multiconnect = strcmp(testcase, "multiconnect") == 0;
-    int resume = strcmp(testcase, "resumption") == 0 || strcmp(testcase, "zerortt") == 0;
-    int keyupdate = strcmp(testcase, "keyupdate") == 0;
-    static const char *const plain[] = { "handshake", "transfer", "retry", "v2", "ecn" };
-    int supported = http3 || chacha20 || multiconnect || resume || keyupdate;
-    for (size_t i = 0; i < sizeof plain / sizeof plain[0]; i++)
-        supported |= strcmp(testcase, plain[i]) == 0;
-    if (!supported) {
-        fprintf(stderr, "%s: the client does not support the test case \"%s\"\n", self, testcase);
-        return EXIT_UNSUPPORTED;
-    }
-    const char *downloads = env_or("QNS_DOWNLOADS", "/downloads");
     const char *certs = env_or("QNS_CERTS", "/certs");
 
     /* REQUESTS: the URLs, split on spaces; every one of the first's authority (the runner's are). */
@@ -611,8 +616,7 @@ static int run_client(const char *testcase)
         requests[i].target = (const uint8_t *)urls[i].path;
         requests[i].target_length = (uint32_t)strlen(urls[i].path);
     }
-    httpasm_address address;
-    if (resolve(env_or("QNS_HOST", urls[0].host), urls[0].port, &address) != 0)
+    if (resolve(env_or("QNS_HOST", urls[0].host), urls[0].port, address) != 0)
         fail_setup("the server's host does not resolve");
 
     /* QUIC's TLS configuration: the runner's protocol (HTTP/3 for http3, hq-interop otherwise); ChaCha20 alone in
@@ -620,16 +624,15 @@ static int run_client(const char *testcase)
      * the key log. */
     static const uint8_t hq_alpn[] = { 10, 'h', 'q', '-', 'i', 'n', 't', 'e', 'r', 'o', 'p' };
     static const uint8_t h3_alpn[] = { 2, 'h', '3' };
-    static httpasm_tls13_client_config tls;
     static uint8_t certificate[8];
-    tls.random = httpasm_tls_random;
-    tls.time = httpasm_tls_time;
-    tls.flags = HTTPASM_TLS_QUIC;
-    tls.alpn = http3 ? h3_alpn : hq_alpn;
-    tls.alpn_length = http3 ? sizeof h3_alpn : sizeof hq_alpn;
+    tls->random = httpasm_tls_random;
+    tls->time = httpasm_tls_time;
+    tls->flags = HTTPASM_TLS_QUIC;
+    tls->alpn = http3 ? h3_alpn : hq_alpn;
+    tls->alpn_length = http3 ? sizeof h3_alpn : sizeof hq_alpn;
     if (chacha20) {
-        tls.suites[0] = 0x1303;
-        tls.suite_count = 1;
+        tls->suites[0] = 0x1303;
+        tls->suite_count = 1;
     }
     /* QNS_GROUPS (the header's): the groups in their order, a key share for each of the first (the library shares the
        first two at most by default), else the library's order - X25519MLKEM768 and X25519, a two-datagram hello. A
@@ -640,10 +643,10 @@ static int run_client(const char *testcase)
         while (*p != '\0') {
             char *end;
             unsigned long group = strtoul(p, &end, 0);
-            if (end == p || group == 0 || group > 0xFFFF || tls.group_count == HTTPASM_TLS_GROUPS_MAX
+            if (end == p || group == 0 || group > 0xFFFF || tls->group_count == HTTPASM_TLS_GROUPS_MAX
                 || (*end != ',' && *end != '\0'))
                 fail_setup("QNS_GROUPS is not a list of NamedGroup numbers (e.g. 0x001d)");
-            tls.groups[tls.group_count++] = (uint16_t)group;
+            tls->groups[tls->group_count++] = (uint16_t)group;
             p = *end == ',' ? end + 1 : end;
         }
         fprintf(stderr, "%s: the key shares' groups from QNS_GROUPS: %s\n", self, groups);
@@ -652,14 +655,40 @@ static int run_client(const char *testcase)
     snprintf(ca, sizeof ca, "%s/ca.pem", certs);
     const char *paths[1] = { ca };
     int error = 0;
-    httpasm_trust_store *trust = httpasm_trust_store_load(paths, 1, &error);
-    if (trust == NULL || trust->count == 0)
+    *trust = httpasm_trust_store_load(paths, 1, &error);
+    if (*trust == NULL || (*trust)->count == 0)
         fail_setup("the runner's CA (QNS_CERTS/ca.pem) does not load");
-    tls.trust = trust;
+    tls->trust = *trust;
     if (keylog_open())
-        tls.keylog = keylog;
-    if (httpasm_tls13_client_config_init(&tls, NULL, NULL, 0, certificate, sizeof certificate) != 0)
+        tls->keylog = keylog;
+    if (httpasm_tls13_client_config_init(tls, NULL, NULL, 0, certificate, sizeof certificate) != 0)
         fail_setup("the TLS configuration was refused");
+    return count;
+}
+
+/* run_client: the client for the test case, over httpasm_client.
+ *   testcase  TESTCASE. Returns the exit status (0 every file downloaded; 1 any failed; 127 an unsupported case).
+ * Exits 2 on a setup error (client_setup's). */
+static int run_client(const char *testcase)
+{
+    int http3 = strcmp(testcase, "http3") == 0;
+    int chacha20 = strcmp(testcase, "chacha20") == 0;
+    int multiconnect = strcmp(testcase, "multiconnect") == 0;
+    int resume = strcmp(testcase, "resumption") == 0 || strcmp(testcase, "zerortt") == 0;
+    int keyupdate = strcmp(testcase, "keyupdate") == 0;
+    static const char *const plain[] = { "handshake", "transfer", "retry", "v2", "ecn" };
+    int supported = http3 || chacha20 || multiconnect || resume || keyupdate;
+    for (size_t i = 0; i < sizeof plain / sizeof plain[0]; i++)
+        supported |= strcmp(testcase, plain[i]) == 0;
+    if (!supported) {
+        fprintf(stderr, "%s: the client does not support the test case \"%s\"\n", self, testcase);
+        return EXIT_UNSUPPORTED;
+    }
+    const char *downloads = env_or("QNS_DOWNLOADS", "/downloads");
+    static httpasm_tls13_client_config tls;
+    httpasm_address address;
+    httpasm_trust_store *trust = NULL;
+    size_t count = client_setup(http3, chacha20, &address, &tls, &trust);
 
     int failed = 0;
     if (multiconnect) {
@@ -688,6 +717,156 @@ static int run_client(const char *testcase)
     return failed;
 }
 
+/* ---- The client over the asynchronous upstream client (QNS_ENGINE=upstream). */
+
+/* What became of a request: written by its done() on the worker, read by the client's thread once the semaphore was
+ * posted, which orders the two. */
+static struct answer {
+    sem_t done;
+    int error;                      /* 0, or the library's */
+    unsigned status, version;
+    uint8_t *body;                  /* a copy (malloc'd): the response's own lives during done() alone */
+    size_t length;
+} answers[MAX_REQUESTS];
+
+/* The upstream client's times. RESUME_IDLE_MS: how long the resumption cases' first connection may rest before the pool
+ * closes it - long enough for a ticket that comes after the first answer, two round trips of the runner's usual 30 ms
+ * many times over -, and RESUME_PAUSE_MS when the second connection's requests are posted: the first is closed by then,
+ * so they dial. */
+enum { RESUME_IDLE_MS = 500, RESUME_PAUSE_MS = 1500 };
+
+/* on_answer: a request's whole answer or its failure, on the worker (httpasm_upstream_done).
+ *   context  its struct answer; exchange  unused; response  valid during the call alone, NULL on failure; error  0, or why. */
+static void on_answer(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
+{
+    (void)exchange;
+    struct answer *a = context;
+    a->error = error;
+    if (response != NULL && error == 0) {
+        a->status = response->head.status;
+        a->version = response->head.version;
+        a->length = response->body_length;
+        a->body = malloc(a->length + 1);
+        if (a->body == NULL)
+            a->error = -ENOMEM;
+        else if (a->length > 0)
+            memcpy(a->body, response->body, a->length);
+    }
+    sem_post(&a->done);
+}
+
+/* upstream_get: urls[first .. first + count) posted at once, then each answer awaited and saved.
+ *   server, upstream  whose workers and member; downloads  where the files go; first, count  the requests.
+ * Returns 0 when every request was answered 200 over HTTP/3 and saved, 1 otherwise (each failure printed). */
+static int upstream_get(httpasm_server *server, httpasm_upstream *upstream, const char *downloads, size_t first,
+                        size_t count)
+{
+    int failed = 0;
+    for (size_t i = first; i < first + count; i++) {
+        sem_init(&answers[i].done, 0, 0);
+        int refused = httpasm_upstream_post(server, upstream, &requests[i], NULL, 0, on_answer, &answers[i]);
+        if (refused != 0) {
+            /* (never handed to a worker: nothing else answers it) */
+            answers[i].error = refused;
+            sem_post(&answers[i].done);
+        }
+    }
+    for (size_t i = first; i < first + count; i++) {
+        struct answer *a = &answers[i];
+        /* (without a limit of its own: the upstream's connect and response timeouts end every request) */
+        while (sem_wait(&a->done) != 0)
+            ;
+        if (a->error != 0 || a->status != 200 || a->version != 30) {
+            fprintf(stderr, "%s: %s: error %d status %u version %u\n", self, urls[i].path, a->error, a->status, a->version);
+            failed = 1;
+        } else if (save(downloads, &urls[i], a->body, a->length) != 0) {
+            fprintf(stderr, "%s: %s: the download could not be written\n", self, urls[i].path);
+            failed = 1;
+        }
+        free(a->body);
+        sem_destroy(&a->done);
+    }
+    return failed;
+}
+
+/* run_upstream: the client for the test case, over the asynchronous upstream client.
+ *   testcase  TESTCASE. Returns the exit status (0 every file downloaded; 1 any failed; 127 an unsupported case).
+ * Exits 2 on a setup error (client_setup's, a refused configuration, a server that does not start). */
+static int run_upstream(const char *testcase)
+{
+    int multiconnect = strcmp(testcase, "http3multiconnect") == 0;
+    int early = strcmp(testcase, "http3zerortt") == 0;
+    int resume = early || strcmp(testcase, "http3resumption") == 0;
+    if (!multiconnect && !resume && strcmp(testcase, "http3") != 0) {
+        fprintf(stderr, "%s: the upstream client does not support the test case \"%s\"\n", self, testcase);
+        return EXIT_UNSUPPORTED;
+    }
+    const char *downloads = env_or("QNS_DOWNLOADS", "/downloads");
+    static httpasm_tls13_client_config tls;
+    static httpasm_quic_config quic;
+    static httpasm_tls13_client_options identity;
+    httpasm_trust_store *trust = NULL;
+    httpasm_upstream_member member;
+    memset(&member, 0, sizeof member);
+    size_t count = client_setup(1, 0, &member.address, &tls, &trust);
+    if (httpasm_quic_config_h3_client(&quic, &tls) != 0)
+        fail_setup("the QUIC configuration was refused");
+    member.flags = HTTPASM_UPSTREAM_MEMBER_H3;
+    identity.server_name = urls[0].host;
+    identity.server_name_length = strlen(urls[0].host);
+    for (size_t i = 0; i < count; i++) {
+        requests[i].authority = (const uint8_t *)urls[i].host;
+        requests[i].authority_length = (uint32_t)strlen(urls[i].host);
+    }
+
+    httpasm_upstream_options options;
+    memset(&options, 0, sizeof options);
+    options.members = &member;
+    options.member_count = 1;
+    options.quic = &quic;
+    options.tls_options = &identity;
+    options.connect_timeout_ms = 10000;         /* run_client's: the two engines are judged alike */
+    options.response_timeout_ms = 120000;
+    options.flags = HTTPASM_UPSTREAM_FAIL_FAST;
+    if (multiconnect) {
+        /* a connection past its lifetime takes no further request: every one dials, and offers no session */
+        options.lifetime_ms = 1;
+        options.flags |= HTTPASM_UPSTREAM_NO_RESUMPTION;
+    }
+    if (resume)
+        options.keepalive_ms = RESUME_IDLE_MS;
+    if (early)
+        options.flags |= HTTPASM_UPSTREAM_EARLY_DATA;
+    int error = 0;
+    httpasm_upstream *upstream = httpasm_upstream_create(&options, &error);
+    httpasm_server_options server_options;
+    memset(&server_options, 0, sizeof server_options);
+    server_options.flags = HTTPASM_SERVER_NO_LISTEN;
+    server_options.workers = 1;                 /* one connection carries every request posted at once */
+    httpasm_server *server = httpasm_server_create(&server_options, &error);
+    if (upstream == NULL || server == NULL || httpasm_server_start(server) != 0)
+        fail_setup("the upstream client did not start");
+
+    int failed = 0;
+    if (multiconnect) {
+        for (size_t i = 0; i < count; i++)
+            failed |= upstream_get(server, upstream, downloads, i, 1);
+    } else if (resume && count > 1) {
+        failed |= upstream_get(server, upstream, downloads, 0, 1);
+        usleep(RESUME_PAUSE_MS * 1000);
+        failed |= upstream_get(server, upstream, downloads, 1, count - 1);
+    } else {
+        failed |= upstream_get(server, upstream, downloads, 0, count);
+    }
+    httpasm_server_stop(server);                /* closes the connection: the peer hears CONNECTION_CLOSE */
+    httpasm_server_destroy(server);
+    httpasm_upstream_destroy(upstream);
+    httpasm_trust_store_free(trust);
+    if (keylog_file != NULL)
+        fclose(keylog_file);
+    return failed;
+}
+
 /* main: the role ROLE names, for the test case TESTCASE.
  *   argc, argv  unused (the runner passes everything through the environment).
  * Returns the role's exit status (the file's header). */
@@ -702,7 +881,7 @@ int main(int argc, char **argv)
     if (strcmp(role, "server") == 0)
         return run_server(testcase);
     if (strcmp(role, "client") == 0)
-        return run_client(testcase);
+        return strcmp(env_or("QNS_ENGINE", ""), "upstream") == 0 ? run_upstream(testcase) : run_client(testcase);
     fail_setup("ROLE is neither server nor client");
     return 2;
 }

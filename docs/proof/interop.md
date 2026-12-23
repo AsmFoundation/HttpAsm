@@ -44,8 +44,8 @@ on Windows, not in CI).
 ECH with HttpAsm. **Certificate compression:** OpenSSL 3.5.9, built with zlib, Brotli and Zstandard,
 is the peer of RFC 8879's compressed certificates - an implementation of each codec of its own.
 
-**HTTP/2 from the upstream client:** `httpasm-h2get` (`tests/interop/h2get.c`) runs the upstream client - the one
-`HttpAsmHandler` speaks HTTP/2 through - as a program. Its servers are nghttpd (nghttp2's own server), h2o, nginx and
+**HTTP/2 from the upstream client:** `httpasm-upget` (`tests/interop/upget.c`) runs the upstream client - the one
+`HttpAsmHandler` speaks HTTP/2 and HTTP/3 through - as a program. Its servers are nghttpd (nghttp2's own server), h2o, nginx and
 `httpasm-serve`, each in the clear by prior knowledge and over TLS 1.3, and nginx held to TLS 1.2. The cases: bodies of
 0, 1, 16,384, 16,385 and 1,048,576 octets with every octet checked, HEAD, 32 requests at once on one connection, and a
 whole POST and an upload in pieces. Every answer must come over HTTP/2.
@@ -63,7 +63,14 @@ after `h2`, as RFC 9113 9.2.3 requires, and answers it after `http/1.1`.
 | `tests/interop/hqossl.c` | The server's QUIC datapath and hq-interop, over real UDP | OpenSSL 3.5.9's QUIC client |
 | `tests/interop/h3ossl.c` | The server's HTTP/3 and QPACK | nghttp3 1.19.0 over OpenSSL 3.5.9's QUIC client |
 | `tests/interop/h3get.c` | The HTTP/3 client: one request, many at once, sessions and 0-RTT | OpenSSL 3.5.9's demo HTTP/3 server (nghttp3), and aioquic 1.7.2's HTTP/3 server (`h3serve.py`) |
+| `tests/interop/upget.c` | The upstream client's HTTP/3: whole and streamed content, sessions resumed, early data, QUIC version 2, the race against TCP | The same two servers |
 | `tests/interop/h3push.py` | The server's HTTP/3 push | aioquic 1.7.2's client (its last release that takes pushes) |
+
+**What the server saw** decides the upstream client's cases of resumption and early data: `h3serve.py` answers `/handshake` with
+whether that connection resumed a session, whether it accepted early data, and whether this very request was read
+before its handshake completed. So a connection that resumes sends its GET in early data where that was asked for and
+after the handshake where it was not, a POST goes early never, and a server of QUIC version 2 alone, met in version 1,
+is given no session of another version's.
 
 ## The QUIC interop runner
 

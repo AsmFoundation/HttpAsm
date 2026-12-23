@@ -23,4 +23,8 @@ COPY --chmod=755 run_endpoint.sh /httpasm/run_endpoint.sh
 # for a measurement's image only (the runner passes its endpoints no environment of their own, so the image carries it).
 ARG QNS_GROUPS=
 ENV QNS_GROUPS=${QNS_GROUPS}
+# QNS_ENGINE (endpoint.c's header): empty in httpasm-qns, "upstream" in httpasm-qns-up, the client over the
+# asynchronous upstream client (build.sh makes the two).
+ARG QNS_ENGINE=
+ENV QNS_ENGINE=${QNS_ENGINE}
 ENTRYPOINT [ "/httpasm/run_endpoint.sh" ]

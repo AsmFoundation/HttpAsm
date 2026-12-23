@@ -1,7 +1,7 @@
 # Fuzzing
 
 Every parser in HttpAsm takes bytes from the network, a file or a peer it does not trust. Each one has a
-fuzzer, and so do the whole server and client: 65 fuzzers in `tests/fuzz/`.
+fuzzer, and so do the whole server and client: 66 fuzzers in `tests/fuzz/`.
 
 ## How a fuzzer runs
 
@@ -42,7 +42,7 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 |---|---|
 | HTTP/1.1 | `h1_request`, `h1_request_diff`, `h1_response`, `h1_write`, `chunked`, `url`, `alt_svc` |
 | HTTP/2 and HPACK | `h2_request`, `h2_client`, `hpack`, `hpack_nghttp2` |
-| HTTP/3 and QPACK | `h3_frame`, `h3_request`, `qpack`, `qpack_nghttp3` |
+| HTTP/3 and QPACK | `h3_frame`, `h3_request`, `h3_client`, `qpack`, `qpack_nghttp3` |
 | QUIC | `quic_codec`, `quic_protect`, `quic_conn`, `quic_heap`, `quic_table`, `quic_server`, `quic_client` |
 | AF_XDP | `xdp_frame` (the Ethernet, IP and UDP headers the datapath reads and writes) |
 | TLS | `tls_record`, `tls_messages`, `tls_server`, `tls_client`, `tls_session`, `tls_post`, `tls_quic`, `tls12_record`, `tls12_post`, `ech`, `delegated`, `hpke`, `certcomp`, `server_tls`, `client_tls` |
@@ -54,6 +54,10 @@ The QUIC server and client fuzzers drive the whole program against a hostile pee
 QUIC core: `quic_server` feeds the server's datapath, `quic_client` plays a server to the HTTP/3 client.
 `h2_client` plays a hostile HTTP/2 server to the upstream client over a socket: the client must call its
 callback once, close every connection the server closed, and answer only what the octets say.
+`h3_client` plays `quic_client`'s hostile server to the upstream client, which dials again as it likes: an input has
+several connections, the later ones resuming the earlier ones' sessions with requests in early data, and the
+server's script goes on from one to the next. Every request must end once, an answer must be one the server wrote,
+and a request that may not go twice is seen again only where the server said it had not processed it.
 
 ## In CI, and as tests
 
@@ -74,6 +78,7 @@ Longer runs close a step's work, each input at every tier. Some of them, as reco
 | 2026-12-05 | Milestone 3's parsers: DER, X.509, PKCS #12, OCSP, CRLs | 1.36 billion | Nothing in the library; two harnesses' models brought up to date |
 | 2026-12-09 | `server` (HTTP/2 push) and `quic_server` (HTTP/3 push), two hours each | `server` 38.6 million | LeakSanitizer: HTTP/2 answering a stream it had answered early a second time - after a 413, 417 or 431 waiting on the client's window, more data past the head's limit drew another final HEADERS and leaked the first body's copy. Fixed; the input is a seed |
 | 2026-12-11 | Milestone 4's 13 fuzzers - QUIC's codec, protection, connection, both roles, tables and heap, TLS's QUIC mode, HTTP/3's frames and requests, QPACK and its differential against nghttp3, AF_XDP's frames - two hours each, all at once | 3.40 billion: `xdp_frame` 1.11 billion and `quic_codec` 1.07 billion, down to the whole-connection fuzzers, `quic_client` 105,000 and `quic_server` 27,000 | Nothing in the library. `h3_frame`'s reference model had not followed a rule added for h3spec (a frame whose length passes 8 refused at its header): the model was updated, the input made a seed, and `h3_frame` ran its two hours again. The corpora were merged: 13 fuzzers' 3,318 inputs before, 3,812 after |
+| 2026-12-23 | `h3_client`, new: 25 minutes in four processes, after its first find was fixed; and `quic_client`, moved onto the same hostile server, 10 minutes in four | `h3_client` 178,146, `quic_client` 35,852 | Within `h3_client`'s first 400 inputs: every HTTP/3 connection of a worker shared one QPACK decoder and encoder, which take nothing more after a refusal, so one server's malformed field section ended HTTP/3 to every other server. Each connection has its own now, and a test with two servers holds it. Nothing after that |
 
 ## What fuzzing does not cover
 

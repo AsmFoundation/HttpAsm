@@ -5,6 +5,8 @@
 # against the runner's other implementations - every one of that role's peers, or those named:
 #   server   our server against the clients   (run.py -s httpasm -c PEERS)
 #   client   our client against the servers   (run.py -c httpasm -s PEERS)
+#   upstream (M5's client, C4f) our asynchronous upstream client, the image httpasm-qns-up:latest, against the servers:
+#            the runner's http3 case and its other cases over HTTP/3 (http3_cases.py -c httpasm -s PEERS)
 # On a Linux host with Docker (the runner drives docker compose: a network simulator between the two endpoints'
 # containers, each test case's capture decrypted with the endpoints' key logs by tshark, 4.4 or later), Python 3 and
 # git. The runner's own clone, its virtual environment and every run's logs live in the work directory
@@ -30,9 +32,10 @@
 # (images.txt), so a result names exactly the peer it met - pull again (docker pull) to meet a newer one.
 # The Python packages the runner needs are pinned here by version (its requirements.txt pins none).
 #
-# Usage: tests/interop/qns/run.sh server|client [PEERS] [TESTS]
+# Usage: tests/interop/qns/run.sh server|client|upstream [PEERS] [TESTS]
 #   PEERS  comma-separated implementation names (default: every implementation of the other role)
-#   TESTS  comma-separated test case names (default: the runner's every QUIC test case)
+#   TESTS  comma-separated test case names (default: the runner's every QUIC test case; for upstream, http3 and every case
+#          of http3_cases.py)
 # Writes WORK/runs/<role>-<time>/: result.json (run.py -j), logs/ (run.py -l: each case's endpoints' output, the
 # simulator's captures, the key logs), images.txt, output.txt. Exit status: run.py's (it exits 0 whatever the
 # matrix holds: read result.json), or 2 for a usage or setup error.
@@ -41,10 +44,11 @@ set -euo pipefail
 
 runner_url=https://github.com/quic-interop/quic-interop-runner
 runner_commit=6eefc1cd8ee7bf00a31ea902ffbfd420a6b83c2a      # 2026-11-27, "install tshark from Ubuntu instead of ..."
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 role="${1:-}"
 case "$role" in
-  server|client) ;;
-  *) echo "usage: run.sh server|client [PEERS] [TESTS]" >&2; exit 2 ;;
+  server|client|upstream) ;;
+  *) echo "usage: run.sh server|client|upstream [PEERS] [TESTS]" >&2; exit 2 ;;
 esac
 peers="${2:-}"
 tests="${3:-}"
@@ -112,10 +116,17 @@ mkdir -p "$run"
 # "unsupported", hiding exactly what the run is for.)
 args=(-l "$run/logs" -j "$run/result.json" -n "$peers,httpasm")
 if [ "$role" = server ]; then args+=(-s httpasm -c "$peers"); else args+=(-c httpasm -s "$peers"); fi
+program=run.py
+if [ "$role" = upstream ]; then
+  # (the runner's own program, its list of cases longer by ours, and our image the upstream client's)
+  program="$here/http3_cases.py"
+  args+=(-r httpasm=httpasm-qns-up:latest)
+  [ -n "$tests" ] || tests="$(cd "$work/runner" && "$work/venv/bin/python" "$program" --names)"
+fi
 [ -n "$tests" ] && args+=(-t "$tests")
 echo "run.sh: $role against $peers; logs in $run" >&2
 status=0
-(cd "$work/runner" && "$work/venv/bin/python" run.py "${args[@]}") 2>&1 | tee "$run/output.txt" || status=$?
+(cd "$work/runner" && "$work/venv/bin/python" "$program" "${args[@]}") 2>&1 | tee "$run/output.txt" || status=$?
 
 # The images the run met, by digest (ours included).
 python3 - "$work/runner/implementations_quic.json" > "$run/images.txt" <<'PY'

@@ -899,6 +899,7 @@ int main(int argc, char **argv)
         quic_tls.flags = HTTPASM_TLS_QUIC;
         quic_tls.alpn = h3_alpn;
         quic_tls.alpn_length = sizeof h3_alpn;
+        quic_tls.keylog = config.keylog;            /* --keylog: QUIC's secrets beside TCP's, to read a capture of either */
         /* (M4 step 12d) Resumption and 0-RTT over QUIC as over TCP: --tickets tickets after each handshake, sealed
          * under the TCP side's keys - or, with --early-data, kept on the same single-use store (RFC 9846 8.1, the
          * defense against replays the engine then relies on), each allowing 0-RTT. QUIC's allowance is 0xFFFFFFFF
