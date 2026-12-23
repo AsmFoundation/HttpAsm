@@ -90,7 +90,13 @@
  *      CPUs) the upstream client's cancel had the dynamic loader allocate once more, and every
  *      later ordinal named the next allocation, so a site one child alone reaches went unfailed
  *      in about one run of seventeen: the TLS client's block, in the coverage gate's CI run
- *      51119306531. "faults sites" prints the steps' sites, with their calls over three runs.
+ *      51119306531. "faults sites" prints the steps' sites, with their calls over three runs. A step ends when its
+ *      request's answer comes, so what the worker allocates after an answer's done() would be named by whichever
+ *      thread is quicker: the block that replaces /vast's 17 MiB input fell under the next step in some runs, and the
+ *      sweep passed over it when the counting run and the child disagreed (the gate's CI run 51237615055, 2026-12-23).
+ *      Such a request shares its step with the next one (upstream_steps), and "faults sites MS" finds such
+ *      allocations: it enters each step after MS milliseconds of rest, and a site its listing holds under another
+ *      step than the plain listing does is one.
  *   2. System-call failures, lasting. For each system call the server and the client make, a
  *      child installs a seccomp filter that fails every call of it with an errno (EMFILE,
  *      ENOMEM, ENOBUFS, ...), then runs the scenario; again it must end by itself. (M4 step 9d)
@@ -261,7 +267,7 @@ enum { ROLE_OTHERS, ROLE_SCENARIO, ROLES };
  * (2026-12-16), which makes it 40, room for four more; (C3d step 4) 56 since the client's HTTP/2 steps - the H2C
  * member's four, the scripted origin's two, the TLS members' two that speak h2 -, which make it 48; (C4b) 64 since its
  * HTTP/3 steps - the H3 member's four, the scripted QUIC origin's two -, which make it 54, room for ten more; (C4c)
- * the race's two make it 56. */
+ * the race's two make it 56, and 55 since /vast and the request after it are one step (2026-12-23). */
 #define STEPS 64
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
@@ -271,6 +277,10 @@ enum { ROLE_OTHERS, ROLE_SCENARIO, ROLES };
  * each step's name, for the reports. */
 static _Atomic int step;
 static const char *step_names[STEPS];
+
+/* step_rest_ms: ("faults sites MS", 2026-12-23) how long step_enter rests before the scenario moves on, so that every
+ * worker has done what follows an answer's done(); 0, as every other run has it: none. */
+static int step_rest_ms;
 
 /* notify_gone: the errno that ended a sweep child's supervisor loop (section 4; 0 while it
  * runs, and in children without one). A supervisor gone leaves every later call of its system
@@ -523,10 +533,14 @@ static void step_reset(void)
 }
 
 /* step_enter: the scenario moves on to its next step, `name`. Called by the scenario's thread
- * only between connections (step), so no other thread is allocating for the step before. The
- * last table takes any step past STEPS (never: the scenario has 13). */
+ * only between connections (step), so no other thread is allocating for the step before - or, where a
+ * connection is kept, after a request whose answer leaves the worker nothing to allocate once its done()
+ * has run (upstream_steps' /vast is followed by one for that). The last table takes any step past STEPS
+ * (never: the scenario has 55). Rests first when asked to (step_rest_ms). */
 static void step_enter(const char *name)
 {
+    if (step_rest_ms != 0)
+        usleep((useconds_t)step_rest_ms * 1000);
     int s = atomic_load(&step) + 1;
     if (s >= STEPS)
         s = STEPS - 1;
@@ -2894,10 +2908,13 @@ static int upstream_steps(uint16_t port, int run, int quic)
     step_enter("the upstream client: a posted GET of /huge (2 MiB: a mapped input)");
     if (client != NULL && result == 0)
         result = post_wait(client, upstream, "/huge", sizeof huge_body);
-    step_enter("the upstream client: a posted GET of /vast (17 MiB: the kept mapping grown by mremap, then given back)");
+    /* One step for both: the worker gives the mapping back after /vast's done() - a fresh small block, this scenario's only
+     * failure of input_shrink's -, by when this thread may have gone on. The worker takes the next post once it is done with that,
+     * and /'s own answer leaves nothing to give back. */
+    step_enter("the upstream client: a posted GET of /vast (17 MiB: the kept mapping grown by mremap, then given back), then of / on "
+               "the kept connection");
     if (client != NULL && result == 0)
         result = post_wait(client, upstream, "/vast", sizeof vast_body);
-    step_enter("the upstream client: a posted GET of / on the kept connection");
     if (client != NULL && result == 0)
         result = post_wait(client, upstream, "/", 2);
     /* (M5's C1, 2026-12-14: the owner's "Cancel in the worker, now") httpasm_upstream_cancel to a server of two workers
@@ -4781,7 +4798,9 @@ static void print_sites(int runs)
  *   "faults alloc-main STEP SITE N"    call N from SITE (OBJECT+OFFSET) on the scenario's thread in step
  *                                      STEP fails, as a failing child's report names it;
  *   "faults alloc-other STEP SITE N"   the same on the other threads;
- *   "faults sites"                     the count runs' step sites, with their calls.
+ *   "faults sites"                     the count runs' step sites, with their calls;
+ *   "faults sites MS"                  the same with each step entered after MS milliseconds of rest (2026-12-23): a site
+ *                                      under another step here than there is an allocation named by the machine's timing.
  * Modes that run children as the whole run does, one part's piece alone:
  *   "faults call NAME K"               part 4's entry NAME with its K-th call failing;
  *   "faults call-from NAME SITE"       (M5) part 4's entry NAME with the first call from SITE (OBJECT+OFFSET)
@@ -5303,8 +5322,9 @@ int main(int argc, char **argv)
         return defer_check() == 0 ? 0 : 1;     /* (M4 step 6b) part 5's deferred-answer check alone */
     if (argc == 2 && strcmp(argv[1], "exhaustion") == 0)
         return exhaustion_all() == 0 ? 0 : 1;      /* faults exhaustion: part 3 alone (seconds, not minutes) */
-    if (argc == 2 && strcmp(argv[1], "sites") == 0) {
+    if ((argc == 2 || argc == 3) && strcmp(argv[1], "sites") == 0) {
         long main_count = 0;
+        step_rest_ms = argc == 3 ? atoi(argv[2]) : 0;
         int r = count_runs(COUNT_RUNS, &main_count);
         print_sites(COUNT_RUNS);
         printf("faults: %d runs (%d), %ld allocations each on the scenario's thread\n", COUNT_RUNS, r, main_count);
