@@ -120,6 +120,32 @@ internal sealed unsafe class RawH3Origin : IDisposable
     /// before the first request; null: none is.</summary>
     public Func<bool, int, bool>? Lose { get; set; }
 
+    /// <summary>(C4c) The origin hears nothing and says nothing while this is set, as behind a network that broke - what waits in its socket
+    /// as this ends included. A <see cref="Lose"/> that a test flips judges a datagram when the origin's thread gets to it, which may
+    /// be after the flip: the last datagrams of a dial that was given up then made a connection of their own
+    /// (UpstreamH3Tests.KeepsToTheUpstreamsOwnTimes, twice in CI, 2026-12-23).</summary>
+    public bool Deaf
+    {
+        get => deaf;
+        set
+        {
+            lock (gate)
+            {
+                byte[] unheard = new byte[65536];
+                while (deaf && !value && socket.Available > 0)
+                {
+                    EndPoint from = new IPEndPoint(socket.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, 0);
+                    socket.ReceiveFrom(unheard, ref from);
+                }
+
+                deaf = value;
+            }
+        }
+    }
+
+    /// <summary><see cref="Deaf"/>, read under the gate by whoever sends or receives.</summary>
+    private volatile bool deaf;
+
     /// <summary>(C4c) The one client whose datagrams are still read - every other's are lost -, or null: every client's.</summary>
     public IPEndPoint? Only { get; set; }
 
@@ -286,7 +312,7 @@ internal sealed unsafe class RawH3Origin : IDisposable
     internal void SendOne(byte[] datagram, EndPoint client)
     {
         toClients++;
-        if (Lose?.Invoke(false, toClients) != true)
+        if (!deaf && Lose?.Invoke(false, toClients) != true)
         {
             socket.SendTo(datagram, client);
         }
@@ -330,14 +356,19 @@ internal sealed unsafe class RawH3Origin : IDisposable
                     continue;
                 }
 
-                for (int i = 0; i < 64 && !asleep && socket.Available > 0; i++)
+                for (int i = 0; i < 64 && !asleep; i++)
                 {
-                    EndPoint from = new IPEndPoint(socket.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, 0);
-                    int n = socket.ReceiveFrom(buffer, ref from);
                     lock (gate)
                     {
+                        if (socket.Available == 0)                  // (asked under the gate: Deaf's end empties the socket too)
+                        {
+                            break;
+                        }
+
+                        EndPoint from = new IPEndPoint(socket.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, 0);
+                        int n = socket.ReceiveFrom(buffer, ref from);
                         fromClients++;
-                        if (Lose?.Invoke(true, fromClients) != true && (Only is null || Only.Equals(from)))
+                        if (!deaf && Lose?.Invoke(true, fromClients) != true && (Only is null || Only.Equals(from)))
                         {
                             Take(buffer[..n], (IPEndPoint)from);
                         }

@@ -239,21 +239,19 @@ public sealed unsafe partial class UpstreamH3Tests
     }
 
     /// <summary>The upstream's own keep-alive settings: an idle connection closes after keepalive_ms (H3_NO_ERROR); with
-    /// ping_delay_ms and HTTPASM_UPSTREAM_PING_ALWAYS an idle one pings; a ping nobody answers breaks the connection,
-    /// its request -ETIMEDOUT; past lifetime_ms no new request uses it. (A ping has a second to be answered: with 300 ms the
-    /// coverage build once let its origin's thread wait longer, 2026-12-23, and a connection that lived was broken.)</summary>
+    /// ping_delay_ms and HTTPASM_UPSTREAM_PING_ALWAYS an idle one pings; a ping nobody answers breaks the connection, and its request,
+    /// dialled for again, ends -ETIMEDOUT with that dial; past lifetime_ms no new request uses it.</summary>
     [Fact]
     public void KeepsToTheUpstreamsOwnTimes()
     {
         Platform.RequireLinuxX64();
-        bool deaf = false;
         using var origin = new RawH3Origin((peer, request) =>
         {
             if (request.Path != "/never")
             {
                 peer.Answer(request.Stream, "ok"u8.ToArray());
             }
-        }) { Lose = (_, _) => Volatile.Read(ref deaf) };
+        });
         Against(origin, upstream =>
         {
             using var engine = new H2Engine();
@@ -266,12 +264,11 @@ public sealed unsafe partial class UpstreamH3Tests
         {
             using var engine = new H2Engine();
             Assert.Equal("ok", Get(engine, upstream).BodyText);
-            int before = origin.Peers()[1].Connection.Events.Count;
             H2Call never = engine.Send(upstream, "GET", "/never");
             Pause.AtLeast(400);
-            Volatile.Write(ref deaf, true);
+            origin.Deaf = true;
             never.Wait();
-            Volatile.Write(ref deaf, false);
+            origin.Deaf = false;                                    // (its last probe, sent as it was given up, stays unheard)
             Assert.Equal(Etimedout, never.Error);
             Assert.Equal("ok", Get(engine, upstream).BodyText);
             Assert.Equal(3, origin.Peers().Count);
