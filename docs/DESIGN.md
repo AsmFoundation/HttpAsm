@@ -121,6 +121,7 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-18 | **After C2: C3, HTTP/2, its connections measured both ways** (the owner's picks of two questions shown as pages - C3 next, or reads on the caller's thread first; measure both, one connection per worker, one per origin as .NET): the handler's HTTP/2 is a client of the library's own in assembly (section 7, "C3's plan"); the same code runs both connection models behind an internal switch - each worker multiplexing its requests over its own connection to an origin, or an origin's requests posted to the worker that owns its one connection - measured against `SocketsHttpHandler`'s HTTP/2, the faster the default and the other kept where it wins. The 32-streams case (0.632 over HTTP/1.1) waits, and is measured under HTTP/2 too. |
 | 2026-12-18 | **A request's content streams as it writes itself, in 1 MiB pieces, its large writes lent as they are; Expect: 100-continue as .NET's handler sends it** (the owner's pick "The rest of C2", built and measured on worker1 - section 7, "C2's picks, built and measured"): every content but the four kept types writes into pooled pieces lent to the worker, four out at most, an upload's pieces starting at 64 KiB and growing to 1 MiB only when its body outgrows that; a write of 1 MiB or more is lent from the writer's own memory, completing once the worker is done with it; a body that never has to stream - it ends inside its first piece, or comes whole in one first write - goes as one post. SocketsHttpHandler's CPU over ours: 1 MiB StreamContent 0.999, chunked 1.198, 1 KiB 1.286. `Expect: 100-continue`: the head first, the body after the server's 100 or `Expect100ContinueTimeout` (1 s), a content serialized only then; a final answer first is the answer - its body never sent, the connection closed after it (.NET 11's handler sends a small body, or any after a success, to keep it) - and a 417 is returned, as .NET's handler returns it. With every request expecting 100: 1.603 (1 KiB), 0.960 (1 MiB StreamContent). |
 | 2026-12-18 | **A response disposed before its end is drained, then its connection reused** (the owner's pick of two - drain as .NET's handler does, or close): `httpasm_upstream_drain` reads the rest and drops it, then returns the connection to its pool; the handler drains within `MaxResponseDrainSize` (1 MiB) and `ResponseDrainTimeout` (2 s) - SocketsHttpHandler's defaults, as options of its own - and closes past either: at once for a Content-Length rest past the size, and for a body the close delimits. |
+| 2026-12-23 | **How far an answer may come ahead of its reader depends on how far its server is** (M5's client, C4h; section 7, "C4h"): windows were fixed, 64 KiB a stream over HTTP/2 and 1 MiB over HTTP/3, and an answer came no faster than a window a round trip: 4 MiB answers over 50 ms at 1.6 MiB a second against .NET's 12, and 11 against 18. From afar a window grows now while it is what the server waits for, by Chromium's rule, to 16 MiB, and later streams of the connection take it over: 38 and 28 MiB a second on that path. The core has the rule for QUIC (`httpasm_quic_config.window_most`, 0 for servers). An HTTP/2 server is far from a millisecond on, by the least round trip the kernel measured. Next to it the same rule cost 32 streamed answers at once 1.6 times the CPU, so there a reader's read is its window: the server may send what it has room for and 64 KiB more. And a plain read of an HTTP/2 or HTTP/3 answer is answered once a turn of its connection, with all that came, not with the first frame. .NET's CPU over ours, for one long answer over HTTP/2, went from 0.78 to 1.34 on one machine and from 0.40 to 1.00 on another, for 32 at once from 1.53 to 1.61 and from 1.36 to 1.67. |
 | 2026-12-23 | **A client engine's worker schedules itself: `SCHED_BATCH` while many requests come and it is woken in time, else `SCHED_OTHER`** (M5's client, C4g; section 7, "C4g"): C3e had given it `SCHED_BATCH` for good, measured on a quiet machine, where it is worth up to twice the small requests a second over every protocol. On a CPU another program keeps busy each of its wakes then waits for that program's slice: requests one at a time fell to half of .NET's over HTTP/1.1 and HTTP/2, and to 30 a second over HTTP/3. So it counts its requests, 64 in 10 ms being many, and times a wait every 10 ms; one half a millisecond too long, and `SCHED_BATCH` rests for a second, twice as long each time after, a minute at most. Rather than `SCHED_OTHER` for good, which cost a quiet CPU a quarter to two fifths of its small requests; than giving the CPU away once before each sleep, or waiting 20 us for more, which cost more than they earned; and than a rule by protocol or by open streams, which the measurements did not bear out. |
 | 2026-12-23 | **Every QUIC socket of the library's asks for 4 MiB of receive buffer** (C4g; `ha_udp_room`, for the server's, the upstream client's and the blocking client's): under the kernel's default, 208 KiB, what came while a thread was off its CPU was dropped, a train at a time. Servers under eight uploading connections took 158 uploads of 1 MiB a second with the default, 328 with the 208 KiB an older kernel's `net.core.rmem_max` grants, 474 with 4 MiB; one uploading connection, or a client's answers, need no more than twice the default. It is a limit, not an allocation, and an administrator's larger default stays. |
 | 2026-12-23 | **The pacer's trains go by the path's least RTT, not the smoothed** (C4g; the owner's "RTT-gated" rule of 2026-12-10, its RTT refined by measurement): a receiver with room for more than its thread has read holds milliseconds of octets, which the smoothed RTT takes for distance, and a sender on the same host was cut to bursts of 10 datagrams. Under 1 ms of least RTT, and 20 ms of smoothed, a 1 MiB upload cost the client 19% less CPU on one core and went a fifth oftener; answers as before or a little more; the simulator's burst grid the same in all 48 runs. Linux's TCP sizes its trains by the least RTT since 5.18 (`tcp_tso_rtt_log`), forgetting it after five minutes, where the 20 ms stand for that. Rather than letting a late wake send what it missed (as Chromium's pacer does): uploads cost 17% less, but a server's 1 MiB answers fell by 18%. |
@@ -12071,6 +12072,7 @@ connection; it can be used until the alternative connection is established."
   - **C4e, resumption,** and `EnableEarlyData` on top of it (GET, HEAD, OPTIONS and TRACE; a 425 sent again).
   - **C4f, proof from outside:** other servers, fuzzing, the faults sweeps.
   - **C4g, measured** on worker1 against `SocketsHttpHandler`'s HTTP/3, the connection models among the candidates.
+  - **C4h, large answers at the speed of their path:** what C4g found about distance, over HTTP/3 and HTTP/2 alike.
 
 **C4a's design** (2026-12-22, before its code).
 
@@ -12525,3 +12527,67 @@ e16d156a's, code and data octet for octet. Reports: `benchmarks/results/2026-12-
   a window a round trip. The next step's work: windows that grow while a reader waits for them.
 - **Left for later:** a server's packets in flight that grow with need (`config.flight`, 256); C4b's sizes for lent answers (`UH3_COPY_*`) and the race's times, both
   first choices that no scenario here turns on; the walk along an HTTP/2 connection's open streams.
+
+**C4h, large answers at the speed of their path** (2026-12-23). What C4g found about distance: a receiver's window is what a sender may have on its way unread, so an
+answer comes no faster than a window a round trip, and ours were fixed, 1 MiB a stream over HTTP/3, 64 KiB over HTTP/2. The design was one rule for both protocols, windows that
+grow while they are what the server waits for. For distance that was built. Next to the server measurement turned it down, and looking for the reason showed what belongs there.
+
+- **The rule from afar.** When a stream's reader took half its window in less than two round trips since the half before - HTTP/2 grants in
+  quarters: a quarter in less than one -, the window is what the sender waits for, and it doubles, to 16 MiB at most (.NET's bound for HTTP/2). A path that carries less, or a
+  reader that takes less, never gets there: a window ends at four to eight times what comes in a round trip. The rule is Chromium's (quiche,
+  `MaybeIncreaseMaxWindowSize`); .NET's stops at half that, where a window is what comes in one round trip.
+- **What a stream learned its connection keeps.** Each stream begins with the width that the protocol's handshake announced, and climbing anew would cost
+  every answer its round trips. So once one stream of a connection has grown, the later ones take its width over when a quarter of their own was
+  taken: long before the sender runs out, and never for an answer that small. A width no stream grew to is not kept: it would widen the kinds of stream that the parameters keep
+  narrow (a mutant asked).
+- **Over QUIC in the core** (`quic_stream.asm`, `quic_flow.asm`), for both roles: `httpasm_quic_config.window_most`, 0 (as before: a window stays as
+  the parameters gave it) unless its caller sets it, which `httpasm_quic_config_h3_client` and the blocking client do. The time is the call's own and the round
+  trip the smoothed one. It is decided as the MAX_STREAM_DATA is written, and one written again after a loss measures nothing.
+- **How far an HTTP/2 server is.** TCP keeps its round trip to itself; .NET sends PINGs to learn it, which some servers take for abuse. Three sources were tried. Our SETTINGS and
+  the server's acknowledgment are a round trip every connection makes anyway, and one that sees through proxies; timed at a process's start it holds both sides' scheduling, and took
+  loopback for far. The kernel's smoothed round trip (`TCP_INFO`) counts the acknowledgments that a server's kernel holds back for the answer to carry: next to a server
+  whose answers took 5 ms it climbed to 4 ms in twelve requests. Its least one stayed at 3 to 7 us. That one is asked, once a connection, at its first credit: from a millisecond on a server is
+  far. It does not see past a proxy of TCP's own, where the kernel's round trip ends: a far server behind one counts as near.
+- **Next to the server growing cost more than it saved.** Rivals in the same rounds, HTTP/2 in the clear, a quiet core of VM 920, `SocketsHttpHandler`'s CPU over ours:
+
+| | before C4h | growing from 64 KiB | from 256 KiB | from 1 MiB |
+|---|---:|---:|---:|---:|
+| 1 MiB answers, 4 at once | 1.275 | 1.506 | 1.438 | 1.269 |
+| one answer of 64 MiB, read in 64 KiB | 0.769 | 1.301 | 1.285 | 1.320 |
+| 32 answers of 1 MiB at once, read in 64 KiB | 1.217 | **0.759** | 0.981 | 1.023 |
+
+  One stream gained and 32 at once lost: what comes before its reader asked for it is held, copied in and out again, and with wide windows that is most of it.
+- **So next to the server a reader's read is its window** (`uh2_credit`): the server may send what the waiting read has room for and the stream's 64 KiB past that, less what it may
+  send already and what waits here. All that goes straight into the read's buffer, and a reader that asks for nothing holds little.
+- **And a plain read is answered as the connection's turn ends** (`uh2_ready`), over HTTP/3 too. It had been answered with the first frame's octets, 16 KiB, or the first
+  datagram's, 1.4 KiB of a batch's 64, and the rest of the turn waited for the next read, copied twice. Both changes apart and together, seven rounds on each machine (VM 920's host was not
+  quiet, worker1 was):
+
+| | VM 920: before | that answer | that credit | both | worker1: before | that answer | that credit | both |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 MiB answers, 4 at once | 1.359 | 1.200 | 1.376 | **1.624** | 1.539 | 1.655 | 2.478 | **2.277** |
+| one answer of 64 MiB, read in 64 KiB | 0.781 | 0.813 | 1.094 | **1.344** | 0.404 | 0.694 | 0.989 | **0.996** |
+| the same, read in 16 KiB | 0.611 | 0.672 | 1.175 | **1.282** | 0.484 | 0.640 | 1.078 | **1.140** |
+| 32 answers of 1 MiB at once | 1.526 | 1.663 | 1.465 | **1.609** | 1.362 | 1.509 | 1.360 | **1.671** |
+
+- **The first windows, by measurement.** From a far HTTP/2 server 1 MiB, by a WINDOW_UPDATE right behind the HEADERS: a 256 KiB answer over 20 ms came 48.8 times a second, 24.6 with 64 KiB
+  first. HTTP/3's stays 1 MiB everywhere: 64 and 256 KiB cost a fifth and a quarter of such answers at 100 ms and saved nothing next to the server.
+- **From afar,** answers of 4 MiB one at a time over C4g's emulated path, MiB a second (the rule as first built, a quiet VM 920):
+
+| Round trip | HTTP/2: .NET | before | now | HTTP/3: .NET | before | now |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 ms | 269 | 54 | **765** | 242 | 229 | **250** |
+| 20 ms | 12 | 3.2 | **92** | 40 | 26 | **53** |
+| 50 ms | 12 | 1.6 | **38** | 18 | 11 | **28** |
+| 100 ms | 5.6 | 0.8 | **20** | 8.8 | 5.6 | **16** |
+
+  HTTP/2 is level with HTTP/1.1 then, whose window is the kernel's own.
+- **What it may cost.** What nobody reads yet is held in memory: over QUIC up to the connection's window as before (256 MiB, `initial_max_data`); over
+  HTTP/2, whose connection's window is granted as data comes, up to the window of each stream that was read fast from afar, or the room its last read left, and is not read any more.
+- **Proof.** The core's cases with a clock of their own (`QuicWindowTests`); a kernel that says what a test wants of the round trip, a seccomp filter's answer in getsockopt's place
+  (`KernelRoundTrip`, `UpstreamH2WindowTests`); an HTTP/3 origin 200 ms away (`H3FarOriginTests`); several streams' reads in one turn, their ends and their failures
+  (`UpstreamReadyTests`); a body that outgrows its first room under the fault sweeps. 79 mutants: 75 caught, 2 retired with checks that decided nothing, 2 explained beside the code.
+- **What the proof found beside it.** Two tests of the race that read a counter or a list before a slow machine was there. And the coverage gate failed once because a branch listed as
+  impossible had run, in no run before or after: it says now which program ran such a branch, so that the next time there is something to read.
+- **Left for later:** a server's receive windows for uploads from afar (`window_most` is there for its HTTP/3; its HTTP/2 has fixed ones), a proxy that hides the distance, and what
+  C4g measured over TCP on a quiet core where `SocketsHttpHandler` still costs a little less: 1 MiB answers over HTTP/1.1, and requests one at a time.

@@ -32,8 +32,8 @@
 ; (C3a step 2: "C3a step 2's design", docs/DESIGN.md) A streamed post's answer streams: head() names the record as its
 ; stream at the final head (uh2_stream_head), and its body goes to C2's deliveries from the stream's frames
 ; (uh2_deliver) - pushed to on_body from the connection's input, or pulled into the buffer of the read taken -, what the
-; reader did not take yet held in the stream's input (at most its window, 65,536 octets: httpasm.h's one input of a
-; streamed body), its window granted back only as the reader takes octets. The reader's resumes, reads and drains come
+; reader did not take yet held in the stream's input (at most what the server may send ahead of it: (C4h) uh2_credit says how much), its
+; window granted back only as the reader takes octets or lends room for them. The reader's resumes, reads and drains come
 ; from stream_control (ha_uh2_control, ha_uh2_drain). A stream whose end - END_STREAM, or a failure - came while its
 ; reader waited on its caller leaves the connection and waits detached, on its worker's list, with what it holds and
 ; its end (uh2_end): the reader hears the end after the octets, as it would meet an HTTP/1.1 connection's end behind
@@ -68,11 +68,15 @@ UF_UNSENT           equ 2
 
 ; Sizes - each a first choice that C3e's measurement may move
 UH2_TABLE           equ 4096        ; HPACK's tables both ways: SETTINGS_HEADER_TABLE_SIZE's initial value (not sent)
-UH2_STREAM_WINDOW   equ 65536       ; our SETTINGS_INITIAL_WINDOW_SIZE: (step 2) a streamed body's input at most -
-                                    ; httpasm.h's one input (64 KiB) of it; .NET's handler starts at 65,535
-UH2_WHOLE_WINDOW    equ 1048576     ; (step 2) an answer held whole: its window raised to this at its final head when
-                                    ; its body may pass UH2_STREAM_WINDOW (step 1's window, kept for those answers)
-UH2_GRANT           equ UH2_STREAM_WINDOW / 4   ; (step 2) a streamed body's octets taken that one WINDOW_UPDATE grants
+UH2_STREAM_WINDOW   equ 65536       ; our SETTINGS_INITIAL_WINDOW_SIZE: (C3a step 2) a stream's first window, near .NET's 65,535. What
+                                    ; of it waits for its reader is copied twice, so next to its server a narrow one costs least
+UH2_FAR_WINDOW      equ 1048576     ; (C4h) a stream's first window where the server is far, HTTP/3's: all it may send of an
+                                    ; answer before it hears of us again, and that takes a round trip
+UH2_FAR_US          equ 1000        ; (C4h) the path's round trip from which a server is far (us): the pacer's bound for a near path
+UH2_WHOLE_WINDOW    equ 1048576     ; (step 2) an answer held whole: its window raised to this at its final head when its body may pass a
+                                    ; narrower one (step 1's window: nothing waits for a reader there)
+UH2_WINDOW_MOST     equ 16777216    ; (C4h) what a stream's window grows to at most from a far server (uh2_credit), as .NET's and HTTP/3's
+UH2_HOLD            equ 65536       ; (step 2) the first room for a streamed body's octets that wait for their reader (uh2_hold)
 UH2_NEVER           equ -1          ; (step 2) a timer that never comes (upstream.asm's HA_UP_NEVER): every open stream
                                     ; waits on its caller - the latest deadline in the heap's unsigned order
 UH2_CONN_WINDOW     equ 16777216    ; the connection's receive window (its one WINDOW_UPDATE goes in the preface)
@@ -89,7 +93,7 @@ UH2_FIXED           equ UH2_HEAD_ROOM + UH2_REQUEST_FIELDS * httpasm_field_size 
 section .rodata
 align 16
 ; The connection preface (RFC 9113 3.4), our SETTINGS (6.5) and the connection window's raise (6.9.2), the same for
-; every connection: no push (8.4), a stream's window and the header list's limit. HEADER_TABLE_SIZE,
+; every connection: no push (8.4), a stream's first window and the header list's limit. HEADER_TABLE_SIZE,
 ; MAX_CONCURRENT_STREAMS and MAX_FRAME_SIZE keep their initial values.
 uh2_preface:
     db      "PRI * HTTP/2.0", 13, 10, 13, 10, "SM", 13, 10, 13, 10
@@ -922,8 +926,8 @@ ha_uh2_downgrade:
 
 ; -----------------------------------------------------------------------------
 ; uh2_settle: the end of every turn of the connection (its event, its dial's end, a request taken or cancelled outside
-;   one). The bodies and the queued requests go as far as the windows and the server's stream limit let them
-;   (uh2_pump), the output to the socket (uh2_flush) - again and again while the socket takes all of it and content the
+;   one). (C4h) The plain reads that the turn brought octets for are answered first (uh2_ready). The bodies and the queued requests go
+;   as far as the windows and the server's stream limit let them (uh2_pump), the output to the socket (uh2_flush) - again and again while the socket takes all of it and content the
 ;   output's 1 MiB mark held back waits (UH2F_MORE): nothing else would wake the connection for it, since OUT is asked
 ;   for only while output waits and the server may send nothing -; (C4d) the first time, requests its server's stream limit left
 ;   waiting go to other connections, where the upstream may have more (uh2_spread); then a connection that may take no new
@@ -941,6 +945,8 @@ align 16
 ha_uh2_settle:
 uh2_settle:
     push    r13                             ; one push: aligned for the calls
+    cmp     dword [r12 + uh2.ready], 0
+    jne     .ready
 .pump:
     ; The pump may fail a request (uh2_start refused it), whose done() may send to this member: inside the pump the
     ; request only joins the queue, which the same pump goes on starting.
@@ -993,6 +999,9 @@ uh2_settle:
 .spread:
     call    uh2_spread
     jmp     .spread_out
+.ready:
+    call    uh2_ready                       ; (C4h) the reads the turn brought octets for (inside it: BUSY)
+    jmp     .pump
 .fail:
     mov     rdi, rbx
     mov     esi, eax
@@ -1001,6 +1010,40 @@ uh2_settle:
 .closed:
     mov     eax, 1
 .out:
+    pop     r13
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_ready: (C4h) the plain reads that this turn brought octets for (UH2S_READY) are answered, each with all that came for it: the
+;   oldest stream's first, along the open list until none is left (uh2.ready counts them, so the walk ends at the last). A plain read
+;   wants any octet, and the first frame's would do: answered with those alone, it left the rest of the turn's to wait for the next
+;   read - copied into the stream's input and out of it again, 1.4 KiB of a 64 KiB batch of HTTP/3's going the straight way.
+;   In: rbx = conn (inside its turn: BUSY, so a request that on_body sends only joins the queue), r12 = uh2 (uh2.ready not 0). Clobbers
+;   the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+uh2_ready:
+    push    r13
+    push    r14
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    mov     r13, [r12 + uh2.streams]
+.each:
+    mov     r14, [r13 + usend.h2_next]
+    test    dword [r13 + usend.h2_flags], UH2S_READY
+    jz      .next
+    mov     rdi, r13
+    xor     esi, esi
+    call    uh2_answer_read
+    mov     rdi, r13
+    call    uh2_wait_caller                 ; answered: no read taken now (and one fewer ready)
+    cmp     dword [r12 + uh2.ready], 0
+    je      .out
+.next:
+    mov     r13, r14
+    jmp     .each
+.out:
+    add     rsp, 8
+    pop     r14
     pop     r13
     ret
 
@@ -1772,7 +1815,25 @@ uh2_start:
     mov     eax, [r12 + uh2.peer_window]
     mov     [r13 + usend.h2_send_window], rax
     mov     dword [r13 + usend.h2_recv_window], UH2_STREAM_WINDOW
+    mov     dword [r13 + usend.h2_window], UH2_STREAM_WINDOW
     mov     dword [r13 + usend.h2_unacked], 0
+    ; (C4h) From a far server a wider one, right behind the HEADERS: the answer must not wait a round trip for it. (No room for the
+    ; frame: it begins as our SETTINGS say - mutation testing's HW27, which only an allocation that fails right here would show.
+    ; HTTP/3's streams, whose windows QUIC keeps, never have one.)
+    mov     edx, [r12 + uh2.first_window]
+    test    edx, edx
+    jz      .near
+    sub     edx, UH2_STREAM_WINDOW
+    mov     edi, H2_WINDOW_UPDATE
+    mov     esi, [r13 + usend.h2_id]
+    call    uh2_control
+    mov     ecx, [r12 + uh2.first_window]
+    mov     edx, UH2_STREAM_WINDOW
+    test    eax, eax
+    cmovnz  ecx, edx
+    mov     [r13 + usend.h2_recv_window], ecx
+    mov     [r13 + usend.h2_window], ecx
+.near:
     ; On the open list, last (the list stays in id order), counted.
     mov     qword [r13 + usend.h2_next], 0
     lea     rax, [r12 + uh2.streams]
@@ -2676,13 +2737,13 @@ uh2_frame:
 ;   Its data goes to the stream's body: none where the answer has none (HEAD, 204, 304), never past its content-length
 ;   (8.1.1: either malformed, the request -(HTTPASM_ERROR_RULE + CONTENT_LENGTH), the stream PROTOCOL_ERROR), nor past
 ;   max_response (the stream CANCEL, -EMSGSIZE); DATA before the final head is malformed too (8.1). The stream's
-;   window is granted again once half of it was taken; END_STREAM delivers the answer (uh2_answer). DATA of a stream
+;   window is granted again as it is taken (uh2_credit); END_STREAM delivers the answer (uh2_answer). DATA of a stream
 ;   that is gone (answered, failed, cancelled) is dropped - its octets granted again with the connection's.
 ;   (C3a step 2) The connection's window is granted as DATA comes, whatever the stream does with it (as .NET's handler
 ;   extends its own): the streams' windows bound what is held. The frame's octets that are no data - its padding and
-;   their length - are taken at once; its data when the body takes it: appended to an answer held whole (its window
-;   UH2_WHOLE_WINDOW once raised at its head, granted at half), or taken by a streamed body's reader (uh2_deliver:
-;   granted at the reader's pace; max_response bounds only answers held whole - httpasm.h).
+;   their length - are taken at once; its data when the body takes it: appended to an answer held whole, or taken by a
+;   streamed body's reader (uh2_deliver: granted at the reader's pace; max_response bounds only answers held whole -
+;   httpasm.h).
 ; -----------------------------------------------------------------------------
 DA_FLAGS    equ 0
 DA_LENGTH   equ 4
@@ -2759,22 +2820,12 @@ uh2_data:
 .appended:
     test    dword [rsp + DA_FLAGS], H2_FLAG_END_STREAM
     jnz     .ended
-    ; (step 2) Granted again once half of the stream's own window was taken - its 64 KiB, or the 1 MiB it was raised
-    ; to: an answer held whole takes every octet as it comes, so what is left of the window plus what was taken is the
-    ; window itself, and taken >= left is half. A fixed half of 1 MiB would never come for a 64 KiB window, which a
-    ; server that pads its frames (padding counts against it) can use up before its content ends.
-    mov     eax, [r15 + usend.h2_unacked]
-    cmp     eax, [r15 + usend.h2_recv_window]
-    jb      .done
-    mov     edi, H2_WINDOW_UPDATE
-    mov     esi, [r15 + usend.h2_id]
-    mov     edx, [r15 + usend.h2_unacked]
-    call    uh2_control
+    ; (step 2) An answer held whole takes every octet as it comes, the padding with the data (which counts against the
+    ; window too).
+    mov     rdi, r15
+    call    uh2_credit
     test    eax, eax
     jnz     .no_memory
-    mov     eax, [r15 + usend.h2_unacked]
-    add     [r15 + usend.h2_recv_window], eax
-    mov     dword [r15 + usend.h2_unacked], 0
 .done:
     xor     eax, eax
     jmp     .out
@@ -3044,8 +3095,8 @@ uh2_gather:
 ;     then the answer is whole.
 ;   (C3a step 2) A final head that does not end its stream: a streamed post's goes to head() now (uh2_stream_head: its
 ;   body streams, not bounded by max_response), and its trailers are checked but not delivered - their END_STREAM is
-;   the body's end, to its reader (uh2_deliver) -; an answer held whole whose body may pass UH2_STREAM_WINDOW (no
-;   content-length, or a longer one) gets its window raised to UH2_WHOLE_WINDOW in one WINDOW_UPDATE.
+;   the body's end, to its reader (uh2_deliver) -; an answer held whole whose body may pass its stream's window (no
+;   content-length, or a longer one) gets it raised to UH2_WHOLE_WINDOW in one WINDOW_UPDATE.
 ;   (C3b) A stream holding its content for the server's 100 (UH2S_EXPECT): a 100 releases it (uh2_continue), a final
 ;   head first refuses it (uh2_refuse: the content never goes), other interim answers leave it held.
 ;   A malformed section fails the request with its rule and resets the stream (PROTOCOL_ERROR: 8.1.1).
@@ -3156,19 +3207,24 @@ uh2_section:
     mov     rdx, [rax + httpasm_response_head.content_length]
     cmp     rdx, [rcx + upstream.max_response]
     ja      .too_large
-    cmp     rdx, UH2_STREAM_WINDOW
+    mov     ecx, [r13 + usend.h2_window]
+    cmp     rdx, rcx
     jbe     .whole                          ; (step 2) within the stream's first window: no raise needed
 .raise:
-    ; (step 2) An answer held whole whose body may pass the stream's 64 KiB (no content-length, or a longer one): its
-    ; window raised to UH2_WHOLE_WINDOW now, in one WINDOW_UPDATE, so the server is not held to a streamed body's pace -
-    ; step 1's window for such answers, which C3e measures against .NET's growing one.
+    ; (step 2) An answer held whole whose body may pass the stream's window (no content-length, or a longer one): raised to
+    ; UH2_WHOLE_WINDOW now, in one WINDOW_UPDATE, so the server is not held to a streamed body's pace. (C4h) One from a far server began
+    ; with as much.
+    mov     r14d, UH2_WHOLE_WINDOW
+    sub     r14d, [r13 + usend.h2_window]
+    jz      .whole
     mov     edi, H2_WINDOW_UPDATE
     mov     esi, [r13 + usend.h2_id]
-    mov     edx, UH2_WHOLE_WINDOW - UH2_STREAM_WINDOW
+    mov     edx, r14d
     call    uh2_control
     test    eax, eax
     jnz     .no_memory                      ; (the head kept in .h2_head goes with the request: uh2_release)
-    add     dword [r13 + usend.h2_recv_window], UH2_WHOLE_WINDOW - UH2_STREAM_WINDOW
+    add     [r13 + usend.h2_recv_window], r14d
+    add     [r13 + usend.h2_window], r14d
 .whole:
     test    dword [rsp + SE_FLAGS], H2_FLAG_END_STREAM
     jz      .done
@@ -4040,7 +4096,8 @@ uh2_find:
 
 ; -----------------------------------------------------------------------------
 ; uh2_unlink: an open stream leaves the open list, one fewer active - (step 2) and one fewer held when its reader
-;   waited on its caller (UH2S_CALLER: uh2_timer's count), (step 3) off the timer list when it waited on the server,
+;   waited on its caller (UH2S_CALLER: uh2_timer's count), (C4h) one fewer ready when its read was (UH2S_READY: whoever unlinks it answers
+;   the read, uh2_end or uh2_deliver), (step 3) off the timer list when it waited on the server,
 ;   (C3b) off the expectation list when its content waited for the server's 100. One that is not on it is left alone.
 ;   In: r12 = uh2, rdi = usend; called with rsp 16-aligned (C4a: an HTTP/3 stream's leave calls on). Clobbers the
 ;   caller-saved registers but rdi.
@@ -4063,6 +4120,8 @@ uh2_unlink:
     mov     [rax], rcx
     mov     qword [rdi + usend.h2_next], 0
     dec     dword [r12 + uh2.active]
+    btr     dword [rdi + usend.h2_flags], UH2S_READY_BIT
+    sbb     dword [r12 + uh2.ready], 0
     test    dword [rdi + usend.h2_flags], UH2S_CALLER
     jz      .untime
     and     dword [rdi + usend.h2_flags], ~UH2S_CALLER
@@ -4852,10 +4911,11 @@ uh2_stream_head:
 ;   END_STREAM), to its reader as C2 delivers an HTTP/1.1 body:
 ;   - pushed and not paused: on_body gets the octets where they are, in the connection's input - no copy - with status
 ;     1 on the last (END_STREAM); a nonzero return pauses the stream (UST_PAUSED: it waits on its caller);
-;   - pulled with a read taken: the octets go straight into the read's buffer (one copy) - a plain read answered at
-;     once, a fill read once full; the read that takes the last after END_STREAM gets status 1;
+;   - pulled with a read taken: the octets go straight into the read's buffer (one copy) - a read answered at once when that is
+;     full, a plain one with room left (C4h) as the turn ends (uh2_ready), with what else it brings; the read that takes the last
+;     after END_STREAM gets status 1;
 ;   - otherwise (paused, or no read taken) they wait in the stream's input (uh2_hold) for the resume or the next read.
-;   Every octet a reader takes is granted back once UH2_GRANT were (uh2_stream_grant) - not while the stream is paused:
+;   Every octet a reader takes is granted back (uh2_stream_grant) - not while the stream is paused:
 ;   a pause holds the server, as TCP holds it under HTTP/1.1. END_STREAM: a body short of its content-length fails
 ;   (-(HTTPASM_ERROR_RULE + CONTENT_LENGTH), RST_STREAM PROTOCOL_ERROR when the request's content was still going -
 ;   uh2_end: its reader hears it after what the stream holds); else the stream leaves the connection (RST_STREAM
@@ -4964,12 +5024,19 @@ uh2_deliver:
 .took:
     cmp     dword [rsp + DV_END], 0
     jne     .read_last
-    ; What the read wants: its whole room (a fill read), or any octet.
-    mov     eax, 1
+    mov     rax, [r13 + usend.lent_filled]
+    cmp     rax, [r13 + usend.lent_capacity]
+    jae     .full
+    ; Room left. A fill read waits for more; (C4h) a plain one is answered as the turn ends, once it holds anything (an empty DATA
+    ; brings nothing).
     test    dword [r13 + usend.stream], UST_FILL
-    cmovnz  rax, [r13 + usend.lent_capacity]
-    cmp     [r13 + usend.lent_filled], rax
-    jb      .grant                          ; a fill read with room: it waits for more
+    jnz     .grant
+    test    rax, rax
+    jz      .grant
+    bts     dword [r13 + usend.h2_flags], UH2S_READY_BIT
+    sbb     dword [r12 + uh2.ready], -1     ; one more, unless it was marked already (CF)
+    jmp     .grant
+.full:
     mov     rdi, r13
     xor     esi, esi
     call    uh2_answer_read
@@ -5066,10 +5133,10 @@ uh2_close_stream:
     ret
 
 ; -----------------------------------------------------------------------------
-; uh2_hold: a streamed body's octets its reader did not take wait in the stream's input (.h2_body: UH2_STREAM_WINDOW
-;   octets, made on the first held) after those held already - moved down to the input's start first when its end
-;   has no room. They always fit: a stream holds no more than its window, which the server may not overrun (uh2_data
-;   checks every frame against it) and which is granted back only for octets taken.
+; uh2_hold: a streamed body's octets its reader did not take wait in the stream's input (.h2_body: UH2_HOLD octets, made on
+;   the first held) after those held already - moved down to the input's start first when its end has no room, and the
+;   input made larger when that is not enough. A stream holds no more than its window, which the server may not overrun
+;   (uh2_data checks every frame against it) and which is granted back only for octets taken.
 ;   In: rdi = usend, rsi = the octets, edx = their count (0: nothing). Out: eax = 0, or -ENOMEM (nothing held).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -5086,12 +5153,12 @@ uh2_hold:
     jz      .out
     cmp     qword [r13 + usend.h2_body], 0
     jne     .room
-    mov     edi, UH2_STREAM_WINDOW
+    mov     edi, UH2_HOLD
     call    malloc wrt ..plt
     test    rax, rax
     jz      .no_memory
     mov     [r13 + usend.h2_body], rax      ; (.h2_from and .h2_held are 0: nothing was held before it)
-    mov     qword [r13 + usend.h2_body_capacity], UH2_STREAM_WINDOW
+    mov     qword [r13 + usend.h2_body_capacity], UH2_HOLD
 .room:
     mov     rax, [r13 + usend.h2_from]
     add     rax, [r13 + usend.h2_held]
@@ -5104,8 +5171,7 @@ uh2_hold:
     mov     rcx, [r13 + usend.h2_held]
     rep     movsb
     mov     qword [r13 + usend.h2_from], 0
-    ; (C4a) Over HTTP/2 they fit now (the stream's window is the room). HTTP/3's window is its configuration's: the room
-    ; grows to twice, or what they need.
+    ; (C4a) And if that is not enough the room grows to twice, or what they need: a stream's window is wider than its first room.
     mov     rax, [r13 + usend.h2_held]
     add     rax, r15
     mov     rsi, [r13 + usend.h2_body_capacity]
@@ -5208,10 +5274,10 @@ uh2_answer_read:
     ret
 
 ; -----------------------------------------------------------------------------
-; uh2_stream_grant: a streamed body's octets taken (usend.h2_unacked: its reader's, and the padding of its frames) go
-;   back to the server in one WINDOW_UPDATE once UH2_GRANT of them were. Never called while the stream is paused - the
+; uh2_stream_grant: a streamed body's reader took octets (usend.h2_unacked: those, and the padding of its frames), or asks for more: the
+;   server may send more when it is time (uh2_credit). Never called while the stream is paused - the
 ;   pause holds the server, and the resume grants (uh2_deliver and ha_uh2_control skip it for a call that paused). No
-;   room for it: the stream fails (INTERNAL_ERROR, -ENOMEM: uh2_stream_error), the connection kept.
+;   room for the frame: the stream fails (INTERNAL_ERROR, -ENOMEM: uh2_stream_error), the connection kept.
 ;   In: rbx = conn, r12 = uh2, rdi = usend (open, not paused). Out: eax = 0. Clobbers the caller-saved registers. Keeps
 ;   rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -5219,22 +5285,11 @@ align 16
 uh2_stream_grant:
     test    dword [r12 + uh2.flags], UH2F_H3
     jnz     ha_uh3_grant                    ; (C4a: a tail call) told to QUIC, which moves the window itself
-    xor     eax, eax
-    cmp     dword [rdi + usend.h2_unacked], UH2_GRANT
-    jb      .out
     push    r13                             ; one push: aligned for the calls
     mov     r13, rdi
-    mov     edi, H2_WINDOW_UPDATE
-    mov     esi, [r13 + usend.h2_id]
-    mov     edx, [r13 + usend.h2_unacked]
-    call    uh2_control
+    call    uh2_credit
     test    eax, eax
-    jnz     .no_memory
-    mov     eax, [r13 + usend.h2_unacked]
-    add     [r13 + usend.h2_recv_window], eax
-    mov     dword [r13 + usend.h2_unacked], 0
-    jmp     .granted
-.no_memory:
+    jz      .granted
     mov     rdi, r13
     mov     esi, H2_INTERNAL_ERROR
     mov     edx, -ENOMEM
@@ -5242,7 +5297,147 @@ uh2_stream_grant:
 .granted:
     xor     eax, eax
     pop     r13
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_credit: (C4h) what the server may send on a stream goes up by a WINDOW_UPDATE, once that is worth a quarter of its window. How
+;   much depends on how far the server is, which the connection's first credit asks the kernel (uh2_far) - then and not before, so a
+;   connection of small answers pays nothing for it.
+;   - Next to it a reader's read is its window: the server may send what the read taken has room for, and the stream's window
+;     (UH2_STREAM_WINDOW) past that, less what waits here already. All that goes straight into the read's buffer, and a reader that asks
+;     for nothing holds no more than the window and what its last read left of its room. A window wider for its own sake costs more here
+;     than it saves: what comes before its reader asked is held, copied twice (32 streamed answers of 1 MiB at once cost 1.6 times the
+;     CPU with windows that grew by the rule below, measured). One stream read in large pieces cost 1.6 times as much with the window
+;     alone. An answer held whole and a pushed body have no reads: their window as it is.
+;   - From UH2_FAR_US on, a round trip is what a narrow window costs. A stream goes on with UH2_FAR_WINDOW, later ones begin with it
+;     (uh2_start), and it grows while it is what the server waits for: when a quarter of it was taken (usend.h2_unacked: by its reader,
+;     by an answer held whole, the padding of its frames) in less than a round trip since the one before (HTTP/3's rule,
+;     ha_quic_window_next, in quarters) it doubles, to UH2_WINDOW_MOST at most. Under a slow reader it stays. A stream narrower than
+;     what the connection's others came to (uh2.window) takes that over.
+;   In: rbx = conn, r12 = uh2, rdi = usend (open). Out: eax = 0, or what uh2_control answers when the frame found no room (the
+;   stream then ends: its caller's). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+uh2_credit:
+    cmp     dword [r12 + uh2.first_window], 0
+    jne     .far
+    ; Next to the server, or nobody knows yet.
+    mov     rax, [rdi + usend.lent_capacity]
+    sub     rax, [rdi + usend.lent_filled]
+    xor     ecx, ecx
+    cmp     [rdi + usend.lent], rcx
+    cmove   rax, rcx                        ; (no read taken: no room)
+    mov     ecx, UH2_WINDOW_MOST
+    cmp     rax, rcx
+    cmova   rax, rcx
+    mov     ecx, [rdi + usend.h2_window]
+    mov     edx, ecx
+    shr     edx, 2
+    add     rax, rcx
+    mov     ecx, [rdi + usend.h2_recv_window]
+    sub     rax, rcx
+    sub     rax, [rdi + usend.h2_held]
+    cmp     rax, rdx
+    jl      .none                           ; (signed: below 0 while a read answered short of its room left the server more)
+    push    r13
+    push    r14
+    push    r15                             ; three pushes: aligned for the calls
+    mov     r13, rdi
+    mov     r15d, eax
+    mov     r14d, [r13 + usend.h2_window]   ; (it stays)
+    cmp     dword [r12 + uh2.window], 0
+    jne     .send
+    call    uh2_far
+    cmp     dword [r12 + uh2.first_window], 0
+    je      .send
+    jmp     .far_due                        ; far, as it turns out: with what was taken, however little, the wider window
+.far:
+    mov     edx, [rdi + usend.h2_window]
+    shr     edx, 2
+    cmp     [rdi + usend.h2_unacked], edx
+    jb      .none
+    push    r13
+    push    r14
+    push    r15
+    mov     r13, rdi
+.far_due:
+    mov     r15d, [r13 + usend.h2_window]
+    mov     r14d, r15d                      ; its window from here on: its own,
+    call    ha_up_clock
+    mov     rcx, [r13 + usend.h2_credit_us]
+    mov     [r13 + usend.h2_credit_us], rax
+    cmp     r15d, [r12 + uh2.window]
+    jb      .wider
+    cmp     r15d, UH2_WINDOW_MOST
+    jae     .grown
+    sub     rax, rcx                        ; (the first quarter: since the machine started, longer than any round trip)
+    cmp     rax, [r12 + uh2.rtt_us]
+    jae     .grown                          ; (a round trip or more)
+    add     r14d, r14d                      ; or twice that (a power of two of the first, as UH2_WINDOW_MOST is),
+    jmp     .grown
+.wider:
+    mov     r14d, [r12 + uh2.window]        ; or what the connection's widest came to
+.grown:
+    neg     r15d
+    add     r15d, r14d                      ; what it grew by, and what was taken
+    add     r15d, [r13 + usend.h2_unacked]
+.send:
+    mov     edi, H2_WINDOW_UPDATE
+    mov     esi, [r13 + usend.h2_id]
+    mov     edx, r15d
+    call    uh2_control
+    test    eax, eax
+    jnz     .out
+    add     [r13 + usend.h2_recv_window], r15d
+    mov     dword [r13 + usend.h2_unacked], 0
+    cmp     r14d, [r13 + usend.h2_window]
+    je      .out                            ; (eax 0)
+    mov     [r13 + usend.h2_window], r14d
+    mov     [r12 + uh2.window], r14d        ; (it grew, past every other's: a narrower one takes the widest)
 .out:
+    pop     r15
+    pop     r14
+    pop     r13
+    ret
+.none:
+    xor     eax, eax
+    ret
+
+; -----------------------------------------------------------------------------
+; uh2_far: (C4h) a connection's first credit: how far its server is, by the least round trip the kernel measured on it (TCP_INFO's
+;   tcpi_min_rtt), which no thread of ours or the server's holds up. Not by the smoothed one: a server's kernel holds an
+;   acknowledgment back for the answer to carry it, so next to a server whose answers take 5 ms that one climbs to 4 ms in a dozen
+;   requests. From UH2_FAR_US on its streams begin with UH2_FAR_WINDOW (uh2.first_window), those open take it over (uh2.window), and
+;   windows grow by that round trip (uh2.rtt_us); from nearer uh2.window is UH2_STREAM_WINDOW, which says that the kernel was asked. One
+;   that does not say (before Linux 4.6, or refused): near.
+;   In: rbx = conn, r12 = uh2 (uh2.window 0). Clobbers rax, rcx, rdx, rsi, rdi, r8, r10, r11.
+; -----------------------------------------------------------------------------
+TCP_INFO            equ 11          ; IPPROTO_TCP's option: struct tcp_info
+TCPI_MIN_RTT        equ 148         ; its tcpi_min_rtt, us (0xFFFFFFFF: nothing measured, every segment sent twice - far then)
+FAR_LENGTH          equ TCPI_MIN_RTT + 4    ; the octets asked for: up to there
+FAR_ROOM            equ 168         ; those and the length, 8-aligned and past the return address 16-aligned
+align 16
+uh2_far:
+    sub     rsp, FAR_ROOM
+    mov     edi, [rbx + conn.fd]
+    mov     esi, IPPROTO_TCP
+    mov     edx, TCP_INFO
+    mov     r10, rsp
+    lea     r8, [rsp + FAR_LENGTH]
+    mov     dword [r8], FAR_LENGTH
+    mov     dword [rsp + TCPI_MIN_RTT], 0   ; (what a refusal and an older kernel leave; without it what the stack held would be
+                                            ; read, which no test sees while that is little: mutation testing's HW24)
+    mov     eax, SYS_getsockopt
+    syscall
+    mov     dword [r12 + uh2.window], UH2_STREAM_WINDOW
+    mov     eax, [rsp + TCPI_MIN_RTT]
+    cmp     eax, UH2_FAR_US
+    jb      .near
+    mov     [r12 + uh2.rtt_us], rax
+    mov     dword [r12 + uh2.first_window], UH2_FAR_WINDOW
+    mov     dword [r12 + uh2.window], UH2_FAR_WINDOW
+.near:
+    add     rsp, FAR_ROOM
     ret
 
 ; -----------------------------------------------------------------------------
@@ -5256,6 +5451,8 @@ align 16
 uh2_wait_caller:
     or      dword [rdi + usend.h2_flags], UH2S_CALLER
     inc     dword [r12 + uh2.held]
+    btr     dword [rdi + usend.h2_flags], UH2S_READY_BIT
+    sbb     dword [r12 + uh2.ready], 0      ; (C4h) its read was answered: one fewer ready, if it was (CF)
     jmp     uh2_untime                      ; (a tail call)
 
 ; -----------------------------------------------------------------------------
@@ -5475,7 +5672,8 @@ uh2_touch:
 ;   answer held whole in uh2_answer). An answer that did not stream (no UST_HEAD) fails now (uh2_fail_request: done()
 ;   hears it). A streamed body's reader hears it now when it waits on the server with nothing held - pushed and not
 ;   paused (on_body(NULL, 0, the failure)), or pulled with a read taken (with its buffer and no octets: what a fill read
-;   held is dropped, as C2's stream_finish drops it) - both stream_finish's, through uh2_fail_request; else the record
+;   held is dropped, as C2's stream_finish drops it) - both stream_finish's, through uh2_fail_request; (C4h) a plain read that holds
+;   octets of this turn is answered with them first, and the failure waits as below; else the record
 ;   waits detached with what it holds and the failure (uh2_detach) for the reader's next resume or read
 ;   (ha_uh2_control): a paused or idle reader meets it behind the octets, as it meets an HTTP/1.1 connection's end
 ;   behind the kernel's. (C3b) An upload's pieces held go back first, with the failure (uh2_upload_stop), whichever
@@ -5512,7 +5710,19 @@ uh2_end:
 .pulled:
     cmp     qword [rdi + usend.lent], 0
     je      uh2_detach                      ; (a tail call) no read taken: the failure waits for the next
-    jmp     uh2_fail_request                ; (a tail call) the read waiting gets it
+    cmp     qword [rdi + usend.lent_filled], 0
+    je      uh2_fail_request                ; (a tail call) the read waiting gets it
+    test    dword [rdi + usend.stream], UST_FILL
+    jnz     uh2_fail_request                ; (a tail call) likewise, what it holds dropped
+    push    rdi
+    push    rsi
+    sub     rsp, 8                          ; two pushes + 8: aligned for the call
+    xor     esi, esi
+    call    uh2_answer_read
+    add     rsp, 8
+    pop     rsi
+    pop     rdi
+    jmp     uh2_detach                      ; (a tail call) behind them, for the next read
 
 ; -----------------------------------------------------------------------------
 ; uh2_final: a streamed body's final status goes now with no octets, and its record with it: 1 - UST_FINAL first,

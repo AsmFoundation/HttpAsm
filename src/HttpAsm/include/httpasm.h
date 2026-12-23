@@ -7550,6 +7550,17 @@ typedef struct httpasm_quic_config {
                                            never comes to it: the stream, and with it the connection's
                                            credit, waits for ever */
     void *room_context;                 /* (C4g) room's first argument */
+    uint64_t window_most;               /* (M5's client, C4h; optional) octets a stream's receive window may
+                                           grow to, 2^30 at most; 0: a stream keeps the window params gave
+                                           it. A window is all that comes in a round trip, so a sender far
+                                           away waits for a narrow one: when half of it was consumed in
+                                           less than two round trips since the half before, the
+                                           MAX_STREAM_DATA that follows doubles it, and later streams of the
+                                           connection start from there once a quarter of their own is
+                                           consumed. Under a slow reader or a near peer nothing grows. A
+                                           stream's window is worth no more than the connection's: give
+                                           params.initial_max_data twice as much. Footgun: a stream that was
+                                           read fast and is read no more may hold this much */
 } httpasm_quic_config;
 
 #define HTTPASM_QUIC_EVENT_CONNECTED 1   /* the handshake completed: data/length the protocol, a
@@ -7711,8 +7722,8 @@ int httpasm_quic_config_init(httpasm_quic_config *config);
 /* (M5's client, C4a) Fills config whole with the library's own choices for an HTTP/3 client over tls (a client's,
  * initialized with HTTPASM_TLS_QUIC and offering "h3": kept by pointer) and initializes it, ready for
  * httpasm_upstream_options.quic: QUIC version 1 with version 2 offered; a 30 s idle timeout; up to 256 streams of ours at
- * once, each with a receive window of 1 MiB, and a connection window as wide as all of them together - streams nobody
- * reads can then never hold back one that is read -; 8 unidirectional streams for the server's control and QPACK
+ * once, each with a receive window of 1 MiB, which grows to 16 MiB for a stream that waits for it (window_most), and a connection
+ * window as wide as all of them at 1 MiB together - streams nobody reads can then never hold back one that is read -; 8 unidirectional streams for the server's control and QPACK
  * streams; httpasm_quic_room for octets that come out of order; 1,024 packets in flight; 32 writes a stream until acknowledged. A
  * caller with an opinion changes a field and calls httpasm_quic_config_init again (keep initial_max_data at the streams'
  * windows together, or unread answers can starve one another). Returns 0, or -1: config or tls NULL, or what
@@ -9170,8 +9181,11 @@ typedef enum httpasm_upstream_member_flags {
                                            answer does, within max_response_bytes; (C3a step 2) a
                                            streamed post's streams (httpasm_upstream_post_streamed:
                                            head() at the final head, the body pushed or pulled from
-                                           the stream's frames, its 64 KiB window granted back only
-                                           as the reader takes octets). A request's content goes
+                                           the stream's frames, its window granted back only as the
+                                           reader takes octets). (C4h) A near server may send 64 KiB
+                                           ahead of the reader and what the read that waits has room
+                                           for; one a millisecond away or more 1 MiB, and up to 16 MiB
+                                           while it waits for more. A request's content goes
                                            within the server's flow-control windows: (C3b) an upload's
                                            pieces as DATA frames as they come, each back to on_sent once
                                            in frames, the last ending the stream. With Expect:
@@ -9573,14 +9587,16 @@ typedef int (*httpasm_upstream_body)(void *context, const uint8_t *octets, size_
  * (HTTPASM_UPSTREAM_STREAM_PULL) pulled into the buffers httpasm_upstream_read lends. An answer whose whole body came
  * with its head goes to head() whole, stream NULL, as httpasm_upstream_done would get it: nothing streams. A streamed
  * body is not bounded by the upstream's max_response (it bounds the answers held whole): the reader holds the body, the
- * library one input of it (64 KiB) at most. Before the head, a request is retried and cancelled as a post is; after
+ * library one input of it at most: 64 KiB, or over HTTP/2 and HTTP/3 what the server may send ahead of the reader. Before the head, a request is retried and cancelled as a post is; after
  * it, a failure and a cancel (httpasm_upstream_cancel, the same context) end the body with that status in on_body, and
  * a stop lets it go on within its grace, then ends it (-ECANCELED). No resume or read may follow the stream's final
  * status: serialize them with on_body's final call - one racing it may touch the record after its free. Returns as
  * httpasm_upstream_post; -EINVAL also for a NULL head or on_body, or a flag not known.
  * (C3a step 2) To an HTTP/2 member (HTTPASM_UPSTREAM_MEMBER_H2C) the body comes from its stream's frames: pushed, each
- * DATA frame's octets as they came; pulled, straight into the read waiting (or held for the next). The stream's window
- * (64 KiB) is granted back only as the reader takes octets, so a reader that waits - paused, or no read lent - holds
+ * DATA frame's octets as they came; pulled, straight into the read waiting (or held for the next). (C4h) How far the server
+ * may send ahead of the reader: next to it the stream's window, 64 KiB, and what the read that waits has room for; from a
+ * millisecond away 1 MiB, and up to 16 MiB while it waits for more, for a window a round trip is all that comes. It may send more
+ * only as the reader takes octets, or lends room for them, so a reader that waits - paused, or no read lent - holds
  * that stream's server alone, the connection and its other streams going on, and holds no response timeout. A body
  * whose end, or failure, came while its reader waited stays with the octets held: the reader gets them, then the end
  * - status 1 with the last ones, or the failure on its own (a fill read short of full gets the failure, its octets
@@ -9607,7 +9623,9 @@ int httpasm_upstream_resume(httpasm_server *server, httpasm_upstream_stream *str
  * is answered only once its buffer is full, the body ended (status 1, the octets that came) or it failed: a whole body
  * read into one buffer in one answer - what a caller that buffers the body wants (the read waits for the octets the
  * server has not sent yet, within the response timeout). A cleartext body of known length is read from the socket
- * straight into the buffer; any other is decoded first (chunked framing, TLS records) and copied. One read at a time;
+ * straight into the buffer; any other is decoded first (chunked framing, TLS records) and copied. (C4h) Over HTTP/2 and HTTP/3
+ * a read gets all that came for it in one turn of the connection, many frames or datagrams, and next to an HTTP/2 server its room is
+ * what the server may send: lend a large buffer (a long body read in 256 KiB costs a fraction of one read in 16). One read at a time;
  * between reads nothing is read (nor looked at, as for a pause), so the server's sending waits in TCP for a reader
  * that waits. From any thread. The buffer must stay until on_body returns. Returns 0; -EINVAL (a NULL argument,
  * capacity 0, a flag not known, or a pushed stream); -EBUSY (a read is already on its way); -ECANCELED (its worker

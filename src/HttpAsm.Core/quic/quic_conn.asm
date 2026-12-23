@@ -531,6 +531,9 @@ httpasm_quic_config_init:
     jb      .refused
     cmp     eax, 65535
     ja      .refused
+    ; (M5's client, C4h) What a stream's window may grow to (0: it does not).
+    cmp     qword [r12 + httpasm_quic_config.window_most], HA_QUIC_WINDOW_MOST
+    ja      .refused
     ; (4c) A preferred_address's ID and token are each connection's own (sequence 1: ha_quic_ids_start
     ; makes them); its length stands in here so the writer below judges the rest of it.
     test    qword [r12 + httpasm_quic_config.params + httpasm_quic_params.present], 1 << HTTPASM_QUIC_TP_PREFERRED_ADDRESS

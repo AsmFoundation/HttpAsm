@@ -351,6 +351,27 @@ internal static unsafe class QuicLoss
         return line.ToString();
     }
 
+    /// <summary>(M5's client, C4h) Up to where the peer lets a stream send (its largest MAX_STREAM_DATA, or its parameters' limit), read white-box - once the
+    /// stream is over too, for as long as no other took its slot.</summary>
+    /// <param name="c">The connection's memory.</param>
+    /// <param name="stream">The stream.</param>
+    /// <returns>The limit, or 0 when no slot has the stream.</returns>
+    public static ulong SendLimit(byte* c, ulong stream)
+    {
+        byte* streams = *(byte**)(c + StreamsAt);
+        uint slots = *(uint*)(c + SlotCountAt);
+        for (uint i = 0; streams is not null && i < slots; i++)
+        {
+            byte* s = streams + ((nint)i << 9);
+            if (*(ulong*)(s + StreamIdAt) == stream && *(ulong*)(s + SendLimitAt) != 0)
+            {
+                return *(ulong*)(s + SendLimitAt);
+            }
+        }
+
+        return 0;
+    }
+
     /// <summary>(M5's client, C4g) The octets of a stream the peer acknowledged behind the first ones it has not, read white-box.</summary>
     /// <param name="c">The connection's memory.</param>
     /// <param name="stream">The stream.</param>
@@ -508,6 +529,11 @@ internal static unsafe class QuicLoss
     /// <param name="e">The connection.</param>
     /// <returns>Microseconds.</returns>
     public static ulong LatestRtt(QuicEndpoint e) => *(ulong*)(e.Connection + LatestRttAt);
+
+    /// <summary>(M5's client, C4h) The smoothed RTT (RFC 9002 5.3; .smoothed_rtt, right behind the latest sample), by which a stream's window grows.</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>Microseconds (0: no sample yet).</returns>
+    public static ulong SmoothedRtt(QuicEndpoint e) => *(ulong*)(e.Connection + LatestRttAt + 8);
 
     /// <summary>A space's records as its ring holds them, oldest first: each one's packet number, flags (QR_*), octets and
     /// send time.</summary>

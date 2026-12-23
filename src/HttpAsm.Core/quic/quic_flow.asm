@@ -58,6 +58,8 @@ extern ha_quic_ids_out
 extern ha_quic_ids_acked
 extern ha_quic_ids_lost
 extern ha_quic_loss_forget
+extern ha_quic_window_next                  ; quic_stream.asm (C4h)
+extern ha_quic_window_told
 
 HF_SHIFT_STREAM     equ HA_QUIC_STREAM_SHIFT ; (512 octets a stream since M4 step 5a: conn.inc, quic_stream.asm's check)
 
@@ -442,7 +444,7 @@ ha_quic_flow_out:
     mov     r8d, SK_STOP
     call    .record
 .max_stream_data:
-    ; MAX_STREAM_DATA (19.10): consumed + window - unless the final size came meanwhile, or the
+    ; MAX_STREAM_DATA (19.10): consumed + window, (C4h) which may grow here - unless the final size came meanwhile, or the
     ; caller stopped the stream, which make it moot.
     test    byte [r12 + ha_quic_stream.owed], SO_MAX_DATA
     jz      .stream_blocked
@@ -450,12 +452,13 @@ ha_quic_flow_out:
     jnz     .max_stream_data_moot
     call    .ring
     jc      .done
+    call    ha_quic_window_next             ; (keeps rdi, the cursor)
     mov     rbp, [r12 + ha_quic_stream.consumed]
-    add     rbp, [r12 + ha_quic_stream.recv_window]
+    add     rbp, rax
     mov     ecx, HTTPASM_QUIC_FRAME_MAX_STREAM_DATA
     call    .pair
     jc      .done
-    mov     [r12 + ha_quic_stream.recv_limit], rbp
+    call    ha_quic_window_told
     mov     rsi, [r12 + ha_quic_stream.id]
     mov     rdx, rbp
     mov     r8d, SK_MAX_STREAM_DATA

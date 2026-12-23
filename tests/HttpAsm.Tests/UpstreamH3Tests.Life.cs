@@ -63,6 +63,7 @@ public sealed unsafe partial class UpstreamH3Tests
         Assert.Equal(-1, Native.QuicConfigH3Client(raw, tcp.Pointer));                          // not QUIC's
         Assert.Equal(256u, client.Config->Streams);
         Assert.Equal(client.Config->Params.InitialMaxStreamDataBidiLocal * client.Config->Streams, client.Config->Params.InitialMaxData);
+        Assert.Equal((1UL << 20, 16UL << 20), (client.Config->Params.InitialMaxStreamDataBidiLocal, client.Config->WindowMost));
         Assert.NotEqual(0UL, client.Config->Memory);
     }
 

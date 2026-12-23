@@ -371,7 +371,7 @@ internal unsafe struct HttpAsmUpstreamOptions
 }
 
 /// <summary>
-/// (C4d) A QUIC client's settings (httpasm.h's httpasm_quic_config, 488 octets), shared by every HTTP/3 connection a handler
+/// (C4d) A QUIC client's settings (httpasm.h's httpasm_quic_config, 496 octets), shared by every HTTP/3 connection a handler
 /// opens and read-only while they run. httpasm_quic_config_h3_client fills it whole with the library's own choices for an
 /// HTTP/3 client; the handler changes one of them, the idle timeout, and has the library check it again. Every other
 /// field is carried as octets, so the size check covers the structure; the handler never moves it (the connections keep a
@@ -392,7 +392,7 @@ internal unsafe struct HttpAsmQuicConfig
     /// own when that is shorter, is gone (RFC 9000 10.1).</summary>
     public ulong MaxIdleTimeout;
     /// <summary>The rest of params, and the fields after them.</summary>
-    public fixed ulong Rest[57];
+    public fixed ulong Rest[58];
 }
 
 /// <summary>

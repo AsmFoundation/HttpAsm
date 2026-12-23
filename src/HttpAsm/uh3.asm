@@ -104,6 +104,7 @@ UH3C_IDLE_MS        equ 30000
 UH3C_STREAMS        equ 256
 UH3C_STREAM_WINDOW  equ 1 << 20
 UH3C_WINDOW         equ UH3C_STREAMS * UH3C_STREAM_WINDOW
+UH3C_WINDOW_MOST    equ 16 << 20        ; (C4h) .NET's most for an HTTP/2 stream
 UH3C_UNI_WINDOW     equ 65536
 UH3C_FLIGHT         equ 1024
 UH3C_SEGMENTS       equ 32
@@ -147,6 +148,7 @@ httpasm_quic_config_h3_client:
     mov     qword [rdx + httpasm_quic_config.params + httpasm_quic_params.initial_max_stream_data_bidi_local], UH3C_STREAM_WINDOW
     mov     qword [rdx + httpasm_quic_config.params + httpasm_quic_params.initial_max_stream_data_uni], UH3C_UNI_WINDOW
     mov     qword [rdx + httpasm_quic_config.params + httpasm_quic_params.initial_max_streams_uni], HC_UNIS
+    mov     qword [rdx + httpasm_quic_config.window_most], UH3C_WINDOW_MOST
     mov     qword [rdx + httpasm_quic_config.params + httpasm_quic_params.present], UH3C_PRESENT
     mov     rdi, rdx
     jmp     httpasm_quic_config_init        ; (a tail call)

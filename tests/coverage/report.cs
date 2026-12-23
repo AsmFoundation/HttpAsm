@@ -14,7 +14,8 @@
 // Writes a summary per source file, then every marker that did not run, to stdout (Markdown).
 //
 // The gate fails (exit 1) on a marker that did not run and is not listed, and on a listed one
-// that did run (the list must not go stale); --report-only prints without failing. Two kinds of
+// that did run (the list must not go stale: it says of each marker that did how many processes ran it, and the command
+// line of one); --report-only prints without failing. Two kinds of
 // entry are exempt from the second rule, and may run or not in any one run (they must still
 // match markers of the build):
 //   - "race:" names a branch only a race takes, between threads (two answers claiming one
@@ -244,6 +245,8 @@ internal static partial class Coverage
             Console.WriteLine($"- stale: {key.Replace('\t', ' ')} (listed {count}; not run at lines {(lines.Length == 0 ? "none" : lines)})");
         }
 
+        PrintWho(dumps, maps, [.. stale.Select(s => s.Key)]);
+
         return reportOnly || (unlisted.Count == 0 && stale.Count == 0 && hidden == 0) ? 0 : 1;
     }
 
@@ -362,6 +365,51 @@ internal static partial class Coverage
         }
 
         return read;
+    }
+
+    /// <summary>Prints who ran the markers of stale keys: for each, how many of the run's processes, and the command line of one. A marker that
+    /// one process in thousands ran is the one listed, and that program is where to look. Reads every dump again, so only a gate that fails
+    /// pays for it.</summary>
+    /// <param name="dumps">The dumps' directory.</param>
+    /// <param name="maps">Every object's map, by its hash.</param>
+    /// <param name="keys">The stale keys (none: nothing is read or printed).</param>
+    private static void PrintWho(string dumps, Dictionary<ulong, ObjectMap> maps, HashSet<string> keys)
+    {
+        if (keys.Count == 0)
+        {
+            return;
+        }
+
+        var ran = maps.Values.SelectMany(m => m.Markers).Where(m => keys.Contains(m.Key)).ToDictionary(m => m, _ => (Processes: 0, Command: "?"));
+        int all = 0;
+        foreach (string path in Directory.EnumerateFiles(dumps, "cov-*.bin"))
+        {
+            byte[] data = File.ReadAllBytes(path);
+            int mark = data.AsSpan().LastIndexOf("HACMD001"u8);
+            string command = mark < 0 ? "?" : Encoding.UTF8.GetString(data, mark + 8, data.Length - mark - 8).Replace('\0', ' ').Trim();
+            all++;
+            for (int at = 0; at + 24 <= data.Length;)
+            {
+                if (!data.AsSpan(at, 8).SequenceEqual(Magic))
+                {
+                    at += 8;
+                    continue;
+                }
+
+                ObjectMap map = maps[BitConverter.ToUInt64(data, at + 8)];    // (ReadDumps refused a region without one)
+                foreach (Marker marker in map.Markers.Where(m => keys.Contains(m.Key) && data[at + 24 + m.Id] != 0))
+                {
+                    ran[marker] = (ran[marker].Processes + 1, command);
+                }
+
+                at = (at + 24 + map.Markers.Count + 7) & ~7;
+            }
+        }
+
+        foreach (var (marker, who) in ran.OrderBy(r => r.Value.Processes))
+        {
+            Console.WriteLine($"  - {marker.File}:{marker.Line} {marker.Kind} ran in {who.Processes} of {all} processes{(who.Processes == 0 ? "" : $", one of them: {who.Command}")}");
+        }
     }
 
     /// <summary>Prints, per source file, how many blocks and branch edges ran.</summary>

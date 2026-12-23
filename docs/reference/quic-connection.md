@@ -343,6 +343,17 @@ typedef struct httpasm_quic_config {
                                            never comes to it: the stream, and with it the connection's
                                            credit, waits for ever */
     void *room_context;                 /* (C4g) room's first argument */
+    uint64_t window_most;               /* (M5's client, C4h; optional) octets a stream's receive window may
+                                           grow to, 2^30 at most; 0: a stream keeps the window params gave
+                                           it. A window is all that comes in a round trip, so a sender far
+                                           away waits for a narrow one: when half of it was consumed in
+                                           less than two round trips since the half before, the
+                                           MAX_STREAM_DATA that follows doubles it, and later streams of the
+                                           connection start from there once a quarter of their own is
+                                           consumed. Under a slow reader or a near peer nothing grows. A
+                                           stream's window is worth no more than the connection's: give
+                                           params.initial_max_data twice as much. Footgun: a stream that was
+                                           read fast and is read no more may hold this much */
 } httpasm_quic_config;
 ```
 
@@ -538,8 +549,8 @@ int httpasm_quic_config_init(httpasm_quic_config *config);
 /* (M5's client, C4a) Fills config whole with the library's own choices for an HTTP/3 client over tls (a client's,
  * initialized with HTTPASM_TLS_QUIC and offering "h3": kept by pointer) and initializes it, ready for
  * httpasm_upstream_options.quic: QUIC version 1 with version 2 offered; a 30 s idle timeout; up to 256 streams of ours at
- * once, each with a receive window of 1 MiB, and a connection window as wide as all of them together - streams nobody
- * reads can then never hold back one that is read -; 8 unidirectional streams for the server's control and QPACK
+ * once, each with a receive window of 1 MiB, which grows to 16 MiB for a stream that waits for it (window_most), and a connection
+ * window as wide as all of them at 1 MiB together - streams nobody reads can then never hold back one that is read -; 8 unidirectional streams for the server's control and QPACK
  * streams; httpasm_quic_room for octets that come out of order; 1,024 packets in flight; 32 writes a stream until acknowledged. A
  * caller with an opinion changes a field and calls httpasm_quic_config_init again (keep initial_max_data at the streams'
  * windows together, or unread answers can starve one another). Returns 0, or -1: config or tls NULL, or what

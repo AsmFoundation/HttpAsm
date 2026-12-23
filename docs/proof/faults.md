@@ -36,8 +36,8 @@ One run of the scenario is a whole life, through the public API as any caller dr
   ways (pushed to a callback, and pulled read by read with the octets between reads held). Then an HTTP/2
   origin of the program's own, which plays a script on each connection - bursts of SETTINGS and PING
   frames, a frame that breaks the protocol, a body past its content-length, windows taken to their grant,
-  a pulled body's octets past its read, a lent body answered before it all left, an upload whose last
-  piece is empty.
+  a pulled body's octets past its read, and more of them than their first room takes, a lent body answered before
+  it all left, an upload whose last piece is empty.
 - **The upstream client over HTTP/3:** an upstream over IPv6 and one over IPv4, whose member speaks HTTP/3 on
   the same server's UDP side - a request on each (the worker's HTTP/3 side made at the first dial), a 64 KB
   head cut between datagrams, a 2 MiB answer, a 200,000-octet POST echoed, an upload in pieces small (copied)

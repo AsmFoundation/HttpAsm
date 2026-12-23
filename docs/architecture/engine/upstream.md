@@ -76,6 +76,35 @@ answered before closed without an octet of its answer.
 - **A reader that waits holds back its own stream:** a streamed body's window is granted back as its reader takes octets,
   while the connection's other streams go on.
 
+## How far an answer may come ahead of its reader
+
+What a server may send on a stream before it hears from the stream's reader is all that comes in a round trip. No one width is right on every
+path. From far away a narrow window starves the reader. Next to the server, what comes before anybody asked for it is held and
+copied twice, and a wide window makes that most of an answer. So over HTTP/2 it depends on how far the server is:
+
+- **Next to the server a reader's read is its window.** The server may send what the waiting read has room for, and 64 KiB past that. It all
+  goes straight into the read's buffer, so a reader gains by lending a large one. One that asks for nothing holds no more than those 64
+  KiB and what its last read left of its room.
+- **From a millisecond away on, the window follows what the path carries.** A stream begins with 1 MiB. Its window doubles, to 16 MiB at
+  most, while it is what the server waits for: when a quarter of it was taken in less than a round trip since the quarter before. Under a
+  slow reader it stays. The connection remembers the widest its streams came to, and a later stream takes that over with its first credit.
+
+How far the server is the kernel knows: the least round trip it measured on the connection, asked once, at the first credit. The smoothed one would
+not do. A server's kernel holds an acknowledgment back for the answer to carry it, so next to a server whose answers take 5 ms that one
+climbs to 4 ms within a dozen requests.
+
+Over HTTP/3 a stream begins with 1 MiB wherever the server is, and grows by the same rule with QUIC's own round trip (see
+[Streams](../quic/streams.md)).
+
+**A read is answered once a turn of its connection,** with all that came for it: every frame that the socket held, every datagram of a batch. One frame
+alone would be 16 KiB, one datagram 1.4, and the rest would wait for the next read, copied twice. A read that asks to be filled waits
+until it is.
+
+**Footgun:** a stream that was read fast and then is read no more may hold as much as its window came to, or as its last read had room for.
+
+What it brings is measured in the HttpClient handler's benchmarks, [from afar](../../benchmarks/httpclient.md#on-a-long-path) and
+[next to the server](../../benchmarks/httpclient.md#http2).
+
 ## HTTP/3
 
 Each connection has a UDP socket of its own, connected, whose reads take a whole GRO batch and whose writes are trains of

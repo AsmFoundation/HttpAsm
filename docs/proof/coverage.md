@@ -24,7 +24,8 @@ The gate reads `tests/coverage/unreachable.tsv`: one line per mark the tests do 
 reason. It fails when:
 
 - a mark did not run and is not listed;
-- a listed mark ran: the entry is stale, and goes;
+- a listed mark ran: the entry is stale, and goes; the report names the line, how many of the run's processes ran it, and the command
+  line of one, for a mark that one process in thousands ran is where a reason was wrong;
 - code could not be marked by the build.
 
 Each reason starts with its kind:

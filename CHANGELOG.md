@@ -10,6 +10,21 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Added: large answers at the speed of their path, over HTTP/2 and HTTP/3 (2026-12-23)
+
+An answer comes no faster than its stream's receive window a round trip, and a client's windows were fixed: 64 KiB over HTTP/2, 1 MiB over HTTP/3. From
+far away a window doubles now while it is what the server waits for, to 16 MiB at most, and later streams of the connection take over what one came to.
+Next to an HTTP/2 server a reader's read is its window: the server may send what it has room for, and 64 KiB past that. `HttpAsmHandler` and
+`httpasm_upstream_*` do so over both protocols, `httpasm_client_*` over HTTP/3.
+
+- `httpasm_quic_config.window_most`: what a QUIC stream's receive window may grow to. 0, the default, leaves windows as the transport parameters gave
+  them, a server's too; `httpasm_quic_config_h3_client` sets 16 MiB. The structure grew to 496 octets.
+- An HTTP/2 stream begins with 1 MiB where the server is a millisecond away or more, by the least round trip the kernel measured (`TCP_INFO`), else with 64 KiB
+  as before.
+- `httpasm_upstream_read` of an HTTP/2 or HTTP/3 answer gets everything that came in one turn of the connection, where it got the first frame's octets or the
+  first datagram's. Lend large buffers.
+- A stream that was read fast and then is not read at all may hold as much as its window came to, or as its last read had room for. Not released yet.
+
 ### Fixed: a client's requests waited for other programs on a busy host (2026-12-23)
 
 Since C3e the workers behind `HttpAsmHandler` ran under Linux's `SCHED_BATCH`, which gathers requests into batches. On a CPU that another program

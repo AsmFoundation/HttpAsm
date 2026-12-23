@@ -102,8 +102,11 @@ typedef enum httpasm_upstream_member_flags {
                                            answer does, within max_response_bytes; (C3a step 2) a
                                            streamed post's streams (httpasm_upstream_post_streamed:
                                            head() at the final head, the body pushed or pulled from
-                                           the stream's frames, its 64 KiB window granted back only
-                                           as the reader takes octets). A request's content goes
+                                           the stream's frames, its window granted back only as the
+                                           reader takes octets). (C4h) A near server may send 64 KiB
+                                           ahead of the reader and what the read that waits has room
+                                           for; one a millisecond away or more 1 MiB, and up to 16 MiB
+                                           while it waits for more. A request's content goes
                                            within the server's flow-control windows: (C3b) an upload's
                                            pieces as DATA frames as they come, each back to on_sent once
                                            in frames, the last ending the stream. With Expect:
@@ -609,14 +612,16 @@ typedef int (*httpasm_upstream_body)(void *context, const uint8_t *octets, size_
  * (HTTPASM_UPSTREAM_STREAM_PULL) pulled into the buffers httpasm_upstream_read lends. An answer whose whole body came
  * with its head goes to head() whole, stream NULL, as httpasm_upstream_done would get it: nothing streams. A streamed
  * body is not bounded by the upstream's max_response (it bounds the answers held whole): the reader holds the body, the
- * library one input of it (64 KiB) at most. Before the head, a request is retried and cancelled as a post is; after
+ * library one input of it at most: 64 KiB, or over HTTP/2 and HTTP/3 what the server may send ahead of the reader. Before the head, a request is retried and cancelled as a post is; after
  * it, a failure and a cancel (httpasm_upstream_cancel, the same context) end the body with that status in on_body, and
  * a stop lets it go on within its grace, then ends it (-ECANCELED). No resume or read may follow the stream's final
  * status: serialize them with on_body's final call - one racing it may touch the record after its free. Returns as
  * httpasm_upstream_post; -EINVAL also for a NULL head or on_body, or a flag not known.
  * (C3a step 2) To an HTTP/2 member (HTTPASM_UPSTREAM_MEMBER_H2C) the body comes from its stream's frames: pushed, each
- * DATA frame's octets as they came; pulled, straight into the read waiting (or held for the next). The stream's window
- * (64 KiB) is granted back only as the reader takes octets, so a reader that waits - paused, or no read lent - holds
+ * DATA frame's octets as they came; pulled, straight into the read waiting (or held for the next). (C4h) How far the server
+ * may send ahead of the reader: next to it the stream's window, 64 KiB, and what the read that waits has room for; from a
+ * millisecond away 1 MiB, and up to 16 MiB while it waits for more, for a window a round trip is all that comes. It may send more
+ * only as the reader takes octets, or lends room for them, so a reader that waits - paused, or no read lent - holds
  * that stream's server alone, the connection and its other streams going on, and holds no response timeout. A body
  * whose end, or failure, came while its reader waited stays with the octets held: the reader gets them, then the end
  * - status 1 with the last ones, or the failure on its own (a fill read short of full gets the failure, its octets
@@ -655,7 +660,9 @@ int httpasm_upstream_resume(httpasm_server *server, httpasm_upstream_stream *str
  * is answered only once its buffer is full, the body ended (status 1, the octets that came) or it failed: a whole body
  * read into one buffer in one answer - what a caller that buffers the body wants (the read waits for the octets the
  * server has not sent yet, within the response timeout). A cleartext body of known length is read from the socket
- * straight into the buffer; any other is decoded first (chunked framing, TLS records) and copied. One read at a time;
+ * straight into the buffer; any other is decoded first (chunked framing, TLS records) and copied. (C4h) Over HTTP/2 and HTTP/3
+ * a read gets all that came for it in one turn of the connection, many frames or datagrams, and next to an HTTP/2 server its room is
+ * what the server may send: lend a large buffer (a long body read in 256 KiB costs a fraction of one read in 16). One read at a time;
  * between reads nothing is read (nor looked at, as for a pause), so the server's sending waits in TCP for a reader
  * that waits. From any thread. The buffer must stay until on_body returns. Returns 0; -EINVAL (a NULL argument,
  * capacity 0, a flag not known, or a pushed stream); -EBUSY (a read is already on its way); -ECANCELED (its worker

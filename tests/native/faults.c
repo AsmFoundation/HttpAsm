@@ -2218,12 +2218,12 @@ static void origin_end(void)
 }
 
 /* The scripts' octets (origin_build): frames written one after another into origin_octets, each chunk a range of it. */
-static uint8_t origin_octets[96 << 10];
+static uint8_t origin_octets[192 << 10];
 static size_t origin_used;
 
 /* origin_frame: one frame appended to origin_octets: its 9-octet header (RFC 9113 4.1: the payload's length, type,
  * flags and stream) and length octets of payload - payload's, or zeros when payload is NULL (PING's opaque data,
- * DATA's content). The scripts' sum stays far below origin_octets' room (origin_build's frames: about 60 KB). */
+ * DATA's content). The scripts' sum stays below origin_octets' room (origin_build's frames: about 130 KB). */
 static void origin_frame(uint8_t type, uint8_t flags, uint32_t stream, const void *payload, uint32_t length)
 {
     uint8_t *p = origin_octets + origin_used;
@@ -2265,6 +2265,7 @@ static void origin_chunk_end(struct origin_chunk *c, size_t mark, uint8_t type, 
  * the static table's: :status 200 (index 8, indexed), content-length (index 28: 0x0f 0x0d), :status 100 (name 8). */
 static struct origin_script os_acks, os_goaway, os_reset, os_raise;         /* origin_steps' first step */
 static struct origin_script os_whole, os_grant, os_hold, os_lent, os_upload; /* its second */
+static struct origin_script os_held;                                        /* (C4h) its second too */
 static struct origin_script os_full, os_more;                                /* (C4d) its third */
 
 /* origin_build: every script's frames, once (the first origin_steps run: the count runs' parent makes them, and the
@@ -2316,10 +2317,10 @@ static void origin_build(void)
     origin_frame(OF_DATA, OF_END_STREAM, 1, "x", 1);
     origin_chunk_end(&os_raise.chunks[0], mark, OF_HEADERS, 0, 1);
     os_raise.count = 1;
-    /* whole: an answer of 40,000 octets (within the stream's 64 KiB: no raise), 32,384 of them first - taken whole, they
-     * are below what is left of the window (33,152), so no WINDOW_UPDATE goes -; once the client's SETTINGS ACK says that
-     * turn was flushed, 10 PINGs and 2 SETTINGS (170 + 18 = 188) and 1,000 octets more: 33,384 taken passes the 32,152
-     * left, and the stream's WINDOW_UPDATE passes the room (201 > 195: uh2_data's own); then the rest, the end */
+    /* whole: an answer of 40,000 octets (within the stream's 64 KiB: no raise), 32,384 of them first - the first 16,384 are a
+     * quarter of the window, whose WINDOW_UPDATE finds room (9 + 13), the 16,000 behind them are not -; once the client's
+     * SETTINGS ACK says that turn was flushed, 10 PINGs and 2 SETTINGS (170 + 18 = 188) and 1,000 octets more: 17,000 taken
+     * since pass the quarter, and the stream's WINDOW_UPDATE passes the room (201 > 195: uh2_data's own); then the rest, the end */
     mark = origin_used;
     origin_frame(OF_SETTINGS, 0, 0, NULL, 0);
     origin_frame(OF_HEADERS, OF_END_HEADERS, 1, status_200_length_40000, sizeof status_200_length_40000);
@@ -2333,7 +2334,7 @@ static void origin_build(void)
     origin_frame(OF_DATA, OF_END_STREAM, 1, NULL, 40000 - 16384 - 16000 - 1000);
     origin_chunk_end(&os_whole.chunks[1], mark, OF_SETTINGS, OF_ACK, 1);
     os_whole.count = 2;
-    /* grant: a streamed body (pushed) - 16,000 octets taken, under UH2_GRANT (16 KiB): nothing granted -; then, its
+    /* grant: a streamed body (pushed) - 16,000 octets taken, under a quarter of its window (16 KiB): nothing granted -; then, its
      * turn flushed, the same 188 and 1,000 octets more: the WINDOW_UPDATE granting 17,000 passes the room (201 > 195:
      * uh2_stream_grant's); then an empty DATA ends the body */
     mark = origin_used;
@@ -2360,6 +2361,23 @@ static void origin_build(void)
     origin_frame(OF_HEADERS, OF_END_HEADERS | OF_END_STREAM, 3, status_200, sizeof status_200);
     origin_chunk_end(&os_hold.chunks[1], mark, OF_HEADERS, 0, 2);
     os_hold.count = 2;
+    /* held: (C4h) what waits for a reader outgrows its first room of 64 KiB (uh2_hold's second allocation). The first read's 200,000
+     * octets of room are the server's to fill (uh2_credit); it gets 100, once the second request's HEADERS came. Then, with no read
+     * taken, 70,000 more in one write, once the third's came, and the end; the second and third answered */
+    mark = origin_used;
+    origin_frame(OF_SETTINGS, 0, 0, NULL, 0);
+    origin_frame(OF_HEADERS, OF_END_HEADERS, 1, status_200, sizeof status_200);
+    origin_chunk_end(&os_held.chunks[0], mark, OF_HEADERS, 0, 1);
+    mark = origin_used;
+    origin_frame(OF_DATA, 0, 1, NULL, 100);
+    origin_frame(OF_HEADERS, OF_END_HEADERS | OF_END_STREAM, 3, status_200, sizeof status_200);
+    origin_chunk_end(&os_held.chunks[1], mark, OF_HEADERS, 0, 2);
+    mark = origin_used;
+    origin_frames(4, OF_DATA, 0, 1, NULL, 16384);
+    origin_frame(OF_DATA, OF_END_STREAM, 1, NULL, 70000 - 4 * 16384);
+    origin_frame(OF_HEADERS, OF_END_HEADERS | OF_END_STREAM, 5, status_200, sizeof status_200);
+    origin_chunk_end(&os_held.chunks[2], mark, OF_HEADERS, 0, 3);
+    os_held.count = 3;
     /* lent: a POST whose 100,000 lent octets pass the default windows (65,535 sent, then it waits): the answer's head
      * comes first, so the rest is copied before head() hands the body back (uh2_stream_head's block); "ok" ends it */
     mark = origin_used;
@@ -2475,6 +2493,48 @@ static int origin_hold(httpasm_server *client)
             int end = stream_wait_final(&o, 0);
             int answered = posted == 0 ? post_finish(&second, 200, 0) : 16;
             result = end == 1 && o.status == 200 && o.total == 1000 && answered == 0 ? 0 : 16;
+        }
+        httpasm_upstream_destroy(upstream);
+    }
+    origin_end();
+    return result;
+}
+
+/* origin_held: (C4h) the held script's connection: a pulled GET of "/" whose head comes first; a read of 200,000 octets lent, and a second GET
+ * posted, the origin's mark that the worker took the read; the read's 100 octets waited for; then a third GET, whose answer comes behind the
+ * 70,000 that wait for the next read; and those read to the body's end. Returns 0 when the body was 70,100 octets ended whole and the others answered
+ * 200 with no body, else 16. */
+static int origin_held(httpasm_server *client)
+{
+    static uint8_t buffer[200000];
+    origin_begin(&os_held);
+    httpasm_upstream *upstream = origin_upstream(0);
+    int result = 16;
+    if (upstream != NULL) {
+        struct stream_outcome o = STREAM_OUTCOME;
+        httpasm_request get = request_of("GET", "/", 0);
+        if (httpasm_upstream_post_streamed(client, upstream, &get, NULL, 0, HTTPASM_UPSTREAM_STREAM_PULL, stream_head,
+                                           stream_body, &o) == 0) {
+            struct post_outcome second = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
+            struct post_outcome third = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
+            int marked = 16, held = 16;
+            if (stream_wait_head(&o) != NULL) {
+                int calls = stream_read_lent(client, &o, buffer, sizeof buffer);
+                if (calls >= 0) {
+                    marked = post_begin(client, upstream, &get, &second);
+                    pthread_mutex_lock(&o.lock);
+                    while (o.calls == calls && !o.final)
+                        pthread_cond_wait(&o.cond, &o.lock);
+                    pthread_mutex_unlock(&o.lock);
+                    if (post_begin(client, upstream, &get, &third) == 0)
+                        held = post_finish(&third, 200, 0);
+                    while (stream_read_wait(client, &o, buffer, sizeof buffer) == 0)
+                        ;
+                }
+            }
+            int end = stream_wait_final(&o, 0);
+            int answered = marked == 0 ? post_finish(&second, 200, 0) : 16;
+            result = end == 1 && o.status == 200 && o.total == 70100 && answered == 0 && held == 0 ? 0 : 16;
         }
         httpasm_upstream_destroy(upstream);
     }
@@ -2634,7 +2694,7 @@ static int origin_more(httpasm_server *client)
  *     uh2_ping), the GOAWAY of a connection error (uh2_conn_error), the RST_STREAM of a stream's (uh2_control under
  *     uh2_stream_error), the WINDOW_UPDATE raising an answer held whole (uh2_section);
  *   - the windows granted - an answer held whole's (uh2_data's), a streamed body's (uh2_stream_grant) -, a pulled body's
- *     octets held past its read (uh2_deliver's .pull), a lent body's rest copied when the answer came first
+ *     octets held past its read (uh2_deliver's .pull) and (C4h) more of them than their first room takes, a lent body's rest copied when the answer came first
  *     (uh2_stream_head), and an upload's empty last piece (its empty DATA frame's room, uh2_send_data);
  *   - (C4d) one connection more beside a full one (origin_more).
  * The origin (its listener, eventfd and thread) is made in the first step and ended in the last (whatever ran).
@@ -2666,6 +2726,8 @@ static int origin_steps(int run, httpasm_server *client)
         result = origin_stream(client);
     if (result == 0)
         result = origin_hold(client);
+    if (result == 0)
+        result = origin_held(client);
     if (result == 0)
         result = origin_lent(client);
     if (result == 0)

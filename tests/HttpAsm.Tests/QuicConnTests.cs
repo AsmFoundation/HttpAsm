@@ -232,7 +232,7 @@ public sealed unsafe class QuicConnTests
         Assert.Equal((uint)sizeof(HttpAsmAddress), Native.StructSize(87));
         Assert.Equal(48u, Native.StructSize(88));
         Assert.Equal((uint)sizeof(QuicPath), Native.StructSize(88));
-        Assert.Equal(488u, Native.StructSize(89));
+        Assert.Equal(496u, Native.StructSize(89));
         Assert.Equal((uint)sizeof(QuicConfig), Native.StructSize(89));
         Assert.Equal(40u, Native.StructSize(90));
         Assert.Equal((uint)sizeof(QuicEvent), Native.StructSize(90));

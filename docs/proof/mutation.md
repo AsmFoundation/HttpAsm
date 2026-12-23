@@ -67,6 +67,7 @@ where the code could be wrong and the suite would stay green.
 | The pacer's gate by the least RTT | `quic_cc.asm`'s `qc_bucket`: both bounds, and which RTT each reads | 6 | All caught |
 | How a client's workers are scheduled | `upstream.asm`'s rule for `SCHED_BATCH` - the count, the timed waits, the rest - and what `worker_main` asks when a worker starts | 27 | 23 caught: 17 at once, 6 by tests written or put right for them. 4 change nothing a test could see - a millisecond once in ten, a rest's bound two minutes away -, each said beside its code |
 | QUIC's receive buffers | `udp.asm`'s `ha_udp_room` and the three places that call it, under a kernel limit that grants what it asks and under a default larger than that | 9 | All caught |
+| How far an answer may come ahead of its reader | `quic_stream.asm`'s rule for a window that grows, `quic_flow.asm`'s frame that tells it, the two HTTP/3 clients' setting; `uh2.asm`'s credit next to a server and from afar, which server is far, and the reads answered as a turn ends | 79 | 75 caught, two of them by tests written for them: a width that no stream grew to, noted all the same, would have widened the server's own narrower streams, and an answer held whole would have lost its raised window after its first megabyte. 2 retired with checks that decided nothing. 2 show only where memory runs out at one place, or by what the stack held before, each said beside its code |
 
 ## What the mutants found
 

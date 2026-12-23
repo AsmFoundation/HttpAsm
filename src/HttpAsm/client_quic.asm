@@ -100,6 +100,7 @@ QC_BUFFER           equ 16384       ; the body's room to start with (it grows as
 QC_IDLE_MS          equ 30000       ; max_idle_timeout (RFC 9000 10.1)
 QC_WINDOW           equ 16 << 20    ; initial_max_data: the connection's receive window
 QC_STREAM_WINDOW    equ 4 << 20     ; initial_max_stream_data_bidi_local: each response's
+QC_WINDOW_MOST      equ 16 << 20    ; (M5's client, C4h) config.window_most: what a response's window grows to
 QC_UNI_WINDOW       equ 65536       ; initial_max_stream_data_uni: the server's control and QPACK streams
 QC_STREAMS          equ 128         ; config.streams: our own streams open at once - the control stream and up to 127
                                     ; requests of an exchange in flight (the server's MAX_STREAMS is the other bound)
@@ -501,6 +502,7 @@ httpasm_client_connect_quic:
     mov     dword [r12 + qclient.config + httpasm_quic_config.versions], HTTPASM_QUIC_V1
     mov     dword [r12 + qclient.config + httpasm_quic_config.versions + 4], HTTPASM_QUIC_V2
     mov     dword [r12 + qclient.config + httpasm_quic_config.streams], QC_STREAMS
+    mov     qword [r12 + qclient.config + httpasm_quic_config.window_most], QC_WINDOW_MOST
     lea     rdi, [r12 + qclient.config + httpasm_quic_config.params]
     mov     qword [rdi + httpasm_quic_params.max_idle_timeout], QC_IDLE_MS
     mov     qword [rdi + httpasm_quic_params.initial_max_data], QC_WINDOW

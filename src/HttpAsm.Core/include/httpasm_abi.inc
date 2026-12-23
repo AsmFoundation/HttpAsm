@@ -2147,6 +2147,8 @@ struc httpasm_quic_config
                                     ; out of order past .reassembly, up to the receive window and a quarter more
                                     ; (0: none - what finds no block is dropped, unacknowledged)
     .room_context:      resq 1      ; in (C4g): its first argument
+    .window_most:       resq 1      ; in (M5's client, C4h; optional): what a stream's receive window grows to while it is what the
+                                    ; peer waits for, octets (0: it stays as .params gave it)
 endstruc
 
 ; An event httpasm_quic_receive (and _expire) reports (40 octets).

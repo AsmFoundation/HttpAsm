@@ -903,7 +903,9 @@ ha_quic_credit_streams:
 ; past what we last advertised (RFC 9000 4.2; never waiting for STREAM_DATA_BLOCKED, 4.2-5): the
 ; value goes out when the frame is written, consumed + window. Not once its final size is known
 ; (no more data can come), it is stopped, or the peer reset it; not with a window of 0 (the
-; caller's choice: the peer never sends on such streams).
+; caller's choice: the peer never sends on such streams). (M5's client, C4h) A stream narrower than what another of the
+; connection grew to takes that over, once a quarter of its own is consumed: early enough that the peer need not
+; wait for it, and never for a stream as short as that.
 ;   In: rbx the connection, r12 the stream. Clobbers rax, rcx, rdx.
 ; -----------------------------------------------------------------------------
 align 16
@@ -914,16 +916,92 @@ ha_quic_credit_stream:
     test    rcx, rcx
     jz      .done
     mov     rax, [r12 + ha_quic_stream.consumed]
+    cmp     rcx, [rbx + ha_quic_conn.window_learned]
+    jb      .narrow
     add     rax, rcx
     sub     rax, [r12 + ha_quic_stream.recv_limit]
     jbe     .done                           ; (consumed + window at or below what was advertised)
     shr     rcx, 1
     cmp     rax, rcx
     jb      .done
+.owe:
     mov     al, SO_MAX_DATA
     call    ha_quic_owe
 .done:
     ret
+.narrow:
+    shr     rcx, 2
+    cmp     rax, rcx
+    jae     .owe
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_quic_window_next - (M5's client, C4h) the receive window that a MAX_STREAM_DATA about to be written keeps for its stream: the
+; one it has, or twice that, config.window_most at most, when it is what the peer waits for. It is when the caller consumed half
+; of it in less than two round trips since the half before (Chromium's rule): a peer that sends all it may and then waits
+; brings a window a round trip, and one that is never held up less. So a window ends at four to eight times what comes in a round
+; trip, and on a slow path or under a slow reader where it began. A frame written again after a loss adds less than half a window:
+; it says nothing. A stream narrower than what the connection learned takes that.
+;   In: rbx the connection (.now the call's time), r12 the stream. Out: rax the window. Changes nothing, for the packet may have no
+;   room for the frame: ha_quic_window_told keeps it once it is written. Clobbers rcx, rdx.
+; -----------------------------------------------------------------------------
+global ha_quic_window_next:function hidden (ha_quic_window_next.end - ha_quic_window_next)
+align 16
+ha_quic_window_next:
+    mov     rax, [rbx + ha_quic_conn.window_learned]
+    cmp     rax, [r12 + ha_quic_stream.recv_window]
+    ja      .done
+    mov     rax, [r12 + ha_quic_stream.recv_window]
+    mov     rdx, [rbx + ha_quic_conn.config]
+    cmp     rax, [rdx + httpasm_quic_config.window_most]
+    jae     .done                           ; as wide as it may get (0: windows do not grow)
+    mov     rcx, [r12 + ha_quic_stream.consumed]
+    add     rcx, rax
+    sub     rcx, [r12 + ha_quic_stream.recv_limit]
+    add     rcx, rcx
+    cmp     rcx, rax
+    jb      .done                           ; less than half a window more: one written again
+    mov     rcx, [rbx + ha_quic_conn.now]
+    sub     rcx, [r12 + ha_quic_stream.credit_at]   ; since the half before (the first: since the clock began)
+    shr     rcx, 1
+    cmp     rcx, [rbx + ha_quic_conn.smoothed_rtt]
+    jae     .done                           ; two round trips or more (or none measured yet: 0)
+    add     rax, rax
+    cmp     rax, [rdx + httpasm_quic_config.window_most]
+    cmova   rax, [rdx + httpasm_quic_config.window_most]
+.done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_window_told - (C4h) that MAX_STREAM_DATA is in the packet: its value is what the peer may send up to, the window it
+; keeps is the stream's, and what the stream grew to the connection's (.window_learned). One that answers half a window consumed
+; is what the next is timed from; one written again after a loss is not.
+;   In: rbx the connection, r12 the stream, rbp the frame's value (consumed + ha_quic_window_next's window). Clobbers rax, rcx,
+;   rdx.
+; -----------------------------------------------------------------------------
+global ha_quic_window_told:function hidden (ha_quic_window_told.end - ha_quic_window_told)
+align 16
+ha_quic_window_told:
+    mov     rdx, rbp
+    sub     rdx, [r12 + ha_quic_stream.recv_limit]      ; what it adds
+    mov     [r12 + ha_quic_stream.recv_limit], rbp
+    mov     rax, rbp
+    sub     rax, [r12 + ha_quic_stream.consumed]        ; the window
+    mov     rcx, [r12 + ha_quic_stream.recv_window]
+    mov     [r12 + ha_quic_stream.recv_window], rax
+    cmp     rax, rcx
+    jbe     .kept
+    mov     [rbx + ha_quic_conn.window_learned], rax    ; (it grew, and past every other's: a narrower one takes the widest)
+.kept:
+    shr     rcx, 1
+    cmp     rdx, rcx
+    jb      .done
+    mov     rax, [rbx + ha_quic_conn.now]
+    mov     [r12 + ha_quic_stream.credit_at], rax
+.done:
+    ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_credit_conn - MAX_DATA owed once the caller consumed half the connection's window past

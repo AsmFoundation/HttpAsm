@@ -78,6 +78,9 @@ using var client = new HttpClient(new HttpAsmHandler())
   A server that does not want them early gets them again by itself. Read the footgun below first.
 - **Past the server's stream limit** requests wait for a stream; `EnableMultipleHttp3Connections` opens more connections for
   them, as its HTTP/2 counterpart does.
+- **From far away,** over HTTP/3 and HTTP/2, a response's receive window grows to 16 MiB while the server waits for it, as `SocketsHttpHandler`'s does over
+  HTTP/2, and the connection's later responses begin where one came to
+  ([the measurement](../benchmarks/httpclient.md#on-a-long-path)).
 
 ### HTTP/2
 

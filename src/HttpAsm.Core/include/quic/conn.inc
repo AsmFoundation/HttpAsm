@@ -247,7 +247,7 @@ struc ha_quic_stream
     .recv_highest:      resq 1      ; the highest offset received + 1 (what flow control counts)
     .recv_final:        resq 1      ; the final size (SS_FINAL)
     .recv_limit:        resq 1      ; the MAX_STREAM_DATA we advertised
-    .recv_window:       resq 1      ; our initial limit for its kind: the window it keeps
+    .recv_window:       resq 1      ; the window it keeps: our initial limit for its kind, (C4h) or what it grew to
     .consumed:          resq 1      ; the caller's consumed octets
     .peer_reset:        resq 1      ; the peer's RESET_STREAM error
     .stop_code:         resq 1      ; our STOP_SENDING's error
@@ -277,8 +277,12 @@ struc ha_quic_stream
     .rec_end:           resq 1
     .held_last:         resd 1      ; (C4g) the last of its held chunks (chunk + 1; 0: none held): what comes past a
                                     ; gap comes in order, so its place is nearly always behind this one
-    .pad5a:             resb 512 - 256 - 16 - 4 ; (the slot is 512 octets: HA_QUIC_STREAM_SHIFT)
+    .pad_c4h:           resd 1
+    .credit_at:         resq 1      ; (C4h) when the last MAX_STREAM_DATA for half a window consumed went (us; 0: none
+                                    ; yet, longer ago than two round trips): the next is timed from it (ha_quic_window_next)
+    .pad5a:             resb 512 - 256 - 16 - 4 - 4 - 8 ; (the slot is 512 octets: HA_QUIC_STREAM_SHIFT)
 endstruc
+HA_QUIC_WINDOW_MOST equ 1 << 30     ; (C4h) config.window_most at most: a GiB a round trip
 HA_QUIC_STREAM_SHIFT equ 9          ; a stream slot's octets, as a shift (quic_stream.asm's checks hold
                                     ; ha_quic_stream_size to it): every slot index multiplies by it
 
@@ -914,7 +918,9 @@ struc ha_quic_conn
     .pool_blocks:       resd 1      ; its blocks now
     .pool_taken:        resd 1      ; those that hold octets: waiting, or told by the current call
     .pool_walk:         resd 1      ; the steps the current call may still take along the streams' held chunks (HQ_WALK)
-    .pad_c4g:           resd 3
+    .pad_c4g:           resd 1
+    .window_learned:    resq 1      ; (C4h) the widest receive window a stream of the connection grew to (0: none did): a
+                                    ; narrower one takes it over (ha_quic_credit_stream, ha_quic_window_next)
 endstruc
 
 ; (M4 step 10) The send call's list of 1-RTT packets waiting for their header protection (.hp_batch): its places,

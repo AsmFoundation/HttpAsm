@@ -12,6 +12,8 @@
 ; Where: the directory HTTPASM_COVERAGE_DIR names, one file per process,
 ; cov-<pid>-<tsc>.bin (the time-stamp counter keeps two processes that reuse a pid apart). No
 ; variable, no file: an instrumented library outside a coverage run writes nothing.
+; (M5's client, C4h) Behind the markers stands the process's command line, "HACMD001" before it: when a branch listed as
+; one that cannot run did, once in thousands of processes, the report names the program that ran it.
 ; =============================================================================
 default rel
 
@@ -21,6 +23,7 @@ extern getenv
 extern getpid
 extern snprintf
 extern open
+extern read
 extern write
 extern close
 
@@ -29,6 +32,9 @@ O_WRONLY_CREAT_TRUNC equ 0o1 | 0o100 | 0o1000
 section .rodata
 s_variable:     db "HTTPASM_COVERAGE_DIR", 0
 s_pattern:      db "%s/cov-%d-%llx.bin", 0
+s_command_line: db "/proc/self/cmdline", 0
+s_command_mark: db "HACMD001"
+COMMAND_LINE    equ 1000                        ; its octets at most
 
 ; Run by the loader's exit processing (_dl_fini), after main returns or exit is called.
 section .fini_array alloc write noexec align=8
@@ -80,7 +86,7 @@ coverage_dump:
     lea     r13, [rel __stop_ha_cov]
 .write:
     cmp     rbx, r13
-    jae     .close
+    jae     .command_line
     mov     edi, r12d
     mov     rsi, rbx
     mov     rdx, r13
@@ -90,6 +96,30 @@ coverage_dump:
     jle     .close                          ; an error: give up (see above)
     add     rbx, rax
     jmp     .write
+.command_line:
+    ; (The path's room holds it now. A process without /proc leaves the markers alone, which the report reads as well.)
+    lea     rdi, [rel s_command_line]
+    xor     esi, esi                        ; O_RDONLY
+    xor     eax, eax
+    call    open wrt ..plt
+    test    eax, eax
+    js      .close
+    mov     r13d, eax
+    mov     rax, [rel s_command_mark]
+    mov     [rsp], rax
+    mov     edi, r13d
+    lea     rsi, [rsp + 8]
+    mov     edx, COMMAND_LINE
+    call    read wrt ..plt
+    mov     rbx, rax
+    mov     edi, r13d
+    call    close wrt ..plt
+    test    rbx, rbx
+    jle     .close
+    mov     edi, r12d
+    mov     rsi, rsp
+    lea     rdx, [rbx + 8]
+    call    write wrt ..plt
 .close:
     mov     edi, r12d
     call    close wrt ..plt

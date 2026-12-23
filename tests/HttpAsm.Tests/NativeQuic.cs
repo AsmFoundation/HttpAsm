@@ -786,7 +786,8 @@ internal struct QuicPath
 
 /// <summary>httpasm_quic_config (httpasm.h, M4 step 4a-2; 4b's stream fields; 4c's IDs, MTU and steering; 5d's Careful
 /// Resume, 7c's application context, M4 step 12a's NEW_TOKEN claims register), 472 octets: what a role's connections
-/// share, kept by pointer while they live; (M5's client, C4g) then the room for what comes out of order: 488.</summary>
+/// share, kept by pointer while they live; (M5's client, C4g) then the room for what comes out of order, (C4h) and what a stream's window may
+/// grow to: 496.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct QuicConfig
 {
@@ -912,6 +913,10 @@ internal unsafe struct QuicConfig
 
     /// <summary>(C4g) <see cref="Room"/>'s context.</summary>
     public void* RoomContext;
+
+    /// <summary>(M5's client, C4h) window_most: the octets a stream's receive window may grow to while its reader waits for it (0: it does not
+    /// grow).</summary>
+    public ulong WindowMost;
 }
 
 /// <summary>httpasm_quic_event (httpasm.h, M4 step 4a-2), 40 octets.</summary>

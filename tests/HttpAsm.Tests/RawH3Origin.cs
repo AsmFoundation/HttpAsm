@@ -64,12 +64,13 @@ internal sealed unsafe class RawH3Origin : IDisposable
     /// <param name="tls">(C4c) Changes the server's TLS configuration before it is initialized (null: as it is).</param>
     /// <param name="credential">(C4c) Its key and certificate (null: the tests' P-256).</param>
     /// <param name="versions">(C4e) The QUIC versions it speaks, the one it prefers first (null: version 1 alone).</param>
+    /// <param name="flight">(C4h) The packets it may have in flight (config.flight; 0: the library's 256).</param>
     /// <exception cref="InvalidOperationException">The library refused the server's configuration.</exception>
     /// <exception cref="SocketException">The port is taken.</exception>
     public RawH3Origin(Action<H3Peer, H3ScriptRequest> answer, (ulong Id, ulong Value)[]? settings = null,
         Func<QuicParams, QuicParams>? parameters = null, Action<H3Peer>? connected = null, bool early = false,
         IReadOnlyList<string>? protocols = null, bool ipv6 = false, int port = 0, uint streams = 64, ConfigSetter? tls = null,
-        TlsInteropTests.Credential? credential = null, uint[]? versions = null)
+        TlsInteropTests.Credential? credential = null, uint[]? versions = null, uint flight = 0)
     {
         // The port first: a test that finds it taken makes another origin, and nothing here was made for this one yet.
         socket = new Socket(ipv6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
@@ -97,6 +98,7 @@ internal sealed unsafe class RawH3Origin : IDisposable
             c->Streams = streams;
             c->Segments = 1024;                                     // an answer written octet by octet
             c->Mtu = 1500;
+            c->Flight = flight;
         }, credential: credential, serverTls: tls);
         if (side.TlsAnswer != 0 || side.Answer != 0)
         {
@@ -159,6 +161,13 @@ internal sealed unsafe class RawH3Origin : IDisposable
 
     /// <summary><see cref="Deaf"/>, read under the gate by whoever sends or receives.</summary>
     private volatile bool deaf;
+
+    /// <summary>(M5's client, C4h) How much later than it is sent each datagram to a client goes out, in milliseconds, in order: an origin that far away. Set before the
+    /// first request.</summary>
+    public int DelayMs { get; init; }
+
+    /// <summary>The datagrams on that way, under the gate: when each is due, its octets, its client.</summary>
+    private readonly Queue<(ulong Due, byte[] Datagram, EndPoint Client)> way = new();
 
     /// <summary>(C4c) The one client whose datagrams are still read - every other's are lost -, or null: every client's.</summary>
     public IPEndPoint? Only { get; set; }
@@ -328,6 +337,12 @@ internal sealed unsafe class RawH3Origin : IDisposable
         toClients++;
         if (!deaf && Lose?.Invoke(false, toClients) != true && LoseSent?.Invoke(datagram) != true)
         {
+            if (DelayMs > 0)
+            {
+                way.Enqueue((Now + ((ulong)DelayMs * 1000), datagram, client));
+                return;
+            }
+
             socket.SendTo(datagram, client);
         }
     }
@@ -360,6 +375,17 @@ internal sealed unsafe class RawH3Origin : IDisposable
                         peer.Handle();
                         peer.Flush();
                         deadline = Math.Min(deadline, peer.Connection.TimerDeadline());
+                    }
+
+                    for (; way.TryPeek(out var first); way.Dequeue())
+                    {
+                        if (first.Due > Now)
+                        {
+                            deadline = Math.Min(deadline, first.Due);
+                            break;
+                        }
+
+                        socket.SendTo(first.Datagram, first.Client);
                     }
                 }
 

@@ -1545,7 +1545,7 @@ public sealed unsafe class UpstreamH2Tests
 
     /// <summary>
     /// (C3a step 2) Fill reads (HTTPASM_UPSTREAM_READ_FILL) are answered only once full or at the body's end: the first
-    /// takes what the stream held, waits on the server for the rest - its octets taken granted back at once - and is
+    /// takes what the stream held, waits on the server for the rest - (C4h) which may send all the read has room for, at once - and is
     /// answered when the frames that come straight into its buffer fill it; the last gets what is left with status 1.
     /// </summary>
     [Fact]
@@ -1585,8 +1585,8 @@ public sealed unsafe class UpstreamH2Tests
             Assert.Equal(body, call.Body);
             Assert.All(call.Calls, c => Assert.True(c.InReadBuffer, "an on_body call outside the read's buffer"));
             Assert.True(done.Wait(10_000, TestContext.Current.CancellationToken), "the origin never finished");
-            Assert.Equal(16384u, grants[0]);                        // the held frame, taken by the first read
-            Assert.InRange(grants.Sum(g => (long)g), 200_000 - 65536, 200_000);
+            Assert.Equal(65536u, grants[0]);                        // the held frame, taken by the first read, and the rest of its room
+            Assert.InRange(grants.Sum(g => (long)g), 200_000 - 65536, 4 * 65536);  // (what the last read has room for among them)
             origin.AssertNoFailures();
         }
         finally
@@ -1689,7 +1689,7 @@ public sealed unsafe class UpstreamH2Tests
                 peer.SendData(s, body.AsSpan(0, 16384), false);    // held, then taken by a fill read that waits
                 peer.Sync();
                 held.Set();
-                Assert.Equal(16384u, BinaryPrimitives.ReadUInt32BigEndian(peer.ExpectFrame(H2Peer.WindowUpdate).Payload));
+                Assert.Equal(30_000u, BinaryPrimitives.ReadUInt32BigEndian(peer.ExpectFrame(H2Peer.WindowUpdate).Payload));    // (C4h) the read's room
             }
             else if (mode != "empty")
             {
@@ -2363,14 +2363,14 @@ public sealed unsafe class UpstreamH2Tests
     }
 
     /// <summary>
-    /// (C3a step 2) An answer held whole is granted back at half of whatever window its stream has: one within 64 KiB
-    /// keeps the stream's first window, so a server that pads its frames - padding counts against the window (RFC 9113
+    /// (C3a step 2; C4h: in quarters) An answer held whole is granted back as a share of whatever window its stream has: one within
+    /// 64 KiB keeps the stream's first window, so a server that pads its frames - padding counts against the window (RFC 9113
     /// 6.9.1) - needs grants before its 60,000 octets of content are through: 60 frames of 1,000 octets and 255 of
-    /// padding cost 75,360 octets of window. Granted only at the raised window's half (512 KiB), it would wait for one
-    /// that never comes; granted at its own half, it is answered whole.
+    /// padding cost 75,360 octets of window. Granted only at a share of the raised window (256 KiB), it would wait for one
+    /// that never comes; granted at a quarter of its own, it is answered whole.
     /// </summary>
     [Fact]
-    public void GrantsAPaddedAnswerAtHalfItsWindow()
+    public void GrantsAPaddedAnswerAtAQuarterOfItsWindow()
     {
         Platform.RequireLinuxX64();
         byte[] body = Pattern(60_000);
@@ -2416,7 +2416,7 @@ public sealed unsafe class UpstreamH2Tests
             Assert.Equal(body, call.Body);
             Assert.True(done.Wait(10_000, TestContext.Current.CancellationToken), "the origin never finished");
             Assert.NotEmpty(grants);
-            Assert.All(grants, g => Assert.InRange(g, 32768u, 65536u));    // half the stream's window, or more
+            Assert.All(grants, g => Assert.InRange(g, 16384u, 65536u));    // a quarter of the stream's window, or more
             origin.AssertNoFailures();
         }
         finally
@@ -2453,7 +2453,7 @@ public sealed unsafe class UpstreamH2Tests
             peer.SendData(s, body.AsSpan(0, 16384), false);        // held
             peer.Sync();
             held.Set();
-            Assert.Equal(16384u, BinaryPrimitives.ReadUInt32BigEndian(peer.ExpectFrame(H2Peer.WindowUpdate).Payload));
+            Assert.Equal(20_000u, BinaryPrimitives.ReadUInt32BigEndian(peer.ExpectFrame(H2Peer.WindowUpdate).Payload));    // (C4h) the read's room
             peer.SendData(s, body.AsSpan(16384, 2000), false);     // into the waiting read: not full yet
             peer.SendData(s, body.AsSpan(18384, 1616), false);     // fills it exactly: answered
             Assert.True(firstAnswered.Wait(10_000), "the first read was never answered");

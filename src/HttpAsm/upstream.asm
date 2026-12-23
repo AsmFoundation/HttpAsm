@@ -1759,7 +1759,7 @@ ha_up_look:
     cmp     rsi, HA_SCHED_WAIT_MS
     jbe     .as_it_is                       ; (unsigned: no end is the longest)
     push    rdi                             ; one push: aligned for the call
-    call    up_clock
+    call    ha_up_clock
     pop     rdi
     mov     [rdi + worker.sched_from], rax
     mov     eax, HA_SCHED_WAIT_MS
@@ -1780,7 +1780,7 @@ global ha_up_awake:function hidden (ha_up_awake.end - ha_up_awake)
 align 16
 ha_up_awake:
     push    rdi                             ; one push: aligned for the call
-    call    up_clock
+    call    ha_up_clock
     pop     rdi
     sub     rax, [rdi + worker.sched_from]
     mov     qword [rdi + worker.sched_from], 0
@@ -1812,11 +1812,13 @@ ha_up_awake:
 .end:
 
 ; -----------------------------------------------------------------------------
-; up_clock: CLOCK_MONOTONIC in microseconds (the vDSO's, no system call). Called with rsp 16-aligned. Out: rax. Clobbers the
+; ha_up_clock: CLOCK_MONOTONIC in microseconds (the vDSO's, no system call), for a wait or a round trip too short for the worker's
+;   coarse clock: a timed wait's (above), (C4h) an HTTP/2 connection's (uh2.asm). Called with rsp 16-aligned. Out: rax. Clobbers the
 ;   caller-saved registers.
 ; -----------------------------------------------------------------------------
+global ha_up_clock:function hidden (ha_up_clock.end - ha_up_clock)
 align 16
-up_clock:
+ha_up_clock:
     sub     rsp, 24                         ; a timespec; aligned for the call
     mov     edi, CLOCK_MONOTONIC
     mov     rsi, rsp
@@ -1829,6 +1831,7 @@ up_clock:
     add     rax, rcx
     add     rsp, 24
     ret
+.end:
 
 ; -----------------------------------------------------------------------------
 ; ha_up_cancel_posts: (M5's client, C0) closes a worker's posts' stack - HA_POSTS_CLOSED, so a later

@@ -1660,7 +1660,7 @@ struc usend
     ; (C3a step 2) A streamed post's answer (.on_body set) is not gathered: head() names the record as its stream at
     ; the final head (UST_HEAD), and the body goes to its reader as C2 delivers an HTTP/1.1 one - pushed from the
     ; connection's input, or pulled into the read's buffer -, what the reader did not take yet held in .h2_body (the
-    ; stream's input: at most its 64 KiB window). A stream whose end came before its reader took everything leaves the
+    ; stream's input: at most its window). A stream whose end came before its reader took everything leaves the
     ; connection and waits detached, on its worker's list (worker.up_detached), with what it holds and its end (.h2_end).
     .h2_next:           resq 1  ; the connection's queue or open list; (step 2) detached, its worker's list
     .h2_prev:           resq 1  ; (step 2) detached: the worker's list backwards (0: the first), so any record leaves
@@ -1669,7 +1669,7 @@ struc usend
     .h2_head:           resq 1  ; the final head's kept section (its records, then their strings: uh2_keep), or 0
     .h2_trailers:       resq 1  ; the trailers' kept section, or 0
     .h2_body:           resq 1  ; the answer's body, grown as DATA comes (realloc), or 0; (step 2) a streamed body's
-                                ; input: UH2_STREAM_WINDOW octets made on the first held (uh2_hold)
+                                ; input: UH2_HOLD octets made on the first held, more once they are not enough (uh2_hold)
     .h2_body_length:    resq 1  ; the body's octets so far (a streamed body's: every one that came, taken or held -
                                 ; its content-length's check)
     .h2_body_capacity:  resq 1
@@ -1695,8 +1695,13 @@ struc usend
     .h2_trailer_count:  resd 1
     .h2_end:            resd 1  ; (step 2) a detached stream's end: 1, or its failure (-errno, -HTTPASM_ERROR_*) - its
                                 ; reader hears it after what the stream holds (the response below stays 8-aligned)
+    .h2_window:         resd 1  ; (C4h) the receive window it keeps, the one it began with or what it grew to: a WINDOW_UPDATE
+                                ; goes once it is worth a quarter of this (uh2_credit)
+    .h2_window_pad:     resd 1
+    .h2_credit_us:      resq 1  ; (C4h) when its last WINDOW_UPDATE went (monotonic us; 0: none yet, as the machine's start
+                                ; longer ago than a round trip): the next is timed from it
     ; (C4a) Over HTTP/3 the same fields serve: .h2_id is the QUIC stream's ID + 1 (a client's first is 0, and 0 says "no
-    ; stream" here), .h2_data what QUIC was not given yet, the two windows unused (QUIC keeps its own).
+    ; stream" here), .h2_data what QUIC was not given yet, the windows unused (QUIC keeps its own).
     .h3_stream:         resq 1  ; (C4a) an HTTP/3 stream's own state (struc uh3s: its reader, the octets QUIC still
                                 ; reads), or 0: HTTP/2's, or a stream that left its connection
     .h2_response:       resb httpasm_client_response_size  ; the answer done() gets, built here
@@ -1720,6 +1725,9 @@ UH2S_PIECE          equ 128     ; (C3b) an upload's first piece (usend.piece_fir
                                 ; .h2_data_left are its rest, and it goes back to its caller once that is 0
 UH2S_BORROWED       equ 256     ; (C3e) .h2_body points into the connection's input (uh2_whole_ahead: a body in one
                                 ; DATA frame of the same read): lent to head() as it lies, never freed
+UH2S_READY_BIT      equ 10
+UH2S_READY          equ 1 << UH2S_READY_BIT ; (C4h) open, and the plain read taken holds octets of this turn: answered as it ends (uh2_ready; counted in
+                                ; uh2.ready)
 UH2S_EARLY          equ 512     ; (C4e) it went in early data (0-RTT): a 425 (Too Early) is not its answer, it goes again
 ; (C3a) The connection's block of an HTTP/2 upstream connection (upx.h2: one calloc, with HPACK's two tables, the
 ; request head's records and the decoder's strings behind the structure; freed with the connection's memory by
@@ -1763,6 +1771,7 @@ struc uh2
     .due_next:          resq 1  ; (C3e) the next connection on worker.uh2_due (UH2F_DUE: on it), or 0
     .frame_end:         resq 1  ; (C3e) the input's offset past the frame being handled (uh2_frames): where the frames
                                 ; after a head start, for uh2_whole_ahead's look
+    .rtt_us:            resq 1  ; (M5's client, C4h) a far server's round trip (us), the least the kernel measured (uh2_far)
     .output:            resb httpasm_hpack_output_size  ; the decoder's output record
     .flags:             resd 1  ; UH2F_*
     .active:            resd 1  ; streams open
@@ -1788,6 +1797,12 @@ struc uh2
     .rival_kind:        resd 1
     .race_rtt:          resd 1
     .known_at:          resd 1  ; (C4c) HTTP/3 to a raced member: uknown.lock's count when it last looked what is known
+    .window:            resd 1  ; (C4h) from a far server the widest receive window a stream of the connection came to, which a
+                                ; narrower one takes over (uh2_credit); 0: no credit went yet, and nobody knows how far it is (uh2_far)
+    .first_window:      resd 1  ; (C4h) the window a stream begins with where that is not our SETTINGS': UH2_FAR_WINDOW, once the
+                                ; server is known to be far; 0: as they say
+    .ready:             resd 1  ; (C4h) its streams marked UH2S_READY: only inside a turn, whose end answers them
+    .ready_pad:         resd 1
 endstruc
 ; Sizes of both multiplexed protocols (C4a: here from uh2.asm)
 UH2_LIST_SIZE       equ 65536       ; our SETTINGS_MAX_HEADER_LIST_SIZE: .NET's MaxResponseHeadersLength, 64 KiB
@@ -2193,6 +2208,7 @@ extern ha_ieq               ; proxy.asm's ieq: (rsi, rdi, ecx = octets) -> eax 1
 extern ha_monotonic_ms      ; server.asm's monotonic_ms -> rax: worker.now_ms's clock; clobbers the caller-saved registers
 extern ha_up_look           ; upstream.asm: (rdi = worker, under SCHED_BATCH, rsi = its wait's ms or -1) -> rax the wait, timed where one is due
 extern ha_up_awake          ; (rdi = worker, worker.sched_from set): the timed wait is over, and says how it is scheduled from here on
+extern ha_up_clock          ; () -> rax CLOCK_MONOTONIC's microseconds; clobbers the caller-saved registers
 extern ha_udp_room          ; udp.asm: (edi = a UDP socket) its receive buffer made what QUIC needs; clobbers rax, rcx, rdx, rsi, rdi, r8, r10, r11
 ; (M5's client, C4a) uh3.asm's entries - from upstream.asm, connection.asm and server.asm -, and what uh2.asm hands it
 extern ha_uh3_expire        ; (rdi = worker, with worker.uquic): the QUIC timers that are due run

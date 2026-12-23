@@ -712,7 +712,7 @@ public sealed unsafe partial class UpstreamRaceTests
                 alt.Asleep = false;
                 UntilFrom(engine, upstream, "alt");
                 Assert.Equal((0, $"alt /after|localhost:{alt.Port}"), Outcome(engine, upstream, "/after"));
-                Assert.DoesNotContain(own.Peers()[0].Connection.Events, e => e.Kind == QuicApi.EventClosed);
+                own.Do(peer => Assert.DoesNotContain(peer.Connection.Events, e => e.Kind == QuicApi.EventClosed));
                 own.Do(_ => held[0].Peer.Answer(held[0].Stream, "last"u8.ToArray()));
                 last.Wait();
                 Assert.Equal((0, "last"), (last.Error, last.BodyText));

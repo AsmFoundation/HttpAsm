@@ -1069,6 +1069,7 @@ public sealed unsafe partial class UpstreamRaceTests
             {
                 using var engine = new H2Engine();
                 Assert.Equal(30, Get(engine, upstream).Version);            // TCP held: HTTP/3 won
+                Until(() => tcp.Connections == 1, "the TCP connection that lost");  // (a slow origin accepts it later than HTTP/3 answers)
                 Volatile.Write(ref held, 0);
                 int before = tcp.Connections;
                 for (int i = 0; i < 3; i++)

@@ -46,6 +46,17 @@ datagram more than 4,096 steps.
 reader holds back its own stream, never the connection's memory. MAX_DATA and MAX_STREAM_DATA follow
 consumption.
 
+**A stream's window may grow** (`config.window_most`). No more than a window comes in a round trip, so a sender far away waits for a
+narrow one. Each half of its window that a stream's reader takes brings a MAX_STREAM_DATA. When a half took less than two round trips since the one
+before, the window is what the sender waits for, and it doubles, to `window_most` at most. Where the path brings less, or the reader takes less, it stays:
+a window ends at four to eight times what comes in a round trip. What one stream came to, later streams of the connection take over once
+a quarter of their own window is taken. RFC 9000 4.2 leaves this to the receiver: it "can use an autotuning mechanism to tune the frequency
+and amount of advertised additional credit based on a round-trip time estimate and the rate at which the receiving application
+consumes data".
+
+With `window_most` 0, the default, a window stays as the transport parameters gave it; the library's servers keep it so. Its two HTTP/3 clients
+let a response's grow to 16 MiB.
+
 ## Stream limits
 
 A connection holds stream slots for the peer's streams (its transport parameters' `initial_max_streams_bidi`
