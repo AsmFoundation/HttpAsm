@@ -31,8 +31,8 @@ internal readonly record struct Origin(IPAddress Address, ushort Port, string Au
 
 /// <summary>
 /// (C3c) The protocols a request may be carried in, chosen from its version and policy as .NET's
-/// <see cref="SocketsHttpHandler"/> tries HTTP/2 (<see cref="HttpAsmHandler"/>'s KindOf): each is an upstream member's
-/// kind, and over TLS an ALPN list of its own.
+/// <see cref="SocketsHttpHandler"/> tries HTTP/2 and (C4d) HTTP/3 (<see cref="HttpAsmHandler"/>'s KindOf): each is an
+/// upstream member's kind, and over TLS an ALPN list of its own.
 /// </summary>
 internal enum ProtocolKind : byte
 {
@@ -41,13 +41,28 @@ internal enum ProtocolKind : byte
     Http11,
 
     /// <summary>The server's choice, over TLS only: a TLS member offering "h2" and "http/1.1" (2.0 under
-    /// <see cref="HttpVersionPolicy.RequestVersionOrLower"/>, or 1.1 under
-    /// <see cref="HttpVersionPolicy.RequestVersionOrHigher"/>); the answer's version says which it spoke.</summary>
+    /// <see cref="HttpVersionPolicy.RequestVersionOrLower"/>); the answer's version says which it spoke.</summary>
     Either,
 
     /// <summary>HTTP/2 alone: in the clear by prior knowledge (an H2C member), over TLS offering "h2" alone (TLS with
-    /// H2C) - 2.0 with no lower version allowed. A TLS server that chooses anything else fails the request.</summary>
+    /// H2C) - 2.0 under <see cref="HttpVersionPolicy.RequestVersionExact"/>, and in the clear under
+    /// <see cref="HttpVersionPolicy.RequestVersionOrHigher"/> too. A TLS server that chooses anything else fails the
+    /// request.</summary>
     Http2,
+
+    /// <summary>(C4d) HTTP/3, or what the server chooses over TCP, "h2" or "http/1.1": over https alone, 3.0 under
+    /// <see cref="HttpVersionPolicy.RequestVersionOrLower"/> and 1.x under
+    /// <see cref="HttpVersionPolicy.RequestVersionOrHigher"/>. Raced from the first request (a TLS member marked H3), what
+    /// the origin turned out to do remembered.</summary>
+    Any,
+
+    /// <summary>(C4d) HTTP/3 or HTTP/2, nothing lower: 2.0 under <see cref="HttpVersionPolicy.RequestVersionOrHigher"/> over
+    /// https. Raced likewise (a TLS member marked H2C and H3, "h2" alone offered over TCP).</summary>
+    Http3Or2,
+
+    /// <summary>(C4d) HTTP/3 alone: 3.0 with no lower version allowed, over https (RFC 9114 3.1: there is no other). No TCP
+    /// connection is made; an origin without HTTP/3 fails the request.</summary>
+    Http3,
 }
 
 /// <summary>
@@ -584,12 +599,13 @@ internal static class ResponseBuilder
         {
             RequestMessage = request,
             // The answer's own version, as .NET's handler sets it: (C3c) 20 from an HTTP/2 stream's head
-            // (httpasm_h2_response), 10 or 11 from an HTTP/1.1 head - the protocol the connection spoke, whatever the
-            // request asked for.
+            // (httpasm_h2_response), (C4d) 30 from an HTTP/3 one's, 10 or 11 from an HTTP/1.1 head - the protocol the
+            // connection spoke, whatever the request asked for.
             Version = head->Version switch
             {
                 10 => HttpVersion.Version10,
                 20 => HttpVersion.Version20,
+                30 => HttpVersion.Version30,
                 _ => HttpVersion.Version11,
             },
         };

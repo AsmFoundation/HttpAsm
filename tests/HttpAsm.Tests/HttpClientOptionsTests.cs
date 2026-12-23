@@ -439,6 +439,19 @@ public sealed class HttpClientOptionsTests
         Assert.Throws<ArgumentOutOfRangeException>(() => options.KeepAlivePingPolicy = (HttpKeepAlivePingPolicy)7);
     }
 
+    /// <summary>(C4d) .NET's option of HTTP/3 keeps SocketsHttpHandler's own default, one connection whatever the server's stream limit,
+    /// and rides into the handler's copy of the options, either way.</summary>
+    [Fact]
+    public void ChecksTheHttp3Options()
+    {
+        var options = new HttpAsmClientOptions();
+        using var dotnet = new SocketsHttpHandler();
+        Assert.Equal(dotnet.EnableMultipleHttp3Connections, options.EnableMultipleHttp3Connections);
+        Assert.False(options.Clone().EnableMultipleHttp3Connections);
+        options.EnableMultipleHttp3Connections = true;
+        Assert.True(options.Clone().EnableMultipleHttp3Connections);
+    }
+
     /// <summary>
     /// (C3e, the owner's pick of 2026-12-19: "A public option") Http2ConnectionPerWorker is false by default - one HTTP/2
     /// connection per origin, the model C3e measured cheaper and SocketsHttpHandler's own -, may be set, and rides into

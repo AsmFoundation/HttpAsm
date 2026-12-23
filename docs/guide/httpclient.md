@@ -1,14 +1,14 @@
 # HttpClient
 
-`HttpAsm.Net.Http` is an `HttpMessageHandler` whose connections, TLS, HTTP/1.1 and HTTP/2 are HttpAsm's: give
-`HttpAsmHandler` to an `HttpClient` in place of .NET's `SocketsHttpHandler`, and the rest of the application stays as
-it is.
+`HttpAsm.Net.Http` is an `HttpMessageHandler` whose connections, TLS, QUIC, HTTP/1.1, HTTP/2 and HTTP/3 are HttpAsm's:
+give `HttpAsmHandler` to an `HttpClient` in place of .NET's `SocketsHttpHandler`, and the rest of the application stays
+as it is.
 
 > [!NOTE]
-> **Its phases so far.** HTTP/1.1 in the clear and over TLS 1.3 or 1.2, and HTTP/2 for the requests that ask for it
-> (below), to IPv4 and IPv6 addresses and to names that resolve to one (a name's IPv4 address first when it has both);
-> response bodies streamed as the caller reads them, request bodies sent whole or streamed as they are written,
-> connections pooled per origin. HTTP/3, redirects, cookies, decompression, credentials and proxies come next; a
+> **Its phases so far.** HTTP/1.1 in the clear and over TLS 1.3 or 1.2, HTTP/2, and HTTP/3 over https, for the requests
+> that ask for them (below), to IPv4 and IPv6 addresses and to names that resolve to one (a name's IPv4 address first when
+> it has both); response bodies streamed as the caller reads them, request bodies sent whole or streamed as they are
+> written, connections pooled per origin. Redirects, cookies, decompression, credentials and proxies come next; a
 > request that needs one is refused with an exception naming what is missing, never served some other way. Linux x64
 > only: elsewhere the first request throws `PlatformNotSupportedException`, and building the handler still works
 > everywhere.
@@ -23,37 +23,60 @@ string page = await client.GetStringAsync("https://example.com/");
 One handler for the application's life, as with .NET's own: its pools and its worker threads are its own, so a handler
 per request opens a connection - and starts workers - per request.
 
-## HTTP/2
+## HTTP versions
 
-The workers engine, the default, speaks HTTP/2 for a request whose version and policy ask for it, as .NET's
+The workers engine, the default, speaks HTTP/2 and HTTP/3 for a request whose version and policy ask for them, as .NET's
 `SocketsHttpHandler` reads them:
 
 | The request | https | http |
 |---|---|---|
 | 1.1 under `RequestVersionOrLower` (HttpClient's default) or `RequestVersionExact` | HTTP/1.1 | HTTP/1.1 |
-| 1.1 under `RequestVersionOrHigher` | HTTP/2 when the server chooses it | HTTP/1.1 |
+| 1.1 under `RequestVersionOrHigher` | HTTP/3 when the server has it, else HTTP/2 when it chooses it | HTTP/1.1 |
 | 2.0 under `RequestVersionOrLower` | HTTP/2 when the server chooses it | HTTP/1.1 |
-| 2.0 under `RequestVersionExact` or `RequestVersionOrHigher` | HTTP/2 alone | HTTP/2 by prior knowledge |
+| 2.0 under `RequestVersionExact` | HTTP/2 alone | HTTP/2 by prior knowledge |
+| 2.0 under `RequestVersionOrHigher` | HTTP/3 when the server has it, else HTTP/2 | HTTP/2 by prior knowledge |
+| 3.0 under `RequestVersionOrLower` | HTTP/3 when the server has it, else HTTP/2 when it chooses it | HTTP/1.1 |
+| 3.0 under `RequestVersionExact` or `RequestVersionOrHigher` | HTTP/3 alone | refused: HTTP/3 has no form in the clear |
 
 ```csharp
 using var client = new HttpClient(new HttpAsmHandler())
 {
-    DefaultRequestVersion = HttpVersion.Version20,
+    DefaultRequestVersion = HttpVersion.Version30,
     DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
 };
 ```
 
-- **Over TLS** the server chooses between the protocols offered (ALPN): `h2` and `http/1.1` where HTTP/1.1 is allowed
+`HttpResponseMessage.Version` is the answer's own: 3.0, 2.0, 1.1 or 1.0, whatever the request asked for.
+
+- **Over TLS** the server chooses between the protocols offered over TCP (ALPN): `h2` and `http/1.1` where HTTP/1.1 is allowed
   too, `h2` alone where it is not - and a server that cannot speak HTTP/2 then fails the request.
 - **In the clear** HTTP/2 goes only where no lower version is allowed, by prior knowledge: like .NET's handler, this
   one never upgrades a connection to `h2c`.
-- **`HttpResponseMessage.Version`** is the answer's own: 2.0 over HTTP/2, 1.1 or 1.0 over HTTP/1.1.
-- **The requests of each kind have connections of their own** (an origin's HTTP/1.1 requests never share one with its
-  HTTP/2 requests), and many HTTP/2 requests share one connection, each a stream.
-- **A request for 3.0** is refused unless its policy lets it go lower: HTTP/3 comes later.
+- **The requests of each kind have connections of their own:** the table's rows above, for one origin. Many HTTP/2 or
+  HTTP/3 requests share one connection, each a stream. An application that asks one origin for several versions and
+  policies has a connection for each; one default for the client, as in the example, has one.
 - **The blocking engine** speaks HTTP/1.1 alone: it sends a request that may go lower as HTTP/1.1, and refuses one
-  that must be HTTP/2.
-- **One connection per origin**, as .NET's handler keeps: every HTTP/2 request to an origin goes to one worker, which
+  that must be HTTP/2 or HTTP/3.
+
+### HTTP/3
+
+- **Found out by the first request.** Where HTTP/3 or a lower version may carry a request, the first one to an origin
+  starts both handshakes, QUIC's and TCP's, and goes with the one that is done first; TLS waits for QUIC's answer, about as long
+  as a round trip and a few milliseconds more, so an origin with HTTP/3 computes one handshake and not two. .NET's
+  handler goes lower until an answer names HTTP/3 (Alt-Svc).
+- **Remembered.** Where HTTP/3 worked the next connection is QUIC's alone, with TCP joining when it takes longer than last
+  time. Where it failed - nothing listens there, a network drops UDP - TCP carries everything for ten minutes, .NET's own
+  rest, and then HTTP/3 is tried again in the background; a change of the machine's network ends that rest.
+- **Where the server says it is.** `Alt-Svc` moves an origin's HTTP/3 to another port or another host, and says when it is
+  gone; the certificate there must name the origin's own host, as everywhere.
+- **`RequestVersionExact` 3.0** makes no TCP connection at all, and fails where HTTP/3 cannot be had - after ten seconds, or
+  `ConnectTimeout`, where nothing answers.
+- **Past the server's stream limit** requests wait for a stream; `EnableMultipleHttp3Connections` opens more connections for
+  them, as its HTTP/2 counterpart does.
+
+### HTTP/2
+
+- **One connection per origin**, as .NET's handler keeps, HTTP/3's too: every HTTP/2 request to an origin goes to one worker, which
   sends it on that origin's connection. Measured against a connection per worker, it cost less CPU a request in every
   scenario; a connection per worker carried 1 MiB answers faster on four cores, four threads reading them instead of
   one ([the measurement](../benchmarks/httpclient.md#http2)). Footgun: that worker's one thread carries every HTTP/2
@@ -181,7 +204,8 @@ with .NET's own handler:
 | `ResponseDrainTimeout` | two seconds | `ResponseDrainTimeout` |
 | `Expect100ContinueTimeout` | one second | `Expect100ContinueTimeout` |
 | `EnableMultipleHttp2Connections` | false | `EnableMultipleHttp2Connections` |
-| `Http2ConnectionPerWorker` | false (one HTTP/2 connection per origin) | - |
+| `EnableMultipleHttp3Connections` | false | `EnableMultipleHttp3Connections` |
+| `Http2ConnectionPerWorker` | false (one HTTP/2 or HTTP/3 connection per origin) | - |
 | `KeepAlivePingDelay` | infinite (no pings) | `KeepAlivePingDelay` |
 | `KeepAlivePingTimeout` | 20 seconds | `KeepAlivePingTimeout` |
 | `KeepAlivePingPolicy` | `Always` | `KeepAlivePingPolicy` |
@@ -215,8 +239,8 @@ The handler copies the options when it is built: changing them afterwards change
 - **`KeepAlivePingDelay` under the default policy** pings every pooled HTTP/2 connection while it idles - a frame
   each way per delay, for as long as `IdleTimeout` keeps it. `WithActiveRequests` pings only connections carrying a
   request.
-- **One origin's HTTP/2 requests run on one worker**: its connection, and any more `EnableMultipleHttp2Connections`
-  opens, belong to one worker, whose one thread carries them all - several origins spread over the workers, one origin
+- **One origin's HTTP/2 or HTTP/3 requests run on one worker**: its connection, and any more `EnableMultipleHttp2Connections`
+  or `EnableMultipleHttp3Connections` opens, belong to one worker, whose one thread carries them all - several origins spread over the workers, one origin
   does not. On four cores that worker read 1 MiB answers 1.29 times slower than four workers each with a connection of
   its own, and cost less CPU for every answer; `Http2ConnectionPerWorker` gives each worker its own.
 - **Redirects are returned, not followed**, until the phase that brings them: a 3xx answer is the response.

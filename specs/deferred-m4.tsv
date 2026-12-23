@@ -163,7 +163,7 @@ RFC9114-3.2-1			spec	addressed to future specifications
 RFC9114-3.3-2#1			app	the caller's: each request names its own :authority on the connection the caller opened (H3ClientTests.NamesItsAuthority)
 RFC9114-3.3-2#2			design	no connection is used for another origin: an upstream's members serve its own requests alone, and their certificate is judged by the one name its TLS options give
 RFC9114-3.3-3#*			design	no connection is used for another origin (3.3-2#2)
-RFC9114-3.3-4#*			M5	how many connections a client opens to a server is the full client's pool
+RFC9114-3.3-4#2			option	taken only where the caller asks for it: a connection a worker (httpasm_upstream_options.flags without HTTPASM_UPSTREAM_ONE_WORKER, the handler's Http2ConnectionPerWorker), more past the server's streams (HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS, EnableMultipleHttp3Connections) - UpstreamH3Tests.SpreadsWhatWaitedForTheFirstConnection, HttpClientHttp3Tests.OpensOneConnectionForAnOrigin
 RFC9114-4.1.2-4#1			design	the library forwards no HTTP message: it is no intermediary
 RFC9114-4.1.2-5#1			option	not taken (M4 step 12b): a malformed request's stream is reset with H3_MESSAGE_ERROR at once, its reading stopped while the client still sends (4.1.2-4#2: H3ServerTests.ResetsAMalformedHead) - a response first would end the stream, and with the client's side ended too no error would reach the client (h3spec found it so); one sent before a reset may never be read: the reset drops what is not yet sent, and the receiver may discard what it has not consumed (RFC 9000 3.2)
 RFC9114-4.2-5			design	the library translates no HTTP/1.x message to HTTP/3: it is no intermediary

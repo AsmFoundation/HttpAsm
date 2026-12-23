@@ -11,8 +11,9 @@ namespace HttpAsm.Net.Http;
 /// <see cref="IdleTimeout"/>, <see cref="ConnectionLifetime"/> and <see cref="IoBackend"/>, C2 adds
 /// <see cref="MaxResponseDrainSize"/>, <see cref="ResponseDrainTimeout"/> and <see cref="Expect100ContinueTimeout"/>,
 /// C3c adds .NET's HTTP/2 options - <see cref="EnableMultipleHttp2Connections"/>, <see cref="KeepAlivePingDelay"/>,
-/// <see cref="KeepAlivePingTimeout"/> and <see cref="KeepAlivePingPolicy"/> -, and C3e
-/// <see cref="Http2ConnectionPerWorker"/>, the HTTP/2 connection model that lost the default; the other options of the
+/// <see cref="KeepAlivePingTimeout"/> and <see cref="KeepAlivePingPolicy"/> -, C3e
+/// <see cref="Http2ConnectionPerWorker"/>, the HTTP/2 connection model that lost the default, and C4d .NET's
+/// <see cref="EnableMultipleHttp3Connections"/>; the other options of the
 /// design's list (redirects, decompression, cookies, credentials, pipelining) come with the phases that build them,
 /// each refused with the fix named until then rather than silently ignored. Like .NET's own handler, no option bounds
 /// a response's wait: <see cref="System.Net.Http.HttpClient.Timeout"/> and the request's token do, and either ends the
@@ -42,7 +43,8 @@ public sealed class HttpAsmClientOptions
     /// <summary>
     /// How long a new connection may take to be established before the request fails; default
     /// <see cref="Timeout.InfiniteTimeSpan"/>, leaving it to the caller's own timeout (an <see cref="HttpClient"/>'s
-    /// 100 s by default), as .NET's handler does.
+    /// 100 s by default), as .NET's handler does. (C4d) A QUIC handshake ends after ten seconds even so, as .NET's does:
+    /// an origin that must be HTTP/3 and answers nothing fails its request then.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">Set to zero, to a negative span other than
     /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
@@ -115,7 +117,8 @@ public sealed class HttpAsmClientOptions
     /// </summary>
     /// <remarks>A connection the server closed while it idled is found closed before a request is sent on it (the
     /// request then goes on a new one), so a timeout longer than the server's own keep-alive costs a dial, never a
-    /// request.</remarks>
+    /// request. (C4d) An HTTP/3 connection idles no longer than QUIC's idle timeout allows, the shorter of the server's and
+    /// ours - which is this option's and a second, 30 seconds at least and ten minutes at most.</remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set to a negative span other than
     /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
     public TimeSpan IdleTimeout
@@ -241,6 +244,18 @@ public sealed class HttpAsmClientOptions
     public bool EnableMultipleHttp2Connections { get; set; }
 
     /// <summary>
+    /// (C4d) Whether the workers engine may open more HTTP/3 connections to an origin once every one it has carries as many
+    /// streams as the server allows (QUIC's MAX_STREAMS); default false, as .NET's
+    /// <c>SocketsHttpHandler.EnableMultipleHttp3Connections</c>: the requests past the server's limit wait on the open
+    /// connection for a stream to end. True: another connection opens for them, within
+    /// <see cref="MaxConnectionsPerOrigin"/>'s share.
+    /// </summary>
+    /// <remarks>As <see cref="EnableMultipleHttp2Connections"/>, whose remarks hold here too: the connections add streams, not
+    /// threads. RFC 9114 3.3 asks a client for one HTTP/3 connection to an address and port, which the default
+    /// keeps.</remarks>
+    public bool EnableMultipleHttp3Connections { get; set; }
+
+    /// <summary>
     /// (C3c) How long an HTTP/2 connection may stay silent - nothing at all read from it - before the workers engine
     /// sends a PING to learn whether it still lives; default <see cref="Timeout.InfiniteTimeSpan"/>, no pings, as
     /// .NET's <c>SocketsHttpHandler.KeepAlivePingDelay</c>. A ping whose ACK does not come within
@@ -327,8 +342,9 @@ public sealed class HttpAsmClientOptions
     /// connections on that worker (within <see cref="MaxConnectionsPerOrigin"/> whole); with this option each worker
     /// keeps its own connections, within its share of <see cref="MaxConnectionsPerOrigin"/>. HTTP/1.1 origins are not
     /// affected either way, nor an origin whose server chose HTTP/1.1 when offered h2: from its first such answer on, its
-    /// requests go as HTTP/1.1, spread over the workers, as .NET's handler stops offering h2 to it. The blocking engine
-    /// speaks HTTP/1.1 alone and ignores it.
+    /// requests go as HTTP/1.1, spread over the workers, as .NET's handler stops offering h2 to it. (C4d) HTTP/3's requests
+    /// follow it too, over a connection an origin or a connection a worker. The blocking engine speaks HTTP/1.1 alone and
+    /// ignores it.
     /// Footgun: an origin then sees one connection per worker - against RFC 9113 9.1's "SHOULD NOT open more than one" -,
     /// and a server that limits each client's connections may refuse the ones past its limit.
     /// </remarks>
@@ -378,6 +394,7 @@ public sealed class HttpAsmClientOptions
         _responseDrainTimeout = _responseDrainTimeout,
         _expect100ContinueTimeout = _expect100ContinueTimeout,
         EnableMultipleHttp2Connections = EnableMultipleHttp2Connections,
+        EnableMultipleHttp3Connections = EnableMultipleHttp3Connections,
         _keepAlivePingDelay = _keepAlivePingDelay,
         _keepAlivePingTimeout = _keepAlivePingTimeout,
         _keepAlivePingPolicy = _keepAlivePingPolicy,
@@ -420,8 +437,8 @@ public enum HttpAsmClientEngine
     /// <summary>
     /// The library's blocking HTTP/1.1 client, one per connection, each request's whole exchange one call on a .NET
     /// thread-pool thread: the cheapest when a process sends one request at a time - in C0, 1.33 times less CPU a
-    /// request than SocketsHttpHandler. HTTP/1.1 only (over TLS once phase C1 brings TLS); HTTP/2 and HTTP/3 come to
-    /// <see cref="Workers"/> alone.
+    /// request than SocketsHttpHandler. HTTP/1.1 only, in the clear or over TLS; HTTP/2 and HTTP/3 are
+    /// <see cref="Workers"/>' alone.
     /// </summary>
     /// <remarks>Footgun: every request in flight holds a thread-pool thread for its whole exchange, and the pool adds
     /// threads slowly - with 256 requests waiting 50 ms each on a slow origin, C0 measured 143 completed a second of

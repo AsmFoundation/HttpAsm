@@ -1,8 +1,11 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Http;
+using System.Net.NetworkInformation;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using HttpAsm.Net.Http.Interop;
 
 namespace HttpAsm.Net.Http.Internal;
@@ -166,6 +169,49 @@ internal sealed class WorkersEngine : IClientEngine
     /// <see cref="HttpAsmClientOptions.Http2ConnectionPerWorker"/> asks for one per worker.</summary>
     private readonly uint _h2Flags;
 
+    /// <summary>(C4d) What an upstream that may speak HTTP/3 adds to those: <see cref="Native.UpstreamMultipleHttp3Connections"/>
+    /// with <see cref="HttpAsmClientOptions.EnableMultipleHttp3Connections"/>, else nothing.</summary>
+    private readonly uint _h3Flags;
+
+    /// <summary>
+    /// (C4d) The dial's window of an upstream of HTTP/3 alone, ms: <see cref="HttpAsmClientOptions.ConnectTimeout"/>, or
+    /// <see cref="HandshakeLimitMs"/> where that is infinite. A TCP connect without a limit of ours has the kernel's, two
+    /// minutes; a QUIC handshake has none, and a port that answers nothing would hold the request until its caller gives up.
+    /// </summary>
+    private readonly uint _h3ConnectTimeoutMs;
+
+    /// <summary>(C4d) A QUIC handshake's limit where the options set none, ms: ten seconds, what .NET's QuicConnection gives
+    /// one (its HandshakeTimeout's default). A raced one has it from the library.</summary>
+    private const uint HandshakeLimitMs = 10_000;
+
+    /// <summary>
+    /// (C4d) QUIC's idle timeout, ms: a second past <see cref="HttpAsmClientOptions.IdleTimeout"/>, so that a pooled connection
+    /// lives as long as the option says where the server allows it too (the shorter of both sides' stands, RFC 9000 10.1),
+    /// between the library's own 30 seconds and <see cref="QuicIdleMostMs"/>: it is also how soon a connection whose network
+    /// went away is found out while a request waits on it.
+    /// </summary>
+    private readonly uint _quicIdleMs;
+
+    /// <summary>(C4d) The longest QUIC idle timeout the engine asks for, ms: ten minutes.</summary>
+    private const uint QuicIdleMostMs = 600_000;
+
+    /// <summary>(C4d) The handler's kept host addresses: another host that an origin names for its HTTP/3 is resolved as the
+    /// origin's own was (<see cref="LookUpAsync"/>).</summary>
+    private readonly HostResolver _names;
+
+    /// <summary>(C4d) The hosts being looked up for an upstream: the library names one again every second until it has its
+    /// address, and one lookup is enough.</summary>
+    private readonly ConcurrentDictionary<(nint Upstream, string Host), byte> _lookups = new();
+
+    /// <summary>(C4d) This engine as on_alternative's context, made with the first raced upstream (under
+    /// <see cref="_tlsGate"/>) and freed by <see cref="Dispose"/> once no worker runs. Weak: a handler its owner forgot is
+    /// not kept alive by it.</summary>
+    private GCHandle _self;
+
+    /// <summary>(C4d) The machine's network watched for the raced upstreams, from the first one on (under
+    /// <see cref="_tlsGate"/>); null before, or where the kernel tells no one.</summary>
+    private NetworkWatch? _network;
+
     /// <summary>(C3c) The keep-alive ping's delay, ms (<see cref="HttpAsmClientOptions.KeepAlivePingDelay"/>): 0 for its
     /// infinite value - the library's "no pings".</summary>
     private readonly uint _pingDelayMs;
@@ -209,9 +255,12 @@ internal sealed class WorkersEngine : IClientEngine
 
     /// <summary>The engine: its server created and started.</summary>
     /// <param name="options">The handler's copy of the options.</param>
+    /// <param name="names">(C4d) The handler's kept host addresses, for the other hosts origins name for their HTTP/3; null:
+    /// the engine keeps its own.</param>
     /// <exception cref="HttpRequestException">The server could not be created or started (its -errno named).</exception>
-    internal WorkersEngine(HttpAsmClientOptions options)
+    internal WorkersEngine(HttpAsmClientOptions options, HostResolver? names = null)
     {
+        _names = names ?? new HostResolver();
         _tlsOptions = options.Tls;
         // The worker count is settled here rather than left to the server's default (the CPUs the process may run
         // on): the per-worker share of the connection limit needs it, and the server has no call that reports it.
@@ -248,6 +297,11 @@ internal sealed class WorkersEngine : IClientEngine
                    // (C3e) one connection per origin by default: it cost less CPU a request than one per worker in
                    // every scenario C3e measured on four workers; one per worker where Http2ConnectionPerWorker asks
                    | (options.Http2ConnectionPerWorker ? 0u : Native.UpstreamOneWorker);
+        // (C4d) HTTP/3's: more connections past a server's streams, a handshake's limit where none was asked for, and
+        // QUIC's idle timeout beside the pool's.
+        _h3Flags = options.EnableMultipleHttp3Connections ? Native.UpstreamMultipleHttp3Connections : 0u;
+        _h3ConnectTimeoutMs = HandshakeWindow(_connectTimeoutMs);
+        _quicIdleMs = QuicIdleTimeout(_keepaliveMs);
         _pingDelayMs = options.KeepAlivePingDelay == Timeout.InfiniteTimeSpan
             ? 0u
             : (uint)Math.Ceiling(options.KeepAlivePingDelay.TotalMilliseconds);
@@ -256,6 +310,16 @@ internal sealed class WorkersEngine : IClientEngine
             : (uint)Math.Ceiling(options.KeepAlivePingTimeout.TotalMilliseconds);
         _server = StartServer(workers, options.IoBackend);
     }
+
+    /// <summary>(C4d) <see cref="_h3ConnectTimeoutMs"/> from the dial's own window.</summary>
+    /// <param name="connectTimeoutMs">It, <see cref="uint.MaxValue"/> for none.</param>
+    /// <returns>The window, ms.</returns>
+    internal static uint HandshakeWindow(uint connectTimeoutMs) => connectTimeoutMs == uint.MaxValue ? HandshakeLimitMs : connectTimeoutMs;
+
+    /// <summary>(C4d) <see cref="_quicIdleMs"/> from the pool's own window.</summary>
+    /// <param name="keepaliveMs">It, <see cref="uint.MaxValue"/> for none.</param>
+    /// <returns>QUIC's idle timeout, ms.</returns>
+    internal static uint QuicIdleTimeout(uint keepaliveMs) => (uint)Math.Clamp(keepaliveMs + 1000L, 30_000, QuicIdleMostMs);
 
     /// <summary>Creates and starts the server that never listens: its workers' loops.</summary>
     /// <param name="workers">How many (1 to 1,024: the options' range, or the processor count).</param>
@@ -286,7 +350,7 @@ internal sealed class WorkersEngine : IClientEngine
 
     /// <inheritdoc/>
     /// <remarks>(C3c) True: an origin's kind picks its upstream's member - HTTP/2 by prior knowledge in the clear, over
-    /// TLS by ALPN (<see cref="CreateUpstream"/>).</remarks>
+    /// TLS by ALPN, (C4d) HTTP/3 over QUIC (<see cref="CreateUpstream"/>).</remarks>
     public bool SpeaksHttp2 => true;
 
     /// <inheritdoc/>
@@ -463,7 +527,7 @@ internal sealed class WorkersEngine : IClientEngine
         {
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(HttpAsmHandler));
-            var upstream = _upstreams.GetOrAdd(origin, static (o, self) => self.CreateUpstream(o), this);
+            var upstream = UpstreamOf(origin);
             result = Post(request, origin, body, pin, upstream, GCHandle.ToIntPtr(handle));
         }
         finally
@@ -556,7 +620,7 @@ internal sealed class WorkersEngine : IClientEngine
         {
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(HttpAsmHandler));
-            var upstream = _upstreams.GetOrAdd(origin, static (o, self) => self.CreateUpstream(o), this);
+            var upstream = UpstreamOf(origin);
             return PostUpload(pending.Request, origin, declared, upstream, pending.Context, out stream);
         }
         finally
@@ -582,7 +646,7 @@ internal sealed class WorkersEngine : IClientEngine
         {
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(HttpAsmHandler));
-            var upstream = _upstreams.GetOrAdd(origin, static (o, self) => self.CreateUpstream(o), this);
+            var upstream = UpstreamOf(origin);
             var scratch = t_scratch ??= new RequestScratch();
             scratch.Encode(pending.Request, origin, length);
             var fieldCount = scratch.FieldCount;
@@ -769,6 +833,24 @@ internal sealed class WorkersEngine : IClientEngine
         return result;
     }
 
+    /// <summary>An origin's upstream, made at its first request. Two first requests at once may each make one: the first
+    /// kept is both's, and the other goes at once (until 2026-12-23 it stayed, unused and unfreed). Called inside a post's
+    /// guard.</summary>
+    /// <param name="origin">The origin.</param>
+    /// <returns>Its upstream.</returns>
+    /// <exception cref="HttpRequestException">As <see cref="CreateUpstream"/>.</exception>
+    /// <exception cref="InvalidOperationException">As <see cref="CreateUpstream"/>.</exception>
+    private nint UpstreamOf(Origin origin)
+    {
+        if (_upstreams.TryGetValue(origin, out var known))
+            return known;
+        var made = CreateUpstream(origin);
+        var kept = _upstreams.GetOrAdd(origin, made);
+        if (kept != made)
+            Native.UpstreamDestroy(made);                           // no worker has seen it
+        return kept;
+    }
+
     /// <summary>
     /// An upstream for one origin: its one member, the handler's connection limit, dial timeout and (C1) pool windows,
     /// and a client's semantics where the upstream's defaults are a proxy's - a failed dial fails its request at once
@@ -780,7 +862,9 @@ internal sealed class WorkersEngine : IClientEngine
     /// ALPN list: one upstream per origin and kind; a kind that may speak HTTP/2 takes .NET's HTTP/2 options (more
     /// connections past the server's stream limit, the keep-alive ping), which an HTTP/1.1 upstream has no use for.
     /// (C3e) Such an upstream is carried on one worker by default (one connection per origin), and then holds
-    /// <see cref="HttpAsmClientOptions.MaxConnectionsPerOrigin"/> whole on it rather than a worker's share.
+    /// <see cref="HttpAsmClientOptions.MaxConnectionsPerOrigin"/> whole on it rather than a worker's share. (C4d) A kind that
+    /// may speak HTTP/3 takes the engine's QUIC configuration beside TLS's; where a lower version may carry the request too
+    /// the member is raced, and the library itself spreads it over the workers while its server speaks HTTP/1.1.
     /// </summary>
     /// <param name="origin">The origin.</param>
     /// <returns>The upstream.</returns>
@@ -817,12 +901,31 @@ internal sealed class WorkersEngine : IClientEngine
             // which Dispose frees only after the upstreams. (C3c) The origin's kind picks the member and the ALPN list
             // its configuration offers: HTTP/1.1 alone; the server's choice (h2 and http/1.1: a TLS member speaks h2
             // when chosen); HTTP/2 alone (TLS with H2C, h2 offered: anything else chosen fails the request).
+            // (C4d) HTTP/3 alone has no TCP side; beside one it is raced against what that would speak without it.
             var tls = TlsSetup();
-            member.Flags = origin.Kind == ProtocolKind.Http2
-                ? Native.UpstreamMemberTls | Native.UpstreamMemberH2c
-                : Native.UpstreamMemberTls;
-            options.Tls = (nint)tls.ConfigFor(origin.Kind);
+            member.Flags = origin.Kind switch
+            {
+                ProtocolKind.Http2 => Native.UpstreamMemberTls | Native.UpstreamMemberH2c,
+                ProtocolKind.Any => Native.UpstreamMemberTls | Native.UpstreamMemberH3,
+                ProtocolKind.Http3Or2 => Native.UpstreamMemberTls | Native.UpstreamMemberH2c | Native.UpstreamMemberH3,
+                ProtocolKind.Http3 => Native.UpstreamMemberH3,
+                _ => Native.UpstreamMemberTls,
+            };
+            if (origin.Kind != ProtocolKind.Http3)
+                options.Tls = (nint)tls.ConfigFor(origin.Kind);
             options.TlsOptions = (nint)tls.OptionsFor(origin);
+            if ((member.Flags & Native.UpstreamMemberH3) != 0)
+            {
+                options.Quic = (nint)tls.QuicConfig(_quicIdleMs);
+                options.Flags |= _h3Flags;
+                if (origin.Kind == ProtocolKind.Http3)
+                    options.ConnectTimeoutMs = _h3ConnectTimeoutMs;
+                else
+                {
+                    options.OnAlternative = (nint)(delegate* unmanaged[Cdecl]<nint, nint, uint, HttpAsmAltSvc*, void>)&OnAlternative;
+                    options.AlternativeContext = Listen();
+                }
+            }
         }
         else if (origin.Kind == ProtocolKind.Http2)
             member.Flags = Native.UpstreamMemberH2c;              // (C3c) HTTP/2 in the clear: prior knowledge
@@ -840,6 +943,176 @@ internal sealed class WorkersEngine : IClientEngine
         int error;
         var upstream = Native.UpstreamCreate(&options, &error);
         return upstream != 0 ? upstream : throw new HttpRequestException($"HttpAsm's client engine: no upstream for {origin.Authority}: {Errors.Describe(error)}.");
+    }
+
+    /// <summary>(C4d) What a raced upstream needs of the engine from the first one on: a context for its on_alternative, and the
+    /// machine's network watched.</summary>
+    /// <returns>on_alternative's context.</returns>
+    private nint Listen()
+    {
+        lock (_tlsGate)
+        {
+            if (!_self.IsAllocated)
+                _self = GCHandle.Alloc(this, GCHandleType.Weak);
+            _network ??= NetworkWatch.Start(this);
+            return GCHandle.ToIntPtr(_self);
+        }
+    }
+
+    /// <summary>
+    /// (C4d) on_alternative, on a worker: an origin has its HTTP/3 on another host (RFC 7838). The host is looked up off the
+    /// worker, once at a time, and its address given to the upstream; until then, and where it does not resolve, HTTP/3 stays at
+    /// the origin's own address. Never throws into the worker.
+    /// </summary>
+    /// <param name="context">The engine (<see cref="_self"/>).</param>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="member">Its member, always the one.</param>
+    /// <param name="alternative">The alternative; valid for this call.</param>
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static unsafe void OnAlternative(nint context, nint upstream, uint member, HttpAsmAltSvc* alternative)
+    {
+        try
+        {
+            if (GCHandle.FromIntPtr(context).Target is not WorkersEngine engine)
+                return;
+            var host = Encoding.ASCII.GetString(alternative->Host, alternative->HostLength);
+            if (!engine._lookups.TryAdd((upstream, host), 0))
+                return;                                             // on its way already
+            var named = *alternative;
+            // (the flow of whoever sent the request last on this thread is none of the lookup's)
+            ThreadPool.UnsafeQueueUserWorkItem(static s => _ = s.engine.LookUpAsync(s.upstream, s.host, s.named),
+                (engine, upstream, host, named), preferLocal: false);
+        }
+        catch (Exception)
+        {
+            // No memory for the lookup, say: the origin names its host again a second later.
+        }
+    }
+
+    /// <summary>(C4d) Looks an alternative's host up as the handler looks up an origin's, and tells the upstream where it is.
+    /// The certificate found there is judged by the origin's name all the same, in the engine.</summary>
+    /// <param name="upstream">The upstream that heard of it.</param>
+    /// <param name="host">The host, a uri-host.</param>
+    /// <param name="named">The alternative.</param>
+    /// <returns>The work, which never fails.</returns>
+    private async Task LookUpAsync(nint upstream, string host, HttpAsmAltSvc named)
+    {
+        try
+        {
+            var address = Uri.CheckHostName(host) switch
+            {
+                UriHostNameType.IPv4 or UriHostNameType.IPv6 => IPAddress.Parse(host),
+                UriHostNameType.Dns => await _names.ResolveAsync(host, CancellationToken.None).ConfigureAwait(false),
+                _ => null,                                          // no name a resolver takes
+            };
+            if (address is not null)
+                Give(upstream, address, named);
+        }
+        catch (HttpRequestException)
+        {
+            // It does not resolve: HTTP/3 stays where it is, and the next answer that names the host asks again.
+        }
+        finally
+        {
+            _lookups.TryRemove((upstream, host), out _);
+        }
+    }
+
+    /// <summary>(C4d) Gives an upstream the address of its alternative, inside the posting guard: Dispose frees the upstreams
+    /// only once no thread is here.</summary>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="address">Where the host is.</param>
+    /// <param name="named">The alternative.</param>
+    private unsafe void Give(nint upstream, IPAddress address, HttpAsmAltSvc named)
+    {
+        Interlocked.Increment(ref _posting);
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return;
+            var at = HttpAsmAddress.From(address, named.Port);
+            Native.UpstreamAlternative(upstream, 0, &named, &at);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _posting);
+        }
+    }
+
+    /// <summary>(C4d) The machine's network changed (<see cref="NetworkWatch"/>; the tests): every raced upstream forgets the
+    /// alternatives that do not persist, and its failures - UDP may pass on this network. Its connections stay.</summary>
+    internal void NetworkChanged()
+    {
+        Interlocked.Increment(ref _posting);
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return;
+            foreach (var (origin, upstream) in _upstreams)
+            {
+                if (origin.Kind is ProtocolKind.Any or ProtocolKind.Http3Or2)
+                    Native.UpstreamNetworkChanged(upstream);
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _posting);
+        }
+    }
+
+    /// <summary>
+    /// (C4d) Tells an engine that the machine's network changed, by .NET's own event (<see cref="NetworkChange"/>), for as long
+    /// as the engine lives: RFC 7838 2.2 asks a client to forget its alternatives then, "when information about network state
+    /// is available". The event is the process's, so the engine is held weakly: a handler never disposed can still go, and the
+    /// first change after that ends the watch.
+    /// </summary>
+    private sealed class NetworkWatch : IDisposable
+    {
+        /// <summary>The engine.</summary>
+        private readonly WeakReference<WorkersEngine> _engine;
+
+        /// <summary>Only <see cref="Start"/> makes one.</summary>
+        /// <param name="engine">The engine.</param>
+        private NetworkWatch(WorkersEngine engine) => _engine = new WeakReference<WorkersEngine>(engine);
+
+        /// <summary>Begins to watch.</summary>
+        /// <param name="engine">The engine to tell.</param>
+        /// <returns>The watch, or null where the kernel says nothing of its networks (a container without netlink): what was
+        /// learned then stands for its own time.</returns>
+        internal static NetworkWatch? Start(WorkersEngine engine)
+        {
+            var watch = new NetworkWatch(engine);
+            try
+            {
+                // The event keeps its subscriber's flow for as long as it lasts: not the first request's.
+                if (ExecutionContext.IsFlowSuppressed())
+                    NetworkChange.NetworkAddressChanged += watch.OnChanged;
+                else
+                {
+                    using (ExecutionContext.SuppressFlow())
+                        NetworkChange.NetworkAddressChanged += watch.OnChanged;
+                }
+                return watch;
+            }
+            catch (NetworkInformationException)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>The event: the engine told, or the watch ended with it.</summary>
+        /// <param name="sender">Nothing.</param>
+        /// <param name="e">Nothing.</param>
+        private void OnChanged(object? sender, EventArgs e)
+        {
+            if (_engine.TryGetTarget(out var engine))
+                engine.NetworkChanged();
+            else
+                Dispose();
+        }
+
+        /// <summary>Ends the watch; a second call does nothing.</summary>
+        public void Dispose() => NetworkChange.NetworkAddressChanged -= OnChanged;
     }
 
     /// <summary>(C1) The engine's TLS setup, made at its first https origin (the system's trust store is read from disk
@@ -1003,6 +1276,11 @@ internal sealed class WorkersEngine : IClientEngine
         // (C1) Last: the TLS configuration and the hosts' options, which the upstreams and their connections pointed at.
         lock (_tlsGate)
         {
+            // (C4d) No worker runs any more to hear of an alternative.
+            _network?.Dispose();
+            _network = null;
+            if (_self.IsAllocated)
+                _self.Free();
             _tls?.Dispose();
             _tls = null;
         }

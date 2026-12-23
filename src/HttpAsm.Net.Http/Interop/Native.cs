@@ -359,15 +359,65 @@ internal unsafe struct HttpAsmUpstreamOptions
     public uint PingTimeoutMs;
     /// <summary>Zero (create refuses anything else).</summary>
     public uint Reserved;
-    /// <summary>(C4a) The HTTP/3 members' QUIC configuration (httpasm_quic_config); null: no member of the handler's
-    /// upstreams speaks HTTP/3 yet (C4d).</summary>
+    /// <summary>(C4a) The HTTP/3 members' QUIC configuration (<see cref="HttpAsmQuicConfig"/>), kept by pointer; null with
+    /// no such member (create refuses either mismatch).</summary>
     public nint Quic;
-    /// <summary>(C4c) httpasm_upstream_alternative_fn: hears, on a worker's thread, that a server serves its origin over
-    /// HTTP/3 on another host, whose name the handler must resolve; null: such an alternative is passed over, as it is for
-    /// every upstream without an HTTP/3 member (C4d).</summary>
+    /// <summary>(C4c) httpasm_upstream_alternative_fn: hears, on a worker's thread, that a raced member's server has HTTP/3 on
+    /// another host, whose name the handler must resolve (<see cref="Native.UpstreamAlternative"/> takes its address);
+    /// null: such an alternative is passed over.</summary>
     public nint OnAlternative;
     /// <summary>(C4c) <see cref="OnAlternative"/>'s first argument; null with it.</summary>
     public nint AlternativeContext;
+}
+
+/// <summary>
+/// (C4d) A QUIC client's settings (httpasm.h's httpasm_quic_config, 472 octets), shared by every HTTP/3 connection a handler
+/// opens and read-only while they run. httpasm_quic_config_h3_client fills it whole with the library's own choices for an
+/// HTTP/3 client; the handler changes one of them, the idle timeout, and has the library check it again. Every other
+/// field is carried as octets, so the size check covers the structure; the handler never moves it (the connections keep a
+/// pointer to it).
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct HttpAsmQuicConfig
+{
+    /// <summary>HTTPASM_QUIC_CF_*; the library's choice.</summary>
+    public uint Flags;
+    /// <summary>Our connection IDs' octets; the library's choice.</summary>
+    public uint CidLength;
+    /// <summary>A server's TLS configuration: null.</summary>
+    public nint TlsServer;
+    /// <summary>The TLS configuration (<see cref="Native.TlsQuic"/>, offering "h3"), kept by pointer.</summary>
+    public nint TlsClient;
+    /// <summary>params.max_idle_timeout, milliseconds: a connection on which nothing came for this long, or for the server's
+    /// own when that is shorter, is gone (RFC 9000 10.1).</summary>
+    public ulong MaxIdleTimeout;
+    /// <summary>The rest of params, and the fields after them.</summary>
+    public fixed ulong Rest[55];
+}
+
+/// <summary>
+/// (C4d) An alternative service as the library reads it out of Alt-Svc (httpasm.h's httpasm_alt_svc, 528 octets), given to the
+/// handler for a host it must resolve and taken back with that host's address.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct HttpAsmAltSvc
+{
+    /// <summary>For how long it may be used, seconds.</summary>
+    public uint MaxAge;
+    /// <summary>Its port, host byte order.</summary>
+    public ushort Port;
+    /// <summary>1: it outlives a change of network (RFC 7838 3.1's persist).</summary>
+    public byte Persist;
+    /// <summary>The protocol's octets.</summary>
+    public byte ProtocolLength;
+    /// <summary>The host's octets; 0: the origin's own host.</summary>
+    public byte HostLength;
+    /// <summary>Zero.</summary>
+    public fixed byte Reserved[7];
+    /// <summary>The protocol's ALPN name ("h3").</summary>
+    public fixed byte Protocol[256];
+    /// <summary>The host, a uri-host: a DNS name, an IPv4 address, an IPv6 address in brackets.</summary>
+    public fixed byte Host[256];
 }
 
 /// <summary>
@@ -555,8 +605,8 @@ internal static unsafe partial class Native
     /// <summary>httpasm_struct_size's ids of the structures mirrored above (httpasm.h's list).</summary>
     internal const uint StructField = 1, StructRequest = 2, StructH1Limits = 3, StructResponseHead = 5,
                         StructServerOptions = 7, StructClientResponse = 9, StructTlsClientConfig = 34,
-                        StructTlsClientOptions = 38, StructTrustStore = 59, StructAddress = 87,
-                        StructUpstreamMember = 99, StructUpstreamOptions = 100;
+                        StructTlsClientOptions = 38, StructTrustStore = 59, StructAddress = 87, StructQuicConfig = 89,
+                        StructUpstreamMember = 99, StructUpstreamOptions = 100, StructAltSvc = 105;
 
     /// <summary>(C1) HTTPASM_UPSTREAM_MEMBER_TLS: a member spoken to over TLS (the upstream's
     /// <see cref="HttpAsmUpstreamOptions.Tls"/> configuration).</summary>
@@ -566,6 +616,15 @@ internal static unsafe partial class Native
     /// <see cref="UpstreamMemberTls"/> over TLS alone (the configuration must offer h2; a server choosing anything else
     /// fails the request, -EPROTO).</summary>
     internal const uint UpstreamMemberH2c = 2;
+
+    /// <summary>(C4a) HTTPASM_UPSTREAM_MEMBER_H3: a member spoken to in HTTP/3 over QUIC (the upstream's
+    /// <see cref="HttpAsmUpstreamOptions.Quic"/> configuration) - alone, or (C4c) beside <see cref="UpstreamMemberTls"/>
+    /// raced against what TLS over TCP chooses, or with <see cref="UpstreamMemberH2c"/> too against HTTP/2 alone.</summary>
+    internal const uint UpstreamMemberH3 = 4;
+
+    /// <summary>(C4d) HTTPASM_TLS_QUIC: a TLS configuration for QUIC's handshake (RFC 9001), which no connection over TCP
+    /// may use, nor QUIC one without it.</summary>
+    internal const uint TlsQuic = 32768;
 
     /// <summary>(C1) HTTPASM_UPSTREAM_FAIL_FAST: a failed dial - a connect refused or timed out, a TLS handshake cut
     /// short or timed out - fails its request at once with its own error, and no member rests: a client's semantics
@@ -588,6 +647,11 @@ internal static unsafe partial class Native
     /// worker - the workers engine's default since C3e's measurement
     /// (<see cref="HttpAsmClientOptions.Http2ConnectionPerWorker"/> turns it off).</summary>
     internal const uint UpstreamOneWorker = 8;
+
+    /// <summary>(C4a) HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS: .NET's EnableMultipleHttp3Connections - the requests past
+    /// the streams an HTTP/3 server allows open another connection on the worker (within max_connections) instead of
+    /// waiting for one.</summary>
+    internal const uint UpstreamMultipleHttp3Connections = 16;
 
     /// <summary>(C1) HTTPASM_ERROR_TLS_ALERT: a TLS failure as an error code, -(this + the alert's description
     /// [+ <see cref="ErrorTlsPeer"/>]).</summary>
@@ -699,6 +763,38 @@ internal static unsafe partial class Native
     /// <param name="upstream">The upstream; 0 does nothing.</param>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_destroy")]
     internal static partial void UpstreamDestroy(nint upstream);
+
+    /// <summary>
+    /// (C4d) Where a raced member's HTTP/3 is, said by the handler: at an address, for the alternative's lifetime - its answer
+    /// to on_alternative, from any thread. The next request starts a dial there in the background; TLS goes on asking for
+    /// the origin's name and judging the certificate by it.
+    /// </summary>
+    /// <param name="upstream">The upstream, not destroyed.</param>
+    /// <param name="member">The member's index.</param>
+    /// <param name="alternative">The alternative, or null with <paramref name="address"/>: there is none any more.</param>
+    /// <param name="address">Where its host resolved to, with its port.</param>
+    /// <returns>0; -EINVAL (a member that is not raced, a protocol other than "h3", a port of 0).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_alternative")]
+    internal static partial int UpstreamAlternative(nint upstream, uint member, HttpAsmAltSvc* alternative, HttpAsmAddress* address);
+
+    /// <summary>(C4d) The machine's network changed: the upstream forgets the alternatives that do not persist and every failure
+    /// it remembers (RFC 7838 2.2). Open connections stay. From any thread.</summary>
+    /// <param name="upstream">The upstream, not destroyed.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_network_changed")]
+    internal static partial void UpstreamNetworkChanged(nint upstream);
+
+    /// <summary>(C4d) Fills a QUIC configuration with the library's own choices for an HTTP/3 client, and checks it.</summary>
+    /// <param name="config">The configuration.</param>
+    /// <param name="tls">The TLS configuration, initialized with <see cref="TlsQuic"/>; kept by pointer.</param>
+    /// <returns>0, or -1 (a TLS configuration not made for QUIC).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_config_h3_client")]
+    internal static partial int QuicConfigH3Client(HttpAsmQuicConfig* config, HttpAsmTlsClientConfig* tls);
+
+    /// <summary>(C4d) Checks a QUIC configuration a field of which changed, and works out again what follows from it.</summary>
+    /// <param name="config">The configuration.</param>
+    /// <returns>0, or -1 (a value the library does not take).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_quic_config_init")]
+    internal static partial int QuicConfigInit(HttpAsmQuicConfig* config);
 
     /// <summary>
     /// (C1) Ends a posted request early, from any thread: the worker holding the request whose done() would get this
@@ -911,6 +1007,8 @@ internal static unsafe partial class Native
         Check(StructUpstreamOptions, sizeof(HttpAsmUpstreamOptions), nameof(HttpAsmUpstreamOptions));
         Check(StructTlsClientConfig, sizeof(HttpAsmTlsClientConfig), nameof(HttpAsmTlsClientConfig));
         Check(StructTlsClientOptions, sizeof(HttpAsmTlsClientOptions), nameof(HttpAsmTlsClientOptions));
+        Check(StructQuicConfig, sizeof(HttpAsmQuicConfig), nameof(HttpAsmQuicConfig));
+        Check(StructAltSvc, sizeof(HttpAsmAltSvc), nameof(HttpAsmAltSvc));
 
         // One structure's mirror against the library's own size for it.
         static void Check(uint id, int managed, string name)

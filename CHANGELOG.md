@@ -10,6 +10,39 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Added: HTTP/3 in the `HttpClient` handler (2026-12-23)
+
+M5's client, C4d. HttpAsm.Net.Http: `HttpAsmHandler` speaks HTTP/3 over https, for a request of version 3.0 under any policy
+and for a lower one under `RequestVersionOrHigher`, as `SocketsHttpHandler` reads them; `HttpResponseMessage.Version` is 3.0
+then.
+
+- Where a lower version may carry the request too, HTTP/3 is raced against TCP from the first request on, and what an origin
+  turned out to do is remembered; .NET's handler goes lower until an answer names HTTP/3.
+- 3.0 with nothing lower allowed goes over HTTP/3 alone, no TCP connection made. In the clear it is refused with an
+  `HttpRequestException` whose `HttpRequestError` is `VersionNegotiationError`, .NET's; it was a `NotSupportedException` before.
+- Another host that an origin names for its HTTP/3 (Alt-Svc) is resolved as the origin's own is, and its certificate judged by the
+  origin's name. A change of the machine's network ends what the last one taught.
+- `EnableMultipleHttp3Connections`, .NET's, false by default: more connections past a server's streams.
+- A QUIC handshake ends after ten seconds where `ConnectTimeout` is infinite, as .NET's does.
+
+libhttpasm.so, for it:
+
+- `HTTPASM_UPSTREAM_ONE_WORKER` with a raced member keeps the upstream on one worker while it speaks HTTP/2 or HTTP/3, and spreads it over
+  all of them while its server speaks HTTP/1.1, each with its share of `max_connections`;
+- when a raced member's HTTP/3 may be tried again, one dial finds out for every worker.
+
+Not released yet.
+
+### Fixed: requests past a server's stream limit, in an upstream that may open more connections (2026-12-23)
+
+`HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS`, and in rarer cases `_HTTP2_`. Requests that came before the first connection opened all
+stayed on it, past the streams its server allows, though the flag asks for another connection: they go on to one now, one more
+at a time, when each opens. And a connection more that cannot be had - refused, or not answered in time - no longer fails the
+requests it was dialled for, or rests a member whose other connections serve: they wait for a stream there.
+
+What waits past `max_connections` waited behind one connection's streams, whichever ended first elsewhere. The first stream that ends
+on any of the member's connections takes the oldest request that waits, and one that closes makes room for another. Not released yet.
+
 ### Added: Alt-Svc in the asynchronous upstream client (2026-12-23)
 
 M5's client, C4c's second half (RFC 7838). An origin says where its HTTP/3 is in its answers: Alt-Svc over any version, or
@@ -47,7 +80,7 @@ address for TCP and UDP:
   when both fail the error is TCP's. A request its server would serve over a lower version alone (H3_VERSION_FALLBACK) goes
   again over TCP.
 
-`H2C | H3` without TLS is refused, as before. The .NET handler does not use the race yet. Not released yet.
+`H2C | H3` without TLS is refused, as before. Not released yet.
 
 ### Fixed: a QUIC stream's last octets that waited for the idle timeout behind a lost probe (2026-12-23)
 
@@ -79,8 +112,7 @@ io_uring alike:
 one with the library's own choices. For any caller of the QUIC core: `httpasm_quic_stream_detach` gives a lent buffer back
 before its acknowledgment by moving what is unacknowledged to a copy, `httpasm_quic_streams_left` says how many streams may
 open, `httpasm_quic_idle_timeout` the timeout in force; and a write whose octets lie in memory right behind the last write's
-joins it, so many small writes from one buffer take one of `config.segments`. The .NET handler does not use it yet. Not
-released yet.
+joins it, so many small writes from one buffer take one of `config.segments`. Not released yet.
 
 ### Fixed: a QUIC handshake that stood still behind its own data (2026-12-22)
 

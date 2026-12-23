@@ -12286,3 +12286,52 @@ connection's or the request's. What building and proving it added:
   in every place of a value and on 40,000 mutated ones; its fuzzer is the 65th.
 - **What it costs the others**, counted as before and with the race's: HTTP/2 15 instructions a request (6,305 to 6,320, and 5,676 to
   5,691), HTTP/1.1 4 or 5 (2,907 to 2,912, and 2,766 to 2,770).
+
+**C4d, the handler, built** (2026-12-23). `HttpAsmHandler` speaks HTTP/3 to https origins, for the requests .NET's handler would:
+
+| The request | .NET's handler | This one |
+|---|---|---|
+| 3.0 Exact, 3.0 OrHigher | HTTP/3 alone | HTTP/3 alone (an H3 member) |
+| 3.0 OrLower, 1.x OrHigher | HTTP/3 once an answer named it (Alt-Svc), else HTTP/2 or HTTP/1.1 | raced from the first request (TLS with H3) |
+| 2.0 OrHigher | the same, never below HTTP/2 | raced, never below HTTP/2 (TLS, H2C and H3) |
+| 3.0 with nothing lower, http | refused: VersionNegotiationError | refused likewise |
+
+- **One upstream an origin and kind, as before.** A request that may be HTTP/3 has its kind's upstream, so an application that sends one
+  origin requests of several policies has a connection for each kind that speaks HTTP/3, where .NET's pool has one. One application, one
+  policy is the rule; sharing would need the versions a request allows to travel with it into the library.
+- **On one worker while it speaks in streams, on all of them while it does not.** C3e's model carries an origin on one worker, for one
+  connection takes everything. HTTP/1.1 takes a connection a request, and one thread would carry them all. For HTTP/2 the handler
+  sees the choice in the answer's version and sends later requests to another upstream; a raced member's choice comes and goes -
+  HTTP/3 opens behind it, fails, comes back -, so the library does it: the first HTTP/1.1 answer's connection takes
+  `HTTPASM_UPSTREAM_ONE_WORKER`'s bit away and gives each worker its share of `max_connections`; HTTP/3 opening, or TLS choosing h2, gives
+  both back. A post reads the two words it always read.
+- **One dial finds out for every worker.** When HTTP/3's rest ends, each worker's next request would have dialled; the first one to
+  dial begins the rest anew for the others, and its opening ends it.
+- **Another host** that an origin names for its HTTP/3 is looked up by the handler's resolver, on the thread pool, once at a time however
+  often the origin repeats it; the engine is the callback's context through a weak handle, and an engine disposed meanwhile
+  finds the answer of no use. .NET's `NetworkAddressChanged` makes every raced upstream forget what the last network taught.
+- **The windows.** A handshake for HTTP/3 alone ends after ten seconds where `ConnectTimeout` is infinite (.NET's own limit), or a port
+  that says nothing would hold its request until the caller gave up. QUIC's idle timeout is `IdleTimeout` and a second, from 30 seconds
+  to ten minutes, so that a pooled connection lives as long as the option says where the server's own timeout lets it.
+- **.NET's `EnableMultipleHttp3Connections`,** and what writing its test found: requests that all came before the first connection opened
+  stayed on its queue past the server's streams, though more connections were allowed. HTTP/2 hid it - a server refuses the streams
+  too many, and those are placed again -, HTTP/3 asks for no stream it may not have. Now what a connection's limit leaves waiting
+  when it opens is placed again, once: one connection more at a time, as .NET's pool opens them. And one more that its server will not
+  have - it refuses, or is silent - costs its requests nothing: they go back to wait where they are served, no member rests, and none is
+  dialled for them again. Before, they failed with the dial's error (a client's), or the member rested for 30 seconds (a proxy's)
+  under a connection that served it.
+- **Two first requests at once** each made an origin's upstream, and the one not kept was never freed: found reading, fixed.
+- **What its mutants found** in the library's part. 15 of the first 42 changed no answer. Some were checks that decided nothing, gone
+  now; asking what a test would have to show for the others showed two faults of the code itself:
+  - *One connection more goes where the full one is.* It was dialled where the origin's HTTP/3 was said to be, as any dial. Where an
+    origin named a place that then failed, its first connection served on while every further one went to that place, and what they
+    were dialled for waited. It has the full one's address and name now, and when it opens it leaves the dial to the new place alone.
+  - *A request waits for its member's first free stream, not for one connection's.* It joined the shortest queue as it came, and stayed
+    behind that connection's streams - an answer may stream for hours - while another connection had room. Now a connection with a stream
+    free and nothing waiting takes the oldest request that waits on another (`uh2_share`: no cost where one connection is all
+    there may be), one still shaking hands included; and one that closes has what waits elsewhere placed again, for there is
+    room for a dial (`uh2_room_made`), as .NET's pool, whose requests wait in one queue, would.
+  - **57 mutants in the end**: 50 caught, 7 that change no answer, each said beside its code. The fault sweeps have two steps more, a
+    second connection beside a full one, over HTTP/2 and over HTTP/3: whatever its dial fails for, its request is answered on the first.
+- **What it costs the others**, counted as C4c's: HTTP/2 12 instructions a request with one in flight (6,320 to 6,332) and none with 32
+  (5,691), HTTP/1.1 none (2,912 and 2,770).

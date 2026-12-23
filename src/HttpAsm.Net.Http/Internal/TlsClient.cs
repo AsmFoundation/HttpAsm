@@ -11,8 +11,9 @@ namespace HttpAsm.Net.Http.Internal;
 /// over ALPN, and the trust store every server's chain is validated against - the system's, or the options' roots -
 /// plus, per host, the connection options naming it (server_name, or the identity of an address). (C3c) Two more
 /// configurations, made at their first use, offer "h2" and "http/1.1", and "h2" alone (<see cref="ConfigFor"/>): the
-/// workers engine's HTTP/2. Everything lives in native memory that never moves: the library keeps pointers to the
-/// configurations, the store and each host's options for as long as connections use them.
+/// workers engine's HTTP/2. (C4d) And a third, for QUIC's handshake, offers "h3", under the QUIC configuration of the
+/// engine's HTTP/3 connections (<see cref="QuicConfig"/>). Everything lives in native memory that never moves: the library
+/// keeps pointers to the configurations, the store and each host's options for as long as connections use them.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -40,6 +41,9 @@ internal sealed unsafe class TlsClient : IDisposable
 
     /// <summary>(C3c) "h2" alone: <see cref="ProtocolKind.Http2"/>'s list - HTTP/2 over TLS or nothing.</summary>
     private static ReadOnlySpan<byte> AlpnH2 => [2, (byte)'h', (byte)'2'];
+
+    /// <summary>(C4d) "h3" (RFC 9114 3.1): what QUIC's handshake offers.</summary>
+    private static ReadOnlySpan<byte> AlpnH3 => [2, (byte)'h', (byte)'3'];
 
     /// <summary>The octets httpasm_tls13_client_config_init gets for our Certificate message, unused without a key (the
     /// size a caller without a chain passes in the library's own tests).</summary>
@@ -71,23 +75,28 @@ internal sealed unsafe class TlsClient : IDisposable
     /// first connection and kept until <see cref="Dispose"/>: an upstream holds its pointer for its life.</summary>
     private readonly Dictionary<string, nint> _hosts = new(StringComparer.Ordinal);
 
-    /// <summary>Guards <see cref="_hosts"/> (engines ask from any thread), and (C3c) the h2 configurations' making.</summary>
+    /// <summary>Guards <see cref="_hosts"/> (engines ask from any thread), and (C3c) the later configurations' making.</summary>
     private readonly Lock _gate = new();
 
     /// <summary>(C3c) The trust store every configuration points at (the system's or the options'), kept for the
     /// configurations made after <see cref="Build"/>.</summary>
     private nint _store;
 
-    /// <summary>(C3c) The configurations that offer h2 - [0] <see cref="ProtocolKind.Either"/>'s, [1]
-    /// <see cref="ProtocolKind.Http2"/>'s -, each made at its first use (<see cref="ConfigFor"/>), with its ALPN
-    /// octets and Certificate room beside it; 0 until then. Freed by <see cref="Dispose"/> with the first one.</summary>
-    private readonly nint[] _h2Configs = new nint[2];
+    /// <summary>(C3c) The configurations made at their first use - [0] offers h2 and http/1.1
+    /// (<see cref="ProtocolKind.Either"/>'s), [1] h2 alone (<see cref="ProtocolKind.Http2"/>'s; <see cref="ConfigFor"/>), (C4d)
+    /// [2] h3, over QUIC (<see cref="QuicConfig"/>) -, each with its ALPN octets and Certificate room beside it; 0 until then.
+    /// Freed by <see cref="Dispose"/> with the first one.</summary>
+    private readonly nint[] _later = new nint[3];
 
-    /// <summary>(C3c) Each h2 configuration's ALPN octets, by the same index.</summary>
-    private readonly nint[] _h2Alpn = new nint[2];
+    /// <summary>(C3c) Each later configuration's ALPN octets, by the same index.</summary>
+    private readonly nint[] _laterAlpn = new nint[3];
 
-    /// <summary>(C3c) Each h2 configuration's Certificate room, by the same index.</summary>
-    private readonly nint[] _h2Certificates = new nint[2];
+    /// <summary>(C3c) Each later configuration's Certificate room, by the same index.</summary>
+    private readonly nint[] _laterCertificates = new nint[3];
+
+    /// <summary>(C4d) The HTTP/3 connections' QUIC configuration, made at its first use (<see cref="QuicConfig"/>); null until
+    /// then.</summary>
+    private HttpAsmQuicConfig* _quic;
 
     /// <summary>Only <see cref="Create"/> makes one.</summary>
     private TlsClient()
@@ -158,25 +167,70 @@ internal sealed unsafe class TlsClient : IDisposable
     }
 
     /// <summary>
-    /// (C3c) The configuration for a protocol kind: <see cref="ProtocolKind.Http11"/>'s is <see cref="Config"/>, made
-    /// by <see cref="Create"/>; the two that offer h2 are made at their first use - the same random source, clock and
-    /// trust store, their own ALPN list - and kept until <see cref="Dispose"/>, since an upstream keeps its
-    /// configuration by pointer. Called inside an engine's post guard, as <see cref="OptionsFor"/> is.
+    /// (C3c) The configuration of a protocol kind's TLS over TCP: <see cref="ProtocolKind.Http11"/>'s is
+    /// <see cref="Config"/>, made by <see cref="Create"/>; the two that offer h2 are made at their first use - the same random
+    /// source, clock and trust store, their own ALPN list - and kept until <see cref="Dispose"/>, since an upstream keeps
+    /// its configuration by pointer. (C4d) A kind raced against HTTP/3 offers over TCP what it would offer without it.
+    /// Called inside an engine's post guard, as <see cref="OptionsFor"/> is.
     /// </summary>
-    /// <param name="kind">The request's protocol kind.</param>
+    /// <param name="kind">The request's protocol kind; never <see cref="ProtocolKind.Http3"/>, which has no TCP.</param>
     /// <returns>The configuration; valid until <see cref="Dispose"/>.</returns>
     /// <exception cref="InvalidOperationException">The library refused the configuration (a library this package was
     /// not built for); nothing is kept, and the next request tries again.</exception>
-    internal HttpAsmTlsClientConfig* ConfigFor(ProtocolKind kind)
+    internal HttpAsmTlsClientConfig* ConfigFor(ProtocolKind kind) => kind switch
     {
-        if (kind == ProtocolKind.Http11)
-            return _config;
-        var slot = kind == ProtocolKind.Either ? 0 : 1;
+        ProtocolKind.Http11 => _config,
+        ProtocolKind.Either or ProtocolKind.Any => Later(0, AlpnEither, 0),
+        _ => Later(1, AlpnH2, 0),
+    };
+
+    /// <summary>
+    /// (C4d) The HTTP/3 connections' QUIC configuration, made at its first use and kept until <see cref="Dispose"/>: the
+    /// library's own choices for an HTTP/3 client (httpasm_quic_config_h3_client), over a TLS configuration that offers "h3"
+    /// and judges the server as every other of this setup does. Called inside an engine's post guard.
+    /// </summary>
+    /// <param name="idleTimeoutMs">QUIC's idle timeout, ms (1 at least): how long a connection may be silent before both
+    /// sides take it for gone - the server's own when that is shorter. The first call's stands.</param>
+    /// <returns>The configuration; valid until <see cref="Dispose"/>.</returns>
+    /// <exception cref="InvalidOperationException">The library refused it (a library this package was not built for);
+    /// the next request tries again.</exception>
+    internal HttpAsmQuicConfig* QuicConfig(uint idleTimeoutMs)
+    {
         lock (_gate)
         {
-            if (_h2Configs[slot] != 0)
-                return (HttpAsmTlsClientConfig*)_h2Configs[slot];
-            var alpn = slot == 0 ? AlpnEither : AlpnH2;
+            if (_quic != null)
+                return _quic;
+            var tls = Later(2, AlpnH3, Native.TlsQuic);
+            var config = (HttpAsmQuicConfig*)NativeMemory.AllocZeroed((nuint)sizeof(HttpAsmQuicConfig));
+            var answer = Native.QuicConfigH3Client(config, tls);
+            if (answer == 0)
+            {
+                config->MaxIdleTimeout = idleTimeoutMs;
+                answer = Native.QuicConfigInit(config);
+            }
+            if (answer != 0)
+            {
+                NativeMemory.Free(config);
+                throw new InvalidOperationException($"HttpAsm's library refused the handler's QUIC configuration ({answer}): use the library this package ships.");
+            }
+            _quic = config;
+            return config;
+        }
+    }
+
+    /// <summary>(C3c) A configuration made at its first use: the setup's random source, clock and trust store under an ALPN
+    /// list and flags of its own.</summary>
+    /// <param name="slot">Its place in <see cref="_later"/>.</param>
+    /// <param name="alpn">The protocols it offers, a ProtocolNameList's contents.</param>
+    /// <param name="flags">HTTPASM_TLS_*.</param>
+    /// <returns>The configuration.</returns>
+    /// <exception cref="InvalidOperationException">The library refused it; nothing is kept.</exception>
+    private HttpAsmTlsClientConfig* Later(int slot, ReadOnlySpan<byte> alpn, uint flags)
+    {
+        lock (_gate)
+        {
+            if (_later[slot] != 0)
+                return (HttpAsmTlsClientConfig*)_later[slot];
             var alpnCopy = (byte*)NativeMemory.Alloc((nuint)alpn.Length);
             alpn.CopyTo(new Span<byte>(alpnCopy, alpn.Length));
             var certificate = (byte*)NativeMemory.AllocZeroed(CertificateRoom);
@@ -186,6 +240,7 @@ internal sealed unsafe class TlsClient : IDisposable
             config->Alpn = alpnCopy;
             config->AlpnLength = (uint)alpn.Length;
             config->Trust = _store;
+            config->Flags = flags;
             var answer = Native.TlsClientConfigInit(config, null, null, 0, certificate, CertificateRoom);
             if (answer != 0)
             {
@@ -193,11 +248,11 @@ internal sealed unsafe class TlsClient : IDisposable
                 NativeMemory.Free(config);
                 NativeMemory.Free(certificate);
                 NativeMemory.Free(alpnCopy);
-                throw new InvalidOperationException($"httpasm_tls13_client_config_init refused the handler's HTTP/2 TLS configuration ({answer}): use the library this package ships.");
+                throw new InvalidOperationException($"httpasm_tls13_client_config_init refused the handler's TLS configuration for {Encoding.ASCII.GetString(alpn[1..])} ({answer}): use the library this package ships.");
             }
-            _h2Alpn[slot] = (nint)alpnCopy;
-            _h2Certificates[slot] = (nint)certificate;
-            _h2Configs[slot] = (nint)config;
+            _laterAlpn[slot] = (nint)alpnCopy;
+            _laterCertificates[slot] = (nint)certificate;
+            _later[slot] = (nint)config;
             return config;
         }
     }
@@ -277,13 +332,16 @@ internal sealed unsafe class TlsClient : IDisposable
             foreach (var block in _hosts.Values)
                 NativeMemory.Free((void*)block);
             _hosts.Clear();
-            // (C3c) The h2 configurations, with their ALPN octets and Certificate rooms (0 where never made).
-            for (var i = 0; i < _h2Configs.Length; i++)
+            // (C4d) QUIC's configuration, then (C3c) the TLS ones made at their first use, with their ALPN octets and
+            // Certificate rooms (0 where never made).
+            NativeMemory.Free(_quic);
+            _quic = null;
+            for (var i = 0; i < _later.Length; i++)
             {
-                NativeMemory.Free((void*)_h2Configs[i]);
-                NativeMemory.Free((void*)_h2Alpn[i]);
-                NativeMemory.Free((void*)_h2Certificates[i]);
-                _h2Configs[i] = _h2Alpn[i] = _h2Certificates[i] = 0;
+                NativeMemory.Free((void*)_later[i]);
+                NativeMemory.Free((void*)_laterAlpn[i]);
+                NativeMemory.Free((void*)_laterCertificates[i]);
+                _later[i] = _laterAlpn[i] = _laterCertificates[i] = 0;
             }
         }
         NativeMemory.Free(_config);

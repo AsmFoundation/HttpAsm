@@ -25,7 +25,8 @@ namespace HttpAsm.Tests;
 /// the clear (HTTP/1.1 and HTTP/2 by prior knowledge on one port) -, HttpResponseMessage.Version is the answer's own,
 /// and over HTTP/2 the handler streams answers, uploads, expects 100 (Continue) and multiplexes many requests on one
 /// connection. The blocking engine speaks HTTP/1.1 alone: a request that may go lower goes as HTTP/1.1 there, one that
-/// must be HTTP/2 is refused, as is HTTP/3 until C4. (C3c step 2) .NET's HTTP/2 options act as in SocketsHttpHandler,
+/// must be HTTP/2 or HTTP/3 is refused. (HTTP/3 itself: <see cref="HttpClientHttp3Tests"/>; no origin here has it.)
+/// (C3c step 2) .NET's HTTP/2 options act as in SocketsHttpHandler,
 /// beside it against the same raw origin (<see cref="RawH2Origin"/>): the keep-alive ping after the delay's silence,
 /// none by default, a connection broken when its ping goes unanswered, and more connections past the server's stream
 /// limit only with EnableMultipleHttp2Connections.
@@ -61,7 +62,7 @@ public sealed class HttpClientHttp2Tests
     {
         var connections = new ConcurrentBag<string>();
         var builder = WebApplication.CreateSlimBuilder();
-        builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, 0, listen =>
+        builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, OriginPorts.Free(), listen =>    // (HTTP/3 may be raced there: C4d)
         {
             listen.Protocols = protocols;
             if (certificate is not null)
@@ -143,8 +144,8 @@ public sealed class HttpClientHttp2Tests
     /// <summary>
     /// Over https (Kestrel: HTTP/1.1 and HTTP/2 by ALPN) each version and policy is carried as SocketsHttpHandler carries
     /// it, and the answer's version says so: 1.x under OrLower or Exact HTTP/1.1, under OrHigher HTTP/2; 2.0 under any
-    /// policy HTTP/2; 3.0 under OrLower HTTP/2 (HTTP/3 comes with C4). The server's own word (its request's protocol)
-    /// agrees with the version.
+    /// policy HTTP/2; 3.0 under OrLower HTTP/2, for this server has no HTTP/3. The server's own word (its request's
+    /// protocol) agrees with the version.
     /// </summary>
     /// <param name="major">The request's major version.</param>
     /// <param name="policy">Its policy.</param>
@@ -224,9 +225,8 @@ public sealed class HttpClientHttp2Tests
     }
 
     /// <summary>
-    /// What cannot be carried is refused, never sent as something else: 3.0 with no lower version allowed (HTTP/3 comes
-    /// with C4), and on the blocking engine - HTTP/1.1 alone - a request that must be HTTP/2; one that may go lower is
-    /// answered over HTTP/1.1 there.
+    /// What cannot be carried is refused, never sent as something else: on the blocking engine - HTTP/1.1 alone - a request
+    /// that must be HTTP/2 or HTTP/3; one that may go lower is answered over HTTP/1.1 there.
     /// </summary>
     [Fact]
     public async Task RefusesWhatItCannotCarry()
@@ -236,12 +236,19 @@ public sealed class HttpClientHttp2Tests
         using var pki = new TlsTestPki();
         await using KestrelOrigin origin = await Kestrel(HttpProtocols.Http1AndHttp2, pki.Server, ct);
         string url = $"https://localhost:{origin.Port}/protocol";
-        using HttpClient workers = Ours(pki.Root);
-        Assert.Equal(nameof(NotSupportedException), await Probe(workers, url, HttpVersion.Version30, HttpVersionPolicy.RequestVersionExact));
-        Assert.Equal(nameof(NotSupportedException), await Probe(workers, url, HttpVersion.Version30, HttpVersionPolicy.RequestVersionOrHigher));
         using HttpClient blocking = Ours(pki.Root, HttpAsmClientEngine.Blocking);
-        Assert.Equal(nameof(NotSupportedException), await Probe(blocking, url, HttpVersion.Version20, HttpVersionPolicy.RequestVersionExact));
+        foreach ((Version version, HttpVersionPolicy policy) in new[]
+        {
+            (HttpVersion.Version20, HttpVersionPolicy.RequestVersionExact), (HttpVersion.Version20, HttpVersionPolicy.RequestVersionOrHigher),
+            (HttpVersion.Version30, HttpVersionPolicy.RequestVersionExact), (HttpVersion.Version30, HttpVersionPolicy.RequestVersionOrHigher),
+        })
+        {
+            Assert.Equal(nameof(NotSupportedException), await Probe(blocking, url, version, policy));
+        }
+
         Assert.Equal("1.1 HTTP/1.1", await Probe(blocking, url, HttpVersion.Version20, HttpVersionPolicy.RequestVersionOrLower));
+        Assert.Equal("1.1 HTTP/1.1", await Probe(blocking, url, HttpVersion.Version30, HttpVersionPolicy.RequestVersionOrLower));
+        Assert.Equal("1.1 HTTP/1.1", await Probe(blocking, url, HttpVersion.Version11, HttpVersionPolicy.RequestVersionOrHigher));
     }
 
     /// <summary>

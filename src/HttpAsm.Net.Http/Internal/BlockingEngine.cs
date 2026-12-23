@@ -18,9 +18,9 @@ internal interface IClientEngine : IDisposable
     /// <returns>The response, its body read whole.</returns>
     Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, CancellationToken cancellationToken);
 
-    /// <summary>(C3c) Whether the engine carries HTTP/2 (<see cref="ProtocolKind.Either"/> and
-    /// <see cref="ProtocolKind.Http2"/> origins): the workers engine does; the blocking one speaks HTTP/1.1 alone, so
-    /// the handler sends a request that may go lower as HTTP/1.1 there and refuses one that must be HTTP/2.</summary>
+    /// <summary>(C3c) Whether the engine carries HTTP/2 and (C4d) HTTP/3 (every <see cref="ProtocolKind"/>): the workers
+    /// engine does; the blocking one speaks HTTP/1.1 alone, so the handler sends a request that may go lower as HTTP/1.1
+    /// there and refuses one that must be HTTP/2 or HTTP/3.</summary>
     bool SpeaksHttp2 { get; }
 }
 
