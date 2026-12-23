@@ -91,6 +91,9 @@
  *                      QUIC's allowance is 0xFFFFFFFF whatever its value, RFC 9001 4.6.1)
  *   --alt-svc off      (M4 step 7d, with --h3 on) no advertisement (HTTPASM_SERVER_NO_ALT_SVC): what it costs is
  *                      measured against the same build with it
+ *   --flight N         (M5's client, C4g, with --h3 on) the packets each QUIC connection may have in flight
+ *                      (httpasm_quic_config.flight, 16 to 65,536; default the library's, 256): a client's benchmark gives
+ *                      more, for with 256 of them this server is what bounds a client's 1 MiB answers, not the client
  *   --xdp IFNAME       (M4 step 11c, with --h3 on; root) HTTP/3's datagrams on IFNAME's own rings through AF_XDP
  *                      (options.xdp_ifindex); the stop then prints "httpasm-serve: xdp received R handed H refused F
  *                      sent S fallbacks B sockets N zero-copy Z" (httpasm_server_xdp_stats) before it stops the server
@@ -157,6 +160,7 @@ static struct {
     uint32_t version_flags;             /* (10c) --versions: 0 (both), HTTPASM_TLS_TLS13_ONLY or _TLS12_ONLY */
     int h3;                             /* (M4 step 7d) --h3: HTTP/3 over QUIC on the port's UDP side too */
     int no_alt_svc;                     /* (M4 step 7d) --alt-svc off: HTTPASM_SERVER_NO_ALT_SVC */
+    uint32_t flight;                    /* (M5's client, C4g) --flight: httpasm_quic_config.flight (0: the library's) */
     const char *xdp;                    /* (M4 step 11c) --xdp: the interface for AF_XDP, or NULL */
     int xdp_copy;                       /* (M4 step 11c) --xdp-copy on: HTTPASM_SERVER_XDP_COPY */
     int restart;                        /* (M4 step 11c) --restart on (1): one stop and start in the same process,
@@ -768,6 +772,8 @@ int main(int argc, char **argv)
             opt.h3 = strcmp(value, "on") == 0;
         else if (strcmp(name, "--alt-svc") == 0)
             opt.no_alt_svc = strcmp(value, "off") == 0;
+        else if (strcmp(name, "--flight") == 0)
+            opt.flight = (uint32_t)strtoul(value, NULL, 10);
         else if (strcmp(name, "--xdp") == 0)
             opt.xdp = value;
         else if (strcmp(name, "--xdp-copy") == 0)
@@ -944,6 +950,7 @@ int main(int argc, char **argv)
         }
         quic.flags = HTTPASM_QUIC_CF_SERVER;
         quic.tls_server = &quic_tls;
+        quic.flight = opt.flight;
         quic.params.max_idle_timeout = 30000;
         quic.params.initial_max_data = 16 << 20;
         quic.params.initial_max_stream_data_bidi_local = 1 << 20;
@@ -1043,6 +1050,8 @@ int main(int argc, char **argv)
             usage("--alt-svc off needs --h3 on (without HTTP/3 there is no advertisement to turn off)");
         o.flags |= HTTPASM_SERVER_NO_ALT_SVC;
     }
+    if (opt.flight != 0 && !opt.h3)
+        usage("--flight needs --h3 on (it is QUIC's)");
     if (opt.xdp != NULL) {
         /* (M4 step 11c) AF_XDP: QUIC's datagrams alone, so --h3 is needed; the interface by name, as a person types it */
         if (!opt.h3)

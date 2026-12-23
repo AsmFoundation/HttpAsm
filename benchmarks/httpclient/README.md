@@ -85,6 +85,21 @@ one `benchmarks/h3/build.sh` builds from msquic's own release.
 H3=on MSQUIC=~/.cache/httpasm/h3rivals/msquic/build/bin/Release benchmarks/httpclient/httpclient.sh 8
 ```
 
+Both handlers must reach the server at one address. .NET's QUIC takes no server named by its IP address and dials only the
+first one `localhost` has, which is `::1` on many hosts; HttpAsmHandler dials the IPv4 one. Where they differ the script
+stops, and a mount namespace with a hosts file of its own lets it run, with nothing changed for the rest of the host (as root):
+
+```sh
+printf '127.0.0.1 localhost\n' > /tmp/bench-hosts
+unshare -m sh -c 'mount --bind /tmp/bench-hosts /etc/hosts && H3=on benchmarks/httpclient/httpclient.sh 8'
+```
+
+msquic sets its threads' affinity itself, so `taskset` does not keep .NET's HTTP/3 on the client's CPUs. As root, with systemd, the
+script puts each client into a scope with a CPU set of its own, which does; the report says which it was.
+
+The server may have 1,024 packets in flight to each client there (`httpasm-serve --flight 1024`). At the library's default of 256 it was the
+server that bounded the 1 MiB answers, with the client idle a third of the time.
+
 On a measuring host without a C compiler or .NET of its own, `SERVE` names a prebuilt httpasm-serve (its library
 beside it) and `DOTNET` a .NET 10 muxer with its runtime, and `MEASURED` the commit the report names.
 
@@ -96,6 +111,11 @@ count over 100, less the second over 100).
 ## Results
 
 See the dated reports in `benchmarks/results/`; the findings are recorded in docs/DESIGN.md, section 7.
+
+C4g's reports of 2026-12-23 are several runs each, one file a question, each with what its kinds' labels were and what else its machine
+did: the runs of record on a quiet virtual machine (`-1646`: HTTP/3 on one core and on four, HTTP/2, HTTP/1.1) and on a busy host (`-1843`), and the
+rivals behind them - how a client's worker is scheduled (`-1449`, `-1626`), a pacer that keeps what a late wake earned (`-1552`), a server's
+packets in flight (`-1557`), receive buffers (`-1602`), the pacer's burst gate (`-1611`). The findings are "C4g" in docs/DESIGN.md's section 7.
 
 C3e's six reports of 2026-12-19 (`2026-12-19-1647` to `-1755`) carry a line saying what their kinds' labels were: the
 rival builds (`v0` to `v3`) and the two models' names before the default changed (`workers` then one connection per

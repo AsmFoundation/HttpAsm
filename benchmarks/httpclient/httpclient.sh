@@ -67,8 +67,17 @@
 # workers"; raw and blocking are refused. sockets' HTTP/3 is .NET's System.Net.Quic over msquic: MSQUIC names the folder
 # of its libmsquic.so.2 where the system has none (put first on the bench's LD_LIBRARY_PATH; the report names the file).
 # The URLs name localhost there: .NET 10.0.3 over Microsoft's msquic 2.6.5 completes no handshake with a server named by
-# its IP address, whichever server it is (QUIC_STATUS_TLS_ERROR; aioquic's as ours, 2026-12-23). The server listens on
-# the first address this host gives that name (::1 on some), which is the one .NET's QUIC dials.
+# its IP address, whichever server it is (QUIC_STATUS_TLS_ERROR; aioquic's as ours, 2026-12-23). A host may give that name
+# two addresses, of which .NET's QUIC dials the first alone and HttpAsmHandler the IPv4 one. Both must dial the one the
+# server listens on, 127.0.0.1, so where localhost is ::1 first the script stops: run it in a mount namespace with a hosts
+# file of its own (README.md, "Running it"). (.NET's DOTNET_SYSTEM_NET_DISABLEIPV6=1 is no way out: it has no QUIC then.)
+# msquic gives its threads an affinity of their own, every CPU, so taskset does not hold them: the first run on worker1
+# had .NET busy 1.3 CPUs of the one it was given (2026-12-23). As root, with systemd and cgroup v2, each client of an
+# HTTP/3 run therefore goes into a scope of CLIENT_CPU's CPUs (systemd-run -p AllowedCPUs), which no thread leaves;
+# elsewhere the report says that .NET was not held. httpasm-serve's QUIC connections get 1,024 packets in flight there,
+# as HttpAsmHandler's own have: at the library's 256 the server bounded the 1 MiB answers, not the client (worker1,
+# 2026-12-23, one core: HttpAsmHandler's worker busy 0.65 of its CPU at 172 answers a second, and 0.93 at 202 with 1,024;
+# four cores: 148 and 242, .NET's handler 165 and 188).
 # The server: httpasm-serve (tests/interop/serve.c) in the clear, built here against the worktree's
 # Release library, its workers on SERVER_CPUS: four CPUs against the client's one, so it is never the
 # limit.
@@ -106,10 +115,10 @@ h3="${H3:-off}"
 case "$h3" in on|off) ;; *) echo "httpclient.sh: H3 is on or off, not $h3" >&2; exit 2 ;; esac
 msquic="the system's libmsquic"
 host=127.0.0.1
-address=127.0.0.1
 if [ "$h3" = on ]; then
   host=localhost
-  address="$(getent ahosts localhost | awk 'NR == 1 { print $1 }')"
+  first="$(getent ahosts localhost | awk 'NR == 1 { print $1 }')"
+  [ "$first" = 127.0.0.1 ] || { echo "httpclient.sh: localhost is $first first here, the one address .NET's QUIC dials, and HttpAsmHandler dials 127.0.0.1: run it with a hosts file of its own (benchmarks/httpclient/README.md)" >&2; exit 2; }
   [ "$h2" = off ] || { echo "httpclient.sh: H2 and H3 are a run each" >&2; exit 2; }
   tls=on
   if [ -n "${MSQUIC:-}" ]; then
@@ -139,6 +148,17 @@ if [ "$h2" = on ] || [ "$h3" = on ]; then
   done
 fi
 export HTTPCLIENT_BENCH_WORKERS="$workers"
+# (C4g) How a client is kept on its CPUs: taskset, or, over HTTP/3 where the host lets it, a scope's CPU set (the header)
+keep=(taskset -c "$client_cpu")
+kept="taskset"
+if [ "$h3" = on ]; then
+  if [ "$(id -u)" = 0 ] && systemd-run --scope -q -p AllowedCPUs="$client_cpu" -- true 2> /dev/null; then
+    keep=(systemd-run --scope -q -p AllowedCPUs="$client_cpu" --)
+    kept="a cgroup's CPU set, which holds msquic's threads too"
+  else
+    kept="taskset, which msquic's threads leave: sockets may use other CPUs as well"
+  fi
+fi
 [ "$h2" = on ] && export HTTPCLIENT_BENCH_H2=1
 scenarios="${SCENARIOS:-small large serial slow}"
 dotnet="${DOTNET:-$HOME/.dotnet/dotnet}"
@@ -185,15 +205,15 @@ if [ "$tls" = on ]; then
     curl_tls+=(--http2)
   fi
   # (C4g) H3=on: HTTP/3 beside what TCP offers, which the readiness probe asks (the port's two sides open together)
-  [ "$h3" = on ] && serve_tls=(--cert "$work/tls/server.pem" --key "$work/tls/server.key" --h3 on)
+  [ "$h3" = on ] && serve_tls=(--cert "$work/tls/server.pem" --key "$work/tls/server.key" --h3 on --flight 1024)
   export HTTPCLIENT_BENCH_TRUST="$work/tls/ca.pem"
 fi
-taskset -c "$server_cpus" "$serve" --port "$port" --bind "$address" --workers "$server_workers" "${serve_tls[@]}" > "$work/serve.log" 2>&1 &
+taskset -c "$server_cpus" "$serve" --port "$port" --bind 127.0.0.1 --workers "$server_workers" "${serve_tls[@]}" > "$work/serve.log" 2>&1 &
 serve_pid=$!
 # Stop the server whatever ends the script.
 trap 'kill "$serve_pid" 2>/dev/null; wait "$serve_pid" 2>/dev/null; rm -rf "$work"' EXIT
 for _ in $(seq 100); do
-  curl -sf "${curl_tls[@]}" "$scheme://$host:$port/bytes/1" > /dev/null 2>&1 && break
+  curl -4 -sf "${curl_tls[@]}" "$scheme://$host:$port/bytes/1" > /dev/null 2>&1 && break
   kill -0 "$serve_pid" 2>/dev/null || { echo "httpclient.sh: the server did not start" >&2; cat "$work/serve.log" >&2; exit 1; }
   sleep 0.1
 done
@@ -271,7 +291,7 @@ for round in $(seq "$rounds"); do
       expectflag=""
       [ "${expect:-}" = expect ] && expectflag=1
       line="$(HTTPCLIENT_BENCH_CLOSE="$closeflag" HTTPCLIENT_BENCH_EXPECT="$expectflag" HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" HTTPCLIENT_BENCH_READ="${readsize:-0}" \
-        HTTPCLIENT_BENCH_READ_DELAY_MS="${readdelay:-0}" HTTPCLIENT_BENCH_UPLOAD_CONTENT="${content:-bytes}" taskset -c "$client_cpu" "$dotnet" "$dll" "$kind" "$scheme://$host:$port$path" \
+        HTTPCLIENT_BENCH_READ_DELAY_MS="${readdelay:-0}" HTTPCLIENT_BENCH_UPLOAD_CONTENT="${content:-bytes}" "${keep[@]}" "$dotnet" "$dll" "$kind" "$scheme://$host:$port$path" \
         "$inflight" "$seconds" "$expected" 2> "$work/err")" || code=$?
       read -r _ requests octets failures cpu wall user sys minflt nvcsw nivcsw alloc gen0 gen1 gen2 <<< "$line"
       # A line without the usage and heap fields is a bench older than this script (built before 2026-12-14): its run
@@ -290,11 +310,11 @@ done
 
 {
   echo "# httpclient.sh, $(date '+%F %H:%M')"
-  [ "$h3" = on ] && echo "- over HTTP/3 alone (H3=on): version 3.0 under RequestVersionExact for every kind, https to httpasm-serve's P-256 leaf over QUIC, every kind trusting the bench's root alone; sockets over $msquic; the workers kinds with $workers worker(s)"
+  [ "$h3" = on ] && echo "- over HTTP/3 alone (H3=on): version 3.0 under RequestVersionExact for every kind, https to httpasm-serve's P-256 leaf over QUIC (1,024 packets in flight a connection), every kind trusting the bench's root alone; sockets over $msquic; the workers kinds with $workers worker(s)"
   [ "$tls" = on ] && [ "$h3" = off ] && echo "- over TLS (TLS=on): https to httpasm-serve's P-256 leaf, $([ "$h2" = on ] && echo h2 || echo http/1.1) over ALPN, every kind trusting the bench's root alone"
   [ "$h2" = on ] && echo "- over HTTP/2 alone (H2=on): version 2.0 under RequestVersionExact for every kind ($([ "$tls" = on ] && echo "ALPN's h2" || echo "prior knowledge in the clear")); the workers kinds with $workers worker(s) - workers one HTTP/2 connection per origin (its default), workers-perworker one per worker"
   echo "- tree: $repo ($measured); $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"
-  echo "- the client on CPU $client_cpu, httpasm-serve's $server_workers workers on $server_cpus; $rounds rounds of $seconds s after a 2 s warm-up; $("$dotnet" --list-runtimes | grep -m1 'Microsoft.NETCore.App 10\.' | cut -d' ' -f1-2) (the bench's net10.0)"
+  echo "- the client on CPU $client_cpu ($kept), httpasm-serve's $server_workers workers on $server_cpus; $rounds rounds of $seconds s after a 2 s warm-up; $("$dotnet" --list-runtimes | grep -m1 'Microsoft.NETCore.App 10\.' | cut -d' ' -f1-2) (the bench's net10.0)"
   echo
   for scenario in $scenarios; do
     unit="us/request"; scale=1000000; per=requests

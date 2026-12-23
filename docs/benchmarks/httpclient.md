@@ -1,8 +1,9 @@
 # The HttpClient handler
 
 `HttpAsmHandler`'s two engines against .NET's own `SocketsHttpHandler`, each under the same `HttpClient` and load, on
-one core of a Xeon E5-2690 v2 (its other cores idle, an HttpAsm server answering on four of them). The measure is the
-client's CPU per request - per octet for 1 MiB answers - over a window after a warm-up, every answer checked; the
+one core of a Xeon E5-2690 v2 where a section names no other machine (its other cores idle, an HttpAsm server answering
+on four of them). The measure is the
+client's CPU per request - per octet for 1 MiB answers and uploads - over a window after a warm-up, every answer checked; the
 comparison is paired: five rounds, the kinds in alternating order, and the geometric mean of the round-by-round
 ratios, `SocketsHttpHandler`'s CPU over the engine's. Above 1, HttpAsm's handler is the cheaper.
 
@@ -12,9 +13,91 @@ ratios, `SocketsHttpHandler`'s CPU over the engine's. Above 1, HttpAsm's handler
 | large | 1 MiB answers, 4 in flight |
 | serial | 128-octet answers, one request at a time |
 | slow | 256 requests in flight, each answered 50 ms after it came: the server allows 5,120 a second |
+| upload | 1 MiB of content, 4 in flight |
+| small upload | 1 KiB of content, 32 in flight |
 | connect | 128-octet answers, 8 in flight, each request on a connection of its own (`Connection: close`) |
 
+## HTTP/3
+
+**2026-12-23.** Every request HTTP/3 alone - version 3.0 under `RequestVersionExact` - over TLS 1.3 to the server's P-256
+certificate, `SocketsHttpHandler` speaking it through msquic 2.6.5. The machine: a virtual one with 16 CPUs of a Xeon Platinum
+8269CY (Linux 6.12, .NET 10.0.16), nothing else on it. `Workers` on one core:
+
+| Scenario | `Workers` | Requests a second | `SocketsHttpHandler`'s |
+|---|---:|---:|---:|
+| small | **3.653** (3.518-3.832) | 142,700 | 39,000 |
+| large | **1.516** (1.143-1.733) | 548 | 461 |
+| serial | **1.808** (1.802-1.818) | 22,600 | 12,500 |
+| slow | **2.229** (2.153-2.357) | 2,540 | 2,530 |
+| upload | **1.712** (1.673-1.742) | 1,062 | 682 |
+| small upload | **6.658** (6.279-6.804) | 97,800 | 16,100 |
+
+On four cores, one HTTP/3 connection for an origin (the default) and one per worker (`Http2ConnectionPerWorker`, HTTP/3's switch
+too):
+
+| Scenario | One connection | One per worker | `SocketsHttpHandler`'s requests a second |
+|---|---:|---:|---:|
+| small | **4.717** (4.276-5.547), 225,000 a second | 2.641 (2.338-2.882), 236,000 | 82,500 |
+| large | **1.867** (1.734-2.003), 585 | 1.838 (1.634-1.975), 1,484 | 674 |
+| serial | **1.676** (1.600-1.911), 14,400 | 1.675 (1.588-1.934), 14,200 | 9,200 |
+| slow | **2.093** (1.967-2.159), 2,530 | 1.393 (1.292-1.487), 5,090 | 2,540 |
+| upload | **1.939** (1.879-2.001), 1,079 | 1.678 (1.628-1.736), 1,882 | 790 |
+| small upload | **5.499** (4.744-5.952), 204,000 | 3.431 (3.170-3.545), 215,000 | 55,600 |
+
+- **Less CPU in every scenario, and more requests a second,** but for two: 1 MiB answers on four cores, where the default's one connection is
+  one thread's work and `SocketsHttpHandler` keeps two busy, and a slow origin, which one connection's 128 streams hold to 2,560 a second
+  for either handler. A connection per worker passes both.
+- **Small requests are where the handlers part.** 7.0 µs of CPU for a GET against 25.6, 9.3 against 62.0 for a POST of 1 KiB.
+
+## On a busy host
+
+**2026-12-23.** One core again, of the Xeon E5-2690 v2, but 13 of the machine's other 15 CPUs ran another program's threads all the while,
+and so did the handlers' own CPU, at nice 10: a host shared with other work. The same library as above, `Workers`' requests a second
+against `SocketsHttpHandler`'s, and the ratio of their CPU:
+
+| Scenario | HTTP/1.1 | HTTP/2 | HTTP/3 |
+|---|---:|---:|---:|
+| small | 18,700 / 12,200, **1.568** | 15,500 / 15,100, **1.162** | 7,450 / 4,820, **3.924** |
+| large | 718 / 587, **1.225** | 130 / 230, **1.615** | 191 / 99, **2.087** |
+| serial | 502 / 502, 0.997 | 502 / 498, **1.198** | 500 / 474, **2.166** |
+| slow | 3,690 / 3,310, **1.455** | 1,880 / 1,740, **1.744** | 2,340 / 2,300, **3.282** |
+| upload | 1,611 / 1,346, **1.217** | 638 / 311, **3.603** | 298 / 112, **2.738** |
+| small upload | 15,900 / 9,950, **1.636** | 14,900 / 14,700, **1.157** | 14,100 / 3,170, **6.345** |
+
+- **A busy CPU answers late.** One request at a time comes to 500 a second whatever the handler and the protocol: each wake waits for the
+  other program's slice. The workers count with that, taking `SCHED_BATCH` only while they are woken in time
+  ([The upstream client](../architecture/engine/upstream.md)).
+- **1 MiB answers over HTTP/2 are the one loss,** 130 a second against 230, with the client's CPU three quarters idle. A streamed answer
+  has a window of 64 KiB, and each window waits for a wake at either end; `SocketsHttpHandler`'s windows grow.
+
+## On a long path
+
+**2026-12-23.** Answers of 4 MiB, one at a time, over a path that delays every packet: MiB a second, `Workers`' and
+`SocketsHttpHandler`'s (the virtual machine of HTTP/3's runs, client and server in network namespaces of their own, netem between them).
+
+| Round trip | HTTP/1.1 | HTTP/2 | HTTP/3 |
+|---|---:|---:|---:|
+| 20 ms | 93 / 95 | 2.8 / 27 | 26 / 41 |
+| 50 ms | 39 / 39 | 1.2 / 11 | 11 / 18 |
+| 100 ms | 20 / 20 | 0.8 / 5.2 | 5.6 / 9.6 |
+
+- **Over HTTP/2 a far server's large answers come ten times slower than under `SocketsHttpHandler`.** A streamed answer's window is 64 KiB,
+  so that much comes in a round trip and no more; `SocketsHttpHandler` doubles its windows while they are what an answer waits for. Over HTTP/3 ours
+  is 1 MiB, and an answer of 4 MiB still waits for it.
+- **HTTP/1.1 has TCP's own window,** which the kernel sizes: both handlers carry the same.
+
 ## HTTP/2
+
+**2026-12-23.** The machine of HTTP/3's runs, one core, every request HTTP/2 alone, in the clear by prior knowledge:
+
+| Scenario | `Workers` | Requests a second | `SocketsHttpHandler`'s |
+|---|---:|---:|---:|
+| small | 0.991 (0.868-1.052) | 167,000 | 168,000 |
+| large | **1.505** (1.030-1.912) | 1,208 | 801 |
+| serial | 0.928 (0.867-0.983) | 23,800 | 25,600 |
+| slow | **1.103** (0.980-1.222) | 1,990 | 1,970 |
+| upload | **2.317** (2.016-3.179) | 2,600 | 1,134 |
+| small upload | **1.323** (1.240-1.432) | 150,000 | 113,000 |
 
 **2026-12-19.** Every request HTTP/2 alone - version 2.0 under `RequestVersionExact` - in the clear by prior knowledge,
 to the server's own HTTP/2, which allows 100 streams on a connection. `Workers` on one core:
@@ -48,7 +131,8 @@ per origin (the handler's default), or each worker on a connection of its own (`
   writes about 25 requests' frames in one - and a 128-octet body came back through a read of its own. Three changes
   brought it to 0.947: the worker takes the requests posted while it ran as a batch, each connection sending the
   batch's HEADERS in one write; a client's workers run under `SCHED_BATCH`, so a post no longer runs the worker ahead
-  of the thread still posting; and an answer whose body came in the same read as its head goes to the caller whole.
+  of the thread still posting (since 2026-12-23 only while many requests come and no other program keeps that CPU busy: see
+  [The upstream client](../architecture/engine/upstream.md)); and an answer whose body came in the same read as its head goes to the caller whole.
 
 ## Request bodies
 
@@ -120,6 +204,17 @@ Against the same machine's runs in the clear two days earlier, TLS adds about 1.
 
 ## In the clear
 
+**2026-12-23.** HTTP/1.1 without TLS, the machine of HTTP/3's runs, one core:
+
+| Scenario | `Workers` | Requests a second | `SocketsHttpHandler`'s |
+|---|---:|---:|---:|
+| small | **1.679** (1.660-1.693) | 98,800 | 58,800 |
+| large | 0.930 (0.660-1.334) | 1,750 | 1,820 |
+| serial | 0.878 (0.846-0.892) | 26,400 | 30,100 |
+| slow | **1.030** (0.964-1.087) | 5,090 | 5,090 |
+| upload | **1.028** (1.007-1.083) | 3,230 | 3,140 |
+| small upload | **1.560** (1.501-1.623) | 85,500 | 54,800 |
+
 **2026-12-14.** The same scenarios without TLS - the first measurement, which chose the engines:
 
 | Scenario | `Workers` | `Blocking` |
@@ -135,11 +230,14 @@ worker rather than copied.
 
 ## What the figures say
 
+- Over HTTP/3 `Workers` costs less in every scenario measured, on one core and on four, on a quiet machine and on a busy one: 1.5 to 6.7
+  times less on one quiet core.
 - `Workers` is the cheaper with requests in flight together, and over TLS in every scenario.
 - `Blocking` is the cheapest one request at a time, but it cannot keep many requests waiting: each holds a thread-pool
   thread for its whole exchange.
 - One request at a time in the clear, `Workers` costs more than `SocketsHttpHandler`: each request crosses to a worker
   and back, two thread switches against one.
-- Over HTTP/2 on one core, `Workers` costs 5.6% more than `SocketsHttpHandler` on 128-octet answers with many in flight
-  and 6.8% more one at a time, and less on 1 MiB answers and a slow origin; on four cores, with its one connection per
-  origin, less in every scenario.
+- Over HTTP/2 on one core, `Workers` costs what `SocketsHttpHandler` does on 128-octet answers with many in flight (0.991; 0.947 four days
+  earlier, on another machine), 7% more one at a time, and less on 1 MiB answers, uploads and a slow origin; on four cores, with its
+  one connection per origin, less in every scenario.
+- Far from the server, large answers are `Workers`' weak side over HTTP/2 and HTTP/3: its windows do not grow.

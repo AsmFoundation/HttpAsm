@@ -12494,3 +12494,32 @@ host shared with other programs has every day.
 - **What nearly went wrong.** Three builds were measured with another rival's pacer in them: a rival built in the shared build folder had stayed there, in an
   object newer than its restored source. The suite's own pacing tests, run on that folder, showed it. Every build is made in a tree of its own since, and
   compared with the others function by function.
+
+**C4g, measured** (2026-12-23). `HttpAsmHandler` against `SocketsHttpHandler` over HTTP/3: `httpclient.sh` with `H3=on`, version 3.0 under
+`RequestVersionExact` for both, .NET's through msquic 2.6.5 (Microsoft's own package) and held to the client's CPU by a cgroup's CPU set, both validating the same P-256
+chain; `httpasm-serve --flight 1024` on four other CPUs; five paired rounds of 8 s after a 2 s warm-up, the ratio `SocketsHttpHandler`'s CPU over
+ours. The plan named worker1, which no longer has a quiet core; the runs of record are VM 920's (16 CPUs of a Xeon Platinum 8269CY, Linux 6.12, .NET
+10.0.16; its other CPUs 0.01 busy, its host's take 0.0002), and worker1's stand beside them for a busy host. The library measured is commit
+e16d156a's, code and data octet for octet. Reports: `benchmarks/results/2026-12-23-1646-httpclient.md` and `-1843`.
+
+| | HTTP/3, one core | requests a second | four cores, one connection | four cores, one per worker | busy host, one core |
+|---|---:|---:|---:|---:|---:|
+| small | **3.653** | 142,700 / 39,000 | **4.717** (225,000 / 82,500) | 2.641 (236,000) | **3.924** |
+| large | **1.516** | 548 / 461 | **1.867** (585 / 674) | 1.838 (1,484) | **2.087** |
+| serial | **1.808** | 22,600 / 12,500 | **1.676** | 1.675 | **2.166** |
+| slow | **2.229** | 2,540 / 2,530 | **2.093** | 1.393 (5,090) | **3.282** |
+| upload, 1 MiB | **1.712** | 1,062 / 682 | **1.939** (1,079 / 790) | 1.678 (1,882) | **2.738** |
+| small upload, 1 KiB | **6.658** | 97,800 / 16,100 | **5.499** (204,000 / 55,600) | 3.431 (215,000) | **6.345** |
+
+- **The connection model:** one per origin, C4d's default, costs the least CPU in every scenario, as over HTTP/2, and one per worker carries what one
+  thread or one connection's streams cannot. Both stay as they are, `Http2ConnectionPerWorker` for both protocols.
+- **The TCP protocols measured again,** since their workers are scheduled anew, one quiet core: HTTP/2 small 0.991 (C3e: 0.947), large 1.505, serial 0.928, slow 1.103,
+  upload 2.317, small upload 1.323; HTTP/1.1 small 1.679, large 0.930, serial 0.878, slow 1.030, upload 1.028, small upload 1.560. On the busy host HTTP/2
+  1.162, 1.615, 1.198, 1.744, 3.603, 1.157, and HTTP/1.1 1.568, 1.225, 0.997, 1.455, 1.217, 1.636.
+- **What nobody had asked: distance.** On the busy host our HTTP/2 took 130 answers of 1 MiB a second against .NET's 230 with its CPU three quarters idle, so
+  the same answers were measured over a path with a delay (netem between two network namespaces; answers of 4 MiB, one at a time). At 20 ms ours took 2.8 MiB
+  a second over HTTP/2 against .NET's 27, and 26 against 41 over HTTP/3; at 100 ms 0.8 against 5.2, and 5.6 against 9.6; over HTTP/1.1 the two are level.
+  A streamed HTTP/2 answer's window is 64 KiB (C3a step 2's choice, whose comparison with .NET's growing one was left a candidate in C3e), an HTTP/3 one's 1 MiB:
+  a window a round trip. The next step's work: windows that grow while a reader waits for them.
+- **Left for later:** a server's packets in flight that grow with need (`config.flight`, 256); C4b's sizes for lent answers (`UH3_COPY_*`) and the race's times, both
+  first choices that no scenario here turns on; the walk along an HTTP/2 connection's open streams.
