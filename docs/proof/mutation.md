@@ -57,6 +57,7 @@ where the code could be wrong and the suite would stay green.
 | The handshake a full window holds | `quic_loss.asm`'s timeout for CRYPTO octets the congestion window holds and for a client with 0-RTT alone in flight, and `quic_send.asm`'s, which asks for it as it holds them | 14 | All caught, 2 by cases written for them (a discarded space's octets; the timer staying where it was set) |
 | Data a lost path-MTU probe holds | `quic_cc.asm`'s gate, which takes a small room once no acknowledgment is coming, and `quic_loss.asm`'s timeout for what is held without one | 17 | All caught, 4 by cases written for them (a datagram cut to the room; the timeout's length; the clock's end; the handshake's acknowledgment still on its way) |
 | Content over HTTP/3 (the upstream client) | `uh3.asm`'s request heads, an upload's pieces lent and copied, their way back, answers that end first, STOP_SENDING; `quic_stream.asm`'s writes that join the last one's segment | 66 | 49 caught at once, 12 by tests written or widened for them, 2 equivalent; 3 retired with the state they mutated, which nothing read. One survivor showed a fault, fixed: a stopped upload that waited for ever |
+| HTTP/3 raced against TCP (the upstream client) | `race.asm`, and the places in `uh2.asm`, `uh3.asm` and `upstream.asm` a raced connection passes | 117 | 107 caught. 61 of the first 111 at once: the other 50 answered every request all the same, over another connection, with a dial more or a quarter of a second later, so 26 tests were written that look from the origin's side. 10 explained, 4 of which need this process's own memory or sockets to fail. One survivor showed a fault, fixed: a member that rested for its TCP side's failure while HTTP/3 served it |
 
 ## What the mutants found
 
@@ -71,6 +72,10 @@ Beyond the tests they asked for, rounds found defects the suite had not:
   dropped what the client does at a server's STOP_SENDING passed every test, so one was written for a server that stops
   such an upload and never answers - and it hung on the code as it was. The stream now waits on the server, within its
   response window, from the stop.
+- **The upstream client's race:** a request the server would serve over a lower version alone goes again over TCP. A mutant
+  asked what follows when TCP's server hangs up on it, and the test written for it found the whole member resting for 30
+  seconds, though its HTTP/3 connection was open and served. TCP rests by itself now, and only requests sent lower wait
+  for it.
 - **The HTTP/3 client:** chasing version 2's survivor showed the client's switch to QUIC version 2
   stalling whenever the server acknowledged the first datagram of a two-datagram first flight before the
   second came. The client had taken any server packet as settling the version; RFC 9369 4 settles it

@@ -4898,7 +4898,12 @@ internal sealed class RawH2Origin : IDisposable
     /// <summary>Asserts that no serving thread failed (an assertion of the origin's included).</summary>
     public void AssertNoFailures() => Assert.True(failures.IsEmpty, string.Join("\n", failures));
 
-    /// <summary>Stops listening and closes every connection (over TLS, the peers first, then their bridges).</summary>
+    /// <summary>(C4c) Stops listening, the connections there are left as they are: a connect to the port is refused from here
+    /// on.</summary>
+    public void Refuse() => listener.Stop();
+
+    /// <summary>Stops listening and closes every connection (over TLS, the peers first, then their bridges). Footgun: once -
+    /// the bridges' native memory is freed each time.</summary>
     public void Dispose()
     {
         disposed = true;

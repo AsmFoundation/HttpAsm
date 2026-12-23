@@ -62,12 +62,29 @@ internal sealed unsafe class RawH3Origin : IDisposable
     /// FIN.</param>
     /// <param name="protocols">The protocols the server's TLS chooses from (null: "h3").</param>
     /// <param name="ipv6">Listen on ::1 instead of 127.0.0.1.</param>
+    /// <param name="port">(C4c) The UDP port, a TCP side's own (0: one the kernel chooses).</param>
     /// <param name="streams">The streams a connection has room for (config.streams).</param>
     /// <exception cref="InvalidOperationException">The library refused the server's configuration.</exception>
+    /// <exception cref="SocketException">The port is taken.</exception>
     public RawH3Origin(Action<H3Peer, H3ScriptRequest> answer, (ulong Id, ulong Value)[]? settings = null,
         Func<QuicParams, QuicParams>? parameters = null, Action<H3Peer>? connected = null, bool early = false,
-        IReadOnlyList<string>? protocols = null, bool ipv6 = false, uint streams = 64)
+        IReadOnlyList<string>? protocols = null, bool ipv6 = false, int port = 0, uint streams = 64)
     {
+        // The port first: a test that finds it taken makes another origin, and nothing here was made for this one yet.
+        socket = new Socket(ipv6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
+        {
+            ReceiveBufferSize = 1 << 22,
+        };
+        try
+        {
+            socket.Bind(new IPEndPoint(ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback, port));
+        }
+        catch (SocketException)
+        {
+            socket.Dispose();
+            throw;
+        }
+
         this.answer = answer;
         this.settings = settings;
         this.connected = connected;
@@ -85,11 +102,6 @@ internal sealed unsafe class RawH3Origin : IDisposable
             throw new InvalidOperationException($"the origin's configuration: TLS {side.TlsAnswer}, QUIC {side.Answer}");
         }
 
-        socket = new Socket(ipv6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
-        {
-            ReceiveBufferSize = 1 << 22,
-        };
-        socket.Bind(new IPEndPoint(ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback, 0));
         Port = ((IPEndPoint)socket.LocalEndPoint!).Port;
         thread = new Thread(Run) { IsBackground = true, Name = "h3-origin" };
         thread.Start();
@@ -107,6 +119,21 @@ internal sealed unsafe class RawH3Origin : IDisposable
     /// <summary>Whether a datagram is lost: from a client (true) or to one, and its count in that direction from 1. Set it
     /// before the first request; null: none is.</summary>
     public Func<bool, int, bool>? Lose { get; set; }
+
+    /// <summary>(C4c) The one client whose datagrams are still read - every other's are lost -, or null: every client's.</summary>
+    public IPEndPoint? Only { get; set; }
+
+    /// <summary>(C4c) The origin does nothing while this is set: it reads no datagram and runs no timer, and what comes waits in its
+    /// socket - so a test says when a handshake goes on, where a datagram lost (<see cref="Lose"/>) comes again a probe timeout
+    /// later, a second at first. <see cref="Do"/> works all the same.</summary>
+    public bool Asleep
+    {
+        get => asleep;
+        set => asleep = value;
+    }
+
+    /// <summary><see cref="Asleep"/>, read by the origin's thread.</summary>
+    private volatile bool asleep;
 
     /// <summary>The process's monotonic clock in microseconds (the connections').</summary>
     private static ulong Now => QuicUdpClient.Now;
@@ -185,6 +212,34 @@ internal sealed unsafe class RawH3Origin : IDisposable
         }
     }
 
+    /// <summary>(C4c) Sends a connection's client a stateless reset (RFC 9000 10.3): what a server that lost the connection's state -
+    /// it started again - answers its packets with. The token is the handshake connection ID's, which the origin's transport
+    /// parameters told the client; the origin's own connection goes on as if nothing were sent.</summary>
+    /// <param name="peer">The connection's number.</param>
+    /// <exception cref="InvalidOperationException">The library refused to make the reset.</exception>
+    public void StatelessReset(int peer = 1)
+    {
+        lock (gate)
+        {
+            byte[] id = peers[peer - 1].Connection.Scid;
+            byte[] token = new byte[16];
+            byte[] reset = new byte[64];
+            long made;
+            fixed (byte* k = side.ResetKeyOctets, i = id, t = token, r = reset)
+            {
+                Native.QuicResetToken(k, 32, i, (nuint)id.Length, t);
+                made = Native.QuicStatelessReset(t, 44, side.Config->Random, side.Config->RandomContext, r, 64);
+            }
+
+            if (made <= 0)
+            {
+                throw new InvalidOperationException($"httpasm_quic_stateless_reset: {made}");
+            }
+
+            socket.SendTo(reset[..(int)made], peers[peer - 1].Client);
+        }
+    }
+
     /// <summary>What every connection's origin side holds now, for a test's failure message: its state, its recovery (what is
     /// in flight, the probe backoff), its reassembly pool, its next deadline, the events it told, the requests it got.</summary>
     /// <returns>A line a connection.</returns>
@@ -246,6 +301,12 @@ internal sealed unsafe class RawH3Origin : IDisposable
         {
             while (!stopping)
             {
+                if (asleep)
+                {
+                    Pause.AtLeast(1);
+                    continue;
+                }
+
                 ulong deadline = ulong.MaxValue;
                 lock (gate)
                 {
@@ -269,14 +330,14 @@ internal sealed unsafe class RawH3Origin : IDisposable
                     continue;
                 }
 
-                for (int i = 0; i < 64 && socket.Available > 0; i++)
+                for (int i = 0; i < 64 && !asleep && socket.Available > 0; i++)
                 {
                     EndPoint from = new IPEndPoint(socket.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, 0);
                     int n = socket.ReceiveFrom(buffer, ref from);
                     lock (gate)
                     {
                         fromClients++;
-                        if (Lose?.Invoke(true, fromClients) != true)
+                        if (Lose?.Invoke(true, fromClients) != true && (Only is null || Only.Equals(from)))
                         {
                             Take(buffer[..n], (IPEndPoint)from);
                         }
@@ -318,10 +379,16 @@ internal sealed unsafe class RawH3Origin : IDisposable
         peers.Add(new H3Peer(this, peers.Count + 1, accepted, from));
     }
 
-    /// <summary>A connection's handshake ended: its control stream, then the test's own work.</summary>
+    /// <summary>A connection's handshake ended: its control stream, then the test's own work - unless the client left again
+    /// already, in the datagrams of the same turn (a raced connection past its lifetime does): nothing can be opened then.</summary>
     /// <param name="peer">The connection.</param>
     internal void OnConnected(H3Peer peer)
     {
+        if (peer.Connection.State >= QuicApi.StateDraining)
+        {
+            return;
+        }
+
         if (settings is not null)
         {
             peer.Control = peer.OpenUni([.. H3Wire.Varint(H3.ControlStream), .. H3Wire.Settings(settings)]);

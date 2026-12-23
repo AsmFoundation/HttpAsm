@@ -10,6 +10,26 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Added: HTTP/3 raced against TCP in the asynchronous upstream client (2026-12-23)
+
+M5's client, C4c's first half. A member marked `TLS | H3` (5) is spoken to in HTTP/3, or in what TLS over TCP chooses, HTTP/2
+or HTTP/1.1; one marked `TLS | H2C | H3` (7) in HTTP/3 or HTTP/2, nothing lower. The first request finds out which, on one
+address for TCP and UDP:
+
+- both handshakes start at once, and TLS's ClientHello waits for QUIC's answer, which is due when TCP's own handshake is
+  done: a quarter of the round trip that measured and 4 ms. An origin with HTTP/3 so answers a round trip sooner than over
+  TCP and computes one handshake, not two; one without costs that first request these few milliseconds;
+- what an upstream learned decides the next dials, on all its workers. Where HTTP/3 worked, QUIC dials alone, and TCP joins
+  only when it takes half as long again as last time, after 250 ms at the latest. Where it failed, TCP carries everything for
+  `quic_rest_ms` (new in `httpasm_upstream_options`, in the reserved word's place: 10 minutes by default, .NET's), then
+  HTTP/3 is tried again in the background, no request waiting for it;
+- an HTTP/3 connection that opens while TCP serves takes the requests from then on, and TCP's close as their streams end;
+- HTTP/3's failure neither fails a request nor rests the member while TCP can carry it, nor TCP's while HTTP/3 does, and
+  when both fail the error is TCP's. A request its server would serve over a lower version alone (H3_VERSION_FALLBACK) goes
+  again over TCP.
+
+`H2C | H3` without TLS is refused, as before. The .NET handler does not use the race yet. Not released yet.
+
 ### Fixed: a QUIC stream's last octets that waited for the idle timeout behind a lost probe (2026-12-23)
 
 Both roles, on paths that lose many packets. Path MTU discovery sends a probe as large as the link may carry (RFC 8899). It

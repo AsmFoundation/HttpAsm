@@ -14,8 +14,8 @@ public sealed unsafe partial class UpstreamH3Tests
 {
     /// <summary>
     /// httpasm_upstream_create holds an HTTP/3 member to its configuration: quic given, initialized, a client's, its TLS
-    /// offering "h3"; none without such a member; TLS settings only for TLS members; the member kind alone, no other bit with
-    /// it. httpasm_quic_config_h3_client refuses NULLs and a TLS configuration that is not QUIC's.
+    /// offering "h3"; none without such a member; TLS settings only for TLS members; the member kind alone, or raced with TLS
+    /// (<see cref="UpstreamRaceTests"/>). httpasm_quic_config_h3_client refuses NULLs and a TLS configuration that is not QUIC's.
     /// </summary>
     [Fact]
     public void CreateHoldsAnHttp3MemberToItsConfiguration()
@@ -53,7 +53,7 @@ public sealed unsafe partial class UpstreamH3Tests
         Assert.Equal(0, Create(o => o with { Tls = tcp.Pointer }, UpstreamAbi.MemberTls));
         Assert.Equal(Einval, Create(o => o with { Quic = client.Config, Tls = tcp.Pointer }, UpstreamAbi.MemberTls));   // none over QUIC
         Assert.Equal(Einval, Create(o => o with { TlsOptions = client.Options }, UpstreamAbi.MemberH2c));
-        for (uint flags = 5; flags <= 9; flags++)
+        foreach (uint flags in (uint[])[6, 8, 9, 12])                                            // (5 and 7: UpstreamRaceTests)
         {
             Assert.Equal(Einval, Create(o => o with { Quic = client.Config, Tls = tcp.Pointer }, flags));
         }

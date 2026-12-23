@@ -374,6 +374,7 @@ ha_uh3_expire:
 ;   connection under the upstream's configuration and TLS options, the registration with the worker's wait, the dial's
 ;   timer, and the first flight sent. The handshake ends in uh3_connected or uh3_closed.
 ;   In: rdi = pool, esi = member.
+;   (C4c) To a raced member it is one side of a race (UH2F_RACE), its handshake's window race.asm's (ha_race_window).
 ;   Out: eax = 0 with rcx = the connection (its block made, no request on it), or -errno with edx = 1 when the member is at
 ;   fault (an address no route leads to; -EINVAL: TLS options QUIC's handshake refuses) or 0 when this side is (no memory,
 ;   no descriptor) - as ha_up_open answers; on failure nothing is left.
@@ -495,6 +496,10 @@ ha_uh3_dial:
     ; The member's address as the kernel takes it, and as the QUIC path names it.
     mov     rcx, [rbp + upstream.members]
     imul    eax, r15d, httpasm_upstream_member_size
+    test    dword [rcx + rax + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_TLS
+    jz      .address                        ; HTTP/3 alone
+    or      dword [r12 + uh2.flags], UH2F_RACE
+.address:
     lea     rsi, [rcx + rax + httpasm_upstream_member.address]
     lea     rdi, [r12 + uh3.path + httpasm_quic_path.remote]
     mov     ecx, httpasm_address_size
@@ -625,10 +630,16 @@ ha_uh3_dial:
     inc     dword [rcx + r15 * 4]           ; (r15d: the member, zero-extended)
     mov     rcx, [rax + worker.now_ms]
     mov     [rbx + UPX + upx.born_ms], rcx  ; the lifetime counts from the dial
+    mov     rdi, rbx
+    test    dword [r12 + uh2.flags], UH2F_RACE
+    jnz     .race_window
     mov     esi, [rbp + upstream.connect_ms]
     add     rsi, rcx
-    mov     rdi, rbx
     call    ha_up_heap_set                  ; the dial's window, the handshake inside it
+    jmp     .first_flight
+.race_window:
+    call    ha_race_window
+.first_flight:
     mov     rdi, rbx
     call    ha_uh3_flush                    ; the ClientHello
     xor     eax, eax
@@ -637,14 +648,8 @@ ha_uh3_dial:
     jmp     .out
 
 .member_fault:
-    ; The member rests unless the upstream fails fast (up_open's rule: up_dispatch then fails the request with this error).
-    mov     dword [rsp + DI_FAULT], 1
+    mov     dword [rsp + DI_FAULT], 1       ; (what it means for the member is the caller's to judge)
     mov     r13d, eax
-    test    dword [rbp + upstream.flags], HTTPASM_UPSTREAM_FAIL_FAST
-    jnz     .undo
-    mov     rdi, r14
-    mov     esi, r15d
-    call    ha_up_member_rest
     jmp     .undo
 .wipe:
     ; The registration refused (epoll: no memory, its limit): the connection had begun, and its keys go.
@@ -1305,6 +1310,8 @@ uh3_connected:
     jnz     .no_control
     mov     dword [rbx + conn.state], US_H2
     and     dword [r12 + uh2.flags], ~UH2F_REFUSED
+    mov     rdi, rbx
+    call    ha_race_opened                  ; (C4c) a race's: it won what waits, and goes first (before the windows start)
     call    ha_uh2_open
     lea     rdi, [r12 + uh3.side + h3c.conn]
     call    httpasm_quic_idle_timeout
@@ -1381,7 +1388,9 @@ uh3_closed:
     test    ecx, HTTPASM_QUIC_EF_REFUSED
     jnz     uh3_lost
     mov     esi, -ECONNRESET
-    test    ecx, HTTPASM_QUIC_EF_RESET | HTTPASM_QUIC_EF_APPLICATION
+    test    ecx, HTTPASM_QUIC_EF_APPLICATION
+    jnz     .application
+    test    ecx, HTTPASM_QUIC_EF_RESET
     jnz     uh3_lost
     mov     rax, [r15 + httpasm_quic_event.a]
     mov     rdx, rax
@@ -1395,6 +1404,14 @@ uh3_closed:
     mov     edi, -ECONNREFUSED
     cmp     rax, QUIC_CONNECTION_REFUSED
     cmove   esi, edi
+    jmp     uh3_lost
+.application:
+    cmp     qword [r15 + httpasm_quic_event.a], HTTPASM_H3_VERSION_FALLBACK
+    jne     uh3_lost
+    test    dword [r12 + uh2.flags], UH2F_RACE
+    jz      uh3_lost
+    call    ha_race_lowered                 ; (C4c) "The peer should retry over HTTP/1.1" (RFC 9114 8.1): over TCP
+    mov     esi, -ECONNRESET
     jmp     uh3_lost
 .alert:
     lea     esi, [rdx + HTTPASM_ERROR_TLS_ALERT]
@@ -2509,7 +2526,8 @@ uh3_stopped:
 ; uh3_reset: the server reset an answer (STREAM_RESET: b its code). Our side ends too (H3_REQUEST_CANCELLED: nothing of the
 ;   request is wanted now), and the request ends -ECONNRESET - but one the server says it did not process
 ;   (H3_REQUEST_REJECTED, RFC 9114 4.1.1) goes again, unless its answer's head was delivered or a piece of its upload went
-;   back: REFUSED_STREAM's rule (uh2_rst).
+;   back: REFUSED_STREAM's rule (uh2_rst). (C4c) So does one it would serve over a lower version alone (H3_VERSION_FALLBACK),
+;   to a raced member: over TCP.
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -2532,7 +2550,15 @@ uh3_reset:
     mov     rdi, r15
     call    ha_uh2_unlink
     cmp     r13, HTTPASM_H3_REQUEST_REJECTED
+    je      .again
+    ; (C4c) "The requested operation cannot be served over HTTP/3. The peer should retry over HTTP/1.1" (RFC 9114 8.1): over
+    ; TCP, where the member has it.
+    cmp     r13, HTTPASM_H3_VERSION_FALLBACK
     jne     .ends
+    test    dword [r12 + uh2.flags], UH2F_RACE
+    jz      .ends
+    lock or dword [r15 + usend.stream], UST_LOWER
+.again:
     test    dword [r15 + usend.stream], UST_HEAD | UST_PIECED
     jnz     .ends
     mov     rdi, [rbx + UPX + upx.pool]

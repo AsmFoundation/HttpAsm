@@ -4315,8 +4315,8 @@ internal unsafe struct UpstreamOptions
     /// <summary>(C3c) The ping's ACK must come within this, or the connection fails -ETIMEDOUT (default 20000).</summary>
     public uint PingTimeoutMs;
 
-    /// <summary>(C2) Zero: create refuses anything else.</summary>
-    public uint Reserved;
+    /// <summary>(C4c) How long HTTP/3 that failed on a raced member is not tried again (default 600000).</summary>
+    public uint QuicRestMs;
 
     /// <summary>(C4a) The HTTP/3 members' QUIC configuration (httpasm_quic_config, a client's, initialized): required
     /// with a <see cref="UpstreamAbi.MemberH3"/> member, null without one; kept by pointer.</summary>
@@ -4345,8 +4345,14 @@ internal static class UpstreamAbi
     public const uint MemberH2c = 2;
 
     /// <summary>(M5's client, C4a) HTTPASM_UPSTREAM_MEMBER_H3: HTTP/3 over QUIC by prior knowledge, under
-    /// <see cref="UpstreamOptions.Quic"/>. Alone: create refuses it with another kind's bit (5 to 7).</summary>
+    /// <see cref="UpstreamOptions.Quic"/>. Beside <see cref="MemberTls"/> it is raced (<see cref="MemberRaced"/>).</summary>
     public const uint MemberH3 = 4;
+
+    /// <summary>(M5's client, C4c) TLS | H3: HTTP/3, or what TLS over TCP chooses, raced on one address.</summary>
+    public const uint MemberRaced = MemberTls | MemberH3;
+
+    /// <summary>(C4c) TLS | H2C | H3: HTTP/3 or HTTP/2, never lower.</summary>
+    public const uint MemberRacedH2 = MemberTls | MemberH2c | MemberH3;
 
     /// <summary>(M5's client, C1) HTTPASM_UPSTREAM_FAIL_FAST (httpasm_upstream_options.flags): a failed dial fails
     /// its request at once with its own error, and no member rests.</summary>

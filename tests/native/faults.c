@@ -68,6 +68,9 @@
  * and a scripted QUIC origin of this program's own that answers a request while its content is
  * still on its way (h3_origin_steps: what the server had not acknowledged is copied then, so a lent
  * body can go back - the one allocation of the client's that no sound server makes it need).
+ * (C4c) And its race of HTTP/3 and TCP, each side alone in turn: a raced member on the HTTPS server,
+ * where nothing answers over UDP (tls_race_steps), and one on the scripted QUIC origin, where nothing
+ * answers over TCP (h3_origin_race).
  *
  *   1. Allocation failures. This program defines malloc, calloc and realloc (they interpose on
  *      the C library's for the whole process, libhttpasm.so included) and counts the calls; the
@@ -257,7 +260,8 @@ enum { ROLE_OTHERS, ROLE_SCENARIO, ROLES };
  * loads"): 40 then - the scenario took 39 with the cancel's step (2026-12-14) -; 44 since the TLS member's step
  * (2026-12-16), which makes it 40, room for four more; (C3d step 4) 56 since the client's HTTP/2 steps - the H2C
  * member's four, the scripted origin's two, the TLS members' two that speak h2 -, which make it 48; (C4b) 64 since its
- * HTTP/3 steps - the H3 member's four, the scripted QUIC origin's two -, which make it 54, room for ten more. */
+ * HTTP/3 steps - the H3 member's four, the scripted QUIC origin's two -, which make it 54, room for ten more; (C4c)
+ * the race's two make it 56. */
 #define STEPS 64
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
@@ -2425,15 +2429,20 @@ static int origin_steps(int run, httpasm_server *client)
 static httpasm_quic_config h3_upstream_quic;
 static httpasm_tls13_client_options h3_upstream_tls;
 
+/* What the scripted QUIC origin does with a request: answers it; (C4c) resets it with H3_VERSION_FALLBACK (RFC 9114 8.1: "The
+ * peer should retry over HTTP/1.1"); or answers it and closes the connection. */
+enum { H3O_ANSWER, H3O_LOWER, H3O_CLOSE };
+
 /* h3_origin: the scripted QUIC origin's state (h3_origin_main says what it does). The scenario's thread sets it up while
- * no thread of the origin runs, but for wait, which each request's step sets before it posts. */
+ * no thread of the origin runs, but for wait and how, which each request's step sets before it posts. */
 static struct {
     int fd;                             /* its UDP socket: 127.0.0.1, any port, non-blocking; -1: none */
     int cancel;                         /* an eventfd: written, the thread ends; -1: none */
     uint16_t port;
     _Atomic int wait;                   /* the requests that must have begun on the connection before any is answered */
+    _Atomic int how;                    /* H3O_*: what is done with each of them */
     uint8_t *memory;                    /* its connection's memory (qp_server.memory octets), made by main */
-} h3_origin = { -1, -1, 0, 0, NULL };
+} h3_origin = { -1, -1, 0, 0, H3O_ANSWER, NULL };
 
 /* build_h3_upstream: h3_upstream_quic, h3_upstream_tls and the origin's memory, made once by main after qp_setup and
  * before any count (children inherit them; the memory lives as long as the process). Returns 0, or -1: a configuration
@@ -2447,16 +2456,17 @@ static int build_h3_upstream(void)
     return h3_origin.memory != NULL && httpasm_quic_config_h3_client(&h3_upstream_quic, &qp_tls_client_h3) == 0 ? 0 : -1;
 }
 
-/* h3_upstream: an upstream of one H3 member at address (HTTP/3 by prior knowledge). Its dial's window holds one QUIC
- * probe timeout (1 s before a round trip is known), so a flight a failure kept from going out goes again inside it and
- * the steps after still run; FAIL_FAST, as origin_upstream's: a dial that fails fails its request at once. Returns it, or
- * NULL (a failure the sweeps made). */
-static httpasm_upstream *h3_upstream(httpasm_address address)
+/* h3_upstream: an upstream of one member at address: H3 (HTTP/3 by prior knowledge) or, raced non-zero, (C4c) TLS | H3 -
+ * HTTP/3, or what TLS over TCP chooses of h2 and http/1.1 -, whose HTTP/3 may be tried again 1 ms after it failed. Its
+ * dial's window holds one QUIC probe timeout (1 s before a round trip is known), so a flight a failure kept from going out
+ * goes again inside it and the steps after still run; FAIL_FAST, as origin_upstream's: a dial that fails fails its request
+ * at once. Returns it, or NULL (a failure the sweeps made). */
+static httpasm_upstream *h3_upstream(httpasm_address address, int raced)
 {
     httpasm_upstream_member member;
     memset(&member, 0, sizeof member);
     member.address = address;
-    member.flags = HTTPASM_UPSTREAM_MEMBER_H3;
+    member.flags = raced ? HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H3 : HTTPASM_UPSTREAM_MEMBER_H3;
     httpasm_upstream_options uo;
     memset(&uo, 0, sizeof uo);
     uo.members = &member;
@@ -2466,6 +2476,8 @@ static httpasm_upstream *h3_upstream(httpasm_address address)
     uo.try_duration_ms = 300;
     uo.flags = HTTPASM_UPSTREAM_FAIL_FAST;
     uo.quic = &h3_upstream_quic;
+    uo.quic_rest_ms = 1;
+    uo.tls = raced ? &tls_both_config : NULL;
     uo.tls_options = &h3_upstream_tls;
     int error = 0;
     return httpasm_upstream_create(&uo, &error);
@@ -2537,7 +2549,7 @@ static int h3_member_steps(uint16_t port, int run, httpasm_server *client)
         o.flags = HTTPASM_SERVER_NO_LISTEN | (scenario_flags & HTTPASM_SERVER_URING);
         o.workers = 1;
         int error = 0;
-        httpasm_upstream *six = h3_upstream(loopback6_address(port));
+        httpasm_upstream *six = h3_upstream(loopback6_address(port), 0);
         httpasm_server *own = six != NULL ? httpasm_server_create(&o, &error) : NULL;
         result = 16;
         if (own != NULL && httpasm_server_start(own) == 0) {
@@ -2549,7 +2561,7 @@ static int h3_member_steps(uint16_t port, int run, httpasm_server *client)
         httpasm_upstream_destroy(six);          /* (NULL does nothing) */
     }
     if (result == 0) {
-        h3 = h3_upstream(loopback_address(port));
+        h3 = h3_upstream(loopback_address(port), 0);
         result = h3 != NULL ? post_wait(client, h3, "/", 2) : 16;
     }
     step_enter("the H3 member: /large-head (a 64 KB section cut between datagrams) and /huge (2 MiB) over HTTP/3");
@@ -2595,7 +2607,7 @@ static void h3_origin_send(httpasm_quic_connection *c, const struct sockaddr_in 
  * new client's Initial takes the place of the one before). Once h3_origin.wait requests have begun on the connection - any
  * octet of theirs came - it answers each: a HEADERS frame (:status 200, QPACK's static index 25) in a datagram, two octets of
  * DATA and the FIN in the next, whatever of the request's content is still on its way; the content is then taken as it
- * comes, and acknowledged. The step's request thus ends while the client has octets the server never acknowledged - only a
+ * comes, and acknowledged - (C4c) or does with it what h3_origin.how says. The step's request thus ends while the client has octets the server never acknowledged - only a
  * lost acknowledgment does that against a server that reads a request before it answers. It allocates nothing (its
  * memory is main's), so the sweeps fail only the library's allocations. Ends at the cancel, or when a poll or a read of its own
  * fails for good (the sweeps': tried again at once it would spin; its requests then end on their windows). unused:
@@ -2666,9 +2678,18 @@ static void *h3_origin_main(void *unused)
             }
         }
         for (; live && begun >= atomic_load(&h3_origin.wait) && answered < begun; answered++) {
+            int how = atomic_load(&h3_origin.how);
+            if (how == H3O_LOWER) {
+                (void)httpasm_quic_stream_reset(&c, (uint64_t)answered * 4, HTTPASM_H3_VERSION_FALLBACK);
+                continue;
+            }
             (void)httpasm_quic_stream_write(&c, (uint64_t)answered * 4, head, sizeof head, 0);
             h3_origin_send(&c, &client);
             (void)httpasm_quic_stream_write(&c, (uint64_t)answered * 4, body, sizeof body, 1);
+            if (how == H3O_CLOSE) {
+                h3_origin_send(&c, &client);            /* (the answer first: a close leaves nothing after it) */
+                (void)httpasm_quic_close(&c, HTTPASM_H3_NO_ERROR, 1, NULL, 0);
+            }
         }
     }
     if (live)
@@ -2762,11 +2783,34 @@ static int h3_origin_upload(httpasm_server *client, httpasm_upstream *upstream)
     return lent == 2 && !o.sent_failed && end == 1 && o.status == 200 && o.total == 2 && answered == 0 ? 0 : 16;
 }
 
-/* h3_origin_steps: the scripted QUIC origin's two steps, posted from client (upstream_steps' server that never listens),
+/* h3_origin_race: (C4c) a raced member on the scripted origin's port, where TCP is refused at once, so HTTP/3's side is the only
+ * one that can open; and so is each request that must leave it. In turn: a GET the origin sends lower, whose TCP dial is refused
+ * (ha_race_lower: -ECONNREFUSED is its end); a GET answered on the same connection, which the origin then closes; and, the
+ * origin gone (*running cleared, its thread joined), a GET whose dial is HTTP/3's alone - it worked last time -, refused, and
+ * TCP's after it, refused too (ha_race_failed). Every allocation of these dials fails in turn, the TCP side's among them:
+ * this process's own failures, which must neither count against the origin nor lose a request. Returns 0 when each ended so,
+ * else 16. */
+static int h3_origin_race(httpasm_server *client, httpasm_upstream *upstream, pthread_t thread, int *running)
+{
+    httpasm_request get = request_of("GET", "/", 0);
+    atomic_store(&h3_origin.wait, 1);
+    atomic_store(&h3_origin.how, H3O_LOWER);
+    int result = post_expect(client, upstream, &get, NULL, 0, -ECONNREFUSED, 0, 0);
+    atomic_store(&h3_origin.how, H3O_CLOSE);
+    if (result == 0)
+        result = post_expect(client, upstream, &get, NULL, 0, 0, 200, 2);
+    h3_origin_stop(thread);
+    *running = 0;
+    if (result == 0)
+        result = post_expect(client, upstream, &get, NULL, 0, -ECONNREFUSED, 0, 0);
+    return result;
+}
+
+/* h3_origin_steps: the scripted QUIC origin's three steps, posted from client (upstream_steps' server that never listens),
  * each on an upstream of its own: a lent body answered early, whole and then streamed (h3_origin_lent); an upload answered
- * early (h3_origin_upload). The origin is made in the first step and ended in the second, whatever ran; each step is
- * entered whether it runs or not. Returns 0, or 16 when the origin could not be made or a request ended otherwise than
- * expected. */
+ * early (h3_origin_upload); (C4c) a raced member (h3_origin_race). The origin is made in the first step and ended in the
+ * last, whatever ran; each step is entered whether it runs or not. Returns 0, or 16 when the origin could not be made or a
+ * request ended otherwise than expected. */
 static int h3_origin_steps(int run, httpasm_server *client)
 {
     step_enter("a scripted HTTP/3 origin: a lent body answered before its acknowledgment, whole and streamed (its rest copied)");
@@ -2775,7 +2819,7 @@ static int h3_origin_steps(int run, httpasm_server *client)
     int result = started ? 0 : 16;
     if (result == 0) {
         atomic_store(&h3_origin.wait, 1);
-        httpasm_upstream *upstream = h3_upstream(loopback_address(h3_origin.port));
+        httpasm_upstream *upstream = h3_upstream(loopback_address(h3_origin.port), 0);
         result = upstream != NULL ? h3_origin_lent(client, upstream, 0) : 16;
         if (result == 0)
             result = h3_origin_lent(client, upstream, 1);
@@ -2784,12 +2828,19 @@ static int h3_origin_steps(int run, httpasm_server *client)
     step_enter("a scripted HTTP/3 origin: an upload answered before its pieces' acknowledgment (their rest copied)");
     if (result == 0) {
         atomic_store(&h3_origin.wait, 2);
-        httpasm_upstream *upstream = h3_upstream(loopback_address(h3_origin.port));
+        httpasm_upstream *upstream = h3_upstream(loopback_address(h3_origin.port), 0);
         result = upstream != NULL ? h3_origin_upload(client, upstream) : 16;
+        httpasm_upstream_destroy(upstream);
+    }
+    step_enter("a scripted HTTP/3 origin: a raced member - a GET sent lower, one answered, one once the origin is gone (TCP refused)");
+    if (result == 0) {
+        httpasm_upstream *upstream = h3_upstream(loopback_address(h3_origin.port), 1);
+        result = upstream != NULL ? h3_origin_race(client, upstream, thread, &started) : 16;
         httpasm_upstream_destroy(upstream);
     }
     if (started)
         h3_origin_stop(thread);
+    atomic_store(&h3_origin.how, H3O_ANSWER);
     return result;
 }
 
@@ -3180,10 +3231,10 @@ static int tls_member_steps(uint16_t port, const httpasm_tls13_client_options *o
     return result;
 }
 
-/* tls_h2_client: (C3d step 4) an upstream of one member at the HTTPS server's port (flags: TLS, or TLS | H2C) under the
- * client configuration tls and options (the server name, kept by pointer until the upstream goes), with upstream_steps'
- * short windows; and a server that never listens, started, into *client. Returns the upstream, or NULL with nothing
- * left made (a failure the sweeps made: the step's outcome 17). */
+/* tls_h2_client: (C3d step 4) an upstream of one member at the HTTPS server's port (flags: TLS, TLS | H2C, or - C4c - TLS |
+ * H3, raced: its HTTP/3 tried again 1 ms after it failed) under the client configuration tls and options (the server name,
+ * kept by pointer until the upstream goes), with upstream_steps' short windows; and a server that never listens, started,
+ * into *client. Returns the upstream, or NULL with nothing left made (a failure the sweeps made: the step's outcome 17). */
 static httpasm_upstream *tls_h2_client(uint16_t port, uint32_t flags, const httpasm_tls13_client_config *tls,
                                        const httpasm_tls13_client_options *options, httpasm_server **client)
 {
@@ -3200,6 +3251,8 @@ static httpasm_upstream *tls_h2_client(uint16_t port, uint32_t flags, const http
     uo.try_duration_ms = 300;
     uo.tls = tls;
     uo.tls_options = options;
+    uo.quic = (flags & HTTPASM_UPSTREAM_MEMBER_H3) != 0 ? &h3_upstream_quic : NULL;
+    uo.quic_rest_ms = 1;
     int error = 0;
     httpasm_upstream *upstream = httpasm_upstream_create(&uo, &error);
     if (upstream == NULL)
@@ -3263,12 +3316,33 @@ static int tls_adopt_steps(uint16_t port, const httpasm_tls13_client_options *op
     return result;
 }
 
+/* tls_race_steps: (C4c) a raced member (TLS | H3, offering h2 and http/1.1) at the HTTPS server's port, where nothing listens
+ * over UDP: the first GET dials both ways at once - HTTP/3's side refused, TCP's held handshake let go (ha_race_failed) -,
+ * and each GET after it, its rest over, dials HTTP/3 again in the background beside TCP's connection (race_background),
+ * refused again. Every allocation and system call of both sides fails in turn: whatever becomes of HTTP/3's, TCP must
+ * answer. Returns 0, or 17 when an API refused or a request failed. */
+static int tls_race_steps(uint16_t port, const httpasm_tls13_client_options *options)
+{
+    httpasm_server *client = NULL;
+    httpasm_upstream *upstream = tls_h2_client(port, HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H3, &tls_both_config,
+                                               options, &client);
+    if (upstream == NULL)
+        return 17;
+    int result = post_wait(client, upstream, "/", 2) == 0 && post_wait(client, upstream, "/big", sizeof big_body) == 0
+                 && post_wait(client, upstream, "/", 2) == 0 ? 0 : 17;
+    httpasm_server_stop(client);
+    httpasm_server_destroy(client);
+    httpasm_upstream_destroy(upstream);
+    return result;
+}
+
 /* https_steps: the scenario's HTTPS half (this file's header): a server under
  * tls_server_config and the connections to it, each a step. Returns 0, or how far it got as
  * scenario() reports it: 5 the server's create refused, 6 its start, 7 the client's TLS
  * connect (the handshake included), 8 a request over it, (M5's C1) 17 the upstream client's TLS
  * member (tls_member_steps) - (C3d step 4) or its members that speak h2 (tls_h2_member_steps,
- * tls_adopt_steps; the server's tls_select is faults_tls_select for the latter). */
+ * tls_adopt_steps; the server's tls_select is faults_tls_select for the latter), or (C4c) the
+ * raced one (tls_race_steps). */
 static int https_steps(void)
 {
     static const char h1[] = "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
@@ -3324,6 +3398,9 @@ static int https_steps(void)
         result = 17;
     step_enter("HTTPS: a TLS member offering h2 and http/1.1, downgraded (http/1.1 chosen), then a connection adopted (h2)");
     if (result == 0 && tls_adopt_steps(port, &options) != 0)
+        result = 17;
+    step_enter("HTTPS: a raced member whose origin has no HTTP/3 (posted GETs of /, /big and / over TCP, HTTP/3 refused each time)");
+    if (result == 0 && tls_race_steps(port, &options) != 0)
         result = 17;
     step_enter("HTTPS: HTTP/2 GET / over TLS");
     tls_exchange(port, &tls_h2_config, h2, sizeof h2 - 1);

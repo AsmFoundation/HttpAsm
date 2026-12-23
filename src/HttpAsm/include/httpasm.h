@@ -9020,7 +9020,30 @@ typedef enum httpasm_upstream_policy {
 
 /* What a member speaks. (C3a step 4) TLS | H2C (3) is HTTP/2 over TLS alone: the TLS configuration must offer "h2"
  * over ALPN (create's -EINVAL otherwise), and a handshake that ends with another protocol, or none, fails its
- * requests -EPROTO, none sent again (.NET's RequestVersionExact 2.0). */
+ * requests -EPROTO, none sent again (.NET's RequestVersionExact 2.0).
+ *
+ * (M5's client, C4c) H3 beside TLS is a race. TLS | H3 (5) is HTTP/3, or what a TLS member speaks (.NET's 3.0 under
+ * RequestVersionOrLower, and 1.1 under RequestVersionOrHigher over https); TLS | H2C | H3 (7) is HTTP/3 or HTTP/2
+ * (2.0 under RequestVersionOrHigher); H2C | H3 without TLS is refused. The one address is TCP's and UDP's (RFC 9114
+ * 3.1), and both configurations are needed. On each worker:
+ *   - the first request dials both. The TLS handshake waits for QUIC's answer, from the SYN-ACK: a quarter of the
+ *     round trip that measured and 4 ms, and a round trip more once the server was heard over QUIC. Whichever
+ *     connection opens first takes the requests that waited: an origin with HTTP/3 answers a round trip sooner than
+ *     over TCP, and one without costs that first request a few milliseconds;
+ *   - once HTTP/3 worked, a dial is QUIC's alone; TCP joins it when it takes half as long again as last time, after
+ *     250 ms at the latest;
+ *   - once it failed - a port nothing listens on, no answer within 10 s (or connect_timeout_ms), a handshake that
+ *     broke, a connection that ended before it answered anything - TCP carries everything for quic_rest_ms, on every
+ *     worker; then HTTP/3 is tried again in the background, no request waiting for it;
+ *   - an HTTP/3 connection that opens while TCP serves takes the requests from then on, and those still waiting for a
+ *     stream; TCP's close as their streams end.
+ * HTTP/3's failure neither fails a request nor rests the member while TCP can carry it, and when both fail the error is
+ * TCP's. A request its server would serve over a lower version alone (H3_VERSION_FALLBACK, RFC 9114 8.1) goes again
+ * over TCP. A member rests (fail_duration_ms) when neither side has an answer: a dial of TCP's that fails while HTTP/3 is
+ * open, or leads a dial, rests TCP alone, for which only the requests sent lower wait; and HTTP/3 opening ends a rest. The
+ * answer's head says which protocol carried it (version 30, 20, 11 or 10).
+ * Footgun: a network that drops UDP costs one request in quic_rest_ms those few milliseconds, never a timeout; a QUIC
+ * configuration that no server accepts (its ALPN, its trust) shows only in that every answer comes over TCP. */
 typedef enum httpasm_upstream_member_flags {
     HTTPASM_UPSTREAM_MEMBER_PLAIN = 0,  /* HTTP/1.1 in the clear */
     HTTPASM_UPSTREAM_MEMBER_TLS = 1,    /* (M5's client, C1) HTTP/1.1 over TLS 1.3 or 1.2, under the
@@ -9071,7 +9094,8 @@ typedef enum httpasm_upstream_member_flags {
                                            the server's with -EPROTO (GOAWAY sent first) */
     HTTPASM_UPSTREAM_MEMBER_H3 = 4      /* (M5's client, C4a) HTTP/3 (RFC 9114) over QUIC by prior
                                            knowledge, the address's port UDP's, under the options'
-                                           quic and tls_options: .NET's RequestVersionExact 3.0. Each
+                                           quic and tls_options: .NET's RequestVersionExact 3.0
+                                           (C4c: with TLS beside it, the race above). Each
                                            worker keeps one connection to the member (more past the
                                            server's stream limit with
                                            HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS), its requests
@@ -9220,7 +9244,11 @@ typedef struct httpasm_upstream_options {
                                            fails -ETIMEDOUT - its requests failing, or going again
                                            where a broken connection's may (.NET's
                                            KeepAlivePingTimeout); default 20000 */
-    uint32_t reserved;                  /* 0 (create's -EINVAL otherwise) */
+    uint32_t quic_rest_ms;              /* (C4c) a raced member's HTTP/3 that failed is not tried
+                                           again for this long, on any worker (the reserved word
+                                           before); default 600000, .NET's 10 minutes. Shorter
+                                           finds a network that lets UDP through again sooner, at
+                                           a QUIC handshake for nothing each time it does not */
     const httpasm_quic_config *quic;    /* (C4a) the QUIC configuration of the members marked
                                            HTTPASM_UPSTREAM_MEMBER_H3 (required with one, NULL
                                            without: create's -EINVAL): a client's, filled by
@@ -9233,8 +9261,8 @@ typedef struct httpasm_upstream_options {
 /* An upstream with these settings, shared by every worker of every server that uses it. NULL
  * on failure with *error = -EINVAL (no members, more than 64, a port of 0, a family other than
  * AF_INET and AF_INET6, a member's reserved field set, a policy, a member kind or a flag not
- * known, (C1) TLS settings that do not agree, (C2) the options' reserved field set) or -ENOMEM;
- * error may be NULL. */
+ * known, (C1) TLS settings that do not agree, (C4a) QUIC's likewise) or -ENOMEM; error may be
+ * NULL. */
 httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *options, int *error);
 
 /* Releases the caller's reference to an upstream (create gave one). It is freed once nothing

@@ -45,6 +45,10 @@ One run of the scenario is a whole life, through the public API as any caller dr
   own, on the library's core, that answers a request as soon as it begins, while its content is still on the
   way: a lent body, whole and streamed, and an upload's pieces, whose rest the client must copy to give them
   back.
+- **The upstream client's race of HTTP/3 and TCP,** each side alone in turn: a member the program's own QUIC server serves,
+  where TCP is refused - a request the server sends to a lower version, one it answers and then closes the connection, one
+  once it is gone -, and a member the HTTPS server serves, where nothing answers over UDP, whose HTTP/3 is dialled again in the
+  background at each request. Whatever fails on one side, the other must still answer.
 - **The stop and the destroy.**
 - **HTTPS:** a second server under a TLS configuration that issues tickets; the client's requests over
   TLS with the sessions they give; the upstream client's TLS members - one speaking HTTP/1.1, one speaking
@@ -108,7 +112,7 @@ the requests must still be served.
 - **Give every step a row of its own.** The worker threads' allocations are named by step, in tables with
   room for a fixed number of steps; past the last, steps share its row and their sites are named alike.
   The scenario had grown to 29 steps against room for 24 - found on 2026-12-12, when the upstream client's
-  steps listed their sites under "the trust stores' loads". The tables hold 64 now, for the scenario's 54.
+  steps listed their sites under "the trust stores' loads". The tables hold 64 now, for the scenario's 56.
 - **An allocation fails only where one is made.** An HTTP/2 connection's output grows when a frame does not
   fit and never shrinks, and each turn's flush empties it; so a small frame the client answers with - an
   acknowledgement, a window update, a reset, a GOAWAY - allocates only when the frames written before it in

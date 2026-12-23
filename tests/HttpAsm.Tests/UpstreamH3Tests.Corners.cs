@@ -300,8 +300,10 @@ public sealed unsafe partial class UpstreamH3Tests
 
     /// <summary>
     /// How a connection's end reads, by who ended it and why (RFC 9000 10.2, 20.1): the server's CONNECTION_REFUSED is
-    /// -ECONNREFUSED, another transport error of its -ECONNRESET, a close of HTTP/3's -ECONNRESET, and our own close -
-    /// the server broke QUIC's rules, here with a frame of no known type - -EPROTO, its code FRAME_ENCODING_ERROR.
+    /// -ECONNREFUSED, another transport error of its -ECONNRESET, a close of HTTP/3's -ECONNRESET - H3_VERSION_FALLBACK too,
+    /// from a member that has no TCP to go back to -, the stateless reset of a server that knows the connection no longer (10.3)
+    /// -ECONNRESET, and our own close - the server broke QUIC's rules, here with a frame of no known type - -EPROTO, its code
+    /// FRAME_ENCODING_ERROR.
     /// </summary>
     /// <param name="how">How the connection ends.</param>
     /// <param name="error">What its request hears.</param>
@@ -309,15 +311,21 @@ public sealed unsafe partial class UpstreamH3Tests
     [InlineData("refused", Econnrefused)]
     [InlineData("transport", Econnreset)]
     [InlineData("application", Econnreset)]
+    [InlineData("lower", Econnreset)]
+    [InlineData("reset", Econnreset)]
     [InlineData("ours", Eproto)]
     [Requirement("RFC9000-12.4-16")]
     public void ReadsAConnectionsEnd(string how, int error)
     {
         Platform.RequireLinuxX64();
+        RawH3Origin? self = null;
         using var origin = new RawH3Origin((peer, request) =>
         {
             switch (how)
             {
+                case "reset":
+                    self!.StatelessReset(peer.Number);
+                    break;
                 case "refused":
                     peer.Connection.Close(0x02, application: false);
                     break;
@@ -327,11 +335,15 @@ public sealed unsafe partial class UpstreamH3Tests
                 case "application":
                     peer.Connection.Close(H3Codes.InternalError, application: true);
                     break;
+                case "lower":
+                    peer.Connection.Close(UpstreamRaceTests.VersionFallback, application: true);
+                    break;
                 default:
                     peer.Forge([0x21]);
                     break;
             }
         });
+        self = origin;                                                              // (before the first request)
         Against(origin, upstream =>
         {
             using var engine = new H2Engine();

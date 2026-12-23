@@ -12053,7 +12053,8 @@ connection; it can be used until the alternative connection is established."
   silence starts TLS, and the first to finish takes the queue. A QUIC connection that finishes later still takes the
   requests after it. An origin whose UDP port refused (ICMP: at once) or stayed silent is remembered and not raced for
   .NET's 10 minutes; an Alt-Svc `h3` ends that early and may name another host or port. So the first request costs no
-  extra round trip whichever protocol the origin speaks, and never waits for a protocol it does not have.
+  extra round trip whichever protocol the origin speaks, and never waits for a protocol it does not have. (Refined by
+  "C4c's design" below: what a known origin's dial does, and which Alt-Svc ends the rest early.)
 - **Which requests race:** 3.0 OrLower, and any version OrHigher over https. 3.0 Exact and OrHigher go to HTTP/3
   alone; 1.1 and 2.0 OrLower never use it.
 - **The steps**, each tested on both backends, with its registry rows, coverage, docs and CI:
@@ -12182,3 +12183,76 @@ instructions of the whole process a request, `main`'s library against this one (
 | 32 | 5,663 | 5,676 (+13) | 2,757 | 2,766 (+9) |
 
 A few nanoseconds of a request that costs microseconds in the kernel alone: it unaffects them.
+
+**C4c's design, the race** (2026-12-23, before its code). A member marked TLS | H3 is spoken to in HTTP/3, or in what TLS
+over TCP chooses (HTTP/2 or HTTP/1.1); TLS | H2C | H3 is HTTP/3 or HTTP/2, never lower (.NET's 2.0 OrHigher). One address
+serves both, its port TCP's and UDP's (RFC 9114 3.1). `race.asm` holds the whole of it - which way a request goes, the
+dials, their timers, who won, what an origin is known to do -, reached from the engine's few places that a dial passes
+through, each behind a flag only raced connections carry.
+
+- **Two connections of the engine's, not a third thing.** The QUIC side (Q) and the TCP side (T) are ordinary connections on
+  the member's list, tied to each other (`uh2.rival`); requests wait on Q's queue, as on any connection still dialling. So
+  cancels, stops, windows and failures need nothing new. The side that opens first takes the queue: by then every request
+  that waited is a stream, or HTTP/1.1's.
+- **What decides how a dial goes is what the upstream knows of the member's HTTP/3**, shared by its workers:
+  - *nothing yet:* both dial at once; T holds its ClientHello from the SYN-ACK for a quarter of the round trip it just
+    measured and 4 ms, and once more, for a round trip, when any datagram of the server's came meanwhile (a certificate
+    chain past the anti-amplification limit takes one more). QUIC refused (ICMP) ends the hold at once.
+  - *it worked last time:* Q alone. T is dialled only when Q takes longer than half as long again as its last handshake
+    and 4 ms, or 250 ms (RFC 8305's attempt delay: a handshake that lost a datagram took a second, and must not make the
+    next request wait more) - no TCP connection an origin with HTTP/3 has to accept for nothing -, and T then holds
+    nothing.
+  - *it failed less than 10 minutes ago* (.NET's rest; `quic_rest_ms`): T alone, as if the member were TLS.
+  - *that rest is over:* T as if alone, Q beside it in the background; no request waits for it.
+- **Once T won, Q may still arrive.** It shakes hands in the background for 10 s at most, taking no request; when it opens it
+  goes first on the list, takes what still waits for a stream, and T closes as its streams end. RFC 7838 2.4 asks for
+  exactly this: "The client does not need to block requests on any existing connection". A worker with an open TCP
+  connection and no Q starts one in the background as soon as the rest allows.
+- **Failures.** Q's failure costs a request nothing while T lives, never rests the member, and is remembered. T's, while Q still
+  shakes hands, gives Q twice the time T took and 100 ms more, not the rest of a long connect timeout: an origin that is
+  down should fail about as fast as it did without HTTP/3 -, and the error reported is T's, which says what is wrong with
+  the origin. A connection that opened and broke before it answered anything counts as failed too, and its idempotent
+  requests go again over TCP.
+- **Told to go lower.** H3_VERSION_FALLBACK (RFC 9114 8.1; http.sys sends it for client certificates and Windows
+  authentication) and a 421 over HTTP/3 send the request again over TCP, marked so that no HTTP/3 connection takes it.
+
+**C4c's design, Alt-Svc** (RFC 7838). A raced member learns from its answers, over any protocol, in the worker that reads them.
+
+- **The reader, public:** `httpasm_alt_svc_next` walks a field value one alternative at a time - the protocol's name
+  percent-decoded, the authority's quoted-string unescaped (3-p27), `ma`, `persist` only when it is 1 (3.1-p17), unknown
+  parameters skipped (3-p25) -, or says `clear`.
+- **What the upstream does with it:** the first `h3` on the origin's own host (none named, or TLS's server name) becomes where Q
+  is dialled, for `ma` less the answer's Age and 30 days at most, as .NET. A new value replaces the old; `clear` forgets
+  it. An alternative that names an endpoint which failed does not end its rest - an origin says the same on every answer,
+  also to a client whose network drops UDP -; one that names another endpoint does.
+- **Another host** needs a resolver, which a worker has not: `httpasm_upstream_alternative` takes the address from the
+  caller (C4d's handler resolves it as it resolves the origin's). Its certificate is judged by the origin's name either
+  way, which is the assurance 2.1 asks for.
+- **Requests over an alternative** carry Alt-Used (5-p4); a 421 there forgets it (6-p2). HTTP/2's ALTSVC frame is read as the
+  field is (4).
+- `httpasm_upstream_network_changed` forgets alternatives that did not say `persist`, and every failure: UDP may pass now
+  (2.2-p5).
+
+**C4c, the race, built** (2026-12-23). As designed: `race.asm`, reached from the engine through one flag of the
+connection's or the request's. What building and proving it added:
+
+- **A member rests only when neither side has an answer.** Mutation testing asked what happens to a request that was sent lower
+  when TCP's server hangs up on it: the member rested for `fail_ms`, 30 seconds, under an HTTP/3 connection that served it.
+  TCP rests alone now while HTTP/3 is open on the worker or leads a dial: only requests sent lower wait for that. And HTTP/3
+  that opens in the background ends a rest the member had begun.
+- **HTTP/3 in the background is no connection of the member's** wherever they are counted against `max_connections`. Choosing a
+  member said so from the start; dialling another HTTP/2 connection beside full ones did not, so a request waited, up to the 10
+  seconds of the background dial, for room the limit had. Found writing the test of the coverage gate's last branches.
+- **What costs a request nothing is not remembered against the origin:** an HTTP/3 connection that ends idle, one that had
+  answered, a second one its server would not take beside the first.
+- **117 mutants.** The first 111 met tests of what a request is answered, and 50 passed: it was answered all the same, over
+  another connection, with a dial more or a quarter of a second later. The tests written then look from the origin's side
+  (`UpstreamRaceTests.Decisions.cs`): which sides were dialled, when, how often, and what the next request finds remembered. 107
+  are caught. Of the 10 left 4 need this process's own memory or sockets to fail, the faults program's work, and 6 change nothing
+  one can see; each is said beside its code.
+- **The faults program** has two steps more, each side alone in turn: a raced member of the HTTPS server, where nothing answers over
+  UDP, and one of the scripted QUIC origin, where nothing answers over TCP - a request sent lower, one answered as the origin
+  closes, one once it is gone. 2,530 allocations failed in turn, 28 system calls for good and 3,693 runs of one call
+  or a pair: none ended in a crash, a hang or a spin.
+- **What it costs the others**, counted as before: HTTP/1.1 nothing (2,908 instructions a request with one in flight, 2,765 with
+  32), HTTP/2 ten (6,305 to 6,315, and 5,676 to 5,687).

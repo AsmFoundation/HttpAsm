@@ -129,6 +129,9 @@ section .text
 ;   (ha_up_open) with its block (uh2_create), last on the list, and the request waits on its queue for the dial.
 ;   A connection past its lifetime (httpasm_upstream_options.lifetime_ms) takes no new request: it leaves the list,
 ;   closed at once when it carries nothing (else when its streams end), and the walk goes on with the next.
+;   (C4c) A raced member's list holds HTTP/3's connections and TCP's: one of HTTP/3's in the background (UH2F_LATE) is
+;   passed by, another connection beside full ones speaks what they speak, and with none at all the dial is the race's
+;   (ha_race_dial). A request marked UST_LOWER takes TCP's alone (ha_race_lower).
 ;   In: rdi = pool, esi = member, rdx = usend (on no list).
 ;   Out: eax = 0 (the request is a connection's now), or -errno with edx = 1 when the member is at fault (the dial was
 ;   refused at once: it rests, unless the upstream fails fast) or 0 when this side is (no memory, no descriptor) - as
@@ -138,6 +141,8 @@ section .text
 global ha_uh2_take:function hidden (ha_uh2_take.end - ha_uh2_take)
 align 16
 ha_uh2_take:
+    test    dword [rdx + usend.stream], UST_LOWER
+    jnz     ha_race_lower                   ; (C4c: a tail call, the same contract)
     push    rbx
     push    rbp
     push    r12
@@ -176,6 +181,8 @@ ha_uh2_take:
     add     eax, [rbp + uh2.queued]
     cmp     eax, [rbp + uh2.max_streams]
     jb      .attach
+    test    dword [rbp + uh2.flags], UH2F_LATE
+    jnz     .next                           ; (C4c) HTTP/3 in the background: no request waits for it
     test    r12, r12
     jz      .shorter
     mov     rcx, [r12 + UPX + upx.h2]
@@ -202,6 +209,12 @@ ha_uh2_take:
     jz      .shortest
     mov     rcx, [rbx + upool.open]
     mov     ecx, [rcx + r14 * 4]
+    mov     edx, [rbp + uh2.flags]          ; (C4c) the walk's last: HTTP/3's in the background, if there is one, counts for
+    and     edx, UH2F_LATE | UH2F_CLOSING   ; no connection here either (member_pick) - unless the walk just retired it
+    cmp     edx, UH2F_LATE
+    sete    dl
+    movzx   edx, dl
+    sub     ecx, edx
     cmp     ecx, [rax + upstream.max_conns]
     jb      .dial
 .shortest:
@@ -237,40 +250,30 @@ ha_uh2_take:
     mov     rax, [rbx + upool.upstream]
     mov     rax, [rax + upstream.members]
     imul    ecx, r14d, httpasm_upstream_member_size
-    test    dword [rax + rcx + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_H3
+    mov     eax, [rax + rcx + httpasm_upstream_member.flags]
+    test    eax, HTTPASM_UPSTREAM_MEMBER_H3
     jnz     .dial_h3
+.dial_tcp:
     mov     rdi, rbx
     mov     esi, r14d
-    mov     rdx, r13
-    call    ha_up_open                      ; eax = 0 with rcx = the connection, or -errno with edx
+    call    ha_uh2_dial                     ; eax = 0 with rcx = the connection, or -errno with edx
     test    eax, eax
     jnz     .out
     mov     r15, rcx
-    mov     rdi, r15
-    call    uh2_create                      ; eax = 0, or -ENOMEM
-    test    eax, eax
-    jnz     .no_block
-    ; The request waits on the block's queue, not in upx.send: an HTTP/2 connection never has a request of its own.
-    mov     qword [r15 + UPX + upx.send], 0
 .on_list:
-    ; Last on the member's list (step 3: one of several with the flag; the first, and only, without it).
-    mov     rax, [rbx + upool.h2]
-    lea     rax, [rax + r14 * 8]            ; the link to the first
-.last:
-    mov     rcx, [rax]
-    test    rcx, rcx
-    jz      .linked
-    mov     rcx, [rcx + UPX + upx.h2]
-    lea     rax, [rcx + uh2.sibling]
-    jmp     .last
-.linked:
-    mov     [rax], r15                      ; the member's from here on
+    ; Last on the member's list (step 3: one of several with the flag; the first, and only, without it), and the
+    ; member's from here on.
+    mov     rdi, r15
+    call    ha_uh2_link
     mov     rdi, [r15 + UPX + upx.h2]
     mov     rsi, r13
     call    uh2_enqueue
     xor     eax, eax
     jmp     .out
 .dial_h3:
+    test    eax, HTTPASM_UPSTREAM_MEMBER_TLS
+    jnz     .raced
+.dial_quic:
     ; (C4a) Over QUIC: a UDP socket and its handshake (uh3.asm), the block made with the connection.
     mov     rdi, rbx
     mov     esi, r14d
@@ -279,15 +282,19 @@ ha_uh2_take:
     jnz     .out
     mov     r15, rcx
     jmp     .on_list
-.no_block:
-    ; No memory for the block: the connection goes before it was used (its block, if made, with its memory: not on
-    ; the list, so nothing else finds it), and the request is the caller's again - a local failure, so it waits for a
-    ; tick, as one of ha_up_open's own would.
-    mov     qword [r15 + UPX + upx.send], 0
-    mov     rdi, r15
-    call    ha_up_close
-    mov     eax, -ENOMEM
-    xor     edx, edx
+.raced:
+    ; (C4c) Beside full ones, another of their protocol; else the race's dial, whose answer is this routine's.
+    test    r12, r12
+    jz      .race
+    mov     rcx, [r12 + UPX + upx.h2]
+    test    dword [rcx + uh2.flags], UH2F_H3
+    jnz     .dial_quic
+    jmp     .dial_tcp
+.race:
+    mov     rdi, rbx
+    mov     esi, r14d
+    mov     rdx, r13
+    call    ha_race_dial
 .out:
     add     rsp, 8
     pop     r15
@@ -296,6 +303,92 @@ ha_uh2_take:
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_uh2_attach: (C4c: ha_race_lower's) a request to the connection chosen for it, as ha_uh2_take attaches one: on its queue,
+;   started now when the connection is open, outside its own turn and outside a batch of posts.
+;   In: rdi = pool, rsi = conn, rdx = usend (on no list). Out: eax = 0. Clobbers the caller-saved registers. Keeps rbx,
+;   rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_uh2_attach:function hidden (ha_uh2_attach.end - ha_uh2_attach)
+align 16
+ha_uh2_attach:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8                          ; ha_uh2_take's frame, and its registers
+    mov     rbx, rdi
+    mov     r15, rsi
+    mov     r13, rdx
+    jmp     ha_uh2_take.attach
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_uh2_dial: a new connection to a member over TCP whose requests are streams - or wait on it to learn, over TLS, whether
+;   they are: ha_up_open's dial and its block (uh2_create), on no list yet and with no request.
+;   In: rdi = pool, esi = member. Out: as ha_up_open: eax = 0 with rcx = the connection, or -errno with edx = 1 when the
+;   member is at fault or 0 when this side is (no memory for the block among it: nothing is left).
+;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_uh2_dial:function hidden (ha_uh2_dial.end - ha_uh2_dial)
+align 16
+ha_uh2_dial:
+    push    rbx                             ; one push: aligned for the calls
+    xor     edx, edx                        ; no request of its own: they wait on the block's queue, never in upx.send
+    call    ha_up_open
+    test    eax, eax
+    jnz     .out
+    mov     rbx, rcx
+    mov     rdi, rcx
+    call    uh2_create                      ; eax = 0, or -ENOMEM
+    test    eax, eax
+    jnz     .no_block
+    xor     edx, edx
+    mov     rcx, rbx
+.out:
+    pop     rbx
+    ret
+.no_block:
+    ; The connection goes before it was used (its block, if made, with its memory: on no list, so nothing else finds
+    ; it): a local failure, so the request waits for a tick, as after one of ha_up_open's own.
+    mov     rdi, rbx
+    call    ha_up_close
+    mov     eax, -ENOMEM
+    xor     edx, edx
+    jmp     .out
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_uh2_link: a new connection joins its member's list on the worker (upool.h2, through uh2.sibling), last - (C4c) but before
+;   one that shakes hands in the background (UH2F_LATE), which stays behind every connection that takes requests: the list's
+;   first is what ha_race_route and member_pick look at, its last what ha_uh2_take counts for none.
+;   In: rdi = conn (on no list). Clobbers rax, rcx, rdx.
+; -----------------------------------------------------------------------------
+global ha_uh2_link:function hidden (ha_uh2_link.end - ha_uh2_link)
+align 16
+ha_uh2_link:
+    mov     rax, [rdi + UPX + upx.pool]
+    mov     rax, [rax + upool.h2]
+    mov     ecx, [rdi + UPX + upx.member]
+    lea     rax, [rax + rcx * 8]            ; the link to the first
+.last:
+    mov     rcx, [rax]
+    test    rcx, rcx
+    jz      .here
+    mov     rdx, [rcx + UPX + upx.h2]
+    test    dword [rdx + uh2.flags], UH2F_LATE
+    jnz     .here
+    lea     rax, [rdx + uh2.sibling]
+    jmp     .last
+.here:
+    mov     rdx, [rdi + UPX + upx.h2]
+    mov     [rdx + uh2.sibling], rcx
+    mov     [rax], rdi
     ret
 .end:
 
@@ -436,9 +529,11 @@ uh2_settings_taken:
 ; -----------------------------------------------------------------------------
 ; uh2_enqueue: a request joins a connection's queue, last, waiting for a stream - counted (uh2.queued), and (step 3)
 ;   its window from now: it waits no longer than response_ms for a stream (the queue is in its windows' order).
-;   In: rdi = uh2, rsi = usend. Clobbers rax, rcx.
+;   In: rdi = uh2, rsi = usend. Clobbers rax, rcx. (C4c: ha_uh2_enqueue to race.asm.)
 ; -----------------------------------------------------------------------------
+global ha_uh2_enqueue:function hidden
 align 16
+ha_uh2_enqueue:
 uh2_enqueue:
     mov     qword [rsi + usend.h2_next], 0
     mov     rax, [rdi + uh2.conn]
@@ -466,9 +561,11 @@ uh2_enqueue:
 ; uh2_leave_slot: the connection is no longer its member's - a request for the member goes to another of its
 ;   connections, or dials anew - when it was: off the member's list (upool.h2, through uh2.sibling: step 3), wherever
 ;   it is on it.
-;   In: rdi = conn. Clobbers rax, rcx, rdx.
+;   In: rdi = conn. Clobbers rax, rcx, rdx. (C4c: ha_uh2_leave to race.asm.)
 ; -----------------------------------------------------------------------------
+global ha_uh2_leave:function hidden
 align 16
+ha_uh2_leave:
 uh2_leave_slot:
     mov     rax, [rdi + UPX + upx.pool]
     mov     rax, [rax + upool.h2]
@@ -494,7 +591,8 @@ uh2_leave_slot:
 ; -----------------------------------------------------------------------------
 ; uh2_retire: a connection that should take no new request (its lifetime passed) leaves its slot and is CLOSING: what
 ;   it carries finishes there (its queue still starts), and it closes once it carries nothing (uh2_settle) - at once
-;   here when it carries nothing already and is not inside its own turn.
+;   here when it carries nothing already and is not inside its own turn. (C4c) One side of a race stays while requests
+;   wait on the other: whichever opens takes them, and the other closes then (ha_race_opened, ha_race_failed).
 ;   In: rdi = conn. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
@@ -512,6 +610,13 @@ uh2_retire:
     jne     .out
     cmp     qword [r12 + uh2.queue], 0
     jne     .out
+    mov     rax, [r12 + uh2.rival]
+    test    rax, rax
+    jz      .close
+    mov     rax, [rax + UPX + upx.h2]
+    cmp     qword [rax + uh2.queue], 0
+    jne     .out                            ; (C4c) the race goes on for the other side's requests: this one may win them
+.close:
     mov     rdi, rbx
     call    ha_up_close
 .out:
@@ -661,17 +766,8 @@ ha_uh2_adopt:
     mov     ecx, [rbx + UPX + upx.member]
     mov     rdx, [rax + upool.h1]
     mov     dword [rdx + rcx * 4], 0
-    mov     rax, [rax + upool.h2]
-    lea     rax, [rax + rcx * 8]            ; the link to the first
-.last:
-    mov     rcx, [rax]
-    test    rcx, rcx
-    jz      .linked
-    mov     rcx, [rcx + UPX + upx.h2]
-    lea     rax, [rcx + uh2.sibling]
-    jmp     .last
-.linked:
-    mov     [rax], rbx
+    mov     rdi, rbx
+    call    ha_uh2_link
 .out:
     mov     eax, r14d
     add     rsp, 8
@@ -3818,6 +3914,12 @@ ha_uh2_fail:
     mov     ebp, esi                        ; the error
     mov     r15d, edx                       ; the kind
     mov     r14, [rbx + UPX + upx.pool]
+    test    dword [r12 + uh2.flags], UH2F_RACE
+    jz      .judge
+    call    ha_race_failed                  ; (C4c) eax = 1: its requests are the other side's; 0: they fail as below, with
+    test    eax, eax                        ; ebp and r15d as it left them
+    jnz     .out
+.judge:
     cmp     r15d, UF_DIAL
     jne     .detach
     mov     rax, [r14 + upool.upstream]
@@ -3828,6 +3930,7 @@ ha_uh2_fail:
 .rest:
     mov     rdi, r14
     mov     esi, [rbx + UPX + upx.member]
+    mov     rdx, rbx
     call    ha_up_member_rest
 .detach:
     mov     r13, [r12 + uh2.streams]
@@ -4082,8 +4185,15 @@ ha_uh2_closing:
     call    uh2_leave_slot
     mov     rax, [rbx + UPX + upx.h2]
     or      dword [rax + uh2.flags], UH2F_CLOSING
-    mov     rdi, [rax + uh2.block]
     xor     ecx, ecx
+    mov     rdx, [rax + uh2.rival]
+    test    rdx, rdx
+    jz      .alone
+    mov     rdx, [rdx + UPX + upx.h2]       ; (C4c) the other side of its race goes on by itself
+    mov     [rdx + uh2.rival], rcx
+    mov     [rax + uh2.rival], rcx
+.alone:
+    mov     rdi, [rax + uh2.block]
     mov     [rax + uh2.block], rcx
     mov     [rax + uh2.block_capacity], rcx
     mov     [rax + uh2.block_length], rcx

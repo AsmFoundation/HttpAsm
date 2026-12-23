@@ -171,7 +171,6 @@ RFC9002-9.2#*			spec	words of RFC 6298's abstract, which RFC 9002's XML carries 
 # ---- RFC 9114 (HTTP/3): the server is M4 step 7's and 8's; the client step 9's - "M4's client is what the interop
 # runner and h3spec need; the full client - pools, redirects, retries - stays M5's": it connects where its caller says
 # (httpasm_client_connect_quic), sends what its caller names, and takes no push (it never sends MAX_PUSH_ID)
-RFC9114-3.1-4			M5	falling back to TCP when QUIC fails is the full client's; M4's caller connects over TCP itself (httpasm_client_connect_tls)
 RFC9114-3.1.1-4			M5	a client that follows Alt-Svc is the full client (RFC 7838's client rows, deferred-m4.tsv)
 RFC9114-3.1.2-2			app	the caller's: a request's own :scheme goes as the caller set it (https when none: client_quic.asm's qc_open)
 RFC9114-3.2-1			spec	addressed to future specifications

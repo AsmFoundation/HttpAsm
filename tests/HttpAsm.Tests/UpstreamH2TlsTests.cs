@@ -711,7 +711,7 @@ public sealed unsafe class UpstreamH2TlsTests
     /// target, kept alive, until the client closes.</summary>
     /// <param name="peer">The connection.</param>
     /// <param name="index">Its number (unused: every such connection answers alike).</param>
-    private static void ServeHttp11(H2Peer peer, int index)
+    internal static void ServeHttp11(H2Peer peer, int index)
     {
         _ = index;
         while (true)
@@ -736,7 +736,7 @@ public sealed unsafe class UpstreamH2TlsTests
     /// library's own random source).</summary>
     /// <param name="protocols">The protocols, in its order of preference.</param>
     /// <returns>The engine (the bridge's to dispose).</returns>
-    private static TlsServerHarness Engine(params string[] protocols)
+    internal static TlsServerHarness Engine(params string[] protocols)
     {
         NativeOctets list = Lists.GetOrAdd(string.Join(",", protocols), _ => new NativeOctets(Protocols.List(protocols)));
         TlsInteropTests.Credential c = TlsClientTests.Credential("p256");

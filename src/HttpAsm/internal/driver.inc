@@ -1459,6 +1459,21 @@ struc upstream
                                 ; (upstream.asm's up_turns at create); every post divides it by the server's count
     .quic:              resq 1  ; (C4a) httpasm_upstream_options.quic: the HTTP/3 members' QUIC configuration, the
                                 ; caller's by pointer (every connection keeps it): 0 when no member speaks HTTP/3
+    .known:             resq 1  ; (C4c) what its workers learned of each raced member's HTTP/3 (struc uknown[member_count]),
+                                ; or 0: no member is raced
+    .quic_rest_ms:      resd 1  ; (C4c) httpasm_upstream_options.quic_rest_ms (0: HA_UP_QUIC_REST_MS): how long HTTP/3
+                                ; that failed on a raced member is not tried again there
+    .pad:               resd 1
+endstruc
+; (C4c) What an upstream's workers know of a raced member's HTTP/3 (race.asm: how a dial goes depends on it). Each word is
+; written whole and read alone, by any worker: two workers that learn at once leave one's word, and either is right.
+struc uknown
+    .until:             resq 1  ; monotonic ms: HTTP/3 failed, and is not tried before then; 0: nothing failed since it
+                                ; last worked
+    .took:              resd 1  ; ms its last handshake took, and one more; 0: none ended well, or it failed since
+    .pad:               resd 1
+    .tcp_until:         resq 1  ; monotonic ms: TCP rests - it failed a dial while HTTP/3 carried the member's requests, or was
+                                ; about to, so the member does not (upstream.down_until) -; requests sent lower wait for it
 endstruc
 ; One worker's dealings with one upstream (found by worker.pools on first use; freed with the
 ; worker, or once its upstream has no owner and it is empty): its idle connections, the requests
@@ -1664,6 +1679,8 @@ struc uh2
     .idle_due:          resq 1
     .sibling:           resq 1  ; (step 3) the member's next HTTP/2 connection on this worker (upool.h2's list:
                                 ; more than one only with HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS), or 0
+    .rival:             resq 1  ; (C4c) the other side of its race while both dial (race.asm: QUIC's and TCP's name each
+                                ; other), or 0
     .due_next:          resq 1  ; (C3e) the next connection on worker.uh2_due (UH2F_DUE: on it), or 0
     .frame_end:         resq 1  ; (C3e) the input's offset past the frame being handled (uh2_frames): where the frames
                                 ; after a head start, for uh2_whole_ahead's look
@@ -1686,6 +1703,12 @@ struc uh2
     ; the upstream's own; HTTP/3's come from the QUIC idle timeout in force too (uh3_connected).
     .ping_ms:           resd 1  ; silent this long, it pings (0: never)
     .keep_ms:           resd 1  ; carrying nothing, it closes after this
+    ; (C4c) A race's QUIC side whose TCP side failed: that failure (an error below 0, and ha_uh2_fail's kind), reported
+    ; should QUIC's fail too; 0: it did not. And its TCP side's round trip, ms, as the SYN-ACK measured it.
+    .rival_error:       resd 1
+    .rival_kind:        resd 1
+    .race_rtt:          resd 1
+    .race_pad:          resd 1
 endstruc
 ; Sizes of both multiplexed protocols (C4a: here from uh2.asm)
 UH2_LIST_SIZE       equ 65536       ; our SETTINGS_MAX_HEADER_LIST_SIZE: .NET's MaxResponseHeadersLength, 64 KiB
@@ -1720,6 +1743,13 @@ UH2F_PING_IDLE      equ 16384   ; (C4a: from upstream.flags) its pings go on whi
                                 ; HTTPASM_UPSTREAM_PING_ALWAYS with a ping_delay_ms of the caller's
 UH2F_REFUSED        equ 32768   ; (C4a) HTTP/3: the kernel reported an ICMP refusal while a datagram was sent - judged at the
                                 ; turn's end while the handshake runs (nothing listens there), ignored after it
+UH2F_RACE           equ 65536   ; (C4c) a raced member's: every HTTP/3 connection to one, and the TCP side dialled beside
+                                ; it. Its dial's timer, its opening and its failure are race.asm's first
+UH2F_LATE           equ 131072  ; (C4c) HTTP/3 shaking hands in the background: TCP serves, no request waits for it (its
+                                ; .max_streams is 0 too), and it is the last on its member's list
+UH2F_HOLD           equ 262144  ; (C4c) a TCP side: its TLS handshake waits for QUIC's answer once it connected (US_HELD);
+                                ; cleared when it held once (one more round trip then, if the server was heard)
+UH2F_RIVAL_DUE      equ 524288  ; (C4c) HTTP/3's handshake runs alone, and its timer is the moment TCP's side is dialled
 
 ; -----------------------------------------------------------------------------
 ; (M5's client, C4a) HTTP/3 in the upstream client (uh3.asm; docs/DESIGN.md section 7, "C4a's design"): a connection to a
@@ -1858,6 +1888,8 @@ UST_UNWANTED        equ 4096    ; (C2: Expect) a final answer came before the se
 UST_PIECED          equ 8192    ; (C3b) a piece of this upload went back to its caller: its body can no longer go
                                 ; again whole, so a refused HTTP/2 stream (REFUSED_STREAM, past GOAWAY's last id)
                                 ; fails -ECONNRESET rather than going again
+UST_LOWER           equ 16384   ; (C4c) HTTP/3 could not serve it - H3_VERSION_FALLBACK, or a connection that ended
+                                ; unanswered -: it goes over TCP, past a raced member's HTTP/3 connections (race.asm)
 ; (C2) An upload's piece (httpasm_upstream_piece) on the worker's posts' stack and the upload's list: its library
 ; words. (C3b: here rather than in upstream.asm, so uh2.asm reads the same layout.)
 PIECE_NEXT          equ httpasm_upstream_piece.library          ; the stack's link, then the upload's list's
@@ -1942,6 +1974,9 @@ US_EXPECT           equ 11      ; (C2: Expect: 100-continue) the head left, the 
 US_H2               equ 12      ; (M5's client, C3a) an H2C member's connection once its dial ended: HTTP/2's
                                 ; frames both ways (uh2.asm) - IN and RDHUP always, OUT while output waits. Above
                                 ; the handshake's states, as US_EXPECT is: every range compare tests it first
+US_HELD             equ 13      ; (C4c) a race's TCP side, connected: its TLS handshake waits a moment for QUIC's answer
+                                ; (race.asm) - IN: the server's close. One of the handshake's states to every range
+                                ; compare, as its number says: above US_HANDSHAKE
 ; Defaults of httpasm_upstream_options (DESIGN.md, phase G: Caddy's settings for the homelab's
 ; applications, which fastrun's activators depend on)
 HA_UP_CONNECT_MS    equ 3000
@@ -1952,6 +1987,7 @@ HA_UP_TRY_MS        equ 5000
 HA_UP_MAX_CONNS     equ 64
 HA_UP_EXPECT_MS     equ 1000    ; (C2) .NET's SocketsHttpHandler.Expect100ContinueTimeout
 HA_UP_PING_TIMEOUT_MS equ 20000 ; (C3c) .NET's SocketsHttpHandler.KeepAlivePingTimeout
+HA_UP_QUIC_REST_MS  equ 600000  ; (C4c) .NET's: an authority whose HTTP/3 failed is not tried for 10 minutes
 HA_UP_MAX_RESPONSE  equ 64 * 1024 * 1024    ; the owner: past 8 MiB, grow rather than fail
 HA_UP_HEAP_INITIAL  equ 64      ; timer slots to start with; the heap doubles as it needs
 ; (M5's client, C0) worker.up_posted's value while no thread of the worker takes its posts: never a
@@ -1970,16 +2006,20 @@ extern ha_completion_apply  ; (rdi = completion, esi = 1 drive now / 0 the calle
 extern ha_up_retain         ; (rdi = upstream): one more owner (a proxy table routes to it; G2)
 ; (and httpasm_upstream_destroy releases an owner: the creator's, or a proxy table's)
 ; (M5's client, C3a) upstream.asm's routines that HTTP/2's connections (uh2.asm) share - each keeps its contract there
-extern ha_up_open           ; (rdi = pool, esi = member, rdx = usend) -> eax 0 with rcx = the conn, or -errno, edx fault
+extern ha_up_open           ; (rdi = pool, esi = member, rdx = usend or 0) -> eax 0 with rcx = the conn, or -errno, edx
+                            ; fault
 extern ha_up_close          ; (rdi = conn): closes it after upstream.asm's books (the timer heap, the counts)
 extern ha_up_dispatch       ; (rdi = pool, rsi = usend): places a request (member, connection, or the wait)
 extern ha_up_deliver        ; (rdi = usend, rsi = answer or 0, edx = error) -> rax: a client conn to drive, or 0
 extern ha_up_fail_request   ; (rdi = usend, esi = error): done() hears the failure (a stream's, an upload's too)
 extern ha_up_drive_client   ; (rdi = conn or 0): drives a client connection whose answer done() applied
 extern ha_up_pool_kick      ; (rdi = pool): the requests waiting on the pool are placed again
-extern ha_up_member_rest    ; (rdi = pool, esi = member): the member rests fail_ms
+extern ha_up_member_rest    ; (rdi = pool, esi = member, rdx = the conn whose dial failed, or 0): the member rests fail_ms -
+                            ; or, raced and served over HTTP/3, its TCP side alone
+extern ha_up_rest           ; (rdi = pool, esi = member): (C4c) it rests, whatever it is; clobbers rax, rcx, rdx
 extern ha_up_heap_set       ; (rdi = conn, rsi = monotonic ms): its one timer
 extern ha_up_stream_release ; (rdi = usend): (C3a step 2) a streamed body's final record freed unless queued
+extern ha_up_tls_start      ; (rdi = conn, its dial done): (C4c) utls_start - its TLS handshake begins; may fail it
 extern ha_up_tls_flush      ; (rdi = conn): (C3a step 4) utls_flush - a TLS connection's sealed records to the socket
 extern ha_up_tls_recv       ; (rdi = conn, rsi = where, rdx = room): (C3a step 4) utls_recv - plaintext into the input
 extern ha_up_piece_answer   ; (rdi = usend, rsi = piece, edx = status): (C3b) piece_answer - a lent piece back to its
@@ -2002,6 +2042,24 @@ extern ha_uh2_downgrade     ; (rdi = conn) -> eax 0 (upx.send set) or 1 (none le
 extern ha_uh2_piece         ; (rdi = conn, rsi = usend): (C3b) piece_take's - a piece came for an HTTP/2 upload
                             ; starved for one: its content pumped, the turn settled
 extern ha_uh2_settle_due    ; (rdi = worker): (C3e) a batch of posts ended: the connections it filled settle once
+; (M5's client, C4c) race.asm's entries - a raced member's requests and dials -, and what uh2.asm hands it
+extern ha_race_route        ; (rdi = pool, esi = member, rdx = usend) -> eax 1: a stream (ha_uh2_take), 0: HTTP/1.1's way,
+                            ; 2: it waits, for TCP alone would do and rests
+extern ha_race_rest         ; ha_up_member_rest's contract, for an upstream with raced members
+extern ha_race_lower        ; ha_uh2_take's contract, for a request marked UST_LOWER: TCP's connections alone
+extern ha_race_dial         ; ha_uh2_take's contract, with no connection to wait on: the race, or the side that leads
+extern ha_race_hold         ; (rdi = conn, connected): its TLS handshake waits a moment for QUIC's answer (US_HELD)
+extern ha_race_tls          ; (rdi = conn, US_HELD): it waits no longer
+extern ha_race_window       ; (rdi = conn): a QUIC side's timer is its handshake's window
+extern ha_race_timer        ; (rdi = conn, dialling, off the heap) -> eax 1: the race's timer, 0: the dial's window ended
+extern ha_race_opened       ; (rdi = conn): its handshake ended well: the winner's work (nothing without UH2F_RACE)
+extern ha_race_failed       ; (ha_uh2_fail's registers) -> eax 1: its requests are the other side's, 0: ha_uh2_fail's
+extern ha_race_lowered      ; (rbx = conn, r12 = block): HTTP/3 cannot serve this member: it rests
+extern ha_uh2_dial          ; (rdi = pool, esi = member) -> as ha_up_open: a TCP connection with its block, on no list
+extern ha_uh2_link          ; (rdi = conn): onto its member's list, last (but before one UH2F_LATE)
+extern ha_uh2_leave         ; (rdi = conn): off it
+extern ha_uh2_enqueue       ; (rdi = block, rsi = usend): it waits there, its window from now; clobbers rax, rcx
+extern ha_uh2_attach        ; (rdi = pool, rsi = conn, rdx = usend) -> eax 0: it waits there, started when it can be
 ; (M5's client, C4a) uh3.asm's entries - from upstream.asm, connection.asm and server.asm -, and what uh2.asm hands it
 extern ha_uh3_expire        ; (rdi = worker, with worker.uquic): the QUIC timers that are due run
 extern ha_uh3_timeout       ; (rdi = worker, with worker.uquic) -> rax us to the earliest QUIC timer, 0 due, -1 none

@@ -87,8 +87,8 @@ section .text
 ; -----------------------------------------------------------------------------
 ; httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *options, int *error)
 ;   An upstream with these settings (httpasm.h). Every member is checked: a port, its flags
-;   known (HTTPASM_UPSTREAM_MEMBER_PLAIN, _TLS, - C3a - _H2C and - C4a - _H3), its reserved fields zero; so are
-;   the policy and the options' reserved field. The members are copied; a zero setting takes its default
+;   known (HTTPASM_UPSTREAM_MEMBER_PLAIN, _TLS, - C3a - _H2C and - C4a - _H3, - C4c - raced ones), its reserved field zero; so is
+;   the policy. The members are copied; a zero setting takes its default
 ;   (driver.inc's HA_UP_*). Each member's rest starts at 0 (not resting).
 ;   In: rdi = options, rsi = error (may be NULL).
 ;   Out: rax = the upstream, or 0 with *error = -EINVAL (a check failed) or -ENOMEM.
@@ -119,10 +119,6 @@ httpasm_upstream_create:
     ; (C1) the last word: lifetime_ms (any value) and flags, only the ones this library knows
     test    dword [rbx + httpasm_upstream_options.flags], ~(HTTPASM_UPSTREAM_FAIL_FAST | HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS | HTTPASM_UPSTREAM_PING_ALWAYS | HTTPASM_UPSTREAM_ONE_WORKER | HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS)
     jnz     .fail
-    ; (C2) and after expect_timeout_ms, (C3c) ping_delay_ms and ping_timeout_ms (any values) the reserved word: 0, so a
-    ; later library may give it a meaning
-    cmp     dword [rbx + httpasm_upstream_options.reserved], 0
-    jne     .fail
     mov     rdx, [rbx + httpasm_upstream_options.members]
     mov     ecx, r14d
     xor     esi, esi                        ; (M5's client, C1) any member over TLS, (C4a) or over QUIC: its flag's bit
@@ -139,10 +135,12 @@ httpasm_upstream_create:
     jne     .fail
 .family_known:
     mov     eax, [rdx + httpasm_upstream_member.flags]
-    cmp     eax, HTTPASM_UPSTREAM_MEMBER_H3
+    cmp     eax, HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H2C | HTTPASM_UPSTREAM_MEMBER_H3
     ja      .fail                           ; (unsigned: PLAIN, TLS, H2C, - C3a step 4 - TLS with H2C, HTTP/2 over
-                                            ; TLS alone, and - C4a - H3 alone are known; the last two need their
-                                            ; protocol offered: below)
+                                            ; TLS alone, - C4a - H3 alone and - C4c - H3 with TLS, or with both, raced,
+                                            ; are known; h2 and h3 need to be offered: below)
+    cmp     eax, HTTPASM_UPSTREAM_MEMBER_H2C | HTTPASM_UPSTREAM_MEMBER_H3
+    je      .fail                           ; (C4c) HTTP/3 beside HTTP/2 in the clear: no origin is both
     and     eax, HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H3
     or      esi, eax                        ; (only TLS and HTTP/3 members need the configurations below)
     cmp     dword [rdx + httpasm_upstream_member.reserved], 0
@@ -246,6 +244,7 @@ httpasm_upstream_create:
     UP_SETTING max_conns, max_connections, HA_UP_MAX_CONNS
     UP_SETTING expect_ms, expect_timeout_ms, HA_UP_EXPECT_MS
     UP_SETTING ping_timeout_ms, ping_timeout_ms, HA_UP_PING_TIMEOUT_MS
+    UP_SETTING quic_rest_ms, quic_rest_ms, HA_UP_QUIC_REST_MS
     mov     eax, [rbx + httpasm_upstream_options.ping_delay_ms]   ; (C3c) 0: no ping - no default of its own
     mov     [r13 + upstream.ping_delay_ms], eax
     mov     rax, [rbx + httpasm_upstream_options.max_response]
@@ -281,7 +280,9 @@ httpasm_upstream_create:
     mov     rdx, [r13 + upstream.members]
     mov     ecx, r14d
 .h2_member:
-    cmp     dword [rdx + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H2C
+    mov     eax, [rdx + httpasm_upstream_member.flags]
+    and     eax, HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H2C  ; (C4c: raced with HTTP/3 or not)
+    cmp     eax, HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H2C
     je      .h2_refused
     add     rdx, httpasm_upstream_member_size
     dec     ecx
@@ -291,6 +292,26 @@ httpasm_upstream_create:
     mov     r15d, -EINVAL                   ; (the upstream made so far goes at .fail)
     jmp     .fail
 .h2_checked:
+    ; (C4c) With a raced member, room for what the workers will know of each member's HTTP/3.
+    mov     rdx, [r13 + upstream.members]
+    mov     ecx, r14d
+.raced:
+    mov     eax, [rdx + httpasm_upstream_member.flags]
+    and     eax, HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H3
+    cmp     eax, HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H3
+    je      .known
+    add     rdx, httpasm_upstream_member_size
+    dec     ecx
+    jnz     .raced
+    jmp     .settled
+.known:
+    mov     edi, r14d
+    mov     esi, uknown_size
+    call    calloc wrt ..plt
+    mov     [r13 + upstream.known], rax
+    test    rax, rax
+    jz      .fail
+.settled:
     ; (C1) the lifetime (0: no limit, no default) and the flags, as given
     mov     eax, [rbx + httpasm_upstream_options.lifetime_ms]
     mov     [r13 + upstream.lifetime_ms], eax
@@ -368,7 +389,7 @@ ha_up_retain:
 .end:
 
 ; -----------------------------------------------------------------------------
-; upstream_free: frees an upstream and its two arrays (either may be 0, as create's failures
+; upstream_free: frees an upstream and its arrays (any may be 0, as create's failures
 ;   leave them). Only once no reference holds it (upstream.refs reached 0), or before any was
 ;   given out.
 ;   In: rdi = upstream. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
@@ -380,6 +401,8 @@ upstream_free:
     mov     rdi, [rbx + upstream.members]
     call    free wrt ..plt
     mov     rdi, [rbx + upstream.down_until]
+    call    free wrt ..plt
+    mov     rdi, [rbx + upstream.known]     ; (C4c)
     call    free wrt ..plt
     mov     rdi, rbx
     call    free wrt ..plt
@@ -2000,6 +2023,8 @@ up_dispatch:
     jmp     .out
 
 .h2:
+    cmp     eax, 1
+    ja      .tcp_rests                      ; (C4c) sent lower to a raced member whose TCP side rests
     mov     rdi, rbx
     mov     esi, r15d
     mov     rdx, r12
@@ -2015,14 +2040,22 @@ up_dispatch:
     jz      .out
     test    edx, edx
     jnz     .member_fault                   ; the member's fault: (C1) the request fails, or another member
+.tcp_rests:
     mov     r15d, 1                         ; a local failure (no descriptor, no memory): it waits
     jmp     .wait                           ; for a tick, as when no member can take it
 .member_fault:
-    ; (C1) An upstream that fails fast fails the request with the dial's own error (up_open rested no
-    ; member); otherwise the member rests now, and another one is tried.
+    ; (C1) An upstream that fails fast fails the request with the dial's own error, no member resting;
+    ; otherwise the member rests now, and another one is tried. (C4c: judged here, not by each dial: one of a
+    ; race's sides refused at once says nothing of the member while the other may open.)
     mov     rcx, [rbx + upool.upstream]
     test    dword [rcx + upstream.flags], HTTPASM_UPSTREAM_FAIL_FAST
-    jz      .pick                           ; the member rests now: another one
+    jnz     .fail_fast
+    mov     rdi, rbx
+    mov     esi, r15d
+    xor     edx, edx                        ; (the connection was never made)
+    call    member_rest                     ; (C4c: its TCP side alone, perhaps: picked again, the request then waits)
+    jmp     .pick
+.fail_fast:
     mov     rdi, r12
     mov     esi, eax
     call    up_fail_request
@@ -2078,8 +2111,10 @@ up_dispatch:
 ;   member (1) whose configuration offers h2 (upstream.h2_alpn) and whose server has not chosen
 ;   HTTP/1.1 on this worker (upool.h1: the downgrade's mark). Those requests wait on the list's
 ;   connections, one still shaking hands included: one handshake at a time while the protocol is
-;   unknown, as .NET's pool tries one HTTP/2 connection at a time.
-;   In: rdi = pool, esi = member. Out: eax = 1 or 0. Clobbers rcx, rdx.
+;   unknown, as .NET's pool tries one HTTP/2 connection at a time. (C4c) A raced member's go where
+;   ha_race_route says.
+;   In: rdi = pool, esi = member, r12 = the usend (up_dispatch's register). Out: eax = 1 or 0, or (C4c) 2: it waits.
+;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 member_h2:
@@ -2098,14 +2133,21 @@ member_h2:
     sete    al                              ; not marked: the HTTP/2 way
     ret
 .yes:
+    and     eax, HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H3
+    cmp     eax, HTTPASM_UPSTREAM_MEMBER_TLS | HTTPASM_UPSTREAM_MEMBER_H3
+    je      .raced
     mov     eax, 1
 .out:
     ret
+.raced:
+    mov     rdx, r12
+    jmp     ha_race_route                   ; (C4c: a tail call; the same answer)
 
 ; -----------------------------------------------------------------------------
 ; member_pick: the member a request goes to: one not resting (its down_until passed) that has an
 ; idle connection on this worker, (C3a) an HTTP/2 connection there (its slot: a stream, or a wait
-; for one), or fewer than max_conns open there, in the policy's order -
+; for one - C4c: not one of HTTP/3's in the background alone, which takes none and does not count
+; either), or fewer than max_conns open there, in the policy's order -
 ; FIRST from member 0, ROUND_ROBIN from the upstream's shared counter (lock xadd: every worker
 ; advances it, so requests alternate across the workers too).
 ;   In: rdi = pool. Out: eax = the member, or -1 with edx = 1 (every member resting) or 2 (every
@@ -2144,14 +2186,24 @@ member_pick:
     cmp     qword [rdx + rax * 8], 0
     jne     .found                          ; an idle connection waits for it
     mov     rdx, [rdi + upool.h2]
-    cmp     qword [rdx + rax * 8], 0
-    jne     .found                          ; (C3a) its HTTP/2 connection takes it: a stream, or its queue
+    mov     rdx, [rdx + rax * 8]
+    test    rdx, rdx
+    jnz     .streams                        ; (C3a) its HTTP/2 connection takes it: a stream, or its queue
     mov     rdx, [rdi + upool.open]
     mov     edx, [rdx + rax * 4]
     cmp     edx, [r8 + upstream.max_conns]
     jb      .found
+.full:
     mov     esi, 1
     jmp     .next
+.streams:
+    mov     rdx, [rdx + UPX + upx.h2]
+    test    dword [rdx + uh2.flags], UH2F_LATE
+    jz      .found
+    mov     rdx, [rdi + upool.open]         ; (C4c) TCP's connections beside it: one fewer than are open
+    mov     edx, [rdx + rax * 4]
+    cmp     edx, [r8 + upstream.max_conns]
+    ja      .full
 .found:
     ret
 .none:
@@ -2161,13 +2213,19 @@ member_pick:
 
 ; -----------------------------------------------------------------------------
 ; member_rest: a dial to the member failed; it rests fail_ms from now, on every worker.
-;   (C3a: ha_up_member_rest to uh2.asm, whose dials fail through ha_uh2_fail.)
-;   In: rdi = pool, esi = member. Clobbers rax, rcx, rdx.
+;   (C3a: ha_up_member_rest to uh2.asm, whose dials fail through ha_uh2_fail.) (C4c) A raced one that HTTP/3 serves does not:
+;   ha_race_rest judges, and comes back to ha_up_rest for the others.
+;   In: rdi = pool, esi = member, rdx = the connection whose dial failed, or 0: none was made. Clobbers rax, rcx, rdx.
 ; -----------------------------------------------------------------------------
 global ha_up_member_rest:function hidden
+global ha_up_rest:function hidden
 align 16
 ha_up_member_rest:
 member_rest:
+    mov     rax, [rdi + upool.upstream]
+    cmp     qword [rax + upstream.known], 0
+    jne     ha_race_rest                    ; (a tail call)
+ha_up_rest:
     mov     rdx, [rdi + upool.upstream]
     mov     ecx, [rdx + upstream.fail_ms]
     mov     rax, [rdi + upool.worker]
@@ -2184,9 +2242,9 @@ member_rest:
 ; is reserved first, so no later timer of this connection can fail for memory.
 ;   In: rdi = pool, esi = member, rdx = usend.
 ;   Out: eax = 0 (dialling; the request is the connection's) with rcx = the connection (C3a: an H2C
-;   member's dial gets its HTTP/2 block there, ha_uh2_take), or -errno with edx = 1 when the
-;   member is at fault (the connect was refused at once: it rests now) or 0 when this side is
-;   (no memory, no descriptor). On failure nothing is left: the request is the caller's again.
+;   member's dial gets its HTTP/2 block there, ha_uh2_dial, its usend 0), or -errno with edx = 1 when the
+;   member is at fault (the connect was refused at once: whether it rests is the caller's) or 0 when this
+;   side is (no memory, no descriptor). On failure nothing is left: the request is the caller's again.
 ;   Clobbers the caller-saved registers. (C3a: ha_up_open to uh2.asm.)
 ; -----------------------------------------------------------------------------
 UO_ADDRESS  equ 0       ; sockaddr_in (16) or sockaddr_in6 (28), room 32: the member's, built
@@ -2297,18 +2355,10 @@ up_open:
     je      .dialling
     cmp     rax, -EINTR
     je      .dialling                       ; it goes on in the background (connect(2))
-    ; Refused at once: the member is at fault (an unreachable network, a refusing local port). (C1) An
-    ; upstream that fails fast rests no member: up_dispatch fails the request with this error.
+    ; Refused at once: the member is at fault (an unreachable network, a refusing local port).
     mov     r15, rax
     mov     rdi, r13
     call    free_unregistered
-    mov     rax, [rbx + upool.upstream]
-    test    dword [rax + upstream.flags], HTTPASM_UPSTREAM_FAIL_FAST
-    jnz     .refused
-    mov     rdi, rbx
-    mov     esi, r14d
-    call    member_rest
-.refused:
     mov     eax, r15d
     mov     edx, 1
     jmp     .out
@@ -2672,10 +2722,12 @@ may_repeat:
 ;   ClientHello out). No memory: the request fails with -ENOMEM, as a post that finds none does;
 ;   a start the engine refuses (its random source failed, or a configuration with a trust store
 ;   and options naming no server: nothing to judge the certificate by) fails it with -EINVAL.
-;   In: rdi = conn (US_CONNECTING, dialed). Clobbers the caller-saved registers. Keeps rbx, rbp,
-;   r12-r15.
+;   In: rdi = conn (US_CONNECTING, dialed; C4c: or US_HELD). Clobbers the caller-saved registers.
+;   Keeps rbx, rbp, r12-r15. (C4c: ha_up_tls_start to race.asm.)
 ; -----------------------------------------------------------------------------
+global ha_up_tls_start:function hidden
 align 16
+ha_up_tls_start:
 utls_start:
     push    rbx
     push    r12
@@ -2989,6 +3041,8 @@ utls_handshake:
     test    dword [rcx + rax + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_H2C
     jnz     .unexpected                     ; TLS with H2C: HTTP/2 or nothing
     mov     rdi, rbx
+    call    ha_race_opened                  ; (C4c) TCP's side of a race won it: what waited on QUIC's is its own
+    mov     rdi, rbx
     call    ha_uh2_downgrade                ; eax = 0: upx.send is the queue's first; 1: none was left
     test    eax, eax
     jz      .send
@@ -3000,7 +3054,7 @@ utls_handshake:
     ; spoken). One dialled the HTTP/1.1 way (its member marked so here, its request of its own) is adopted first:
     ; its block made, its request queued, the member's mark gone.
     cmp     qword [rbx + UPX + upx.h2], 0
-    jne     .h2_open
+    jne     .h2_dialled
     mov     rdi, rbx
     call    ha_uh2_adopt                    ; eax = 0, or -ENOMEM (the request on its block when there is one)
     test    eax, eax
@@ -3008,6 +3062,15 @@ utls_handshake:
     mov     esi, eax
     mov     edx, UF_UNSENT                  ; nothing went: the request elsewhere
     jmp     .fail
+.h2_dialled:
+    ; (C4c) A race dials for streams a member marked HTTP/1.1 here too: its server chose h2 now. And TCP's side of
+    ; a race won it: what waited on QUIC's is its own.
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     rax, [rax + upool.h1]
+    mov     ecx, [rbx + UPX + upx.member]
+    mov     dword [rax + rcx * 4], 0
+    mov     rdi, rbx
+    call    ha_race_opened
 .h2_open:
     mov     rdi, rbx
     call    ha_uh2_tls_open                 ; the preface, the queue as streams, what came behind Finished
@@ -3273,8 +3336,13 @@ ha_up_event:
 .handshake:
     mov     rdi, rbx                        ; (esi: the events, untouched since the entry)
     cmp     qword [rbx + UPX + upx.tls], 0
-    je      .h2                             ; (C4a) QUIC's: no TLS layer over a socket - its block says whose it is
+    je      .no_layer
     call    utls_handshake
+    jmp     .out
+.no_layer:
+    cmp     dword [rbx + conn.state], US_HELD
+    jne     .h2                             ; (C4a) QUIC's: no TLS layer over a socket - its block says whose it is
+    call    ha_race_tls                     ; (C4c) a held handshake woken: the server closed, which its start finds
     jmp     .out
 .h2:
     mov     rdi, rbx                        ; (esi: the events, untouched since the entry)
@@ -3314,7 +3382,16 @@ ha_up_event:
     jmp     .out
 .tls:
     mov     rdi, rbx
+    mov     rax, [rbx + UPX + upx.h2]
+    test    rax, rax
+    jz      .shake_hands
+    test    dword [rax + uh2.flags], UH2F_HOLD
+    jnz     .hold
+.shake_hands:
     call    utls_start
+    jmp     .out
+.hold:
+    call    ha_race_hold                    ; (C4c) QUIC's answer is due about now: a moment for it
     jmp     .out
 .h2_connected:
     mov     rdi, rbx
@@ -5455,6 +5532,7 @@ up_fail:
 .rest:
     mov     rdi, r15
     mov     esi, [rbx + UPX + upx.member]
+    mov     rdx, rbx
     call    member_rest
 .closing:
     mov     rdi, rbx
@@ -5891,6 +5969,16 @@ ha_up_expire:
     cmp     eax, US_HANDSHAKE
     jb      .timed_out                      ; (US_HANDSHAKE and US_HS_SEND, the highest: the dial's)
 .dial_over:
+    mov     rax, [r12 + UPX + upx.h2]
+    test    rax, rax
+    jz      .dial_failed
+    test    dword [rax + uh2.flags], UH2F_RACE
+    jz      .dial_failed
+    mov     rdi, r12
+    call    ha_race_timer                   ; (C4c) eax = 1: a held handshake's, or its rival's moment
+    test    eax, eax
+    jnz     .timers
+.dial_failed:
     mov     edx, UF_DIAL                    ; a dial - (C1) its TLS handshake too - that takes too
                                             ; long is the member's
 .timed_out:

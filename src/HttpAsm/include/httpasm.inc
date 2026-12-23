@@ -703,7 +703,7 @@ struc httpasm_upstream_options
     .expect_timeout_ms:     resd 1  ; (C2) how long a post expecting 100 (Continue) holds its body; default 1000
     .ping_delay_ms:         resd 1  ; (C3c) an HTTP/2 connection silent this long sends a PING; 0: none
     .ping_timeout_ms:       resd 1  ; (C3c) its ACK's window, else the connection fails -ETIMEDOUT; default 20000
-    .reserved:              resd 1  ; 0 (create's -EINVAL otherwise)
+    .quic_rest_ms:          resd 1  ; (C4c) HTTP/3 that failed on a raced member is not tried for this; default 600000
     .quic:                  resq 1  ; (C4a) const httpasm_quic_config *: the HTTP/3 members', a client's, or NULL
 endstruc
 
