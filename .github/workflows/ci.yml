@@ -1,7 +1,12 @@
 # =============================================================================
 # CI - every gate HttpAsm has, on every push to main and every pull request.
 #
-# What runs, in one job on Linux x64 (the only platform for now):
+# On Linux x64, the only platform for now. Until 2026-12-24 one job did all of it in turn, and took 127 to 170 minutes: more than half
+# of that were the suite's eight runs (four tiers, two backends), once for themselves and once for their coverage. Now jobs
+# do it side by side, each on a machine of its own: the tables and constant time (1 and 5 below); the tests in three parts (2, 3); the TLS suites
+# (3b, 3c); interop (3d); coverage, in the tests' three parts, and the gate that judges their marks together (4); the fuzzers in three thirds (6).
+#
+# What runs:
 #   1. The registry: specs/specs.cs extract --check. The pinned RFC files must match their
 #      SHA-256, and specs/requirements.tsv must be exactly what they produce, so the registry
 #      the tests name can never drift from the official documents. Then specs/generate.cs
@@ -127,46 +132,28 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  HTTPASM_REQUIRE_LINUX: "1"
+  # (M4 step 11c) tests/native/xdp.sh (run by tests/run-linux.sh, so in the tests and the coverage run) may not
+  # skip: the runner has passwordless sudo and a kernel with AF_XDP and veth's native XDP
+  HTTPASM_REQUIRE_XDP: "1"
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+
 jobs:
-  test:
-    name: Registry, build and tests (linux-x64)
+  tables:
+    name: The registry, the generated tables, constant time
     runs-on: ubuntu-24.04
-    # 2026-11-28: 30 minutes ran out in the fuzzing step once M2 step 3 added four fuzzers (the
-    # tests took 10.5 minutes, the coverage gate 9.5, constant time 1, then each fuzzer its 30 s
-    # plus its build). Each fuzzer adds about 40 s; the margin leaves room for the next ones.
-    # 2026-12-01: 4g's run took 45 of the 50 minutes (tests 15.2, coverage 11.8, fuzzing 15);
-    # step 5 adds the HTTPS tests to every suite run, the faults scenario's HTTPS half and two
-    # fuzzers (server_tls, client_tls): 65 keeps the margin. M2 step 6c adds BoGo (about 5
-    # minutes on this desktop's cores, more on the runner's four): 75. M2 step 6d adds tlsfuzzer
-    # (6 minutes here, its scripts one at a time: about as long on the runner, plus the venv's
-    # packages): 85. M2 step 6e adds interop (2 minutes of cases; the first run builds bssl and
-    # rustls's examples and fetches Playwright's browsers, minutes more, cached after): 100.
-    # 2026-12-04: the runs took 68 to 71 minutes; M3 step 9d adds TLS 1.2 to BoGo (1,079 tests
-    # pass where 658 did) and tlsfuzzer (86 script runs where 59 were: 18 minutes on this desktop
-    # where 6 were) and the tls12_post fuzzer: 120.
-    # 2026-12-05: 9d's run reached its constant-time step in 49 minutes (tests 20, tlsfuzzer 10.5,
-    # coverage 15, interop 21 s); M3 step 10 adds the uri fuzzer (30 s a tier) and TLS 1.2 to
-    # interop (its cases about doubled; the peers' cache rebuilt once, its key being run.sh): 120
-    # keeps the margin.
-    # 2026-12-11: M4 used that margin up. 12a4's green run took 113 minutes (tests 30.6, tlsfuzzer
-    # 12.9, coverage 27.9, fuzzing 35.6 with M4's 13 fuzzers), and 12c2's ran out of its 120 in the
-    # fuzzing step, every step before it green: step 12d added the browsers and curl over HTTP/3 to
-    # interop and its tests to every suite run. 180 holds the next steps with the same margin.
-    timeout-minutes: 180
-    env:
-      HTTPASM_REQUIRE_LINUX: "1"
-      # (M4 step 11c) tests/native/xdp.sh (run by tests/run-linux.sh, so in the tests and the coverage run) may not
-      # skip: the runner has passwordless sudo and a kernel with AF_XDP and veth's native XDP
-      HTTPASM_REQUIRE_XDP: "1"
-      DOTNET_NOLOGO: "1"
-      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+    timeout-minutes: 20
     steps:
-      - name: Check out HttpAsm
+      - &checkout
+        name: Check out HttpAsm
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Set up .NET 10
+      - &dotnet
+        name: Set up .NET 10
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 10.0.x
@@ -207,7 +194,29 @@ jobs:
       - name: Brotli's static dictionary, context tables and transforms are proven (RFC 7932's check values) and current
         run: dotnet run specs/brotli.cs -- --check
 
-      - name: Build (core, libhttpasm.so, tests)
+      - name: Constant time - every secret through valgrind's memcheck, which must report no branch, address or system call it reaches (a negative control first)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q valgrind
+          bash tests/ct/run.sh
+
+  tests:
+    name: "Tests: ${{ matrix.what }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false            # (each part's failures are worth reading, whatever the others say)
+      matrix:
+        include:
+          - { what: "the suite at v1 and v2", parts: suites, cpus: v1 v2 }
+          - { what: "the suite at v3 and v4", parts: suites, cpus: v3 v4 }
+          - { what: "the checked allocator, the native programs", parts: heap native, cpus: v1 }
+    steps:
+      - *checkout
+      - *dotnet
+
+      - &build
+        name: Build (core, libhttpasm.so, tests)
         run: dotnet build HttpAsm.slnx -c Release
 
       - name: The runner's CPU
@@ -215,7 +224,8 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo
           echo "AVX-512: $(grep -m1 -o -w -E 'avx512[a-z_0-9]*' /proc/cpuinfo | sort -u | tr '\n' ' ')"
 
-      - name: The certificate compression interop peer's build (OpenSSL 3.5.9 with zlib, Brotli and zstd), cached by its pins
+      - &openssl
+        name: The certificate compression interop peer's build (OpenSSL 3.5.9 with zlib, Brotli and zstd), cached by its pins
         # tests/interop/openssl/build.sh reuses a work dir whose stamp names the pinned archives'
         # hashes; the cache keeps that dir between runs (the build takes minutes on a runner), keyed
         # by the scripts that pin the archives and build them, so a new pin builds afresh
@@ -224,7 +234,8 @@ jobs:
           path: ~/.cache/httpasm/openssl-3.5.9
           key: openssl-3.5.9-${{ hashFiles('tests/tools.sh', 'tests/interop/openssl/build.sh') }}
 
-      - name: AF_XDP's test tools (ethtool and tcpdump, for tests/native/xdp.sh)
+      - &xdp
+        name: AF_XDP's test tools (ethtool and tcpdump, for tests/native/xdp.sh)
         # (M4 step 11c) the script turns the client veth's checksum offload off with ethtool (veth would otherwise
         # hand the server's AF_XDP sockets frames whose UDP checksum is unfilled) and checks the frames the server
         # built on the wire with tcpdump; each installed when the image lacks it
@@ -234,9 +245,12 @@ jobs:
       - name: Tests - every CPU tier on both backends; the tier program natively and under Intel SDE
         env:
           HTTPASM_RUNNER: native
+          HTTPASM_TEST_PARTS: ${{ matrix.parts }}
+          HTTPASM_TEST_CPUS: ${{ matrix.cpus }}
         run: bash tests/run-linux.sh Release
 
       - name: QUIC's receive buffers under an administrator's own limits (room for all it asks for; a default above that, which stays)
+        if: contains(matrix.parts, 'native')
         # (M5's client, C4g) QuicSocketTests ran above within the runner's own net.core.rmem_max, 208 KiB, where a socket that asks for less
         # than it should gets as much: once more with room for what it asks for, and once with a larger default. Both tests must run each time
         run: |
@@ -247,6 +261,15 @@ jobs:
           sudo sysctl -q -w net.core.rmem_max=16777216 net.core.rmem_default=16777216
           dotnet "$app" -class HttpAsm.Tests.QuicSocketTests | tee /dev/stderr | grep -q 'Total: 2, Errors: 0, Failed: 0, Skipped: 0'
           sudo sysctl -q -w net.core.rmem_max="$own_max" net.core.rmem_default="$own_default"
+
+  tls:
+    name: BoGo and tlsfuzzer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *dotnet
+      - *build
 
       - name: BoGo - BoringSSL's TLS test runner against tests/bogo/shim.c (every test it runs passes; config.json's disabled ones each say why)
         # tests/bogo/run.sh fetches BoringSSL's source at its pinned commit (the runner alone, a Go
@@ -262,6 +285,16 @@ jobs:
         # (ecdsa; brotli, zstandard and zstd; kyber-py) and runs tlsfuzzer's scripts_retention.py
         # over the sixteen server configurations: a script that fails fails the step
         run: bash tests/tlsfuzzer/run.sh Release
+
+  interop:
+    name: Interop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *dotnet
+      - *build
+      - *openssl
 
       - name: Interop peers - the system's (GnuTLS, nginx, h2o, nghttp and nghttpd; ninja for BoringSSL's bssl; NSS's certutil for the browsers' HTTP/3; msquic for .NET's)
         # (installing nginx and h2o starts their services on ports 80 and 443; the cases run their
@@ -300,30 +333,108 @@ jobs:
           HTTPASM_REQUIRE_INTEROP: "1"
         run: bash tests/interop/run.sh Release
 
-      - name: Coverage - every block and branch edge of libhttpasm.so under every test, or listed with its reason (the gate; the report to the job summary)
+  # The coverage gate, in two: every test against the marked build, each part's marks on a machine of its own, and the
+  # job that judges them together.
+  coverage:
+    name: "Coverage: ${{ matrix.what }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false            # (each part's failures are worth reading, whatever the others say)
+      matrix:
+        include:
+          - { what: "the suite at v1 and v2", parts: suites, cpus: v1 v2 }
+          - { what: "the suite at v3 and v4", parts: suites, cpus: v3 v4 }
+          - { what: "the checked allocator, the native programs", parts: heap native, cpus: v1 }
+    steps:
+      - *checkout
+      - *dotnet
+      - *build
+      - *openssl
+      - *xdp
+
+      - name: Coverage - every test of this part against the marked build
         env:
           HTTPASM_RUNNER: native
-        # The runs' output goes to coverage.md with the report, so a failure prints what failed
-        # (xunit's [FAIL] blocks, and the end of the file: the markers that did not run, the
-        # gate's line and any stale entry) before the step ends: without it, a failing run in
-        # the Coverage build showed nothing but its exit status.
+          HTTPASM_TEST_PARTS: ${{ matrix.parts }}
+          HTTPASM_TEST_CPUS: ${{ matrix.cpus }}
+        # The runs' output goes to a file, so a failure prints what failed (xunit's [FAIL] blocks, and the end of the
+        # file) before the step ends: without it, a failing run in the Coverage build showed nothing but its exit status.
         run: |
           status=0
-          bash tests/coverage/run.sh > coverage.md || status=$?
+          bash tests/coverage/run.sh runs > coverage.md || status=$?
           if [ "$status" -ne 0 ]; then
-            echo "::error::the coverage run or its gate failed with $status"
+            echo "::error::the runs against the Coverage build failed with $status"
             grep -n -E '\[FAIL\]' -A 25 coverage.md | head -300 || true
+            tail -120 coverage.md
+          fi
+          exit "$status"
+
+      - name: This part's marks, and the maps that name them, in one file
+        # Whatever the tests said: the gate's report over the marks there are helps to read a failure. A process writes a file of its
+        # own, thousands of them, some as root (AF_XDP's); nearly all of it zeros.
+        if: ${{ !cancelled() }}
+        run: |
+          find src/HttpAsm/obj/Coverage src/HttpAsm.Core/obj/Coverage -name '*.covmap' > marks.txt
+          tar --zstd -cf marks-${{ strategy.job-index }}.tar.zst -T marks.txt tests/coverage/.dumps
+          echo "$(ls tests/coverage/.dumps | wc -l) processes' marks, $(du -sh tests/coverage/.dumps | cut -f1); packed $(du -h marks-*.tar.zst | cut -f1)"
+
+      - name: Hand them to the gate
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: marks-${{ strategy.job-index }}
+          path: marks-${{ strategy.job-index }}.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  coverage-gate:
+    name: The coverage gate
+    needs: coverage
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *dotnet
+
+      - name: Every part's marks
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: marks-*
+          merge-multiple: true
+          path: marks
+
+      - name: Coverage - every block and branch edge of libhttpasm.so under every test, or listed with its reason (the gate; the report to the job summary)
+        # All three parts' marks or none: with one missing, what only its tests run would stand here as code that no test runs. The
+        # maps are each part's own copy of the same ones; marks that a map does not name fail the report (another build's).
+        # A failure prints the report's end: the markers that did not run, the gate's line and any stale entry.
+        run: |
+          [ "$(ls marks | wc -l)" = 3 ] || { echo "::error::the marks of $(ls marks | wc -l) parts came, not of 3"; exit 1; }
+          for part in marks/*; do tar --zstd -xf "$part"; done
+          status=0
+          bash tests/coverage/run.sh report > coverage.md || status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "::error::the coverage gate failed with $status"
             tail -120 coverage.md
             exit "$status"
           fi
           { echo "### Coverage of libhttpasm.so"; echo; sed -n '/^Coverage of/,/^Not run/p' coverage.md | sed '$d'; tail -1 coverage.md; } >> "$GITHUB_STEP_SUMMARY"
           tail -1 coverage.md
 
-      - name: Constant time - every secret through valgrind's memcheck, which must report no branch, address or system call it reaches (a negative control first)
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q valgrind
-          bash tests/ct/run.sh
+  fuzzing:
+    name: "Fuzzing: ${{ matrix.third }} of 3"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        third: [1, 2, 3]
+    steps:
+      - *checkout
+      - *dotnet
+      - *build
 
       - name: Fuzzing tools - clang with libFuzzer
         # The runner image's clang may come without its sanitizer runtimes (libclang-rt-*-dev);
@@ -342,4 +453,9 @@ jobs:
       - name: Fuzzing - each fuzzer 30 s at every CPU tier (a finding fails the run)
         env:
           HTTPASM_RUNNER: native
-        run: bash tests/fuzz/run.sh 30
+        # Every third fuzzer by name (replay.c is replay.sh's driver, no fuzzer). run.sh given no name would run them all, so a
+        # mistake here can cost time but not leave one out.
+        run: |
+          mapfile -t names < <(basename -s .c tests/fuzz/*.c | grep -vx replay | awk 'NR % 3 == ${{ matrix.third }} - 1')
+          echo "${#names[@]} fuzzers: ${names[*]}"
+          bash tests/fuzz/run.sh 30 "${names[@]}"

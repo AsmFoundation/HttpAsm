@@ -6,6 +6,9 @@
 # Usage: tests/run-linux.sh [Debug|Release] [test-app arguments...]   (default Debug)
 #        HTTPASM_RUNNER=docker|wsl|native tests/run-linux.sh ...       (default: the first that works)
 #        HTTPASM_TEST_CPUS="v1 v3" tests/run-linux.sh ...              (tiers; default "v1 v2 v3 v4")
+#        HTTPASM_TEST_PARTS="heap native" tests/run-linux.sh ...       (default "suites heap native", everything below: step 1,
+#                                                                        the Heap=checked tests, step 2. CI gives each part a
+#                                                                        machine of its own; an unknown part fails)
 #        HTTPASM_COVERAGE_DIR=<dir> tests/run-linux.sh Coverage         (tests/coverage/run.sh does this:
 #                                                                        every process writes its marks there)
 #
@@ -69,6 +72,14 @@ config="${1:-Debug}"
 shift || true
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cpus="${HTTPASM_TEST_CPUS:-v1 v2 v3 v4}"
+# The parts asked for. Checked before anything is built: a name mistyped, or none at all, would run nothing and pass.
+parts="${HTTPASM_TEST_PARTS:-suites heap native}"
+for part in $parts; do
+  case "$part" in suites|heap|native) ;; *) echo "run-linux.sh: HTTPASM_TEST_PARTS knows suites, heap and native, not \"$part\"" >&2; exit 2;; esac
+done
+[ -n "${parts// /}" ] || { echo "run-linux.sh: HTTPASM_TEST_PARTS names no part" >&2; exit 2; }
+# asked PART: whether PART is one of them.
+asked() { case " $parts " in *" $1 "*) return 0;; *) return 1;; esac; }
 sde_archive=sde-external-10.13.1-2026-07-28-lin.tar.xz
 
 dotnet build "$here/tests/HttpAsm.Tests/HttpAsm.Tests.csproj" -c "$config" -nologo -v q
@@ -281,10 +292,11 @@ run_native() {
   return "$code"
 }
 
-# Every tier on both backends, then the tier program; the exit status is the first failure's.
+# Every tier on both backends, then the tier program, as far as asked for; the exit status is the first failure's.
 status=0
 note() { local code=$?; [ "$status" -ne 0 ] || status=$code; }
 for cpu in $cpus; do
+  asked suites || break
   if [ "$cpu" = v4 ] && [ "$avx512" = 0 ]; then
     echo "run-linux.sh: no AVX-512 on this CPU: v4 is proven by tests/native/tiers under SDE" >&2
     continue
@@ -296,8 +308,10 @@ if [ "$runner" = docker ]; then
   echo "run-linux.sh: INCOMPLETE - the docker runner has no C compiler or SDE for tests/native; use the wsl or native runner" >&2
   [ "$status" -ne 0 ] || status=3
 else
-  run_heap epoll || note
-  run_heap uring || note
-  run_native || note
+  if asked heap; then
+    run_heap epoll || note
+    run_heap uring || note
+  fi
+  if asked native; then run_native || note; fi
 fi
 exit "$status"

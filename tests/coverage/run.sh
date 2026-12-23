@@ -12,6 +12,12 @@
 #      gate against tests/coverage/unreachable.tsv.
 #
 # Usage: tests/coverage/run.sh [report.cs options: --report-only, --write-unreachable <file>]
+#        tests/coverage/run.sh runs                 steps 1 and 2 alone: the marks stay in tests/coverage/.dumps/, the maps
+#                                                   under the projects' obj/Coverage/
+#        tests/coverage/run.sh report [options]     step 3 alone, over the marks and maps that lie there, whichever machine
+#                                                   made them. CI has each of tests/run-linux.sh's parts run on a machine of
+#                                                   its own (HTTPASM_TEST_PARTS, HTTPASM_TEST_CPUS) and judges all their
+#                                                   marks together: a part's alone would leave most of the library unrun.
 #        HTTPASM_RUNNER=wsl|native as for tests/run-linux.sh (docker cannot carry the dumps).
 # The SDK's bundled NASM, lld and llvm-ar (restored by any normal build) do the work; their
 # paths go to the build in HTTPASM_COVERAGE_NASM, _LLD and _AR.
@@ -22,6 +28,17 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+dumps="$here/tests/coverage/.dumps"
+native_path() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
+# judge [options]: step 3; its status is the report's. It refuses marks of another build: every region names its map's hash.
+judge() {
+  echo "run.sh: the report" >&2
+  dotnet run --file "$here/tests/coverage/report.cs" -- --repo "$(native_path "$here")" --dumps "$(native_path "$dumps")" "$@"
+}
+step=all
+case "${1:-}" in runs|report) step="$1"; shift ;; esac
+if [ "$step" = report ]; then judge "$@"; exit; fi
+
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) rid=win-x64; exe=.exe ;;
   *) rid=linux-x64; exe= ;;
@@ -29,7 +46,6 @@ esac
 packages="${NUGET_PACKAGES:-$HOME/.nuget/packages}"
 toolchain="$(ls -d "$packages/asmfoundation.toolchain.$rid/"*/tools 2>/dev/null | sort -V | tail -1)"
 [ -n "$toolchain" ] || { echo "run.sh: no AsmFoundation.Toolchain.$rid in $packages: build the solution once first" >&2; exit 2; }
-native_path() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
 export HTTPASM_COVERAGE_NASM="$(native_path "$toolchain/nasm$exe")"
 export HTTPASM_COVERAGE_LLD="$(native_path "$toolchain/lld$exe")"
 export HTTPASM_COVERAGE_AR="$(native_path "$toolchain/llvm-ar$exe")"
@@ -44,14 +60,13 @@ done
 echo "run.sh: building the Coverage configuration" >&2
 dotnet build "$here/tests/HttpAsm.Tests/HttpAsm.Tests.csproj" -c Coverage -nologo -v q
 
-dumps="$here/tests/coverage/.dumps"
 rm -rf "${dumps:?}"
 mkdir -p "$dumps"
 status=0
 HTTPASM_COVERAGE_DIR="$dumps" bash "$here/tests/run-linux.sh" Coverage || status=$?
+if [ "$step" = runs ]; then exit "$status"; fi
 
-echo "run.sh: the report" >&2
 report=0
-dotnet run --file "$here/tests/coverage/report.cs" -- --repo "$(native_path "$here")" --dumps "$(native_path "$dumps")" "$@" || report=$?
+judge "$@" || report=$?
 [ "$status" -ne 0 ] && exit "$status"
 exit "$report"

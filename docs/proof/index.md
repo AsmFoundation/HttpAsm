@@ -21,7 +21,7 @@ holds for the code as it stands.
 | [Faults](faults.md) | Every error path of a whole server's life | Every allocation failed in turn, and 81 failures of 31 system calls: no crash, hang or spin |
 | [Floods and smuggling](floods.md) | The published denial-of-service attacks and request-smuggling corpora | 20 HTTP/2 floods, each served or cut within a CPU and memory budget; 1,671 smuggling requests |
 | [The native checks](native.md) | What only a C program can reach | Every tier equal to v1, AVX-512 under Intel SDE, stack depth, registers kept across every call, signals, forks, io_uring's fallback, deadlines, the Date field, the resolver; AF_XDP's datapath as root, in 23 cases |
-| [Continuous integration](ci.md) | All of the above, on every push | One job on Linux x64: a step that fails fails the run |
+| [Continuous integration](ci.md) | All of the above, on every push | Jobs side by side on Linux x64: a step that fails fails the run |
 
 ## Every CPU tier
 

@@ -1,7 +1,9 @@
 # Continuous integration
 
-Every push to `main` runs every gate HttpAsm has, in one job on Linux x64 (the only platform built so far).
-A step that fails fails the run, and `main` moves only once a run passes.
+Every push to `main` runs every gate HttpAsm has, on Linux x64 (the only platform built so far), in jobs side by side:
+the tests in three parts, the coverage run in the same three and the gate that judges them together, the fuzzers in
+thirds, and the tables, the TLS suites and interop each on a machine of its own. A step that fails fails the run, and `main` moves only once a
+run passes.
 
 | Step | What must hold |
 |---|---|
@@ -27,6 +29,7 @@ A step that fails fails the run, and `main` moves only once a run passes.
   the run.
 - A missing interop peer fails the run.
 - h2spec's 146 cases are required, not merely run.
+- The coverage gate judges the marks of all three parts or fails.
 - h3spec must run: its counts are pinned (83 cases run, none failing, 4 pending), and a missing binary
   fails the run.
 
