@@ -62,6 +62,13 @@
 # worker count: with one, on the client's
 # one CPU, the two models are the same work - their ratio is the run's own noise -, so they differ only when CLIENT_CPU
 # lists as many CPUs as WORKERS says (taskset takes a list: CLIENT_CPU=0-3 WORKERS=4).
+# H3=on (C4g, 2026-12-23): every request HTTP/3 alone (HTTPCLIENT_BENCH_H3: version 3.0 under RequestVersionExact), over
+# TLS=on's certificates, which it implies: httpasm-serve takes QUIC on the same port (--h3 on). KINDS defaults to "sockets
+# workers"; raw and blocking are refused. sockets' HTTP/3 is .NET's System.Net.Quic over msquic: MSQUIC names the folder
+# of its libmsquic.so.2 where the system has none (put first on the bench's LD_LIBRARY_PATH; the report names the file).
+# The URLs name localhost there: .NET 10.0.3 over Microsoft's msquic 2.6.5 completes no handshake with a server named by
+# its IP address, whichever server it is (QUIC_STATUS_TLS_ERROR; aioquic's as ours, 2026-12-23). The server listens on
+# the first address this host gives that name (::1 on some), which is the one .NET's QUIC dials.
 # The server: httpasm-serve (tests/interop/serve.c) in the clear, built here against the worktree's
 # Release library, its workers on SERVER_CPUS: four CPUs against the client's one, so it is never the
 # limit.
@@ -94,7 +101,27 @@ h2="${H2:-off}"
 case "$h2" in on|off) ;; *) echo "httpclient.sh: H2 is on or off, not $h2" >&2; exit 2 ;; esac
 workers="${WORKERS:-1}"
 case "$workers" in ''|*[!0-9]*|0) echo "httpclient.sh: WORKERS is a count of 1 or more, not $workers" >&2; exit 2 ;; esac
-if [ "$h2" = on ]; then
+# (C4g) HTTP/3 alone, over TLS always
+h3="${H3:-off}"
+case "$h3" in on|off) ;; *) echo "httpclient.sh: H3 is on or off, not $h3" >&2; exit 2 ;; esac
+msquic="the system's libmsquic"
+host=127.0.0.1
+address=127.0.0.1
+if [ "$h3" = on ]; then
+  host=localhost
+  address="$(getent ahosts localhost | awk 'NR == 1 { print $1 }')"
+  [ "$h2" = off ] || { echo "httpclient.sh: H2 and H3 are a run each" >&2; exit 2; }
+  tls=on
+  if [ -n "${MSQUIC:-}" ]; then
+    [ -f "$MSQUIC/libmsquic.so.2" ] || { echo "httpclient.sh: no libmsquic.so.2 in MSQUIC=$MSQUIC" >&2; exit 2; }
+    msquic="$(basename "$(readlink -f "$MSQUIC/libmsquic.so.2")") (SHA-256 $(sha256sum "$MSQUIC/libmsquic.so.2" | cut -c1-12))"
+    export LD_LIBRARY_PATH="$MSQUIC${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
+  export HTTPCLIENT_BENCH_H3=1
+fi
+if [ "$h3" = on ]; then
+  kinds="${KINDS:-sockets workers}"
+elif [ "$h2" = on ]; then
   kinds="${KINDS:-sockets workers workers-perworker}"
 else
   kinds="${KINDS:-sockets alone raw blocking workers}"
@@ -104,10 +131,10 @@ if [ "$tls" = on ]; then
     case "$k" in raw|*:raw@*) echo "httpclient.sh: raw has no TLS: leave it out of KINDS when TLS=on" >&2; exit 2 ;; esac
   done
 fi
-if [ "$h2" = on ]; then
+if [ "$h2" = on ] || [ "$h3" = on ]; then
   for k in $kinds; do
     case "$k" in raw|*:raw@*|blocking|*:blocking@*)
-      echo "httpclient.sh: $k speaks HTTP/1.1 alone: leave it out of KINDS when H2=on" >&2; exit 2 ;;
+      echo "httpclient.sh: $k speaks HTTP/1.1 alone: leave it out of KINDS when H2=on or H3=on" >&2; exit 2 ;;
     esac
   done
 fi
@@ -157,14 +184,16 @@ if [ "$tls" = on ]; then
     serve_tls=(--cert "$work/tls/server.pem" --key "$work/tls/server.key" --alpn h2)
     curl_tls+=(--http2)
   fi
+  # (C4g) H3=on: HTTP/3 beside what TCP offers, which the readiness probe asks (the port's two sides open together)
+  [ "$h3" = on ] && serve_tls=(--cert "$work/tls/server.pem" --key "$work/tls/server.key" --h3 on)
   export HTTPCLIENT_BENCH_TRUST="$work/tls/ca.pem"
 fi
-taskset -c "$server_cpus" "$serve" --port "$port" --workers "$server_workers" "${serve_tls[@]}" > "$work/serve.log" 2>&1 &
+taskset -c "$server_cpus" "$serve" --port "$port" --bind "$address" --workers "$server_workers" "${serve_tls[@]}" > "$work/serve.log" 2>&1 &
 serve_pid=$!
 # Stop the server whatever ends the script.
 trap 'kill "$serve_pid" 2>/dev/null; wait "$serve_pid" 2>/dev/null; rm -rf "$work"' EXIT
 for _ in $(seq 100); do
-  curl -sf "${curl_tls[@]}" "$scheme://127.0.0.1:$port/bytes/1" > /dev/null 2>&1 && break
+  curl -sf "${curl_tls[@]}" "$scheme://$host:$port/bytes/1" > /dev/null 2>&1 && break
   kill -0 "$serve_pid" 2>/dev/null || { echo "httpclient.sh: the server did not start" >&2; cat "$work/serve.log" >&2; exit 1; }
   sleep 0.1
 done
@@ -242,7 +271,7 @@ for round in $(seq "$rounds"); do
       expectflag=""
       [ "${expect:-}" = expect ] && expectflag=1
       line="$(HTTPCLIENT_BENCH_CLOSE="$closeflag" HTTPCLIENT_BENCH_EXPECT="$expectflag" HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" HTTPCLIENT_BENCH_READ="${readsize:-0}" \
-        HTTPCLIENT_BENCH_READ_DELAY_MS="${readdelay:-0}" HTTPCLIENT_BENCH_UPLOAD_CONTENT="${content:-bytes}" taskset -c "$client_cpu" "$dotnet" "$dll" "$kind" "$scheme://127.0.0.1:$port$path" \
+        HTTPCLIENT_BENCH_READ_DELAY_MS="${readdelay:-0}" HTTPCLIENT_BENCH_UPLOAD_CONTENT="${content:-bytes}" taskset -c "$client_cpu" "$dotnet" "$dll" "$kind" "$scheme://$host:$port$path" \
         "$inflight" "$seconds" "$expected" 2> "$work/err")" || code=$?
       read -r _ requests octets failures cpu wall user sys minflt nvcsw nivcsw alloc gen0 gen1 gen2 <<< "$line"
       # A line without the usage and heap fields is a bench older than this script (built before 2026-12-14): its run
@@ -261,7 +290,8 @@ done
 
 {
   echo "# httpclient.sh, $(date '+%F %H:%M')"
-  [ "$tls" = on ] && echo "- over TLS (TLS=on): https to httpasm-serve's P-256 leaf, $([ "$h2" = on ] && echo h2 || echo http/1.1) over ALPN, every kind trusting the bench's root alone"
+  [ "$h3" = on ] && echo "- over HTTP/3 alone (H3=on): version 3.0 under RequestVersionExact for every kind, https to httpasm-serve's P-256 leaf over QUIC, every kind trusting the bench's root alone; sockets over $msquic; the workers kinds with $workers worker(s)"
+  [ "$tls" = on ] && [ "$h3" = off ] && echo "- over TLS (TLS=on): https to httpasm-serve's P-256 leaf, $([ "$h2" = on ] && echo h2 || echo http/1.1) over ALPN, every kind trusting the bench's root alone"
   [ "$h2" = on ] && echo "- over HTTP/2 alone (H2=on): version 2.0 under RequestVersionExact for every kind ($([ "$tls" = on ] && echo "ALPN's h2" || echo "prior knowledge in the clear")); the workers kinds with $workers worker(s) - workers one HTTP/2 connection per origin (its default), workers-perworker one per worker"
   echo "- tree: $repo ($measured); $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"
   echo "- the client on CPU $client_cpu, httpasm-serve's $server_workers workers on $server_cpus; $rounds rounds of $seconds s after a 2 s warm-up; $("$dotnet" --list-runtimes | grep -m1 'Microsoft.NETCore.App 10\.' | cut -d' ' -f1-2) (the bench's net10.0)"

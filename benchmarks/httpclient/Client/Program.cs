@@ -59,8 +59,14 @@
 // (the default since C3e's measurement: every request of the origin on one worker's one connection, as .NET's own
 // handler keeps one) and workers-perworker (HttpAsmClientOptions.Http2ConnectionPerWorker: each worker its own
 // connection). With one worker the two are the same work: their ratio is the run's noise.
+// (M5's client, C4g, 2026-12-23: C4's plan, "measured against SocketsHttpHandler's HTTP/3") HTTPCLIENT_BENCH_H3=1: every
+// request is HTTP/3 alone - version 3.0 under RequestVersionExact -, so no kind falls back to TCP unseen; https alone.
+// sockets speaks it through System.Net.Quic, which is msquic: libmsquic.so.2 must be where the loader looks
+// (LD_LIBRARY_PATH; httpclient.sh's MSQUIC), and a run without it ends at once, saying so. raw and blocking speak
+// HTTP/1.1 alone and are refused there.
 using System.Diagnostics;
 using System.Net;
+using System.Net.Quic;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -109,9 +115,22 @@ if (uploadContent is not ("bytes" or "stream" or "chunked"))
 // (C3e) HTTP/2 alone for every request, and the workers kinds' worker count (above).
 var http2 = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_H2") == "1";
 var workerCount = int.TryParse(Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_WORKERS"), out var wc) && wc > 0 ? wc : 1;
-if (http2 && kind is "raw" or "blocking")
+// (C4g) HTTP/3 alone for every request (above).
+var http3 = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_H3") == "1";
+if ((http2 || http3) && kind is "raw" or "blocking")
 {
-    Console.Error.WriteLine($"httpclient-bench: {kind} speaks HTTP/1.1 alone - leave it out of an HTTP/2 run");
+    Console.Error.WriteLine($"httpclient-bench: {kind} speaks HTTP/1.1 alone - leave it out of an HTTP/2 or HTTP/3 run");
+    return 2;
+}
+if (http3 && (http2 || trustRoot is null))
+{
+    Console.Error.WriteLine("httpclient-bench: HTTPCLIENT_BENCH_H3 is one version alone, over https with HTTPCLIENT_BENCH_TRUST's root");
+    return 2;
+}
+if (http3 && kind == "sockets" && !(OperatingSystem.IsLinux() && QuicConnection.IsSupported))
+{
+    // Every request would fail with a PlatformNotSupportedException that names no library.
+    Console.Error.WriteLine("httpclient-bench: .NET finds no libmsquic.so.2 it can use, so SocketsHttpHandler has no HTTP/3 here (LD_LIBRARY_PATH)");
     return 2;
 }
 
@@ -200,9 +219,10 @@ if (Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_CLOSE") == "1")
 // (C3e) HTTP/2 alone: every request HttpClient makes - GetByteArrayAsync's, GetAsync's and PostAsync's take these
 // defaults - is version 2.0 that may not go lower (prior knowledge in the clear, ALPN's h2 over TLS), for every handler
 // alike. alone answers in memory whatever the version: its floor stays the client's own cost.
-if (http2 && client is not null)
+// (C4g) and HTTP/3 alone, version 3.0, likewise.
+if ((http2 || http3) && client is not null)
 {
-    client.DefaultRequestVersion = HttpVersion.Version20;
+    client.DefaultRequestVersion = http3 ? HttpVersion.Version30 : HttpVersion.Version20;
     client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact;
 }
 // (C2: Expect: 100-continue) Every request expects 100 (Continue): the head first, the body after the server's word.

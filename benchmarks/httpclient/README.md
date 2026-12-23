@@ -76,6 +76,15 @@ H2=on WORKERS=4 CLIENT_CPU=0-3 SERVER_CPUS=4-7 KINDS="sockets sockets-multi work
   benchmarks/httpclient/httpclient.sh 8                                       # past the server's stream limit
 ```
 
+`H3=on` (C4g, the client's HTTP/3) makes every request HTTP/3 alone, version 3.0 under `RequestVersionExact`, over
+`TLS=on`'s certificates: httpasm-serve takes QUIC on the same port. Its kinds default to `sockets workers`. .NET speaks
+HTTP/3 through msquic, whose `libmsquic.so.2` it must find: `MSQUIC` names its folder where the system has none, as the
+one `benchmarks/h3/build.sh` builds from msquic's own release.
+
+```sh
+H3=on MSQUIC=~/.cache/httpasm/h3rivals/msquic/build/bin/Release benchmarks/httpclient/httpclient.sh 8
+```
+
 On a measuring host without a C compiler or .NET of its own, `SERVE` names a prebuilt httpasm-serve (its library
 beside it) and `DOTNET` a .NET 10 muxer with its runtime, and `MEASURED` the commit the report names.
 
