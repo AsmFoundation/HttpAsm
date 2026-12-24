@@ -14,7 +14,7 @@ namespace HttpAsm.Net.Http.Stages;
 internal sealed class AuthenticationHandler(HttpConnectionHandler connection, ICredentials credentials, bool preAuthenticate) : HttpMessageHandlerStage
 {
     /// <summary>What origins took before; null without <see cref="HttpAsmClientOptions.PreAuthenticate"/>.</summary>
-    private readonly PreAuthCredentialCache? _preAuthCredentials = preAuthenticate ? new PreAuthCredentialCache(credentials, proxy: false) : null;
+    private readonly PreAuthCredentialCache? _preAuthCredentials = preAuthenticate ? new PreAuthCredentialCache(credentials, proxy: null) : null;
 
     /// <inheritdoc/>
     /// <remarks>A request that a redirect led here gets no credentials where they name no place (<see cref="RequestMarks.CredentialsWithheld"/>): not after a 401, and none unasked.</remarks>

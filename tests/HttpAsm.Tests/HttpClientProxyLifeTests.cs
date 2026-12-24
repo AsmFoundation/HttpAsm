@@ -16,6 +16,9 @@ namespace HttpAsm.Tests;
 [Collection(nameof(SerialCollection))]
 public sealed class HttpClientProxyLifeTests
 {
+    /// <summary>NTLM's messages are .NET's own here, for the machine need not have GSS-API's library.</summary>
+    static HttpClientProxyLifeTests() => HttpClientNegotiateTests.UseManagedNtlm();
+
     /// <summary>
     /// A proxy that serves its connections one after another, on one thread of its own: what the heap shows of a round is then the handler's, not the C library's part of a thread for each connection.
     /// </summary>
@@ -132,14 +135,27 @@ public sealed class HttpClientProxyLifeTests
     }
 
     /// <summary>
-    /// Whatever became of a dial through a proxy, it leaves nothing behind: a tunnel that carried a request and closed, one that the proxy refused, one that nobody answered for though the proxy has credentials, one that the proxy closed or
-    /// broke, one whose request was given up or ran out of time while it was asked for. The heap grows by nothing for a hundred of them, and no descriptor stays open though the handler lives on.
+    /// <see cref="KeepsNothingOfADial"/>'s rows, all of them once, in a process whose compiler is quiet (DOTNET_TieredCompilation=0: every method compiled whole at its first call). .NET compiles a running program anew in the background, in the C library's
+    /// memory: a hundred dials moved the heap by thousands of octets for as long as that went on. Without it they move it by none at all, and a leak of a few octets a dial shows.
+    /// </summary>
+    private static readonly Lazy<Task<bool>> quiet = new(() =>
+        ProxyChild.RunsElsewhereAsync(typeof(HttpClientProxyLifeTests), nameof(KeepsNothingOfADial), tests: typeof(HttpClientProxyLifeTests).GetMethod(nameof(KeepsNothingOfADial))!.GetCustomAttributes(typeof(InlineDataAttribute), false).Length, runtime: "DOTNET_TieredCompilation=0"));
+
+    /// <summary>
+    /// Whatever became of a dial through a proxy, it leaves nothing behind: a tunnel that carried a request and closed, one that the proxy opened once it knew who asks, one that it refused, whoever asked, one that it closed or
+    /// broke, one whose request was given up or ran out of time while it was asked for; and a request that the proxy read itself. The heap grows by nothing for a hundred of them, and no descriptor stays open though the handler lives on.
     /// </summary>
     /// <param name="how">What becomes of the dials.</param>
     /// <returns>The test.</returns>
+    /// <remarks>It runs in a process of its own (<see cref="quiet"/>), whose failures each row tells.</remarks>
     [Theory]
     [InlineData("carries a request over SOCKS")]
     [InlineData("carries a request over CONNECT")]
+    [InlineData("carries a request over CONNECT, let in by Basic")]
+    [InlineData("carries a request over CONNECT, let in by Digest")]
+    [InlineData("carries a request over CONNECT, let in by NTLM")]
+    [InlineData("reads a request, let in by Digest")]
+    [InlineData("reads a request, let in by NTLM")]
     [InlineData("refused")]
     [InlineData("refused, with credentials")]
     [InlineData("refused by SOCKS")]
@@ -150,12 +166,22 @@ public sealed class HttpClientProxyLifeTests
     public async Task KeepsNothingOfADial(string how)
     {
         Platform.RequireLinuxX64();
+        if (ProxyChild.Case is null)
+        {
+            Assert.True(await quiet.Value);
+            return;
+        }
+
         CancellationToken ct = TestContext.Current.CancellationToken;
         using var asked = new SemaphoreSlim(0);
         byte[] room = new byte[4096];
+        int connections = 0;
+        string[] scheme = how.Split(", let in by ");
+        ProxyCases.Guard? guard = scheme.Length > 1 ? ProxyCases.Asks(scheme[1]) : null;
         using var through = new PlainProxy(socket =>
         {
-            switch (how)
+            connections++;
+            switch (scheme[0])
             {
                 case "carries a request over SOCKS" or "refused by SOCKS":
                     PlainProxy.Take(socket, room, 4);                                          // 5, two methods: none, or a user name and a password
@@ -174,7 +200,7 @@ public sealed class HttpClientProxyLifeTests
                     return;
                 case "carries a request over CONNECT":
                     // (the "server" behind the tunnel is one of HTTP/2 in the clear, which answers one request with a 204 and ends: over TLS there would be OpenSSL's memory to tell apart)
-                    PlainProxy.Take(socket, room);
+                    LetIn(socket);
                     socket.Send("HTTP/1.1 200 OK\r\n\r\n"u8);
                     PlainProxy.TakeHttp2Request(socket, room);
                     socket.Send([0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89]);
@@ -185,15 +211,17 @@ public sealed class HttpClientProxyLifeTests
                     }
 
                     return;
+                case "reads a request":
+                    LetIn(socket);
+                    socket.Send("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"u8);
+                    return;
                 case "refused" or "refused, with credentials":
-                    PlainProxy.Take(socket, room);
-                    socket.Send("HTTP/1.1 407 Who?\r\nProxy-Authenticate: Basic realm=\"a\"\r\nContent-Length: 5\r\n\r\nwho?\n"u8);
-                    while (socket.Receive(room) > 0)
+                    while (true)
                     {
-                        // until the client closes
+                        PlainProxy.Take(socket, room);                                         // (each CONNECT, until the client closes: that ends this)
+                        socket.Send("HTTP/1.1 407 Who?\r\nProxy-Authenticate: Basic realm=\"a\"\r\nContent-Length: 5\r\n\r\nwho?\n"u8);
                     }
 
-                    return;
                 case "closed":
                     PlainProxy.Take(socket, room);
                     return;
@@ -212,8 +240,25 @@ public sealed class HttpClientProxyLifeTests
                     return;
             }
         });
-        bool socks = how.Contains("SOCKS", StringComparison.Ordinal);
-        WebProxy proxy = ProxyCases.At(through.Port, socks ? "socks5" : "http", how == "refused" ? null : new NetworkCredential("me", "secret"));
+
+        // Reads requests until the proxy knows who asks, where it wants to know.
+        void LetIn(Socket socket)
+        {
+            for (int index = 1; ; index++)
+            {
+                string head = Encoding.Latin1.GetString(room, 0, PlainProxy.Take(socket, room) - 4);
+                UpstreamRequest request = ProxyCases.Request(head, connections, index, []);
+                if (guard is null || guard.Answer(request with { Target = request.Method == "CONNECT" ? request.Target : "/" }) is not { } said || !said.Bytes.AsSpan().StartsWith("HTTP/1.1 407"u8))
+                {
+                    return;
+                }
+
+                socket.Send(said.Bytes!);
+            }
+        }
+
+        bool socks = how.Contains("SOCKS", StringComparison.Ordinal), carries = how.StartsWith("carries a request over CONNECT", StringComparison.Ordinal), reads = how.StartsWith("reads", StringComparison.Ordinal);
+        WebProxy proxy = ProxyCases.At(through.Port, socks ? "socks5" : "http", how == "refused" ? null : guard?.Right ?? new NetworkCredential("me", "secret"));
         using HttpClient client = ProxyCases.Client(SideBySideHandler.Workers, proxy, settings: handler => handler.ConnectTimeout = how == "out of time" ? TimeSpan.FromMilliseconds(5) : TimeSpan.FromSeconds(10));
         var said = new ConcurrentDictionary<string, int>();
 
@@ -222,8 +267,9 @@ public sealed class HttpClientProxyLifeTests
             for (int i = 0; i < count; i++)
             {
                 using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                using var request = new HttpRequestMessage(HttpMethod.Get, socks || how == "carries a request over CONNECT" ? "http://origin.test/" : "https://origin.test/") { Headers = { ConnectionClose = true } };
-                if (how == "carries a request over CONNECT")
+                // (a request that asks to close says so with each message of NTLM's, and would close the connection that they need)
+                using var request = new HttpRequestMessage(HttpMethod.Get, socks || carries || reads ? "http://origin.test/" : "https://origin.test/") { Headers = { ConnectionClose = !reads } };
+                if (carries)
                 {
                     (request.Version, request.VersionPolicy) = (HttpVersion.Version20, HttpVersionPolicy.RequestVersionExact);
                 }
@@ -255,17 +301,17 @@ public sealed class HttpClientProxyLifeTests
 
         await Round(100);
         int sockets = Sockets();
-        long smallest = long.MaxValue;
-        for (int i = 0; i < 5; i++)
+        long[] grown = new long[5];
+        for (int i = 0; i < grown.Length; i++)
         {
             ulong before = Heap();
             await Round(100);
-            smallest = Math.Min(smallest, (long)Heap() - (long)before);
+            grown[i] = (long)Heap() - (long)before;
         }
 
-        string due = how switch
+        string due = scheme[0] switch
         {
-            "carries a request over SOCKS" => "ok",
+            "carries a request over SOCKS" or "reads a request" => "ok",
             "carries a request over CONNECT" => "",
             "refused" or "refused, with credentials" => "HttpRequestException: ProxyTunnelError, status 407",
             "refused by SOCKS" => "HttpRequestException: ProxyTunnelError",
@@ -275,7 +321,9 @@ public sealed class HttpClientProxyLifeTests
             _ => "HttpRequestException: ConnectionError",
         };
         Assert.Equal([$"{due}: 600"], said.Select(entry => $"{entry.Key}: {entry.Value}"));
-        Assert.True(smallest < 2_000, $"the heap grew by {smallest} octets at least in each round of 100 dials");
+        Assert.Empty(guard?.Violations ?? []);
+        // (the smallest piece of the C library's memory has 32 octets: kept by each dial, a hundred of them are twice this, in every round)
+        Assert.True(grown.Order().ElementAt(2) < 1_600, $"the heap grew by {string.Join(", ", grown)} octets in rounds of 100 dials");
         long end = Environment.TickCount64 + 10_000;
         int left;
         while ((left = Sockets()) > sockets && Environment.TickCount64 < end)
@@ -298,13 +346,14 @@ public sealed class HttpClientProxyLifeTests
     /// <summary>A handler that nobody disposed, and whose proxy's credentials were asked, is held by nothing: not by the proxy, nor by the library's way to ask again. Once its request is answered - or was refused - the collector ends it, and
     /// its connection to the proxy closes.</summary>
     /// <param name="scheme">The proxy's scheme.</param>
-    /// <param name="opens">Whether the tunnel opens.</param>
+    /// <param name="wants">What the proxy wants of a CONNECT: nothing, the right credentials, or more than anybody has.</param>
     /// <returns>The test.</returns>
     [Theory]
-    [InlineData("http", true)]
-    [InlineData("http", false)]
-    [InlineData("socks5", true)]
-    public async Task EndsAHandlerNobodyDisposed(string scheme, bool opens)
+    [InlineData("http", "nothing")]
+    [InlineData("http", "credentials")]
+    [InlineData("http", "more")]
+    [InlineData("socks5", "nothing")]
+    public async Task EndsAHandlerNobodyDisposed(string scheme, string wants)
     {
         Platform.RequireLinuxX64();
         using var pki = new TlsTestPki(["origin.test"]);
@@ -321,12 +370,14 @@ public sealed class HttpClientProxyLifeTests
                 }
                 else
                 {
-                    hop.ReadHead();
-                    if (!opens)
+                    while (hop.ReadHead() is { } head && (wants == "more" || (wants == "credentials" && ProxyCases.Field(head, "Proxy-Authorization") != ProxyCases.Basic)))
                     {
                         hop.Send("HTTP/1.1 407 Who?\r\nProxy-Authenticate: Basic realm=\"a\"\r\nContent-Length: 0\r\n\r\n");
-                        hop.ReadToEnd();
-                        return;
+                    }
+
+                    if (wants == "more")
+                    {
+                        return;                                             // the client closed
                     }
 
                     hop.Send("HTTP/1.1 200 OK\r\n\r\n");
@@ -339,10 +390,10 @@ public sealed class HttpClientProxyLifeTests
                 Interlocked.Decrement(ref open);
             }
         });
-        WebProxy proxy = ProxyCases.At(through, scheme, new NetworkCredential("me", "secret"));
+        WebProxy proxy = ProxyCases.At(through, scheme, new NetworkCredential("testusername", "testpassword"));
         Task<string> sending = Send(proxy, "https://origin.test/", pki.Root);
         string outcome = await ProxyCases.OutcomeAsync(sending);
-        Assert.Equal(opens ? "GET / origin.test " : "HttpRequestException: ProxyTunnelError, status 407", outcome);
+        Assert.Equal(wants == "more" ? "HttpRequestException: ProxyTunnelError, status 407" : "GET / origin.test ", outcome);
         Assert.Equal(1, through.Connections);
         var clock = Stopwatch.StartNew();
         while (Volatile.Read(ref open) != 0 && clock.ElapsedMilliseconds < 10_000)

@@ -338,20 +338,7 @@ public sealed class HttpClientProxyQuestionTests
         through.AssertNoFailures();
     }
 
-    /// <summary>What .NET's handler makes of credentials that throw when a tunnel needs them: their own exception comes out of the request, as it is. <see cref="TellsWhyNobodyAnswered"/> holds ours to it.</summary>
-    /// <returns>The test.</returns>
-    /// <exception cref="InvalidOperationException">Never out of the test: it is what the credentials throw.</exception>
-    [Fact]
-    public async Task IsHeldToWhatNetsCredentialsThrow()
-    {
-        Platform.RequireLinuxX64();
-        using ScriptedProxy through = Wants(0, (_, _) => false);
-        var credentials = new AskedCredentials((_, _) => throw new InvalidOperationException("the vault is closed"));
-        using HttpClient client = ProxyCases.Client(SideBySideHandler.DotNet, ProxyCases.At(through, credentials: credentials));
-        Assert.Equal("the vault is closed", (await Assert.ThrowsAsync<InvalidOperationException>(() => client.GetStringAsync("https://origin.test/", TestContext.Current.CancellationToken))).Message);
-    }
-
-    /// <summary>What a request hears that gets no tunnel for want of an answer: the proxy's 407, or what the program's credentials threw - until they answer again.</summary>
+    /// <summary>What a request hears that gets no tunnel for want of an answer: the proxy's 407, or what the program's credentials threw - until they answer again. (.NET's handler lets that out as it is too: HttpClientProxyAuthenticationTests.)</summary>
     /// <returns>The test.</returns>
     /// <exception cref="InvalidOperationException">Never out of the test: it is what the credentials throw.</exception>
     [Fact]

@@ -75,6 +75,116 @@ internal static class ProxyCases
         }
     };
 
+    /// <summary>The value that Basic gives the user name and the password that <see cref="Asks"/> takes.</summary>
+    internal const string Basic = "Basic dGVzdHVzZXJuYW1lOnRlc3RwYXNzd29yZA==";
+
+    /// <summary>What a proxy, or a server, lets in: whoever answers its challenge right.</summary>
+    /// <param name="Answer">Judges a request: 200 and "in", or a refusal and "no".</param>
+    /// <param name="Right">The credentials that it takes.</param>
+    /// <param name="Violations">What a client did that none may, a sentence each: a test asserts it empty.</param>
+    internal sealed record Guard(Func<UpstreamRequest, UpstreamReply> Answer, NetworkCredential Right, IEnumerable<string> Violations)
+    {
+        /// <summary>How many requests it takes to get in where the client knows nothing of it yet.</summary>
+        internal int Steps { get; init; } = 2;
+    }
+
+    /// <summary>A guard that asks in one scheme.</summary>
+    /// <param name="scheme">The scheme: "Basic", "Digest", "NTLM" or "Negotiate". For the last two a test's class sets .NET's own NTLM first (<see cref="HttpClientNegotiateTests.UseManagedNtlm"/>).</param>
+    /// <param name="isProxy">Whether it is a proxy's.</param>
+    /// <returns>It.</returns>
+    internal static Guard Asks(string scheme, bool isProxy = true)
+    {
+        switch (scheme)
+        {
+            case "Basic":
+                (string field, string refusal) = isProxy ? ("Proxy-Authorization", "407 Proxy Authentication Required\r\nProxy") : ("Authorization", "401 Unauthorized\r\nWWW");
+                return new(r => r.Header(field) == Basic ? UpstreamReply.Ok("in") : UpstreamReply.Raw($"HTTP/1.1 {refusal}-Authenticate: Basic realm=\"guarded\"\r\nContent-Length: 2\r\n\r\nno"), new("testusername", "testpassword"), []);
+            case "Digest":
+                var digest = new DigestGuard { IsProxy = isProxy };
+                return new(digest.Answer, new(digest.User, digest.Password), digest.Violations);
+            default:
+                var ntlm = new NtlmGuard(scheme) { IsProxy = isProxy };
+                return new(ntlm.Answer, new(ntlm.User.Name, ntlm.User.Password, ntlm.User.Domain), ntlm.Violations) { Steps = 3 };
+        }
+    }
+
+    /// <summary>
+    /// A proxy that wants to know who asks, for the requests that it reads and for its tunnels alike.
+    /// </summary>
+    /// <param name="guard">Judges a request's credentials. A 407 of its goes to the client as it is, and ends the connection where it says so; anything else lets the request in. It sees the path as the target of a request that names a whole URI, for
+    /// that is what a client's Digest covers there, whichever client it is; and a CONNECT's host and port.</param>
+    /// <param name="tunnels">The port on 127.0.0.1 that every tunnel leads to; 0 where none is asked for.</param>
+    /// <param name="server">Answers a request that the proxy reads and lets in, in the place of the server behind it, with what the guard says for the proxy added; null: the guard's own answer does.</param>
+    /// <param name="certificate">The proxy's certificate; null: in the clear.</param>
+    /// <returns>It.</returns>
+    internal static ScriptedProxy Guarded(Func<UpstreamRequest, UpstreamReply> guard, int tunnels = 0, Func<UpstreamRequest, UpstreamReply>? server = null, X509Certificate2? certificate = null) => new(hop =>
+    {
+        for (int index = 1; hop.ReadHead() is { } head; index++)
+        {
+            UpstreamRequest request = Request(head, hop.Number, index, TlsOrigin.ReadBody(hop.Stream, head));
+            if (request.Target.StartsWith("http://", StringComparison.Ordinal))
+            {
+                request = request with { Target = new Uri(request.Target).PathAndQuery };
+            }
+
+            UpstreamReply said = guard(request);
+            string[] lines = Encoding.Latin1.GetString(said.Bytes!).Split("\r\n\r\n", 2)[0].Split("\r\n");
+            bool refused = lines[0].StartsWith("HTTP/1.1 407", StringComparison.Ordinal);
+            if (!refused && request.Method == "CONNECT")
+            {
+                // (a 2xx to CONNECT has no content and says nothing of any: what follows its head is the tunnel's)
+                hop.Send(string.Join("\r\n", lines.Where(line => !line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))) + "\r\n\r\n");
+                hop.Relay(tunnels);
+                return;
+            }
+
+            if (!refused && server is not null)
+            {
+                string itself = string.Concat(lines.Where(line => line.StartsWith("Proxy-", StringComparison.OrdinalIgnoreCase)).Select(line => line + "\r\n"));
+                said = server(request);
+                string text = Encoding.Latin1.GetString(said.Bytes!);
+                int fields = text.IndexOf("\r\n", StringComparison.Ordinal) + 2;
+                said = said with { Bytes = Encoding.Latin1.GetBytes(text[..fields] + itself + text[fields..]) };
+            }
+
+            hop.Send(said.Bytes!);
+            if (said.Close)
+            {
+                return;
+            }
+        }
+    }, certificate);
+
+    /// <summary>A request as the scripts and the guards take it, from its head.</summary>
+    /// <param name="head">The head.</param>
+    /// <param name="connection">The connection it came by, 1 for the first.</param>
+    /// <param name="index">Its place on that connection, 1 for the first.</param>
+    /// <param name="content">Its content.</param>
+    /// <returns>It.</returns>
+    internal static UpstreamRequest Request(string head, int connection, int index, byte[] content)
+    {
+        string[] lines = head.Split("\r\n"), line = lines[0].Split(' ');
+        var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string[] field in lines.Skip(1).Select(text => text.Split(':', 2)))
+        {
+            fields[field[0]] = field[^1].Trim();
+        }
+
+        return new UpstreamRequest(connection, index, line[0], line[1], fields, content, head);
+    }
+
+    /// <summary>An answer with one field more.</summary>
+    /// <param name="reply">The answer, with a Content-Length.</param>
+    /// <param name="field">The field's line, without its end.</param>
+    /// <returns>It.</returns>
+    internal static UpstreamReply With(UpstreamReply reply, string field) =>
+        reply with { Bytes = Encoding.Latin1.GetBytes(Encoding.Latin1.GetString(reply.Bytes!).Replace("Content-Length:", $"{field}\r\nContent-Length:", StringComparison.Ordinal)) };
+
+    /// <summary>An answer that says that its connection closes, and closes it.</summary>
+    /// <param name="reply">The answer, with a Content-Length.</param>
+    /// <returns>It.</returns>
+    internal static UpstreamReply Closing(UpstreamReply reply) => With(reply, "Connection: close") with { Close = true };
+
     /// <summary>A 200 with a text.</summary>
     /// <param name="text">It, Latin-1.</param>
     /// <returns>The answer's octets as a text.</returns>
@@ -90,6 +200,23 @@ internal static class ProxyCases
             string[] line = head.Split("\r\n")[0].Split(' ');
             byte[] content = TlsOrigin.ReadBody(connection.Stream, head);
             TlsOrigin.Answer(connection.Stream, Encoding.Latin1.GetBytes($"{line[0]} {line[1]} {Field(head, "Host")} {Encoding.Latin1.GetString(content)}"));
+        }
+    });
+
+    /// <summary>An https origin on 127.0.0.1 that a script answers for, or a guard of the server's own.</summary>
+    /// <param name="pki">Whose certificate it shows.</param>
+    /// <param name="answer">The script.</param>
+    /// <returns>It.</returns>
+    internal static TlsOrigin Https(TlsTestPki pki, Func<UpstreamRequest, UpstreamReply> answer) => new(pki.Server, connection =>
+    {
+        for (int index = 1; TlsOrigin.ReadHead(connection.Stream) is { } head; index++)
+        {
+            UpstreamReply said = answer(Request(head, connection.Number, index, TlsOrigin.ReadBody(connection.Stream, head)));
+            connection.Stream.Write(said.Bytes!);
+            if (said.Close)
+            {
+                return;
+            }
         }
     });
 

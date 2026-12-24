@@ -65,7 +65,7 @@ internal sealed class PreAuthCredential
 /// proxy (<see cref="ProxyAuthentication"/>). A request to such a place carries it at once, instead of being refused first.
 /// </summary>
 /// <param name="credentials">The program's credentials.</param>
-/// <param name="proxy">True for a proxy's: all that goes through it is one place, and the request's own URI says nothing of it.</param>
+/// <param name="proxy">The proxy's URI, for a proxy's: all that goes through it is one place, and the request's own URI says nothing of it. Null for the origins'.</param>
 /// <remarks>
 /// <para>
 /// .NET's keeps Basic alone, in each pool of connections; ours Digest too, for a server's nonce does for many requests, where .NET's handler has each of
@@ -81,7 +81,7 @@ internal sealed class PreAuthCredential
 /// request goes with it: where two overlap, the refusal of the wrong one puts the right one in front.
 /// </para>
 /// </remarks>
-internal sealed class PreAuthCredentialCache(ICredentials credentials, bool proxy)
+internal sealed class PreAuthCredentialCache(ICredentials credentials, Uri? proxy)
 {
     /// <summary>The most that one place keeps: past it, what was let in longest ago goes. Only an origin whose every directory has credentials of its
     /// own reaches it.</summary>
@@ -105,7 +105,7 @@ internal sealed class PreAuthCredentialCache(ICredentials credentials, bool prox
     /// <param name="request">The request; may be null for a proxy's, for a CONNECT belongs to none.</param>
     /// <returns>Its origin; the same one for everything that goes through a proxy.</returns>
     private Origin OriginOf(HttpRequestMessage? request) =>
-        proxy ? default : new Origin(request!.RequestUri!.Scheme, request.RequestUri.IdnHost, request.RequestUri.Port, request.Headers.Host);
+        proxy is not null ? default : new Origin(request!.RequestUri!.Scheme, request.RequestUri.IdnHost, request.RequestUri.Port, request.Headers.Host);
 
     /// <summary>What may go with a request unasked: what its place took last.</summary>
     /// <param name="request">The request; null for a CONNECT.</param>
@@ -114,32 +114,32 @@ internal sealed class PreAuthCredentialCache(ICredentials credentials, bool prox
     internal PreAuthCredential? GetCredential(HttpRequestMessage? request)
     {
         if (!_cache.TryGetValue(OriginOf(request), out var kept)
-            || (request is not null && request.Headers.NonValidated.Contains(proxy ? "Proxy-Authorization" : "Authorization")))
+            || (request is not null && request.Headers.NonValidated.Contains(proxy is not null ? "Proxy-Authorization" : "Authorization")))
             return null;
-        if (proxy)
-            return kept.Length > 0 ? kept[0] : null;
+        if (proxy is not null)
+            return kept.Length > 0 && IsStill(kept[0], proxy) ? kept[0] : null;
         var path = request!.RequestUri!.PathAndQuery;
         Span<byte> target = path.Length <= 512 ? stackalloc byte[path.Length] : new byte[path.Length];
         Encoding.ASCII.GetBytes(path, target);
         foreach (var credential in kept)
         {
-            if (credential.Covers(target) && IsStill(credential, request))
+            if (credential.Covers(target) && IsStill(credential, request.RequestUri))
                 return credential;
         }
         return null;
     }
 
-    /// <summary>Whether the program still has these credentials for a request's place, where it can be asked without a cost.</summary>
+    /// <summary>Whether the program still has these credentials for a place, where it can be asked without a cost.</summary>
     /// <param name="credential">What was kept.</param>
-    /// <param name="request">The request.</param>
+    /// <param name="place">What they are looked up by: the request's URI, or the proxy's.</param>
     /// <returns>False where its <see cref="CredentialCache"/> has none there any more, or others.</returns>
-    private bool IsStill(PreAuthCredential credential, HttpRequestMessage request)
+    private bool IsStill(PreAuthCredential credential, Uri place)
     {
         if (credentials is not CredentialCache cache)
             return true;
         try
         {
-            return ReferenceEquals(cache.GetCredential(request.RequestUri!, credential.Scheme), credential.Credential);
+            return ReferenceEquals(cache.GetCredential(place, credential.Scheme), credential.Credential);
         }
         catch (InvalidOperationException)
         {
@@ -155,7 +155,7 @@ internal sealed class PreAuthCredentialCache(ICredentials credentials, bool prox
     /// <param name="composed">Whether the server asked for Unicode's form C.</param>
     /// <param name="instead">What had gone with the request unasked and was refused, or null: it goes.</param>
     internal void Add(HttpRequestMessage? request, NetworkCredential credential, bool composed, PreAuthCredential? instead) =>
-        Add(OriginOf(request), new PreAuthCredential(credential, composed, proxy ? [] : Encoding.ASCII.GetBytes(request!.RequestUri!.PathAndQuery)), instead);
+        Add(OriginOf(request), new PreAuthCredential(credential, composed, proxy is not null ? [] : Encoding.ASCII.GetBytes(request!.RequestUri!.PathAndQuery)), instead);
 
     /// <summary>Keeps a Digest session that let a request in.</summary>
     /// <param name="request">The request; null for a CONNECT.</param>
@@ -165,7 +165,7 @@ internal sealed class PreAuthCredentialCache(ICredentials credentials, bool prox
     internal void Add(HttpRequestMessage? request, NetworkCredential credential, DigestSession? session, PreAuthCredential? instead)
     {
         if (session is not null)
-            Add(OriginOf(request), new PreAuthCredential(credential, session, proxy ? [] : Encoding.ASCII.GetBytes(TextOf(request!.RequestUri!))), instead);
+            Add(OriginOf(request), new PreAuthCredential(credential, session, proxy is not null ? [] : Encoding.ASCII.GetBytes(TextOf(request!.RequestUri!))), instead);
         else if (instead is not null)
             Replace(OriginOf(request), instead, null);
     }
@@ -205,7 +205,7 @@ internal sealed class PreAuthCredentialCache(ICredentials credentials, bool prox
             var after = new List<PreAuthCredential>(before.Length + 1) { credential };
             foreach (var other in before)
             {
-                if (ReferenceEquals(other, instead) || proxy || after.Count == Most || IsBetter(credential, other))
+                if (ReferenceEquals(other, instead) || proxy is not null || after.Count == Most || IsBetter(credential, other))
                     other.Session?.Release();
                 else
                     after.Add(other);

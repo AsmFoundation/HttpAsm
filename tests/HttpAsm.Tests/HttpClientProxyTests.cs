@@ -1176,9 +1176,10 @@ internal static class ProxyChild
     /// <param name="method">The test's method: the child runs all its rows, and each asks <see cref="Case"/> whether it is the one.</param>
     /// <param name="only">The case, for a method that has several.</param>
     /// <param name="tests">How many rows the method has.</param>
+    /// <param name="runtime">A setting of .NET's own for the child, "DOTNET_name=value"; null: none.</param>
     /// <returns>True: it ran there, and passed; the caller is done. False: this is the child, and the test goes on.</returns>
     /// <exception cref="Xunit.Sdk.XunitException">It failed there; the message has what it said.</exception>
-    internal static async Task<bool> RunsElsewhereAsync(Type type, string method, string only = "the one", int tests = 1)
+    internal static async Task<bool> RunsElsewhereAsync(Type type, string method, string only = "the one", int tests = 1, string? runtime = null)
     {
         if (Case is not null)
         {
@@ -1192,6 +1193,11 @@ internal static class ProxyChild
         foreach (string variable in new[] { "http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "GATEWAY_INTERFACE" })
         {
             start.Environment.Remove(variable);
+        }
+
+        if (runtime?.Split('=', 2) is { } setting)
+        {
+            start.Environment[setting[0]] = setting[1];
         }
 
         using Process child = Process.Start(start)!;
