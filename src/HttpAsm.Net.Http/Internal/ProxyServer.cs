@@ -45,6 +45,7 @@ internal sealed class ProxyServer
         {
             Authentication = new ProxyAuthentication(uri, credentials);
             Answers = Authentication.AnswerTunnelAsync;
+            Over = Authentication.TunnelOver;
         }
     }
 
@@ -82,6 +83,11 @@ internal sealed class ProxyServer
     /// <summary>What answers for a CONNECT's Proxy-Authorization (<see cref="ProxyAuthentication.AnswerTunnelAsync"/>, or a test's own); null: the
     /// engine asks nobody, and a refused tunnel stays refused.</summary>
     internal Func<TunnelQuestion, CancellationToken, ValueTask<byte[]?>>? Answers { get; init; }
+
+    /// <summary>What hears how each dial ended that asked <see cref="Answers"/> anything (<see cref="ProxyAuthentication.TunnelOver"/>, or a test's own), and says
+    /// whether an open tunnel may be used; null: nobody, and every open one may.</summary>
+    /// <remarks>It runs on the engine's thread, which waits for it.</remarks>
+    internal Func<TunnelEnd, bool>? Over { get; init; }
 
     /// <summary>
     /// What the program's credentials threw when they were last asked for this proxy: what the requests that get no tunnel for it throw in turn, as with

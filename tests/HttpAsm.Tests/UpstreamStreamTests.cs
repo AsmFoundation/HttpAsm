@@ -2501,11 +2501,16 @@ internal sealed unsafe partial class StreamCall
                 call.calls.Add(new Delivery((int)length, status, octets != null && octets == call.reading));
                 call.over |= status != 0;
                 index = call.calls.Count - 1;
+                if (status != 0)
+                {
+                    // With the call itself: whoever counted it (WaitCalls) sees that it was the last. (Set behind the lock until 2026-12-24: a
+                    // test's thread that came between resumed a stream that was over, and waited for a call that never came.)
+                    call.Final = status;
+                }
             }
 
             if (status != 0)
             {
-                call.Final = status;
                 call.OnFinal?.Invoke(call);
                 call.ended.Set();
             }

@@ -10,8 +10,9 @@ namespace HttpAsm.Net.Http.Internal;
 /// </summary>
 internal static class ProxyErrors
 {
-    /// <summary>Linux's errno values that a dial to a proxy may end with.</summary>
-    private const int Epipe = 32, Econnreset = 104;
+    /// <summary>Linux's errno values that a dial to a proxy may end with: closed or reset by it, and refused by this side, whom an open tunnel did not
+    /// convince.</summary>
+    private const int Epipe = 32, Econnreset = 104, Eacces = 13;
 
     /// <summary>Whether a failure lies between this client and the origin: only then has <see cref="Failure"/> a word to say about it.</summary>
     /// <param name="error">A code of the library's: 0, or below it.</param>
@@ -27,7 +28,9 @@ internal static class ProxyErrors
     /// the request too, and a program that catches its vault's exception there goes on doing so.</returns>
     internal static Exception Failure(int error, ProxyWay? way)
     {
-        HttpStatusCode? status = -error is >= Native.ErrorProxyStatus and < Native.ErrorProxySocks5 ? (HttpStatusCode)(-error - Native.ErrorProxyStatus) : null;
+        HttpStatusCode? status = -error is >= Native.ErrorProxyStatus and < Native.ErrorProxySocks5 ? (HttpStatusCode)(-error - Native.ErrorProxyStatus)
+            : -error == Native.ErrorProxy + Eacces ? HttpStatusCode.Unauthorized        // (.NET's handler says 401 there, of a proxy too)
+            : null;
         if (status == HttpStatusCode.ProxyAuthenticationRequired && way?.Proxy.Failure is { } thrown)
             return thrown;
         var kind = KindOf(error, way);
@@ -54,6 +57,7 @@ internal static class ProxyErrors
         var code = error + Native.ErrorProxy;
         return (-code, way) switch
         {
+            (Eacces, _) => HttpRequestError.UserAuthenticationError,
             (Epipe or Econnreset, { Proxy.ReadsRequests: false }) => HttpRequestError.ProxyTunnelError,
             (Epipe or Econnreset, { IsTunnel: false, Proxy.Tls: true }) => HttpRequestError.SecureConnectionError,
             (Epipe or Econnreset, { IsTunnel: false }) => HttpRequestError.ConnectionError,
@@ -73,6 +77,7 @@ internal static class ProxyErrors
         >= Native.ErrorProxySocks4 => Socks4(-error - Native.ErrorProxySocks4),
         >= Native.ErrorProxySocks5 => Socks5(-error - Native.ErrorProxySocks5),
         >= Native.ErrorProxyStatus => Refused(-error - Native.ErrorProxyStatus),
+        Native.ErrorProxy + Eacces => "it opened the tunnel and did not prove that it knows the credentials, so nothing was sent into it",
         // Below them a code means what it means without a proxy, but of the connection with the proxy.
         _ => $"the connection with it failed: {Errors.Describe(error + Native.ErrorProxy)}",
     };

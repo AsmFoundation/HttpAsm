@@ -133,8 +133,8 @@ internal sealed class ScriptedProxy : IDisposable
         try
         {
             socket.NoDelay = true;
-            socket.ReceiveTimeout = 20_000;
-            socket.SendTimeout = 20_000;
+            socket.ReceiveTimeout = TunnelAbi.Patience;
+            socket.SendTimeout = TunnelAbi.Patience;
             opened = new NetworkStream(socket, ownsSocket: true);
         }
         catch (Exception e) when (e is IOException or SocketException or ObjectDisposedException)
@@ -321,7 +321,7 @@ internal sealed class ProxyHop(ScriptedProxy proxy, Stream stream, Socket socket
             var back = new Thread(() => Carry(origin, Stream, End, Reset, delayMs, piece)) { IsBackground = true };
             back.Start();
             Carry(Stream, origin, () => under.Shutdown(SocketShutdown.Send), () => Abort(under), delayMs, piece, holdEvery);
-            back.Join(20_000);
+            back.Join(TunnelAbi.Patience);
         }
     }
 
@@ -403,7 +403,7 @@ internal sealed class ProxyHop(ScriptedProxy proxy, Stream stream, Socket socket
             }
 
             way.CompleteAdding();
-            sender?.Join(20_000);
+            sender?.Join(TunnelAbi.Patience);
             end();
         }
         catch (Exception e) when (e is IOException or SocketException or ObjectDisposedException)
@@ -492,13 +492,14 @@ internal sealed class ProxyHop(ScriptedProxy proxy, Stream stream, Socket socket
     }
 }
 
-/// <summary>One call of on_tunnel, as it was made.</summary>
-/// <param name="Tunnel">The question's number.</param>
-/// <param name="Status">The status that refused the CONNECT before; 0: a dial's first, nothing was refused.</param>
-/// <param name="Fields">The refusal's fields, "name: value".</param>
-/// <param name="Kept">Whether the refusal says that the next CONNECT goes on the same connection.</param>
+/// <summary>One call of on_tunnel, as it was made: a question, or how the way of a dial ended.</summary>
+/// <param name="Tunnel">The question's number; 0: no question, the way is over.</param>
+/// <param name="Before">The number of the dial's question before it, whose CONNECT got <paramref name="Status"/>; 0: a dial's first.</param>
+/// <param name="Status">What the proxy said to that CONNECT; 0: a dial's first question, or a way that ended without a tunnel.</param>
+/// <param name="Fields">Its answer's fields, "name: value".</param>
+/// <param name="Kept">Whether the answer says that the next CONNECT goes on the same connection.</param>
 /// <param name="Thread">The managed thread it came on: the worker's.</param>
-internal sealed record TunnelAsk(ulong Tunnel, int Status, IReadOnlyList<string> Fields, bool Kept, int Thread)
+internal sealed record TunnelAsk(ulong Tunnel, ulong Before, int Status, IReadOnlyList<string> Fields, bool Kept, int Thread)
 {
     /// <summary>A field's value, or null.</summary>
     /// <param name="name">Its name, in the case it came in.</param>
@@ -519,6 +520,9 @@ internal sealed unsafe class TunnelUpstream : IDisposable
 
     /// <summary>Their names' octets.</summary>
     private readonly List<NativeOctets> octets = [];
+
+    /// <summary>The last question's number of each dial whose way is not over (under its own lock: every worker asks).</summary>
+    private readonly HashSet<ulong> open = [];
 
     /// <summary>This object, on_tunnel's context.</summary>
     private GCHandle self;
@@ -557,6 +561,10 @@ internal sealed unsafe class TunnelUpstream : IDisposable
     /// <see cref="Failures"/>.</summary>
     public Func<TunnelAsk, int>? OnTunnel { get; init; }
 
+    /// <summary>on_tunnel's last call for a dial: gets on the worker how its way ended, returns 0, or 1 to refuse the proxy that opened the tunnel; null: 0. An
+    /// exception as <see cref="OnTunnel"/>'s.</summary>
+    public Func<TunnelAsk, int>? OnOver { get; init; }
+
     /// <summary>What the members speak with the origin.</summary>
     public uint Member { get; init; } = UpstreamAbi.MemberPlain;
 
@@ -578,7 +586,23 @@ internal sealed unsafe class TunnelUpstream : IDisposable
     /// <summary>Every question so far, in order.</summary>
     public ConcurrentQueue<TunnelAsk> Asks { get; } = new();
 
-    /// <summary>What <see cref="OnTunnel"/> threw: a test asserts it empty.</summary>
+    /// <summary>Every dial's way that was told to be over, in order.</summary>
+    public ConcurrentQueue<TunnelAsk> Ends { get; } = new();
+
+    /// <summary>How many dials asked something and were not told to be over yet.</summary>
+    public int Unended
+    {
+        get
+        {
+            lock (open)
+            {
+                return open.Count;
+            }
+        }
+    }
+
+    /// <summary>What <see cref="OnTunnel"/> or <see cref="OnOver"/> threw, and every call that did not fit those before it - a question, or an end, that follows none
+    /// that was a dial's last -: a test asserts it empty.</summary>
     public ConcurrentQueue<Exception> Failures { get; } = new();
 
     /// <summary>Makes the upstream.</summary>
@@ -680,7 +704,7 @@ internal sealed unsafe class TunnelUpstream : IDisposable
         {
             var options = new UpstreamOptions
             {
-                Members = m, MemberCount = (uint)members.Length, Flags = UpstreamAbi.FailFast, ConnectTimeoutMs = 10_000, Proxy = &proxy,
+                Members = m, MemberCount = (uint)members.Length, Flags = UpstreamAbi.FailFast, ConnectTimeoutMs = TunnelAbi.Patience, Proxy = &proxy,
                 Tls = OriginTls == null ? null : OriginTls.Pointer, TlsOptions = OriginName == null ? null : &names[1],
             };
             options = Change?.Invoke(options) ?? options;
@@ -710,33 +734,46 @@ internal sealed unsafe class TunnelUpstream : IDisposable
         return new TlsClientOptions { ServerName = text.Pointer, ServerNameLength = (nuint)text.Length };
     }
 
-    /// <summary>on_tunnel, on a worker: the question copied out, the test's code asked.</summary>
+    /// <summary>on_tunnel, on a worker: the call copied out and held to those before it, the test's code asked, or told.</summary>
     /// <param name="context">This object's handle.</param>
     /// <param name="upstream">The upstream: this one's.</param>
-    /// <param name="tunnel">The number.</param>
-    /// <param name="refusal">What refused the CONNECT before, or null.</param>
+    /// <param name="tunnel">The question's number, or 0: the way is over.</param>
+    /// <param name="answer">What the proxy said to the CONNECT before, or null: a dial's first question.</param>
     /// <returns>What the test's code returned.</returns>
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static int Asked(nint context, nint upstream, ulong tunnel, ClientResponse* refusal)
+    private static int Asked(nint context, nint upstream, ulong tunnel, ClientResponse* answer)
     {
         var it = (TunnelUpstream)GCHandle.FromIntPtr(context).Target!;
         try
         {
             Assert.Equal(it.Pointer, upstream);
             var fields = new List<string>();
-            for (uint i = 0; refusal != null && i < refusal->Head.FieldCount; i++)
+            for (uint i = 0; answer != null && i < answer->Head.FieldCount; i++)
             {
-                HttpField f = refusal->Head.Fields[i];
+                HttpField f = answer->Head.Fields[i];
                 fields.Add(Encoding.Latin1.GetString(f.Name, (int)f.NameLength) + ": " + Encoding.Latin1.GetString(f.Value, (int)f.ValueLength));
             }
 
-            if (refusal != null)
+            if (answer != null)
             {
-                Assert.True(refusal->Body == null && refusal->BodyLength == 0 && refusal->TrailerCount == 0, "a refusal with a body");
+                Assert.True(answer->Body == null && answer->BodyLength == 0 && answer->TrailerCount == 0, "an answer with a body");
             }
 
-            var ask = new TunnelAsk(tunnel, refusal == null ? 0 : refusal->Head.Status, fields,
-                refusal != null && (refusal->Head.Flags & Abi.HeadKeepAlive) != 0, Environment.CurrentManagedThreadId);
+            var ask = new TunnelAsk(tunnel, answer == null ? 0 : answer->Head.Connection, answer == null ? 0 : answer->Head.Status, fields,
+                answer != null && (answer->Head.Flags & Abi.HeadKeepAlive) != 0, Environment.CurrentManagedThreadId);
+            lock (it.open)
+            {
+                Assert.True(tunnel != 0 || answer != null, "no question, and nothing that ended");
+                Assert.True(answer == null || it.open.Remove(ask.Before), $"{ask} follows no dial's last question");
+                Assert.True(tunnel == 0 || it.open.Add(tunnel), $"{ask}: its number was another's");
+            }
+
+            if (tunnel == 0)
+            {
+                it.Ends.Enqueue(ask);
+                return it.OnOver?.Invoke(ask) ?? 0;
+            }
+
             it.Asks.Enqueue(ask);
             return it.OnTunnel!(ask);
         }

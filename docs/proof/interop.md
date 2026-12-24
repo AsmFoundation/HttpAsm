@@ -50,6 +50,13 @@ is the peer of RFC 8879's compressed certificates - an implementation of each co
 0, 1, 16,384, 16,385 and 1,048,576 octets with every octet checked, HEAD, 32 requests at once on one connection, and a
 whole POST and an upload in pieces. Every answer must come over HTTP/2.
 
+**Proxies in front of the upstream client:** the same program goes through squid, tinyproxy, microsocks and OpenSSH's `ssh -D` to nginx. Through each kind of
+tunnel - CONNECT, SOCKS 4, 4a and 5 - it speaks HTTP/1.1 and HTTP/2, in the clear and over TLS 1.3 with the chain validated behind the proxy; squid and
+tinyproxy read requests too, and squid is also spoken to over TLS. Credentials go with the first CONNECT or after a 407, which squid follows on the same
+connection and tinyproxy by closing it. And each proxy's refusals must be told as what they are: no credentials and wrong ones, a port that is not
+allowed, an origin that is not there, a proxy's certificate for another name or under no anchor. 58 cases, curl's own five among them, which prove
+the setup.
+
 **Post-handshake authentication over HTTP/2:** OpenSSL's `s_server`, the system's 3.0 and 3.5.9, asks for a client
 certificate after the handshake, once after choosing `h2` and once after `http/1.1`. Our client refuses the request
 after `h2`, as RFC 9113 9.2.3 requires, and answers it after `http/1.1`.

@@ -72,7 +72,10 @@
  * where nothing answers over UDP (tls_race_steps), and one on the scripted QUIC origin, where nothing
  * answers over TCP (h3_origin_race). (C4d) And a second connection beside a full one, over HTTP/2 and
  * over HTTP/3 (more_gets), whose every failure leaves its request to the first. (C4e) And HTTP/3 connections that resume the
- * session of the one before, a GET in their early data (h3_origin_early_gets).
+ * session of the one before, a GET in their early data (h3_origin_early_gets). (C5) And its ways through a proxy
+ * (tunnel_steps, tls_tunnel_steps): this program's own (proxy_peer.h) for tunnels - CONNECT refused twice and answered by
+ * on_tunnel, SOCKS 5 with a user name, the origin's TLS inside a proxy's -, and the scenario's servers for a proxy that reads
+ * the requests, in the clear and over TLS.
  *
  *   1. Allocation failures. This program defines malloc, calloc and realloc (they interpose on
  *      the C library's for the whole process, libhttpasm.so included) and counts the calls; the
@@ -195,6 +198,7 @@
 
 #include "httpasm.h"
 #include "online_pki.h"
+#include "proxy_peer.h"                 /* (C5) the proxy that tunnel_steps' and tls_tunnel_steps' dials go through */
 #include "quic_peer.h"                  /* (M4 step 6b) the scenario's QUIC client, and the server's QUIC configuration */
 #include "revocation.h"
 
@@ -274,8 +278,9 @@ enum { ROLE_OTHERS, ROLE_SCENARIO, ROLES };
  * member's four, the scripted origin's two, the TLS members' two that speak h2 -, which make it 48; (C4b) 64 since its
  * HTTP/3 steps - the H3 member's four, the scripted QUIC origin's two -, which make it 54, room for ten more; (C4c)
  * the race's two make it 56, and 55 since /vast and the request after it are one step (2026-12-23); (C4d) 57 with one
- * connection more beside a full one, over HTTP/2 and over HTTP/3; (C4e) 58 with sessions resumed. */
-#define STEPS 64
+ * connection more beside a full one, over HTTP/2 and over HTTP/3; (C4e) 58 with sessions resumed; (C5) 63 with the five
+ * through proxies, and 80 since. */
+#define STEPS 80
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
  * server's threads are done with the step before: every step is one connection, and the next
@@ -679,7 +684,7 @@ static void step_reset(void)
  * only between connections (step), so no other thread is allocating for the step before - or, where a
  * connection is kept, after a request whose answer leaves the worker nothing to allocate once its done()
  * has run (upstream_steps' /vast is followed by one for that). The last table takes any step past STEPS
- * (never: the scenario has 55). Rests first when asked to (step_rest_ms). */
+ * (never: the scenario has 63). Rests first when asked to (step_rest_ms). */
 static void step_enter(const char *name)
 {
     if (step_rest_ms != 0)
@@ -3263,6 +3268,147 @@ static int h3_origin_steps(int run, httpasm_server *client)
     return result;
 }
 
+/* ---- (M5's client, C5) The upstream client through proxies under the sweeps: its members are proxies - this program's own
+ * (proxy_peer.h), which tunnels to the scenario's servers, or one of those servers itself, which answers a request for a whole
+ * URI as a proxy's origin would. */
+
+/* tunnel_asked: on_tunnel of the steps below. A dial's first CONNECT goes as the options say (0); each refused one is answered from
+ * inside the call with a value; how its way ended (tunnel 0) changes nothing. context: the server whose worker asks; upstream: unused; tunnel, refusal: as
+ * httpasm.h gives them. Returns 1 when the answer was posted, 0 when none comes: the refusal stands then (an answer refused for memory). */
+static int tunnel_asked(void *context, httpasm_upstream *upstream, uint64_t tunnel, const httpasm_client_response *refusal)
+{
+    static const char value[] = "Basic ZmF1bHRzOmZhdWx0cw==";
+    (void)upstream;
+    return tunnel != 0 && refusal != NULL && httpasm_upstream_tunnel_authorize(context, tunnel, (const uint8_t *)value, sizeof value - 1) == 0;
+}
+
+/* proxied: an upstream of one member, a proxy at port of 127.0.0.1, with upstream_steps' short windows and for the same reason.
+ * proxy: how it leads to the origin (copied, but for its TLS pointers); flags: what is spoken with the origin, under tls and
+ * options where that is TLS (kept by pointer until the upstream goes), else NULL. Returns it, or NULL (a failure the sweeps made). */
+static httpasm_upstream *proxied(uint16_t port, const httpasm_upstream_proxy *proxy, uint32_t flags,
+                                 const httpasm_tls13_client_config *tls, const httpasm_tls13_client_options *options)
+{
+    httpasm_upstream_member member;
+    memset(&member, 0, sizeof member);
+    member.address = loopback_address(port);
+    member.flags = flags;
+    httpasm_upstream_options uo;
+    memset(&uo, 0, sizeof uo);
+    uo.members = &member;
+    uo.member_count = 1;
+    uo.connect_timeout_ms = 500;
+    uo.response_timeout_ms = 1000;
+    uo.try_duration_ms = 300;
+    uo.proxy = proxy;
+    uo.tls = tls;
+    uo.tls_options = options;
+    int error = 0;
+    return httpasm_upstream_create(&uo, &error);
+}
+
+/* tunnel_get: this program's proxy started as script says, an upstream that goes through it as proxied's arguments say, GETs of / and
+ * then of target (expected octets) over the tunnel, posted from client; the upstream released, the proxy stopped. Returns 0, or 16 when
+ * the proxy could not be made, create refused, or an answer was another. */
+static int tunnel_get(httpasm_server *client, const pp_script *script, const httpasm_upstream_proxy *proxy, uint32_t flags,
+                      const httpasm_tls13_client_config *tls, const httpasm_tls13_client_options *options, const char *target,
+                      size_t expected)
+{
+    int at = pp_start(script);
+    if (at < 0)
+        return 16;
+    httpasm_upstream *upstream = proxied((uint16_t)at, proxy, flags, tls, options);
+    int result = upstream != NULL && post_wait(client, upstream, "/", 2) == 0 && post_wait(client, upstream, target, expected) == 0 ? 0 : 16;
+    httpasm_upstream_destroy(upstream);
+    pp_stop();
+    return result;
+}
+
+/* tunnel_steps: the scenario's cleartext server (port) through proxies, posted from client (upstream_steps' server that never listens), in
+ * three steps:
+ *   - CONNECT, whose own field makes its head longer than create's first room (ha_tunnel_create, twice over), refused twice, on_tunnel
+ *     answering (tunnel_asked: httpasm_upstream_tunnel_authorize's record): once by a 407 whose connection carries the next CONNECT, once by one
+ *     whose 20,000 octets of fields outgrow the input (tunnel_read under tunnel_steps, input_grow) and whose connection closes, so that the
+ *     dial moves to another (tunnel_move); then / and /big over HTTP/1.1 through it;
+ *   - SOCKS 5 with a user name and a password, then / and /huge over HTTP/2 through it;
+ *   - this server as an HTTP proxy that reads the requests (FORWARD): one whose own 5,000-octet field and the proxy's credentials outgrow the
+ *     head's first room, and one that brings a Proxy-Authorization of its own.
+ * Every allocation and system call on the way fails in turn under the sweeps. Each step is entered whether it runs or not; each runs only while
+ * run is set and every request before it was answered. Returns 0, or 16 when an API refused or a request failed. */
+static int tunnel_steps(uint16_t port, int run, httpasm_server *client)
+{
+    static char wide_refusal[20200];
+    static uint8_t wide_value[5000];
+    if (wide_refusal[0] == 0) {
+        int n = snprintf(wide_refusal, sizeof wide_refusal, "HTTP/1.1 407 Again\r\nContent-Length: 0\r\nConnection: close\r\nX-Wide: ");
+        memset(wide_refusal + n, 'w', 20000);
+        memcpy(wide_refusal + n + 20000, "\r\n\r\n", 5);
+        memset(wide_value, 'v', sizeof wide_value);
+    }
+    const pp_refusal refusals[2] = {
+        { "HTTP/1.1 407 No\r\nProxy-Authenticate: Basic realm=\"f\"\r\nContent-Length: 2\r\n\r\nno",
+          sizeof "HTTP/1.1 407 No\r\nProxy-Authenticate: Basic realm=\"f\"\r\nContent-Length: 2\r\n\r\nno" - 1, 0 },
+        { wide_refusal, strlen(wide_refusal), 1 },
+    };
+    int result = run ? 0 : 16;
+    step_enter("the upstream client: a tunnel through a proxy that refuses twice (CONNECT, answered by on_tunnel), GETs of / and /big");
+    if (result == 0) {
+        const httpasm_field agent = { (const uint8_t *)"User-Agent", wide_value, 10, 2500, 0, 0, 0 };
+        httpasm_upstream_proxy proxy;
+        memset(&proxy, 0, sizeof proxy);
+        proxy.kind = HTTPASM_UPSTREAM_PROXY_CONNECT;
+        proxy.host = (const uint8_t *)"origin.test";
+        proxy.host_length = 11;
+        proxy.port = 80;
+        proxy.fields = &agent;
+        proxy.field_count = 1;
+        proxy.on_tunnel = tunnel_asked;
+        proxy.tunnel_context = client;
+        const pp_script script = { .origin = port, .refusals = refusals, .refusal_count = 2 };
+        result = tunnel_get(client, &script, &proxy, HTTPASM_UPSTREAM_MEMBER_PLAIN, NULL, NULL, "/big", sizeof big_body);
+    }
+    step_enter("the upstream client: HTTP/2 through a SOCKS 5 server that asks for a user name, GETs of / and /huge");
+    if (result == 0) {
+        httpasm_upstream_proxy proxy;
+        memset(&proxy, 0, sizeof proxy);
+        proxy.kind = HTTPASM_UPSTREAM_PROXY_SOCKS5;
+        proxy.host = (const uint8_t *)"origin.test";
+        proxy.host_length = 11;
+        proxy.port = 80;
+        proxy.user = (const uint8_t *)"faults";
+        proxy.user_length = 6;
+        proxy.password = (const uint8_t *)"password";
+        proxy.password_length = 8;
+        const pp_script script = { .origin = port, .socks = 1 };
+        result = tunnel_get(client, &script, &proxy, HTTPASM_UPSTREAM_MEMBER_H2C, NULL, NULL, "/huge", sizeof huge_body);
+    }
+    step_enter("the upstream client: requests to a proxy that reads them (this server), the options' credentials in one, its own in the next");
+    if (result == 0) {
+        static const char secret[] = "Basic ZmF1bHRzOmZhdWx0cw==";
+        httpasm_upstream_proxy proxy;
+        memset(&proxy, 0, sizeof proxy);
+        proxy.kind = HTTPASM_UPSTREAM_PROXY_FORWARD;
+        proxy.authorization = (const uint8_t *)secret;
+        proxy.authorization_length = sizeof secret - 1;
+        httpasm_upstream *upstream = proxied(port, &proxy, HTTPASM_UPSTREAM_MEMBER_PLAIN, NULL, NULL);
+        httpasm_field fields[2] = {
+            { (const uint8_t *)"X-Wide", wide_value, 6, sizeof wide_value, 0, 0, 0 },
+            { (const uint8_t *)"Proxy-Authorization", (const uint8_t *)secret, 19, sizeof secret - 1, 0, 0, 0 },
+        };
+        httpasm_request get = request_of("GET", "/", 0);        /* (its target there is a whole URI: any but the handler's own is "ok") */
+        get.fields = fields;
+        result = 16;
+        if (upstream != NULL) {
+            get.field_count = 1;
+            result = post_expect(client, upstream, &get, NULL, 0, 0, 200, 2);
+            get.field_count = 2;
+            if (result == 0)
+                result = post_expect(client, upstream, &get, NULL, 0, 0, 200, 2);
+        }
+        httpasm_upstream_destroy(upstream);
+    }
+    return result;
+}
+
 /* upstream_steps: (M5's merge of phase G, 2026-12-12: the coverage gate's allocation and system-call paths of
  * upstream.asm) phase G's upstream client, its origin this same cleartext server (port): an upstream (its three
  * allocations; short windows, so a request a failure keeps from going out ends within the child's budget); a server
@@ -3274,7 +3420,8 @@ static int h3_origin_steps(int run, httpasm_server *client)
  * server of its own - its create, a request needing the handler's heap area, a live update; then (C3d step 4) the
  * client's HTTP/2, from the same server that never listens: an H2C member on this server (h2c_steps) and a scripted
  * origin's frames (origin_steps); then (C4b) its HTTP/3: an H3 member on this server's UDP side (h3_member_steps) and a
- * scripted QUIC origin (h3_origin_steps), only while quic says that side served every step before. Every allocation and
+ * scripted QUIC origin (h3_origin_steps), only while quic says that side served every step before; then (C5) proxies between it and
+ * this server (tunnel_steps). Every allocation and
  * system call on the way fails in turn under the sweeps. Each step is entered whether it runs or not, so the steps after keep their numbers; only run (run != 0)
  * while the server answered every step before (as the fetches: under a failure that keeps it from answering, each wait
  * would run its whole window). Returns 0, or 16 when an API refused or a request failed. */
@@ -3417,6 +3564,10 @@ static int upstream_steps(uint16_t port, int run, int quic)
     h3 = h3_origin_steps(client != NULL && result == 0 && quic, client);
     if (result == 0 && quic)
         result = h3;
+    /* (C5) Its ways through a proxy, the same way. */
+    int tunnels = tunnel_steps(port, client != NULL && result == 0, client);
+    if (result == 0)
+        result = tunnels;
     step_enter("the upstream client: the servers' stop and destroy, the proxy and the upstream released");
     if (front != NULL) {
         httpasm_server_stop(front);
@@ -3758,13 +3909,61 @@ static int tls_race_steps(uint16_t port, const httpasm_tls13_client_options *opt
     return result;
 }
 
+/* tls_tunnel_steps: (C5) the upstream client's TLS layers through a proxy, the HTTPS server's (port, options its server name) the origin or the
+ * proxy itself, in two steps, posted from a server of their own that never listens:
+ *   - forward: that server as a proxy spoken to over TLS that reads the requests: its layer is all of a dial's way (ha_tunnel_start);
+ *   - else this program's proxy over TLS, under the HTTPS server's own configuration for http/1.1 alone, which refuses one CONNECT and
+ *     grants the next: the origin's TLS inside the proxy's, two layers on one socket, with HTTP/1.1 (/ and /big) and then HTTP/2 over them.
+ * Every allocation - each layer's block among them - and every system call fails in turn under the sweeps. Returns 0, or 17 when an API refused or a
+ * request failed. */
+static int tls_tunnel_steps(uint16_t port, const httpasm_tls13_client_options *options, int forward)
+{
+    static const char refused[] = "HTTP/1.1 407 No\r\nContent-Length: 2\r\n\r\nno";
+    static const pp_refusal refusal = { refused, sizeof refused - 1, 0 };
+    httpasm_server_options o;
+    memset(&o, 0, sizeof o);
+    o.flags = HTTPASM_SERVER_NO_LISTEN | (scenario_flags & HTTPASM_SERVER_URING);
+    o.workers = 1;
+    int error = 0, result = 17;
+    httpasm_server *client = httpasm_server_create(&o, &error);
+    if (client == NULL)
+        return 17;
+    if (httpasm_server_start(client) == 0) {
+        httpasm_upstream_proxy proxy;
+        memset(&proxy, 0, sizeof proxy);
+        proxy.tls = &tls_client_config;
+        proxy.tls_options = options;
+        if (forward) {
+            proxy.kind = HTTPASM_UPSTREAM_PROXY_FORWARD;
+            httpasm_upstream *upstream = proxied(port, &proxy, HTTPASM_UPSTREAM_MEMBER_PLAIN, NULL, NULL);
+            if (upstream != NULL && post_wait(client, upstream, "/", 2) == 0 && post_wait(client, upstream, "/again", 2) == 0)
+                result = 0;
+            httpasm_upstream_destroy(upstream);
+        } else {
+            proxy.kind = HTTPASM_UPSTREAM_PROXY_CONNECT;
+            proxy.host = (const uint8_t *)"origin.test";
+            proxy.host_length = 11;
+            proxy.port = 443;
+            proxy.on_tunnel = tunnel_asked;
+            proxy.tunnel_context = client;
+            const pp_script script = { .tls = &tls_server_h1_config, .origin = port, .refusals = &refusal, .refusal_count = 1 };
+            if (tunnel_get(client, &script, &proxy, HTTPASM_UPSTREAM_MEMBER_TLS, &tls_client_config, options, "/big", sizeof big_body) == 0
+                && tunnel_get(client, &script, &proxy, HTTPASM_UPSTREAM_MEMBER_TLS, &tls_h2_config, options, "/big", sizeof big_body) == 0)
+                result = 0;
+        }
+        httpasm_server_stop(client);
+    }
+    httpasm_server_destroy(client);
+    return result;
+}
+
 /* https_steps: the scenario's HTTPS half (this file's header): a server under
  * tls_server_config and the connections to it, each a step. Returns 0, or how far it got as
  * scenario() reports it: 5 the server's create refused, 6 its start, 7 the client's TLS
  * connect (the handshake included), 8 a request over it, (M5's C1) 17 the upstream client's TLS
  * member (tls_member_steps) - (C3d step 4) or its members that speak h2 (tls_h2_member_steps,
  * tls_adopt_steps; the server's tls_select is faults_tls_select for the latter), or (C4c) the
- * raced one (tls_race_steps). */
+ * raced one (tls_race_steps), or (C5) its layers through a proxy (tls_tunnel_steps). */
 static int https_steps(void)
 {
     static const char h1[] = "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
@@ -3823,6 +4022,12 @@ static int https_steps(void)
         result = 17;
     step_enter("HTTPS: a raced member whose origin has no HTTP/3 (posted GETs of /, /big and / over TCP, HTTP/3 refused each time)");
     if (result == 0 && tls_race_steps(port, &options) != 0)
+        result = 17;
+    step_enter("HTTPS: the upstream client's requests to a proxy over TLS that reads them (this server)");
+    if (result == 0 && tls_tunnel_steps(port, &options, 1) != 0)
+        result = 17;
+    step_enter("HTTPS: TLS to the origin through a tunnel through a proxy over TLS (two layers): GETs of / and /big over HTTP/1.1 and HTTP/2");
+    if (result == 0 && tls_tunnel_steps(port, &options, 0) != 0)
         result = 17;
     step_enter("HTTPS: HTTP/2 GET / over TLS");
     tls_exchange(port, &tls_h2_config, h2, sizeof h2 - 1);

@@ -118,27 +118,57 @@ internal sealed partial class WorkersEngine
     }
 
     /// <summary>
-    /// on_tunnel (httpasm.h), on a worker: a CONNECT is about to be sent, and an upstream's proxy may have to be told who asks. Never throws into the
-    /// worker, and never keeps it: what takes time is answered from .NET's pool.
+    /// on_tunnel (httpasm.h), on a worker: a CONNECT is about to be sent, and an upstream's proxy may have to be told who asks; or a dial that asked is
+    /// over. Never throws into the worker, and never keeps it: what takes time is answered from .NET's pool.
     /// </summary>
     /// <param name="context">The engine (<see cref="Self"/>).</param>
     /// <param name="upstream">The upstream that dials.</param>
-    /// <param name="tunnel">The question's number.</param>
-    /// <param name="refusal">Null for a dial's first CONNECT; the proxy's answer to the one before otherwise, valid for this call.</param>
-    /// <returns>1: <see cref="Authorize"/> says it, now or later; 0: nobody does - a first CONNECT goes without, a refusal stands.</returns>
+    /// <param name="tunnel">The question's number; 0: no question, the dial is over.</param>
+    /// <param name="answer">The proxy's answer to the CONNECT before, or the dial's end, valid for this call; null for a dial's first CONNECT.</param>
+    /// <returns>For a question 1: <see cref="Authorize"/> says it, now or later; 0: nobody does - a first CONNECT goes without, a refusal stands. For an
+    /// end as <see cref="End"/>.</returns>
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static unsafe int OnTunnel(nint context, nint upstream, ulong tunnel, HttpAsmClientResponse* refusal)
+    private static unsafe int OnTunnel(nint context, nint upstream, ulong tunnel, HttpAsmClientResponse* answer)
     {
         try
         {
-            return GCHandle.FromIntPtr(context).Target is WorkersEngine engine && engine._tunnels.TryGetValue(upstream, out var way)
-                ? refusal is null ? engine.AskFirst(way, tunnel) : engine.AskAgain(way, tunnel, refusal)
-                : 0;
+            if (GCHandle.FromIntPtr(context).Target is not WorkersEngine engine || !engine._tunnels.TryGetValue(upstream, out var way))
+                return 0;
+            return tunnel == 0 ? End(way, answer) : answer is null ? engine.AskFirst(way, tunnel) : engine.AskAgain(way, tunnel, answer);
         }
         catch (Exception)
         {
-            return 0;
+            // Of a question: nobody answers it. Of an end: a proxy whose proof could not be judged has proved nothing.
+            return tunnel == 0 ? 1 : 0;
         }
+    }
+
+    /// <summary>The end of a dial that asked: told to who answered it, which lets go of what it kept for it and judges the answer that opened the tunnel.</summary>
+    /// <param name="way">The way.</param>
+    /// <param name="answer">The end: the last question's number, and the 2xx with its fields or the status 0.</param>
+    /// <returns>0: the tunnel is used, or there is none; 1: it is not, and its requests fail (<see cref="HttpRequestError.UserAuthenticationError"/>).</returns>
+    private static unsafe int End(ProxyWay way, HttpAsmClientResponse* answer)
+    {
+        if (way.Proxy.Over is not { } over)
+            return 0;
+        ref var head = ref answer->Head;
+        return over(new TunnelEnd(head.Connection, head.Status, Values(ref head, "Proxy-Authenticate"u8), Values(ref head, "Proxy-Authentication-Info"u8))) ? 0 : 1;
+    }
+
+    /// <summary>Copies a field's values out of an answer of the proxy's, for its memory is gone after the call that brought it.</summary>
+    /// <param name="head">The answer's head.</param>
+    /// <param name="name">The field's name, in any case.</param>
+    /// <returns>Each field's octets, in their order; none without any.</returns>
+    private static unsafe byte[][] Values(ref HttpAsmResponseHead head, ReadOnlySpan<byte> name)
+    {
+        var values = new List<byte[]>();
+        for (var i = 0; i < head.FieldCount; i++)
+        {
+            ref var field = ref head.Fields[i];
+            if (Ascii.EqualsIgnoreCase(new ReadOnlySpan<byte>(field.Name, (int)field.NameLength), name))
+                values.Add(new ReadOnlySpan<byte>(field.Value, (int)field.ValueLength).ToArray());
+        }
+        return [.. values];
     }
 
     /// <summary>A dial's first CONNECT: what the proxy's credentials know already goes with it, which saves the refusal.</summary>
@@ -165,16 +195,9 @@ internal sealed partial class WorkersEngine
         ref var head = ref refusal->Head;
         if (head.Status != 407)
             return 0;
-        var challenges = new List<byte[]>();
-        for (var i = 0; i < head.FieldCount; i++)
-        {
-            ref var field = ref head.Fields[i];
-            if (Ascii.EqualsIgnoreCase(new ReadOnlySpan<byte>(field.Name, (int)field.NameLength), "Proxy-Authenticate"u8))
-                challenges.Add(new ReadOnlySpan<byte>(field.Value, (int)field.ValueLength).ToArray());
-        }
         var room = stackalloc byte[64];
         var endPoint = new ReadOnlySpan<byte>(room, Native.UpstreamEndPoint(refusal, room)).ToArray();
-        var question = new TunnelQuestion(way.Target, tunnel, head.Connection, head.Status, [.. challenges], (head.Flags & Native.HeadKeepAlive) != 0, endPoint);
+        var question = new TunnelQuestion(way.Target, tunnel, head.Connection, head.Status, Values(ref head, "Proxy-Authenticate"u8), (head.Flags & Native.HeadKeepAlive) != 0, endPoint);
         // (the flow of whoever sent a request last on this thread is none of the credentials')
         ThreadPool.UnsafeQueueUserWorkItem(static s => _ = s.engine.AnswerAsync(s.way, s.question), (engine: this, way, question), preferLocal: false);
         return 1;

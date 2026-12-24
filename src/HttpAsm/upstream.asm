@@ -1362,8 +1362,7 @@ httpasm_upstream_post_streamed:
 .closed:
     mov     rdi, rbp
     call    httpasm_upstream_destroy
-    mov     rdi, [r12 + usend.bytes]
-    call    free wrt ..plt
+    HA_FREE_OCTETS r12
     mov     rdi, r12
     call    free wrt ..plt
     mov     eax, -ECANCELED
@@ -2886,6 +2885,7 @@ up_write:
     test    rax, rax
     cmovnz  rdx, rax                        ; (C2: Expect) no further than the head while the body is held
     sub     rdx, [rbx + UPX + upx.written]
+    HA_DECLASSIFY_MEM rsi, rdx              ; (C5) in the clear, a proxy's credentials among it: tunnel.asm's tunnel_write says why
     mov     r10d, MSG_NOSIGNAL | MSG_DONTWAIT
     xor     r8d, r8d
     xor     r9d, r9d
@@ -3256,6 +3256,7 @@ utls_layer_flush:
     mov     edi, [rbx + conn.fd]
     mov     rsi, [rsp]
     mov     rdx, rax
+    HA_DECLASSIFY_MEM rsi, rdx              ; (C5) records, sealed: public, whatever they hold
     mov     r10d, MSG_NOSIGNAL | MSG_DONTWAIT
     xor     r8d, r8d
     xor     r9d, r9d
