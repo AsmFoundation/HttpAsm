@@ -1535,6 +1535,8 @@ struc utunnel
     .step:              resd 1  ; UTUN_*
     .flags:             resd 1  ; UTF_*
     .number:            resq 1  ; what on_tunnel was told and its answer names, while one is awaited; else 0
+    .last:              resq 1  ; the last question's number, by which the next one and the way's end are told whose dial they are; 0: none was
+                                ; asked, or the end was told
     .asked:             resd 1  ; CONNECTs written so far
     .pad:               resd 1
     .out:               resq 1  ; the message that is due or was sent (malloc'd: a secret may be in it), or 0
@@ -1545,7 +1547,7 @@ struc utunnel
     .head_length:       resq 1  ;   its head's octets, which stay in the input while a refusal's content is read out behind them
     .left:              resq 1  ;   that content's octets still to come, or (chunked) those it may still take
     .socks:             resb httpasm_socks_size
-    .response:          resb httpasm_client_response_size   ; the answer, as on_tunnel hears a refusal
+    .response:          resb httpasm_client_response_size   ; the answer, as on_tunnel hears it
 endstruc
 UTUN_TLS            equ 1       ; the proxy's TLS handshake
 UTUN_ASK            equ 2       ; on_tunnel said that an answer comes: it is awaited, the connection not looked at

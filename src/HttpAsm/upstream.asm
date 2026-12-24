@@ -1415,8 +1415,7 @@ httpasm_upstream_post_streamed:
 .closed:
     mov     rdi, rbp
     call    httpasm_upstream_destroy
-    mov     rdi, [r12 + usend.bytes]
-    call    free wrt ..plt
+    HA_FREE_OCTETS r12
     mov     rdi, r12
     call    free wrt ..plt
     mov     eax, -ECANCELED

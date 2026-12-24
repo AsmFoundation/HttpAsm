@@ -227,6 +227,7 @@ typedef struct httpasm_request {
  *   EHOSTUNREACH, ENETUNREACH         no route leads to the proxy
  *   ETIMEDOUT                         the tunnel was not open in time: the proxy is silent, or waits itself
  *   ECONNRESET, EPIPE                 the proxy closed the connection before the tunnel was open
+ *   EACCES                            on_tunnel would not have the tunnel that the proxy had opened
  *   HTTPASM_ERROR_TLS_ALERT + alert   no TLS connection to the proxy itself: its certificate is not trusted, or
  *                                     is another name's, or the two have no version or cipher in common; with
  *                                     HTTPASM_ERROR_TLS_PEER it is the proxy that ended it
@@ -316,7 +317,8 @@ typedef struct httpasm_response_head {
     uint16_t reserved1;
     uint64_t connection;            /* (M5's client, C5) an upstream's answer to a request with HTTPASM_REQUEST_PIN: the
                                        connection it came over, pinned: it waits, once this answer is whole, for the
-                                       request that names it ("Pinned connections"). 0: none waits */
+                                       request that names it ("Pinned connections"). 0: none waits. For on_tunnel: the
+                                       number of the question whose CONNECT it answers */
     uint64_t library;               /* (C5) the library's own (httpasm_upstream_end_point) */
 } httpasm_response_head;
 
@@ -10301,23 +10303,39 @@ typedef enum httpasm_upstream_proxy_kind {
     HTTPASM_UPSTREAM_PROXY_SOCKS5 = 5   /* SOCKS 5 (RFC 1928): to a name, an IPv4 or an IPv6 address */
 } httpasm_upstream_proxy_kind;
 
-/* (C5) CONNECT is about to be sent: who has its Proxy-Authorization? Called on the worker for each CONNECT of a dial -
- * the first, refusal NULL, and the next after every answer that is no 2xx, refusal that answer: its status and its
- * fields, valid during the call alone, its content read out before and dropped (body NULL). Return
+/* (C5) What the way of a dial through an HTTP proxy asks of whoever has the credentials, and how it ended. Called on the worker,
+ * each dial that gets as far as a CONNECT:
+ *
+ * Before each CONNECT, tunnel not 0: who has its Proxy-Authorization? answer is NULL for a dial's first; for each one after
+ * it, the proxy's answer to the CONNECT before, which is no 2xx: its status and its fields, valid during the call alone,
+ * its content read out before and dropped (body NULL). Return
  *   0  nobody: the first CONNECT goes with the options' authorization, or without one; a refusal stands, and the
  *      requests that wait for the tunnel hear -(HTTPASM_ERROR_PROXY_STATUS + its status);
- *   1  the answer comes: httpasm_upstream_tunnel_authorize(server, tunnel, ...), from inside this call or any time
+ *   1  the value comes: httpasm_upstream_tunnel_authorize(server, tunnel, ...), from inside this call or any time
  *      later, from any thread. The dial waits for it, within its connect_timeout_ms.
- * tunnel is a number for this one question, unlike any other in the process: an answer that comes too late, twice or
- * never finds nothing and leaves nothing behind.
- * HTTPASM_RESPONSE_HEAD_KEEP_ALIVE in refusal's head.flags says that the next CONNECT goes on the same connection -
- * what a connection proves by itself, as NTLM does, holds there alone; without it the dial goes on over a new one. A
- * dial sends 16 CONNECTs at most: the last refusal stands.
+ * tunnel is a number for this one question, unlike any other in the process: a value that comes too late, twice or
+ * never finds nothing and leaves nothing behind. answer's head.connection is the number of the question whose CONNECT it
+ * refuses: what was begun with that one, as NTLM and Negotiate begin, goes on with this one, and several dials may be on
+ * their way at once. HTTPASM_RESPONSE_HEAD_KEEP_ALIVE in answer's head.flags says that the next CONNECT goes on the same
+ * connection - what a connection proves by itself, as NTLM does, holds there alone; without it the dial goes on over a new
+ * one. A dial sends 16 CONNECTs at most: the last refusal stands.
+ *
+ * Once more, tunnel 0, when the way is over. answer's head.connection is the number of the dial's last question, and
+ * nothing more comes of it: what was kept under it may go. answer's head.status says how: the 2xx that opened the tunnel,
+ * with its fields (Proxy-Authentication-Info, or Negotiate's last token), or 0, no tunnel came of it - refused, failed, out of
+ * time, or nobody wants it any more. Return 0. Anything else at a 2xx refuses the proxy, which did not prove who it is, say:
+ * nothing goes into the tunnel, and the requests that wait for it hear -(HTTPASM_ERROR_PROXY + EACCES). It may come while a value is
+ * still being made on another thread, and after the requests heard of their end.
+ *
+ * It may be called until every server whose workers carried the upstream's requests has stopped (httpasm_server_stop
+ * returned), and not after: context has to last as long. Releasing the upstream ends no dial, and one of HTTP/2's outlives
+ * the requests that began it, to the end of its window.
+ *
  * Footgun: it runs inside the worker's loop, for several dials at once when several workers dial: be quick, and answer
  * from another thread what takes time. Return 1 without ever answering, and the dial holds its requests to the end of
  * its window (-(HTTPASM_ERROR_PROXY + ETIMEDOUT)). */
 typedef int (*httpasm_upstream_tunnel_fn)(void *context, httpasm_upstream *upstream, uint64_t tunnel,
-                                          const httpasm_client_response *refusal);
+                                          const httpasm_client_response *answer);
 
 /* (C5) An upstream's proxy (104 octets, struct id 118). Copied by httpasm_upstream_create, every octet its pointers
  * name too, but for the two TLS ones, which are kept as they are and must outlive the upstream. Zero what a kind does
@@ -10355,8 +10373,9 @@ typedef struct httpasm_upstream_proxy {
                                            store takes any certificate, and the proxy is told credentials */
     const httpasm_tls13_client_options *tls_options;  /* the proxy's name, for SNI and its certificate, as the
                                            options' is the origin's; NULL: none */
-    httpasm_upstream_tunnel_fn on_tunnel;  /* CONNECT: asked before each one; NULL: nobody is, and a refusal stands */
-    void *tunnel_context;               /* its first argument */
+    httpasm_upstream_tunnel_fn on_tunnel;  /* CONNECT: asked before each one, told when the way is over; NULL: nobody is, and a
+                                           refusal stands */
+    void *tunnel_context;               /* its first argument, for as long as it may be called */
 } httpasm_upstream_proxy;
 
 /* An upstream's settings (120 octets: 72 in M5's C1, 80 with C2's expectation window, 88 with C3c's ping, 96 with
@@ -10529,7 +10548,7 @@ int httpasm_upstream_unpin(httpasm_server *server, uint64_t connection);
 
 /* What binds a token to the TLS connection an answer came over (httpasm_tls_server_end_point, of the certificate its
  * server showed), inside the callback that brought it: done() or head() for a request with HTTPASM_REQUEST_PIN, pinned
- * or not - or on_tunnel for a refusal, whose connection is the one to the proxy. Returns the octets written, 32, 48 or
+ * or not - or on_tunnel for the proxy's answer, whose connection is the one to the proxy. Returns the octets written, 32, 48 or
  * 64; 0: nothing binds, for the connection is in the clear, or HTTP/2's or HTTP/3's, or the certificate gives none.
  * Footgun: not after the callback returned: the connection that answer points to may be gone. */
 int httpasm_upstream_end_point(const httpasm_client_response *answer, uint8_t out[64]);

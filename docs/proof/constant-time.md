@@ -32,7 +32,7 @@ offers (v1, v2, v3), and the engines whole:
 - the private keys' loaders over secret key files, PKCS #12 files opened with a secret password, the
   password-based key derivations;
 - HTTP's Basic and Digest with the user name and the password secret, for every hash Digest has: the sessions made, requests
-  answered, the server's proofs checked, right and wrong.
+  answered, the server's proofs checked, right and wrong;
 - a proxy's credentials, from the call that takes them to the socket: SOCKS' messages, an upstream made with each kind's, a callback's answers,
   and whole dials and requests through a proxy, in the clear and over TLS.
 
