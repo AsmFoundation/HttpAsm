@@ -703,6 +703,24 @@ public sealed class ClientTests
     }
 
     /// <summary>
+    /// (M5's client, C5) The interim answers before one final answer have a head's bound together, 64 KiB: that many pass, for each request on the connection anew, and with one octet more the
+    /// call ends (HEAD_TOO_LARGE), its connection closed. A server that sent nothing else had held the call for as long as it liked, since the connect's timeout bounds a wait for octets alone.
+    /// </summary>
+    [Fact]
+    public void BoundsInterimAnswersTogether()
+    {
+        Platform.RequireLinuxX64();
+        const string final = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfinal";
+        string whole = Encoding.Latin1.GetString(UpstreamPathTests.Interim(65_536, 8)), past = Encoding.Latin1.GetString(UpstreamPathTests.Interim(65_537, 3));
+        using var server = new CannedServer([whole + final, whole + final, past + final], close: true);
+        using var client = new AsmClient(server.Port);
+        Assert.Equal("final", client.Send("GET", "/").Text);
+        Assert.Equal("final", client.Send("GET", "/").Text);
+        Assert.Equal(ErrorRule.Of(ParseError.HeadTooLarge), client.Send("GET", "/").Result);
+        Assert.Equal(-107, client.Send("GET", "/").Result);
+    }
+
+    /// <summary>
     /// A chunked answer's trailers take the client's field records the head left
     /// (HTTPASM_CLIENT_FIELDS, 256): after a head of one field, 255 trailer fields are read whole
     /// and 256 are refused with TOO_MANY_FIELDS. A malformed trailer line is refused with its own

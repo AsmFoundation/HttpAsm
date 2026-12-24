@@ -9124,7 +9124,8 @@ int httpasm_client_cancel(httpasm_client *client);
  * (chunked decoded, trailers apart, or until the close). 0; -(HTTPASM_ERROR_RULE + the rule's
  * HTTPASM_ERROR_*) for a request the writer refuses (nothing sent) or an invalid response
  * (connection closed; a trailer section's rule too, and the limits of HTTPASM_CLIENT_FIELDS:
- * HTTPASM_ERROR_TOO_MANY_FIELDS); -errno for I/O
+ * HTTPASM_ERROR_TOO_MANY_FIELDS, and of the 1xx before one answer, 64 KiB together:
+ * HTTPASM_ERROR_HEAD_TOO_LARGE); -errno for I/O
  * (ETIMEDOUT, ECONNRESET, ENOMEM; connection closed) - httpasm_client_limit's bounds among them:
  * -EMSGSIZE for a response past its max_response, -ETIMEDOUT past its total_ms (connection
  * closed); -ENOTCONN once the connection is closed,
@@ -9144,7 +9145,8 @@ int httpasm_client_cancel(httpasm_client *client);
  * server's SETTINGS_MAX_FIELD_SECTION_SIZE (HTTPASM_ERROR_HEAD_TOO_LARGE): refused,
  * -(HTTPASM_ERROR_RULE + rule), nothing sent. A malformed response - its head's rule, DATA past or
  * short of content-length or where none may come (HTTPASM_ERROR_CONTENT_LENGTH), a section past
- * 64 KiB, 128 fields or QPACK's integers - fails the request alone, -(HTTPASM_ERROR_RULE + rule):
+ * 64 KiB (the interim ones' together too), 128 fields or QPACK's integers - fails the request alone,
+ * -(HTTPASM_ERROR_RULE + rule):
  * the stream is stopped and reset (H3_MESSAGE_ERROR, RFC 9114 4.1.2; H3_EXCESSIVE_LOAD past the
  * limits) and the connection goes on; so does a request past max_response (-EMSGSIZE) or past
  * total_ms or the connect's timeout_ms without a datagram (-ETIMEDOUT), its stream cancelled
@@ -10574,7 +10576,10 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
  *   -EPIPE         the same, met by a send
  *   -EMSGSIZE      the answer is larger than max_response
  *   -(HTTPASM_ERROR_PROXY + ...)  (M5's client, C5) the way through a proxy failed: nothing was sent to the origin
- *   -(HTTPASM_ERROR_RULE + a rule's HTTPASM_ERROR_*)  an invalid answer (its framing, its head, an interim 101)
+ *   -(HTTPASM_ERROR_RULE + a rule's HTTPASM_ERROR_*)  an invalid answer (its framing, its head, an interim 101, more
+ *                  than 64 KiB of 1xx before it: HTTPASM_ERROR_HEAD_TOO_LARGE)
+ *   -EAGAIN        (M5's client, C5) every server it went to over HTTP/2 or HTTP/3 said that it had not processed it, the
+ *                  first and three more, or until try_duration_ms passed: it may safely be sent again, whatever its method
  *   -HTTPASM_ERROR_HTTP11_REQUIRED (M5's client, C5) the server wants the request over HTTP/1.1
  *   -ENOTCONN, -EBUSY (C5) the pinned connection the request named is gone, or its answer is not
  *                  whole yet: nothing was sent
@@ -10596,7 +10601,9 @@ typedef void (*httpasm_upstream_done)(void *context, httpasm_exchange *exchange,
  * on the exchange is deferred for its connection and answerable only in done(): another
  * thread's httpasm_exchange_respond gets -EINVAL. done() never runs before this returns.
  * Requests are retried on another connection only when they provably never left (the dial
- * failed, or a kept-alive connection was found closed first), or when an idempotent request
+ * failed, or a kept-alive connection was found closed first), when an HTTP/2 or HTTP/3 server said
+ * that it had not processed them (REFUSED_STREAM, a GOAWAY, H3_REQUEST_REJECTED: three times
+ * more at most, then -EAGAIN), or when an idempotent request
  * (RFC 9110 9.2.2) was sent on a reused connection that closed before any octet of the answer
  * came (RFC 9112 9.3.1). Returns 0; -EINVAL (not in its handler or done(), a NULL argument);
  * -EOPNOTSUPP (an exchange over QUIC - HTTP/3, hq-interop - not served yet: nothing sent, the
@@ -10871,8 +10878,9 @@ int httpasm_upstream_send(httpasm_server *server, httpasm_upstream_stream *strea
  *   5. The answer: its status, its end-to-end fields (the same hop-by-hop ones left behind, and
  *      Content-Length and Date, which the server writes itself), its body; a HEAD's answer keeps
  *      the upstream's Content-Length. An upstream that fails: 504 when it timed out, 503 when the
- *      server is stopping or out of memory, 502 for everything else (refused, reset, too large,
- *      invalid) - and 502 too for an answer the client's protocol cannot carry.
+ *      server is stopping or out of memory, or the upstream says every time that it did not process
+ *      the request (-EAGAIN), 502 for everything else (refused, reset, too large, invalid) - and 502
+ *      too for an answer the client's protocol cannot carry.
  * ------------------------------------------------------------------------------------------ */
 
 typedef struct httpasm_proxy httpasm_proxy;         /* opaque */

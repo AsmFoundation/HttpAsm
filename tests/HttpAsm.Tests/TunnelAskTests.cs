@@ -576,10 +576,10 @@ public sealed class TunnelAskTests
             hop.Send("HTTP/1.1 407 No\r\nContent-Length: 100\r\n\r\nthis much");
             hop.ReadToEnd();
         });
-        using var stalled = new TunnelUpstream { Proxies = [stalls.Port], Change = o => o with { ConnectTimeoutMs = 300 }, OnTunnel = ask => ask.Status == 0 ? 0 : 1 }.Open();
+        using var stalled = new TunnelUpstream { Proxies = [stalls.Port], Change = o => o with { ConnectTimeoutMs = 2_000 }, OnTunnel = ask => ask.Status == 0 ? 0 : 1 }.Open();
         H2Call told = engine.Send(stalled.Pointer, "GET", "/");
         told.Wait();
-        Assert.Equal(-(TunnelAbi.ErrorStatus + 407), told.Error);
+        Assert.Equal(-(TunnelAbi.ErrorStatus + 407), told.Error);                       // (the refusal had two seconds to come in: 300 ms were too few once on a loaded machine, and the time's end was told)
     }
 
     /// <summary>A proxy that is gone when the next CONNECT needs a new connection: the connect's error, the proxy's.</summary>

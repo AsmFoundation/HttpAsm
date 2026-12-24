@@ -31,7 +31,17 @@ held the request, a thread of the pool and one of the origin's connections. Both
 - An answer without a Content-Length shows none. One of our own making had stood beside the server's `Transfer-Encoding: chunked`.
 - `ReasonPhrase` is the server's own over HTTP/1.1, empty where the server gave none.
 - `HttpRequestException.HttpRequestError` says what failed (the name, the connection, TLS, a cut or a broken answer), with .NET's own exception inside; it had been `Unknown` for all of them.
-- A copy of a content to a stream of the program's writes what came as it comes. It had gathered a megabyte first, so an event stream passed on stood still. Not released yet.
+- A copy of a content to a stream of the program's writes what came as it comes. It had gathered a megabyte first, so an event stream passed on stood still.
+- A `User-Agent` of several products, as .NET's typed `UserAgent` property holds it, goes out with spaces between them. It had gone out with commas, "a/1, (b), c/2".
+- A host name longer than any name is fails its request with an `HttpRequestException`. The resolver's `ArgumentOutOfRangeException` had come out. Not released yet.
+
+### Fixed: a server could keep a client asking, or reading, for as long as it liked (2026-12-25)
+
+- **A request that no server processes ends.** Over HTTP/2 and HTTP/3 a server may say that it did not process a request (REFUSED_STREAM, a GOAWAY, H3_REQUEST_REJECTED), and the
+  asynchronous client sends it again. One that said nothing else was asked thousands of times a second until `try_duration_ms` was over. Now the request goes again three times, as with .NET's
+  handler, and then ends with `-EAGAIN`: it may safely be sent again. `HttpAsmHandler` tells `HttpProtocolError`, the reverse proxy answers 503.
+- **Interim answers (1xx) have a bound:** 64 KiB together before one final answer, a head's own limit, in the blocking and the asynchronous client, over HTTP/1.1, HTTP/2 and HTTP/3. Past it
+  the request fails with `HTTPASM_ERROR_HEAD_TOO_LARGE`. A server that sent nothing else had been read at full speed for as long as the request had time. Not released yet.
 
 ### Changed: an upstream tells a broken rule apart from an errno (2026-12-24)
 
