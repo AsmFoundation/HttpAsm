@@ -15,6 +15,9 @@
 %ifndef HTTPASM_DRIVER_INC
 %define HTTPASM_DRIVER_INC
 
+; (M5's client, C5) HA_DECLASSIFY and HA_DECLASSIFY_MEM, for the constant-time check: a proxy's credentials pass through the drivers
+%include "declassify.inc"
+
 ; ---- Linux x86-64 system calls the driver makes directly (they return -errno) ----
 SYS_read            equ 0
 SYS_write           equ 1

@@ -479,6 +479,7 @@ tunnel_value:
     inc     rsi
     dec     rdx
     jnz     .octet
+    HA_DECLASSIFY rax                       ; the one verdict, which the caller is told by a refusal
     ret
 
 ; =============================================================================
@@ -1133,6 +1134,7 @@ tunnel_write:
     sub     rdx, rsi
     jz      .sent
     add     rsi, [r12 + utunnel.out]
+    HA_DECLASSIFY_MEM rsi, rdx              ; in the clear to its proxy, as the caller chose: what counts is what came of it before
     mov     edi, [rbx + conn.fd]
     mov     r10d, MSG_NOSIGNAL | MSG_DONTWAIT
     xor     r8d, r8d

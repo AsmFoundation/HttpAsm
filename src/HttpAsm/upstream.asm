@@ -2886,6 +2886,7 @@ up_write:
     test    rax, rax
     cmovnz  rdx, rax                        ; (C2: Expect) no further than the head while the body is held
     sub     rdx, [rbx + UPX + upx.written]
+    HA_DECLASSIFY_MEM rsi, rdx              ; (C5) in the clear, a proxy's credentials among it: tunnel.asm's tunnel_write says why
     mov     r10d, MSG_NOSIGNAL | MSG_DONTWAIT
     xor     r8d, r8d
     xor     r9d, r9d
@@ -3256,6 +3257,7 @@ utls_layer_flush:
     mov     edi, [rbx + conn.fd]
     mov     rsi, [rsp]
     mov     rdx, rax
+    HA_DECLASSIFY_MEM rsi, rdx              ; (C5) records, sealed: public, whatever they hold
     mov     r10d, MSG_NOSIGNAL | MSG_DONTWAIT
     xor     r8d, r8d
     xor     r9d, r9d

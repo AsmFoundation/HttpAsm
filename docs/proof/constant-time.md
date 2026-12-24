@@ -33,6 +33,8 @@ offers (v1, v2, v3), and the engines whole:
   password-based key derivations;
 - HTTP's Basic and Digest with the user name and the password secret, for every hash Digest has: the sessions made, requests
   answered, the server's proofs checked, right and wrong.
+- a proxy's credentials, from the call that takes them to the socket: SOCKS' messages, an upstream made with each kind's, a callback's answers,
+  and whole dials and requests through a proxy, in the clear and over TLS.
 
 **A negative control runs first:** a branch on a secret octet, which memcheck must report. A clean run
 then means memcheck saw through the client requests that mark the secrets, not that it saw nothing.
@@ -43,17 +45,18 @@ CI runs it on every push (`tests/ct/run.sh`).
 
 Some values computed from a secret are public by design, and are made defined where they are computed
 (`HA_DECLASSIFY`, which the ConstantTime build turns into valgrind's client request and every other build
-into nothing). There are 111 such sites, each commented in its source with the reason, in 31 files. They
+into nothing). There are 116 such sites, each commented in its source with the reason, in 34 files. They
 fall into a few kinds:
 
 - **A verdict:** whether an AEAD tag, a signature or a Finished message verified. The peer learns it
   anyway, from whether the connection goes on.
 - **A refusal:** a key out of range, X25519's and X448's all-zero output, a candidate key HPKE refuses;
-  and RFC 6979's nonce, redrawn in the rare case that the first one is out of range.
+  RFC 6979's nonce, redrawn in the rare case that the first one is out of range; and credentials that no field or no SOCKS message may hold, one
+  verdict over every octet.
 - **A length, once authentic:** a record's or a packet's length after its tag verified, a decrypted
   structure's length.
 - **What goes on the wire, or to its owner:** a public key, a signature, a ciphertext once made; the
-  inner hello an ECH server decrypts for itself.
+  inner hello an ECH server decrypts for itself; credentials for a proxy that is spoken to in the clear, at the moment they leave.
 
 ## What memcheck cannot see
 

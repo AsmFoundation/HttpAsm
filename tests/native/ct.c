@@ -74,7 +74,11 @@
  * and TLS 1.3's QUIC mode (ct_quic_tls, M4 step 3: both engines through httpasm_tls13_quic_*, every
  * draw and the server's key secret - a full handshake with its tickets, a 0-RTT resumption
  * accepted, a HelloRetryRequest, a level discarded, a forged Finished - each level's secrets
- * handed over by httpasm_tls13_quic_secret and compared only once published).
+ * handed over by httpasm_tls13_quic_secret and compared only once published); and a proxy's credentials
+ * (proxies(), M5's client, C5: Proxy-Authorization's value, SOCKS' user name, password and user id - SOCKS' messages
+ * by hand, an upstream made with each kind's, on_tunnel's answers, and whole dials and requests through a proxy of this
+ * process's own, proxy_peer.h, in the clear and over TLS. Public by design: whether a value may be a field's value, whether a user id
+ * holds a NUL - each one verdict over every octet -, and what leaves in the clear for a proxy that is spoken to so).
  *
  * Outside valgrind the client requests do nothing and the run proves nothing: the program then
  * says so and exits 2. Usage: valgrind --error-exitcode=1 ct (tests/ct/run.sh).
@@ -92,6 +96,7 @@
 
 #include "httpasm.h"
 #include "delegation.h"                  /* (4f3: the delegated credential's fixtures) */
+#include "proxy_peer.h"                  /* (C5) the proxy that proxies()' dials go through */
 
 /* ---- valgrind's client requests, without valgrind.h ------------------------------------------
  * valgrind.h's amd64 sequence: rax = the request's six qwords (the code and five arguments), rdx
@@ -3809,6 +3814,268 @@ static void credentials(const char *tier)
  * one before is skipped: valgrind's CPU tops out below it). */
 static void quic(const char *tier);         /* QUIC's packet protection: defined below */
 
+/* ---- a proxy's credentials (M5's client, C5) --------------------------------------------------- */
+
+/* The credentials: letters, for no value may hold a control character and no user id a NUL. */
+static uint8_t px_value[48], px_user[24], px_password[40];
+
+/* The worker the dials run on, and TLS between it and the proxy, whose Ed25519 key is no secret here (engine() loads them as ones). */
+static httpasm_server *px_client;
+static httpasm_private_key px_key;
+static httpasm_tls13_server_config px_server_tls;
+static httpasm_tls13_client_config px_client_tls;
+static uint8_t px_certificate[2048];
+
+/* px_end: how a posted request ended: done()'s status, or its error. */
+struct px_end {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int ended;
+    int answer;
+};
+
+/* px_done: a posted request's done(). */
+static void px_done(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
+{
+    struct px_end *end = context;
+    (void)exchange;
+    pthread_mutex_lock(&end->lock);
+    end->ended = 1;
+    end->answer = response != NULL ? response->head.status : error;
+    pthread_cond_signal(&end->cond);
+    pthread_mutex_unlock(&end->lock);
+}
+
+/* px_handler: the origin behind the proxy: "ok" to everything. */
+static void px_handler(void *context, httpasm_exchange *exchange)
+{
+    (void)context;
+    httpasm_exchange_respond(exchange, 200, NULL, 0, (const uint8_t *)"ok", 2);
+}
+
+/* px_asked: on_tunnel: a refusal is answered with the secret value, from inside the call. */
+static int px_asked(void *context, httpasm_upstream *upstream, uint64_t number, const httpasm_client_response *refusal)
+{
+    (void)context;
+    (void)upstream;
+    return refusal != NULL && httpasm_upstream_tunnel_authorize(px_client, number, px_value, sizeof px_value) == 0;
+}
+
+/* px_serve: a server of one worker, started, or NULL. */
+static httpasm_server *px_serve(httpasm_handler run, uint16_t flags)
+{
+    httpasm_server_options o;
+    memset(&o, 0, sizeof o);
+    o.handler = run;
+    o.workers = 1;
+    o.flags = flags;
+    o.address4 = htonl(INADDR_LOOPBACK);
+    int error = 0;
+    httpasm_server *s = httpasm_server_create(&o, &error);
+    if (s != NULL && httpasm_server_start(s) != 0) {
+        httpasm_server_destroy(s);
+        s = NULL;
+    }
+    return s;
+}
+
+/* px_upstream: an upstream of one proxy at port, as its settings say. Returns it, or NULL with *error. */
+static httpasm_upstream *px_upstream(uint16_t port, const httpasm_upstream_proxy *proxy, int *error)
+{
+    httpasm_upstream_member member;
+    memset(&member, 0, sizeof member);
+    member.address.family = AF_INET;
+    member.address.port = port;
+    member.address.address[0] = 127;
+    member.address.address[3] = 1;
+    httpasm_upstream_options uo;
+    memset(&uo, 0, sizeof uo);
+    uo.members = &member;
+    uo.member_count = 1;
+    uo.connect_timeout_ms = uo.response_timeout_ms = 60000;     /* (valgrind runs some fifty times slower) */
+    uo.flags = HTTPASM_UPSTREAM_FAIL_FAST;
+    uo.proxy = proxy;
+    return httpasm_upstream_create(&uo, error);
+}
+
+/* px_dial: this process's proxy as script says, an upstream through it as proxy says, a GET on it twice - the dial, then the open
+ * connection. what, tier: for the report. */
+static void px_dial(const pp_script *script, const httpasm_upstream_proxy *proxy, const char *what, const char *tier)
+{
+    int port = pp_start(script), error = 0;
+    httpasm_upstream *upstream = px_upstream((uint16_t)port, proxy, &error);
+    for (int i = 0; i < 2 && upstream != NULL; i++) {
+        struct px_end end = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0 };
+        httpasm_request get;
+        memset(&get, 0, sizeof get);
+        get.method = (const uint8_t *)"GET";
+        get.method_length = 3;
+        get.target = (const uint8_t *)"/";
+        get.target_length = 1;
+        get.authority = (const uint8_t *)"a";
+        get.authority_length = 1;
+        error = httpasm_upstream_post(px_client, upstream, &get, NULL, 0, px_done, &end);
+        if (error != 0)
+            break;
+        pthread_mutex_lock(&end.lock);
+        while (!end.ended)
+            pthread_cond_wait(&end.cond, &end.lock);
+        pthread_mutex_unlock(&end.lock);
+        error = end.answer == 200 ? 0 : end.answer;
+    }
+    expect(upstream != NULL && error == 0, what, tier);
+    httpasm_upstream_destroy(upstream);
+    pp_stop();
+}
+
+/* px_socks: a SOCKS handshake by hand, its messages made of secrets: version (HTTPASM_SOCKS_*), the origin, whether the credentials go. */
+static void px_socks(uint8_t version, const char *host, int named, const char *tier)
+{
+    static const uint8_t method[2] = { 5, 2 }, status[2] = { 1, 0 }, reply5[10] = { 5, 0, 0, 1 }, reply4[8] = { 0, 90 };
+    uint8_t message[HTTPASM_SOCKS_MESSAGE_MAX];
+    httpasm_socks s;
+    memset(&s, 0, sizeof s);
+    s.version = version;
+    s.host = (const uint8_t *)host;
+    s.host_length = (uint32_t)strlen(host);
+    s.port = 443;
+    if (named) {
+        s.user = px_user;
+        s.user_length = sizeof px_user;
+        s.password = version == HTTPASM_SOCKS_5 ? px_password : NULL;
+        s.password_length = version == HTTPASM_SOCKS_5 ? sizeof px_password : 0;
+    }
+    int rounds = 0;
+    while (s.state != HTTPASM_SOCKS_OPEN && rounds < 4) {
+        int n = httpasm_socks_write(&s, message, sizeof message);
+        expect(n > 0, "a SOCKS message", tier);
+        if (n <= 0)
+            return;
+        public(message, (size_t)n);
+        const uint8_t *answer = version != HTTPASM_SOCKS_5 ? reply4 : rounds == 0 ? method : rounds == 1 ? status : reply5;
+        size_t length = version != HTTPASM_SOCKS_5 ? sizeof reply4 : rounds < 2 ? 2 : sizeof reply5;
+        expect(httpasm_socks_read(&s, answer, length) > 0, "a SOCKS answer", tier);
+        rounds++;
+    }
+    expect(s.state == HTTPASM_SOCKS_OPEN, "a SOCKS handshake", tier);
+}
+
+/* proxies: a proxy's credentials from the call that takes them to the socket: each kind's, by hand and in whole dials (this file's header
+ * says which). A request's own Proxy-Authorization is not here: it is one of the request's fields, which the request writer judges as it
+ * judges every other, and nothing tells it that one of them is a secret. */
+static void proxies(const char *tier)
+{
+    for (size_t i = 0; i < sizeof px_value; i++)
+        px_value[i] = (uint8_t)('A' + i % 26);
+    for (size_t i = 0; i < sizeof px_user; i++)
+        px_user[i] = (uint8_t)('a' + i % 26);
+    for (size_t i = 0; i < sizeof px_password; i++)
+        px_password[i] = (uint8_t)('0' + i % 10);
+    memset(&px_server_tls, 0, sizeof px_server_tls);
+    memset(&px_client_tls, 0, sizeof px_client_tls);
+    expect(httpasm_private_key_load(&px_key, ct_keys[CK_ED25519].der, ct_keys[CK_ED25519].der_length) == ct_keys[CK_ED25519].kind, "the proxy's key", tier);
+    px_server_tls.key = &px_key;
+    px_server_tls.random = px_client_tls.random = httpasm_tls_random;
+    px_server_tls.time = px_client_tls.time = httpasm_tls_time;
+    const uint8_t *chain[1] = { ct_keys[CK_ED25519].certificate };
+    size_t lengths[1] = { ct_keys[CK_ED25519].certificate_length };
+    const int server_tls = httpasm_tls13_server_config_init(&px_server_tls, chain, lengths, 1, px_certificate, sizeof px_certificate);
+    const int client_tls = httpasm_tls13_client_config_init(&px_client_tls, NULL, NULL, 0, NULL, 0);
+    httpasm_server *origin = px_serve(px_handler, 0);
+    px_client = px_serve(NULL, HTTPASM_SERVER_NO_LISTEN);
+    expect(server_tls == 0, "the proxy's TLS configuration", tier);
+    expect(client_tls == 0, "the TLS configuration towards it", tier);
+    expect(origin != NULL, "the origin behind the proxies", tier);
+    expect(px_client != NULL, "the worker of the proxies' dials", tier);
+    if (server_tls != 0 || client_tls != 0 || origin == NULL || px_client == NULL)
+        return;
+    secret(px_value, sizeof px_value);
+    secret(px_user, sizeof px_user);
+    secret(px_password, sizeof px_password);
+
+    px_socks(HTTPASM_SOCKS_5, "origin.test", 1, tier);
+    px_socks(HTTPASM_SOCKS_4, "192.0.2.1", 1, tier);
+    px_socks(HTTPASM_SOCKS_4A, "origin.test", 1, tier);
+    /* A user id with a NUL, and a value with a line's end: refused, each verdict public. */
+    uint8_t message[HTTPASM_SOCKS_MESSAGE_MAX];
+    httpasm_socks s;
+    memset(&s, 0, sizeof s);
+    s.version = HTTPASM_SOCKS_4;
+    s.host = (const uint8_t *)"192.0.2.1";
+    s.host_length = 9;
+    s.port = 443;
+    static uint8_t wrong[24];
+    memcpy(wrong, px_user, sizeof wrong);
+    wrong[5] = 0;
+    secret(wrong, sizeof wrong);
+    s.user = wrong;
+    s.user_length = sizeof wrong;
+    expect(httpasm_socks_write(&s, message, sizeof message) == -1, "a user id with a NUL", tier);
+    httpasm_upstream_proxy proxy;
+    memset(&proxy, 0, sizeof proxy);
+    proxy.kind = HTTPASM_UPSTREAM_PROXY_SOCKS4;
+    proxy.host = (const uint8_t *)"192.0.2.1";
+    proxy.host_length = 9;
+    proxy.port = 443;
+    proxy.user = wrong;
+    proxy.user_length = sizeof wrong;
+    int error = 0;
+    expect(px_upstream(1, &proxy, &error) == NULL && error == -EINVAL, "an upstream with such a user id", tier);
+    proxy.user = px_user;
+    httpasm_upstream *made = px_upstream(1, &proxy, &error);
+    expect(made != NULL, "an upstream with a user id", tier);
+    httpasm_upstream_destroy(made);
+    memset(&proxy, 0, sizeof proxy);
+    proxy.kind = HTTPASM_UPSTREAM_PROXY_FORWARD;
+    wrong[5] = '\n';
+    secret(wrong, sizeof wrong);
+    proxy.authorization = wrong;
+    proxy.authorization_length = sizeof wrong;
+    expect(px_upstream(1, &proxy, &error) == NULL && error == -EINVAL, "an upstream with no field's value", tier);
+    expect(httpasm_upstream_tunnel_authorize(px_client, (uint64_t)1 << 24, wrong, sizeof wrong) == -EINVAL, "an answer that is no field's value", tier);
+    expect(httpasm_upstream_tunnel_authorize(px_client, (uint64_t)1 << 24, px_value, sizeof px_value) == 0, "an answer nobody waits for", tier);
+
+    /* Whole dials, and a request on the open connection. */
+    static const char refused[] = "HTTP/1.1 407 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    static const pp_refusal refusal = { refused, sizeof refused - 1, 1 };
+    const uint16_t port = httpasm_server_port(origin);
+    proxy.authorization = px_value;
+    proxy.authorization_length = sizeof px_value;
+    px_dial(&(pp_script){ .reads = 1 }, &proxy, "requests to a proxy that reads them", tier);
+    proxy.tls = &px_client_tls;
+    px_dial(&(pp_script){ .reads = 1, .tls = &px_server_tls }, &proxy, "requests to a proxy that reads them, over TLS", tier);
+    proxy.kind = HTTPASM_UPSTREAM_PROXY_CONNECT;
+    proxy.host = (const uint8_t *)"origin.test";
+    proxy.host_length = 11;
+    proxy.port = 80;
+    px_dial(&(pp_script){ .origin = port, .tls = &px_server_tls }, &proxy, "a tunnel through a proxy over TLS", tier);
+    proxy.tls = NULL;
+    px_dial(&(pp_script){ .origin = port }, &proxy, "a tunnel through a proxy", tier);
+    proxy.authorization = NULL;
+    proxy.authorization_length = 0;
+    proxy.on_tunnel = px_asked;
+    px_dial(&(pp_script){ .origin = port, .refusals = &refusal, .refusal_count = 1 }, &proxy, "a tunnel with on_tunnel's answer", tier);
+    memset(&proxy, 0, sizeof proxy);
+    proxy.kind = HTTPASM_UPSTREAM_PROXY_SOCKS5;
+    proxy.host = (const uint8_t *)"origin.test";
+    proxy.host_length = 11;
+    proxy.port = 80;
+    proxy.user = px_user;
+    proxy.user_length = sizeof px_user;
+    proxy.password = px_password;
+    proxy.password_length = sizeof px_password;
+    px_dial(&(pp_script){ .origin = port, .socks = 1 }, &proxy, "a tunnel through a SOCKS 5 server", tier);
+
+    httpasm_server_stop(px_client);
+    httpasm_server_destroy(px_client);
+    httpasm_server_stop(origin);
+    httpasm_server_destroy(origin);
+    public(px_value, sizeof px_value);
+    public(px_user, sizeof px_user);
+    public(px_password, sizeof px_password);
+    public(wrong, sizeof wrong);
+}
+
 static void *checks(void *unused)
 {
     (void)unused;
@@ -3845,6 +4112,7 @@ static void *checks(void *unused)
         tls13(names[t]);
         quic(names[t]);
         engine(names[t]);
+        proxies(names[t]);
     }
     return NULL;
 }
