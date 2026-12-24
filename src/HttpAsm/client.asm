@@ -386,6 +386,7 @@ free_client:
 .closed:
     mov     rdi, [rbx + client.rbuf]
     call    free wrt ..plt
+    call    client_unsecret                 ; (C5) of a request that never left whole
     mov     rdi, [rbx + client.wbuf]
     call    free wrt ..plt
     mov     rdi, [rbx + client.fields]
@@ -393,6 +394,22 @@ free_client:
     mov     rdi, rbx
     call    free wrt ..plt
     pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; client_unsecret: (C5) a request's own credentials wiped from the client's output (client.secret; 0: nothing). What the output holds
+;   is of no use any more: the request left, was refused, or is about to be written anew into a larger one.
+;   In: rbx = client. Clobbers rax, rcx, rsi, rdi.
+; -----------------------------------------------------------------------------
+align 16
+client_unsecret:
+    mov     rsi, [rbx + client.secret]
+    test    rsi, rsi
+    jz      .out
+    mov     qword [rbx + client.secret], 0
+    mov     rdi, [rbx + client.wbuf]
+    jmp     ha_up_wipe                      ; (a tail call)
+.out:
     ret
 
 ; -----------------------------------------------------------------------------
@@ -655,6 +672,7 @@ S_COUNT     equ 216     ; trailer fields
 S_LIMITS    equ 224     ; httpasm_h1_limits for the trailers (16)
 S_BODY_END  equ 240     ; the end of the body decoded so far
 S_PEEK      equ 248     ; one octet for the peek that finds unsolicited octets before a send
+S_SECRET    equ 252     ; (C5) not 0: the request brings credentials of its caller's (ha_request_secret)
 S_NO_ROOM   equ 256     ; 1 while the trailers parse into S_SPARE_FIELD (no record left)
 S_SPARE_FIELD equ 264   ; one httpasm_field (32): the trailers' destination with no room left
 S_FRAME     equ 296     ; six pushes + 296 + the return address: aligned
@@ -759,7 +777,17 @@ httpasm_client_send:
     or      dword [rsp + S_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH
     mov     [rsp + S_REQUEST + httpasm_request.content_length], r14
 .framed:
+    ; (C5) Its own credentials stay in the output no longer than its head does: the output lives as long as the client, and the next head
+    ; may be a shorter one.
+    lea     rdi, [rsp + S_REQUEST]
+    call    ha_request_secret
+    mov     [rsp + S_SECRET], eax
 .write_head:
+    cmp     dword [rsp + S_SECRET], 0
+    je      .plain
+    mov     rax, [rbx + client.wcap]        ; (wherever the writer stops)
+    mov     [rbx + client.secret], rax
+.plain:
     mov     rdi, [rbx + client.wbuf]
     mov     rsi, [rbx + client.wcap]
     lea     rdx, [rsp + S_REQUEST]
@@ -767,6 +795,7 @@ httpasm_client_send:
     test    rax, rax
     js      .request_refused                ; refused: nothing sent
     jnz     .head_written
+    call    client_unsecret                 ; (the head is written anew: nothing of this one is needed)
     mov     rsi, [rbx + client.wcap]        ; no room: twice as much
     shl     rsi, 1
     mov     [rbx + client.wcap], rsi
@@ -777,6 +806,10 @@ httpasm_client_send:
     mov     [rbx + client.wbuf], rax
     jmp     .write_head
 .head_written:
+    cmp     dword [rsp + S_SECRET], 0
+    je      .unmarked
+    mov     [rbx + client.secret], rax      ; (its octets, now that they are known)
+.unmarked:
     ; HTTPS: head and body sealed into records and sent as they are sealed (ct_write)
     cmp     qword [rbx + client.tls], 0
     jne     .tls_send
@@ -852,6 +885,7 @@ httpasm_client_send:
     test    rax, rax
     js      .io_error_rax
 .sent:
+    call    client_unsecret                 ; (one that did not leave closed the connection: client_unsecret at the client's end)
 
     ; The response head; interim (1xx) responses are dropped (RFC 9110 15.2).
 .head:
@@ -1165,7 +1199,9 @@ httpasm_client_send:
     ; The writer's refusal names the request's rule (-HTTPASM_ERROR_*): answered as a rule,
     ; -(HTTPASM_ERROR_RULE + rule), apart from every errno - the rules alone were errno's
     ; numbers too (-12 FIELD_VALUE and ENOMEM). Nothing was sent: the connection stays.
-    sub     rax, HTTPASM_ERROR_RULE
+    mov     r12, rax                        ; (the request is done with)
+    call    client_unsecret                 ; what the writer wrote before it refused
+    lea     rax, [r12 - HTTPASM_ERROR_RULE]
     jmp     .out
 .bad_status:
     mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS)
