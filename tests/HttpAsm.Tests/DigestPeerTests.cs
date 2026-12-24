@@ -1,0 +1,206 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// (M5's client, C5) HTTP's Basic and Digest against .NET's own handler, SocketsHttpHandler: it is given the same challenges, the same user
+/// and the same password over a real connection, and what it sends must be what this library writes - for Basic octet for octet, for
+/// Digest the same response to the same cnonce, count, qop and target (.NET puts its parameters in another order). So two
+/// implementations that share no line compute one answer. Where .NET departs from RFC 7616, its answer is not asked for: it knows no
+/// SHA-512-256, and hashes a realm or a nonce with its quoting slashes still in it.
+/// </summary>
+public sealed class DigestPeerTests
+{
+    /// <summary>
+    /// An origin that asks for credentials: it answers a request without an Authorization field with 401 and the challenge, and one with it
+    /// with 200, on one connection after another until it is disposed, and keeps what every request said.
+    /// </summary>
+    private sealed class ChallengingOrigin : IDisposable
+    {
+        /// <summary>The listener, on a port of the kernel's choice.</summary>
+        private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+
+        /// <summary>The challenge.</summary>
+        private readonly string challenge;
+
+        /// <summary>The thread that serves.</summary>
+        private readonly Thread thread;
+
+        /// <summary>Its port.</summary>
+        public int Port { get; }
+
+        /// <summary>The Authorization values that came, in order. Read it after the answers did.</summary>
+        public List<string> Credentials { get; } = [];
+
+        /// <summary>Starts it.</summary>
+        /// <param name="challenge">The WWW-Authenticate value, US-ASCII.</param>
+        /// <exception cref="SocketException">No port is free.</exception>
+        public ChallengingOrigin(string challenge)
+        {
+            this.challenge = challenge;
+            listener.Start();
+            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            thread = new Thread(Serve) { IsBackground = true };
+            thread.Start();
+        }
+
+        /// <summary>One connection after another: each request read to its content's end, and answered.</summary>
+        private void Serve()
+        {
+            try
+            {
+                while (true)
+                {
+                    using TcpClient client = listener.AcceptTcpClient();
+                    using NetworkStream stream = client.GetStream();
+                    var reader = new StreamReader(stream, Encoding.Latin1);
+                    while (reader.ReadLine() is { Length: > 0 })
+                    {
+                        string? authorization = null;
+                        int length = 0;
+                        while (reader.ReadLine() is { Length: > 0 } line)
+                        {
+                            if (line.StartsWith("Authorization: ", StringComparison.OrdinalIgnoreCase))
+                            {
+                                authorization = line["Authorization: ".Length..];
+                            }
+                            else if (line.StartsWith("Content-Length: ", StringComparison.OrdinalIgnoreCase))
+                            {
+                                length = int.Parse(line["Content-Length: ".Length..], CultureInfo.InvariantCulture);
+                            }
+                        }
+
+                        for (; length > 0; length--)
+                        {
+                            reader.Read();
+                        }
+
+                        if (authorization is not null)
+                        {
+                            Credentials.Add(authorization);
+                        }
+
+                        stream.Write(Encoding.ASCII.GetBytes(authorization is null
+                            ? $"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}\r\nContent-Length: 0\r\n\r\n" : "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+                    }
+                }
+            }
+            catch (Exception e) when (e is SocketException or IOException or ObjectDisposedException or InvalidOperationException)
+            {
+                // The listener is closed, or a client went: the test's end.
+            }
+        }
+
+        /// <summary>Stops it.</summary>
+        public void Dispose()
+        {
+            listener.Stop();
+            thread.Join();
+        }
+    }
+
+    /// <summary>What .NET's handler sends for a request to an origin with a challenge.</summary>
+    /// <param name="challenge">The challenge.</param>
+    /// <param name="user">The user name.</param>
+    /// <param name="password">The password.</param>
+    /// <param name="method">The method.</param>
+    /// <param name="target">The path and query.</param>
+    /// <param name="content">The content, US-ASCII; null for none.</param>
+    /// <returns>Its Authorization value.</returns>
+    /// <exception cref="Xunit.Sdk.XunitException">It was not let in, or tried more than once.</exception>
+    private static async Task<string> WhatDotNetSends(string challenge, string user, string password, string method, string target, string? content)
+    {
+        using var origin = new ChallengingOrigin(challenge);
+        using var client = new HttpClient(new SocketsHttpHandler { Credentials = new NetworkCredential(user, password), UseProxy = false }) { Timeout = TimeSpan.FromSeconds(30) };
+        using var request = new HttpRequestMessage(new HttpMethod(method), $"http://127.0.0.1:{origin.Port}{target}");
+        if (content is not null)
+        {
+            request.Content = new StringContent(content, Encoding.ASCII);
+        }
+
+        using HttpResponseMessage response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        return Assert.Single(origin.Credentials);
+    }
+
+    /// <summary>Basic: the same field, octet for octet, for names and passwords in US-ASCII and past it.</summary>
+    /// <param name="user">The user name.</param>
+    /// <param name="password">The password.</param>
+    /// <returns>A task done when both were compared.</returns>
+    [Theory]
+    [InlineData("Aladdin", "open sesame")]
+    [InlineData("test", "123\u00a3")]
+    [InlineData("\u65e5\u672c", "p:w:\u00e4 \"x\" \\")]
+    [InlineData("u", "")]
+    public async Task SendsTheBasicThatDotNetSends(string user, string password)
+    {
+        Platform.RequireLinuxX64();
+        string theirs = await WhatDotNetSends("Basic realm=\"x\"", user, password, "GET", "/", null);
+        byte[] u = Encoding.UTF8.GetBytes(user), p = Encoding.UTF8.GetBytes(password), text = new byte[256];
+        long length;
+        unsafe
+        {
+            fixed (byte* a = u, b = p, o = text)
+            {
+                length = Native.BasicWrite(o, (nuint)text.Length, a, (nuint)u.Length, b, (nuint)p.Length);
+            }
+        }
+
+        Assert.Equal(theirs, Encoding.ASCII.GetString(text, 0, (int)length));
+    }
+
+    /// <summary>
+    /// Digest: .NET's cnonce is sixteen letters and digits, which are the Base64 of twelve octets, so a session made of those octets has the
+    /// same one; then the response, the count, the qop, the name, the target and the algorithm are the same.
+    /// </summary>
+    /// <param name="algorithm">The algorithm; null: none is named.</param>
+    /// <param name="qop">The qop; null: none is offered.</param>
+    /// <param name="user">The user name.</param>
+    /// <param name="more">More of the challenge.</param>
+    /// <param name="content">The content; null: a GET.</param>
+    /// <returns>A task done when both were compared.</returns>
+    [Theory]
+    [InlineData(null, null, "Mufasa", "", null)]
+    [InlineData(null, "auth", "Mufasa", ", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"", null)]
+    [InlineData("MD5", "auth", "Mufasa", "", null)]
+    [InlineData("MD5", "auth,auth-int", "Mufasa", "", "a content")]
+    [InlineData("MD5", "auth-int", "Mufasa", "", "a content")]
+    [InlineData("MD5-sess", "auth", "Mufasa", "", null)]
+    [InlineData("SHA-256", "auth", "Mufasa", ", userhash=true", null)]
+    [InlineData("SHA-256", "auth-int", "J\u00e4s\u00f8n Doe", ", charset=UTF-8, userhash=true", "a content")]
+    [InlineData("SHA-256", null, "Mufasa", "", null)]
+    [InlineData("SHA-256-sess", "auth", "Mufasa", ", opaque=\"\"", "a content")]
+    [InlineData("SHA-256", "auth", "J\u00e4s\u00f8n Doe", "", null)]
+    public async Task AnswersAsDotNetAnswers(string? algorithm, string? qop, string user, string more, string? content)
+    {
+        Platform.RequireLinuxX64();
+        const string password = "Circle Of Life", nonce = "dcd98b7102dd2f0e8b11d0f600bfb0c093", target = "/dir/index.html?a=b&c=d%20e";
+        string challenge = $"Digest realm=\"testrealm@host.com\", nonce=\"{nonce}\"{(algorithm is null ? "" : $", algorithm={algorithm}")}{(qop is null ? "" : $", qop=\"{qop}\"")}{more}";
+        string method = content is null ? "GET" : "POST";
+        string theirs = await WhatDotNetSends(challenge, user, password, method, target, content);
+        string? cnonce = Regex.Match(theirs, "cnonce=\"([0-9A-Za-z]{16})\"") is { Success: true } m ? m.Groups[1].Value : null;
+        Assert.Equal(qop is not null, cnonce is not null);
+        string ours;
+        using (DigestSession session = DigestSession.Make(challenge, user, password, cnonce ?? "AAAAAAAAAAAAAAAA"))
+        {
+            ours = session.Write(method, target, qop == "auth-int" ? Encoding.ASCII.GetBytes(content!) : null).Text;
+        }
+
+        Assert.Equal(Parameters(theirs), Parameters(ours));
+    }
+
+    /// <summary>A field's parameters by name, for a comparison that asks for no order: each once.</summary>
+    /// <param name="credentials">The Authorization value.</param>
+    /// <returns>Lines of name=value, sorted; the charset's name in a username* without its case (RFC 8187 3.2.1).</returns>
+    /// <exception cref="Xunit.Sdk.XunitException">It is no Digest credentials.</exception>
+    private static string[] Parameters(string credentials)
+    {
+        ChallengeTests.Item item = Assert.Single(ChallengeTests.Reference(credentials));
+        Assert.Equal("Digest", item.Scheme);
+        return [.. item.Params!.Select(p => $"{p.Name}={(p.Name == "username*" ? p.Value.Replace("utf-8''", "UTF-8''", StringComparison.Ordinal) : p.Value)}").Order(StringComparer.Ordinal)];
+    }
+}

@@ -1171,8 +1171,13 @@ httpasm_pem_write:
 ; PEM_B64_SWAR maps all four at once: measured 2.1x mapping each by PEM_B64_CHAR (20.1 us for
 ; 16 KiB, was 41.7; benchmarks/README.md).
 ; Constant time in the octets. Clobbers rax, rcx, rdx, r8-r11.
+;   (M5's client, C5) ha_base64_groups is the same entry, hidden: HTTP's credentials are Base64 too
+;   (semantics/basic.asm). A group is read before its characters are written, so octets that lie one
+;   or more ahead of their characters are encoded where they are.
 ; -----------------------------------------------------------------------------
+global ha_base64_groups:function hidden (pem_w_v1.end - ha_base64_groups)
 align 16
+ha_base64_groups:
 pem_w_v1:
     mov     r11d, ecx
 .group:
@@ -1207,3 +1212,4 @@ pem_w_v1:
     jmp     .group
 .done:
     ret
+.end:
