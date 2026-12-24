@@ -14,13 +14,15 @@ namespace HttpAsm.Tests;
 /// Basic octet for octet, for Digest the same response to the same cnonce, count, qop and target (both put their parameters in another
 /// order). So three implementations that share no line compute one answer. Where one departs from RFC 7616, its answer is not asked
 /// for: .NET knows no SHA-512-256, and hashes a realm or a nonce with its quoting slashes still in it, which curl does not; curl
-/// takes no digest of a content for auth-int, and sends a name past US-ASCII as raw octets.
+/// takes no digest of a content for auth-int, and sends a name past US-ASCII as raw octets. For a tunnel .NET names and hashes "/", the
+/// path of its proxy's URI, where the request-target is the origin's host and port (3.4.6), as curl has it.
 /// </summary>
 public sealed class DigestPeerTests
 {
     /// <summary>
     /// An origin that asks for credentials: it answers a request without an Authorization field with 401 and the challenge, and one with it
-    /// with 200, on one connection after another until it is disposed, and keeps what every request said.
+    /// with 200, on one connection after another until it is disposed, and keeps what every request said. Or a proxy that asks: 407 to a
+    /// CONNECT without a Proxy-Authorization, and 502 to one with it, for the tunnel leads nowhere.
     /// </summary>
     private sealed class ChallengingOrigin : IDisposable
     {
@@ -30,21 +32,29 @@ public sealed class DigestPeerTests
         /// <summary>The challenge.</summary>
         private readonly string challenge;
 
+        /// <summary>Whether it is a proxy.</summary>
+        private readonly bool proxy;
+
         /// <summary>The thread that serves.</summary>
         private readonly Thread thread;
 
         /// <summary>Its port.</summary>
         public int Port { get; }
 
-        /// <summary>The Authorization values that came, in order. Read it after the answers did.</summary>
+        /// <summary>The Authorization values that came, or a proxy's Proxy-Authorization ones, in order. Read it after the answers did.</summary>
         public List<string> Credentials { get; } = [];
 
+        /// <summary>The request-lines of the requests that brought them.</summary>
+        public List<string> Lines { get; } = [];
+
         /// <summary>Starts it.</summary>
-        /// <param name="challenge">The WWW-Authenticate value, US-ASCII.</param>
+        /// <param name="challenge">The WWW-Authenticate or Proxy-Authenticate value, US-ASCII.</param>
+        /// <param name="proxy">Whether it is a proxy.</param>
         /// <exception cref="SocketException">No port is free.</exception>
-        public ChallengingOrigin(string challenge)
+        public ChallengingOrigin(string challenge, bool proxy = false)
         {
             this.challenge = challenge;
+            this.proxy = proxy;
             listener.Start();
             Port = ((IPEndPoint)listener.LocalEndpoint).Port;
             thread = new Thread(Serve) { IsBackground = true };
@@ -54,6 +64,8 @@ public sealed class DigestPeerTests
         /// <summary>One connection after another: each request read to its content's end, and answered.</summary>
         private void Serve()
         {
+            string credentials = proxy ? "Proxy-Authorization: " : "Authorization: ";
+            string refused = proxy ? "407 Proxy Authentication Required\r\nProxy-Authenticate: " : "401 Unauthorized\r\nWWW-Authenticate: ", answered = proxy ? "502 Bad Gateway" : "200 OK";
             try
             {
                 while (true)
@@ -61,15 +73,15 @@ public sealed class DigestPeerTests
                     using TcpClient client = listener.AcceptTcpClient();
                     using NetworkStream stream = client.GetStream();
                     var reader = new StreamReader(stream, Encoding.Latin1);
-                    while (reader.ReadLine() is { Length: > 0 })
+                    while (reader.ReadLine() is { Length: > 0 } request)
                     {
                         string? authorization = null;
                         int length = 0;
                         while (reader.ReadLine() is { Length: > 0 } line)
                         {
-                            if (line.StartsWith("Authorization: ", StringComparison.OrdinalIgnoreCase))
+                            if (line.StartsWith(credentials, StringComparison.OrdinalIgnoreCase))
                             {
-                                authorization = line["Authorization: ".Length..];
+                                authorization = line[credentials.Length..];
                             }
                             else if (line.StartsWith("Content-Length: ", StringComparison.OrdinalIgnoreCase))
                             {
@@ -85,10 +97,10 @@ public sealed class DigestPeerTests
                         if (authorization is not null)
                         {
                             Credentials.Add(authorization);
+                            Lines.Add(request);
                         }
 
-                        stream.Write(Encoding.ASCII.GetBytes(authorization is null
-                            ? $"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}\r\nContent-Length: 0\r\n\r\n" : "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+                        stream.Write(Encoding.ASCII.GetBytes($"HTTP/1.1 {(authorization is null ? refused + challenge : answered)}\r\nContent-Length: 0\r\n\r\n"));
                     }
                 }
             }
@@ -196,6 +208,22 @@ public sealed class DigestPeerTests
         Assert.Equal(Parameters(theirs), Parameters(ours));
     }
 
+    /// <summary>Runs curl to its end, whatever that is.</summary>
+    /// <param name="arguments">What it is asked for.</param>
+    /// <remarks>Skips the test where there is no curl.</remarks>
+    private static void Curl(params string[] arguments)
+    {
+        try
+        {
+            using var curl = Process.Start(new ProcessStartInfo("curl", ["--silent", "--max-time", "30", "--output", "/dev/null", .. arguments]))!;
+            curl.WaitForExit();
+        }
+        catch (Win32Exception)
+        {
+            Assert.Skip("curl is not installed");
+        }
+    }
+
     /// <summary>What curl --digest sends for a request to an origin with a challenge.</summary>
     /// <param name="challenge">The challenge.</param>
     /// <param name="user">The user name, without a colon.</param>
@@ -206,18 +234,50 @@ public sealed class DigestPeerTests
     private static string? WhatCurlSends(string challenge, string user, string password, string target)
     {
         using var origin = new ChallengingOrigin(challenge);
-        try
+        Curl("--noproxy", "*", "--digest", "--user", $"{user}:{password}", $"http://127.0.0.1:{origin.Port}{target}");
+        return origin.Credentials.SingleOrDefault();
+    }
+
+    /// <summary>
+    /// A proxy's challenge to a CONNECT, answered by curl and by .NET's handler for an https origin: a session of the same cnonce writes what
+    /// each of them sends. curl's uri is the request-target, as 3.4.6 has it and as this library's caller gives it, so the pair is CONNECT and the
+    /// origin's host and port. .NET's is "/": given the same, ours writes the same, which shows that the target is all they differ in.
+    /// </summary>
+    /// <param name="algorithm">The algorithm.</param>
+    /// <param name="origin">The origin's host and port.</param>
+    /// <returns>A task done when both were compared.</returns>
+    [Theory]
+    [InlineData("MD5", "www.example.org:443")]
+    [InlineData("SHA-256", "www.example.org:8443")]
+    [InlineData("SHA-256-sess", "[2001:db8::1]:443")]
+    [Requirement("RFC7616-3.4.6-p1#2")]
+    public async Task AnswersAProxyAsBothAnswer(string algorithm, string origin)
+    {
+        Platform.RequireLinuxX64();
+        const string user = "Mufasa", password = "Circle Of Life";
+        string challenge = $"Digest realm=\"a proxy\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", algorithm={algorithm}, qop=\"auth\"";
+        using (var proxy = new ChallengingOrigin(challenge, proxy: true))
         {
-            using var curl = Process.Start(new ProcessStartInfo("curl", ["--silent", "--noproxy", "*", "--max-time", "30", "--output", "/dev/null", "--digest", "--user", $"{user}:{password}",
-                $"http://127.0.0.1:{origin.Port}{target}"]))!;
-            curl.WaitForExit();
-        }
-        catch (Win32Exception)
-        {
-            Assert.Skip("curl is not installed");
+            using var client = new HttpClient(new SocketsHttpHandler { Proxy = new WebProxy($"http://127.0.0.1:{proxy.Port}") { Credentials = new NetworkCredential(user, password) } }) { Timeout = TimeSpan.FromSeconds(30) };
+            HttpRequestException refused = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetAsync(new Uri($"https://{origin}/"), TestContext.Current.CancellationToken));
+            Assert.Equal((HttpRequestError.ProxyTunnelError, HttpStatusCode.BadGateway), (refused.HttpRequestError, refused.StatusCode));
+            Assert.Equal($"CONNECT {origin} HTTP/1.1", Assert.Single(proxy.Lines));
+            Same(Assert.Single(proxy.Credentials), "/");
         }
 
-        return origin.Credentials.SingleOrDefault();
+        using (var proxy = new ChallengingOrigin(challenge, proxy: true))
+        {
+            Curl("--noproxy", "", "--proxy", $"http://127.0.0.1:{proxy.Port}", "--proxy-digest", "--proxy-user", $"{user}:{password}", $"https://{origin}/");
+            Assert.Equal($"CONNECT {origin} HTTP/1.1", Assert.Single(proxy.Lines));
+            Same(Assert.Single(proxy.Credentials), origin);
+        }
+
+        void Same(string theirs, string target)
+        {
+            Assert.Contains($"uri=\"{target}\"", theirs, StringComparison.Ordinal);
+            using DigestSession session = DigestSession.Make(challenge, user, password, Regex.Match(theirs, "cnonce=\"([0-9A-Za-z+/=]+)\"").Groups[1].Value);
+            Assert.Equal(Parameters(theirs), Parameters(session.Write("CONNECT", target).Text));
+        }
     }
 
     /// <summary>

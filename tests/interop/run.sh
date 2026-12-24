@@ -149,8 +149,8 @@
 # And (M5's client, C5) HTTP authentication, the peer "auth": httpasm-auth (tests/interop/auth.c: refused, it answers the strongest
 # challenge, then sends requests under one nonce) against servers that judge every answer by code of their own - Apache's
 # mod_auth_digest (MD5, qop=auth; it refuses a count that is not the next one, and proves with each answer that it knows the password
-# too) and mod_auth_basic, lighttpd's mod_auth (MD5, SHA-256 and SHA-512-256, a choice of two) and nginx's Basic -, in the clear: a wrong
-# password refused, a nonce grown old taken for one, user names that need quoting, and a POST.
+# too) and mod_auth_basic, lighttpd's mod_auth (MD5, SHA-256 and SHA-512-256, a choice of two), nginx's Basic and squid's Digest, a proxy that asks
+# for each tunnel -, in the clear: a wrong password refused, a nonce grown old taken for one, user names that need quoting, a POST, and CONNECT.
 #
 # Usage: tests/interop/run.sh [Release|Debug] [PEER...]   (PEER: curl openssl gnutls bssl rustls
 #   browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic aioquic_server ossl_server browsers_h3 curl_h3,
@@ -2909,6 +2909,8 @@ PLACES
       auth_case "auth: lighttpd - Digest, SHA-256 taken where MD5 is offered too" "challenge~status=401~scheme=digest~strength=2~offers=auth taken=3~of=3~proven=0" \
         --port "$port" --path /either/page --user Mufasa --password "$password"
       auth_case "auth: lighttpd - Digest, a wrong password refused" "taken=0~of=2~proven=0" --port "$port" --path /sha256/page --user Mufasa --password x --requests 2
+      auth_case "auth: lighttpd - Digest for a POST with a content" "challenge~status=401~scheme=digest~strength=2~offers=auth taken=3~of=3~proven=0" \
+        --port "$port" --path /sha256/page --user Mufasa --password "$password" --post "a content"
     else
       result "auth: lighttpd started" 1 "$(cat "$(logname auth.lighttpd)" "$d/lighttpd.log" 2>/dev/null | tail -c 300)"
     fi
@@ -2935,6 +2937,33 @@ PLACES
     stop_peer
   else
     skip "auth: nginx" "nginx is not installed"
+  fi
+
+  # squid: a proxy that asks for each tunnel (here to its own port: something has to listen there). A nonce count that comes twice makes the
+  # nonce stale to it (6.13), so twenty tunnels under one nonce say that every count was new
+  local helper
+  helper="$(ls /usr/lib/squid/digest_file_auth /usr/lib64/squid/digest_file_auth 2>/dev/null | head -1)"
+  if command -v squid >/dev/null && [ -n "$helper" ]; then
+    port="$(free_port)"
+    printf 'Mufasa:%s\n' "$password" > "$d/squid.digest"
+    { printf 'auth_param digest program %s %s/squid.digest\nauth_param digest realm squid\nacl known proxy_auth REQUIRED\n' "$helper" "$d"
+      printf 'http_access allow known\nhttp_access deny all\nhttp_port 127.0.0.1:%s\npid_filename %s/squid.pid\ncache_log %s/squid.log\n' "$port" "$d" "$d"
+      printf 'access_log none\ncache_store_log none\ncoredump_dir %s\ncache deny all\nshutdown_lifetime 0 seconds\nvisible_hostname interop\n' "$d"
+    } > "$d/squid.conf"
+    squid -N -f "$d/squid.conf" > "$(logname auth.squid)" 2>&1 &
+    peer_pid=$!
+    if wait_port "$port"; then
+      auth_case "auth: squid - Digest for twenty tunnels under one nonce" \
+        "challenge~status=407~scheme=digest~strength=1~offers=auth request=1~status=200~count=1~qop=auth~proof=none~next=0~stale=0 request=20~status=200~count=20~qop=auth~proof=none~next=0~stale=0 taken=20~of=20~proven=0" \
+        --port "$port" --connect "127.0.0.1:$port" --user Mufasa --password "$password" --requests 20
+      auth_case "auth: squid - Digest for a tunnel, a wrong password refused" "request=1~status=407~count=1~qop=auth~proof=none~next=0~stale=0 taken=0~of=2~proven=0" \
+        --port "$port" --connect "127.0.0.1:$port" --user Mufasa --password x --requests 2
+    else
+      result "auth: squid started" 1 "$(cat "$(logname auth.squid)" "$d/squid.log" 2>/dev/null | tail -c 300)"
+    fi
+    stop_peer
+  else
+    skip "auth: squid" "squid, or its digest_file_auth, is not installed"
   fi
 }
 

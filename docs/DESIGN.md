@@ -12731,8 +12731,8 @@ secrets under the constant-time check; mutants caught; tests that run .NET's own
 .NET's handler hashes everything for each request and allocates 3.4 to 5.6 KB for it, ours nothing on .NET's heap. Basic was level at first (102 ns against 96): its octets were looked at and encoded one and three at
 a time. Sixteen at a time with SSE2, and twelve with SSSE3 by the PEM writer's method, whose step loads the four octets before its own - they are always the room's -, brought it to 65.
 
-- **How it is proven:** the RFCs' own examples; 312 tests (among them 3,000 random sessions against a model written from the formulas, 40,000 damaged fields against .NET's reader, .NET's handler and curl given the
-  same challenges); two fuzzers, 8.3 million inputs; Apache, lighttpd and nginx (`tests/interop/run.sh auth`); every block and edge but MD5's guard; 291 mutants, 284 caught, 6 of the others equivalent and one
+- **How it is proven:** the RFCs' own examples; 317 tests (among them 3,000 random sessions against a model written from the formulas, 40,000 damaged fields against .NET's reader, .NET's handler and curl given the
+  same challenges); two fuzzers, 8.3 million inputs; Apache, lighttpd, nginx and squid (`tests/interop/run.sh auth`); every block and edge but MD5's guard; 291 mutants, 284 caught, 6 of the others equivalent and one
   retired with the loop it mutated (the row in `docs/proof/mutation.md`); valgrind (`ct.c`), and `tests/native/residue.c`.
 - **What a call leaves behind, asked differently.** The older check (`stack.c`) looks for the secret's own octets. But a hash's schedule or its state between two blocks is worth as much, and so is an octet xored
   with a constant. `residue.c` runs a call twice with two secrets and compares everything it left. On its first run it found the first octet of the password, xored with 0x7F, in `r10`. The rest of the library's
@@ -12754,17 +12754,20 @@ a time. Sixteen at a time with SSE2, and twelve with SSSE3 by the PEM writer's m
     where there were two), so whether `PreAuthenticate` governs it is the owner's.
   - A 401 without `stale` to a request that used a remembered nonce deserves one more try with the new challenge: a server that forgot its nonces cannot tell they were its own.
   - A wrong `rspauth`: proposed is to give the answer to the caller, take no `nextnonce` from it and drop the session, for the answer may be anybody's and the RFC names no consequence.
+  - For a CONNECT .NET's handler names and hashes "/", the path of its proxy's URI. RFC 7616 3.4.6 wants the request-target, the origin's host and port, as curl has it. squid 6.13 compares it with nothing and takes
+    both; a proxy that keeps to the RFC refuses .NET's. `httpasm_digest_write` hashes what its caller names: name host:port.
   - Over HTTP/2 and HTTP/3 a choice without Negotiate and NTLM (`schemes`) answers a server that offers Digest or Basic beside them, where .NET's gives up.
 
 **C5, credentials, stage 1b: a connection that a request can keep** (designed 2026-12-24, not built: to be agreed first). NTLM and Negotiate (RFC 4559, [MS-NTHT]) authenticate a connection: the client's first token,
 the server's, and the client's second go over one, and no other request may come between. .NET computes the tokens (`NegotiateAuthentication`); the engine has to offer the connection.
 
-- **What .NET does** (release/10.0's sources). *Over HTTP/1.1* it holds the connection of every request from its first message on and answers a session's challenge inside that: the 401 drained, the next token sent
-  on the same connection with the whole content again, until the context says it is done; a 401 that closes its connection moves it to a new one. The token is bound to the TLS connection (`tls-server-end-point`, RFC
-  5929). Afterwards the connection goes back to the pool, authenticated, for whatever request of that handler comes next. Through a proxy it goes on only where the answer has `Proxy-Support:
-  Session-Based-Authentication`. *Over HTTP/2 and HTTP/3* the 401 goes to the caller: that loop is in the HTTP/1.1 path alone, and Negotiate is chosen first all the same, so a server that offers Basic or Digest
-  beside it is not answered either. A server that resets the stream with HTTP_1_1_REQUIRED, as IIS's documentation says Windows does for these schemes, fails the request: .NET sends only REFUSED_STREAM again
-  (HTTP/3's H3_VERSION_FALLBACK does go lower). curl goes to HTTP/1.1 by itself for NTLM.
+- **What .NET does** (v10.0.16's sources). *Over HTTP/1.1* it holds the connection of every request from its first message on (`Acquire`) and answers a session's challenge inside that: the 401 drained, the next
+  token sent on the same connection with the whole content again, until the context says it is done; a 401 that closes its connection moves it to a new one (`DetachFromPool`). Where the server closes it before
+  anything of an answer, and no content had been sent, the whole begins again, three times at most. The token is bound to the TLS connection (`tls-server-end-point`, RFC 5929). Afterwards the connection goes back to
+  the pool, authenticated, for whatever request of that handler comes next. Through a proxy it goes on only where the answer has `Proxy-Support: Session-Based-Authentication`. *Over HTTP/2 and HTTP/3* the 401 goes
+  to the caller: that loop is in the HTTP/1.1 path alone, and Negotiate is chosen first all the same, so a server that offers Basic or Digest beside it is not answered either. A server that resets the stream with
+  HTTP_1_1_REQUIRED, as IIS's documentation says Windows does for these schemes, fails the request: .NET sends only REFUSED_STREAM again (HTTP/3's H3_VERSION_FALLBACK does go lower). curl goes to HTTP/1.1 by itself
+  for NTLM.
 - **A request asks for it, the answer names it, the next request names it back.**
 
 ```c
@@ -12773,13 +12776,15 @@ the server's, and the client's second go over one, and no other request may come
 uint64_t httpasm_request.connection;        /* (was reserved2) the connection this request must go over, as an answer named it; 0: any */
 uint64_t httpasm_response_head.connection;  /* (was reserved2) the connection that waits, once this answer is whole, for the request that
                                                names it; 0: none does */
+uint64_t httpasm_response_head.library;     /* (was reserved3) the library's own */
+#define HTTPASM_ERROR_HTTP11_REQUIRED  0x20000  /* the server serves this request over HTTP/1.1 alone, and nothing of it was done */
 
 /* Gives a pinned connection back to its pool, from any thread; one whose answer is still on its way: at that answer's end; one that
  * is gone: nothing. 0; -EINVAL (no number of a worker's); -ECANCELED (the server is not running); -ENOMEM (it closes by its timer then). */
 int httpasm_upstream_unpin(httpasm_server *server, uint64_t connection);
-/* Inside head() or done(): what binds a token to the connection's TLS (RFC 5929 4). Its octets, 32, 48 or 64; 0: in the clear, or a
- * certificate for which the RFC defines none. */
-int httpasm_upstream_end_point(httpasm_server *server, uint64_t connection, uint8_t out[64]);
+/* Inside the callback that brought an answer: what binds a token to the TLS of the connection it came over (RFC 5929 4). Its octets, 32,
+ * 48 or 64; 0: in the clear, over HTTP/2 or 3, or a certificate for which the RFC defines none. */
+int httpasm_upstream_end_point(const httpasm_client_response *answer, uint8_t out[64]);
 /* The core's: a certificate's hash by its own signature's algorithm, SHA-256 where that is MD5 or SHA-1. */
 int httpasm_tls_server_end_point(const uint8_t *certificate, size_t length, uint8_t out[64]);
 ```
@@ -12788,8 +12793,9 @@ int httpasm_tls_server_end_point(const uint8_t *certificate, size_t length, uint
   of our own reader at such a status. After any other answer nobody has a message to send, so neither the way that succeeds nor Basic and Digest need a call, and no connection is held for nothing. ("Pinned" is
   squid's word for it; "keep" would lie too close to `HTTPASM_REQUEST_KEEP_ALIVE`, which is another thing.) `connection` is 0 where the answer closes its connection or the request asked for that, over HTTP/2 and
   HTTP/3, and while the server stops; the next message then goes wherever a request goes, and its answer names the connection it came over.
-- **A number, not a handle,** made as `on_tunnel`'s are: the worker's index in the lowest 24 bits, the rest a count of the process's, so that none comes twice, after a restart either. There is nothing to free and
-  nothing that can dangle: a number that is over is not found, and a caller that forgets has forgotten a number. The post goes to the worker that it names instead of the next one in turn.
+- **A number, not a handle,** made as `on_tunnel`'s are: the worker's index in the lowest 24 bits, above it a count of the process's, so that none comes twice, after a restart either; the top bit set, so that
+  neither kind is ever taken for the other. There is nothing to free and nothing that can dangle: a number that is over is not found, and a caller that forgets has forgotten a number. The post goes to the worker
+  that it names instead of the next one in turn.
 - **On the worker** a pinned connection is in a state of its own, US_PINNED, on a list of its pool's. It is not on the idle list, so no other request is ever placed on it; it counts as open, but the request that
   names it needs no room, so a pool of one connection cannot lock up. Each way it can end:
 
@@ -12808,17 +12814,22 @@ int httpasm_tls_server_end_point(const uint8_t *certificate, size_t length, uint
 - **A held body goes all the same.** A request that expects 100 (Continue) and hears a session challenge instead sends its content then, whatever its size, as .NET's does. After any other final answer the engine
   keeps the body and closes the connection (`expect_refuse`). For these schemes that would close every message's connection, and the authentication would never succeed. The answer waits in the input until the body
   left, as what follows a 100 does today.
-- **HTTP_1_1_REQUIRED** gets an error of its own (`HTTPASM_ERROR_HTTP11_REQUIRED`, told by `uh2_rst` where the answer has not begun, and for H3_VERSION_FALLBACK where the upstream has no TCP side), for the handler
-  to send the request again to the origin's HTTP/1.1 upstream, which it has had since C3e.
-- **Beside the part `proxies`,** whose engine (a9f6de8d) was built meanwhile and read for this. A tunnel's 407 never reaches a request: `on_tunnel` hears it, and the dial holds the connection and its timer. Nothing
-  of the above is needed there. A 407 to a request in absolute-form is an ordinary answer and pins as a 401 does, and so does the 401 of an origin inside a tunnel. Three things I would share:
-  - *One count for both kinds of number,* so that none can mean two things, and `httpasm_upstream_end_point` takes a question's too, inside `on_tunnel`: .NET binds the proxy's token to the proxy's TLS. The top layer
-    of the moment is the right one in both cases.
-  - *`refusal->head.connection`, the number of the question whose CONNECT was refused.* Each question has a new number, and nothing says which one it follows. Where two workers dial at once the caller cannot tell
-    whose challenge it reads, and NTLM's second message is computed from the first one's context.
-  - *`UST_SECRET`* on every request with a field marked HTTPASM_FIELD_FLAG_NEVER_INDEXED, as `httpasm.h` wants credentials marked. The record's octets are then wiped wherever it ends. Today a copy of a Basic
-    password stays in freed memory.
+- **HTTP_1_1_REQUIRED** is told by `uh2_rst` where the answer has not begun, and for H3_VERSION_FALLBACK where the upstream has no TCP side; the handler then sends the request again to the origin's HTTP/1.1
+  upstream, which it has had since C3e.
+- **A request's credentials go with it.** One that carries Authorization or Proxy-Authorization gets the mark UST_SECRET, by which the part `proxies` wipes a record's octets wherever they are freed. Today a copy of
+  a Basic password stays in freed memory. The request writer looks up every field's name already, so it can tell whether one of the two was there, for two compares a field. HTTP/3 takes the octets out of their
+  record (`uh3s.kept`): wiped there as well. So is what HPACK and QPACK wrote of them, once the output that held it has left.
+- **Where it goes.** A file of its own, `pinned.asm`. In `upstream.asm` a compare or a call at the three posts (the flag, the number, its worker), at a held body's answer, where an answer is delivered and its
+  connection returned (`stream_head`, `up_complete`), in `up_fail` (never elsewhere), and beside US_IDLE's own in `ha_up_event`, `ha_up_expire`, `up_close`, `ha_up_stop` and `post_cancel`. Of the routines that
+  `proxies` changes it needs two: `ha_up_posted` (mark 3 is an unpin; a request that names a connection goes to that one, past `up_dispatch`) and `up_prepare` (what the writer said of credentials, before the first
+  free: one instruction). So it is built on that part's merged code.
+- **Beside the part `proxies`** (read as a9f6de8d has it). A tunnel's 407 never reaches a request: `on_tunnel` hears it, and the dial holds the connection and its timer, so nothing of the above is needed there. A
+  407 to a request in absolute-form is an ordinary answer and pins as a 401 does, and so does the 401 of an origin inside a tunnel. NTLM and Negotiate in `on_tunnel` lack two things, both fields of `refusal->head`
+  that `tunnel_ask` can set:
+  - *`connection`, the number of the question whose CONNECT was refused.* Each question has a new number, and nothing says which one it follows. Where two dials go on at once the caller cannot tell whose challenge
+    it reads, and NTLM's second message is computed from the first one's context.
+  - *`library`*, so that `httpasm_upstream_end_point` tells the proxy's end point: .NET binds the proxy's token to the proxy's TLS.
 - **Footgun, for `httpasm.h`:** a connection once authenticated speaks for its user with every later request on it. It goes back to a pool that all the upstream's requests share, so they must all be that user's, as
   one handler's are. Where they are not, ask with the last message for the connection to be closed (`HTTPASM_REQUEST_CLOSE`).
-- **How it will be proven:** a scripted server that says on which connection each message came; a cut, a cancel, a stop, a timeout and a release at each point between two messages, on both backends, in the clear and
-  over TLS; `faults.c`'s allocations; a second request posted at every moment, which must never land on a pinned connection; mutants of each row of the table.
+- **How it will be proven:** a scripted server that says on which connection each message came; a cut, a cancel, a stop, a timeout and an unpin at each point between two messages, on both backends, in the clear and
+  over TLS; `faults.c`'s allocations; a second request posted at every moment, which must never land on a pinned connection; `leftovers.c` for the credentials; mutants of each row of the table.
