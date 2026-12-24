@@ -164,14 +164,13 @@ public sealed unsafe partial class UpstreamH3Tests
     public void TimesOutAStreamTheServerStalls()
     {
         Platform.RequireLinuxX64();
-        bool deaf = false;
         using var origin = new RawH3Origin((peer, request) =>
         {
             if (request.Path == "/ok")
             {
                 peer.Answer(request.Stream, "ok"u8.ToArray());
             }
-        }) { Lose = (fromClient, _) => Volatile.Read(ref deaf) };
+        });
         Against(origin, upstream =>
         {
             using var engine = new H2Engine();
@@ -187,10 +186,10 @@ public sealed unsafe partial class UpstreamH3Tests
             Assert.Equal((ulong)H3Codes.RequestCancelled, origin.Await(e => e.Kind == QuicApi.EventStopSending && e.A == 0, "STOP_SENDING").B);
             Assert.Equal("ok", Get(engine, upstream, "/ok").BodyText);
             Assert.Single(origin.Peers());
-            Volatile.Write(ref deaf, true);
+            origin.Deaf = true;
             Assert.Equal(Etimedout, Get(engine, upstream, "/ok").Error);
-            Volatile.Write(ref deaf, false);
-            Assert.Equal("ok", Get(engine, upstream, "/ok").BodyText);
+            origin.Deaf = false;                                    // (what the given up connection sent is unheard for good: answered late,
+            Assert.Equal("ok", Get(engine, upstream, "/ok").BodyText);  // its request ended the origin's thread, once, on the busy lab)
             Assert.Equal(2, origin.Peers().Count);
         }, o => o with { ResponseTimeoutMs = 300 });
     }

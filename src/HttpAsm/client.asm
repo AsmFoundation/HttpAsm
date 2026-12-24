@@ -92,6 +92,14 @@ HA_CLIENT_FIELDS    equ HTTPASM_CLIENT_FIELDS ; response field records: the head
     times (HA_CLIENT_FIELDS > HA_H1_DEFAULT_MAX_FIELDS) - 1 resb 1
 __SECT__
 
+; The tests look at a client's QUIC connection white-box, from its address in .quic (AsmClient.QuicBlock,
+; tests/HttpAsm.Tests/ClientTests.cs): a field added before that member moves it, and they would read whatever
+; stands there instead - on 2026-12-24 a pointer that was none, which ended every suite of CI at that test. So
+; new members go behind it, and the assembler holds its place (as above).
+[absolute 0]
+    times (client.quic == 0x90) - 1 resb 1
+__SECT__
+
 ; (struc client: internal/driver.inc's since M4 step 9, which client_quic.asm shares)
 
 section .text

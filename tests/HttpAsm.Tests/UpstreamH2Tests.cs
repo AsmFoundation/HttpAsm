@@ -6127,7 +6127,8 @@ internal sealed class H2Peer : IDisposable
     /// <summary>Closes the socket and frees the tables. Called twice for every peer, and possibly at the same moment: by its
     /// serving thread when the test's code for it returns (RawH2Origin.Serve) and by RawH2Origin.Dispose on the test's
     /// thread - Socket.Dispose and HpackTable.Dispose each act once whatever the callers (2026-12-19: the tables' check
-    /// then free did not, and freed one twice - CI 50395704487's "double free or corruption (out)").</summary>
+    /// then free did not, and freed one twice - CI 50395704487's "double free or corruption (out)"). A serving thread that is
+    /// still at an answer then gets ObjectDisposedException from the tables as from the socket.</summary>
     public void Dispose()
     {
         socket.Dispose();

@@ -107,6 +107,12 @@ internal sealed unsafe class AsmClient : IDisposable
     /// httpasm_client_session). 0 once disposed.</summary>
     public nint Handle => client;
 
+    /// <summary>White-box: the client's QUIC block, whose first member is its connection (client_quic.asm's struc qclient) - what
+    /// <see cref="QuicKeys"/>, <see cref="QuicCc"/> and <see cref="QuicLoss"/> read; null for a client over TCP. Only between the
+    /// client's calls, when nothing runs in it. Its address stands in driver.inc's struc client, at .quic: client.asm has the assembler
+    /// check that this is where.</summary>
+    public byte* QuicBlock => *(byte**)((byte*)client + 0x90);
+
     /// <summary>Every request's authority (HTTP/1.1's Host, HTTP/3's :authority): 127.0.0.1 by default; null sends none
     /// (NULL, length 0) - (M4 step 9) a QUIC client then names the connect's server_name. (M4 step 9d) "" sends a pointer
     /// with length 0 - not NULL: the C ABI's other way of giving none, which the client must read the same.</summary>

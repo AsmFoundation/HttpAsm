@@ -212,7 +212,8 @@ public sealed class HttpClientCancelTests
             Assert.Equal("ok", await client.GetStringAsync(origin, TestContext.Current.CancellationToken));
         }
 
-        Assert.True(cancelled >= Rounds / Moments && answered > 20, $"{cancelled} cancelled, {answered} answered: the cancels were not around the answers");
+        // (Not every cancel ahead of its answer wins over the workers: a worker hears it in its loop, where the answer behind it may be read first - 45 of the 500 on a busy machine.)
+        Assert.True(cancelled > 100 && answered > 20, $"{cancelled} cancelled, {answered} answered: the cancels were not around the answers");
     }
 }
 

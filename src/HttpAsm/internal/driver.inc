@@ -668,16 +668,16 @@ struc client
     .total:             resd 1  ; httpasm_client_limit's milliseconds for each send (0: none)
     .timeout:           resd 1  ; the connect's timeout_ms: each wait's bound (0: none), which a
                                 ; deadline's poll keeps as SO_RCVTIMEO and SO_SNDTIMEO do
+    .quic:              resq 1  ; (M4 step 9) the QUIC block (struc qclient, client_quic.asm): the client speaks
+                                ; HTTP/3 over it, .fd its UDP socket; 0: a TCP client
+    .secret:            resq 1  ; (M5's client, C5) a request's own credentials stand among wbuf's first octets, up to here: wiped once its
+                                ; head left, before wbuf grows, and as the connection is given up (client_unsecret); 0: none
     .opened:            resd 1  ; (C5) httpasm_client_open was called: a client has one connection in its life
     ; (C5) What httpasm_client_cancel, on another thread, and the calls it ends tell each other (client.asm: httpasm_client_cancel
     ; says in which order, and why):
     .cancelled:         resd 1  ; 1, for good: every call from then on ends with -ECANCELED
     .cancelling:        resd 1  ; how many cancels are between their look at .fd and their last use of it: no close meanwhile
     .dialling:          resd 1  ; 1 from before .fd is known until its connect is over
-    .quic:              resq 1  ; (M4 step 9) the QUIC block (struc qclient, client_quic.asm): the client speaks
-                                ; HTTP/3 over it, .fd its UDP socket; 0: a TCP client
-    .secret:            resq 1  ; (M5's client, C5) a request's own credentials stand among wbuf's first octets, up to here: wiped once its
-                                ; head left, before wbuf grows, and as the connection is given up (client_unsecret); 0: none
 endstruc
 
 ; -----------------------------------------------------------------------------
