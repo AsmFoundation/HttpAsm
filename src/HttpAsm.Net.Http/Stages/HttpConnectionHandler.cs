@@ -162,5 +162,5 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// HTTP/1.1 writer refused as an authority (HTTPASM_ERROR_AUTHORITY: "::1:8080" is no uri-host).</summary>
     /// <param name="uri">An absolute URI.</param>
     /// <returns>The host.</returns>
-    private static string HostOf(Uri uri) => uri.HostNameType == UriHostNameType.IPv6 ? uri.Host : uri.IdnHost;
+    internal static string HostOf(Uri uri) => uri.HostNameType == UriHostNameType.IPv6 ? uri.Host : uri.IdnHost;
 }

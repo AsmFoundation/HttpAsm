@@ -37,10 +37,6 @@
     <Compile Remove="Stages/DecompressionHandler.cs" />
   </ItemGroup>
   <ItemGroup>
-    <!-- the part "redirects and cookies" -->
-    <Compile Remove="Stages/RedirectHandler.cs" />
-  </ItemGroup>
-  <ItemGroup>
     <!-- the part "credentials" -->
     <Compile Remove="Stages/AuthenticationHelper.cs" />
     <Compile Remove="Stages/AuthenticationHelper.Digest.cs" />

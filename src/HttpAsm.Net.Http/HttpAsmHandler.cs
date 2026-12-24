@@ -24,7 +24,8 @@ namespace HttpAsm.Net.Http;
 /// prior knowledge - and (C4d) HTTP/3 over https, for requests whose version and policy ask for them, as .NET's handler
 /// reads them. A request that HTTP/3 or a lower version may carry finds out which from the first: both are dialled, and
 /// the one that opens first answers (the owner's pick of 2026-12-22).
-/// Everything else - redirects, cookies, decompression, credentials, proxies - comes with the later phases and is refused
+/// (C5) Redirects are followed (<see cref="HttpAsmClientOptions.MaxRedirects"/>).
+/// Everything else - cookies, decompression, credentials, proxies - comes with the later phases and is refused
 /// until then with an exception naming the phase, never served some other way (the owner's rule for the server, kept
 /// for the client).
 /// </para>
@@ -197,6 +198,8 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             // -- credentials: around the connection, so that each hop of a redirect is challenged and answered on its own
 
             // -- redirects: around the credentials
+            if (_options.MaxRedirects > 0)
+                stages = new RedirectHandler(_options.MaxRedirects, stages, disableAuthOnRedirect: _options.Credentials is not (null or CredentialCache));
 
             // -- content codings: outermost, so that what a redirect or a challenge carried is never decoded
 

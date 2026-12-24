@@ -1020,6 +1020,10 @@ internal static unsafe partial class Native
         Check(StructTlsClientOptions, sizeof(HttpAsmTlsClientOptions), nameof(HttpAsmTlsClientOptions));
         Check(StructQuicConfig, sizeof(HttpAsmQuicConfig), nameof(HttpAsmQuicConfig));
         Check(StructAltSvc, sizeof(HttpAsmAltSvc), nameof(HttpAsmAltSvc));
+        Check(StructRedirect, sizeof(HttpAsmRedirect), nameof(HttpAsmRedirect));
+        Check(StructCookieRequest, sizeof(HttpAsmCookieRequest), nameof(HttpAsmCookieRequest));
+        Check(StructCookie, sizeof(HttpAsmStoredCookie), nameof(HttpAsmStoredCookie));
+        Check(StructCookiesOptions, sizeof(HttpAsmCookiesOptions), nameof(HttpAsmCookiesOptions));
 
         // One structure's mirror against the library's own size for it.
         static void Check(uint id, int managed, string name)
