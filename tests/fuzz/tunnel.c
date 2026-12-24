@@ -46,8 +46,10 @@
 #define MESSAGE_MS 6
 
 /* WINDOW_MS: the client's windows, for its dial and for the answer. Nothing should ever wait so long, and a client that does is a finding; but a machine that others
- * use holds a thread up for seconds (seen: 3), and libFuzzer's own limit for an input is 10 s. */
+ * use holds a thread up for seconds (seen: 3), and libFuzzer's own limit for an input is 10 s. SCRIPT_MS: how long the script may pause, all in all: past it the
+ * proxy says the rest without a pause, and is done long before a window ends (a script of 558 pauses took 6 s on a loaded machine). */
 #define WINDOW_MS 6000
+#define SCRIPT_MS 2000
 
 /* ---- The ways: every kind of proxy, with and without credentials. */
 
@@ -91,6 +93,7 @@ static const struct way *way;
 static int answers;                             /* who answers on_tunnel */
 static const uint8_t *script;                   /* what the proxy says, and how far it is */
 static size_t script_length, script_at;
+static struct timespec began;                   /* when the input did */
 
 static sem_t event;                             /* done() came, or on_tunnel asks this program's thread */
 static _Atomic int done_calls;
@@ -398,6 +401,14 @@ static int say(int fd, const uint8_t *octets, size_t n)
     return 0;
 }
 
+/* late: whether the script has paused for long enough (SCRIPT_MS). */
+static int late(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - began.tv_sec) * 1000 + (now.tv_nsec - began.tv_nsec) / 1000000 >= SCRIPT_MS;
+}
+
 /* A connection as the proxy sees it. */
 static struct {
     uint8_t said[FUZZ_MAX + 1];                 /* what it said that no message of the client's followed yet: early octets first, before that message */
@@ -543,7 +554,7 @@ static void serve(int fd)
         for (;;) {
             if (messages() > 0 && heard_length == 0)
                 break;
-            int heard_any = hear(fd, c.spoken ? MESSAGE_MS : WINDOW_MS);
+            int heard_any = hear(fd, !c.spoken ? WINDOW_MS : late() ? 0 : MESSAGE_MS);
             if (heard_any == 0)
                 return;                         /* the client went */
             if (heard_any < 0)
@@ -578,7 +589,8 @@ static void serve(int fd)
             if (say(fd, c.said + from, c.said_length - from) != 0)
                 return;
             if (cut == 3) {
-                usleep(200);
+                if (!late())
+                    usleep(200);
             } else if (cut == 2) {
                 struct linger now = { 1, 0 };
                 setsockopt(fd, SOL_SOCKET, SO_LINGER, &now, sizeof now);
@@ -757,6 +769,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     script = data + 1;
     script_length = size - 1;
     script_at = 0;
+    clock_gettime(CLOCK_MONOTONIC, &began);
     atomic_store(&done_calls, 0);
     atomic_store(&question, 0);
     atomic_store(&asked, 0);
