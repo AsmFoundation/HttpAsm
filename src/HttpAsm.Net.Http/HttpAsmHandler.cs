@@ -39,6 +39,10 @@ namespace HttpAsm.Net.Http;
 /// Like .NET's own handler, one instance is meant to be shared for the application's life: its pools are its own,
 /// so a handler per request opens a connection per request.
 /// </para>
+/// <para>
+/// Dispose it where its life ends, and every response where nobody reads it any more. What nobody disposed goes when the garbage collector finds that nobody can reach it, as with .NET's own handler -
+/// (C4h) a handler with its workers' threads and its connections, a response with its connection or its stream -, and holds all of that until then.
+/// </para>
 /// </remarks>
 public sealed class HttpAsmHandler : HttpMessageHandler
 {

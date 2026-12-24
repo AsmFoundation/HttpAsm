@@ -10,6 +10,15 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Fixed: responses and handlers that nobody disposed (2026-12-24)
+
+A response over `HttpAsmHandler` that a program neither read to its end nor disposed held its connection for good, and over HTTP/2 or HTTP/3 its stream: after 100 of them on one
+connection, an origin's next request waited for ever. .NET's own handler gives such a place back once the garbage collector finds that nobody can read the answer any more, and lets go of
+itself when nobody holds it. So does `HttpAsmHandler` now, over HTTP/1.1, HTTP/2 and HTTP/3: a response is given up as its disposal would give it up, and a handler ends with its workers'
+threads and its connections, of either engine. A body lives on in the stream taken from it, and in a read or a copy under way, whatever else is gone.
+
+- Dispose both all the same: the collector runs when memory asks for it, not when connections run out. Not released yet.
+
 ### Fixed: a cancelled HTTP/2 or HTTP/3 answer that nobody had read to its end (2026-12-24)
 
 A streamed answer whose last octets came before its reader took them waits in the library for the reads that take them. `httpasm_upstream_cancel` found nothing

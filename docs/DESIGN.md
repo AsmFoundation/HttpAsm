@@ -12605,6 +12605,15 @@ grow while they are what the server waits for. For distance that was built. Next
   Of C4h's 54 mutants of `uh2.asm` the fuzzer alone catches 29, 28 of them by the inputs that every test run replays; the others change speed, or credit within the bound it knows, or need a failed allocation. Its first harness was
   wrong five times itself: it held a whole answer to a narrow window, waited for requests that had been given up, served streams past its own GOAWAY, called a request that
   the closing connection swallowed unharmed, and took a connection left over from the input before for its own.
+- **What nobody disposed** (2026-12-24, asked after the fuzzer's find: who else may wait for ever?). A response that a program neither disposed nor read to its end kept its place for good: the only
+  connection of an HTTP/1.1 origin, or one of a connection's 100 streams. The guide said "as with .NET's own handler", and that was wrong: `HttpConnection`, `Http2ReadWriteStream` and
+  `Http3ReadStream` have finalizers, and the timer of the pools holds them weakly, lest they stay "rooted by the Timer implementation until the handler is Disposed (or indefinitely if it's not)". Two tests that ours failed
+  .NET's passes. Now a small object (`BodyHold`) stands behind the content, the stream taken from it, and every read and copy under way, which their own code keeps to its answer; found
+  unreachable, its finalizer gives the body up as a disposal does. The request's record had held the response through its finished task, and lets go of it. An engine that nobody
+  holds stops on the pool, not on the finalizers' thread: a stop joins threads. What an engine shares with finalizers of its own it leaves to them or takes once: the blocking engine's idle
+  clients are read from a copy of their bag, whose thread-local may be gone, and an upload's native piece is freed by whoever comes first. Ten deliberate mistakes, all caught, one of them surely only
+  in optimized code: a blocking read that let go of its body mostly passed under .NET's first code for a method, which keeps all the method had until it returns, so the tests run once more
+  in a process without tiers. It costs a streamed answer some 1,600 instructions, of 119,000 to 168,000 for one of 64 KiB.
 - **Left for later:** a server's receive windows for uploads from afar (`window_most` is there for its HTTP/3; its HTTP/2 has fixed ones), a proxy that hides the distance, and what
   C4g measured over TCP on a quiet core where `SocketsHttpHandler` still costs a little less: 1 MiB answers over HTTP/1.1, and requests one at a time. An idea for those, not decided and
   not measured: the caller's own thread at an HTTP/1.1 socket. It would send its request itself where a kept connection is free, and receive a body in the clear itself, and the

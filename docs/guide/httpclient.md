@@ -233,12 +233,15 @@ The handler copies the options when it is built: changing them afterwards change
 
 ## Footguns
 
-- **A handler per request** opens a connection, and starts the workers engine's threads, per request.
+- **A handler per request** opens a connection, and starts the workers engine's threads, per request. One that nobody disposes
+  ends, its threads and its connections with it, only once the garbage collector finds that nobody holds it.
 - **`TrustedRoots` replaces the system's roots**: a handler trusting a private root fails every public site
   (`unknown_ca`). Use one handler per trust.
 - **`Blocking` with many requests waiting** starves (above).
-- **A response never disposed holds its connection**: its body's rest waits unread, and the connection carries no
-  other request. Dispose every response - a `using` - or read its body to the end, as with .NET's own handler.
+- **A response never disposed holds its connection**, or its stream over HTTP/2 and HTTP/3: its body's rest waits unread, and
+  the next request may wait for its place. The garbage collector gives it back once nothing of the response can be reached, as with
+  .NET's own handler - but it runs when memory asks for it, not when connections run out. Dispose every response - a `using` - or read its
+  body to the end.
 - **A server that never sends a 100** costs every request that expects one `Expect100ContinueTimeout`: an HTTP/1.0
   hop, or a server that answers only once it has the body. Ask only where a refusal before the body saves more than
   a round trip costs.

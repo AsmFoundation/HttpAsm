@@ -479,7 +479,7 @@ internal sealed class WorkersEngine : IClientEngine
         try
         {
             using (cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending))
-                return await pending.Completion.Task.ConfigureAwait(false);
+                return await pending.Completion!.Task.ConfigureAwait(false);
         }
         catch (Exception) when (upload.ContentFailure is { } failure && !cancellationToken.IsCancellationRequested)
         {
@@ -493,7 +493,7 @@ internal sealed class WorkersEngine : IClientEngine
             // The writer's failure, if any, is observed whenever it comes - never awaited here (see the remarks).
             _ = writing.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-            pending.ReleaseHandle();
+            pending.Sent();
         }
     }
 
@@ -552,14 +552,14 @@ internal sealed class WorkersEngine : IClientEngine
             // closed rather than kept busy until the answer. (Registered after the post returned: the cancel is pushed
             // after it, and every worker takes it after the post.)
             using (cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending))
-                return await pending.Completion.Task.ConfigureAwait(false);
+                return await pending.Completion!.Task.ConfigureAwait(false);
         }
         finally
         {
             // head() has run (the task is complete) and the registration is disposed (a cancel under way returned):
             // the handle value may now go to another request - (C2) once a streamed body's final status released
             // its own reference too (Pending.ReleaseHandle: whichever comes last frees it).
-            pending.ReleaseHandle();
+            pending.Sent();
         }
     }
 
@@ -1175,12 +1175,12 @@ internal sealed class WorkersEngine : IClientEngine
             StreamedBody body = new PullBody(pending.Engine, stream, pending, length);
             pending.AddHandleReference();
             pending.Body = body;
-            pending.Completion.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, new StreamedContent(body)));
+            pending.Completion?.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, new StreamedContent(body)));
         }
         catch (Exception e)
         {
             pending.Body?.Abandon();
-            pending.Completion.TrySetException(e);
+            pending.Completion?.TrySetException(e);
         }
     }
 
@@ -1239,13 +1239,13 @@ internal sealed class WorkersEngine : IClientEngine
         if (response is null)
         {
             if (error == Ecanceled && pending.Token.IsCancellationRequested)
-                pending.Completion.TrySetCanceled(pending.Token);
+                pending.Completion?.TrySetCanceled(pending.Token);
             else
-                pending.Completion.TrySetException(new HttpRequestException($"HttpAsm's client engine failed the request: {Errors.Describe(error)}."));
+                pending.Completion?.TrySetException(new HttpRequestException($"HttpAsm's client engine failed the request: {Errors.Describe(error)}."));
             return;
         }
         var content = ResponseBuilder.Content(new ReadOnlySpan<byte>(response->Body, checked((int)response->BodyLength)));
-        pending.Completion.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, content));
+        pending.Completion?.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, content));
     }
 
     /// <summary>
@@ -1263,6 +1263,7 @@ internal sealed class WorkersEngine : IClientEngine
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+        GC.SuppressFinalize(this);
         if (_server != 0)
             Native.ServerStop(_server);
         // Posters past the flag are inside a short native call (no wait in it): spin them out.
@@ -1290,6 +1291,33 @@ internal sealed class WorkersEngine : IClientEngine
         }
         // (C2's uploads) The kept pieces: none is lent any more (the stop gave every one back).
         FreePieces();
+    }
+
+    /// <summary>
+    /// (C4h) A handler that nobody disposed and nobody holds: its engine stops as <see cref="Dispose"/> stops it, its workers' threads and its connections with it - .NET's own handler goes likewise, its
+    /// pools held weakly by their timer. No request is on its way then: each holds the engine, through its GC handle, to its body's final status (and a response that nobody holds ends by
+    /// <see cref="BodyHold"/> first).
+    /// </summary>
+    /// <remarks>On .NET's pool, not here: a stop joins the workers' threads and may wait for a connection's goodbye, and every other finalizer of the process would wait with it.</remarks>
+    ~WorkersEngine()
+    {
+        // (0: the constructor failed, and freed what it had)
+        if (_server != 0)
+            ThreadPool.UnsafeQueueUserWorkItem(static engine => engine.Forgotten(), this, preferLocal: false);
+    }
+
+    /// <summary>(C4h) The end of an engine that the collector found, on a thread of .NET's pool: <see cref="Dispose"/>, and whatever it might throw kept from ending the process, whose program made no
+    /// call here. What an exception leaves behind leaks, as the whole engine would have.</summary>
+    private void Forgotten()
+    {
+        try
+        {
+            Dispose();
+        }
+        catch (Exception)
+        {
+            // Nobody asked for this, so nobody can be told.
+        }
     }
 
     /// <summary>A request on its way: the message it answers, the task the caller awaits, and how to end it early;
@@ -1332,6 +1360,14 @@ internal sealed class WorkersEngine : IClientEngine
                 Handle.Free();
         }
 
+        /// <summary>The send has its outcome: its reference to the handle goes, and (C4h) the task with it. The task holds the response, and the worker holds this object for as long as the answer's
+        /// body is on its way: through it a response that its caller forgot would be reachable to its body's end, which nobody would bring about.</summary>
+        internal void Sent()
+        {
+            Completion = null;
+            ReleaseHandle();
+        }
+
         /// <summary>The request, set as its response's RequestMessage.</summary>
         internal HttpRequestMessage Request { get; } = request;
 
@@ -1342,9 +1378,9 @@ internal sealed class WorkersEngine : IClientEngine
         /// request, before the token is registered.</summary>
         internal nint Context { get; set; }
 
-        /// <summary>Completed by head() on the worker, only; its continuations run on .NET's pool, never on the
-        /// worker.</summary>
-        internal TaskCompletionSource<HttpResponseMessage> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        /// <summary>Completed by head() on the worker, or by an upload that ends before it was posted; its continuations run on .NET's pool, never on the
+        /// worker. (C4h) Null once the send has its outcome (<see cref="Sent"/>): an upload's writer may still say then how it ended, to nobody.</summary>
+        internal TaskCompletionSource<HttpResponseMessage>? Completion { get; private set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         /// <summary>The token's callback: asks the workers to end the request; its head() then ends the task. (C2's
         /// uploads) An upload not posted yet has no request in a worker: it ends here, its task canceled.</summary>

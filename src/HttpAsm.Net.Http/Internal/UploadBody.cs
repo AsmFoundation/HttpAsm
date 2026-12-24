@@ -336,7 +336,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
                 _ended = true;
                 _status = Ecanceled;
                 _wholeWrite = null;
-                owner.Completion.TrySetException(e);
+                owner.Completion?.TrySetException(e);
                 return Ecanceled;
             }
             if (result != 0)
@@ -344,7 +344,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
                 _ended = true;
                 _status = result;
                 _wholeWrite = null;
-                owner.Completion.TrySetException(new HttpRequestException($"HttpAsm's client engine refused the request: {Errors.Describe(result)}."));
+                owner.Completion?.TrySetException(new HttpRequestException($"HttpAsm's client engine refused the request: {Errors.Describe(result)}."));
             }
             return result;
         }
@@ -678,14 +678,14 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
             // The engine disposed, or no upstream for the origin: the request's failure, as the post would have been.
             _ended = true;
             _status = Ecanceled;
-            owner.Completion.TrySetException(e);
+            owner.Completion?.TrySetException(e);
             return Ecanceled;
         }
         if (result != 0)
         {
             _ended = true;
             _status = result;
-            owner.Completion.TrySetException(new HttpRequestException($"HttpAsm's client engine refused the request: {Errors.Describe(result)}."));
+            owner.Completion?.TrySetException(new HttpRequestException($"HttpAsm's client engine refused the request: {Errors.Describe(result)}."));
         }
         return result;
     }
@@ -717,14 +717,14 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
             {
                 _ended = true;
                 _status = Ecanceled;
-                owner.Completion.TrySetException(e);
+                owner.Completion?.TrySetException(e);
                 result = Ecanceled;
             }
             if (result != 0)
             {
                 _ended = true;
                 _status = result;
-                owner.Completion.TrySetException(new HttpRequestException($"HttpAsm's client engine refused the request: {Errors.Describe(result)}."));
+                owner.Completion?.TrySetException(new HttpRequestException($"HttpAsm's client engine refused the request: {Errors.Describe(result)}."));
                 if (_whole is { } unread)
                 {
                     _whole = null;
@@ -750,7 +750,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
             _ended = true;
             _status = Ecanceled;
         }
-        owner.Completion.TrySetCanceled(token);
+        owner.Completion?.TrySetCanceled(token);
         return true;
     }
 
@@ -768,7 +768,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
             _ended = true;
             _status = Ecanceled;
         }
-        owner.Completion.TrySetException(failure);
+        owner.Completion?.TrySetException(failure);
         return true;
     }
 
@@ -858,8 +858,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
 /// referenced by its upload's list, the upload by its request's GC handle, so the collector cannot reach a lent one.</remarks>
 internal sealed unsafe class UploadPiece(int size) : IDisposable
 {
-    /// <summary>The native piece the library is lent (48 octets of native memory), or null once freed.</summary>
-    private HttpAsmUploadPiece* _native = (HttpAsmUploadPiece*)NativeMemory.AllocZeroed((nuint)sizeof(HttpAsmUploadPiece));
+    /// <summary>The native piece the library is lent (48 octets of native memory), or 0 once freed.</summary>
+    private nint _native = (nint)NativeMemory.AllocZeroed((nuint)sizeof(HttpAsmUploadPiece));
 
     /// <summary>The octets, pinned for the piece's life.</summary>
     internal byte[] Buffer { get; } = GC.AllocateUninitializedArray<byte>(size, pinned: true);
@@ -875,7 +875,7 @@ internal sealed unsafe class UploadPiece(int size) : IDisposable
     internal TaskCompletionSource<int>? Direct { get; set; }
 
     /// <summary>The native piece (null once freed).</summary>
-    internal HttpAsmUploadPiece* Native => _native;
+    internal HttpAsmUploadPiece* Native => (HttpAsmUploadPiece*)_native;
 
     /// <summary>The buffer's address: stable, the array being pinned.</summary>
     internal byte* Address => (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(Buffer));
@@ -890,14 +890,12 @@ internal sealed unsafe class UploadPiece(int size) : IDisposable
     /// <summary>A piece never disposed (an engine never disposed) frees its native part when collected.</summary>
     ~UploadPiece() => Free();
 
-    /// <summary>Frees the native piece if it still is.</summary>
+    /// <summary>Frees the native piece if it still is. (C4h) Whoever comes first: an engine that nobody disposed frees its kept pieces on the pool while the finalizer's thread may be at
+    /// theirs, for the collector found them together.</summary>
     private void Free()
     {
-        if (_native is not null)
-        {
-            NativeMemory.Free(_native);
-            _native = null;
-        }
+        if (Interlocked.Exchange(ref _native, 0) is var native and not 0)
+            NativeMemory.Free((void*)native);
     }
 }
 

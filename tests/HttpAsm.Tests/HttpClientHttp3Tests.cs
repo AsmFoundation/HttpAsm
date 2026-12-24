@@ -22,7 +22,7 @@ namespace HttpAsm.Tests;
 public sealed class HttpClientHttp3Tests
 {
     /// <summary>The library's own server on 127.0.0.1, with HTTPS over TCP and, on the same port, HTTP/3.</summary>
-    private sealed class Http3Origin : IDisposable
+    internal sealed class Http3Origin : IDisposable
     {
         /// <summary>TLS over TCP.</summary>
         private readonly HttpsConfig tls;

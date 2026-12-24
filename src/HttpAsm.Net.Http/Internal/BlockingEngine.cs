@@ -92,7 +92,12 @@ internal sealed class BlockingEngine : IClientEngine
         if (options.ReusesConnections && shortest != Timeout.InfiniteTimeSpan)
         {
             var period = TimeSpan.FromTicks(Math.Clamp(shortest.Ticks / 2, TimeSpan.FromMilliseconds(250).Ticks, TimeSpan.FromSeconds(30).Ticks));
-            _scavenger = new Timer(static state => ((BlockingEngine)state!).Scavenge(), this, period, period);
+            // (C4h) Weakly, as .NET's own pools do: a timer is held by the runtime, and would hold an engine that its owner forgot for good.
+            _scavenger = new Timer(static state =>
+            {
+                if (((WeakReference<BlockingEngine>)state!).TryGetTarget(out var engine))
+                    engine.Scavenge();
+            }, new WeakReference<BlockingEngine>(this), period, period);
         }
     }
 
@@ -267,12 +272,39 @@ internal sealed class BlockingEngine : IClientEngine
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+        GC.SuppressFinalize(this);
         // (C1) No scavenger turn starts any more; one under way is inside the guard (Scavenge) and ends before Retire.
         _scavenger?.Dispose();
         foreach (var pool in _pools.Values)
             pool.Close();
         if (Volatile.Read(ref _busy) == 0)
             Retire();
+    }
+
+    /// <summary>
+    /// (C4h) A handler that nobody disposed and nobody holds: its engine's idle connections close, and the TLS setup that they read is freed after them. No exchange runs then - each holds the engine
+    /// from its thread -, and no scavenger's turn, which holds it too.
+    /// </summary>
+    /// <remarks>On .NET's pool, not here: closing a connection says goodbye to its server, and every other finalizer of the process would wait with it.</remarks>
+    ~BlockingEngine() => ThreadPool.UnsafeQueueUserWorkItem(static engine => engine.Forgotten(), this, preferLocal: false);
+
+    /// <summary>(C4h) What <see cref="Dispose"/> and <see cref="Retire"/> do, for an engine that the collector found: each pool's idle clients through <see cref="ClientPool.CloseForgotten"/>, since what
+    /// the pools are made of may have been finalized already. An exception is kept from ending the process, whose program made no call here: what it leaves behind leaks, as the whole engine
+    /// would have.</summary>
+    private void Forgotten()
+    {
+        try
+        {
+            Volatile.Write(ref _disposed, 1);
+            foreach (var pool in _pools.Values)
+                pool.CloseForgotten();
+            // Last, as in Retire: a TLS client reads it for as long as it is open.
+            _tls?.Dispose();
+        }
+        catch (Exception)
+        {
+            // Nobody asked for this, so nobody can be told.
+        }
     }
 
     /// <summary>(C1) Frees what requests used, once none can any more: every pool's clients closed and its semaphore
@@ -453,6 +485,14 @@ internal sealed class BlockingEngine : IClientEngine
         private void CloseIdle()
         {
             while (_idle.TryTake(out var idle))
+                Native.ClientClose(idle.Client);
+        }
+
+        /// <summary>(C4h) Closes every idle client of a pool that the collector found, with nobody else at it. Not by taking them: a ConcurrentBag finds a thread's own part through a ThreadLocal, whose
+        /// finalizer may have run by now, and a look at it throws then. A copy of the bag needs none.</summary>
+        internal void CloseForgotten()
+        {
+            foreach (var idle in _idle.ToArray())
                 Native.ClientClose(idle.Client);
         }
 
