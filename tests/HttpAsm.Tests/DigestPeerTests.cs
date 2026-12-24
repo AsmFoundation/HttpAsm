@@ -224,12 +224,38 @@ public sealed class DigestPeerTests
         }
     }
 
+    /// <summary>
+    /// Whether this curl computes SHA-512/256, which its library does from 8.7.0 on. An older one knows the algorithm's name and computes SHA-256
+    /// under it (lib/vauth/digest.c of 8.5.0, which Ubuntu 24.04 has): its answer judges nothing.
+    /// </summary>
+    /// <returns>True from libcurl 8.7.0 on.</returns>
+    /// <exception cref="Xunit.Sdk.XunitException">curl names no version of its library.</exception>
+    /// <remarks>Skips the test where there is no curl. Asked of the library, whose code it is: the program's own version may be another.</remarks>
+    private static bool CurlHasSha512256()
+    {
+        string said = "";
+        try
+        {
+            using var curl = Process.Start(new ProcessStartInfo("curl", ["--version"]) { RedirectStandardOutput = true })!;
+            said = curl.StandardOutput.ReadToEnd();
+            curl.WaitForExit();
+        }
+        catch (Win32Exception)
+        {
+            Assert.Skip("curl is not installed");
+        }
+
+        Match version = Regex.Match(said, @"libcurl/(\d+)\.(\d+)");
+        Assert.True(version.Success, $"curl --version names no libcurl: {said}");
+        return (int.Parse(version.Groups[1].Value, CultureInfo.InvariantCulture), int.Parse(version.Groups[2].Value, CultureInfo.InvariantCulture)).CompareTo((8, 7)) >= 0;
+    }
+
     /// <summary>What curl --digest sends for a request to an origin with a challenge.</summary>
     /// <param name="challenge">The challenge.</param>
     /// <param name="user">The user name, without a colon.</param>
     /// <param name="password">The password.</param>
     /// <param name="target">The path and query.</param>
-    /// <returns>Its Authorization value; null when it sent none: it does not know the algorithm.</returns>
+    /// <returns>Its Authorization value; null when it sent none.</returns>
     /// <remarks>Skips the test where there is no curl.</remarks>
     private static string? WhatCurlSends(string challenge, string user, string password, string target)
     {
@@ -282,8 +308,7 @@ public sealed class DigestPeerTests
 
     /// <summary>
     /// Digest as curl has it: its cnonce is the Base64 of the octets it drew, twelve or thirty-two of them by its version, so a session made of
-    /// those octets has the same one; then every parameter is the same, the response above all. An algorithm that this curl does not know, as
-    /// versions before 8.7 do not know SHA-512-256, skips its case.
+    /// those octets has the same one; then every parameter is the same, the response above all. SHA-512-256's cases need a curl that computes it.
     /// </summary>
     /// <param name="algorithm">The algorithm; null: none is named.</param>
     /// <param name="qop">The qop; null: none is offered.</param>
@@ -305,12 +330,12 @@ public sealed class DigestPeerTests
         Platform.RequireLinuxX64();
         const string password = "Circle Of: Life", nonce = "dcd98b7102dd2f0e8b11d0f600bfb0c093", target = "/dir/index.html?a=b&c=d%20e";
         string challenge = $"Digest realm=\"{realm}\", nonce=\"{nonce}\"{(algorithm is null ? "" : $", algorithm={algorithm}")}{(qop is null ? "" : $", qop=\"{qop}\"")}{more}";
-        string? theirs = WhatCurlSends(challenge, user, password, target);
-        if (theirs is null && algorithm?.StartsWith("SHA-512", StringComparison.Ordinal) == true)
+        if (algorithm?.StartsWith("SHA-512", StringComparison.Ordinal) == true && !CurlHasSha512256())
         {
-            Assert.Skip("this curl does not know SHA-512-256");
+            Assert.Skip("this curl computes no SHA-512/256: it came with 8.7.0");
         }
 
+        string? theirs = WhatCurlSends(challenge, user, password, target);
         Assert.NotNull(theirs);
         string? cnonce = Regex.Match(theirs, "cnonce=\"([0-9A-Za-z+/=]+)\"") is { Success: true } m ? m.Groups[1].Value : null;
         Assert.Equal(qop is not null, cnonce is not null);
