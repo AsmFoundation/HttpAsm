@@ -67,6 +67,29 @@ public sealed unsafe class BasicAuthTests
     }
 
     /// <summary>
+    /// A Basic challenge is answered whatever else it says: a charset is optional (2), parameters that no revision of the document defines
+    /// "MUST be ignored by recipients" (2), and one without the realm it owes is Basic's all the same.
+    /// </summary>
+    /// <param name="value">The WWW-Authenticate value.</param>
+    [Theory]
+    [InlineData("Basic realm=\"a\"")]
+    [InlineData("Basic realm=\"a\", charset=\"UTF-8\"")]
+    [InlineData("basic charset=utf-8, realm=\"a\"")]
+    [InlineData("Basic realm=\"a\", accept-charset=\"UTF-8\", foo=bar, realm2=\"b\"")]
+    [InlineData("Basic")]
+    [InlineData("Basic foo=\"realm=\\\"x\\\"\"")]
+    [Requirement("RFC7617-2-p6", "RFC7617-2-p7")]
+    public void AnswersWhateverElseAChallengeSays(string value)
+    {
+        Platform.RequireLinuxX64();
+        using var text = new GuardedBuffer();
+        HttpField field = new() { Id = 52, Value = text.AtPageEnd(Encoding.ASCII.GetBytes(value)), ValueLength = (uint)value.Length };
+        Challenge c;
+        Assert.Equal(1u, Native.AuthChoose(&field, 1, 52, 15, &c));
+        Assert.Equal((1u, 0u), (c.Id, c.Flags));
+    }
+
+    /// <summary>
     /// Every user name of 0 to 40 octets with every password of 0 to 40, their octets all those a name and a password may hold - the
     /// whole of UsernameCasePreserved's and OpaqueString's characters in UTF-8 are among them (RFC 7617 2.1) -, is what .NET's
     /// Base64 makes of the two; and some long ones.

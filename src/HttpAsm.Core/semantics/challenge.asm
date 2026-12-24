@@ -208,8 +208,7 @@ au_value:
     lea     r11, [rsi - 1]                  ; (lea keeps CF, au_quoted's answer)
     ret
 .ends:
-    mov     r11, rsi
-    clc
+    mov     r11, rsi                        ; (every way here leaves CF clear)
     ret
 
 ; -----------------------------------------------------------------------------

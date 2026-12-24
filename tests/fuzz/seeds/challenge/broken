@@ -1,0 +1,8 @@
+realm="x"
+Basic realm="never closed
+Basic realm="DOMAIN\"
+Basic realm="a", Digest nonce="1\
+Basic realm="a"b, c=d
+Basic realm=a, NTLM
+=
+Basic "a, b" c=d

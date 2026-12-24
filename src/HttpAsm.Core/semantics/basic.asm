@@ -106,7 +106,8 @@ ha_base64_in_place:
 ; -----------------------------------------------------------------------------
 ; ha_auth_refused: whether octets hold a control character (RFC 5234 B.1's CTL: 0x00 to 0x1F, 0x7F) or one octet more, without
 ; a branch or an address that says which, or where: a user name's and a password's, here and for Digest.
-;   In: rsi = the octets, rcx = how many, r8d = the one octet more. Out: eax = 1 or 0. Clobbers rcx, rdx, r9-r11, the flags.
+;   In: rsi = the octets, rcx = how many, r8d = the one octet more. Out: eax = 1 or 0. Clobbers rcx, rdx, r9-r11, the flags,
+;   and leaves the first octet's traces in rdx and r9-r11: the caller clears them.
 ; -----------------------------------------------------------------------------
 global ha_auth_refused:function hidden (ha_auth_refused.end - ha_auth_refused)
 align 16
@@ -196,19 +197,22 @@ httpasm_basic_write:
     lea     rdi, [rbx + 6]
     lea     rsi, [r13 + r15 + 1]
     call    ha_base64_in_place
-    ; What the copies and the encoder left of the octets in registers.
+    mov     rax, rbp
+    jmp     .clean
+.user:
+    mov     rax, -HTTPASM_ERROR_AUTH_USER
+    jmp     .clean
+.password:
+    mov     rax, -HTTPASM_ERROR_AUTH_PASSWORD
+.clean:
+    ; What the look at each octet, the copies and the encoder left of them in registers (tests/native/residue.c).
     pxor    xmm0, xmm0
     xor     ecx, ecx
     xor     edx, edx
     xor     r8d, r8d
     xor     r9d, r9d
-    mov     rax, rbp
-    jmp     .out
-.user:
-    mov     rax, -HTTPASM_ERROR_AUTH_USER
-    jmp     .out
-.password:
-    mov     rax, -HTTPASM_ERROR_AUTH_PASSWORD
+    xor     r10d, r10d
+    xor     r11d, r11d
     jmp     .out
 .short:
     xor     eax, eax

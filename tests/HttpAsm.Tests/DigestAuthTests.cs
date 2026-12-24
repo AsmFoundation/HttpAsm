@@ -150,8 +150,9 @@ public sealed unsafe class DigestAuthTests
         var random = new Random(7616);
         string?[] algorithms = [null, "MD5", "md5", "MD5-sess", "mD5-SESS", "SHA-256", "sha-256", "SHA-256-sess", "SHA-512-256", "SHA-512-256-sess", "sha-512-256-SESS"];
         (string? Text, uint Offers)[] qops = [(null, 0), ("\"auth\"", 1), ("\"auth-int\"", 2), ("\"auth,auth-int\"", 3), ("\"auth-int , AUTH\"", 3), ("auth", 1), ("\"\"", 0), ("\" ,\t\"", 0),
-            ("\"auth-conf, auth, x\"", 1), ("\"aut, authh, auth-in, auth-intt, authenti, auth\"", 1), ("\"a\\uth\\-int\"", 2), ("\"auth auth-int\"", 3), ("\"\\auth\\,\\auth-int\"", 3)];
-        string[] users = ["Mufasa", "", "a", "Aladdin \"the\" \\Great", "J\u00e4s\u00f8n Doe", "\u65e5\u672c\u8a9e", "tab-less name, with (every) kind; of [thing] = %20*'", new string('u', 300)];
+            ("\"auth-conf, auth, x\"", 1), ("\"aut, authh, auth-in, auth-intt, authenti, auth\"", 1), ("\"a\\uth\\-int\"", 2), ("\"four, auth auth-int\"", 3), ("\"\\auth\\,\\auth-int\"", 3)];
+        string[] users = ["Mufasa", "", "a", "Aladdin \"the\" \\Great", "J\u00e4s\u00f8n Doe", "\u65e5\u672c\u8a9e", "tab-less name, with (every) kind; of [thing] = %20*'", new string('u', 300),
+            "\u00e9 !\"#$%&'()*+,-./09;<=>?@AZ[\\]^_`az{|}~"];
         T One<T>(T[] of) => of[random.Next(of.Length)];
         Raw Value(int most)
         {
@@ -215,6 +216,39 @@ public sealed unsafe class DigestAuthTests
     }
 
     /// <summary>
+    /// A "\" before the DQUOTE that ends the whole field quotes nothing: realm="DOMAIN\" comes from a server that names a Windows domain and
+    /// knows no quoting. It is hashed as the octet it is and goes back as a quoted-pair, for as it came it would quote the DQUOTE behind it. So
+    /// in every parameter that goes back, alone or behind pairs that do quote; and in a nonce named for later, which is known for the one in
+    /// use when it is.
+    /// </summary>
+    [Fact]
+    public void TakesABackslashThatQuotesNothing()
+    {
+        Platform.RequireLinuxX64();
+        foreach ((string content, string meaning, string echo) in new[]
+        {
+            ("DOMAIN\\", "DOMAIN\\", "DOMAIN\\\\"), ("a \\\"b\\\" \\c\\", "a \"b\" c\\", "a \\\"b\\\" \\c\\\\"), ("\\", "\\", "\\\\"), ("\\\\\\", "\\\\", "\\\\\\\\"),
+        })
+        {
+            Raw odd = new($"\"{content}\"", meaning, echo), plain = Raw.Quoted("x");
+            foreach (string last in new[] { "realm", "nonce", "opaque" })
+            {
+                Raw realm = last == "realm" ? odd : plain, nonce = last == "nonce" ? odd : plain, opaque = last == "opaque" ? odd : plain;
+                string challenge = "Digest qop=auth, " + string.Join(", ", new[] { ("realm", realm), ("nonce", nonce), ("opaque", opaque) }.OrderBy(p => p.Item1 == last).Select(p => $"{p.Item1}={p.Item2.Wire}"));
+                using DigestSession session = DigestSession.Make(challenge, "u", "p", RfcCnonce);
+                DigestModel Model(Raw current) => new(null, "u"u8.ToArray(), Encoding.ASCII.GetBytes(realm.Meaning), "p"u8.ToArray(), Encoding.ASCII.GetBytes(current.Meaning), RfcCnonce);
+                Assert.Equal(Answer(Model(nonce), realm, nonce, opaque, false, "GET", "/", "auth", 1, null), session.Write("GET", "/").Text);
+                using DigestSession? later = session.Next($"nextnonce={odd.Wire}", out int made);
+                Assert.Equal(last == "nonce" ? 0 : 1, made);
+                if (later is not null)
+                {
+                    Assert.Equal(Answer(Model(odd), realm, odd, opaque, false, "GET", "/", "auth", 1, null), later.Write("GET", "/").Text);
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// Every nonce of 0 to 260 octets with every algorithm: the running hash behind H(A1) and the nonce stands at each place of its block,
     /// and the last block that a request adds is one or two; and every target of 1 to 200 octets, whose digest is.
     /// </summary>
@@ -241,7 +275,8 @@ public sealed unsafe class DigestAuthTests
     /// How strong a challenge is, and whether it calls the nonce stale. An algorithm is known in any case, quoted or not, "MD5" where none
     /// is named; one nobody knows makes the challenge one to ignore (3.3). So do a missing nonce, options of qop of which none is known,
     /// a session variant without any, and a parameter given twice (RFC 9110 11.2: "each parameter name MUST only occur once per
-    /// challenge"). stale is "case-insensitive", and "anything other than true" is not.
+    /// challenge"). stale is "case-insensitive", and "anything other than true" is not. A quoted value means what is left without its
+    /// quoting slashes: a doubled "\" is one octet of an option that nobody knows.
     /// </summary>
     /// <param name="parameters">The challenge's parameters.</param>
     /// <param name="strength">0, 1 or 2.</param>
@@ -273,6 +308,11 @@ public sealed unsafe class DigestAuthTests
     [InlineData("nonce=\"1\", algorithm=SHA-256-sess, qop=\"\"", 0, false)]
     [InlineData("nonce=\"1\", qop=\"auth-conf\"", 0, false)]
     [InlineData("nonce=\"1\", qop=\"auth\\\\\"", 0, false)]
+    [InlineData("nonce=\"1\", qop=\"a\\\\uth\"", 0, false)]
+    [InlineData("nonce=\"1\", qop=\"auth\\\\,x\"", 0, false)]
+    [InlineData("nonce=\"1\", qop=\"\\\\,au\\th\"", 1, false)]
+    [InlineData("nonce=\"1\", qop=\"x\\,auth\\\"", 0, false)]
+    [InlineData("nonce=\"1\", qop=\"\\auth,x\\\"", 1, false)]
     [InlineData("nonce=\"1\", qop=a\\uth", 0, false)]
     [InlineData("nonce=\"1\", qop=\"auth\\", 0, false)]
     [InlineData("nonce=\"1\", stale=true", 1, true)]
@@ -502,7 +542,7 @@ public sealed unsafe class DigestAuthTests
     [InlineData("SHA-256")]
     [InlineData("SHA-512-256")]
     [InlineData("SHA-256-sess")]
-    [Requirement("RFC7616-3.5-p8", "RFC7616-3.5-p15#1", "RFC7616-3.5-p2", "RFC7616-3.5-p3")]
+    [Requirement("RFC7616-3.5-p8", "RFC7616-3.5-p15#1", "RFC7616-3.5-p2", "RFC7616-3.5-p3", "RFC7616-3.5-p19")]
     public void TakesAServersProof(string algorithm)
     {
         Platform.RequireLinuxX64();
@@ -528,7 +568,7 @@ public sealed unsafe class DigestAuthTests
             Assert.True(session.Verify(request, good) == 1, good);
         }
 
-        foreach (string nothing in new[] { "", "nextnonce=\"x\"", "qop=auth, cnonce=\"x\", nc=00000009", "\"broken off", "y=\"broken off" })
+        foreach (string nothing in new[] { "", "nextnonce=\"x\"", "qop=auth, cnonce=\"x\", nc=00000009", "nc=1, nc=2", "qop=x, cnonce=1, cnonce=1, qop=x", "\"broken off", "y=\"broken off" })
         {
             Assert.Equal(0, session.Verify(request, nothing));
         }
@@ -631,7 +671,9 @@ public sealed unsafe class DigestAuthTests
             AnswersWith(last, next, 1);
             AnswersWith(last, next, 2);
             Assert.True(last.Covers("http://h", "/ab") && !last.Covers("http://h", "/b"));                 // the protection space came along
-            foreach (string none in new[] { $"nextnonce={(next.Wire.StartsWith('"') ? next.Wire : $"\"{next.Echo}\"")}", "", "qop=auth", "nextnonce=\"x\", nextnonce=\"y\"", "nextnonce=\"x", "nonce=\"x\"" })
+            // the one in use, as it came, and with every octet quoted; and none, or none that can be told
+            string quoted = string.Concat(next.Meaning.Select(c => $"\\{c}"));
+            foreach (string none in new[] { $"nextnonce={next.Wire}", $"nextnonce=\"{next.Echo}\"", $"nextnonce=\"{quoted}\"", "", "qop=auth", "nextnonce=\"x\", nextnonce=\"y\"", "nextnonce=\"x", "nonce=\"x\"" })
             {
                 Assert.True(last.Next(none, out int nothing) is null && nothing == 0, none);
             }

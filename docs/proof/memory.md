@@ -55,3 +55,10 @@ A secret copied to the stack stays in memory after its function returns, where a
 could leak it. Functions that hold keys, keystream or intermediate secrets wipe their frames and clear the
 vector registers they used before they return. `tests/native/stack` checks it where it matters most: no
 octet of TLS 1.2's key block is left on the stack after its derivation, at v1 and at the best tier.
+
+A search finds only what it looks for, and a secret can stay behind in another form: a hash's message schedule, or its state
+between two blocks, is worth as much as the password it came from. So `tests/native/residue` runs each function of
+[HTTP's Basic and Digest](../architecture/http/authentication.md) twice, with two passwords of one length at one address, on
+one painted stretch of stack and from the same registers. Whatever differs afterwards, in any octet of the stack or in any
+register, was made of the password. Nothing may differ but the response itself, which goes over the network. Two controls,
+one that forgets its frame and one that forgets a vector register, must be seen first.

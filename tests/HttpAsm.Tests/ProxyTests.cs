@@ -283,6 +283,34 @@ public sealed class ProxyTests
     }
 
     /// <summary>
+    /// (M5's client, C5) An origin's authentication goes through as it came, both ways: every WWW-Authenticate field in its place and octet
+    /// for octet, whatever stands in it, the Authorization field that answers them, and Authentication-Info - RFC 9110 11.6's "MUST NOT
+    /// modify" and RFC 7616 3.6's "completely transparent". (A comma or a space put right would change what a hash is made of.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9110-11.6.1-4", "RFC9110-11.6.2-4", "RFC7616-3.6-p5#1", "RFC7616-3.6-p5#2")]
+    public void PassesAnOriginsAuthenticationThroughUntouched()
+    {
+        Platform.RequireLinuxX64();
+        string[] challenges = ["Digest  realm=\"a, \\\"b\\\"\" ,nonce=\"n\",  qop=\"auth,auth-int\", opaque=", "NEGOTIATE", "Basic realm=x y;z"];
+        const string credentials = "Digest username=\"a \\\"b\\\"\",realm=\"a, \\\"b\\\"\",  nonce=\"n\", uri=\"/\", response=\"0\"", info = "nextnonce=\"m\" ,rspauth=\"00\"";
+        using var a = new ScriptedUpstream(request => UpstreamReply.Raw(request.Header("Authorization") is null
+            ? $"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n{string.Concat(challenges.Select(c => $"WWW-Authenticate: {c}\r\n"))}\r\n"
+            : $"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nAuthentication-Info: {info}\r\n\r\n"));
+        using var proxy = new TestProxy([("a.test", a.Port)]);
+        using var server = new TestServer(Native.ProxyHandlerFunction, proxy.Pointer, workers: 1);
+        using var connection = new RawConnection(server.Port);
+
+        RawResponse refused = Get(connection, "a.test");
+        Assert.Equal(401, refused.Status);
+        Assert.Equal(challenges, refused.Fields.Where(f => f.Name.Equals("WWW-Authenticate", StringComparison.OrdinalIgnoreCase)).Select(f => f.Value));
+        connection.Send($"GET / HTTP/1.1\r\nHost: a.test\r\nAuthorization: {credentials}\r\n\r\n");
+        RawResponse taken = connection.ReadResponse();
+        Assert.Equal((200, info), (taken.Status, taken.Field("Authentication-Info")));
+        Assert.Equal([credentials], a.Requests.Last().All("Authorization"));
+    }
+
+    /// <summary>
     /// A body goes on decoded, framed by Content-Length, whether the client sent it framed by length or chunked; the
     /// client's Transfer-Encoding stays behind.
     /// </summary>

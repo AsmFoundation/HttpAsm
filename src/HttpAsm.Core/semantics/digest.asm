@@ -453,18 +453,21 @@ dg_qop:
     jae     .ends
     movzx   r11d, byte [rsi]
     inc     rsi
+    cmp     r11b, '\'
+    jne     .meant
+    test    r9d, r9d
+    jz      .take
+    cmp     rsi, rcx
+    jae     .take                           ; the last octet: it quotes nothing
+    movzx   r11d, byte [rsi]                ; a quoting slash: what follows it counts, another "\" too
+    inc     rsi
+.meant:
     cmp     r11b, ','
     je      .ends
     cmp     r11b, ' '
     je      .ends
     cmp     r11b, 9
     je      .ends
-    cmp     r11b, '\'
-    jne     .take
-    test    r9d, r9d
-    jz      .take
-    cmp     rsi, rcx
-    jb      .octet                          ; a quoting slash: what follows it counts
 .take:
     or      r11d, 0x20
     shl     r8, 8
@@ -498,7 +501,7 @@ dg_qop:
 align 16
 dg_true:
     sub     rsp, 8
-    mov     qword [rsp], 0
+    mov     qword [rsp], 0                  ; (behind a shorter value: nothing that was never written is looked at)
     mov     rsi, rsp
     mov     edx, 8
     call    httpasm_auth_param_value
@@ -1029,6 +1032,7 @@ httpasm_digest_init:
     jmp     .out
 .bad_user:
     mov     eax, -HTTPASM_ERROR_AUTH_USER
+    call    dg_scrub_registers              ; what the look at the name left of it
     jmp     .out
 .bad_memory:
     mov     eax, -HTTPASM_ERROR_AUTH_MEMORY
@@ -1341,6 +1345,7 @@ VR_VALUE    equ VR_PARAM + httpasm_auth_param_size      ; a value unquoted: 64 o
 VR_OFFSET   equ VR_VALUE + 80
 VR_SEEN     equ VR_OFFSET + 8
 VR_FRAME    equ VR_SEEN + 8 + 8             ; six pushes + this: rsp 16-aligned
+VR_TWICE    equ 16                          ; among the parameters met (a bit each, 1 to 8): one of them came twice
 global httpasm_digest_verify:function (httpasm_digest_verify.end - httpasm_digest_verify)
 align 16
 httpasm_digest_verify:
@@ -1375,17 +1380,22 @@ httpasm_digest_verify:
     ja      .next
 .keep:
     bts     r14d, eax
-    jc      .wrong                          ; given twice
+    jc      .twice
     shl     eax, 5
     movdqu  xmm0, [rsp + VR_PARAM]
     movdqu  xmm1, [rsp + VR_PARAM + 16]
     movdqu  [rsp + VR_GIVEN + rax], xmm0
     movdqu  [rsp + VR_GIVEN + rax + 16], xmm1
     jmp     .next
+.twice:
+    or      r14d, VR_TWICE
+    jmp     .next
 .read:
     xor     eax, eax
     test    r14d, 1
     jz      .out                            ; no rspauth: nothing is proven, and nothing pretended
+    test    r14d, VR_TWICE
+    jnz     .wrong                          ; which of the two was meant, nobody can tell
     mov     [rsp + VR_SEEN], r14d
     ; The qop is the value's own, or the request's where it names none (3.5: it "SHOULD use the same value").
     mov     eax, r14d
@@ -1568,19 +1578,44 @@ httpasm_digest_next:
 .read:
     test    r14d, r14d
     jz      .none
-    ; The nonce in use, said again: a session counted from 1 anew would repeat every count the server has seen.
-    mov     ecx, [rsp + NX_FOUND + httpasm_auth_param.value_length]
-    cmp     ecx, [rbp + DG.token_length]
-    jne     .another
+    ; The nonce in use, said again, in whatever spelling: a session counted from 1 anew would repeat every count the server has seen.
     mov     rsi, [rsp + NX_FOUND + httpasm_auth_param.value]
+    mov     edi, [rsp + NX_FOUND + httpasm_auth_param.value_length]
+    add     rdi, rsi
+    mov     r8d, [rsp + NX_FOUND + httpasm_auth_param.flags]
     mov     edx, [rbp + DG.token]
     add     rdx, rbp
-.same:
-    sub     rcx, 1
-    jc      .none                           ; to its end
-    movzx   eax, byte [rsi + rcx]
-    cmp     al, [rdx + rcx]
-    je      .same
+    mov     ecx, [rbp + DG.token_length]
+    add     rcx, rdx
+.octet:
+    cmp     rsi, rdi
+    jae     .ends
+    cmp     rdx, rcx
+    jae     .another                        ; the one in use is its first part
+    movzx   eax, byte [rsi]
+    inc     rsi
+    cmp     al, '\'
+    jne     .meant
+    test    r8d, HTTPASM_AUTH_PARAM_ESCAPED
+    jz      .meant                          ; a value without quotes has no quoted-pairs
+    cmp     rsi, rdi
+    jae     .meant                          ; its last octet: it quotes nothing
+    movzx   eax, byte [rsi]
+    inc     rsi
+.meant:
+    movzx   r9d, byte [rdx]
+    inc     rdx
+    cmp     r9b, '\'
+    jne     .compare
+    movzx   r9d, byte [rdx]                 ; (it has one behind it always: dg_put_param saw to that)
+    inc     rdx
+.compare:
+    cmp     al, r9b
+    je      .octet
+    jmp     .another
+.ends:
+    cmp     rdx, rcx
+    jae     .none
 .another:
     mov     rdi, rbp
     mov     rsi, r13
