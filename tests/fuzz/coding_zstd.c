@@ -66,26 +66,6 @@ static coding_end zstd_end(const uint8_t *in, size_t n, uint8_t *out, int gzip)
     return end;
 }
 
-/* zstd_frame_at: the frame of the body in[0..n) that a decoder stopped in which gave length octets before: its header in *h, its
- * first octet in *first and the content before it in *before; 0 when it cannot be told. */
-static int zstd_frame_at(const uint8_t *in, size_t n, size_t length, ZSTD_FrameHeader *h, const uint8_t **first, size_t *before)
-{
-    static uint8_t content[FUZZ_OUT_MAX];
-    for (*before = 0; n != 0; ) {
-        size_t frame = ZSTD_findFrameCompressedSize(in, n);
-        if (ZSTD_getFrameHeader(h, in, n) != 0)
-            return 0;
-        coding_end one = zstd_end(in, ZSTD_isError(frame) ? n : frame, content, 0);
-        *first = in;
-        if (length < *before + one.length || one.answer != HTTPASM_DECODER_DONE)
-            return h->frameType == ZSTD_frame;
-        *before += one.length;
-        in += frame;
-        n -= frame;
-    }
-    return 0;
-}
-
 /* zstd_empty_block: whether a compressed block of no octets stands among the blocks of the frame in[0..n), before any of the reserved
  * type or cut short. */
 static int zstd_empty_block(const uint8_t *in, size_t n)
@@ -98,6 +78,28 @@ static int zstd_empty_block(const uint8_t *in, size_t n)
         if (type == 3 || (header & 1) != 0)
             return 0;
         at += 3 + (type == 1 ? 1 : size);
+    }
+    return 0;
+}
+
+/* zstd_frame_at: the frame of the body in[0..n) that a decoder stopped in which gave length octets before: its header in *h, its
+ * first octet in *first and the content before it in *before; 0 when it cannot be told. A frame that the reference takes whole and that
+ * ends after just so many octets has been passed, but for one with an empty compressed block, which HttpAsm never passes. */
+static int zstd_frame_at(const uint8_t *in, size_t n, size_t length, ZSTD_FrameHeader *h, const uint8_t **first, size_t *before)
+{
+    static uint8_t content[FUZZ_OUT_MAX];
+    for (*before = 0; n != 0; ) {
+        size_t frame = ZSTD_findFrameCompressedSize(in, n);
+        if (ZSTD_getFrameHeader(h, in, n) != 0)
+            return 0;
+        coding_end one = zstd_end(in, ZSTD_isError(frame) ? n : frame, content, 0);
+        *first = in;
+        if (length < *before + one.length || one.answer != HTTPASM_DECODER_DONE
+            || (length == *before + one.length && h->frameType == ZSTD_frame && zstd_empty_block(in, frame)))
+            return h->frameType == ZSTD_frame;
+        *before += one.length;
+        in += frame;
+        n -= frame;
     }
     return 0;
 }

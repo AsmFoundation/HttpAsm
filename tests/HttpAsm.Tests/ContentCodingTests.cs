@@ -1210,6 +1210,138 @@ public sealed unsafe class ContentCodingTests
         }
     }
 
+    /// <summary>
+    /// A context map of 16,384 values, each of them a place in a list of all octets that it changes for those after it (7.3, IMTF),
+    /// drawn from all 256 places: one wrong move, and the map is wrong from there on. The literals give the map away, for the code
+    /// of each tree has one symbol, the tree's number; and every literal is in another block, of the next of 256 types. In each of
+    /// the four context modes, and in all of them mixed, .NET's decoder says what comes out, and nothing depends on how it is cut.
+    /// </summary>
+    [Fact]
+    public void UndoesAMapsMovesFromEveryPlace()
+    {
+        Platform.RequireLinuxX64();
+        const int Length = 24_000;
+        for (int mode = 0; mode < 5; mode++)
+        {
+            var random = new Random(mode);
+            BrotliCraft craft = new BrotliCraft(16).Meta(Length).Number(256);
+            craft.Simple(258, 1);                                           // every block has the next type,
+            craft.Simple(26, 0);                                            //  and one literal
+            craft.Add(0, 2).Number(1).Number(1).Add(0, 6);
+            for (int i = 0; i < 256; i++)
+            {
+                craft.Add(mode < 4 ? mode : random.Next(4), 2);
+            }
+
+            craft.Number(256).Add(0, 1);                                    // (no runs of zeros)
+            (int, int)[] places = craft.Complex([.. Enumerable.Repeat(8, 256)]);
+            for (int i = 0; i < 256 * 64; i++)
+            {
+                craft.Symbol(places[random.Next(256)]);
+            }
+
+            craft.Add(1, 1).Number(1);
+            for (int i = 0; i < 256; i++)
+            {
+                craft.Simple(256, i);
+            }
+
+            // an insert of 22594 and 24 extra bits of literals, and a copy that never comes
+            const int Command = 448 + (7 << 3);
+            craft.Simple(704, Command);
+            craft.Simple(64, 0);
+            craft.Add(Length - 22_594, 24);
+            for (int i = 1; i < Length; i++)
+            {
+                craft.Add(0, 2);                                            // (the next block's count: 1; all else takes no bits)
+            }
+
+            byte[] body = craft.ToArray();
+            byte[]? content = BrotliTests.Reference(body, Length + 1);
+            Assert.True(content is { Length: Length }, $"mode {mode}: the reference gives {content?.Length} octets");
+            foreach ((int piece, int room, bool moving) in new[] { (int.MaxValue, 1 << 20, false), (1, 1 << 16, false), (700, 900, true) })
+            {
+                CodingEnd end = CodingDecoder.Decode(Coding.Br, body, _ => piece, room, moving: moving);
+                int same = content.AsSpan().CommonPrefixLength(end.Content);
+                Assert.True(end.Answer == Coding.Done && same == Length && end.Content.Length == Length, $"mode {mode} by {piece} into {room}: {end.Answer}, {same} of {end.Content.Length} octets right");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Brotli's longest commands: 33, 38 and 48 extra bits for their two lengths (5), more than the loops read at once, by codes of 11 and
+    /// 12 bits, which only a second table tells. Between them are short ones, so that a loop meets them; the literals have one code,
+    /// or one for each context; and .NET's decoder says what comes out.
+    /// </summary>
+    [Fact]
+    public void TakesBrotlisLongestCommands()
+    {
+        Platform.RequireLinuxX64();
+        int[] few = [8, 136, 32, 9, 16, 137, 144, 24, 40, 17];              // 1 to 5 literals and a copy of 2 or 3 octets
+        int[] many = [640 + (3 << 3) + 7, 640 + (6 << 3) + 7, 703];         // 578, 6,210 and 22,594 literals, and copies of 2,118: at the least
+        int[] lengths = new int[704];
+        for (int i = 0; i < few.Length; i++)
+        {
+            lengths[few[i]] = 1 + i;
+        }
+
+        (lengths[many[0]], lengths[many[1]], lengths[many[2]]) = (11, 12, 12);
+        for (int trees = 1; trees <= 2; trees++)
+        {
+            var random = new Random(trees);
+            var commands = new List<(int Symbol, int Insert, int Copy)> { (32, 0, 0) };     // (4 literals first: the last distance is 4)
+            for (int i = 0; i < 400; i++)
+            {
+                bool large = i % 40 == 20;
+                int symbol = large ? many[i / 40 % 3] : few[random.Next(few.Length)];
+                (_, int insertBits, _, int copyBits) = BrotliCraft.Command(symbol);
+                commands.Add((symbol, random.Next(1 << Math.Min(insertBits, 9)), random.Next(1 << Math.Min(copyBits, 11))));
+            }
+
+            int length = commands.Sum(one => BrotliCraft.Command(one.Symbol).Insert + one.Insert + BrotliCraft.Command(one.Symbol).Copy + one.Copy);
+            BrotliCraft craft = new BrotliCraft(16).Meta(length).Number(1).Number(1).Number(1).Add(0, 6).Add(0, 2).Number(trees);
+            if (trees == 2)
+            {
+                craft.Add(0, 1);                                            // (no runs of zeros)
+                (int, int)[] either = craft.Simple(2, 0, 1);
+                for (int i = 0; i < 64; i++)
+                {
+                    craft.Symbol(either[random.Next(2)]);
+                }
+
+                craft.Add(0, 1);
+            }
+
+            craft.Number(1);
+            for (int i = 0; i < trees; i++)
+            {
+                craft.Simple(256, 'a' + (2 * i), 'b' + (2 * i));
+            }
+
+            (int, int)[] codes = craft.Complex(lengths);
+            craft.Simple(64, 0);                                            // (every distance is the last one)
+            foreach ((int symbol, int insertExtra, int copyExtra) in commands)
+            {
+                (int insert, int insertBits, _, int copyBits) = BrotliCraft.Command(symbol);
+                craft.Symbol(codes[symbol]).Add(insertExtra, insertBits).Add(copyExtra, copyBits);
+                for (int i = 0; i < insert + insertExtra; i++)
+                {
+                    craft.Add(random.Next(2), 1);
+                }
+            }
+
+            byte[] body = craft.ToArray();
+            byte[]? content = BrotliTests.Reference(body, length + 1);
+            Assert.True(content?.Length == length, $"{trees} codes: the reference gives {content?.Length} of {length} octets");
+            foreach ((int piece, int room, bool moving) in new[] { (int.MaxValue, 1 << 20, false), (1, 1 << 16, false), (3_000, 5_000, true) })
+            {
+                CodingEnd end = CodingDecoder.Decode(Coding.Br, body, _ => piece, room, moving: moving);
+                int same = content.AsSpan().CommonPrefixLength(end.Content);
+                Assert.True(end.Answer == Coding.Done && same == length && end.Content.Length == length, $"{trees} codes by {piece} into {room}: {end.Answer}, {same} of {end.Content.Length} octets right");
+            }
+        }
+    }
+
     /// <summary>What a Brotli stream may not have and the one-shot decoder's tests do not try: a simple code that names a symbol twice;
     /// a complex one that is not whole when its alphabet ends, in a run of zeros; and a word of the dictionary, as it is, that goes
     /// past its meta-block's end.</summary>
