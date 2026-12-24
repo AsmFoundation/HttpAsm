@@ -668,6 +668,31 @@ extern httpasm_ocsp_next            ; int (cursor, single) (7b: core)
 extern httpasm_crl_store_record     ; const httpasm_crl_record * (store, i) (7a: core)
 
 ; -----------------------------------------------------------------------------
+; Redirects (M5's client, C5; httpasm.h "Redirects"): where an answer sends a client next.
+; -----------------------------------------------------------------------------
+extern httpasm_uri_resolve          ; int64_t (out, capacity, base, base_length, reference, reference_length): octets, -1, -2 (core)
+extern httpasm_redirect_next        ; int (httpasm_redirect *): HTTPASM_REDIRECT_*, -1, -2 (core)
+extern httpasm_redirect_keeps       ; int (const httpasm_redirect *, name, length): whether a request's field goes along (core)
+
+; -----------------------------------------------------------------------------
+; Cookies (M5's client, C5; httpasm.h "Cookies"): RFC 6265's grammar, and a store that threads share.
+; -----------------------------------------------------------------------------
+extern httpasm_cookie_read          ; int (httpasm_cookie *, value, length, now): HTTPASM_SET_COOKIE_KEPT, _MALFORMED, _CONTROL (core)
+extern httpasm_cookie_date          ; int (text, length, int64_t *time): 0, -1 (core)
+extern httpasm_cookie_domain_match  ; int (host, host_length, domain, domain_length): 1 or 0 (core)
+extern httpasm_cookie_path_match    ; int (path, path_length, cookie_path, cookie_path_length): 1 or 0 (core)
+extern httpasm_cookie_default_path  ; size_t (target, length): how much of it is the default-path, 0 for "/" (core)
+extern httpasm_cookies_create       ; httpasm_cookies * (const httpasm_cookies_options *, int *error)
+extern httpasm_cookies_destroy      ; void (cookies)
+extern httpasm_cookies_receive      ; int (cookies, const httpasm_cookie_request *from, value, length): HTTPASM_SET_COOKIE_*, -errno
+extern httpasm_cookies_write        ; int64_t (cookies, const httpasm_cookie_request *to, out, capacity): octets, 0 none
+extern httpasm_cookies_set          ; int (cookies, const httpasm_cookie *, now): HTTPASM_SET_COOKIE_*, -errno
+extern httpasm_cookies_remove       ; int (cookies, const httpasm_cookie *): 1, 0 none
+extern httpasm_cookies_clear        ; int (cookies, flags): how many went, -EINVAL
+extern httpasm_cookies_count        ; uint32_t (cookies)
+extern httpasm_cookies_list         ; int64_t (cookies, const httpasm_cookie_request *of, room, size, uint32_t *count): octets needed
+
+; -----------------------------------------------------------------------------
 ; Upstreams (phase G, httpasm.h "Upstreams"): an asynchronous HTTP/1.1 client inside the
 ; server's own workers. A handler sends its exchange's request to an upstream and returns; the
 ; same worker calls done() with the answer, and done() answers the exchange there.
@@ -843,5 +868,17 @@ extern httpasm_proxy_destroy        ; void (proxy): after every server that runs
 extern httpasm_proxy_handler        ; void (context = proxy, exchange): an httpasm_handler
 extern httpasm_proxy_tls_select     ; const httpasm_tls13_server_config * (context = proxy, const httpasm_address *peer):
                                     ;  a tls_select
+
+; -----------------------------------------------------------------------------
+; Content codings (M5's client, C5; httpasm.h: "Content codings"): the constants, HTTPASM_CODING_*, HTTPASM_DECODER_*
+; and HTTPASM_ERROR_CODING_*, and httpasm_decoder_io are in httpasm_abi.inc
+; -----------------------------------------------------------------------------
+extern httpasm_coding               ; uint32_t (const uint8_t *name, size_t length): HTTPASM_CODING_* or 0
+extern httpasm_crc32                ; uint32_t (uint32_t crc, const uint8_t *p, size_t n)
+extern httpasm_decoder_room         ; size_t (uint32_t coding)
+extern httpasm_decoder_init         ; int (httpasm_decoder *d, size_t room, uint32_t coding)
+extern httpasm_decoder_decode       ; int (httpasm_decoder *d, httpasm_decoder_io *io)
+extern httpasm_decoder_wanted       ; size_t (const httpasm_decoder *d)
+extern httpasm_decoder_move         ; int (httpasm_decoder *to, size_t room, httpasm_decoder *from)
 
 %endif

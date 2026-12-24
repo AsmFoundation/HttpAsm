@@ -2,7 +2,8 @@
 // brotli.cs - Brotli's constant data (RFC 7932) for compress/brotli_decode.asm and
 // compress/brotli_encode.asm, read from the pinned specs/rfc/rfc7932.txt and each proven by the
 // check value the RFC gives for it before anything is written (M2 step 4g: TLS certificate
-// compression's "brotli", RFC 8879).
+// compression's "brotli", RFC 8879); and for compress/coding_brotli.asm (C5: the content coding
+// "br").
 //
 // Writes src/HttpAsm.Core/include/generated/brotli_tables.inc:
 //   br_dictionary   the static dictionary, Appendix A's DICT: 122,784 octets, CRC-32 0x5136cb04
@@ -18,6 +19,14 @@
 //                   own serialization (prefix, 0, type, suffix, 0 each: 648 octets, CRC-32
 //                   0x3d965f81)
 //   BR_DICTIONARY_SIZE, BR_TRANSFORMS
+// and src/HttpAsm.Core/include/generated/brotli_literals.inc:
+//   br_literals     for each context mode (section 7.1: LSB6, MSB6, UTF8, Signed) and each octet
+//                   a table entry without its code's length: the octet in bits 16-23, and what it
+//                   gives to the place of the literal right after it (bits 24-31) and of the one
+//                   after that (bits 8-15) in a table of 80 contexts. The place is the sum of the
+//                   two: below 64 the context ID itself; 64 + 4a + b stands for the ID a | b, for
+//                   the last octets of UTF8 mode whose share is not a multiple of 4 (those from
+//                   0x80 on). Proven against section 7.1's own expressions for every pair of octets.
 //
 // The CRC-32 is Appendix C's (the polynomial 0xedb88320 reflected, initial and final xor
 // 0xffffffff), computed here apart from any library.
@@ -45,6 +54,7 @@ if (args.Any(a => a != "--check"))
 string root = Directory.GetCurrentDirectory();
 string rfc = Path.Combine(root, "specs", "rfc", "rfc7932.txt");
 string target = Path.Combine(root, "src", "HttpAsm.Core", "include", "generated", "brotli_tables.inc");
+string literalsTarget = Path.Combine(root, "src", "HttpAsm.Core", "include", "generated", "brotli_literals.inc");
 if (!File.Exists(rfc) || !Directory.Exists(Path.GetDirectoryName(target)))
 {
     Console.Error.WriteLine("brotli: run this from the repository root (specs/rfc/rfc7932.txt or the generated folder was not found)");
@@ -90,22 +100,32 @@ try
     (int twoCut, int threeCut) = Ferments.CutSteps(dictionary, ndbits, doffset);
     Proofs.Expect("FermentAll's 2-octet steps cut by a word's end", twoCut, 0);
     Proofs.Expect("FermentAll's 3-octet steps cut by a word's end", threeCut, 10);
-    string text = Emitter.Write(dictionary, ndbits, doffset, luts, transforms);
-    if (check)
+    (byte[] First, byte[] Second)[] shares = Contexts.Shares(luts);
+    Proofs.Expect("the pairs of octets whose shares do not lead to section 7.1's context ID", Contexts.Mismatches(luts, shares), 0);
+    (string Path, string Text)[] files =
+    [
+        (target, Emitter.Write(dictionary, ndbits, doffset, luts, transforms)),
+        (literalsTarget, Emitter.WriteLiterals(shares)),
+    ];
+    foreach ((string path, string text) in files)
     {
-        string committed = File.Exists(target) ? File.ReadAllText(target).Replace("\r\n", "\n") : "";
-        if (committed != text)
+        if (!check)
         {
-            Console.Error.WriteLine($"brotli: {target} differs from what the proofs produce: run dotnet run specs/brotli.cs");
+            File.WriteAllText(path, text);
+            Console.WriteLine($"brotli: wrote {path}");
+        }
+        else if ((File.Exists(path) ? File.ReadAllText(path).Replace("\r\n", "\n") : "") != text)
+        {
+            Console.Error.WriteLine($"brotli: {path} differs from what the proofs produce: run dotnet run specs/brotli.cs");
             return 1;
         }
-
-        Console.WriteLine("brotli: the committed tables are current and proven");
-        return 0;
     }
 
-    File.WriteAllText(target, text);
-    Console.WriteLine($"brotli: wrote {target}");
+    if (check)
+    {
+        Console.WriteLine("brotli: the committed tables are current and proven");
+    }
+
     return 0;
 }
 catch (InvalidDataException e)
@@ -149,6 +169,55 @@ internal static class Ferments
         }
 
         return (twoCut, threeCut);
+    }
+}
+
+/// <summary>Section 7.1's context IDs taken apart: what each of the last two octets gives to a literal's context.</summary>
+internal static class Contexts
+{
+    /// <summary>
+    /// For each context mode what an octet gives to the literal's place in a table of contexts when it is the
+    /// last one before the literal, and what when it is the one before that. The place is the sum of the two,
+    /// which lets a decoder keep them with each literal's table entry and add the second to an address long
+    /// before the first is known. Section 7.1 or-s its shares; a sum does the same as long as they have no bit
+    /// in common, which holds but in UTF8 mode after an octet from 0x80 on: those get places of their own.
+    /// </summary>
+    /// <param name="luts">Lut0, Lut1, Lut2.</param>
+    /// <returns>LSB6, MSB6, UTF8 and Signed, in that order: 256 shares of the last octet, 256 of the one before.</returns>
+    public static (byte[] First, byte[] Second)[] Shares(byte[][] luts) =>
+    [
+        ([.. Enumerable.Range(0, 256).Select(p1 => (byte)(p1 & 0x3F))], new byte[256]),
+        ([.. Enumerable.Range(0, 256).Select(p1 => (byte)(p1 >> 2))], new byte[256]),
+        ([.. luts[0].Select((v, p1) => (byte)(p1 < 0x80 ? v : 64 + (4 * v)))], luts[1]),
+        ([.. luts[2].Select(v => (byte)(v << 3))], luts[2]),
+    ];
+
+    /// <summary>
+    /// Counts the pairs of octets for which the place that the shares add up to does not stand for the context
+    /// ID that section 7.1's own expression gives, over all four modes: 0, or the tables made from the shares
+    /// would decode wrongly.
+    /// </summary>
+    /// <param name="luts">Lut0, Lut1, Lut2.</param>
+    /// <param name="shares">What <see cref="Shares"/> made.</param>
+    /// <returns>How many of the 4 x 65,536 differ, or pass 79, the last place there is.</returns>
+    public static int Mismatches(byte[][] luts, (byte[] First, byte[] Second)[] shares)
+    {
+        int wrong = 0;
+        for (int p1 = 0; p1 < 256; p1++)
+        {
+            for (int p2 = 0; p2 < 256; p2++)
+            {
+                int[] ids = [p1 & 0x3F, p1 >> 2, luts[0][p1] | luts[1][p2], (luts[2][p1] << 3) | luts[2][p2]];
+                for (int mode = 0; mode < 4; mode++)
+                {
+                    int place = shares[mode].First[p1] + shares[mode].Second[p2];
+                    int id = place < 64 ? place : ((place - 64) >> 2) | (place & 3);
+                    wrong += id != ids[mode] || place > 79 ? 1 : 0;
+                }
+            }
+        }
+
+        return wrong;
     }
 }
 
@@ -410,6 +479,32 @@ internal static class Emitter
 
         s.Append("\n; the static dictionary (RFC 7932 Appendix A): 122,784 octets\nalign 16\nbr_dictionary:\n");
         Octets(s, dictionary, 32);
+        return s.ToString();
+    }
+
+    /// <summary>Writes the literals' entries of each context mode.</summary>
+    /// <param name="shares">What each octet gives to the next two literals' places in the table of contexts, by mode.</param>
+    /// <returns>The text (LF line ends).</returns>
+    public static string WriteLiterals((byte[] First, byte[] Second)[] shares)
+    {
+        var s = new StringBuilder();
+        s.Append("; =============================================================================\n");
+        s.Append("; generated/brotli_literals.inc - written by specs/brotli.cs from specs/rfc/rfc7932.txt, proven against\n");
+        s.Append("; section 7.1's expressions (do not edit: run dotnet run specs/brotli.cs).\n");
+        s.Append("; =============================================================================\n");
+        s.Append("; By context mode and octet: the octet << 16, what it gives to the next literal's place in the table of\n");
+        s.Append("; contexts << 24, and to that of the one after it << 8 (specs/brotli.cs says which places there are)\n");
+        s.Append("align 64\nbr_literals:\n");
+        string[] names = ["LSB6", "MSB6", "UTF8", "Signed"];
+        for (int mode = 0; mode < 4; mode++)
+        {
+            s.Append($"; {names[mode]}\n");
+            for (int i = 0; i < 256; i += 8)
+            {
+                s.Append("    dd ").Append(string.Join(",", Enumerable.Range(i, 8).Select(o => $"0x{(shares[mode].First[o] << 24) | (o << 16) | (shares[mode].Second[o] << 8):x8}"))).Append('\n');
+            }
+        }
+
         return s.ToString();
     }
 

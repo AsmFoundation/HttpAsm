@@ -11,7 +11,8 @@
   and posted to the worker. A client allocates its connection's buffers. A trust or CRL store is built in
   the caller's room (`httpasm_trust_store_init`, sized by `httpasm_trust_store_room`), or loaded from files
   into memory the library allocates (`httpasm_trust_store_load`, freed by `httpasm_trust_store_free`). The
-  online verifier (`httpasm_online_create`) allocates its caches.
+  online verifier (`httpasm_online_create`) allocates its caches. A cookie store (`httpasm_cookies_create`)
+  allocates blocks for its cookies and keeps every one, to use again, until it is destroyed.
 - **The sizes are the options'.** An HTTPS connection holds its TLS configuration's memory and about 34 KiB
   of records besides; a QUIC connection holds `quic->memory` and about 9 KiB; a server holds
   `quic_connections` QUIC connections per worker at most (1,024 by default), and drops a client's first
@@ -35,6 +36,7 @@ the fault-injection suite fails every allocation of a server's whole life in tur
 | Ticket keys | One writer at a time (the caller's lock); readers on other threads are never stopped, so keys rotate under load |
 | The 0-RTT replay filter | Shared by a server's threads: thread-safe |
 | The online verifier | A reader-writer lock: validations read its cache, additions write it |
+| A cookie store | Every call from any threads at once, but its destruction. A request's cookies are read without a lock (see [Cookies](http/cookies.md)) |
 | `httpasm_cpu_limit` | Any thread, at any time: every tier computes the same results |
 
 A worker never waits for another thread: answers posted from other threads reach it through a lock-free

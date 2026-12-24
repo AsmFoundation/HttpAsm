@@ -52,6 +52,9 @@ ref_objects() {
 # shellcheck source=codecs.sh
 . "$repo/tests/fuzz/codecs.sh"
 TOOLS="$tools"
+# uriparser, the redirects' reference (M5's client, C5), as one.sh builds it.
+# shellcheck source=uriparser.sh
+. "$repo/tests/fuzz/uriparser.sh"
 
 mapfile -t core < <(find "src/HttpAsm.Core/obj/$config" -name '*.o' | sort)
 [ "${#core[@]}" -gt 0 ] || { echo "replay.sh: no $config objects: build $config first" >&2; exit 2; }
@@ -63,12 +66,12 @@ for name in "${names[@]}"; do
   # The library: cpu_abi.o (the tiers) for the codec fuzzers, every object but the SDK's libc
   # stubs for the server's, the client's, the fetcher's (M3 step 7d), the online
   # verification's (7d's second part), the QUIC server's, its timer heap's and its ID table's (M4 step
-  # 6b), the HTTP/3 client's (M4 step 9d), the upstream client's over HTTP/3 (M5's client, C4f); and coverage_rt.o whenever the
-  # build has it (Coverage).
+  # 6b), the HTTP/3 client's (M4 step 9d), the upstream client's over HTTP/3 (M5's client, C4f), the cookie store's (C5); and
+  # coverage_rt.o whenever the build has it (Coverage).
   if [ "$name" = server ] || [ "$name" = client ] || [ "$name" = server_tls ] || [ "$name" = client_tls ] || [ "$name" = fetch ] \
     || [ "$name" = crl_load ] || [ "$name" = online ] || [ "$name" = quic_server ] || [ "$name" = quic_heap ] \
     || [ "$name" = quic_table ] || [ "$name" = quic_client ] || [ "$name" = h2_client ] || [ "$name" = h2_reads ] \
-    || [ "$name" = h3_client ]; then
+    || [ "$name" = h3_client ] || [ "$name" = cookies ]; then
     mapfile -t lib < <(find "src/HttpAsm/obj/$config" -name '*.o' -not -path '*/stubs/*' | sort)
   else
     mapfile -t lib < <(find "src/HttpAsm/obj/$config" \( -name 'cpu_abi.o' -o -name 'coverage_rt.o' \) | sort)
@@ -107,9 +110,14 @@ for name in "${names[@]}"; do
       twin=h1_request
       export HTTPASM_FUZZ_TRIAGE="$repo/tests/fuzz/h1_request_diff.triage"
       ;;
-    zlib|brotli|zstd)
-      mapfile -t refs < <(codec_objects "$name" "$out/refs" cc -O1 -g -w)
-      includes=(-I "$(codec_include "$name" "$out/refs")")
+    zlib|brotli|zstd|coding_deflate|coding_brotli|coding_zstd)
+      mapfile -t refs < <(codec_objects "$(codec_of "$name")" "$out/refs" cc -O1 -g -w)
+      includes=(-I "$(codec_include "$(codec_of "$name")" "$out/refs")")
+      ;;
+    redirect)
+      # (M5's client, C5) uriparser resolves the same references (uriparser.sh).
+      mapfile -t refs < <(uriparser_objects "$tools" "$out/refs" cc -O1 -g -w)
+      includes=(-DURI_NO_UNICODE -DURI_STATIC_BUILD -I "$out/refs/uriparser-1.0.3/include")
       ;;
     h2_client|h2_reads)
       # (M5's client, C3d step 3) the whole library (above) and nghttp2's HPACK, hpack_nghttp2's objects: the

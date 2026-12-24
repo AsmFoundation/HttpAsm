@@ -5,9 +5,15 @@
 ; Four lanes of 64-bit multiply-rotate rounds over 32-octet stripes, merged, then the tail in 8-,
 ; 4- and 1-octet steps, then the avalanche. Scalar: the lanes' dependency chains are already four
 ; wide (a vector version needs AVX-512's 64-bit multiply to win). Nothing here is secret.
+;
+; Twice: ha_xxh64 over octets that lie together, and ha_xxh64_begin, _update and _end over octets
+; that come one piece after another (compress/coding_zstd.asm, M5's client, C5), with the same end.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
+%include "compress/xxh64.inc"
+
+extern ha_coding_copy                       ; (compress/coding.asm)
 
 XXH_P1          equ 0x9E3779B185EBCA87
 XXH_P2          equ 0xC2B2AE3D27D4EB4F
@@ -155,6 +161,137 @@ ha_xxh64:
     pop     rbp
     pop     rbx
     ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_xxh64_begin: rdi = an ha_xxh64_state -> a hash with seed 0 begun there. A leaf: clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+global ha_xxh64_begin:function hidden (ha_xxh64_begin.end - ha_xxh64_begin)
+align 16
+ha_xxh64_begin:
+    mov     rcx, XXH_P2
+    mov     [rdi + ha_xxh64_state.lanes + 8], rcx
+    mov     rax, XXH_P1
+    add     rcx, rax
+    mov     [rdi + ha_xxh64_state.lanes], rcx
+    neg     rax
+    mov     [rdi + ha_xxh64_state.lanes + 24], rax
+    xor     eax, eax
+    mov     [rdi + ha_xxh64_state.lanes + 16], rax
+    mov     [rdi + ha_xxh64_state.total], rax
+    mov     [rdi + ha_xxh64_state.held], eax
+    ret
+.end:
+
+; XXH_LANE acc, place: XXH_ROUND with the 8 octets at rsi + place, r8 = P1 and r11 = P2. Clobbers r10.
+%macro XXH_LANE 2
+    mov     r10, r11
+    imul    r10, [rsi + %2]
+    add     %1, r10
+    rol     %1, 31
+    imul    %1, r8
+%endmacro
+
+; -----------------------------------------------------------------------------
+; ha_xxh64_update: rdi = a hash begun, rsi = the next octets, rdx = their count -> the hash gone on over them. What
+;   does not fill a stripe of 32 octets is held for the next call. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global ha_xxh64_update:function hidden (ha_xxh64_update.end - ha_xxh64_update)
+align 16
+ha_xxh64_update:
+    push    rbx
+    push    rbp
+    push    r12
+    mov     rbx, rdi
+    mov     r9, rdx                         ; the octets left
+    add     [rbx + ha_xxh64_state.total], rdx
+    mov     r10d, [rbx + ha_xxh64_state.held]
+    lea     rax, [r10 + r9]
+    cmp     rax, 32
+    jb      .hold                           ; still no stripe
+    test    r10d, r10d
+    jz      .stripes
+    ; the stripe that was begun
+    lea     rdi, [rbx + ha_xxh64_state.octets + r10]
+    mov     edx, 32
+    sub     edx, r10d
+    sub     r9, rdx
+    lea     r12, [rsi + rdx]
+    call    ha_coding_copy                  ; (keeps r8-r11)
+    lea     rsi, [rbx + ha_xxh64_state.octets]
+    mov     dword [rbx + ha_xxh64_state.held], 0
+    mov     rbp, r9
+    mov     r9d, 32
+    call    .lanes
+    mov     rsi, r12
+    mov     r9, rbp
+.stripes:
+    cmp     r9, 32
+    jb      .hold_new
+    call    .lanes
+.hold_new:
+    xor     r10d, r10d
+.hold:
+    ; r9 octets at rsi behind the r10 that are held
+    lea     rdi, [rbx + ha_xxh64_state.octets + r10]
+    add     r10d, r9d
+    mov     [rbx + ha_xxh64_state.held], r10d
+    mov     rdx, r9
+    call    ha_coding_copy
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+; .lanes: the whole stripes of the r9 octets at rsi, one at the least, into the state's lanes -> rsi and r9 behind them.
+; Eight multiplications a stripe, one a cycle, are all it waits for, with the two constants in registers. Clobbers rax,
+; rcx, rdx, rdi, r8, r10, r11.
+.lanes:
+    mov     rax, [rbx + ha_xxh64_state.lanes]
+    mov     rcx, [rbx + ha_xxh64_state.lanes + 8]
+    mov     rdx, [rbx + ha_xxh64_state.lanes + 16]
+    mov     rdi, [rbx + ha_xxh64_state.lanes + 24]
+    mov     r8, XXH_P1
+    mov     r11, XXH_P2
+align 16
+.stripe:
+    XXH_LANE rax, 0
+    XXH_LANE rcx, 8
+    XXH_LANE rdx, 16
+    XXH_LANE rdi, 24
+    add     rsi, 32
+    sub     r9, 32
+    cmp     r9, 32
+    jae     .stripe
+    mov     [rbx + ha_xxh64_state.lanes], rax
+    mov     [rbx + ha_xxh64_state.lanes + 8], rcx
+    mov     [rbx + ha_xxh64_state.lanes + 16], rdx
+    mov     [rbx + ha_xxh64_state.lanes + 24], rdi
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_xxh64_end: rdi = a hash begun -> rax = the XXH64 (seed 0) of all octets it went over; the state is as it was. Goes
+;   on inside ha_xxh64, where that has read its stripes. Clobbers rax, rcx, rdx, rsi, rdi, r8-r11.
+; -----------------------------------------------------------------------------
+global ha_xxh64_end:function hidden (ha_xxh64_end.end - ha_xxh64_end)
+align 16
+ha_xxh64_end:
+    push    rbx
+    push    rbp
+    push    r12
+    mov     r12, [rdi + ha_xxh64_state.total]
+    mov     ebx, [rdi + ha_xxh64_state.held]
+    lea     rbx, [rdi + ha_xxh64_state.octets + rbx]        ; the held octets' end
+    lea     rsi, [rdi + ha_xxh64_state.octets]
+    mov     rax, [rdi + ha_xxh64_state.lanes]
+    mov     rcx, [rdi + ha_xxh64_state.lanes + 8]
+    mov     rbp, [rdi + ha_xxh64_state.lanes + 16]
+    mov     r11, [rdi + ha_xxh64_state.lanes + 24]
+    mov     rdi, rsi
+    xor     edx, edx                        ; (the seed, for fewer than 32)
+    cmp     r12, 32
+    jb      ha_xxh64.short
+    jmp     ha_xxh64.stripes_done
 .end:
 
 ; -----------------------------------------------------------------------------

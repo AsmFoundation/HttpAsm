@@ -8,7 +8,7 @@ namespace HttpAsm.Tests;
 /// function that writes, so that an octet past the room ends the run. (GuardedBuffer holds a page at most.)
 /// </summary>
 /// <remarks>Linux only (mmap and mprotect). Dispose unmaps it.</remarks>
-internal sealed unsafe class GuardedRoom : IDisposable
+internal sealed unsafe class PaintedRoom : IDisposable
 {
     /// <summary>The mapping's address and size, the guard page included.</summary>
     private readonly nint mapping, size;
@@ -22,7 +22,7 @@ internal sealed unsafe class GuardedRoom : IDisposable
     /// <summary>Maps the room and the page behind it.</summary>
     /// <param name="length">The room's octets; 0 is allowed.</param>
     /// <exception cref="InvalidOperationException">mmap or mprotect failed.</exception>
-    public GuardedRoom(int length)
+    public PaintedRoom(int length)
     {
         nint pages = (length + GuardedBuffer.PageSize - 1) / GuardedBuffer.PageSize * GuardedBuffer.PageSize;
         size = pages + GuardedBuffer.PageSize;
@@ -52,7 +52,7 @@ internal sealed unsafe class GuardedRoom : IDisposable
 internal sealed unsafe class DigestSession : IDisposable
 {
     /// <summary>The session's memory.</summary>
-    private readonly GuardedRoom room;
+    private readonly PaintedRoom room;
 
     /// <summary>The session.</summary>
     public void* Pointer => room.At;
@@ -62,7 +62,7 @@ internal sealed unsafe class DigestSession : IDisposable
 
     /// <summary>Takes a room with a session in it.</summary>
     /// <param name="room">The room; disposed with this.</param>
-    private DigestSession(GuardedRoom room) => this.room = room;
+    private DigestSession(PaintedRoom room) => this.room = room;
 
     /// <summary>Reads a value's first Digest challenge and does something with it.</summary>
     /// <typeparam name="T">What that gives.</typeparam>
@@ -73,7 +73,7 @@ internal sealed unsafe class DigestSession : IDisposable
     /// <exception cref="Xunit.Sdk.XunitException">The value holds no challenge of the scheme.</exception>
     public static T WithChallenge<T>(string value, Func<nint, T> use, uint flags = 0)
     {
-        using var guard = new GuardedRoom(value.Length);
+        using var guard = new PaintedRoom(value.Length);
         Encoding.Latin1.GetBytes(value, guard.Span);
         nuint offset = 0;
         Challenge c;
@@ -109,8 +109,8 @@ internal sealed unsafe class DigestSession : IDisposable
             // (Rounded up to the 8 octets a session is aligned to: the few behind its size are checked to stay as they were.)
             nuint size = Native.DigestSize(c, (nuint)user.Length);
             int rounded = (int)((size + 7) & ~(nuint)7);
-            var memory = new GuardedRoom(rounded);
-            using GuardedRoom u = new(user.Length), p = new(password.Length), r = new(random.Length);
+            var memory = new PaintedRoom(rounded);
+            using PaintedRoom u = new(user.Length), p = new(password.Length), r = new(random.Length);
             user.CopyTo(u.Span);
             password.CopyTo(p.Span);
             random.CopyTo(r.Span);
@@ -123,7 +123,7 @@ internal sealed unsafe class DigestSession : IDisposable
                 return null;
             }
 
-            using var small = new GuardedRoom(rounded);
+            using var small = new PaintedRoom(rounded);
             Assert.Equal(-66, Native.DigestInit(small.At, size - 1, c, u.At, (nuint)user.Length, p.At, (nuint)password.Length, r.At, (nuint)random.Length));
             Assert.True(small.Span.IndexOfAnyExcept((byte)0xA5) < 0, "too small, and written all the same");
             return new DigestSession(memory);
@@ -163,7 +163,7 @@ internal sealed unsafe class DigestSession : IDisposable
     /// <exception cref="Xunit.Sdk.XunitException">A length or a room is not kept to.</exception>
     public Answered Write(string method, string target, byte[]? content = null)
     {
-        using GuardedRoom m = new(method.Length), t = new(target.Length), d = new(32);
+        using PaintedRoom m = new(method.Length), t = new(target.Length), d = new(32);
         Encoding.Latin1.GetBytes(method, m.Span);
         Encoding.Latin1.GetBytes(target, t.Span);
         DigestRequest request = new()
@@ -177,7 +177,7 @@ internal sealed unsafe class DigestSession : IDisposable
         int length = most - 5;
         for (; probe == 0 && length <= most; length++)
         {
-            using var small = new GuardedRoom(length);
+            using var small = new PaintedRoom(length);
             probe = Native.DigestWrite(Pointer, &request, small.At, (nuint)length);
             if (probe == 0)
             {
@@ -199,10 +199,10 @@ internal sealed unsafe class DigestSession : IDisposable
     /// <param name="content">The content.</param>
     /// <param name="into">32 octets of room.</param>
     /// <returns>The room.</returns>
-    private byte* ContentDigest(byte[] content, GuardedRoom into)
+    private byte* ContentDigest(byte[] content, PaintedRoom into)
     {
         Sha512Context h;
-        using var c = new GuardedRoom(content.Length);
+        using var c = new PaintedRoom(content.Length);
         content.CopyTo(c.Span);
         nuint half = (nuint)content.Length / 2;
         Native.DigestContentInit(Pointer, &h);
@@ -219,7 +219,7 @@ internal sealed unsafe class DigestSession : IDisposable
     /// <returns>httpasm_digest_verify's answer.</returns>
     public int Verify(Answered answered, string info, byte[]? content = null)
     {
-        using GuardedRoom t = new(answered.Target.Length), i = new(info.Length), d = new(32);
+        using PaintedRoom t = new(answered.Target.Length), i = new(info.Length), d = new(32);
         Encoding.Latin1.GetBytes(answered.Target, t.Span);
         Encoding.Latin1.GetBytes(info, i.Span);
         // (The method is no part of a server's proof: an address that is not mapped says that it is not read.)
@@ -238,11 +238,11 @@ internal sealed unsafe class DigestSession : IDisposable
     /// <exception cref="Xunit.Sdk.XunitException">A room is not kept to.</exception>
     public DigestSession? Next(string info, out int result)
     {
-        using var i = new GuardedRoom(info.Length);
+        using var i = new PaintedRoom(info.Length);
         Encoding.Latin1.GetBytes(info, i.Span);
         nuint size = Native.DigestNextSize(Pointer, (nuint)info.Length);
         int rounded = (int)((size + 7) & ~(nuint)7);
-        var memory = new GuardedRoom(rounded);
+        var memory = new PaintedRoom(rounded);
         result = Native.DigestNext(Pointer, i.At, (nuint)info.Length, memory.At, size);
         Assert.True(memory.Span[(int)size..].IndexOfAnyExcept((byte)0xA5) < 0, "written past the size it said");
         if (result != 1)
@@ -252,7 +252,7 @@ internal sealed unsafe class DigestSession : IDisposable
             return null;
         }
 
-        using var small = new GuardedRoom(rounded);
+        using var small = new PaintedRoom(rounded);
         Assert.Equal(-66, Native.DigestNext(Pointer, i.At, (nuint)info.Length, small.At, size - 1));
         Assert.True(small.Span.IndexOfAnyExcept((byte)0xA5) < 0, "too small, and written all the same");
         return new DigestSession(memory);
@@ -264,7 +264,7 @@ internal sealed unsafe class DigestSession : IDisposable
     /// <returns>The answer.</returns>
     public bool Covers(string origin, string target)
     {
-        using GuardedRoom o = new(origin.Length), t = new(target.Length);
+        using PaintedRoom o = new(origin.Length), t = new(target.Length);
         Encoding.Latin1.GetBytes(origin, o.Span);
         Encoding.Latin1.GetBytes(target, t.Span);
         int answer = Native.DigestCovers(Pointer, o.At, (nuint)origin.Length, t.At, (nuint)target.Length);

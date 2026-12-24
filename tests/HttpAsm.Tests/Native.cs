@@ -2660,6 +2660,60 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_zstd_compress_bound")]
     internal static partial nuint ZstdCompressBound(nuint length);
 
+    /// <summary>uint32_t httpasm_coding(name, length) (C5): the content coding a token stands for, in
+    /// letters of either case.</summary>
+    /// <param name="name">The token (NULL with length 0).</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns><see cref="Coding"/>'s id, or 0 for a name the library does not undo.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_coding")]
+    internal static partial uint CodingId(byte* name, nuint length);
+
+    /// <summary>uint32_t httpasm_crc32(crc, p, n) (C5): the CRC-32 of p[0..n) continued from crc (0 for a
+    /// new one).</summary>
+    /// <param name="crc">The checksum so far.</param>
+    /// <param name="p">The octets (NULL with n 0).</param>
+    /// <param name="n">Their count.</param>
+    /// <returns>The checksum after them.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_crc32")]
+    internal static partial uint Crc32(uint crc, byte* p, nuint n);
+
+    /// <summary>size_t httpasm_decoder_room(coding) (C5): the memory a decoder begins with.</summary>
+    /// <param name="coding"><see cref="Coding"/>'s id.</param>
+    /// <returns>Its octets; 0 for a coding there is not.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_decoder_room")]
+    internal static partial nuint DecoderRoom(uint coding);
+
+    /// <summary>int httpasm_decoder_init(d, room, coding) (C5): a body's decoding begun in the caller's
+    /// memory.</summary>
+    /// <param name="d">The memory, 16-aligned.</param>
+    /// <param name="room">Its octets.</param>
+    /// <param name="coding"><see cref="Coding"/>'s id.</param>
+    /// <returns>0, or -22 for a coding there is not or too little memory.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_decoder_init")]
+    internal static partial int DecoderInit(void* d, nuint room, uint coding);
+
+    /// <summary>int httpasm_decoder_decode(d, io) (C5): as much of a body decoded as the input and the
+    /// room allow, both moved on.</summary>
+    /// <param name="d">The decoder.</param>
+    /// <param name="io">What it may read and write.</param>
+    /// <returns><see cref="Coding"/>'s answers, or an error, negated.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_decoder_decode")]
+    internal static partial int DecoderDecode(void* d, DecoderIo* io);
+
+    /// <summary>size_t httpasm_decoder_wanted(d) (C5): the memory a decoder needs in all.</summary>
+    /// <param name="d">The decoder.</param>
+    /// <returns>Its octets.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_decoder_wanted")]
+    internal static partial nuint DecoderWanted(void* d);
+
+    /// <summary>int httpasm_decoder_move(to, room, from) (C5): a decoder carried into other memory.</summary>
+    /// <param name="to">The memory, 16-aligned, apart from the decoder's.</param>
+    /// <param name="room">Its octets.</param>
+    /// <param name="from">The decoder, which is one no more afterwards.</param>
+    /// <returns>0, or -22 when room is less than it needs (nothing done).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_decoder_move")]
+    internal static partial int DecoderMove(void* to, nuint room, void* from);
+
     /// <summary>uint32_t httpasm_tls13_compression(connection, &amp;sent, &amp;received) (4g, RFC
     /// 8879): the algorithms our last Certificate and the peer's went in.</summary>
     /// <param name="connection">The connection.</param>

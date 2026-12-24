@@ -410,8 +410,10 @@ uint32_t httpasm_abi_version(void);
  * 96 httpasm_quic_seal_item, 97 httpasm_xdp_frame_view, 98 httpasm_xdp_stats,
  * 99 httpasm_upstream_member, 100 httpasm_upstream_options (phase G), 101 httpasm_proxy_route,
  * 102 httpasm_access_rule, 103 httpasm_proxy_options (phase G2), 104 httpasm_upstream_piece (M5's client, C2),
- * 105 httpasm_alt_svc (C4c), 114 httpasm_md5_ctx, 115 httpasm_challenge, 116 httpasm_auth_param,
- * 117 httpasm_digest_request, 118 httpasm_upstream_proxy, 119 httpasm_socks (C5); 0 for any other value. */
+ * 105 httpasm_alt_svc (C4c), 106 httpasm_decoder_io, 110 httpasm_redirect, 111 httpasm_cookie_request,
+ * 112 httpasm_cookie, 113 httpasm_cookies_options, 114 httpasm_md5_ctx, 115 httpasm_challenge,
+ * 116 httpasm_auth_param, 117 httpasm_digest_request, 118 httpasm_upstream_proxy, 119 httpasm_socks (C5);
+ * 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
 /* ------------------------------------------------------------------------------------------
@@ -6228,6 +6230,137 @@ int64_t httpasm_zstd_compress(uint8_t *out, size_t capacity, const uint8_t *in, 
 size_t httpasm_zstd_compress_bound(size_t length);
 
 /* ------------------------------------------------------------------------------------------
+ * Content codings (RFC 9110 8.4): gzip (RFC 1952), deflate (RFC 1950, 1951), br (RFC 7932) and
+ * zstd (RFC 8878, 9659) undone as they come (M5's client, C5). The octets of a body go in piece
+ * by piece, in pieces of any size, and the content comes out into room of any size; however both
+ * are cut, the octets and the end are the same.
+ *
+ *     size_t room = httpasm_decoder_room(coding);
+ *     httpasm_decoder *d = malloc(room);
+ *     httpasm_decoder_init(d, room, coding);
+ *     httpasm_decoder_io io = { body, body_length, out, out_size };
+ *     int r = httpasm_decoder_decode(d, &io);
+ *
+ * One decoder for all of them, in one block of the caller's memory: nothing is allocated, and there
+ * is nothing to free but that block. gzip and deflate live in what they begin with. The windows of
+ * br and zstd are as large as the body's own header says: the decoder begins small and asks
+ * (HTTPASM_DECODER_ROOM), and the caller gives more, or gives the body up. That is how a caller
+ * bounds what a stranger's body can make it hold; the most each coding ever asks for stands at
+ * httpasm_decoder_wanted.
+ *
+ * Nothing here is secret: a body's octets are the caller's, and how long decoding takes depends on
+ * them. Footgun: a few octets can stand for millions (a "bomb"). The decoder never holds more than
+ * its block, and stops when the room is full; how much of a body to read is the caller's to bound.
+ *
+ * The other way there is no such interface: "Compression", above, makes whole bodies at once, of
+ * "deflate" (httpasm_zlib_compress), "br" and "zstd". Footgun: a "zstd" body may need no window of
+ * more than 8 MiB (RFC 9659 3), and the window of httpasm_zstd_compress's frame is its content: give
+ * it no more than 8 MiB at a time. Frames back to back are one body.
+ * ------------------------------------------------------------------------------------------ */
+
+/* The codings. */
+#define HTTPASM_CODING_GZIP     1       /* "gzip", "x-gzip" */
+#define HTTPASM_CODING_DEFLATE  2       /* "deflate": the ZLIB format, or raw DEFLATE */
+#define HTTPASM_CODING_BR       3       /* "br" */
+#define HTTPASM_CODING_ZSTD     4       /* "zstd" */
+
+/* The coding that name[0..length) - one content-coding token of a Content-Encoding or an
+ * Accept-Encoding field - stands for, in letters of either case (RFC 9110 8.4.1); "x-gzip" is
+ * gzip (8.4.1.3). 0 for every other name: "identity", which is no coding, and "compress", which
+ * the library does not undo, among them. A field's list is split, and its weights are read, by
+ * the caller. name may be NULL with a length of 0. */
+uint32_t httpasm_coding(const uint8_t *name, size_t length);
+
+/* The CRC-32 of p[0..n) (ISO 3309, RFC 1952 8: gzip's check) continued from crc: 0 for a new
+ * checksum, a previous answer to go on over more octets; zlib's crc32() in its argument order. By
+ * carry-less multiplication where the CPU has it, else by tables; the same answer from both. p may
+ * be NULL when n is 0. */
+uint32_t httpasm_crc32(uint32_t crc, const uint8_t *p, size_t n);
+
+/* A decoder: opaque, in memory of the caller's of httpasm_decoder_room octets or more, aligned as
+ * malloc aligns. Footgun: it may not be copied or moved by memcpy (it holds addresses of its own
+ * tables): httpasm_decoder_move carries it elsewhere. One thread at a time. */
+typedef struct httpasm_decoder httpasm_decoder;
+
+/* What one call of httpasm_decoder_decode may read and write (32 octets; struct id 106). The call
+ * moves in and out on and lessens in_left and out_left by what it used, so the same structure serves
+ * the next call as it is. */
+typedef struct httpasm_decoder_io {
+    const uint8_t *in;                  /* the next octet of the body; may be NULL with in_left 0 */
+    size_t in_left;                     /* how many are there: 0 is allowed at any time */
+    uint8_t *out;                       /* where the next octet of the content goes; may be NULL
+                                           with out_left 0 */
+    size_t out_left;                    /* how many fit: 0 is allowed at any time */
+} httpasm_decoder_io;
+
+/* httpasm_decoder_decode's answers */
+#define HTTPASM_DECODER_INPUT   0       /* every octet of the input is used, and the body goes on. At
+                                           the body's end this means that it was cut short */
+#define HTTPASM_DECODER_OUTPUT  1       /* the room is full, and there is more: call again with more
+                                           room, with more input or without */
+#define HTTPASM_DECODER_DONE    2       /* what was given is a whole body: the stream ended, and
+                                           in_left octets of input behind it are not part of it */
+#define HTTPASM_DECODER_ROOM    3       /* (br, zstd) the decoder needs a larger block to go on:
+                                           httpasm_decoder_wanted, httpasm_decoder_move */
+/* and its errors, negated: the body is broken, whatever comes after */
+#define HTTPASM_ERROR_CODING_HEADER     0x4001  /* it does not begin as its format does */
+#define HTTPASM_ERROR_CODING_DATA       0x4002  /* the compressed data do not read */
+#define HTTPASM_ERROR_CODING_CHECK      0x4003  /* the content's checksum or its length is not the
+                                                   one the body gives for it */
+#define HTTPASM_ERROR_CODING_WINDOW     0x4004  /* a window larger than the coding allows: more than
+                                                   16 MiB (br), more than 8 MiB (zstd, RFC 9659) */
+#define HTTPASM_ERROR_CODING_DICTIONARY 0x4005  /* it was made with a dictionary: HTTP's codings
+                                                   have none */
+
+/* The octets of memory a decoder of coding begins with; 0 for a coding there is not. */
+size_t httpasm_decoder_room(uint32_t coding);
+
+/* Begins the decoding of one body in the room octets at d, whatever they held (a block may serve one
+ * body after another). br and zstd use what is there beyond httpasm_decoder_room from the start: a
+ * caller that keeps the larger block of an earlier body spares the next one like it the asking. 0, or
+ * -EINVAL for a coding there is not or a room smaller than httpasm_decoder_room's. */
+int httpasm_decoder_init(httpasm_decoder *d, size_t room, uint32_t coding);
+
+/* Decodes what io->in has into the room at io->out, as far as both go, moves both on and answers why
+ * it stopped (HTTPASM_DECODER_*), or -HTTPASM_ERROR_CODING_* for a broken body: then every octet
+ * before the fault was given out, however the input was cut, and every later call answers so again.
+ * What is taken:
+ *   gzip     members back to back, each with its optional fields, the header's CRC-16 and the
+ *            content's CRC-32 and length checked. Octets behind a member that do not begin another
+ *            are not part of the body, and are left (RFC 1952 has no rule for them; other decoders
+ *            pass over them as well).
+ *   deflate  the ZLIB format, its header and its Adler-32 checked; or raw DEFLATE, which some servers
+ *            send under this name (RFC 9110 8.4.1.2), told apart by the first octet, whose low four
+ *            bits are 8 in a ZLIB header.
+ *   br       one stream, its window 16 MiB at the most.
+ *   zstd     frames back to back, skippable ones passed over, each frame's window 8 MiB at the most
+ *            (RFC 9659 3), its content's checksum and length checked where it gives them.
+ * After HTTPASM_DECODER_DONE a gzip member or a zstd frame may follow in a later call, so a caller
+ * that has more input gives it; for br and deflate, whose streams are whole then, every later call
+ * answers so again and uses nothing.
+ * Footgun: the decoder works ahead by what its window holds, so HTTPASM_DECODER_OUTPUT with in_left 0
+ * is common, and more output comes without more input. A body has ended well only with
+ * HTTPASM_DECODER_DONE: one cut short answers HTTPASM_DECODER_INPUT for ever, and is no error to the
+ * decoder, which cannot know that nothing more will come. */
+int httpasm_decoder_decode(httpasm_decoder *d, httpasm_decoder_io *io);
+
+/* The octets of memory the decoder needs in all, the least it can be moved into: after
+ * HTTPASM_DECODER_ROOM more than it has, else what it has or less. What each coding begins with, and
+ * the most it ever asks for:
+ *   gzip, deflate   78,912 octets and no more
+ *   br             119,616, and up to 25,178,944: a window of 16 MiB, and the tables of 768 prefix codes
+ *   zstd           129,536, and up to  9,067,200: a window of 8 MiB, and room to gather a block
+ * It asks for what the body's own header names, for content that may never come: a caller that will not
+ * give a stranger so much compares, and gives the body up. */
+size_t httpasm_decoder_wanted(const httpasm_decoder *d);
+
+/* Carries a decoder into the room octets at to, which must not overlap the old ones; the old block is
+ * then the caller's to free, and to is the decoder. After HTTPASM_DECODER_ROOM it goes on there with
+ * the same input (what it had not used is still in the io); it may be moved at any other time as well. 0,
+ * or -EINVAL when room is less than httpasm_decoder_wanted answers: nothing is changed then. */
+int httpasm_decoder_move(httpasm_decoder *to, size_t room, httpasm_decoder *from);
+
+/* ------------------------------------------------------------------------------------------
  * Field rules (RFC 9110 sections 5.1, 5.5, 5.6.2)
  * ------------------------------------------------------------------------------------------ */
 
@@ -9534,6 +9667,338 @@ int httpasm_socks_write(httpasm_socks *socks, uint8_t *out, size_t capacity);
  * -(HTTPASM_ERROR_PROXY_SOCKS_METHOD + method), -(HTTPASM_ERROR_PROXY_SOCKS_USER + status) or
  * -HTTPASM_ERROR_PROXY_SOCKS_ANSWER, each told as soon as its octet is there. Close the connection then. */
 int httpasm_socks_read(httpasm_socks *socks, const uint8_t *in, size_t length);
+
+/* ------------------------------------------------------------------------------------------
+ * Redirects (M5's client, C5): where an answer sends a client next (RFC 9110 15.4), and a URI
+ * reference resolved against its base (RFC 3986 5). Neither sends anything, allocates anything
+ * or keeps anything: a program asks after each 3xx, and makes the next request of the answer.
+ * ------------------------------------------------------------------------------------------ */
+
+/* The room httpasm_uri_resolve and httpasm_redirect_next ask for, whatever comes out: every octet of the two texts
+ * may become three (an octet no URI holds, percent-encoded), and four are added at most. */
+#define HTTPASM_URI_ROOM(base_length, reference_length) \
+    (3 * ((size_t)(base_length) + (size_t)(reference_length)) + 4)
+
+/* reference[0..reference_length), a URI reference - what a Location, a Link or a page says -, resolved against
+ * base[0..base_length), an absolute URI, into out: RFC 3986's transform (5.2.2), dot segments removed (5.2.4), its
+ * fragment the reference's own. A reference with a scheme needs no base (NULL, 0). Returns the result's octets, not
+ * NUL-terminated; -1 when neither text has a scheme, or one is 4 GiB or longer; -2 when capacity is less than
+ * HTTPASM_URI_ROOM of the two lengths, whatever the result would have needed. out must not overlap the texts.
+ * What no grammar allows is read, never refused:
+ *   - whitespace round the reference is no part of it;
+ *   - an octet no URI may hold - a control, a space, one of < > \ ^ ` { | } and DQUOTE, anything past 0x7E - is
+ *     percent-encoded, each octet by itself, as browsers do it: a letter of UTF-8, or of Latin-1, becomes its own
+ *     octets' escapes (.NET's Uri, given Latin-1 octets as a string, writes the two octets such a letter has in
+ *     UTF-8);
+ *   - a "%" that starts no escape becomes "%25", as .NET's Uri has it (browsers send it as it is, which no
+ *     request-target may hold);
+ *   - "[", "]" and a second "#" stay as they are: they are reserved, and to encode one would name another resource;
+ *   - in an http or https URI a "\" before the query is a "/", and "http:g" on an http base is "g" (5.2.2's lenient
+ *     parser);
+ *   - "%2e" is a "." where dot segments are looked for.
+ * The scheme comes out in lower case; nothing else is normalized, and nothing is said of what the result is: its host
+ * may be none, its scheme any. */
+int64_t httpasm_uri_resolve(uint8_t *out, size_t capacity, const uint8_t *base, size_t base_length,
+                            const uint8_t *reference, size_t reference_length);
+
+/* httpasm_redirect.flags: the content of the request that was answered. */
+typedef enum httpasm_redirect_flags {
+    HTTPASM_REDIRECT_CONTENT = 1,       /* it had content, be it empty */
+    HTTPASM_REDIRECT_CONTENT_ONCE = 2   /* which cannot be sent a second time: it came from a stream that is
+                                           read. Means nothing without HTTPASM_REDIRECT_CONTENT */
+} httpasm_redirect_flags;
+
+/* httpasm_redirect.next_flags: the next request. */
+typedef enum httpasm_next_flags {
+    HTTPASM_NEXT_SECURE = 1,            /* it goes over https */
+    HTTPASM_NEXT_CROSSES = 2,           /* to another origin than the answered request's: another scheme, host or
+                                           port */
+    HTTPASM_NEXT_RESEND = 4,            /* with the content again */
+    HTTPASM_NEXT_BARE = 8,              /* it became a GET: without content, nor the fields that describe one */
+    HTTPASM_NEXT_ENCODED_HOST = 16      /* its host holds percent-encodings: a name in UTF-8 that must become its
+                                           A-labels (IDNA) before it can be looked up. Decoded it holds no
+                                           delimiter, space or control. .NET's Uri does not parse such a host;
+                                           decode it first */
+} httpasm_next_flags;
+
+/* What httpasm_redirect_next answers: HTTPASM_REDIRECT_FOLLOW, or why the answer is the caller's own. When several
+ * reasons hold, what the Location is comes before what the request may do: another scheme, a user, no place, a
+ * downgrade, content that is spent, the limit. */
+typedef enum httpasm_redirect_answer {
+    HTTPASM_REDIRECT_NONE = 0,          /* no redirect: another status than 300, 301, 302, 303, 307 and 308, no
+                                           Location or an empty one, a CONNECT */
+    HTTPASM_REDIRECT_FOLLOW = 1,        /* the next request is in the structure */
+    HTTPASM_REDIRECT_MALFORMED = 2,     /* the Location names no place: no host; one that no host can be, or that
+                                           hides behind percent-encodings what none may hold ("a.example%2F.b");
+                                           port 0, or none that exists */
+    HTTPASM_REDIRECT_SCHEME = 3,        /* another scheme than http and https */
+    HTTPASM_REDIRECT_USERINFO = 4,      /* a user before its host ("https://bank.example@evil.example/"), which is
+                                           an error in what a server sends (RFC 9110 4.2.4) */
+    HTTPASM_REDIRECT_DOWNGRADE = 5,     /* from https to http */
+    HTTPASM_REDIRECT_SPENT = 6,         /* the content would have to go again, and cannot */
+    HTTPASM_REDIRECT_LIMIT = 7          /* .most were followed for this request already */
+} httpasm_redirect_answer;
+
+/* As many redirects are followed for one request unless the caller says otherwise: .NET's MaxAutomaticRedirections. */
+#define HTTPASM_REDIRECT_MOST 50
+
+/* One redirect (88 octets; struct id 110): what httpasm_redirect_next is told of a request and its answer, and what
+ * it says of the next request. The caller fills the first half, the function the second. */
+typedef struct httpasm_redirect {
+    const uint8_t *uri;                 /* in: the URI the answered request was sent for, absolute, http or https,
+                                           with the fragment the caller's own URI had: the next one inherits it */
+    const uint8_t *location;            /* in: the answer's Location - the first, when it has several -, or NULL */
+    uint8_t *next;                      /* in: the room for the next URI; overlaps neither text */
+    uint32_t uri_length;
+    uint32_t location_length;
+    uint32_t next_capacity;             /* in: HTTPASM_URI_ROOM(uri_length, location_length) at least */
+    uint32_t flags;                     /* in: httpasm_redirect_flags */
+    uint16_t status;                    /* in: the answer's */
+    uint16_t method;                    /* in: the request's HTTPASM_METHOD_*, 0 for any other */
+    uint32_t followed;                  /* in: the redirects followed for this request before this one */
+    uint32_t most;                      /* in: as many are followed; 0: HTTPASM_REDIRECT_MOST */
+    uint32_t next_length;               /* out, from here on: the next URI's octets, in next. Told with
+                                           _MALFORMED, _SCHEME and _USERINFO too, as httpasm_uri_resolve has it */
+    uint32_t next_flags;                /* httpasm_next_flags */
+    uint16_t next_method;               /* HTTPASM_METHOD_GET, or method again (0: the same other one) */
+    uint16_t next_port;                 /* host byte order: the URI's, or its scheme's own */
+    uint32_t authority;                 /* offsets into next: the value of the next Host field - the host, and the
+                                           port where it is not the scheme's own - ... */
+    uint32_t authority_length;
+    uint32_t host_length;               /* ... whose first octets are the host, an IPv6 address in its brackets */
+    uint32_t target;                    /* the path and the query: the next request-target */
+    uint32_t target_length;
+    uint32_t reserved;                  /* zero */
+} httpasm_redirect;
+
+/* What follows an answer: a httpasm_redirect_answer; -1 when uri is no http or https URI with a host, -2 when
+ * next_capacity is too small - the caller's mistakes both, never a server's. With HTTPASM_REDIRECT_FOLLOW, and with
+ * _DOWNGRADE, _SPENT and _LIMIT for a program that decides otherwise, the next request is told whole:
+ *   - its URI: the Location resolved against uri (httpasm_uri_resolve), with uri's fragment when it names none (RFC
+ *     9110 10.2.2), in http's normal form (4.2.3): the host in lower case, no default port, "/" for no path;
+ *   - its method: GET after 303 to anything but GET and HEAD, and after 300, 301 and 302 to a POST; the request's own
+ *     otherwise, always after 307 and 308;
+ *   - the content again when the method stayed (HTTPASM_NEXT_RESEND);
+ *   - which of the request's fields go along: httpasm_redirect_keeps.
+ * Footgun: a redirect to another origin (HTTPASM_NEXT_CROSSES) after 307 or 308 carries the content there, as the RFC
+ * wants; a program whose content is not for everybody looks at that flag before it sends. */
+int httpasm_redirect_next(httpasm_redirect *redirect);
+
+/* Whether a field of the answered request - its name[0..length), in any case - goes with the next one: 1 or 0, by
+ * next_flags of a redirect that httpasm_redirect_next answered HTTPASM_REDIRECT_FOLLOW for (RFC 9110 15.4's list).
+ * Left behind are
+ *   - always: Authorization and Proxy-Authorization, which whoever holds the credentials adds again where they are
+ *     due;
+ *   - to another origin: Host, Cookie, Referer and Origin;
+ *   - with a request that became a GET: Content-* and what else describes content - Digest, Repr-Digest,
+ *     Last-Modified, Transfer-Encoding, Trailer, Expect.
+ * What a client makes anew for each request - Host, Cookie, Content-Length, Transfer-Encoding - it leaves out before
+ * it asks.
+ * Footgun: a field of the program's own goes along to whatever origin comes next. A secret in one that nobody else
+ * knows to be a secret (an X-Api-Key) is the caller's to hold back when HTTPASM_NEXT_CROSSES is set. */
+int httpasm_redirect_keeps(const httpasm_redirect *redirect, const uint8_t *name, size_t length);
+
+/* ------------------------------------------------------------------------------------------
+ * Cookies (M5's client, C5): RFC 6265 as a user agent does it. The grammar (httpasm_cookie_*)
+ * reads, allocates nothing and keeps nothing; a store (httpasm_cookies_*) takes each Set-Cookie
+ * value that comes and says which Cookie value goes with a request, for any number of threads at
+ * once. Every time is the caller's: ms since 1970-01-01T00:00:00Z.
+ * ------------------------------------------------------------------------------------------ */
+
+/* HTTPASM_COOKIE_*: what is said of a cookie (httpasm_cookie.flags), and of a request that asks for cookies
+ * (httpasm_cookie_request.flags: HTTPASM_COOKIE_SECURE alone). */
+typedef enum httpasm_cookie_flags {
+    HTTPASM_COOKIE_PERSISTENT = 1,      /* it has a lifetime of its own (Max-Age or Expires): expires says until
+                                           when. Without it a cookie lasts until its session ends, whenever that
+                                           is: httpasm_cookies_clear(cookies, HTTPASM_COOKIES_SESSION) */
+    HTTPASM_COOKIE_SECURE = 2,          /* sent over https alone; of a request: it goes over https */
+    HTTPASM_COOKIE_HTTP_ONLY = 4,       /* not for a page's scripts: told, for whoever has any */
+    HTTPASM_COOKIE_HOST_ONLY = 8,       /* for the host in domain alone, not for those below it */
+    HTTPASM_COOKIE_SAME_SITE = 0x30,    /* the SameSite attribute, one of the three below; 0: none, or one that is
+                                           unknown. Told, never judged: whether a request is a site's own is
+                                           known to who has a page open, and a library has none */
+    HTTPASM_COOKIE_SAME_SITE_LAX = 0x10,
+    HTTPASM_COOKIE_SAME_SITE_STRICT = 0x20,
+    HTTPASM_COOKIE_SAME_SITE_NONE = 0x30,
+    HTTPASM_COOKIE_FLAGS = 0x3F         /* all of them */
+} httpasm_cookie_flags;
+
+/* The last date a cookie's times reach, 9999-12-31T23:59:59.999Z: the expiry of one without a lifetime, and of one
+ * whose Max-Age passes it. */
+#define HTTPASM_COOKIE_NEVER INT64_C(253402300799999)
+
+/* A cookie (80 octets; struct id 112): what a Set-Cookie value says of one (httpasm_cookie_read), one that a program
+ * gives (httpasm_cookies_set), one that a store tells (httpasm_cookies_list). The texts are not NUL-terminated. */
+typedef struct httpasm_cookie {
+    const uint8_t *name;
+    const uint8_t *value;               /* quotes, when it has them, included: they are part of it */
+    const uint8_t *domain;              /* without a "." before it */
+    const uint8_t *path;                /* NULL: none is given */
+    uint32_t name_length;
+    uint32_t value_length;
+    uint32_t domain_length;             /* 0: none is given */
+    uint32_t path_length;
+    int64_t expires;                    /* with HTTPASM_COOKIE_PERSISTENT: it is over from this ms on; else
+                                           HTTPASM_COOKIE_NEVER */
+    int64_t created;                    /* cookies with paths of one length go out in this order */
+    int64_t accessed;                   /* when it last went out, or came: to the second in a store */
+    uint32_t flags;                     /* httpasm_cookie_flags */
+    uint32_t reserved;                  /* zero */
+} httpasm_cookie;
+
+/* What became of a Set-Cookie value; when several reasons stand against one, the first that was found. */
+typedef enum httpasm_set_cookie_answer {
+    HTTPASM_SET_COOKIE_KEPT = 0,        /* it is kept, in the place of the one with its name, domain and path if there
+                                           was one */
+    HTTPASM_SET_COOKIE_EXPIRED = 1,     /* it was over when it came: the one with its name, domain and path is gone.
+                                           That is how a server takes a cookie back */
+    HTTPASM_SET_COOKIE_MALFORMED = 2,   /* no "=" before the first ";", or no name before the "=" */
+    HTTPASM_SET_COOKIE_CONTROL = 3,     /* it holds a control character (HTAB is none here) */
+    HTTPASM_SET_COOKIE_TOO_LONG = 4,    /* its name and value together, or its path, pass the store's max_octets */
+    HTTPASM_SET_COOKIE_DOMAIN = 5,      /* its Domain does not cover the host it came from */
+    HTTPASM_SET_COOKIE_PUBLIC_SUFFIX = 6, /* its Domain is one that everybody registers names under */
+    HTTPASM_SET_COOKIE_INSECURE = 7,    /* it is Secure and did not come over https */
+    HTTPASM_SET_COOKIE_PREFIX = 8,      /* its name begins with "__Secure-" or "__Host-", in any case, and it is not
+                                           what that promises: Secure; and for "__Host-" the host's own (no Domain),
+                                           with "Path=/" */
+    HTTPASM_SET_COOKIE_SHADOWS = 9,     /* it came over http, and a Secure cookie of its name is kept that it would
+                                           stand in for */
+    HTTPASM_SET_COOKIE_FULL = 10        /* it came over http, and only a Secure cookie could have made room for it */
+} httpasm_set_cookie_answer;
+
+/* A Set-Cookie field's value[0..length) read into its parts (RFC 6265 5.2): the lenient reading that browsers have in
+ * common, not the grammar servers should keep to. A cookie is up to the first ";", split at its first "="; then its
+ * attributes, the last of a name counting, Max-Age before Expires, those unknown ignored. *cookie is written whole,
+ * its texts pointing into value: domain with the letters' case as it came, path NULL unless it begins with "/",
+ * created and accessed now (from -2^62 to 2^62). Returns HTTPASM_SET_COOKIE_KEPT, _MALFORMED or _CONTROL (*cookie is
+ * scratch then). Reads the value alone: whether it may be set at all is asked by httpasm_cookies_receive. */
+int httpasm_cookie_read(httpasm_cookie *cookie, const uint8_t *value, size_t length, int64_t now);
+
+/* A cookie-date (RFC 6265 5.1.1), text[0..length): the time, the day, the month and the year in any order, with
+ * nearly anything between them, a year of two digits in 1970 to 2069; the zone and the day of the week are passed
+ * over, and every date is UTC's. Returns 0 with the date in *time (ms), or -1 when it is none (*time stays). */
+int httpasm_cookie_date(const uint8_t *text, size_t length, int64_t *time);
+
+/* 1 when a host domain-matches a domain (RFC 6265 5.1.3): the same, or below it, the letters' case aside; an address
+ * matches itself alone. 0 otherwise. Neither is converted: both as A-labels, or no name outside ASCII matches. */
+int httpasm_cookie_domain_match(const uint8_t *host, size_t host_length, const uint8_t *domain,
+                                size_t domain_length);
+
+/* 1 when a request's path - without its query - path-matches a cookie's (RFC 6265 5.1.4): the same, or below it.
+ * Octet for octet: "/a" is not "/A", and "%2F" is no "/". 0 otherwise. */
+int httpasm_cookie_path_match(const uint8_t *path, size_t path_length, const uint8_t *cookie_path,
+                              size_t cookie_path_length);
+
+/* The default-path of a cookie that names none (RFC 6265 5.1.4), as a count of the first octets of the target its
+ * request was sent for; 0: the default-path is "/". */
+size_t httpasm_cookie_default_path(const uint8_t *target, size_t length);
+
+/* A request, as far as cookies ask (40 octets; struct id 111): whom a cookie comes from or goes to. */
+typedef struct httpasm_cookie_request {
+    const uint8_t *host;                /* its URI's host, in any case, without the port (cookies do not see ports,
+                                           RFC 6265 8.5): a name - as A-labels, never percent-encoded -, or an
+                                           address, IPv6 in its brackets */
+    const uint8_t *target;              /* its path; a "?" and what follows are passed over, and what does not begin
+                                           with "/" counts as "/" */
+    uint32_t host_length;               /* 1 to 255 */
+    uint32_t target_length;
+    int64_t now;                        /* ms since 1970, by one clock for all of a store's calls */
+    uint32_t flags;                     /* HTTPASM_COOKIE_SECURE: it goes over https */
+    uint32_t reserved;                  /* zero */
+} httpasm_cookie_request;
+
+/* Whether everybody can register names under a domain ("co.uk"), so that a cookie for all of it would reach
+ * strangers: nonzero. Asked by httpasm_cookies_receive about a Domain attribute that covers the request's host and
+ * has two labels or more, in lower case; never about an address. Called on the thread that receives, with no lock
+ * held: it may be slow, and use the store. */
+typedef int (*httpasm_public_suffix_fn)(void *context, const uint8_t *domain, size_t length);
+
+/* httpasm_cookies_create's options (32 octets; struct id 113). Zero fields take their defaults. */
+typedef struct httpasm_cookies_options {
+    uint32_t max_cookies;               /* kept in all; 0: HTTPASM_COOKIES_MOST. Past it the least recently used
+                                           goes */
+    uint32_t max_per_domain;            /* kept of one domain; 0: HTTPASM_COOKIES_PER_DOMAIN */
+    uint32_t max_octets;                /* of a cookie's name and value together, and of its path, 65536 at most;
+                                           0: HTTPASM_COOKIE_OCTETS. A longer one is not kept */
+    uint32_t flags;                     /* zero */
+    httpasm_public_suffix_fn public_suffix; /* NULL: a domain of one label ("com") alone is one. Footgun: no list
+                                           of public suffixes comes with the library, for it would be old before the
+                                           program is; without one here, a server at a.co.uk can set a cookie that
+                                           b.co.uk is sent */
+    void *context;                      /* its first argument */
+} httpasm_cookies_options;
+
+/* The defaults: 3000 and 4096 are the least RFC 6265 asks for (6.1), 180 what browsers keep of a domain (6.1: 50). */
+#define HTTPASM_COOKIES_MOST 3000
+#define HTTPASM_COOKIES_PER_DOMAIN 180
+#define HTTPASM_COOKIE_OCTETS 4096
+
+/* A store of cookies, opaque. Every function below may be called from any number of threads at once, but for destroy.
+ * A thread that asks for a request's cookies waits for nobody: it takes no lock, whether cookies are kept or not,
+ * unless others change the store all the while. Each answer is one state of the store. */
+typedef struct httpasm_cookies httpasm_cookies;
+
+/* An empty store: some 8 KiB, and what its cookies take. options may be NULL (every default). NULL, with *error (when
+ * error is not NULL) -EINVAL (a flag, or max_octets past 65536), -ENOMEM, or what httpasm_random answered. */
+httpasm_cookies *httpasm_cookies_create(const httpasm_cookies_options *options, int *error);
+
+/* Frees the store with its cookies; NULL does nothing. No other call on it may be running, or come after. */
+void httpasm_cookies_destroy(httpasm_cookies *cookies);
+
+/* One Set-Cookie value of an answer to the request from (RFC 6265 5.3): a httpasm_set_cookie_answer, -EINVAL (a host
+ * of no octet or of more than 255), or -ENOMEM (the store is as it was). An answer with several Set-Cookie fields has
+ * one value each: never joined with commas, as other fields are.
+ * Without a Domain the cookie is the host's alone, without a Path it is for what lies beside the request's (its
+ * default-path). When there is no room, the least recently used of its domain goes, or of all.
+ * Beyond RFC 6265, as browsers do: what the names "__Secure-" and "__Host-" promise is held to; and what comes over
+ * http, which anybody on the way can write, neither sets a Secure cookie, nor stands in for one, nor pushes one
+ * out. */
+int httpasm_cookies_receive(httpasm_cookies *cookies, const httpasm_cookie_request *from,
+                            const uint8_t *value, size_t length);
+
+/* The Cookie value of a request (RFC 6265 5.4) into out: "name=value" of each cookie that is for it, "; " between
+ * two, longer paths first, then older cookies. Returns its octets; 0 when no cookie is for the request, which then
+ * has no Cookie field at all. More than capacity: nothing in out means anything, and it is asked again with so much
+ * room (and may answer with more: others may have added a cookie since). out may be NULL with a capacity of 0.
+ * Every cookie it returns counts as used now; what has expired by now is gone from the store. */
+int64_t httpasm_cookies_write(httpasm_cookies *cookies, const httpasm_cookie_request *to,
+                              uint8_t *out, size_t capacity);
+
+/* A cookie of the program's own, copied into the store, in the place of the one with its name, domain and path: no
+ * server's word, so the rules for servers do not speak of it - not the prefixes, nor public suffixes, nor https.
+ * domain is needed (a "." before it is dropped, one label makes it HTTPASM_COOKIE_HOST_ONLY); path NULL is "/";
+ * expires counts with HTTPASM_COOKIE_PERSISTENT; created and accessed 0 are now, and any other value stands, so that
+ * what httpasm_cookies_list told fills another store alike. Returns HTTPASM_SET_COOKIE_KEPT, _EXPIRED or _TOO_LONG;
+ * -EINVAL for what could not go out in a field and come back the same - no name, a "=" in it, a ";" or a control
+ * character anywhere, whitespace at an end of a text, a path that does not begin with "/", no domain or one past 255
+ * octets -, for an unknown flag, or when reserved is not zero; -ENOMEM. */
+int httpasm_cookies_set(httpasm_cookies *cookies, const httpasm_cookie *cookie, int64_t now);
+
+/* The cookie with this name, domain (a "." before it dropped, in any case) and path (NULL: "/") goes; nothing else in
+ * *cookie is looked at. Returns 1, or 0 when there is none. */
+int httpasm_cookies_remove(httpasm_cookies *cookies, const httpasm_cookie *cookie);
+
+/* httpasm_cookies_clear's flag: only the cookies without HTTPASM_COOKIE_PERSISTENT, which "the end of the session"
+ * takes (RFC 6265 5.3). What ends a session is the caller's to say: a store knows none. */
+#define HTTPASM_COOKIES_SESSION 1
+
+/* Every cookie goes; with HTTPASM_COOKIES_SESSION those of the session. Returns how many went, or -EINVAL for another
+ * flag. */
+int httpasm_cookies_clear(httpasm_cookies *cookies, uint32_t flags);
+
+/* How many cookies are kept. One that expired counts until a call that names the time - receive, write, set, list -
+ * finds it. */
+uint32_t httpasm_cookies_count(const httpasm_cookies *cookies);
+
+/* What the store keeps, copied into room[0..size): an array of *count httpasm_cookie, then the texts they point to.
+ * The cookies the request of would be sent with, in that order - their flags told, none counting as used -; with
+ * of->host_length 0 (of->now counts still) all of them, in the order they were created. Returns the octets it takes;
+ * more than size: nothing is written but *count, and it is asked again with so much room. room is aligned to 8
+ * octets, and may be NULL with a size of 0.
+ * Footgun: the copy holds what the cookies hold, a session's secrets often. Holds up those who change the store while
+ * it copies. */
+int64_t httpasm_cookies_list(httpasm_cookies *cookies, const httpasm_cookie_request *of, void *room,
+                             size_t size, uint32_t *count);
 
 /* ------------------------------------------------------------------------------------------
  * Upstreams (phase G): an asynchronous HTTP/1.1 client inside the server's own workers. A
