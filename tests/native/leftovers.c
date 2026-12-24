@@ -17,10 +17,10 @@
  * and cancelled while their answer was awaited; and an upstream whose create refused an origin after it had copied everything.
  *
  * Then a request's own Authorization, over HTTP/1.1, HTTP/2 and HTTP/3, in the clear and over TLS: in requests answered, wide enough to be cut into frames
- * or to outgrow what they are written into, with a body copied, lent or in pieces, streamed, refused by the server before they were whole, refused
- * by it unread and sent again, many at once, refused by the writer, short of memory, cancelled; to a server that never reads, whose connections end with
- * requests still in their output; and through the blocking client. Their origin is meant to read them, so it is another process. HTTP/3 writes
- * them in Huffman's code, which is looked for as well.
+ * or to outgrow what they are written into, with a body copied, lent or in pieces, streamed, refused by the server before they were whole, answered by one that does not
+ * wait for them, refused unread and sent again, many at once, refused by the writer, short of memory, cancelled; to a server that never reads, whose connections end with
+ * requests still in their output, and to one that reads a part, so that the rest moves; and through the blocking client. Their origin is meant to read them, so it is
+ * another process. HTTP/3 writes them in Huffman's code, which is looked for as well.
  *
  * Each case runs in a process of its own, where everything happens for the first time - as many of them at once as there are CPUs -, and then all of them in one,
  * where they find what the others left. A control comes first in each: a copy freed without a wipe must be found, or a clean run would prove nothing.
@@ -71,12 +71,15 @@ static int coded;
  * malloc of the process, libhttpasm.so's too, and the blocks are the C library's own, so its free and realloc serve them.) */
 extern void *__libc_malloc(size_t n);
 static _Thread_local int fail_in;
+static _Atomic size_t grown;    /* the last block of more than a megabyte that anybody asked for: what an HTTP/2 output with secrets in it has grown to (own_moved) */
 void *malloc(size_t n)
 {
     if (fail_in > 0 && --fail_in == 0) {
         errno = ENOMEM;
         return NULL;
     }
+    if (n > 1 << 20)
+        atomic_store(&grown, n);
     return __libc_malloc(n);
 }
 
@@ -824,7 +827,20 @@ static const char *const way_names[WAYS] = { "HTTP/1.1", "HTTP/1.1 over TLS", "H
 static struct {
     uint16_t clear;             /* HTTP/1.1, HTTP/2 and, over UDP, HTTP/3 */
     uint16_t tls;               /* HTTP/1.1 and HTTP/2, whichever the client offers */
+    uint16_t early;             /* HTTP/3 by an origin that does not wait for a request's end (early_runs) */
 } elsewhere;
+
+/* loopback: 127.0.0.1 at port. */
+static httpasm_address loopback(uint16_t port)
+{
+    httpasm_address a;
+    memset(&a, 0, sizeof a);
+    a.family = AF_INET;
+    a.port = port;
+    a.address[0] = 127;
+    a.address[3] = 1;
+    return a;
+}
 
 /* first_time: whether this target, of 39 octets at most, is asked for the first time on this thread, which remembers the last 64: each server has one worker. */
 static int first_time(const uint8_t *target, size_t n)
@@ -865,8 +881,139 @@ static void elsewhere_handler(void *context, httpasm_exchange *exchange)
         httpasm_exchange_respond(exchange, 200, NULL, 0, (const uint8_t *)"ok", 2);
 }
 
-/* elsewhere_runs: that process, whole: both servers, their ports written to tell, and its end when leash has one. They take bodies of 64 KiB: a larger one is refused
- * at its head (413), while the client still sends it. */
+/* An HTTP/3 origin on the library's own QUIC core that answers a request with "ok" as soon as it begins, and takes the rest of it as it comes. A server that reads a request before it
+ * answers has acknowledged all of it by then; here an answer ends while most of a large request is on its way, and its octets are somebody's to keep. */
+enum { EARLY = 8 };             /* its connections: more at once than the cases that run side by side have */
+static struct early {
+    httpasm_quic_connection c __attribute__((aligned(64)));
+    uint8_t *memory;            /* as many octets as its configuration asks for */
+    uint16_t port;              /* its client's; 0: no connection */
+    int begun, answered;        /* its request streams that began, and those that were answered */
+    uint64_t heard;             /* when it heard something last: the quietest gives its place to a new one */
+} early[EARLY];
+
+/* early_sends: what a connection may send now, over fd, a datagram at a time; one that is refused is one that got lost. */
+static void early_sends(int fd, struct early *e)
+{
+    static uint8_t out[65536];
+    struct sockaddr_in to;
+    memset(&to, 0, sizeof to);
+    to.sin_family = AF_INET;
+    to.sin_port = htons(e->port);
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    httpasm_quic_burst burst;
+    int64_t n;
+    while ((n = httpasm_quic_send(&e->c, out, sizeof out, qp_now(), &burst)) > 0)
+        for (uint64_t at = 0; at < (uint64_t)n; at += burst.size) {
+            const uint64_t left = (uint64_t)n - at;
+            (void)!sendto(fd, out + at, left < burst.size ? left : burst.size, 0, (const struct sockaddr *)&to, sizeof to);
+        }
+}
+
+/* early_hears: a connection's events, of which count came: its control stream opened once the handshake is over (RFC 9114 6.2.1), every request that began answered, all content
+ * taken; a connection that ended gives its place up. */
+static void early_hears(struct early *e, const httpasm_quic_event *events, int64_t count)
+{
+    static const uint8_t control[] = { 0x00, 0x04, 0x00 };      /* the stream's type, and a SETTINGS frame of none */
+    static const uint8_t answer[] = { 0x01, 0x03, 0x00, 0x00, 0xD9, 0x00, 0x02, 'o', 'k' };     /* HEADERS - :status 200, QPACK's static index 25 -, DATA */
+    for (int64_t i = 0; i < count; i++) {
+        const httpasm_quic_event *v = &events[i];
+        if (v->kind == HTTPASM_QUIC_EVENT_CONNECTED) {
+            const int64_t stream = httpasm_quic_stream_open(&e->c, 1);
+            if (stream >= 0)
+                (void)httpasm_quic_stream_write(&e->c, (uint64_t)stream, control, sizeof control, 0);
+        } else if (v->kind == HTTPASM_QUIC_EVENT_STREAM) {
+            (void)httpasm_quic_stream_consumed(&e->c, v->a, v->length);
+            if ((v->a & 3) == 0 && (int)(v->a / 4) >= e->begun)
+                e->begun = (int)(v->a / 4) + 1;
+        } else if (v->kind == HTTPASM_QUIC_EVENT_CLOSED) {
+            httpasm_quic_wipe(&e->c);
+            e->port = 0;
+            return;
+        }
+    }
+    for (; e->answered < e->begun; e->answered++)
+        (void)httpasm_quic_stream_write(&e->c, (uint64_t)e->answered * 4, answer, sizeof answer, 1);
+}
+
+/* early_takes: a datagram from a client's port: its connection's, or the first of a new one. local: the port it came to; events: room for what it tells, most of them. */
+static void early_takes(uint16_t local, uint16_t from, uint8_t *in, size_t n, httpasm_quic_event *events, size_t most)
+{
+    httpasm_quic_path path;
+    memset(&path, 0, sizeof path);
+    path.local = loopback(local);
+    path.remote = loopback(from);
+    struct early *e = &early[0];
+    for (int i = 0; i < EARLY && e->port != from; i++)
+        if (early[i].port == from || early[i].port == 0 || (e->port != 0 && early[i].heard < e->heard))
+            e = &early[i];
+    if (e->port == from) {
+        early_hears(e, events, httpasm_quic_receive(&e->c, in, n, &path, 0, qp_now(), events, most));
+    } else if (n >= 1200 && (in[0] & 0xF0) == 0xC0) {           /* (version 1's Initial: anything else is an old connection's) */
+        if (e->port != 0)
+            httpasm_quic_wipe(&e->c);
+        memset(&e->c, 0, sizeof e->c);
+        e->port = httpasm_quic_accept(&e->c, qp_server_config(), e->memory, qp_server_config()->memory, in, n, &path, 0, qp_now()) == 0 ? from : 0;
+        e->begun = e->answered = 0;
+    }
+    e->heard = qp_now();
+}
+
+/* early_runs: that origin, on a thread of its own, for as long as the process. at: its socket, bound. */
+static void *early_runs(void *at)
+{
+    const int fd = *(const int *)at;
+    static uint8_t in[65536];
+    static httpasm_quic_event events[64];
+    struct sockaddr_in a;
+    socklen_t n = sizeof a;
+    if (getsockname(fd, (struct sockaddr *)&a, &n) != 0)
+        _exit(1);
+    const uint16_t local = ntohs(a.sin_port);
+    for (;;) {
+        uint64_t due = UINT64_MAX;
+        for (int i = 0; i < EARLY; i++)
+            if (early[i].port != 0) {
+                early_sends(fd, &early[i]);
+                const uint64_t next = httpasm_quic_deadline(&early[i].c);
+                due = next < due ? next : due;
+            }
+        const uint64_t now = qp_now(), left = due > now ? due - now : 0;
+        struct pollfd p = { fd, POLLIN, 0 };
+        if (poll(&p, 1, left > 1000000 ? 1000 : (int)((left + 999) / 1000)) > 0) {
+            n = sizeof a;
+            const ssize_t got = recvfrom(fd, in, sizeof in, 0, (struct sockaddr *)&a, &n);
+            if (got > 0)
+                early_takes(local, ntohs(a.sin_port), in, (size_t)got, events, sizeof events / sizeof events[0]);
+        }
+        for (int i = 0; i < EARLY; i++)
+            if (early[i].port != 0 && httpasm_quic_deadline(&early[i].c) <= qp_now())
+                early_hears(&early[i], events, httpasm_quic_expire(&early[i].c, qp_now(), events, sizeof events / sizeof events[0]));
+    }
+    return NULL;
+}
+
+/* early_begins: its socket and its thread. Returns its port, or 0. */
+static uint16_t early_begins(void)
+{
+    static int fd;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t n = sizeof a;
+    pthread_t thread;
+    for (int i = 0; i < EARLY; i++)
+        if ((early[i].memory = malloc(qp_server_config()->memory)) == NULL)
+            return 0;
+    fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof a) != 0 || getsockname(fd, (struct sockaddr *)&a, &n) != 0 || pthread_create(&thread, NULL, early_runs, &fd) != 0)
+        return 0;
+    return ntohs(a.sin_port);
+}
+
+/* elsewhere_runs: that process, whole: both servers and the origin that does not wait, their ports written to tell, and its end when leash has one. The servers take bodies of 64 KiB: a
+ * larger one is refused at its head (413), while the client still sends it. */
 static __attribute__((noreturn)) void elsewhere_runs(int tell, int leash)
 {
     static const uint8_t both[] = "\x02h2\x08http/1.1";
@@ -883,7 +1030,10 @@ static __attribute__((noreturn)) void elsewhere_runs(int tell, int leash)
     tls.alpn_length = sizeof both - 1;
     if (httpasm_tls13_server_config_init(&tls, chain, lengths, 1, room, sizeof room) != 0)
         _exit(1);
-    uint16_t ports[2];
+    uint16_t ports[3];
+    ports[2] = early_begins();
+    if (ports[2] == 0)
+        _exit(1);
     for (int i = 0; i < 2; i++) {
         httpasm_server_options o;
         memset(&o, 0, sizeof o);
@@ -913,7 +1063,7 @@ static __attribute__((noreturn)) void elsewhere_runs(int tell, int leash)
 static void elsewhere_begins(void)
 {
     int tell[2], leash[2];
-    uint16_t ports[2];
+    uint16_t ports[3];
     if (pipe(tell) != 0 || pipe(leash) != 0)
         exit(1);
     pid_t child = fork();
@@ -931,6 +1081,7 @@ static void elsewhere_begins(void)
     close(tell[0]);
     elsewhere.clear = ports[0];
     elsewhere.tls = ports[1];
+    elsewhere.early = ports[2];
 }
 
 /* What the ways need: TLS for HTTP/2, QUIC, and the name every handshake asks for. */
@@ -955,18 +1106,6 @@ static int own_ready(void)
     ready = httpasm_tls13_client_config_init(&tls_client_http2, NULL, NULL, 0, room, sizeof room) == 0 && qp_setup() == 0
             && httpasm_quic_config_h3_client(&quic_client, &qp_tls_client_h3) == 0;
     return ready ? 0 : -1;
-}
-
-/* loopback: 127.0.0.1 at port. */
-static httpasm_address loopback(uint16_t port)
-{
-    httpasm_address a;
-    memset(&a, 0, sizeof a);
-    a.family = AF_INET;
-    a.port = port;
-    a.address[0] = 127;
-    a.address[3] = 1;
-    return a;
 }
 
 /* toward: an upstream of one member, the origin at port, one of the ways; or NULL, which fails the case. */
@@ -1074,6 +1213,15 @@ static void own(int way)
             fail(asks[i].what, status);
         expect(asks[i].what, 1);
     }
+    /* Answered while most of it is on its way: a copied body outlives its request then, in the block that the request's head is the beginning of. */
+    httpasm_upstream *hasty = way == HTTP3 ? toward(way, elsewhere.early) : NULL;
+    for (int how = COPIED; hasty != NULL && how <= STREAMED_LENT; how++) {
+        const int status = bear(hasty, "/", value, 0, 200000, how);
+        if (status != 200)
+            fail("one that need not be whole was not answered", status);
+        expect("one answered before its body was whole", 1);
+    }
+    httpasm_upstream_destroy(hasty);                /* (NULL: nothing) */
     httpasm_field fields[3];
     httpasm_request r = bearing("/", value, 0, 1, fields);
     /* In pieces: small ones, which HTTP/3 copies. */
@@ -1195,23 +1343,42 @@ static void own_unread(int way)
     close(fd);
 }
 
-/* taken: what a connection has to read, up to most octets, dropped; it ends early when nothing came for 200 ms. */
-static void taken(int fd, size_t most)
+/* taken: what a connection has to read, up to most octets, dropped; it ends early when nothing came for 200 ms. Returns how many they were. */
+static size_t taken(int fd, size_t most)
 {
     static uint8_t room[256 << 10];
+    size_t got = 0;
     struct pollfd p = { fd, POLLIN, 0 };
-    while (most > 0 && poll(&p, 1, 200) > 0) {
-        const ssize_t n = read(fd, room, most < sizeof room ? most : sizeof room);
+    while (got < most && poll(&p, 1, 200) > 0) {
+        const ssize_t n = read(fd, room, most - got < sizeof room ? most - got : sizeof room);
         if (n <= 0)
             break;
-        most -= (size_t)n;
+        got += (size_t)n;
     }
     wipe(room, sizeof room);                    /* (the secret comes by here) */
+    return got;
+}
+
+/* narrow: the client's end of a connection that fd is the server's end of holds 128 KiB at most that the server did not read: the kernel would let it hold megabytes more as it goes. */
+static void narrow(int fd)
+{
+    const int window = 64 << 10;
+    struct sockaddr_in far, near;
+    socklen_t n = sizeof far;
+    if (getpeername(fd, (struct sockaddr *)&far, &n) != 0)
+        abort();
+    for (int other = 3; other < 1024; other++) {
+        n = sizeof near;
+        if (getsockname(other, (struct sockaddr *)&near, &n) == 0 && near.sin_family == AF_INET && near.sin_port == far.sin_port
+            && setsockopt(other, SOL_SOCKET, SO_SNDBUF, &window, sizeof window) == 0)
+            return;
+    }
+    abort();
 }
 
 /* own_moved: an HTTP/2 output of which a part left while the rest waits moves to its room's beginning when more must fit. What it moved away from is behind its end then, where
- * nothing may ever be written again. A hundred requests, 6 MB, and a server that reads 2 of them; fifty more, for which the output's 7.7 MB are too few; then the server reads the
- * rest. The requests are cancelled, their connection lives on, its output empty: nothing of them may be there. way: every case has one argument. */
+ * nothing may ever be written again. A hundred requests, 6 MB, while the server reads nothing; it reads 2 of them; fifty more, for which the room behind the first hundred is too small; then the
+ * server reads the rest. The requests are cancelled, their connection lives on, its output empty: nothing of them may be there. way: every case has one argument. */
 static void own_moved(int way)
 {
     uint8_t *value = own_begins("an output that moved", way);
@@ -1222,11 +1389,16 @@ static void own_moved(int way)
     const int posts = sizeof many / sizeof many[0];
     httpasm_field fields[2];
     httpasm_request r = bearing("/", value, 60000, 0, fields);
+    size_t room = 0, all = 0;
     for (int i = 0; i < posts; i++) {
-        if (i == 100) {
+        if (i == 1) {
             fd = accept(listener, NULL, NULL);
-            taken(fd, 2 << 20);
-            usleep(50000);
+            narrow(fd);
+        } else if (i == 100) {
+            usleep(100000);                     /* (the worker has them all) */
+            room = atomic_load(&grown);
+            all = taken(fd, 2 << 20);
+            usleep(100000);                     /* (and what it could send in their place left) */
         }
         many[i] = (struct outcome)OUTCOME;
         int posted = upstream != NULL ? httpasm_upstream_post(client, upstream, &r, NULL, 0, done, &many[i]) : -1;
@@ -1234,7 +1406,10 @@ static void own_moved(int way)
             fail("a request was not posted", posted);
     }
     hidden(value, "Bearer ");
-    taken(fd, (size_t)-1);
+    all += taken(fd, (size_t)-1);
+    /* It never was empty until now, so all of it went by its room, and there is more of it than the room holds: it moved. Had it grown instead, nobody would have been behind its end. */
+    if (atomic_load(&grown) != room || all <= room)
+        fail("the output did not move", (long)room);
     for (int i = 0; upstream != NULL && i < posts; i++) {
         httpasm_upstream_cancel(client, &many[i]);
         if (ended(&many[i]) != -ECANCELED)
@@ -1293,7 +1468,7 @@ static void own_blocking(int way)
     httpasm_client_close(c);
     expect("the client closed", 1);
     /* Closed with a request on its way: over HTTP/1.1 a head larger than any socket takes, to a server that never reads; over HTTP/3 a body refused at its head,
-     * whose octets nobody acknowledged. */
+     * and one that was answered before most of it left: nobody acknowledged its octets when the client goes. */
     if (way == HTTP1) {
         int fd = unread(SOCK_STREAM, &address.port);
         httpasm_request r = bearing("/", value, sizeof wide, 0, fields);
@@ -1310,6 +1485,12 @@ static void own_blocking(int way)
         c = httpasm_client_connect_quic(&address, 5000, &qp_tls_client_h3, "fuzz", NULL, 0, &error);
         if (c == NULL || httpasm_client_send(c, &r, content, sizeof content, &answer) != 0 || answer.head.status != 413)
             fail("a body too large was not refused", error);
+        httpasm_client_close(c);
+        expect("the client closed after a refusal", 1);
+        address.port = elsewhere.early;
+        c = httpasm_client_connect_quic(&address, 5000, &qp_tls_client_h3, "fuzz", NULL, 0, &error);
+        if (c == NULL || (error = httpasm_client_send(c, &r, content, sizeof content, &answer)) != 0 || answer.head.status != 200)
+            fail("a body that need not be whole was not answered", error);
         httpasm_client_close(c);
     }
     expect("the client closed under a request", 1);
