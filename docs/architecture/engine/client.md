@@ -34,7 +34,10 @@ to every later send: `max_response` octets of input (a Content-Length past it fa
 for the whole send, writing and reading together. Under `total_ms` every wait is a poll for the time left,
 sends never block, and an interrupted or empty call is made again: only the time ends a send.
 
-**Footgun:** without them, the server sets the cost - the input grows as long as octets come, and a server
+One bound needs no asking: the interim answers (1xx) before one final answer may come to 64 KiB together, as much as a
+head may, and past that the call answers `HTTPASM_ERROR_HEAD_TOO_LARGE`.
+
+**Footgun:** without the two, the server sets the cost - the input grows as long as octets come, and a server
 sending one octet per wait holds a send as long as it likes. A client talking to a server it does not trust
 wants both; the fetcher sets both (see [Fetching](../certificates/online.md)).
 

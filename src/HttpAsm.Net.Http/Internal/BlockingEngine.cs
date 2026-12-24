@@ -729,6 +729,9 @@ internal static class Errors
     /// <summary>HTTPASM_ERROR_RULE: a rule broken by a response or a refused request, as -(this + the rule).</summary>
     internal const int Rule = 0x3000;
 
+    /// <summary>(C5) EAGAIN: over HTTP/2 or HTTP/3 the server said every time that it had not processed the request (REFUSED_STREAM, a GOAWAY, H3_REQUEST_REJECTED).</summary>
+    private const int Unprocessed = 11;
+
     /// <summary>(C5) -ENOTCONN: the connection that a request had to go over was gone, and nothing was sent.</summary>
     internal const int NotConnected = -107;
 
@@ -752,6 +755,7 @@ internal static class Errors
         99 => "this machine has no address to connect from (EADDRNOTAVAIL)",
         101 => "the network is unreachable (ENETUNREACH)",
         113 => "no route to the host (EHOSTUNREACH)",
+        Unprocessed => "the server said each time, the first and three more, that it had not processed the request, which may safely be sent again (EAGAIN)",
         >= Native.ErrorTlsAlert and < Native.ErrorTlsAlert + 2 * Native.ErrorTlsPeer => TlsFailure(-code - Native.ErrorTlsAlert),
         Native.ErrorHttp11Required => "the server takes this request over HTTP/1.1 alone (HTTP_1_1_REQUIRED), and its version policy allows nothing so low: use HttpVersionPolicy.RequestVersionOrLower",
         >= Rule and < Rule + 0x1000 => $"an HTTP rule was broken (HTTPASM_ERROR {-code - Rule})",
@@ -768,7 +772,8 @@ internal static class Errors
     /// <returns>The exception, not thrown yet.</returns>
     /// <remarks>What the library does not tell apart is not told apart here: a server that closes before its answer and one that resets the connection are both
     /// <see cref="HttpRequestError.ResponseEnded"/>, where .NET's handler leaves the second <see cref="HttpRequestError.Unknown"/>; and a connect whose window passed is a
-    /// <see cref="HttpRequestError.ConnectionError"/>, where .NET's throws an <see cref="OperationCanceledException"/> with a <see cref="TimeoutException"/>.</remarks>
+    /// <see cref="HttpRequestError.ConnectionError"/>, where .NET's throws an <see cref="OperationCanceledException"/> with a <see cref="TimeoutException"/>. The exception inside an
+    /// <see cref="HttpRequestError.HttpProtocolError"/> is the base of .NET's, <see cref="HttpProtocolException"/>, for the code the server gave is not told.</remarks>
     internal static HttpRequestException Failure(int code, string what)
     {
         var text = $"{what}: {Describe(code)}.";
@@ -785,7 +790,7 @@ internal static class Errors
     {
         HttpRequestError.ConnectionError => new SocketException((int)SocketErrorOf(code)),
         HttpRequestError.SecureConnectionError => new AuthenticationException(text),
-        HttpRequestError.ResponseEnded or HttpRequestError.InvalidResponse => new HttpIOException(kind, text),
+        HttpRequestError.ResponseEnded or HttpRequestError.InvalidResponse or HttpRequestError.HttpProtocolError => new HttpIOException(kind, text),
         _ => null,
     };
 
@@ -798,6 +803,7 @@ internal static class Errors
         111 or 110 or 113 or 101 or 99 or 97 => HttpRequestError.ConnectionError,
         104 or 32 => HttpRequestError.ResponseEnded,
         71 => HttpRequestError.InvalidResponse,
+        Unprocessed => HttpRequestError.HttpProtocolError,
         90 or Rule + Native.ErrorHeadTooLarge or Rule + Native.ErrorTooManyFields => HttpRequestError.ConfigurationLimitExceeded,
         >= Native.ErrorTlsAlert and < Native.ErrorTlsAlert + 2 * Native.ErrorTlsPeer => HttpRequestError.SecureConnectionError,
         >= Rule and < Rule + 0x1000 => HttpRequestError.InvalidResponse,

@@ -129,20 +129,20 @@ internal sealed class ScriptedProxy : IDisposable
     /// <param name="number">1 for the first.</param>
     private void Run(Socket socket, int number)
     {
-        NetworkStream opened;
+        NetworkStream network;
         try
         {
             socket.NoDelay = true;
             socket.ReceiveTimeout = TunnelAbi.Patience;
             socket.SendTimeout = TunnelAbi.Patience;
-            opened = new NetworkStream(socket, ownsSocket: true);
+            network = new NetworkStream(socket, ownsSocket: true);
         }
-        catch (Exception e) when (e is IOException or SocketException or ObjectDisposedException)
+        catch (Exception e) when (e is ObjectDisposedException or SocketException or IOException)
         {
-            return;                                                         // the test ended as its client connected, or the client went at once
+            return;                                                             // (the test was over before this thread began; an exception out of here would end the whole run)
         }
 
-        using NetworkStream network = opened;
+        using NetworkStream connection = network;
         Stream stream = network;
         if (certificate != null)
         {

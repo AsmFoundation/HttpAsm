@@ -216,7 +216,7 @@ internal sealed class RequestScratch
                 else if (string.Equals(header.Key, DecompressionHandler.RangeName, StringComparison.OrdinalIgnoreCase))
                     codings = DecompressionHandler.Identity;
             }
-            AddField(header.Key, header.Value, string.Equals(header.Key, "Cookie", StringComparison.OrdinalIgnoreCase) ? "; " : ", ");
+            AddField(header.Key, header.Value, SeparatorOf(header.Key));
         }
         if (codings is not null)
             AddField(DecompressionHandler.AcceptEncodingName, codings);
@@ -343,6 +343,15 @@ internal sealed class RequestScratch
         }
         _fields[FieldCount++] = (n, nl, start, _used - start);
     }
+
+    /// <summary>What stands between the values of one field, where a program gave it several: a space between a User-Agent's products (RFC 9110 10.1.5), "; " between cookies (RFC 6265 4.2.1), a comma
+    /// between all others' - as .NET's handler writes them. (C5: until then a User-Agent set through .NET's typed property went out with commas in it, "a/1, (b), c/2", which is another User-Agent.)</summary>
+    /// <param name="name">The field's name.</param>
+    /// <returns>The separator.</returns>
+    private static string SeparatorOf(string name) =>
+        string.Equals(name, "Cookie", StringComparison.OrdinalIgnoreCase) ? "; "
+        : string.Equals(name, "User-Agent", StringComparison.OrdinalIgnoreCase) ? " "
+        : ", ";
 
     /// <summary>(C5) One field with one value.</summary>
     /// <param name="name">The field's name.</param>
