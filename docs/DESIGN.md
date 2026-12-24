@@ -9904,6 +9904,18 @@ loops:
   its idle connections at the end of its worker's turn and goes once empty.
   `httpasm_upstream_destroy` now releases the caller's reference: a program may release an
   upstream as soon as a proxy holds it.
+- **Credentials that authenticate a connection** (put right on 2026-12-24; found by M5's C5, reading for its
+  own client). Under NTLM and Negotiate a client proves who it is once, and whatever comes over that
+  connection afterwards is served as that client's. The proxy put such an upstream connection back into its
+  pool, and the next client was answered as somebody else: shown in eight ways by
+  `ProxyTests.SharesNoConnectionThatAClientAuthenticated` on the code before. Now a request whose Authorization
+  names one of these schemes, squid's Kerberos and WinRM's CredSSP among them, or cannot be read to its end,
+  goes with `Connection: close`, and its upstream connection ends with its answer (RFC 4559 6 asks proxies for
+  that care). Negotiate with Kerberos works so; NTLM, whose three messages need one connection, does not,
+  as in nginx without its `ntlm` directive. To an HTTP/2 member nothing closes: IIS and ASP.NET Core take
+  these schemes over HTTP/1.1 alone.
+  *Open, for phase G to decide:* letting NTLM through, by pinning an upstream connection to the client's own
+  (C5's `HTTPASM_REQUEST_PIN`, which `httpasm_exchange_send` does not take) and ending it with that.
 - **Proven:** `PeerTests` (6) and `ProxyTests` (21) on both backends - routing, 421 and 501,
   every forwarding rule against a scripted upstream's raw head, the answer's fields, bodies by
   length and chunked, origin-form targets, HTTP/2 cookies, HEAD over HTTP/1.1 and HTTP/2, the

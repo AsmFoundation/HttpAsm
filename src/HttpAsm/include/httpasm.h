@@ -10264,6 +10264,13 @@ int httpasm_upstream_send(httpasm_server *server, httpasm_upstream_stream *strea
  *      ("https" over TLS, else "http"), X-Forwarded-Host (the authority as received), and
  *      Early-Data: 1 for a request that came in TLS 0-RTT data (RFC 8470 5.1). HTTP/2's cookie
  *      fields are joined into one, "; " between them (RFC 9113 8.2.3).
+ *      Credentials that authenticate a connection - Authorization with NTLM, Negotiate, Kerberos
+ *      or CredSSP, or one that cannot be read to its end - end the upstream connection they go
+ *      over with their answer, so no other client's request is served as this one's (RFC 4559 6).
+ *      Negotiate with Kerberos works so, each request with credentials of its own. NTLM does not:
+ *      its three messages need one connection, and the third is refused. (To an upstream member
+ *      that speaks HTTP/2 nothing closes: IIS and ASP.NET Core take these schemes over HTTP/1.1
+ *      alone.)
  *   5. The answer: its status, its end-to-end fields (the same hop-by-hop ones left behind, and
  *      Content-Length and Date, which the server writes itself), its body; a HEAD's answer keeps
  *      the upstream's Content-Length. An upstream that fails: 504 when it timed out, 503 when the
