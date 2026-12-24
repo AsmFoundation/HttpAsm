@@ -1056,6 +1056,72 @@ public sealed unsafe partial class UpstreamH3Tests
     }
 
     /// <summary>
+    /// (M5's client, C5) A server that rejects a request each time it comes (H3_REQUEST_REJECTED): it goes again three times, as HTTP/2's does, its content whole, and then ends with -EAGAIN; the
+    /// connection serves the next.
+    /// </summary>
+    [Fact]
+    public void GivesUpARequestTheServerKeepsRejecting()
+    {
+        Platform.RequireLinuxX64();
+        var asked = new List<string>();
+        using var origin = new RawH3Origin((peer, request) =>
+        {
+            if (request.Path == "/next")
+            {
+                peer.Answer(request.Stream, "served"u8.ToArray());
+                return;
+            }
+
+            asked.Add(Encoding.Latin1.GetString(request.Body));
+            peer.Connection.ResetStream(request.Stream, H3Codes.RequestRejected);
+        });
+        Against(origin, upstream =>
+        {
+            using var engine = new H2Engine();
+            H2Call never = engine.Send(upstream, "POST", "/never", "kept"u8.ToArray());
+            never.Wait();
+            Assert.Equal(-11, never.Error);
+            Assert.Equal(["kept", "kept", "kept", "kept"], asked);
+            Assert.Equal("served", Get(engine, upstream, "/next").BodyText);
+            Assert.Single(origin.Peers());
+        });
+    }
+
+    /// <summary>
+    /// (M5's client, C5) The interim answers before one final answer have one section's bound together, 64 KiB as SETTINGS_MAX_FIELD_SECTION_SIZE counts them (RFC 9114 4.2.2): eight of 8 KiB
+    /// pass, for every request anew; with one octet more the request ends (HEAD_TOO_LARGE), its stream given up, and the connection serves the next.
+    /// </summary>
+    [Fact]
+    public void BoundsInterimAnswersTogether()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH3Origin((peer, request) =>
+        {
+            ulong id = request.Stream;
+            bool past = request.Path == "/past";
+            for (int i = 0; i < 8; i++)
+            {
+                // ":status" and its three digits are 42 octets as counted, "x-h" is 35 and its value's.
+                peer.Write(id, peer.Head(id, (":status", "103"), ("x-h", new string('v', 8192 - 42 - 35 + (past && i == 7 ? 1 : 0)))), fin: false);
+            }
+
+            if (!past)
+            {
+                peer.Answer(id, "final"u8.ToArray());
+            }
+        });
+        Against(origin, upstream =>
+        {
+            using var engine = new H2Engine();
+            Assert.Equal((0, "final"), (Get(engine, upstream, "/a").Error, Get(engine, upstream, "/b").BodyText));
+            Assert.Equal(-(Rule + 13), Get(engine, upstream, "/past").Error);
+            Assert.Equal((ulong)H3Codes.RequestCancelled, origin.Await(e => e.Kind == QuicApi.EventStopSending, "STOP_SENDING").B);
+            Assert.Equal("final", Get(engine, upstream, "/c").BodyText);
+            Assert.Single(origin.Peers());
+        });
+    }
+
+    /// <summary>
     /// A server that answers before the request's content ended and asks the rest to stop (STOP_SENDING H3_NO_ERROR, RFC 9114
     /// 4.1): the answer is taken whole all the same - a client must not discard it.
     /// </summary>

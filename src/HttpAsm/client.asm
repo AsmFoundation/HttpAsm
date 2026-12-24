@@ -898,7 +898,8 @@ S_PEEK      equ 248     ; one octet for the peek that finds unsolicited octets b
 S_SECRET    equ 252     ; (C5) not 0: the request brings credentials of its caller's (ha_request_secret)
 S_NO_ROOM   equ 256     ; 1 while the trailers parse into S_SPARE_FIELD (no record left)
 S_SPARE_FIELD equ 264   ; one httpasm_field (32): the trailers' destination with no room left
-S_FRAME     equ 296     ; six pushes + 296 + the return address: aligned
+S_INTERIM   equ 296     ; (C5) the octets of the interim (1xx) heads so far
+S_FRAME     equ 312     ; six pushes + 312 + the return address: aligned
 
 global httpasm_client_send:function (httpasm_client_send.end - httpasm_client_send)
 align 16
@@ -1110,6 +1111,7 @@ httpasm_client_send:
     call    client_unsecret                 ; (one that did not leave closes the connection: client_hangup wipes it)
 
     ; The response head; interim (1xx) responses are dropped (RFC 9110 15.2).
+    mov     qword [rsp + S_INTERIM], 0
 .head:
     mov     qword [rsp + S_SCAN], 0
 .parse_head:
@@ -1142,7 +1144,11 @@ httpasm_client_send:
     jb      .final                          ; 000-099: invalid, a final answer like a 5xx (RFC9110-15-6)
     cmp     ecx, 101
     je      .bad_status                     ; a protocol switch this client never asked for
-    ; An interim response: out of the input, then the next head.
+    ; An interim response: out of the input, then the next head. (C5) All of them together may be as long as one head: a server that
+    ; sends nothing else would hold this call for as long as it likes, for the connect's timeout ends a wait for octets, not their coming.
+    add     [rsp + S_INTERIM], rax
+    cmp     qword [rsp + S_INTERIM], HA_H1_DEFAULT_MAX_HEAD
+    ja      .interim_enough
     mov     rcx, [rbx + client.rlen]
     sub     rcx, rax
     mov     [rbx + client.rlen], rcx
@@ -1447,6 +1453,9 @@ httpasm_client_send:
     jz      .broken
     lea     eax, [rcx + HTTPASM_ERROR_RULE]
     neg     rax
+    jmp     .broken
+.interim_enough:
+    mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
     jmp     .broken
 .reset:
     mov     rax, -ECONNRESET
