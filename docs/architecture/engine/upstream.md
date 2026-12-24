@@ -26,6 +26,7 @@ the posts alone.
 | `race.asm` | Which of HTTP/3 and TCP carries an origin's requests |
 | `altsvc.asm` | Where an origin's HTTP/3 is, as its answers say |
 | `sessions.asm` | The TLS sessions and address tokens kept for later HTTP/3 connections |
+| `pinned.asm` | The connection that one caller keeps from an answer to the next request (see [below](#a-connection-for-one-caller)) |
 | `tunnel.asm` | The way through a proxy, where the members are proxies (see [Proxies and tunnels](tunnels.md)) |
 | `proxy.asm` | The proxy: a handler that routes by host to upstreams and relays |
 
@@ -79,6 +80,36 @@ answered before closed without an octet of its answer.
 - **An answer whose end came before its reader** leaves its connection and waits on the worker with what it holds. Reads
   take that as usual, the last one with the end. Until its final status was told a drain or a cancel ends it there, and
   so does the worker's own end.
+
+## A connection for one caller
+
+A pool promises nobody the same connection twice. NTLM and Negotiate need just that (RFC 4559): they authenticate a connection, not a
+request, so the client's first token, the server's and the client's second go over one, and nobody else's request may come between. A
+request asks for it with `HTTPASM_REQUEST_PIN`:
+
+1. **An answer that is such a challenge pins its connection:** a 401 or a 407 that offers one of the two schemes. Its head names the connection by
+   a number. Once the answer is whole the connection waits, in the worker's care and on no list that a request is placed from.
+2. **The next message names that number,** and goes over that connection or over none. It never goes elsewhere, for a second token means nothing to a
+   connection that did not see the first. A connection that is gone is an error of its own, and nothing was sent.
+3. **Any other answer pins nothing,** and the connection goes back to its pool. So it does when the caller gives it back
+   (`httpasm_upstream_unpin`), having no answer to the challenge.
+
+The number is the worker's place and a count that never comes twice, so one that is over names nothing, rather than some later connection. There is no
+handle to free. A caller that forgets has forgotten a number: the wait ends by itself when the server closes, when the worker stops, when the
+upstream loses its last owner, and with the answers' window, after two minutes at most.
+
+- **A pool of one connection cannot lock up.** The connection that waits counts among its member's, but the request that names it needs no room of its
+  own.
+- **Content held for a 100 (Continue) goes all the same** when the challenge comes first. After any other answer it stays, and the connection closes, for
+  the server may still wait for it; here that would end every attempt.
+- **Over TLS a token may be bound to the server's certificate** (`tls-server-end-point`, RFC 5929 4). `httpasm_upstream_end_point` tells it inside the callback
+  that brought the answer: the origin's, or for a proxy's refusal the proxy's.
+- **Over HTTP/2 and HTTP/3 nothing is pinned,** because there many requests share a connection. A server that wants a request over HTTP/1.1 for these schemes
+  resets it (HTTP_1_1_REQUIRED, H3_VERSION_FALLBACK) or says it to the whole connection with a GOAWAY. The request ends with
+  `-HTTPASM_ERROR_HTTP11_REQUIRED`: nothing of it was done, and its caller sends it there.
+
+**Footgun:** a connection that was authenticated speaks for its user with every later request, and it goes back to a pool that all of the upstream's requests
+share. So they must all be that user's. Where they are not, the last message asks for the connection to be closed (`HTTPASM_REQUEST_CLOSE`).
 
 ## How far an answer may come ahead of its reader
 
@@ -150,6 +181,24 @@ A resumed handshake sends and checks no certificate; the keys are exchanged as a
 `HTTPASM_UPSTREAM_EARLY_DATA` the waiting requests that are safe to repeat and carry no content - GET, HEAD, OPTIONS, TRACE - go
 in 0-RTT where a ticket allows it. **Footgun:** early data can be replayed by whoever watches the network. What the server
 does not take, and what it answers 425 (Too Early), goes again after the handshake.
+
+## What stays of a request's credentials
+
+Nothing. An `Authorization` or a `Proxy-Authorization` that a caller puts into a request is wiped wherever the library copied it, before that memory serves anything
+else, however the request ended:
+
+| The copy | Is wiped |
+|---|---|
+| The request's head, from which it is sent, and sent again | when the request ended, or once its answer began where nothing of it can go again |
+| HTTP/2's HEADERS, in the connection's output | once the output left; before it moves into a larger one; with the connection, where a socket never took it |
+| HTTP/3's, which QUIC reads until they are acknowledged | with the acknowledgment, or the stream's end |
+
+Both encoders write the two fields as never indexed (RFC 7541 7.1.3, RFC 9204 7.1.3), so no table keeps them. A proxy's own credentials go the same way (see
+[Proxies and tunnels](tunnels.md#secrets)). `tests/native/leftovers` searches all of the process's memory for them (see
+[Memory safety](../../proof/memory.md#secrets-left-behind)).
+
+**Footgun:** this is true of these two fields alone. Nothing in a name says which cookie is a session's, or that `X-Token` is a key: such values may stay in freed
+memory.
 
 ## How its workers are scheduled
 
