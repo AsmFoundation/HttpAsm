@@ -18,8 +18,10 @@
 ; request that asked to close, the socket is closed and later calls return -ENOTCONN. An I/O
 ; error or an invalid response closes it too: its framing can no longer be trusted.
 ;
-; Not thread-safe: one thread at a time per client. Timeouts (SO_RCVTIMEO, SO_SNDTIMEO) bound
-; the connect and every read and write. httpasm_client_limit (M3 step 7d) bounds a send as a
+; Not thread-safe: one thread at a time per client - but for httpasm_client_cancel (M5's client, C5), by which any other
+; thread ends what this one waits for. A client is made and then opened (httpasm_client_create, httpasm_client_open), so that
+; there is one to cancel while it connects; httpasm_client_connect and _connect_tls are both steps in one. Timeouts
+; (SO_RCVTIMEO, SO_SNDTIMEO) bound the connect and every read and write. httpasm_client_limit (M3 step 7d) bounds a send as a
 ; whole: the input's octets (-EMSGSIZE past them) and its time (a deadline each wait polls
 ; against, -ETIMEDOUT past it) - what a fetch from a URI a certificate names needs, since the
 ; per-wait timeout alone lets a server drip one octet per wait for ever.
@@ -62,6 +64,9 @@ SO_ERROR            equ 4
 SO_RCVTIMEO         equ 20
 SO_SNDTIMEO         equ 21
 MSG_PEEK            equ 0x02        ; look without taking (MSG_DONTWAIT: driver.inc)
+SYS_nanosleep       equ 35          ; (C5) client_nap
+SHUT_RDWR           equ 2
+EISCONN             equ 106
 ENOTCONN            equ 107
 ECONNRESET          equ 104
 ETIMEDOUT           equ 110
@@ -92,6 +97,232 @@ __SECT__
 section .text
 
 ; -----------------------------------------------------------------------------
+; httpasm_client *httpasm_client_create(void)
+;   (M5's client, C5) A client without a connection, for httpasm_client_open: there before anything is waited for, so that
+;   httpasm_client_cancel has something to name while the opening waits.
+;   Out: rax = the client, or 0 (no memory).
+; -----------------------------------------------------------------------------
+global httpasm_client_create:function (httpasm_client_create.end - httpasm_client_create)
+align 16
+client_create:                              ; (the library's own calls, not through the PLT)
+httpasm_client_create:
+    push    rbx                             ; (one push: the calls aligned)
+    mov     edi, 1
+    mov     esi, client_size
+    call    calloc wrt ..plt
+    test    rax, rax
+    jz      .out
+    mov     rbx, rax
+    mov     dword [rbx + client.fd], -1
+    mov     edi, HA_CLIENT_BUFFER
+    call    malloc wrt ..plt
+    mov     [rbx + client.rbuf], rax
+    mov     qword [rbx + client.rcap], HA_CLIENT_BUFFER
+    test    rax, rax
+    jz      .no_memory
+    mov     edi, HA_CLIENT_OUTPUT
+    call    malloc wrt ..plt
+    mov     [rbx + client.wbuf], rax
+    mov     qword [rbx + client.wcap], HA_CLIENT_OUTPUT
+    test    rax, rax
+    jz      .no_memory
+    mov     edi, HA_CLIENT_FIELDS * httpasm_field_size
+    call    malloc wrt ..plt
+    mov     [rbx + client.fields], rax
+    test    rax, rax
+    jz      .no_memory
+    mov     rax, rbx
+.out:
+    pop     rbx
+    ret
+.no_memory:
+    mov     rdi, rbx
+    call    free_client
+    xor     eax, eax
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_client_open(httpasm_client *client, const httpasm_address *address, uint32_t timeout_ms,
+;     const httpasm_tls13_client_config *config, const httpasm_tls13_client_options *options)
+;   (M5's client, C5) Connects a client of httpasm_client_create's and, with a config, completes a TLS handshake: what
+;   httpasm_client_connect and httpasm_client_connect_tls do (below), whose failures it answers.
+;   Out: eax = 0; or their *error; -EISCONN (it was opened before, whatever became of that); -ECANCELED
+;   (httpasm_client_cancel was called, before or meanwhile). A failure leaves no connection; the client is
+;   httpasm_client_close's then. A config or options refused with -EINVAL were refused before anything was tried: only then
+;   may it be opened again.
+; -----------------------------------------------------------------------------
+global httpasm_client_open:function (httpasm_client_open.end - httpasm_client_open)
+align 16
+client_open:
+httpasm_client_open:
+    push    rbx
+    push    r12
+    push    r13                             ; (three pushes: the calls aligned)
+    mov     rbx, rdi
+    mov     r12, rcx                        ; config
+    mov     r13, r8                         ; options
+    test    r12, r12
+    jz      .once
+    ; What the engine would refuse later is refused before a socket is opened.
+    mov     eax, -EINVAL
+    cmp     qword [r12 + httpasm_tls13_client_config.memory], 0
+    je      .out                            ; init never filled it
+    test    r13, r13
+    jz      .once
+    test    dword [r13 + httpasm_tls13_client_options.flags], HTTPASM_TLS_RESUME_EARLY_DATA
+    jnz     .out                            ; 0-RTT would need a request before the handshake ends
+.once:
+    mov     eax, -EISCONN
+    cmp     dword [rbx + client.opened], 0
+    jne     .out
+    mov     dword [rbx + client.opened], 1
+    mov     rdi, rbx
+    call    client_dial                     ; (rsi, edx: the caller's address and timeout, untouched)
+    test    eax, eax
+    jnz     .over
+    test    r12, r12
+    jz      .over
+    mov     rdi, rbx
+    mov     rsi, r12
+    mov     rdx, r13
+    call    client_shake
+.over:
+    ; A cancel shows as whatever a socket that was shut down answered the call it met - an end of the stream, EPIPE,
+    ; ECONNRESET - or as nothing, where it came between two of them: what the caller hears is the cancel.
+    cmp     dword [rbx + client.cancelled], 0
+    je      .out
+    call    client_hangup                   ; (without a connection: nothing)
+    mov     eax, -ECANCELED
+.out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; int httpasm_client_cancel(httpasm_client *client)
+;   (M5's client, C5) From any thread, and from several at once: ends what another thread waits for in a call on this client -
+;   its connect, its TLS handshake, its request at whatever point - and every call after it, each with -ECANCELED. Out:
+;   eax = 0, or -EOPNOTSUPP for a QUIC client, which goes on: its waits are not on a stream that could be shut down.
+;   How: shutdown(2) wakes whoever sleeps in a connect, a read, a write or a poll of the socket, and the socket's later reads
+;   and writes end at once by it. What has to be got right is the time around that:
+;   - There is no socket yet. .cancelled is set first, and client_dial looks at it once .fd is known. Each side writes with
+;     a locked instruction before it reads the other's word, so at least one of the two sees the other.
+;   - The socket is there, its connect has not begun. Linux answers -ENOTCONN then, and a connect that begins afterwards
+;     waits its whole time all the same (measured, Linux 6.12: only what follows a connect ends by an earlier shutdown).
+;     So the shutdown is tried again until the connect has begun, or is over: .dialling, read before each try, tells this
+;     ENOTCONN from that of a connection which is gone.
+;   - The socket is being closed. Its number may be another socket's a moment later, and that one would be shut down. So
+;     .cancelling is counted up before .fd is read, and client_socket_close takes .fd away before it looks at the count,
+;     and closes once the count is 0.
+;   Footguns: never beside or after httpasm_client_close, which frees the client; and not from a signal handler, which may
+;   have interrupted the very connect that it would wait for.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+global httpasm_client_cancel:function (httpasm_client_cancel.end - httpasm_client_cancel)
+align 16
+httpasm_client_cancel:
+    mov     eax, -EOPNOTSUPP_DRIVER
+    cmp     qword [rdi + client.quic], 0
+    jne     .out
+    mov     r8, rdi
+    mov     dword [r8 + client.cancelled], 1
+    lock inc dword [r8 + client.cancelling] ; (locked: both are seen before anything below is read)
+.again:
+    mov     r9d, [r8 + client.dialling]
+    mov     edi, [r8 + client.fd]
+    test    edi, edi
+    js      .over                           ; none yet, or none any more
+    mov     esi, SHUT_RDWR
+    mov     eax, SYS_shutdown
+    syscall
+    cmp     eax, -ENOTCONN
+    jne     .over
+    test    r9d, r9d
+    jz      .over
+    call    client_nap                      ; (r8 kept)
+    jmp     .again
+.over:
+    lock dec dword [r8 + client.cancelling]
+    xor     eax, eax
+.out:
+    ret
+.end:
+
+; client_nap: (C5) 20 us of sleep, for the two places where a thread waits for another one's next instruction: httpasm_client_cancel for
+;   a connect to begin, client_socket_close for a cancel to be done with the socket. Sleep, not sched_yield: where the threads have
+;   real-time priorities, a yield never lets one of lower priority run, and this would wait for good.
+;   Clobbers rax, rcx, rdi, rsi, r11.
+align 16
+client_nap:
+    push    20000                           ; struct timespec: the nanoseconds above
+    push    0                               ; the seconds
+    mov     rdi, rsp
+    xor     esi, esi
+    mov     eax, SYS_nanosleep
+    syscall                                 ; (interrupted: shorter, and its caller looks again either way)
+    add     rsp, 16
+    ret
+
+; -----------------------------------------------------------------------------
+; client_connected: a client made and opened in one, or none: httpasm_client_connect's work, and _connect_tls's with a config.
+;   In: rdi = address, esi = timeout_ms, rdx = config, or 0, rcx = options, or 0, r8 = error, or 0.
+;   Out: rax = the client, or 0 and *error. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+client_connected:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    r8                              ; error
+    sub     rsp, 8                          ; (six pushes + 8: the calls aligned)
+    mov     r12, rdi
+    mov     r13d, esi
+    mov     r14, rdx
+    mov     r15, rcx
+    call    client_create
+    mov     rbx, rax
+    mov     eax, -ENOMEM
+    test    rbx, rbx
+    jz      .report
+    mov     rdi, rbx
+    mov     rsi, r12
+    mov     edx, r13d
+    mov     rcx, r14
+    mov     r8, r15
+    call    client_open
+    test    eax, eax
+    jnz     .failed
+    mov     rax, rbx
+    jmp     .out
+.failed:
+    mov     r12d, eax
+    mov     rdi, rbx
+    call    free_client
+    mov     eax, r12d
+.report:
+    mov     rcx, [rsp + 8]
+    test    rcx, rcx
+    jz      .null
+    mov     [rcx], eax
+.null:
+    xor     eax, eax
+.out:
+    add     rsp, 8
+    pop     r8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
 ; httpasm_client *httpasm_client_connect(const httpasm_address *address, uint32_t timeout_ms,
 ;                                        int *error)
 ;   Connects to an address, IPv4 or IPv6 (2026-12-18, the owner's "one address type everywhere":
@@ -100,6 +331,21 @@ section .text
 ;   be NULL): EINVAL (no address), EAFNOSUPPORT (a family other than AF_INET and AF_INET6, or IPv6
 ;   on a kernel without it), ECONNREFUSED, ENETUNREACH, ETIMEDOUT (the timeout passed, whether a
 ;   signal interrupted the wait or not), ENOMEM, ...
+; -----------------------------------------------------------------------------
+global httpasm_client_connect:function (httpasm_client_connect.end - httpasm_client_connect)
+align 16
+httpasm_client_connect:
+    mov     r8, rdx                         ; error
+    xor     edx, edx                        ; in the clear
+    xor     ecx, ecx
+    jmp     client_connected                ; (a tail call)
+.end:
+
+; -----------------------------------------------------------------------------
+; client_dial: a client's connection made: httpasm_client_connect's contract, above. (C5: until then that function's body, which
+;   made the client after its connection.)
+;   In: rdi = client, without a socket, rsi = address, edx = timeout_ms. Out: eax = 0; or -errno, no socket left.
+;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 CC_ADDRESS  equ 0       ; sockaddr_in (16) or sockaddr_in6 (28), room 32; after the connect, a
                         ; struct pollfd and a socklen_t
@@ -126,21 +372,17 @@ CC_FRAME    equ 64      ; five pushes + 64 + the return address: 112, the calls 
     add     rax, rcx
 %endmacro
 
-global httpasm_client_connect:function (httpasm_client_connect.end - httpasm_client_connect)
 align 16
-client_connect:                             ; (the library's own calls - httpasm_client_connect_tls -
-                                            ;  not through the PLT; before the global label, so
-                                            ;  the local labels below stay httpasm_client_connect's)
-httpasm_client_connect:
+client_dial:
     push    rbx
     push    r12
     push    r13
     push    r14
     push    r15
     sub     rsp, CC_FRAME
-    mov     r15d, esi                       ; timeout
-    mov     rbx, rdx                        ; error
-    mov     r12d, -1                        ; no socket yet
+    mov     rbx, rdi                        ; client
+    mov     r15d, edx                       ; timeout
+    mov     rdi, rsi
     ; The address, as the kernel takes it, before the socket: its family decides the socket's.
     ; Read during the call only - nothing of the caller's is kept.
     mov     eax, -EINVAL
@@ -182,6 +424,13 @@ httpasm_client_connect:
     test    eax, eax
     js      .fail
     mov     r12d, eax
+    ; (C5) From here on httpasm_client_cancel finds it; one that came before did not, and shows here (its header says why one of the
+    ; two sees the other).
+    mov     dword [rbx + client.dialling], 1
+    xchg    [rbx + client.fd], eax          ; (locked by itself)
+    mov     eax, -ECANCELED
+    cmp     dword [rbx + client.cancelled], 0
+    jne     .fail
     test    r15d, r15d
     jz      .no_timeout
     ; Both timeouts: the connect obeys SO_SNDTIMEO on Linux, reads SO_RCVTIMEO.
@@ -285,54 +534,16 @@ httpasm_client_connect:
     neg     eax                             ; the connect's own outcome: 0, or -errno
     jnz     .fail
 .connected:
-    ; The client and its buffers.
-    mov     edi, 1
-    mov     esi, client_size
-    call    calloc wrt ..plt
-    test    rax, rax
-    jz      .no_memory
-    mov     r13, rax
-    mov     [r13 + client.fd], r12d
-    mov     dword [r13 + client.open], 1
-    mov     [r13 + client.timeout], r15d
-    mov     edi, HA_CLIENT_BUFFER
-    call    malloc wrt ..plt
-    mov     [r13 + client.rbuf], rax
-    mov     qword [r13 + client.rcap], HA_CLIENT_BUFFER
-    test    rax, rax
-    jz      .no_memory_client
-    mov     edi, HA_CLIENT_OUTPUT
-    call    malloc wrt ..plt
-    mov     [r13 + client.wbuf], rax
-    mov     qword [r13 + client.wcap], HA_CLIENT_OUTPUT
-    test    rax, rax
-    jz      .no_memory_client
-    mov     edi, HA_CLIENT_FIELDS * httpasm_field_size
-    call    malloc wrt ..plt
-    mov     [r13 + client.fields], rax
-    test    rax, rax
-    jz      .no_memory_client
-    mov     rax, r13
+    mov     dword [rbx + client.open], 1
+    mov     [rbx + client.timeout], r15d
+    mov     dword [rbx + client.dialling], 0    ; (from here on an ENOTCONN means that the connection is gone)
+    xor     eax, eax
     jmp     .out
-.no_memory_client:
-    mov     dword [r13 + client.fd], -1     ; the socket is closed below, once
-    mov     rdi, r13
-    call    free_client
-.no_memory:
-    mov     eax, -ENOMEM
 .fail:
     mov     r13d, eax                       ; -errno
-    test    r12d, r12d
-    js      .report
-    mov     edi, r12d
-    mov     eax, SYS_close
-    syscall
-.report:
-    test    rbx, rbx
-    jz      .null
-    mov     [rbx], r13d
-.null:
-    xor     eax, eax
+    call    client_socket_close             ; (before there is one: nothing)
+    mov     dword [rbx + client.dialling], 0
+    mov     eax, r13d
 .out:
     add     rsp, CC_FRAME
     pop     r15
@@ -341,7 +552,28 @@ httpasm_client_connect:
     pop     r12
     pop     rbx
     ret
-.end:
+
+; client_socket_close: (C5) the client's socket closed, once, by whichever way the client comes to it: taken away first, and closed when no
+;   httpasm_client_cancel is at it any more, since its number may be another socket's at once (httpasm_client_cancel's header).
+;   In: rbx = client; without a socket nothing happens. Clobbers rax, rcx, rdi, r11; rsi too where it had to wait.
+align 16
+client_socket_close:
+    mov     edi, -1
+    xchg    [rbx + client.fd], edi          ; (locked: a cancel that reads it later finds none, one that read it before is counted)
+    test    edi, edi
+    js      .out
+.look:
+    cmp     dword [rbx + client.cancelling], 0
+    jne     .wait
+    mov     eax, SYS_close
+    syscall
+.out:
+    ret
+.wait:
+    push    rdi
+    call    client_nap                      ; a system call of the canceller's, or as long as it is kept from a CPU
+    pop     rdi
+    jmp     .look
 
 ; free_client: closes the socket if it is open and frees the client's memory. HTTPS: an open
 ;   connection says close_notify first (client_hangup), then the engine's secrets are wiped
@@ -378,12 +610,7 @@ free_client:
     mov     rdi, [rbx + client.session]
     call    free wrt ..plt
 .socket:
-    mov     edi, [rbx + client.fd]
-    test    edi, edi
-    js      .closed
-    mov     eax, SYS_close
-    syscall
-.closed:
+    call    client_socket_close
     mov     rdi, [rbx + client.rbuf]
     call    free wrt ..plt
     call    client_unsecret                 ; (C5) of a request that never left whole
@@ -536,22 +763,14 @@ client_wait:
 ; -----------------------------------------------------------------------------
 ; client_hangup: the connection carries no more requests: the socket closes (the input stays,
 ; so the last response remains readable). HTTPS: ct_hangup instead (its tail call), which says
-; close_notify before the close. In: rbx = client. Clobbers every caller-saved register (the
-; cleartext path only rax, rcx, rdi, r11; no caller keeps another across it).
+; close_notify before the close. In: rbx = client. Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
 client_hangup:
     cmp     qword [rbx + client.tls], 0
     jne     ct_hangup
     mov     dword [rbx + client.open], 0
-    mov     edi, [rbx + client.fd]
-    test    edi, edi
-    js      .out
-    mov     eax, SYS_close
-    syscall
-    mov     dword [rbx + client.fd], -1
-.out:
-    ret
+    jmp     client_socket_close             ; (a tail call)
 
 ; -----------------------------------------------------------------------------
 ; client_receive: reads what the socket has into the input, growing it when full.
@@ -660,6 +879,9 @@ client_receive:
 ;   octets no request asked for (the connection closes; they are never read as a response).
 ;   Octets that follow a response close the connection the same way, after that response is
 ;   returned (RFC 9112 9.2).
+;   (C5) -ECANCELED once httpasm_client_cancel was called, whatever became of the request, the connection closed. An answer that
+;   seems to have come whole is not given: one that ends where its server closes ends at a cancel too, and nothing tells the
+;   two apart.
 ; -----------------------------------------------------------------------------
 S_REQUEST   equ 0       ; a copy of the request, with the client's framing (96)
 S_IOV       equ 96      ; two iovecs: the head, the body (32)
@@ -1250,6 +1472,9 @@ httpasm_client_send:
     add     rsp, 8
     pop     rax
 .out:
+    cmp     dword [rbx + client.cancelled], 0
+    jne     .cancelled
+.leave:
     add     rsp, S_FRAME
     pop     r15
     pop     r14
@@ -1258,6 +1483,10 @@ httpasm_client_send:
     pop     rbp
     pop     rbx
     ret
+.cancelled:
+    call    client_hangup                   ; (closed already: nothing)
+    mov     eax, -ECANCELED
+    jmp     .leave
 .end:
 
 ; =============================================================================
@@ -1283,44 +1512,44 @@ httpasm_client_send:
 ;   during the handshake), -EPROTO, or the TLS failure, -(HTTPASM_ERROR_TLS_ALERT + alert
 ;   [+ HTTPASM_ERROR_TLS_PEER]), our alert sent first.
 ; -----------------------------------------------------------------------------
-CT_OPTIONS  equ 0       ; the options without their session (80: 6f's identity in them, kept
-                        ; for the start without the session - its validation needs it as much)
-CT_NAME     equ httpasm_tls13_client_options_size   ; httpasm_tls13_alpn's answer: the protocol's name
-CT_BLOCK    equ CT_NAME + 8     ; posix_memalign's answer; before it, the connect's error
-CT_FRAME    equ CT_BLOCK + 16   ; six pushes + 104 + the return address: aligned
-    times -(CT_FRAME % 16 != 8) db 0    ; (48 + 8 + CT_FRAME a multiple of 16: the calls aligned)
-
 global httpasm_client_connect_tls:function (httpasm_client_connect_tls.end - httpasm_client_connect_tls)
 align 16
 httpasm_client_connect_tls:
+    test    rdx, rdx
+    jnz     client_connected                ; (a tail call, every argument in its register)
+    ; No config: client_connected would connect in the clear, which is not what was asked for.
+    test    r8, r8
+    jz      .null
+    mov     dword [r8], -EINVAL
+.null:
+    xor     eax, eax
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; client_shake: the TLS handshake of a client that is connected: httpasm_client_connect_tls's contract, above. (C5: until then that
+;   function's body.)
+;   In: rdi = client, rsi = config, rdx = options, or 0 (client_open looked at both). Out: eax = 0; or the failure, the connection
+;   closed. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+CT_OPTIONS  equ 0       ; the options without their session (80: 6f's identity in them, kept
+                        ; for the start without the session - its validation needs it as much)
+CT_NAME     equ httpasm_tls13_client_options_size   ; httpasm_tls13_alpn's answer: the protocol's name
+CT_BLOCK    equ CT_NAME + 8     ; posix_memalign's answer
+CT_FRAME    equ CT_BLOCK + 8    ; five pushes + 96 + the return address: aligned
+    times -((40 + 8 + CT_FRAME) % 16 != 0) db 0 ; (checked: the calls aligned)
+
+align 16
+client_shake:
     push    rbx
     push    rbp
     push    r12
     push    r13
     push    r14
-    push    r15
     sub     rsp, CT_FRAME
-    mov     r13, rdx                        ; config
-    mov     r14, rcx                        ; options
-    mov     r15, r8                         ; error
-    mov     ebp, -EINVAL
-    ; what the engine would refuse later is refused before a socket is opened
-    test    r13, r13
-    jz      .fail
-    cmp     qword [r13 + httpasm_tls13_client_config.memory], 0
-    je      .fail                           ; init never filled it
-    test    r14, r14
-    jz      .connect
-    test    dword [r14 + httpasm_tls13_client_options.flags], HTTPASM_TLS_RESUME_EARLY_DATA
-    jnz     .fail                           ; 0-RTT would need a request before the handshake ends
-.connect:
-    ; (rdi, esi: the caller's address and timeout, untouched since the entry; client_connect checks
-    ; the address - a NULL one, a family it does not know - before it opens a socket)
-    lea     rdx, [rsp + CT_BLOCK]           ; its error
-    call    client_connect
-    test    rax, rax
-    jz      .connect_failed
-    mov     rbx, rax
+    mov     rbx, rdi
+    mov     r13, rsi                        ; config
+    mov     r14, rdx                        ; options
     ; the TLS block, zeroed through its header (a refused start writes nothing: the wipe below
     ; then meets zeros, never garbage)
     mov     rdx, [r13 + httpasm_tls13_client_config.memory]
@@ -1419,9 +1648,9 @@ httpasm_client_connect_tls:
     je      .done
 .not_http11:
     mov     ebp, -EPROTO
-    jmp     .free_client                    ; (its close says close_notify)
+    jmp     .failed                         ; (its close says close_notify)
 .done:
-    mov     rax, rbx
+    xor     eax, eax
     jmp     .out
 .refused:
     mov     rdi, r12
@@ -1429,45 +1658,34 @@ httpasm_client_connect_tls:
     mov     rdi, r12
     call    free wrt ..plt
     mov     ebp, -EINVAL
-    jmp     .free_client
+    jmp     .failed
 .tls_failed:
     mov     rbp, rdx                        ; the failure's code
     mov     esi, MSG_DONTWAIT
     call    ct_flush                        ; our alert, if ours, before the close
-    jmp     .free_client
+    jmp     .failed
 .timed_out:
     mov     ebp, -ETIMEDOUT
-    jmp     .free_client
+    jmp     .failed
 .closed:
     mov     ebp, -ECONNRESET
-    jmp     .free_client
+    jmp     .failed
 .io_failed:
     mov     rbp, rax
-    jmp     .free_client
+    jmp     .failed
 .no_memory:
     mov     ebp, -ENOMEM
-.free_client:
-    mov     rdi, rbx
-    call    free_client
-    jmp     .fail
-.connect_failed:
-    mov     ebp, [rsp + CT_BLOCK]
-.fail:
-    test    r15, r15
-    jz      .null
-    mov     [r15], ebp
-.null:
-    xor     eax, eax
+.failed:
+    call    client_hangup                   ; (what is kept of the handshake is wiped with the client: free_client)
+    mov     eax, ebp
 .out:
     add     rsp, CT_FRAME
-    pop     r15
     pop     r14
     pop     r13
     pop     r12
     pop     rbp
     pop     rbx
     ret
-.end:
 
 ; -----------------------------------------------------------------------------
 ; const httpasm_tls13_connection *httpasm_client_tls(const httpasm_client *client)
@@ -2048,10 +2266,7 @@ ct_hangup:
 .send:
     mov     esi, MSG_DONTWAIT
     call    ct_flush
-    mov     edi, [rbx + client.fd]
-    mov     eax, SYS_close
-    syscall
-    mov     dword [rbx + client.fd], -1
+    call    client_socket_close
 .out:
     pop     r12
     ret

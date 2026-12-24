@@ -251,6 +251,7 @@ public sealed class HttpClientSideBySideTests
     [InlineData("PUT", "", "HTTP/1.1 204 No Content\r\n\r\n")]
     [InlineData("DELETE", null, "HTTP/1.1 404 Nothing here\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")]
     [InlineData("GET", null, "HTTP/1.1 200 \r\nContent-Length: 2\r\n\r\nok")]
+    [InlineData("GET", null, "HTTP/1.1 200\r\nContent-Length: 2\r\n\r\nok")]
     [InlineData("GET", null, "HTTP/1.0 599 \r\nContent-Length: 0\r\n\r\n")]
     public async Task ThreeHandlersAgree(string method, string? content, string answer)
     {

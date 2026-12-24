@@ -590,7 +590,7 @@ internal unsafe struct HttpAsmTlsClientOptions
 /// </summary>
 /// <remarks>
 /// The two calls that only read the library's constants (<see cref="AbiVersionOfLibrary"/>, <see cref="StructSize"/>)
-/// never block, so they run with [SuppressGCTransition]. The blocking client calls (<see cref="ClientConnect"/>,
+/// never block, so they run with [SuppressGCTransition]. The blocking client calls (<see cref="ClientOpen"/>,
 /// <see cref="ClientSend"/>, <see cref="ClientClose"/>) wait on the network and keep the normal transition, so a GC
 /// never waits for a server's answer; so do the server and upstream calls, which allocate and may wake a worker.
 /// The HTTP/1.1 codec's sans-I/O functions (httpasm_h1_write_request, _parse_response, _chunked_decode,
@@ -714,13 +714,31 @@ internal static unsafe partial class Native
     [SuppressGCTransition]
     internal static partial uint StructSize(uint which);
 
-    /// <summary>Connects a blocking HTTP/1.1 client to an address, IPv4 or IPv6, and its port.</summary>
+    /// <summary>(C5) Makes a blocking HTTP/1.1 client without a connection: <see cref="ClientOpen"/> gives it its one. Two steps, so that there is a client to cancel while it connects.</summary>
+    /// <returns>The client, <see cref="ClientClose"/>'s to free; 0: no memory.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_create")]
+    internal static partial nint ClientCreate();
+
+    /// <summary>
+    /// (C5) Connects a blocking client of <see cref="ClientCreate"/>'s to an address, IPv4 or IPv6, and its port - over TLS with a configuration: the whole handshake too, the server's chain validated by the
+    /// configuration's trust store against the options' reference identity.
+    /// </summary>
+    /// <param name="client">The client, not opened before.</param>
     /// <param name="address">The address and port (read during the call only).</param>
-    /// <param name="timeoutMilliseconds">Bounds the connect and every later read and write; 0: none.</param>
-    /// <param name="error">-errno on failure.</param>
-    /// <returns>The client, or 0.</returns>
-    [LibraryImport(Library, EntryPoint = "httpasm_client_connect")]
-    internal static partial nint ClientConnect(HttpAsmAddress* address, uint timeoutMilliseconds, int* error);
+    /// <param name="timeoutMilliseconds">Bounds the connect, each wait of the handshake and every later read and write; 0: none.</param>
+    /// <param name="config">The TLS configuration, initialized and kept by pointer for the client's life; null: in the clear.</param>
+    /// <param name="options">The connection's TLS options (read during the call), or null.</param>
+    /// <returns>0; -errno; -EPROTO (the server chose another protocol than http/1.1); the TLS failure, -(HTTPASM_ERROR_TLS_ALERT + alert [+ HTTPASM_ERROR_TLS_PEER]); -ECANCELED
+    /// (<see cref="ClientCancel"/>). After a failure the client is good for <see cref="ClientClose"/> alone.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_open")]
+    internal static partial int ClientOpen(nint client, HttpAsmAddress* address, uint timeoutMilliseconds,
+                                           HttpAsmTlsClientConfig* config, HttpAsmTlsClientOptions* options);
+
+    /// <summary>(C5) From any thread: what another thread waits for in a call on this client ends, and every later call on it, each with -ECANCELED.</summary>
+    /// <param name="client">The client. Footgun: never one that is being closed, or was.</param>
+    /// <returns>0 (a QUIC client's -EOPNOTSUPP: there is none here).</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_cancel")]
+    internal static partial int ClientCancel(nint client);
 
     /// <summary>Sends a request and reads its final response whole on a blocking client.</summary>
     /// <param name="client">The client.</param>
@@ -729,7 +747,7 @@ internal static unsafe partial class Native
     /// <param name="length">Their count.</param>
     /// <param name="response">The response, its pointers into the client's buffer until its next call.</param>
     /// <returns>0; -(HTTPASM_ERROR_RULE + rule) for a refused request or an invalid response; -errno for I/O;
-    /// -ENOTCONN once the connection is closed.</returns>
+    /// -ENOTCONN once the connection is closed; -ECANCELED once <see cref="ClientCancel"/> was called.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_client_send")]
     internal static partial int ClientSend(nint client, HttpAsmRequest* request, byte* body, nuint length,
                                            HttpAsmClientResponse* response);
@@ -935,21 +953,6 @@ internal static unsafe partial class Native
     /// <returns>0; -EINVAL (a bad piece or stream); -ECANCELED (the worker ended).</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_send")]
     internal static partial int UpstreamSend(nint server, nint stream, HttpAsmUploadPiece* piece);
-
-    /// <summary>
-    /// (C1) Connects a blocking HTTP/1.1 client over TLS: the connect, then the whole handshake under the timeout,
-    /// the server's chain validated by the configuration's trust store against the options' reference identity.
-    /// </summary>
-    /// <param name="address">The address and port, IPv4 or IPv6 (read during the call only).</param>
-    /// <param name="timeoutMilliseconds">Bounds the connect, the handshake and every later read and write; 0: none.</param>
-    /// <param name="config">The configuration, initialized; kept by pointer for the client's life.</param>
-    /// <param name="options">The connection's options (read during the call).</param>
-    /// <param name="error">-errno, -EPROTO (the server chose another protocol than http/1.1) or the TLS failure
-    /// -(HTTPASM_ERROR_TLS_ALERT + alert [+ HTTPASM_ERROR_TLS_PEER]) on failure.</param>
-    /// <returns>The client, or 0.</returns>
-    [LibraryImport(Library, EntryPoint = "httpasm_client_connect_tls")]
-    internal static partial nint ClientConnectTls(HttpAsmAddress* address, uint timeoutMilliseconds,
-                                                  HttpAsmTlsClientConfig* config, HttpAsmTlsClientOptions* options, int* error);
 
     /// <summary>(C1) Checks a TLS client configuration and fills its "out" fields (no key, so no chain).</summary>
     /// <param name="config">The configuration, its "in" fields set.</param>

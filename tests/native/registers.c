@@ -28,7 +28,8 @@
  * under ha_tls_peer_validate's frame) - and httpasm_tls13_peer_ct after, with a result and without. (M3 step 9c) The
  * same world in TLS 1.2 (tls_ct.h's tls12): the client's whole side and the server's, each receive under kept_call.
  * (M5's client, C5) An upstream behind a proxy (tunnel_calls): SOCKS' messages and answers, create with all that each kind may name, its
- * refusals, a request to a proxy that reads it, posted, on_tunnel's answer, and the release.
+ * refusals, a request to a proxy that reads it, posted, on_tunnel's answer, and the release. The blocking client in two steps
+ * (client_calls): made, opened in vain, cancelled, closed; and opened to a server whose answer to its TLS hello is no TLS.
  *
  * Usage: registers
  * Exit status: 0 when every call kept every register; 1 with the failing calls listed.
@@ -37,10 +38,14 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <netinet/in.h>
+#include <pthread.h>
 #include <semaphore.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include "httpasm.h"
 #include "online_pki.h"
@@ -593,6 +598,78 @@ static int tunnel_calls(void)
     return failed;
 }
 
+/* no_tls: a server's thread: one connection taken, answered with something that is no TLS record, and closed.
+ *   listener  the listening socket, cast. Returns NULL. */
+static void *no_tls(void *listener)
+{
+    static const char answer[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+    int s = accept((int)(intptr_t)listener, NULL, NULL);
+    char hello[4096];
+    if (recv(s, hello, sizeof hello, 0) > 0)
+        send(s, answer, sizeof answer - 1, MSG_NOSIGNAL);
+    close(s);
+    return NULL;
+}
+
+/* client_calls: (M5's client, C5) httpasm_client_create, _open and _cancel, and what a request and the close then do, under kept_call: a client opened where
+ * nobody listens, a second time, asked for something, cancelled and asked again; then one opened over TLS to no_tls, whose handshake fails in the engine
+ * (client_shake's whole frame, the alert sent). Returns the failures. */
+static int client_calls(void)
+{
+    int failed = 0;
+    uint64_t none[KEPT_ARGS] = { 0 };
+    httpasm_address address;
+    memset(&address, 0, sizeof address);
+    address.family = AF_INET;
+    address.port = 1;                           /* (nothing listens there) */
+    address.address[0] = 127;
+    address.address[3] = 1;
+    httpasm_request request;
+    httpasm_client_response response;
+    memset(&request, 0, sizeof request);
+    request.method = (const uint8_t *)"GET";
+    request.method_length = 3;
+    request.target = (const uint8_t *)"/";
+    request.target_length = 1;
+    request.authority = (const uint8_t *)"127.0.0.1";
+    request.authority_length = 9;
+    httpasm_client *client = (httpasm_client *)kept("httpasm_client_create", (const void *)httpasm_client_create, none, &failed);
+    uint64_t open_args[KEPT_ARGS] = { (uint64_t)client, (uint64_t)&address, 3000 };
+    uint64_t send_args[KEPT_ARGS] = { (uint64_t)client, (uint64_t)&request, 0, 0, (uint64_t)&response };
+    uint64_t client_args[KEPT_ARGS] = { (uint64_t)client };
+    check("httpasm_client_open, where nobody listens", (const void *)httpasm_client_open, open_args, (int64_t)(uint32_t)-ECONNREFUSED);
+    check("httpasm_client_open, again", (const void *)httpasm_client_open, open_args, (int64_t)(uint32_t)-EISCONN);
+    check("httpasm_client_send, without a connection", (const void *)httpasm_client_send, send_args, (int64_t)(uint32_t)-ENOTCONN);
+    check("httpasm_client_cancel", (const void *)httpasm_client_cancel, client_args, 0);
+    check("httpasm_client_send, cancelled", (const void *)httpasm_client_send, send_args, (int64_t)(uint32_t)-ECANCELED);
+    kept("httpasm_client_close", (const void *)httpasm_client_close, client_args, &failed);
+
+    static httpasm_tls13_client_config tls;
+    tls.random = httpasm_tls_random;
+    tls.time = httpasm_tls_time;
+    struct sockaddr_in at = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t length = sizeof at;
+    pthread_t server;
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (httpasm_tls13_client_config_init(&tls, NULL, NULL, 0, NULL, 0) != 0 || bind(listener, (struct sockaddr *)&at, sizeof at) != 0 || listen(listener, 1) != 0
+        || getsockname(listener, (struct sockaddr *)&at, &length) != 0 || pthread_create(&server, NULL, no_tls, (void *)(intptr_t)listener) != 0) {
+        printf("registers: FAILED: the client's TLS server did not start\n");
+        return failed + 1;
+    }
+    address.port = ntohs(at.sin_port);
+    client = httpasm_client_create();
+    uint64_t tls_args[KEPT_ARGS] = { (uint64_t)client, (uint64_t)&address, 3000, (uint64_t)&tls, 0 };
+    int refused = (int)kept("httpasm_client_open, over TLS", (const void *)httpasm_client_open, tls_args, &failed);
+    if (refused > -HTTPASM_ERROR_TLS_ALERT || refused < -(HTTPASM_ERROR_TLS_ALERT + 255)) {
+        printf("registers: FAILED: a handshake with a server that speaks no TLS was told as %d\n", refused);
+        failed++;
+    }
+    httpasm_client_close(client);
+    pthread_join(server, NULL);
+    close(listener);
+    return failed;
+}
+
 int main(void)
 {
     static char uri[1024];
@@ -648,6 +725,7 @@ int main(void)
     failures += tls_ct_calls();
     failures += tls12_calls();
     failures += tunnel_calls();
+    failures += client_calls();
 
     printf("registers: %s\n", failures == 0 ? "every call kept rbx, rbp, r12-r15, rsp and DF" : "FAILED");
     return failures == 0 ? 0 : 1;

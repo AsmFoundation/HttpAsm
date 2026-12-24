@@ -149,8 +149,8 @@ httpasm_h1_parse_response:
     call    ha_find_lf
     mov     r15, rax                        ; the status-line's LF
     lea     rcx, [r15 - 1]                  ; its CR
-    cmp     rcx, 13
-    jb      .bad_status_line                ; "HTTP/1.1 200 " is 13 octets at least
+    cmp     rcx, 12
+    jb      .bad_status_line                ; "HTTP/1.1 200" is 12 octets
     cmp     dword [rbx], 'HTTP'
     jne     .bad_version
     cmp     byte [rbx + 4], '/'
@@ -197,11 +197,19 @@ httpasm_h1_parse_response:
     jae     .status_known
     mov     dword [r13 + h1ctx.mode], HA_H1_TUNNEL
 .status_known:
-    cmp     byte [rbx + 12], ' '
+    ; (M5's client, C5) A line that ends with its code lacks the SP that a server must send even without a reason (RFC9112-4-9#2).
+    ; Some don't, and browsers, curl and .NET's client read their answers, so this does too (RFC9112-4-3 lets it): an empty
+    ; reason, at the CR. Refused until 2026-12-24. (The one-pass flow leaves such a line to this one.)
+    lea     rdi, [rbx + 12]
+    xor     esi, esi
+    cmp     rcx, 12
+    je      .reason_known
+    cmp     byte [rdi], ' '
     jne     .bad_status_line
     ; reason-phrase: up to the CR, no CTL but HTAB.
-    lea     rdi, [rbx + 13]
+    inc     rdi
     lea     rsi, [rcx - 13]
+.reason_known:
     mov     [r14 + httpasm_response_head.reason], rdi
     mov     [r14 + httpasm_response_head.reason_length], esi
     HA_FIELD_VALUE_SCAN rdi, rsi, rax, rcx, ecx, rdx, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5
