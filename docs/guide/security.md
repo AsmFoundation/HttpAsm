@@ -44,6 +44,12 @@ connection.** It is a callback the program sets, never on by default, and a NoKe
 - **What a fetch may reach:** online verification fetches URIs that certificates - which anyone can write - name; the
   fetch options' address policy decides where it may connect (only globally reachable addresses by default).
 - **Client bounds:** a client without `httpasm_client_limit` lets the server set the cost.
+- **Where a redirect leads:** a server chooses it. The `HttpClient` handler goes from https to http for nobody, and to a Location with
+  a user in it for nobody, but it does go to an address inside your network. A program that fetches addresses other people give it sets
+  `MaxRedirects = 0` and judges each Location, and what its name resolves to, before it asks there
+  ([Redirects](httpclient.md#redirects)).
+- **Whose cookies are sent:** whoever has a cookie store has its sessions. One handler sends one store's, whoever asks: give each user one,
+  or none ([Cookies](httpclient.md#cookies)). What came over http neither sets a Secure cookie there nor takes the place of one.
 
 ## Algorithms refused
 

@@ -41,6 +41,15 @@ sent the alert - it refused something of the client's - rather than the client's
 | `httpasm_client_connect_quic` fails `-ECONNREFUSED` | nothing listens on the UDP port, or no QUIC version in common |
 | Answers time out under loss | see [Loss recovery](../architecture/quic/loss-recovery.md); `-ETIMEDOUT` comes after `timeout_ms` of silence |
 
+## The HttpClient handler
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| A 3xx answer comes back though redirects are followed | it leads from https to http, names a user or a scheme that is not HTTP's, has no Location, or `MaxRedirects` were followed already | read `response.Headers.Location` and go there yourself if you trust it |
+| A request with a `StreamContent` fails once a server redirects it (307, 308) | the content would have to go again, and its stream can be read once | `await content.LoadIntoBufferAsync()` before the request |
+| A session is lost: the next request goes without the server's cookie | the handler's `Cookies` is null, or another store than the first request's; or the cookie was refused | `cookies.SetCookie(uri, value)` with the answer's Set-Cookie value says which rule stood against it |
+| `CookieException` | a cookie of your own cannot be sent as it is, or a server's is refused | the message names the property, the rule and what to do |
+
 ## The tests
 
 | Symptom | Cause |
