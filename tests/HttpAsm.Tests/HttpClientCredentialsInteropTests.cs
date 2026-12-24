@@ -14,7 +14,8 @@ namespace HttpAsm.Tests;
 /// tests/interop/credentials/run.sh sets all of it up and runs this class; everywhere else it skips.
 /// </summary>
 /// <remarks>
-/// Kerberos and NTLM are GSS-API's here, the machine's own libraries, unless HTTPASM_MANAGED_NTLM is set: then NTLM is .NET's, and SPNEGO's frame around either. Both ways must do.
+/// Kerberos and NTLM are GSS-API's here, the machine's own libraries, unless HTTPASM_MANAGED_NTLM is set: then NTLM and SPNEGO's frame around it are .NET's, gss-ntlmssp is left out
+/// (<see cref="HttpClientNegotiateTests.UseManagedNtlm"/>), and what takes Kerberos skips, for .NET 10 offers none inside Negotiate then. Both runs must pass.
 /// <para>
 /// Few conversations here may begin with a password: gss-ntlmssp 1.2.0 leaks three pthread keys with each, for Kerberos too (a password is tried on every mechanism there is), and a process has 1,024.
 /// After 336 of them no NTLM works in it any more, whoever asks.
@@ -31,11 +32,14 @@ public sealed partial class HttpClientCredentialsInteropTests
     /// <summary>Asks for .NET's NTLM where the environment says so, before the runtime looks.</summary>
     static HttpClientCredentialsInteropTests()
     {
-        if (Environment.GetEnvironmentVariable("HTTPASM_MANAGED_NTLM") is { Length: > 0 })
+        if (Managed)
         {
             HttpClientNegotiateTests.UseManagedNtlm();
         }
     }
+
+    /// <summary>Whether NTLM and SPNEGO are .NET's in this run, and not GSS-API's.</summary>
+    private static bool Managed => Environment.GetEnvironmentVariable("HTTPASM_MANAGED_NTLM") is { Length: > 0 };
 
     /// <summary>The cancellation of the test itself.</summary>
     private static CancellationToken Ends => TestContext.Current.CancellationToken;
@@ -56,6 +60,18 @@ public sealed partial class HttpClientCredentialsInteropTests
         }
 
         return folder;
+    }
+
+    /// <summary><see cref="Folder"/>, for what takes Kerberos.</summary>
+    /// <returns>The folder.</returns>
+    private static string Realm()
+    {
+        if (Managed)
+        {
+            Assert.Skip("with its own NTLM and without gss-ntlmssp .NET tries no Kerberos inside Negotiate: the run without HTTPASM_MANAGED_NTLM asks this");
+        }
+
+        return Folder();
     }
 
     /// <summary>A program's credentials for one scheme alone.</summary>
@@ -107,7 +123,7 @@ public sealed partial class HttpClientCredentialsInteropTests
     [InlineData(SideBySideHandler.Blocking)]
     public async Task LetsKerberosUsersIn(SideBySideHandler which)
     {
-        string folder = Folder();
+        string folder = Realm();
         using X509Certificate2 root = X509CertificateLoader.LoadCertificateFromFile(Path.Combine(folder, "ca.pem"));
         byte[] content = RandomNumberGenerator.GetBytes(200_000);
         foreach (ICredentials credentials in new ICredentials[] { Right(), CredentialCache.DefaultCredentials })
@@ -138,7 +154,7 @@ public sealed partial class HttpClientCredentialsInteropTests
     [InlineData(SideBySideHandler.Blocking)]
     public async Task GivesTheRefusalToTheProgramWithoutATicket(SideBySideHandler which)
     {
-        Folder();
+        Realm();
         foreach (NetworkCredential wrong in new NetworkCredential[] { new(User, "wrong"), new("nobody", "wrong"), new(User, "rightpassword", "NO.SUCH.REALM") })
         {
             using HttpClient client = SideBySide.Client(which, h => h.Credentials = wrong);
@@ -155,7 +171,7 @@ public sealed partial class HttpClientCredentialsInteropTests
     [InlineData(SideBySideHandler.Blocking)]
     public async Task LetsManyInAtOnce(SideBySideHandler which)
     {
-        Folder();
+        Realm();
         // (the user's ticket and no password: see the class)
         using HttpClient client = SideBySide.Client(which, h => (h.Credentials, h.MaxConnectionsPerServer) = (CredentialCache.DefaultCredentials, 6));
         foreach (string path in new[] { "krb", "krb-bound" })
@@ -282,7 +298,7 @@ public sealed partial class HttpClientCredentialsInteropTests
     [InlineData(SideBySideHandler.Blocking)]
     public async Task BelievesNoServerThatProvesItselfWrongly(SideBySideHandler which)
     {
-        Folder();
+        Realm();
         using var between = new Meddler(Apache);
         using HttpClient client = SideBySide.Client(which, h => h.Credentials = Right());
         for (int i = 1; i <= 3; i++)
@@ -293,8 +309,8 @@ public sealed partial class HttpClientCredentialsInteropTests
     }
 
     /// <summary>
-    /// NTLM of another make on both ends: gss-ntlmssp's server, and the client's from GSS-API or .NET. By its own name it is let in. Inside Negotiate nobody is, by this server, and ours fails as .NET's handler does:
-    /// GSS-API's SPNEGO sends a MIC of its own and wants the server's, which this one leaves out of its last word; .NET's stops where Kerberos does not know the user (UnknownCredentials) and never tries NTLM.
+    /// NTLM of another make on both ends: gss-ntlmssp's server, and the client's from GSS-API or .NET, by its own name and inside Negotiate. One of the four gets nowhere, whoever's handler asks, and ours fails as .NET's does:
+    /// inside Negotiate GSS-API's SPNEGO sends a MIC of its own and wants the server's, which this one leaves out of its last word.
     /// </summary>
     /// <param name="which">Whose handler.</param>
     /// <returns>The test.</returns>
@@ -325,7 +341,7 @@ public sealed partial class HttpClientCredentialsInteropTests
         {
             string[] theirs = await ThreeOf(SideBySideHandler.DotNet, scheme), ours = await ThreeOf(which, scheme);
             Assert.Equal(theirs, ours);
-            if (scheme == "NTLM")
+            if (scheme == "NTLM" || Managed)
             {
                 Assert.All(ours, got => Assert.Equal($"{scheme}: 200 {Page(@"rightdomain\rightusername", "HTTP/1.1", content)}", got));
             }
@@ -368,7 +384,7 @@ public sealed partial class HttpClientCredentialsInteropTests
     [InlineData(SideBySideHandler.Workers)]
     public async Task FindsAnotherWayOverHttp2(SideBySideHandler which)
     {
-        string folder = Folder();
+        string folder = Realm();
         using X509Certificate2 root = X509CertificateLoader.LoadCertificateFromFile(Path.Combine(folder, "ca.pem"));
         using HttpClient client = SideBySide.Client(which, h => h.Credentials = Right(), root: root);
         void Two(HttpRequestMessage r) => r.Version = HttpVersion.Version20;
