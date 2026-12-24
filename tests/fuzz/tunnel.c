@@ -117,7 +117,7 @@ static _Atomic int several;                     /* the proxy said more than one 
                                                  * time, for a client that is slow to speak hears the script's next octets first (MESSAGE_MS) */
 static _Atomic int requests;                    /* requests that came to the proxy (not CONNECTs) */
 static _Atomic int answered_status;             /* what the proxy's answer to the last one says, as this file reads it */
-static _Atomic int opened;                      /* whether anything the proxy said may have opened a tunnel (grants) */
+static _Atomic int opened;                      /* whether anything the proxy said may have opened a tunnel (mark_heads, grants) */
 static _Atomic int unprocessed;                 /* whether anything said may be an HTTP/2 origin's word that it did not process the request (disowned) */
 static _Atomic int unsure;                      /* the proxy talked on behind a refusal: which octets answer what this file cannot say any more, so no status is
                                                  * compared */
@@ -129,16 +129,26 @@ static int question_heard;                      /* the question whose value the 
 /* GRANTED, REFUSED, and neither yet: what an answer says. */
 enum { UNSAID, GRANTED, REFUSED };
 
-/* status_read: the answer's status, interim heads passed over, from said[0..n): *status set, and where its head ends returned; 0 when no head is whole.
- * A line ends at LF, a CR before it dropped, as RFC 9112 2.2 lets a recipient read it. */
+/* empty_line: where the first empty line that begins at or after from in said[0..n) ends; 0: none is whole. A line ends at LF, a CR before it dropped, as RFC
+ * 9112 2.2 lets a recipient read it. */
+static size_t empty_line(const uint8_t *said, size_t n, size_t from)
+{
+    for (size_t i = from; i + 1 < n; i++)
+        if (said[i] == '\n' && (said[i + 1] == '\n' || (said[i + 1] == '\r' && i + 2 < n && said[i + 2] == '\n')))
+            return said[i + 1] == '\n' ? i + 2 : i + 3;
+    return 0;
+}
+
+/* status_of: the status in a status line of 12 octets or more. interim: whether one is an interim answer's, which another follows. */
+static int status_of(const uint8_t *line) { return (line[9] - '0') * 100 + (line[10] - '0') * 10 + (line[11] - '0'); }
+static int interim(int status) { return status >= 100 && status <= 199 && status != 101; }
+
+/* status_read: the answer's status, interim heads passed over, from said[0..n): *status set, and where its head ends returned; 0 when no head is whole. */
 static size_t status_read(const uint8_t *said, size_t n, int *status)
 {
     size_t at = 0;
     for (;;) {
-        size_t end = 0;
-        for (size_t i = at; i + 1 < n && end == 0; i++)
-            if (said[i] == '\n' && (said[i + 1] == '\n' || (said[i + 1] == '\r' && i + 2 < n && said[i + 2] == '\n')))
-                end = said[i + 1] == '\n' ? i + 2 : i + 3;
+        const size_t end = empty_line(said, n, at);
         if (end == 0)
             return 0;
         size_t line = at;                       /* (an empty line before a status line is passed over, as a recipient may) */
@@ -148,28 +158,10 @@ static size_t status_read(const uint8_t *said, size_t n, int *status)
             *status = -1;
             return end;
         }
-        *status = (said[line + 9] - '0') * 100 + (said[line + 10] - '0') * 10 + (said[line + 11] - '0');
-        if (*status < 100 || *status > 199 || *status == 101)
+        *status = status_of(said + line);
+        if (!interim(*status))
             return end;
-        at = end;                               /* an interim one */
-    }
-}
-
-/* mark_heads: marks the status of every final head in said[0..n), wherever it begins (heads), and says whether they are more than one (several): heads that end at
- * one place are one, an interim one before it or not. */
-static void mark_heads(const uint8_t *said, size_t n)
-{
-    size_t end = 0;
-    for (size_t i = 0; i + 12 < n; i++) {
-        int status;
-        size_t ends;
-        if (memcmp(said + i, "HTTP/1.", 7) != 0 || (ends = status_read(said + i, n - i, &status)) == 0)
-            continue;
-        if (status >= 0 && status < 1024)
-            atomic_fetch_or(&heads[status / 64], 1ull << (status % 64));
-        if (end != 0 && end != i + ends)
-            atomic_store(&several, 1);
-        end = i + ends;
+        at = end;
     }
 }
 
@@ -308,11 +300,10 @@ static size_t answer_length(const uint8_t *said, size_t n, int step)
  * the proxy went on talking behind a refusal. This file cannot tell where that refusal's content ended, so it takes any. */
 static int granted_within(const uint8_t *said, size_t n)
 {
-    for (size_t i = 0; i + 12 < n; i++) {
-        int status;
-        if (memcmp(said + i, "HTTP/1.", 7) == 0 && status_read(said + i, n - i, &status) != 0 && status >= 200 && status <= 299)
-            return 1;
-    }
+    for (size_t at = 0, end; (end = empty_line(said, n, at)) != 0; at = end)
+        for (size_t i = at; i + 12 <= end; i++)
+            if (memcmp(said + i, "HTTP/1.", 7) == 0 && status_of(said + i) >= 200 && status_of(said + i) <= 299)
+                return 1;
     return 0;
 }
 
@@ -330,14 +321,12 @@ static int goes_on(const uint8_t *said, size_t n, int step)
     return step == 1 && said[1] == 0 ? 2 : -1;
 }
 
-/* grants: whether what the proxy said, read on from its answer to the message of step, lets a request go: at once, or once the messages came that its
+/* grants: whether what a SOCKS server said, read on from its answer to the message of step, lets a request go: at once, or once the messages came that its
  * later answers are for. A client that hears them all together goes through them as fast as it can speak, and when the connection breaks behind them
- * this thread may never hear that it did. */
+ * this thread may never hear that it did. (CONNECT's answers: mark_heads.) */
 static int grants(const uint8_t *said, size_t n, int step)
 {
     int status;
-    if (way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT)
-        return granted_within(said, n);
     for (;;) {
         if (granted(said, n, step, &status) == GRANTED)
             return 1;
@@ -415,20 +404,62 @@ static struct {
     size_t said_length;
     size_t early;                               /* CONNECT: how many of them were said before the last message came: a refusal's content, and what is behind it - answers to
                                                  * messages that were still to come, perhaps */
+    size_t marked, looked;                      /* CONNECT: where the last empty line in it ends (mark_heads), and before where no later one begins */
+    int finals;                                 /* the final heads up to there */
     int step;                                   /* SOCKS' message that was heard last */
     int spoken;                                 /* whether the client said anything whole yet */
     int question;                               /* the question whose value the last CONNECT on this connection had; 0: none */
     int stands;                                 /* the tunnel, for a request came through it; from the beginning where the proxy reads the requests */
 } c;
 
+/* mark_heads: CONNECT: the heads that became whole since it was last called, wherever they begin: each final one's status is marked (heads), and whether it opens a
+ * tunnel (opened); with more than one of them there, which answers what is a matter of time (several). Returns whether any head became whole. What it saw it does not look
+ * at again: a script says 64 KiB in thousands of pieces, and looking through all of it for each took the harness seconds. */
+static int mark_heads(void)
+{
+    const size_t before = c.marked;
+    for (size_t end; (end = empty_line(c.said, c.said_length, c.looked)) != 0; c.marked = c.looked = end) {
+        int final = 0;
+        for (size_t i = c.marked; i + 12 <= end; i++) {
+            if (memcmp(c.said + i, "HTTP/1.", 7) != 0)
+                continue;
+            const int status = status_of(c.said + i);
+            if (interim(status))
+                continue;                       /* (the final head behind it is met by itself) */
+            final = 1;
+            if (status >= 0 && status < 1024)
+                atomic_fetch_or(&heads[status / 64], 1ull << (status % 64));
+            if (status >= 200 && status <= 299)
+                atomic_store(&opened, 1);
+            if (i < c.early)
+                atomic_store(&several, 1);      /* (begun before the last message: what is behind that is no head by itself) */
+        }
+        c.finals += final;
+    }
+    if (c.said_length >= 2 && c.said_length - 2 > c.looked)
+        c.looked = c.said_length - 2;
+    if (c.finals > 1)
+        atomic_store(&several, 1);
+    return c.marked != before;
+}
+
+/* dropped: the first n octets of what was said are done with. */
+static void dropped(size_t n)
+{
+    memmove(c.said, c.said + n, c.said_length - n);
+    c.said_length -= n;
+    c.early = c.early > n ? c.early - n : 0;
+    c.marked = c.looked = 0;
+    c.finals = 0;
+    if (way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT)
+        (void)mark_heads();
+}
+
 /* followed: a whole message came: the answer it follows leaves what was said, and what was said behind that stays for the messages to come. */
 static void followed(void)
 {
     size_t n = c.spoken ? answer_length(c.said, c.said_length, c.step) : 0;
-    if (n > c.said_length)
-        n = c.said_length;
-    memmove(c.said, c.said + n, c.said_length - n);
-    c.said_length -= n;
+    dropped(n < c.said_length ? n : c.said_length);
     c.early = c.said_length;
 }
 
@@ -454,8 +485,7 @@ static int judged(void)
                            "the request came where the proxy had granted nothing (%zu octets said, step %d)", c.said_length, c.step);
                 atomic_store(&unsure, 1);
             }
-            memmove(c.said, c.said + early, c.said_length - early);
-            c.said_length -= early;
+            dropped(early);
             followed();
         }
         c.stands = 1;
@@ -517,10 +547,8 @@ static int judged(void)
     if (ahead) {
         c.early = c.said_length;                /* what answers this one may lie there too: nothing of it goes */
     } else {
-        if (way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT && c.spoken) {
-            memmove(c.said, c.said + c.early, c.said_length - c.early);
-            c.said_length -= c.early;
-        }
+        if (way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT && c.spoken)
+            dropped(c.early);
         followed();
     }
     c.step = step;
@@ -537,7 +565,7 @@ static int messages(void)
         c.spoken = 1;
         n++;
     }
-    if (c.stands && status_read(c.said, c.said_length, &status) != 0)
+    if (n > 0 && c.stands && status_read(c.said, c.said_length, &status) != 0)
         atomic_store(&answered_status, status);
     return n;
 }
@@ -545,8 +573,8 @@ static int messages(void)
 /* serve: one connection from its first message to its end: each message judged, then the script's next octets said. */
 static void serve(int fd)
 {
-    c.said_length = c.early = 0;
-    c.step = c.spoken = c.question = 0;
+    c.said_length = c.early = c.marked = c.looked = 0;
+    c.finals = c.step = c.spoken = c.question = 0;
     c.stands = way->kind == HTTPASM_UPSTREAM_PROXY_FORWARD;
     heard_length = 0;
     for (;;) {
@@ -573,18 +601,18 @@ static void serve(int fd)
                     c.said[c.said_length++] = script[script_at++];
                 }
             }
-            const size_t early = way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT && !c.stands ? c.early : 0;
+            /* What the new octets make whole: a request's answer, a CONNECT's, a SOCKS server's; or a frame that begins 12 octets before them at the earliest. */
             if (c.stands) {
-                if (status_read(c.said, c.said_length, &status) != 0)
+                if (empty_line(c.said, c.said_length, from >= 2 ? from - 2 : 0) != 0 && status_read(c.said, c.said_length, &status) != 0)
                     atomic_store(&answered_status, status);
-            } else if (granted(c.said + early, c.said_length - early, c.step, &status) == REFUSED) {
-                atomic_store(&refused_status, status);
-            }
-            if (!c.stands && grants(c.said, c.said_length, c.step))
+            } else if (way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT) {
+                if (mark_heads() && granted(c.said + c.early, c.said_length - c.early, 0, &status) == REFUSED)
+                    atomic_store(&refused_status, status);
+            } else if (grants(c.said, c.said_length, c.step)) {
                 atomic_store(&opened, 1);
-            if (!c.stands && way->kind == HTTPASM_UPSTREAM_PROXY_CONNECT)
-                mark_heads(c.said, c.said_length);
-            if (way->h2c && disowned(c.said, c.said_length))
+            }
+            const size_t frame = from >= 12 ? from - 12 : 0;
+            if (way->h2c && disowned(c.said + frame, c.said_length - frame))
                 atomic_store(&unprocessed, 1);
             if (say(fd, c.said + from, c.said_length - from) != 0)
                 return;
