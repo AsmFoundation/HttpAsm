@@ -1996,8 +1996,8 @@ uh3_give:
     call    free wrt ..plt
     jmp     .copies
 .block:
-    mov     esi, [r14 + uh3s.secret]
-    test    esi, esi
+    mov     rsi, [r14 + uh3s.secret]
+    test    rsi, rsi
     jnz     .secret
 .wiped:
     test    dword [r14 + uh3s.flags], UH3S_LARGE
@@ -2109,7 +2109,7 @@ ha_uh3_headers:
     jz      .plain
     lea     rax, [r15 + rbp - uh3s.octets]
     sub     rax, r14
-    mov     [r14 + uh3s.secret], eax        ; (the section's end, from the block's first octet of room)
+    mov     [r14 + uh3s.secret], rax        ; (the section's end, from the block's first octet of room)
 .plain:
     cmp     dword [rsp + HD_END], 0
     jne     .write

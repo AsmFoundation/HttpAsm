@@ -51,6 +51,7 @@ decoded and the trailers apart - every pointer valid until the client's next cal
 | `-ETIMEDOUT`, `-EMSGSIZE` | a bound ran out (below) |
 | `-ECONNRESET` | the server closed an idle connection - before anything was sent, so the request can be retried on a new one |
 | `-EPROTO` | octets came while idle that no request asked for |
+| `-ECANCELED` | another thread gave the call up (below) |
 | TLS codes | `-(HTTPASM_ERROR_TLS_ALERT + alert)`, plus `HTTPASM_ERROR_TLS_PEER` when the server sent the alert |
 | `-EAGAIN` (HTTP/3) | the server did not process the request (H3_REQUEST_REJECTED, or past a GOAWAY): safe to retry |
 
@@ -82,3 +83,24 @@ The HTTPS client does not send 0-RTT.
 ## Threads
 
 One thread at a time per client. Many requests at once over HTTP/1.1 means many clients.
+
+## Give a call up
+
+A call waits as long as its bounds allow. `httpasm_client_cancel`, from any other thread, ends it now: it answers
+`-ECANCELED`, and so does every later call on that client. Make the client before it connects, so that there is
+one to cancel while it does:
+
+```c
+httpasm_client *client = httpasm_client_create();
+/* ... another thread now knows the client, and may call httpasm_client_cancel(client) ... */
+int result = httpasm_client_open(client, &address, 3000, NULL, NULL);   /* or &config, &options: over TLS */
+if (result == 0)
+    result = httpasm_client_send(client, &request, NULL, 0, &response);
+/* ... the other thread must not cancel any more ... */
+httpasm_client_close(client);
+```
+
+- **Footgun: never cancel a client that is being closed.** `httpasm_client_close` frees it. Take the other thread's
+  right to cancel away first, then close.
+- **A request that had left may be carried out.** The server learns only that the connection closed.
+- **An HTTP/3 client cannot be cancelled** (`-EOPNOTSUPP`): bound its calls with `httpasm_client_limit`.

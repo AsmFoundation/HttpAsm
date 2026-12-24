@@ -141,6 +141,32 @@ internal abstract class StreamedBody : IValueTaskSource<int>
         }
     }
 
+    /// <summary>(C5) Whoever waits for the end of a body given up (<see cref="DrainAsync"/>); null where nobody does. Set under
+    /// <see cref="Gate"/> while the body is on its way.</summary>
+    private TaskCompletionSource<bool>? _drained;
+
+    /// <summary>
+    /// (C5) Gives the body up as <see cref="Abandon"/> does and tells when that is done, and how: a connection that waits for the next message of NTLM or Negotiate takes it only once the challenge's own body is off it.
+    /// </summary>
+    /// <returns>True once the body was read to its end, and the connection lives on; false where it was closed - the body was longer than
+    /// <see cref="HttpAsmClientOptions.MaxResponseDrainSize"/>, or slower than <see cref="HttpAsmClientOptions.ResponseDrainTimeout"/>, or it broke. It ends by itself within that window.</returns>
+    internal Task<bool> DrainAsync()
+    {
+        TaskCompletionSource<bool> drained;
+        lock (Gate)
+        {
+            if (FinalStatus != 0)
+                return Task.FromResult(FinalStatus == 1);
+            drained = _drained ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        Abandon();
+        return drained.Task;
+    }
+
+    /// <summary>(C5) The body's final status came, and was recorded under <see cref="Gate"/>: who waits for a drain hears it. Called outside the gate, on the worker.</summary>
+    /// <param name="status">It: 1, or below 0.</param>
+    protected void Ended(int status) => _drained?.TrySetResult(status == 1);
+
     /// <summary>A read of the body is lent to the worker and not answered yet - read under <see cref="Gate"/>, where
     /// reads are lent and answered.</summary>
     protected virtual bool ReadOnItsWay => false;
@@ -292,15 +318,20 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
         bool answer;
         lock (Gate)
         {
-            // A final status with no read waiting (a cancel, the stop) only marks the body: the next read meets it.
+            // A final status with no read waiting (a cancel, the stop, a drain's end) only marks the body: the next read meets it. (C5) So it is not the last answer's either, whose reader may not have come
+            // to look at that yet (Settle): the end of a drain, which a disposal on another thread began, told such a reader that its body had come whole.
             answer = _reading;
             _reading = false;
-            _status = status;
+            if (answer)
+                _status = status;
             if (status != 0)
                 FinalStatus = status;
         }
         if (status != 0)
+        {
             Owner.ReleaseHandle();
+            Ended(status);
+        }
         if (answer)
             Source.SetResult((int)length);
         return 0;
@@ -584,6 +615,15 @@ internal sealed class StreamedContent(StreamedBody body) : HttpContent
 
     /// <summary>1 once the body was handed out.</summary>
     private int _taken;
+
+    /// <summary>(C5) Gives up a body that nobody read, as a disposal does, and tells when its connection is free of it (<see cref="StreamedBody.DrainAsync"/>): for a stage that sends the next message over that very connection.</summary>
+    /// <returns>True once it was read to its end; false where its connection was closed instead.</returns>
+    internal Task<bool> DrainAsync()
+    {
+        var drained = body.DrainAsync();
+        _hold.GiveUp();
+        return drained;
+    }
 
     /// <summary>The body, the first time; a refusal after.</summary>
     /// <returns>The hold on it.</returns>

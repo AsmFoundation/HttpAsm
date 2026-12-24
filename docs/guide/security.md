@@ -50,6 +50,10 @@ connection.** It is a callback the program sets, never on by default, and a NoKe
   ([Redirects](httpclient.md#redirects)).
 - **Whose cookies are sent:** whoever has a cookie store has its sessions. One handler sends one store's, whoever asks: give each user one,
   or none ([Cookies](httpclient.md#cookies)). What came over http neither sets a Secure cookie there nor takes the place of one.
+- **How much of a compressed answer to read:** a few octets can stand for gigabytes, and `HttpAsmHandler` decodes what it is
+  asked to read. It decodes nothing ahead of its reader and holds 24 MiB at the most, the largest window br has;
+  `HttpClient.MaxResponseContentBufferSize` bounds what HttpClient's own methods read. See
+  [Content codings](httpclient.md#content-codings).
 
 ## Algorithms refused
 

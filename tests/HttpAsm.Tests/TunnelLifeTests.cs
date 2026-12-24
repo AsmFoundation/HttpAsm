@@ -334,7 +334,7 @@ public sealed class TunnelLifeTests
         }
 
         hop.End();
-        up.Join(5_000);
+        up.Join(TunnelAbi.Patience);
     }, certificate);
 
     /// <summary>The proxy's own TLS breaks while a request is under way - an alert, garbage for a record -: the request hears a broken connection, not
@@ -355,7 +355,7 @@ public sealed class TunnelLifeTests
             hop.Send(Opens);
             var spoil = new Thread(() =>
             {
-                asked.Wait(20_000);
+                asked.Wait(TunnelAbi.Patience);
                 Pause.AtLeast(200);
                 try
                 {
@@ -380,7 +380,7 @@ public sealed class TunnelLifeTests
         using var streams = new StreamEngine(workers: 1);
         StreamCall upload = streams.PostUpload(upstream.Pointer, "/never", 1_000_000, pull: false);
         Assert.Equal(0, upload.Send(new byte[1_000], false));
-        Assert.True(SpinWait.SpinUntil(() => proxy.Connections == 2, 10_000));
+        Assert.True(SpinWait.SpinUntil(() => proxy.Connections == 2, TunnelAbi.Patience));
         asked.Release(2);
         if (spoken == Spoken.Tls)
         {
@@ -606,7 +606,7 @@ public sealed class TunnelLifeTests
                     calls = [engine.Send(upstream.Pointer, "GET", "/a"), .. streams ? new[] { engine.Send(upstream.Pointer, "GET", "/b") } : []];
                 }
 
-                Assert.True(held.Wait(20_000, TestContext.Current.CancellationToken), "the dial never came so far");
+                Assert.True(held.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken), "the dial never came so far");
                 if (stop)
                 {
                     engine.Dispose();
@@ -628,7 +628,7 @@ public sealed class TunnelLifeTests
                 // HTTP/1.1's dial goes with its request; one that is shared stays for whoever comes next, until its server's end.
                 if (stop || (!streams && step != Step.OriginsTls))
                 {
-                    Assert.True(ended.Wait(20_000, TestContext.Current.CancellationToken), $"the connection stayed open: streams {streams}, stop {stop}");
+                    Assert.True(ended.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken), $"the connection stayed open: streams {streams}, stop {stop}");
                 }
 
                 Assert.Equal(1, proxy.Connections);
@@ -670,7 +670,7 @@ public sealed class TunnelLifeTests
             Assert.InRange(proxy.Connections, 1, 2);
         }
 
-        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref open) == 0, 10_000), "a tunnel outlived its server");
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref open) == 0, TunnelAbi.Patience), "a tunnel outlived its server");
         int before = proxy.Connections;
         using (var short_ = new TunnelUpstream { Proxies = [proxy.Port], Change = o => o with { KeepaliveMs = 100 } }.Open())
         using (var engine = new H2Engine())
@@ -680,7 +680,7 @@ public sealed class TunnelLifeTests
                 H2Call call = engine.Send(short_.Pointer, "GET", "/");
                 call.Wait();
                 Assert.Equal(0, call.Error);
-                Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref open) == 0, 10_000), "the idle tunnel stayed open");
+                Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref open) == 0, TunnelAbi.Patience), "the idle tunnel stayed open");
                 Assert.Equal(before + round, proxy.Connections);
             }
         }
@@ -749,7 +749,7 @@ public sealed class TunnelLifeTests
             {
                 if (r.Pseudo(":path") == "/0")
                 {
-                    both.Wait(20_000);
+                    both.Wait(TunnelAbi.Patience);
                 }
 
                 peer.Respond(r.Stream, 200, Encoding.Latin1.GetBytes(r.Pseudo(":path")));
@@ -774,7 +774,7 @@ public sealed class TunnelLifeTests
         }.Open();
         using var engine = new H2Engine();
         H2Call first = engine.Send(upstream.Pointer, "GET", "/0");
-        Assert.True(SpinWait.SpinUntil(() => origin.Connections == 1, 10_000));
+        Assert.True(SpinWait.SpinUntil(() => origin.Connections == 1, TunnelAbi.Patience));
         Pause.AtLeast(100);                                                             // (its SETTINGS came)
         H2Call second = engine.Send(upstream.Pointer, "GET", "/1");
         first.Wait();
@@ -819,7 +819,8 @@ public sealed class TunnelLifeTests
 
     /// <summary>
     /// The kernel's round trip ends at the proxy, which here is next door whatever is behind it: it is not asked, and the origin's acknowledgment of our SETTINGS is
-    /// timed instead. One that takes 30 ms makes the origin far, and its streams' windows are raised to 1 MiB; one that comes at once leaves them at 64 KiB.
+    /// timed instead. One that takes 30 ms makes the origin far, and its streams' windows are raised to 1 MiB; one that comes at once leaves them at 64 KiB:
+    /// at once, on a machine whose threads may be late, is right behind the grant, in the same write - it is there when our SETTINGS go.
     /// </summary>
     /// <param name="spoken">What the origin speaks.</param>
     /// <param name="far">Whether the acknowledgment takes its time.</param>
@@ -833,22 +834,36 @@ public sealed class TunnelLifeTests
         const uint first = 1 << 16, wide = 1 << 20;
         byte[] body = UpstreamH2Tests.Pattern(200_000);
         var grants = new ConcurrentQueue<IReadOnlyList<uint>>();
-        using var origin = new RawH2Origin((peer, _) =>
+        void Answer(H2Peer peer)
         {
-            peer.ReadPreface();
-            peer.SendSettings();
             int s = peer.Next().Stream;                                                 // (its SETTINGS are read before, and acknowledged there)
             peer.SendHeaders(s, false, (":status", "200"), ("content-length", $"{body.Length}"));
             peer.SendBody(s, body, true);
             peer.Sync();
             grants.Enqueue(peer.Grants(s));
             peer.WaitForClose();
+        }
+
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.ReadPreface();
+            peer.SendSettings();
+            Answer(peer);
         }, tls: spoken == Spoken.Http2Tls ? _ => UpstreamH2TlsTests.Engine("h2") : null);
         using var proxy = new ScriptedProxy(hop =>
         {
             hop.ReadHead();
-            hop.Send(Opens);
-            hop.Relay(origin.Port, delayMs: far ? 15 : 0);
+            if (far)
+            {
+                hop.Send(Opens);
+                hop.Relay(origin.Port, delayMs: 15);
+                return;
+            }
+
+            hop.Send([.. Encoding.Latin1.GetBytes(Opens), .. H2Peer.Frame(H2Peer.Settings, 0, 0, []), .. H2Peer.Frame(H2Peer.Settings, H2Peer.Ack, 0, [])]);
+            using var peer = new H2Peer(hop.Socket);
+            peer.ReadPreface();
+            Answer(peer);                                                               // (a second acknowledgment, which says nothing new)
         });
         using var tls = spoken == Spoken.Http2Tls ? new HttpsClientConfig(["h2"]) : null;
         using var kernel = new KernelRoundTrip(far ? 5 : 1_000_000);                    // (what the kernel says of the proxy: the opposite of the truth)
@@ -860,13 +875,13 @@ public sealed class TunnelLifeTests
             StreamCall call = engine.Post(upstream.Pointer, "/", pull: false);
             Assert.Equal(1, call.WaitEnd());
             Assert.True(body.AsSpan().SequenceEqual(call.Body), "another body came");
-            Assert.True(SpinWait.SpinUntil(() => grants.Count == attempt, 10_000));
+            Assert.True(SpinWait.SpinUntil(() => grants.Count == attempt, TunnelAbi.Patience));
             if (grants.Last()[0] == expected[0])
             {
                 break;
             }
 
-            // (a busy machine makes a near origin's thread late by a millisecond; not twenty times in a row)
+            // (a busy machine may stop the worker for a millisecond between its SETTINGS and what lies behind the grant; not twenty times in a row)
             Assert.True(!far && attempt < 20, $"attempt {attempt}: {grants.Last()[0]}, not {expected[0]}");
         }
 

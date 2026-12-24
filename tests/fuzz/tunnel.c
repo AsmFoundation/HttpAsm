@@ -11,12 +11,15 @@
  *   - the request comes only over a connection whose last answer grants it, as this file's own reading of that answer has it (granted);
  *   - an error with HTTPASM_ERROR_PROXY in it: no request came to the proxy at all; an answer, or an error without it: a tunnel was granted
  *     (but where the proxy reads the requests itself, and where this program cancelled) - whatever the error says then is the origin's;
- *   - on_tunnel hears each refusal's status as this file reads it, is asked once a CONNECT, 16 times a dial at most, and first with none;
+ *   - on_tunnel hears each refusal's status as this file reads it, is asked once a CONNECT, 16 times a dial at most, and first with none; each
+ *     call after that names the question before it; and once it hears how the way ended: with a 2xx only when one was said. When it refuses the tunnel
+ *     that opened, no request comes, and the error says so;
  *   - done() comes once, within 4 s, and every connection is closed by the client once the proxy ended its side;
  *   - an answer's status is the one the proxy sent (HTTP/1.1's), and a request that the proxy reads has its credentials once.
  *
  * The input: its first octet chooses the upstream (ways[]) and who answers on_tunnel (0: nobody; 1: the call itself; 2: this program's thread,
- * later; 3: nobody ever, the request is cancelled; its bit 6: no on_tunnel at all). The rest is what the proxy says, cut by 0xFE and an octet: 0 - the
+ * later; 3: nobody ever, the request is cancelled; its bit 6: no on_tunnel at all; its bit 7: on_tunnel refuses the tunnel that opens). The rest is what the
+ * proxy says, cut by 0xFE and an octet: 0 - the
  * client's next message is waited for, MESSAGE_MS at most, for it may be waiting itself; 1 - the connection is ended (FIN), and what follows is for the
  * next; 2 - reset; 3 - a pause, and it goes on; any other: both octets are said. What is left unsaid when the client goes is the next connection's; when the
  * input ends the proxy ends its side.
@@ -91,7 +94,10 @@ static _Atomic uint64_t question;               /* the number on_tunnel waits fo
 
 /* Written by the worker (on_tunnel) before the CONNECT that it is about leaves, read by the proxy's thread after that CONNECT came: the socket
  * between them orders it. */
-static _Atomic int asked;                       /* on_tunnel's calls for this input */
+static _Atomic int asked;                       /* on_tunnel's questions for this input */
+static uint64_t last_question;                  /* the last one's number, the worker's alone; 0: none, or the way was told to be over */
+static _Atomic int told;                        /* how often it was */
+static _Atomic int turned_away;                 /* whether on_tunnel refused the tunnel that opened (bit 7) */
 static char value[32];                          /* the last value it was given ("Basic q<n>") */
 static _Atomic int valued;                      /* whether the CONNECT that is due carries it */
 
@@ -536,18 +542,33 @@ static void *proxy_main(void *unused)
 
 /* ---- The client's callbacks. */
 
-/* on_tunnel: the question judged, then answered as the input says. */
-static int on_tunnel(void *context, httpasm_upstream *upstream, uint64_t number, const httpasm_client_response *refusal)
+/* on_tunnel: the question judged, then answered as the input says; or the way's end judged, and an open tunnel refused where the input says so (*context:
+ * its bit 7). */
+static int refuses;
+static int on_tunnel(void *context, httpasm_upstream *upstream, uint64_t number, const httpasm_client_response *answer)
 {
     (void)context;
     (void)upstream;
+    if (answer != NULL) {
+        FUZZ_CHECK(last_question != 0 && answer->head.connection == last_question, "a call about question %llx, and the last was %llx",
+                   (unsigned long long)answer->head.connection, (unsigned long long)last_question);
+        FUZZ_CHECK(answer->body == NULL && answer->body_length == 0, "an answer with a body");
+    }
+    last_question = number;
+    if (number == 0) {
+        FUZZ_CHECK(answer != NULL, "the end of nothing");
+        FUZZ_CHECK(answer->head.status == 0 || (answer->head.status >= 200 && answer->head.status <= 299 && atomic_load(&opened)),
+                   "a way that ended with %u, and nothing the proxy said opens a tunnel", answer->head.status);
+        atomic_store(&turned_away, refuses && answer->head.status != 0);
+        atomic_fetch_add(&told, 1);
+        return refuses;
+    }
     int n = atomic_fetch_add(&asked, 1) + 1;
     FUZZ_CHECK(n <= 16, "asked for the %dth time", n);
-    FUZZ_CHECK((refusal == NULL) == (n == 1), "question %d, and %s", n, refusal == NULL ? "nothing was refused" : "something was refused");
-    if (refusal != NULL) {
+    FUZZ_CHECK((answer == NULL) == (n == 1), "question %d, and %s", n, answer == NULL ? "nothing was refused" : "something was refused");
+    if (answer != NULL) {
         int status = atomic_load(&refused_status);
-        FUZZ_CHECK(refusal->head.status == status || atomic_load(&unsure), "refused with %u, and the proxy said %d", refusal->head.status, status);
-        FUZZ_CHECK(refusal->body == NULL && refusal->body_length == 0, "a refusal with a body");
+        FUZZ_CHECK(answer->head.status == status || atomic_load(&unsure), "refused with %u, and the proxy said %d", answer->head.status, status);
     }
     if (answers == NOBODY)
         return 0;
@@ -646,6 +667,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         return 0;
     way = &ways[data[0] & 15];
     answers = data[0] >> 4 & 3;
+    refuses = data[0] >> 7;
     if (answers == NEVER && way->h2c)
         answers = LATER;                        /* (a cancel ends the request alone there: the dial would wait its whole window for others) */
     script = data + 1;
@@ -654,6 +676,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     atomic_store(&done_calls, 0);
     atomic_store(&question, 0);
     atomic_store(&asked, 0);
+    atomic_store(&told, 0);
+    atomic_store(&turned_away, 0);
     atomic_store(&valued, 0);
     atomic_store(&refused_status, 0);
     atomic_store(&requests, 0);
@@ -696,6 +720,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     FUZZ_CHECK(unclosed == 0, "%d connections the client never closed", unclosed);
     while (sem_trywait(&event) == 0)
         ;                                       /* (a question whose answer the end overtook) */
+    /* What is said of a way goes before its connection closes; a proxy that reset it did not wait for that here. */
+    for (int i = 0; i < 3000 && atomic_load(&told) < (atomic_load(&asked) != 0); i++)
+        usleep(1000);
+    FUZZ_CHECK(atomic_load(&told) == (atomic_load(&asked) != 0), "asked %d times, and told %d times that the way was over", atomic_load(&asked), atomic_load(&told));
+    FUZZ_CHECK(!atomic_load(&turned_away) || cancelled || done_error == -(HTTPASM_ERROR_PROXY + EACCES), "a tunnel was refused here, and the request heard %d", done_error);
 
     int came = atomic_load(&requests);
     int proxys = done_error < 0 && (-done_error & HTTPASM_ERROR_PROXY) != 0;

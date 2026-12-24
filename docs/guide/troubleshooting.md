@@ -49,6 +49,9 @@ sent the alert - it refused something of the client's - rather than the client's
 | A request with a `StreamContent` fails once a server redirects it (307, 308) | the content would have to go again, and its stream can be read once | `await content.LoadIntoBufferAsync()` before the request |
 | A session is lost: the next request goes without the server's cookie | the handler's `Cookies` is null, or another store than the first request's; or the cookie was refused | `cookies.SetCookie(uri, value)` with the answer's Set-Cookie value says which rule stood against it |
 | `CookieException` | a cookie of your own cannot be sent as it is, or a server's is refused | the message names the property, the rule and what to do |
+| A content comes compressed, its `Content-Encoding` still there | the request names an `Accept-Encoding` of its own and `Decompression` was left alone; or the answer is a part (206); or its coding is one the handler does not know | take the header out, or set `Decompression`; see [Content codings](httpclient.md#content-codings) |
+| `InvalidDataException`, or an `HttpRequestException` with one inside: "cannot be decoded as" | the server's octets are not what its `Content-Encoding` says, or stop in the middle: the message says which. .NET's handler hides the second | the server is at fault, or a proxy before it: `Decompression = None` shows the octets as they come |
+| `HttpRequestError.ConfigurationLimitExceeded` for a small answer | `MaxResponseContentBufferSize` counts what the answer decodes to | raise it, or read the stream |
 
 ## The tests
 

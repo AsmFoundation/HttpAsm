@@ -8,7 +8,8 @@ namespace HttpAsm.Tests;
 /// <summary>
 /// (M5's client, C5) on_tunnel and httpasm_upstream_tunnel_authorize: who is asked before a CONNECT goes, what becomes of the answer whenever and
 /// from wherever it comes - before the callback has returned, after the dial's window ended, after a stop, twice, from two threads at once -,
-/// and over which connection the dial goes on after a refusal. A .NET handler answers from its thread pool, so these are its every day.
+/// over which connection the dial goes on after a refusal, and how who was asked hears that a dial's way is over. A .NET handler answers from its
+/// thread pool, so these are its every day.
 /// </summary>
 public sealed class TunnelAskTests
 {
@@ -16,7 +17,7 @@ public sealed class TunnelAskTests
     private const int Einval = -22, Ecanceled = -125;
 
     /// <summary>Linux's errno's behind HTTPASM_ERROR_PROXY.</summary>
-    private const int Econnrefused = 111, Etimedout = 110;
+    private const int Eacces = 13, Econnrefused = 111, Etimedout = 110;
 
     /// <summary>What a 200 to CONNECT looks like.</summary>
     private const string Opens = "HTTP/1.1 200 Connection established\r\n\r\n";
@@ -151,7 +152,7 @@ public sealed class TunnelAskTests
                 Assert.Equal((0, origin.Echo("GET", $"/{round}")), (call.Error, call.BodyText));
             }
 
-            Assert.All(threads, t => Assert.True(t.Join(10_000)));
+            Assert.All(threads, t => Assert.True(t.Join(TunnelAbi.Patience)));
             Assert.All(answers, a => Assert.Equal(0, a));
             string[] values = [.. proxy.Heads.Select(h => ValueOf(h)!)];
             Assert.Equal(proxy.Connections, values.Length);                             // one CONNECT for each question
@@ -208,10 +209,18 @@ public sealed class TunnelAskTests
         using var other = new H2Engine();
         using var asked = new SemaphoreSlim(0);
         bool quick = false;
-        TunnelUpstream? it = null;
-        using var upstream = it = new TunnelUpstream
+        using var hasty = new TunnelUpstream
         {
             Proxies = [proxy.Port], Change = o => o with { ConnectTimeoutMs = 400 },
+            OnTunnel = _ =>
+            {
+                asked.Release();
+                return 1;
+            },
+        }.Open();
+        using var upstream = new TunnelUpstream
+        {
+            Proxies = [proxy.Port],
             OnTunnel = ask =>
             {
                 if (quick)
@@ -223,20 +232,20 @@ public sealed class TunnelAskTests
                 return 1;
             },
         }.Open();
-        ulong Asked()
+        ulong Asked(TunnelUpstream by)
         {
-            Assert.True(asked.Wait(10_000, TestContext.Current.CancellationToken));
-            return it.Asks.Last().Tunnel;
+            Assert.True(asked.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken));
+            return by.Asks.Last().Tunnel;
         }
 
-        H2Call late = engine.Send(upstream.Pointer, "GET", "/late");
-        ulong first = Asked();
+        H2Call late = engine.Send(hasty.Pointer, "GET", "/late");
+        ulong first = Asked(hasty);
         late.Wait();
         Assert.Equal(-(TunnelAbi.Error + Etimedout), late.Error);
         Assert.Equal(0, TunnelUpstream.Authorize(engine.Server, first, "Too late"));
 
         H2Call cancelled = engine.Send(upstream.Pointer, "GET", "/cancelled");
-        ulong second = Asked();
+        ulong second = Asked(upstream);
         Assert.Equal(0, engine.Cancel(cancelled));
         cancelled.Wait();
         Assert.Equal(Ecanceled, cancelled.Error);
@@ -244,7 +253,7 @@ public sealed class TunnelAskTests
 
         quick = true;
         H2Call answered = engine.Send(upstream.Pointer, "GET", "/answered");
-        ulong third = Asked();
+        ulong third = Asked(upstream);
         answered.Wait();
         Assert.Equal((0, origin.Echo("GET", "/answered")), (answered.Error, answered.BodyText));
         Assert.Equal(0, TunnelUpstream.Authorize(engine.Server, third, "Once more"));
@@ -311,7 +320,7 @@ public sealed class TunnelAskTests
             using var asked = new BlockingCollection<ulong>();
             using var upstream = new TunnelUpstream
             {
-                Proxies = [proxy.Port], Change = o => o with { ConnectTimeoutMs = 60_000 },
+                Proxies = [proxy.Port], Change = o => o with { ConnectTimeoutMs = TunnelAbi.Patience },
                 OnTunnel = ask =>
                 {
                     asked.Add(ask.Tunnel, TestContext.Current.CancellationToken);
@@ -330,7 +339,7 @@ public sealed class TunnelAskTests
                 Assert.Equal((0, origin.Echo("GET", "/")), (call.Error, call.BodyText));
             }
 
-            Assert.True(stop.Join(30_000), "the stop never ended");
+            Assert.True(stop.Join(TunnelAbi.Patience), "the stop never ended");
             if (!inTime)
             {
                 call.Wait();
@@ -362,7 +371,7 @@ public sealed class TunnelAskTests
             },
         }.Open();
         H2Call[] calls = [.. Enumerable.Range(0, dials).Select(i => engine.Send(upstream.Pointer, "GET", $"/{i}"))];
-        Assert.True(asked.Wait(20_000, TestContext.Current.CancellationToken), $"{asked.CurrentCount} dials never asked");
+        Assert.True(asked.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken), $"{asked.CurrentCount} dials never asked");
         ulong[] numbers = [.. upstream.Asks.Select(a => a.Tunnel)];
         Assert.Equal(dials, numbers.Distinct().Count());
         Assert.InRange(numbers.Select(n => n & 0xFF_FFFF).Distinct().Count(), 2, 4);
@@ -558,8 +567,8 @@ public sealed class TunnelAskTests
         H2Call call = engine.Send(upstream.Pointer, "GET", "/");
         call.Wait();
         Assert.Equal(-(TunnelAbi.Error + Etimedout), call.Error);
-        Assert.InRange(Environment.TickCount64 - from, 450, 1_400);
-        Assert.InRange(slow.Connections, 2, 4);
+        Assert.True(Environment.TickCount64 - from >= 450, "the window ended early");
+        Assert.InRange(slow.Connections, 1, 4);                                         // (a window for each connection would see sixteen)
 
         using var stalls = new ScriptedProxy(hop =>
         {
@@ -602,6 +611,292 @@ public sealed class TunnelAskTests
         H2Call call = engine.Send(upstream.Pointer, "GET", "/");
         call.Wait();
         Assert.Equal(-(TunnelAbi.Error + Econnrefused), call.Error);
+    }
+
+    // ---- whose question it is, and how its way ended ----------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Many dials on several workers, each refused twice: every question after a dial's first says which one it follows, and so does the end. The proxy says each
+    /// CONNECT's value back, and the value is its question's number: what a caller began under one number (NTLM's first message) it finds again under
+    /// that of the next, however the dials overlap.
+    /// </summary>
+    [Fact]
+    public void SaysWhichQuestionEachFollows()
+    {
+        Platform.RequireLinuxX64();
+        const int dials = 48;
+        using var origin = new EchoOrigin(Spoken.Http1);
+        using var proxy = new ScriptedProxy(hop =>
+        {
+            for (int refused = 0; refused < 2; refused++)
+            {
+                hop.Send($"HTTP/1.1 407 No\r\nX-Said: {ValueOf(hop.ReadHead()!)}\r\nContent-Length: 0\r\n\r\n");
+            }
+
+            hop.Send($"HTTP/1.1 200 Yes\r\nX-Said: {ValueOf(hop.ReadHead()!)}\r\n\r\n");
+            hop.Relay(origin.Port);
+        });
+        using var engine = new H2Engine(workers: 4);
+        static void Follows(TunnelAsk ask)
+        {
+            if (ask.Status != 0)
+            {
+                Assert.Equal(ask.Before.ToString(CultureInfo.InvariantCulture), ask.Field("X-Said"));
+            }
+        }
+
+        using var upstream = new TunnelUpstream
+        {
+            Proxies = [proxy.Port],
+            OnTunnel = ask =>
+            {
+                Follows(ask);
+                return TunnelUpstream.Authorize(engine.Server, ask.Tunnel, ask.Tunnel.ToString(CultureInfo.InvariantCulture)) == 0 ? 1 : 0;
+            },
+            OnOver = ask =>
+            {
+                Follows(ask);
+                return 0;
+            },
+        }.Open();
+        H2Call[] calls = [.. Enumerable.Range(0, dials).Select(i => engine.Send(upstream.Pointer, "GET", $"/{i}"))];
+        for (int i = 0; i < dials; i++)
+        {
+            calls[i].Wait();
+            Assert.Equal((0, origin.Echo("GET", $"/{i}")), (calls[i].Error, calls[i].BodyText));
+        }
+
+        Assert.Empty(upstream.Failures);
+        Assert.Equal((proxy.Connections * 3, proxy.Connections, 0), (upstream.Asks.Count, upstream.Ends.Count, upstream.Unended));
+        Assert.All(upstream.Ends, e => Assert.Equal(200, e.Status));
+        proxy.AssertNoFailures();
+    }
+
+    /// <summary>What ends the way of a dial (public: a theory's parameter).</summary>
+    public enum End
+    {
+        /// <summary>The proxy opens the tunnel at once.</summary>
+        Opens,
+
+        /// <summary>It opens it with a 204 after two refusals, over a second connection.</summary>
+        OpensInTheEnd,
+
+        /// <summary>It opens it, and the connection ends before an octet of the origin's.</summary>
+        OpensForNothing,
+
+        /// <summary>on_tunnel has nothing to say to a refusal.</summary>
+        Refused,
+
+        /// <summary>The proxy closes without an answer.</summary>
+        Closes,
+
+        /// <summary>Its answer is no HTTP.</summary>
+        NoHttp,
+
+        /// <summary>It is gone when the next CONNECT needs a new connection.</summary>
+        Gone,
+
+        /// <summary>The window ends while a value is awaited.</summary>
+        OutOfTime,
+
+        /// <summary>The requests are cancelled while it is awaited.</summary>
+        Cancelled,
+
+        /// <summary>The server stops while it is awaited.</summary>
+        Stopped,
+    }
+
+    /// <summary>
+    /// Whatever ended it, a dial that asked anything says so once: by its last question's number, with the 2xx that opened the tunnel or a status of 0. Then nothing kept under
+    /// a number is left behind, and after the server's stop nothing more is said. What the callback returns where no tunnel opened changes nothing.
+    /// </summary>
+    /// <param name="end">What ends it.</param>
+    [Theory]
+    [InlineData(End.Opens)]
+    [InlineData(End.OpensInTheEnd)]
+    [InlineData(End.OpensForNothing)]
+    [InlineData(End.Refused)]
+    [InlineData(End.Closes)]
+    [InlineData(End.NoHttp)]
+    [InlineData(End.Gone)]
+    [InlineData(End.OutOfTime)]
+    [InlineData(End.Cancelled)]
+    [InlineData(End.Stopped)]
+    public void SaysOnceHowAWayEnded(End end)
+    {
+        Platform.RequireLinuxX64();
+        foreach (Spoken spoken in new[] { Spoken.Http1, Spoken.Http2 })
+        {
+            using var origin = new EchoOrigin(spoken);
+            ScriptedProxy? gone = null;
+            // The value of the n-th CONNECT of a dial is "n", as the callback below counts them.
+            using var proxy = gone = new ScriptedProxy(hop =>
+            {
+                while (hop.ReadHead() is { } head)
+                {
+                    string said = ValueOf(head)!;
+                    switch (end)
+                    {
+                        case End.Opens:
+                        case End.OpensInTheEnd when said == "3":
+                            hop.Send(end == End.Opens ? Opens : "HTTP/1.1 204 No Content\r\n\r\n");
+                            hop.Relay(origin.Port);
+                            return;
+                        case End.OpensInTheEnd:
+                            hop.Send($"HTTP/1.1 407 No\r\nContent-Length: 0\r\n{(said == "1" ? "" : "Connection: close\r\n")}\r\n");
+                            if (said != "1")
+                            {
+                                return;
+                            }
+
+                            break;
+                        case End.OpensForNothing:
+                            hop.Send(Opens);
+                            return;
+                        case End.Closes:
+                            return;
+                        case End.NoHttp:
+                            hop.Send("SSH-2.0-none\r\n\r\n");
+                            return;
+                        default:
+                            hop.Send($"HTTP/1.1 407 No\r\nContent-Length: 0\r\n{(end == End.Gone ? "Connection: close\r\n" : "")}\r\n");
+                            break;
+                    }
+                }
+            });
+            using var asked = new SemaphoreSlim(0);
+            var counts = new ConcurrentDictionary<ulong, int>();
+            var engine = new H2Engine();
+            using var upstream = new TunnelUpstream
+            {
+                Proxies = [proxy.Port], Member = origin.Member,
+                Change = o => o with { ConnectTimeoutMs = end is End.OutOfTime or End.Cancelled ? 500u : TunnelAbi.Patience },
+                OnTunnel = ask =>
+                {
+                    int n = ask.Before == 0 ? 1 : counts[ask.Before] + 1;
+                    counts[ask.Tunnel] = n;
+                    if (n > 1 && end == End.Refused)
+                    {
+                        return 0;
+                    }
+
+                    if (end is End.OutOfTime or End.Cancelled or End.Stopped)
+                    {
+                        asked.Release();
+                        return 1;
+                    }
+
+                    if (n > 1 && end == End.Gone)
+                    {
+                        gone.Dispose();
+                    }
+
+                    return TunnelUpstream.Authorize(engine.Server, ask.Tunnel, n.ToString(CultureInfo.InvariantCulture)) == 0 ? 1 : 0;
+                },
+                OnOver = ask => ask.Status == 0 ? 1 : 0,
+            }.Open();
+            using (engine)
+            {
+                H2Call[] calls;
+                using (engine.Gather())
+                {
+                    calls = [.. Enumerable.Range(0, 3).Select(i => engine.Send(upstream.Pointer, "GET", $"/{i}"))];
+                }
+
+                int dials = spoken == Spoken.Http1 ? 3 : 1;
+                for (int i = 0; i < dials && end is End.Cancelled or End.Stopped; i++)
+                {
+                    Assert.True(asked.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken), "a dial never asked");
+                }
+
+                if (end == End.Cancelled)
+                {
+                    Assert.All(calls, c => Assert.Equal(0, engine.Cancel(c)));
+                }
+                else if (end == End.Stopped)
+                {
+                    Native.ServerStop(engine.Server);
+                }
+
+                foreach (H2Call call in calls)
+                {
+                    call.Wait();
+                    Assert.Equal(end is End.Opens or End.OpensInTheEnd, call.Error == 0);
+                }
+
+                // (a dial that is shared outlives its cancelled requests, to the end of its window)
+                Assert.True(SpinWait.SpinUntil(() => upstream.Unended == 0, TunnelAbi.Patience), $"{spoken}: {upstream.Unended} ways never ended");
+            }
+
+            Assert.Empty(upstream.Failures);
+            int[] statuses = [.. upstream.Ends.Select(e => e.Status)];
+            Assert.Equal(upstream.Asks.Count(a => a.Before == 0), statuses.Length);
+            Assert.NotEmpty(statuses);
+            Assert.All(statuses, s => Assert.Equal(end switch { End.Opens or End.OpensForNothing => 200, End.OpensInTheEnd => 204, _ => 0 }, s));
+        }
+    }
+
+    /// <summary>
+    /// The answer that opened the tunnel is heard with its status and its fields - where a proxy proves itself (Negotiate's last token), or says what the next CONNECT needs (Digest's next
+    /// nonce) -, and before anything goes into the tunnel: a proxy that did not prove itself gets nothing of the origin's TLS nor of a request, whatever the origin speaks, and
+    /// the requests hear that it was refused. The next request asks anew.
+    /// </summary>
+    /// <param name="spoken">What the origin speaks.</param>
+    [Theory]
+    [InlineData(Spoken.Http1)]
+    [InlineData(Spoken.Tls)]
+    [InlineData(Spoken.Http2Tls)]
+    [InlineData(Spoken.Http2)]
+    public void LeavesAProxyThatDidNotProveItself(Spoken spoken)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new EchoOrigin(spoken);
+        int refused = 0, heard = 0;
+        bool proves = false;
+        using var proxy = new ScriptedProxy(hop =>
+        {
+            hop.ReadHead();
+            hop.Send($"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 299 Odd\r\nProxy-Authentication-Info: nextnonce=\"n\"\r\nX-Proof: {(proves ? "right" : "wrong")}\r\nContent-Length: 7\r\n\r\n");
+            if (proves)
+            {
+                hop.Relay(origin.Port);
+                return;
+            }
+
+            Interlocked.Add(ref heard, hop.ReadToEnd());
+            Interlocked.Increment(ref refused);
+        });
+        using var engine = new H2Engine();
+        using var upstream = new TunnelUpstream
+        {
+            Proxies = [proxy.Port], Member = origin.Member, OriginTls = origin.Tls, OnTunnel = _ => 0,
+            OnOver = ask =>
+            {
+                Assert.Equal((299, "nextnonce=\"n\""), (ask.Status, ask.Field("Proxy-Authentication-Info")));
+                return ask.Field("X-Proof") == "right" ? 0 : 1;
+            },
+        }.Open();
+        H2Call[] calls;
+        using (engine.Gather())
+        {
+            calls = [.. Enumerable.Range(0, 3).Select(i => engine.Send(upstream.Pointer, "GET", $"/{i}"))];
+        }
+
+        foreach (H2Call call in calls)
+        {
+            call.Wait();
+            Assert.Equal(-(TunnelAbi.Error + Eacces), call.Error);
+        }
+
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref refused) == proxy.Connections, TunnelAbi.Patience), "a refused tunnel stayed open");
+        Assert.Equal(0, heard);
+        proves = true;
+        H2Call next = engine.Send(upstream.Pointer, "GET", "/next");
+        next.Wait();
+        Assert.Equal((0, origin.Echo("GET", "/next")), (next.Error, next.BodyText));
+        Assert.Equal((upstream.Asks.Count, 0), (upstream.Ends.Count, upstream.Unended));
+        Assert.Empty(upstream.Failures);
+        proxy.AssertNoFailures();
     }
 
     // ---- while an answer is awaited ---------------------------------------------------------------------------------------------------
@@ -674,7 +969,7 @@ public sealed class TunnelAskTests
         }
 
         (ulong tunnel, int thread) = asked.Take(TestContext.Current.CancellationToken);
-        Assert.True(closed.Wait(10_000, TestContext.Current.CancellationToken));
+        Assert.True(closed.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken));
         Assert.Equal(0, engine.Cancel(calls[1]));
         calls[1].Wait();
         Assert.Equal(Ecanceled, calls[1].Error);

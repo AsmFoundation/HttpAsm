@@ -194,8 +194,7 @@ public sealed class HttpClientRedirectTests
 
     /// <summary>
     /// Content after a 307 and a 308 is written a second time by the same <see cref="HttpContent"/>, whatever it is made of; one that can be read once fails there as it fails under .NET's handler,
-    /// the redirect's answer gone by then. (How a content is framed that does not know its length is not compared: ours names the length of one that fits its first piece, .NET's sends it in chunks.
-    /// And the blocking engine, which reads a content before it takes a connection, hands the content's own exception on.)
+    /// the redirect's answer gone by then. (How a content is framed that does not know its length is not compared: ours names the length of one that fits its first piece, .NET's sends it in chunks.)
     /// </summary>
     /// <param name="content">Which content (<see cref="Contents"/>).</param>
     /// <returns>The test.</returns>
@@ -230,7 +229,7 @@ public sealed class HttpClientRedirectTests
                     return await SideBySide.DescribeAsync(response);
                 });
                 theirs ??= run.Program;
-                Assert.Equal((which, which == SideBySideHandler.Blocking && content == "read once" ? "InvalidOperationException" : theirs), (which, run.Program));
+                Assert.Equal((which, theirs), (which, run.Program));
                 byte[] sent = await Contents(content).ReadAsByteArrayAsync(Token);
                 Assert.Equal((which, content == "read once" ? 1 : 2), (which, run.Requests.Count));
                 Assert.All(run.Requests, request => Assert.True(sent.AsSpan().SequenceEqual(request.Body), $"{which}: {request.Body.Length} octets of {sent.Length}"));
@@ -897,8 +896,7 @@ public sealed class HttpClientRedirectTests
         }
     }
 
-    /// <summary>A token that was cancelled while the redirect came is asked before the next hop: nobody waits for that request any more, so no server carries it out. (The blocking engine's exchange
-    /// runs to its end whatever the token says, so there it is the stage that asks.)</summary>
+    /// <summary>A token that was cancelled while the redirect came is asked before the next hop: nobody waits for that request any more, so no server carries it out.</summary>
     /// <param name="which">Whose handler.</param>
     /// <returns>The test.</returns>
     [Theory]
@@ -948,6 +946,8 @@ public sealed class HttpClientRedirectTests
     [InlineData(SideBySideHandler.DotNet, true)]
     [InlineData(SideBySideHandler.Workers, false)]
     [InlineData(SideBySideHandler.Workers, true)]
+    [InlineData(SideBySideHandler.Blocking, false)]
+    [InlineData(SideBySideHandler.Blocking, true)]
     public async Task EndsAtTheCallersWordAtALaterHop(SideBySideHandler which, bool byTimeout)
     {
         Platform.RequireLinuxX64();
@@ -972,13 +972,57 @@ public sealed class HttpClientRedirectTests
                 await source.CancelAsync();
             }
 
+            // (HttpClient's exception, with a TimeoutException inside where its own time ran out)
             Exception end = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sending);
-            return $"{SideBySide.Describe(end)}, {end.InnerException?.GetType().Name}";
+            return $"{SideBySide.Describe(end)}{(end.InnerException is TimeoutException ? ", TimeoutException" : "")}";
         });
-        Assert.Equal(byTimeout ? "TaskCanceledException, TimeoutException" : "TaskCanceledException, TaskCanceledException", run.Program);
+        Assert.Equal(byTimeout ? "TaskCanceledException, TimeoutException" : "TaskCanceledException", run.Program);
     }
 
-    // ------------------------------------------------------------------------------------------------- credentials, and TLS
+    // ------------------------------------------------------------------------------------------------- with the other stages, and TLS
+
+    /// <summary>A redirect's content is nobody's to read, so nobody decodes it: one that is not what its Content-Encoding says stands in no request's way, and the last answer's is decoded.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task DecodesNoRedirectsContent()
+    {
+        Platform.RequireLinuxX64();
+        byte[] coded = CodedContent.Code("gzip", Encoding.ASCII.GetBytes("there, in full"));
+        SideBySideRun run = await SideBySide.AgreeAsync(request => request.Target == "/from"
+                ? Moved(302, "/to", "Content-Encoding: gzip\r\n", "no gzip at all")
+                : new UpstreamReply([.. Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {coded.Length}\r\n\r\n"), .. coded]),
+            SideBySide.Get("/from"), settings => settings.AutomaticDecompression = DecompressionMethods.GZip);
+        Assert.Contains("its content: \"there, in full\"", run.Program, StringComparison.Ordinal);
+        Assert.Equal(["gzip", "gzip"], run.Requests.Select(request => request.Header("Accept-Encoding")));
+    }
+
+    /// <summary>
+    /// A challenge at the place a redirect led to is answered with credentials that are for that place, and with no others: whoever could redirect a request would have the password else. (.NET's
+    /// CredentialIsNetworkCredentialUriRedirect and CredentialIsCredentialCacheUriRedirect.) A challenge before the redirect is answered with either.
+    /// </summary>
+    /// <param name="credentials">Which credentials the handler has.</param>
+    /// <param name="expected">What each request was sent with, "-" for no Authorization.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("NetworkCredential", "/from - /from Basic dTpw /to -")]
+    [InlineData("CredentialCache", "/from - /from Basic dTpw /to - /to Basic dTpw")]
+    public async Task GivesNoPasswordToAPlaceItIsNotFor(string credentials, string expected)
+    {
+        Platform.RequireLinuxX64();
+        var user = new NetworkCredential("u", "p");
+        var cache = new CredentialCache();                          // (the runs' ports differ, so each finds its own entry)
+        SideBySideRun run = await SideBySide.AgreeAsync(request => request.Header("Authorization") is null
+                ? UpstreamReply.Raw("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\nContent-Length: 0\r\n\r\n")
+                : request.Target == "/from" ? Moved(302, "/to") : There(request),
+            async (client, origin) =>
+            {
+                cache.Add(origin, "Basic", user);
+                using HttpResponseMessage response = await client.GetAsync(new Uri(origin, "/from"), Token);
+                return await SideBySide.DescribeAsync(response);
+            }, settings => settings.Credentials = credentials == "CredentialCache" ? cache : user);
+        Assert.Equal(expected, string.Join(" ", run.Requests.Select(request => $"{request.Target} {request.Header("Authorization") ?? "-"}")));
+        Assert.StartsWith(credentials == "CredentialCache" ? "HTTP/1.1 200 OK to GET http://127.0.0.1:PORT/to" : "HTTP/1.1 401 Unauthorized to GET http://127.0.0.1:PORT/to", run.Program, StringComparison.Ordinal);
+    }
 
     /// <summary>
     /// A credential that names no place is for the first hop alone (<see cref="RequestMarks.CredentialsWithheld"/>, .NET's disableAuthOnRedirect), whatever the redirect; one out of a <see cref="CredentialCache"/>, tied to

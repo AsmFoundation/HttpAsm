@@ -27,7 +27,7 @@ namespace HttpAsm.Net.Http.Stages;
 /// <para>
 /// It departs from .NET's in what it does not follow or send, each for the caller's safety: a Location with a user before its host, or with another scheme than http and
 /// https, is handed back, where .NET's handler goes there; and the program's own Host, Cookie, Referer and Origin fields stay behind at another origin, where .NET's
-/// sends them along. (RedirectTests has what .NET's does with each, run beside it.)
+/// sends them along. And in the small print of addresses: a letter in Latin-1, a percent-encoded host, the zone of a link-local address. HttpClientRedirectTests holds both handlers to each.
 /// </para>
 /// </remarks>
 internal sealed class RedirectHandler : HttpMessageHandlerStage

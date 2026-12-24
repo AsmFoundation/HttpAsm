@@ -56,7 +56,9 @@ and a v2 version SSE4.2 (see [CPU tiers](../cpu-tiers.md)).
 `httpasm_h1_parse_response` reads one response head for a request whose method it is told (HEAD and
 CONNECT decide the framing). An obsolete line folding is replaced with spaces in place, as RFC 9112 5.2
 requires of a user agent. A 1xx comes back marked bodiless: the caller reads the final answer after it. A 2xx to CONNECT opens a
-tunnel whatever its framing fields hold, one that cannot be read too (RFC 9112 6.3): the octet behind the head is the tunnel's.
+tunnel whatever its framing fields hold, one that cannot be read too (RFC 9112 6.3): the octet behind the head is the tunnel's. A
+status line that ends with its code, without the space that a server must send behind it (RFC 9112 4), is read
+with an empty reason.
 
 ## Writers
 

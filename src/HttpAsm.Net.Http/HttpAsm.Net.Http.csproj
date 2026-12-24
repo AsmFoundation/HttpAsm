@@ -33,17 +33,6 @@
     build here, and is named below; the part that takes it over takes its line out.
   -->
   <ItemGroup>
-    <!-- the part "content codings" -->
-    <Compile Remove="Stages/DecompressionHandler.cs" />
-  </ItemGroup>
-  <ItemGroup>
-    <!-- the part "credentials" -->
-    <Compile Remove="Stages/AuthenticationHelper.cs" />
-    <Compile Remove="Stages/AuthenticationHelper.Digest.cs" />
-    <Compile Remove="Stages/AuthenticationHelper.NtAuth.cs" />
-    <Compile Remove="Stages/PreAuthCredentialCache.cs" />
-  </ItemGroup>
-  <ItemGroup>
     <!-- the part "proxies" -->
     <Compile Remove="Stages/HttpConnectionPoolManager.cs" />
   </ItemGroup>

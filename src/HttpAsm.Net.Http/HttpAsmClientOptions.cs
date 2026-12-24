@@ -1,4 +1,5 @@
 using System.Net;
+using HttpAsm.Net.Http.Stages;
 
 namespace HttpAsm.Net.Http;
 
@@ -376,8 +377,13 @@ public sealed class HttpAsmClientOptions
     /// handed back as it came, its Location the caller's to read. Past the limit the last 3xx answer is handed back, not an exception.
     /// </summary>
     /// <remarks>
+    /// <para>
+    /// Handed back too, whatever the limit: a redirect from https to http, one that names a user or another scheme than http and https, and one without a Location.
+    /// </para>
+    /// <para>
     /// Footgun: a server chooses where a redirect leads. In a program that fetches addresses other people give it, a stranger's answer
     /// can lead to one inside its network that no stranger can reach: set 0 there, and judge each Location before following it.
+    /// </para>
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below 0.</exception>
     public int MaxRedirects
@@ -412,7 +418,18 @@ public sealed class HttpAsmClientOptions
     /// <para>
     /// While nobody set this, what a program did not ask for is kept from surprising it: a request that names its own Accept-Encoding
     /// gets its answer as it came. Once set, whatever to, the rule is .NET's: every answer in one of these codings is decoded,
-    /// whatever the request said. Either way a request for a range asks for no coding: a range of coded octets decodes to nothing.
+    /// whatever the request said, and what the request does not name is added to its Accept-Encoding. Either way a request for a range
+    /// asks for no coding unless it names one itself, and a part (206) is never decoded: a part of coded octets decodes to nothing.
+    /// </para>
+    /// <para>
+    /// A content that cannot be decoded fails where it is read, and so does one that ends in the middle, which .NET's handler hands over
+    /// as if it were whole. While nobody set this, as any broken answer: an <see cref="HttpRequestException"/> from
+    /// <see cref="HttpClient"/>'s methods, an <see cref="HttpIOException"/> from the content's stream. Once set, as .NET's handler:
+    /// an <see cref="InvalidDataException"/> from both.
+    /// </para>
+    /// <para>
+    /// Footgun: a few coded octets can stand for millions. Nothing is decoded before it is read, so a program that reads a stranger's
+    /// answer bounds how much it reads: <see cref="HttpClient.MaxResponseContentBufferSize"/> counts the decoded octets.
     /// </para>
     /// <para>
     /// The type is .NET's; <c>Zstandard</c> is a member of it from .NET 11 on, and 8 under .NET 10, where
@@ -431,6 +448,10 @@ public sealed class HttpAsmClientOptions
     /// <summary>(C5) Whether a program chose <see cref="Decompression"/> itself: then .NET's rule holds for a request that names its own
     /// Accept-Encoding.</summary>
     internal bool DecompressionIsSet => _decompression is not null;
+
+    /// <summary>(C5) What the engines write into the head of a request that says nothing of codings itself (<see cref="Internal.RequestScratch.Encode"/>): every coding, while nobody set
+    /// <see cref="Decompression"/>; null once somebody did, for the stage then puts them into the request's own message, as .NET's handler does.</summary>
+    internal string? AskedCodings => DecompressionIsSet ? null : DecompressionHandler.Everything;
 
     /// <summary>
     /// (C5) What answers a server that asks who is there (401): null, the default, leaves the 401 to the caller. A

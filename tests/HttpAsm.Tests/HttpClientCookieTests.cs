@@ -117,6 +117,19 @@ public sealed class HttpClientCookieTests
         Assert.Equal("s200=1; s201=1; s206=1; s300=1; s303=1; s400=1; s401=1; s403=1; s404=1; s407=1; s418=1; s500=1; s503=1; s204=1; s304=1; late=1", Cookies(run).Last());
     }
 
+    /// <summary>A challenge's cookies go with its answer, and those of the answer's own response with the next request. (.NET's GetAsyncWithBasicAuth_ReceiveSetCookie_CookieSent.)</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task AChallengesCookiesGoWithItsAnswer()
+    {
+        Platform.RequireLinuxX64();
+        SideBySideRun run = await SideBySide.AgreeAsync(request => request.Header("Authorization") is null
+                ? UpstreamReply.Raw("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\nSet-Cookie: asked=1; Path=/\r\nContent-Length: 0\r\n\r\n")
+                : Sets("sid=2; Path=/"),
+            Asks("/a", "/b"), settings => settings.Credentials = new NetworkCredential("u", "p"));
+        Assert.Equal(["-", "asked=1", "asked=1; sid=2", "asked=1; sid=2"], Cookies(run));
+    }
+
     /// <summary>
     /// The way through a login: a redirect's cookies are there for its next hop, whose own are there for the one after it, each by the path it is for; and what the program added itself goes to
     /// the hops it is for. (.NET's GetAsync_Redirect_CookiesArePreserved, GetAsyncWithRedirect_ReceiveSetCookie_CookieSent and GetAsyncWithRedirect_SetCookieContainer_CorrectCookiesSent.)

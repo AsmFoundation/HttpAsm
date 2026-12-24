@@ -3103,6 +3103,29 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_client_connect")]
     internal static partial nint ClientConnect(HttpAsmAddress* address, uint timeoutMs, int* error);
 
+    /// <summary>httpasm_client *httpasm_client_create(void) (M5's client, C5): a client without a connection.</summary>
+    /// <returns>The client, or null.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_create")]
+    internal static partial nint ClientCreate();
+
+    /// <summary>int httpasm_client_open(client, address, timeout_ms, config, options) (M5's client, C5): its one
+    /// connection, over TLS with a config.</summary>
+    /// <param name="client">The client, not opened before.</param>
+    /// <param name="address">IPv4 or IPv6 and its port.</param>
+    /// <param name="timeoutMs">The connect and I/O timeout (0: none).</param>
+    /// <param name="config">An initialized configuration (kept by pointer), or null: in the clear.</param>
+    /// <param name="options">The connection's options, or null.</param>
+    /// <returns>0; what the connects give as *error; -EISCONN; -ECANCELED.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_open")]
+    internal static partial int ClientOpen(nint client, HttpAsmAddress* address, uint timeoutMs, TlsClientConfig* config, TlsClientOptions* options);
+
+    /// <summary>int httpasm_client_cancel(client) (M5's client, C5): the calls of the client's own thread end with
+    /// -ECANCELED. Never beside or after <see cref="ClientClose"/>.</summary>
+    /// <param name="client">The client.</param>
+    /// <returns>0, or -EOPNOTSUPP for a QUIC client.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_cancel")]
+    internal static partial int ClientCancel(nint client);
+
     /// <summary>int httpasm_client_send(client, request, body, length, response).</summary>
     /// <param name="client">The client.</param>
     /// <param name="request">The request.</param>
