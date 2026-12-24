@@ -111,6 +111,22 @@ public sealed class HttpClientErrorTests
         }
     }
 
+    /// <summary>A name longer than the 255 characters that a resolver takes: a failed request, not the resolver's complaint about an argument. (What is inside differs: that complaint in ours, a socket's
+    /// error without a name in .NET's.)</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task TellsThatANameIsTooLong()
+    {
+        Platform.RequireLinuxX64();
+        string host = string.Join('.', Enumerable.Repeat(new string('a', 60), 5));
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            using HttpClient client = SideBySide.Client(which);
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"http://{host}/", TestContext.Current.CancellationToken));
+            Assert.True(failure is { HttpRequestError: HttpRequestError.ConnectionError, InnerException: not null }, $"{which}: {failure}");
+        }
+    }
+
     /// <summary>A server whose certificate nobody vouches for: the kind, and inside it the exception by which programs tell a certificate from a cable.</summary>
     /// <returns>The test.</returns>
     [Fact]

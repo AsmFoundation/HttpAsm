@@ -135,44 +135,72 @@ public sealed class HttpClientCancelTests
     }
 
     /// <summary>
-    /// (C5) A cancel harms the request it is for and no other: tokens that are cancelled at any moment around their answer's, a request without one behind each on the same handler. That one is answered every
-    /// time: a connection whose cancel came behind its answer must not be given on.
+    /// (C5) A cancel harms the request it is for and no other. The server cancels, from the thread that answers, at one of four moments: before its answer, at once behind it, some microseconds behind it, and
+    /// behind it with a garbage collection in between. A request without a token follows each on the same handler and is answered every time: a connection whose cancel came behind its answer must not be
+    /// given on.
     /// </summary>
+    /// <param name="engine">The engine.</param>
     /// <returns>The test.</returns>
-    /// <remarks>The moment that matters lasts a microsecond: with an engine that kept such a connection, 1 or 2 of the 2,000 rounds failed on the lab.</remarks>
+    /// <remarks>The collection holds a moment of the blocking engine's open that lasts a microsecond otherwise: the answer is whole, and its call is not back yet. The client's thread is done in the library and
+    /// waits at the runtime's border until the collection is over; the thread that collected goes on at once, and its cancel comes before that one is awake. With an engine that kept such a client, 163 to 219 of the 500 rounds behind a collection failed on the lab, and 1 to 4 of 500 at the other moments.</remarks>
     [Theory]
     [InlineData(HttpAsmClientEngine.Workers)]
     [InlineData(HttpAsmClientEngine.Blocking)]
     public async Task HarmsNoOtherRequest(HttpAsmClientEngine engine)
     {
         Platform.RequireLinuxX64();
-        using var upstream = new ScriptedUpstream(_ => UpstreamReply.Ok("ok"));
+        const int BeforeTheAnswer = 0, SomewhatBehind = 2, BehindACollection = 3, Moments = 4, Rounds = 2_000;
+        byte[] answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray();
+        CancellationTokenSource? due = null;
+        int round = 0;
+        using var cancels = new SemaphoreSlim(0);
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            while (RawUpstream.TryReadHead(socket, out string _, out List<byte> _))
+            {
+                // None: the request behind a round's, which nobody cancels.
+                CancellationTokenSource? cancel = Interlocked.Exchange(ref due, null);
+                int moment = round % Moments;
+                if (cancel is not null && moment == BeforeTheAnswer)
+                {
+                    cancel.Cancel();
+                    cancels.Release();
+                    cancel = null;
+                }
+
+                socket.Send(answer);
+                if (cancel is null)
+                {
+                    continue;
+                }
+
+                if (moment == BehindACollection)
+                {
+                    GC.Collect(0);
+                }
+                else if (moment == SomewhatBehind)
+                {
+                    var wait = Stopwatch.StartNew();
+                    while (wait.Elapsed.TotalMicroseconds < round / Moments % 100)
+                    {
+                        Thread.SpinWait(5);
+                    }
+                }
+
+                cancel.Cancel();
+                cancels.Release();
+            }
+        });
         using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = engine, Workers = 1, MaxConnectionsPerOrigin = 1 }));
         var origin = new Uri($"http://127.0.0.1:{upstream.Port}/");
-        // How long an answer takes here, for cancels spread around it.
-        var clock = Stopwatch.StartNew();
-        for (int i = 0; i < 100; i++)
-        {
-            Assert.Equal("ok", await client.GetStringAsync(origin, TestContext.Current.CancellationToken));
-        }
-
-        double usual = clock.Elapsed.TotalMicroseconds / 100;
         int cancelled = 0, answered = 0;
-        for (int i = 0; i < 2_000; i++)
+        for (; round < Rounds; round++)
         {
             using var cancel = new CancellationTokenSource();
-            Task<HttpResponseMessage> request = client.GetAsync(origin, HttpCompletionOption.ResponseHeadersRead, cancel.Token);
-            double until = usual * (i % 40) / 20;                               // from at once to twice the usual time
-            var wait = Stopwatch.StartNew();
-            while (wait.Elapsed.TotalMicroseconds < until)
-            {
-                Thread.SpinWait(10);
-            }
-
-            cancel.Cancel();
+            Volatile.Write(ref due, cancel);
             try
             {
-                using HttpResponseMessage response = await request;
+                using HttpResponseMessage response = await client.GetAsync(origin, HttpCompletionOption.ResponseHeadersRead, cancel.Token);
                 answered++;
             }
             catch (OperationCanceledException)
@@ -180,10 +208,11 @@ public sealed class HttpClientCancelTests
                 cancelled++;
             }
 
+            Assert.True(await cancels.WaitAsync(10_000, TestContext.Current.CancellationToken), $"round {round} never reached the server");
             Assert.Equal("ok", await client.GetStringAsync(origin, TestContext.Current.CancellationToken));
         }
 
-        Assert.True(cancelled > 20 && answered > 20, $"{cancelled} cancelled, {answered} answered: the cancels were not around the answers");
+        Assert.True(cancelled >= Rounds / Moments && answered > 20, $"{cancelled} cancelled, {answered} answered: the cancels were not around the answers");
     }
 }
 

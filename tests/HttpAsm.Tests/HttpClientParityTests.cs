@@ -36,6 +36,27 @@ public sealed class HttpClientParityTests
         Assert.Equal("done", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
     }
 
+    /// <summary>(C5) A field that a program gave several values goes out as one line, its values apart as .NET's handler writes them: a User-Agent's products by a space, cookies by "; ", all others by a comma.</summary>
+    [Fact]
+    public async Task JoinsTheValuesOfAField()
+    {
+        Platform.RequireLinuxX64();
+        SideBySideRun run = await SideBySide.AgreeAsync(_ => UpstreamReply.Ok("ok"), SideBySide.Send(origin =>
+        {
+            var request = new HttpRequestMessage(HttpMethod.Get, origin);
+            request.Headers.UserAgent.ParseAdd("a/1 (b; c) d/2");
+            request.Headers.Accept.ParseAdd("text/html, text/plain; q=0.5");
+            request.Headers.Via.ParseAdd("1.1 one, 1.1 two");
+            request.Headers.Add("Cookie", ["x=1", "y=2"]);
+            request.Headers.Add("X-Mine", ["1", "2"]);
+            return request;
+        }));
+        Assert.Contains("  user-agent: a/1 (b; c) d/2\n", run.Server, StringComparison.Ordinal);
+        Assert.Contains("  cookie: x=1; y=2\n", run.Server, StringComparison.Ordinal);
+        Assert.Contains("  via: 1.1 one, 1.1 two\n", run.Server, StringComparison.Ordinal);
+        Assert.Contains("  x-mine: 1, 2\n", run.Server, StringComparison.Ordinal);
+    }
+
     /// <summary>A HEAD request: the answer's Content-Length kept among the content's headers, no body read.</summary>
     /// <param name="engine">The engine.</param>
     [Theory]

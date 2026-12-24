@@ -31,7 +31,9 @@ held the request, a thread of the pool and one of the origin's connections. Both
 - An answer without a Content-Length shows none. One of our own making had stood beside the server's `Transfer-Encoding: chunked`.
 - `ReasonPhrase` is the server's own over HTTP/1.1, empty where the server gave none.
 - `HttpRequestException.HttpRequestError` says what failed (the name, the connection, TLS, a cut or a broken answer), with .NET's own exception inside; it had been `Unknown` for all of them.
-- A copy of a content to a stream of the program's writes what came as it comes. It had gathered a megabyte first, so an event stream passed on stood still. Not released yet.
+- A copy of a content to a stream of the program's writes what came as it comes. It had gathered a megabyte first, so an event stream passed on stood still.
+- A `User-Agent` of several products, as .NET's typed `UserAgent` property holds it, goes out with spaces between them. It had gone out with commas, "a/1, (b), c/2".
+- A host name longer than any name is fails its request with an `HttpRequestException`. The resolver's `ArgumentOutOfRangeException` had come out. Not released yet.
 
 ### Changed: an upstream tells a broken rule apart from an errno (2026-12-24)
 
