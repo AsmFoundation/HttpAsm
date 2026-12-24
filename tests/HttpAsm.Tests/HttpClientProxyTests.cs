@@ -606,8 +606,8 @@ public sealed class HttpClientProxyTests
     }
 
     /// <summary>
-    /// A proxy that means harm, or is broken, costs a request its answer and no more: a head past the limit, a refusal whose content has no end, octets of no TLS where the server's handshake is due, a silence - each ends the request, and in .NET's
-    /// words but for the last, which is the connection's failure here and a cancellation there. A hundred interim answers are none of these.
+    /// A proxy that means harm, or is broken, costs a request its answer and no more: a head past the limit, interim answers without an end, a refusal whose content has no end, octets of no TLS where the server's handshake is due, a silence - each
+    /// ends the request, and in .NET's words but for the last, which is the connection's failure here and a cancellation there. A hundred interim answers are none of these.
     /// </summary>
     /// <param name="which">Whose handler.</param>
     /// <param name="how">What it says to a CONNECT.</param>
@@ -616,6 +616,8 @@ public sealed class HttpClientProxyTests
     [Theory]
     [InlineData(SideBySideHandler.DotNet, "a head of a megabyte", "HttpRequestException: ConfigurationLimitExceeded")]
     [InlineData(SideBySideHandler.Workers, "a head of a megabyte", "HttpRequestException: ConfigurationLimitExceeded")]
+    [InlineData(SideBySideHandler.DotNet, "interim answers without an end", "HttpRequestException: ConfigurationLimitExceeded")]
+    [InlineData(SideBySideHandler.Workers, "interim answers without an end", "HttpRequestException: ConfigurationLimitExceeded")]
     [InlineData(SideBySideHandler.DotNet, "a refusal without an end", "HttpRequestException: ProxyTunnelError, status 403")]
     [InlineData(SideBySideHandler.Workers, "a refusal without an end", "HttpRequestException: ProxyTunnelError, status 403")]
     [InlineData(SideBySideHandler.DotNet, "a server of no TLS", "HttpRequestException: SecureConnectionError")]
@@ -640,6 +642,14 @@ public sealed class HttpClientProxyTests
                     for (int i = 0; i < 1000; i++)
                     {
                         hop.Send($"X-Field: {thousand}\r\n");
+                    }
+
+                    break;
+                case "interim answers without an end":
+                    string hundred = string.Concat(Enumerable.Repeat("HTTP/1.1 102 Processing\r\n\r\n", 100));
+                    for (int i = 0; i < 100_000; i++)
+                    {
+                        hop.Send(hundred);
                     }
 
                     break;

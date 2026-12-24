@@ -72,8 +72,8 @@ internal static unsafe partial class Native
     /// <summary>HTTPASM_UPSTREAM_PROXY_SOCKS5: to a name, an IPv4 or an IPv6 address.</summary>
     internal const uint ProxySocks5 = 5;
 
-    /// <summary>HTTPASM_ERROR_PROXY: the bit of every code that says that the way to the origin failed, and that nothing of the request was sent towards
-    /// it. Below <see cref="ErrorProxyStatus"/> the rest of the code says what, with the proxy where the origin would be.</summary>
+    /// <summary>HTTPASM_ERROR_PROXY: the bit of every code that says that the way to the origin failed, and that the same request may go another way,
+    /// whatever its method. Below <see cref="ErrorProxyStatus"/> the rest of the code says what, with the proxy where the origin would be.</summary>
     internal const int ErrorProxy = 0x10000;
 
     /// <summary>HTTPASM_ERROR_PROXY_STATUS: + the status with which the proxy refused CONNECT.</summary>

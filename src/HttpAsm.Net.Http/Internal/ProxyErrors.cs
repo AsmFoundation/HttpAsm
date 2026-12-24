@@ -6,7 +6,8 @@ namespace HttpAsm.Net.Http.Internal;
 
 /// <summary>
 /// (C5) What a request hears when the way through a proxy failed (httpasm.h's HTTPASM_ERROR_PROXY codes): the exception that .NET's handler throws for
-/// the same failure, with the proxy named in its message. Whatever of these it is, nothing of the request went to the origin.
+/// the same failure, with the proxy named in its message. Whatever of these it is, the same request may go another way, whatever its method: nothing
+/// of it went to the origin, or the origin had said of an earlier connection that it had not processed it.
 /// </summary>
 internal static class ProxyErrors
 {
