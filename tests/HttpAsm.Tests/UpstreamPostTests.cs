@@ -137,8 +137,12 @@ public sealed class UpstreamPostTests
     /// posts during the worker's end lands on its stack, still open, and is ended there (ha_up_free's last step); one
     /// posted after that finds the stack closed and is refused - -ECANCELED returned, done() never called.
     /// </summary>
-    [Fact]
-    public async Task CancelsWhatTheStopFinds()
+    /// <param name="credentials">(C5) The requests have an Authorization: their octets are wiped before they are freed, on both of these ways too
+    /// (tests/native/leftovers looks for what stays).</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancelsWhatTheStopFinds(bool credentials)
     {
         Platform.RequireLinuxX64();
         using var fast = new ScriptedUpstream(_ => UpstreamReply.Ok("ok"));
@@ -148,11 +152,13 @@ public sealed class UpstreamPostTests
         // is how this test learns that the worker is stopping.
         nint upFast = TestProxy.Upstream(fast.Port, o => o with { KeepaliveMs = 60_000 });
         nint upQuiet = TestProxy.Upstream(quiet.Port);
+        (string, string)[] fields = credentials ? [("Authorization", "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==")] : [];
+        engine.RepostFields = fields;
         try
         {
-            Assert.Equal(0, engine.Post(upFast, "GET", "/warm"));
+            Assert.Equal(0, engine.Post(upFast, "GET", "/warm", fields));
             Assert.Equal(200, engine.Wait(1)[0].Status);
-            Assert.Equal(0, engine.Post(upQuiet, "GET", "/never"));
+            Assert.Equal(0, engine.Post(upQuiet, "GET", "/never", fields));
             Assert.True(SpinWait.SpinUntil(() => quiet.Requests.Count == 1, 10_000));
             Task stop = Task.Run(() => Native.ServerStop(engine.Server), TestContext.Current.CancellationToken);
             Assert.True(SpinWait.SpinUntil(() => fast.PeerCloses == 1, 10_000), "the stop never closed the idle connection");
@@ -161,7 +167,7 @@ public sealed class UpstreamPostTests
             // its done() posts once more, and that one is taken and ended the same way.
             engine.RepostUpstream = upFast;
             Interlocked.Exchange(ref engine.RepostBudget, 1);
-            Assert.Equal(0, engine.Post(upFast, "GET", "/during"));
+            Assert.Equal(0, engine.Post(upFast, "GET", "/during", fields));
             Assert.All(engine.Wait(2), d => Assert.Equal(Ecanceled, d.Error));
             Assert.Equal(new[] { 0 }, engine.Reposts.ToArray());
 
@@ -452,6 +458,9 @@ internal sealed unsafe class PostEngine : IDisposable
     /// <summary>Where a done() posts again (0: never).</summary>
     public nint RepostUpstream { get; set; }
 
+    /// <summary>(C5) The fields of what a done() posts again; none by default. Set before <see cref="RepostUpstream"/>: the worker reads both.</summary>
+    public (string Name, string Value)[] RepostFields { get; set; } = [];
+
     /// <summary>What each post again made from a done() returned, in order.</summary>
     public ConcurrentQueue<int> Reposts { get; } = new();
 
@@ -647,7 +656,7 @@ internal sealed unsafe class PostEngine : IDisposable
         bool wasInPost = inPost;                                    // read before a post again sets and clears it
         if (error == -125 && engine.RepostUpstream != 0 && Interlocked.Decrement(ref engine.RepostBudget) >= 0)
         {
-            engine.Reposts.Enqueue(engine.Post(engine.RepostUpstream, "GET", "/again"));
+            engine.Reposts.Enqueue(engine.Post(engine.RepostUpstream, "GET", "/again", engine.RepostFields));
         }
 
         string body = response is null || response->BodyLength == 0 ? "" : Encoding.Latin1.GetString(response->Body, (int)response->BodyLength);

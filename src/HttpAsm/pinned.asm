@@ -82,10 +82,8 @@ ha_pin_answer:
     cmp     eax, 407
     jne     .no
 .challenged:
-    mov     eax, [PA_HEAD + httpasm_response_head.flags]
-    and     eax, HTTPASM_RESPONSE_HEAD_KEEP_ALIVE | HTTPASM_RESPONSE_HEAD_UNTIL_CLOSE
-    cmp     eax, HTTPASM_RESPONSE_HEAD_KEEP_ALIVE
-    jne     .no
+    test    dword [PA_HEAD + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_KEEP_ALIVE
+    jz      .no                             ; (nor has an answer that the close delimits this flag: h1/response.asm)
     mov     rax, [rbx + UPX + upx.send]
     cmp     dword [rax + usend.close], 0
     jne     .no
@@ -163,7 +161,8 @@ ha_pin_wait:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_pin_unlink: a connection off its pool's list of those that wait: taken, unpinned, or closing (up_close).
+; ha_pin_unlink: a connection off its pool's list of those that wait: it goes on (ha_pin_take, ha_pin_released: whoever has it next writes its state at
+;   once), or it closes (up_close, which asks the state US_PINNED whether it is on the list).
 ;   In: rdi = conn (on it). Clobbers rax, rcx, rdx. Keeps the rest.
 ; -----------------------------------------------------------------------------
 global ha_pin_unlink:function hidden (ha_pin_unlink.end - ha_pin_unlink)
@@ -182,10 +181,7 @@ ha_pin_unlink:
     jz      .last
     mov     [rcx + UPX + upx.prev_idle], rax
 .last:
-    xor     eax, eax
-    mov     [rdi + UPX + upx.next_idle], rax
-    mov     [rdi + UPX + upx.prev_idle], rax
-    ret
+    ret                                     ; (its own links say nothing off a list: what puts it on one writes both)
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -228,8 +224,8 @@ pin_find:
     ret
 
 ; -----------------------------------------------------------------------------
-; ha_pin_take: a post that names a connection, off the posts' stack: it goes over that one, taken off the list and looked at as up_dispatch
-;   looks at an idle one, or done() hears why it does not, and nothing of it was sent: -ENOTCONN when that connection is gone - closed, unpinned, its number never
+; ha_pin_take: a post that names a connection, off the posts' stack: it goes over that one, once a look at it, as up_dispatch looks at an idle one, finds it
+;   open. Or done() hears why it does not, and nothing of it was sent: -ENOTCONN when that connection is gone - closed, unpinned, its number never
 ;   given, or another upstream's -, -EBUSY when the answer that named it is not whole yet. The number is over either way
 ;   but the last.
 ;   In: rdi = the pool of the post's upstream, rsi = usend (.pin set; on no list). Clobbers the caller-saved registers.
@@ -253,14 +249,10 @@ ha_pin_take:
     mov     r13, [r13 + UPX + upx.next_idle]
     jmp     .each
 .found:
-    mov     rdi, r13
-    call    ha_pin_unlink
-    mov     qword [r13 + UPX + upx.pinned], 0
-    mov     dword [r13 + conn.state], US_SENDING    ; off the list: up_close must not unlink it again
     cmp     qword [r13 + UPX + upx.tls], 0
     jne     .tls
     ; Still open? One look without waiting, as up_dispatch has it: nothing there is the usual answer, and the end of the stream, or octets
-    ; that no request asked for, mean that this connection carries no more.
+    ; that no request asked for, mean that this connection carries no more (whether the look takes them is no matter then).
     mov     edi, [r13 + conn.fd]
     mov     rsi, rsp
     mov     edx, 1
@@ -275,7 +267,7 @@ ha_pin_take:
     je      .take                           ; a signal, not the socket: nothing learned
 .gone:
     mov     rdi, r13
-    call    ha_up_close
+    call    ha_up_close                     ; (off the list, and its number with it)
     mov     rdi, rbx
     call    ha_up_pool_kick                 ; whoever waits for room may have its place
     mov     esi, -ENOTCONN
@@ -286,6 +278,9 @@ ha_pin_take:
     test    eax, eax
     jnz     .gone
 .take:
+    mov     rdi, r13
+    call    ha_pin_unlink
+    mov     qword [r13 + UPX + upx.pinned], 0
     mov     rdi, r13
     mov     rsi, r12
     call    ha_up_assign
@@ -336,10 +331,6 @@ ha_pin_released:
     cmp     dword [rax + conn.state], US_PINNED
     jne     .out
     mov     r12, rax
-    mov     rdi, rax
-    call    ha_pin_unlink
-    mov     dword [r12 + conn.state], US_SENDING    ; on no list (up_close)
-    mov     rdi, r12
     mov     rax, [r12 + UPX + upx.pool]
     mov     rcx, [rax + upool.upstream]
     mov     ecx, [rcx + upstream.lifetime_ms]
@@ -350,10 +341,14 @@ ha_pin_released:
     cmp     rdx, rcx
     jae     .past
 .idle:
+    mov     rdi, r12
+    call    ha_pin_unlink
+    mov     rdi, r12
     call    ha_up_idle
     jmp     .kick
 .past:
-    call    ha_up_close
+    mov     rdi, r12
+    call    ha_up_close                     ; (off the list too)
 .kick:
     mov     rdi, [r12 + UPX + upx.pool]     ; (a closed connection's memory stays to the turn's end)
     call    ha_up_pool_kick

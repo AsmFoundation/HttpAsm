@@ -140,9 +140,11 @@ public sealed unsafe class UpstreamPinTests
     [InlineData("HTTP/1.1 102 P||HTTP/1.1 401 U|WWW-Authenticate: NTLM|Content-Length: 2||no", After.Pinned)]
     [InlineData("HTTP/1.1 200 K|WWW-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||no", After.Idle)]
     [InlineData("HTTP/1.1 403 F|WWW-Authenticate: NTLM|Content-Length: 2||no", After.Idle)]
+    [InlineData("HTTP/1.1 403 F|Proxy-Authenticate: NTLM|Content-Length: 2||no", After.Idle)]
     [InlineData("HTTP/1.1 401 U|Proxy-Authenticate: NTLM|Content-Length: 2||no", After.Idle)]
     [InlineData("HTTP/1.1 407 P|WWW-Authenticate: NTLM|Content-Length: 2||no", After.Idle)]
     [InlineData("HTTP/1.1 401 U|WWW-Authenticate: Basic realm=\"NTLM\"|Content-Length: 2||no", After.Idle)]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: Digest realm=\"x\", nonce=\"y\", qop=\"auth\"|Content-Length: 2||no", After.Idle)]
     [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLMv2|Content-Length: 2||no", After.Idle)]
     [InlineData("HTTP/1.1 401 U|Content-Length: 2||no", After.Idle)]
     [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM|Connection: close|Content-Length: 2||no", After.Closed)]
@@ -556,6 +558,57 @@ public sealed unsafe class UpstreamPinTests
             Assert.Equal((0, 200), engine.Message(up, new PinMessage { Target = "/after" }).Finish().Outcome);
             Assert.Equal(["/", "/after"], origin.Requests.Select(r => r.Target));
         });
+    }
+
+    /// <summary>
+    /// A connection that waits goes as soon as its server ends it, though nobody names it: its place is somebody's who waits for one. After a whole answer, and
+    /// after one whose reader came later than its last octets, so that nothing was listened for on the connection when the answer ended.
+    /// </summary>
+    /// <param name="mode">How the message is posted.</param>
+    [Theory]
+    [InlineData(Mode.Copied)]
+    [InlineData(Mode.Streamed)]
+    public void GoesWithItsServer(Mode mode)
+    {
+        Platform.RequireLinuxX64();
+        Gate heard = new(), sent = new(), over = new();
+        using var origin = new StreamOrigin((socket, request) =>
+        {
+            if (request.Target == "/waits")
+            {
+                socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nafter"u8);
+                return Next.Serve;
+            }
+
+            socket.Send(Encoding.ASCII.GetBytes(ChallengeHead));
+            heard.Pass();
+            socket.Send(Encoding.ASCII.GetBytes(ChallengeRest));
+            sent.Open();
+            over.Pass();
+            socket.Shutdown(SocketShutdown.Send);
+            return Next.Hold;
+        });
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            StreamCall refused = engine.Message(up, new PinMessage(Mode: mode));
+            if (mode == Mode.Streamed)
+            {
+                refused.WaitHead();
+            }
+
+            heard.Open();
+            sent.Pass();
+            Pause.AtLeast(50);                                                      // (the octets are in the client's socket before anybody asks for them)
+            Assert.Equal((0, 401), refused.Finish().Outcome);
+            Assert.NotEqual(0ul, refused.Connection);
+            StreamCall waits = engine.Message(up, new PinMessage { Flags = 0, Target = "/waits" });
+            var clock = Stopwatch.StartNew();
+            over.Open();
+            Assert.Equal((0, 200), waits.Finish().Outcome);
+            Assert.InRange(clock.ElapsedMilliseconds, 0, 9_000);                    // (the wait's own end is response_timeout_ms away)
+            Assert.Equal(2, origin.Requests.Last().Connection);
+        }, o => o with { MaxConnections = 1, ResponseTimeoutMs = 15_000 });
     }
 
     /// <summary>
