@@ -61,6 +61,9 @@ One run of the scenario is a whole life, through the public API as any caller dr
   fetches over HTTP (a large body under the client's limit and deadline, a query too long for the fetch's
   frame, a name through the resolver, OCSP requests as GET and as POST); the online verification asking
   both responders, answering again from its cache, and fetching CRLs into its store.
+- **Cookies:** a store created, twelve cookies received, which make it ask for memory in each way it does (its first
+  piece, another for a cookie that does not fit, another for the domain of one that did). After a refusal the store must
+  hold what it held, and take the same cookie when it comes again.
 
 ## What fails, and what must hold
 
@@ -120,7 +123,7 @@ HTTP/2 server: the copy of an answer's rest that waited for a window, when the o
 - **Give every step a row of its own.** The worker threads' allocations are named by step, in tables with
   room for a fixed number of steps; past the last, steps share its row and their sites are named alike.
   The scenario had grown to 29 steps against room for 24 - found on 2026-12-12, when the upstream client's
-  steps listed their sites under "the trust stores' loads". The tables hold 64 now, for the scenario's 58.
+  steps listed their sites under "the trust stores' loads". The tables hold 64 now, for the scenario's 59.
 - **End a step where nothing allocates after it.** A step ends when its request is answered, and the upstream client gives a
   large input back after it told the answer: the small block that replaces it was named by whichever thread was quicker, and
   a sweep whose counting runs and child disagreed never failed it. On 2026-12-23 the coverage gate showed the branch
