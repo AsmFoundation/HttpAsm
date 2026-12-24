@@ -16,7 +16,7 @@
  * For each order:
  *   - the reader's answer is the store's as it was before the change, or after it, or after one of its several calls; never of two of them;
  *   - the store then answers as after the change;
- *   - nobody touches an octet behind the store's memory: posix_memalign is this program's, and each piece it gives ends where an inaccessible page begins.
+ *   - nobody touches an octet behind the store's memory: its allocators are this program's, and each piece they give ends where an inaccessible page begins.
  *     (A stale pointer leads to a block that is another cookie's by now. That is meant; but the lengths of two cookies, mixed, would lead past the block.)
  *   - both calls end.
  * The changes are the scenarios' below: each way a store has to change, under readers that write a Cookie value, that sweep, that list, and beside a second writer.
@@ -80,9 +80,10 @@ enum {
 /* A piece of memory the store asked for, and what it held when it was taken down. */
 static struct { size_t size; uint8_t *at, *kept; int used, was_used; } pieces[PIECES];
 static httpasm_cookies *store;
-static uint8_t *kept_buckets;   /* (the one table that calloc made) */
+static int making;              /* a store is being created: what calloc is asked for is its table of buckets */
 
-/* The C library's own, which this program's free passes everything else to. */
+/* The C library's own, which this program's pass everything else to. */
+extern void *__libc_calloc(size_t, size_t);
 extern void __libc_free(void *);
 
 /* posix_memalign: the store's allocator but for its table of buckets. The piece ends where the inaccessible pages begin, but for what the alignment asks; its pages are used again for the
@@ -109,6 +110,14 @@ int posix_memalign(void **p, size_t alignment, size_t n)
     return 0;
 }
 
+void *calloc(size_t count, size_t n)
+{
+    void *p;
+    if (!making)
+        return __libc_calloc(count, n);
+    return posix_memalign(&p, 16, count * n) == 0 ? memset(p, 0, count * n) : NULL;
+}
+
 void free(void *p)
 {
     for (int i = 0; i < PIECES && pieces[i].at != NULL; i++)
@@ -128,18 +137,12 @@ static void take_down(void)
     for (int i = 0; i < PIECES; i++)
         if ((pieces[i].was_used = pieces[i].used) != 0)
             memcpy(pieces[i].kept, pieces[i].at, pieces[i].size);
-    free(kept_buckets);
-    kept_buckets = malloc(bucket_count() * sizeof *buckets());
-    if (kept_buckets == NULL)
-        exit(2);
-    memcpy(kept_buckets, buckets(), bucket_count() * sizeof *buckets());
 }
 static void put_back(void)
 {
     for (int i = 0; i < PIECES; i++)
         if ((pieces[i].used = pieces[i].was_used) != 0)
             memcpy(pieces[i].at, pieces[i].kept, pieces[i].size);
-    memcpy(buckets(), kept_buckets, bucket_count() * sizeof *buckets());
 }
 
 /* ---- Two threads, one turn. */
@@ -656,7 +659,9 @@ static void make(void)
     for (int tries = 0; tries < 1000000; tries++) {
         httpasm_cookies_options options = { .max_cookies = playing->most != 0 ? playing->most : 64, .max_per_domain = playing->per_domain };
         int error = 0;
+        making = 1;
         store = httpasm_cookies_create(&options, &error);
+        making = 0;
         if (store == NULL)
             fatal("httpasm_cookies_create", error);
         for (int i = 0; i < 5 && playing->before[i].host != NULL; i++)
