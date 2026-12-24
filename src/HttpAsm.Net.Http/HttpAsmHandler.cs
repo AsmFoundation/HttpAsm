@@ -25,8 +25,8 @@ namespace HttpAsm.Net.Http;
 /// reads them. A request that HTTP/3 or a lower version may carry finds out which from the first: both are dialled, and
 /// the one that opens first answers (the owner's pick of 2026-12-22).
 /// (C5) An answer's content codings are undone: gzip, deflate, Brotli and Zstandard
-/// (<see cref="HttpAsmClientOptions.Decompression"/>).
-/// Everything else - redirects, cookies, credentials, proxies - comes with the later phases and is refused
+/// (<see cref="HttpAsmClientOptions.Decompression"/>). A server that asks who is there is answered (<see cref="HttpAsmClientOptions.Credentials"/>).
+/// Everything else - redirects, cookies, proxies - comes with the later phases and is refused
 /// until then with an exception naming the phase, never served some other way (the owner's rule for the server, kept
 /// for the client).
 /// </para>

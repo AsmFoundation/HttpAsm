@@ -489,6 +489,62 @@ public sealed partial class HttpClientAuthenticationTests
     }
 
     /// <summary>
+    /// A content that can be read once gets past a challenge with a request that expects 100 (Continue): the server refuses the head alone, so nothing of the content was read, and it goes with the credentials, once. The blocking engine sends no expectation: its content went with
+    /// the refused request, and the next one fails, as it does without the expectation.
+    /// </summary>
+    /// <param name="challenge">The challenge.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("Basic realm=\"r\"")]
+    [InlineData("Digest realm=\"r\", nonce=\"n\", qop=\"auth\"")]
+    public async Task SendsWhatIsReadOnceWhereItsHeadIsRefusedFirst(string challenge)
+    {
+        Platform.RequireLinuxX64();
+        byte[] octets = [.. Enumerable.Range(0, 40_000).Select(i => (byte)(i * 13))];
+        string name = challenge.StartsWith("Basic", StringComparison.Ordinal) ? $"{Domain}\\{User}" : User;
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            var seen = new ConcurrentQueue<string>();
+            using var server = new RawUpstream((socket, _) =>
+            {
+                var reader = new RequestReader(socket);
+                while (reader.ReadHead())
+                {
+                    string? authorization = reader.Field("Authorization");
+                    socket.Send(Encoding.ASCII.GetBytes(authorization is null ? $"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}\r\nContent-Length: 0\r\n\r\n" : "HTTP/1.1 100 Continue\r\n\r\n"));
+                    // null where the client closes its connection in place of sending it
+                    byte[]? content = reader.ReadBody();
+                    if (authorization is null)
+                    {
+                        seen.Enqueue(content is null ? "refused" : "refused with its content");
+                        continue;
+                    }
+
+                    seen.Enqueue(CredentialCheck.Wrong(authorization, challenge[(challenge.IndexOf(' ', StringComparison.Ordinal) + 1)..], name, Password, "POST", "/", content ?? [])
+                        ?? (content.AsSpan().SequenceEqual(octets) ? "in" : "in, with another content"));
+                    socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nin"u8);
+                }
+            });
+            using HttpClient client = SideBySide.Client(which, h => (h.Credentials, h.Expect100ContinueTimeout) = (Right(), TimeSpan.FromSeconds(20)));
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{server.Port}/") { Content = new StreamContent(new ReadOnce(octets)), Headers = { ExpectContinue = true } };
+            string[] expected = which == SideBySideHandler.Blocking ? ["refused with its content"] : ["in", "refused"];
+            if (which == SideBySideHandler.Blocking)
+            {
+                await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, Ends));
+            }
+            else
+            {
+                using HttpResponseMessage response = await client.SendAsync(request, Ends);
+                Assert.Equal((which, "in"), (which, await response.Content.ReadAsStringAsync(Ends)));
+            }
+
+            // (the refused connection's end may reach the server after all the rest)
+            SpinWait.SpinUntil(() => seen.Count >= expected.Length, 20_000);
+            Assert.Equal((which, string.Join(" ", expected)), (which, string.Join(" ", seen.Order(StringComparer.Ordinal))));
+        }
+    }
+
+    /// <summary>
     /// A server that takes nothing but answers which cover the content (qop=auth-int) gets the digest of the octets that are sent, whatever they are and wherever they come from. .NET's handler hashes them read as text, which is right for text alone; and it cannot read a
     /// content twice that is read once, as nobody can.
     /// </summary>

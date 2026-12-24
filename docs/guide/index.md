@@ -27,7 +27,7 @@ and calls it through one C ABI.
   clear by prior knowledge or over TLS by ALPN; the blocking client speaks HTTP/1.1 and HTTP/3.
 - **Streaming bodies:** a server reads a request's body whole before its handler runs, within `max_body`.
 - **A host's own event loop driving HttpAsm's** through one waitable descriptor: designed, not built.
-- **The `HttpClient` handler's later phases:** redirects, cookies, decompression, credentials and proxies.
+- **The `HttpClient` handler's later phases:** redirects, cookies and proxies.
 - **Multipath QUIC, HTTP/3's extensions** (priorities, WebSocket, datagrams): not built, and not in milestone 4,
   which brought QUIC and HTTP/3.
 
