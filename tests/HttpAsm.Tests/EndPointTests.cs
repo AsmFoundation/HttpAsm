@@ -1,5 +1,6 @@
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Security.Authentication.ExtendedProtection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -10,7 +11,7 @@ namespace HttpAsm.Tests;
 /// (M5's client, C5) httpasm_tls_server_end_point: "tls-server-end-point" (RFC 5929 4), the certificate's hash by its own signature's algorithm. Every
 /// algorithm the RFC gives a rule for, each it gives none for, certificates that are none, and .NET's own channel binding as the judge.
 /// </summary>
-public sealed unsafe class EndPointTests
+public sealed class EndPointTests
 {
     /// <summary>A "signer" that puts any algorithm into a certificate, and octets that are no signature: nothing here verifies one.</summary>
     /// <param name="algorithm">The AlgorithmIdentifier's DER.</param>
@@ -18,7 +19,7 @@ public sealed unsafe class EndPointTests
     {
         /// <inheritdoc/>
         /// <exception cref="NotSupportedException">Always: the request brings its own key.</exception>
-        protected override PublicKey BuildPublicKey() => throw new NotSupportedException();
+        protected override System.Security.Cryptography.X509Certificates.PublicKey BuildPublicKey() => throw new NotSupportedException();
 
         /// <summary>The algorithm it was made with.</summary>
         /// <param name="hashAlgorithm">Not read.</param>
@@ -53,7 +54,7 @@ public sealed unsafe class EndPointTests
     /// <summary>The library's answer, and that it wrote nothing beside it.</summary>
     /// <param name="certificate">The octets given.</param>
     /// <returns>The hash, or no octets for 0.</returns>
-    private static byte[] Ask(ReadOnlySpan<byte> certificate)
+    private static unsafe byte[] Ask(ReadOnlySpan<byte> certificate)
     {
         byte[] room = new byte[96];
         Array.Fill(room, (byte)0xA5);
@@ -136,7 +137,7 @@ public sealed unsafe class EndPointTests
     /// <summary>What is no certificate has no end point: nothing at all, one cut anywhere, one with an octet behind it, any octet changed so that it no longer
     /// reads. Nothing is written, and nothing past the octets given is read.</summary>
     [Fact]
-    public void SaysNothingOfWhatIsNoCertificate()
+    public unsafe void SaysNothingOfWhatIsNoCertificate()
     {
         Platform.RequireLinuxX64();
         byte[] certificate = Signed(Convert.FromHexString("300D06092A864886F70D0101050500"));
@@ -185,7 +186,8 @@ public sealed unsafe class EndPointTests
         await stream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "end.test" }, TestContext.Current.CancellationToken);
         using ChannelBinding binding = stream.TransportContext.GetChannelBinding(ChannelBindingKind.Endpoint)
             ?? throw new InvalidOperationException("no channel binding");
-        byte[] theirs = new ReadOnlySpan<byte>((void*)binding.DangerousGetHandle(), binding.Size).ToArray();
+        byte[] theirs = new byte[binding.Size];
+        Marshal.Copy(binding.DangerousGetHandle(), theirs, 0, theirs.Length);
         byte[] ours = Ask(certificate.RawData);
         Assert.Equal(Convert.ToHexString([.. "tls-server-end-point:"u8, .. ours]), Convert.ToHexString(theirs)[^(2 * (21 + ours.Length))..]);
         Assert.Equal(Of(certificate.RawData), ours);
