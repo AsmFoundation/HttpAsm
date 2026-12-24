@@ -1,0 +1,5 @@
+0HTTP/1.1 407 Proxy Authentication Required
+Proxy-Authenticate: Basic realm="p"
+Content-Length: 2
+
+no

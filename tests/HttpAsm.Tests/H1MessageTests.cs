@@ -318,6 +318,31 @@ public sealed class H1MessageTests
         Assert.Equal(flags, r.Flags);
     }
 
+    /// <summary>
+    /// (M5's client, C5) An answer without a reason: the space that a server must send before it all the same, and the line that ends with its code, which some servers send and browsers, curl and .NET's
+    /// client read (refused until 2026-12-24). The reason is empty, the fields behind it are read as ever.
+    /// </summary>
+    /// <param name="line">The status line.</param>
+    /// <param name="version">Its version.</param>
+    /// <param name="status">Its status.</param>
+    [Theory]
+    [InlineData("HTTP/1.1 200 ", 11, 200)]
+    [InlineData("HTTP/1.1 200", 11, 200)]
+    [InlineData("HTTP/1.0 404", 10, 404)]
+    [InlineData("HTTP/1.1 103", 11, 103)]
+    [Requirement("RFC9112-4-3", "RFC9112-4-9#1")]
+    public void ReadsAnAnswerWithoutAReason(string line, int version, int status)
+    {
+        Platform.RequireLinuxX64();
+        foreach (string fields in new[] { "", "Content-Length: 2\r\n", "Content-Length: 2\r\nX-Folded: a\r\n b\r\n" })
+        {
+            string head = $"{line}\r\n{fields}\r\n";
+            ParsedResponse r = H1Messages.ParseResponse(head + "ok", Abi.Methods["GET"]);
+            Assert.Equal(((long)head.Length, version, status, (string?)""), (r.Result, r.Version, r.Status, r.Reason));
+            Assert.Equal(fields.Split("\r\n").Count(field => field.Contains(':', StringComparison.Ordinal)), r.Fields.Count);
+        }
+    }
+
     /// <summary>Faulty framing and malformed status-lines are refused, so the client closes and discards.</summary>
     /// <param name="head">The response head.</param>
     /// <param name="error">The refusal.</param>
@@ -327,7 +352,10 @@ public sealed class H1MessageTests
     [InlineData("HTTP/1.1 200 OK\r\nContent-Length: x\r\n\r\n", ParseError.ContentLength)]
     [InlineData("HTTP/1.1 2000 OK\r\n\r\n", ParseError.Status)]
     [InlineData("HTTP/1.1 20 OK\r\n\r\n", ParseError.Status)]
-    [InlineData("HTTP/1.1 200\r\n\r\n", ParseError.Status)]
+    [InlineData("HTTP/1.1 200OK\r\n\r\n", ParseError.Status)]
+    [InlineData("HTTP/1.1 200\tOK\r\n\r\n", ParseError.Status)]
+    [InlineData("HTTP/1.1 20\r\n\r\n", ParseError.Status)]
+    [InlineData("HTTP/1.1 \r\n\r\n", ParseError.Status)]
     [InlineData("HTTP/2.0 200 OK\r\n\r\n", ParseError.Version)]
     [InlineData("HTTP/1.1 200 O\u0001K\r\n\r\n", ParseError.Status)]
     [InlineData("HTTP/1.1 200 OK\nX: y\r\n\r\n", ParseError.BareLf)]

@@ -324,13 +324,13 @@ public sealed unsafe class UpstreamPinPathTests
     /// <summary>on_tunnel: the refusal's end point kept, and "Basic ok" for an answer; none before a refusal.</summary>
     /// <param name="context">An <see cref="Asking"/>'s handle.</param>
     /// <param name="upstream">Not read.</param>
-    /// <param name="tunnel">The question's number.</param>
+    /// <param name="tunnel">The question's number; 0: the dial's way is over.</param>
     /// <param name="refusal">The 407, or null: the dial's first CONNECT.</param>
     /// <returns>1: the answer comes.</returns>
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static int Asked(nint context, nint upstream, ulong tunnel, ClientResponse* refusal)
     {
-        if (refusal is null)
+        if (refusal is null || tunnel == 0)
         {
             return 0;
         }

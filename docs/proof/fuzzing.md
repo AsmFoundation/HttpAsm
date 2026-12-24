@@ -1,7 +1,7 @@
 # Fuzzing
 
 Every parser in HttpAsm takes bytes from the network, a file or a peer it does not trust. Each one has a
-fuzzer, and so do the whole server and client: 67 fuzzers in `tests/fuzz/`.
+fuzzer, and so do the whole server and client: 77 fuzzers in `tests/fuzz/`.
 
 ## How a fuzzer runs
 
@@ -37,6 +37,7 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 | `redirect` | uriparser 1.0.3, wherever both texts are URI references by RFC 3986's grammar; and, for every input, RFC 3986 5.2 and the rules of a redirect written out in the harness |
 | `cookie`, `cookies` | RFC 6265's algorithms written out in C beside the harnesses: the grammar, and a store that is a list, given every call that the real one is given |
 | `challenge`, `credentials` | A reader of the fields and Digest's formulas, written a second time in the harness: every challenge, parameter, text and verdict the same |
+| `socks` | A client's side of SOCKS 4, 4a and 5 written in the harness from RFC 1928, RFC 1929 and the texts of SOCKS 4: every message and every verdict |
 | `xdp_frame` | A frame reader written in the harness from RFC 791, 768, 8200 and 1071: the same verdict on every input, the same view of every frame taken, and each frame built again from that view read back the same |
 
 ## The fuzzers
@@ -51,6 +52,7 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 | QUIC | `quic_codec`, `quic_protect`, `quic_conn`, `quic_heap`, `quic_table`, `quic_server`, `quic_client` |
 | AF_XDP | `xdp_frame` (the Ethernet, IP and UDP headers the datapath reads and writes) |
 | TLS | `tls_record`, `tls_messages`, `tls_server`, `tls_client`, `tls_session`, `tls_post`, `tls_quic`, `tls12_record`, `tls12_post`, `ech`, `delegated`, `hpke`, `certcomp`, `server_tls`, `client_tls` |
+| Proxies | `socks`, `tunnel` |
 | Certificates | `asn1`, `pem`, `key`, `x509`, `x509ext`, `x500`, `certsig`, `path`, `chain`, `identity`, `crl`, `crl_load`, `revocation`, `ocsp`, `ocsp_path`, `online`, `fetch`, `uri`, `store`, `transparency`, `pkcs7`, `pkcs12` |
 | Codecs | `zlib`, `brotli`, `zstd` |
 | Whole programs | `server` (the server over HTTP/1.1 and HTTP/2), `client` |
@@ -68,6 +70,10 @@ asks the kernel, a seccomp filter answers as the input says.
 several connections, the later ones resuming the earlier ones' sessions with requests in early data, and the
 server's script goes on from one to the next. Every request must end once, an answer must be one the server wrote,
 and a request that may not go twice is seen again only where the server said it had not processed it.
+
+`tunnel` plays a hostile proxy to the upstream client: an input is a dialogue, over as many connections as the client makes of it. Every message to
+the proxy must be the one that is due, octet for octet, and a request may come only over a connection whose last answer granted it, as the harness reads that
+answer itself. An error that says that nothing was sent must be true.
 
 ## In CI, and as tests
 

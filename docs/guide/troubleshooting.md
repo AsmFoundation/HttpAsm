@@ -41,6 +41,14 @@ sent the alert - it refused something of the client's - rather than the client's
 | `httpasm_client_connect_quic` fails `-ECONNREFUSED` | nothing listens on the UDP port, or no QUIC version in common |
 | Answers time out under loss | see [Loss recovery](../architecture/quic/loss-recovery.md); `-ETIMEDOUT` comes after `timeout_ms` of silence |
 
+## The HttpClient handler
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| A content comes compressed, its `Content-Encoding` still there | the request names an `Accept-Encoding` of its own and `Decompression` was left alone; or the answer is a part (206); or its coding is one the handler does not know | take the header out, or set `Decompression`; see [Content codings](httpclient.md#content-codings) |
+| `InvalidDataException`, or an `HttpRequestException` with one inside: "cannot be decoded as" | the server's octets are not what its `Content-Encoding` says, or stop in the middle: the message says which. .NET's handler hides the second | the server is at fault, or a proxy before it: `Decompression = None` shows the octets as they come |
+| `HttpRequestError.ConfigurationLimitExceeded` for a small answer | `MaxResponseContentBufferSize` counts what the answer decodes to | raise it, or read the stream |
+
 ## The tests
 
 | Symptom | Cause |

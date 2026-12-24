@@ -230,6 +230,13 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_tls_server_end_point")]
     internal static partial int TlsServerEndPoint(byte* certificate, nuint length, byte* output);
 
+    /// <summary>int shutdown(int fd, int how) of any descriptor of this process: a test ends the library's own side of a connection with it.</summary>
+    /// <param name="fd">The socket.</param>
+    /// <param name="how">1: nothing more is sent; the next write fails with EPIPE.</param>
+    /// <returns>0, or -1 with errno set.</returns>
+    [LibraryImport(Libc, EntryPoint = "shutdown", SetLastError = true)]
+    internal static partial int ShutdownSocket(int fd, int how);
+
     /// <summary>int httpasm_upstream_unpin(server, connection): gives a pinned connection back to its pool, from any thread.</summary>
     /// <param name="server">The server whose worker holds it.</param>
     /// <param name="connection">The number an answer's head named.</param>

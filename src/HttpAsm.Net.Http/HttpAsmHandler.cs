@@ -24,7 +24,9 @@ namespace HttpAsm.Net.Http;
 /// prior knowledge - and (C4d) HTTP/3 over https, for requests whose version and policy ask for them, as .NET's handler
 /// reads them. A request that HTTP/3 or a lower version may carry finds out which from the first: both are dialled, and
 /// the one that opens first answers (the owner's pick of 2026-12-22).
-/// Everything else - redirects, cookies, decompression, credentials, proxies - comes with the later phases and is refused
+/// (C5) An answer's content codings are undone: gzip, deflate, Brotli and Zstandard
+/// (<see cref="HttpAsmClientOptions.Decompression"/>).
+/// Everything else - redirects, cookies, credentials, proxies - comes with the later phases and is refused
 /// until then with an exception naming the phase, never served some other way (the owner's rule for the server, kept
 /// for the client).
 /// </para>
@@ -120,6 +122,10 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     {
         ArgumentNullException.ThrowIfNull(request);
         var stages = Stages();
+        // A program that has given its request up already gets no answer, so its server must not get the request: a POST would be carried out for nobody. (.NET's handler asks here too; until
+        // 2026-12-24 the workers engine sent it, and the cancel only ended the wait for its answer.)
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<HttpResponseMessage>(cancellationToken);
         return Refusal(request) is { } refusal
             ? Task.FromException<HttpResponseMessage>(refusal)
             : stages.SendAsync(request, async: true, cancellationToken).AsTask();
@@ -142,6 +148,7 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         // C0's engines are asynchronous at heart (the blocking one too: its exchange runs on the pool); a synchronous
         // send waits for that. Footgun, as for any sync-over-async: never call it on a thread the response needs.
         var stages = Stages();
+        cancellationToken.ThrowIfCancellationRequested();                   // (nothing is sent for a request given up already: SendAsync says why)
         if (Refusal(request) is { } refusal)
             throw refusal;
         return stages.SendAsync(request, async: false, cancellationToken).AsTask().GetAwaiter().GetResult();
@@ -199,6 +206,8 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             // -- redirects: around the credentials
 
             // -- content codings: outermost, so that what a redirect or a challenge carried is never decoded
+            if ((_options.Decompression & DecompressionHandler.Known) != 0)
+                stages = new DecompressionHandler(_options.Decompression, _options.DecompressionIsSet, stages);
 
             Volatile.Write(ref _stages, stages);
             return stages;
