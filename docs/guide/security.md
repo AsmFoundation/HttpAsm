@@ -45,7 +45,7 @@ connection.** It is a callback the program sets, never on by default, and a NoKe
   fetch options' address policy decides where it may connect (only globally reachable addresses by default).
 - **Client bounds:** a client without `httpasm_client_limit` lets the server set the cost.
 - **How much of a compressed answer to read:** a few octets can stand for gigabytes, and `HttpAsmHandler` decodes what it is
-  asked to read. It decodes nothing ahead of its reader and holds 24 MiB at the most, the largest window br has;
+  asked to read. It decodes nothing ahead of its reader and holds 22 MiB at the most, what br's largest window takes;
   `HttpClient.MaxResponseContentBufferSize` bounds what HttpClient's own methods read. See
   [Content codings](httpclient.md#content-codings).
 

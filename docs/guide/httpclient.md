@@ -203,7 +203,7 @@ program that knows nothing of it. Once it is set, to whatever, .NET's rule holds
 - **A part of a content (206) is never decoded**, since a part of compressed octets decodes to nothing. A request for a range
   therefore asks for `identity`, unless it names codings itself.
 - **What it holds** while a content is read: a buffer of 256 KiB at the most, and a decoder of 127 KiB. br's and zstd's grow
-  with the content, up to the window the server compressed it with: 24 MiB for br and 9 MiB for zstd at the most. Both
+  with the content, up to the window the server compressed it with: 22 MiB for br and 9 MiB for zstd at the most. Both
   go back at the content's end. The process keeps decoders of up to 1 MiB for the next answers, one for each
   processor, and frees those that two full garbage collections found unused.
 
