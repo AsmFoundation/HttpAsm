@@ -37,10 +37,10 @@
 #   registers tests/native/registers.c (M3 step 7d): rbx, rbp, r12-r15, rsp and DF kept by the
 #             fetch's entry points (sentinels around each call): a target built flush against a
 #             frame's top must not spill onto a saved register
-#   residue   tests/native/residue.c (M5's client, C5): what HTTP's Basic and Digest leave of a user name and a password
+#   residue   tests/native/residue.c (M5's client, C5): what HTTP's Basic and Digest leave of a user name and a password, and the writers of a head of its Authorization
 #             on the stack and in the registers: each call run with two secrets, and nothing left that differs
-#   leftovers tests/native/leftovers.c (M5's client, C5): a proxy's credentials looked for in everything the
-#             process can read and write once their upstream is gone: no copy may be left
+#   leftovers tests/native/leftovers.c (M5's client, C5): a proxy's credentials, and a request's own, looked for in
+#             everything the process can read and write once their upstream is gone, or the request over: no copy may be left
 #   serve     tests/interop/serve.c (M2 step 6): httpasm-serve, the server as a program for
 #             tlsfuzzer, interop with curl and browsers, and the benchmarks (built here so the
 #             C ABI it uses is compiled with every build of these programs)

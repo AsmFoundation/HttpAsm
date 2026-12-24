@@ -613,8 +613,7 @@ free_client:
     call    client_socket_close
     mov     rdi, [rbx + client.rbuf]
     call    free wrt ..plt
-    call    client_unsecret                 ; (C5) of a request that never left whole
-    mov     rdi, [rbx + client.wbuf]
+    mov     rdi, [rbx + client.wbuf]        ; (C5: no secret in it: client_unsecret ran as its head left, or as the connection was given up)
     call    free wrt ..plt
     mov     rdi, [rbx + client.fields]
     call    free wrt ..plt
@@ -625,7 +624,7 @@ free_client:
 
 ; -----------------------------------------------------------------------------
 ; client_unsecret: (C5) a request's own credentials wiped from the client's output (client.secret; 0: nothing). What the output holds
-;   is of no use any more: the request left, was refused, or is about to be written anew into a larger one.
+;   is of no use any more: the head left, never will (client_hangup), or is about to be written anew into a larger one.
 ;   In: rbx = client. Clobbers rax, rcx, rsi, rdi.
 ; -----------------------------------------------------------------------------
 align 16
@@ -763,10 +762,12 @@ client_wait:
 ; -----------------------------------------------------------------------------
 ; client_hangup: the connection carries no more requests: the socket closes (the input stays,
 ; so the last response remains readable). HTTPS: ct_hangup instead (its tail call), which says
-; close_notify before the close. In: rbx = client. Clobbers every caller-saved register.
+; close_notify before the close. In: rbx = client. Clobbers every caller-saved register (the
+; cleartext path only rax, rcx, rsi, rdi, r11; no caller keeps another across it).
 ; -----------------------------------------------------------------------------
 align 16
 client_hangup:
+    call    client_unsecret                 ; (C5) a head that did not leave whole never will: its client may live on for long
     cmp     qword [rbx + client.tls], 0
     jne     ct_hangup
     mov     dword [rbx + client.open], 0
@@ -1005,17 +1006,20 @@ httpasm_client_send:
     call    ha_request_secret
     mov     [rsp + S_SECRET], eax
 .write_head:
-    cmp     dword [rsp + S_SECRET], 0
-    je      .plain
-    mov     rax, [rbx + client.wcap]        ; (wherever the writer stops)
-    mov     [rbx + client.secret], rax
-.plain:
     mov     rdi, [rbx + client.wbuf]
     mov     rsi, [rbx + client.wcap]
     lea     rdx, [rsp + S_REQUEST]
     call    httpasm_h1_write_request
     test    rax, rax
-    js      .request_refused                ; refused: nothing sent
+    js      .request_refused                ; refused: nothing written, nothing sent
+    cmp     dword [rsp + S_SECRET], 0
+    je      .plain
+    mov     rcx, [rbx + client.wcap]        ; (without room for it all the writer may have stopped anywhere)
+    test    rax, rax
+    cmovnz  rcx, rax
+    mov     [rbx + client.secret], rcx
+.plain:
+    test    rax, rax
     jnz     .head_written
     call    client_unsecret                 ; (the head is written anew: nothing of this one is needed)
     mov     rsi, [rbx + client.wcap]        ; no room: twice as much
@@ -1028,10 +1032,6 @@ httpasm_client_send:
     mov     [rbx + client.wbuf], rax
     jmp     .write_head
 .head_written:
-    cmp     dword [rsp + S_SECRET], 0
-    je      .unmarked
-    mov     [rbx + client.secret], rax      ; (its octets, now that they are known)
-.unmarked:
     ; HTTPS: head and body sealed into records and sent as they are sealed (ct_write)
     cmp     qword [rbx + client.tls], 0
     jne     .tls_send
@@ -1107,7 +1107,7 @@ httpasm_client_send:
     test    rax, rax
     js      .io_error_rax
 .sent:
-    call    client_unsecret                 ; (one that did not leave closed the connection: client_unsecret at the client's end)
+    call    client_unsecret                 ; (one that did not leave closes the connection: client_hangup wipes it)
 
     ; The response head; interim (1xx) responses are dropped (RFC 9110 15.2).
 .head:
@@ -1421,9 +1421,7 @@ httpasm_client_send:
     ; The writer's refusal names the request's rule (-HTTPASM_ERROR_*): answered as a rule,
     ; -(HTTPASM_ERROR_RULE + rule), apart from every errno - the rules alone were errno's
     ; numbers too (-12 FIELD_VALUE and ENOMEM). Nothing was sent: the connection stays.
-    mov     r12, rax                        ; (the request is done with)
-    call    client_unsecret                 ; what the writer wrote before it refused
-    lea     rax, [r12 - HTTPASM_ERROR_RULE]
+    sub     rax, HTTPASM_ERROR_RULE
     jmp     .out
 .bad_status:
     mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS)

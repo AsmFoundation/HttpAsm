@@ -9156,7 +9156,11 @@ int httpasm_client_cancel(httpasm_client *client);
  * order H3_FRAME_UNEXPECTED ...), the idle timeout (-ETIMEDOUT). Footgun: between calls nothing runs a
  * QUIC client - what the server sends waits in the socket and acknowledgments owed wait for the
  * next call - so one left idle past its idle timeout (30 s, or the server's shorter one) finds its
- * connection over at the next send. */
+ * connection over at the next send.
+ * (M5's client, C5) A request's own Authorization or Proxy-Authorization is wiped from the client's
+ * memory once its head left, or never will. Over HTTP/3 that is when the server's acknowledgment
+ * was heard, which the next call may be the first to hear, and at the client's close at the
+ * latest. httpasm_upstream_post says what of a request is a secret, and what is not. */
 int httpasm_client_send(httpasm_client *client, const httpasm_request *request,
                         const uint8_t *body, size_t length, httpasm_client_response *response);
 
@@ -10607,6 +10611,10 @@ int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream
  * another connection after its body was released sends it at once (RFC 9110 10.1.1 lets a client).
  * (M5's client, C5) HTTPASM_REQUEST_PIN is kept too, and the request's connection: "Pinned connections" says of both. A
  * connection that is no number of this server's: -EINVAL.
+ * (C5) A request's own Authorization or Proxy-Authorization is a secret to the library: every copy of the request's head that it makes, HTTP/2's
+ * and HTTP/3's among them, is wiped before its memory serves anything else, however the request ends and whichever way it was sent - here, by
+ * httpasm_exchange_send or through the blocking client. Footgun: that holds for these two fields alone. A cookie, or a key in a field of a service's
+ * own, may stay in memory that was freed; and the value the caller passed is the caller's to wipe.
  * Footgun: httpasm_server_destroy frees the workers - a post that may run during or after it reads freed memory;
  * stop the server, and let every posting thread finish its call, before destroying it. Only on a worker that ends
  * through a failed start does done run on another thread: the one that called httpasm_server_start (only a post held
