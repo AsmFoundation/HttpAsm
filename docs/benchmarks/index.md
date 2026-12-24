@@ -21,7 +21,7 @@ host. Other machines, kernels and loads will move the numbers: compare figures w
 | [QUIC](quic.md) | OpenSSL 3.5.9 | packet protection 1.23-8.2x; QUIC-mode handshakes 2.83-3.11x; HTTP/3's CPU per octet 1.70-2.06x HTTP/2's, the flagship goal not reached (2026-12-10); AF_XDP in copy mode 1.10x the kernel UDP's server CPU an octet, in a VM (2026-12-10) |
 | [Cryptography](crypto.md) | OpenSSL 3.0.13, mlkem-native | most primitives faster; RSA-3072/4096 signing at parity (2026-11-27) |
 | [Certificates](certificates.md) | OpenSSL 3.5.9 and 3.0.13 | path validation 2.1-3.5x, x509-limbo's whole suite 3.4x; a listed serial's CRL lookup 2.3x slower (2026-12-01/04) |
-| [The HttpClient handler](httpclient.md) | .NET's `SocketsHttpHandler` | on one core, HTTP/3 1.2-6.8x less CPU per request in every scenario; HTTP/2 level on small answers, 1.5 and 1.4x less on large ones and 2.3 and 1.6x on uploads; HTTP/1.1 1.68x less on small ones (2026-12-23); large answers from far away three times as fast over HTTP/2, and up to 2.0 times over HTTP/3 (2026-12-24) |
+| [The HttpClient handler](httpclient.md) | .NET's `SocketsHttpHandler` | on one core, HTTP/3 1.2-6.8x less CPU per request, one long streamed answer 1.4x less on one machine and level on the other; HTTP/2 level on small answers, 1.5 and 1.4x less on large ones and 2.3 and 1.6x on uploads; HTTP/1.1 1.68x less on small ones (2026-12-23); large answers from far away three times as fast over HTTP/2, and up to 2.0 times over HTTP/3 (2026-12-24) |
 | [The ASP.NET Core server](aspnetcore.md) | Kestrel | HTTP/1.1 3.07x less CPU per request; HTTP/2 and pipelined more than Kestrel in the default model (2026-12-05) |
 
 ## What benchmarks are not
