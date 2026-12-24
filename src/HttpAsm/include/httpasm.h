@@ -220,8 +220,11 @@ typedef struct httpasm_request {
 
 /* (M5's client, C5) The way through a proxy failed (httpasm_socks_read, and an upstream behind a proxy). Every
  * code that has this bit, its sign left out - (-error & HTTPASM_ERROR_PROXY) != 0 -, says two things: that what
- * failed lies between this client and the origin, and that nothing of the request was sent towards the origin,
- * so the same request may go another way, whatever its method. No other code has the bit.
+ * failed lies between this client and the origin, and that the same request may go another way, whatever its
+ * method, for nothing of it was sent towards the origin. (Or it was, over an earlier connection, and the library
+ * sent it again, which it does with the same right alone: the origin had said that it had not processed it - HTTP/2's
+ * GOAWAY and REFUSED_STREAM, RFC 9113 8.7 - or its method may be repeated, RFC 9110 9.2.2. Then it is the last way that
+ * failed, and an origin may have seen the request's fields.) No other code has the bit.
  * Added to a code below 0x4000 it leaves that code its meaning, with the proxy where the origin would be:
  *   ECONNREFUSED                      nothing listens at the proxy's address and port
  *   EHOSTUNREACH, ENETUNREACH         no route leads to the proxy
@@ -231,7 +234,8 @@ typedef struct httpasm_request {
  *   HTTPASM_ERROR_TLS_ALERT + alert   no TLS connection to the proxy itself: its certificate is not trusted, or
  *                                     is another name's, or the two have no version or cipher in common; with
  *                                     HTTPASM_ERROR_TLS_PEER it is the proxy that ended it
- *   HTTPASM_ERROR_RULE + rule         what it answered to CONNECT is no HTTP/1.1 response
+ *   HTTPASM_ERROR_RULE + rule         what it answered to CONNECT is no HTTP/1.1 response, or never became one:
+ *                                     HTTPASM_ERROR_HEAD_TOO_LARGE, 64 KiB of interim (1xx) answers and no other
  * The others say what the proxy itself said: */
 #define HTTPASM_ERROR_PROXY               0x10000
 /* + the status with which it refused CONNECT:
@@ -10534,7 +10538,7 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
  *   -ECONNRESET    the upstream closed or reset the connection before the answer was whole
  *   -EPIPE         the same, met by a send
  *   -EMSGSIZE      the answer is larger than max_response
- *   -(HTTPASM_ERROR_PROXY + ...)  (M5's client, C5) the way through a proxy failed: nothing was sent to the origin
+ *   -(HTTPASM_ERROR_PROXY + ...)  (M5's client, C5) the way through a proxy failed: the request may go another way
  *   -(HTTPASM_ERROR_RULE + a rule's HTTPASM_ERROR_*)  an invalid answer (its framing, its head, an interim 101)
  *   -HTTPASM_ERROR_HTTP11_REQUIRED (M5's client, C5) the server wants the request over HTTP/1.1
  *   -ENOTCONN, -EBUSY (C5) the pinned connection the request named is gone, or its answer is not

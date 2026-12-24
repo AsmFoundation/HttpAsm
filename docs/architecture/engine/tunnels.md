@@ -64,16 +64,15 @@ A dial that asked is told once how it ended: with the answer that opened the tun
 tunnel came of it. That answer may hold what the next CONNECT needs (Digest's next nonce) or the proxy's own proof (Negotiate's last token): a caller whom it
 does not convince refuses the proxy there, and the requests hear `HTTPASM_ERROR_PROXY` + `EACCES`.
 
-- **Every question has a number, and the next one names it.** NTLM's second message is made from the first, and several dials may be on their way at once. What
-  a caller keeps for one it keeps under its last number, until the end is told.
-
 - **A refusal is the dial's matter.** No request that waits for the tunnel ever hears a proxy's words for its origin's.
+- **Every question has a number of its own, and the next one names it.** NTLM's third message answers a refusal of its first, and several dials may be on their way at
+  once. What a caller keeps for a dial it keeps under its last number, until the end is told.
 - **The next CONNECT takes the same connection where the proxy keeps it,** which NTLM needs: up to 64 KiB of the refusal's content are read out for that.
   squid keeps it. tinyproxy closes, and then a new connection takes over the dial with its requests, its place and what is left of its time.
 - **A proxy may close while the answer is on its way.** The same CONNECT goes once more, over a new connection.
-- **An answer that comes too late finds nobody** and is wiped: the dial's time is over, its request was cancelled, the server stops. Every question has a
-  number of its own, and no two are the same.
+- **A value that comes too late finds nobody** and is wiped: the dial's time is over, its request was cancelled, the server stops.
 - **After sixteen CONNECTs a refusal stands,** for a callback that gives the same wrong answer for ever.
+- **Interim answers (1xx) are dropped, 64 KiB of them at most** for one CONNECT, as a head may have: a proxy that says nothing else for ever is given up.
 
 **Footgun:** `on_tunnel` may be called until the servers whose workers dial have stopped, whoever released the upstream before: its context has to last as long.
 
@@ -82,8 +81,9 @@ comes before the first CONNECT too: a caller who knows what the proxy wants spar
 
 ## What a request hears when the way fails
 
-Every such error has a bit in it, `HTTPASM_ERROR_PROXY`, which says that nothing was sent to the origin: the request may be tried another way,
-whatever its method.
+Every such error has a bit in it, `HTTPASM_ERROR_PROXY`, which says that the request may be tried another way, whatever its method: nothing of it was sent on
+the way that failed. If it went before, over a connection that ended, the client had sent it again by the same right: the origin said that it had not processed it
+(HTTP/2's GOAWAY and REFUSED_STREAM), or its method may be repeated.
 
 | What happened | The error, its sign left out |
 |---|---|
