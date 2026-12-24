@@ -27,6 +27,8 @@
  * kept_call - the chain validated, then the leaf entry's two SCTs judged (an RSA log's and a P-256 log's verification
  * under ha_tls_peer_validate's frame) - and httpasm_tls13_peer_ct after, with a result and without. (M3 step 9c) The
  * same world in TLS 1.2 (tls_ct.h's tls12): the client's whole side and the server's, each receive under kept_call.
+ * (M5's client, C5) An upstream behind a proxy (tunnel_calls): SOCKS' messages and answers, create with all that each kind may name, its
+ * refusals, a request to a proxy that reads it, posted, on_tunnel's answer, and the release.
  *
  * Usage: registers
  * Exit status: 0 when every call kept every register; 1 with the failing calls listed.
@@ -34,6 +36,8 @@
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <errno.h>
+#include <semaphore.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -412,6 +416,183 @@ static int tls12_calls(void)
     return tc_failed;
 }
 
+/* tunnel_done: a posted request's done(): its error told to whoever waits. context: the waiter's error, a semaphore behind it. */
+struct tunnel_end {
+    int error;
+    sem_t done;
+};
+static void tunnel_done(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
+{
+    struct tunnel_end *end = context;
+    (void)exchange;
+    (void)response;
+    end->error = error;
+    sem_post(&end->done);
+}
+
+/* tunnel_asked: an on_tunnel nobody calls here: its address is create's to keep. */
+static int tunnel_asked(void *context, httpasm_upstream *upstream, uint64_t tunnel, const httpasm_client_response *refusal)
+{
+    (void)context;
+    (void)upstream;
+    (void)tunnel;
+    (void)refusal;
+    return 0;
+}
+
+/* tunnel_calls: (M5's client, C5) the proxies' entry points under kept_call: a SOCKS handshake of each version by hand; an upstream of each kind with
+ * everything it may name, made and released, CONNECT's head outgrowing its first room; two refusals, before create's block and behind it; then, on a server
+ * that never listens, a request with credentials of its own to a proxy that is not there - the head outgrows its room, the post says 0 and done() the
+ * proxy's error -, and on_tunnel's answers: one nobody waits for, NULL, and one that is no value. Returns the failures. */
+static int tunnel_calls(void)
+{
+    static const uint8_t wide[3000] = { [0 ... 2999] = 'w' };
+    static const uint8_t method[2] = { 5, 2 }, status[2] = { 1, 0 }, reply5[10] = { 5, 0, 0, 1 }, reply4[8] = { 0, 90 };
+    static const uint8_t versions[3] = { HTTPASM_SOCKS_5, HTTPASM_SOCKS_4, HTTPASM_SOCKS_4A };
+    static const int messages[3][3] = { { 4, 15, 18 }, { 13, 0, 0 }, { 25, 0, 0 } };       /* each message's octets, as the documents lay them out */
+    int failed = 0;
+    for (int v = 0; v < 3; v++) {
+        uint8_t out[HTTPASM_SOCKS_MESSAGE_MAX];
+        httpasm_socks s;
+        memset(&s, 0, sizeof s);
+        s.version = versions[v];
+        s.host = (const uint8_t *)(v == 1 ? "192.0.2.1" : "origin.test");
+        s.host_length = v == 1 ? 9 : 11;
+        s.port = 443;
+        s.user = (const uint8_t *)"user";
+        s.user_length = 4;
+        s.password = v == 0 ? (const uint8_t *)"password" : NULL;
+        s.password_length = v == 0 ? 8 : 0;
+        for (int step = 0; step < (v == 0 ? 3 : 1); step++) {
+            uint64_t write_args[KEPT_ARGS] = { (uint64_t)&s, (uint64_t)out, sizeof out };
+            check("httpasm_socks_write", (const void *)httpasm_socks_write, write_args, messages[v][step]);
+            const uint8_t *answer = v != 0 ? reply4 : step == 0 ? method : step == 1 ? status : reply5;
+            size_t length = v != 0 ? sizeof reply4 : step < 2 ? 2 : sizeof reply5;
+            uint64_t read_args[KEPT_ARGS] = { (uint64_t)&s, (uint64_t)answer, length };
+            check("httpasm_socks_read", (const void *)httpasm_socks_read, read_args, (int64_t)length);
+        }
+    }
+    httpasm_upstream_member member;
+    memset(&member, 0, sizeof member);
+    member.address.family = AF_INET;
+    member.address.port = 1;                    /* (nothing listens there: a dial is refused at once) */
+    member.address.address[0] = 127;
+    member.address.address[3] = 1;
+    httpasm_upstream_proxy proxy;
+    httpasm_upstream_options options;
+    memset(&options, 0, sizeof options);
+    options.members = &member;
+    options.member_count = 1;
+    options.flags = HTTPASM_UPSTREAM_FAIL_FAST;
+    options.proxy = &proxy;
+    int error = 0;
+    uint64_t create_args[KEPT_ARGS] = { (uint64_t)&options, (uint64_t)&error };
+    httpasm_field agent;
+    memset(&agent, 0, sizeof agent);
+    agent.name = (const uint8_t *)"User-Agent";
+    agent.name_length = 10;
+    agent.value = wide;
+    agent.value_length = sizeof wide;
+    static httpasm_tls13_client_config tls;
+    tls.random = httpasm_tls_random;
+    tls.time = httpasm_tls_time;
+    if (httpasm_tls13_client_config_init(&tls, NULL, NULL, 0, NULL, 0) != 0) {
+        printf("registers: FAILED: the proxies' TLS configuration was refused\n");
+        return failed + 1;
+    }
+    for (uint32_t kind = HTTPASM_UPSTREAM_PROXY_FORWARD; kind <= HTTPASM_UPSTREAM_PROXY_SOCKS5; kind++) {
+        const int http = kind <= HTTPASM_UPSTREAM_PROXY_CONNECT;
+        memset(&proxy, 0, sizeof proxy);
+        proxy.kind = (httpasm_upstream_proxy_kind)kind;
+        if (kind != HTTPASM_UPSTREAM_PROXY_FORWARD) {
+            proxy.host = (const uint8_t *)(kind == HTTPASM_UPSTREAM_PROXY_SOCKS4 ? "192.0.2.1" : "origin.test");
+            proxy.host_length = kind == HTTPASM_UPSTREAM_PROXY_SOCKS4 ? 9 : 11;
+            proxy.port = 65535;
+        }
+        if (http) {
+            proxy.authorization = (const uint8_t *)"Basic dXNlcjpwYXNzd29yZA==";
+            proxy.authorization_length = 26;
+            proxy.tls = &tls;
+        } else {
+            proxy.user = (const uint8_t *)"user";
+            proxy.user_length = 4;
+        }
+        if (kind == HTTPASM_UPSTREAM_PROXY_CONNECT) {
+            proxy.fields = &agent;
+            proxy.field_count = 1;
+            proxy.on_tunnel = tunnel_asked;
+        }
+        httpasm_upstream *upstream = (httpasm_upstream *)kept("httpasm_upstream_create, behind a proxy", (const void *)httpasm_upstream_create, create_args, &failed);
+        if (upstream == NULL) {
+            printf("registers: FAILED: a proxy of kind %u was refused (%d)\n", kind, error);
+            failed++;
+            continue;
+        }
+        uint64_t destroy_args[KEPT_ARGS] = { (uint64_t)upstream };
+        kept("httpasm_upstream_destroy, behind a proxy", (const void *)httpasm_upstream_destroy, destroy_args, &failed);
+    }
+    proxy.password_length = 8;
+    check("httpasm_upstream_create, a password's length and nowhere to read it", (const void *)httpasm_upstream_create, create_args, 0);
+    memset(&proxy, 0, sizeof proxy);
+    proxy.kind = HTTPASM_UPSTREAM_PROXY_CONNECT;
+    proxy.host = (const uint8_t *)"no origin";
+    proxy.host_length = 9;
+    proxy.port = 443;
+    check("httpasm_upstream_create, an origin no request can name", (const void *)httpasm_upstream_create, create_args, 0);
+
+    httpasm_server_options server_options;
+    memset(&server_options, 0, sizeof server_options);
+    server_options.flags = HTTPASM_SERVER_NO_LISTEN;
+    server_options.workers = 1;
+    httpasm_server *server = httpasm_server_create(&server_options, &error);
+    memset(&proxy, 0, sizeof proxy);
+    proxy.kind = HTTPASM_UPSTREAM_PROXY_FORWARD;
+    httpasm_upstream *upstream = httpasm_upstream_create(&options, &error);
+    if (server == NULL || httpasm_server_start(server) != 0 || upstream == NULL) {
+        printf("registers: FAILED: the proxies' server did not start (%d)\n", error);
+        return failed + 1;
+    }
+    httpasm_field fields[2];
+    memset(fields, 0, sizeof fields);
+    fields[0].name = (const uint8_t *)"Proxy-Authorization";
+    fields[0].name_length = 19;
+    fields[0].value = (const uint8_t *)"Basic dXNlcjpwYXNzd29yZA==";
+    fields[0].value_length = 26;
+    fields[1] = agent;
+    httpasm_request request;
+    memset(&request, 0, sizeof request);
+    request.method = (const uint8_t *)"GET";
+    request.method_length = 3;
+    request.target = (const uint8_t *)"/";
+    request.target_length = 1;
+    request.authority = (const uint8_t *)"origin.test";
+    request.authority_length = 11;
+    request.fields = fields;
+    request.field_count = 2;
+    struct tunnel_end end;
+    end.error = 0;
+    sem_init(&end.done, 0, 0);
+    uint64_t post_args[KEPT_ARGS] = { (uint64_t)server, (uint64_t)upstream, (uint64_t)&request, 0, 0, (uint64_t)tunnel_done, (uint64_t)&end };
+    check("httpasm_upstream_post, to a proxy that reads it", (const void *)httpasm_upstream_post, post_args, 0);
+    while (sem_wait(&end.done) != 0)
+        ;
+    if (end.error != -(HTTPASM_ERROR_PROXY + ECONNREFUSED)) {
+        printf("registers: FAILED: a proxy that is not there was told as %d\n", end.error);
+        failed++;
+    }
+    const uint64_t nobodys = (uint64_t)1 << 40;
+    uint64_t answer_args[KEPT_ARGS] = { (uint64_t)server, nobodys, (uint64_t)"Basic dXNlcjpwYXNzd29yZA==", 26 };
+    check("httpasm_upstream_tunnel_authorize", (const void *)httpasm_upstream_tunnel_authorize, answer_args, 0);
+    uint64_t none_args[KEPT_ARGS] = { (uint64_t)server, nobodys, 0, 0 };
+    check("httpasm_upstream_tunnel_authorize, NULL", (const void *)httpasm_upstream_tunnel_authorize, none_args, 0);
+    uint64_t wrong_args[KEPT_ARGS] = { (uint64_t)server, nobodys, (uint64_t)"no\nvalue", 8 };
+    check("httpasm_upstream_tunnel_authorize, no value", (const void *)httpasm_upstream_tunnel_authorize, wrong_args, (int64_t)(uint32_t)-EINVAL);
+    httpasm_server_stop(server);
+    httpasm_server_destroy(server);
+    httpasm_upstream_destroy(upstream);
+    return failed;
+}
+
 int main(void)
 {
     static char uri[1024];
@@ -466,6 +647,7 @@ int main(void)
     failures += ct_calls();
     failures += tls_ct_calls();
     failures += tls12_calls();
+    failures += tunnel_calls();
 
     printf("registers: %s\n", failures == 0 ? "every call kept rbx, rbp, r12-r15, rsp and DF" : "FAILED");
     return failures == 0 ? 0 : 1;
