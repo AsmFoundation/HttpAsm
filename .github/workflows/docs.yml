@@ -110,8 +110,10 @@ jobs:
       - name: Restore DocFX
         run: dotnet tool restore
 
+      # The Google Analytics tag is an argument here instead of a setting in docs/docfx.json, so only the
+      # published site counts visits: local builds and previews carry no tag.
       - name: Build the site
-        run: dotnet docfx build docs/docfx.json --warningsAsErrors
+        run: dotnet docfx build docs/docfx.json --warningsAsErrors -m _googleAnalyticsTagId=G-CE230DEKYF
 
       - name: Write the files for AI tools
         run: dotnet run docs/llms.cs -- docs docs/_site https://asmfoundation.github.io/HttpAsm/

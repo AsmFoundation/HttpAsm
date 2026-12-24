@@ -457,7 +457,8 @@ ha_conn_reap:
 
 ; ha_conn_free: frees a closed connection's memory - with its TLS layer, whose secrets are wiped
 ; first (ha_tls_free) - and (M5's client, C3a) an HTTP/2 upstream connection's block (upx.h2: kept
-; until here so a routine that closed the connection may still read it until the batch ends).
+; until here so a routine that closed the connection may still read it until the batch ends), its output wiped
+; where requests' credentials still stood in it (C5: uh2.secret).
 ; In: rdi = conn. Keeps rbx, rbp, r12-r15.
 global ha_conn_free:function hidden (ha_conn_free.end - ha_conn_free)
 align 16
@@ -477,6 +478,15 @@ ha_conn_free:
     call    ha_uh3_free                     ; (C4a) its streams' blocks first, then the block
     jmp     .heap_input                     ; (an HTTP/3 connection has no input of its own: never a mapping)
 .free_block:
+    test    rdi, rdi
+    jz      .no_block
+    mov     rsi, [rdi + uh2.secret]
+    test    rsi, rsi
+    jz      .no_block
+    mov     rdi, [rbx + conn.wbuf]
+    call    ha_up_wipe
+    mov     rdi, [rbx + UPX + upx.h2]
+.no_block:
     call    free wrt ..plt
     cmp     dword [rbx + UPX + upx.mapped], 0
     je      .heap_input
@@ -602,6 +612,8 @@ ha_conn_flush:
 ;   Clobbers every caller-saved register. Keeps rbx, rbp, r12-r15.
 ;   Also ha_output_reserve, for h2.asm. Any pointer into the output is stale afterwards (the
 ;   octets may move, or the buffer): callers reserve a whole frame first, then write it.
+;   (C5) An upstream connection's output that holds requests' credentials (uh2.secret) is not
+;   realloc's to move: realloc would free the block it leaves as it is.
 ; -----------------------------------------------------------------------------
 global ha_output_reserve:function hidden
 align 16
@@ -639,11 +651,15 @@ output_reserve:
     add     rax, r12
     cmp     r13, rax
     cmovb   r13, rax                        ; at least what is needed
+    test    dword [rbx + conn.flags], C_UPSTREAM
+    jnz     .upstream
+.plain:
     mov     rdi, [rbx + conn.wbuf]
     mov     rsi, r13
     call    realloc wrt ..plt
     test    rax, rax
     jz      .no_memory
+.grown:
     mov     [rbx + conn.wbuf], rax
     mov     [rbx + conn.wcap], r13
 .ok:
@@ -656,6 +672,26 @@ output_reserve:
     pop     r12
     pop     rbx
     ret
+.upstream:
+    mov     rax, [rbx + UPX + upx.h2]       ; (HTTP/2's: no other upstream connection writes into an output)
+    cmp     qword [rax + uh2.secret], 0
+    je      .plain
+    mov     rdi, r13
+    call    malloc wrt ..plt
+    test    rax, rax
+    jz      .no_memory
+    mov     r12, rax                        ; (the octets asked for were counted into r13)
+    mov     rdi, rax
+    mov     rsi, [rbx + conn.wbuf]
+    mov     rcx, [rbx + conn.wlen]
+    rep     movsb
+    mov     rax, [rbx + UPX + upx.h2]
+    mov     rdi, [rbx + conn.wbuf]
+    mov     rsi, [rax + uh2.secret]         ; (the mark stays: they stand in the new block now)
+    call    ha_up_wipe                      ; (rdi kept)
+    call    free wrt ..plt
+    mov     rax, r12
+    jmp     .grown
 
 ; -----------------------------------------------------------------------------
 ; input_reserve: makes the input buffer hold at least rsi octets in all, moving the request's

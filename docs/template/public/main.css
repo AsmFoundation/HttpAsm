@@ -22,7 +22,8 @@
  *     one. Code tokens take the same roles: teal keywords, mint-green strings, amber numbers.
  * Type: Archivo (a grotesk with a width axis; headings are set wide) and Martian Mono for code and
  * bytes. Both fonts are self-hosted from ./fonts (SIL Open Font License 1.1, texts beside them),
- * so the site makes no third-party requests.
+ * so no page loads a font from a third party. The published site makes one third-party request:
+ * the Google Analytics tag that .github/workflows/docs.yml adds.
  *
  * The modern template is Bootstrap 5: colors are set through Bootstrap's CSS variables for the
  * light and dark themes.

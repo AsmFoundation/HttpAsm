@@ -45,7 +45,7 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
     /// <param name="name">The host name (a URI's IdnHost: A-labels).</param>
     /// <param name="cancellationToken">Cancels a lookup.</param>
     /// <returns>The address.</returns>
-    /// <exception cref="HttpRequestException">The name did not resolve, or resolved to no IPv4 or IPv6 address.</exception>
+    /// <exception cref="HttpRequestException">The name did not resolve, or resolved to no IPv4 or IPv6 address, or is longer than any name is.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     internal async ValueTask<IPAddress> ResolveAsync(string name, CancellationToken cancellationToken)
     {
@@ -59,13 +59,18 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
         }
         catch (SocketException e)
         {
-            throw new HttpRequestException($"The name '{name}' did not resolve: {e.Message}", e);
+            throw new HttpRequestException(HttpRequestError.NameResolutionError, $"The name '{name}' did not resolve: {e.Message}", e);
+        }
+        catch (ArgumentException e)
+        {
+            // (C5) A name that no resolver takes, longer than 255 characters: a URI may hold it, so it is the request that fails, not a call of the program's. The kind is .NET's, whose connect fails with it.
+            throw new HttpRequestException(HttpRequestError.ConnectionError, $"The name '{name}' cannot be looked up: {e.Message}", e);
         }
         // IPv4 first when the name has it (as before IPv6 was served); else IPv6 (2026-12-18). An answer with neither -
         // a resolver's empty list - names no server.
         var address = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork)
                       ?? addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetworkV6)
-                      ?? throw new HttpRequestException($"The name '{name}' resolved to no IPv4 or IPv6 address.");
+                      ?? throw new HttpRequestException(HttpRequestError.NameResolutionError, $"The name '{name}' resolved to no IPv4 or IPv6 address.");
         _names[name] = (address, now + (long)Lifetime.TotalMilliseconds);
         return address;
     }

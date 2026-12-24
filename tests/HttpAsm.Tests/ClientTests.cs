@@ -67,6 +67,42 @@ internal sealed unsafe class AsmClient : IDisposable
     /// <param name="handle">The native client (not 0).</param>
     private AsmClient(nint handle) => client = handle;
 
+    /// <summary>(M5's client, C5) httpasm_client_create: a client without a connection, for <see cref="Open"/>.</summary>
+    /// <returns>The client.</returns>
+    /// <exception cref="OutOfMemoryException">The library had no memory for one.</exception>
+    public static AsmClient Make()
+    {
+        nint made = Native.ClientCreate();
+        return made != 0 ? new AsmClient(made) : throw new OutOfMemoryException("httpasm_client_create");
+    }
+
+    /// <summary>(M5's client, C5) httpasm_client_open: the client's one connection, to 127.0.0.1.</summary>
+    /// <param name="port">The server's port.</param>
+    /// <param name="config">The configuration of a TLS client (it must outlive the client), which asks for "localhost"; null: in the clear.</param>
+    /// <param name="timeoutMs">The connect's and every I/O's timeout.</param>
+    /// <returns>What the call reported.</returns>
+    public int Open(int port, HttpsClientConfig? config = null, uint timeoutMs = 10000)
+    {
+        Interlocked.Increment(ref calls);
+        try
+        {
+            var address = HttpAsmAddress.Loopback(port);
+            fixed (byte* name = "localhost"u8)
+            {
+                var options = new TlsClientOptions { ServerName = name, ServerNameLength = 9 };
+                return Native.ClientOpen(client, &address, timeoutMs, config is null ? null : config.Pointer, config is null ? null : &options);
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref calls);
+        }
+    }
+
+    /// <summary>(M5's client, C5) httpasm_client_cancel, from any thread: what another one waits for in <see cref="Open"/> or a send ends. Never beside <see cref="Dispose"/>.</summary>
+    /// <returns>What the call reported.</returns>
+    public int Cancel() => Native.ClientCancel(client);
+
     /// <summary>The native client, for the calls the wrapper does not make (httpasm_client_tls,
     /// httpasm_client_session). 0 once disposed.</summary>
     public nint Handle => client;
@@ -663,6 +699,24 @@ public sealed class ClientTests
         Assert.Equal((99, "099"), (below.Status, below.Text));
         Assert.Equal("same", client.Send("GET", "/").Text);
         Assert.Equal("to the close", client.Send("GET", "/").Text);
+        Assert.Equal(-107, client.Send("GET", "/").Result);
+    }
+
+    /// <summary>
+    /// (M5's client, C5) The interim answers before one final answer have a head's bound together, 64 KiB: that many pass, for each request on the connection anew, and with one octet more the
+    /// call ends (HEAD_TOO_LARGE), its connection closed. A server that sent nothing else had held the call for as long as it liked, since the connect's timeout bounds a wait for octets alone.
+    /// </summary>
+    [Fact]
+    public void BoundsInterimAnswersTogether()
+    {
+        Platform.RequireLinuxX64();
+        const string final = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfinal";
+        string whole = Encoding.Latin1.GetString(UpstreamPathTests.Interim(65_536, 8)), past = Encoding.Latin1.GetString(UpstreamPathTests.Interim(65_537, 3));
+        using var server = new CannedServer([whole + final, whole + final, past + final], close: true);
+        using var client = new AsmClient(server.Port);
+        Assert.Equal("final", client.Send("GET", "/").Text);
+        Assert.Equal("final", client.Send("GET", "/").Text);
+        Assert.Equal(ErrorRule.Of(ParseError.HeadTooLarge), client.Send("GET", "/").Result);
         Assert.Equal(-107, client.Send("GET", "/").Result);
     }
 

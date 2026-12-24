@@ -24,7 +24,8 @@ One run of the scenario is a whole life, through the public API as any caller dr
   a mapping of its own, kept for the connection's next answer (in use); a 17 MiB answer on the same
   connection, which grows that kept mapping with `mremap` and gives it back the moment it is done (no idle
   connection holds more than 16 MiB); a request on the connection again, or on a new one when giving the
-  input back failed; a cancel to a server of two workers, whose two records are both allocated before either is
+  input back failed; two messages over a connection that their caller keeps between them, as NTLM needs, and then gives
+  back for the next request; a cancel to a server of two workers, whose two records are both allocated before either is
   pushed (so a lack of memory leaves no worker with half a cancel); a request the server's own handler sends
   upstream; and the proxy - its create, a request whose
   4 KB cookie needs the handler's heap area, a live update. A posted request must reach its
@@ -51,12 +52,16 @@ One run of the scenario is a whole life, through the public API as any caller dr
   where TCP is refused - a request the server sends to a lower version, one it answers and then closes the connection, one
   once it is gone -, and a member the HTTPS server serves, where nothing answers over UDP, whose HTTP/3 is dialled again in the
   background at each request. Whatever fails on one side, the other must still answer.
+- **The upstream client through proxies:** one of the program's own (`tests/native/proxy_peer.h`), which allocates nothing itself - a tunnel by CONNECT whose head
+  outgrows its first room, refused once on a connection that is kept and once by 20 KB of fields on one that closes, a callback answering, so that the dial moves
+  to another connection; and HTTP/2 through a SOCKS 5 server that asks for a user name. Then the cleartext server as a proxy that reads the requests.
 - **The stop and the destroy.**
 - **HTTPS:** a second server under a TLS configuration that issues tickets; the client's requests over
   TLS with the sessions they give; the upstream client's TLS members - one speaking HTTP/1.1, one speaking
   HTTP/2 alone, and one offering both whose first connection the server answers with HTTP/1.1 and its next
   with HTTP/2, so the member is marked HTTP/1.1 and then a connection dialled that way is taken over as
-  HTTP/2; HTTP/2 over TLS; a cleartext request on the TLS port, answered with an alert.
+  HTTP/2; its TLS to a proxy, and the origin's TLS inside a proxy's, two layers on one socket; HTTP/2 over TLS; a cleartext request on the TLS port, answered
+  with an alert.
 - **Certificates:** trust stores and CRL stores loaded from files, directories and the system's paths;
   fetches over HTTP (a large body under the client's limit and deadline, a query too long for the fetch's
   frame, a name through the resolver, OCSP requests as GET and as POST); the online verification asking

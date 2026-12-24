@@ -519,17 +519,62 @@ ha_up_wipe:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_up_unsecret: (C5) a request's octets wiped, and its record's mark of a secret among them gone: what .bytes names from here on is none
-;   (HA_FREE_OCTETS: they are freed next).
+; ha_up_unsecret: (C5) a request's head wiped, and its record's mark of a secret in it gone: what .bytes names from here on is none
+;   (HA_FREE_OCTETS: it is freed next). A body copied behind the head stays: its octets were never the credentials', and it may be large.
 ;   In: rdi = usend (UST_SECRET). Clobbers rax, rcx, rdx, rsi, rdi.
 ; -----------------------------------------------------------------------------
 global ha_up_unsecret:function hidden (ha_up_unsecret.end - ha_up_unsecret)
 align 16
 ha_up_unsecret:
     lock and dword [rdi + usend.stream], ~UST_SECRET    ; (locked: another thread may set UST_QUEUED)
-    mov     rsi, [rdi + usend.length]
+    mov     rsi, [rdi + usend.head]
     mov     rdi, [rdi + usend.bytes]
     jmp     ha_up_wipe                      ; (a tail call)
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_request_secret: (C5) whether a request brings credentials of its caller's: an Authorization or a Proxy-Authorization field, whatever is in
+;   it. Every copy of its head this library makes is wiped then before its memory is anyone else's, as a proxy's own credentials are. (No other
+;   field is judged: what a service calls its keys, and which of a site's cookies is a session's, the names do not say.)
+;   In: rdi = httpasm_request. Out: eax = UST_SECRET, or 0. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+AUTHORIZATION_OCTETS        equ 13      ; the length of "Authorization"
+PROXY_AUTHORIZATION_OCTETS  equ 19      ; and of "Proxy-Authorization"
+global ha_request_secret:function hidden (ha_request_secret.end - ha_request_secret)
+align 16
+ha_request_secret:
+    push    rbx
+    push    r12
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    mov     rbx, [rdi + httpasm_request.fields]
+    mov     r12d, [rdi + httpasm_request.field_count]
+.field:
+    test    r12d, r12d
+    jz      .none
+    dec     r12d
+    mov     rdi, [rbx + httpasm_field.name]
+    mov     esi, [rbx + httpasm_field.name_length]
+    add     rbx, httpasm_field_size
+    cmp     esi, AUTHORIZATION_OCTETS       ; its length first: of a request's fields few are looked up then
+    je      .look
+    cmp     esi, PROXY_AUTHORIZATION_OCTETS
+    jne     .field
+.look:
+    call    httpasm_field_id
+    cmp     eax, HA_FIELD_AUTHORIZATION
+    je      .secret
+    cmp     eax, HA_FIELD_PROXY_AUTHORIZATION
+    jne     .field
+.secret:
+    mov     eax, UST_SECRET
+    jmp     .out
+.none:
+    xor     eax, eax
+.out:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -585,7 +630,7 @@ pool_free:
 ;   handler or done()); -EOPNOTSUPP (an exchange over QUIC - HTTP/3 or hq-interop: phase G was
 ;   written before M4, and its pools, timers and answers speak to a TCP connection's worker
 ;   through exchange.conn, which over QUIC is a qconn; refused with nothing touched since the
-;   merge into M5's branch, 2026-12-12); -ECANCELED (the worker ended); -HTTPASM_ERROR_* (the
+;   merge into M5's branch, 2026-12-12); -ECANCELED (the worker ended); -(HTTPASM_ERROR_RULE + a rule) (the
 ;   writer refused the request: nothing sent, the exchange unchanged); -ENOMEM.
 ;   (M5's client, C0: the framing and the serializing moved into up_prepare, unchanged, which
 ;   httpasm_upstream_post shares - so the request's copy and the block's sizes left this frame.)
@@ -648,7 +693,7 @@ httpasm_exchange_send:
     mov     r9, [rbp + upstream.forward]    ; (C5)
     call    up_prepare
     test    rax, rax
-    js      .out                            ; -HTTPASM_ERROR_* (nothing sent) or -ENOMEM: eax holds it
+    js      .out                            ; -(HTTPASM_ERROR_RULE + a rule), nothing sent, or -ENOMEM: eax holds it
     mov     r12, rax                        ; the record (the caller's request is not used again)
     mov     [r12 + usend.exchange], rbx
     mov     [r12 + usend.done], r15
@@ -709,14 +754,15 @@ httpasm_exchange_send:
 ;   block holds the head alone, and the record names the caller's body, which the caller keeps
 ;   unchanged until done() - up_write sends the two pieces with one sendmsg.
 ;   (C5) For an HTTP proxy that reads the requests the request-line names the whole URI (HTTPASM_REQUEST_ABSOLUTE), and the proxy's
-;   own credentials join the head (ha_tunnel_line): UST_SECRET marks a record that holds any.
+;   own credentials join the head (ha_tunnel_line). UST_SECRET marks a record whose head holds any, a proxy's or the caller's own
+;   (ha_request_secret), and no copy of that head is freed here as it is.
 ;   In: rdi = request, rsi = body (the caller checked it: not NULL when length is not 0),
 ;       rdx = length, ecx = 1 to borrow the body, 0 to copy it, (C2) 2 for an upload's head alone;
 ;       r8d = the caller's flags kept: HTTPASM_REQUEST_CLOSE (an exchange's), and
 ;       HTTPASM_REQUEST_EXPECT_CONTINUE too (a post's); (C5) r9 = upstream.forward.
-;   Out: rax = the record - .bytes, .length, .method, .close, .hold, .body and .body_length set; .next,
+;   Out: rax = the record - .bytes, .length, .head, .method, .close, .hold, .body and .body_length set; .next,
 ;   .error, .attempts, .upstream and .worker 0; .exchange, .done, .context and .started left for
-;   the caller - or a negative rax: -HTTPASM_ERROR_* (the writer refused the request) or -ENOMEM,
+;   the caller - or a negative rax: -(HTTPASM_ERROR_RULE + a rule) (the writer refused the request) or -ENOMEM,
 ;   with nothing left allocated. (rax is tested whole: every caller returns eax, which holds the
 ;   same error.)
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
@@ -788,6 +834,9 @@ up_prepare:
     cmp     qword [rsp + PRE_PROXY], 0
     jne     .proxied
 .addressed:
+    lea     rdi, [rsp + PRE_REQUEST]        ; (C5) the caller's own credentials, wherever the request goes
+    call    ha_request_secret
+    or      [rsp + PRE_SECRET], eax
 
     ; Serialized once, head then body in one block (a borrowed body: the head alone). The head's
     ; size is not known before writing it: its room starts at HA_UP_HEAD_ROOM and doubles until it
@@ -841,6 +890,8 @@ up_prepare:
     mov     [rbx + usend.bytes], rax
     mov     rax, [rsp + PRE_TOTAL]
     mov     [rbx + usend.length], rax
+    sub     rax, r12                        ; (C5) less a copied body's octets
+    mov     [rbx + usend.head], rax
     movzx   eax, word [rsp + PRE_REQUEST + httpasm_request.method_id]
     mov     [rbx + usend.method], eax
     xor     eax, eax
@@ -891,7 +942,7 @@ up_prepare:
     mov     [rbx + usend.lent_capacity], rax
     mov     [rbx + usend.lent_filled], rax
     mov     [rbx + usend.drain_left], rax
-    mov     [rbx + usend.drain_ms], rax     ; (and .drain_pad)
+    mov     [rbx + usend.drain_ms], rax     ; (and .unserved)
     ; (C2) No upload (httpasm_upstream_post_upload sets its own): stream_release reads .pieces_out for every stream.
     mov     [rbx + usend.on_sent], rax
     mov     [rbx + usend.upload_conn], rax
@@ -931,10 +982,11 @@ up_prepare:
     jmp     .head_whole
 .wipe_part:
     mov     rsi, [rsp + PRE_CAP]            ; part of a head with the caller's own credentials in it
+    sub     rsi, r12                        ; (the head's room: a copied body's is behind it, not written yet)
     call    ha_up_wipe                      ; (rdi kept)
     jmp     .part_wiped
 .refused:
-    mov     rbx, rax                        ; -HTTPASM_ERROR_* (rax, sign-extended): nothing sent
+    lea     rbx, [rax - HTTPASM_ERROR_RULE] ; the writer's -rule (rax, sign-extended), told apart from every errno: nothing sent
     jmp     .free_bytes
 .no_memory_bytes:
     mov     rbx, -ENOMEM                    ; (all 64 bits: the callers test rax's sign)
@@ -943,6 +995,7 @@ up_prepare:
     cmp     dword [rsp + PRE_SECRET], 0
     je      .free_plain
     mov     rsi, [rsp + PRE_CAP]
+    sub     rsi, r12                        ; (the head's room, as above: whole or in part, the head is within it)
     call    ha_up_wipe
 .free_plain:
     call    free wrt ..plt
@@ -988,7 +1041,7 @@ up_prepare:
 ;       [rsp + 8] = context.
 ;   Out: eax = 0; -EINVAL (a NULL argument, or a body pointer missing for a length); -ECANCELED
 ;   (the server is not running - never started, or stopped - or the worker in turn has ended:
-;   nothing posted); -HTTPASM_ERROR_* (the writer refused the request: nothing posted); -ENOMEM.
+;   nothing posted); -(HTTPASM_ERROR_RULE + a rule) (the writer refused the request: nothing posted); -ENOMEM.
 ;   Footgun: the server must outlive the call - httpasm_server_destroy frees the workers this
 ;   reads and pushes onto (httpasm.h: stop, let every poster return, then destroy).
 ; -----------------------------------------------------------------------------
@@ -1064,7 +1117,7 @@ httpasm_upstream_post:
     mov     r9, [rbp + upstream.forward]    ; (C5)
     call    up_prepare
     test    rax, rax
-    js      .out                            ; -HTTPASM_ERROR_* or -ENOMEM: eax holds it
+    js      .out                            ; -(HTTPASM_ERROR_RULE + a rule) or -ENOMEM: eax holds it
     UP_POSTED                               ; the record: r12
     mov     qword [r12 + usend.exchange], 0 ; posted: no exchange (up_deliver's sign)
     mov     [r12 + usend.done], r15
@@ -1313,7 +1366,7 @@ httpasm_upstream_post_streamed:
     mov     r9, [rbp + upstream.forward]    ; (C5)
     call    up_prepare
     test    rax, rax
-    js      .out                            ; -HTTPASM_ERROR_* or -ENOMEM: eax holds it
+    js      .out                            ; -(HTTPASM_ERROR_RULE + a rule) or -ENOMEM: eax holds it
     UP_POSTED                               ; the record: r12
     mov     qword [r12 + usend.exchange], 0 ; posted: no exchange
     mov     rax, [rsp + PSS_HEAD]
@@ -1362,8 +1415,7 @@ httpasm_upstream_post_streamed:
 .closed:
     mov     rdi, rbp
     call    httpasm_upstream_destroy
-    mov     rdi, [r12 + usend.bytes]
-    call    free wrt ..plt
+    HA_FREE_OCTETS r12
     mov     rdi, r12
     call    free wrt ..plt
     mov     eax, -ECANCELED
@@ -1562,7 +1614,7 @@ httpasm_upstream_post_upload:
     mov     r9, [rbp + upstream.forward]    ; (C5)
     call    up_prepare
     test    rax, rax
-    js      .out                            ; -HTTPASM_ERROR_* or -ENOMEM: eax holds it
+    js      .out                            ; -(HTTPASM_ERROR_RULE + a rule) or -ENOMEM: eax holds it
     UP_POSTED                               ; the record: r12
     xor     eax, eax
     mov     [r12 + usend.exchange], rax     ; posted: no exchange
@@ -2843,6 +2895,7 @@ up_assign:
     mov     [rdi + UPX + upx.send], rsi
     mov     dword [rdi + UPX + upx.reused], 1
     mov     qword [rdi + UPX + upx.written], 0
+    mov     qword [rdi + UPX + upx.interim], 0
     mov     dword [rdi + conn.state], US_SENDING
     jmp     up_write                        ; a tail call: its contract is this one's
 
@@ -2886,6 +2939,7 @@ up_write:
     test    rax, rax
     cmovnz  rdx, rax                        ; (C2: Expect) no further than the head while the body is held
     sub     rdx, [rbx + UPX + upx.written]
+    HA_DECLASSIFY_MEM rsi, rdx              ; (C5) in the clear, a proxy's credentials among it: tunnel.asm's tunnel_write says why
     mov     r10d, MSG_NOSIGNAL | MSG_DONTWAIT
     xor     r8d, r8d
     xor     r9d, r9d
@@ -3256,6 +3310,7 @@ utls_layer_flush:
     mov     edi, [rbx + conn.fd]
     mov     rsi, [rsp]
     mov     rdx, rax
+    HA_DECLASSIFY_MEM rsi, rdx              ; (C5) records, sealed: public, whatever they hold
     mov     r10d, MSG_NOSIGNAL | MSG_DONTWAIT
     xor     r8d, r8d
     xor     r9d, r9d
@@ -5579,14 +5634,14 @@ input_shrink:
 
 ; -----------------------------------------------------------------------------
 ; up_parse: advances the response as far as the input allows, with httpasm_client_send's rules
-; (client.asm), resumable: interim 1xx heads are dropped (101: refused, never asked for); the
-; final head decides the framing (no body; Content-Length, refused past max_response; chunked,
+; (client.asm), resumable: interim 1xx heads are dropped (101: refused, never asked for; (C5) refused
+; too once those before one answer come to more than a head may, HEAD_TOO_LARGE); the final head decides the framing (no body; Content-Length, refused past max_response; chunked,
 ; decoded in place behind the head; or until the close); then the body and a chunked body's
 ; trailers, into the records after the head's.
 ;   (C5) A final head whose request asked to keep the connection may pin it (ha_pin_answer). When the request's content is still held for the
 ;   server's word, that answer releases it, as a 100 does, and is read again once the content left (up_write).
 ;   In: rdi = conn. Out: rax = 0 (more octets needed), 1 (whole: upx.consumed is the message's
-;   end), or < 0: -HTTPASM_ERROR_* (an invalid answer) or -EMSGSIZE. Clobbers the caller-saved
+;   end), or < 0: -(HTTPASM_ERROR_RULE + a rule) (an invalid answer) or -EMSGSIZE. Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
 UP_PRODUCED equ 0
@@ -5640,6 +5695,11 @@ up_parse:
     jne     .interim
     mov     dword [rbx + UPX + upx.continued], 1
 .interim:
+    ; (C5) All of them together may be as long as one head: a server that sends nothing else would have this worker read for nothing until
+    ; the response window ends, and .NET's handler gives none (200 MB in 2.8 s, a worker's CPU whole, were measured).
+    add     [rbx + UPX + upx.interim], rax
+    cmp     qword [rbx + UPX + upx.interim], HA_H1_DEFAULT_MAX_HEAD
+    ja      .too_many
     mov     rcx, [rbx + conn.rlen]          ; an interim response: out of the input, then the next
     sub     rcx, rax
     mov     [rbx + conn.rlen], rcx
@@ -5812,25 +5872,29 @@ up_parse:
     xor     eax, eax
     jmp     .out
 .bad_head:
-    ; -400 or -431: the head names its rule (as httpasm_client_send reports it)
+    ; -400 or -431: the head names its rule. (Each is told as httpasm_client_send tells it, -(HTTPASM_ERROR_RULE + the rule): until
+    ; 2026-12-24 it was the rule's number alone, and a control character in a field, 12, read as ENOMEM.)
     movzx   ecx, word [rbx + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.error]
-    mov     rax, -HTTPASM_ERROR_STATUS
+    mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS)
     test    ecx, ecx
     jz      .out
-    mov     eax, ecx
+    lea     eax, [rcx + HTTPASM_ERROR_RULE]
     neg     rax
     jmp     .out
 .bad_status:
-    mov     rax, -HTTPASM_ERROR_STATUS
+    mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS)
+    jmp     .out
+.too_many:
+    mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
     jmp     .out
 .bad_length:
-    mov     rax, -HTTPASM_ERROR_CONTENT_LENGTH
+    mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_CONTENT_LENGTH)
     jmp     .out
 .bad_chunk:
-    mov     rax, -HTTPASM_ERROR_CHUNK
+    mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_CHUNK)
     jmp     .out
 .bad_trailers:
-    mov     eax, edx
+    lea     eax, [rdx + HTTPASM_ERROR_RULE]
     neg     rax
     jmp     .out
 .too_large:
@@ -6187,7 +6251,7 @@ drive_client:
 ; fails with the error (UF_NONE). (C3a) An HTTP/2 connection's failure - a dial, a timeout - is
 ; ha_uh2_fail's: its requests are its streams and its queue, each judged there.
 ; (C5) A request that named this connection fails with it, and never goes again: -ENOTCONN when nothing of it had left.
-;   In: rdi = conn, esi = the error (-errno or -HTTPASM_ERROR_*), edx = the kind.
+;   In: rdi = conn, esi = the error (-errno or one of HTTPASM_ERROR_RULE's, _TLS_ALERT's or _PROXY's), edx = the kind.
 ;   Clobbers the caller-saved registers. (C5: ha_up_fail to tunnel.asm.)
 ; -----------------------------------------------------------------------------
 global ha_up_fail:function hidden

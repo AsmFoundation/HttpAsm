@@ -1,7 +1,7 @@
 # The client
 
 The client is blocking and simple by design: one connection, driven by the calling thread, one thread at a
-time per client. It is built on the same codecs the server uses.
+time per client - but for the one that gives a call up (below). It is built on the same codecs the server uses.
 
 | Connect with | Speaks | Requests |
 |---|---|---|
@@ -34,9 +34,28 @@ to every later send: `max_response` octets of input (a Content-Length past it fa
 for the whole send, writing and reading together. Under `total_ms` every wait is a poll for the time left,
 sends never block, and an interrupted or empty call is made again: only the time ends a send.
 
-**Footgun:** without them, the server sets the cost - the input grows as long as octets come, and a server
+One bound needs no asking: the interim answers (1xx) before one final answer may come to 64 KiB together, as much as a
+head may, and past that the call answers `HTTPASM_ERROR_HEAD_TOO_LARGE`.
+
+**Footgun:** without the two, the server sets the cost - the input grows as long as octets come, and a server
 sending one octet per wait holds a send as long as it likes. A client talking to a server it does not trust
 wants both; the fetcher sets both (see [Fetching](../certificates/online.md)).
+
+## Giving a call up
+
+`httpasm_client_cancel` ends, from another thread, whatever a call waits for: the connect, the TLS handshake, the
+request at any point. It shuts the socket down (`shutdown`), which wakes every sleeper on it, and the call answers
+`-ECANCELED`; the client is of no more use then. `httpasm_client_create` and `httpasm_client_open` exist for it:
+the client is there before it connects.
+
+Three moments need more than the shutdown:
+
+- **Before there is a socket:** the cancel leaves a mark, and the opening looks at it once the socket is known. Each
+  side writes with a locked instruction before it reads what the other wrote, so one of them sees the other.
+- **Before the connect has begun:** the kernel answers `ENOTCONN`, and a connect that begins then would still wait its
+  whole time, so the cancel tries again until it has begun.
+- **While the socket is closed:** its number may belong to another socket a moment later. The closing thread takes the
+  number away first, and waits until no cancel is using it.
 
 ## HTTP/3
 

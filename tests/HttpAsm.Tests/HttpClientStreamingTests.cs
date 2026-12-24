@@ -485,6 +485,56 @@ public sealed class HttpClientStreamingTests
         response.Dispose();
     }
 
+    /// <summary>
+    /// (C5) A body that is disposed from another thread between two of its reads has no end for its reader: every read brings octets, or says that the body was disposed; only the last octet is followed by an
+    /// end. (Until 2026-12-24 the end of the drain, which the disposal began, passed for the reader's: a body given up in its middle read like one that had come whole. The decoder of the content codings
+    /// found it, to which it was a content that stops in the middle.)
+    /// </summary>
+    [Fact]
+    public async Task ADisposalIsNoEnd()
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] data = Data(200_000, 9);
+        using var server = new ScriptedUpstream(_ => new UpstreamReply([.. Head(data.Length), .. data]));
+        using var client = Client();
+        int disposedInTime = 0;
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(async worker =>
+        {
+            var random = new Random(worker);
+            byte[] buffer = new byte[300_000];
+            for (int i = 0; i < 250; i++)
+            {
+                using HttpResponseMessage response = await client.GetAsync($"http://127.0.0.1:{server.Port}/", HttpCompletionOption.ResponseHeadersRead, ct);
+                Stream stream = await response.Content.ReadAsStreamAsync(ct);
+                int spins = random.Next(10_000), size = random.Next(1000, 20_000), read = 0;
+                Task disposal = Task.Run(() =>
+                {
+                    Thread.SpinWait(spins);
+                    stream.Dispose();
+                }, ct);
+                try
+                {
+                    // (through the read-ahead, or each lent to the worker itself)
+                    int n;
+                    while ((n = await stream.ReadAsync(i % 2 == 0 ? buffer.AsMemory(0, size) : buffer, ct)) > 0)
+                    {
+                        read += n;
+                    }
+
+                    Assert.True(read == data.Length, $"the end after {read} of {data.Length} octets");
+                }
+                catch (ObjectDisposedException)
+                {
+                    Interlocked.Increment(ref disposedInTime);
+                }
+
+                await disposal;
+            }
+        }));
+        Assert.True(disposedInTime > 100, $"{disposedInTime} of 2,000 disposals came before the end: this proves nothing");
+    }
+
     /// <summary>Deterministic octets, different for every seed.</summary>
     /// <param name="length">How many.</param>
     /// <param name="seed">The seed.</param>

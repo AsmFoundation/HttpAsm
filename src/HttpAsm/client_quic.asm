@@ -135,7 +135,9 @@ QR_SECTION          equ 4           ; (or'ed) a HEADERS frame's section is being
 ; A request's block (malloc'd): its link and stream, then the octets the core reads until the FIN is acknowledged.
 QB_NEXT             equ 0           ; the next block on qclient.blocks
 QB_STREAM           equ 8           ; the stream it was written to
-QB_DATA             equ 32          ; HEADERS' head (written just before the section: 16 octets of room), the section
+QB_SECRET           equ 16          ; (M5's client, C5) its request's own credentials are in it: the octets from its beginning to the
+                                    ; section's end, wiped before it is freed (qc_block_gone); 0: none
+QB_DATA             equ 40          ; HEADERS' head (written just before the section: 16 octets of room), the section
 
 ; One request of an exchange that opened its stream (qclient.slots: the call's k-th stream opened, first_stream + 4k,
 ; is slot k - the core gives a client's bidirectional streams in order and we open no others, so a stream's slot is
@@ -159,7 +161,7 @@ struc qcslot
     .trailer_records:   resd 1
     .method_id:         resd 1      ; the request's HTTPASM_METHOD_* (HEAD's answer has no content)
     .settled:           resd 1      ; 1 once the outcome is known (response->result)
-    .reserved:          resd 1
+    .interim:           resd 1      ; (C5) what the interim (1xx) heads came to so far, as SETTINGS_MAX_FIELD_SECTION_SIZE counts a section
 endstruc
 
 ; The QUIC block (client.quic): everything the connection is, allocated 64-aligned and zeroed at the connect.
@@ -749,7 +751,7 @@ ha_qc_free:
     jz      .session
     mov     rax, [rdi + QB_NEXT]
     mov     [r12 + qclient.blocks], rax
-    call    free wrt ..plt
+    call    qc_block_gone
     jmp     .blocks
 .session:
     call    qc_drop_session
@@ -1416,7 +1418,7 @@ qc_rejected:
     jz      .state
     mov     rax, [rdi + QB_NEXT]
     mov     [r12 + qclient.blocks], rax
-    call    free wrt ..plt
+    call    qc_block_gone
     jmp     .blocks
 .state:
     xor     eax, eax
@@ -2657,10 +2659,21 @@ qc_open:
     rep     movsb
     add     rdx, [rsp + OP_SECTION]         ; the octets so far
     mov     [rsp + OP_SIZE], rdx            ; (OP_SIZE's count was judged: the slot holds the write's length now)
+    mov     rdi, r13                        ; (C5) credentials of the caller's in it?
+    call    ha_request_secret
+    mov     rdi, [rsp + OP_BLOCK]
+    mov     qword [rdi + QB_SECRET], 0
+    test    eax, eax
+    jz      .plain
+    mov     rax, [rsp + OP_START]
+    add     rax, [rsp + OP_SIZE]
+    sub     rax, rdi
+    mov     [rdi + QB_SECRET], rax
+.plain:
     test    r15, r15
     jz      .write                          ; no body: no DATA (a content-length, when sent, says 0)
     mov     rdi, [rsp + OP_START]
-    add     rdi, rdx
+    add     rdi, [rsp + OP_SIZE]
     mov     esi, 16
     xor     edx, edx                        ; HTTPASM_H3_FRAME_DATA
     mov     rcx, r15
@@ -2694,7 +2707,7 @@ qc_open:
     ; rounds find over before they open anything - so this guards a case that cannot come.) The block goes; the stream
     ; is reset and its request fails as the connection's end would fail it.
     mov     rdi, [rsp + OP_BLOCK]
-    call    free wrt ..plt
+    call    qc_block_gone
     mov     rdi, rbp
     mov     esi, -ECONNRESET
     mov     edx, HTTPASM_H3_REQUEST_CANCELLED
@@ -2846,6 +2859,7 @@ qc_open_hq:
     test    rax, rax
     jz      .no_memory_opened
     mov     r15, rax
+    mov     qword [r15 + QB_SECRET], 0      ; (a line that has no fields brings no credentials)
     mov     dword [r15 + QB_DATA], 'GET '
     lea     rdi, [r15 + QB_DATA + 4]
     mov     rsi, [r13 + httpasm_request.target]
@@ -3105,7 +3119,7 @@ qc_restart:
 ; -----------------------------------------------------------------------------
 ; qc_block_free: the block written to stream rdi leaves the list and is freed (none listed: nothing). The list is singly
 ;   linked (QB_NEXT is a block's first qword, as qclient.blocks is the list's): the link that points at it is made to
-;   point past it. In: r12, rdi = the stream; called with rsp 16-aligned (free's tail call then finds it as a call
+;   point past it. In: r12, rdi = the stream; called with rsp 16-aligned (the tail call then finds it as a call
 ;   would). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -3123,9 +3137,20 @@ qc_block_free:
     mov     rdx, [rcx + QB_NEXT]
     mov     [rax], rdx
     mov     rdi, rcx
-    jmp     free wrt ..plt                  ; (a tail call)
+    jmp     qc_block_gone                   ; (a tail call)
 .none:
     ret
+
+; -----------------------------------------------------------------------------
+; qc_block_gone: (M5's client, C5) a request's block, off its list, is freed - wiped first up to its section's end where the
+;   request's own credentials are in it.
+;   In: rdi = the block, .QB_SECRET written; called with rsp 16-aligned. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qc_block_gone:
+    mov     rsi, [rdi + QB_SECRET]
+    call    ha_up_wipe                      ; (a leaf: no octets for 0; rdi kept)
+    jmp     free wrt ..plt                  ; (a tail call)
 
 ; -----------------------------------------------------------------------------
 ; qc_acked: the server acknowledged a stream's octets (ACKED: a the stream, b the octets, EF_FIN with the FIN). A
@@ -3508,7 +3533,8 @@ qc_body_append:
 ;   the client's scratch - the records into fields, the names and values into wbuf - then kept in a block of its own
 ;   (qc_keep_section: the records, then the strings, pointers moved with them), so every response of an exchange keeps
 ;   its own while others decode. A head: HTTP/3's response rules (httpasm_h3_response, into the caller's response head);
-;   1xx is interim and dropped (its block freed), but 101 malformed (no Upgrade in HTTP/3); the final one keeps its block,
+;   1xx is interim and dropped (its block freed), but 101 malformed (no Upgrade in HTTP/3), (C5) and those before one answer are
+;   refused as one section too large is once they come to more than one may together; the final one keeps its block,
 ;   HEAD's answer gets NO_BODY whatever it says (RFC 9110 9.3.2), and a content-length past max_response fails now,
 ;   before its octets come. Trailers: their rules (httpasm_h3_trailers), their block kept apart. A section past our
 ;   SETTINGS_MAX_FIELD_SECTION_SIZE, or past the records or the scratch's room, is refused (H3_EXCESSIVE_LOAD); one QPACK
@@ -3581,7 +3607,14 @@ qc_section_done:
     mov     rdi, r14
     call    free wrt ..plt                  ; an interim answer's block goes with it
     cmp     r15d, 101
-    jne     .out                            ; interim (RFC 9110 15.2): dropped, the next head from the start
+    je      .switch
+    mov     eax, [r12 + qclient.output + httpasm_hpack_output.list_size]
+    add     eax, [r13 + qcslot.interim]     ; (each within QC_FIELD_SECTION: 32 bits hold the sum)
+    mov     [r13 + qcslot.interim], eax
+    cmp     eax, QC_FIELD_SECTION
+    jbe     .out                            ; interim (RFC 9110 15.2): dropped, the next head from the start
+    jmp     .too_large                      ; (C5) a server could send them without an end
+.switch:
     mov     eax, -HTTPASM_ERROR_STATUS
     jmp     .malformed
 .final:

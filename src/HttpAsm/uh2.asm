@@ -1268,6 +1268,7 @@ uh2_timer:
 ;   UH2F_TLS_OUT asks for OUT while records wait, wherever the frames are (wsent counts the octets sealed).
 ;   In: rdi = conn. Out: eax = 0, or -errno (the send failed: the connection is to fail; over TLS, -ENOTCONN when the
 ;   engine takes no data any more). Clobbers rax, rcx, rdx, rsi, rdi, r8-r11. Keeps rbx, rbp, r12-r15.
+;   (C5) Where requests' credentials were in what left (uh2.secret), their place is zeroed before the output is used again or lies idle.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_flush:
@@ -1301,12 +1302,21 @@ uh2_flush:
     xor     eax, eax                        ; full: the rest waits for OUT
     jmp     .out
 .empty:
+    cmp     qword [r12 + uh2.secret], 0
+    jne     .wipe
+.wiped:
     xor     eax, eax
     mov     [rbx + conn.wlen], rax
     mov     [rbx + conn.wsent], rax
 .out:
     pop     rbx
     ret
+.wipe:
+    mov     rdi, [rbx + conn.wbuf]
+    mov     rsi, [r12 + uh2.secret]
+    mov     qword [r12 + uh2.secret], 0
+    call    ha_up_wipe
+    jmp     .wiped
 .tls:
     mov     rdi, rbx
     call    ha_up_tls_flush                 ; rax = 0 every record out, 1 the socket full, < 0 its error
@@ -1980,6 +1990,8 @@ uh2_pseudo:
 ;   and a frame header for each piece), so the encoder's table changes only when the block goes out.
 ;   The block is encoded where the first frame's payload starts; split, its pieces move to their places from the last
 ;   back (each moves 9 octets further per piece before it), so no octet is overwritten before it moved.
+;   (C5) A request's credentials are in the block as they are, never indexed (RFC 7541 7.1.3): the output is marked up to the block's end
+;   (uh2.secret), to be wiped there once it left.
 ;   In: rbx = conn, r12 = uh2, rdi = usend, esi = the list's records, r8d = H2_FLAG_END_STREAM or 0.
 ;   Out: eax = 0, or -ENOMEM (nothing written, no id taken). Clobbers the caller-saved registers. Keeps rbx, rbp,
 ;   r12-r15.
@@ -2042,8 +2054,7 @@ uh2_headers_out:
     call    uh2_header
     lea     rax, [rbp + H2_FRAME_HEADER]
     add     [rbx + conn.wlen], rax
-    xor     eax, eax
-    jmp     .out
+    jmp     .written
 .split:
     ; k = ceil(L / F) pieces; piece i (from 0) is at P + 9 + i*F now, and goes to P + 9 + i*(9 + F).
     lea     rax, [rbp - 1]
@@ -2111,6 +2122,15 @@ uh2_headers_out:
     imul    rax, rax, H2_FRAME_HEADER
     add     rax, rbp
     add     [rbx + conn.wlen], rax
+.written:
+    test    dword [r13 + usend.stream], UST_SECRET
+    jz      .plain
+    ; The mark never moves back: what left the output's front since (ha_output_reserve) leaves older octets where they stood, behind its end.
+    mov     rax, [rbx + conn.wlen]
+    cmp     rax, [r12 + uh2.secret]
+    jb      .plain
+    mov     [r12 + uh2.secret], rax
+.plain:
     xor     eax, eax
 .out:
     add     rsp, HO_FRAME
@@ -3118,7 +3138,8 @@ uh2_gather:
 ;   our SETTINGS_MAX_HEADER_LIST_SIZE) fails its request - -(HTTPASM_ERROR_RULE + TOO_MANY_FIELDS or HEAD_TOO_LARGE)
 ;   - and cancels the stream. Otherwise it is kept in a block of its own (uh2_keep) and checked:
 ;   - a head (httpasm_h2_response: 8.3.2 and 8.2's rules): 1xx is interim and dropped (8.1), unless it is 101 (no
-;     Upgrade in HTTP/2: 8.6) or ends the stream - malformed, -(HTTPASM_ERROR_RULE + STATUS); a final one is kept,
+;     Upgrade in HTTP/2: 8.6) or ends the stream - malformed, -(HTTPASM_ERROR_RULE + STATUS) -, or (C5) the interim ones before one
+;     answer come to more together than one list may (UH2_LIST_SIZE): HEAD_TOO_LARGE, for a server could send them without an end; a final one is kept,
 ;     HEAD's answer gets NO_BODY whatever it says (RFC 9110 9.3.2), and a content-length past max_response cancels the
 ;     stream now (-EMSGSIZE), before its octets come; with END_STREAM the answer is whole (uh2_answer);
 ;   - after the final head, trailers (httpasm_h2_trailers), which must end the stream (8.1: else malformed, -EPROTO);
@@ -3196,6 +3217,13 @@ uh2_section:
     je      .malformed_status
     test    dword [rsp + SE_FLAGS], H2_FLAG_END_STREAM
     jnz     .malformed_status
+    ; (C5) What all of them came to: each was within UH2_LIST_SIZE, so 32 bits hold the sum. Each also began the response window anew
+    ; (uh2_touch), so without this bound nothing would end a server that sends no other answer.
+    mov     eax, [r12 + uh2.output + httpasm_hpack_output.list_size]
+    add     eax, [r13 + usend.h2_interim]
+    mov     [r13 + usend.h2_interim], eax
+    cmp     eax, UH2_LIST_SIZE
+    ja      .too_many
     ; (C3b) The server's 100 (Continue) to a stream holding its content: it goes now. Any other interim answer (103,
     ; say) is no word on the content, and a 100 to a stream holding nothing is dropped as before.
     cmp     r15d, 100
@@ -3334,10 +3362,14 @@ uh2_section:
     mov     ecx, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_TOO_MANY_FIELDS)
     cmp     dword [r12 + uh2.output + httpasm_hpack_output.count], UH2_FIELDS
     cmovae  edx, ecx
+.cancelled:
     mov     rdi, r13
     mov     esi, H2_CANCEL
     call    uh2_stream_error
     jmp     .out
+.too_many:
+    mov     edx, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
+    jmp     .cancelled
 .no_memory:
     mov     rdi, r13
     mov     esi, H2_INTERNAL_ERROR
@@ -3669,7 +3701,7 @@ uh2_priority:
 ; -----------------------------------------------------------------------------
 ; uh2_rst: RST_STREAM (6.4) - uh2_frame's handler contract. On stream 0, or an idle one, PROTOCOL_ERROR; a length other
 ;   than 4, FRAME_SIZE_ERROR. A stream that is gone: ignored. REFUSED_STREAM says the server did not process it (8.7):
-;   it goes again (uh2_retry); any other code ends its request with -ECONNRESET (no RST of ours: 5.4.2) - but HTTP_1_1_REQUIRED
+;   it goes again, (C5) a few times (uh2_unserved); any other code ends its request with -ECONNRESET (no RST of ours: 5.4.2) - but HTTP_1_1_REQUIRED
 ;   in the place of an answer (C5), as IIS sends it for NTLM and Negotiate: -HTTPASM_ERROR_HTTP11_REQUIRED, for the caller to ask over HTTP/1.1.
 ;   (C3a step 2) A streamed body's stream (UST_HEAD: its head went to head()) never goes again, whatever the code - a
 ;   second head() would break its contract -: it ends -ECONNRESET, its reader hearing it after what the stream holds
@@ -3702,8 +3734,7 @@ uh2_rst:
     jnz     .reset
     mov     rdi, [rbx + UPX + upx.pool]
     mov     rsi, r15
-    mov     edx, -ECONNRESET
-    call    uh2_retry
+    call    uh2_unserved
     jmp     .done
 .reset:
     mov     rdi, r15
@@ -3954,7 +3985,7 @@ uh2_ping_send:
 ; uh2_goaway: GOAWAY (6.8) - uh2_frame's handler contract. On a stream, PROTOCOL_ERROR; shorter than 8 octets,
 ;   FRAME_SIZE_ERROR. No new stream starts here from now on, and the connection leaves its slot (a request for the
 ;   member dials anew); the streams past its last stream id were not processed, so they go again elsewhere, as the
-;   queue does (uh2_retry, uh2_requeue); those at or below it finish here, and the connection closes when none is left
+;   queue does (uh2_unserved, uh2_requeue); those at or below it finish here, and the connection closes when none is left
 ;   (uh2_settle). A later GOAWAY may only lower the last id. (C3a step 2) A streamed body's stream past it - a server
 ;   that answered a stream it says it did not process - is not sent again (its head went to head()): it ends
 ;   -ECONNRESET (uh2_end); (C3b) so does an upload one of whose pieces went back to its caller (UST_PIECED). (C5) With the code
@@ -3990,8 +4021,9 @@ uh2_goaway:
 
 ; -----------------------------------------------------------------------------
 ; uh2_going_away: (uh2_goaway's work, for HTTP/3's GOAWAY too: C4a) the server takes no stream past an id: no new one starts
-;   here from now on (UH2F_GOAWAY, the slot left), the open ones past it - never processed - go again elsewhere, or end
-;   -ECONNRESET where they may not (a head already delivered, a piece already given back), and so does the queue. Over
+;   here from now on (UH2F_GOAWAY, the slot left), the open ones past it - never processed - go again elsewhere ((C5) a few
+;   times: uh2_unserved), or end -ECONNRESET where they may not (a head already delivered, a piece already given back). The
+;   queue goes elsewhere too, and nothing is counted: a server that ends its connections after so many requests moves it often. Over
 ;   HTTP/3 each of those is reset first (H3_REQUEST_CANCELLED): QUIC would go on sending its content. (C5) Under UH2F_LOWER
 ;   none goes again: uh2_goaway says what they hear.
 ;   In: rbx = conn, r12 = its block, eax = the last usend.h2_id the server may have taken (a later call only lowers it).
@@ -4035,8 +4067,7 @@ uh2_going_away:
     jnz     .streamed                       ; (step 2) its head went to head(), (C3b) or a piece: never sent again
     mov     rdi, r14
     mov     rsi, r13
-    mov     edx, -ECONNRESET
-    call    uh2_retry
+    call    uh2_unserved
     jmp     .next
 .lower:
     ; (C5) An upload's pieces that went back do not matter: its caller may have it whole still, for HTTP/1.1.
@@ -4255,6 +4286,29 @@ uh2_fail_request:
     pop     r12
     pop     rbx
     jmp     ha_up_fail_request              ; (a tail call)
+
+; -----------------------------------------------------------------------------
+; uh2_unserved: (C5) a request off every list of this connection, whose server said that it did not process it - REFUSED_STREAM
+;   (RFC 9113 8.7), a GOAWAY whose last stream comes before it (6.8), HTTP/3's H3_REQUEST_REJECTED (RFC 9114 4.1.1) -: it goes
+;   again (uh2_retry), whatever its method, UH2_UNSERVED_AGAIN times; the next such answer ends it with -EAGAIN, which says that it
+;   may safely be sent again, as httpasm_client_send's does. So does the try window, when it closes before that.
+;   A count of its own: such a server leaves its member good, and nothing would space the repeats or end them but the try window. One
+;   that refused every stream was asked 9,956 times in three seconds over one connection, one that sent GOAWAY(0) to every
+;   connection got 1,411 of them. And usend.attempts would not do: it counts the members that could not be reached as well, and
+;   of a group of servers the one that lives may be the tenth.
+;   In: rdi = pool, rsi = usend. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_uh2_unserved:function hidden
+align 16
+ha_uh2_unserved:
+uh2_unserved:
+    mov     edx, -EAGAIN                    ; (what the request hears if its try window closed first)
+    inc     dword [rsi + usend.unserved]
+    cmp     dword [rsi + usend.unserved], UH2_UNSERVED_AGAIN
+    jbe     uh2_retry                       ; (a tail call)
+    mov     rdi, rsi
+    mov     esi, edx
+    jmp     uh2_fail_request                ; (a tail call)
 
 ; -----------------------------------------------------------------------------
 ; uh2_retry: a request off every list of this connection goes again: its HTTP/2 state goes, it counts an attempt (so
