@@ -1,0 +1,65 @@
+# tunnel.dict - libFuzzer's dictionary for tests/fuzz/tunnel.c (one.sh passes -dict= when
+# tests/fuzz/<name>.dict exists).
+#
+# Why a dictionary: libFuzzer sees the assembly's blocks and branch edges but not the values it
+# compares against (no trace-cmp for NASM code). The entries: the harness's own cuts, and what a
+# proxy can say that decides something in src/HttpAsm/tunnel.asm - CONNECT's answers (RFC 9110
+# 9.3.6), the fields that say whether a refusal keeps its connection and where its content ends
+# (RFC 9112 6, 9), and SOCKS' answers (RFC 1928, RFC 1929, SOCKS4.protocol).
+
+# The harness's cuts: the client's turn, FIN, RST, a pause.
+"\xfe\x00"
+"\xfe\x01"
+"\xfe\x02"
+"\xfe\x03"
+
+# Status lines, and heads that are whole.
+"HTTP/1.1 200 OK\x0d\x0a\x0d\x0a"
+"HTTP/1.0 200 OK\x0d\x0a\x0d\x0a"
+"HTTP/1.1 299 X\x0d\x0a"
+"HTTP/1.1 407 No\x0d\x0a"
+"HTTP/1.0 407 No\x0d\x0a"
+"HTTP/1.1 403 No\x0d\x0a"
+"HTTP/1.1 100 Continue\x0d\x0a\x0d\x0a"
+"HTTP/1.1 101 X\x0d\x0a\x0d\x0a"
+"HTTP/1.1 304 X\x0d\x0a"
+"HTTP/1.1 000 X\x0d\x0a"
+"\x0d\x0a\x0d\x0a"
+"\x0d\x0a"
+
+# A refusal's framing and what it says of its connection.
+"Content-Length: 0\x0d\x0a"
+"Content-Length: 2\x0d\x0a"
+"Content-Length: 65536\x0d\x0a"
+"Content-Length: 65537\x0d\x0a"
+"Transfer-Encoding: chunked\x0d\x0a"
+"Connection: close\x0d\x0a"
+"Connection: keep-alive\x0d\x0a"
+"Proxy-Connection: close\x0d\x0a"
+"Proxy-Authenticate: NTLM\x0d\x0a"
+"0\x0d\x0a\x0d\x0a"
+"2\x0d\x0aab\x0d\x0a"
+"T: 1\x0d\x0a"
+
+# SOCKS 5: the methods, the credentials' status, replies with each type of address.
+"\x05\x00"
+"\x05\x02"
+"\x05\xff"
+"\x05\x01"
+"\x01\x00"
+"\x01\x01"
+"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+"\x05\x00\x00\x03\x04host\x00\x50"
+"\x05\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x50"
+"\x05\x05\x00\x01"
+
+# SOCKS 4: granted, granted by a server that says its version, refused.
+"\x00\x5a\x00\x00\x00\x00\x00\x00"
+"\x04\x5a\x00\x00\x00\x00\x00\x00"
+"\x00\x5b\x00\x00\x00\x00\x00\x00"
+
+# HTTP/2 from an origin in the tunnel: SETTINGS, its acknowledgment, a head and content that end stream 1.
+"\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+"\x00\x00\x00\x04\x01\x00\x00\x00\x00"
+"\x00\x00\x01\x01\x04\x00\x00\x00\x01\x88"
+"\x00\x00\x02\x00\x01\x00\x00\x00\x01ok"
