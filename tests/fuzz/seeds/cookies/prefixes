@@ -1,0 +1,5 @@
+1
+rA10__Host-a=1; Secure; Path=/
+rA10__Secure-b=1
+rB10__host-c=1; Secure; Path=/; Domain=a.example
+wA10

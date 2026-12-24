@@ -14,6 +14,14 @@ hash (init, update, final).
 - **SHA-1 is for what still needs it** - PKCS #12's old files, PBKDF2's old PRF - and never for a signature:
   certificates signed with SHA-1 are refused (RFC 9155).
 
+## MD5
+
+RFC 1321, for HTTP Digest alone, whose oldest algorithm it is (see [Authentication](../http/authentication.md)). It has the same
+calls and the same context as SHA-256, and one version for every processor.
+
+**Footgun:** MD5 is broken. Anybody can make two texts with one MD5 in seconds, so it can tell no two texts apart: never
+use it for a signature, a certificate, a name for content or a check that content is whole.
+
 ## SHA-3 and SHAKE
 
 FIPS 202: SHA3-224, SHA3-256, SHA3-384, SHA3-512, SHAKE128 and SHAKE256 (squeezed to any length). Keccak's
@@ -27,4 +35,5 @@ It is no cryptographic hash, and nothing relies on it as one.
 ## Proven by
 
 NIST's CAVP archives for SHA-1, SHA-2 and SHA-3 (the short, long and Monte Carlo messages) and SHAKE, every tier under
-the tier program, and constant time under valgrind.
+the tier program, and constant time under valgrind. MD5 by RFC 1321's test suite and against .NET's at every length around its
+block, its 64 steps generated from the RFC and proven (see [Generated tables](../../proof/generated.md)).

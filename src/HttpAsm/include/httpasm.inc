@@ -106,6 +106,10 @@ extern httpasm_sha1_init            ; void (httpasm_sha1_ctx *h): SHA-1, for the
 extern httpasm_sha1_update          ; void (httpasm_sha1_ctx *h, const uint8_t *data, size_t n)
 extern httpasm_sha1_final           ; void (httpasm_sha1_ctx *h, uint8_t digest[20]): wipes h
 extern httpasm_sha1                 ; void (const uint8_t *data, size_t n, uint8_t digest[20])
+extern httpasm_md5_init             ; void (httpasm_md5_ctx *h): MD5, for HTTP Digest alone (C5)
+extern httpasm_md5_update           ; void (httpasm_md5_ctx *h, const uint8_t *data, size_t n)
+extern httpasm_md5_final            ; void (httpasm_md5_ctx *h, uint8_t digest[16]): wipes h
+extern httpasm_md5                  ; void (const uint8_t *data, size_t n, uint8_t digest[16])
 extern httpasm_sha224_init          ; void (httpasm_sha256_ctx *h): SHA-224 in SHA-256's context (fed by _sha256_update)
 extern httpasm_sha224_final         ; void (httpasm_sha256_ctx *h, uint8_t digest[28]): wipes h
 extern httpasm_sha224               ; void (const uint8_t *data, size_t n, uint8_t digest[28])
@@ -304,6 +308,8 @@ extern httpasm_identity_dns         ; int (extensions, name, length): 1 a dNSNam
 extern httpasm_identity_ip          ; int (extensions, address, length 4|16): 1 an iPAddress matches, 0 none, -1 arguments
 extern httpasm_identity_host        ; int (extensions, host, length): RFC 9110 4.3.4 - an IP literal an IP-ID, else a DNS-ID
 extern httpasm_ip_parse             ; int (address[16], text, length): 4 IPv4, 16 IPv6, -1 no address (RFC 3986)
+extern httpasm_socks_write          ; int (httpasm_socks *, out, capacity): the SOCKS message due, 0 none, -1 refused (C5)
+extern httpasm_socks_read           ; int (httpasm_socks *, in, length): an answer's octets, 0 not whole, < 0 the server refused
 extern httpasm_pkcs12_kdf           ; int (hash, id, password, password_length, salt, salt_length, iterations, out, length): 0, -1 (M3 step 5, RFC 7292 App. B)
 extern httpasm_pbkdf1_sha1          ; int (password, password_length, salt[8], iterations, out[16]): 0, -1 (RFC 8018 5.1, PBES1)
 extern httpasm_pkcs12_password      ; int64_t (out, capacity, utf8, length): the BMPString password's octets, -1 (RFC 7292 B.1)
@@ -365,6 +371,7 @@ extern httpasm_tls13_request_certificate ; int (connection): 0, -1 (post-handsha
 extern httpasm_tls13_negotiated      ; int (connection, *suite, *group, *scheme): 0, 1, 2, -1
 extern httpasm_tls13_version         ; int (connection): 0x0304, 0x0303 (M3 step 9), 0 before settled
 extern httpasm_tls13_peer_certificates ; int (connection, *list, *length): entries, -1 before the client's Certificate
+extern httpasm_tls_server_end_point ; int (certificate, length, uint8_t out[64]): (M5's client, C5) RFC 5929 4's hash of it; 0: none
 ; TLS 1.3's QUIC mode (M4 step 3; httpasm.h: "TLS 1.3's QUIC mode")
 extern httpasm_tls13_quic_server_init ; int (connection, config, memory, length, params, n, context, n): 0, -1
 extern httpasm_tls13_quic_client_init ; int (connection, config, memory, length, options, params, n): as client_init
@@ -385,6 +392,30 @@ extern httpasm_field_value_scan     ; size_t (const uint8_t *p, size_t n)
 extern httpasm_field_id             ; uint32_t (const uint8_t *name, size_t n)
 extern httpasm_field_name           ; const uint8_t * (uint32_t id, size_t *length)
 extern httpasm_alt_svc_next         ; int (value, length, offset, httpasm_alt_svc *): 1, 2 "clear", 0, -1 (C4c)
+; HTTP authentication (M5's client, C5: RFC 9110 11, RFC 7616, RFC 7617)
+extern httpasm_challenge_next       ; int (value, length, offset, httpasm_challenge *): 1, 0 the end, -1 malformed
+extern httpasm_auth_param_next      ; int (text, length, offset, httpasm_auth_param *): 1, 0 the end, -1 malformed
+extern httpasm_auth_param_value     ; size_t (httpasm_auth_param *, out, capacity): its octets, the quoted-pairs undone
+extern httpasm_auth_choose          ; uint32_t (fields, count, field id, schemes, httpasm_challenge *): HTTPASM_AUTH_* or 0
+extern httpasm_basic_text_length    ; size_t (user_length, password_length)
+extern httpasm_basic_write          ; int64_t (out, capacity, user, user_length, password, password_length)
+extern httpasm_basic_covers         ; int (authenticated, authenticated_length, target, target_length): 1, 0
+extern httpasm_digest_strength      ; int (httpasm_challenge *): 0 not to be answered, 1 MD5, 2 a SHA-2
+extern httpasm_digest_stale         ; int (httpasm_challenge *): 1, 0
+extern httpasm_digest_size          ; size_t (httpasm_challenge *, user_length)
+extern httpasm_digest_init          ; int (httpasm_digest *, size, httpasm_challenge *, user, user_length, password,
+                                    ;   password_length, random, random_length): 0 or -HTTPASM_ERROR_AUTH_*
+extern httpasm_digest_wipe          ; void (httpasm_digest *)
+extern httpasm_digest_qop           ; uint32_t (httpasm_digest *): HTTPASM_DIGEST_AUTH, _AUTH_INT
+extern httpasm_digest_text_length   ; size_t (httpasm_digest *, target_length)
+extern httpasm_digest_write         ; int64_t (httpasm_digest *, httpasm_digest_request *, out, capacity)
+extern httpasm_digest_verify        ; int (httpasm_digest *, httpasm_digest_request *, info, length): 1, 0, -error
+extern httpasm_digest_next_size     ; size_t (httpasm_digest *, length)
+extern httpasm_digest_next          ; int (httpasm_digest *, info, length, httpasm_digest *next, size): 1, 0, -error
+extern httpasm_digest_covers        ; int (httpasm_digest *, origin, origin_length, target, target_length): 1, 0
+extern httpasm_digest_content_init  ; void (httpasm_digest *, httpasm_sha512_ctx *h)
+extern httpasm_digest_content_update ; void (httpasm_digest *, httpasm_sha512_ctx *h, data, n)
+extern httpasm_digest_content_final ; void (httpasm_digest *, httpasm_sha512_ctx *h, out): 16 or 32 octets; wipes h
 extern httpasm_h1_parse_request     ; int64_t (buf, len, scan_from, limits, request, fields)
 extern httpasm_h1_parse_response    ; int64_t (buf, len, scan_from, limits, request_method, head, fields)
 extern httpasm_h1_chunked_decode    ; int64_t (state, in, len, produced)
@@ -637,6 +668,31 @@ extern httpasm_ocsp_next            ; int (cursor, single) (7b: core)
 extern httpasm_crl_store_record     ; const httpasm_crl_record * (store, i) (7a: core)
 
 ; -----------------------------------------------------------------------------
+; Redirects (M5's client, C5; httpasm.h "Redirects"): where an answer sends a client next.
+; -----------------------------------------------------------------------------
+extern httpasm_uri_resolve          ; int64_t (out, capacity, base, base_length, reference, reference_length): octets, -1, -2 (core)
+extern httpasm_redirect_next        ; int (httpasm_redirect *): HTTPASM_REDIRECT_*, -1, -2 (core)
+extern httpasm_redirect_keeps       ; int (const httpasm_redirect *, name, length): whether a request's field goes along (core)
+
+; -----------------------------------------------------------------------------
+; Cookies (M5's client, C5; httpasm.h "Cookies"): RFC 6265's grammar, and a store that threads share.
+; -----------------------------------------------------------------------------
+extern httpasm_cookie_read          ; int (httpasm_cookie *, value, length, now): HTTPASM_SET_COOKIE_KEPT, _MALFORMED, _CONTROL (core)
+extern httpasm_cookie_date          ; int (text, length, int64_t *time): 0, -1 (core)
+extern httpasm_cookie_domain_match  ; int (host, host_length, domain, domain_length): 1 or 0 (core)
+extern httpasm_cookie_path_match    ; int (path, path_length, cookie_path, cookie_path_length): 1 or 0 (core)
+extern httpasm_cookie_default_path  ; size_t (target, length): how much of it is the default-path, 0 for "/" (core)
+extern httpasm_cookies_create       ; httpasm_cookies * (const httpasm_cookies_options *, int *error)
+extern httpasm_cookies_destroy      ; void (cookies)
+extern httpasm_cookies_receive      ; int (cookies, const httpasm_cookie_request *from, value, length): HTTPASM_SET_COOKIE_*, -errno
+extern httpasm_cookies_write        ; int64_t (cookies, const httpasm_cookie_request *to, out, capacity): octets, 0 none
+extern httpasm_cookies_set          ; int (cookies, const httpasm_cookie *, now): HTTPASM_SET_COOKIE_*, -errno
+extern httpasm_cookies_remove       ; int (cookies, const httpasm_cookie *): 1, 0 none
+extern httpasm_cookies_clear        ; int (cookies, flags): how many went, -EINVAL
+extern httpasm_cookies_count        ; uint32_t (cookies)
+extern httpasm_cookies_list         ; int64_t (cookies, const httpasm_cookie_request *of, room, size, uint32_t *count): octets needed
+
+; -----------------------------------------------------------------------------
 ; Upstreams (phase G, httpasm.h "Upstreams"): an asynchronous HTTP/1.1 client inside the
 ; server's own workers. A handler sends its exchange's request to an upstream and returns; the
 ; same worker calls done() with the answer, and done() answers the exchange there.
@@ -687,7 +743,35 @@ struc httpasm_upstream_member
     .reserved:          resd 1  ; zero
 endstruc
 
-; httpasm_upstream_options (httpasm.h): 96 octets (C4a: 88 before .quic). A zero field takes its default.
+; (C5) httpasm_upstream_proxy_kind (an enum: 4 octets): how an upstream's members, proxies, lead to the origin
+HTTPASM_UPSTREAM_PROXY_FORWARD  equ 1   ; an HTTP proxy that reads the requests: the whole URI in each request-line
+HTTPASM_UPSTREAM_PROXY_CONNECT  equ 2   ; an HTTP proxy, a tunnel through it
+HTTPASM_UPSTREAM_PROXY_SOCKS4   equ 3
+HTTPASM_UPSTREAM_PROXY_SOCKS4A  equ 4
+HTTPASM_UPSTREAM_PROXY_SOCKS5   equ 5
+
+; httpasm_upstream_proxy (httpasm.h, C5): 104 octets, copied by create.
+struc httpasm_upstream_proxy
+    .kind:                  resd 1  ; HTTPASM_UPSTREAM_PROXY_*
+    .port:                  resd 1  ; the origin's (FORWARD: 0)
+    .host:                  resq 1  ; the origin's (FORWARD: 0): a name, an IPv4 address, an IPv6 one in brackets
+    .authorization:         resq 1  ; FORWARD, CONNECT: Proxy-Authorization's value, or 0
+    .user:                  resq 1  ; SOCKS 5's user name, SOCKS 4's user id, or 0
+    .password:              resq 1  ; SOCKS 5's, or 0
+    .fields:                resq 1  ; CONNECT: const httpasm_field *: its other fields, or 0
+    .host_length:           resd 1
+    .authorization_length:  resd 1
+    .user_length:           resd 1
+    .password_length:       resd 1
+    .field_count:           resd 1
+    .reserved:              resd 1  ; zero
+    .tls:                   resq 1  ; FORWARD, CONNECT: const httpasm_tls13_client_config *: TLS to the proxy itself, or 0
+    .tls_options:           resq 1  ; const httpasm_tls13_client_options *: under the proxy's name, or 0
+    .on_tunnel:             resq 1  ; CONNECT: httpasm_upstream_tunnel_fn, asked before each one, or 0
+    .tunnel_context:        resq 1
+endstruc
+
+; httpasm_upstream_options (httpasm.h): 120 octets (C5: 112 before .proxy). A zero field takes its default.
 struc httpasm_upstream_options
     .members:               resq 1  ; const httpasm_upstream_member *
     .member_count:          resd 1  ; 1 to 64
@@ -711,6 +795,7 @@ struc httpasm_upstream_options
     .quic:                  resq 1  ; (C4a) const httpasm_quic_config *: the HTTP/3 members', a client's, or NULL
     .on_alternative:        resq 1  ; (C4c) httpasm_upstream_alternative_fn: hears of an HTTP/3 alternative on another host, or NULL
     .alternative_context:   resq 1
+    .proxy:                 resq 1  ; (C5) const httpasm_upstream_proxy *: the members are proxies, and lead to the origin so; or NULL
 endstruc
 
 extern httpasm_upstream_create      ; httpasm_upstream * (const httpasm_upstream_options *, int *error)
@@ -718,6 +803,9 @@ extern httpasm_upstream_destroy     ; void (upstream): releases the caller's ref
 extern httpasm_upstream_alternative ; int (upstream, member, httpasm_alt_svc *, httpasm_address *): (C4c) a raced member's HTTP/3 is
                                     ;  there, or (NULL, NULL) at its own address again; from any thread
 extern httpasm_upstream_network_changed ; void (upstream): (C4c) alternatives that do not persist, and every failure, forgotten
+extern httpasm_upstream_tunnel_authorize ; int (server, uint64_t tunnel, value, length): (C5) on_tunnel's answer, from any thread
+extern httpasm_upstream_unpin       ; int (server, uint64_t connection): (C5) a pinned connection back to its pool, from any thread
+extern httpasm_upstream_end_point   ; int (httpasm_client_response *answer, uint8_t out[64]): (C5) what binds a token to its TLS; 0: nothing
 extern httpasm_exchange_send        ; int (exchange, upstream, request, body, length, done, context)
 extern httpasm_upstream_post        ; int (server, upstream, request, body, length, done, context): from any thread (M5's client)
 extern httpasm_upstream_post_borrowed ; int (server, upstream, request, body, length, done, context): the body lent until done() (M5's client, C1)

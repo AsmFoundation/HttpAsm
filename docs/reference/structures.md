@@ -64,7 +64,8 @@ typedef struct httpasm_request {
     uint16_t error;             /* HTTPASM_ERROR_* when parsing failed, else 0 */
     uint16_t reserved0;
     uint32_t reserved1;
-    uint64_t reserved2;
+    uint64_t connection;        /* (M5's client, C5) a post to an upstream: the pinned connection it goes over, as an
+                                   answer's head named it ("Pinned connections"); 0: any. No parser sets it */
 } httpasm_request;
 ```
 
@@ -87,6 +88,14 @@ typedef struct httpasm_request {
  * never sent it, and its exchange answers a PUSH_PROMISE. Set on the promised exchange's request
  * view alone. */
 #define HTTPASM_REQUEST_PUSHED          0x0200
+/* (M5's client, C5) For a post to an upstream alone, which no parser sets: when its answer is a challenge of NTLM or
+ * Negotiate, the connection is pinned, for the request that answers it ("Pinned connections"). */
+#define HTTPASM_REQUEST_PIN             0x0400
+/* (M5's client, C5) For httpasm_h1_write_request alone, which no parser sets: the request goes to an HTTP
+ * proxy, whose request-line names the whole URI (RFC 9112 3.2.2). A target in origin-form is written behind
+ * "http://" and the authority, "*" as the authority alone (3.2.4); one in absolute-form already stays as it is.
+ * The authority must name a host. */
+#define HTTPASM_REQUEST_ABSOLUTE        0x0800
 ```
 
 ```c
@@ -174,6 +183,20 @@ typedef struct httpasm_request {
                                                    to decode, the stream's error
                                                    QPACK_DECOMPRESSION_FAILED (RFC 9204 7.4) -
                                                    the table untouched */
+/* (M5's client, C5) HTTP authentication: why no answer to a challenge was made, or what a server
+ * failed to prove. */
+#define HTTPASM_ERROR_AUTH_CHALLENGE        60  /* no Digest challenge that can be answered: another
+                                                   scheme's, no nonce, an unknown algorithm or qop,
+                                                   a parameter given twice */
+#define HTTPASM_ERROR_AUTH_USER             61  /* a user name with a colon or a control character */
+#define HTTPASM_ERROR_AUTH_PASSWORD         62  /* Basic: a password with a control character */
+#define HTTPASM_ERROR_AUTH_COUNT            63  /* the nonce was counted to its end, 2^32 - 1 */
+#define HTTPASM_ERROR_AUTH_CONTENT          64  /* qop=auth-int, and no digest of the content */
+#define HTTPASM_ERROR_AUTH_PROOF            65  /* Authentication-Info's rspauth is not this
+                                                   request's: whoever answered did not prove that
+                                                   it knows the password */
+#define HTTPASM_ERROR_AUTH_MEMORY           66  /* a session's memory is too small, or its random
+                                                   octets are too few */
 ```
 
 ```c
@@ -195,6 +218,63 @@ typedef struct httpasm_request {
  * and ENOMEM, -32 a rule and EPIPE. Above every errno (Linux's stay below 4096), apart from the TLS
  * codes (0x1000 to 0x11FF) and the fetch's (0x2001 on), so no code is two things. */
 #define HTTPASM_ERROR_RULE                0x3000
+```
+
+```c
+/* (M5's client, C5) The way through a proxy failed (httpasm_socks_read, and an upstream behind a proxy). Every
+ * code that has this bit, its sign left out - (-error & HTTPASM_ERROR_PROXY) != 0 -, says two things: that what
+ * failed lies between this client and the origin, and that nothing of the request was sent towards the origin,
+ * so the same request may go another way, whatever its method. No other code has the bit.
+ * Added to a code below 0x4000 it leaves that code its meaning, with the proxy where the origin would be:
+ *   ECONNREFUSED                      nothing listens at the proxy's address and port
+ *   EHOSTUNREACH, ENETUNREACH         no route leads to the proxy
+ *   ETIMEDOUT                         the tunnel was not open in time: the proxy is silent, or waits itself
+ *   ECONNRESET, EPIPE                 the proxy closed the connection before the tunnel was open
+ *   HTTPASM_ERROR_TLS_ALERT + alert   no TLS connection to the proxy itself: its certificate is not trusted, or
+ *                                     is another name's, or the two have no version or cipher in common; with
+ *                                     HTTPASM_ERROR_TLS_PEER it is the proxy that ended it
+ *   HTTPASM_ERROR_RULE + rule         what it answered to CONNECT is no HTTP/1.1 response
+ * The others say what the proxy itself said: */
+#define HTTPASM_ERROR_PROXY               0x10000
+/* + the status with which it refused CONNECT:
+ *   407   it wants a user name and a password, or others than it was given
+ *   403   it does not allow this origin
+ *   502, 503, 504   it could not reach the origin, or not in time
+ *   any other       as the status says */
+#define HTTPASM_ERROR_PROXY_STATUS        0x14000
+/* + SOCKS 5's reply (RFC 1928 6):
+ *   1   the SOCKS server failed; it says no more
+ *   2   its rules do not allow this connection
+ *   3   it cannot reach the origin's network
+ *   4   it cannot reach the origin's host
+ *   5   the origin refused the connection
+ *   6   the way to the origin was too long (a time to live ran out)
+ *   7   it does not know CONNECT
+ *   8   it cannot connect to an address of this kind
+ *   any other   a failure that RFC 1928 does not name */
+#define HTTPASM_ERROR_PROXY_SOCKS5        0x15000
+/* + SOCKS 4's result:
+ *   91  the SOCKS server rejected the request, or failed
+ *   92  it could not ask this machine's identd who its user is
+ *   93  this machine's identd names another user than the user id
+ *   any other   a result that the protocol does not name */
+#define HTTPASM_ERROR_PROXY_SOCKS4        0x15100
+/* + the method SOCKS 5's server chose:
+ *   255 none of those offered: it wants a user name and a password where none was given, or some other proof
+ *   any other   one that was not offered */
+#define HTTPASM_ERROR_PROXY_SOCKS_METHOD  0x15200
+/* + the status (RFC 1929 2), 1 to 255: SOCKS 5's server does not accept the user name and the password */
+#define HTTPASM_ERROR_PROXY_SOCKS_USER    0x15300
+/* What answered speaks no SOCKS, or another version than it was asked in */
+#define HTTPASM_ERROR_PROXY_SOCKS_ANSWER  0x15400
+```
+
+```c
+/* (M5's client, C5) An upstream's server wants this request over HTTP/1.1, and answered nothing of it: it reset the
+ * stream with HTTP_1_1_REQUIRED (RFC 9113 7), as a server does that takes NTLM and Negotiate over HTTP/1.1 alone, or said so
+ * of the whole connection in a GOAWAY that left the request out, or with H3_VERSION_FALLBACK (RFC 9114 8.1) where the
+ * member speaks no lower version. The same request may do over an upstream whose members speak HTTP/1.1 alone. */
+#define HTTPASM_ERROR_HTTP11_REQUIRED     0x20000
 ```
 
 <a id="httpasm_response"></a>
@@ -253,8 +333,10 @@ typedef struct httpasm_response_head {
     uint8_t reserved0;
     uint16_t error;                 /* HTTPASM_ERROR_* when parsing failed */
     uint16_t reserved1;
-    uint64_t reserved2;
-    uint64_t reserved3;
+    uint64_t connection;            /* (M5's client, C5) an upstream's answer to a request with HTTPASM_REQUEST_PIN: the
+                                       connection it came over, pinned: it waits, once this answer is whole, for the
+                                       request that names it ("Pinned connections"). 0: none waits */
+    uint64_t library;               /* (C5) the library's own (httpasm_upstream_end_point) */
 } httpasm_response_head;
 ```
 

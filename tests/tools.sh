@@ -141,6 +141,23 @@ fetch curl-8.23.0.tar.xz \
 fetch qifs-da52cd9.tar.gz \
   https://codeload.github.com/qpackers/qifs/tar.gz/da52cd936b3e34dac7ac12aa8066fc57676af106 \
   2c0c04bab6ff5b8c93a6a7ce1a4fdda5f6ef158b2e1ad112e7dbca26125f3f47
+#   The cookie tests of RFC 6265's author (github.com/abarth/http-state) at commit 155e45c (2017-08-09), M5's
+#   client, C5: 222 cases of Set-Cookie fields and the Cookie field that must come back (CookieStoreTests), and 70 dates
+#   (CookieGrammarTests). The commit's archive, pinned as qifs' is.
+fetch http-state-155e45c.tar.gz \
+  https://codeload.github.com/abarth/http-state/tar.gz/155e45c6168e6de2eb727193010fd12e3c789185 \
+  bc49667dae194ab65741587fd0613f914f02c03ac1fe9ab33c4dbde3a52a08c7
+#   uriparser 1.0.3 (2026-10-30), RFC 3986 in C (BSD-3-Clause; the hash GitHub gives its release's asset): tests/fuzz/redirect.c's
+#   reference for a Location resolved against its request (M5's client, C5).
+fetch uriparser-1.0.3.tar.gz \
+  https://github.com/uriparser/uriparser/releases/download/uriparser-1.0.3/uriparser-1.0.3.tar.gz \
+  b5014a630e61e085787f760c83675a35ef8e719972b05e8f61ff2f48692b15dc
+#   The browsers' cases for reading a URL (web-platform-tests, BSD-3-Clause) at commit db49fbe (2026-12-09): RedirectTests asks each
+#   as a Location (M5's client, C5).
+mkdir -p "$tools/wpt"
+fetch wpt/urltestdata.json \
+  https://raw.githubusercontent.com/web-platform-tests/wpt/db49fbe837e09ba20962e232f6cd5c5085e5cde3/url/resources/urltestdata.json \
+  3a3b289969b327a7801c62cc05001a441bb4b8acd64ef33c4b8b761f04640af3
 llhttp=https://raw.githubusercontent.com/nodejs/llhttp/816485216511b86459b2e6478190e14c38c14891
 mkdir -p "$tools/llhttp-9.4.4" "$tools/picohttpparser-dd573d8"
 fetch llhttp-9.4.4/llhttp.h "$llhttp/include/llhttp.h" 52a7011f979b31f761403c1a333bf7fc26dc70f5745d8488eed1609c92097100

@@ -9,10 +9,49 @@
 # Columns (tab-separated): match (a row id, or a glob with * over ids), actor (empty: any), keyword (empty: any), milestone (where the work belongs), reason.
 #
 # match	actor	keyword	milestone	reason
-RFC6265-*			C5	being built: cookies (the part "redirects and cookies")
-RFC7616-*			C5	being built: Digest (the part "credentials")
-RFC7617-*			C5	being built: Basic (the part "credentials")
-RFC4559-*			C5	being built: Negotiate (the part "credentials")
-RFC1928-*			C5	being built: SOCKS 5 (the part "proxies")
-RFC1929-*			C5	being built: SOCKS 5's user names (the part "proxies")
+RFC6265-3-p3#2			C5	being built (stage 2, the handler): which answers' Set-Cookie fields it hands to the store
+RFC6265-3-p3#3			C5	being built (stage 2, the handler): which answers' Set-Cookie fields it hands to the store
+RFC6265-5.4-p2			C5	being built (stage 2, the handler): one Cookie field a request
+RFC6265-5.4-p3			C5	being built (stage 2, the handler): none where cookies are off
+RFC6265-5.4-p4			C5	being built (stage 2, the handler): the store's cookie-string (CookieStoreTests) as the field's value
+RFC6265-7.2-p2#*			C5	being built (stage 2, the handler): cookies turned off
+RFC6265-1-p5			app	what cookies a server sets, and in which form, is its application's: the library writes the fields it is given
+RFC6265-2.2-*			spec	notation of section 4's grammar, which is for who writes cookies; section 5's algorithms, which read them, name their whitespace themselves
+RFC6265-3-p3#1			app	as 1-p5: a Set-Cookie field goes out with whichever answer the application puts it in
+RFC6265-3-p4			app	as 1-p5: each field the application gives is a field line of its own; the library joins none
+RFC6265-4.*			app	as 1-p5
+RFC6265-5.2.1-p4			design	no such date: a year has four digits at most (5.1.1), and int64_t's milliseconds hold every one (CookieGrammarTests.CountsEveryDayAsTheCalendarDoes reads to 9999-12-31)
+RFC6265-5.2.1-p5			design	no such date: 5.1.1 fails for a year before 1601, and int64_t's milliseconds hold every one since
+RFC6265-5.3-p23			option	no list of public suffixes comes with the library, for one built in is old before the program is: a domain of one label is refused, and the caller's own list is asked about every other (httpasm_cookies_options.public_suffix; CookieStoreTests.AsksTheCallerAboutSuffixes)
+RFC6265-6.1-p5			app	as 1-p5
+RFC6265-6.1-p6			app	as 1-p5
+RFC6265-6.3-*			app	no IDNA here: a request's host and a Domain are compared as they come, A-labels both; who turns a name into them is the caller (.NET's Uri.IdnHost, for the HttpClient handler)
+RFC6265-7.2-p3			option	nothing persists: the store is memory alone, and goes with it; a program that keeps cookies across sessions lists them, and sets those it wants again (httpasm_cookies_list, httpasm_cookies_set)
+RFC6265-7.3-p1			app	as 1-p5
+RFC6265-8.*			app	as 1-p5: what a server puts into its cookies, and what it relies on them for
+RFC7616-3.8-p2			C5	being built: the request sent again with a Proxy-Authorization field is the handler's (the part "credentials", stage 2); what stands in the field is written as Authorization's (httpasm_digest_write, DigestAuthTests)
+RFC7616-3.3-p15#2			app	what a server's nonce looks like: this client takes any octets a field may hold and gives them back as they came (DigestAuthTests.AnswersAsTheModelDoes)
+RFC7616-3.3-p36			app	how a server spells its challenge: this client reads each parameter with quotes and without (ChallengeTests, DigestAuthTests)
+RFC7616-3.3-p37			app	as 3.3-p36: stale and algorithm are read in quotes too
+RFC7616-3.4-p23#*			app	what a server logs of failed logins
+RFC7616-3.5-p5#3			app	how a server treats a client that goes on with an old nonce; a challenge that says stale is known for one (httpasm_digest_stale, DigestAuthTests)
+RFC7616-3.5-p6#*			app	a server's choice between one nonce a request and one that lasts; this client's session with the old nonce stays usable beside the next one (httpasm_digest_next)
+RFC7616-3.5-p15#2			app	what a server's Authentication-Info holds beside rspauth: this client judges a proof by what is there, and each of the three that is there must be the request's own (DigestAuthTests.TakesAServersProof)
+RFC7616-3.5-p17			app	how a server spells its Authentication-Info: read with quotes and without (DigestAuthTests)
+RFC7616-3.5-p18			app	as 3.5-p17
+RFC7616-5.1-p2			app	how good a user's password is
+RFC7616-5.1-p3			app	whether an origin that asks for Digest is reached over https is the caller's; httpasm.h and the page on authentication say what Digest does not hide
+RFC7616-5.2-*			app	how a server names its realm
+RFC7616-5.4-*			app	how long a server's nonce is good, and for whom
+RFC7616-6.1-p2			spec	what the registration of a hash algorithm must say
+RFC7616-*	server		app	a server's side of Digest: HttpAsm's server hands authentication to its application, as RFC 9110 11 leaves it there
+RFC7617-2.2-p2#*			C5	being built: credentials sent unasked are the handler's (the part "credentials", stage 2); which requests may carry them says httpasm_basic_covers (BasicAuthTests)
+RFC7617-2-p5			app	a server owes the realm; this client answers a Basic challenge without one all the same (BasicAuthTests.AnswersWhateverElseAChallengeSays)
+RFC7617-4-p3			app	whether an origin that asks for Basic is reached over https is the caller's; httpasm.h says at httpasm_basic_write what a field in the clear gives away
+RFC4559-6-p4			C5	being built: the proxy's Proxy-Support field is asked for by the handler (the part "credentials", stage 2)
+RFC1928-3-p14#1			M6	not met: the client offers no GSSAPI (RFC 1961), which takes a security library under it; it offers "no authentication" and user name/password, as .NET's handler does. A server that takes neither chooses X'FF', and the dial ends by that name (HTTPASM_ERROR_PROXY_SOCKS_METHOD: SocksTests.TellsEveryVerdict)
+RFC1928-4-p1			design	neither method the client offers has an encapsulation (no authentication; user name and password): there is nothing to wrap a request in
+RFC1928-*	server		option	a SOCKS server's rule: the library is a server's client alone
+RFC1928-*			option	UDP ASSOCIATE is never sent, so no datagram is relayed: the client asks for CONNECT alone, over which HTTP/1.1 and HTTP/2 go, and an HTTP/3 member behind a proxy is refused when its upstream is made (-EOPNOTSUPP: TunnelCreateTests.SaysThatHttp3PassesNone)
+RFC1929-2-p5	server		option	a SOCKS server's rule: the library is a server's client alone, and closes the connection itself on such a status (TunnelTests.TellsWhatASocksServerRefuses)
 RFC9659-3-1#2			app	the library applies no content coding: its zstd compressor is TLS certificate compression's, and a caller that sends its frames as a body has to give it 8 MiB at the most, since such a frame's window is its content (httpasm.h, "Content codings", says so)

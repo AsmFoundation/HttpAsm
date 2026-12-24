@@ -1642,7 +1642,7 @@ internal sealed class StreamOrigin : IDisposable
 /// A server that never listens whose workers carry streamed posts (httpasm_upstream_post_streamed): each post is a
 /// <see cref="StreamCall"/>, its GCHandle both callbacks' context and the cancel's key.
 /// </summary>
-internal sealed unsafe class StreamEngine : IDisposable
+internal sealed unsafe partial class StreamEngine : IDisposable
 {
     /// <summary>Every call made, released at <see cref="Dispose"/>.</summary>
     private readonly List<StreamCall> calls = [];
@@ -1999,8 +1999,12 @@ internal sealed unsafe class StreamEngine : IDisposable
 /// the process from the worker): what they cannot record goes to <see cref="Failures"/>, and a callback whose call
 /// is gone (its handle freed) is counted in <see cref="Orphans"/>.
 /// </summary>
-internal sealed unsafe class StreamCall
+internal sealed unsafe partial class StreamCall
 {
+    /// <summary>(C5) head(), or done(), once the outcome is recorded and before a waiter wakes: PinHarness.cs has it.</summary>
+    /// <param name="response">The answer, or null: a failure.</param>
+    partial void Answered(ClientResponse* response);
+
     /// <summary>Callbacks that found no call behind their context (its handle freed): never expected.</summary>
     private static int orphans;
 
@@ -2451,6 +2455,8 @@ internal sealed unsafe class StreamCall
                 }
             }
 
+            call.Answered(response);
+            call.OnAnswer?.Invoke(call);
             if (error == -125)
             {
                 call.OnCanceled?.Invoke(call);

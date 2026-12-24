@@ -2,7 +2,7 @@
 
 Upstreams (phase G): an asynchronous HTTP/1.1 client inside the server's own workers. A handler sends its exchange's request to an upstream (httpasm\_exchange\_send) and returns; the worker that read the request drives the upstream connection in its own loop and, when the answer is whole, calls the caller's done() on that same worker, where httpasm\_exchange\_respond answers the exchange at once: no other thread, no post, no wake. Connections to each member are kept alive and reused per worker; a member whose dial fails rests, and requests go to the others. Linux, like the server.
 
-**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_flags`](#httpasm_upstream_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_alternative_fn`](#httpasm_upstream_alternative_fn) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_alternative`](#httpasm_upstream_alternative) · [`httpasm_upstream_network_changed`](#httpasm_upstream_network_changed) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post) · [`httpasm_upstream_post_borrowed`](#httpasm_upstream_post_borrowed) · [`httpasm_upstream_cancel`](#httpasm_upstream_cancel) · [`httpasm_upstream_stream`](#httpasm_upstream_stream) · [`httpasm_upstream_head`](#httpasm_upstream_head) · [`httpasm_upstream_body`](#httpasm_upstream_body) · [`httpasm_upstream_post_streamed`](#httpasm_upstream_post_streamed) · [`httpasm_upstream_resume`](#httpasm_upstream_resume) · [`httpasm_upstream_read`](#httpasm_upstream_read) · [`httpasm_upstream_drain`](#httpasm_upstream_drain) · [`httpasm_upstream_piece`](#httpasm_upstream_piece) · [`httpasm_upstream_sent`](#httpasm_upstream_sent) · [`httpasm_upstream_post_upload`](#httpasm_upstream_post_upload) · [`httpasm_upstream_send`](#httpasm_upstream_send)
+**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_flags`](#httpasm_upstream_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_alternative_fn`](#httpasm_upstream_alternative_fn) · [`httpasm_upstream_proxy_kind`](#httpasm_upstream_proxy_kind) · [`httpasm_upstream_tunnel_fn`](#httpasm_upstream_tunnel_fn) · [`httpasm_upstream_proxy`](#httpasm_upstream_proxy) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_alternative`](#httpasm_upstream_alternative) · [`httpasm_upstream_network_changed`](#httpasm_upstream_network_changed) · [`httpasm_upstream_unpin`](#httpasm_upstream_unpin) · [`httpasm_upstream_end_point`](#httpasm_upstream_end_point) · [`httpasm_upstream_tunnel_authorize`](#httpasm_upstream_tunnel_authorize) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post) · [`httpasm_upstream_post_borrowed`](#httpasm_upstream_post_borrowed) · [`httpasm_upstream_cancel`](#httpasm_upstream_cancel) · [`httpasm_upstream_stream`](#httpasm_upstream_stream) · [`httpasm_upstream_head`](#httpasm_upstream_head) · [`httpasm_upstream_body`](#httpasm_upstream_body) · [`httpasm_upstream_post_streamed`](#httpasm_upstream_post_streamed) · [`httpasm_upstream_resume`](#httpasm_upstream_resume) · [`httpasm_upstream_read`](#httpasm_upstream_read) · [`httpasm_upstream_drain`](#httpasm_upstream_drain) · [`httpasm_upstream_piece`](#httpasm_upstream_piece) · [`httpasm_upstream_sent`](#httpasm_upstream_sent) · [`httpasm_upstream_post_upload`](#httpasm_upstream_post_upload) · [`httpasm_upstream_send`](#httpasm_upstream_send)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -116,7 +116,9 @@ typedef enum httpasm_upstream_member_flags {
                                            CONNECT is refused (-EOPNOTSUPP). GOAWAY sends the streams the server
                                            did not take again on a new connection, as does
                                            REFUSED_STREAM; any other RST_STREAM fails its request with
-                                           -ECONNRESET; a malformed answer fails with
+                                           -ECONNRESET ((C5) HTTP_1_1_REQUIRED with
+                                           -HTTPASM_ERROR_HTTP11_REQUIRED, a GOAWAY's too, whose streams do not
+                                           go again then); a malformed answer fails with
                                            -(HTTPASM_ERROR_RULE + the rule), and a connection error of
                                            the server's with -EPROTO (GOAWAY sent first) */
     HTTPASM_UPSTREAM_MEMBER_H3 = 4      /* (M5's client, C4a) HTTP/3 (RFC 9114) over QUIC by prior
@@ -275,13 +277,108 @@ typedef void (*httpasm_upstream_alternative_fn)(void *context, httpasm_upstream 
                                                 const httpasm_alt_svc *alternative);
 ```
 
+<a id="httpasm_upstream_proxy_kind"></a>
+
+### `httpasm_upstream_proxy_kind`
+
+```c
+/* (M5's client, C5) How an upstream's members lead to the origin when they are proxies
+ * (httpasm_upstream_options.proxy). A member is what is dialled, so its address is the proxy's then; its flags go on
+ * saying what is spoken with the origin, and the options' tls and tls_options are the origin's still. Several members
+ * are several proxies to one origin, which rest and take turns as ever. HTTP/3 goes through none of them. */
+typedef enum httpasm_upstream_proxy_kind {
+    HTTPASM_UPSTREAM_PROXY_FORWARD = 1, /* an HTTP proxy that reads each request and sends it on: the way to origins
+                                           whose scheme is http. The request-line names the whole URI (RFC 9112
+                                           3.2.2), "http://", the request's authority and its target, so requests to
+                                           any origin share the connections, and one upstream serves them all. What
+                                           the proxy answers for itself, a 407 (Proxy Authentication Required) too,
+                                           comes to done() as any answer does. HTTP/1.1 alone: every member is
+                                           HTTPASM_UPSTREAM_MEMBER_PLAIN */
+    HTTPASM_UPSTREAM_PROXY_CONNECT = 2, /* an HTTP proxy that is asked for a tunnel (RFC 9110 9.3.6), which any 2xx
+                                           opens. Whatever a member can speak goes through it, but HTTP/3 */
+    HTTPASM_UPSTREAM_PROXY_SOCKS4 = 3,  /* a SOCKS 4 server: a tunnel to an IPv4 address */
+    HTTPASM_UPSTREAM_PROXY_SOCKS4A = 4, /* SOCKS 4a: or to a name, which the server resolves */
+    HTTPASM_UPSTREAM_PROXY_SOCKS5 = 5   /* SOCKS 5 (RFC 1928): to a name, an IPv4 or an IPv6 address */
+} httpasm_upstream_proxy_kind;
+```
+
+<a id="httpasm_upstream_tunnel_fn"></a>
+
+### `httpasm_upstream_tunnel_fn`
+
+```c
+/* (C5) CONNECT is about to be sent: who has its Proxy-Authorization? Called on the worker for each CONNECT of a dial -
+ * the first, refusal NULL, and the next after every answer that is no 2xx, refusal that answer: its status and its
+ * fields, valid during the call alone, its content read out before and dropped (body NULL). Return
+ *   0  nobody: the first CONNECT goes with the options' authorization, or without one; a refusal stands, and the
+ *      requests that wait for the tunnel hear -(HTTPASM_ERROR_PROXY_STATUS + its status);
+ *   1  the answer comes: httpasm_upstream_tunnel_authorize(server, tunnel, ...), from inside this call or any time
+ *      later, from any thread. The dial waits for it, within its connect_timeout_ms.
+ * tunnel is a number for this one question, unlike any other in the process: an answer that comes too late, twice or
+ * never finds nothing and leaves nothing behind.
+ * HTTPASM_RESPONSE_HEAD_KEEP_ALIVE in refusal's head.flags says that the next CONNECT goes on the same connection -
+ * what a connection proves by itself, as NTLM does, holds there alone; without it the dial goes on over a new one. A
+ * dial sends 16 CONNECTs at most: the last refusal stands.
+ * Footgun: it runs inside the worker's loop, for several dials at once when several workers dial: be quick, and answer
+ * from another thread what takes time. Return 1 without ever answering, and the dial holds its requests to the end of
+ * its window (-(HTTPASM_ERROR_PROXY + ETIMEDOUT)). */
+typedef int (*httpasm_upstream_tunnel_fn)(void *context, httpasm_upstream *upstream, uint64_t tunnel,
+                                          const httpasm_client_response *refusal);
+```
+
+<a id="httpasm_upstream_proxy"></a>
+
+### `httpasm_upstream_proxy`
+
+```c
+/* (C5) An upstream's proxy (104 octets, struct id 118). Copied by httpasm_upstream_create, every octet its pointers
+ * name too, but for the two TLS ones, which are kept as they are and must outlive the upstream. Zero what a kind does
+ * not have: create refuses it (-EINVAL), as it refuses an origin, a field or a value that no request may have.
+ * What a request hears when the way fails has HTTPASM_ERROR_PROXY in it (its block above has every code in words): nothing of it
+ * went to the origin. connect_timeout_ms covers the whole way, from the connect to the end of the origin's TLS
+ * handshake. A proxy that is not reached, or closes, or is silent, is a failed dial (HTTPASM_UPSTREAM_FAIL_FAST, or
+ * the member rests); one that refuses fails the requests that wait for the tunnel, for another connection would
+ * hear the same.
+ * The value, the user and the password are secrets to the library: no branch, address or system call depends on one,
+ * and what held one is wiped before it is freed. */
+typedef struct httpasm_upstream_proxy {
+    httpasm_upstream_proxy_kind kind;
+    uint32_t port;                      /* the origin's, 1 to 65535 (FORWARD: 0) */
+    const uint8_t *host;                /* the origin's (FORWARD: NULL): a name, which the proxy resolves; an IPv4
+                                           address; an IPv6 one in brackets. SOCKS 4 knows IPv4 addresses alone, and
+                                           4a no IPv6 one */
+    const uint8_t *authorization;       /* FORWARD, CONNECT: Proxy-Authorization's value ("Basic dXNlcjpwYXNz"),
+                                           sent unasked: with every request that has no such field of its own, with
+                                           every CONNECT for which on_tunnel brings no other. NULL: none */
+    const uint8_t *user;                /* SOCKS 5: the user name, offered beside no authentication at all; SOCKS 4
+                                           and 4a: the user id. NULL: none */
+    const uint8_t *password;            /* SOCKS 5: the password. NULL: none */
+    const httpasm_field *fields;        /* CONNECT: its other fields - User-Agent -, but Host and what the request
+                                           writer owns, and Proxy-Authorization, which has its place above */
+    uint32_t host_length;               /* 1 to 255 (FORWARD: 0) */
+    uint32_t authorization_length;      /* 1 MiB at most */
+    uint32_t user_length;               /* 255 at most */
+    uint32_t password_length;           /* 255 at most, 0 without a user */
+    uint32_t field_count;
+    uint32_t reserved;                  /* zero */
+    const httpasm_tls13_client_config *tls;  /* FORWARD, CONNECT: TLS to the proxy itself, below whatever is spoken
+                                           with the origin; NULL: in the clear. Its ALPN list offers no h2: HTTP/1.1
+                                           is what a proxy is asked in here. Footgun: a configuration with no trust
+                                           store takes any certificate, and the proxy is told credentials */
+    const httpasm_tls13_client_options *tls_options;  /* the proxy's name, for SNI and its certificate, as the
+                                           options' is the origin's; NULL: none */
+    httpasm_upstream_tunnel_fn on_tunnel;  /* CONNECT: asked before each one; NULL: nobody is, and a refusal stands */
+    void *tunnel_context;               /* its first argument */
+} httpasm_upstream_proxy;
+```
+
 <a id="httpasm_upstream_options"></a>
 
 ### `httpasm_upstream_options`
 
 ```c
-/* An upstream's settings (112 octets: 72 in M5's C1, 80 with C2's expectation window, 88 with C3c's ping, 96 with
- * C4a's quic, 112 with C4c's on_alternative).
+/* An upstream's settings (120 octets: 72 in M5's C1, 80 with C2's expectation window, 88 with C3c's ping, 96 with
+ * C4a's quic, 112 with C4c's on_alternative, 120 with C5's proxy).
  * A zero field takes its default. */
 typedef struct httpasm_upstream_options {
     const httpasm_upstream_member *members;  /* copied by create */
@@ -369,6 +466,8 @@ typedef struct httpasm_upstream_options {
                                            host - another port - need no resolver, and are used
                                            either way */
     void *alternative_context;          /* its first argument */
+    const httpasm_upstream_proxy *proxy;  /* (C5) the members are proxies, and lead to the origin as this says; NULL:
+                                           they are the origin */
 } httpasm_upstream_options;
 ```
 
@@ -380,7 +479,8 @@ typedef struct httpasm_upstream_options {
 /* An upstream with these settings, shared by every worker of every server that uses it. NULL
  * on failure with *error = -EINVAL (no members, more than 64, a port of 0, a family other than
  * AF_INET and AF_INET6, a member's reserved field set, a policy, a member kind or a flag not
- * known, (C1) TLS settings that do not agree, (C4a) QUIC's likewise) or -ENOMEM; error may be
+ * known, (C1) TLS settings that do not agree, (C4a) QUIC's likewise, (C5) a proxy that is not as httpasm_upstream_proxy
+ * wants it), -ENOMEM, or (C5) -EOPNOTSUPP: a member speaks HTTP/3, which no proxy here carries; error may be
  * NULL. */
 httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *options, int *error);
 ```
@@ -435,6 +535,78 @@ int httpasm_upstream_alternative(httpasm_upstream *upstream, uint32_t member, co
 void httpasm_upstream_network_changed(httpasm_upstream *upstream);
 ```
 
+```c
+/* (M5's client, C5) Pinned connections. NTLM and Negotiate (RFC 4559) authenticate a connection, not a request: the
+ * client's first token, the server's, and the client's second go over one, and nobody else's request may come between.
+ * So a post may keep the connection that its answer came over, and the next post name it:
+ *
+ *   1. Post every request that these schemes may have to answer for with HTTPASM_REQUEST_PIN.
+ *   2. An answer that is their challenge - a 401 whose WWW-Authenticate, or a 407 whose Proxy-Authenticate, offers one of
+ *      the two - pins its connection: its head's connection is a number, not 0. Once that answer is whole, to done() or
+ *      with its body's last call, a drained one's too, the connection waits, and no other request goes over it.
+ *   3. Post the next message with that number in its connection, and HTTPASM_REQUEST_PIN again, for its answer may be
+ *      one more challenge. It goes over that connection, or over none: done() hears -ENOTCONN when the connection is
+ *      gone, -EBUSY when the answer that named it is not whole yet, and nothing was sent. It never goes elsewhere, for a
+ *      second token means nothing to a connection that did not see the first.
+ *   4. Any other answer pins nothing: its connection goes back to its pool, as ever. Who has no answer to a challenge
+ *      gives the connection back with httpasm_upstream_unpin.
+ *
+ * The head's connection is 0, and the next message goes wherever a request goes, when the answer closes its connection,
+ * when the request asked for that (HTTPASM_REQUEST_CLOSE), over HTTP/2 and HTTP/3, and while the server stops. A
+ * connection that waits counts among its member's (max_connections), but the request that names it needs no room. The
+ * wait ends by itself when the origin closes the connection, when the server whose worker keeps it stops, at that
+ * worker's next turn after the upstream's last owner released it, and after response_timeout_ms or two minutes, whichever
+ * is less; lifetime_ms does not end it.
+ * A request that expects 100 (Continue) and hears such a challenge instead sends its content all the same, whatever its
+ * length, for the connection to live on; after any other final answer the content stays, and the connection closes.
+ *
+ * Footgun: a connection that was authenticated speaks for its user with every later request, and it goes back to a pool
+ * that all the upstream's requests share. So they must all be that user's. Where they are not, send the last message
+ * with HTTPASM_REQUEST_CLOSE. */
+```
+
+<a id="httpasm_upstream_unpin"></a>
+
+### `httpasm_upstream_unpin`
+
+```c
+/* Gives a pinned connection back to its pool, from any thread: nobody will name it. One whose answer is still on its way
+ * goes back when that is whole; one past its lifetime closes; one that is gone already: nothing happens. Returns 0;
+ * -EINVAL (a NULL server, or a number that no answer of it can have had); -ECANCELED (the server is not running: its
+ * connections closed); -ENOMEM (the connection closes when its wait ends). Footgun: the server must outlive the call, as
+ * for a post. */
+int httpasm_upstream_unpin(httpasm_server *server, uint64_t connection);
+```
+
+<a id="httpasm_upstream_end_point"></a>
+
+### `httpasm_upstream_end_point`
+
+```c
+/* What binds a token to the TLS connection an answer came over (httpasm_tls_server_end_point, of the certificate its
+ * server showed), inside the callback that brought it: done() or head() for a request with HTTPASM_REQUEST_PIN, pinned
+ * or not - or on_tunnel for a refusal, whose connection is the one to the proxy. Returns the octets written, 32, 48 or
+ * 64; 0: nothing binds, for the connection is in the clear, or HTTP/2's or HTTP/3's, or the certificate gives none.
+ * Footgun: not after the callback returned: the connection that answer points to may be gone. */
+int httpasm_upstream_end_point(const httpasm_client_response *answer, uint8_t out[64]);
+```
+
+<a id="httpasm_upstream_tunnel_authorize"></a>
+
+### `httpasm_upstream_tunnel_authorize`
+
+```c
+/* (M5's client, C5) The answer to on_tunnel's question tunnel, for which it returned 1: Proxy-Authorization's value for
+ * the CONNECT that waits for it (copied: the caller's may go), or NULL: none after all, as if on_tunnel had returned 0. From any
+ * thread, on_tunnel's own call included; server is the one whose worker asks. What becomes of it the requests
+ * tell: a dial that ended meanwhile - its window passed, its requests were cancelled, the server stopped - or
+ * was answered already takes nothing, and that is no error. Returns 0; -EINVAL (a NULL server, a number that is none, a
+ * value of no octets, of more than 1 MiB, or with an octet no field value may have: a control character but HTAB,
+ * whitespace at an end); -ECANCELED (the server is not running); -ENOMEM (nothing posted: the dial waits on).
+ * Footgun: the server must outlive the call, as for a post. */
+int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, const uint8_t *value, size_t length);
+```
+
 <a id="httpasm_upstream_done"></a>
 
 ### `httpasm_upstream_done`
@@ -450,7 +622,11 @@ void httpasm_upstream_network_changed(httpasm_upstream *upstream);
  *   -ECONNRESET    the upstream closed or reset the connection before the answer was whole
  *   -EPIPE         the same, met by a send
  *   -EMSGSIZE      the answer is larger than max_response
+ *   -(HTTPASM_ERROR_PROXY + ...)  (M5's client, C5) the way through a proxy failed: nothing was sent to the origin
  *   -HTTPASM_ERROR_* an invalid answer (its framing, its head, an interim 101)
+ *   -HTTPASM_ERROR_HTTP11_REQUIRED (M5's client, C5) the server wants the request over HTTP/1.1
+ *   -ENOTCONN, -EBUSY (C5) the pinned connection the request named is gone, or its answer is not
+ *                  whole yet: nothing was sent
  *   -ENOMEM, -ECANCELED (the server stopped first)
  * The exchange may be answered here (httpasm_exchange_respond applies at once) or sent on again
  * (httpasm_exchange_send). A done() that does neither leaves it deferred, to be answered later
@@ -513,6 +689,8 @@ int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream
  * for that body) - where .NET's handler sends a small body, or any body after a success, to keep its connection.
  * Without content the flag is dropped (RFC 9110 10.1.1: no expectation without content). A request repeated on
  * another connection after its body was released sends it at once (RFC 9110 10.1.1 lets a client).
+ * (M5's client, C5) HTTPASM_REQUEST_PIN is kept too, and the request's connection: "Pinned connections" says of both. A
+ * connection that is no number of this server's: -EINVAL.
  * Footgun: httpasm_server_destroy frees the workers - a post that may run during or after it reads freed memory;
  * stop the server, and let every posting thread finish its call, before destroying it. Only on a worker that ends
  * through a failed start does done run on another thread: the one that called httpasm_server_start (only a post held

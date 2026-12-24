@@ -993,9 +993,10 @@ public sealed unsafe partial class UpstreamH3Tests
 
     /// <summary>
     /// A stream the server resets (RFC 9114 4.1.1): H3_REQUEST_REJECTED was not processed and goes again - a POST with its
-    /// body too -; any other code ends the request -ECONNRESET, a GET's and a POST's alike, neither sent a second time - nor one
-    /// sent back to TCP (H3_VERSION_FALLBACK), which this member does not speak: before its head, and in the middle of a streamed
-    /// body, whose reader first gets what came.
+    /// body too -; any other code ends the request -ECONNRESET, a GET's and a POST's alike, neither sent a second time: before its
+    /// head, and in the middle of a streamed body, whose reader first gets what came. (C5) One sent back to TCP
+    /// (H3_VERSION_FALLBACK), which this member does not speak, ends with a code of its own, for its caller to ask over HTTP/1.1 -
+    /// unless its answer had begun.
     /// </summary>
     [Fact]
     [Requirement("RFC9114-4.1.1-6#2", "RFC9114-4.1.1-6#3")]
@@ -1020,6 +1021,11 @@ public sealed unsafe partial class UpstreamH3Tests
                 case "/lower":
                     peer.Connection.ResetStream(id, UpstreamRaceTests.VersionFallback);
                     break;
+                case "/late":
+                    peer.Write(id, [.. peer.Head(id, (":status", "200")), .. H3Peer.Data([1, 2, 3])], fin: false);
+                    peer.Flush();
+                    peer.Connection.ResetStream(id, UpstreamRaceTests.VersionFallback);
+                    break;
                 default:
                     peer.Write(id, [.. peer.Head(id, (":status", "200")), .. H3Peer.Data([1, 2, 3])], fin: false);
                     peer.Flush();
@@ -1037,13 +1043,14 @@ public sealed unsafe partial class UpstreamH3Tests
             H2Call once = engine.Send(upstream, "POST", "/reset", "once"u8.ToArray());
             once.Wait();
             Assert.Equal(Econnreset, once.Error);
-            Assert.Equal(Econnreset, Get(engine, upstream, "/lower").Error);
+            Assert.Equal(-UpstreamPinTests.Http11Required, Get(engine, upstream, "/lower").Error);
+            Assert.Equal(Econnreset, Get(engine, upstream, "/late").Error);
             using var streams = new StreamEngine(1);
             StreamCall call = streams.Post(upstream, "/middle", pull: true);
             call.WaitHead();
             Assert.Equal((0, 200), (call.HeadError, call.Status));
             Assert.Equal(Econnreset, call.ReadToEnd(100));
-            Assert.Equal(["/rejected", "/rejected", "/rejected", "/reset", "/reset", "/lower", "/middle"],
+            Assert.Equal(["/rejected", "/rejected", "/rejected", "/reset", "/reset", "/lower", "/late", "/middle"],
                 origin.Peers().SelectMany(p => p.Requests).Select(r => r.Path));     // (a connection for each engine's worker)
         });
     }

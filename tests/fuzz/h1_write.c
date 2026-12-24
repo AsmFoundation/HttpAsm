@@ -22,6 +22,8 @@
  *     the caller's alone;
  *   - a request head reads back (httpasm_h1_parse_request) with the caller's method, target,
  *     Host (first) and fields in order, and the framing, close and Expect the flags asked for;
+ *     (M5's client, C5) asked for whole (HTTPASM_REQUEST_ABSOLUTE), the target "http://", the authority and
+ *     the caller's origin-form, "*" the authority alone;
  *   - chunks and the last chunk with trailers decode back (httpasm_h1_chunked_decode,
  *     httpasm_h1_parse_trailers) to the same data and trailers, consuming exactly the output.
  */
@@ -301,7 +303,8 @@ static void fuzz_request(reader *r)
     q.authority_length = (uint32_t)al;
     uint8_t flags = byte(r);
     q.flags = (flags & 1 ? HTTPASM_REQUEST_CONTENT_LENGTH : 0) | (flags & 2 ? HTTPASM_REQUEST_CHUNKED : 0)
-            | (flags & 4 ? HTTPASM_REQUEST_CLOSE : 0) | (flags & 8 ? HTTPASM_REQUEST_EXPECT_CONTINUE : 0);
+            | (flags & 4 ? HTTPASM_REQUEST_CLOSE : 0) | (flags & 8 ? HTTPASM_REQUEST_EXPECT_CONTINUE : 0)
+            | (flags & 16 ? HTTPASM_REQUEST_ABSOLUTE : 0);
     q.content_length = byte(r);
     size_t small = 16 + (size_t)byte(r) * 4;
     q.field_count = fields(r, given, MAX_FIELDS);
@@ -318,7 +321,19 @@ static void fuzz_request(reader *r)
     int64_t got = httpasm_h1_parse_request(out, (size_t)n, &scan, &limits, &back, read);
     FUZZ_CHECK(got == n, "the head (%lld octets) reads back as %lld (error %u)", (long long)n, (long long)got, back.error);
     FUZZ_CHECK(back.method_length == q.method_length && memcmp(back.method, q.method, q.method_length) == 0, "another method");
-    FUZZ_CHECK(back.target_length == q.target_length && memcmp(back.target, q.target, q.target_length) == 0, "another target");
+    const uint8_t *target = back.target;
+    size_t target_length = back.target_length;
+    if ((q.flags & HTTPASM_REQUEST_ABSOLUTE) && (q.target[0] == '/' || q.target[0] == '*')) {
+        FUZZ_CHECK(q.authority_length != 0 && q.authority[0] != ':', "a URI without a host");
+        FUZZ_CHECK(target_length >= 7 + (size_t)q.authority_length && memcmp(target, "http://", 7) == 0
+                       && memcmp(target + 7, q.authority, q.authority_length) == 0 && back.target_form == HTTPASM_TARGET_ABSOLUTE,
+                   "the target does not begin with the origin");
+        target += 7 + q.authority_length;
+        target_length -= 7 + q.authority_length;
+        FUZZ_CHECK(q.target[0] == '/' || target_length == 0, "something behind the authority for \"*\"");
+    }
+    FUZZ_CHECK((q.flags & HTTPASM_REQUEST_ABSOLUTE && q.target[0] == '*')
+                   || (target_length == q.target_length && memcmp(target, q.target, q.target_length) == 0), "another target");
     FUZZ_CHECK(back.field_count >= 1 && is_name(&read[0], "host") && read[0].value_length == q.authority_length
                    && memcmp(read[0].value, q.authority, q.authority_length) == 0,
                "Host is not first, or not the authority");

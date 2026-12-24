@@ -283,7 +283,30 @@ public sealed class HttpClientFactoryTests
         Assert.False(keptA.IsDisposed, "another provider's disposal ended this provider's handler");
     }
 
-    /// <summary>Each overload refuses a null builder, and the two with a delegate a null delegate.</summary>
+    /// <summary>(M5's client, C5) Options made before are the handler's, of either class: HttpAsm's own names, or .NET's, which convert. What a
+    /// program changes before the factory builds the handler counts, and what it changes afterwards does not.</summary>
+    [Fact]
+    public void BuildsTheHandlerFromOptionsMadeBefore()
+    {
+        var own = new HttpAsmClientOptions { MaxRedirects = 3 };
+        var services = new ServiceCollection();
+        services.AddHttpClient("own").UseHttpAsm(own);
+        services.AddHttpClient("dotnet").UseHttpAsm(new SocketsHttpHandlerOptions { AllowAutoRedirect = false, UseCookies = false });
+        own.MaxRedirects = 4;
+        using var provider = services.BuildServiceProvider();
+        var factory = provider.GetRequiredService<IHttpMessageHandlerFactory>();
+
+        var handler = Assert.IsType<HttpAsmHandler>(Primary(factory.CreateHandler("own")));
+        own.MaxRedirects = 5;
+        Assert.Equal(4, handler.Options.MaxRedirects);
+        Assert.Same(own.Cookies, handler.Options.Cookies);      // (one store, whoever holds the options)
+        var converted = Assert.IsType<HttpAsmHandler>(Primary(factory.CreateHandler("dotnet")));
+        Assert.Equal(0, converted.Options.MaxRedirects);
+        Assert.Null(converted.Options.Cookies);
+        Assert.Equal(System.Net.DecompressionMethods.None, converted.Options.Decompression);
+    }
+
+    /// <summary>Each overload refuses a null builder, the two with a delegate a null delegate, and the one with options null ones.</summary>
     [Fact]
     public void RefusesNullArguments()
     {
@@ -293,6 +316,8 @@ public sealed class HttpClientFactoryTests
         Assert.Throws<ArgumentNullException>("builder", () => none.UseHttpAsm());
         Assert.Throws<ArgumentNullException>("builder", () => none.UseHttpAsm(_ => { }));
         Assert.Throws<ArgumentNullException>("builder", () => none.UseHttpAsm((_, _) => { }));
+        Assert.Throws<ArgumentNullException>("builder", () => none.UseHttpAsm(new HttpAsmClientOptions()));
+        Assert.Throws<ArgumentNullException>("options", () => builder.UseHttpAsm((HttpAsmClientOptions)null!));
         Assert.Throws<ArgumentNullException>("configure", () => builder.UseHttpAsm((Action<HttpAsmClientOptions>)null!));
         Assert.Throws<ArgumentNullException>("configure",
             () => builder.UseHttpAsm((Action<HttpAsmClientOptions, IServiceProvider>)null!));

@@ -259,7 +259,7 @@ public sealed unsafe class XdpProgramTests
         Platform.RequireLinuxX64();
         Assert.Equal(48u, Native.StructSize(98));
         Assert.Equal((uint)sizeof(XdpStats), Native.StructSize(98));
-        Assert.Equal(0u, Native.StructSize(106));
+        Assert.Equal(0u, Native.StructSize(122));
     }
 
     /// <summary>
