@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using HttpAsm.Net.Http.Interop;
+using HttpAsm.Net.Http.Stages;
 
 namespace HttpAsm.Net.Http.Internal;
 
@@ -16,9 +17,11 @@ internal interface IClientEngine : IDisposable
     /// <summary>Sends one request to its origin and returns its whole response.</summary>
     /// <param name="request">The request, validated by the handler (absolute http URI, HTTP/1.1).</param>
     /// <param name="origin">Where it goes.</param>
+    /// <param name="hop">(C5) What answers a challenge: the credentials this sending carries, the connection it must go over (in the place of any of
+    /// <paramref name="origin"/>'s), and where the engine tells what connection the answer kept. Null for a request that has no credentials to answer with.</param>
     /// <param name="cancellationToken">Cancels the wait for a connection and the exchange.</param>
     /// <returns>The response, its body read whole.</returns>
-    Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, CancellationToken cancellationToken);
+    Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, CancellationToken cancellationToken);
 
     /// <summary>(C3c) Whether the engine carries HTTP/2 and (C4d) HTTP/3 (every <see cref="ProtocolKind"/>): the workers
     /// engine does; the blocking one speaks HTTP/1.1 alone, so the handler sends a request that may go lower as HTTP/1.1
@@ -134,7 +137,36 @@ internal sealed class BlockingEngine : IClientEngine
     /// <exception cref="InvalidOperationException">(https) A trusted root is no anchor the library can use.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled before the answer had come whole. A request under way ends at once, its connection with it (C5); the server may have it all the
     /// same.</exception>
-    public async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, CancellationToken cancellationToken)
+    public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, CancellationToken cancellationToken)
+    {
+        return hop?.Begin() is PinnedClient pinned ? OverAsync() : SendAsync(request, origin, hop, null, cancellationToken);
+
+        // (C5) The client that waited for this request goes back where no exchange took it: the content could not be read again, or the token was cancelled.
+        async Task<HttpResponseMessage> OverAsync()
+        {
+            try
+            {
+                return await SendAsync(request, origin, hop, pinned, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                pinned.Release();
+            }
+        }
+    }
+
+    /// <summary>One sending, over the client that waited for it or over any.</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="origin">Its origin.</param>
+    /// <param name="hop">(C5) What answers a challenge, begun (<see cref="RequestHop.Begin"/>), or null.</param>
+    /// <param name="pinned">(C5) The client that waited; the caller gives it back where no exchange took it. Null: any.</param>
+    /// <param name="cancellationToken">Cancels it.</param>
+    /// <returns>The response.</returns>
+    /// <exception cref="ObjectDisposedException">The engine was disposed before the request took a connection.</exception>
+    /// <exception cref="HttpRequestException">As the engine's own SendAsync.</exception>
+    /// <exception cref="InvalidOperationException">(https) A trusted root is no anchor the library can use.</exception>
+    /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
+    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, PinnedClient? pinned, CancellationToken cancellationToken)
     {
         // (C1's write side) A request with content is sent from the content's own memory for the types that keep it,
         // else from a pooled copy (RequestBody.ReadAsync) - either way the body is read whole before a connection is
@@ -149,21 +181,38 @@ internal sealed class BlockingEngine : IClientEngine
         Interlocked.Increment(ref _busy);
         try
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            // (C5) A request whose client waits for it is one in flight, and finishes: its client is in the guard since the answer before.
+            if (Volatile.Read(ref _disposed) != 0 && pinned is null)
                 throw new ObjectDisposedException(nameof(HttpAsmHandler));
-            var pool = _pools.GetOrAdd(origin, static (o, engine) => new ClientPool(o, engine), this);
-            await pool.WaitForRoomAsync(cancellationToken).ConfigureAwait(false);
+            var pool = pinned?.Pool ?? _pools.GetOrAdd(origin, static (o, engine) => new ClientPool(o, engine), this);
+            // (C5) A client that waited has its room still.
+            if (pinned is null)
+                await pool.WaitForRoomAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 // The exchange blocks: it runs on a pool thread so the caller's thread is never the one held. Task.Run's
                 // token keeps a task that has not started from starting; one that started is ended from within
                 // (Exchange), and this await ends with it, never before - so the body is not given back while the
                 // client reads it.
-                return await Task.Run(() => Exchange(request, origin, pool, body, cancellationToken), cancellationToken).ConfigureAwait(false);
+                return await Task.Run(() =>
+                {
+                    try
+                    {
+                        return Exchange(request, origin, hop, pool, pinned, body, cancellationToken);
+                    }
+                    finally
+                    {
+                        // (C5) The credentials out of this thread's buffer, whatever became of the request: the exchange was one call, so this thread is the one it ran on.
+                        if (hop is not null)
+                            t_scratch?.Wipe();
+                    }
+                }, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
-                pool.Release();
+                // (C5) The room goes with its client: with one that waits again (the hop has it), and with one that no exchange took.
+                if (hop?.Kept is null && pinned is not { Waits: true })
+                    pool.Release();
             }
         }
         finally
@@ -197,7 +246,9 @@ internal sealed class BlockingEngine : IClientEngine
     /// send again, RFC 9112 9.3.1).</summary>
     /// <param name="request">The request.</param>
     /// <param name="origin">Its origin.</param>
+    /// <param name="hop">(C5) What answers a challenge, or null.</param>
     /// <param name="pool">The origin's pool, with room taken for this request.</param>
+    /// <param name="pinned">(C5) The client to go over, or over none; null: over any.</param>
     /// <param name="body">The whole body, read: the content's own memory or a pooled copy; null for a request without
     /// content. Pinned by <c>fixed</c> around each send, which returns before this does.</param>
     /// <param name="cancellationToken">(C5) Ends the exchange from another thread, whatever this one waits for in the library then - the connect, the TLS handshake, room to send, the answer's next octet -
@@ -206,10 +257,14 @@ internal sealed class BlockingEngine : IClientEngine
     /// <exception cref="HttpRequestException">The connect failed, the request was refused by the writer, or the
     /// exchange failed (its -errno or rule named).</exception>
     /// <exception cref="OperationCanceledException">The token ended it.</exception>
-    private static unsafe HttpResponseMessage Exchange(HttpRequestMessage request, Origin origin, ClientPool pool, RequestBody? body, CancellationToken cancellationToken)
+    private static unsafe HttpResponseMessage Exchange(HttpRequestMessage request, Origin origin, RequestHop? hop, ClientPool pool, PinnedClient? pinned, RequestBody? body,
+        CancellationToken cancellationToken)
     {
         var scratch = t_scratch ??= new RequestScratch();
-        scratch.Encode(request, origin, body?.BodyLength, pool.Codings);
+        scratch.Encode(request, origin, body?.BodyLength, pool.Codings, hop);
+        // (C1) Without reuse (a zero idle timeout or lifetime) each request asks the server to close - (C5) but a message of NTLM's or Negotiate's, whose answer may ask for one more over that
+        // connection -, as does a request whose own Connection field asked to (HttpRequestHeaders.ConnectionClose).
+        var closes = scratch.CloseRequested || (!pool.Reuses && hop is not { Converses: true });
         var octets = body is null ? default : body.Memory.Span;
         var fieldCount = scratch.FieldCount;
         // The field records live on this thread's stack for the call alone; a request with more fields than a
@@ -217,7 +272,7 @@ internal sealed class BlockingEngine : IClientEngine
         Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
         for (var attempt = 0; ; attempt++)
         {
-            var lease = pool.Rent();
+            var lease = pinned?.Claim() ?? pool.Rent();
             var (client, reused) = (lease.Client, lease.Reused);
             HttpAsmRequest native;
             HttpAsmClientResponse answer = default;                         // (what a client that did not open leaves)
@@ -234,9 +289,7 @@ internal sealed class BlockingEngine : IClientEngine
                     fixed (HttpAsmField* f = fields)
                     fixed (byte* b = octets)
                     {
-                        // (C1) Without reuse (a zero idle timeout or lifetime) each request asks the server to close, as does
-                        // a request whose own Connection field asked to (HttpRequestHeaders.ConnectionClose).
-                        scratch.Fill(&native, f, text, close: !pool.Reuses || scratch.CloseRequested);
+                        scratch.Fill(&native, f, text, close: closes);
                         result = Native.ClientSend(client, &native, b, (nuint)octets.Length, &answer);
                     }
                 }
@@ -250,8 +303,19 @@ internal sealed class BlockingEngine : IClientEngine
                 var response = ResponseBuilder.Build(request, &answer.Head, copy);
                 // (C1) A request that asked to close (no reuse) leaves its client closed whatever the answer said: the
                 // library closes the socket after it, and a client kept would answer the next request -ENOTCONN.
-                // (C5) Nor is one kept whose token was cancelled: the callback may have come behind the answer, and a cancelled client is so for good - the next request's would fail by it.
-                if ((answer.Head.Flags & Native.HeadKeepAlive) != 0 && pool.Reuses && !scratch.CloseRequested && !cancellationToken.IsCancellationRequested)
+                // (C5) Nor is one kept, for anybody, whose token was cancelled: the callback may have come behind the answer, and a cancelled client is so for good - the next request's would fail by it.
+                var lives = (answer.Head.Flags & Native.HeadKeepAlive) != 0 && !closes && !cancellationToken.IsCancellationRequested;
+                // (C5) A challenge of NTLM's or Negotiate's: its client waits for the next message, in the hop's hands.
+                if (hop is not null && Challenges(&answer.Head))
+                {
+                    hop.EndPoint = EndPointOf(client);
+                    if (lives)
+                    {
+                        hop.Kept = new PinnedClient(pool, lease, origin);
+                        return response;
+                    }
+                }
+                if (lives && pool.Reuses)
                     pool.Return(lease);
                 else
                     pool.Discard(client);
@@ -260,6 +324,9 @@ internal sealed class BlockingEngine : IClientEngine
             pool.Discard(client);
             if (result == Ecanceled)
                 throw new OperationCanceledException(cancellationToken);
+            // (C5) What the hop hears: of a connection that waited, that it was gone before anything was sent, where the code says so much - -EPROTO does, as the next lines have it.
+            if (hop is not null)
+                hop.Error = pinned is not null && result == -71 ? Errors.NotConnected : result;
             if (opened != 0)
                 throw Errors.Failure(opened, $"HttpAsm's client could not connect to {origin.Authority}");
             // A reused client found unusable may go again on a new connection: -EPROTO (71) is the library's
@@ -267,8 +334,9 @@ internal sealed class BlockingEngine : IClientEngine
             // is its "the server closed the idle connection" but also a reset after the request left, which the
             // code does not tell apart - so only an idempotent request goes again on it (RFC 9112 9.3.1). (C1) A TLS
             // failure is the same: the idle check's (a record that does not open, an alert, found before anything is
-            // sent) or the answer's (after) - so the same rule.
-            if (reused && attempt == 0
+            // sent) or the answer's (after) - so the same rule. (C5) Not one that waited for this request: over another
+            // connection the message would mean nothing, and its stage begins the conversation anew.
+            if (pinned is null && reused && attempt == 0
                 && (result == -71 || ((result == -104 || Errors.IsTlsFailure(result)) && IsIdempotent(request.Method))))
                 continue;
             throw Errors.Failure(result, "HttpAsm's client failed the request");
@@ -278,11 +346,42 @@ internal sealed class BlockingEngine : IClientEngine
     /// <summary>(C5) -ECANCELED: the library's answer for a client that was cancelled, which only this engine's own registration does.</summary>
     private const int Ecanceled = -125;
 
+    /// <summary>(C5) Whether an answer is a challenge of NTLM's or Negotiate's, whose next message goes over the connection it came by: the rule by which the library's workers keep theirs.</summary>
+    /// <param name="head">The answer's head.</param>
+    /// <returns>True for a 401 or a 407 whose field of its own offers either.</returns>
+    private static unsafe bool Challenges(HttpAsmResponseHead* head)
+    {
+        HttpAsmChallenge challenge;
+        uint field = head->Status switch { 401 => Native.FieldWwwAuthenticate, 407 => Native.FieldProxyAuthenticate, _ => 0 };
+        return field != 0 && Native.AuthChoose(head->Fields, head->FieldCount, field, Native.AuthNtlm | Native.AuthNegotiate, &challenge) != 0;
+    }
+
+    /// <summary>(C5) What binds a token to a client's TLS connection (<see cref="RequestHop.EndPoint"/>).</summary>
+    /// <param name="client">The client, its answer read and nothing closed yet.</param>
+    /// <returns>The hash of the server's certificate; null in the clear, and for a certificate that RFC 5929 gives none.</returns>
+    private static unsafe byte[]? EndPointOf(nint client)
+    {
+        var connection = Native.ClientTls(client);
+        if (connection == 0)
+            return null;
+        byte* list;
+        nuint length;
+        // The server's own certificate is the list's first, its length in three octets before it.
+        if (Native.TlsPeerCertificates(connection, &list, &length) < 1 || length < 3)
+            return null;
+        var size = (nuint)((list[0] << 16) | (list[1] << 8) | list[2]);
+        if (size > length - 3)
+            return null;
+        var end = stackalloc byte[Native.EndPointMost];
+        var octets = Native.TlsServerEndPoint(list + 3, size, end);
+        return octets > 0 ? new ReadOnlySpan<byte>(end, octets).ToArray() : null;
+    }
+
     /// <summary>Whether a method is idempotent (RFC 9110 9.2.2): a request the server may have received can be sent
     /// again only then.</summary>
     /// <param name="method">The request's method.</param>
     /// <returns>True for GET, HEAD, OPTIONS, TRACE, PUT and DELETE.</returns>
-    private static bool IsIdempotent(HttpMethod method) =>
+    internal static bool IsIdempotent(HttpMethod method) =>
         method == HttpMethod.Get || method == HttpMethod.Head || method == HttpMethod.Options
         || method == HttpMethod.Trace || method == HttpMethod.Put || method == HttpMethod.Delete;
 
@@ -357,6 +456,54 @@ internal sealed class BlockingEngine : IClientEngine
     private readonly record struct Lease(nint Client, object Handle, bool Reused, long Born);
 
     /// <summary>
+    /// (C5) A client that waits for the next message of NTLM or Negotiate. No request finds it meanwhile, for it is in no pool; its room there stays taken, as a connection in use takes it; and it is inside the engine's guard (<see cref="_busy"/>), so that
+    /// what it reads as long as it is open - the TLS configuration - outlives it, whenever the engine is disposed.
+    /// </summary>
+    private sealed class PinnedClient : KeptConnection
+    {
+        /// <summary>Its lease.</summary>
+        private readonly Lease _lease;
+
+        /// <summary>A client that waits from now on.</summary>
+        /// <param name="pool">Its pool, whose room goes with it.</param>
+        /// <param name="lease">Its lease, whose answer was read.</param>
+        /// <param name="origin">Its pool's origin.</param>
+        internal PinnedClient(ClientPool pool, in Lease lease, Origin origin)
+            : base(origin)
+        {
+            (Pool, _lease) = (pool, lease);
+            // (by a request inside the guard: never the first one in)
+            Interlocked.Increment(ref pool.Engine._busy);
+        }
+
+        /// <summary>The pool it goes back to.</summary>
+        internal ClientPool Pool { get; }
+
+        /// <summary>The client is the request's that it waited for; the room is that request's to give back.</summary>
+        /// <returns>Its lease, as one that was used before.</returns>
+        internal Lease Claim()
+        {
+            Take();
+            // (never the last one out: the request that claims it is inside the guard itself)
+            Interlocked.Decrement(ref Pool.Engine._busy);
+            return _lease with { Reused = true };
+        }
+
+        /// <inheritdoc/>
+        protected override void GiveBack()
+        {
+            // (without reuse the conversation alone kept it open)
+            if (Pool.Reuses)
+                Pool.Return(_lease);
+            else
+                Pool.Discard(_lease.Client);
+            Pool.Release();
+            if (Interlocked.Decrement(ref Pool.Engine._busy) == 0 && Volatile.Read(ref Pool.Engine._disposed) != 0)
+                Pool.Engine.Retire();
+        }
+    }
+
+    /// <summary>
     /// One origin's connected clients: idle ones to reuse, and a count of open ones held under the options'
     /// <see cref="HttpAsmClientOptions.MaxConnectionsPerOrigin"/> by a semaphore each request waits on.
     /// </summary>
@@ -412,6 +559,9 @@ internal sealed class BlockingEngine : IClientEngine
 
         /// <summary>(C5) What the requests' heads ask for (<see cref="HttpAsmClientOptions.AskedCodings"/>).</summary>
         internal string? Codings { get; }
+
+        /// <summary>(C5) The engine, for a client that waits inside its guard.</summary>
+        internal BlockingEngine Engine => _engine;
 
         /// <summary>Waits until a connection may be used: one per request in flight, at most the option's count.</summary>
         /// <param name="cancellationToken">Cancels the wait.</param>
@@ -548,6 +698,9 @@ internal static class Errors
     /// <summary>HTTPASM_ERROR_RULE: a rule broken by a response or a refused request, as -(this + the rule).</summary>
     private const int Rule = 0x3000;
 
+    /// <summary>(C5) -ENOTCONN: the connection that a request had to go over was gone, and nothing was sent.</summary>
+    internal const int NotConnected = -107;
+
     /// <summary>A negative code as text: the errno's name for the usual ones, the rule's number for an HTTP rule, (C1)
     /// the alert's name and sender for a TLS failure.</summary>
     /// <param name="code">A negative code from the library.</param>
@@ -569,6 +722,7 @@ internal static class Errors
         101 => "the network is unreachable (ENETUNREACH)",
         113 => "no route to the host (EHOSTUNREACH)",
         >= Native.ErrorTlsAlert and < Native.ErrorTlsAlert + 2 * Native.ErrorTlsPeer => TlsFailure(-code - Native.ErrorTlsAlert),
+        Native.ErrorHttp11Required => "the server takes this request over HTTP/1.1 alone (HTTP_1_1_REQUIRED), and its version policy allows nothing so low: use HttpVersionPolicy.RequestVersionOrLower",
         >= Rule and < Rule + 0x1000 => $"an HTTP rule was broken (HTTPASM_ERROR {-code - Rule})",
         _ => $"error {code}",
     };

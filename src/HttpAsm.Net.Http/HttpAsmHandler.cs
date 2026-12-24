@@ -200,8 +200,11 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             };
             _engine = engine;
             // Innermost first; .NET's order (HttpMessageHandlerStage's remarks). Each part of C5 puts its stage in its place here.
-            HttpMessageHandlerStage stages = new HttpConnectionHandler(engine, _names);
+            var connection = new HttpConnectionHandler(engine, _names);
+            HttpMessageHandlerStage stages = connection;
             // -- credentials: around the connection, so that each hop of a redirect is challenged and answered on its own
+            if (_options.Credentials is { } credentials)
+                stages = new AuthenticationHandler(connection, credentials, _options.PreAuthenticate);
 
             // -- redirects: around the credentials
 

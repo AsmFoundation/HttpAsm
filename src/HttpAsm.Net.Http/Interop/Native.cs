@@ -63,7 +63,7 @@ internal unsafe struct HttpAsmRequest
     public uint SchemeLength;
     /// <summary>How many fields.</summary>
     public uint FieldCount;
-    /// <summary>HTTPASM_REQUEST_* flags (CONTENT_LENGTH, CHUNKED, CLOSE, EXPECT_CONTINUE).</summary>
+    /// <summary>HTTPASM_REQUEST_* flags (CONTENT_LENGTH, CHUNKED, CLOSE, EXPECT_CONTINUE, PIN).</summary>
     public uint Flags;
     /// <summary>Unused by the writer.</summary>
     public uint HeadLength;
@@ -79,8 +79,9 @@ internal unsafe struct HttpAsmRequest
     public ushort Reserved0;
     /// <summary>Zero.</summary>
     public uint Reserved1;
-    /// <summary>Zero.</summary>
-    public ulong Reserved2;
+    /// <summary>(C5) A post to an upstream: the pinned connection it goes over, by the number an answer's head gave it
+    /// (<see cref="HttpAsmResponseHead.Connection"/>); 0: any.</summary>
+    public ulong Connection;
 }
 
 /// <summary>What one HTTP/1.1 head may take (httpasm_h1_limits, 16 octets); a zero field takes its default. The
@@ -129,10 +130,11 @@ internal unsafe struct HttpAsmResponseHead
     public ushort Error;
     /// <summary>Zero.</summary>
     public ushort Reserved1;
-    /// <summary>Zero.</summary>
-    public ulong Reserved2;
-    /// <summary>Zero.</summary>
-    public ulong Reserved3;
+    /// <summary>(C5) An upstream's answer to a request with <see cref="Native.RequestPin"/>: the connection it came over, pinned, which waits for the
+    /// request that names it once this answer is whole; 0: none waits.</summary>
+    public ulong Connection;
+    /// <summary>(C5) The library's own (<see cref="Native.UpstreamEndPoint"/> reads it).</summary>
+    public ulong Library;
 }
 
 /// <summary>
@@ -1030,6 +1032,10 @@ internal static unsafe partial class Native
         Check(StructQuicConfig, sizeof(HttpAsmQuicConfig), nameof(HttpAsmQuicConfig));
         Check(StructAltSvc, sizeof(HttpAsmAltSvc), nameof(HttpAsmAltSvc));
         Check(StructDecoderIo, sizeof(HttpAsmDecoderIo), nameof(HttpAsmDecoderIo));
+        Check(StructContentHash, sizeof(HttpAsmContentHash), nameof(HttpAsmContentHash));
+        Check(StructChallenge, sizeof(HttpAsmChallenge), nameof(HttpAsmChallenge));
+        Check(StructAuthParam, sizeof(HttpAsmAuthParam), nameof(HttpAsmAuthParam));
+        Check(StructDigestRequest, sizeof(HttpAsmDigestRequest), nameof(HttpAsmDigestRequest));
 
         // One structure's mirror against the library's own size for it.
         static void Check(uint id, int managed, string name)

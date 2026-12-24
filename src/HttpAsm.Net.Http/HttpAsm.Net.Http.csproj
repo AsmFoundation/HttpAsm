@@ -37,13 +37,6 @@
     <Compile Remove="Stages/RedirectHandler.cs" />
   </ItemGroup>
   <ItemGroup>
-    <!-- the part "credentials" -->
-    <Compile Remove="Stages/AuthenticationHelper.cs" />
-    <Compile Remove="Stages/AuthenticationHelper.Digest.cs" />
-    <Compile Remove="Stages/AuthenticationHelper.NtAuth.cs" />
-    <Compile Remove="Stages/PreAuthCredentialCache.cs" />
-  </ItemGroup>
-  <ItemGroup>
     <!-- the part "proxies" -->
     <Compile Remove="Stages/HttpConnectionPoolManager.cs" />
   </ItemGroup>
