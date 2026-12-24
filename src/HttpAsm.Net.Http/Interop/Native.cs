@@ -672,6 +672,12 @@ internal static unsafe partial class Native
     /// rather than our engine (which refused the server's certificate or records).</summary>
     internal const int ErrorTlsPeer = 0x0100;
 
+    /// <summary>HTTPASM_ERROR_HEAD_TOO_LARGE: a rule's number, for an answer whose head passes the library's limit.</summary>
+    internal const int ErrorHeadTooLarge = 13;
+
+    /// <summary>HTTPASM_ERROR_TOO_MANY_FIELDS: likewise, for one with too many fields.</summary>
+    internal const int ErrorTooManyFields = 14;
+
     /// <summary>HTTPASM_SERVER_URING: every worker on its own io_uring (epoll when the kernel refuses).</summary>
     internal const ushort ServerUring = 0x0001;
 
@@ -853,7 +859,7 @@ internal static unsafe partial class Native
     /// <param name="context">Both callbacks' first argument, and the cancel's key.</param>
     /// <returns>0 (head() will be called exactly once); -EINVAL (a NULL argument or callback, an unknown flag, a body
     /// pointer missing for its length); -ECANCELED (the server is not running, or the worker in turn has ended:
-    /// nothing posted); -HTTPASM_ERROR_* (the writer refused the request: nothing posted); -ENOMEM. Every refusal leaves
+    /// nothing posted); -(HTTPASM_ERROR_RULE + a rule) (the writer refused the request: nothing posted); -ENOMEM. Every refusal leaves
     /// head() uncalled.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_post_streamed")]
     internal static partial int UpstreamPostStreamed(nint server, nint upstream, HttpAsmRequest* request, byte* body, nuint length,
@@ -916,7 +922,7 @@ internal static unsafe partial class Native
     /// <param name="onSent">void (*)(void *context, httpasm_upstream_piece *, int status): a lent piece given back.</param>
     /// <param name="context">The callbacks' first argument, and the cancel's key.</param>
     /// <param name="stream">Where the upload's handle goes; NULL unless 0 is returned.</param>
-    /// <returns>0 (head() will be called exactly once); -EINVAL; -ECANCELED (not running); -HTTPASM_ERROR_*; -ENOMEM.</returns>
+    /// <returns>0 (head() will be called exactly once); -EINVAL; -ECANCELED (not running); -(HTTPASM_ERROR_RULE + a rule); -ENOMEM.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_post_upload")]
     internal static partial int UpstreamPostUpload(nint server, nint upstream, HttpAsmRequest* request, nuint length, uint flags,
                                                    nint head, nint onBody, nint onSent, nint context, nint* stream);

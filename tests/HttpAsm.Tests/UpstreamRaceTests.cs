@@ -1040,7 +1040,7 @@ public sealed unsafe partial class UpstreamRaceTests
     /// <summary>
     /// A stream reset with H3_VERSION_FALLBACK (RFC 9114 8.1: "The peer should retry over HTTP/1.1"): that request goes again over
     /// TCP, its body whole, the others staying on HTTP/3; the next such one takes the same TCP connection; over a member of
-    /// HTTP/3 alone it fails.
+    /// HTTP/3 alone it fails, and the code says that the same request may do over HTTP/1.1.
     /// </summary>
     /// <param name="protocol">What the TCP side speaks.</param>
     [Theory]
@@ -1088,7 +1088,7 @@ public sealed unsafe partial class UpstreamRaceTests
             Race(tcp.Port, upstream =>
             {
                 using var engine = new H2Engine();
-                Assert.Equal(Econnreset, Get(engine, upstream, "/lower").Error);
+                Assert.Equal(-0x2_0000, Get(engine, upstream, "/lower").Error);     // HTTPASM_ERROR_HTTP11_REQUIRED
             }, o => o with { Tls = null }, UpstreamAbi.MemberH3, udp: udp);
             tcp.AssertNoFailures();
         }
