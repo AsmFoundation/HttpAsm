@@ -29,7 +29,7 @@ namespace HttpAsm.Net.Http.Internal;
 /// awaits, and an unsafe context may hold no await; the
 /// pointer work is in the members marked unsafe one by one.
 /// </remarks>
-internal sealed class WorkersEngine : IClientEngine
+internal sealed partial class WorkersEngine : IClientEngine
 {
     /// <summary>-ECANCELED: head()'s error for a request a cancel or a stop ended.</summary>
     private const int Ecanceled = -125;
@@ -38,7 +38,8 @@ internal sealed class WorkersEngine : IClientEngine
     /// thread is between its look at <see cref="_disposed"/> and its post's return (<see cref="_posting"/>).</summary>
     private nint _server;
 
-    /// <summary>Each origin's upstream (one member: the origin), made at its first request.</summary>
+    /// <summary>Each origin's upstream (one member: the origin, or (C5) the proxy that leads to it), made at its first request; http origins behind one
+    /// HTTP proxy share theirs (<see cref="Origin.Pool"/>).</summary>
     private readonly ConcurrentDictionary<Origin, nint> _upstreams = new();
 
     /// <summary>1 once <see cref="Dispose"/> began: a request that sees it is refused before touching the server.</summary>
@@ -205,8 +206,8 @@ internal sealed class WorkersEngine : IClientEngine
     /// address, and one lookup is enough.</summary>
     private readonly ConcurrentDictionary<(nint Upstream, string Host), byte> _lookups = new();
 
-    /// <summary>(C4d) This engine as on_alternative's context, made with the first raced upstream (under
-    /// <see cref="_tlsGate"/>) and freed by <see cref="Dispose"/> once no worker runs. Weak: a handler its owner forgot is
+    /// <summary>(C4d) This engine as on_alternative's context, and (C5) on_tunnel's, made with the first upstream that has either (<see cref="Self"/>,
+    /// under <see cref="_tlsGate"/>) and freed by <see cref="Dispose"/> once no worker runs. Weak: a handler its owner forgot is
     /// not kept alive by it.</summary>
     private GCHandle _self;
 
@@ -358,14 +359,15 @@ internal sealed class WorkersEngine : IClientEngine
     public bool SpeaksHttp2 => true;
 
     /// <inheritdoc/>
+    /// <remarks>(C5) True: the library's upstreams lead through HTTP proxies and SOCKS ones (<see cref="CreateBehind"/>).</remarks>
+    public bool GoesThroughProxies => true;
+
+    /// <inheritdoc/>
     /// <exception cref="ObjectDisposedException">The engine was disposed before the request was posted.</exception>
     /// <exception cref="HttpRequestException">The library refused the request (nothing posted), or head() failed it.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled while the request was on its way.</exception>
     public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, CancellationToken cancellationToken)
     {
-        // (C3e) An origin whose server chose HTTP/1.1 over h2 is spoken to in HTTP/1.1 from then on (Route): its own
-        // upstream, its requests spread over the workers.
-        origin = Route(origin);
         // (C1's write side) A request with content of the four kept types is sent with the content's own memory lent to
         // the worker (since C2 httpasm_upstream_post_streamed's HTTPASM_UPSTREAM_STREAM_LENT, before it
         // httpasm_upstream_post_borrowed), whatever its size: C1's write side measured a lent body level with a copied
@@ -389,8 +391,10 @@ internal sealed class WorkersEngine : IClientEngine
     /// <remarks>Requests sent before the first answer came all take the Either upstream (on one worker); from the first
     /// HTTP/1.1 answer on, none does. Either is only ever a request HTTP/1.1 may carry (2.0 under
     /// <see cref="HttpVersionPolicy.RequestVersionOrLower"/>, 1.1 under <see cref="HttpVersionPolicy.RequestVersionOrHigher"/>),
-    /// so nothing that must be HTTP/2 is sent as HTTP/1.1 here.</remarks>
-    internal Origin Route(Origin origin) =>
+    /// so nothing that must be HTTP/2 is sent as HTTP/1.1 here. (C5) The stage asks before it sends, where <see cref="SendAsync"/> asked itself until
+    /// then: a request that goes again over the connection of its 401 must find it in the upstream it came from, whatever that answer
+    /// taught.</remarks>
+    public Origin Route(Origin origin) =>
         origin.Kind == ProtocolKind.Either && _http11Chosen.ContainsKey(origin)
             ? origin with { Kind = ProtocolKind.Http11 }
             : origin;
@@ -466,7 +470,7 @@ internal sealed class WorkersEngine : IClientEngine
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(HttpAsmHandler));
         var declared = content.Headers.ContentLength;
-        var pending = new Pending(this, request, cancellationToken) { Either = EitherOf(origin) };
+        var pending = new Pending(this, request, cancellationToken) { Either = EitherOf(origin), Way = origin.Way };
         var handle = GCHandle.Alloc(pending);
         pending.Handle = handle;
         pending.Context = GCHandle.ToIntPtr(handle);
@@ -520,7 +524,7 @@ internal sealed class WorkersEngine : IClientEngine
     {
         // A lent body stays pinned until head() has run: the worker reads it from this address, a retry included.
         using var pin = body is { } lent ? lent.Pin() : default;
-        var pending = new Pending(this, request, cancellationToken) { Either = EitherOf(origin) };
+        var pending = new Pending(this, request, cancellationToken) { Either = EitherOf(origin), Way = origin.Way };
         var handle = GCHandle.Alloc(pending);
         pending.Handle = handle;
         var result = -1;                            // stays non-zero unless the post took the request
@@ -531,7 +535,7 @@ internal sealed class WorkersEngine : IClientEngine
         {
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(HttpAsmHandler));
-            var upstream = UpstreamOf(origin);
+            var upstream = UpstreamOf(origin, request);
             result = Post(request, origin, body, pin, upstream, GCHandle.ToIntPtr(handle));
         }
         finally
@@ -624,7 +628,7 @@ internal sealed class WorkersEngine : IClientEngine
         {
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(HttpAsmHandler));
-            var upstream = UpstreamOf(origin);
+            var upstream = UpstreamOf(origin, pending.Request);
             return PostUpload(pending.Request, origin, declared, upstream, pending.Context, out stream);
         }
         finally
@@ -650,7 +654,7 @@ internal sealed class WorkersEngine : IClientEngine
         {
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(HttpAsmHandler));
-            var upstream = UpstreamOf(origin);
+            var upstream = UpstreamOf(origin, pending.Request);
             var scratch = t_scratch ??= new RequestScratch();
             scratch.Encode(pending.Request, origin, length);
             var fieldCount = scratch.FieldCount;
@@ -841,17 +845,23 @@ internal sealed class WorkersEngine : IClientEngine
     /// kept is both's, and the other goes at once (until 2026-12-23 it stayed, unused and unfreed). Called inside a post's
     /// guard.</summary>
     /// <param name="origin">The origin.</param>
+    /// <param name="request">(C5) The request that wants it: a proxy hears its User-Agent, should the upstream be made for it.</param>
     /// <returns>Its upstream.</returns>
     /// <exception cref="HttpRequestException">As <see cref="CreateUpstream"/>.</exception>
     /// <exception cref="InvalidOperationException">As <see cref="CreateUpstream"/>.</exception>
-    private nint UpstreamOf(Origin origin)
+    private nint UpstreamOf(Origin origin, HttpRequestMessage request)
     {
-        if (_upstreams.TryGetValue(origin, out var known))
+        var pool = origin.Pool;
+        if (_upstreams.TryGetValue(pool, out var known))
             return known;
-        var made = CreateUpstream(origin);
-        var kept = _upstreams.GetOrAdd(origin, made);
+        var made = CreateUpstream(origin, request);
+        var kept = _upstreams.GetOrAdd(pool, made);
         if (kept != made)
-            Native.UpstreamDestroy(made);                           // no worker has seen it
+        {
+            // No worker has seen it. (Its entry goes before it does: another upstream may be made at its address at once.)
+            _tunnels.TryRemove(made, out _);
+            Native.UpstreamDestroy(made);
+        }
         return kept;
     }
 
@@ -868,9 +878,12 @@ internal sealed class WorkersEngine : IClientEngine
     /// (C3e) Such an upstream is carried on one worker by default (one connection per origin), and then holds
     /// <see cref="HttpAsmClientOptions.MaxConnectionsPerOrigin"/> whole on it rather than a worker's share. (C4d) A kind that
     /// may speak HTTP/3 takes the engine's QUIC configuration beside TLS's; where a lower version may carry the request too
-    /// the member is raced, and the library itself spreads it over the workers while its server speaks HTTP/1.1.
+    /// the member is raced, and the library itself spreads it over the workers while its server speaks HTTP/1.1. (C5) Behind a proxy the member is
+    /// the proxy, everything else is the origin's still, and what leads from the one to the other is <see cref="CreateBehind"/>'s; no such origin's
+    /// kind speaks HTTP/3.
     /// </summary>
     /// <param name="origin">The origin.</param>
+    /// <param name="request">(C5) The request it is made for (<see cref="CreateBehind"/>).</param>
     /// <returns>The upstream.</returns>
     /// <exception cref="HttpRequestException">httpasm_upstream_create refused, or (https) the system's trust anchors did
     /// not load.</exception>
@@ -879,7 +892,7 @@ internal sealed class WorkersEngine : IClientEngine
     /// <remarks>Until C1 the upstream's own defaults held here: a 30 s response timeout (a long poll failed where .NET's
     /// handler waits), a 5 s keep-alive, and a failed dial resting the member for 30 s - every request in that time
     /// waiting 5 s, then failing with -ECONNREFUSED, without a dial even when the server was back.</remarks>
-    private unsafe nint CreateUpstream(Origin origin)
+    private unsafe nint CreateUpstream(Origin origin, HttpRequestMessage request)
     {
         var member = new HttpAsmUpstreamMember { Address = HttpAsmAddress.From(origin.Address, origin.Port) };
         var options = new HttpAsmUpstreamOptions
@@ -917,7 +930,7 @@ internal sealed class WorkersEngine : IClientEngine
             };
             if (origin.Kind != ProtocolKind.Http3)
                 options.Tls = (nint)tls.ConfigFor(origin.Kind);
-            options.TlsOptions = (nint)tls.OptionsFor(origin);
+            options.TlsOptions = (nint)tls.OptionsFor(origin.Host, origin.HostIsAddress);
             if ((member.Flags & Native.UpstreamMemberH3) != 0)
             {
                 options.Quic = (nint)tls.QuicConfig(_quicIdleMs);
@@ -945,7 +958,7 @@ internal sealed class WorkersEngine : IClientEngine
                 options.MaxConnections = _connectionsPerOrigin;
         }
         int error;
-        var upstream = Native.UpstreamCreate(&options, &error);
+        var upstream = origin.Way is { } way ? CreateBehind(way, request, &options, &error) : Native.UpstreamCreate(&options, &error);
         return upstream != 0 ? upstream : throw new HttpRequestException($"HttpAsm's client engine: no upstream for {origin.Authority}: {Errors.Describe(error)}.");
     }
 
@@ -956,10 +969,8 @@ internal sealed class WorkersEngine : IClientEngine
     {
         lock (_tlsGate)
         {
-            if (!_self.IsAllocated)
-                _self = GCHandle.Alloc(this, GCHandleType.Weak);
             _network ??= NetworkWatch.Start(this);
-            return GCHandle.ToIntPtr(_self);
+            return Self();
         }
     }
 
@@ -1240,6 +1251,8 @@ internal sealed class WorkersEngine : IClientEngine
         {
             if (error == Ecanceled && pending.Token.IsCancellationRequested)
                 pending.Completion?.TrySetCanceled(pending.Token);
+            else if (ProxyErrors.Is(error))
+                pending.Completion?.TrySetException(ProxyErrors.Failure(error, pending.Way));
             else
                 pending.Completion?.TrySetException(new HttpRequestException($"HttpAsm's client engine failed the request: {Errors.Describe(error)}."));
             return;
@@ -1266,6 +1279,10 @@ internal sealed class WorkersEngine : IClientEngine
         GC.SuppressFinalize(this);
         if (_server != 0)
             Native.ServerStop(_server);
+        // (C5) Every worker has ended, so nobody waits for an answer to a tunnel's question any more: none is given from here on, and whoever still
+        // thinks about one hears it - on the pool, for what a program does then must not end in here.
+        Interlocked.Exchange(ref _stopped, 1);
+        _ = _unasked.CancelAsync();
         // Posters past the flag are inside a short native call (no wait in it): spin them out.
         var spin = new SpinWait();
         while (Volatile.Read(ref _posting) != 0)
@@ -1278,10 +1295,11 @@ internal sealed class WorkersEngine : IClientEngine
         foreach (var upstream in _upstreams.Values)
             Native.UpstreamDestroy(upstream);
         _upstreams.Clear();
+        _tunnels.Clear();
         // (C1) Last: the TLS configuration and the hosts' options, which the upstreams and their connections pointed at.
         lock (_tlsGate)
         {
-            // (C4d) No worker runs any more to hear of an alternative.
+            // (C4d) No worker runs any more to hear of an alternative, or (C5) to ask for a tunnel.
             _network?.Dispose();
             _network = null;
             if (_self.IsAllocated)
@@ -1339,6 +1357,9 @@ internal sealed class WorkersEngine : IClientEngine
         /// (<see cref="ProtocolKind.Either"/>): head() notes an HTTP/1.x answer against it
         /// (<see cref="WorkersEngine.NoteChoice"/>). Null for every other kind.</summary>
         internal Origin? Either { get; init; }
+
+        /// <summary>(C5) The proxy between the request and its origin, for the exception of a way that failed; null without one.</summary>
+        internal ProxyWay? Way { get; init; }
 
         /// <summary>The request's GC handle (this object): the callbacks' context.</summary>
         internal GCHandle Handle { get; set; }

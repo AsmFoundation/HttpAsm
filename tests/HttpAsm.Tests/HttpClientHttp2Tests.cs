@@ -628,7 +628,8 @@ public sealed class HttpClientHttp2Tests
                 Version = HttpVersion.Version20,
                 VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
             };
-            using HttpResponseMessage response = await engine.SendAsync(request, origin, ct);
+            // (as the handler's stage sends it: routed by what the answers so far have shown)
+            using HttpResponseMessage response = await engine.SendAsync(request, engine.Route(origin), ct);
             return $"{response.Version} {await response.Content.ReadAsStringAsync(ct)}";
         }
 

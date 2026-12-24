@@ -48,10 +48,6 @@
     <Compile Remove="Stages/PreAuthCredentialCache.cs" />
   </ItemGroup>
   <ItemGroup>
-    <!-- the part "proxies" -->
-    <Compile Remove="Stages/HttpConnectionPoolManager.cs" />
-  </ItemGroup>
-  <ItemGroup>
     <!-- libhttpasm.so, delivered by AsmFoundation.Sdk to runtimes/linux-x64/native/. -->
     <ProjectReference Include="../HttpAsm/HttpAsm.asmproj" />
   </ItemGroup>

@@ -13,7 +13,7 @@ internal interface IClientEngine : IDisposable
 {
     /// <summary>Sends one request to its origin and returns its whole response.</summary>
     /// <param name="request">The request, validated by the handler (absolute http URI, HTTP/1.1).</param>
-    /// <param name="origin">Where it goes.</param>
+    /// <param name="origin">Where it goes, as <see cref="Route"/> said.</param>
     /// <param name="cancellationToken">Cancels the wait for a connection and the exchange.</param>
     /// <returns>The response, its body read whole.</returns>
     Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, CancellationToken cancellationToken);
@@ -22,6 +22,16 @@ internal interface IClientEngine : IDisposable
     /// engine does; the blocking one speaks HTTP/1.1 alone, so the handler sends a request that may go lower as HTTP/1.1
     /// there and refuses one that must be HTTP/2 or HTTP/3.</summary>
     bool SpeaksHttp2 { get; }
+
+    /// <summary>(C5) Whether the engine reaches an origin through a proxy: the workers engine does; for the blocking one the handler refuses
+    /// such a request, and never sends it to the origin directly, which the program or its machine's settings ruled out.</summary>
+    bool GoesThroughProxies { get; }
+
+    /// <summary>(C5) The origin as the engine keeps its connections, with what its servers' answers taught: asked once for a request, and again only
+    /// where the request goes anew. A request that must find the connection of its last answer again keeps what was said then.</summary>
+    /// <param name="origin">The origin that a request asks for.</param>
+    /// <returns>The origin to send it to.</returns>
+    Origin Route(Origin origin);
 }
 
 /// <summary>
@@ -124,6 +134,14 @@ internal sealed class BlockingEngine : IClientEngine
     /// <remarks>(C3c) False: the library's blocking client is one HTTP/1.1 connection, as C0 decided ("HTTP/2 and HTTP/3
     /// come to Workers alone").</remarks>
     public bool SpeaksHttp2 => false;
+
+    /// <inheritdoc/>
+    /// <remarks>(C5) False: the library's blocking client knows no proxies (httpasm_client_connect dials the origin).</remarks>
+    public bool GoesThroughProxies => false;
+
+    /// <inheritdoc/>
+    /// <remarks>As it is: one protocol, one pool for each origin.</remarks>
+    public Origin Route(Origin origin) => origin;
 
     /// <inheritdoc/>
     /// <exception cref="ObjectDisposedException">The engine was disposed before the request took a connection.</exception>
@@ -413,7 +431,7 @@ internal sealed class BlockingEngine : IClientEngine
             if (_origin.Tls)
             {
                 var tls = _engine.TlsSetup();
-                client = Native.ClientConnectTls(&address, _connectTimeout, tls.Config, tls.OptionsFor(_origin), &error);
+                client = Native.ClientConnectTls(&address, _connectTimeout, tls.Config, tls.OptionsFor(_origin.Host, _origin.HostIsAddress), &error);
             }
             else
                 client = Native.ClientConnect(&address, _connectTimeout, &error);
@@ -510,7 +528,7 @@ internal sealed class BlockingEngine : IClientEngine
 internal static class Errors
 {
     /// <summary>HTTPASM_ERROR_RULE: a rule broken by a response or a refused request, as -(this + the rule).</summary>
-    private const int Rule = 0x3000;
+    internal const int Rule = 0x3000;
 
     /// <summary>A negative code as text: the errno's name for the usual ones, the rule's number for an HTTP rule, (C1)
     /// the alert's name and sender for a TLS failure.</summary>
@@ -532,6 +550,7 @@ internal static class Errors
         113 => "no route to the host (EHOSTUNREACH)",
         >= Native.ErrorTlsAlert and < Native.ErrorTlsAlert + 2 * Native.ErrorTlsPeer => TlsFailure(-code - Native.ErrorTlsAlert),
         >= Rule and < Rule + 0x1000 => $"an HTTP rule was broken (HTTPASM_ERROR {-code - Rule})",
+        >= Native.ErrorProxy and < 2 * Native.ErrorProxy => $"the way through the proxy failed: {ProxyErrors.Describe(code)}",
         _ => $"error {code}",
     };
 

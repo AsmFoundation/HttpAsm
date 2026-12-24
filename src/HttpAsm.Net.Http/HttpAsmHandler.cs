@@ -23,8 +23,9 @@ namespace HttpAsm.Net.Http;
 /// C2 streams bodies both ways; (C3c) the workers engine speaks HTTP/2 - over TLS when ALPN chooses it, in the clear by
 /// prior knowledge - and (C4d) HTTP/3 over https, for requests whose version and policy ask for them, as .NET's handler
 /// reads them. A request that HTTP/3 or a lower version may carry finds out which from the first: both are dialled, and
-/// the one that opens first answers (the owner's pick of 2026-12-22).
-/// Everything else - redirects, cookies, decompression, credentials, proxies - comes with the later phases and is refused
+/// the one that opens first answers (the owner's pick of 2026-12-22). (C5) It reaches the servers through the proxies that
+/// <see cref="HttpAsmClientOptions.Proxy"/> or the machine's settings name.
+/// Everything else - redirects, cookies, decompression, credentials - comes with the later phases and is refused
 /// until then with an exception naming the phase, never served some other way (the owner's rule for the server, kept
 /// for the client).
 /// </para>
@@ -184,6 +185,10 @@ public sealed class HttpAsmHandler : HttpMessageHandler
                 throw new PlatformNotSupportedException(
                     $"HttpAsmHandler runs on Linux x64 only (libhttpasm.so); this is {RuntimeInformation.OSDescription} on {RuntimeInformation.ProcessArchitecture}: use SocketsHttpHandler here.");
             Native.CheckLayouts();
+            // (C5) The proxy and its credentials are read once, as .NET's handler reads them, and before the engine is made: a program's own proxy may
+            // throw here, and an engine that nobody was given would never be disposed. The system's proxy is the one it has now.
+            var proxy = _options.Proxy;
+            var proxyCredentials = proxy is null ? null : proxy.Credentials ?? _options.DefaultProxyCredentials;
             // The options' setter admits only the enum's two values, so the last arm never runs.
             IClientEngine engine = _options.Engine switch
             {
@@ -193,7 +198,7 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             };
             _engine = engine;
             // Innermost first; .NET's order (HttpMessageHandlerStage's remarks). Each part of C5 puts its stage in its place here.
-            HttpMessageHandlerStage stages = new HttpConnectionHandler(engine, _names);
+            HttpMessageHandlerStage stages = new HttpConnectionHandler(engine, _names, proxy, proxyCredentials);
             // -- credentials: around the connection, so that each hop of a redirect is challenged and answered on its own
 
             // -- redirects: around the credentials
