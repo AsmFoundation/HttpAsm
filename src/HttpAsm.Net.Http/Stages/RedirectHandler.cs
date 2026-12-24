@@ -127,38 +127,39 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
                 return null;
         }
 
-        // The field's own octets, never through Uri first: a server's Latin-1 letter goes back to it as the octet it sent, as browsers send it.
         if (!response.Headers.NonValidated.TryGetValues("Location", out HeaderStringValues locations))
         {
             return null;
         }
 
-        string location = "";
+        string first = "";
         foreach (string value in locations)
         {
-            location = value;
+            first = value;
             break;                                                  // (a second one says nothing: RFC 9110 5.3 lets a server send one)
         }
 
+        // The octets as the server sent them, never through Uri: its Latin-1 letter goes back to it as one octet, as browsers send it.
+        byte[] location = ResponseBuilder.LocationOctets(response, first);
         Uri requestUri = request.RequestUri!;
         string uri = TextOf(requestUri);
-        int texts = uri.Length + location.Length, size = texts + Native.UriRoom(uri.Length, location.Length);
+        int size = uri.Length + Native.UriRoom(uri.Length, location.Length);
         byte[]? rented = null;
         Span<byte> buffer = size <= OnStack ? stackalloc byte[OnStack] : (rented = ArrayPool<byte>.Shared.Rent(size));
         try
         {
             Encoding.Latin1.GetBytes(uri, buffer);
-            Encoding.Latin1.GetBytes(location, buffer[uri.Length..]);
             fixed (byte* text = buffer)
+            fixed (byte* from = location)
             {
                 var redirect = new HttpAsmRedirect
                 {
                     Uri = text,
                     UriLength = (uint)uri.Length,
-                    Location = text + uri.Length,
+                    Location = from,
                     LocationLength = (uint)location.Length,
-                    Next = text + texts,
-                    NextCapacity = (uint)(size - texts),
+                    Next = text + uri.Length,
+                    NextCapacity = (uint)(size - uri.Length),
                     Flags = request.Content is null ? 0 : Native.RedirectContent,
                     Status = (ushort)response.StatusCode,
                     Method = RequestScratch.MethodIdOf(request.Method),
@@ -171,7 +172,7 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
                 }
 
                 next = redirect.NextFlags;
-                return UriOf(buffer.Slice(texts, (int)redirect.NextLength), redirect, requestUri);
+                return UriOf(buffer.Slice(uri.Length, (int)redirect.NextLength), redirect, requestUri);
             }
         }
         finally

@@ -155,7 +155,7 @@ internal sealed class BlockingEngine : IClientEngine
                 // The exchange blocks: it runs on a pool thread so the caller's thread is never the one held. Its token
                 // only keeps a task that has not started from starting: one that started runs to its end, and this
                 // await with it - so the body is never given back while the client reads it.
-                return await Task.Run(() => Exchange(request, origin, pool, body), cancellationToken).ConfigureAwait(false);
+                return await Task.Run(() => Exchange(request, origin, pool, body, _options.Cookies), cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -196,13 +196,15 @@ internal sealed class BlockingEngine : IClientEngine
     /// <param name="pool">The origin's pool, with room taken for this request.</param>
     /// <param name="body">The whole body, read: the content's own memory or a pooled copy; null for a request without
     /// content. Pinned by <c>fixed</c> around each send, which returns before this does.</param>
+    /// <param name="cookies">(C5) The handler's cookies: what is for the request goes with it, and what its answer sets goes there; null for none.</param>
     /// <returns>The response.</returns>
     /// <exception cref="HttpRequestException">The connect failed, the request was refused by the writer, or the
     /// exchange failed (its -errno or rule named).</exception>
-    private static unsafe HttpResponseMessage Exchange(HttpRequestMessage request, Origin origin, ClientPool pool, RequestBody? body)
+    private static unsafe HttpResponseMessage Exchange(HttpRequestMessage request, Origin origin, ClientPool pool, RequestBody? body,
+        HttpAsmCookies? cookies)
     {
         var scratch = t_scratch ??= new RequestScratch();
-        scratch.Encode(request, origin, body?.BodyLength);
+        scratch.Encode(request, origin, body?.BodyLength, cookies);
         var octets = body is null ? default : body.Memory.Span;
         var fieldCount = scratch.FieldCount;
         // The field records live on this thread's stack for the call alone; a request with more fields than a
@@ -230,7 +232,7 @@ internal sealed class BlockingEngine : IClientEngine
                 // the client goes back to the pool, where another thread may use it at once.
                 // A large body into a pooled array its content gives back once read (ResponseBuilder.Content).
                 var copy = ResponseBuilder.Content(new ReadOnlySpan<byte>(answer.Body, checked((int)answer.BodyLength)));
-                var response = ResponseBuilder.Build(request, &answer.Head, copy);
+                var response = ResponseBuilder.Build(request, &answer.Head, copy, cookies);
                 // (C1) A request that asked to close (no reuse) leaves its client closed whatever the answer said: the
                 // library closes the socket after it, and a client kept would answer the next request -ENOTCONN.
                 if ((answer.Head.Flags & Native.HeadKeepAlive) != 0 && pool.Reuses && !scratch.CloseRequested)

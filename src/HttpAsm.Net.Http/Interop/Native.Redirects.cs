@@ -112,6 +112,9 @@ internal static unsafe partial class Native
     /// <summary>httpasm_struct_size's id of <see cref="HttpAsmRedirect"/>.</summary>
     internal const uint StructRedirect = 110;
 
+    /// <summary>HTTPASM_FIELD_LOCATION (httpasm_fields.h).</summary>
+    internal const ushort FieldLocation = 37;
+
     /// <summary>HTTPASM_REDIRECT_CONTENT: the answered request had content, be it empty. (HTTPASM_REDIRECT_CONTENT_ONCE, content that
     /// cannot go twice, is not used: whether an <see cref="HttpContent"/> can be read again is known only once it was tried.)</summary>
     internal const uint RedirectContent = 1;

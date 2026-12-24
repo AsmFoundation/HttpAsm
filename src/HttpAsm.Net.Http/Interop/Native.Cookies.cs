@@ -151,6 +151,9 @@ internal static unsafe partial class Native
     /// <summary>httpasm_struct_size's id of <see cref="HttpAsmCookiesOptions"/>.</summary>
     internal const uint StructCookiesOptions = 113;
 
+    /// <summary>HTTPASM_FIELD_SET_COOKIE (httpasm_fields.h): the field of an answer whose values are never one list, for a comma is a cookie's own.</summary>
+    internal const ushort FieldSetCookie = 46;
+
     /// <summary>HTTPASM_COOKIES_SESSION: <see cref="CookiesClear"/> takes the cookies without a lifetime of their own alone.</summary>
     internal const uint CookiesSession = 1;
 

@@ -2,7 +2,9 @@ using System.Buffers;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Unicode;
 using HttpAsm.Net.Http.Interop;
 
 namespace HttpAsm.Net.Http.Internal;
@@ -119,10 +121,15 @@ internal sealed class RequestScratch
     /// <param name="origin">Where it goes.</param>
     /// <param name="bodyLength">The octets of the content's body, already read whole (the engine holds them); null
     /// for a request without content.</param>
+    /// <param name="cookies">(C5) The handler's cookies: those for the request's URI go with it, in one Cookie field - joined to
+    /// the request's own where it has one, as .NET's handler joins them. Null for none.</param>
     /// <exception cref="HttpRequestException">A header name or value is not ASCII - .NET's own handler refuses the
     /// same.</exception>
-    internal void Encode(HttpRequestMessage request, in Origin origin, long? bodyLength)
+    internal void Encode(HttpRequestMessage request, in Origin origin, long? bodyLength, HttpAsmCookies? cookies)
     {
+        // (C5) An empty store, which most programs have, costs this one look and no clock.
+        if (cookies is not null && cookies.IsEmpty)
+            cookies = null;
         _used = 0;
         FieldCount = 0;
         var method = request.Method.Method;
@@ -170,8 +177,17 @@ internal sealed class RequestScratch
                             ExpectRequested = true;
                 continue;
             }
-            AddField(header.Key, header.Value, string.Equals(header.Key, "Cookie", StringComparison.OrdinalIgnoreCase) ? "; " : ", ");
+            if (string.Equals(header.Key, "Cookie", StringComparison.OrdinalIgnoreCase))
+            {
+                // (C5) One field for both: RFC 6265 5.4 allows a client no second one, and a server may read the first alone.
+                AddField(header.Key, header.Value, "; ", cookies, request.RequestUri);
+                cookies = null;
+                continue;
+            }
+            AddField(header.Key, header.Value, ", ");
         }
+        if (cookies is not null)
+            AddCookies(cookies, request.RequestUri);
         if (request.Content is { } content)
         {
             foreach (var header in content.Headers.NonValidated)
@@ -237,7 +253,9 @@ internal sealed class RequestScratch
     /// <param name="name">The field's name.</param>
     /// <param name="values">Its values, as the headers collection holds them.</param>
     /// <param name="separator">What joins several values.</param>
-    private void AddField(string name, HeaderStringValues values, string separator)
+    /// <param name="cookies">(C5) The store whose cookies join the first of the values, where .NET's handler puts them; null for any other field.</param>
+    /// <param name="uri">(C5) The request's URI, for the store.</param>
+    private void AddField(string name, HeaderStringValues values, string separator, HttpAsmCookies? cookies = null, Uri? uri = null)
     {
         if (FieldCount == _fields.Length)
             Array.Resize(ref _fields, _fields.Length * 2);
@@ -249,9 +267,55 @@ internal sealed class RequestScratch
             if (!first)
                 Append(separator);
             Append(value);
+            if (first && cookies is not null)
+                AppendCookies(cookies, uri!, separator);
             first = false;
         }
         _fields[FieldCount++] = (n, nl, start, _used - start);
+    }
+
+    /// <summary>(C5) The Cookie field of a request that has none of its own; no field where no cookie is for it.</summary>
+    /// <param name="cookies">The store.</param>
+    /// <param name="uri">The request's URI.</param>
+    private void AddCookies(HttpAsmCookies cookies, Uri uri)
+    {
+        var start = _used;
+        AppendCookies(cookies, uri, "");
+        var length = _used - start;
+        if (length == 0)
+            return;
+        if (FieldCount == _fields.Length)
+            Array.Resize(ref _fields, _fields.Length * 2);
+        // (The name behind its value: a field is where its two texts lie, in whatever order.)
+        var (name, nameLength) = Append("Cookie");
+        _fields[FieldCount++] = (name, nameLength, start, length);
+    }
+
+    /// <summary>(C5) The store's cookies for a request, written behind what <see cref="Text"/> holds by the library itself: their octets are a server's, and
+    /// need not be ASCII. Nothing where no cookie is for it.</summary>
+    /// <param name="cookies">The store.</param>
+    /// <param name="uri">The request's URI, whose path and query <see cref="Text"/> holds already.</param>
+    /// <param name="separator">What goes before them.</param>
+    private void AppendCookies(HttpAsmCookies cookies, Uri uri, string separator)
+    {
+        var start = _used;
+        Append(separator);
+        while (true)
+        {
+            var length = cookies.Write(uri, Text.AsSpan(_target, _targetLength), Text.AsSpan(_used));
+            if (length == 0)
+            {
+                _used = start;                              // the separator goes with them
+                return;
+            }
+            if (length <= Text.Length - _used)
+            {
+                _used += length;
+                return;
+            }
+            // Once more with the room it asked for - which may be too little by then: another thread may have added a cookie.
+            Array.Resize(ref Text, Math.Max(Text.Length * 2, _used + length));
+        }
     }
 
     /// <summary>Appends a string's octets to <see cref="Text"/>, growing it as needed.</summary>
@@ -592,8 +656,11 @@ internal static class ResponseBuilder
     /// <param name="head">The parsed head; its fields valid for this call.</param>
     /// <param name="content">The body as content, owned by the response from now on (its headers get the content
     /// fields).</param>
+    /// <param name="cookies">(C5) Where the answer's Set-Cookie fields go, whatever its status, before anybody sees it; null keeps
+    /// none.</param>
     /// <returns>The response.</returns>
-    internal static unsafe HttpResponseMessage Build(HttpRequestMessage request, HttpAsmResponseHead* head, HttpContent content)
+    internal static unsafe HttpResponseMessage Build(HttpRequestMessage request, HttpAsmResponseHead* head, HttpContent content,
+        HttpAsmCookies? cookies)
     {
         var response = new HttpResponseMessage((HttpStatusCode)head->Status)
         {
@@ -610,20 +677,51 @@ internal static class ResponseBuilder
             },
         };
         response.Content = content;
+        var setsCookies = false;
         for (var i = 0; i < head->FieldCount; i++)
         {
             ref var field = ref head->Fields[i];
             var name = NameOf(ref field);
+            setsCookies |= field.Id == Native.FieldSetCookie;
             // Latin-1 keeps every octet a server may send as one character, as .NET's own handler reads values by
             // default; nothing here is interpreted.
-            var value = Encoding.Latin1.GetString(field.Value, (int)field.ValueLength);
+            var value = field.Id == Native.FieldLocation
+                ? LocationText(response, new ReadOnlySpan<byte>(field.Value, (int)field.ValueLength))
+                : Encoding.Latin1.GetString(field.Value, (int)field.ValueLength);
             if (s_contentHeaders.Contains(name))
                 content.Headers.TryAddWithoutValidation(name, value);
             else
                 response.Headers.TryAddWithoutValidation(name, value);
         }
+        if (setsCookies)
+            cookies?.Receive(request.RequestUri!, head->Fields, (int)head->FieldCount);
         return response;
     }
+
+    /// <summary>(C5) The octets of a Location that is not all ASCII, by its answer and for as long as somebody holds that: a redirect
+    /// gives a server the octets back that it sent, and the text made of them does not tell which they were ("é" came as one or as
+    /// two). Few answers have such a one.</summary>
+    private static readonly ConditionalWeakTable<HttpResponseMessage, byte[]> s_locations = new();
+
+    /// <summary>(C5) A Location's text, read as .NET's handler reads this one field: many servers write their addresses in UTF-8,
+    /// so octets that are UTF-8 are read as that, and only others as Latin-1.</summary>
+    /// <param name="response">The answer.</param>
+    /// <param name="octets">The field's octets.</param>
+    /// <returns>The text.</returns>
+    private static string LocationText(HttpResponseMessage response, ReadOnlySpan<byte> octets)
+    {
+        if (Ascii.IsValid(octets))
+            return Encoding.ASCII.GetString(octets);
+        s_locations.TryAdd(response, octets.ToArray());     // (of several the first, which is the one that counts)
+        return (Utf8.IsValid(octets) ? Encoding.UTF8 : Encoding.Latin1).GetString(octets);
+    }
+
+    /// <summary>(C5) The octets that an answer's Location came in.</summary>
+    /// <param name="response">The answer, one that <see cref="Build"/> made.</param>
+    /// <param name="location">Its first Location, the text.</param>
+    /// <returns>The octets.</returns>
+    internal static byte[] LocationOctets(HttpResponseMessage response, string location) =>
+        !Ascii.IsValid(location) && s_locations.TryGetValue(response, out var octets) ? octets : Encoding.Latin1.GetBytes(location);
 
     /// <summary>A field's name: decoded once per known field id, every time for a field the library does not
     /// number.</summary>
