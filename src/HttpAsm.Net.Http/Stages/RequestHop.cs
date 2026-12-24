@@ -34,8 +34,8 @@ internal sealed class RequestHop : IDisposable
     internal KeptConnection? Connection { get; set; }
 
     /// <summary>
-    /// The connection the last answer came over, where that answer is a challenge of NTLM's or Negotiate's and the connection lives on: it waits for the next message once the answer was read to its end. Null in every other case, among them an
-    /// answer that closes its connection and one over HTTP/2 or HTTP/3. Who has no next message leaves it here: the next sending, or the hop's end, gives it back.
+    /// The connection the last answer came over, where that answer has a word of NTLM's or Negotiate's and the connection lives on: it waits for the next message once the answer was read to its end, or, after the server's last word, for a look at that
+    /// one. Null in every other case, among them an answer that closes its connection and one over HTTP/2 or HTTP/3. Who has no next message leaves it here: the next sending, or the hop's end, gives it back.
     /// </summary>
     internal KeptConnection? Kept { get; set; }
 

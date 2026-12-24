@@ -129,7 +129,7 @@ internal static partial class AuthenticationHelper
     /// will do.</summary>
     /// <param name="challenge">A Digest challenge.</param>
     /// <returns>True when it does.</returns>
-    private static unsafe bool IsServerNonceStale(in AuthenticationChallenge challenge)
+    internal static unsafe bool IsServerNonceStale(in AuthenticationChallenge challenge)
     {
         fixed (byte* scheme = "Digest"u8)
         fixed (byte* text = challenge.ChallengeData)

@@ -161,7 +161,7 @@ internal static partial class AuthenticationHelper
     /// <param name="isProxyAuth">Whether a proxy asks.</param>
     /// <param name="challengeData">The data; null where there is none, which is a challenge all the same.</param>
     /// <returns>Whether the scheme is among the challenges.</returns>
-    private static bool TryGetChallengeDataForScheme(AuthenticationType scheme, byte[][] authenticationHeaderValues, bool isProxyAuth, out byte[]? challengeData) =>
+    internal static bool TryGetChallengeDataForScheme(AuthenticationType scheme, byte[][] authenticationHeaderValues, bool isProxyAuth, out byte[]? challengeData) =>
         ChooseChallenge(scheme, authenticationHeaderValues, isProxyAuth, out challengeData, out _) != AuthenticationType.None;
 
     /// <summary>The challenge to answer among an answer's: the strongest that may be answered here and that the program has credentials for.</summary>
@@ -251,7 +251,7 @@ internal static partial class AuthenticationHelper
     /// <param name="composed">The server asks for UTF-8 (charset="UTF-8"), and expects Unicode's form C then (RFC 7617 2.1).</param>
     /// <returns>The value, for whoever gets it to wipe; null for what Basic cannot carry: a name with a colon, after which the server would read
     /// the password, or a control character in either.</returns>
-    private static unsafe byte[]? GetBasicToken(NetworkCredential credential, bool composed)
+    internal static unsafe byte[]? GetBasicToken(NetworkCredential credential, bool composed)
     {
         using var user = new SecretText(!string.IsNullOrEmpty(credential.Domain) ? credential.Domain + "\\" + credential.UserName : credential.UserName, composed);
         using var password = new SecretText(credential.Password, composed);
@@ -269,7 +269,7 @@ internal static partial class AuthenticationHelper
     /// names and passwords in Unicode's form C.</summary>
     /// <param name="challengeData">The challenge's text, or null.</param>
     /// <returns>True when it does.</returns>
-    private static unsafe bool AsksForUtf8(byte[]? challengeData)
+    internal static unsafe bool AsksForUtf8(byte[]? challengeData)
     {
         if (challengeData is null)
             return false;

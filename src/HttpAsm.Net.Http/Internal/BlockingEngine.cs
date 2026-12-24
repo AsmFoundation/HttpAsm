@@ -288,8 +288,8 @@ internal sealed class BlockingEngine : IClientEngine
                 // (C1) A request that asked to close (no reuse) leaves its client closed whatever the answer said: the
                 // library closes the socket after it, and a client kept would answer the next request -ENOTCONN.
                 var lives = (answer.Head.Flags & Native.HeadKeepAlive) != 0 && !closes;
-                // (C5) A challenge of NTLM's or Negotiate's: its client waits for the next message, in the hop's hands.
-                if (hop is not null && Challenges(&answer.Head))
+                // (C5) A word of NTLM's or Negotiate's: its client waits, in the hop's hands, for the next message or for a look at the server's proof.
+                if (hop is not null && Speaks(&answer.Head))
                 {
                     hop.EndPoint = EndPointOf(client);
                     if (lives)
@@ -322,14 +322,24 @@ internal sealed class BlockingEngine : IClientEngine
         }
     }
 
-    /// <summary>(C5) Whether an answer is a challenge of NTLM's or Negotiate's, whose next message goes over the connection it came by: the rule by which the library's workers keep theirs.</summary>
+    /// <summary>(C5) Whether an answer has a word of NTLM's or Negotiate's, for which its connection waits: the rule by which the library's workers keep theirs.</summary>
     /// <param name="head">The answer's head.</param>
-    /// <returns>True for a 401 or a 407 whose field of its own offers either.</returns>
-    private static unsafe bool Challenges(HttpAsmResponseHead* head)
+    /// <returns>True for a 401 or a 407 whose field of its own offers either, whose next message goes over the connection it came by; and for any other answer with a token of theirs, the server's last word, by which it proves
+    /// itself: where that is wrong the connection is good for nothing more.</returns>
+    private static unsafe bool Speaks(HttpAsmResponseHead* head)
     {
-        HttpAsmChallenge challenge;
-        uint field = head->Status switch { 401 => Native.FieldWwwAuthenticate, 407 => Native.FieldProxyAuthenticate, _ => 0 };
-        return field != 0 && Native.AuthChoose(head->Fields, head->FieldCount, field, Native.AuthNtlm | Native.AuthNegotiate, &challenge) != 0;
+        return head->Status switch
+        {
+            401 => Says(head, Native.FieldWwwAuthenticate, token: false),
+            407 => Says(head, Native.FieldProxyAuthenticate, token: false),
+            _ => Says(head, Native.FieldWwwAuthenticate, token: true) || Says(head, Native.FieldProxyAuthenticate, token: true),
+        };
+
+        static bool Says(HttpAsmResponseHead* head, uint field, bool token)
+        {
+            HttpAsmChallenge challenge;
+            return Native.AuthChoose(head->Fields, head->FieldCount, field, Native.AuthNtlm | Native.AuthNegotiate, &challenge) != 0 && (!token || challenge.TextLength != 0);
+        }
     }
 
     /// <summary>(C5) What binds a token to a client's TLS connection (<see cref="RequestHop.EndPoint"/>).</summary>
@@ -472,6 +482,19 @@ internal sealed class BlockingEngine : IClientEngine
                 Pool.Return(_lease);
             else
                 Pool.Discard(_lease.Client);
+            Leave();
+        }
+
+        /// <inheritdoc/>
+        protected override void Drop()
+        {
+            Pool.Discard(_lease.Client);
+            Leave();
+        }
+
+        /// <summary>The client is gone from here: so is its room, and its place in the guard, whose last one out ends a disposed engine.</summary>
+        private void Leave()
+        {
             Pool.Release();
             if (Interlocked.Decrement(ref Pool.Engine._busy) == 0 && Volatile.Read(ref Pool.Engine._disposed) != 0)
                 Pool.Engine.Retire();

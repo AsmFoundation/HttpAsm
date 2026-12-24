@@ -1,0 +1,439 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using HttpAsm.Net.Http;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// (M5's client, C5) Credentials over HTTP/2 and HTTP/3: Basic and Digest as over HTTP/1.1, beside .NET's handler against ASP.NET Core's server; and what only ours does with the schemes that need a connection for one client - another scheme is answered where the server
+/// offers one beside, else the request goes over HTTP/1.1, if its version policy leaves that open.
+/// </summary>
+/// <remarks>In <see cref="OneWorkerCollection"/>, for the handler's upstreams for streams are ONE_WORKER ones.</remarks>
+[Collection(nameof(OneWorkerCollection))]
+public sealed class HttpClientAuthenticationVersionsTests
+{
+    /// <summary>The user every server here knows.</summary>
+    private const string User = "testusername", Password = "testpassword";
+
+    /// <summary>The user <see cref="NtlmGuard"/> knows, with whom Basic is spoken here too.</summary>
+    /// <returns>The credentials.</returns>
+    private static NetworkCredential Right() => new(User, Password);
+
+    /// <summary>The cancellation of the test itself.</summary>
+    private static CancellationToken Ends => TestContext.Current.CancellationToken;
+
+    /// <summary>ASP.NET Core's server on 127.0.0.1, over TLS, with HTTP/1.1 and HTTP/2 to choose from.</summary>
+    /// <param name="App">The application.</param>
+    /// <param name="Port">Its port.</param>
+    /// <param name="Seen">Each request in short, in the order they came.</param>
+    private sealed record Origin(WebApplication App, int Port, ConcurrentQueue<string> Seen) : IAsyncDisposable
+    {
+        /// <summary>Its address.</summary>
+        public Uri Uri => new($"https://localhost:{Port}/");
+
+        /// <summary>Stops it.</summary>
+        /// <returns>The work.</returns>
+        public async ValueTask DisposeAsync()
+        {
+            await App.StopAsync();
+            await App.DisposeAsync();
+        }
+    }
+
+    /// <summary>Starts one.</summary>
+    /// <param name="certificate">Its certificate.</param>
+    /// <param name="serve">Serves each request.</param>
+    /// <returns>It, running.</returns>
+    private static async Task<Origin> StartAsync(X509Certificate2 certificate, RequestDelegate serve)
+    {
+        var seen = new ConcurrentQueue<string>();
+        WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.ConfigureKestrel(k => k.Listen(IPAddress.Loopback, OriginPorts.Free(), listen =>
+        {
+            listen.Protocols = HttpProtocols.Http1AndHttp2;
+            listen.UseHttps(certificate);
+        }));
+        builder.Logging.ClearProviders();
+        WebApplication app = builder.Build();
+        app.Run(context =>
+        {
+            seen.Enqueue($"{context.Request.Protocol} {((string?)context.Request.Headers.Authorization)?.Split(' ')[0] ?? "-"}");
+            return serve(context);
+        });
+        await app.StartAsync(Ends);
+        int port = new Uri(app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First()).Port;
+        return new Origin(app, port, seen);
+    }
+
+    /// <summary>A refusal.</summary>
+    /// <param name="context">The request.</param>
+    /// <param name="challenges">The challenges, a field each.</param>
+    /// <returns>The work.</returns>
+    private static Task RefuseAsync(HttpContext context, params string[] challenges)
+    {
+        context.Response.StatusCode = 401;
+        context.Response.Headers.WWWAuthenticate = challenges;
+        return context.Response.WriteAsync("no", context.RequestAborted);
+    }
+
+    /// <summary>Serves a request as a guard of connections has it: over HTTP/2 no credentials of its kind come, for the client knows better.</summary>
+    /// <param name="guard">The guard.</param>
+    /// <returns>What serves.</returns>
+    private static RequestDelegate Guarded(NtlmGuard guard)
+    {
+        var connections = new ConcurrentDictionary<string, (int Number, int[] Count)>();
+        return async context =>
+        {
+            // (the content is read, for Kestrel closes a connection whose request was not read to its end)
+            await context.Request.Body.CopyToAsync(Stream.Null, context.RequestAborted);
+            (int number, int[] count) = connections.GetOrAdd(context.Connection.Id, _ => (connections.Count + 1, new int[1]));
+            (int status, (string, string)[] fields, string body) = Parts(guard.Text(number, Interlocked.Increment(ref count[0]), context.Request.Headers.Authorization, context.Request.Path).Text);
+            context.Response.StatusCode = status;
+            foreach ((string name, string value) in fields)
+            {
+                context.Response.Headers.Append(name, value);
+            }
+
+            await context.Response.WriteAsync(body, context.RequestAborted);
+        };
+    }
+
+    /// <summary>A guard's answer in its parts, for a server that writes its own framing.</summary>
+    /// <param name="text">The answer's octets.</param>
+    /// <returns>Its status, its fields without the content's length, its content.</returns>
+    private static (int Status, (string Name, string Value)[] Fields, string Body) Parts(string text)
+    {
+        string[] parts = text.Split("\r\n\r\n", 2), lines = parts[0].Split("\r\n");
+        return (int.Parse(lines[0].Split(' ')[1], System.Globalization.CultureInfo.InvariantCulture),
+            [.. lines.Skip(1).Select(line => line.Split(": ", 2)).Where(field => field[0] != "Content-Length").Select(field => (field[0], field[1]))], parts[1]);
+    }
+
+    /// <summary>One request.</summary>
+    /// <param name="client">The client.</param>
+    /// <param name="uri">Where to.</param>
+    /// <param name="version">Its version.</param>
+    /// <param name="policy">What else is allowed.</param>
+    /// <param name="content">Its content, or null for a GET.</param>
+    /// <returns>The answer's version, status and content; or the exception's type.</returns>
+    private static async Task<string> AskAsync(HttpClient client, Uri uri, string version, HttpVersionPolicy policy = HttpVersionPolicy.RequestVersionOrLower, HttpContent? content = null)
+    {
+        using var request = new HttpRequestMessage(content is null ? HttpMethod.Get : HttpMethod.Post, uri) { Version = new Version(version), VersionPolicy = policy, Content = content };
+        try
+        {
+            using HttpResponseMessage response = await client.SendAsync(request, Ends);
+            return $"{response.Version} {(int)response.StatusCode} {await response.Content.ReadAsStringAsync(Ends)}";
+        }
+        catch (HttpRequestException e)
+        {
+            return e.GetType().Name;
+        }
+    }
+
+    /// <summary>Basic and Digest over HTTP/2, the content with each sending: the three handlers do the same, ours over the blocking client in HTTP/1.1.</summary>
+    /// <param name="scheme">The scheme.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("Basic")]
+    [InlineData("Digest")]
+    public async Task AnswersOverHttp2(string scheme)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        const string Digest = "realm=\"r\", nonce=\"n\", algorithm=SHA-256, qop=\"auth\"";
+        await using Origin origin = await StartAsync(pki.Server, async context =>
+        {
+            using var copy = new MemoryStream();
+            await context.Request.Body.CopyToAsync(copy, context.RequestAborted);
+            string? authorization = context.Request.Headers.Authorization;
+            if (authorization is null || CredentialCheck.Wrong(authorization, Digest, User, Password, context.Request.Method, context.Request.Path, copy.ToArray()) is not null)
+            {
+                await RefuseAsync(context, scheme == "Basic" ? "Basic realm=\"r\"" : $"Digest {Digest}");
+                return;
+            }
+
+            await context.Response.WriteAsync($"in with {copy.Length}", context.RequestAborted);
+        });
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            origin.Seen.Clear();
+            using HttpClient client = SideBySide.Client(which, h => h.Credentials = Right(), root: pki.Root);
+            string version = which == SideBySideHandler.Blocking ? "1.1" : "2.0", protocol = which == SideBySideHandler.Blocking ? "HTTP/1.1" : "HTTP/2";
+            Assert.Equal($"{version} 200 in with 0", await AskAsync(client, new Uri(origin.Uri, "/a"), "2.0"));
+            Assert.Equal($"{version} 200 in with 100000", await AskAsync(client, new Uri(origin.Uri, "/b"), "2.0", content: new ByteArrayContent(new byte[100_000])));
+            Assert.Equal((string[])[$"{protocol} -", $"{protocol} {scheme}", $"{protocol} -", $"{protocol} {scheme}"], origin.Seen);
+        }
+    }
+
+    /// <summary>
+    /// Negotiate or NTLM offered over HTTP/2. Beside it Basic: ours answers that one, .NET's handler nothing at all, for it chose the strongest and has no way to say it. Alone: ours asks again over HTTP/1.1, whose connection is the user's from then on.
+    /// </summary>
+    /// <param name="scheme">The scheme.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("NTLM")]
+    [InlineData("Negotiate")]
+    public async Task FindsAnotherWayForWhatHttp2CannotCarry(string scheme)
+    {
+        Platform.RequireLinuxX64();
+        HttpClientNegotiateTests.UseManagedNtlm();
+        using var pki = new TlsTestPki();
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            // beside Basic
+            var guard = new NtlmGuard(scheme) { User = (User, "", Password) };
+            RequestDelegate alone = Guarded(guard);
+            await using (Origin origin = await StartAsync(pki.Server, context => context.Request.Headers.Authorization == "Basic " + Convert.ToBase64String(Encoding.ASCII.GetBytes($"{User}:{Password}"))
+                                                              ? context.Response.WriteAsync("in", context.RequestAborted)
+                                                              : context.Request.Protocol == "HTTP/2" ? RefuseAsync(context, scheme, "Basic realm=\"r\"") : alone(context)))
+            {
+                using HttpClient client = SideBySide.Client(which, h => h.Credentials = Right(), root: pki.Root);
+                Assert.Equal((which, which switch { SideBySideHandler.DotNet => "2.0 401 no", SideBySideHandler.Workers => "2.0 200 in", _ => "1.1 200 in" }), (which, await AskAsync(client, origin.Uri, "2.0")));
+                Assert.Equal(which switch { SideBySideHandler.DotNet => ["HTTP/2 -"], SideBySideHandler.Workers => ["HTTP/2 -", "HTTP/2 Basic"], _ => (string[])["HTTP/1.1 -", $"HTTP/1.1 {scheme}", $"HTTP/1.1 {scheme}"] }, origin.Seen);
+            }
+
+            // alone
+            guard = new NtlmGuard(scheme) { User = (User, "", Password) };
+            await using (Origin origin = await StartAsync(pki.Server, Guarded(guard)))
+            {
+                using HttpClient client = SideBySide.Client(which, h => h.Credentials = Right(), root: pki.Root);
+                string[] down = ["HTTP/1.1 -", $"HTTP/1.1 {scheme}", $"HTTP/1.1 {scheme}"];
+                for (int i = 0; i < 2; i++)
+                {
+                    using var content = new StringContent("some content");
+                    Assert.Equal((which, which == SideBySideHandler.DotNet ? "2.0 401 no" : "1.1 200 in"), (which, await AskAsync(client, origin.Uri, "2.0", content: content)));
+                }
+
+                Assert.Equal(which switch
+                {
+                    SideBySideHandler.DotNet => ["HTTP/2 -", "HTTP/2 -"],
+                    SideBySideHandler.Workers => ["HTTP/2 -", .. down, "HTTP/2 -", "HTTP/1.1 -"],
+                    _ => (string[])[.. down, "HTTP/1.1 -"],
+                }, origin.Seen);
+                Assert.Empty(guard.Violations);
+
+                // a request that allows nothing lower: the 401 is the program's
+                if (which != SideBySideHandler.Blocking)
+                {
+                    Assert.Equal("2.0 401 no", await AskAsync(client, origin.Uri, "2.0", HttpVersionPolicy.RequestVersionExact));
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// A server that takes a request over HTTP/1.1 alone, and says so by resetting its stream (HTTP_1_1_REQUIRED, RFC 9113 7), as Windows' servers do for these schemes: ours sends it again over HTTP/1.1, .NET's handler fails it.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task GoesLowerWhereTheServerRequiresIt()
+    {
+        Platform.RequireLinuxX64();
+        HttpClientNegotiateTests.UseManagedNtlm();
+        using var pki = new TlsTestPki();
+        foreach (SideBySideHandler which in new[] { SideBySideHandler.DotNet, SideBySideHandler.Workers })
+        {
+            var guard = new NtlmGuard("Negotiate") { User = (User, "", Password) };
+            RequestDelegate alone = Guarded(guard);
+            await using Origin origin = await StartAsync(pki.Server, context =>
+            {
+                if (context.Request.Protocol == "HTTP/2")
+                {
+                    context.Features.Get<IHttpResetFeature>()!.Reset(0xD);
+                    return Task.CompletedTask;
+                }
+
+                return alone(context);
+            });
+            using HttpClient client = SideBySide.Client(which, h => h.Credentials = Right(), root: pki.Root);
+            for (int i = 0; i < 2; i++)
+            {
+                using var content = new StreamContent(new MemoryStream(new byte[200_000]));
+                Assert.Equal((which, which == SideBySideHandler.DotNet ? "HttpRequestException" : "1.1 200 in"), (which, await AskAsync(client, origin.Uri, "2.0", content: content)));
+            }
+
+            Assert.Empty(guard.Violations);
+            Assert.Equal((which, "HttpRequestException"), (which, await AskAsync(client, origin.Uri, "2.0", HttpVersionPolicy.RequestVersionExact)));
+        }
+    }
+
+    /// <summary>A content that watches itself: it writes its octets a piece at a time, and tells when two serializations of it run at once.</summary>
+    /// <param name="octets">What it writes.</param>
+    private sealed class Watched(byte[] octets) : HttpContent
+    {
+        /// <summary>Serializations under way.</summary>
+        private int running;
+
+        /// <summary>How often it was serialized.</summary>
+        public int Times { get; private set; }
+
+        /// <summary>Two ran at once: a content with one stream inside would have mixed its octets.</summary>
+        public bool Overlapped { get; private set; }
+
+        /// <inheritdoc/>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            Times++;
+            Overlapped |= Interlocked.Increment(ref running) != 1;
+            try
+            {
+                for (int at = 0; at < octets.Length; at += 60_000)
+                {
+                    await stream.WriteAsync(octets.AsMemory(at, Math.Min(60_000, octets.Length - at)));
+                    await Task.Yield();
+                }
+            }
+            finally
+            {
+                await Task.Delay(5);                                       // (its owner puts things away: the next one must wait for that too)
+                Interlocked.Decrement(ref running);
+            }
+        }
+
+        /// <inheritdoc/>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = octets.Length;
+            return false;
+        }
+    }
+
+    /// <summary>A 401 that comes while the content is still on its way, as a server may answer over HTTP/2 from the head alone: the content is sent again only once its first serialization has ended, and arrives whole.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task WaitsForAnUploadThatWasRefusedEarly()
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        byte[] octets = RandomNumberGenerator.GetBytes(5_000_000);
+        string basic = "Basic " + Convert.ToBase64String(Encoding.ASCII.GetBytes($"{User}:{Password}"));
+        await using Origin origin = await StartAsync(pki.Server, async context =>
+        {
+            if (context.Request.Headers.Authorization != basic)
+            {
+                await RefuseAsync(context, "Basic realm=\"r\"");           // (nothing of the content was read)
+                return;
+            }
+
+            context.Features.Get<IHttpMaxRequestBodySizeFeature>()!.MaxRequestBodySize = null;
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            byte[] piece = new byte[65536];
+            for (int n; (n = await context.Request.Body.ReadAsync(piece, context.RequestAborted)) > 0;)
+            {
+                hash.AppendData(piece, 0, n);
+            }
+
+            await context.Response.WriteAsync(Convert.ToHexString(hash.GetHashAndReset()), context.RequestAborted);
+        });
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers, h => h.Credentials = Right(), root: pki.Root);
+        for (int i = 0; i < 5; i++)
+        {
+            using var content = new Watched(octets);
+            Assert.Equal($"2.0 200 {Convert.ToHexString(SHA256.HashData(octets))}", await AskAsync(client, origin.Uri, "2.0", content: content));
+            Assert.Equal((2, false), (content.Times, content.Overlapped));
+        }
+    }
+
+    /// <summary>The same over HTTP/3, by an origin that answers every request at its head: what became of the content nobody asks here, only that it was never written twice at once.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task WaitsForAnUploadThatWasRefusedEarlyOverHttp3()
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        string basic = "Basic " + Convert.ToBase64String(Encoding.ASCII.GetBytes($"{User}:{Password}"));
+        using var origin = new RawH3Origin((peer, request) =>
+        {
+            if (request.Field("authorization") == basic)
+            {
+                peer.Answer(request.Stream, "in"u8.ToArray());
+            }
+            else
+            {
+                peer.Answer(request.Stream, "no"u8.ToArray(), 401, ("www-authenticate", "Basic realm=\"r\""));
+            }
+        }, RawH3Origin.NoSettings, early: true, credential: HttpClientHttp3Tests.CredentialOf(pki));
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers, h => h.Credentials = Right(), root: pki.Root);
+        for (int i = 0; i < 5; i++)
+        {
+            using var content = new Watched(new byte[5_000_000]);
+            Assert.Equal("3.0 200 in", await AskAsync(client, new Uri($"https://localhost:{origin.Port}/"), "3.0", HttpVersionPolicy.RequestVersionExact, content));
+            Assert.Equal((2, false), (content.Times, content.Overlapped));
+        }
+
+        origin.AssertNoFailure();
+    }
+
+    /// <summary>Basic and Digest over HTTP/3, against the library's own server: refused and answered on one connection, a session kept.</summary>
+    /// <param name="scheme">The scheme.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("Basic")]
+    [InlineData("Digest")]
+    public async Task AnswersOverHttp3(string scheme)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        const string Digest = "realm=\"r\", nonce=\"n\", algorithm=SHA-256, qop=\"auth\"";
+        var seen = new ConcurrentQueue<string>();
+        using var origin = new HttpClientHttp3Tests.Http3Origin(pki, x =>
+        {
+            string? authorization = x.Fields.FirstOrDefault(f => f.Name == "authorization")?.Value;
+            seen.Enqueue($"{x.Version} {authorization?.Split(' ')[0] ?? "-"}");
+            if (authorization is null || CredentialCheck.Wrong(authorization, Digest, User, Password, x.Method, x.Target, x.Body) is not null)
+            {
+                x.Respond(401, "no", ("www-authenticate", scheme == "Basic" ? "Basic realm=\"r\"" : $"Digest {Digest}"));
+            }
+            else
+            {
+                x.Respond(200, "in");
+            }
+        });
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers, h => (h.Credentials, h.PreAuthenticate) = (Right(), true), root: pki.Root);
+        var uri = new Uri($"https://localhost:{origin.Port}/a?b");
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.Equal("3.0 200 in", await AskAsync(client, uri, "3.0", HttpVersionPolicy.RequestVersionExact, i == 1 ? new StringContent("content") : null));
+        }
+
+        Assert.Equal((string[])["30 -", $"30 {scheme}", $"30 {scheme}", $"30 {scheme}"], seen);
+    }
+
+    /// <summary>A session scheme over HTTP/3: the request goes to HTTP/1.1, where its version policy allows it.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task GoesDownFromHttp3()
+    {
+        Platform.RequireLinuxX64();
+        HttpClientNegotiateTests.UseManagedNtlm();
+        using var pki = new TlsTestPki();
+        var guard = new NtlmGuard("Negotiate") { User = (User, "", Password) };
+        int count = 0;
+        using var origin = new HttpClientHttp3Tests.Http3Origin(pki, x =>
+        {
+            // (one request at a time: over HTTP/1.1 all of them come by one connection, the first there; over HTTP/3 nobody says who they are)
+            string? authorization = x.Fields.FirstOrDefault(f => string.Equals(f.Name, "authorization", StringComparison.OrdinalIgnoreCase))?.Value;
+            (int status, (string, string)[] fields, string body) = Parts((x.Version == 11 ? guard.Text(1, Interlocked.Increment(ref count), authorization, x.Target) : guard.Text(2, 1, authorization, x.Target)).Text);
+            x.Respond(status, body, fields);
+        });
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers, h => h.Credentials = Right(), root: pki.Root);
+        var uri = new Uri($"https://localhost:{origin.Port}/");
+        Assert.Equal("3.0 401 no", await AskAsync(client, uri, "3.0", HttpVersionPolicy.RequestVersionExact));
+        Assert.Equal("1.1 200 in", await AskAsync(client, uri, "3.0"));
+        Assert.Equal("1.1 200 in", await AskAsync(client, uri, "3.0", content: new StringContent("content")));
+        Assert.Empty(guard.Violations);
+        Assert.Single(guard.Admitted);
+    }
+}

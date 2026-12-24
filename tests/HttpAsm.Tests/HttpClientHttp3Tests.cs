@@ -65,7 +65,7 @@ public sealed class HttpClientHttp3Tests
     /// <summary>A PKI's server certificate and key, as the library's servers take them.</summary>
     /// <param name="pki">The PKI.</param>
     /// <returns>The credential.</returns>
-    private static TlsInteropTests.Credential CredentialOf(TlsTestPki pki)
+    internal static TlsInteropTests.Credential CredentialOf(TlsTestPki pki)
     {
         using var key = pki.Server.GetECDsaPrivateKey()!;
         return new TlsInteropTests.Credential(key.ExportPkcs8PrivateKey(), pki.Server.RawData);
