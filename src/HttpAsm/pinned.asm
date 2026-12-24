@@ -6,14 +6,16 @@
 ; How it fits the engine (upstream.asm), which calls in here:
 ;   - A post asks with HTTPASM_REQUEST_PIN (usend.stream's UST_PIN), and names a connection with httpasm_request.connection (usend.pin),
 ;     which sends it to that connection's worker (ha_pin_worker).
-;   - Where a final head is whole (up_parse), ha_pin_answer looks whether it is a session challenge: a 401 or a 407 that offers one of
-;     the two schemes, on a connection that lives on. If so the connection gets a number (upx.pinned), which the head names.
+;   - Where a final head is whole (up_parse), ha_pin_answer looks whether it is a session challenge - a 401 or a 407 that offers one of
+;     the two schemes - or the server's last word, a token of theirs under any status, on a connection that lives on. If so the connection
+;     gets a number (upx.pinned), which the head names.
 ;   - Once that answer is whole (up_complete), the connection waits in US_PINNED (ha_pin_wait) in the place of US_IDLE, on its pool's list
 ;     of such ones. up_dispatch looks at idle lists alone, so no other request is ever placed on it. It counts as open to its member.
 ;   - The request that names it comes from the posts' stack (ha_up_posted) past up_dispatch: ha_pin_take gives it that connection, or ends
 ;     it. It is never sent elsewhere: a client's second token means nothing to a connection that did not see the first.
 ;   - Everything else that ends the wait ends an idle connection too, in the same places: the server's close, the timer (ha_pin_wait says
-;     which), a stop, the upstream's last owner's leave (ha_pin_close). One end is its own: an unpin (httpasm_upstream_unpin).
+;     which), a stop, the upstream's last owner's leave (ha_pin_close). One end is its own: an unpin, which gives the connection back
+;     (httpasm_upstream_unpin) or closes it (httpasm_upstream_unpin_close).
 ;
 ; A number is the worker's index in the lowest UANSWER_WORKER bits, above it a count of the process's pins, and the top bit: no other
 ; pin has it, before a restart or after, and no tunnel's question (tunnel.asm), whose numbers are made alike without that bit. So a number
@@ -54,55 +56,69 @@ ha_pin_worker:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_pin_answer: a final head is whole, and its request asked to keep the connection: whether it does. It does when the answer is a session
-;   challenge - a 401 whose WWW-Authenticate, or a 407 whose Proxy-Authenticate, offers NTLM or Negotiate: after any other nobody has a
-;   message to send -, and the connection outlives it: the answer keeps it, its body is not delimited by the close, the request did not ask
-;   for the close, and the worker is not stopping. Then the connection has a number from here on, and the head names it.
-;   A request whose content is still held for the server's word (US_EXPECT) sends that content first, where any other final answer would
-;   end the expectation and the connection with it (expect_refuse): each of a scheme's messages would, and the authentication could never end.
-;   .NET's handler sends it in this case too, whatever its size. The caller reads this answer once more then, after the content left.
+; ha_pin_answer: a final head is whole, and its request asked to keep the connection: whether it does. It does when the answer says something about
+;   this connection that its caller has to answer, or to judge, before anybody else's request goes over it:
+;   - a session challenge: a 401 whose WWW-Authenticate, or a 407 whose Proxy-Authenticate, offers NTLM or Negotiate;
+;   - the server's last word: a token of theirs in either field, whatever the status. With it the server proves who it is; one that did not is to be
+;     given up with its connection. (A scheme's name alone under another status is an offer, and there is nothing to judge.)
+;   And the connection must outlive the answer: the answer keeps it, its body is not delimited by the close, the request did not ask for the
+;   close, and the worker is not stopping. Then the connection has a number from here on, and the head names it.
+;   A request whose content is still held for the server's word (US_EXPECT) sends that content first when it is challenged, where any other final
+;   answer, a last word too, ends the expectation and the connection with it (expect_refuse): each of a scheme's messages would, and the
+;   authentication could never end. .NET's handler sends it in this case too, whatever its size. The caller reads this answer once more then,
+;   after the content left.
 ;   In: rdi = conn (upx.response's head filled; .send, UST_PIN). Out: eax = 0: no; 1: pinned: upx.pinned, and the head's .connection;
 ;   2: it will, its content first: nothing said yet. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
-PA_FRAME            equ 32                  ; httpasm_challenge; one push + this: aligned for the call
+PA_FRAME            equ 40                  ; httpasm_challenge; two pushes + this: aligned for the call
     times -(httpasm_challenge_size > PA_FRAME) db 0     ; (an assembly-time check: emits nothing)
 %define PA_HEAD     rbx + UPX + upx.response + httpasm_client_response.head
 global ha_pin_answer:function hidden (ha_pin_answer.end - ha_pin_answer)
 align 16
 ha_pin_answer:
     push    rbx
+    push    r12
     sub     rsp, PA_FRAME
     mov     rbx, rdi
     mov     [PA_HEAD + httpasm_response_head.library], rbx      ; httpasm_upstream_end_point's way to this connection, pinned or not
-    movzx   eax, word [PA_HEAD + httpasm_response_head.status]
-    mov     edx, HA_FIELD_WWW_AUTHENTICATE
-    cmp     eax, 401
-    je      .challenged
-    mov     edx, HA_FIELD_PROXY_AUTHENTICATE
-    cmp     eax, 407
-    jne     .no
-.challenged:
-    mov     eax, [PA_HEAD + httpasm_response_head.flags]
-    and     eax, HTTPASM_RESPONSE_HEAD_KEEP_ALIVE | HTTPASM_RESPONSE_HEAD_UNTIL_CLOSE
-    cmp     eax, HTTPASM_RESPONSE_HEAD_KEEP_ALIVE
-    jne     .no
+    test    dword [PA_HEAD + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_KEEP_ALIVE
+    jz      .no                             ; (nor has an answer that the close delimits this flag: h1/response.asm)
     mov     rax, [rbx + UPX + upx.send]
     cmp     dword [rax + usend.close], 0
     jne     .no
     mov     rax, [rbx + conn.worker]
     cmp     dword [rax + worker.stopping], 0
     jne     .no
+    mov     r12d, HA_FIELD_WWW_AUTHENTICATE ; first the origin's field, then the proxy's
+.field:
     mov     rdi, [PA_HEAD + httpasm_response_head.fields]
     mov     esi, [PA_HEAD + httpasm_response_head.field_count]
+    mov     edx, r12d
     mov     ecx, HTTPASM_AUTH_NTLM | HTTPASM_AUTH_NEGOTIATE
     mov     r8, rsp
-    call    httpasm_auth_choose             ; (edx: the field) eax = the scheme, or 0: neither is offered
+    call    httpasm_auth_choose             ; eax = the scheme, or 0: neither is in this field
     test    eax, eax
-    jz      .no
+    jz      .next
+    mov     eax, 401                        ; the status whose challenge this field is
+    mov     ecx, 407
+    cmp     r12d, HA_FIELD_PROXY_AUTHENTICATE
+    cmove   eax, ecx
+    cmp     ax, [PA_HEAD + httpasm_response_head.status]
+    je      .challenge
+    test    dword [rsp + httpasm_challenge.flags], HTTPASM_CHALLENGE_TOKEN68
+    jz      .next                           ; an offer
+    cmp     dword [rbx + conn.state], US_EXPECT
+    jne     .number                         ; the last word
+.next:
+    cmp     r12d, HA_FIELD_PROXY_AUTHENTICATE
+    je      .no
+    mov     r12d, HA_FIELD_PROXY_AUTHENTICATE
+    jmp     .field
+.challenge:
     mov     eax, 2
     cmp     dword [rbx + conn.state], US_EXPECT
     je      .out
-    ; Its number.
+.number:
     mov     ecx, 1
     lock xadd [rel up_pins], rcx
     inc     rcx
@@ -123,6 +139,7 @@ ha_pin_answer:
     xor     eax, eax
 .out:
     add     rsp, PA_FRAME
+    pop     r12
     pop     rbx
     ret
 .end:
@@ -163,7 +180,8 @@ ha_pin_wait:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_pin_unlink: a connection off its pool's list of those that wait: taken, unpinned, or closing (up_close).
+; ha_pin_unlink: a connection off its pool's list of those that wait: it goes on (ha_pin_take, ha_pin_released: whoever has it next writes its state at
+;   once), or it closes (up_close, which asks the state US_PINNED whether it is on the list).
 ;   In: rdi = conn (on it). Clobbers rax, rcx, rdx. Keeps the rest.
 ; -----------------------------------------------------------------------------
 global ha_pin_unlink:function hidden (ha_pin_unlink.end - ha_pin_unlink)
@@ -182,10 +200,7 @@ ha_pin_unlink:
     jz      .last
     mov     [rcx + UPX + upx.prev_idle], rax
 .last:
-    xor     eax, eax
-    mov     [rdi + UPX + upx.next_idle], rax
-    mov     [rdi + UPX + upx.prev_idle], rax
-    ret
+    ret                                     ; (its own links say nothing off a list: what puts it on one writes both)
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -228,8 +243,8 @@ pin_find:
     ret
 
 ; -----------------------------------------------------------------------------
-; ha_pin_take: a post that names a connection, off the posts' stack: it goes over that one, taken off the list and looked at as up_dispatch
-;   looks at an idle one, or done() hears why it does not, and nothing of it was sent: -ENOTCONN when that connection is gone - closed, unpinned, its number never
+; ha_pin_take: a post that names a connection, off the posts' stack: it goes over that one, once a look at it, as up_dispatch looks at an idle one, finds it
+;   open. Or done() hears why it does not, and nothing of it was sent: -ENOTCONN when that connection is gone - closed, unpinned, its number never
 ;   given, or another upstream's -, -EBUSY when the answer that named it is not whole yet. The number is over either way
 ;   but the last.
 ;   In: rdi = the pool of the post's upstream, rsi = usend (.pin set; on no list). Clobbers the caller-saved registers.
@@ -253,14 +268,10 @@ ha_pin_take:
     mov     r13, [r13 + UPX + upx.next_idle]
     jmp     .each
 .found:
-    mov     rdi, r13
-    call    ha_pin_unlink
-    mov     qword [r13 + UPX + upx.pinned], 0
-    mov     dword [r13 + conn.state], US_SENDING    ; off the list: up_close must not unlink it again
     cmp     qword [r13 + UPX + upx.tls], 0
     jne     .tls
     ; Still open? One look without waiting, as up_dispatch has it: nothing there is the usual answer, and the end of the stream, or octets
-    ; that no request asked for, mean that this connection carries no more.
+    ; that no request asked for, mean that this connection carries no more (whether the look takes them is no matter then).
     mov     edi, [r13 + conn.fd]
     mov     rsi, rsp
     mov     edx, 1
@@ -275,7 +286,7 @@ ha_pin_take:
     je      .take                           ; a signal, not the socket: nothing learned
 .gone:
     mov     rdi, r13
-    call    ha_up_close
+    call    ha_up_close                     ; (off the list, and its number with it)
     mov     rdi, rbx
     call    ha_up_pool_kick                 ; whoever waits for room may have its place
     mov     esi, -ENOTCONN
@@ -286,6 +297,9 @@ ha_pin_take:
     test    eax, eax
     jnz     .gone
 .take:
+    mov     rdi, r13
+    call    ha_pin_unlink
+    mov     qword [r13 + UPX + upx.pinned], 0
     mov     rdi, r13
     mov     rsi, r12
     call    ha_up_assign
@@ -313,8 +327,9 @@ ha_pin_take:
 
 ; -----------------------------------------------------------------------------
 ; ha_pin_released: an unpin came off the posts' stack: the connection of its number is no longer anybody's. One that waits goes idle - or closes,
-;   past its lifetime, as up_dispatch would have it - and a request waiting for room may take it; one whose answer is still on its way goes
-;   idle when that is whole, as any (up_complete finds it unpinned). None has the number: it is over. The record goes.
+;   past its lifetime, as up_dispatch would have it, or where the unpin says so - and a request waiting for room may take it, or its place; one whose
+;   answer is still on its way goes idle, or closes, when that is whole, as any (up_complete finds it unpinned, and a request that asks for the
+;   close). None has the number: it is over. The record goes.
 ;   In: rdi = worker, rsi = struc unpin. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_pin_released:function hidden (ha_pin_released.end - ha_pin_released)
@@ -322,9 +337,10 @@ align 16
 ha_pin_released:
     push    rbx
     push    r12
-    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    push    r13                             ; three pushes: aligned for the calls
     mov     rbx, rdi
     mov     r12, [rsi + unpin.number]
+    mov     r13, [rsi + unpin.close]
     mov     rdi, rsi
     call    free wrt ..plt
     mov     rdi, rbx
@@ -333,13 +349,11 @@ ha_pin_released:
     test    rax, rax
     jz      .out
     mov     qword [rax + UPX + upx.pinned], 0
-    cmp     dword [rax + conn.state], US_PINNED
-    jne     .out
     mov     r12, rax
-    mov     rdi, rax
-    call    ha_pin_unlink
-    mov     dword [r12 + conn.state], US_SENDING    ; on no list (up_close)
-    mov     rdi, r12
+    cmp     dword [r12 + conn.state], US_PINNED
+    jne     .answering
+    test    r13, r13
+    jnz     .close
     mov     rax, [r12 + UPX + upx.pool]
     mov     rcx, [rax + upool.upstream]
     mov     ecx, [rcx + upstream.lifetime_ms]
@@ -348,37 +362,59 @@ ha_pin_released:
     mov     rdx, [rbx + worker.now_ms]
     sub     rdx, [r12 + UPX + upx.born_ms]
     cmp     rdx, rcx
-    jae     .past
+    jae     .close
 .idle:
+    mov     rdi, r12
+    call    ha_pin_unlink
+    mov     rdi, r12
     call    ha_up_idle
     jmp     .kick
-.past:
-    call    ha_up_close
+.close:
+    mov     rdi, r12
+    call    ha_up_close                     ; (off the list too)
 .kick:
     mov     rdi, [r12 + UPX + upx.pool]     ; (a closed connection's memory stays to the turn's end)
     call    ha_up_pool_kick
 .out:
-    add     rsp, 8
+    pop     r13
     pop     r12
     pop     rbx
     ret
+.answering:
+    test    r13, r13
+    jz      .out
+    mov     rax, [r12 + UPX + upx.send]     ; (its number was known, so its answer has a head and its request is here still)
+    mov     dword [rax + usend.close], 1    ; (the worker's since the post: up_complete alone reads it from here on)
+    jmp     .out
 .end:
 
 ; -----------------------------------------------------------------------------
 ; int httpasm_upstream_unpin(httpasm_server *server, uint64_t connection)
-;   Gives a pinned connection back to its pool, from any thread (httpasm.h): a record of its number onto its worker's posts' stack, pushed as a
-;   post is (httpasm_upstream_post says why nothing is lost), which ha_pin_released takes in posting order.
+; int httpasm_upstream_unpin_close(httpasm_server *server, uint64_t connection)
+;   Gives a pinned connection back to its pool, or closes it, from any thread (httpasm.h): a record of its number onto its worker's posts' stack,
+;   pushed as a post is (httpasm_upstream_post says why nothing is lost), which ha_pin_released takes in posting order.
 ;   In: rdi = server, rsi = the number. Out: eax = 0; -EINVAL (a NULL server, or a number that no answer of it can have had); -ECANCELED (the server is not
 ;   running, or that worker ended: its connections closed); -ENOMEM (nothing posted: the connection closes by its timer).
 ; -----------------------------------------------------------------------------
+global httpasm_upstream_unpin_close:function (httpasm_upstream_unpin_close.end - httpasm_upstream_unpin_close)
+align 16
+httpasm_upstream_unpin_close:
+    mov     edx, 1
+    jmp     httpasm_upstream_unpin.either   ; (a tail call)
+.end:
 global httpasm_upstream_unpin:function (httpasm_upstream_unpin.end - httpasm_upstream_unpin)
 align 16
 httpasm_upstream_unpin:
+    xor     edx, edx
+.either:                                    ; edx = 1: it closes
     push    rbx
     push    r12
-    push    r13                             ; three pushes: aligned for the calls
+    push    r13
+    push    r14
+    sub     rsp, 8                          ; four pushes + 8: aligned for the calls
     mov     rbx, rdi
     mov     r12, rsi
+    mov     r14d, edx
     mov     eax, -EINVAL
     test    rdi, rdi
     jz      .out
@@ -395,6 +431,7 @@ httpasm_upstream_unpin:
     test    rax, rax
     jz      .no_memory
     mov     [rax + unpin.number], r12
+    mov     [rax + unpin.close], r14
     mov     qword [rax + unpin.mark], HA_POST_UNPIN
     mov     r12, rax
     mov     rax, [r13 + worker.up_posted]
@@ -416,6 +453,8 @@ httpasm_upstream_unpin:
 .no_memory:
     mov     eax, -ENOMEM
 .out:
+    add     rsp, 8
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
