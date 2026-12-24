@@ -143,24 +143,25 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
         // The octets as the server sent them, never through Uri: its Latin-1 letter goes back to it as one octet, as browsers send it.
         byte[] location = ResponseBuilder.LocationOctets(response, first);
         Uri requestUri = request.RequestUri!;
-        string uri = TextOf(requestUri);
-        int size = uri.Length + Native.UriRoom(uri.Length, location.Length);
+        string host = HttpConnectionHandler.HostOf(requestUri);
+        int most = requestUri.Scheme.Length + "://".Length + host.Length + ":65535".Length + requestUri.PathAndQuery.Length + requestUri.Fragment.Length;
+        int size = most + Native.UriRoom(most, location.Length);
         byte[]? rented = null;
         Span<byte> buffer = size <= OnStack ? stackalloc byte[OnStack] : (rented = ArrayPool<byte>.Shared.Rent(size));
         try
         {
-            Encoding.Latin1.GetBytes(uri, buffer);
+            int length = WriteText(requestUri, host, buffer);
             fixed (byte* text = buffer)
             fixed (byte* from = location)
             {
                 var redirect = new HttpAsmRedirect
                 {
                     Uri = text,
-                    UriLength = (uint)uri.Length,
+                    UriLength = (uint)length,
                     Location = from,
                     LocationLength = (uint)location.Length,
-                    Next = text + uri.Length,
-                    NextCapacity = (uint)(size - uri.Length),
+                    Next = text + length,
+                    NextCapacity = (uint)(size - length),
                     Flags = request.Content is null ? 0 : Native.RedirectContent,
                     Status = (ushort)response.StatusCode,
                     Method = RequestScratch.MethodIdOf(request.Method),
@@ -173,7 +174,7 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
                 }
 
                 next = redirect.NextFlags;
-                return UriOf(buffer.Slice(uri.Length, (int)redirect.NextLength), redirect, requestUri);
+                return UriOf(buffer.Slice(length, (int)redirect.NextLength), redirect, requestUri);
             }
         }
         finally
@@ -185,11 +186,28 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
         }
     }
 
-    /// <summary>A request's URI as the library takes it: every octet one that a URI may hold, its host as it is sent. (<see cref="Uri.AbsoluteUri"/> keeps an IDN's own letters.)</summary>
+    /// <summary>Writes a request's URI as the library takes it: every octet one that a URI may hold, its host as it is sent. (<see cref="Uri.AbsoluteUri"/> keeps an IDN's own letters.)</summary>
     /// <param name="uri">The URI; http or https. A user in it is left out: no redirect takes one along.</param>
-    /// <returns>The text, with the fragment.</returns>
-    private static string TextOf(Uri uri) =>
-        string.Create(CultureInfo.InvariantCulture, $"{uri.Scheme}://{HttpConnectionHandler.HostOf(uri)}{(uri.IsDefaultPort ? "" : $":{uri.Port}")}{uri.PathAndQuery}{uri.Fragment}");
+    /// <param name="host">Its host (<see cref="HttpConnectionHandler.HostOf"/>).</param>
+    /// <param name="to">Receives the text, with the fragment; as long as its parts, with 6 octets for a port.</param>
+    /// <returns>The octets written.</returns>
+    /// <remarks>Its parts one by one: the exchange has asked the URI for each of them already, and a string of them all would be made for this alone.</remarks>
+    private static int WriteText(Uri uri, string host, Span<byte> to)
+    {
+        int length = Encoding.Latin1.GetBytes(uri.Scheme, to);
+        "://"u8.CopyTo(to[length..]);
+        length += "://"u8.Length;
+        length += Encoding.Latin1.GetBytes(host, to[length..]);
+        if (!uri.IsDefaultPort)
+        {
+            to[length++] = (byte)':';
+            uri.Port.TryFormat(to[length..], out int digits, default, CultureInfo.InvariantCulture);
+            length += digits;
+        }
+
+        length += Encoding.Latin1.GetBytes(uri.PathAndQuery, to[length..]);
+        return length + Encoding.Latin1.GetBytes(uri.Fragment, to[length..]);
+    }
 
     /// <summary>The next URI as .NET holds one.</summary>
     /// <param name="next">Its octets, as the library wrote them.</param>
@@ -248,9 +266,12 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
     {
         var redirect = new HttpAsmRedirect { NextFlags = next };
         List<string>? left = null;
+        Span<byte> room = stackalloc byte[64];                              // (a longer name than any known one)
         foreach (KeyValuePair<string, HeaderStringValues> header in headers.NonValidated)
         {
-            fixed (byte* name = Encoding.ASCII.GetBytes(header.Key))        // (HttpHeaders takes no name that is not a token)
+            Span<byte> octets = header.Key.Length <= room.Length ? room : new byte[header.Key.Length];
+            Encoding.ASCII.GetBytes(header.Key, octets);                    // (HttpHeaders takes no name that is not a token)
+            fixed (byte* name = octets)
             {
                 if (Native.RedirectKeeps(&redirect, name, (nuint)header.Key.Length) == 0)
                 {
