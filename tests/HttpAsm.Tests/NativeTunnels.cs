@@ -23,6 +23,74 @@ internal static unsafe partial class Native
     /// <returns>The answer's octets; 0: not whole yet, or none is due; below 0: -HTTPASM_ERROR_PROXY_SOCKS*, the handshake's end.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_socks_read")]
     internal static partial int SocksRead(Socks* socks, byte* input, nuint length);
+
+    /// <summary>int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, const uint8_t *value, size_t length): the
+    /// answer to on_tunnel's question, from any thread.</summary>
+    /// <param name="server">The server whose worker asks.</param>
+    /// <param name="tunnel">The question's number.</param>
+    /// <param name="value">Proxy-Authorization's value (copied), or null: none after all.</param>
+    /// <param name="length">Its octets.</param>
+    /// <returns>0: posted, whether a dial still waits or not; -EINVAL, -ECANCELED or -ENOMEM: nothing posted.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_tunnel_authorize")]
+    internal static partial int UpstreamTunnelAuthorize(nint server, ulong tunnel, byte* value, nuint length);
+}
+
+/// <summary>httpasm_upstream_proxy (httpasm.h, M5's client C5; struct id 118), 104 octets: how an upstream's members, which are proxies
+/// then, lead to the origin. Copied by create, but for the two TLS pointers.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct UpstreamProxy
+{
+    /// <summary>httpasm_upstream_proxy_kind: <see cref="TunnelAbi.Forward"/> to <see cref="TunnelAbi.Socks5Proxy"/>.</summary>
+    public uint Kind;
+
+    /// <summary>The origin's port; 0 for <see cref="TunnelAbi.Forward"/>.</summary>
+    public uint Port;
+
+    /// <summary>The origin's name or address; null for <see cref="TunnelAbi.Forward"/>.</summary>
+    public byte* Host;
+
+    /// <summary>Proxy-Authorization's value, or null.</summary>
+    public byte* Authorization;
+
+    /// <summary>SOCKS 5's user name, SOCKS 4's user id, or null.</summary>
+    public byte* User;
+
+    /// <summary>SOCKS 5's password, or null.</summary>
+    public byte* Password;
+
+    /// <summary>CONNECT's other fields, or null.</summary>
+    public HttpField* Fields;
+
+    /// <summary>1 to 255; 0 for <see cref="TunnelAbi.Forward"/>.</summary>
+    public uint HostLength;
+
+    /// <summary>1 MiB at most.</summary>
+    public uint AuthorizationLength;
+
+    /// <summary>255 at most.</summary>
+    public uint UserLength;
+
+    /// <summary>255 at most, 0 without a user.</summary>
+    public uint PasswordLength;
+
+    /// <summary>How many fields.</summary>
+    public uint FieldCount;
+
+    /// <summary>Zero.</summary>
+    public uint Reserved;
+
+    /// <summary>TLS to the proxy itself: its configuration, kept by pointer, or null.</summary>
+    public TlsClientConfig* Tls;
+
+    /// <summary>Its options (the proxy's name), kept by pointer, or null.</summary>
+    public TlsClientOptions* TlsOptions;
+
+    /// <summary>int (*)(void *context, httpasm_upstream *, uint64_t tunnel, const httpasm_client_response *refusal), on a worker, or
+    /// null.</summary>
+    public delegate* unmanaged[Cdecl]<nint, nint, ulong, ClientResponse*, int> OnTunnel;
+
+    /// <summary>Its first argument.</summary>
+    public nint TunnelContext;
 }
 
 /// <summary>httpasm_socks (httpasm.h, M5's client C5; struct id 119), 40 octets: a SOCKS client's handshake - where to and as whom,
@@ -99,4 +167,22 @@ internal static class TunnelAbi
 
     /// <summary>httpasm_struct_size's index of httpasm_socks.</summary>
     public const uint SocksStruct = 119;
+
+    /// <summary>httpasm_struct_size's index of httpasm_upstream_proxy.</summary>
+    public const uint ProxyStruct = 118;
+
+    /// <summary>HTTPASM_UPSTREAM_PROXY_FORWARD: an HTTP proxy that reads the requests.</summary>
+    public const uint Forward = 1;
+
+    /// <summary>HTTPASM_UPSTREAM_PROXY_CONNECT: a tunnel through an HTTP proxy.</summary>
+    public const uint Connect = 2;
+
+    /// <summary>HTTPASM_UPSTREAM_PROXY_SOCKS4.</summary>
+    public const uint Socks4Proxy = 3;
+
+    /// <summary>HTTPASM_UPSTREAM_PROXY_SOCKS4A.</summary>
+    public const uint Socks4AProxy = 4;
+
+    /// <summary>HTTPASM_UPSTREAM_PROXY_SOCKS5.</summary>
+    public const uint Socks5Proxy = 5;
 }

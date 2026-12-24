@@ -13,6 +13,9 @@ RFC6265-*			C5	being built: cookies (the part "redirects and cookies")
 RFC7616-*			C5	being built: Digest (the part "credentials")
 RFC7617-*			C5	being built: Basic (the part "credentials")
 RFC4559-*			C5	being built: Negotiate (the part "credentials")
-RFC1928-*			C5	being built: SOCKS 5 (the part "proxies")
-RFC1929-*			C5	being built: SOCKS 5's user names (the part "proxies")
+RFC1928-3-p14#1			M6	not met: the client offers no GSSAPI (RFC 1961), which takes a security library under it; it offers "no authentication" and user name/password, as .NET's handler does. A server that takes neither chooses X'FF', and the dial ends by that name (HTTPASM_ERROR_PROXY_SOCKS_METHOD: SocksTests.TellsEveryVerdict)
+RFC1928-4-p1			design	neither method the client offers has an encapsulation (no authentication; user name and password): there is nothing to wrap a request in
+RFC1928-*	server		option	a SOCKS server's rule: the library is a server's client alone
+RFC1928-*			option	UDP ASSOCIATE is never sent, so no datagram is relayed: the client asks for CONNECT alone, over which HTTP/1.1 and HTTP/2 go, and an HTTP/3 member behind a proxy is refused when its upstream is made (-EOPNOTSUPP: TunnelCreateTests.SaysThatHttp3PassesNone)
+RFC1929-2-p5	server		option	a SOCKS server's rule: the library is a server's client alone, and closes the connection itself on such a status (TunnelTests.TellsWhatASocksServerRefuses)
 RFC9659-*			C5	being built: Zstandard's window (the part "content codings")

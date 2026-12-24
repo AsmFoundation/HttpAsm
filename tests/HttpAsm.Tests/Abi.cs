@@ -4361,6 +4361,10 @@ internal unsafe struct UpstreamOptions
 
     /// <summary>(C4c) Its first argument.</summary>
     public nint AlternativeContext;
+
+    /// <summary>(C5) The members are proxies, and lead to the origin as this says (copied by create); null: they are the
+    /// origin.</summary>
+    public UpstreamProxy* Proxy;
 }
 
 /// <summary>Phase G's constants (httpasm.h, "Upstreams").</summary>
