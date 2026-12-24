@@ -13,7 +13,8 @@
  * whose value on_tunnel brings, from inside the call; an answer nobody waits for (a wrong number), and one the stop finds on
  * its way; SOCKS 5's password and SOCKS 4's user id; requests to a proxy that reads them, with the options' credentials and with one of
  * their own, answered, streamed, uploaded, refused for a field no request may have, given up for want of memory at each of their allocations,
- * and cancelled while their answer was awaited; and an upstream whose create refused an origin after it had copied everything.
+ * cancelled while their answer was awaited, and posted when the worker had ended; and an upstream whose create refused an origin after it had
+ * copied everything.
  *
  * Each case runs in a process of its own, where everything happens for the first time, and then all of them in one, where they find
  * what the others left. A control comes first in each: a copy freed without a wipe must be found, or a clean run would prove nothing.
@@ -704,6 +705,64 @@ static void forward(int own)
     finish(upstream);
 }
 
+/* The chain of ended_worker: its upstream and its request, and what the last three posts answered. */
+static struct {
+    httpasm_upstream *upstream;
+    httpasm_request request;
+    int whole, streamed, uploaded;
+} chain;
+
+/* chained: done() of a request that posts the next one from inside it, until the worker ended and takes no more: the two other ways to post meet the closed
+ * stack then too. context: the outcome that ended_worker waits for. */
+static void chained(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
+{
+    (void)exchange;
+    (void)response;
+    static struct outcome nobodys = OUTCOME;
+    chain.whole = httpasm_upstream_post(client, chain.upstream, &chain.request, NULL, 0, chained, context);
+    if (chain.whole == 0)
+        return;
+    /* (Looked at after each: a post's blocks are those that the post before it freed, which would write over what that one left. Two copies are right: the
+     * upstream's, and the request's whose done() this is.) */
+    httpasm_upstream_stream *upload = NULL;
+    chain.uploaded = httpasm_upstream_post_upload(client, chain.upstream, &chain.request, 0, 0, head, body, sent, &nobodys, &upload);
+    expect("an upload refused", 2);
+    chain.streamed = httpasm_upstream_post_streamed(client, chain.upstream, &chain.request, NULL, 0, 0, head, body, &nobodys);
+    expect("a streamed request refused", 2);
+    over(context, 0, error);
+}
+
+/* ended_worker: requests that no worker takes any more, for the server is stopping and its worker ended: each kind of post has serialized its head by then, the
+ * credentials in it, and is refused with -ECANCELED. unused: every case has one argument. */
+static void ended_worker(int unused)
+{
+    (void)unused;
+    begin("posts to a worker that ended");
+    pp_script script = { .reads = 1 };
+    int port = pp_start(&script), error = 0;
+    httpasm_upstream_proxy p = tunnel(HTTPASM_UPSTREAM_PROXY_FORWARD);
+    uint8_t *value = revealed("Basic ");
+    p.authorization = value;
+    p.authorization_length = 6 + SECRET;
+    httpasm_upstream *upstream = through((uint16_t)port, &p, &error);
+    hidden(value, "Basic ");
+    struct outcome o = OUTCOME;
+    memset(&chain, 0, sizeof chain);
+    chain.upstream = upstream;
+    chain.request = get("/", NULL, 0);
+    if (upstream == NULL || httpasm_upstream_post(client, upstream, &chain.request, NULL, 0, chained, &o) != 0) {
+        fail("the first request was not posted", error);
+    } else {
+        usleep(20000);
+        httpasm_server_stop(client);            /* (while requests go round: the chain ends with the worker, whose last done() finds its stack closed) */
+        ended(&o);
+        if (chain.whole != -ECANCELED || chain.streamed != -ECANCELED || chain.uploaded != -ECANCELED)
+            fail("a post to a worker that ended was not refused", chain.whole != -ECANCELED ? chain.whole : chain.streamed != -ECANCELED ? chain.streamed : chain.uploaded);
+    }
+    pp_stop();
+    finish(upstream);
+}
+
 /* refused_create: everything named, everything copied, and an origin that no request can name: create refuses it at the last moment. unused:
  * every case has one argument. */
 static void refused_create(int unused)
@@ -731,7 +790,7 @@ static const struct {
     int with;
 } cases[] = {
     { options_connect, 0 }, { options_connect, 1 }, { asked_connect, 0 }, { unheard, 0 }, { socks, 5 }, { socks, 4 }, { forward, 0 }, { forward, 1 },
-    { refused_create, 0 },
+    { ended_worker, 0 }, { refused_create, 0 },
 };
 #define CASES ((int)(sizeof cases / sizeof cases[0]))
 
