@@ -59,6 +59,10 @@ count, the method and the target. Whoever listens sees no password, and can use 
 | Quality of protection | `auth`; `auth-int`, which covers the content too; none, as RFC 2069 had it |
 | User names | as they are in US-ASCII, as `username*` in UTF-8 otherwise, hashed where the server allows it (`userhash=true`) |
 
+The target is the request's own, as its first line has it: a path, the whole URI through a proxy that reads the requests, and for a
+tunnel (CONNECT) the origin's host and port, `www.example.org:443`. The caller names it, and a proxy that compares the two refuses
+any other.
+
 ### A session
 
 `httpasm_digest_init` makes an authentication session of a challenge, a user name and a password, in one block of the
@@ -129,7 +133,7 @@ Xeon Platinum 8269CY; medians of 41 paired rounds:
   another hash.
 - **Other implementations:** .NET's own readers on tens of thousands of damaged fields; .NET's handler and curl, given the same
   challenge, send the same response; Apache, lighttpd and nginx let its answers in, twenty under one nonce, and Apache's own proofs are
-  taken.
+  taken; squid opens twenty tunnels under one nonce.
 - **A model written from the RFC's formulas,** over thousands of random sessions, and two fuzzers that hold every function to a
   reference written a second time in C, at every CPU tier.
 - **Deliberate mistakes:** almost three hundred, each made in the code on purpose to see a check fail (see

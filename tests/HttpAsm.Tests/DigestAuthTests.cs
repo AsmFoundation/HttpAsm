@@ -498,6 +498,48 @@ public sealed unsafe class DigestAuthTests
     // ---- the count ------------------------------------------------------------------------------------------------
 
     /// <summary>
+    /// A 407 to a CONNECT: the challenge is a Proxy-Authenticate field's, and what is named and hashed is the request's own pair, the method
+    /// CONNECT and its request-target, which is the origin's host and port and nothing else (RFC 7616 3.4.6: the uri "MUST agree with the
+    /// request-target"; RFC 9112 3.2.3). Twenty tunnels under one nonce have twenty counts: squid 6.13 takes one count twice and refuses
+    /// the next request as stale. Each algorithm's first response was computed apart from the library and from the model (Python's hashlib).
+    /// </summary>
+    /// <param name="algorithm">The algorithm.</param>
+    /// <param name="target">The origin's host and port.</param>
+    /// <param name="first">The first tunnel's response.</param>
+    [Theory]
+    [InlineData("MD5", "www.example.org:443", "7e444c29de0872307b65c9c495132f01")]
+    [InlineData("SHA-256", "[2001:db8::1]:8443", "f29178b4bcafefb256164e5d6f94dd827fa0b762cae5dcc53e64bac62ac6d636")]
+    [Requirement("RFC7616-3.4.6-p1#2", "RFC7616-3.4-p18")]
+    public void AnswersAProxyForEachTunnel(string algorithm, string target, string first)
+    {
+        Platform.RequireLinuxX64();
+        Raw realm = Raw.Quoted("a proxy"), nonce = Raw.Quoted("7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v");
+        string value = $"Basic realm=\"a proxy\", Digest realm={realm.Wire}, nonce={nonce.Wire}, algorithm={algorithm}, qop=\"auth\", domain=\"/nowhere\", stale=false";
+        fixed (byte* v = Encoding.ASCII.GetBytes(value))
+        {
+            HttpField field = new() { Id = 39, Value = v, ValueLength = (uint)value.Length };       // Proxy-Authenticate
+            Challenge chosen;
+            Assert.Equal(2u, Native.AuthChoose(&field, 1, 39, 15, &chosen));
+            Assert.Equal((2u, 2u), (chosen.Id, chosen.Flags));                                      // Digest, a proxy's
+        }
+
+        using DigestSession session = DigestSession.Make(value, "Mufasa"u8.ToArray(), "Circle of Life"u8.ToArray(), Convert.FromBase64String(RfcCnonce), out int error, proxy: true)!;
+        Assert.Equal(0, error);
+        var model = new DigestModel(algorithm, "Mufasa"u8.ToArray(), Encoding.ASCII.GetBytes(realm.Meaning), "Circle of Life"u8.ToArray(), Encoding.ASCII.GetBytes(nonce.Meaning), RfcCnonce);
+        var responses = new HashSet<string>();
+        for (uint tunnel = 1; tunnel <= 20; tunnel++)
+        {
+            DigestSession.Answered answered = session.Write("CONNECT", target);
+            Assert.Equal(tunnel, answered.Count);
+            Assert.Equal(Answer(model, realm, nonce, null, false, "CONNECT", target, "auth", tunnel, null), answered.Text);
+            Assert.True(responses.Add(Regex.Match(answered.Text, "response=\"([0-9a-f]+)\"").Groups[1].Value), "a response sent twice");
+        }
+
+        Assert.Contains(first, responses);
+        Assert.Contains($"uri=\"{target}\"", session.Write("CONNECT", target).Text, StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// Eight threads write 4,000 answers each in one session at once: every request has a count of its own, from 1 to 32,000 with none
     /// left out or twice ("if the same nc value is seen twice, then the request is a replay", 3.4), and every response is the one for it.
     /// </summary>
