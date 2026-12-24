@@ -161,7 +161,7 @@ struc qcslot
     .trailer_records:   resd 1
     .method_id:         resd 1      ; the request's HTTPASM_METHOD_* (HEAD's answer has no content)
     .settled:           resd 1      ; 1 once the outcome is known (response->result)
-    .reserved:          resd 1
+    .interim:           resd 1      ; (C5) what the interim (1xx) heads came to so far, as SETTINGS_MAX_FIELD_SECTION_SIZE counts a section
 endstruc
 
 ; The QUIC block (client.quic): everything the connection is, allocated 64-aligned and zeroed at the connect.
@@ -3533,7 +3533,8 @@ qc_body_append:
 ;   the client's scratch - the records into fields, the names and values into wbuf - then kept in a block of its own
 ;   (qc_keep_section: the records, then the strings, pointers moved with them), so every response of an exchange keeps
 ;   its own while others decode. A head: HTTP/3's response rules (httpasm_h3_response, into the caller's response head);
-;   1xx is interim and dropped (its block freed), but 101 malformed (no Upgrade in HTTP/3); the final one keeps its block,
+;   1xx is interim and dropped (its block freed), but 101 malformed (no Upgrade in HTTP/3), (C5) and those before one answer are
+;   refused as one section too large is once they come to more than one may together; the final one keeps its block,
 ;   HEAD's answer gets NO_BODY whatever it says (RFC 9110 9.3.2), and a content-length past max_response fails now,
 ;   before its octets come. Trailers: their rules (httpasm_h3_trailers), their block kept apart. A section past our
 ;   SETTINGS_MAX_FIELD_SECTION_SIZE, or past the records or the scratch's room, is refused (H3_EXCESSIVE_LOAD); one QPACK
@@ -3606,7 +3607,14 @@ qc_section_done:
     mov     rdi, r14
     call    free wrt ..plt                  ; an interim answer's block goes with it
     cmp     r15d, 101
-    jne     .out                            ; interim (RFC 9110 15.2): dropped, the next head from the start
+    je      .switch
+    mov     eax, [r12 + qclient.output + httpasm_hpack_output.list_size]
+    add     eax, [r13 + qcslot.interim]     ; (each within QC_FIELD_SECTION: 32 bits hold the sum)
+    mov     [r13 + qcslot.interim], eax
+    cmp     eax, QC_FIELD_SECTION
+    jbe     .out                            ; interim (RFC 9110 15.2): dropped, the next head from the start
+    jmp     .too_large                      ; (C5) a server could send them without an end
+.switch:
     mov     eax, -HTTPASM_ERROR_STATUS
     jmp     .malformed
 .final:

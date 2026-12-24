@@ -643,7 +643,7 @@ public sealed class HttpClientHttp3Tests
         return async () =>
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, $"https://localhost:{port}/") { Version = HttpVersion.Version30 };
-            using HttpResponseMessage response = await engine.SendAsync(request, origin, TestContext.Current.CancellationToken);
+            using HttpResponseMessage response = await engine.SendAsync(request, origin, null, TestContext.Current.CancellationToken);
             return $"{response.Version} {await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken)}";
         };
     }

@@ -31,13 +31,16 @@
 #             it - EINTR and EAGAIN failed once at every send, read and wait (seccomp's user
 #             notification), each answer whole; a stopped server under an 8 KiB send buffer, each
 #             request ended by its total, not the connect's timeout
+#   cancel    tests/native/cancel.c (M5's client, C5): a client cancelled from another thread before
+#             its socket is there, before its connect has begun and while its socket is closed: one
+#             thread held in a system call (seccomp's user notification) while the other goes on
 #   registers tests/native/registers.c (M3 step 7d): rbx, rbp, r12-r15, rsp and DF kept by the
 #             fetch's entry points (sentinels around each call): a target built flush against a
 #             frame's top must not spill onto a saved register
-#   residue   tests/native/residue.c (M5's client, C5): what HTTP's Basic and Digest leave of a user name and a password
+#   residue   tests/native/residue.c (M5's client, C5): what HTTP's Basic and Digest leave of a user name and a password, and the writers of a head of its Authorization
 #             on the stack and in the registers: each call run with two secrets, and nothing left that differs
-#   leftovers tests/native/leftovers.c (M5's client, C5): a proxy's credentials looked for in everything the
-#             process can read and write once their upstream is gone: no copy may be left
+#   leftovers tests/native/leftovers.c (M5's client, C5): a proxy's credentials, and a request's own, looked for in
+#             everything the process can read and write once their upstream is gone, or the request over: no copy may be left
 #   serve     tests/interop/serve.c (M2 step 6): httpasm-serve, the server as a program for
 #             tlsfuzzer, interop with curl and browsers, and the benchmarks (built here so the
 #             C ABI it uses is compiled with every build of these programs)
@@ -60,7 +63,7 @@ lib="$here/src/HttpAsm/bin/$config/libc/linux-x64"
 [ -f "$lib/libhttpasm.so" ] || { echo "build.sh: $lib/libhttpasm.so is missing: build $config first" >&2; exit 2; }
 mkdir -p "$out"
 
-for source in tests/native/tiers.c tests/native/fallback.c tests/native/signals.c tests/native/cpu.c tests/native/faults.c tests/native/floods.c tests/native/dates.c tests/native/random.c tests/native/stack.c tests/native/forks.c tests/native/keylog.c tests/native/resolve.c tests/native/deadline.c tests/native/registers.c tests/native/residue.c tests/native/leftovers.c tests/interop/serve.c tests/interop/h3get.c; do
+for source in tests/native/tiers.c tests/native/fallback.c tests/native/signals.c tests/native/cpu.c tests/native/faults.c tests/native/floods.c tests/native/dates.c tests/native/random.c tests/native/stack.c tests/native/forks.c tests/native/keylog.c tests/native/resolve.c tests/native/deadline.c tests/native/cancel.c tests/native/registers.c tests/native/residue.c tests/native/leftovers.c tests/interop/serve.c tests/interop/h3get.c; do
   program="$(basename "$source" .c)"
   # leftovers binds its functions when it is loaded, as libhttpasm.so does: the dynamic linker's resolver, which runs at a
   # function's first call else, saves every vector register on the stack - with what the program's own proxy had just opened

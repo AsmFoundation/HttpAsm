@@ -20,7 +20,7 @@ public sealed unsafe class UpstreamPinTests
     internal const int Http11Required = 0x20000;
 
     /// <summary>Linux's errno's, as the library gives them.</summary>
-    private const int Einval = -22, Ebusy = -16, Enotconn = -107, Ecanceled = -125, Econnreset = -104, Etimedout = -110;
+    private const int Einval = -22, Ebusy = -16, Enotconn = -107, Ecanceled = -125, Econnreset = -104, Epipe = -32, Etimedout = -110;
 
     /// <summary>A challenge that pins, whole: its body has two octets.</summary>
     private const string Challenge = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM\r\nContent-Length: 2\r\n\r\nno";
@@ -1218,6 +1218,235 @@ public sealed unsafe class UpstreamPinTests
         }, o => o with { ExpectTimeoutMs = window ? 50u : 30_000u });
     }
 
+    // ---- somebody else, at any moment -------------------------------------------------------------------------------------------------
+
+    /// <summary>A moment of an exchange, in their order, at which somebody else's request is posted (public: a theory's parameter).</summary>
+    public enum Moment
+    {
+        /// <summary>Right behind the first message: one turn of the worker takes both.</summary>
+        Behind,
+
+        /// <summary>The origin has read the first message and says nothing yet.</summary>
+        Read,
+
+        /// <summary>Half of the challenge's head came: nothing says yet that this is one.</summary>
+        HalfAHead,
+
+        /// <summary>The head came and half of the body: a streamed answer's caller knows the number, and the connection does not wait yet.</summary>
+        HalfABody,
+
+        /// <summary>Inside the callback that brings the challenge: done(), whose connection goes to its wait behind it, or head().</summary>
+        Inside,
+
+        /// <summary>The connection waits.</summary>
+        Waits,
+
+        /// <summary>Right before the second message: one turn of the worker takes both.</summary>
+        BeforeTheSecond,
+
+        /// <summary>Right behind the second message.</summary>
+        BehindTheSecond,
+
+        /// <summary>The origin has read the second message.</summary>
+        ReadTheSecond,
+
+        /// <summary>Half of the last answer came.</summary>
+        HalfTheLast,
+
+        /// <summary>Inside the callback that brings the last answer, which pins nothing.</summary>
+        InsideTheLast,
+    }
+
+    /// <summary>Every moment, for a request answered whole and for one whose answer is streamed, in a pool with room and in a pool of one connection.</summary>
+    /// <returns>The theory's rows.</returns>
+    public static TheoryData<Moment, Mode, uint> Moments()
+    {
+        var rows = new TheoryData<Moment, Mode, uint>();
+        foreach (Moment moment in Enum.GetValues<Moment>())
+        {
+            foreach (Mode mode in new[] { Mode.Copied, Mode.Streamed })
+            {
+                rows.Add(moment, mode, 8);
+                rows.Add(moment, mode, 1);
+            }
+        }
+
+        return rows;
+    }
+
+    /// <summary>
+    /// Somebody else's request, posted at one moment of an exchange after the other, never comes between its two messages. Where there is room it goes over a
+    /// connection of its own, and has its answer while the exchange stands still at that moment. In a pool of one connection it waits until the exchange is
+    /// over, and is the third on that connection.
+    /// </summary>
+    /// <param name="moment">When it is posted.</param>
+    /// <param name="mode">How the exchange's messages are posted.</param>
+    /// <param name="room">max_connections.</param>
+    [Theory]
+    [MemberData(nameof(Moments))]
+    public void LetsNobodyInAtAnyMoment(Moment moment, Mode mode, uint room)
+    {
+        Platform.RequireLinuxX64();
+        Gate reached = new(), release = new();
+        void At(Moment here)
+        {
+            if (here == moment)
+            {
+                reached.Open();
+                release.Pass();
+            }
+        }
+
+        using var origin = new StreamOrigin((socket, request) =>
+        {
+            void Say(string text, Moment inTheHead, Moment inTheBody)
+            {
+                int head = text.IndexOf("\r\n\r\n", StringComparison.Ordinal) + 4;
+                byte[] octets = Encoding.ASCII.GetBytes(text);
+                socket.Send(octets.AsSpan(0, head / 2));
+                At(inTheHead);
+                socket.Send(octets.AsSpan(head / 2, head + 1 - (head / 2)));
+                At(inTheBody);
+                socket.Send(octets.AsSpan(head + 1));
+            }
+
+            switch (request.Header("Authorization"))
+            {
+                case "NTLM one-alice":
+                    At(Moment.Read);
+                    Say("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM challenge-alice\r\nContent-Length: 2\r\n\r\nno", Moment.HalfAHead, Moment.HalfABody);
+                    break;
+                case "NTLM two-alice":
+                    At(Moment.ReadTheSecond);
+                    Say("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nin", Moment.HalfTheLast, Moment.HalfTheLast);
+                    break;
+                default:
+                    socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nopen"u8);
+                    break;
+            }
+
+            return Next.Serve;
+        });
+        using var engine = new StreamEngine(1);
+        nint nowhere = TestProxy.Upstream(ScriptedUpstream.ClosedPort(), o => o with { Flags = UpstreamAbi.FailFast });
+        Against(origin.Port, up =>
+        {
+            StreamCall? stranger = null;
+            void Come() => stranger = engine.Message(up, new PinMessage { Flags = 0, Target = "/open" });
+
+            // It has its answer while nothing else moves - or, with no room, is not even at the origin after a while.
+            void Settle()
+            {
+                if (room > 1)
+                {
+                    Assert.Equal("open", stranger!.Finish().Text);
+                    return;
+                }
+
+                Pause.AtLeast(60);
+                Assert.DoesNotContain(origin.Requests, r => r.Target == "/open");
+            }
+
+            // Posts what one turn of the worker takes together: it stands inside a callback meanwhile.
+            void Together(Action post)
+            {
+                Gate held = new(), go = new();
+                StreamCall holds = engine.OnWorker(nowhere, () =>
+                {
+                    held.Open();
+                    go.Pass();
+                });
+                held.Pass();
+                post();
+                go.Open();
+                holds.WaitHead();
+            }
+
+            StreamCall Exchange(string authorization, ulong connection, Moment inside, params ReadOnlySpan<Moment> standing)
+            {
+                bool stands = standing.Contains(moment);
+                StreamCall call = engine.Message(up, new PinMessage(authorization, connection, mode) { OnAnswer = moment == inside ? _ => Come() : null });
+                if (stands)
+                {
+                    reached.Pass();
+                    Come();
+                    Settle();
+                    release.Open();
+                    if (moment == Moment.HalfTheLast)
+                    {
+                        reached.Pass();                                             // (it stands there twice: in the head, and behind it)
+                        release.Open();
+                    }
+                }
+
+                return call;
+            }
+
+            StreamCall? one = null, two = null;
+            void One() => one = Exchange("NTLM one-alice", 0, Moment.Inside, Moment.Read, Moment.HalfAHead, Moment.HalfABody);
+            void Two() => two = Exchange("NTLM two-alice", one!.Connection, Moment.InsideTheLast, Moment.ReadTheSecond, Moment.HalfTheLast);
+            if (moment == Moment.Behind)
+            {
+                Together(() =>
+                {
+                    One();
+                    Come();
+                });
+            }
+            else
+            {
+                One();
+            }
+
+            Assert.Equal((0, 401), one!.Finish().Outcome);
+            Assert.NotEqual(0ul, one.Connection);
+            if (moment == Moment.Waits)
+            {
+                Come();
+                Settle();
+            }
+
+            if (moment is Moment.BeforeTheSecond or Moment.BehindTheSecond)
+            {
+                Together(() =>
+                {
+                    if (moment == Moment.BeforeTheSecond)
+                    {
+                        Come();
+                        Two();
+                    }
+                    else
+                    {
+                        Two();
+                        Come();
+                    }
+                });
+            }
+            else
+            {
+                Two();
+            }
+
+            Assert.Equal((0, 200), two!.Finish().Outcome);
+            Assert.Equal("in", two.Text);
+            Assert.Equal("open", stranger!.Finish().Text);
+
+            UpstreamRequest[] mine = [.. origin.Requests.Where(r => r.Header("Authorization") is not null)];
+            Assert.Single(mine.Select(r => r.Connection).Distinct());
+            Assert.Equal([1, 2], mine.Select(r => r.Index));
+            UpstreamRequest other = Assert.Single(origin.Requests, r => r.Target == "/open");
+            if (room == 1)
+            {
+                Assert.Equal((mine[0].Connection, 3), (other.Connection, other.Index));
+            }
+            else if (moment != Moment.InsideTheLast)
+            {
+                Assert.NotEqual(mine[0].Connection, other.Connection);
+            }
+        }, o => o with { MaxConnections = room });
+        Native.UpstreamDestroy(nowhere);
+    }
+
     // ---- everything at once -----------------------------------------------------------------------------------------------------------
 
     /// <summary>
@@ -1271,7 +1500,7 @@ public sealed unsafe class UpstreamPinTests
 
             Assert.Empty(failures);
             Assert.Empty(session.Violations);
-            Assert.All(endings.Keys, e => Assert.Contains(e, new[] { 0, Enotconn, Econnreset, Ecanceled, Etimedout }));
+            Assert.All(endings.Keys, e => Assert.Contains(e, new[] { 0, Enotconn, Econnreset, Epipe, Ecanceled, Etimedout }));
             Assert.True(entered > 300, $"{entered} exchanges ran through: {string.Join(", ", endings.OrderBy(p => p.Key))}");
         }, o => o with { ResponseTimeoutMs = 400, KeepaliveMs = 200, TryDurationMs = 20_000 });
 

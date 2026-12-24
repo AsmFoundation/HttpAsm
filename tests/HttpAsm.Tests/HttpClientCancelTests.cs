@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using HttpAsm.Net.Http;
 
 namespace HttpAsm.Tests;
@@ -9,7 +11,7 @@ namespace HttpAsm.Tests;
 /// HttpAsmHandler's workers engine ends in the worker (httpasm_upstream_cancel): its task ends at once as
 /// .NET's own handler's does (TaskCanceledException; HttpClient.Timeout's with a TimeoutException inside), its
 /// connection is closed rather than held until an answer that may never come, and a lent body is the caller's again
-/// as soon as the task ends.
+/// as soon as the task ends. (C5) Through the blocking engine likewise (httpasm_client_cancel), which until 2026-12-24 heard of neither.
 /// </summary>
 public sealed class HttpClientCancelTests
 {
@@ -22,8 +24,12 @@ public sealed class HttpClientCancelTests
     /// the upstream reads the connection's end, and the next request - with one connection allowed, one the cancelled
     /// request would otherwise hold for 30 s - is answered on a new connection.
     /// </summary>
-    [Fact]
-    public async Task CancelsAGetAtOnceAndFreesItsConnection()
+    /// <param name="engine">The engine.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task CancelsAGetAtOnceAndFreesItsConnection(HttpAsmClientEngine engine)
     {
         Platform.RequireLinuxX64();
         using var arrived = new ManualResetEventSlim();
@@ -42,7 +48,7 @@ public sealed class HttpClientCancelTests
             socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray());
             RawUpstream.WaitForClose(socket);
         });
-        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1, MaxConnectionsPerOrigin = 1 }));
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = engine, Workers = 1, MaxConnectionsPerOrigin = 1 }));
         using var cancel = new CancellationTokenSource();
         Task<HttpResponseMessage> quiet = client.GetAsync($"http://127.0.0.1:{upstream.Port}/quiet", cancel.Token);
         Assert.True(arrived.Wait(10_000, TestContext.Current.CancellationToken), "the request never reached the upstream");
@@ -59,8 +65,12 @@ public sealed class HttpClientCancelTests
     /// and on a GET to one that never answers: each ends at the timeout as .NET's own does - TaskCanceledException with
     /// a TimeoutException inside - not at the library's 30 s response timeout.
     /// </summary>
-    [Fact]
-    public async Task EndsAStuckUploadAndAQuietGetAtTheTimeout()
+    /// <param name="engine">The engine.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task EndsAStuckUploadAndAQuietGetAtTheTimeout(HttpAsmClientEngine engine)
     {
         Platform.RequireLinuxX64();
         using var held = new ManualResetEventSlim();
@@ -72,7 +82,7 @@ public sealed class HttpClientCancelTests
         using var quiet = new ScriptedUpstream(_ => UpstreamReply.Quiet);
         try
         {
-            using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }))
+            using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = engine, Workers = 1 }))
             {
                 Timeout = TimeSpan.FromMilliseconds(300),
             };
@@ -92,5 +102,171 @@ public sealed class HttpClientCancelTests
         {
             held.Set();
         }
+    }
+
+    /// <summary>
+    /// (C5) A connect that nobody answers (the listener's queue is full, so the server's side drops the SYN), and a TLS handshake whose server says nothing, both without a window of their own: the token ends
+    /// them, and the exception carries it.
+    /// </summary>
+    /// <param name="engine">The engine.</param>
+    /// <param name="scheme">"http": the connect; "https": the handshake.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers, "http")]
+    [InlineData(HttpAsmClientEngine.Workers, "https")]
+    [InlineData(HttpAsmClientEngine.Blocking, "http")]
+    [InlineData(HttpAsmClientEngine.Blocking, "https")]
+    public async Task EndsAConnectionInTheMaking(HttpAsmClientEngine engine, string scheme)
+    {
+        Platform.RequireLinuxX64();
+        using var full = new FullListener();
+        using var mute = new RawUpstream((socket, _) => RawUpstream.WaitForClose(socket));
+        int port = scheme == "http" ? full.Port : mute.Port;
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = engine, Workers = 1 }));
+        using var cancel = new CancellationTokenSource();
+        Task<HttpResponseMessage> request = client.GetAsync($"{scheme}://127.0.0.1:{port}/", cancel.Token);
+        await Task.Delay(200, TestContext.Current.CancellationToken);           // (long enough to be in the middle of it; where not, the same must hold)
+        Assert.False(request.IsCompleted, "the connection was made, or refused, with nobody there");
+        var clock = Stopwatch.StartNew();
+        await cancel.CancelAsync();
+        var ended = await Assert.ThrowsAsync<TaskCanceledException>(() => request);
+        Assert.Equal(cancel.Token, ended.CancellationToken);
+        Assert.True(clock.ElapsedMilliseconds < Prompt, $"the task ended after {clock.ElapsedMilliseconds} ms");
+    }
+
+    /// <summary>
+    /// (C5) A cancel harms the request it is for and no other. The server cancels, from the thread that answers, at one of four moments: before its answer, at once behind it, some microseconds behind it, and
+    /// behind it with a garbage collection in between. A request without a token follows each on the same handler and is answered every time: a connection whose cancel came behind its answer must not be
+    /// given on.
+    /// </summary>
+    /// <param name="engine">The engine.</param>
+    /// <returns>The test.</returns>
+    /// <remarks>The collection holds a moment of the blocking engine's open that lasts a microsecond otherwise: the answer is whole, and its call is not back yet. The client's thread is done in the library and
+    /// waits at the runtime's border until the collection is over; the thread that collected goes on at once, and its cancel comes before that one is awake. With an engine that kept such a client, 163 to 219 of the 500 rounds behind a collection failed on the lab, and 1 to 4 of 500 at the other moments.</remarks>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task HarmsNoOtherRequest(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        const int BeforeTheAnswer = 0, SomewhatBehind = 2, BehindACollection = 3, Moments = 4, Rounds = 2_000;
+        byte[] answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray();
+        CancellationTokenSource? due = null;
+        int round = 0;
+        using var cancels = new SemaphoreSlim(0);
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            while (RawUpstream.TryReadHead(socket, out string _, out List<byte> _))
+            {
+                // None: the request behind a round's, which nobody cancels.
+                CancellationTokenSource? cancel = Interlocked.Exchange(ref due, null);
+                int moment = round % Moments;
+                if (cancel is not null && moment == BeforeTheAnswer)
+                {
+                    cancel.Cancel();
+                    cancels.Release();
+                    cancel = null;
+                }
+
+                socket.Send(answer);
+                if (cancel is null)
+                {
+                    continue;
+                }
+
+                if (moment == BehindACollection)
+                {
+                    GC.Collect(0);
+                }
+                else if (moment == SomewhatBehind)
+                {
+                    var wait = Stopwatch.StartNew();
+                    while (wait.Elapsed.TotalMicroseconds < round / Moments % 100)
+                    {
+                        Thread.SpinWait(5);
+                    }
+                }
+
+                cancel.Cancel();
+                cancels.Release();
+            }
+        });
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = engine, Workers = 1, MaxConnectionsPerOrigin = 1 }));
+        var origin = new Uri($"http://127.0.0.1:{upstream.Port}/");
+        int cancelled = 0, answered = 0;
+        for (; round < Rounds; round++)
+        {
+            using var cancel = new CancellationTokenSource();
+            Volatile.Write(ref due, cancel);
+            try
+            {
+                using HttpResponseMessage response = await client.GetAsync(origin, HttpCompletionOption.ResponseHeadersRead, cancel.Token);
+                answered++;
+            }
+            catch (OperationCanceledException)
+            {
+                cancelled++;
+            }
+
+            Assert.True(await cancels.WaitAsync(10_000, TestContext.Current.CancellationToken), $"round {round} never reached the server");
+            Assert.Equal("ok", await client.GetStringAsync(origin, TestContext.Current.CancellationToken));
+        }
+
+        Assert.True(cancelled >= Rounds / Moments && answered > 20, $"{cancelled} cancelled, {answered} answered: the cancels were not around the answers");
+    }
+}
+
+/// <summary>
+/// A listener that takes no more connections: nobody accepts, and connections of its own fill its queue, so that the kernel drops the next one's SYN and its connect waits - for minutes, the SYN repeated.
+/// </summary>
+internal sealed class FullListener : IDisposable
+{
+    /// <summary>The listener.</summary>
+    private readonly Socket listener = new(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+
+    /// <summary>The connections that fill it.</summary>
+    private readonly List<Socket> filling = [];
+
+    /// <summary>Listens on 127.0.0.1 and fills the queue.</summary>
+    /// <exception cref="InvalidOperationException">The queue took 64 connections and was not full.</exception>
+    public FullListener()
+    {
+        listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listener.Listen(0);
+        Port = ((IPEndPoint)listener.LocalEndPoint!).Port;
+        while (true)
+        {
+            var next = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { Blocking = false };
+            filling.Add(next);
+            try
+            {
+                next.Connect(IPAddress.Loopback, Port);
+            }
+            catch (SocketException e) when (e.SocketErrorCode is SocketError.WouldBlock or SocketError.InProgress)
+            {
+                // (as every connect without waiting)
+            }
+
+            // Over loopback a connect that is taken is done at once; the first one that is not has met a full queue.
+            if (!next.Poll(TimeSpan.FromMilliseconds(200), SelectMode.SelectWrite))
+            {
+                return;
+            }
+
+            if (filling.Count == 64)
+            {
+                throw new InvalidOperationException("the listener's queue does not fill");
+            }
+        }
+    }
+
+    /// <summary>Its port.</summary>
+    public int Port { get; }
+
+    /// <summary>Closes all of them; a connect that waits is refused then, when its SYN is repeated.</summary>
+    public void Dispose()
+    {
+        filling.ForEach(socket => socket.Dispose());
+        listener.Dispose();
     }
 }
