@@ -285,6 +285,61 @@ public sealed unsafe class ContentCodingTests
     }
 
     /// <summary>
+    /// A decoder can be carried to another block before any call, also when its window has gone round: with it go the octets of the
+    /// lap before that a copy may still reach, and all of the lap that stands, though either may end far behind the other. Where
+    /// zstd's laps end depends on the sizes of the blocks, so these are drawn: raw ones, repeated octets, and copies from as far
+    /// back as a window of 1 KiB reaches. The other bodies are long enough for every window of 64 KiB to go round, too.
+    /// </summary>
+    [Fact]
+    public void CarriesAWindowThatWentRound()
+    {
+        Platform.RequireLinuxX64();
+        var random = new Random(8878);
+        var frame = new List<byte>(Header(null, 10));
+        var drawn = new List<byte>();
+        for (int i = 0; i < 400; i++)
+        {
+            int size = random.Next(1, 1025);
+            switch (drawn.Count < 1024 ? 0 : random.Next(4))
+            {
+                case 0 or 1:
+                    byte[] octets = new byte[size];
+                    random.NextBytes(octets);
+                    frame.AddRange(ZstdCraft.Raw(octets, last: false));
+                    drawn.AddRange(octets);
+                    break;
+                case 2:
+                    frame.AddRange(Rle((byte)i, size, last: false));
+                    drawn.AddRange(Enumerable.Repeat((byte)i, size));
+                    break;
+                default:
+                    int offset = random.Next(1, 1025);
+                    size = Math.Max(size, 3);
+                    frame.AddRange(Compressed([.. RawLiterals([]), .. Sequences([new Sequence(0, size, offset + 3)])], last: false));
+                    for (int k = 0; k < size; k++)
+                    {
+                        drawn.Add(drawn[^offset]);
+                    }
+
+                    break;
+            }
+        }
+
+        frame.AddRange(ZstdCraft.Raw([]));
+        Assert.Equal(drawn, SystemZstd.Decompress([.. frame]));
+        byte[] sample = Sample(300_000);
+        foreach ((uint coding, byte[] body, string name, byte[] content) in Bodies(sample).Select(one => (one.Coding, one.Body, one.Name, sample)).Prepend((Coding.Zstd, [.. frame], "zstd of drawn blocks", [.. drawn])))
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                CodingEnd end = CodingDecoder.Decode(coding, body, _ => random.Next(1, 3_000), random.Next(100, 5_000), moving: true);
+                int same = content.AsSpan().CommonPrefixLength(end.Content);
+                Assert.True(end.Answer == Coding.Done && same == content.Length && same == end.Content.Length, $"{name}: {end.Answer} after {end.Content.Length} of {content.Length} octets, the first {same} right");
+            }
+        }
+    }
+
+    /// <summary>
     /// A body cut short gives the content it has and wants more, whatever octet it ends at: never an error, and never a whole
     /// body.
     /// </summary>

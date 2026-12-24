@@ -2471,12 +2471,12 @@ ha_coding_zstd_move:
     cmp     rax, rcx
     cmova   rax, rcx
     mov     [r12 + cdz.lap], rax
-    ; what it holds: up to where it stands; or, once it went round, its last lap as well
+    ; what it holds: up to where it stands, and, once it went round, up to where its last lap ended (0 before that): each of the two
+    ; may lie behind the other, as a lap ends where the next block may not fit
     mov     rdx, [r13 + cd.pos]
     mov     rax, [r13 + cdz.lap_end]
-    add     rax, CD_SLACK
-    cmp     qword [r13 + cdz.lap_end], 0
-    cmovne  rdx, rax
+    cmp     rdx, rax
+    cmovb   rdx, rax
     lea     rdi, [r12 + rbx]
     mov     rsi, [r13 + cd.window]
     add     rsi, r13
