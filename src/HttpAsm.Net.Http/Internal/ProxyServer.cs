@@ -84,10 +84,11 @@ internal sealed class ProxyServer
     internal Func<TunnelQuestion, CancellationToken, ValueTask<byte[]?>>? Answers { get; init; }
 
     /// <summary>
-    /// What the program's credentials threw when they were last asked for this proxy, for the exception of the requests that then hear the proxy's
-    /// 407: nobody else would ever see it, for they are asked on a thread of no request. Null once they answered again.
+    /// What the program's credentials threw when they were last asked for this proxy: what the requests that get no tunnel for it throw in turn, as with
+    /// .NET's handler. Nobody else would ever see it, for the credentials are asked on a thread of no request. Null once they answered again.
     /// </summary>
-    /// <remarks>Several dials may ask at once, so at worst a request hears of another's failure, or of none: a hint, never a state.</remarks>
+    /// <remarks>Several dials may ask at once, so at worst a request hears of another's failure, or of the proxy's 407 instead of its own: a hint, never a
+    /// state.</remarks>
     internal Exception? Failure
     {
         get => Volatile.Read(ref _failure);

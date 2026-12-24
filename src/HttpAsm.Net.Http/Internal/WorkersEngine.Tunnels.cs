@@ -202,7 +202,7 @@ internal sealed partial class WorkersEngine
     /// <param name="way">The way.</param>
     /// <param name="tunnel">The question's number.</param>
     /// <param name="answer">The answer on its way.</param>
-    /// <returns>The work, which never fails: what the credentials threw is kept for the requests' exception (<see cref="ProxyServer.Failure"/>).</returns>
+    /// <returns>The work, which never fails: what the credentials threw is kept for the requests to throw (<see cref="ProxyServer.Failure"/>).</returns>
     private async Task AnswerAsync(ProxyWay way, ulong tunnel, ValueTask<byte[]?> answer)
     {
         byte[]? value = null;

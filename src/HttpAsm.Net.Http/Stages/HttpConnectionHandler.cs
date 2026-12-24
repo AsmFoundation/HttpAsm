@@ -226,6 +226,9 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
         if (through.ReadsRequests && !tls && kind == ProtocolKind.Http11)
             return new Origin(address, through.Port, authority, Way: new ProxyWay(through));
 
+        // (No name in the DNS is as long; but .NET's Uri takes one.)
+        if (host.Length > WorkersEngine.TunnelTextMost)
+            throw NoTunnel($"the server's name has {host.Length} octets, and a proxy can be told {WorkersEngine.TunnelTextMost}");
         string? user = null, password = null;
         var told = host;
         if (!through.ReadsRequests)

@@ -572,15 +572,21 @@ internal static class Errors
     {
         var text = $"{what}: {Describe(code)}.";
         var kind = KindOf(code);
-        Exception? inner = kind switch
-        {
-            HttpRequestError.ConnectionError => new SocketException((int)SocketErrorOf(code)),
-            HttpRequestError.SecureConnectionError => new AuthenticationException(text),
-            HttpRequestError.ResponseEnded or HttpRequestError.InvalidResponse => new HttpIOException(kind, text),
-            _ => null,
-        };
-        return new HttpRequestException(kind, text, inner);
+        return new HttpRequestException(kind, text, CauseOf(kind, code, text));
     }
+
+    /// <summary>What .NET's handler has inside the exception of a request that failed so: a program that looks there for the socket's word, or for TLS's, finds it over either handler.</summary>
+    /// <param name="kind">The kind of failure.</param>
+    /// <param name="code">The library's negative code, the way through a proxy taken off it.</param>
+    /// <param name="text">The outer exception's message, which this one repeats: the library tells no more.</param>
+    /// <returns>The exception, not thrown yet; null for a kind that .NET's has nothing inside of.</returns>
+    internal static Exception? CauseOf(HttpRequestError kind, int code, string text) => kind switch
+    {
+        HttpRequestError.ConnectionError => new SocketException((int)SocketErrorOf(code)),
+        HttpRequestError.SecureConnectionError => new AuthenticationException(text),
+        HttpRequestError.ResponseEnded or HttpRequestError.InvalidResponse => new HttpIOException(kind, text),
+        _ => null,
+    };
 
     /// <summary>What kind of failure a code is, in .NET's words for a failed request.</summary>
     /// <param name="code">The library's negative code, of a request that was sent or a connection that was dialled; a request that the library refused before that is the caller's mistake, and
@@ -598,10 +604,11 @@ internal static class Errors
     };
 
     /// <summary>The errno of a failed connect as .NET names it, for the <see cref="SocketException"/> that a program may look for.</summary>
-    /// <param name="code">One of <see cref="KindOf"/>'s connection errors.</param>
+    /// <param name="code">One of <see cref="KindOf"/>'s connection errors, or the reset of a connection that nothing was asked over yet (<see cref="ProxyErrors"/>).</param>
     /// <returns>Its name.</returns>
     private static SocketError SocketErrorOf(int code) => -code switch
     {
+        104 or 32 => SocketError.ConnectionReset,
         111 => SocketError.ConnectionRefused,
         110 => SocketError.TimedOut,
         113 => SocketError.HostUnreachable,

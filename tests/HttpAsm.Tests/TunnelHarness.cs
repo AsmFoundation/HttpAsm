@@ -129,10 +129,20 @@ internal sealed class ScriptedProxy : IDisposable
     /// <param name="number">1 for the first.</param>
     private void Run(Socket socket, int number)
     {
-        socket.NoDelay = true;
-        socket.ReceiveTimeout = 20_000;
-        socket.SendTimeout = 20_000;
-        using var network = new NetworkStream(socket, ownsSocket: true);
+        NetworkStream opened;
+        try
+        {
+            socket.NoDelay = true;
+            socket.ReceiveTimeout = 20_000;
+            socket.SendTimeout = 20_000;
+            opened = new NetworkStream(socket, ownsSocket: true);
+        }
+        catch (Exception e) when (e is IOException or SocketException or ObjectDisposedException)
+        {
+            return;                                                         // the test ended as its client connected, or the client went at once
+        }
+
+        using NetworkStream network = opened;
         Stream stream = network;
         if (certificate != null)
         {

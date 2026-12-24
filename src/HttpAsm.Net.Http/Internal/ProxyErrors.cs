@@ -21,44 +21,43 @@ internal static class ProxyErrors
     /// <summary>The exception of a request whose way through a proxy failed.</summary>
     /// <param name="error">The library's code; <see cref="Is"/> says that it is one of these.</param>
     /// <param name="way">The way; null where the request did not keep it (the message then names no proxy).</param>
-    /// <returns>The exception: its <see cref="HttpRequestException.HttpRequestError"/> as .NET's handler sets it, the status with which the proxy
-    /// refused a tunnel as its <see cref="HttpRequestException.StatusCode"/>, and inside it what the program's credentials threw, where that is
-    /// why the proxy got no answer.</returns>
-    internal static HttpRequestException Failure(int error, ProxyWay? way)
+    /// <returns>An <see cref="HttpRequestException"/>: its <see cref="HttpRequestException.HttpRequestError"/> as .NET's handler sets it, the status
+    /// with which the proxy refused a tunnel as its <see cref="HttpRequestException.StatusCode"/>, and inside it what .NET's has there. Or what the
+    /// program's own credentials threw when they were asked for that proxy (<see cref="ProxyServer.Failure"/>), as it is: .NET's handler lets it out of
+    /// the request too, and a program that catches its vault's exception there goes on doing so.</returns>
+    internal static Exception Failure(int error, ProxyWay? way)
     {
         HttpStatusCode? status = -error is >= Native.ErrorProxyStatus and < Native.ErrorProxySocks5 ? (HttpStatusCode)(-error - Native.ErrorProxyStatus) : null;
-        var thrown = status == HttpStatusCode.ProxyAuthenticationRequired ? way?.Proxy.Failure : null;
-        return new HttpRequestException(
-            KindOf(-error, way),
-            $"HttpAsm's client engine found no way {(way is null ? "through the proxy" : way.ToString())}: {Describe(error)}{(thrown is null ? "" : "; its credentials threw when they were asked")}.",
-            thrown,
-            status);
+        if (status == HttpStatusCode.ProxyAuthenticationRequired && way?.Proxy.Failure is { } thrown)
+            return thrown;
+        var kind = KindOf(error, way);
+        var text = $"HttpAsm's client engine found no way {(way is null ? "through the proxy" : way.ToString())}: {Describe(error)}.";
+        // (A SOCKS server's refusal has an IOException inside: the type of .NET's is private to it, and this is what it derives from.)
+        var inner = kind != HttpRequestError.ProxyTunnelError ? Errors.CauseOf(kind, error + Native.ErrorProxy, text)
+            : status is null ? new IOException(text)
+            : null;
+        return new HttpRequestException(kind, text, inner, status);
     }
 
     /// <summary>What .NET's callers branch on. A proxy that refused is told from one that was not reached, was not trusted, or answered in no
     /// HTTP.</summary>
-    /// <param name="value">The code, its sign left out.</param>
+    /// <param name="error">The code.</param>
     /// <param name="way">The way, or null.</param>
     /// <returns>The kind of failure.</returns>
     /// <remarks>A proxy that closes before its answer is whole: .NET's handler reads CONNECT's answer as any response, so it has ended too soon
     /// (<see cref="HttpRequestError.ResponseEnded"/>); a SOCKS server's end is one more failure of the tunnel; and where the proxy reads the requests,
-    /// nothing was asked of it yet, so that is its TLS handshake, or the connection itself.</remarks>
-    private static HttpRequestError KindOf(int value, ProxyWay? way)
+    /// nothing was asked of it yet, so that is its TLS handshake, or the connection itself. All else means what it means without a proxy.</remarks>
+    private static HttpRequestError KindOf(int error, ProxyWay? way)
     {
-        if (value >= Native.ErrorProxyStatus)
+        if (-error >= Native.ErrorProxyStatus)
             return HttpRequestError.ProxyTunnelError;
-        return (value - Native.ErrorProxy) switch
+        var code = error + Native.ErrorProxy;
+        return (-code, way) switch
         {
-            >= Errors.Rule => HttpRequestError.InvalidResponse,
-            >= Native.ErrorTlsAlert => HttpRequestError.SecureConnectionError,
-            Epipe or Econnreset => way switch
-            {
-                { Proxy.ReadsRequests: false } => HttpRequestError.ProxyTunnelError,
-                { IsTunnel: false, Proxy.Tls: true } => HttpRequestError.SecureConnectionError,
-                { IsTunnel: false } => HttpRequestError.ConnectionError,
-                _ => HttpRequestError.ResponseEnded,
-            },
-            _ => HttpRequestError.ConnectionError,
+            (Epipe or Econnreset, { Proxy.ReadsRequests: false }) => HttpRequestError.ProxyTunnelError,
+            (Epipe or Econnreset, { IsTunnel: false, Proxy.Tls: true }) => HttpRequestError.SecureConnectionError,
+            (Epipe or Econnreset, { IsTunnel: false }) => HttpRequestError.ConnectionError,
+            _ => Errors.KindOf(code),
         };
     }
 
