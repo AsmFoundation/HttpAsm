@@ -1,0 +1,22 @@
+# coding_deflate.dict - what compress/coding_deflate.asm compares against (libFuzzer cannot see it in NASM code):
+# gzip's magic number with the flags of a member's optional fields (RFC 1952 2.3.1),
+"\x1f\x8b\x08\x00"
+"\x1f\x8b\x08\x01"
+"\x1f\x8b\x08\x02"
+"\x1f\x8b\x08\x04"
+"\x1f\x8b\x08\x08"
+"\x1f\x8b\x08\x10"
+"\x1f\x8b\x08\x1f"
+"\x1f\x8b"
+# a member of nothing,
+"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+# the ZLIB format's headers, one of them with FDICT (RFC 1950 2.2),
+"\x78\x01"
+"\x78\x9c"
+"\x78\xda"
+"\x78\xbb"
+"\x08\x1d"
+# and DEFLATE's stored blocks of nothing, not the last and the last, and a fixed block of nothing (RFC 1951 3.2.3)
+"\x00\x00\x00\xff\xff"
+"\x01\x00\x00\xff\xff"
+"\x03\x00"

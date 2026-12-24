@@ -2039,10 +2039,9 @@ ha_coding_zstd:
     jne     .tree_pairs
     inc     esi
 .tree_pairs:
-    cmp     esi, 2
-    jb      .tree_bad
-    test    esi, 1
-    jnz     .tree_bad                       ; (the longest codes come in pairs)
+    test    esi, esi
+    jz      .tree_bad                       ; none of the least weight. (If there are any they are even in number: all others add
+                                            ;  even shares to a sum that is a power of two)
     mov     [r13 + cdz.huffman_log], r9d
     ; ---- the literals by weight, each weight's in the order of their values: where each quarter's go, then each to its
     ; place. The last literal of all goes behind the others of its weight

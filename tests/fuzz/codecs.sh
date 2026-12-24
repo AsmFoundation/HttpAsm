@@ -8,7 +8,9 @@
 #   Brotli 1.1.0: common, decoder and encoder; its headers in c/include.
 #   zstd 1.5.7: common, compressor and decompressor; its x86-64 Huffman assembly left out
 #   (ZSTD_DISABLE_ASM: C, which the sanitizers see), no legacy formats (ZSTD_LEGACY_SUPPORT=0:
-#   the RFC's frames only), its xxHash named ZSTD_XXH* as its own Makefile names it.
+#   the RFC's frames only), its xxHash named ZSTD_XXH* as its own Makefile names it; and without its
+#   fast Huffman loops (HUF_DISABLE_FAST_DECODE): they take literals whose bitstream has bits left,
+#   which RFC 8878 4.2.2 calls faulty and its other loops refuse, as HttpAsm does.
 # Each archive unpacks with one top directory (stripped); a source is a path in it without .c.
 # =============================================================================
 # shellcheck disable=SC2034
@@ -32,7 +34,7 @@ codec_brotli_sources=(c/common/constants c/common/context c/common/dictionary c/
 codec_zstd_archive=zstd-1.5.7.tar.gz
 codec_zstd_dir=zstd-1.5.7
 codec_zstd_include=lib
-codec_zstd_flags="-DZSTD_DISABLE_ASM -DZSTD_LEGACY_SUPPORT=0 -DXXH_NAMESPACE=ZSTD_"
+codec_zstd_flags="-DZSTD_DISABLE_ASM -DZSTD_LEGACY_SUPPORT=0 -DXXH_NAMESPACE=ZSTD_ -DHUF_DISABLE_FAST_DECODE"
 codec_zstd_sources=(lib/common/debug lib/common/entropy_common lib/common/error_private lib/common/fse_decompress
   lib/common/pool lib/common/threading lib/common/xxhash lib/common/zstd_common lib/compress/fse_compress
   lib/compress/hist lib/compress/huf_compress lib/compress/zstd_compress lib/compress/zstd_compress_literals

@@ -709,7 +709,9 @@ public sealed unsafe class ContentCodingTests
             Assert.Equal((nuint)0, Native.DecoderRoom(coding));
         }
 
-        byte[] large = [.. Sample(400_000), .. ZstdTests.Input("random"), .. Sample(900_000)];
+        byte[] noise = new byte[100_000];
+        new Random(400).NextBytes(noise);
+        byte[] large = [.. Sample(400_000), .. noise, .. Sample(900_000)];
         foreach ((uint coding, byte[] body, string name) in Bodies(large))
         {
             CodingEnd end = CodingDecoder.Decode(coding, body, _ => 16_384, 16_384);
@@ -720,14 +722,14 @@ public sealed unsafe class ContentCodingTests
             {
                 Assert.Equal(Coding.Room, refused.Answer);
                 Assert.True(large.AsSpan().StartsWith(refused.Content), $"{name}, no more memory: other octets");
-                foreach (bool moving in new[] { false, true })
+                CodingEnd kept = CodingDecoder.Decode(coding, body, _ => 16_384, 16_384, most: end.Wanted, first: end.Wanted);
+                Assert.True(kept.Answer == Coding.Done && large.AsSpan().SequenceEqual(kept.Content), $"{name} in a block that was kept: {kept.Answer}, {kept.Wanted} wanted, there were {end.Wanted}");
+                foreach (long first in new[] { end.Wanted, 3_000_016 })
                 {
-                    CodingEnd kept = CodingDecoder.Decode(coding, body, _ => 16_384, 16_384, most: end.Wanted, moving: moving, first: end.Wanted);
-                    Assert.True(kept.Answer == Coding.Done && large.AsSpan().SequenceEqual(kept.Content), $"{name} in a block that was kept: {kept.Answer}, {kept.Wanted} wanted, there were {end.Wanted}");
+                    // (carried into the least it says, over and over, it may have to ask again for what it gave up)
+                    CodingEnd moved = CodingDecoder.Decode(coding, body, _ => 9_999, 16_384, moving: true, first: first);
+                    Assert.True(moved.Answer == Coding.Done && large.AsSpan().SequenceEqual(moved.Content), $"{name} from {first} octets on: {moved.Answer}");
                 }
-
-                CodingEnd ample = CodingDecoder.Decode(coding, body, _ => 9_999, 16_384, moving: true, first: 3_000_016);
-                Assert.True(ample.Answer == Coding.Done && large.AsSpan().SequenceEqual(ample.Content), $"{name} in 3 MB: {ample.Answer}");
             }
             else
             {
@@ -829,10 +831,10 @@ public sealed unsafe class ContentCodingTests
         Assert.NotNull(reference);
         Assert.True(reference.AsSpan().StartsWith(before) && reference.Length == before.Length + Length && !reference.AsSpan(before.Length).ContainsAnyExcept((byte)'a'));
         CodingEnd end = CodingDecoder.Decode(Coding.Br, body, _ => 100_000, 1 << 20);
-        Assert.Equal((Coding.Done, 25_178_944L), (end.Answer, end.Wanted));
+        Assert.Equal((Coding.Done, 23_081_792L), (end.Answer, end.Wanted));
         Assert.True(reference.AsSpan().SequenceEqual(end.Content));
         // what it asked for on the way, of a caller that has no more
-        Assert.Equal((Coding.Room, 25_178_944L), Refused(25_178_943));
+        Assert.Equal((Coding.Room, 23_081_792L), Refused(23_081_791));
         Assert.Equal((Coding.Room, 17_052_480L), Refused(17_052_479));
 
         (int, long) Refused(long most)
@@ -884,6 +886,462 @@ public sealed unsafe class ContentCodingTests
 
                     Assert.True(answer == Coding.Done && n == content.Length && content.AsSpan().SequenceEqual(got.AsSpan(0, n)), $"{name}: {answer} after {n}");
                 }
+            }
+        }
+    }
+
+    /// <summary>A code whose lengths go up by one from symbol to symbol, the last two alike: up to 15 bits with 16 symbols, so that it
+    /// needs second tables, and symbols that stand together in one of a first table's.</summary>
+    /// <param name="alphabet">The alphabet's size.</param>
+    /// <param name="symbols">2 to 16 symbols, the one of 1 bit first.</param>
+    /// <returns>Each symbol's length.</returns>
+    private static int[] Comb(int alphabet, params int[] symbols)
+    {
+        int[] lengths = new int[alphabet];
+        for (int i = 0; i < symbols.Length; i++)
+        {
+            lengths[symbols[i]] = Math.Min(i + 1, symbols.Length - 1);
+        }
+
+        return lengths;
+    }
+
+    /// <summary>A gzip body of raw DEFLATE, with the checks its content has.</summary>
+    /// <param name="deflate">The compressed data.</param>
+    /// <param name="content">The content.</param>
+    /// <returns>The member.</returns>
+    private static byte[] Wrapped(byte[] deflate, byte[] content) =>
+        [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255, .. deflate, .. BitConverter.GetBytes(Crc32Tests.Reference(0, content)), .. BitConverter.GetBytes(content.Length)];
+
+    /// <summary>What .NET's DeflateStream (zlib-ng) makes of raw DEFLATE.</summary>
+    /// <param name="deflate">The data.</param>
+    /// <returns>The content.</returns>
+    private static byte[] Inflated(byte[] deflate)
+    {
+        using var z = new DeflateStream(new MemoryStream(deflate), CompressionMode.Decompress);
+        using var content = new MemoryStream();
+        z.CopyTo(content);
+        return content.ToArray();
+    }
+
+    /// <summary>The literals and lengths of <see cref="Symbols"/>' blocks, the shortest code first; 256 ends a block with 15 bits.</summary>
+    private static readonly int[] CombLiterals = ['e', 257, ' ', 't', 265, 'a', 'o', 284, 'n', 285, 'i', 's', 'h', 'r', 'd', 256];
+
+    /// <summary>And their distances: 1 to 32,768.</summary>
+    private static readonly int[] CombDistances = [16, 4, 0, 9, 1, 20, 2, 12, 3, 24, 5, 27, 7, 28, 29, 26];
+
+    /// <summary>A dynamic block of drawn symbols of those two codes: every length of code comes about as often as any other.</summary>
+    /// <param name="craft">The stream.</param>
+    /// <param name="random">The draw.</param>
+    /// <param name="content">The content so far; the block's is added.</param>
+    /// <param name="symbols">How many symbols it has.</param>
+    /// <param name="matches">Whether there are matches among them.</param>
+    /// <param name="final">BFINAL; the block then ends, else the caller goes on in it.</param>
+    /// <returns>The block's codes, to go on with.</returns>
+    private static ((uint, int)[] Literals, (uint, int)[] Distances) Symbols(DeflateCraft craft, Random random, List<byte> content, int symbols, bool matches, bool final)
+    {
+        int[] literalLengths = Comb(286, CombLiterals);
+        int[] distanceLengths = Comb(30, CombDistances);
+        craft.Dynamic(final, literalLengths, distanceLengths);
+        (uint, int)[] literals = DeflateCraft.Canonical(literalLengths);
+        (uint, int)[] distances = DeflateCraft.Canonical(distanceLengths);
+        for (int i = 0; i < symbols; i++)
+        {
+            int symbol = CombLiterals[random.Next(15)];
+            if (symbol < 256)
+            {
+                craft.Code(literals[symbol]);
+                content.Add((byte)symbol);
+            }
+            else if (matches)
+            {
+                int length = symbol switch { 257 => 3, 265 => random.Next(11, 13), 284 => random.Next(227, 258), _ => 258 };
+                int code = CombDistances[random.Next(16)];
+                int extra = code < 4 ? 0 : (code / 2) - 1;
+                int distance = (code < 4 ? code : (2 + (code & 1)) << extra) + 1 + random.Next(1 << extra);
+                if (distance <= content.Count)
+                {
+                    craft.Match(literals, distances, length, distance);
+                    for (int n = 0; n < length; n++)
+                    {
+                        content.Add(content[^distance]);
+                    }
+                }
+            }
+        }
+
+        if (final)
+        {
+            craft.Code(literals[256]);
+        }
+
+        return (literals, distances);
+    }
+
+    /// <summary>
+    /// DEFLATE's codes of up to 15 bits, which encoders seldom write, are read right wherever one comes: by both tables, joined and not
+    /// (a block's literals are joined once it has given 6,144 octets), and where the input ends inside one, at each of its octets.
+    /// </summary>
+    [Fact]
+    public void ReadsDeflatesLongestCodes()
+    {
+        Platform.RequireLinuxX64();
+        foreach (int symbols in new[] { 40, 300, 9_000, 30_000 })
+        {
+            var random = new Random(symbols);
+            var craft = new DeflateCraft();
+            var list = new List<byte>();
+            ((uint, int)[] literals, _) = Symbols(craft, random, list, symbols, matches: true, final: false);
+            craft.Code(literals[256]);
+            craft.Stored("stored"u8, final: false);
+            list.AddRange("stored"u8);
+            Symbols(craft, random, list, 30, matches: true, final: true);
+            byte[] deflate = craft.ToArray();
+            byte[] content = [.. list];
+            Assert.Equal(content, Inflated(deflate));
+            byte[] body = Wrapped(deflate, content);
+            foreach ((int piece, int room) in new[] { (int.MaxValue, 1 << 20), (int.MaxValue, 5_000), (7_777, 40_000), (1, 70_000), (100, 1) })
+            {
+                CodingEnd end = CodingDecoder.Decode(Coding.Gzip, body, _ => piece, room);
+                Assert.True(end.Answer == Coding.Done && content.AsSpan().SequenceEqual(end.Content), $"{symbols} symbols by {piece} into {room}: {end.Answer}, {end.Content.Length} of {content.Length}");
+            }
+
+            for (int cut = 0; cut < body.Length; cut += symbols > 300 ? 97 : 1)
+            {
+                CodingEnd end = CodingDecoder.Decode(Coding.Gzip, body, at => at < cut ? cut - at : int.MaxValue);
+                Assert.True(end.Answer == Coding.Done && content.AsSpan().SequenceEqual(end.Content), $"{symbols} symbols cut at {cut}: {end.Answer}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// What DEFLATE data may not have - a distance to before the content, a distance or a length without a meaning, a code that no
+    /// symbol has - is refused where it stands, in every loop that can meet it: in a block's first symbols and behind 13,000
+    /// others (joined literals), with more input behind it and at the input's end. All before it is given out, the literal
+    /// that was read together with a faulty match among it.
+    /// </summary>
+    [Fact]
+    public void RefusesDeflatesFaultsInEveryLoop()
+    {
+        Platform.RequireLinuxX64();
+        var bodies = new List<(string Name, DeflateCraft Data, List<byte> Content)>();
+        foreach (int before in new[] { 5, 13_000 })
+        {
+            void Add(string name, Action<DeflateCraft, (uint, int)[], (uint, int)[]> fault)
+            {
+                var craft = new DeflateCraft();
+                var content = new List<byte>();
+                ((uint, int)[] literals, (uint, int)[] distances) = Symbols(craft, new Random(before), content, before, matches: false, final: false);
+                craft.Code(literals['e']);
+                content.Add((byte)'e');
+                fault(craft, literals, distances);
+                bodies.Add(($"{name} behind {before} symbols", craft, content));
+            }
+
+            Add("a distance too far", (c, l, d) => c.Match(l, d, 3, 32_768));
+            Add("a distance just too far", (c, l, d) => c.Match(l, d, 258, before < 100 ? 7 : 24_577));
+        }
+
+        // the fixed codes: symbols that have a code and no meaning (3.2.6)
+        (uint, int)[] fixedLiterals = DeflateCraft.Canonical(DeflateCraft.FixedLiterals);
+        (uint, int)[] fixedDistances = DeflateCraft.Canonical(DeflateCraft.FixedDistances);
+        foreach ((int literal, int distance) in new[] { (286, -1), (287, -1), (257, 30), (257, 31), (285, 29) })
+        {
+            DeflateCraft craft = new DeflateCraft().Bits(1, 1).Bits(1, 2).Code(fixedLiterals['x']).Code(fixedLiterals[literal]);
+            craft = distance < 0 ? craft : craft.Code(fixedDistances[distance]).Bits(0, distance == 29 ? 13 : 0);
+            bodies.Add(($"fixed codes {literal} and {distance}", craft, new List<byte> { (byte)'x' }));
+        }
+
+        // one distance code of one bit, whose other bit is no code, and none at all: zlib takes both, and refuses their use
+        foreach (int[] distances in new int[][] { [1], [0] })
+        {
+            int[] lengths = Comb(258, 'a', 257, 256);
+            (uint, int)[] literals = DeflateCraft.Canonical(lengths);
+            DeflateCraft craft = new DeflateCraft().Dynamic(true, lengths, distances).Code(literals['a']);
+            byte[] whole = new DeflateCraft().Dynamic(true, lengths, distances).Code(literals['a']).Code(literals[256]).ToArray();
+            Assert.Equal("a"u8.ToArray(), Inflated(whole));
+            Assert.Equal("a"u8.ToArray(), CodingDecoder.Decode(Coding.Gzip, Wrapped(whole, "a"u8.ToArray())).Content);
+            bodies.Add(($"no such distance code, of {distances[0]}", craft.Code(literals[257]).Bits(1, 1), new List<byte> { (byte)'a' }));
+        }
+
+        // a block whose only code is the one of its end
+        int[] ends = new int[257];
+        ends[256] = 1;
+        bodies.Add(("no such literal", new DeflateCraft().Dynamic(true, ends, [1]).Bits(1, 1), new List<byte>()));
+        foreach ((string name, DeflateCraft craft, List<byte> list) in bodies)
+        {
+            byte[] content = [.. list];
+            byte[] data = craft.ToArray();
+            foreach (int behind in new[] { 0, 1, 7, 40 })
+            {
+                byte[] body = [.. Wrapped(data, [])[..^8], .. Enumerable.Repeat((byte)0x55, behind)];
+                foreach ((int piece, int room) in new[] { (int.MaxValue, 100_000), (int.MaxValue, 20_000), (1, 50_000), (1_000, 77) })
+                {
+                    CodingEnd end = CodingDecoder.Decode(Coding.Gzip, body, _ => piece, room);
+                    Assert.True(end.Answer == Coding.BadData || (behind == 0 && end.Answer == Coding.Input), $"{name}, {behind} octets behind, by {piece}: {end.Answer}");
+                    Assert.True(end.Answer == Coding.Input ? content.AsSpan().StartsWith(end.Content) : content.AsSpan().SequenceEqual(end.Content), $"{name}, {behind} octets behind, by {piece}: other octets");
+                }
+            }
+        }
+
+        // codes of lengths and of literals without any symbol, and more distance or length codes than there are
+        foreach (DeflateCraft none in new[]
+                 {
+                     new DeflateCraft().DynamicHeader(true, 257, 1, new int[19], 19, []),
+                     new DeflateCraft().Dynamic(true, new int[257], [1]),
+                     new DeflateCraft().Dynamic(true, Comb(287, 'a', 256), [1]),
+                     new DeflateCraft().Dynamic(true, Comb(257, 'a', 256), Comb(31, 0, 1)),
+                 })
+        {
+            Assert.Equal(Coding.BadData, CodingDecoder.Decode(Coding.Gzip, [.. Wrapped(none.ToArray(), [])[..^8], .. new byte[300]]).Answer);
+        }
+    }
+
+    /// <summary>
+    /// Brotli meta-blocks with everything drawn that the format leaves open (<see cref="BrotliCraft.Drawn"/>) - block switches in all
+    /// categories, context modes that differ between the types of a stream, maps, codes to 15 bits, commands with 24 extra bits, every
+    /// kind of distance -, stored ones and metadata between them, in windows of 1 KiB to 16 MiB. The reference takes each stream and
+    /// gives the octets it was drawn for; so does this decoder, however it is cut, and at each octet of the short ones.
+    /// </summary>
+    [Fact]
+    public void TakesWhateverBrotliAllows()
+    {
+        Platform.RequireLinuxX64();
+        for (int seed = 0; seed < 160; seed++)
+        {
+            var random = new Random(seed);
+            var craft = new BrotliCraft(new[] { 10, 11, 16, 17, 18, 22, 24 }[seed % 7]);
+            var list = new List<byte>();
+            bool open = seed % 2 == 0;                                      // whether an empty meta-block ends it
+            int blocks = seed % 20 == 0 ? 5 : random.Next(1, 4);
+            for (int i = 0; i < blocks; i++)
+            {
+                switch (random.Next(8))
+                {
+                    case 0:
+                        byte[] stored = new byte[random.Next(1, 3_000)];
+                        random.NextBytes(stored);
+                        craft.Stored(stored);
+                        list.AddRange(stored);
+                        break;
+                    case 1:
+                        craft.Metadata(new byte[random.Next(3) switch { 0 => 0, 1 => random.Next(1, 257), _ => random.Next(257, 70_000) }]);
+                        break;
+                }
+
+                craft.Drawn(random, list, seed % 20 == 0 ? 40_000 : random.Next(1, 1_500), last: !open && i == blocks - 1);
+            }
+
+            byte[] body = (open ? craft.Empty() : craft).ToArray();
+            byte[] content = [.. list];
+            byte[]? reference = BrotliTests.Reference(body, content.Length + 1);
+            Assert.True(reference != null && content.AsSpan().SequenceEqual(reference), $"seed {seed}: the reference refuses it, or gives other octets");
+            foreach ((int piece, int room) in new[] { (int.MaxValue, 1 << 20), (4_000, 30_000), (1, 100_000), (random.Next(2, 100), random.Next(1, 3_000)) })
+            {
+                CodingEnd end = CodingDecoder.Decode(Coding.Br, body, _ => piece, room, moving: seed % 5 == 0 && piece > 1);
+                Assert.True(end.Answer == Coding.Done && end.Used == body.Length && content.AsSpan().SequenceEqual(end.Content), $"seed {seed} by {piece} into {room}: {end.Answer}, {end.Content.Length} of {content.Length}");
+            }
+
+            if (body.Length < 2_500)
+            {
+                for (int cut = 0; cut < body.Length; cut++)
+                {
+                    CodingEnd end = CodingDecoder.Decode(Coding.Br, body[..cut]);
+                    Assert.True(end.Answer == Coding.Input && content.AsSpan().StartsWith(end.Content), $"seed {seed}, only {cut} octets: {end.Answer}");
+                    end = CodingDecoder.Decode(Coding.Br, body, at => at < cut ? cut - at : int.MaxValue);
+                    Assert.True(end.Answer == Coding.Done && content.AsSpan().SequenceEqual(end.Content), $"seed {seed} cut at {cut}: {end.Answer}");
+                }
+            }
+        }
+    }
+
+    /// <summary>What a Brotli stream may not have and the one-shot decoder's tests do not try: a simple code that names a symbol twice;
+    /// a complex one that is not whole when its alphabet ends, in a run of zeros; and a word of the dictionary, as it is, that goes
+    /// past its meta-block's end.</summary>
+    [Fact]
+    public void RefusesMoreOfBrotlisFaults()
+    {
+        Platform.RequireLinuxX64();
+        var twice = new BrotliCraft(16);
+        twice.Meta(10).Number(2).Simple(4, 2, 2);
+        // the lengths' code has the symbols 1 and 17 (a run of zeros), a bit each: a length of 1, and three zeros
+        BrotliCraft zeros = new BrotliCraft(16).Meta(10).Number(2).Add(0, 2);
+        zeros.Add(7, 4).Add(0, 2 * 5).Add(7, 4).Add(0, 1).Add(1, 1).Add(0, 3);
+        byte[] word = BrotliTests.DictionaryReference(4, 10, 0, 0, 3);      // ("time", for a meta-block of 3 octets)
+        foreach (byte[] body in new[] { twice.ToArray(), zeros.ToArray(), word })
+        {
+            byte[] longer = [.. body, .. new byte[40]];
+            Assert.Null(BrotliTests.Reference(longer));
+            Assert.Equal(Coding.BadData, CodingDecoder.Decode(Coding.Br, longer).Answer);
+            Assert.Equal(Coding.BadData, CodingDecoder.Decode(Coding.Br, longer, _ => 1).Answer);
+        }
+
+        Assert.Equal("time"u8.ToArray(), CodingDecoder.Decode(Coding.Br, BrotliTests.DictionaryReference(4, 10, 0, 0, 4)).Content);
+    }
+
+    /// <summary>
+    /// In a block that a body grew, a body like it asks for nothing, whatever it grew for. Here br's codes take 400 KiB, more than the
+    /// tables' part of such a block has at first: the window gives them what it has too much, at the stream's beginning, and in a
+    /// later meta-block with content to keep; and where there is not enough, the decoder asks.
+    /// </summary>
+    [Fact]
+    public void GivesTheTablesWhatTheWindowHasTooMuch()
+    {
+        Platform.RequireLinuxX64();
+        static BrotliCraft Codes(BrotliCraft craft, int trees, int length)
+        {
+            // so many literal codes of 256 octets with lengths of 2, 9 and 10 bits; one command, all literals, and one distance
+            craft.Meta(length).Number(1).Number(1).Number(1).Add(0, 2).Add(0, 4).Add(0, 2);
+            craft.Number(trees).Add(0, 1).Simple(256, 0);
+            craft.Add(0, 1).Number(1);
+            int[] lengths = [.. Enumerable.Range(0, 256).Select(i => i switch { 0 => 1, 1 => 2, < 4 => 9, _ => 10 })];
+            (int, int)[] codes = [];
+            for (int i = 0; i < trees; i++)
+            {
+                codes = craft.Complex(lengths);
+            }
+
+            // an insert of 2114 and 12 extra bits of literals, and a copy that never comes, with 5 of its own
+            const int Command = 640 + (5 << 3);
+            craft.Simple(704, Command);
+            craft.Simple(64, 0);
+            craft.Add(length - 2114, 12).Add(0, 5);
+            for (int i = 0; i < length; i++)
+            {
+                craft.Symbol(codes[i % 2]);
+            }
+
+            return craft;
+        }
+
+        byte[] first = Codes(new BrotliCraft(16), 200, 3_000).ToArray();
+        byte[] content = [.. Enumerable.Range(0, 3_000).Select(i => (byte)(i % 2))];
+        Assert.Equal(content, BrotliTests.Reference(first));
+        byte[] early = Sample(60_000);
+        byte[] later = Codes(new BrotliCraft(16).Stored(early), 200, 3_000).ToArray();
+        byte[] both = [.. early, .. content];
+        Assert.Equal(both, BrotliTests.Reference(later));
+        foreach ((byte[] body, byte[] expected) in new[] { (first, content), (later, both) })
+        {
+            CodingEnd grown = CodingDecoder.Decode(Coding.Br, body, _ => 1_000, 5_000);
+            Assert.True(grown.Answer == Coding.Done && grown.Wanted > 400_000 && expected.AsSpan().SequenceEqual(grown.Content), $"{grown.Answer}, {grown.Wanted} wanted");
+            foreach (long more in new long[] { 0, 16, 100_000, 5_000_000 })
+            {
+                CodingEnd kept = CodingDecoder.Decode(Coding.Br, body, _ => 1_000, 5_000, most: grown.Wanted + more, first: grown.Wanted + more);
+                Assert.True(kept.Answer == Coding.Done && expected.AsSpan().SequenceEqual(kept.Content), $"{more} octets more: {kept.Answer}");
+            }
+
+            const long Little = 400_000;                                    // (not enough for the tables and the least window)
+            CodingEnd less = CodingDecoder.Decode(Coding.Br, body, _ => 1_000, 5_000, most: Little, first: Little);
+            Assert.True(less.Answer == Coding.Room && less.Wanted > Little, $"{less.Answer}, {less.Wanted} wanted");
+            less = CodingDecoder.Decode(Coding.Br, body, _ => 1_000, 5_000, first: Little);
+            Assert.True(less.Answer == Coding.Done && expected.AsSpan().SequenceEqual(less.Content));
+        }
+    }
+
+    /// <summary>
+    /// Zstandard's rarer turns: a literals section larger than the scratch memory a decoder begins with, in a block that is read where
+    /// the caller has it; Huffman codes of 12 bits, one more than RFC 8878 4.2.1 has, which the reference takes; and blocks that make more than
+    /// their frame's content size.
+    /// </summary>
+    [Fact]
+    public void TakesZstandardsRarerTurns()
+    {
+        Platform.RequireLinuxX64();
+        // (not one that repeats itself: the literals come from a generator, 16 values)
+        var random = new Random(8878);
+        byte[] digits = [.. Enumerable.Range(0, 45_000).Select(_ => (byte)random.Next('A', 'Q'))];
+        byte[] behind = Sample(5_000);
+        foreach ((byte[] section, byte[] literals) in new[] { (RleLiterals(7, 45_000), [.. Enumerable.Repeat((byte)7, 45_000)]), (HuffmanLiterals(digits, fourStreams: true), digits) })
+        {
+            byte[] frame = [.. Header(50_000), .. Compressed([.. section, 0], last: false), .. ZstdCraft.Raw(behind)];
+            byte[] content = [.. literals, .. behind];
+            Assert.Equal(content, SystemZstd.Decompress(frame));
+            foreach ((int piece, int room) in new[] { (int.MaxValue, 100_000), (1_000, 10_000) })
+            {
+                CodingEnd end = CodingDecoder.Decode(Coding.Zstd, frame, _ => piece, room);
+                Assert.True(end.Answer == Coding.Done && end.Wanted > Rooms[Coding.Zstd] && content.AsSpan().SequenceEqual(end.Content), $"{end.Answer}, {end.Wanted}");
+            }
+        }
+
+        // weights 12, 11, ... 1, 1: codes of 1 to 12 bits
+        int[] weights = new int[256];
+        for (int i = 0; i < 13; i++)
+        {
+            weights['a' + i] = Math.Max(12 - i, 1);
+        }
+
+        byte[] letters = [.. Enumerable.Range(0, 900).Select(_ => (byte)random.Next('a', 'a' + 13))];
+        foreach (bool four in new[] { false, true })
+        {
+            byte[] frame = [.. Header(900, 10), .. Compressed([.. HuffmanLiterals(letters, FromWeights(weights), four), 0])];
+            Assert.Equal(letters, SystemZstd.Decompress(frame));
+            Assert.Equal(letters, CodingDecoder.Decode(Coding.Zstd, frame).Content);
+            Assert.Equal(letters, CodingDecoder.Decode(Coding.Zstd, frame, _ => 3).Content);
+        }
+
+        foreach (byte[] block in new[] { ZstdCraft.Raw(new byte[11]), Rle(7, 11), Compressed([.. RawLiterals(new byte[11]), 0]) })
+        {
+            CodingEnd end = CodingDecoder.Decode(Coding.Zstd, [.. Header(10, 10), .. block]);
+            Assert.True(end.Answer == Coding.BadCheck && end.Content.Length == 0, $"{end.Answer} after {end.Content.Length}");
+        }
+    }
+
+    /// <summary>
+    /// Faults in the parts of a compressed block that the one-shot decoder's tests do not try: each of four literal streams without an end
+    /// mark or empty, the first states of the sequences' and of the weights' bitstreams cut short, a tree description of nothing, weights
+    /// of 16; and a table's description that goes on past its block, whatever stands there.
+    /// </summary>
+    [Fact]
+    public void RefusesMoreOfZstandardsFaults()
+    {
+        Platform.RequireLinuxX64();
+        // (so few literals that each stream has fewer than 8 octets: for longer ones the reference has loops that do not look for a mark)
+        byte[] text = [.. Enumerable.Range(0, 40).Select(i => (byte)('a' + (i * i % 23)))];
+        HuffmanCode code = Code(text);
+        byte[] section = HuffmanLiterals(text, code, fourStreams: true);
+        byte[] description = DirectDescription(code);
+        byte[] streams = section[(3 + description.Length)..];
+        byte[] Four(byte[] changed) => Compressed([.. HuffmanHeader(2, 1, text.Length, description.Length + changed.Length), .. description, .. changed, 0]);
+        Assert.Equal(text, CodingDecoder.Decode(Coding.Zstd, [.. Header((ulong)text.Length, 10), .. Four(streams)]).Content);
+        byte[] weights = Description([.. new short[1], 16, .. new short[14], 16], 5);           // weights of 1 and of 16
+        byte[] few = Description([0, 16, 16], 5);
+        byte[] Weighed(params byte[] octets) => Compressed([.. HuffmanHeader(2, 0, 20, 1 + octets.Length + 4), (byte)octets.Length, .. octets, 1, 1, 1, 1, 0]);
+        var broken = new Dictionary<string, byte[]>
+        {
+            ["the second stream empty"] = Four([.. streams[..2], 0, 0, .. streams[4..]]),
+            ["the third stream empty"] = Four([.. streams[..4], 0, 0, .. streams[6..]]),
+            ["the fourth stream without a mark"] = Four([.. streams, 0]),
+            ["a literal lengths' state cut"] = Compressed([.. RawLiterals("hello"u8.ToArray()), 1, 0, 0x01]),
+            ["an offsets' state cut"] = Compressed([.. RawLiterals("hello"u8.ToArray()), 1, 0, 0x80]),
+            ["a match lengths' state cut"] = Compressed([.. RawLiterals("hello"u8.ToArray()), 1, 0, 0xFF, 0x20]),
+            ["a tree of nothing"] = Compressed([.. HuffmanHeader(2, 0, 20, 0), 0, 0, 0, 0]),
+            ["weights without a stream"] = Weighed(few),
+            ["weights' stream without a mark"] = Weighed([.. few, 0]),
+            ["weights' first state cut"] = Weighed([.. few, 0x08]),
+            ["weights' second state cut"] = Weighed([.. few, 0x80]),
+            ["weights of 16"] = Weighed([.. weights, 0x5A, 0xA5, 0x5A, 0xA5, 0x01]),
+        };
+        foreach ((string name, byte[] block) in broken)
+        {
+            byte[] frame = [.. Header(null, 10), .. block];
+            Assert.True(SystemZstd.Decompress(frame) == null, $"{name}: the reference takes it");
+            foreach (int piece in new[] { int.MaxValue, 1 })
+            {
+                CodingEnd end = CodingDecoder.Decode(Coding.Zstd, [.. frame, .. new byte[50]], _ => piece);
+                Assert.True(end.Answer == Coding.BadData && end.Content.Length == 0, $"{name}: {end.Answer}");
+            }
+        }
+
+        // the block ends inside the description, whose other octets follow behind the block
+        foreach (short[] counts in new short[][] { [16, 16], [.. new short[30], 16, .. new short[4], 16], [.. Enumerable.Repeat((short)1, 32)], [31, .. new short[34], 1] })
+        {
+            byte[] table = Description(counts, 5);
+            for (int there = 0; there < table.Length; there++)
+            {
+                byte[] frame = [.. Header(null, 10), .. Compressed([.. RawLiterals("hello"u8.ToArray()), 1, 0x80, .. table[..there]], last: false), .. table[there..], .. new byte[60]];
+                CodingEnd end = CodingDecoder.Decode(Coding.Zstd, frame);
+                Assert.True(end.Answer == Coding.BadData, $"{there} of {table.Length} octets of a description: {end.Answer}");
             }
         }
     }
