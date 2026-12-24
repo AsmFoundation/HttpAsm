@@ -377,6 +377,12 @@ own ratios.
 sudo benchmarks/xdp.sh tests/native/bin 15        # BIN holds serve and h3get (tests/native/build.sh)
 ```
 
+### HTTP authentication against .NET's: `credentials.cs`
+
+What a client's Basic and Digest cost beside the code of .NET's own handler for the same work, both called from C#, on one
+core, in paired rounds; each case's two results are compared before it is timed (its head says what each case is and how to
+run it). The run: [results/2026-12-24-1315-credentials.md](results/2026-12-24-1315-credentials.md).
+
 ## Results
 
 **2026-12-11: HTTP/3 against the rivals (M4 step 12f).** `h3.sh`, 5 paired rounds of 8 s, each server on one CPU of the

@@ -137,6 +137,14 @@ HTTPASM_ERROR_QPACK_DECODER_STREAM  equ 40  ; a decoder instruction refused: QPA
 HTTPASM_ERROR_QPACK_LIMIT           equ 41  ; init: a capacity or blocked count past the maximum, or memory too small; an undrained queue
 HTTPASM_ERROR_QPACK_TOO_LARGE       equ 42  ; a field section holds an integer past 62 bits, or is 2 GiB or more: a stream error
                                             ; QPACK_DECOMPRESSION_FAILED (RFC 9204 7.4), the table intact
+; (M5's client, C5) HTTP authentication: why no answer was made, or what a server failed to prove.
+HTTPASM_ERROR_AUTH_CHALLENGE        equ 60  ; no Digest challenge that can be answered
+HTTPASM_ERROR_AUTH_USER             equ 61  ; a user name with a colon or a control character
+HTTPASM_ERROR_AUTH_PASSWORD         equ 62  ; Basic: a password with a control character
+HTTPASM_ERROR_AUTH_COUNT            equ 63  ; the nonce was counted to its end, 2^32 - 1
+HTTPASM_ERROR_AUTH_CONTENT          equ 64  ; qop=auth-int, and no digest of the content
+HTTPASM_ERROR_AUTH_PROOF            equ 65  ; Authentication-Info's rspauth is not this request's
+HTTPASM_ERROR_AUTH_MEMORY           equ 66  ; a session's memory too small, or too few random octets
 
 ; HTTPS clients (M2 step 5): a TLS failure as an error code. httpasm_client_connect_tls and
 ; httpasm_client_send answer -(HTTPASM_ERROR_TLS_ALERT + the alert's description), plus
@@ -281,6 +289,21 @@ endstruc
 
 HTTPASM_SHA1_DIGEST             equ 20      ; octets of a digest
 HTTPASM_SHA1_BLOCK              equ 64      ; octets of a block (HMAC's key padding)
+
+; -----------------------------------------------------------------------------
+; httpasm_md5_ctx: a running MD5 hash (RFC 1321; M5's client, C5: HTTP Digest's oldest algorithm, and nothing else's),
+; 112 octets (struct id 114): SHA-256's layout field for field, the state's last four dwords zero. httpasm_md5_init sets
+; it, _update feeds it, _final writes the digest and wipes it; copying it forks the hash.
+; -----------------------------------------------------------------------------
+struc httpasm_md5_ctx
+    .state:             resd 8      ; A to D of RFC 1321 3.3, as native dwords, then four zeros
+    .length:            resq 1      ; octets fed so far, the buffered ones included
+    .buffer:            resb 64     ; the next block's first .buffered octets
+    .buffered:          resd 1      ; 0-63
+    .reserved:          resd 1
+endstruc
+
+HTTPASM_MD5_DIGEST              equ 16      ; octets of a digest
 
 ; The truncated SHA-2s (M3 step 2, RFC 8018 B.1.2's PRFs): SHA-224 in an httpasm_sha256_ctx,
 ; SHA-512/224 and SHA-512/256 in an httpasm_sha512_ctx, each its own H(0) and digest length.
@@ -1372,6 +1395,74 @@ HTTPASM_COOKIES_PER_DOMAIN          equ 180     ; what the browsers keep (6.1's 
 HTTPASM_COOKIE_OCTETS               equ 4096    ; 6.1's least
 ; httpasm_cookies_clear's flag
 HTTPASM_COOKIES_SESSION             equ 1       ; only the cookies without HTTPASM_COOKIE_PERSISTENT
+
+; -----------------------------------------------------------------------------
+; (M5's client, C5) HTTP authentication (RFC 9110 11, RFC 7616, RFC 7617; semantics/challenge.asm, basic.asm and
+; digest.asm). httpasm.h documents each field and each value.
+; -----------------------------------------------------------------------------
+; httpasm_challenge: one challenge of a WWW-Authenticate or Proxy-Authenticate value (32 octets, struct id 115).
+struc httpasm_challenge
+    .scheme:                        resq 1  ; const uint8_t *: its name, as the value spells it
+    .text:                          resq 1  ; const uint8_t *: its token68 or its parameters; 0: the scheme alone
+    .scheme_length:                 resd 1
+    .text_length:                   resd 1
+    .id:                            resd 1  ; HTTPASM_AUTH_*; 0: a scheme that has none
+    .flags:                         resd 1  ; HTTPASM_CHALLENGE_*
+endstruc
+
+; httpasm_auth_param: one parameter of a challenge, or of an Authentication-Info value (32 octets, struct id 116).
+struc httpasm_auth_param
+    .name:                          resq 1  ; const uint8_t *
+    .value:                         resq 1  ; const uint8_t *: a quoted-string's without its DQUOTEs, else as it stands
+    .name_length:                   resd 1
+    .value_length:                  resd 1
+    .id:                            resd 1  ; HTTPASM_AUTH_PARAM_*; 0: a name that has none
+    .flags:                         resd 1  ; HTTPASM_AUTH_PARAM_QUOTED, _ESCAPED
+endstruc
+
+; httpasm_digest_request: the request a Digest answer is for (40 octets, struct id 117).
+struc httpasm_digest_request
+    .method:                        resq 1  ; const uint8_t *
+    .target:                        resq 1  ; const uint8_t *: the request-target as the request carries it
+    .content:                       resq 1  ; const uint8_t *: the content's digest (httpasm_digest_content_final), or 0
+    .method_length:                 resd 1
+    .target_length:                 resd 1
+    .count:                         resd 1  ; out: its nonce count; 0 without qop
+    .qop:                           resd 1  ; out: the qop it was answered with, HTTPASM_DIGEST_AUTH, _AUTH_INT, or 0
+endstruc
+
+; The schemes: a bit each, so a set of them is one number (httpasm_auth_choose), the stronger the higher.
+HTTPASM_AUTH_BASIC              equ 0x0001
+HTTPASM_AUTH_DIGEST             equ 0x0002
+HTTPASM_AUTH_NTLM               equ 0x0004
+HTTPASM_AUTH_NEGOTIATE          equ 0x0008
+
+HTTPASM_CHALLENGE_TOKEN68       equ 0x0001  ; .text is a token68, not parameters
+HTTPASM_CHALLENGE_PROXY         equ 0x0002  ; a proxy's: Digest's "domain" means nothing then (RFC 7616 3.3)
+
+HTTPASM_AUTH_PARAM_QUOTED       equ 0x0001  ; the value was a quoted-string
+HTTPASM_AUTH_PARAM_ESCAPED      equ 0x0002  ; ... and holds quoted-pairs (httpasm_auth_param_value undoes them)
+
+; The parameters' names: RFC 9110's realm, RFC 7616's and RFC 7617's.
+HTTPASM_AUTH_PARAM_REALM        equ 1
+HTTPASM_AUTH_PARAM_DOMAIN       equ 2
+HTTPASM_AUTH_PARAM_NONCE        equ 3
+HTTPASM_AUTH_PARAM_OPAQUE       equ 4
+HTTPASM_AUTH_PARAM_STALE        equ 5
+HTTPASM_AUTH_PARAM_ALGORITHM    equ 6
+HTTPASM_AUTH_PARAM_QOP          equ 7
+HTTPASM_AUTH_PARAM_CHARSET      equ 8
+HTTPASM_AUTH_PARAM_USERHASH     equ 9
+HTTPASM_AUTH_PARAM_NEXTNONCE    equ 10
+HTTPASM_AUTH_PARAM_RSPAUTH      equ 11
+HTTPASM_AUTH_PARAM_CNONCE       equ 12
+HTTPASM_AUTH_PARAM_NC           equ 13
+
+; Digest's qualities of protection (httpasm_digest_qop, httpasm_digest_request.qop).
+HTTPASM_DIGEST_AUTH             equ 0x0001
+HTTPASM_DIGEST_AUTH_INT         equ 0x0002
+
+HTTPASM_DIGEST_RANDOM           equ 12      ; the fewest random octets a cnonce is made of
 
 ; httpasm_x509_crl_extensions: what httpasm_crl_extensions read (176 octets, struct id 56). The
 ; authority key identifier's three fields keep httpasm_x509_extensions' spacing (ex_p_aki).

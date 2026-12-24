@@ -1,0 +1,434 @@
+/*
+ * residue.c - what a call leaves of a secret where nobody looks after it: on the stack below its caller, and in the registers a callee
+ * may leave anything in. (M5's client, C5) HTTP's Basic and Digest: the user name, the password, H(A1) and everything made of them.
+ *
+ * Looking for the secret itself is not enough: a hash's message schedule, its state between two blocks or a digest's words in the other
+ * byte order give it away as well as its octets do, and no list of such forms is ever whole. So each call runs twice, with two
+ * secrets of one length and one kind in the same places of memory, on the same stretch of stack painted the same, its registers all the
+ * same before it: then whatever differs afterwards was made of the secret. Nothing may differ, but for what the call gives out to
+ * everybody: the response of a request, and the user name's hash where Digest sends that (known_word).
+ *
+ * The calls: httpasm_md5 of the password (its stack alone: what a hash leaves in registers is its caller's to clear, as with the library's
+ * other hashes); httpasm_basic_write, and what it refuses; and for challenges of each hash, plain and -sess, with and without a qop, with userhash:
+ * httpasm_digest_init, httpasm_digest_write, httpasm_digest_verify of a wrong proof (what the right one would have been is no less a
+ * secret), httpasm_digest_next. At each CPU tier the machine has.
+ * Two controls come first, each of which must be seen: a function that leaves the password in its frame, and one that leaves half of it
+ * in xmm7. And each call must keep rbx, rbp, r12 to r15, the stack pointer and a clear direction flag, as registers.c has it.
+ *
+ * Usage: residue
+ * Exit status: 0 when nothing was left; 1 when something was (printed: where, and the two values); 2 on a setup error.
+ * Build: tests/native/build.sh.
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "httpasm.h"
+
+enum {
+    DEPTH = 64 * 1024,      /* the stretch of stack a call gets */
+    PAINT = 0xA5,
+    STATE = 4096,           /* room for XSAVE's area: 2,696 octets with AVX-512 */
+    STATE_HEADER = 512,     /* where its header begins: which parts are in use says nothing about what is in them */
+    STATE_BEGINS = 576,     /* and where the parts behind it do */
+    REGISTERS = 18,
+    A_LENGTH = 1 << 20,     /* an answer that is expected to be the octets of a text, whatever they are */
+};
+
+/* What spent works with, reached rip-relative: a register that held an address could not be looked at. */
+__attribute__((visibility("hidden"))) uint64_t spent_registers[REGISTERS];      /* rax rcx rdx rsi rdi r8-r11, rbx rbp r12-r15, rsp, the flags */
+__attribute__((visibility("hidden"), aligned(64))) uint8_t spent_before[STATE];  /* the vector registers every call begins with */
+__attribute__((visibility("hidden"), aligned(64))) uint8_t spent_after[STATE];   /* and what it left in them */
+__attribute__((visibility("hidden"))) uint64_t spent_stack, spent_function;
+
+/* What rbx, rbp and r12 to r15 hold when a call begins. */
+static const uint64_t kept[6] = { 0x1b1b1b1b1b1b1b1b, 0x2b2b2b2b2b2b2b2b, 0x3c3c3c3c3c3c3c3c, 0x4d4d4d4d4d4d4d4d, 0x5e5e5e5e5e5e5e5e, 0x6f6f6f6f6f6f6f6f };
+
+/* spent(function, arguments, top): calls a function of up to ten integer arguments on the stack below top (16-aligned), and stores every
+ * register as the call left it before anything else touches one. (0xE7: x87, SSE, AVX and AVX-512's three; what the CPU lacks of them
+ * is ignored.) */
+__asm__(
+    "    .intel_syntax noprefix\n"
+    "    .text\n"
+    "    .p2align 4\n"
+    "    .globl spent\n"
+    "    .hidden spent\n"
+    "    .type spent, @function\n"
+    "spent:\n"
+    "    push    rbx\n"
+    "    push    rbp\n"
+    "    push    r12\n"
+    "    push    r13\n"
+    "    push    r14\n"
+    "    push    r15\n"
+    "    mov     [rip + spent_stack], rsp\n"
+    "    mov     [rip + spent_function], rdi\n"
+    "    mov     r10, rsi\n"
+    "    mov     rsp, rdx\n"
+    "    push    qword ptr [r10 + 72]\n"
+    "    push    qword ptr [r10 + 64]\n"
+    "    push    qword ptr [r10 + 56]\n"
+    "    push    qword ptr [r10 + 48]\n"
+    "    mov     eax, 0xE7\n"
+    "    xor     edx, edx\n"
+    "    xrstor64 [rip + spent_before]\n"
+    "    mov     rdi, [r10]\n"
+    "    mov     rsi, [r10 + 8]\n"
+    "    mov     rdx, [r10 + 16]\n"
+    "    mov     rcx, [r10 + 24]\n"
+    "    mov     r8, [r10 + 32]\n"
+    "    mov     r9, [r10 + 40]\n"
+    "    movabs  rbx, 0x1b1b1b1b1b1b1b1b\n"
+    "    movabs  rbp, 0x2b2b2b2b2b2b2b2b\n"
+    "    movabs  r12, 0x3c3c3c3c3c3c3c3c\n"
+    "    movabs  r13, 0x4d4d4d4d4d4d4d4d\n"
+    "    movabs  r14, 0x5e5e5e5e5e5e5e5e\n"
+    "    movabs  r15, 0x6f6f6f6f6f6f6f6f\n"
+    "    xor     r11d, r11d\n"
+    "    xor     r10d, r10d\n"
+    "    mov     rax, [rip + spent_function]\n"
+    "    call    rax\n"
+    "    mov     [rip + spent_registers], rax\n"
+    "    mov     [rip + spent_registers + 8], rcx\n"
+    "    mov     [rip + spent_registers + 16], rdx\n"
+    "    mov     [rip + spent_registers + 24], rsi\n"
+    "    mov     [rip + spent_registers + 32], rdi\n"
+    "    mov     [rip + spent_registers + 40], r8\n"
+    "    mov     [rip + spent_registers + 48], r9\n"
+    "    mov     [rip + spent_registers + 56], r10\n"
+    "    mov     [rip + spent_registers + 64], r11\n"
+    "    mov     [rip + spent_registers + 72], rbx\n"
+    "    mov     [rip + spent_registers + 80], rbp\n"
+    "    mov     [rip + spent_registers + 88], r12\n"
+    "    mov     [rip + spent_registers + 96], r13\n"
+    "    mov     [rip + spent_registers + 104], r14\n"
+    "    mov     [rip + spent_registers + 112], r15\n"
+    "    mov     [rip + spent_registers + 120], rsp\n"
+    "    mov     rsp, [rip + spent_stack]\n"                /* (pushfq writes: not on the stack that is looked at) */
+    "    pushfq\n"
+    "    pop     rax\n"
+    "    mov     [rip + spent_registers + 128], rax\n"
+    "    cld\n"
+    "    mov     eax, 0xE7\n"
+    "    xor     edx, edx\n"
+    "    xsave64 [rip + spent_after]\n"
+    "    pop     r15\n"
+    "    pop     r14\n"
+    "    pop     r13\n"
+    "    pop     r12\n"
+    "    pop     rbp\n"
+    "    pop     rbx\n"
+    "    ret\n"
+    "    .size spent, . - spent\n"
+    /* leaves_in_xmm7(password): the second control */
+    "    .p2align 4\n"
+    "    .globl leaves_in_xmm7\n"
+    "    .hidden leaves_in_xmm7\n"
+    "    .type leaves_in_xmm7, @function\n"
+    "leaves_in_xmm7:\n"
+    "    movq    xmm7, qword ptr [rdi]\n"
+    "    xor     eax, eax\n"
+    "    ret\n"
+    "    .size leaves_in_xmm7, . - leaves_in_xmm7\n"
+    "    .att_syntax\n");
+void spent(const void *function, const uint64_t *arguments, uint8_t *top);
+int leaves_in_xmm7(const uint8_t *password);
+
+/* leaves_in_frame: the first control: what a function that forgets its frame does. */
+static int leaves_in_frame(const uint8_t *secret)
+{
+    volatile uint8_t copy[16];
+    for (size_t i = 0; i < sizeof copy; i++)
+        copy[i] = secret[i];
+    return copy[0] == 0;
+}
+
+/* The secrets: two of each, of one length, so that a call goes the same way for both, and otherwise as different as they can be: the last
+ * octets of one password are 63 in Base64, the other's are not. A second pair is so short that it is looked at an octet at a time. */
+static const char *const all_users[2][2] = { { "Mufasa the lion", "Zazuzu our bird" }, { "Leo", "sim" } };
+static const char *const all_passwords[2][2] = { { "Circle of Life, and more to be hash\xFF\xF0", "Square my Beef: not fewer 0f octets, " }, { "\xFF\xF0?", "abc" } };
+static const char *const *users = all_users[0], *const *passwords = all_passwords[0];
+/* The octet of a name or a password that is refused stands at another place in each of the two: where it stands is no less theirs. */
+static size_t refused_at(const char *secret, int which) { return which == 0 ? 0 : strlen(secret) - 1; }
+static uint8_t user[32], password[64];
+
+/* Everything a call reads or writes, at the same addresses for both secrets. */
+static uint8_t memory[2048] __attribute__((aligned(16))), after[2048] __attribute__((aligned(16))), text[1024];
+static httpasm_challenge challenge;
+static httpasm_digest_request request;
+static uint8_t body[32], digest[16];
+static const uint8_t draw[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+static const char wrong[] = "rspauth=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"", wrong_md5[] = "rspauth=\"0123456789abcdef0123456789abcdef\"";
+static const char next_nonce[] = "nextnonce=\"another nonce\"";
+
+/* The challenges: each hash with a nonce so short that a last block still holds H(A1)'s digits, and with a long one. */
+static const char *const challenges[] = {
+    "Digest realm=\"r\", nonce=\"n\", qop=auth",
+    "Digest realm=\"r\", nonce=\"n\"",
+    "Digest realm=\"http-auth@example.org\", nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", qop=\"auth-int\", algorithm=MD5-sess, userhash=true",
+    "Digest realm=\"r\", nonce=\"n\", algorithm=SHA-256",
+    "Digest realm=\"r\", nonce=\"n\", algorithm=SHA-256-sess, qop=auth, userhash=true",
+    "Digest realm=\"http-auth@example.org\", nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", qop=\"auth-int\", algorithm=SHA-256",
+    "Digest realm=\"r\", nonce=\"n\", algorithm=SHA-512-256",
+    "Digest realm=\"r\", nonce=\"n\", algorithm=SHA-512-256-sess, qop=auth, userhash=true",
+    "Digest realm=\"http-auth@example.org\", nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", qop=\"auth-int\", algorithm=SHA-512-256",
+};
+
+enum kind { IN_FRAME, IN_XMM7, HASH, BASIC, BASIC_USER, BASIC_PASSWORD, INIT, INIT_USER, WRITE, VERIFY, NEXT };
+
+/* What a call left, for each of the two secrets; and what it gave out, which may be left: hashes in hexadecimal digits. */
+static struct left {
+    uint8_t stack[DEPTH], state[STATE];
+    uint64_t registers[REGISTERS];
+    char known[2][65];
+} left[2];
+static uint8_t stack[DEPTH] __attribute__((aligned(4096)));
+static int failures;
+
+/* session: a session of the secrets in `memory`, made outside the call that is looked at. */
+static void session(void)
+{
+    if (httpasm_digest_init((httpasm_digest *)memory, sizeof memory, &challenge, user, strlen(users[0]), password, strlen(passwords[0]), draw, sizeof draw) != 0) {
+        fprintf(stderr, "residue: a challenge was refused\n");
+        exit(2);
+    }
+}
+
+/* between: the octets of `text` behind `name` up to the next DQUOTE, into known[at]. */
+static void between(struct left *l, int at, const char *name)
+{
+    const char *found = strstr((const char *)text, name);
+    if (found != NULL)
+        snprintf(l->known[at], sizeof l->known[at], "%.*s", (int)strcspn(found + strlen(name), "\""), found + strlen(name));
+}
+
+/* run: one kind of call with the secrets of one kind, and what it left kept. Returns its answer. */
+static int64_t run(enum kind kind, int which)
+{
+    struct left *l = &left[which];
+    uint64_t a[10] = { 0 };
+    const void *function = NULL;
+    memset(l->known, 0, sizeof l->known);
+    memcpy(user, users[which], strlen(users[which]));
+    memcpy(password, passwords[which], strlen(passwords[which]));
+    if (kind == BASIC_USER || kind == INIT_USER)
+        user[refused_at(users[which], which)] = ':';
+    if (kind == BASIC_PASSWORD)
+        password[refused_at(passwords[which], which)] = 1;
+    const uint64_t u = strlen(users[which]), p = strlen(passwords[which]);
+    memset(text, 0, sizeof text);
+    memset(after, 0, sizeof after);
+    memset(&request, 0, sizeof request);
+    request.method = (const uint8_t *)"GET";
+    request.method_length = 3;
+    request.target = (const uint8_t *)"/dir/index.html";
+    request.target_length = 15;
+    request.content = body;
+    switch (kind) {
+    case IN_FRAME:
+        function = (const void *)leaves_in_frame;
+        a[0] = (uint64_t)password;
+        break;
+    case IN_XMM7:
+        function = (const void *)leaves_in_xmm7;
+        a[0] = (uint64_t)password;
+        break;
+    case HASH:
+        function = (const void *)httpasm_md5;
+        a[0] = (uint64_t)password, a[1] = p, a[2] = (uint64_t)digest;
+        break;
+    case BASIC:
+    case BASIC_USER:
+    case BASIC_PASSWORD:
+        function = (const void *)httpasm_basic_write;
+        a[0] = (uint64_t)text, a[1] = sizeof text, a[2] = (uint64_t)user, a[3] = u, a[4] = (uint64_t)password, a[5] = p;
+        break;
+    case INIT:
+    case INIT_USER:
+        memset(memory, 0, sizeof memory);
+        function = (const void *)httpasm_digest_init;
+        a[0] = (uint64_t)memory, a[1] = sizeof memory, a[2] = (uint64_t)&challenge, a[3] = (uint64_t)user, a[4] = u, a[5] = (uint64_t)password, a[6] = p;
+        a[7] = (uint64_t)draw, a[8] = sizeof draw;
+        break;
+    case WRITE:
+        session();
+        function = (const void *)httpasm_digest_write;
+        a[0] = (uint64_t)memory, a[1] = (uint64_t)&request, a[2] = (uint64_t)text, a[3] = sizeof text;
+        break;
+    case VERIFY:
+        session();
+        if (httpasm_digest_write((httpasm_digest *)memory, &request, text, sizeof text) <= 0)
+            exit(2);
+        function = (const void *)httpasm_digest_verify;
+        a[0] = (uint64_t)memory, a[1] = (uint64_t)&request;
+        a[2] = (uint64_t)(httpasm_digest_strength(&challenge) == 1 ? wrong_md5 : wrong);
+        a[3] = strlen((const char *)a[2]);
+        break;
+    case NEXT:
+        session();
+        function = (const void *)httpasm_digest_next;
+        a[0] = (uint64_t)memory, a[1] = (uint64_t)next_nonce, a[2] = sizeof next_nonce - 1, a[3] = (uint64_t)after, a[4] = sizeof after;
+        break;
+    }
+    memset(stack, PAINT, sizeof stack);
+    memset(spent_after, 0, sizeof spent_after);
+    spent(function, a, stack + sizeof stack);
+    memcpy(l->stack, stack, sizeof stack);
+    memcpy(l->state, spent_after, sizeof spent_after);
+    memcpy(l->registers, spent_registers, sizeof spent_registers);
+    /* what goes over the network: the response, and a hashed user name */
+    if (kind == INIT && httpasm_digest_write((httpasm_digest *)memory, &request, text, sizeof text) <= 0)
+        exit(2);
+    if (kind == WRITE)
+        between(l, 0, "response=\"");
+    if (kind == HASH)
+        for (int i = 0; i < 16; i++)
+            snprintf(l->known[0] + 2 * i, 3, "%02x", digest[i]);
+    if (kind >= INIT && strstr((const char *)text, "userhash=true") != NULL)
+        between(l, 1, "username=\"");
+    httpasm_digest_wipe((httpasm_digest *)memory);
+    return (int64_t)l->registers[0];
+}
+
+/* known_word: whether four octets are a part of what a call gave out: four of a hash's digits, or a word of the hash in either byte
+ * order. */
+static int known_word(const struct left *l, uint32_t word)
+{
+    for (int i = 0; i < 2; i++) {
+        size_t n = strlen(l->known[i]);
+        for (size_t k = 0; k + 4 <= n; k++)
+            if (memcmp(l->known[i] + k, &word, 4) == 0)
+                return 1;
+        for (size_t k = 0; k + 8 <= n; k += 8) {
+            unsigned value = 0;
+            if (sscanf(l->known[i] + k, "%8x", &value) == 1 && (value == word || __builtin_bswap32(value) == word))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* differences: the places of two stretches of memory, by four octets, whose octets differ and are not known ones: how many, the first
+ * in *first. */
+static size_t differences(const uint8_t *one, const uint8_t *other, size_t from, size_t to, size_t *first)
+{
+    size_t count = 0;
+    for (size_t i = from; i < to; i += 4) {
+        uint32_t a, b;
+        memcpy(&a, one + i, 4);
+        memcpy(&b, other + i, 4);
+        if (a != b && !(known_word(&left[0], a) && known_word(&left[1], b)) && count++ == 0)
+            *first = i;
+    }
+    return count;
+}
+
+/* look: one kind of call with both secrets: what they left, compared. Returns whether anything of the secret was left; prints it when
+ * nothing may be. */
+static int look(const char *what, const char *tier, enum kind kind, int64_t expected)
+{
+    int64_t one = run(kind, 0), other = run(kind, 1);      /* (each whole: a declarator's initializer is sequenced) */
+    size_t at = 0, n;
+    int seen = 0, quiet = kind == IN_FRAME || kind == IN_XMM7;
+    if (kind != HASH && (one != other || (expected == A_LENGTH ? one <= 0 : one != expected))) {
+        printf("residue: %s at %s: answered %lld and %lld\n", what, tier, (long long)one, (long long)other);
+        failures++;
+        return 0;
+    }
+    if ((n = differences(left[0].stack, left[1].stack, 0, DEPTH, &at)) != 0) {
+        seen = 1;
+        if (!quiet)
+            printf("residue: %s at %s: %zu words of the stack differ, the first %zu octets below the caller's: %02x%02x%02x%02x and %02x%02x%02x%02x\n", what, tier, n,
+                   DEPTH - at, left[0].stack[at], left[0].stack[at + 1], left[0].stack[at + 2], left[0].stack[at + 3], left[1].stack[at], left[1].stack[at + 1],
+                   left[1].stack[at + 2], left[1].stack[at + 3]);
+    }
+    n = differences(left[0].state, left[1].state, 0, STATE_HEADER, &at);
+    n += differences(left[0].state, left[1].state, STATE_BEGINS, STATE, &at);
+    if (kind != HASH && n != 0) {
+        seen = 1;
+        if (!quiet)
+            printf("residue: %s at %s: %zu words of the vector registers differ, the first at %zu of XSAVE's area\n", what, tier, n, at);
+    }
+    n = differences((const uint8_t *)left[0].registers, (const uint8_t *)left[1].registers, 0, sizeof left[0].registers, &at);
+    if (kind != HASH && n != 0) {
+        seen = 1;
+        if (!quiet)
+            printf("residue: %s at %s: general register %zu differs: %016llx and %016llx\n", what, tier, at / 8, (unsigned long long)left[0].registers[at / 8],
+                   (unsigned long long)left[1].registers[at / 8]);
+    }
+    for (int which = 0; which < 2; which++) {
+        const uint64_t *r = left[which].registers;
+        if (memcmp(r + 9, kept, sizeof kept) != 0 || r[15] != (uint64_t)(stack + DEPTH - 32) || (r[16] & 0x400) != 0) {
+            printf("residue: %s at %s: a register that a callee keeps came back changed\n", what, tier);
+            failures++;
+            break;
+        }
+    }
+    if (seen && !quiet)
+        failures++;
+    return seen;
+}
+
+/* every_call: each call at one tier with the pair of secrets that `users` and `passwords` name. Returns how many. */
+static int every_call(const char *tier)
+{
+    static const struct { const char *name; enum kind kind; int64_t expected; } kinds[] = {
+        { "digest_init", INIT, 0 }, { "digest_init, a user name refused", INIT_USER, 0xFFFFFFFF & -(int64_t)HTTPASM_ERROR_AUTH_USER }, { "digest_write", WRITE, A_LENGTH },
+        { "digest_verify", VERIFY, 0xFFFFFFFF & -(int64_t)HTTPASM_ERROR_AUTH_PROOF }, { "digest_next", NEXT, 1 },
+    };
+    int calls = 4;
+    look("md5", tier, HASH, 0);
+    look("basic_write", tier, BASIC, A_LENGTH);
+    look("basic_write, a user name refused", tier, BASIC_USER, -HTTPASM_ERROR_AUTH_USER);
+    look("basic_write, a password refused", tier, BASIC_PASSWORD, -HTTPASM_ERROR_AUTH_PASSWORD);
+    for (size_t i = 0; i < sizeof challenges / sizeof challenges[0]; i++) {
+        size_t offset = 0;
+        char what[256];
+        if (httpasm_challenge_next((const uint8_t *)challenges[i], strlen(challenges[i]), &offset, &challenge) != 1) {
+            fprintf(stderr, "residue: no challenge: %s\n", challenges[i]);
+            exit(2);
+        }
+        for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
+            snprintf(what, sizeof what, "%s (%s)", kinds[k].name, challenges[i]);
+            look(what, tier, kinds[k].kind, kinds[k].expected);
+            calls++;
+        }
+    }
+    return calls;
+}
+
+int main(void)
+{
+    static const struct { const char *name; uint64_t cap; } tiers[] = {
+        { "v1", HTTPASM_CPU_CAP_V1 }, { "v2", HTTPASM_CPU_CAP_V2 }, { "v3", HTTPASM_CPU_CAP_V3 }, { "v4", HTTPASM_CPU_ALL },
+    };
+    memset(body, 0x5C, sizeof body);
+    __asm__ volatile("xsave64 %0" : "=m"(spent_before) : "a"(0xE7), "d"(0) : "memory");
+    int controls = look("the first control", "any tier", IN_FRAME, 0);
+    controls += look("the second control", "any tier", IN_XMM7, 0);
+    if (controls != 2 || failures != 0) {
+        fprintf(stderr, "residue: %d of the 2 controls were seen: this check sees nothing\n", controls);
+        return 1;
+    }
+    int calls = 0;
+    for (int pair = 0; pair < 2; pair++) {
+        users = all_users[pair];
+        passwords = all_passwords[pair];
+        if (strlen(users[0]) != strlen(users[1]) || strlen(passwords[0]) != strlen(passwords[1])) {
+            fprintf(stderr, "residue: two secrets of different lengths\n");
+            return 2;
+        }
+        for (size_t t = 0; t < sizeof tiers / sizeof tiers[0]; t++) {
+            httpasm_cpu_limit(tiers[t].cap);
+            calls += every_call(tiers[t].name);
+        }
+    }
+    httpasm_cpu_limit(HTTPASM_CPU_ALL);
+    if (failures != 0) {
+        printf("residue: FAILED: %d of %d calls\n", failures, calls);
+        return 1;
+    }
+    printf("residue: both controls seen; %d calls with two secrets each left nothing that differs, on the stack or in a register\n", calls);
+    return 0;
+}

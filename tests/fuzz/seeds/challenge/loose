@@ -1,0 +1,5 @@
+Basic realm=NETGEAR DG834G
+Digest realm=, nonce=ab/c==, opaque=
+, ,, Basic ,, realm = "x" ,	, Digest nonce="1" , 
+Basic realm="a"; charset="UTF-8"
+Basic realm='x', y=(z) "loose, string" w

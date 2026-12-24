@@ -375,8 +375,9 @@ internal static class Pages
             + "nothing to TLS 1.2 past the documents of milestone 3.",
         ["RFC2268"] = "`Rc2Tests`: the RFC's eight test vectors read from the pinned text, and a model of the RFC in C# held "
             + "to them and to .NET on random keys.",
-        ["RFC1321"] = "Being built with milestone 5's credentials (Digest's first algorithm): the RFC's own test suite, and .NET's MD5 on "
-            + "random messages.",
+        ["RFC1321"] = "`Md5Tests`: the RFC's own test suite (A.5), and .NET's MD5 on random messages of every length to 1,000 octets and on "
+            + "messages cut at every place; its constants computed again from the RFC's formula by `specs/md5.cs`, in CI; the "
+            + "`credentials` fuzzer.",
         ["RFC1952"] = "Being built with milestone 5's content codings: what gzip and zlib write, decompressed octet for octet, and a fuzzer "
             + "beside zlib.",
         ["RFC3986"] = "Being built with milestone 5's redirects: the examples of its section 5.4, normal and abnormal, and .NET's Uri on "

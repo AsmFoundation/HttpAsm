@@ -106,6 +106,10 @@ extern httpasm_sha1_init            ; void (httpasm_sha1_ctx *h): SHA-1, for the
 extern httpasm_sha1_update          ; void (httpasm_sha1_ctx *h, const uint8_t *data, size_t n)
 extern httpasm_sha1_final           ; void (httpasm_sha1_ctx *h, uint8_t digest[20]): wipes h
 extern httpasm_sha1                 ; void (const uint8_t *data, size_t n, uint8_t digest[20])
+extern httpasm_md5_init             ; void (httpasm_md5_ctx *h): MD5, for HTTP Digest alone (C5)
+extern httpasm_md5_update           ; void (httpasm_md5_ctx *h, const uint8_t *data, size_t n)
+extern httpasm_md5_final            ; void (httpasm_md5_ctx *h, uint8_t digest[16]): wipes h
+extern httpasm_md5                  ; void (const uint8_t *data, size_t n, uint8_t digest[16])
 extern httpasm_sha224_init          ; void (httpasm_sha256_ctx *h): SHA-224 in SHA-256's context (fed by _sha256_update)
 extern httpasm_sha224_final         ; void (httpasm_sha256_ctx *h, uint8_t digest[28]): wipes h
 extern httpasm_sha224               ; void (const uint8_t *data, size_t n, uint8_t digest[28])
@@ -385,6 +389,30 @@ extern httpasm_field_value_scan     ; size_t (const uint8_t *p, size_t n)
 extern httpasm_field_id             ; uint32_t (const uint8_t *name, size_t n)
 extern httpasm_field_name           ; const uint8_t * (uint32_t id, size_t *length)
 extern httpasm_alt_svc_next         ; int (value, length, offset, httpasm_alt_svc *): 1, 2 "clear", 0, -1 (C4c)
+; HTTP authentication (M5's client, C5: RFC 9110 11, RFC 7616, RFC 7617)
+extern httpasm_challenge_next       ; int (value, length, offset, httpasm_challenge *): 1, 0 the end, -1 malformed
+extern httpasm_auth_param_next      ; int (text, length, offset, httpasm_auth_param *): 1, 0 the end, -1 malformed
+extern httpasm_auth_param_value     ; size_t (httpasm_auth_param *, out, capacity): its octets, the quoted-pairs undone
+extern httpasm_auth_choose          ; uint32_t (fields, count, field id, schemes, httpasm_challenge *): HTTPASM_AUTH_* or 0
+extern httpasm_basic_text_length    ; size_t (user_length, password_length)
+extern httpasm_basic_write          ; int64_t (out, capacity, user, user_length, password, password_length)
+extern httpasm_basic_covers         ; int (authenticated, authenticated_length, target, target_length): 1, 0
+extern httpasm_digest_strength      ; int (httpasm_challenge *): 0 not to be answered, 1 MD5, 2 a SHA-2
+extern httpasm_digest_stale         ; int (httpasm_challenge *): 1, 0
+extern httpasm_digest_size          ; size_t (httpasm_challenge *, user_length)
+extern httpasm_digest_init          ; int (httpasm_digest *, size, httpasm_challenge *, user, user_length, password,
+                                    ;   password_length, random, random_length): 0 or -HTTPASM_ERROR_AUTH_*
+extern httpasm_digest_wipe          ; void (httpasm_digest *)
+extern httpasm_digest_qop           ; uint32_t (httpasm_digest *): HTTPASM_DIGEST_AUTH, _AUTH_INT
+extern httpasm_digest_text_length   ; size_t (httpasm_digest *, target_length)
+extern httpasm_digest_write         ; int64_t (httpasm_digest *, httpasm_digest_request *, out, capacity)
+extern httpasm_digest_verify        ; int (httpasm_digest *, httpasm_digest_request *, info, length): 1, 0, -error
+extern httpasm_digest_next_size     ; size_t (httpasm_digest *, length)
+extern httpasm_digest_next          ; int (httpasm_digest *, info, length, httpasm_digest *next, size): 1, 0, -error
+extern httpasm_digest_covers        ; int (httpasm_digest *, origin, origin_length, target, target_length): 1, 0
+extern httpasm_digest_content_init  ; void (httpasm_digest *, httpasm_sha512_ctx *h)
+extern httpasm_digest_content_update ; void (httpasm_digest *, httpasm_sha512_ctx *h, data, n)
+extern httpasm_digest_content_final ; void (httpasm_digest *, httpasm_sha512_ctx *h, out): 16 or 32 octets; wipes h
 extern httpasm_h1_parse_request     ; int64_t (buf, len, scan_from, limits, request, fields)
 extern httpasm_h1_parse_response    ; int64_t (buf, len, scan_from, limits, request_method, head, fields)
 extern httpasm_h1_chunked_decode    ; int64_t (state, in, len, produced)

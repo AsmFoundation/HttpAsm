@@ -130,6 +130,8 @@ internal sealed class Header
         new("CPU tiers", "cpu", "CPU tiers", "Basics"),
         new("Randomness", "random", "Randomness", "Basics"),
         new("Field rules", "field-rules", "Field rules", "HTTP"),
+        // (M5's client, C5) Challenges, Basic, Digest: what a client answers a 401 or a 407 with.
+        new("HTTP authentication", "authentication", "Authentication", "HTTP"),
         new("HTTP/1.1 (RFC 9112)", "http1", "HTTP/1.1", "HTTP"),
         new("HPACK (RFC 7541)", "hpack", "HPACK", "HTTP"),
         new("HTTP/2 (RFC 9113)", "http2", "HTTP/2", "HTTP"),

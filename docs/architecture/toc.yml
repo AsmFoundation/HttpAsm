@@ -34,6 +34,8 @@
     href: http/redirects.md
   - name: Cookies
     href: http/cookies.md
+  - name: Authentication
+    href: http/authentication.md
   - name: Limits, floods and timeouts
     href: http/limits.md
 - name: QUIC

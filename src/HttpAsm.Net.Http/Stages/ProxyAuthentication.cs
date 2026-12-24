@@ -1,0 +1,73 @@
+using System.Net;
+
+namespace HttpAsm.Net.Http.Stages;
+
+/// <summary>
+/// (C5) What a proxy that wants to know who asks is answered: one object for a proxy and its credentials, for as long as the handler lives, so
+/// that what the proxy took once need not be found out again. <see cref="HttpConnectionHandler"/> asks it, for it knows which proxy a request
+/// goes through; how a challenge is read and answered is one thing for proxies and origins, <c>AuthenticationHelper</c>'s.
+/// </summary>
+/// <param name="proxy">The proxy's URI: what its credentials are looked up by, never the origin's.</param>
+/// <param name="credentials">The proxy's credentials: <see cref="IWebProxy.Credentials"/>, or the options' for the system's proxy.</param>
+/// <remarks>
+/// <para>
+/// A proxy asks in two places. One that reads the requests (an http origin) answers a request with 407, an answer as any other:
+/// <see cref="SendAsync"/>. One that is asked for a tunnel (an https origin) refuses the CONNECT, which no request ever sees, for the engine
+/// dials by itself and for several requests at once: <see cref="AnswerTunnelAsync"/>.
+/// </para>
+/// <para>
+/// The seam between two parts of C5, written before either: it answers nothing yet - a 407 goes to the caller and a refused tunnel stays
+/// refused, as for a proxy without credentials.
+/// </para>
+/// </remarks>
+internal sealed class ProxyAuthentication(Uri proxy, ICredentials credentials)
+{
+    /// <summary>The proxy's URI.</summary>
+    internal Uri Proxy { get; } = proxy;
+
+    /// <summary>Its credentials.</summary>
+    internal ICredentials Credentials { get; } = credentials;
+
+    /// <summary>Sends a request through a proxy that reads it, and answers the proxy's 407 where the credentials can: .NET's
+    /// SendWithProxyAuthAsync.</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="async">False for a caller that blocks its own thread until the answer.</param>
+    /// <param name="exchange">One exchange over this proxy, whichever origin the request names: each repeat goes through it again.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The answer: the origin's, or the proxy's own 407 where nothing can be said to it.</returns>
+    /// <exception cref="HttpRequestException">An exchange failed.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    internal ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, bool async, HttpMessageHandlerStage exchange, CancellationToken cancellationToken) =>
+        exchange.SendAsync(request, async, cancellationToken);
+
+    /// <summary>
+    /// The Proxy-Authorization value for the CONNECT that a dial is about to send: the answer to the engine's on_tunnel (httpasm.h).
+    /// </summary>
+    /// <param name="question">Which CONNECT, and what became of the one before it.</param>
+    /// <param name="cancellationToken">Cancelled when the engine is disposed: nobody waits for the value then.</param>
+    /// <returns>The value, for the caller to wipe once the engine has it; null: none, and a refusal stands.</returns>
+    /// <remarks>
+    /// For a dial's first CONNECT (<see cref="TunnelQuestion.Refused"/> 0) it answers at once and from what it knows, asking no
+    /// <see cref="ICredentials"/>, so the engine's own thread may call it. After a refusal it may take its time - a program's
+    /// credentials may ask a person, Kerberos a server -: call it from the pool. The dial's window runs on meanwhile
+    /// (<see cref="HttpAsmClientOptions.ConnectTimeout"/>).
+    /// </remarks>
+    internal ValueTask<byte[]?> AnswerTunnelAsync(TunnelQuestion question, CancellationToken cancellationToken) => new((byte[]?)null);
+}
+
+/// <summary>
+/// (C5) One CONNECT that waits for its Proxy-Authorization: the engine's on_tunnel with what its answer needs, copied, for the engine's own memory is
+/// valid during its call alone.
+/// </summary>
+/// <param name="Origin">The CONNECT's request-target, the origin's host and port ("www.example.org:443"): what Digest hashes as its uri.</param>
+/// <param name="Number">The question's number, unlike any other of the process.</param>
+/// <param name="Refused">The number of the question before it, whose CONNECT the proxy refused; 0 for a dial's first. NTLM's and Negotiate's
+/// second message is made from the state of the first, and two dials may be on their way at once: this says which of them it is. Footgun: a dial
+/// that ends says so to nobody, so whoever keeps a state by this number lets it go by itself, once the dial's window must be over.</param>
+/// <param name="Status">The refusal's status; 0 without one. Only a 407 asks for credentials.</param>
+/// <param name="Challenges">The refusal's Proxy-Authenticate values, each field's octets, in their order; empty without any.</param>
+/// <param name="SameConnection">Whether the CONNECT goes over the connection that the refusal came by. What a scheme proves for a connection
+/// (NTLM) is worth nothing on the next one.</param>
+/// <param name="EndPoint">What binds a token to the TLS connection with the proxy (RFC 5929's tls-server-end-point: the hash of its
+/// certificate); empty for a proxy that is spoken to in the clear.</param>
+internal readonly record struct TunnelQuestion(string Origin, ulong Number, ulong Refused, int Status, byte[][] Challenges, bool SameConnection, byte[] EndPoint);

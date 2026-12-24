@@ -22,6 +22,9 @@ tests/fuzz/.work/
 benchmarks/.build/
 benchmarks/.ab/
 
+# Reference clones for reading, never committed: refs/dotnet is dotnet/runtime at the tag its copied files name
+refs/
+
 # The documentation site DocFX builds from docs/ (dotnet docfx build docs/docfx.json; the docs
 # workflow publishes it), with llms.cs's and og.cs's additions
 docs/_site/
