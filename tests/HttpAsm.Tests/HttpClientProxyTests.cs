@@ -361,9 +361,23 @@ public sealed class HttpClientProxyTests
         Assert.Equal(["origin.test"], origin.ServerNames);
         Assert.Equal((1, 1), (through.Connections, origin.Connections));
         Assert.Equal(proxy == "https" ? ["localhost"] : [], through.ServerNames);
-        // An https proxy is asked in HTTP/1.1. Ours says so in its TLS handshake (RFC 7301), which a proxy that also speaks HTTP/2 goes by; .NET's says nothing.
         origin.Dispose();
         through.AssertNoFailures();
+    }
+
+    /// <summary>An https proxy is asked in HTTP/1.1. Ours says so in its TLS handshake (RFC 7301), which a proxy that speaks HTTP/2 as well goes by; .NET's says nothing there.</summary>
+    /// <param name="which">Whose handler.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Both))]
+    public async Task SaysWhatItAsksAProxyIn(SideBySideHandler which)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        using var through = new ScriptedProxy(ProxyCases.Reading((_, _) => ProxyCases.Ok("ok")), pki.Server) { Alpn = [SslApplicationProtocol.Http2, SslApplicationProtocol.Http11] };
+        using HttpClient client = ProxyCases.Client(which, ProxyCases.At(through, "https"), pki.Root);
+        Assert.Equal("1.1 200 ok", await ProxyCases.AskAsync(client, "http://origin.test/"));
+        Assert.Equal([which == SideBySideHandler.DotNet ? "" : "http/1.1"], through.Protocols);
     }
 
     /// <summary>What a tunnel's CONNECT names is the URI's host and port, an address as an address, whatever Host header the program sets: that one names the server, to the server itself - in its field, in its TLS handshake and in its
@@ -381,6 +395,7 @@ public sealed class HttpClientProxyTests
     [InlineData(SideBySideHandler.Workers, "https://10.1.2.3:8443/", "virtual.test", "10.1.2.3:8443", "virtual.test")]
     [InlineData(SideBySideHandler.DotNet, "https://ORIGIN.test:444/", null, "origin.test:444", "origin.test")]
     [InlineData(SideBySideHandler.Workers, "https://ORIGIN.test:444/", null, "origin.test:444", "origin.test")]
+    [InlineData(SideBySideHandler.DotNet, "https://[2001:db8::1]/", null, "[2001:db8::1]:443", "")]
     [InlineData(SideBySideHandler.Workers, "https://[2001:db8::1]/", null, "[2001:db8::1]:443", "")]
     [Requirement("RFC9110-9.3.6-2", "RFC9112-3.2.3-3")]
     public async Task NamesTheUrisHostInConnect(SideBySideHandler which, string url, string? host, string target, string name)
@@ -583,6 +598,82 @@ public sealed class HttpClientProxyTests
         });
         using HttpClient client = ProxyCases.Client(which, ProxyCases.At(through));
         Assert.Equal(outcome, await ProxyCases.AskAsync(client, "https://origin.test/"));
+        if (how == "closes")
+        {
+            // (a new connection's close is the proxy's word on the request; .NET's asks again, sixteen times in all in version 10)
+            Assert.True(which == SideBySideHandler.DotNet ? through.Heads.Count > 1 : through.Heads.Count == 1, $"{through.Heads.Count} CONNECTs");
+        }
+    }
+
+    /// <summary>
+    /// A proxy that means harm, or is broken, costs a request its answer and no more: a head past the limit, a refusal whose content has no end, octets of no TLS where the server's handshake is due, a silence - each ends the request, and in .NET's
+    /// words but for the last, which is the connection's failure here and a cancellation there. A hundred interim answers are none of these.
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="how">What it says to a CONNECT.</param>
+    /// <param name="outcome">What becomes of the request.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet, "a head of a megabyte", "HttpRequestException: ConfigurationLimitExceeded")]
+    [InlineData(SideBySideHandler.Workers, "a head of a megabyte", "HttpRequestException: ConfigurationLimitExceeded")]
+    [InlineData(SideBySideHandler.DotNet, "a refusal without an end", "HttpRequestException: ProxyTunnelError, status 403")]
+    [InlineData(SideBySideHandler.Workers, "a refusal without an end", "HttpRequestException: ProxyTunnelError, status 403")]
+    [InlineData(SideBySideHandler.DotNet, "a server of no TLS", "HttpRequestException: SecureConnectionError")]
+    [InlineData(SideBySideHandler.Workers, "a server of no TLS", "HttpRequestException: SecureConnectionError")]
+    [InlineData(SideBySideHandler.DotNet, "a hundred interim answers", "1.1 200 GET / origin.test ")]
+    [InlineData(SideBySideHandler.Workers, "a hundred interim answers", "1.1 200 GET / origin.test ")]
+    [InlineData(SideBySideHandler.DotNet, "nothing", nameof(TaskCanceledException))]
+    [InlineData(SideBySideHandler.Workers, "nothing", "HttpRequestException: ConnectionError")]
+    public async Task HoldsOutAgainstAHostileProxy(SideBySideHandler which, string how, string outcome)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki(["origin.test"]);
+        using TlsOrigin origin = ProxyCases.Https(pki);
+        using var through = new ScriptedProxy(hop =>
+        {
+            hop.ReadHead();
+            string thousand = new('x', 1000);
+            switch (how)
+            {
+                case "a head of a megabyte":
+                    hop.Send("HTTP/1.1 200 OK\r\n");
+                    for (int i = 0; i < 1000; i++)
+                    {
+                        hop.Send($"X-Field: {thousand}\r\n");
+                    }
+
+                    break;
+                case "a refusal without an end":
+                    hop.Send("HTTP/1.1 403 No\r\n\r\n");
+                    for (int i = 0; i < 100_000; i++)
+                    {
+                        hop.Send(thousand);
+                    }
+
+                    break;
+                case "a server of no TLS":
+                    hop.Send("HTTP/1.1 200 OK\r\n\r\nHELLO, I AM NO TLS SERVER");
+                    hop.ReadToEnd();
+                    break;
+                case "a hundred interim answers":
+                    for (int i = 0; i < 100; i++)
+                    {
+                        hop.Send("HTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n\r\n");
+                    }
+
+                    hop.Send("HTTP/1.1 200 OK\r\n\r\n");
+                    hop.Relay(origin.Port);
+                    break;
+                default:
+                    hop.ReadToEnd();
+                    break;
+            }
+        });
+        using HttpClient client = ProxyCases.Client(which, ProxyCases.At(through), pki.Root, handler => handler.ConnectTimeout = how == "nothing" ? TimeSpan.FromMilliseconds(300) : TimeSpan.FromSeconds(20));
+        long begun = Environment.TickCount64;
+        Assert.Equal(outcome, await ProxyCases.AskAsync(client, "https://origin.test/"));
+        Assert.InRange(Environment.TickCount64 - begun, how == "nothing" ? 250 : 0, 10_000);
+        through.AssertNoFailures();
     }
 
     /// <summary>

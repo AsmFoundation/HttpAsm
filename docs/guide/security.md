@@ -44,6 +44,11 @@ connection.** It is a callback the program sets, never on by default, and a NoKe
 - **What a fetch may reach:** online verification fetches URIs that certificates - which anyone can write - name; the
   fetch options' address policy decides where it may connect (only globally reachable addresses by default).
 - **Client bounds:** a client without `httpasm_client_limit` lets the server set the cost.
+- **Which proxies to go through:** an HTTP proxy reads every `http` request and its answer, and can change both. Of an `https` one it
+  is told the server's name and port and the `User-Agent`; the rest is a TLS connection that ends at the server, whose certificate is
+  judged as without a proxy, and what the proxy says for itself never passes for the server's answer. A SOCKS proxy is told its
+  password in the clear. `HttpAsmHandler` goes through the proxies that the machine's `http_proxy` and its like name, unless its `Proxy`
+  is set ([Proxies](httpclient.md#proxies)).
 
 ## Algorithms refused
 

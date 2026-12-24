@@ -7,8 +7,8 @@ as it is.
 > [!NOTE]
 > **Its phases so far.** HTTP/1.1 in the clear and over TLS 1.3 or 1.2, HTTP/2, and HTTP/3 over https, for the requests
 > that ask for them (below), to IPv4 and IPv6 addresses and to names that resolve to one (a name's IPv4 address first when
-> it has both); response bodies streamed as the caller reads them, request bodies sent whole or streamed as they are
-> written, connections pooled per origin. Redirects, cookies, decompression, credentials and proxies come next; a
+> it has both), through HTTP and SOCKS proxies; response bodies streamed as the caller reads them, request bodies sent
+> whole or streamed as they are written, connections pooled per origin. Redirects, cookies, decompression and credentials come next; a
 > request that needs one is refused with an exception naming what is missing, never served some other way. Linux x64
 > only: elsewhere the first request throws `PlatformNotSupportedException`, and building the handler still works
 > everywhere.
@@ -155,6 +155,61 @@ A refused server fails the request with the alert that ended the handshake in th
 no trusted root signs, `bad_certificate` for a certificate that names another host, `certificate_expired`. There is no
 option that accepts any certificate. [Validating certificates](certificates.md) has what the engine checks.
 
+## Proxies
+
+```csharp
+var options = new HttpAsmClientOptions
+{
+    Proxy = new WebProxy("socks5://proxy.example.com:1080") { Credentials = new NetworkCredential("user", "password") },
+};
+using var client = new HttpClient(new HttpAsmHandler(options));
+```
+
+While nobody sets `Proxy`, the machine's settings decide, as for .NET's handler: `HttpClient.DefaultProxy`, which reads the
+`http_proxy`, `https_proxy`, `all_proxy` and `no_proxy` variables. `Proxy = null` goes to every server directly, whatever they
+say. An `IWebProxy` of your own is asked for every request: `IsBypassed`, then `GetProxy`.
+
+The address says how the proxy is spoken to:
+
+| The proxy | An `http` request | An `https` request |
+|---|---|---|
+| `http://`, `https://` | The proxy reads it and sends it on | Goes through a tunnel (CONNECT), with the server's own TLS inside it |
+| `socks5://`, `socks4a://` | Goes through a tunnel | The same |
+| `socks4://` | Goes through a tunnel, to an IPv4 address | The same |
+
+- **An `https://` proxy is spoken to over TLS,** and its certificate is judged as a server's is: by the system's roots or by
+  `TrustedRoots`, for the name in its address.
+- **The proxy looks the server's name up,** and this machine need not know it. A `socks4://` proxy can only be told an
+  address, so there the name is looked up here.
+- **HTTP versions.** HTTP/2 goes through a tunnel as it goes without a proxy. HTTP/3 goes through none, for it runs over UDP: a
+  request that may go lower does, at once, and one that may not fails (`VersionNegotiationError`).
+- **Connections.** All `http` servers behind an HTTP proxy share the connections to it, and `MaxConnectionsPerOrigin` counts
+  these together. A tunnel leads to one server, and its connections are counted for that one.
+- **`ConnectTimeout` covers the whole way:** the proxy, the tunnel, the server's TLS handshake.
+- **Credentials** are the proxy's own (`IWebProxy.Credentials`), or `DefaultProxyCredentials` where it has none. A SOCKS 5
+  proxy is told the name and the password if it wants them, a SOCKS 4 one the name. They are asked for with every request, so a
+  new password is used from the next one on. What an HTTP proxy asks for (407) is not answered yet: it comes with the credentials.
+- **When the way fails,** the exception says so as .NET's handler does. A proxy that would not open the tunnel is a
+  `ProxyTunnelError`, with its status in `StatusCode`; one that was not found, not reached or not trusted a
+  `NameResolutionError`, a `ConnectionError` or a `SecureConnectionError`. The message names the proxy. The server got nothing
+  of such a request, so it can go again, whatever its method. What a proxy that reads the requests says for itself, a 502 say,
+  is an answer like any other.
+- **The `Blocking` engine goes through no proxy.** It refuses a request that has one before it (`NotSupportedException`): it does
+  not go around it.
+
+### Where the way through a proxy differs from .NET's handler
+
+| | `SocketsHttpHandler` (.NET 10) | `HttpAsmHandler`, and why | For the other way |
+|---|---|---|---|
+| HTTP/2 in the clear behind an HTTP proxy | Fails (`VersionNegotiationError`) | Goes through a tunnel, which carries anything. gRPC in the clear works | Allow a lower version |
+| A SOCKS address without a port | Fails (`ArgumentOutOfRangeException`) | Means 1080, SOCKS' own | Name the port |
+| SOCKS credentials that change | Are asked for at each new connection. The open ones go on as the old user's | Are asked for with every request, and a connection opened for one user never carries another's | - |
+| SOCKS credentials with neither a name nor a password | Are offered | Are none, for SOCKS has no empty name | - |
+| A 2xx to CONNECT that is not 200 | Is a refusal | Opens the tunnel (RFC 9110 9.3.6) | - |
+| A proxy that closes in place of answering a CONNECT | Is asked sixteen times | Is asked once: that was its answer | Send the request again |
+| The `User-Agent` in a CONNECT | Is the last request's, whatever server that went to | Is the first one's to this server | - |
+| A connect whose only request was cancelled | Goes on for five seconds | Ends at once | - |
+
 ## Response bodies
 
 `SendAsync` completes at the response's head, and the body follows as the caller reads it - the worker reads none of
@@ -218,6 +273,8 @@ with .NET's own handler:
 | `KeepAlivePingDelay` | infinite (no pings) | `KeepAlivePingDelay` |
 | `KeepAlivePingTimeout` | 20 seconds | `KeepAlivePingTimeout` |
 | `KeepAlivePingPolicy` | `Always` | `KeepAlivePingPolicy` |
+| `Proxy` | the machine's settings ([Proxies](#proxies)) | `Proxy` and `UseProxy` |
+| `DefaultProxyCredentials` | none | `DefaultProxyCredentials` |
 
 The handler copies the options when it is built: changing them afterwards changes no handler.
 
@@ -238,6 +295,14 @@ The handler copies the options when it is built: changing them afterwards change
 - **`TrustedRoots` replaces the system's roots**: a handler trusting a private root fails every public site
   (`unknown_ca`). Use one handler per trust.
 - **`Blocking` with many requests waiting** starves (above).
+- **A machine's `http_proxy` holds for this handler too.** A program that says nothing of proxies sends its `http` requests to
+  whoever that variable names, to read and to change. Set `Proxy = null` where nothing may stand between.
+- **An `IWebProxy` that throws means no proxy,** as for .NET's handler: the request goes to the server directly. Where nothing may
+  go around the proxy, catch what can fail inside it, and return the proxy's address all the same.
+- **A user and a password in a proxy's address are not read** (`new WebProxy("socks5://user:password@...")`): set `Credentials`. The
+  machine's variables may hold them.
+- **`TrustedRoots` judges an `https://` proxy too.** A handler that trusts the servers' private root alone refuses a proxy with a
+  public certificate.
 - **A response never disposed holds its connection**, or its stream over HTTP/2 and HTTP/3: its body's rest waits unread, and
   the next request may wait for its place. The garbage collector gives it back once nothing of the response can be reached, as with
   .NET's own handler - but it runs when memory asks for it, not when connections run out. Dispose every response - a `using` - or read its

@@ -32,6 +32,19 @@
 A client's connect returns `-(HTTPASM_ERROR_TLS_ALERT + alert)`, with `HTTPASM_ERROR_TLS_PEER` added when the server
 sent the alert - it refused something of the client's - rather than the client's engine.
 
+## Proxies, with the HttpClient handler
+
+| `HttpRequestException` or other | Cause | What to do |
+|---|---|---|
+| `ProxyTunnelError`, status 407 | the proxy wants to know who asks | `Credentials` of the proxy, or `DefaultProxyCredentials` |
+| `ProxyTunnelError`, status 403 | the proxy allows no tunnel there: many allow port 443 alone | the proxy's configuration; or let the server be bypassed |
+| `ProxyTunnelError`, status 502, 503 or 504 | the proxy did not reach the server, or does not know its name | whether the server is there from the proxy's side |
+| `ProxyTunnelError`, "none of the ways to say who asks" | a SOCKS 5 proxy wants a name and a password | `Credentials` of the proxy |
+| `ProxyTunnelError`, "speaks no SOCKS" | something else listens at that port, an HTTP proxy often | the scheme in the proxy's address |
+| `SecureConnectionError` that names the proxy | the proxy speaks no TLS, or its certificate is not trusted for the name in its address | `http://` for a proxy without TLS; or trust its root |
+| A request fails or is slow on one machine alone | that machine's `http_proxy`, `https_proxy` or `all_proxy` names a proxy | the variables; `no_proxy`; or `Proxy = null` |
+| `NotSupportedException` that names a proxy | the `Blocking` engine goes through none | `HttpAsmClientEngine.Workers`, or `Proxy = null` |
+
 ## QUIC and HTTP/3
 
 | Symptom | Cause |
