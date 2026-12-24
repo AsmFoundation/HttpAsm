@@ -184,6 +184,7 @@ static void qp_send(int fd, httpasm_quic_connection *c, const struct sockaddr *t
  * target\r\n" on a bidirectional stream with its FIN, the answer read to the stream's FIN, then the connection closed
  * (NO_ERROR, one best-effort send). Every wait bounded by timeout_ms in all. Returns the body's length (copied into body,
  * capacity octets at most), or QP_* - and, with reset not NULL, the stream's reset code there on QP_RESET. */
+__attribute__((unused))     /* (leftovers.c takes the configurations alone) */
 static long qp_get(int ipv6, uint16_t port, const char *target, uint8_t *body, size_t capacity, int timeout_ms,
                    uint64_t *reset)
 {

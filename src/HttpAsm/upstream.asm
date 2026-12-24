@@ -519,17 +519,62 @@ ha_up_wipe:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_up_unsecret: (C5) a request's octets wiped, and its record's mark of a secret among them gone: what .bytes names from here on is none
-;   (HA_FREE_OCTETS: they are freed next).
+; ha_up_unsecret: (C5) a request's head wiped, and its record's mark of a secret in it gone: what .bytes names from here on is none
+;   (HA_FREE_OCTETS: it is freed next). A body copied behind the head stays: its octets were never the credentials', and it may be large.
 ;   In: rdi = usend (UST_SECRET). Clobbers rax, rcx, rdx, rsi, rdi.
 ; -----------------------------------------------------------------------------
 global ha_up_unsecret:function hidden (ha_up_unsecret.end - ha_up_unsecret)
 align 16
 ha_up_unsecret:
     lock and dword [rdi + usend.stream], ~UST_SECRET    ; (locked: another thread may set UST_QUEUED)
-    mov     rsi, [rdi + usend.length]
+    mov     rsi, [rdi + usend.head]
     mov     rdi, [rdi + usend.bytes]
     jmp     ha_up_wipe                      ; (a tail call)
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_request_secret: (C5) whether a request brings credentials of its caller's: an Authorization or a Proxy-Authorization field, whatever is in
+;   it. Every copy of its head this library makes is wiped then before its memory is anyone else's, as a proxy's own credentials are. (No other
+;   field is judged: what a service calls its keys, and which of a site's cookies is a session's, the names do not say.)
+;   In: rdi = httpasm_request. Out: eax = UST_SECRET, or 0. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+AUTHORIZATION_OCTETS        equ 13      ; the length of "Authorization"
+PROXY_AUTHORIZATION_OCTETS  equ 19      ; and of "Proxy-Authorization"
+global ha_request_secret:function hidden (ha_request_secret.end - ha_request_secret)
+align 16
+ha_request_secret:
+    push    rbx
+    push    r12
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    mov     rbx, [rdi + httpasm_request.fields]
+    mov     r12d, [rdi + httpasm_request.field_count]
+.field:
+    test    r12d, r12d
+    jz      .none
+    dec     r12d
+    mov     rdi, [rbx + httpasm_field.name]
+    mov     esi, [rbx + httpasm_field.name_length]
+    add     rbx, httpasm_field_size
+    cmp     esi, AUTHORIZATION_OCTETS       ; its length first: of a request's fields few are looked up then
+    je      .look
+    cmp     esi, PROXY_AUTHORIZATION_OCTETS
+    jne     .field
+.look:
+    call    httpasm_field_id
+    cmp     eax, HA_FIELD_AUTHORIZATION
+    je      .secret
+    cmp     eax, HA_FIELD_PROXY_AUTHORIZATION
+    jne     .field
+.secret:
+    mov     eax, UST_SECRET
+    jmp     .out
+.none:
+    xor     eax, eax
+.out:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -709,12 +754,13 @@ httpasm_exchange_send:
 ;   block holds the head alone, and the record names the caller's body, which the caller keeps
 ;   unchanged until done() - up_write sends the two pieces with one sendmsg.
 ;   (C5) For an HTTP proxy that reads the requests the request-line names the whole URI (HTTPASM_REQUEST_ABSOLUTE), and the proxy's
-;   own credentials join the head (ha_tunnel_line): UST_SECRET marks a record that holds any.
+;   own credentials join the head (ha_tunnel_line). UST_SECRET marks a record whose head holds any, a proxy's or the caller's own
+;   (ha_request_secret), and no copy of that head is freed here as it is.
 ;   In: rdi = request, rsi = body (the caller checked it: not NULL when length is not 0),
 ;       rdx = length, ecx = 1 to borrow the body, 0 to copy it, (C2) 2 for an upload's head alone;
 ;       r8d = the caller's flags kept: HTTPASM_REQUEST_CLOSE (an exchange's), and
 ;       HTTPASM_REQUEST_EXPECT_CONTINUE too (a post's); (C5) r9 = upstream.forward.
-;   Out: rax = the record - .bytes, .length, .method, .close, .hold, .body and .body_length set; .next,
+;   Out: rax = the record - .bytes, .length, .head, .method, .close, .hold, .body and .body_length set; .next,
 ;   .error, .attempts, .upstream and .worker 0; .exchange, .done, .context and .started left for
 ;   the caller - or a negative rax: -(HTTPASM_ERROR_RULE + a rule) (the writer refused the request) or -ENOMEM,
 ;   with nothing left allocated. (rax is tested whole: every caller returns eax, which holds the
@@ -788,6 +834,9 @@ up_prepare:
     cmp     qword [rsp + PRE_PROXY], 0
     jne     .proxied
 .addressed:
+    lea     rdi, [rsp + PRE_REQUEST]        ; (C5) the caller's own credentials, wherever the request goes
+    call    ha_request_secret
+    or      [rsp + PRE_SECRET], eax
 
     ; Serialized once, head then body in one block (a borrowed body: the head alone). The head's
     ; size is not known before writing it: its room starts at HA_UP_HEAD_ROOM and doubles until it
@@ -841,6 +890,8 @@ up_prepare:
     mov     [rbx + usend.bytes], rax
     mov     rax, [rsp + PRE_TOTAL]
     mov     [rbx + usend.length], rax
+    sub     rax, r12                        ; (C5) less a copied body's octets
+    mov     [rbx + usend.head], rax
     movzx   eax, word [rsp + PRE_REQUEST + httpasm_request.method_id]
     mov     [rbx + usend.method], eax
     xor     eax, eax
@@ -931,6 +982,7 @@ up_prepare:
     jmp     .head_whole
 .wipe_part:
     mov     rsi, [rsp + PRE_CAP]            ; part of a head with the caller's own credentials in it
+    sub     rsi, r12                        ; (the head's room: a copied body's is behind it, not written yet)
     call    ha_up_wipe                      ; (rdi kept)
     jmp     .part_wiped
 .refused:
@@ -943,6 +995,7 @@ up_prepare:
     cmp     dword [rsp + PRE_SECRET], 0
     je      .free_plain
     mov     rsi, [rsp + PRE_CAP]
+    sub     rsi, r12                        ; (the head's room, as above: whole or in part, the head is within it)
     call    ha_up_wipe
 .free_plain:
     call    free wrt ..plt
@@ -2886,6 +2939,7 @@ up_write:
     test    rax, rax
     cmovnz  rdx, rax                        ; (C2: Expect) no further than the head while the body is held
     sub     rdx, [rbx + UPX + upx.written]
+    HA_DECLASSIFY_MEM rsi, rdx              ; (C5) in the clear, a proxy's credentials among it: tunnel.asm's tunnel_write says why
     mov     r10d, MSG_NOSIGNAL | MSG_DONTWAIT
     xor     r8d, r8d
     xor     r9d, r9d
@@ -3256,6 +3310,7 @@ utls_layer_flush:
     mov     edi, [rbx + conn.fd]
     mov     rsi, [rsp]
     mov     rdx, rax
+    HA_DECLASSIFY_MEM rsi, rdx              ; (C5) records, sealed: public, whatever they hold
     mov     r10d, MSG_NOSIGNAL | MSG_DONTWAIT
     xor     r8d, r8d
     xor     r9d, r9d

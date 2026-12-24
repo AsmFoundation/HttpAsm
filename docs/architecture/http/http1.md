@@ -55,12 +55,14 @@ and a v2 version SSE4.2 (see [CPU tiers](../cpu-tiers.md)).
 
 `httpasm_h1_parse_response` reads one response head for a request whose method it is told (HEAD and
 CONNECT decide the framing). An obsolete line folding is replaced with spaces in place, as RFC 9112 5.2
-requires of a user agent. A 1xx comes back marked bodiless: the caller reads the final answer after it.
+requires of a user agent. A 1xx comes back marked bodiless: the caller reads the final answer after it. A 2xx to CONNECT opens a
+tunnel whatever its framing fields hold, one that cannot be read too (RFC 9112 6.3): the octet behind the head is the tunnel's.
 
 ## Writers
 
 - `httpasm_h1_write_response`: the status line, the framing fields, Date, the caller's fields.
-- `httpasm_h1_write_request`: the request line, Host first, the fields, the framing.
+- `httpasm_h1_write_request`: the request line, Host first, the fields, the framing. For a proxy that reads the request it writes the whole URI
+  (`HTTPASM_REQUEST_ABSOLUTE`: RFC 9112 3.2.2).
 - `httpasm_h1_write_chunk` and `httpasm_h1_write_last_chunk`: chunks, and the end with its trailers.
 
 A writer never sends what HttpAsm's own parser would refuse to read: a Content-Length past 2^63 - 1 is

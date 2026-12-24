@@ -4,8 +4,11 @@
  * of one member - as a program: what interop with servers written apart from ours drives (tests/interop/run.sh's peers
  * "up_h2", nghttpd, h2o, nginx and httpasm-serve, and "up_h3", aioquic's HTTP/3 server and OpenSSL 3.5.9's). The member
  * is --http's: HTTPASM_UPSTREAM_MEMBER_H2C by prior knowledge in the clear or (--tls on) TLS with H2C, its configuration
- * offering "h2" alone; HTTPASM_UPSTREAM_MEMBER_H3, "h3" over QUIC; or the two raced. The blocking client's sibling is
+ * offering "h2" alone; HTTPASM_UPSTREAM_MEMBER_H3, "h3" over QUIC; or the two raced; (C5) or HTTP/1.1. The blocking client's sibling is
  * h3get.c.
+ *
+ * (C5) And its way through a proxy (--proxy: httpasm_upstream_options.proxy), which tests/interop/run.sh's peer "up_proxy" takes through squid,
+ * tinyproxy, microsocks and OpenSSH's ssh -D. The member is the proxy then, on 127.0.0.1, and --host and --port name the origin as the proxy is told it.
  *
  * The requests go in their order - each posted and waited for, or every one posted at once (--many: streams of one
  * connection) - as often as --rounds says, each round on a connection of its own, which over HTTP/3 may resume what
@@ -13,6 +16,8 @@
  * output as lines of KEY=VALUE pairs, for a script to check:
  *
  *   create=0|-errno                                      the upstream's create (0: made; then the server's start)
+ *   asked=N refusals=S,S                                 (C5) with --proxy-asks, last: how often on_tunnel was called, and the statuses that
+ *                                                        refused a CONNECT, in order
  *   request=N method=M path=P result=R status=S version=V length=L pattern=ok|no|- text=T sent=K trailers=F
  *                                                        one per request, in order, numbered on through the rounds: R
  *                                                        its done()'s error (0, or -errno / -HTTPASM_ERROR_*;
@@ -32,9 +37,9 @@
  * (httpasm_upstream_post_upload: DATA frames as each piece is lent); an echo comes back as the same pattern.
  *
  * Options (each a word and its value, any order; --get, --head, --post and --upload repeat, up to 256 requests):
- *   --http 2|3|race        the member's protocol (default 2): HTTP/2; HTTP/3, over QUIC and nothing else; or HTTP/3
+ *   --http 1|2|3|race      the member's protocol (default 2): (C5) HTTP/1.1; HTTP/2; HTTP/3, over QUIC and nothing else; or HTTP/3
  *                          raced against HTTP/2 over TLS, which each request may go over
- *   --host A.B.C.D|IPV6    the server's address (default 127.0.0.1)
+ *   --host A.B.C.D|IPV6    the server's address (default 127.0.0.1); (C5) with --proxy also a name, or an IPv6 address in brackets
  *   --port N               its port (required): TCP's for HTTP/2, UDP's for HTTP/3, both for the race
  *   --tls on               with --http 2, TLS offering h2 alone (TLS with H2C): a server choosing anything else fails the
  *                          requests. HTTP/3 and the race are encrypted without it
@@ -51,6 +56,14 @@
  *   --many on              every request of a round posted at once, then each waited for
  *   --workers N            the server's workers (default 1: one connection carries every request of a round)
  *   --total-ms N           how long all the answers of a round may take together (default 20000)
+ *   --proxy KIND           (C5) through a proxy on 127.0.0.1: forward (an HTTP proxy that reads the requests), connect (a tunnel through one),
+ *                          socks4, socks4a or socks5
+ *   --proxy-port N         its port (required with --proxy)
+ *   --proxy-user U:P       a user and a password: SOCKS 5's, or a Basic Proxy-Authorization; for SOCKS 4 and 4a the user id alone (U:)
+ *   --proxy-asks on        connect: the credentials are given only when on_tunnel is asked after a refusal, not with the first CONNECT
+ *   --proxy-tls on         TLS to the proxy itself, the server name "localhost", or --proxy-name's
+ *   --proxy-name NAME      that name
+ *   --proxy-trust FILE     the anchors its chain is judged by (without it, it is not)
  *
  * Exit status: 0 when the upstream was made and every request's answer was 0; 1 otherwise; 2 for a usage error.
  * Without --trust the server's certificate is not judged (the engine proves the server holds its key, nothing more):
@@ -110,7 +123,14 @@ struct request {
 
 /* The options as parsed (main's). */
 static struct {
-    int h2, h3;                         /* --http: which of the two the member speaks (both: the race) */
+    int h2, h3;                         /* --http: which of the two the member speaks (both: the race; neither: HTTP/1.1) */
+    httpasm_upstream_proxy_kind proxy;  /* (C5) --proxy, or 0 */
+    unsigned proxy_port;
+    char *proxy_user;                   /* "user", its password behind the NUL that its colon became */
+    const char *proxy_password;
+    int proxy_asks, proxy_tls;
+    const char *proxy_name;
+    const char *proxy_trust;
     const char *host;
     unsigned port;
     int tls;
@@ -125,7 +145,7 @@ static struct {
     unsigned workers;
     uint32_t total_ms;
 } opt = { .h2 = 1, .host = "127.0.0.1", .server_name = "localhost", .repeat = 1, .rounds = 1, .resume = 1,
-          .quic_version = HTTPASM_QUIC_V1, .workers = 1, .total_ms = 20000 };
+          .quic_version = HTTPASM_QUIC_V1, .workers = 1, .total_ms = 20000, .proxy_name = "localhost" };
 
 /* usage: the bad option's message and exit 2.
  *   what  what was wrong. */
@@ -388,6 +408,61 @@ static void client_config(httpasm_tls13_client_config *config, uint8_t certifica
         usage("the TLS configuration was refused");
 }
 
+/* (C5) Basic's credentials (RFC 7617 2) of --proxy-user, as Proxy-Authorization's value: "Basic " and the base64 of "user:password". */
+static char basic[1024];
+
+/* make_basic: basic written. */
+static void make_basic(void)
+{
+    static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    uint8_t plain[600];
+    size_t n = (size_t)snprintf((char *)plain, sizeof plain, "%s:%s", opt.proxy_user, opt.proxy_password), at = 6;
+    if (n >= sizeof plain)
+        usage("--proxy-user is too long");
+    memcpy(basic, "Basic ", 6);
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)plain[i] << 16 | (i + 1 < n ? (uint32_t)plain[i + 1] << 8 : 0) | (i + 2 < n ? plain[i + 2] : 0u);
+        basic[at++] = digits[v >> 18];
+        basic[at++] = digits[v >> 12 & 63];
+        basic[at++] = i + 1 < n ? digits[v >> 6 & 63] : '=';
+        basic[at++] = i + 2 < n ? digits[v & 63] : '=';
+    }
+    basic[at] = '\0';
+}
+
+/* (C5) on_tunnel's calls, and what refused a CONNECT before each: the worker's to write, main's to read once the server stopped. */
+static unsigned asked;
+static char refusals[128];
+
+/* on_tunnel: --proxy-asks: a dial's first CONNECT goes without credentials (0); a 407 is answered with them, once: one that comes again stands.
+ *   refusal  what refused the CONNECT before, or NULL. */
+static int on_tunnel(void *context, httpasm_upstream *through, uint64_t tunnel, const httpasm_client_response *refusal)
+{
+    (void)context;
+    (void)through;
+    asked++;
+    if (refusal == NULL)
+        return 0;
+    size_t at = strlen(refusals);
+    snprintf(refusals + at, sizeof refusals - at, "%s%u", at > 0 ? "," : "", refusal->head.status);
+    return at == 0 && refusal->head.status == 407 && basic[0] != '\0'
+           && httpasm_upstream_tunnel_authorize(server, tunnel, (const uint8_t *)basic, strlen(basic)) == 0;
+}
+
+/* proxy_kind: --proxy's word as the ABI has it. */
+static httpasm_upstream_proxy_kind proxy_kind(const char *word)
+{
+    static const struct { const char *word; httpasm_upstream_proxy_kind kind; } kinds[] = {
+        { "forward", HTTPASM_UPSTREAM_PROXY_FORWARD }, { "connect", HTTPASM_UPSTREAM_PROXY_CONNECT }, { "socks4", HTTPASM_UPSTREAM_PROXY_SOCKS4 },
+        { "socks4a", HTTPASM_UPSTREAM_PROXY_SOCKS4A }, { "socks5", HTTPASM_UPSTREAM_PROXY_SOCKS5 },
+    };
+    for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++)
+        if (strcmp(word, kinds[i].word) == 0)
+            return kinds[i].kind;
+    usage("--proxy takes forward, connect, socks4, socks4a or socks5");
+    return 0;
+}
+
 /* The tally the summary line prints. */
 static unsigned answered, patterns;
 
@@ -429,11 +504,30 @@ int main(int argc, char **argv)
             usage("an option without its value");
         const char *value = argv[++i];
         if (strcmp(name, "--http") == 0) {
-            opt.h2 = strcmp(value, "3") != 0;
-            opt.h3 = strcmp(value, "2") != 0;
-            if (strcmp(value, "2") != 0 && strcmp(value, "3") != 0 && strcmp(value, "race") != 0)
-                usage("--http takes 2, 3 or race");
-        } else if (strcmp(name, "--host") == 0)
+            opt.h2 = strcmp(value, "3") != 0 && strcmp(value, "1") != 0;
+            opt.h3 = strcmp(value, "2") != 0 && strcmp(value, "1") != 0;
+            if (strcmp(value, "1") != 0 && strcmp(value, "2") != 0 && strcmp(value, "3") != 0 && strcmp(value, "race") != 0)
+                usage("--http takes 1, 2, 3 or race");
+        } else if (strcmp(name, "--proxy") == 0)
+            opt.proxy = proxy_kind(value);
+        else if (strcmp(name, "--proxy-port") == 0)
+            opt.proxy_port = (unsigned)strtoul(value, NULL, 10);
+        else if (strcmp(name, "--proxy-user") == 0) {
+            char *colon = strchr(argv[i], ':');
+            if (colon == NULL)
+                usage("--proxy-user takes USER:PASSWORD");
+            *colon = '\0';
+            opt.proxy_user = argv[i];
+            opt.proxy_password = colon + 1;
+        } else if (strcmp(name, "--proxy-asks") == 0)
+            opt.proxy_asks = strcmp(value, "on") == 0;
+        else if (strcmp(name, "--proxy-tls") == 0)
+            opt.proxy_tls = strcmp(value, "on") == 0;
+        else if (strcmp(name, "--proxy-name") == 0)
+            opt.proxy_name = value;
+        else if (strcmp(name, "--proxy-trust") == 0)
+            opt.proxy_trust = value;
+        else if (strcmp(name, "--host") == 0)
             opt.host = value;
         else if (strcmp(name, "--port") == 0)
             opt.port = (unsigned)strtoul(value, NULL, 10);
@@ -487,7 +581,14 @@ int main(int argc, char **argv)
     httpasm_upstream_member member;
     memset(&member, 0, sizeof member);
     member.address.port = (uint16_t)opt.port;
-    if (inet_pton(AF_INET, opt.host, member.address.address) == 1)
+    if (opt.proxy != 0) {               /* (C5) the proxy is dialled; --host is its to resolve, and may be any name */
+        if (opt.proxy_port == 0 || opt.proxy_port > 65535)
+            usage("--proxy needs --proxy-port");
+        member.address.port = (uint16_t)opt.proxy_port;
+        member.address.family = AF_INET;
+        member.address.address[0] = 127;
+        member.address.address[3] = 1;
+    } else if (inet_pton(AF_INET, opt.host, member.address.address) == 1)
         member.address.family = AF_INET;
     else if (inet_pton(AF_INET6, opt.host, member.address.address) == 1)
         member.address.family = AF_INET6;
@@ -501,7 +602,7 @@ int main(int argc, char **argv)
     /* Encrypted: a configuration offering "h2" alone, one in QUIC's mode offering "h3" with the library's own choices
      * for an HTTP/3 client over it, the anchors when --trust names them, and the server name every connection sends (and
      * its chain is held to, with anchors). */
-    static const uint8_t alpn_h2[] = { 2, 'h', '2' }, alpn_h3[] = { 2, 'h', '3' };
+    static const uint8_t alpn_h2[] = { 2, 'h', '2' }, alpn_h3[] = { 2, 'h', '3' }, alpn_h1[] = { 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
     static httpasm_tls13_client_config tls, tls_quic;
     static httpasm_quic_config quic;
     static uint8_t certificate[8], certificate_quic[8];
@@ -529,8 +630,53 @@ int main(int argc, char **argv)
         options.tls_options = &tls_options;
     }
     if (opt.tls) {
-        client_config(&tls, certificate, alpn_h2, sizeof alpn_h2, 0, store);
+        client_config(&tls, certificate, opt.h2 ? alpn_h2 : alpn_h1, opt.h2 ? sizeof alpn_h2 : sizeof alpn_h1, 0, store);
         options.tls = &tls;
+    }
+    /* (C5) How the proxy leads to the origin: named by --host and --port but for one that reads the requests, which hears it in each. */
+    static httpasm_upstream_proxy proxy;
+    static httpasm_tls13_client_config tls_proxy;
+    static httpasm_tls13_client_options tls_proxy_options;
+    static uint8_t certificate_proxy[8];
+    httpasm_trust_store *proxy_store = NULL;
+    char authority[300];
+    if (opt.proxy != 0) {
+        const int http = opt.proxy == HTTPASM_UPSTREAM_PROXY_FORWARD || opt.proxy == HTTPASM_UPSTREAM_PROXY_CONNECT;
+        proxy.kind = opt.proxy;
+        if (opt.proxy != HTTPASM_UPSTREAM_PROXY_FORWARD) {
+            proxy.host = (const uint8_t *)opt.host;
+            proxy.host_length = (uint32_t)strlen(opt.host);
+            proxy.port = opt.port;
+        }
+        if (opt.proxy_user != NULL && http) {
+            make_basic();
+            if (!opt.proxy_asks) {
+                proxy.authorization = (const uint8_t *)basic;
+                proxy.authorization_length = (uint32_t)strlen(basic);
+            }
+        } else if (opt.proxy_user != NULL) {
+            proxy.user = (const uint8_t *)opt.proxy_user;
+            proxy.user_length = (uint32_t)strlen(opt.proxy_user);
+            proxy.password = (const uint8_t *)opt.proxy_password;
+            proxy.password_length = (uint32_t)strlen(opt.proxy_password);
+        }
+        if (opt.proxy_asks)
+            proxy.on_tunnel = on_tunnel;
+        if (opt.proxy_tls) {
+            if (opt.proxy_trust != NULL) {
+                const char *paths[1] = { opt.proxy_trust };
+                int error = 0;
+                proxy_store = httpasm_trust_store_load(paths, 1, &error);
+                if (proxy_store == NULL)
+                    usage("--proxy-trust names no PEM bundle of anchors");
+            }
+            client_config(&tls_proxy, certificate_proxy, alpn_h1, sizeof alpn_h1, 0, proxy_store);
+            tls_proxy_options.server_name = opt.proxy_name;
+            tls_proxy_options.server_name_length = strlen(opt.proxy_name);
+            proxy.tls = &tls_proxy;
+            proxy.tls_options = &tls_proxy_options;
+        }
+        options.proxy = &proxy;
     }
     if (opt.h3) {
         client_config(&tls_quic, certificate_quic, alpn_h3, sizeof alpn_h3, HTTPASM_TLS_QUIC, store);
@@ -559,6 +705,8 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* (C5) A proxy that reads the requests hears where they go in each request's own words: the origin's host and port. */
+    snprintf(authority, sizeof authority, "%s:%u", opt.host, opt.port);
     /* The heads: method, path and the authority (the client writes the pseudo-fields - :scheme from the member's
      * transport - and content-length from a known length). */
     for (unsigned j = 0; j < opt.count; j++) {
@@ -569,8 +717,9 @@ int main(int argc, char **argv)
         heads[j].method_length = (uint32_t)strlen(r->method);
         heads[j].target = (const uint8_t *)r->path;
         heads[j].target_length = (uint32_t)strlen(r->path);
-        heads[j].authority = (const uint8_t *)opt.server_name;
-        heads[j].authority_length = (uint32_t)strlen(opt.server_name);
+        const char *whose = opt.proxy == HTTPASM_UPSTREAM_PROXY_FORWARD ? authority : opt.server_name;
+        heads[j].authority = (const uint8_t *)whose;
+        heads[j].authority_length = (uint32_t)strlen(whose);
     }
     int failed = 0, late = 0;
     for (unsigned from = 0; from < opt.count && !late; from += round_size) {
@@ -605,8 +754,11 @@ int main(int argc, char **argv)
         _exit(1);                       /* a callback may still come: nothing is freed under it */
 
     httpasm_server_stop(server);
+    if (opt.proxy_asks)
+        printf("asked=%u refusals=%s\n", asked, refusals);
     httpasm_server_destroy(server);
     httpasm_upstream_destroy(upstream);
+    httpasm_trust_store_free(proxy_store);
     for (unsigned j = 0; j < opt.count; j++) {
         free(opt.requests[j].body);
         free(opt.requests[j].octets);
