@@ -35,6 +35,16 @@ held the request, a thread of the pool and one of the origin's connections. Both
 - A `User-Agent` of several products, as .NET's typed `UserAgent` property holds it, goes out with spaces between them. It had gone out with commas, "a/1, (b), c/2".
 - A host name longer than any name is fails its request with an `HttpRequestException`. The resolver's `ArgumentOutOfRangeException` had come out. Not released yet.
 
+### Changed: a blocking client says when nothing was sent (2026-12-25)
+
+`httpasm_client_send` looks at its connection before it sends anything, and told of one that the server had closed meanwhile with `-ECONNRESET`: the code of a connection that breaks under the request,
+which the server may have acted on. It answers `-ENOTCONN` now, for a FIN, a reset and TLS's close_notify, and over HTTP/3 for the requests that never went out on a connection that ended.
+
+- So `-ENOTCONN` and `-EPROTO` on a connection that had answered mean that a new one may have the request, whatever its method; `-ECONNRESET`, `-EPIPE` and a TLS failure mean that only a request that
+  may be repeated goes again. A TLS failure met before a connection's first answer keeps its code: a server that refuses the client's certificate says so behind the handshake.
+- `HttpAsmHandler` over `HttpAsmClientEngine.Blocking` passes over such connections now, as many as there are. It had failed a POST at the first connection that the server's own keep-alive timeout had
+  closed, and a GET at the second. The workers engine never did. Not released yet.
+
 ### Changed: a failed dial says that it was one (2026-12-25)
 
 An asynchronous upstream told its requests of a dial that failed with the errno alone, so `-ETIMEDOUT` was a connect that took too long as well as an answer, and `-ECONNRESET` a server that closed

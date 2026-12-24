@@ -3016,7 +3016,8 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      they are). The idle check before a request reads records instead of peeking at octets:
      NewSessionTicket (the newest saved, wiped when replaced: `httpasm_client_session`) and
      KeyUpdate are the server's to send while idle; application data is -EPROTO; close_notify or
-     a FIN is -ECONNRESET, the request unsent. A body delimited by the close ends only at
+     a FIN is -ENOTCONN, the request unsent (-ECONNRESET until 2026-12-25, which a reset under the
+     request is as well: M5's client could not tell them apart). A body delimited by the close ends only at
      close_notify: a FIN without it is a truncation, -ECONNRESET (RFC 9112 9.8); a framed answer
      followed by a FIN alone is whole (9.8-4). Records without plaintext met while waiting for an
      answer (a post-handshake CertificateRequest) have the engine's answers sent at once. TLS
@@ -8450,7 +8451,7 @@ picks and the approved architecture review of that day, section 1):
           `httpasm_client_limit` bounds a send whole and its answer's octets. A request either bound ends is
           cancelled and the connection goes on. Between calls nothing runs the connection (the C ABI client is
           blocking, with no thread of its own): a connection left idle past its idle timeout is found over at the
-          next send, -ECONNRESET with nothing sent - documented as httpasm.h's footgun.
+          next send, -ENOTCONN (-ECONNRESET until 2026-12-25) with nothing sent - documented as httpasm.h's footgun.
         - *Tests:* `H3ClientTests` (8, against our own server on both backends: sizes to 3 MiB both ways, HEAD,
           204/304, 100-continue, close, IPv6, authority, Retry, stop and GOAWAY, resumption, limits, every connect
           refusal) and `H3ClientRulesTests` (25, against `H3ScriptServer`, a scripted server on the library's QUIC
@@ -12701,6 +12702,29 @@ that sets `Decompression` itself gets .NET's rule, where a request's own `Accept
 
 **What a part is done with:** its rules of the registry proven or deferred for a true reason; every block and edge run or listed; its parsers fuzzed, against another implementation wherever one exists; its
 secrets under the constant-time check; mutants caught; tests that run .NET's own handler as the reference wherever the two should agree; its cost against .NET's; and its pages.
+
+**C5, what the parts share** (2026-12-24 and 25, by the session that leads them: 1ad27700, d3d496ef, 4ba10765 and the two after them). Each part takes over a handler of .NET's, so the proof is .NET's own:
+`HttpClientSideBySide.cs` in the tests runs one program against one scripted server under three handlers - .NET's, ours over its workers, ours over the blocking client - and compares what the server read and what the
+program got: fields in their order, content, the exception by its type and kind. Where ours means to differ, the test says so and holds .NET's side as well, so that a .NET which changes is seen. It found more in what
+C0 to C4 had left than in what C5 brought, and most of it was the library saying too little:
+
+- **A call that waits could not be given up.** The handler over the blocking client looked at a request's token before the exchange and never again: a server that said nothing held the request, its thread and its place
+  for good. `httpasm_client_cancel` ends whatever another thread waits for on a client, by shutting its socket down; a client is made before it is opened now (`httpasm_client_create`, `_open`), because a connect has to
+  be given up too. What is hard is the time around the shutdown, and `client.asm` says each with its reason: a socket not known yet (a mark, and both sides write before they read), a connect not begun yet (Linux
+  forgets the shutdown: 2,001 ms of 2,000 waited, so the cancel tries until the connect has begun), a socket being closed, whose number may be somebody else's a moment later (whoever closes waits until no cancel uses
+  it). `tests/native/cancel.c` brings each of these moments about on every run, one thread held in a system call by seccomp's notifications. An answer that comes whole in the moment of the cancel is not given: one that
+  ends where its server closes ends at a cancel too, and nothing tells the two apart.
+- **One code, one meaning.** A program that must not place an order twice asks of a failure whether anything was sent. An errno alone cannot say it: a dial's `-ETIMEDOUT` was an answer's, a reset inside the handshake
+  one under a request, and the writer's rule 12 was `ENOMEM`. Now every way of failing before anything was sent has a code of its own: `HTTPASM_ERROR_CONNECT` on a dial's errno, `HTTPASM_ERROR_PROXY` on what a proxy did,
+  `HTTPASM_ERROR_RULE` on a request the writer refuses, `-EAGAIN` for one that its server says it did not process, `-ENOTCONN` for a connection found gone before the first octet. What is left - `-ECONNRESET`, `-EPIPE`,
+  `-ETIMEDOUT` alone - may have been acted on. The handler's kinds (`HttpRequestError`) and its own repeats follow from these.
+- **A connection that its server closed while it idled** is the commonest failure there is, for every server closes by a timeout of its own and tells nobody. The workers had always looked first; the blocking client
+  looked too, and then said `-ECONNRESET`, so its engine failed a POST at the first such connection and a GET at the second. Passed over now, as many as the pool holds. Before a connection's first answer a TLS failure
+  keeps its code: a server that refuses the client's certificate says so behind the handshake, and a new connection would only hear it again.
+- **What a server may do for ever.** "I did not process it" allows a repeat whatever the method, and was repeated as fast as the server answered: 9,956 times in three seconds over one connection. Three times more now,
+  .NET's number (`MaxConnectionFailureRetries`), with a count of its own, for the members that could not be reached are no refusals. Interim answers were read for as long as they came, 200 MB in 2.8 s: 64 KiB together
+  before one final answer now, one head's own limit, in every protocol and both clients.
+- **What stays different on purpose:** a new connection that its server closes without a word is asked once and not four times; a reset is a `ResponseEnded` as a close is, where .NET says `Unknown`.
 
 **C5, credentials** (2026-12-24, branch `c5-credentials`: 6288371c, e2559a4a, fdb26a10 and what follows them). Stage 1a, what computes: MD5 (`crypto/md5.asm`), the reader of challenges and the choice among them
 (`semantics/challenge.asm`), Basic (`basic.asm`), Digest (`digest.asm`), 26 functions of the C ABI in `httpasm.h`'s section "HTTP authentication" and under "Hashes". What it does for a reader is on the page

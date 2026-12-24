@@ -271,6 +271,10 @@ The handler copies the options when it is built: changing them afterwards change
   request at once - in the worker, its connection closed rather than kept busy.
 - **A connect that fails fails its request at once** ([what a program catches](#when-a-request-fails)); the next request
   dials again.
+- **A connection that the server closed while it idled fails no request.** Its end is seen before anything is sent, and the
+  request takes the next connection, a POST too. A server that closes just as the request comes is another matter: it may
+  have acted on it, so an idempotent request (not a streamed upload) goes again and any other fails with `ResponseEnded`.
+  An `IdleTimeout` below the server's own avoids that moment.
 - **`IdleTimeout` or `ConnectionLifetime` at zero** reuses nothing: every request asks the server to close.
 - **`MaxResponseDrainSize` or `ResponseDrainTimeout` at zero** drains nothing: a response disposed before its end
   closes its connection (over HTTP/2 and HTTP/3, its stream alone, as it does with any limit).

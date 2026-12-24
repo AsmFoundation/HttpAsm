@@ -49,8 +49,9 @@ decoded and the trailers apart - every pointer valid until the client's next cal
 | 0 | the answer, whole |
 | `-(HTTPASM_ERROR_RULE + rule)` | the request broke a rule (nothing sent), or the answer did (the connection closed) |
 | `-ETIMEDOUT`, `-EMSGSIZE` | a bound ran out (below) |
-| `-ECONNRESET` | the server closed an idle connection - before anything was sent, so the request can be retried on a new one |
-| `-EPROTO` | octets came while idle that no request asked for |
+| `-ENOTCONN` | there is no connection any more: the server closed it while it was idle, or an answer or a request before had ended it. Nothing was sent, so a new one may have the request, whatever its method |
+| `-EPROTO` | octets came while idle that no request asked for: nothing was sent |
+| `-ECONNRESET`, `-EPIPE` | the server ended the connection under the request, which it may have acted on: only a request that may be repeated goes again |
 | `-ECANCELED` | another thread gave the call up (below) |
 | TLS codes | `-(HTTPASM_ERROR_TLS_ALERT + alert)`, plus `HTTPASM_ERROR_TLS_PEER` when the server sent the alert |
 | `-EAGAIN` (HTTP/3) | the server did not process the request (H3_REQUEST_REJECTED, or past a GOAWAY): safe to retry |

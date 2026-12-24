@@ -678,6 +678,8 @@ struc client
     .cancelled:         resd 1  ; 1, for good: every call from then on ends with -ECANCELED
     .cancelling:        resd 1  ; how many cancels are between their look at .fd and their last use of it: no close meanwhile
     .dialling:          resd 1  ; 1 from before .fd is known until its connect is over
+    .answered:          resd 1  ; (C5) 1 once a request was answered: a TLS failure met before the next is an end like any other then (ct_idle)
+    alignb 8
 endstruc
 
 ; -----------------------------------------------------------------------------

@@ -9144,11 +9144,16 @@ int httpasm_client_cancel(httpasm_client *client);
  * (ETIMEDOUT, ECONNRESET, ENOMEM; connection closed) - httpasm_client_limit's bounds among them:
  * -EMSGSIZE for a response past its max_response, -ETIMEDOUT past its total_ms (connection
  * closed); -ENOTCONN once the connection is closed,
- * which also follows a response that does not keep it, or a request that asked to close.
+ * which also follows a response that does not keep it, or a request that asked to close - and when it
+ * ended since the last call, the server having closed or reset it while it was idle, which this call
+ * finds before it sends anything (its own TLS failure too, once a request was answered here).
  * Unsolicited octets are never read as a response (RFC 9112 9.2): octets after a response
  * close the connection once it is returned; octets that came while idle fail the next send
- * with -EPROTO, and an idle connection the server closed with -ECONNRESET, before anything is
- * sent (so that request can safely be retried on a new connection).
+ * with -EPROTO, before anything is sent.
+ * So -ENOTCONN and -EPROTO on a connection that had answered say that nothing of this request was
+ * sent: a new connection may have it, whatever its method. -ECONNRESET, -EPIPE and a TLS failure
+ * do not: the server may have acted on it, so only a request that may be repeated goes again
+ * (RFC 9110 9.2.2). (Until 2026-12-25 an idle connection's end was -ECONNRESET as well.)
  * (M4 step 9) Over HTTP/3 (httpasm_client_connect_quic's client): one request on a new stream -
  * HEADERS (:method; :scheme, the request's or "https"; :authority, the request's or the connect's
  * server_name; :path; content-length as HTTP/1.1's framing; expect: 100-continue when asked; the
@@ -9169,8 +9174,9 @@ int httpasm_client_cancel(httpasm_client *client);
  * GOAWAY) - safe to retry; -ECONNRESET: it reset the stream otherwise, or ended it before a final
  * answer. A GOAWAY that leaves the next request unprocessed closes the client once the call it
  * came in ends (-ENOTCONN after); one found before anything is sent fails the call with
- * -ECONNRESET, nothing sent. The connection's end fails the call and closes the client: the
- * server's close (-ECONNRESET - while idle too, found before anything is sent: safe to retry), a
+ * -ENOTCONN, nothing sent. The connection's end fails the call and closes the client: the
+ * server's close (-ECONNRESET - but -ENOTCONN for one found before anything is sent, whatever ended
+ * the connection, once it carried a request: safe to retry), a
  * breach of HTTP/3's or QUIC's rules (-EPROTO: the connection closed with its code, frames out of
  * order H3_FRAME_UNEXPECTED ...), the idle timeout (-ETIMEDOUT). Footgun: between calls nothing runs a
  * QUIC client - what the server sends waits in the socket and acknowledgments owed wait for the
@@ -9338,10 +9344,12 @@ int httpasm_client_update_keys(httpasm_client *client);
  * KiB - see the engine's sections).
  * httpasm_client_send over TLS: the idle check before a request takes the records the server
  * may send while idle (NewSessionTicket: saved for httpasm_client_session; KeyUpdate) and keeps
- * its answers for the rest (application data: -EPROTO; close_notify or FIN: -ECONNRESET, the
- * request not sent); a body delimited by the close ends only at close_notify - a FIN without it
+ * its answers for the rest (application data: -EPROTO; close_notify, a FIN or a reset: -ENOTCONN,
+ * the request not sent); a body delimited by the close ends only at close_notify - a FIN without it
  * is a truncation (RFC 9112 9.8): -ECONNRESET; a record that fails (a changed octet, the
- * server's alert) fails the call with its TLS code and closes the connection. */
+ * server's alert) fails the call with its TLS code and closes the connection. One met by the idle
+ * check has that code before the first answer alone - a server that refuses the client's certificate
+ * says so behind the handshake -, and is -ENOTCONN after it. */
 httpasm_client *httpasm_client_connect_tls(const httpasm_address *address, uint32_t timeout_ms,
                                            const httpasm_tls13_client_config *config,
                                            const httpasm_tls13_client_options *options,

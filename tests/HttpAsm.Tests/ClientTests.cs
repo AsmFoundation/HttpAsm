@@ -903,7 +903,7 @@ public sealed class ClientTests
     /// at a time, nothing the server sends outside a response answers anything. Octets right
     /// after a response close the connection once that response is returned (they are
     /// discarded); octets that come while the client is idle fail the next send with -EPROTO,
-    /// before it is sent; and an idle connection the server closed fails it with -ECONNRESET,
+    /// before it is sent; and an idle connection the server closed, or reset, fails it with -ENOTCONN,
     /// also before it is sent (so it may be retried elsewhere). The connection is closed after
     /// each (-ENOTCONN).
     /// </summary>
@@ -913,7 +913,7 @@ public sealed class ClientTests
     [Theory]
     [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nbad", "", -107)]
     [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nbad", -71)]
-    [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", null, -104)]
+    [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", null, -107)]
     [Requirement("RFC9112-9.2-3#1", "RFC9112-9.2-3#2", "RFC9112-6.3-8#1", "RFC9112-6.3-8#2")]
     public void NeverTakesUnsolicitedOctetsForAResponse(string answer, string? later, int second)
     {

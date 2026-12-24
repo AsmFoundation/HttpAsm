@@ -270,9 +270,11 @@ internal sealed class BlockingEngine : IClientEngine
         // The field records live on this thread's stack for the call alone; a request with more fields than a
         // stack can sensibly hold takes the heap.
         Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
-        for (var attempt = 0; ; attempt++)
+        // (C5) Set where a request that may have been sent goes again: over a new connection then, for whatever closed one that idled may have closed them all.
+        var fresh = false;
+        while (true)
         {
-            var lease = pinned?.Claim() ?? pool.Rent();
+            var lease = pinned?.Claim() ?? pool.Rent(fresh);
             var (client, reused) = (lease.Client, lease.Reused);
             HttpAsmRequest native;
             HttpAsmClientResponse answer = default;                         // (what a client that did not open leaves)
@@ -329,16 +331,22 @@ internal sealed class BlockingEngine : IClientEngine
                 hop.Error = pinned is not null && result == -71 ? Errors.NotConnected : result;
             if (opened != 0)
                 throw Errors.Failure(Errors.OfDial(opened), $"HttpAsm's client could not connect to {origin.Authority}", timed: pool.Timed);
-            // A reused client found unusable may go again on a new connection: -EPROTO (71) is the library's
-            // "octets came while idle", always found before anything is sent, so any request may; -ECONNRESET (104)
-            // is its "the server closed the idle connection" but also a reset after the request left, which the
-            // code does not tell apart - so only an idempotent request goes again on it (RFC 9112 9.3.1). (C1) A TLS
-            // failure is the same: the idle check's (a record that does not open, an alert, found before anything is
-            // sent) or the answer's (after) - so the same rule. (C5) Not one that waited for this request: over another
-            // connection the message would mean nothing, and its stage begins the conversation anew.
-            if (pinned is null && reused && attempt == 0
-                && (result == -71 || ((result == -104 || Errors.IsTlsFailure(result)) && IsIdempotent(request.Method))))
-                continue;
+            // A client that waited in the pool may have lost its connection there: a server closes what idles past its own timeout, and says nothing. (C5) Not one that waited for this request:
+            // over another connection the message would mean nothing, and its stage begins the conversation anew.
+            if (pinned is null && reused)
+            {
+                // The library looks before it sends. What it finds then - the connection gone (-ENOTCONN), octets that nobody had asked for (-EPROTO) - it tells apart from what comes later, so any request
+                // goes on to the next client, as .NET's pool passes over such connections. It ends: each look takes a client out of the pool, and one that connects anew is not reused.
+                // (Until 2026-12-25 -ECONNRESET was said for both: a POST failed at the first such client, a GET at the second, over nothing but a server's keep-alive timeout.)
+                if (result is -71 or Errors.NotConnected)
+                    continue;
+                // The connection broke with the request on it, or a TLS failure ended it (C1): the server may have acted on it, so only an idempotent one goes again (RFC 9112 9.3.1), once.
+                if ((result is -104 or -32 || Errors.IsTlsFailure(result)) && IsIdempotent(request.Method))
+                {
+                    fresh = true;
+                    continue;
+                }
+            }
             throw Errors.Failure(result, "HttpAsm's client failed the request");
         }
     }
@@ -575,14 +583,15 @@ internal sealed class BlockingEngine : IClientEngine
 
         /// <summary>An idle client, or a new one, whose connection <see cref="Open"/> makes (C5: until then this did, and nothing could end it). (C1) An idle client past its windows is closed on the
         /// way.</summary>
+        /// <param name="fresh">(C5) A new one, whatever idles: for a request that a reused connection broke under. The pool never has more open by it than it may, for that connection was one of them.</param>
         /// <returns>The lease: the client, whether it was reused (only a reused one may be found closed and retried),
         /// and its dial's time (its lifetime's start). Whoever has it gives it to <see cref="Return"/> or <see cref="Discard"/>.</returns>
         /// <exception cref="HttpRequestException">(https) The system's trust anchors did not load; or the library has no memory for a client.</exception>
         /// <exception cref="InvalidOperationException">(https) A trusted root is no anchor the library can use.</exception>
-        internal unsafe Lease Rent()
+        internal unsafe Lease Rent(bool fresh)
         {
             var now = Environment.TickCount64;
-            while (_idle.TryTake(out var idle))
+            while (!fresh && _idle.TryTake(out var idle))
             {
                 if (!Expired(idle, now))
                     return new Lease(idle.Client, idle.Handle, true, idle.Born);
@@ -731,7 +740,7 @@ internal static class Errors
         32 => "the server had closed the connection (EPIPE)",
         110 => "timed out (ETIMEDOUT)",
         111 => "connection refused (ECONNREFUSED)",
-        107 => "not connected (ENOTCONN)",
+        107 => "the server had closed the connection before the request was sent (ENOTCONN)",
         71 => "the server sent octets no request asked for, or chose a protocol other than http/1.1 over TLS (EPROTO)",
         90 => "the response is too large (EMSGSIZE)",
         12 => "out of memory (ENOMEM)",
@@ -790,7 +799,7 @@ internal static class Errors
     {
         Native.ErrorConnect + 104 or Native.ErrorConnect + 32 => HttpRequestError.SecureConnectionError,
         >= Native.ErrorConnect and < Native.ErrorConnect + 0x1000 => HttpRequestError.ConnectionError,
-        104 or 32 => HttpRequestError.ResponseEnded,
+        104 or 32 or -NotConnected => HttpRequestError.ResponseEnded,
         71 => HttpRequestError.InvalidResponse,
         Unprocessed or 110 => HttpRequestError.HttpProtocolError,           // 110: an open connection went silent, a ping of ours unanswered (KeepAlivePingTimeout)
         90 or Rule + Native.ErrorHeadTooLarge or Rule + Native.ErrorTooManyFields => HttpRequestError.ConfigurationLimitExceeded,

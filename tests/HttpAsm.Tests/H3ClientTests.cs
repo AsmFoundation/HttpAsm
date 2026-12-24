@@ -542,8 +542,8 @@ public sealed class H3ClientTests
     /// <summary>
     /// A server that asks every client for a Retry first (HTTPASM_SERVER_QUIC_RETRY) is connected to all the same (the
     /// core answers the Retry); a server that stops says GOAWAY and closes: the client, idle meanwhile, learns of it at its
-    /// next send, which fails before anything is sent (-ECONNRESET: safe to retry on a new connection), and the client
-    /// takes no more (-ENOTCONN).
+    /// next send, which fails before anything is sent (-ENOTCONN: safe to retry on a new connection), and the client
+    /// takes no more (-ENOTCONN again).
     /// </summary>
     [Fact]
     public async Task FollowsTheServersRetryAndStop()
@@ -558,7 +558,7 @@ public sealed class H3ClientTests
         Task stop = server.StopInBackground(TestContext.Current.CancellationToken);
         await Task.Delay(300, TestContext.Current.CancellationToken);       // its GOAWAY sent (nobody reads it yet)
         int result = client.Send("GET", "/").Result;
-        Assert.True(result == -104, $"the send after the stop: {result}");  // -ECONNRESET
+        Assert.True(result == -107, $"the send after the stop: {result}");  // -ENOTCONN
         Assert.Equal(-107, client.Send("GET", "/").Result);
         await stop.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
     }

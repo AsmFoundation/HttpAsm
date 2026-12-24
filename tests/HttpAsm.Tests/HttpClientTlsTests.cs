@@ -495,7 +495,8 @@ public sealed class HttpClientTlsTests
 
     /// <summary>
     /// What an idle connection meets after its answer - application data no request asked for, a record that does not
-    /// open, or the server's FIN without close_notify - ends it: the next request is answered on a new connection.
+    /// open, or the server's FIN without close_notify - ends it: the next request is answered on a new connection, one that
+    /// may not be repeated too, for nothing of it was sent on the old.
     /// </summary>
     /// <param name="engine">The engine.</param>
     /// <param name="what">"stray" (application data), "forged" (a record no key opens) or "fin" (the TCP connection
@@ -544,7 +545,8 @@ public sealed class HttpClientTlsTests
         Assert.Equal("connection 1", await client.GetStringAsync($"https://localhost:{origin.Port}/a", TestContext.Current.CancellationToken));
         Assert.True(sent.Wait(10_000, TestContext.Current.CancellationToken));
         await Task.Delay(200, TestContext.Current.CancellationToken);       // the idle connection meets it
-        Assert.Equal("connection 2", await client.GetStringAsync($"https://localhost:{origin.Port}/b", TestContext.Current.CancellationToken));
+        using HttpResponseMessage ordered = await client.PostAsync($"https://localhost:{origin.Port}/b", new StringContent("an order"), TestContext.Current.CancellationToken);
+        Assert.Equal("connection 2", await ordered.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
         Assert.Equal(2, origin.Connections);
     }
 
