@@ -304,6 +304,8 @@ extern httpasm_identity_dns         ; int (extensions, name, length): 1 a dNSNam
 extern httpasm_identity_ip          ; int (extensions, address, length 4|16): 1 an iPAddress matches, 0 none, -1 arguments
 extern httpasm_identity_host        ; int (extensions, host, length): RFC 9110 4.3.4 - an IP literal an IP-ID, else a DNS-ID
 extern httpasm_ip_parse             ; int (address[16], text, length): 4 IPv4, 16 IPv6, -1 no address (RFC 3986)
+extern httpasm_socks_write          ; int (httpasm_socks *, out, capacity): the SOCKS message due, 0 none, -1 refused (C5)
+extern httpasm_socks_read           ; int (httpasm_socks *, in, length): an answer's octets, 0 not whole, < 0 the server refused
 extern httpasm_pkcs12_kdf           ; int (hash, id, password, password_length, salt, salt_length, iterations, out, length): 0, -1 (M3 step 5, RFC 7292 App. B)
 extern httpasm_pbkdf1_sha1          ; int (password, password_length, salt[8], iterations, out[16]): 0, -1 (RFC 8018 5.1, PBES1)
 extern httpasm_pkcs12_password      ; int64_t (out, capacity, utf8, length): the BMPString password's octets, -1 (RFC 7292 B.1)

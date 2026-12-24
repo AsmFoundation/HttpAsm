@@ -174,7 +174,9 @@ struct_sizes:
     dd 0, 0, 0, 0                                   ; 106-109: (M5's client, C5) reserved for the content codings
     dd 0, 0, 0, 0                                   ; 110-113: (C5) reserved for redirects and cookies
     dd 0, 0, 0, 0                                   ; 114-117: (C5) reserved for credentials
-    dd 0, 0, 0, 0                                   ; 118-121: (C5) reserved for proxies
+    dd 0                                            ; 118-121: (C5) proxies
+    dd httpasm_socks_size                           ; 119: a SOCKS handshake (socks.asm)
+    dd 0, 0
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

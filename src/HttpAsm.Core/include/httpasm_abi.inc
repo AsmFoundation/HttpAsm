@@ -70,6 +70,8 @@ HTTPASM_REQUEST_EARLY_DATA      equ 0x0100  ; (HTTPS, M2 step 5) the request's h
                                             ; data: replayable (RFC 8470: 425 unless harmless twice)
 HTTPASM_REQUEST_PUSHED          equ 0x0200  ; (M4 step 8) a request the server promised itself (server push:
                                             ; httpasm_exchange_push) - its exchange answers a PUSH_PROMISE
+HTTPASM_REQUEST_ABSOLUTE        equ 0x0800  ; (M5's client, C5) httpasm_h1_write_request: the target as an http URI, for an HTTP
+                                            ; proxy (RFC 9112 3.2.2)
 
 ; httpasm_request.method_id: the methods of RFC 9110 section 9.3, and PATCH (RFC 5789)
 HTTPASM_METHOD_GET              equ 1
@@ -153,6 +155,17 @@ HTTPASM_ERROR_TLS_PEER              equ 0x0100
 ; step 7d). Above every errno (Linux's stay below 4096), apart from the TLS codes (0x1000 to
 ; 0x11FF) and the fetch's (0x2001 on), so no code is two things.
 HTTPASM_ERROR_RULE                  equ 0x3000
+
+; (M5's client, C5) A proxy between the client and the origin failed, or refused to connect: HTTPASM_ERROR_PROXY added to
+; the errno, the TLS code or the rule that says how; or what the proxy itself said, each kind of answer with a base
+; of its own (httpasm.h has every code in words). Nothing of the request went out.
+HTTPASM_ERROR_PROXY                 equ 0x10000
+HTTPASM_ERROR_PROXY_STATUS          equ 0x14000     ; + the status that refused CONNECT
+HTTPASM_ERROR_PROXY_SOCKS5          equ 0x15000     ; + SOCKS 5's reply code (RFC 1928 6)
+HTTPASM_ERROR_PROXY_SOCKS4          equ 0x15100     ; + SOCKS 4's result code
+HTTPASM_ERROR_PROXY_SOCKS_METHOD    equ 0x15200     ; + the method it chose, none that was offered (0xFF: none will do)
+HTTPASM_ERROR_PROXY_SOCKS_USER      equ 0x15300     ; + the status that refused the user name and password (RFC 1929 2)
+HTTPASM_ERROR_PROXY_SOCKS_ANSWER    equ 0x15400     ; an answer that is no SOCKS message
 
 ; -----------------------------------------------------------------------------
 ; httpasm_response: what a server answers (48 octets), for httpasm_h1_write_response. flags is
@@ -1257,6 +1270,24 @@ struc httpasm_alt_svc
     .protocol:                      resb 256        ; its ALPN name, the percent-encoding undone
     .host:                          resb 256        ; a uri-host
 endstruc
+
+; (M5's client, C5) A SOCKS client's handshake, httpasm_socks_write's and httpasm_socks_read's (40 octets, struct id 119).
+struc httpasm_socks
+    .host:                          resq 1  ; in: the origin: a name, an IPv4 address, an IPv6 one (bare, or in brackets)
+    .user:                          resq 1  ; in: SOCKS 5's user name, SOCKS 4's user id
+    .password:                      resq 1  ; in: SOCKS 5's
+    .host_length:                   resd 1
+    .user_length:                   resd 1  ; 0: none
+    .password_length:               resd 1
+    .port:                          resw 1  ; in: the origin's, host byte order
+    .version:                       resb 1  ; in: HTTPASM_SOCKS_4, _4A or _5
+    .state:                         resb 1  ; 0 to begin with; HTTPASM_SOCKS_OPEN once the tunnel is open
+endstruc
+HTTPASM_SOCKS_4                     equ 4
+HTTPASM_SOCKS_5                     equ 5
+HTTPASM_SOCKS_4A                    equ 0x4A
+HTTPASM_SOCKS_OPEN                  equ 6
+HTTPASM_SOCKS_MESSAGE_MAX           equ 520         ; the longest message: SOCKS 4a's request with a user id and a name of 255
 
 ; httpasm_x509_crl_extensions: what httpasm_crl_extensions read (176 octets, struct id 56). The
 ; authority key identifier's three fields keep httpasm_x509_extensions' spacing (ex_p_aki).

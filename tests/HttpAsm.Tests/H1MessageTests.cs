@@ -340,6 +340,68 @@ public sealed class H1MessageTests
         Assert.Equal(error, r.Error);
     }
 
+    /// <summary>
+    /// (M5's client, C5) A 2xx to CONNECT opens the tunnel whatever its framing fields hold: a Content-Length that is no
+    /// number, that is empty, negative, too large or said twice in two ways; a Transfer-Encoding of HTTP/1.0, of an unknown coding,
+    /// beside a Content-Length, folded over two lines. A client ignores them, so none of them can refuse the head (until 2026-12-24 an
+    /// unreadable Content-Length did); every field is handed over as it came. The same fields refuse a GET's answer, and one
+    /// to CONNECT that is no 2xx: there they frame a body.
+    /// </summary>
+    /// <param name="fields">The field lines.</param>
+    /// <param name="count">How many fields they are.</param>
+    /// <param name="error">What they are refused for where they count.</param>
+    [Theory]
+    [InlineData("Content-Length: x\r\n", 1, ParseError.ContentLength)]
+    [InlineData("Content-Length: 5, 6\r\n", 1, ParseError.ContentLength)]
+    [InlineData("Content-Length: \r\n", 1, ParseError.ContentLength)]
+    [InlineData("Content-Length: -1\r\n", 1, ParseError.ContentLength)]
+    [InlineData("Content-Length: 9223372036854775808\r\n", 1, ParseError.ContentLength)]
+    [InlineData("Content-Length: 99999999999999999999999999\r\n", 1, ParseError.ContentLength)]
+    [InlineData("Content-Length: 5\r\nContent-Length: 6\r\n", 2, ParseError.ContentLength)]
+    [InlineData("Via: 1.1 p\r\nContent-Length: 0x5\r\nProxy-Agent: q\r\n", 3, ParseError.ContentLength)]
+    [InlineData("Content-Length: 5\r\n 6\r\n", 1, ParseError.ObsFold)]
+    [InlineData("Transfer-Encoding: chunked\r\n , gzip\r\n", 1, ParseError.ObsFold)]
+    [InlineData("Connection: keep-alive,\r\n\tx\r\n", 1, ParseError.ObsFold)]
+    [Requirement("RFC9110-9.3.6-12#2", "RFC9112-6.3-2.2")]
+    public void OpensATunnelWhateverItsFramingFieldsHold(string fields, int count, ParseError error)
+    {
+        Platform.RequireLinuxX64();
+        foreach (string status in new[] { "200 Connection established", "204 No Content", "299 " })
+        {
+            string head = $"HTTP/1.1 {status}\r\n{fields}\r\n";
+            ParsedResponse r = H1Messages.ParseResponse(head + "\x16\x03\x03", Abi.Methods["CONNECT"]);
+            Assert.Equal(head.Length, r.Result);
+            Assert.Equal(Abi.HeadTunnel | Abi.HeadNoBody, r.Flags);
+            Assert.Equal(count, r.Fields.Count);
+            Assert.Equal(0ul, r.ContentLength);
+        }
+
+        foreach ((string status, string method) in new[] { ("200 OK", "GET"), ("407 Proxy Authentication Required", "CONNECT"), ("300 Multiple Choices", "CONNECT"), ("199 Early", "CONNECT") })
+        {
+            ParsedResponse r = H1Messages.ParseResponse($"HTTP/1.1 {status}\r\n{fields}\r\n", Abi.Methods[method]);
+            Assert.True(r.Result == -400 && r.Error == error, $"{status} to {method}: {r.Result}, {r.Error}");
+        }
+    }
+
+    /// <summary>(M5's client, C5) A 2xx to CONNECT of HTTP/1.0, whose Transfer-Encoding is faulty anywhere else, opens the tunnel too; what is no
+    /// field line, a tunnel's answer may not hold either; and a line that begins with whitespace joins the field before it, a framing field
+    /// among them, but none straight after the status-line.</summary>
+    [Fact]
+    [Requirement("RFC9110-9.3.6-12#2", "RFC9112-6.3-2.2", "RFC9112-5.2-6")]
+    public void ReadsATunnelsAnswerAsAHead()
+    {
+        Platform.RequireLinuxX64();
+        int connect = Abi.Methods["CONNECT"];
+        ParsedResponse r = H1Messages.ParseResponse("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", connect);
+        Assert.Equal((Abi.HeadTunnel | Abi.HeadNoBody, 10), (r.Flags, r.Version));
+        r = H1Messages.ParseResponse("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n 6\r\nX: a\r\n\tb\r\n\r\n", connect);
+        Assert.Equal("5   6", r.Field("content-length"));
+        Assert.Equal("a  \tb", r.Field("x"));
+        Assert.Equal(ParseError.ObsFold, H1Messages.ParseResponse("HTTP/1.1 200 OK\r\n Content-Length: 5\r\n\r\n", connect).Error);
+        Assert.Equal(ParseError.FieldName, H1Messages.ParseResponse("HTTP/1.1 200 OK\r\nContent(Length: x\r\n\r\n", connect).Error);
+        Assert.Equal(ParseError.FieldValue, H1Messages.ParseResponse("HTTP/1.1 200 OK\r\nContent-Length: \u0001\r\n\r\n", connect).Error);
+    }
+
     /// <summary>A response's obs-fold becomes SP in place, and the field keeps its whole value.</summary>
     [Fact]
     [Requirement("RFC9112-5.2-6", "RFC9112-5.2-2")]
@@ -460,6 +522,68 @@ public sealed class H1MessageTests
         Assert.Contains("Expect: 100-continue", H1Messages.WriteRequest("POST", "/", "h", flags: chunked | expect).Text);
         // No transfer coding of the caller's: only the writer's chunked can frame a request.
         Assert.Equal(-(long)ParseError.FramingField, H1Messages.WriteRequest("PUT", "/", "h", [("Transfer-Encoding", "gzip")], chunked).Result);
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A request for a proxy names its target whole, and Host all the same: an origin-form target behind "http://" and
+    /// the authority, "*" as the authority alone, of which the last proxy makes "*" again (RFC 9112 3.2.4). A target that says more than
+    /// its path stays as it is: an absolute-form one, whatever Host says, and CONNECT's host and port. What is written is read back as the
+    /// same request by our own parser.
+    /// </summary>
+    /// <param name="method">The method.</param>
+    /// <param name="target">The target.</param>
+    /// <param name="authority">The authority.</param>
+    /// <param name="written">The request-line's target.</param>
+    [Theory]
+    [InlineData("GET", "/", "example.com", "http://example.com/")]
+    [InlineData("GET", "/x/y?z=1&q=http://a/", "example.com:8080", "http://example.com:8080/x/y?z=1&q=http://a/")]
+    [InlineData("GET", "/?", "[2001:db8::1]:81", "http://[2001:db8::1]:81/?")]
+    [InlineData("POST", "/%C3%BC", "192.0.2.1", "http://192.0.2.1/%C3%BC")]
+    [InlineData("OPTIONS", "*", "example.com:8001", "http://example.com:8001")]
+    [InlineData("OPTIONS", "/", "example.com", "http://example.com/")]
+    [InlineData("GET", "http://other.example/x", "example.com", "http://other.example/x")]
+    [InlineData("GET", "https://other.example/x", "example.com", "https://other.example/x")]
+    [InlineData("GET", "http://other.example/x", "", "http://other.example/x")]
+    [InlineData("CONNECT", "example.com:443", "example.com:443", "example.com:443")]
+    [Requirement("RFC9112-3.2.2-1", "RFC9112-3.2.2-6", "RFC9112-3.2.3-3")]
+    public void NamesTheWholeUriToAProxy(string method, string target, string authority, string written)
+    {
+        Platform.RequireLinuxX64();
+        var (result, text) = H1Messages.WriteRequest(method, target, authority, [("Accept", "*/*")], Abi.RequestAbsolute);
+        Assert.Equal($"{method} {written} HTTP/1.1\r\nHost: {authority}\r\nAccept: */*\r\n\r\n", text);
+        Assert.Equal(text.Length, result);
+        ParsedRequest parsed = H1Parsing.Parse(text);
+        Assert.Equal(text.Length, parsed.Result);
+        Assert.Equal(method == "CONNECT" ? Abi.TargetAuthority : Abi.TargetAbsolute, parsed.TargetForm);
+        if (written.StartsWith("http://" + authority, StringComparison.Ordinal) && authority.Length != 0)
+        {
+            Assert.Equal(authority, parsed.Authority);
+        }
+
+        // Without the flag, or with another, the target goes as it came.
+        Assert.StartsWith($"{method} {target} HTTP/1.1\r\n", H1Messages.WriteRequest(method, target, authority, flags: Abi.RequestClose).Text, StringComparison.Ordinal);
+    }
+
+    /// <summary>(M5's client, C5) An http URI names a host (RFC 9110 4.2.1), so a request for a proxy whose authority has none is refused, where a
+    /// server's own Host may be empty. A target that stays as it is asks nothing of the authority.</summary>
+    [Fact]
+    [Requirement("RFC9110-4.2.1-4#1")]
+    public void NamesNoUriWithoutAHost()
+    {
+        Platform.RequireLinuxX64();
+        foreach (string authority in new[] { "", ":80", ":" })
+        {
+            Assert.Equal(-(long)ParseError.Authority, H1Messages.WriteRequest("GET", "/x", authority, flags: Abi.RequestAbsolute).Result);
+            Assert.Equal(-(long)ParseError.Authority, H1Messages.WriteRequest("OPTIONS", "*", authority, flags: Abi.RequestAbsolute).Result);
+            Assert.True(H1Messages.WriteRequest("GET", "/x", authority).Result > 0);
+            Assert.True(H1Messages.WriteRequest("GET", "http://a/x", authority, flags: Abi.RequestAbsolute).Result > 0);
+            Assert.True(H1Messages.WriteRequest("CONNECT", "a:443", authority, flags: Abi.RequestAbsolute).Result > 0);
+        }
+
+        // The other checks are what they are without it.
+        Assert.Equal(-(long)ParseError.Authority, H1Messages.WriteRequest("GET", "/", "user@h", flags: Abi.RequestAbsolute).Result);
+        Assert.Equal(-(long)ParseError.Target, H1Messages.WriteRequest("GET", "/a b", "h", flags: Abi.RequestAbsolute).Result);
+        Assert.Equal(-(long)ParseError.TargetForm, H1Messages.WriteRequest("GET", "*", "h", flags: Abi.RequestAbsolute).Result);
     }
 
     /// <summary>A chunked body decodes in place, whatever the read sizes, extensions ignored.</summary>
@@ -631,6 +755,8 @@ public sealed class H1MessageTests
                 (o, c) => H1Messages.WriteRequestInto((byte*)o, c, "POST", "/upload?x=1", "example.com:8080", [("Accept", "*/*")],
                     contentLength | expect | close, 10)),
             ("a chunked PUT", (o, c) => H1Messages.WriteRequestInto((byte*)o, c, "PUT", "/", "h", flags: chunked)),
+            ("(M5's client, C5) a GET for a proxy", (o, c) => H1Messages.WriteRequestInto((byte*)o, c, "GET", "/x", "h:81", flags: Abi.RequestAbsolute)),
+            ("(C5) an OPTIONS of the server whole, for a proxy", (o, c) => H1Messages.WriteRequestInto((byte*)o, c, "OPTIONS", "*", "h", flags: Abi.RequestAbsolute)),
             ("a chunk of 0xabc octets", (o, c) => WriteChunk(o, c, 0xabc)),
             ("a chunk of 1 octet", (o, c) => WriteChunk(o, c, 1)),
             ("the last chunk with a trailer", (o, c) => WriteLastChunk(o, c, [("X-Digest", "sha-256=:abc:")])),
