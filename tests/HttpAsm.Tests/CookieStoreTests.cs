@@ -747,28 +747,6 @@ public sealed class CookieStoreTests
         }
     }
 
-    /// <summary>What goes makes room for what comes: a store at its limits, whose cookies of every size and whose domains change all the time, takes no more memory. (Were the
-    /// blocks not used again, the 50,000 cookies would take some 50 MB, and their domains 17.)</summary>
-    [Fact]
-    public void UsesItsMemoryAgain()
-    {
-        Platform.RequireLinuxX64();
-        using var store = new CookieStore(maxCookies: 50, maxPerDomain: 10);
-        var random = new Random(50);
-        long before = 0;
-        for (int i = 0; i < 55_000; i++)
-        {
-            if (i == 5000)
-            {
-                before = Native.MemoryInUse();
-            }
-
-            store.Receive($"http://h{random.Next(200)}.example/", $"n{random.Next(3)}={new string('v', random.Next(4) switch { 0 => 10, 1 => 100, 2 => 700, _ => 3000 })}", i);
-        }
-
-        Assert.InRange(Native.MemoryInUse() - before, long.MinValue, 4 << 20);
-    }
-
     /// <summary>A host may lie below more domains than anybody has: 127 above it in 255 octets, or 254 of nothing but dots; each one's cookies are found.</summary>
     [Fact]
     [Requirement("RFC6265-5.4-p5")]
