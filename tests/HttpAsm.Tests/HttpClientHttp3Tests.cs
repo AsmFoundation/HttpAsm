@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using HttpAsm.Net.Http;
+using HttpAsm.Net.Http.Stages;
 using HttpAsm.Net.Http.Internal;
 
 namespace HttpAsm.Tests;
@@ -161,10 +162,10 @@ public sealed class HttpClientHttp3Tests
     {
         Platform.RequireLinuxX64();
         var version = new Version(major, major == 1 ? 1 : 0);
-        Assert.Equal(tls, HttpAsmHandler.KindOf(version, policy, tls: true).ToString());
+        Assert.Equal(tls, HttpConnectionHandler.KindOf(version, policy, tls: true).ToString());
         if (clear is not null)
         {
-            Assert.Equal(clear, HttpAsmHandler.KindOf(version, policy, tls: false).ToString());
+            Assert.Equal(clear, HttpConnectionHandler.KindOf(version, policy, tls: false).ToString());
             return;
         }
 

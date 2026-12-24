@@ -20,6 +20,8 @@
   items:
   - name: Field rules
     href: field-rules.md
+  - name: Authentication
+    href: authentication.md
   - name: HTTP/1.1
     href: http1.md
   - name: HPACK

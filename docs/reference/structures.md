@@ -174,6 +174,20 @@ typedef struct httpasm_request {
                                                    to decode, the stream's error
                                                    QPACK_DECOMPRESSION_FAILED (RFC 9204 7.4) -
                                                    the table untouched */
+/* (M5's client, C5) HTTP authentication: why no answer to a challenge was made, or what a server
+ * failed to prove. */
+#define HTTPASM_ERROR_AUTH_CHALLENGE        60  /* no Digest challenge that can be answered: another
+                                                   scheme's, no nonce, an unknown algorithm or qop,
+                                                   a parameter given twice */
+#define HTTPASM_ERROR_AUTH_USER             61  /* a user name with a colon or a control character */
+#define HTTPASM_ERROR_AUTH_PASSWORD         62  /* Basic: a password with a control character */
+#define HTTPASM_ERROR_AUTH_COUNT            63  /* the nonce was counted to its end, 2^32 - 1 */
+#define HTTPASM_ERROR_AUTH_CONTENT          64  /* qop=auth-int, and no digest of the content */
+#define HTTPASM_ERROR_AUTH_PROOF            65  /* Authentication-Info's rspauth is not this
+                                                   request's: whoever answered did not prove that
+                                                   it knows the password */
+#define HTTPASM_ERROR_AUTH_MEMORY           66  /* a session's memory is too small, or its random
+                                                   octets are too few */
 ```
 
 ```c
