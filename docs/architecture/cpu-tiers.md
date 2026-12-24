@@ -78,6 +78,7 @@ Read from the code: every routine whose entry chooses a version, with the versio
 | Tokens and known fields | the token scan, the known-field lookup | v2 |
 | HPACK | string literals | v3, v2 |
 | PEM | `httpasm_pem_read`, `httpasm_pem_write` (Base64) | v2 |
+| Authentication | `httpasm_basic_write` (Base64) | v2 |
 | zlib | Adler-32 | v3, v2 |
 | AES | `httpasm_aes_init`, the block functions, AES-CBC both ways | AES-NI |
 | AES-GCM | `httpasm_aes_gcm_seal` and `_open` | VAES with VPCLMULQDQ in YMM (v3); AES-NI with PCLMULQDQ |

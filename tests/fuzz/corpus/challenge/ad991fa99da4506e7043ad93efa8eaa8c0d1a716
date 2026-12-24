@@ -1,0 +1,6 @@
+Nee
+NTLM
+NTLM
+Negotiate
+Basic r="c"
+Digest qop="auth",algorithm=MD5-sess,nonce="eax1",charset=u8,ealm="Dgs"

@@ -1,0 +1,6 @@
+Negotiate
+NTLM
+NTLM
+Negotiate
+Basic realm="corp.example"
+Digest qop="auth",algorithm=MD5-sess,nonce="+Upgraded+v1",charset=utf-8,realm="Digest"

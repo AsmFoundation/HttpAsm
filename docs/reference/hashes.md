@@ -2,7 +2,7 @@
 
 Hashes (FIPS 180-4). No function allocates or fails; none branches or picks an address by the data, so hashing a secret shows nothing but its length.
 
-**In this section:** [`httpasm_sha256_ctx`](#httpasm_sha256_ctx) · [`httpasm_sha256_init`](#httpasm_sha256_init) · [`httpasm_sha256_update`](#httpasm_sha256_update) · [`httpasm_sha256_final`](#httpasm_sha256_final) · [`httpasm_sha256`](#httpasm_sha256) · [`httpasm_sha1_ctx`](#httpasm_sha1_ctx) · [`httpasm_sha1_init`](#httpasm_sha1_init) · [`httpasm_sha1_update`](#httpasm_sha1_update) · [`httpasm_sha1_final`](#httpasm_sha1_final) · [`httpasm_sha1`](#httpasm_sha1) · [`httpasm_sha224_init`](#httpasm_sha224_init) · [`httpasm_sha224_final`](#httpasm_sha224_final) · [`httpasm_sha224`](#httpasm_sha224) · [`httpasm_sha512_ctx`](#httpasm_sha512_ctx) · [`httpasm_sha512_init`](#httpasm_sha512_init) · [`httpasm_sha384_init`](#httpasm_sha384_init) · [`httpasm_sha512_update`](#httpasm_sha512_update) · [`httpasm_sha512_final`](#httpasm_sha512_final) · [`httpasm_sha384_final`](#httpasm_sha384_final) · [`httpasm_sha512`](#httpasm_sha512) · [`httpasm_sha384`](#httpasm_sha384) · [`httpasm_sha512_224_init`](#httpasm_sha512_224_init) · [`httpasm_sha512_256_init`](#httpasm_sha512_256_init) · [`httpasm_sha512_224_final`](#httpasm_sha512_224_final) · [`httpasm_sha512_256_final`](#httpasm_sha512_256_final) · [`httpasm_sha512_224`](#httpasm_sha512_224) · [`httpasm_sha512_256`](#httpasm_sha512_256) · [`httpasm_sha3_ctx`](#httpasm_sha3_ctx) · [`httpasm_sha3_224_init`](#httpasm_sha3_224_init) · [`httpasm_sha3_256_init`](#httpasm_sha3_256_init) · [`httpasm_sha3_384_init`](#httpasm_sha3_384_init) · [`httpasm_sha3_512_init`](#httpasm_sha3_512_init) · [`httpasm_shake128_init`](#httpasm_shake128_init) · [`httpasm_shake256_init`](#httpasm_shake256_init) · [`httpasm_sha3_update`](#httpasm_sha3_update) · [`httpasm_sha3_final`](#httpasm_sha3_final) · [`httpasm_shake_squeeze`](#httpasm_shake_squeeze) · [`httpasm_sha3_224`](#httpasm_sha3_224) · [`httpasm_sha3_256`](#httpasm_sha3_256) · [`httpasm_sha3_384`](#httpasm_sha3_384) · [`httpasm_sha3_512`](#httpasm_sha3_512) · [`httpasm_shake128`](#httpasm_shake128) · [`httpasm_shake256`](#httpasm_shake256)
+**In this section:** [`httpasm_sha256_ctx`](#httpasm_sha256_ctx) · [`httpasm_sha256_init`](#httpasm_sha256_init) · [`httpasm_sha256_update`](#httpasm_sha256_update) · [`httpasm_sha256_final`](#httpasm_sha256_final) · [`httpasm_sha256`](#httpasm_sha256) · [`httpasm_sha1_ctx`](#httpasm_sha1_ctx) · [`httpasm_sha1_init`](#httpasm_sha1_init) · [`httpasm_sha1_update`](#httpasm_sha1_update) · [`httpasm_sha1_final`](#httpasm_sha1_final) · [`httpasm_sha1`](#httpasm_sha1) · [`httpasm_md5_ctx`](#httpasm_md5_ctx) · [`httpasm_md5_init`](#httpasm_md5_init) · [`httpasm_md5_update`](#httpasm_md5_update) · [`httpasm_md5_final`](#httpasm_md5_final) · [`httpasm_md5`](#httpasm_md5) · [`httpasm_sha224_init`](#httpasm_sha224_init) · [`httpasm_sha224_final`](#httpasm_sha224_final) · [`httpasm_sha224`](#httpasm_sha224) · [`httpasm_sha512_ctx`](#httpasm_sha512_ctx) · [`httpasm_sha512_init`](#httpasm_sha512_init) · [`httpasm_sha384_init`](#httpasm_sha384_init) · [`httpasm_sha512_update`](#httpasm_sha512_update) · [`httpasm_sha512_final`](#httpasm_sha512_final) · [`httpasm_sha384_final`](#httpasm_sha384_final) · [`httpasm_sha512`](#httpasm_sha512) · [`httpasm_sha384`](#httpasm_sha384) · [`httpasm_sha512_224_init`](#httpasm_sha512_224_init) · [`httpasm_sha512_256_init`](#httpasm_sha512_256_init) · [`httpasm_sha512_224_final`](#httpasm_sha512_224_final) · [`httpasm_sha512_256_final`](#httpasm_sha512_256_final) · [`httpasm_sha512_224`](#httpasm_sha512_224) · [`httpasm_sha512_256`](#httpasm_sha512_256) · [`httpasm_sha3_ctx`](#httpasm_sha3_ctx) · [`httpasm_sha3_224_init`](#httpasm_sha3_224_init) · [`httpasm_sha3_256_init`](#httpasm_sha3_256_init) · [`httpasm_sha3_384_init`](#httpasm_sha3_384_init) · [`httpasm_sha3_512_init`](#httpasm_sha3_512_init) · [`httpasm_shake128_init`](#httpasm_shake128_init) · [`httpasm_shake256_init`](#httpasm_shake256_init) · [`httpasm_sha3_update`](#httpasm_sha3_update) · [`httpasm_sha3_final`](#httpasm_sha3_final) · [`httpasm_shake_squeeze`](#httpasm_shake_squeeze) · [`httpasm_sha3_224`](#httpasm_sha3_224) · [`httpasm_sha3_256`](#httpasm_sha3_256) · [`httpasm_sha3_384`](#httpasm_sha3_384) · [`httpasm_sha3_512`](#httpasm_sha3_512) · [`httpasm_shake128`](#httpasm_shake128) · [`httpasm_shake256`](#httpasm_shake256)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -126,6 +126,68 @@ void httpasm_sha1_final(httpasm_sha1_ctx *h, uint8_t digest[HTTPASM_SHA1_DIGEST]
 ```c
 /* The SHA-1 digest of n octets at once. */
 void httpasm_sha1(const uint8_t *data, size_t n, uint8_t digest[HTTPASM_SHA1_DIGEST]);
+```
+
+```c
+#define HTTPASM_MD5_DIGEST 16       /* octets of an MD5 digest */
+```
+
+<a id="httpasm_md5_ctx"></a>
+
+### `httpasm_md5_ctx`
+
+```c
+/* (M5's client, C5) A running MD5 hash (RFC 1321; 112 octets, struct id 114: httpasm_sha256_ctx's
+ * layout, the state's last four words zero). It is here for HTTP Digest, whose oldest algorithm it
+ * is and still what most servers offer (RFC 7616 3.2: "supported but NOT RECOMMENDED"), and for
+ * nothing else. Footgun: two texts of one MD5 take a PC seconds to make, so it can tell no two
+ * apart: never a signature's hash, a certificate's, a name for content or a check of its
+ * integrity. Use SHA-256 for anything new. A copy forks the hash, as SHA-256's. */
+typedef struct httpasm_md5_ctx {
+    uint32_t state[8];              /* A to D, then four zeros */
+    uint64_t length;                /* octets fed so far */
+    uint8_t buffer[64];             /* the next block's first octets */
+    uint32_t buffered;              /* how many of them */
+    uint32_t reserved;
+} httpasm_md5_ctx;
+```
+
+<a id="httpasm_md5_init"></a>
+
+### `httpasm_md5_init`
+
+```c
+/* Starts an MD5 hash (or starts it over). */
+void httpasm_md5_init(httpasm_md5_ctx *h);
+```
+
+<a id="httpasm_md5_update"></a>
+
+### `httpasm_md5_update`
+
+```c
+/* Feeds n octets (n may be 0). A message may have any length: its bits are counted modulo 2^64, as
+ * RFC 1321 3.2 has it. */
+void httpasm_md5_update(httpasm_md5_ctx *h, const uint8_t *data, size_t n);
+```
+
+<a id="httpasm_md5_final"></a>
+
+### `httpasm_md5_final`
+
+```c
+/* Writes the digest of everything fed, then wipes h to zeros (it held the message's last
+ * octets): call httpasm_md5_init before feeding it again. */
+void httpasm_md5_final(httpasm_md5_ctx *h, uint8_t digest[HTTPASM_MD5_DIGEST]);
+```
+
+<a id="httpasm_md5"></a>
+
+### `httpasm_md5`
+
+```c
+/* The MD5 digest of n octets at once. */
+void httpasm_md5(const uint8_t *data, size_t n, uint8_t digest[HTTPASM_MD5_DIGEST]);
 ```
 
 ```c

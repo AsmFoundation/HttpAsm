@@ -30,7 +30,9 @@ offers (v1, v2, v3), and the engines whole:
   receive path, from the packet number's unmasking to the tag's verdict with the number and its length
   secret throughout;
 - the private keys' loaders over secret key files, PKCS #12 files opened with a secret password, the
-  password-based key derivations.
+  password-based key derivations;
+- HTTP's Basic and Digest with the user name and the password secret, for every hash Digest has: the sessions made, requests
+  answered, the server's proofs checked, right and wrong.
 
 **A negative control runs first:** a branch on a secret octet, which memcheck must report. A clean run
 then means memcheck saw through the client requests that mark the secrets, not that it saw nothing.
@@ -41,7 +43,7 @@ CI runs it on every push (`tests/ct/run.sh`).
 
 Some values computed from a secret are public by design, and are made defined where they are computed
 (`HA_DECLASSIFY`, which the ConstantTime build turns into valgrind's client request and every other build
-into nothing). There are 104 such sites, each commented in its source with the reason, in 29 files. They
+into nothing). There are 111 such sites, each commented in its source with the reason, in 31 files. They
 fall into a few kinds:
 
 - **A verdict:** whether an AEAD tag, a signature or a Finished message verified. The peer learns it

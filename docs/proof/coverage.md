@@ -32,13 +32,13 @@ Each reason starts with its kind:
 
 | Kind | Meaning | Entries today |
 |---|---|---:|
-| `unreachable` | A proof, from the code, that nothing reaches it: each caller's checks, an invariant, the kernel's guarantees | 739 |
+| `unreachable` | A proof, from the code, that nothing reaches it: each caller's checks, an invariant, the kernel's guarantees | 740 |
 | `rare` | Reachable, under conditions no test provokes yet, named in the entry | 142 |
 | `race` | Taken only by a race between threads, or between a worker and the kernel's completions, or by a timing the tests meet in some runs: it may run in any one run, so it is exempt from going stale | 120 |
 | `kernel` | Reached on some kernels and not on others (the gate runs on WSL's 5.15 and on CI's newer kernel): exempt likewise | 5 |
 | `root` | Reached only by AF_XDP's tests, which need root and a kernel with AF_XDP: where they ran (CI), each such mark must run like any other; where they cannot run (WSL's kernel has no AF_XDP), it is exempt | 186 |
 
-1,192 marks are listed in all: 841 taken edges, 189 fall-through edges and 162 blocks. Every other mark of
+1,193 marks are listed in all: 842 taken edges, 189 fall-through edges and 162 blocks. Every other mark of
 the library runs under the tests.
 
 CI runs the gate on every push, and writes the report to the run's summary.

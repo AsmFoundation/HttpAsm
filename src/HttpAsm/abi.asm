@@ -59,7 +59,8 @@ httpasm_abi_version:
 ;   99 httpasm_upstream_member, 100 httpasm_upstream_options (phase G); 101 httpasm_proxy_route,
 ;   102 httpasm_access_rule, 103 httpasm_proxy_options (phase G2) - phase G numbered them 44 to 48 on its own
 ;   branch, merged into M5's on 2026-12-12 after M3 and M4 had taken 44 to 98; 104 httpasm_upstream_piece (M5's
-;   client, C2: an upload's piece); 105 httpasm_alt_svc (C4c); 0 for anything else.
+;   client, C2: an upload's piece); 105 httpasm_alt_svc (C4c); 114 httpasm_md5_ctx, 115 httpasm_challenge, 116
+;   httpasm_auth_param, 117 httpasm_digest_request (C5: HTTP authentication); 0 for anything else.
 ;   In: edi. Out: eax. Clobbers rcx and the flags.
 ; -----------------------------------------------------------------------------
 section .rodata
@@ -173,7 +174,10 @@ struct_sizes:
     dd httpasm_alt_svc_size                         ; 105: an Alt-Svc value's alternative (M5's client, C4c)
     dd 0, 0, 0, 0                                   ; 106-109: (M5's client, C5) reserved for the content codings
     dd 0, 0, 0, 0                                   ; 110-113: (C5) reserved for redirects and cookies
-    dd 0, 0, 0, 0                                   ; 114-117: (C5) reserved for credentials
+    dd httpasm_md5_ctx_size                         ; 114: MD5, for HTTP Digest (C5: crypto/md5.asm)
+    dd httpasm_challenge_size                       ; 115-117: HTTP authentication (C5: semantics/challenge.asm, digest.asm)
+    dd httpasm_auth_param_size
+    dd httpasm_digest_request_size
     dd 0, 0, 0, 0                                   ; 118-121: (C5) reserved for proxies
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 

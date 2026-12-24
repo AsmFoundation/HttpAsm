@@ -32,7 +32,9 @@
 #      include must match the committed one. And specs/ldapprep.cs --check (M3 step 4a): RFC
 #      4518's tables from the pinned Unicode 3.2 data and RFC 3454's tables - the inputs proven
 #      consistent, every code point read back, NFKC held to .NET's on 200,000 strings - must
-#      match the committed include.
+#      match the committed include. And specs/md5.cs --check (M5's client, C5): MD5's 64 steps -
+#      RFC 1321 3.4's list, its constants computed as the sines they are - held to the calls of its
+#      Appendix A.3, to its test suite and to .NET's MD5, must match the committed include.
 #   2. dotnet build HttpAsm.slnx -c Release: the core, libhttpasm.so and the tests.
 #      AsmFoundation.Sdk's bundled toolchain (NASM, lld, from nuget.org) assembles and links on
 #      this runner, as it does on Windows and macOS.
@@ -194,6 +196,9 @@ jobs:
       - name: Brotli's static dictionary, context tables and transforms are proven (RFC 7932's check values) and current
         run: dotnet run specs/brotli.cs -- --check
 
+      - name: MD5's 64 steps are proven (RFC 1321's list, its code's and its test suite's) and current
+        run: dotnet run specs/md5.cs -- --check
+
       - name: Constant time - every secret through valgrind's memcheck, which must report no branch, address or system call it reaches (a negative control first)
         run: |
           sudo apt-get update -q
@@ -308,8 +313,9 @@ jobs:
         # Firefox trust the test CA - neither engine's QUIC takes Playwright's ignoring of
         # certificate errors, so without it neither speaks HTTP/3 to the server at all); (M5's client, C3d step 2)
         # nghttp2-server's nghttpd, one of the HTTP/2 servers httpasm-upget - the upstream client - is run against; (C4g)
-        # libmsquic, .NET's QUIC, from Microsoft's own repository, which the runner's image has
-        run: sudo apt-get update -q && sudo apt-get install -y -q gnutls-bin nginx h2o ninja-build nghttp2-client nghttp2-server libnss3-tools libmsquic
+        # libmsquic, .NET's QUIC, from Microsoft's own repository, which the runner's image has; (C5) apache2 and lighttpd, whose
+        # Digest judges ours (their services, where the ports are free, stay as they are: the cases run their own)
+        run: sudo apt-get update -q && sudo apt-get install -y -q gnutls-bin nginx h2o ninja-build nghttp2-client nghttp2-server libnss3-tools libmsquic apache2 lighttpd
 
       - name: Interop peers' builds (BoringSSL's bssl, rustls's examples, Playwright's browsers), cached by their pins
         # tests/interop/run.sh builds each only when its output is missing; the cache keeps them,
