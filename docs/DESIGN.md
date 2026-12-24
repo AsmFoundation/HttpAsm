@@ -126,6 +126,9 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-23 | **Every QUIC socket of the library's asks for 4 MiB of receive buffer** (C4g; `ha_udp_room`, for the server's, the upstream client's and the blocking client's): under the kernel's default, 208 KiB, what came while a thread was off its CPU was dropped, a train at a time. Servers under eight uploading connections took 158 uploads of 1 MiB a second with the default, 328 with the 208 KiB an older kernel's `net.core.rmem_max` grants, 474 with 4 MiB; one uploading connection, or a client's answers, need no more than twice the default. It is a limit, not an allocation, and an administrator's larger default stays. |
 | 2026-12-23 | **The pacer's trains go by the path's least RTT, not the smoothed** (C4g; the owner's "RTT-gated" rule of 2026-12-10, its RTT refined by measurement): a receiver with room for more than its thread has read holds milliseconds of octets, which the smoothed RTT takes for distance, and a sender on the same host was cut to bursts of 10 datagrams. Under 1 ms of least RTT, and 20 ms of smoothed, a 1 MiB upload cost the client 19% less CPU on one core and went a fifth oftener; answers as before or a little more; the simulator's burst grid the same in all 48 runs. Linux's TCP sizes its trains by the least RTT since 5.18 (`tcp_tso_rtt_log`), forgetting it after five minutes, where the 20 ms stand for that. Rather than letting a late wake send what it missed (as Chromium's pacer does): uploads cost 17% less, but a server's 1 MiB answers fell by 18%. |
 | 2026-12-23 | **A QUIC receiver holds what its flow control let come, in memory that grows** (M5's client, C4g; section 7, "C4g"): its 32 KiB for what comes past a gap, and the packets after them dropped unacknowledged, stopped .NET's uploads for good at the first loss, since msquic sends new data before what it lost. RFC 9000 2.2 asks a receiver to buffer up to the limit it advertised. The core allocates nothing, so a configuration names the source (`config.room`; the library's own servers and clients take the heap); the reassembly pool moves into it whole, four times its size at a step, as far as five quarters of the receive window and 512 blocks, and comes home once nothing waits. Rather than a pool as large as the window in every connection (some 20 MiB for a window of 16, lost packets or not), and rather than a window as small as the pool (32 KiB a round trip). |
+| 2026-12-19 | **HTTP/2: one connection per origin by default, one per worker as a public option** (C3e, measured on worker1; section 7, "C3e"; the owner's pick "A public option", offered beside keeping it internal): on four cores one connection an origin cost less CPU than .NET's handler in every scenario (1.137 to 2.525) and less than a connection a worker in all of them; a connection a worker carries 1 MiB answers 1.29 times faster and passes one connection's stream limit. `HttpAsmClientOptions.Http2ConnectionPerWorker`, false by default; since C4 HTTP/3's switch too. |
+| 2026-12-22 | **HTTP/3 is raced against TCP from an origin's first request on; early data is an option, off** (the owner's "go" for C4 and two picks of options shown as pages; section 7, "C4's plan"): "Race from the first request", with the comment "Do it smartly using our incredible assembly skills", beside .NET's rule (HTTP/3 only after an Alt-Svc answer, the next request waiting for QUIC) and a background dial after Alt-Svc. The race runs in the worker, and TLS over TCP waits for QUIC a little longer than the round trip that the TCP connect measured, so that where both would answer one handshake is computed, not two. And "An option, off" for 0-RTT (`HttpAsmClientOptions.EnableEarlyData`): whoever watches the network can repeat it. |
+| 2026-12-24 | **What nobody disposed goes with the garbage collector, as with .NET's own handler** (C4h; section 7, "C4h"): a response that can be reached no more gives its connection or stream back, and a handler ends with its workers and connections, by finalizers. Until then both stayed for good. It costs a streamed answer some 1,600 instructions, 1% of one of 64 KiB. |
 | 2026-12-10 | **AF_XDP is built whole, opt-in, for zero-copy NICs only** (M4 step 11; the owner's pick of three shown as pages after the prototype's measure - measured and not built, receive only, all for zero-copy NICs): in VM 920 AF_XDP could run in copy mode only (veth and virtio-net refuse `XDP_ZEROCOPY`), where its sends cost 5.5x the kernel UDP's CPU an octet (GSO's trains lost) and its receives 10% less (step 11's record). So the datapath refuses a NIC without zero-copy (a test-only switch lets the tests run it in copy mode), and its speed stays unmeasured - nothing claimed - until a zero-copy NIC on a spare port exists. |
 | 2026-12-07 | **Teardown is tested under glibc's checked allocator** (M4 step 6b): `tests/run-linux.sh`'s `run_heap` runs the tests tagged `Heap=checked` - answers and zombie connections left to a stop, a restart or a destroy - again on both backends with `libc_malloc_debug.so` and `MALLOC_CHECK_=3`, where a double free aborts instead of corrupting the heap quietly. It was found by `drain_queues` freeing an HTTP/2 zombie at the first of its two queued answers, which the plain allocator let pass with the suite green. |
 | 2026-12-07 | **The server listens on IPv6** (M4 step 6a; the architecture's "IPv6 for both listeners"): the options' IPv4-only `bind_address` became `address4` beside `address6` and `scope_id`, a hard break. **Which families listen**: the flags `HTTPASM_SERVER_IPV4` / `_IPV6` when either is set; else each family whose address is set; else both on their unspecified addresses, IPv6 left out only where the kernel has none - so a server told 127.0.0.1 never listens on every IPv6 interface, and one told nothing serves both. An unknown flag fails create. |
@@ -12587,6 +12590,30 @@ grow while they are what the server waits for. For distance that was built. Next
   request, and whether the garbage collector gave the last one's pages back decides between 26 and 236 page faults for the next. And a thread of the pool that finds no work
   calls `sched_yield` again and again before it sleeps, which the kernel counts as a preemption each time: 29 or 940 a MiB of one 64 MiB answer, before C4h as after it, now the one and
   now the other. So a scenario of 1 MiB answers takes nine rounds, not five, and a count of involuntary switches says nothing about the handler.
+- **And the machine under a VM moves them unseen.** In one round of paired runs HTTP/3's small requests came 13,000 to 36,000 times a second, three processes in a row and both builds,
+  where the one before had 133,000; the CPU went into user time, and the host had taken nothing by the VM's own count. Never again in 112 runs, 83,000 to 143,000 a second, faster as the
+  host's other work ended. That host has two sockets, moves the memory of what it runs between them (`numa_balancing`) and merges equal pages, and moves the VM's CPUs about as it likes: a
+  page taken away for that costs the guest a fault that it sees as time spent in its own code. So its load is written down beside each round now, and a round counts only
+  where the host was quiet.
+- **The runs of record** (2026-12-24): one core of worker1, the E5-2690 v2, and of VM 920, the Platinum 8269CY, five rounds a scenario and up to nine of 1 MiB answers, nothing else to speak of on
+  either: worker1 between two of another program's runs, and under two of the 104 CPUs of the VM's host busy with anything else in every round. `SocketsHttpHandler`'s CPU over ours, C4g's build and
+  C4h's in the same rounds:
+
+| | HTTP/2, E5: before | now | Platinum: before | now | HTTP/3, E5: before | now | Platinum: before | now |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| large | 1.416 | 1.527 | 1.571 | 1.390 | 1.571 | 1.551 | 1.328 | 1.217 |
+| one stream, 16 KiB reads | 0.559 | 1.108 | 0.784 | 1.541 | 1.525 | 1.530 | 1.087 | 1.083 |
+| one stream, 64 KiB reads | 0.555 | 1.085 | 0.675 | 1.326 | 1.420 | 1.376 | 0.931 | 0.992 |
+| many streams | 1.278 | 1.543 | 1.114 | 1.344 | 1.335 | 1.329 | 1.154 | 1.133 |
+| a slow reader | 0.939 | 0.932 | 1.145 | 1.087 | 1.196 | 1.205 | 1.230 | 1.247 |
+| small | 0.923 | 0.946 | 1.016 | 1.060 | 4.471 | 4.444 | 4.275 | 4.360 |
+| serial | 0.923 | 0.934 | 0.946 | 0.981 | 1.737 | 1.761 | 1.810 | 1.847 |
+| slow | 1.076 | 1.098 | 1.086 | 1.029 | 2.663 | 2.654 | 2.374 | 2.330 |
+| upload | 2.248 | 2.296 | 1.523 | 1.589 | 1.685 | 1.684 | 1.723 | 1.715 |
+| small upload | 1.118 | 1.131 | 1.301 | 1.280 | 6.895 | 6.830 | 6.436 | 6.598 |
+
+  Over HTTP/3, most of whose scenarios pass through none of the above, a request costs 1.005 times what it did on the E5 (0.994-1.016, 54 rounds of ten scenarios) and 1.006 times what it did on the Platinum (0.979-1.033, 54 rounds of ten scenarios). In instructions, counted on the VM, it is 0.97 to
+  1.05 times.
 - **What it may cost.** What nobody reads yet is held in memory: over QUIC up to the connection's window as before (256 MiB, `initial_max_data`); over
   HTTP/2, whose connection's window is granted as data comes, up to the window of each stream that was read fast from afar, or the room its last read left, and is not read any more.
 - **Proof.** The core's cases with a clock of their own (`QuicWindowTests`); a kernel that says what a test wants of the round trip, a seccomp filter's answer in getsockopt's place
@@ -12615,7 +12642,23 @@ grow while they are what the server waits for. For distance that was built. Next
   in optimized code: a blocking read that let go of its body mostly passed under .NET's first code for a method, which keeps all the method had until it returns, so the tests run once more
   in a process without tiers. It costs a streamed answer some 1,600 instructions, of 119,000 to 168,000 for one of 64 KiB.
 - **Left for later:** a server's receive windows for uploads from afar (`window_most` is there for its HTTP/3; its HTTP/2 has fixed ones), a proxy that hides the distance, and what
-  C4g measured over TCP on a quiet core where `SocketsHttpHandler` still costs a little less: 1 MiB answers over HTTP/1.1, and requests one at a time. An idea for those, not decided and
-  not measured: the caller's own thread at an HTTP/1.1 socket. It would send its request itself where a kept connection is free, and receive a body in the clear itself, and the
-  worker would wait only where the socket is empty: a switch of threads less on each side, and no second copy through a buffer that no cache holds. C2 measured what the
-  switches cost where there are many: 32 streamed answers at once at 0.63.
+  C4g measured over TCP on a quiet core where `SocketsHttpHandler` still costs a little less: 1 MiB answers over HTTP/1.1, and requests one at a time.
+- **HTTP/3's bulk on a CPU without VAES** (2026-12-24). While one long answer is read over HTTP/3, some 30% of the Platinum's core is our AES-GCM: the tag first and then the text, the two passes that RFC 9001
+  9.5's rule takes (decided 2026-12-10). All of msquic's libcrypto, which opens a packet in one, takes 24%. Such a stream is level with .NET's handler there, and 1.4 times cheaper on the E5.
+- **An idea for HTTP/1.1, measured and not decided: the caller's own thread at the socket.** It would receive a body in the clear itself, and the worker would wait only where the socket is empty: a switch of
+  threads less on each side, and no second copy through a buffer that no cache holds. A prototype, never committed (`httpasm_upstream_take`: the connection stays paused while the caller's
+  thread reads it, and is given back to the worker when it is empty; it has no answer yet for a cancel that comes meanwhile), was measured on both machines in 5 rounds, the VM's
+  CPUs held on one socket of its host, with read-ahead buffers of three sizes; `SocketsHttpHandler`'s CPU over ours:
+
+| | E5: as it is | E5: 1 MiB | E5: 256 KiB | E5: 128 KiB | Platinum: as it is | Platinum: 1 MiB | Platinum: 256 KiB | Platinum: 128 KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| one stream of 64 MiB, 64 KiB reads | 1.193 | 1.104 | 1.109 | 1.106 | 1.206 | 1.061 | 1.051 | 1.070 |
+| the same, 16 KiB reads | 1.206 | 1.116 | 1.116 | 1.123 | 1.220 | 1.002 | 1.017 | 1.003 |
+| 32 streams of 1 MiB at once | 0.584 | 0.758 | 0.736 | 0.766 | 0.627 | 0.911 | 0.910 | 0.908 |
+| 1 MiB answers, 4 at once | 1.169 | 1.447 | 1.125 | 1.193 | 1.183 | 1.348 | 0.960 | 0.939 |
+
+  With 32 bodies read at once a request costs 21 to 31% less, and still more than .NET's. With one body it costs 7 to 22% more: there the worker receives while the caller uses what came before. So it is no new default, but something for a worker that has several bodies to receive at a time.
+
+**C4 is complete** (2026-12-24). `HttpAsmHandler` speaks HTTP/3 to https origins, raced against TCP from an origin's first request on, with content both ways, cancels, sessions resumed and,
+where asked for, early data; large answers come at the speed of their path, over HTTP/2 as well; and an answer can be ended wherever it stands, one that its program forgot by the garbage collector. Its proof is C4f's to C4h's above.
+Next: C5, above the wire.

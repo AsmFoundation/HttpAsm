@@ -39,7 +39,7 @@ code (kTLS, a NIC's TLS offload) is open too.
 | Date | Decision |
 |---|---|
 | 2026-11-23 | **A sans-I/O core driven by per-core loops** (see [Architecture](index.md)). |
-| 2026-11-23 | **Consumers: .NET's standard interfaces first** - an ASP.NET Core server (built) and an `HttpClient` handler (not built) - with C, Python and native consumers in mind: all bind to one C ABI. |
+| 2026-11-23 | **Consumers: .NET's standard interfaces first** - an ASP.NET Core server and an `HttpClient` handler (both below) - with C, Python and native consumers in mind: all bind to one C ABI. |
 | 2026-11-23 | **Shared source, separate code** between the HTTP versions, kept because the measurement found no cost: 4.11 µs per HTTP/1.1 request built without HTTP/2, 4.13 with it, where the A/A control differs by more (see [Sharing](sharing.md)). |
 | 2026-11-25 | **Harden and accelerate everything, then TLS and certificates to completion:** every requirement tested from every angle, security included; CPU tiers chosen at run time with a complete fallback (see [CPU tiers](cpu-tiers.md)). |
 | 2026-11-26 | **Timeouts are windows**, judged when they end: nothing in progress closes; a transfer that keeps `min_data_rate` (240 octets a second, Kestrel's) gets another window; HTTP/2 streams are judged one by one (see [Timers and timeouts](engine/timers.md)). |
@@ -81,6 +81,24 @@ code (kTLS, a NIC's TLS offload) is open too.
 | 2026-12-23 | **Every QUIC socket asks for 4 MiB of receive buffer,** at least: under the kernel's default a server with eight uploading connections took a third as many uploads (see [The datapath](quic/datapath.md)). |
 | 2026-12-23 | **How far an answer may come ahead of its reader depends on how far its server is.** From afar a stream's receive window grows while it is what the server waits for, to 16 MiB, over HTTP/3 and HTTP/2: fixed ones had made large answers from far away up to ten times slower than .NET's. Next to an HTTP/2 server the same growing cost 32 streamed answers at once 1.6 times the CPU, so there a reader's own read is its window. And a read is answered once a turn of its connection, with all that came (see [The upstream client](engine/upstream.md)). |
 | 2026-12-23 | **A client engine's worker schedules itself:** `SCHED_BATCH` while many requests come and it is woken in time, the usual policy else. For good, either costs too much: the one on a CPU that other programs keep busy, the other on a quiet one (see [The upstream client](engine/upstream.md)). |
+
+## The HttpClient handler
+
+Measured on one core of a Xeon E5-2690 v2 against .NET's own handler, `SocketsHttpHandler`: its CPU over ours, so above 1 HttpAsm's is the cheaper (see
+[the handler's benchmarks](../benchmarks/httpclient.md)).
+
+| Date | Decision |
+|---|---|
+| 2026-12-12 | **Options of its own, and everything but the caller's callbacks in assembly:** `HttpAsmClientOptions` rather than `SocketsHttpHandler`'s 34 settings mirrored; connections, pools, TLS, QUIC and every version of HTTP in the library, NTLM, Negotiate and the choice of a proxy .NET's. HTTP/1.1 first and whole, then HTTP/2, HTTP/3, and what stands above the wire (redirects, cookies, credentials, decompression, proxies: not built). |
+| 2026-12-14 | **The library's workers carry the requests; its blocking client stays, opt-in.** Three engines were measured. The workers were the cheapest with requests in flight (1.21 with 32); the blocking client one request at a time (1.33), at a thread of the pool for every request that waits; .NET's sockets under HttpAsm's protocol code beat `SocketsHttpHandler` nowhere, and went. |
+| 2026-12-14 | **A request's body is lent to the worker rather than copied to it:** 1 MiB uploads went from 0.349 to 1.026. |
+| 2026-12-14 | **A cancel ends its request in the worker, at once,** wherever it is, so a lent body is never left in the worker's hands. |
+| 2026-12-18 | **Bodies stream both ways.** A caller's small reads go through a read-ahead of 256 KiB (1.22 on one stream), HttpClient's own buffering takes the body in reads of its length; content streams as it writes itself, in pieces that grow from 64 KiB to 1 MiB. Chunks pushed by the worker, and bodies read whole before the response, were measured and left out. |
+| 2026-12-18 | **A response disposed before its end is drained and its connection kept,** within `MaxResponseDrainSize` and `ResponseDrainTimeout`, as .NET's handler does; past either it closes. |
+| 2026-12-19 | **One HTTP/2 connection for an origin; one for each worker is an option.** On four cores one connection cost less CPU in every scenario; a connection a worker brings 1 MiB answers 1.29 times faster. |
+| 2026-12-22 | **HTTP/3 is raced against TCP from an origin's first request on,** where .NET's handler waits for an Alt-Svc answer. TLS over TCP waits for QUIC a little longer than the round trip that the TCP connect measured, so an origin with HTTP/3 computes one handshake (see [The upstream client](engine/upstream.md)). |
+| 2026-12-22 | **Early data is an option, off:** whoever watches the network can repeat what went in it. |
+| 2026-12-24 | **What nobody disposed goes with the garbage collector,** as with .NET's own handler: a forgotten response gives back its connection or stream, a forgotten handler its threads and connections. |
 
 ## The ASP.NET Core server
 
