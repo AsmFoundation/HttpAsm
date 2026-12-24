@@ -2,8 +2,10 @@ using System.Buffers;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using HttpAsm.Net.Http.Interop;
+using HttpAsm.Net.Http.Stages;
 
 namespace HttpAsm.Net.Http.Internal;
 
@@ -91,6 +93,9 @@ internal sealed class RequestScratch
 
     private int _method, _methodLength, _target, _targetLength, _authority, _authorityLength;
 
+    /// <summary>(C5) Where a hop's credentials begin in <see cref="Text"/>, the last of what is used there; <see cref="_used"/> without any. What <see cref="Wipe"/> wipes.</summary>
+    private int _secrets;
+
     /// <summary>The request's HTTPASM_METHOD_* id (0 for a method the library does not number); the response parser
     /// needs it, since HEAD and CONNECT decide a response's framing.</summary>
     internal ushort MethodId { get; private set; }
@@ -119,9 +124,11 @@ internal sealed class RequestScratch
     /// <param name="origin">Where it goes.</param>
     /// <param name="bodyLength">The octets of the content's body, already read whole (the engine holds them); null
     /// for a request without content.</param>
+    /// <param name="hop">(C5) What answers a challenge, or nothing to add: its credentials go in the place of the fields of those names that the request has.
+    /// Whoever passes one calls <see cref="Wipe"/> once the library has the head.</param>
     /// <exception cref="HttpRequestException">A header name or value is not ASCII - .NET's own handler refuses the
     /// same.</exception>
-    internal void Encode(HttpRequestMessage request, in Origin origin, long? bodyLength)
+    internal void Encode(HttpRequestMessage request, in Origin origin, long? bodyLength, RequestHop? hop = null)
     {
         _used = 0;
         FieldCount = 0;
@@ -156,6 +163,8 @@ internal sealed class RequestScratch
             }
             if (string.Equals(header.Key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
                 continue;
+            if (hop is not null && hop.Replaces(header.Key))
+                continue;
             // (C1) Expect: 100-continue (HttpRequestHeaders.ExpectContinue) is the writer's too (its own flag writes it,
             // and it refuses a caller's: rule 24). (C2: the owner's pick of 2026-12-18, "The rest of C2") Its
             // 100-continue token is kept as ExpectRequested: the workers engine sends the head first and the body after
@@ -183,6 +192,48 @@ internal sealed class RequestScratch
             }
         }
         BodyLength = bodyLength;
+        // (C5) Last, so that nothing appended after them can move the buffer and leave a copy of them in the one before.
+        _secrets = _used;
+        if (hop is not null)
+            AddSecrets(hop.Authorization, hop.ProxyAuthorization);
+    }
+
+    /// <summary>(C5) Appends a hop's credentials as fields, with the room for all of it made first: a buffer that grew between two of them would leave the first in memory that nobody wipes.</summary>
+    /// <param name="authorization">Authorization's value, or null.</param>
+    /// <param name="proxyAuthorization">Proxy-Authorization's, or null.</param>
+    private void AddSecrets(byte[]? authorization, byte[]? proxyAuthorization)
+    {
+        var name = "Authorization"u8;
+        var proxyName = "Proxy-Authorization"u8;
+        var room = _used + (authorization is null ? 0 : name.Length + authorization.Length)
+                         + (proxyAuthorization is null ? 0 : proxyName.Length + proxyAuthorization.Length);
+        if (room > Text.Length)
+            Array.Resize(ref Text, Math.Max(Text.Length * 2, room));
+        Add(name, authorization);
+        Add(proxyName, proxyAuthorization);
+
+        // One field, where it has a value.
+        void Add(ReadOnlySpan<byte> field, byte[]? value)
+        {
+            if (value is null)
+                return;
+            if (FieldCount == _fields.Length)
+                Array.Resize(ref _fields, _fields.Length * 2);
+            field.CopyTo(Text.AsSpan(_used));
+            value.CopyTo(Text, _used + field.Length);
+            _fields[FieldCount++] = (_used, field.Length, _used + field.Length, value.Length);
+            _used += field.Length + value.Length;
+        }
+    }
+
+    /// <summary>
+    /// (C5) Wipes the credentials that <see cref="Encode"/> wrote, once the library has read the head: the buffer is its thread's and lives as long as that. Afterwards the head can be sent no more.
+    /// </summary>
+    internal void Wipe()
+    {
+        if (_secrets != _used)
+            CryptographicOperations.ZeroMemory(Text.AsSpan(_secrets, _used - _secrets));
+        _secrets = _used;
     }
 
     /// <summary>

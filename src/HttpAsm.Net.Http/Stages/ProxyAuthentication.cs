@@ -28,17 +28,22 @@ internal sealed class ProxyAuthentication(Uri proxy, ICredentials credentials)
     /// <summary>Its credentials.</summary>
     internal ICredentials Credentials { get; } = credentials;
 
+    /// <summary>What the proxy took last, for every request and every CONNECT after it: whatever goes through a proxy is one space.</summary>
+    private readonly PreAuthCredentialCache _kept = new(credentials, proxy: true);
+
     /// <summary>Sends a request through a proxy that reads it, and answers the proxy's 407 where the credentials can: .NET's
     /// SendWithProxyAuthAsync.</summary>
     /// <param name="request">The request.</param>
+    /// <param name="hop">What the sendings of the request share: the credentials for the proxy, and the connection to it that waits for the next
+    /// message. The credentials' stage's own where there is one; else made for this, and ended by whoever made it.</param>
     /// <param name="async">False for a caller that blocks its own thread until the answer.</param>
-    /// <param name="exchange">One exchange over this proxy, whichever origin the request names: each repeat goes through it again.</param>
+    /// <param name="exchange">One exchange over this proxy with that hop, whichever origin the request names: each repeat goes through it again.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>The answer: the origin's, or the proxy's own 407 where nothing can be said to it.</returns>
     /// <exception cref="HttpRequestException">An exchange failed.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    internal ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, bool async, HttpMessageHandlerStage exchange, CancellationToken cancellationToken) =>
-        exchange.SendAsync(request, async, cancellationToken);
+    internal ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, RequestHop hop, bool async, HttpMessageHandlerStage exchange, CancellationToken cancellationToken) =>
+        AuthenticationHelper.SendWithProxyAuthAsync(request, hop, Proxy, async, Credentials, _kept, exchange, cancellationToken);
 
     /// <summary>
     /// The Proxy-Authorization value for the CONNECT that a dial is about to send: the answer to the engine's on_tunnel (httpasm.h).
