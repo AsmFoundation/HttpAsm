@@ -32,12 +32,18 @@
     href: qpack.md
   - name: HTTP/3
     href: http3.md
+  - name: Redirects
+    href: redirects.md
+  - name: Cookies
+    href: cookies.md
 - name: Server and client
   items:
   - name: The server
     href: server.md
   - name: The client
     href: client.md
+  - name: SOCKS
+    href: socks.md
   - name: Upstreams
     href: upstreams.md
   - name: The proxy
@@ -142,3 +148,5 @@
   items:
   - name: Compression
     href: compression.md
+  - name: Content codings
+    href: content-codings.md

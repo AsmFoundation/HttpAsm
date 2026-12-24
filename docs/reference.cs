@@ -192,6 +192,7 @@ internal sealed class Header
         new("FFDHE (RFC 7919)", "ffdhe", "FFDHE", "Cryptography"),
         new("RSA signatures", "rsa", "RSA", "Cryptography"),
         new("Compression (RFC 1950", "compression", "Compression", "Compression"),
+        new("Content codings (RFC 9110 8.4)", "content-codings", "Content codings", "Compression"),
     ];
 
     /// <summary>A banner's first or last line: "/* ---..." or " * ---... */" (twenty dashes at least).</summary>
