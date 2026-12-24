@@ -292,10 +292,12 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
         bool answer;
         lock (Gate)
         {
-            // A final status with no read waiting (a cancel, the stop) only marks the body: the next read meets it.
+            // A final status with no read waiting (a cancel, the stop, a drain's end) only marks the body: the next read meets it. (C5) So it is not the last answer's either, whose reader may not have come
+            // to look at that yet (Settle): the end of a drain, which a disposal on another thread began, told such a reader that its body had come whole.
             answer = _reading;
             _reading = false;
-            _status = status;
+            if (answer)
+                _status = status;
             if (status != 0)
                 FinalStatus = status;
         }
