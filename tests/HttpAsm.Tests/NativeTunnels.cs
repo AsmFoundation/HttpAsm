@@ -129,6 +129,10 @@ internal unsafe struct Socks
 /// <summary>What httpasm.h names for the way through a proxy: the codes of its failures and SOCKS' versions.</summary>
 internal static class TunnelAbi
 {
+    /// <summary>How long a test waits, in milliseconds, for what must come: a minute, past every stall of a machine that others share (a thread of it was
+    /// seen seconds late), so that only what hangs fails. No test may take such a wait for a measure of time.</summary>
+    public const int Patience = 60_000;
+
     /// <summary>HTTPASM_ERROR_PROXY: the bit of every code that says that nothing of the request went to the origin.</summary>
     public const int Error = 0x10000;
 

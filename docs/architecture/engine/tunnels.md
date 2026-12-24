@@ -60,6 +60,13 @@ for a proxy that takes the same words each time. For every other scheme there is
 nothing refused, then after each answer that is no 2xx, with that answer's status and fields. It says 0, and the CONNECT goes as the options have it, or the
 refusal stands; or it says 1, and `httpasm_upstream_tunnel_authorize` brings the value, from inside the call or at any time later, from any thread.
 
+A dial that asked is told once how it ended: with the answer that opened the tunnel, before anything goes into it, or with a status of 0 when no
+tunnel came of it. That answer may hold what the next CONNECT needs (Digest's next nonce) or the proxy's own proof (Negotiate's last token): a caller whom it
+does not convince refuses the proxy there, and the requests hear `HTTPASM_ERROR_PROXY` + `EACCES`.
+
+- **Every question has a number, and the next one names it.** NTLM's second message is made from the first, and several dials may be on their way at once. What
+  a caller keeps for one it keeps under its last number, until the end is told.
+
 - **A refusal is the dial's matter.** No request that waits for the tunnel ever hears a proxy's words for its origin's.
 - **The next CONNECT takes the same connection where the proxy keeps it,** which NTLM needs: up to 64 KiB of the refusal's content are read out for that.
   squid keeps it. tinyproxy closes, and then a new connection takes over the dial with its requests, its place and what is left of its time.
@@ -67,6 +74,8 @@ refusal stands; or it says 1, and `httpasm_upstream_tunnel_authorize` brings the
 - **An answer that comes too late finds nobody** and is wiped: the dial's time is over, its request was cancelled, the server stops. Every question has a
   number of its own, and no two are the same.
 - **After sixteen CONNECTs a refusal stands,** for a callback that gives the same wrong answer for ever.
+
+**Footgun:** `on_tunnel` may be called until the servers whose workers dial have stopped, whoever released the upstream before: its context has to last as long.
 
 **Footgun:** a Digest value is good for one CONNECT. squid 6.13 took one twice and refused the next (`stale=true`). That is why the question
 comes before the first CONNECT too: a caller who knows what the proxy wants spares it a refusal for every tunnel.
@@ -81,6 +90,7 @@ whatever its method.
 | The proxy could not be reached, closed, or said nothing until the time was over | `HTTPASM_ERROR_PROXY` + the errno |
 | Its TLS failed: a certificate, an alert | `HTTPASM_ERROR_PROXY` + the TLS code |
 | It refused the CONNECT | `HTTPASM_ERROR_PROXY_STATUS` + its status |
+| It opened the tunnel, and `on_tunnel` would not have it | `HTTPASM_ERROR_PROXY` + `EACCES` |
 | Its answer to CONNECT is no HTTP | `HTTPASM_ERROR_PROXY` + `HTTPASM_ERROR_RULE` + the rule |
 | It speaks SOCKS and refused | `HTTPASM_ERROR_PROXY_SOCKS5` + RFC 1928's reply, `_SOCKS4` + SOCKS 4's |
 | None of the methods offered will do, or not that user and password | `HTTPASM_ERROR_PROXY_SOCKS_METHOD` + the method, `_USER` + the status |

@@ -1996,8 +1996,8 @@ uh3_give:
     call    free wrt ..plt
     jmp     .copies
 .block:
-    mov     esi, [r14 + uh3s.secret]
-    test    esi, esi
+    mov     rsi, [r14 + uh3s.secret]
+    test    rsi, rsi
     jnz     .secret
 .wiped:
     test    dword [r14 + uh3s.flags], UH3S_LARGE
@@ -2109,7 +2109,7 @@ ha_uh3_headers:
     jz      .plain
     lea     rax, [r15 + rbp - uh3s.octets]
     sub     rax, r14
-    mov     [r14 + uh3s.secret], eax        ; (the section's end, from the block's first octet of room)
+    mov     [r14 + uh3s.secret], rax        ; (the section's end, from the block's first octet of room)
 .plain:
     cmp     dword [rsp + HD_END], 0
     jne     .write
@@ -2881,8 +2881,8 @@ uh3_stopped:
 ; -----------------------------------------------------------------------------
 ; uh3_reset: the server reset an answer (STREAM_RESET: b its code). Our side ends too (H3_REQUEST_CANCELLED: nothing of the
 ;   request is wanted now), and the request ends -ECONNRESET - but one the server says it did not process
-;   (H3_REQUEST_REJECTED, RFC 9114 4.1.1) goes again, unless its answer's head was delivered or a piece of its upload went
-;   back: REFUSED_STREAM's rule (uh2_rst). (C4c) So does one it would serve over a lower version alone (H3_VERSION_FALLBACK),
+;   (H3_REQUEST_REJECTED, RFC 9114 4.1.1) goes again, (C5) a few times, unless its answer's head was delivered or a piece of its
+;   upload went back: REFUSED_STREAM's rule (uh2_rst). (C4c) So does one it would serve over a lower version alone (H3_VERSION_FALLBACK),
 ;   to a raced member: over TCP. (C5) Where the member has none, and no answer began, it ends -HTTPASM_ERROR_HTTP11_REQUIRED.
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -2919,8 +2919,13 @@ uh3_reset:
     jnz     .ends
     mov     rdi, [rbx + UPX + upx.pool]
     mov     rsi, r15
+    cmp     r13, HTTPASM_H3_REQUEST_REJECTED
+    je      .rejected
     mov     edx, -ECONNRESET
-    call    ha_uh2_retry
+    call    ha_uh2_retry                    ; (to TCP, once: nothing to count)
+    jmp     .out
+.rejected:
+    call    ha_uh2_unserved
     jmp     .out
 .ends:
     mov     rdi, r15
@@ -3420,9 +3425,15 @@ uh3_section:
     je      .malformed
     cmp     dword [rsp + SE_END], 0
     jne     .malformed
+    mov     rdi, [rsp + SE_USEND]
+    mov     eax, [r12 + uh2.output + httpasm_hpack_output.list_size]    ; (C5) all of them together within one list's bound (uh2_section says why)
+    add     eax, [rdi + usend.h2_interim]
+    mov     [rdi + usend.h2_interim], eax
+    mov     edx, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
+    cmp     eax, UH2_LIST_SIZE
+    ja      .cancelled
     cmp     dword [rsp + SE_COUNT], 100
     jne     .goes_on
-    mov     rdi, [rsp + SE_USEND]
     test    dword [rdi + usend.h2_flags], UH2S_EXPECT
     jz      .goes_on
     call    ha_uh2_continue
@@ -3597,6 +3608,7 @@ uh3_section:
     mov     ecx, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_TOO_MANY_FIELDS)
     cmp     dword [r12 + uh2.output + httpasm_hpack_output.count], UH2_FIELDS
     cmovae  edx, ecx
+.cancelled:
     mov     esi, H2_CANCEL
     jmp     .stream_error
 .no_memory:

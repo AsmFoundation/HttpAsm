@@ -3853,12 +3853,12 @@ static void px_handler(void *context, httpasm_exchange *exchange)
     httpasm_exchange_respond(exchange, 200, NULL, 0, (const uint8_t *)"ok", 2);
 }
 
-/* px_asked: on_tunnel: a refusal is answered with the secret value, from inside the call. */
+/* px_asked: on_tunnel: a refusal is answered with the secret value, from inside the call; how the way ended (number 0) changes nothing. */
 static int px_asked(void *context, httpasm_upstream *upstream, uint64_t number, const httpasm_client_response *refusal)
 {
     (void)context;
     (void)upstream;
-    return refusal != NULL && httpasm_upstream_tunnel_authorize(px_client, number, px_value, sizeof px_value) == 0;
+    return number != 0 && refusal != NULL && httpasm_upstream_tunnel_authorize(px_client, number, px_value, sizeof px_value) == 0;
 }
 
 /* px_serve: a server of one worker, started, or NULL. */

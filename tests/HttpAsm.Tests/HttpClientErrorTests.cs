@@ -47,6 +47,66 @@ public sealed class HttpClientErrorTests
         }
     }
 
+    /// <summary>A server that says of a request each time that it did not process it (HTTP/2's REFUSED_STREAM, or a GOAWAY that takes no stream) is asked three times more, by .NET's handler and by
+    /// ours; then the request fails, with the same kind.</summary>
+    /// <param name="goAway">The server answers with GOAWAY rather than with RST_STREAM.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GivesUpOnAServerThatProcessesNothing(bool goAway)
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in new[] { SideBySideHandler.DotNet, SideBySideHandler.Workers })     // (the blocking engine speaks HTTP/1.1 alone)
+        {
+            int asked = 0;
+            using var origin = new RawH2Origin((peer, _) =>
+            {
+                peer.Handshake();
+                while (peer.ReadRequest() is { } request)
+                {
+                    Interlocked.Increment(ref asked);
+                    if (goAway)
+                    {
+                        peer.SendGoAway(0, H2Peer.NoError);
+                        peer.WaitForClose();
+                        return;
+                    }
+
+                    peer.SendU32(H2Peer.RstStream, request.Stream, H2Peer.RefusedStream);
+                }
+            });
+            using HttpClient client = SideBySide.Client(which);
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{origin.Port}/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, TestContext.Current.CancellationToken));
+            Assert.True(failure is { HttpRequestError: HttpRequestError.HttpProtocolError, InnerException: HttpIOException { HttpRequestError: HttpRequestError.HttpProtocolError } }, $"{which}: {failure}");
+            Assert.True(Volatile.Read(ref asked) == 4, $"{which} asked {asked} times");
+        }
+    }
+
+    /// <summary>A server that sends interim answers and no other: every handler gives it up once they come to more than a head may, 64 KiB, and says which limit it was.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task GivesUpOnAServerThatNeverComesToItsAnswer()
+    {
+        Platform.RequireLinuxX64();
+        byte[] many = Encoding.Latin1.GetBytes(string.Concat(Enumerable.Repeat("HTTP/1.1 102 Processing\r\n\r\n", 1_000)));
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            using var origin = new RawUpstream((socket, _) =>
+            {
+                RawUpstream.ReadHead(socket);
+                while (true)
+                {
+                    socket.Send(many);                                      // (until the client closes: the socket's error ends this thread)
+                }
+            });
+            using HttpClient client = SideBySide.Client(which);
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"http://127.0.0.1:{origin.Port}/", TestContext.Current.CancellationToken));
+            Assert.True(failure.HttpRequestError == HttpRequestError.ConfigurationLimitExceeded, $"{which}: {failure}");
+        }
+    }
+
     /// <summary>A content that breaks off while a program reads its stream fails that read, with the kind on the exception; so does one whose framing does not read.</summary>
     /// <param name="first">The answer's head and the good beginning of its content.</param>
     /// <param name="rest">What the server sends once the program has the head; then it closes.</param>
@@ -108,6 +168,22 @@ public sealed class HttpClientErrorTests
             using HttpClient client = SideBySide.Client(which);
             var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync("http://nobody.invalid/", TestContext.Current.CancellationToken));
             Assert.True(failure is { HttpRequestError: HttpRequestError.NameResolutionError, InnerException: SocketException }, $"{which}: {failure}");
+        }
+    }
+
+    /// <summary>A name longer than the 255 characters that a resolver takes: a failed request, not the resolver's complaint about an argument. (What is inside differs: that complaint in ours, a socket's
+    /// error without a name in .NET's.)</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task TellsThatANameIsTooLong()
+    {
+        Platform.RequireLinuxX64();
+        string host = string.Join('.', Enumerable.Repeat(new string('a', 60), 5));
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            using HttpClient client = SideBySide.Client(which);
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"http://{host}/", TestContext.Current.CancellationToken));
+            Assert.True(failure is { HttpRequestError: HttpRequestError.ConnectionError, InnerException: not null }, $"{which}: {failure}");
         }
     }
 

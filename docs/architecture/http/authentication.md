@@ -95,8 +95,12 @@ and whoever can change the server's answer can ask for Basic instead.
 ## Negotiate and NTLM
 
 Their challenges are read here, and their answers are not made: they are the operating system's to compute, in .NET
-through `NegotiateAuthentication`. They authenticate a connection rather than a request, so they need more of the
-[upstream client](../engine/upstream.md) than a header field.
+through `NegotiateAuthentication`. They authenticate a connection rather than a request, so they need more of the upstream client than a
+header field: [a connection that the next message can name](../engine/upstream.md#a-connection-for-one-caller).
+
+**Over TLS a token can be bound to the connection,** so that nobody who lures a client to a server of his own can pass its token on. What it is bound to is a hash
+of the server's certificate (`tls-server-end-point`, RFC 5929 4), by the hash of the certificate's own signature, or SHA-256 where that is MD5 or SHA-1.
+`httpasm_tls_server_end_point` computes it. A signature whose algorithm names no hash, Ed25519's for one, has none by that RFC, and none is made up.
 
 **HttpAsm's reverse proxy keeps them apart.** Whatever comes over a connection that a client authenticated is served as that
 client's, so the proxy closes an upstream connection with the answer to such credentials and never gives it to anyone else. Negotiate
@@ -112,6 +116,8 @@ with Kerberos works through it, each request with credentials of its own. NTLM d
   answer itself, which goes over the network.
 - **A session is as good as the password** to that server: with the hash it holds anybody can answer in the user's name.
   `httpasm_digest_wipe` ends it.
+- **The field itself is the caller's to wipe,** and every copy the clients make of it theirs: see
+  [What stays of a request's credentials](../engine/upstream.md#what-stays-of-a-requests-credentials).
 
 ## What it costs
 

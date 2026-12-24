@@ -668,10 +668,16 @@ struc client
     .total:             resd 1  ; httpasm_client_limit's milliseconds for each send (0: none)
     .timeout:           resd 1  ; the connect's timeout_ms: each wait's bound (0: none), which a
                                 ; deadline's poll keeps as SO_RCVTIMEO and SO_SNDTIMEO do
+    .opened:            resd 1  ; (C5) httpasm_client_open was called: a client has one connection in its life
+    ; (C5) What httpasm_client_cancel, on another thread, and the calls it ends tell each other (client.asm: httpasm_client_cancel
+    ; says in which order, and why):
+    .cancelled:         resd 1  ; 1, for good: every call from then on ends with -ECANCELED
+    .cancelling:        resd 1  ; how many cancels are between their look at .fd and their last use of it: no close meanwhile
+    .dialling:          resd 1  ; 1 from before .fd is known until its connect is over
     .quic:              resq 1  ; (M4 step 9) the QUIC block (struc qclient, client_quic.asm): the client speaks
                                 ; HTTP/3 over it, .fd its UDP socket; 0: a TCP client
     .secret:            resq 1  ; (M5's client, C5) a request's own credentials stand among wbuf's first octets, up to here: wiped once its
-                                ; head left, and before wbuf goes (client_unsecret); 0: none
+                                ; head left, before wbuf grows, and as the connection is given up (client_unsecret); 0: none
 endstruc
 
 ; -----------------------------------------------------------------------------
@@ -1529,6 +1535,8 @@ struc utunnel
     .step:              resd 1  ; UTUN_*
     .flags:             resd 1  ; UTF_*
     .number:            resq 1  ; what on_tunnel was told and its answer names, while one is awaited; else 0
+    .last:              resq 1  ; the last question's number, by which the next one and the way's end are told whose dial they are; 0: none was
+                                ; asked, or the end was told
     .asked:             resd 1  ; CONNECTs written so far
     .pad:               resd 1
     .out:               resq 1  ; the message that is due or was sent (malloc'd: a secret may be in it), or 0
@@ -1539,7 +1547,7 @@ struc utunnel
     .head_length:       resq 1  ;   its head's octets, which stay in the input while a refusal's content is read out behind them
     .left:              resq 1  ;   that content's octets still to come, or (chunked) those it may still take
     .socks:             resb httpasm_socks_size
-    .response:          resb httpasm_client_response_size   ; the answer, as on_tunnel hears a refusal
+    .response:          resb httpasm_client_response_size   ; the answer, as on_tunnel hears it
 endstruc
 UTUN_TLS            equ 1       ; the proxy's TLS handshake
 UTUN_ASK            equ 2       ; on_tunnel said that an answer comes: it is awaited, the connection not looked at
@@ -1712,7 +1720,7 @@ struc usend
     .drain_left:        resq 1  ; the body's octets the drain may still drop: the worker's, copied from
                                 ; .read_capacity when it takes the drain and counted down as it drops (stream_drop)
     .drain_ms:          resd 1  ; the drain's window, ms: the post's payload
-    .drain_pad:         resd 1  ; (the record's size stays a multiple of 8)
+    .unserved:          resd 1  ; (C5) how many times a server said that it had not processed this request (uh2_unserved's bound)
     ; (C2: the owner's pick of 2026-12-18, "The rest of C2") An upload (httpasm_upstream_post_upload: UST_UPLOAD):
     ; its body follows the post in pieces, each the caller's httpasm_upstream_piece, lent until on_sent.
     .on_sent:           resq 1  ; void (*)(void *context, httpasm_upstream_piece *, int status), or 0
@@ -1775,7 +1783,8 @@ struc usend
                                 ; reader hears it after what the stream holds (the response below stays 8-aligned)
     .h2_window:         resd 1  ; (C4h) the receive window it keeps, the one it began with or what it grew to: a WINDOW_UPDATE
                                 ; goes once it is worth a quarter of this (uh2_credit)
-    .h2_window_pad:     resd 1
+    .h2_interim:        resd 1  ; (C5) what the interim (1xx) heads of its answer came to so far, as SETTINGS_MAX_HEADER_LIST_SIZE counts a
+                                ; list (uh2_section's and uh3_section's bound)
     .h2_credit_us:      resq 1  ; (C4h) when its last WINDOW_UPDATE went (monotonic us; 0: none yet, as the machine's start
                                 ; longer ago than a round trip): the next is timed from it
     ; (C4a) Over HTTP/3 the same fields serve: .h2_id is the QUIC stream's ID + 1 (a client's first is 0, and 0 says "no
@@ -1892,6 +1901,7 @@ endstruc
 UH2_LIST_SIZE       equ 65536       ; our SETTINGS_MAX_HEADER_LIST_SIZE: .NET's MaxResponseHeadersLength, 64 KiB
 UH2_SPACE           equ 65536       ; the decoder's strings: a list within UH2_LIST_SIZE fits
 UH2_FIELDS          equ HTTPASM_CLIENT_FIELDS       ; a section's records (conn.fields' room)
+UH2_UNSERVED_AGAIN  equ 3           ; (C5) a request that its server did not process goes again this many times: .NET's MaxConnectionFailureRetries
 UH2_REQUEST_FIELDS  equ HTTPASM_CLIENT_FIELDS - 4   ; a request head's fields parsed back: room for 4 pseudo-fields
 ; uh2.flags
 UH2F_SETTINGS_SEEN  equ 1       ; the server's preface (its first SETTINGS) came
@@ -2005,9 +2015,8 @@ struc uh3s
     .copies:            resq 1  ; blocks of small pieces' octets, copied and their pieces given back at once (struc uh3k),
                                 ; in the stream's order, or 0
     .copies_last:       resq 1  ; the one the next small piece goes in, or 0
-    .secret:            resd 1  ; (C5) its request's credentials are among the first of .octets, up to here: wiped as the block is given back
+    .secret:            resq 1  ; (C5) its request's credentials are among the first of .octets, up to here: wiped as the block is given back
                                 ; (uh3_give) - the pool keeps it for as long as the connection lives; 0: none
-    .secret_pad:        resd 1
     .reader:            resb HTTPASM_H3_READER_SIZE     ; the response's frames
     .octets:                    ; HEADERS' head (written just before the section: 16 octets of room), the section, DATA's
 endstruc
@@ -2171,6 +2180,7 @@ struc upx
     .alt_ms:            resq 1
     .tunnel:            resq 1  ; (C5) its way through a proxy, while the dial is on it (struc utunnel: tunnel.asm); 0: open, or none to go
     .pinned:            resq 1  ; (C5) the number under which the answer in hand pinned it, or the one it waits with (US_PINNED); 0: not pinned
+    .interim:           resq 1  ; (C5) the octets of the interim (1xx) heads before the answer in hand so far (up_parse's bound)
 endstruc
 ; An answer whose input passes this moves once into a mapping of its own, which then grows with
 ; mremap: the kernel moves page tables, not octets, so a 64 MiB answer is never copied as it grows
@@ -2395,6 +2405,7 @@ extern ha_uh2_deliver       ; (rdi = usend, rsi = data, edx = octets, ecx = nonz
 extern ha_uh2_stream_error  ; (rdi = usend, esi = code (H2_*), edx = error) -> eax 0
 extern ha_uh2_end           ; (rdi = usend off the lists, esi = error): its reader hears the failure
 extern ha_uh2_retry         ; (rdi = pool, rsi = usend off the lists, edx = error): it goes again
+extern ha_uh2_unserved      ; (C5) (rdi = pool, rsi = usend off the lists): its server did not process it: again, a few times, then -EAGAIN
 extern ha_uh2_continue      ; (rdi = usend holding its content): the content goes
 extern ha_uh2_refuse        ; (rdi = usend holding its content): it never goes
 extern ha_uh2_upload_stop   ; (rdi = usend, esi = status): an upload's pieces back

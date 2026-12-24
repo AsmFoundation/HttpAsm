@@ -39,6 +39,9 @@ public sealed unsafe class UpstreamH2Tests
     /// <summary>-ECONNRESET: the server reset the stream, or closed the connection under it.</summary>
     private const int Econnreset = -104;
 
+    /// <summary>-EAGAIN: every server said that it had not processed the request.</summary>
+    private const int Eagain = -11;
+
     /// <summary>-EPROTO: a connection error of the server's (our GOAWAY went), or a stream's broken rule.</summary>
     private const int Eproto = -71;
 
@@ -558,6 +561,208 @@ public sealed unsafe class UpstreamH2Tests
             }
 
             Assert.Equal(["a.test", "b.test", "(none)"], answers);
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A server that says of a request each time that it did not process it: the request goes again three times, whatever its method and its content whole, and the fourth such
+    /// word ends it with -EAGAIN. (It had gone again as fast as the server answered, until the try window closed.) REFUSED_STREAM, four times on one connection, which serves the next request;
+    /// and a GOAWAY that takes no stream, on four connections, the next request's a fifth.
+    /// </summary>
+    /// <param name="goAway">The server answers with GOAWAY rather than with RST_STREAM.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Requirement("RFC9113-8.7-4")]
+    public void GivesUpARequestThatNoServerProcesses(bool goAway)
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(5000);
+        var asked = new ConcurrentQueue<string>();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                if (request.Pseudo(":path") == "/next")
+                {
+                    peer.Respond(request.Stream, 200, "served"u8.ToArray());
+                    continue;
+                }
+
+                asked.Enqueue($"{request.Pseudo(":method")} {Digest(request.Body)}");
+                if (goAway)
+                {
+                    peer.SendGoAway(0, H2Peer.NoError);
+                    peer.WaitForClose();
+                    return;
+                }
+
+                peer.SendU32(H2Peer.RstStream, request.Stream, H2Peer.RefusedStream);
+            }
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            H2Call never = engine.Send(upstream, "POST", "/never", body);
+            never.Wait();
+            Assert.Equal(Eagain, never.Error);
+            Assert.Equal(Enumerable.Repeat($"POST {Digest(body)}", 4), asked);
+            H2Call next = engine.Send(upstream, "GET", "/next");
+            next.Wait();
+            Assert.Equal((0, "served"), (next.Error, next.BodyText));
+            Assert.Equal(goAway ? 5 : 1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) The three times more are of what servers said, not of the servers that were not there: a request that found four members of its group dead is refused by the fifth
+    /// three times, and answered at the fourth.
+    /// </summary>
+    [Fact]
+    public void CountsWhatServersSaidAlone()
+    {
+        Platform.RequireLinuxX64();
+        int asked = 0;
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                if (++asked < 4)
+                {
+                    peer.SendU32(H2Peer.RstStream, request.Stream, H2Peer.RefusedStream);
+                    continue;
+                }
+
+                peer.Respond(request.Stream, 200, "served"u8.ToArray());
+            }
+        });
+        const int members = 5;
+        var group = stackalloc UpstreamMember[members];
+        for (int i = 0; i < members; i++)
+        {
+            group[i] = new UpstreamMember { Address = HttpAsmAddress.Loopback(i < members - 1 ? ScriptedUpstream.ClosedPort() : origin.Port), Flags = UpstreamAbi.MemberH2c };
+        }
+
+        var options = new UpstreamOptions { Members = group, MemberCount = members };
+        int error = 0;
+        nint upstream = Native.UpstreamCreate(&options, &error);
+        Assert.NotEqual(0, upstream);
+        try
+        {
+            using var engine = new H2Engine();
+            H2Call call = engine.Send(upstream, "GET", "/");
+            call.Wait();
+            Assert.Equal((0, "served"), (call.Error, call.BodyText));
+            Assert.Equal(4, asked);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A server that takes its time to say that it did not process a request may outlast the try window: the request ends then with the same -EAGAIN, asked once.
+    /// </summary>
+    [Fact]
+    public void EndsUnprocessedWithItsTryWindow()
+    {
+        Platform.RequireLinuxX64();
+        int asked = 0;
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                asked++;
+                Pause.AtLeast(200);
+                peer.SendU32(H2Peer.RstStream, request.Stream, H2Peer.RefusedStream);
+            }
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with { TryDurationMs = 100 });
+        try
+        {
+            H2Call call = engine.Send(upstream, "GET", "/");
+            call.Wait();
+            Assert.Equal(Eagain, call.Error);
+            Assert.Equal(1, asked);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) The interim answers before one final answer have one list's bound together, 64 KiB as SETTINGS_MAX_HEADER_LIST_SIZE counts them (RFC 9113 6.5.2): eight of 8 KiB pass,
+    /// for every request anew; with one octet more the request ends (HEAD_TOO_LARGE), its stream cancelled, and the connection serves the next. So does one whose server sends nothing but
+    /// interim answers: what comes of them behind the end is dropped.
+    /// </summary>
+    [Fact]
+    public void BoundsInterimAnswersTogether()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                int stream = request.Stream;
+                string path = request.Pseudo(":path");
+                if (path == "/ever")
+                {
+                    for (int i = 0; i < 5_000; i++)
+                    {
+                        peer.SendHeaders(stream, false, (":status", "102"));
+                    }
+                }
+                else
+                {
+                    // An interim answer's list: ":status" and its three digits, 42 octets as counted, then "x-h" with 35 and its value's.
+                    for (int i = 0; i < 8; i++)
+                    {
+                        peer.SendHeaders(stream, false, (":status", "103"), ("x-h", new string('v', 8192 - 42 - 35 + (path == "/past" && i == 7 ? 1 : 0))));
+                    }
+
+                    if (path != "/past")
+                    {
+                        peer.Respond(stream, 200, "final"u8.ToArray());
+                        continue;
+                    }
+                }
+
+                H2Frame reset = peer.ExpectFrame(H2Peer.RstStream);
+                Assert.Equal((stream, H2Peer.Cancel), (reset.Stream, BinaryPrimitives.ReadUInt32BigEndian(reset.Payload)));
+            }
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            foreach ((string path, int error, string body) in new[] { ("/a", 0, "final"), ("/b", 0, "final"), ("/past", -(Rule + 13), ""), ("/c", 0, "final"), ("/ever", -(Rule + 13), ""), ("/d", 0, "final") })
+            {
+                H2Call call = engine.Send(upstream, "GET", path);
+                call.Wait();
+                Assert.True((call.Error, call.BodyText) == (error, body), $"{path}: {call.Error}, \"{call.BodyText}\"");
+            }
+
             Assert.Equal(1, origin.Connections);
             origin.AssertNoFailures();
         }

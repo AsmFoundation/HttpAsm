@@ -942,7 +942,7 @@ up_prepare:
     mov     [rbx + usend.lent_capacity], rax
     mov     [rbx + usend.lent_filled], rax
     mov     [rbx + usend.drain_left], rax
-    mov     [rbx + usend.drain_ms], rax     ; (and .drain_pad)
+    mov     [rbx + usend.drain_ms], rax     ; (and .unserved)
     ; (C2) No upload (httpasm_upstream_post_upload sets its own): stream_release reads .pieces_out for every stream.
     mov     [rbx + usend.on_sent], rax
     mov     [rbx + usend.upload_conn], rax
@@ -1415,8 +1415,7 @@ httpasm_upstream_post_streamed:
 .closed:
     mov     rdi, rbp
     call    httpasm_upstream_destroy
-    mov     rdi, [r12 + usend.bytes]
-    call    free wrt ..plt
+    HA_FREE_OCTETS r12
     mov     rdi, r12
     call    free wrt ..plt
     mov     eax, -ECANCELED
@@ -2896,6 +2895,7 @@ up_assign:
     mov     [rdi + UPX + upx.send], rsi
     mov     dword [rdi + UPX + upx.reused], 1
     mov     qword [rdi + UPX + upx.written], 0
+    mov     qword [rdi + UPX + upx.interim], 0
     mov     dword [rdi + conn.state], US_SENDING
     jmp     up_write                        ; a tail call: its contract is this one's
 
@@ -5634,8 +5634,8 @@ input_shrink:
 
 ; -----------------------------------------------------------------------------
 ; up_parse: advances the response as far as the input allows, with httpasm_client_send's rules
-; (client.asm), resumable: interim 1xx heads are dropped (101: refused, never asked for); the
-; final head decides the framing (no body; Content-Length, refused past max_response; chunked,
+; (client.asm), resumable: interim 1xx heads are dropped (101: refused, never asked for; (C5) refused
+; too once those before one answer come to more than a head may, HEAD_TOO_LARGE); the final head decides the framing (no body; Content-Length, refused past max_response; chunked,
 ; decoded in place behind the head; or until the close); then the body and a chunked body's
 ; trailers, into the records after the head's.
 ;   (C5) A final head whose request asked to keep the connection may pin it (ha_pin_answer). When the request's content is still held for the
@@ -5695,6 +5695,11 @@ up_parse:
     jne     .interim
     mov     dword [rbx + UPX + upx.continued], 1
 .interim:
+    ; (C5) All of them together may be as long as one head: a server that sends nothing else would have this worker read for nothing until
+    ; the response window ends, and .NET's handler gives none (200 MB in 2.8 s, a worker's CPU whole, were measured).
+    add     [rbx + UPX + upx.interim], rax
+    cmp     qword [rbx + UPX + upx.interim], HA_H1_DEFAULT_MAX_HEAD
+    ja      .too_many
     mov     rcx, [rbx + conn.rlen]          ; an interim response: out of the input, then the next
     sub     rcx, rax
     mov     [rbx + conn.rlen], rcx
@@ -5878,6 +5883,9 @@ up_parse:
     jmp     .out
 .bad_status:
     mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_STATUS)
+    jmp     .out
+.too_many:
+    mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
     jmp     .out
 .bad_length:
     mov     rax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_CONTENT_LENGTH)

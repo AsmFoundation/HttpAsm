@@ -17,6 +17,7 @@
 ;   - A refused CONNECT is the dial's matter: its answer goes to on_tunnel, never to a request. The next CONNECT takes the same
 ;     connection where the proxy keeps it, and a new one where it does not (tunnel_move): the dial then goes on there with its
 ;     requests, its window's end and its place on every list.
+;   - Who was asked is told how it went: the answer that opened the tunnel, or that none did, once a dial (tunnel_told).
 ;   - One message, then its whole answer: microsocks 1.0.5 loses a request that comes with the greeting.
 ;
 ; What a request hears of a failure before the tunnel is open has HTTPASM_ERROR_PROXY in it (httpasm.h has every code in words):
@@ -32,6 +33,7 @@ extern ha_notify_worker                     ; server.asm: (rdi = worker) a post'
 extern ha_tls_alpn_find                     ; names.asm: (rdi, edx = a well-formed ALPN list, rsi = an entry) -> rax its place, or 0
 extern httpasm_tls13_alpn                   ; (rdi = a TLS connection, rsi = where its name's address goes) -> rax the protocol's octets, 0: none
 
+EACCES              equ 13
 ECONNRESET          equ 104
 ETIMEDOUT           equ 110
 ENOTCONN            equ 107
@@ -820,7 +822,13 @@ tunnel_steps:
     jne     .head
     jmp     .read
 .opened:
-    mov     rsi, rax
+    ; Who was asked hears it before anything goes into the tunnel, its fields where they lie: the proxy's own proof may be among them
+    ; (Negotiate's last token), or what the next dial needs (Digest's next nonce).
+    lea     rcx, [r12 + utunnel.response]
+    call    tunnel_told                     ; eax = 0, or what on_tunnel has against this proxy
+    test    eax, eax
+    jnz     .unwanted
+    mov     rsi, [r12 + utunnel.head_length]
     call    tunnel_taken                    ; what is behind the head is the tunnel's
     jmp     .open
 
@@ -931,6 +939,10 @@ tunnel_steps:
 .no_http:
     movzx   esi, word [r12 + utunnel.response + httpasm_client_response.head + httpasm_response_head.error]
     jmp     .rule
+.unwanted:
+    mov     esi, -EACCES
+    xor     edx, edx                        ; UF_NONE: another connection to it would be refused alike
+    jmp     .proxys
 .no_status:
     mov     esi, HTTPASM_ERROR_STATUS
 .rule:
@@ -1000,22 +1012,30 @@ ha_tunnel_over:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_tunnel_drop: a dial's block goes, its message wiped: the tunnel is open, or the connection closes (up_close). None: nothing.
+; ha_tunnel_drop: a dial's block goes, its message wiped: the tunnel is open, or the connection closes (up_close) - and on_tunnel, when
+;   it was asked anything, hears that no tunnel came of it. None: nothing.
 ;   In: rdi = conn. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_tunnel_drop:function hidden (ha_tunnel_drop.end - ha_tunnel_drop)
 align 16
 ha_tunnel_drop:
-    push    r12                             ; one push: aligned for the calls
-    mov     r12, [rdi + UPX + upx.tunnel]
-    mov     qword [rdi + UPX + upx.tunnel], 0
+    push    rbx
+    push    r12
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.tunnel]
     test    r12, r12
     jz      .out
+    mov     qword [rbx + UPX + upx.tunnel], 0
+    xor     ecx, ecx
+    call    tunnel_told                     ; (an open tunnel's was told by its answer)
     call    tunnel_unsaid
     mov     rdi, r12
     call    free wrt ..plt
 .out:
+    add     rsp, 8
     pop     r12
+    pop     rbx
     ret
 .end:
 
@@ -1397,7 +1417,10 @@ tunnel_ask:
     sub     rsp, 8                          ; aligned for the calls
     test    rcx, rcx
     jz      .number
-    mov     [rcx + httpasm_client_response.head + httpasm_response_head.library], rbx   ; httpasm_upstream_end_point: the proxy's TLS
+    ; Which CONNECT it refuses: the number of its question. (What a scheme began with that one goes on with this one, and several dials
+    ; may be on their way at once.)
+    mov     rax, [r12 + utunnel.last]
+    mov     [rcx + httpasm_client_response.head + httpasm_response_head.connection], rax
     ; Whether the next goes on this connection stands where a response says so of itself.
     test    dword [r12 + utunnel.flags], UTF_KEPT
     jnz     .number
@@ -1416,13 +1439,11 @@ tunnel_ask:
     div     rsi
     or      r8, rax
     mov     [r12 + utunnel.number], r8
+    mov     [r12 + utunnel.last], r8
     mov     dword [r12 + utunnel.step], UTUN_ASK
     or      dword [rbx + conn.flags], C_READ_PAUSED
-    mov     rsi, [rbx + UPX + upx.pool]
-    mov     rsi, [rsi + upool.upstream]
-    mov     rdi, [r13 + uproxy.context]
     mov     rdx, r8
-    call    [r13 + uproxy.on_tunnel]
+    call    tunnel_call
     test    eax, eax
     jz      .nobody
     mov     rdi, rbx
@@ -1436,6 +1457,46 @@ tunnel_ask:
     xor     eax, eax
     add     rsp, 8
     ret
+
+; -----------------------------------------------------------------------------
+; tunnel_told: a dial's way is over: on_tunnel hears it, when the dial asked it anything, once. It is no question (its number is 0): the number of
+;   the last one is the answer's .connection, and the answer the one that opened the tunnel, or one that says nothing (its status 0).
+;   In: rbx = conn, r12 = its block, rcx = the 2xx (httpasm_client_response *), its fields where they lie, or 0: no tunnel came of it.
+;   Out: eax = 0, or what on_tunnel returned. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+tunnel_told:
+    xor     eax, eax
+    mov     rdx, [r12 + utunnel.last]
+    test    rdx, rdx
+    jz      .out
+    mov     [r12 + utunnel.last], rax
+    test    rcx, rcx
+    jnz     .answer
+    lea     rdi, [r12 + utunnel.response]   ; (a refusal's perhaps, which on_tunnel had: nothing of it is told again)
+    mov     ecx, httpasm_client_response_size
+    rep     stosb
+    lea     rcx, [r12 + utunnel.response]
+.answer:
+    mov     [rcx + httpasm_client_response.head + httpasm_response_head.connection], rdx
+    xor     edx, edx
+    jmp     tunnel_call                     ; (a tail call)
+.out:
+    ret
+
+; tunnel_call: on_tunnel called. In: rbx = conn, its upstream asks; rdx = a question's number, or 0, rcx = the proxy's answer, or 0. Out: eax = what
+;   it returned. Clobbers the caller-saved registers. (rsp as at any call of a C function: it goes there with a jump.)
+align 16
+tunnel_call:
+    test    rcx, rcx
+    jz      .no_answer
+    mov     [rcx + httpasm_client_response.head + httpasm_response_head.library], rbx   ; httpasm_upstream_end_point: the proxy's TLS
+.no_answer:
+    mov     rsi, [rbx + UPX + upx.pool]
+    mov     rsi, [rsi + upool.upstream]
+    mov     rax, [rsi + upstream.tunnel]
+    mov     rdi, [rax + uproxy.context]
+    jmp     [rax + uproxy.on_tunnel]        ; (a tail call)
 
 ; -----------------------------------------------------------------------------
 ; tunnel_move: the dial goes on over a new connection to the same proxy: the one it was on ended with a refusal, or under a CONNECT that
