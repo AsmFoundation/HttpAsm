@@ -302,7 +302,7 @@ public sealed class TunnelTests
             H2Call call = engine.Send(upstream.Pointer, "GET", $"/{round}");
             call.Wait();
             Assert.Equal((0, origin.Echo("GET", $"/{round}")), (call.Error, call.BodyText));
-            Assert.True(SpinWait.SpinUntil(() => proxy.Connections == round, 5_000));
+            Assert.True(SpinWait.SpinUntil(() => proxy.Connections == round, TunnelAbi.Patience));
             Pause.AtLeast(3);                                                   // (the connection's lifetime passes: the next request dials)
         }
 
@@ -411,7 +411,7 @@ public sealed class TunnelTests
         H2Call late = engine.Send(quiet.Pointer, "GET", "/");
         late.Wait();
         Assert.Equal(-(TunnelAbi.Error + Etimedout), late.Error);
-        Assert.InRange(Environment.TickCount64 - from, 250, 5_000);
+        Assert.InRange(Environment.TickCount64 - from, 250, TunnelAbi.Patience);
     }
 
     /// <summary>In the open tunnel a failure is the origin's, told as without a proxy: a TLS handshake that never ends, one that is cut short,
@@ -613,7 +613,7 @@ public sealed class TunnelTests
             Assert.Equal(-error, call.Error);
         }
 
-        Assert.True(closed.Wait(10_000, TestContext.Current.CancellationToken), "the connection stayed open");
+        Assert.True(closed.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken), "the connection stayed open");
         Assert.Equal(1, proxy.Connections);
         proxy.AssertNoFailures();
     }
@@ -653,7 +653,7 @@ public sealed class TunnelTests
             Assert.Equal(0, own.Error);
 
             // An authority that names no host has no URI: the post itself is refused.
-            Assert.Equal($"httpasm_upstream_post: {-(int)ParseError.Authority}",
+            Assert.Equal($"httpasm_upstream_post: {ErrorRule.Of(ParseError.Authority)}",
                 Assert.Throws<InvalidOperationException>(() => engine.Send(upstream.Pointer, "GET", "/", authority: null)).Message);
         }
 

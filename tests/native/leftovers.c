@@ -14,7 +14,8 @@
  * whose value on_tunnel brings, from inside the call; an answer nobody waits for (a wrong number), and one the stop finds on
  * its way; SOCKS 5's password and SOCKS 4's user id; requests to a proxy that reads them, with the options' credentials and with one of
  * their own, answered, streamed, uploaded, refused for a field no request may have, given up for want of memory at each of their allocations,
- * and cancelled while their answer was awaited; and an upstream whose create refused an origin after it had copied everything.
+ * cancelled while their answer was awaited, and posted when the worker had ended; and an upstream whose create refused an origin after it had
+ * copied everything.
  *
  * Then a request's own Authorization, over HTTP/1.1, HTTP/2 and HTTP/3, in the clear and over TLS: in requests answered, wide enough to be cut into frames
  * or to outgrow what they are written into, with a body copied, lent or in pieces, streamed, refused by the server before they were whole, answered by one that does not
@@ -596,12 +597,12 @@ static void options_connect(int over_tls)
 /* The value on_tunnel hands over: put together in the call and wiped there. */
 static int asked_error;
 
-/* answered: on_tunnel: every question answered from inside the call with the secret. */
+/* answered: on_tunnel: every refusal answered from inside the call with the secret; nothing to say to a dial's first question, nor to its end. */
 static int answered(void *context, httpasm_upstream *upstream, uint64_t number, const httpasm_client_response *refusal)
 {
     (void)context;
     (void)upstream;
-    if (refusal == NULL)
+    if (refusal == NULL || number == 0)
         return 0;
     uint8_t *value = revealed("NTLM ");
     /* A number nobody waits for beside the one that is asked: its record finds no dial, and goes. */
@@ -632,13 +633,15 @@ static void asked_connect(int unused)
     finish(upstream);
 }
 
-/* later: on_tunnel: the answer comes from whoever reads the number. */
+/* later: on_tunnel: the answer comes from whoever reads the number, which stays there when the dial's way is over. */
 static _Atomic uint64_t waiting;
 static int later(void *context, httpasm_upstream *upstream, uint64_t number, const httpasm_client_response *refusal)
 {
     (void)context;
     (void)upstream;
     (void)refusal;
+    if (number == 0)
+        return 0;
     atomic_store(&waiting, number);
     return 1;
 }
@@ -794,6 +797,64 @@ static void forward(int own)
     pp_stop();
     pp_forget();
     expect("answered", own ? 0 : 1);
+    finish(upstream);
+}
+
+/* The chain of ended_worker: its upstream and its request, and what the last three posts answered. */
+static struct {
+    httpasm_upstream *upstream;
+    httpasm_request request;
+    int whole, streamed, uploaded;
+} chain;
+
+/* chained: done() of a request that posts the next one from inside it, until the worker ended and takes no more: the two other ways to post meet the closed
+ * stack then too. context: the outcome that ended_worker waits for. */
+static void chained(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
+{
+    (void)exchange;
+    (void)response;
+    static struct outcome nobodys = OUTCOME;
+    chain.whole = httpasm_upstream_post(client, chain.upstream, &chain.request, NULL, 0, chained, context);
+    if (chain.whole == 0)
+        return;
+    /* (Looked at after each: a post's blocks are those that the post before it freed, which would write over what that one left. Two copies are right: the
+     * upstream's, and the request's whose done() this is.) */
+    httpasm_upstream_stream *upload = NULL;
+    chain.uploaded = httpasm_upstream_post_upload(client, chain.upstream, &chain.request, 0, 0, head, body, sent, &nobodys, &upload);
+    expect("an upload refused", 2);
+    chain.streamed = httpasm_upstream_post_streamed(client, chain.upstream, &chain.request, NULL, 0, 0, head, body, &nobodys);
+    expect("a streamed request refused", 2);
+    over(context, 0, error);
+}
+
+/* ended_worker: requests that no worker takes any more, for the server is stopping and its worker ended: each kind of post has serialized its head by then, the
+ * credentials in it, and is refused with -ECANCELED. unused: every case has one argument. */
+static void ended_worker(int unused)
+{
+    (void)unused;
+    begin("posts to a worker that ended");
+    pp_script script = { .reads = 1 };
+    int port = pp_start(&script), error = 0;
+    httpasm_upstream_proxy p = tunnel(HTTPASM_UPSTREAM_PROXY_FORWARD);
+    uint8_t *value = revealed("Basic ");
+    p.authorization = value;
+    p.authorization_length = 6 + SECRET;
+    httpasm_upstream *upstream = through((uint16_t)port, &p, &error);
+    hidden(value, "Basic ");
+    struct outcome o = OUTCOME;
+    memset(&chain, 0, sizeof chain);
+    chain.upstream = upstream;
+    chain.request = get("/", NULL, 0);
+    if (upstream == NULL || httpasm_upstream_post(client, upstream, &chain.request, NULL, 0, chained, &o) != 0) {
+        fail("the first request was not posted", error);
+    } else {
+        usleep(20000);
+        httpasm_server_stop(client);            /* (while requests go round: the chain ends with the worker, whose last done() finds its stack closed) */
+        ended(&o);
+        if (chain.whole != -ECANCELED || chain.streamed != -ECANCELED || chain.uploaded != -ECANCELED)
+            fail("a post to a worker that ended was not refused", chain.whole != -ECANCELED ? chain.whole : chain.streamed != -ECANCELED ? chain.streamed : chain.uploaded);
+    }
+    pp_stop();
     finish(upstream);
 }
 
@@ -1504,7 +1565,7 @@ static const struct {
     int with;
 } cases[] = {
     { options_connect, 0 }, { options_connect, 1 }, { asked_connect, 0 }, { unheard, 0 }, { socks, 5 }, { socks, 4 }, { forward, 0 }, { forward, 1 },
-    { refused_create, 0 },
+    { ended_worker, 0 }, { refused_create, 0 },
     { own, HTTP1 }, { own, HTTP1_TLS }, { own, HTTP2 }, { own, HTTP2_TLS }, { own, HTTP3 },
     { own_unread, HTTP1 }, { own_unread, HTTP1_TLS }, { own_unread, HTTP2 }, { own_unread, HTTP2_TLS }, { own_unread, HTTP3 },
     { own_blocking, HTTP1 }, { own_blocking, HTTP1_TLS }, { own_blocking, HTTP3 }, { own_moved, HTTP2 },

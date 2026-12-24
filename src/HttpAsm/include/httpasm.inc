@@ -548,6 +548,9 @@ extern httpasm_exchange_push        ; httpasm_exchange * (exchange, promised): s
 extern httpasm_exchange_tls         ; const httpasm_tls13_connection * (exchange): HTTPS's state, or 0
 extern httpasm_exchange_peer        ; int (exchange, httpasm_address *peer): the client's (phase G)
 extern httpasm_client_connect       ; httpasm_client * (const httpasm_address *, timeout_ms, int *error)
+extern httpasm_client_create        ; httpasm_client * (void): not connected yet (M5's client, C5)
+extern httpasm_client_open          ; int (client, const httpasm_address *, timeout_ms, config or 0, options)
+extern httpasm_client_cancel        ; int (client): from another thread, its calls end with -ECANCELED
 extern httpasm_client_send          ; int (client, request, body, length, response)
 extern httpasm_client_close         ; void (client)
 extern httpasm_client_limit         ; void (client, size_t max_response, uint32_t total_ms) (M3 step 7d)

@@ -1,371 +1,443 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
+// (Changed since for HttpAsm: THIRD-PARTY-NOTICES.txt says where it comes from, the history how.)
 
-using System.Diagnostics;
-using System.Diagnostics.CodeAnalysis;
-using System.Net.Http.Headers;
+using System.Net;
 using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
+using HttpAsm.Net.Http.Interop;
 
-namespace System.Net.Http
+namespace HttpAsm.Net.Http.Stages;
+
+/// <summary>
+/// (C5) How a request goes to a server, or to a proxy, that wants to know who asks: sent, refused with a challenge, sent again with the
+/// answer. Whose credentials, and for which place, is the program's to say (<see cref="ICredentials"/>); which challenge is answered, and
+/// with what octets, the library's.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Two loops, one in the other, as in .NET's handler; they run for the origin and, further in, for a proxy that reads the request. Basic and
+/// Digest answer for one request, which may go over any connection: <see cref="SendWithAuthAsync"/>. NTLM and Negotiate answer for a
+/// connection, in several messages that must all go over it: <see cref="SendWithNtAuthAsync"/>, which sends for the outer loop, so that a
+/// server that asks for one after the other gets both.
+/// </para>
+/// <para>
+/// Footgun: a repeat sends the request's content again, whole. A content that can be read once (a <see cref="StreamContent"/> over a stream
+/// that cannot seek) fails there with an <see cref="HttpRequestException"/>, as with .NET's handler. What helps: an
+/// <c>Expect: 100-continue</c>, whose content waits until the server has seen the head, or <see cref="HttpAsmClientOptions.PreAuthenticate"/>
+/// and a first request without content.
+/// </para>
+/// </remarks>
+internal static partial class AuthenticationHelper
 {
-    internal static partial class AuthenticationHelper
+    private const string BasicScheme = "Basic";
+    private const string DigestScheme = "Digest";
+    private const string NtlmScheme = "NTLM";
+    private const string NegotiateScheme = "Negotiate";
+
+    /// <summary>The schemes that can be answered, as the library numbers them: a bit each, so that several make a set, and the stronger the
+    /// higher.</summary>
+    [Flags]
+    internal enum AuthenticationType : uint
     {
-        private const string BasicScheme = "Basic";
-        private const string DigestScheme = "Digest";
-        private const string NtlmScheme = "NTLM";
-        private const string NegotiateScheme = "Negotiate";
+        /// <summary>None: no challenge, or none that the program has credentials for.</summary>
+        None = 0,
 
-        private enum AuthenticationType
+        /// <summary>User name and password, in Base64 and so for anybody to read (RFC 7617).</summary>
+        Basic = Native.AuthBasic,
+
+        /// <summary>A hash of the password, the server's nonce and the request (RFC 7616).</summary>
+        Digest = Native.AuthDigest,
+
+        /// <summary>Three messages over one connection ([MS-NTHT]).</summary>
+        Ntlm = Native.AuthNtlm,
+
+        /// <summary>Kerberos, or NTLM where that does not do, over one connection (RFC 4559).</summary>
+        Negotiate = Native.AuthNegotiate,
+
+        /// <summary>The two that answer for one request.</summary>
+        ForRequest = Basic | Digest,
+
+        /// <summary>The two that answer for a connection.</summary>
+        ForConnection = Ntlm | Negotiate,
+
+        /// <summary>All four.</summary>
+        Any = ForRequest | ForConnection,
+    }
+
+    /// <summary>The challenge that is answered: the strongest of an answer's that the program has credentials for.
+    /// <see langword="default"/>: there is none.</summary>
+    internal readonly struct AuthenticationChallenge
+    {
+        /// <summary>Its scheme.</summary>
+        public AuthenticationType AuthenticationType { get; }
+
+        /// <summary>The program's credentials for that scheme and place.</summary>
+        public NetworkCredential Credential { get; }
+
+        /// <summary>What followed the scheme's name, octet for octet: NTLM's or Negotiate's token, Digest's or Basic's parameters; null where
+        /// the name stood alone.</summary>
+        public byte[]? ChallengeData { get; }
+
+        /// <summary>HTTPASM_CHALLENGE_*: what the library must know of it besides (a proxy's Digest has no "domain").</summary>
+        public uint Flags { get; }
+
+        /// <summary>A challenge to answer.</summary>
+        /// <param name="authenticationType">Its scheme.</param>
+        /// <param name="credential">The credentials for it.</param>
+        /// <param name="challenge">Its text, or null.</param>
+        /// <param name="flags">The library's flags.</param>
+        public AuthenticationChallenge(AuthenticationType authenticationType, NetworkCredential credential, byte[]? challenge, uint flags)
         {
-            Basic,
-            Digest,
-            Ntlm,
-            Negotiate
+            AuthenticationType = authenticationType;
+            Credential = credential;
+            ChallengeData = challenge;
+            Flags = flags;
         }
+    }
 
-        private readonly struct AuthenticationChallenge
+    /// <summary>A scheme's name, by which <see cref="ICredentials.GetCredential"/> is asked and with which a field's value begins.</summary>
+    /// <param name="scheme">One scheme.</param>
+    /// <returns>The name.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">None, or several.</exception>
+    private static string NameOf(AuthenticationType scheme) => scheme switch
+    {
+        AuthenticationType.Basic => BasicScheme,
+        AuthenticationType.Digest => DigestScheme,
+        AuthenticationType.Ntlm => NtlmScheme,
+        AuthenticationType.Negotiate => NegotiateScheme,
+        _ => throw new ArgumentOutOfRangeException(nameof(scheme)),
+    };
+
+    /// <summary>The strongest challenge of some fields that credentials for some schemes can answer (httpasm_auth_choose): Negotiate, NTLM,
+    /// Digest, Basic, and of several Digest ones a SHA-2's before MD5's.</summary>
+    /// <param name="schemes">The schemes that may be answered.</param>
+    /// <param name="authenticationHeaderValues">The fields' values as they came.</param>
+    /// <param name="isProxyAuth">Whether a proxy asks.</param>
+    /// <param name="challengeData">The challenge's text, copied; null where the scheme stood alone.</param>
+    /// <param name="flags">Its flags.</param>
+    /// <returns>Its scheme; <see cref="AuthenticationType.None"/> where nothing is there to answer.</returns>
+    private static unsafe AuthenticationType ChooseChallenge(AuthenticationType schemes, byte[][] authenticationHeaderValues, bool isProxyAuth,
+        out byte[]? challengeData, out uint flags)
+    {
+        challengeData = null;
+        flags = 0;
+        var count = authenticationHeaderValues.Length;
+        if (count == 0)
+            return AuthenticationType.None;
+        // One block for all of them, for one pin: what the library answers with points into it.
+        var octets = new byte[authenticationHeaderValues.Sum(static value => value.Length)];
+        Span<HttpAsmField> fields = count <= 16 ? stackalloc HttpAsmField[count] : new HttpAsmField[count];
+        fixed (byte* text = octets)
+        fixed (HttpAsmField* f = fields)
         {
-            public AuthenticationType AuthenticationType { get; }
-            public string SchemeName { get; }
-            public NetworkCredential Credential { get; }
-            public string? ChallengeData { get; }
-
-            public AuthenticationChallenge(AuthenticationType authenticationType, string schemeName, NetworkCredential credential, string? challenge)
+            var used = 0;
+            for (var i = 0; i < count; i++)
             {
-                AuthenticationType = authenticationType;
-                SchemeName = schemeName;
-                Credential = credential;
-                ChallengeData = challenge;
-            }
-        }
-
-        private static bool TryGetChallengeDataForScheme(string scheme, HttpHeaderValueCollection<AuthenticationHeaderValue> authenticationHeaderValues, out string? challengeData)
-        {
-            foreach (AuthenticationHeaderValue ahv in authenticationHeaderValues)
-            {
-                if (StringComparer.OrdinalIgnoreCase.Equals(scheme, ahv.Scheme))
+                var value = authenticationHeaderValues[i];
+                value.CopyTo(octets, used);
+                f[i] = new HttpAsmField
                 {
-                    // Note, a valid challenge can have challengeData == null
-                    challengeData = ahv.Parameter;
-                    return true;
-                }
+                    Id = isProxyAuth ? Native.FieldProxyAuthenticate : Native.FieldWwwAuthenticate,
+                    Value = text + used,
+                    ValueLength = (uint)value.Length,
+                };
+                used += value.Length;
             }
+            HttpAsmChallenge challenge;
+            var scheme = (AuthenticationType)Native.AuthChoose(f, (uint)count, f[0].Id, (uint)schemes, &challenge);
+            if (scheme != AuthenticationType.None)
+            {
+                if (challenge.Text is not null)
+                    challengeData = new ReadOnlySpan<byte>(challenge.Text, (int)challenge.TextLength).ToArray();
+                flags = challenge.Flags;
+            }
+            return scheme;
+        }
+    }
 
-            challengeData = null;
+    /// <summary>The next message's data, for a scheme whose first message was sent.</summary>
+    /// <param name="scheme">NTLM or Negotiate.</param>
+    /// <param name="authenticationHeaderValues">The fields' values.</param>
+    /// <param name="isProxyAuth">Whether a proxy asks.</param>
+    /// <param name="challengeData">The data; null where there is none, which is a challenge all the same.</param>
+    /// <returns>Whether the scheme is among the challenges.</returns>
+    private static bool TryGetChallengeDataForScheme(AuthenticationType scheme, byte[][] authenticationHeaderValues, bool isProxyAuth, out byte[]? challengeData) =>
+        ChooseChallenge(scheme, authenticationHeaderValues, isProxyAuth, out challengeData, out _) != AuthenticationType.None;
+
+    /// <summary>The challenge to answer among an answer's: the strongest that may be answered here and that the program has credentials for.</summary>
+    /// <param name="response">The answer.</param>
+    /// <param name="isProxyAuth">Whether a proxy's challenge is looked for (a 407) or an origin's (a 401).</param>
+    /// <param name="authUri">What the program's credentials are looked up by: the request's URI, or the proxy's.</param>
+    /// <param name="credentials">The program's credentials.</param>
+    /// <param name="schemes">The schemes that can be answered where this answer came from.</param>
+    /// <returns>The challenge; <see langword="default"/> where there is none to answer.</returns>
+    private static AuthenticationChallenge GetAuthenticationChallenge(HttpResponseMessage response, bool isProxyAuth, Uri authUri, ICredentials credentials,
+        AuthenticationType schemes) =>
+        IsAuthenticationChallenge(response, isProxyAuth)
+            ? GetAuthenticationChallenge(GetResponseAuthenticationHeaderValues(response, isProxyAuth), isProxyAuth, authUri, credentials, schemes)
+            : default;
+
+    /// <summary>The same of the fields themselves, for a refused CONNECT, whose answer no stage sees.</summary>
+    /// <param name="authenticationHeaderValues">The fields' values.</param>
+    /// <param name="isProxyAuth">Whether a proxy asks.</param>
+    /// <param name="authUri">What the program's credentials are looked up by.</param>
+    /// <param name="credentials">The program's credentials: asked for one scheme after the other, the strongest first, until it has some.</param>
+    /// <param name="schemes">The schemes that can be answered.</param>
+    /// <returns>The challenge, or <see langword="default"/>.</returns>
+    internal static AuthenticationChallenge GetAuthenticationChallenge(byte[][] authenticationHeaderValues, bool isProxyAuth, Uri authUri, ICredentials credentials,
+        AuthenticationType schemes)
+    {
+        while (schemes != AuthenticationType.None)
+        {
+            var scheme = ChooseChallenge(schemes, authenticationHeaderValues, isProxyAuth, out var challengeData, out var flags);
+            if (scheme == AuthenticationType.None)
+                break;
+            // The DefaultCredentials applies only to NTLM, negotiate, and Kerberos-based authentication: an account that the
+            // system knows, without a name or a password to send.
+            if (credentials.GetCredential(authUri, NameOf(scheme)) is { } credential
+                && ((scheme & AuthenticationType.ForConnection) != 0 || !IsDefaultCredential(credentials, credential)))
+                return new AuthenticationChallenge(scheme, credential, challengeData, flags);
+            // We have no credential for this auth type, so we can't respond to the challenge.
+            // We'll continue to look for a different auth type that we do have a credential for.
+            schemes &= ~scheme;
+        }
+        return default;
+    }
+
+    /// <summary>Whether credentials are the system's (<see cref="CredentialCache.DefaultCredentials"/>), given to the handler as they are or handed
+    /// out by the program's own <see cref="ICredentials"/>.</summary>
+    /// <param name="credentials">What the program gave the handler.</param>
+    /// <param name="credential">What that answered for a scheme.</param>
+    /// <returns>True for the system's.</returns>
+    private static bool IsDefaultCredential(ICredentials credentials, NetworkCredential credential) =>
+        ReferenceEquals(credentials, CredentialCache.DefaultCredentials) || ReferenceEquals(credential, CredentialCache.DefaultNetworkCredentials);
+
+    /// <summary>Whether an answer asks who is there: 401 from an origin, 407 from a proxy. The other one of the two is no concern of whoever
+    /// asks.</summary>
+    /// <param name="response">The answer.</param>
+    /// <param name="isProxyAuth">True for a proxy's.</param>
+    /// <returns>True when it does, whether or not it names a scheme.</returns>
+    private static bool IsAuthenticationChallenge(HttpResponseMessage response, bool isProxyAuth) =>
+        isProxyAuth
+            ? response.StatusCode == HttpStatusCode.ProxyAuthenticationRequired
+            : response.StatusCode == HttpStatusCode.Unauthorized;
+
+    /// <summary>An answer's challenges, each field's value as its octets: read past .NET's own parser of these fields, which gives up a whole
+    /// value for one thing in it that it cannot read.</summary>
+    /// <param name="response">The answer.</param>
+    /// <param name="isProxyAuth">True for Proxy-Authenticate, false for WWW-Authenticate.</param>
+    /// <returns>The values, in their order; none where the answer has no such field.</returns>
+    private static byte[][] GetResponseAuthenticationHeaderValues(HttpResponseMessage response, bool isProxyAuth) =>
+        GetHeaderValues(response, isProxyAuth ? "Proxy-Authenticate" : "WWW-Authenticate");
+
+    /// <summary>A field of an answer as octets, line by line.</summary>
+    /// <param name="response">The answer.</param>
+    /// <param name="name">The field's name.</param>
+    /// <returns>The values; none where there is no such field.</returns>
+    private static byte[][] GetHeaderValues(HttpResponseMessage response, string name)
+    {
+        if (!response.Headers.NonValidated.TryGetValues(name, out var values))
+            return [];
+        var octets = new byte[values.Count][];
+        var i = 0;
+        // (the engines read every octet of a value as one character: Latin-1 gives them back as they were)
+        foreach (var value in values)
+            octets[i++] = Encoding.Latin1.GetBytes(value);
+        return octets;
+    }
+
+    /// <summary>Basic's value for some credentials. A name with a domain goes as "domain\user", .NET's form of it.</summary>
+    /// <param name="credential">The credentials.</param>
+    /// <param name="composed">The server asks for UTF-8 (charset="UTF-8"), and expects Unicode's form C then (RFC 7617 2.1).</param>
+    /// <returns>The value, for whoever gets it to wipe; null for what Basic cannot carry: a name with a colon, after which the server would read
+    /// the password, or a control character in either.</returns>
+    private static unsafe byte[]? GetBasicToken(NetworkCredential credential, bool composed)
+    {
+        using var user = new SecretText(!string.IsNullOrEmpty(credential.Domain) ? credential.Domain + "\\" + credential.UserName : credential.UserName, composed);
+        using var password = new SecretText(credential.Password, composed);
+        var length = Native.BasicTextLength((nuint)user.Octets.Length, (nuint)password.Octets.Length);
+        if (length > (nuint)Array.MaxLength)
+            return null;
+        var value = new byte[length];
+        fixed (byte* v = value)
+        fixed (byte* u = user.Octets)
+        fixed (byte* p = password.Octets)
+            return Native.BasicWrite(v, length, u, (nuint)user.Octets.Length, p, (nuint)password.Octets.Length) > 0 ? value : null;
+    }
+
+    /// <summary>Whether a challenge asks for UTF-8 (its parameter charset, which has no other value: RFC 7617 2.1, RFC 7616 3.3), and so for
+    /// names and passwords in Unicode's form C.</summary>
+    /// <param name="challengeData">The challenge's text, or null.</param>
+    /// <returns>True when it does.</returns>
+    private static unsafe bool AsksForUtf8(byte[]? challengeData)
+    {
+        if (challengeData is null)
             return false;
-        }
-
-        // Helper function to determine if response is part of session-based authentication challenge.
-        internal static bool IsSessionAuthenticationChallenge(HttpResponseMessage response)
+        fixed (byte* text = challengeData)
         {
-            if (response.StatusCode != HttpStatusCode.Unauthorized)
+            nuint offset = 0;
+            HttpAsmAuthParam param;
+            while (Native.AuthParamNext(text, (nuint)challengeData.Length, &offset, &param) == 1)
             {
-                return false;
+                if (param.Id == Native.AuthParamCharset)
+                    return Ascii.EqualsIgnoreCase(new ReadOnlySpan<byte>(param.Value, (int)param.ValueLength), "UTF-8"u8);
             }
+        }
+        return false;
+    }
 
-            HttpHeaderValueCollection<AuthenticationHeaderValue> authenticationHeaderValues = GetResponseAuthenticationHeaderValues(response, isProxyAuth: false);
-            foreach (AuthenticationHeaderValue ahv in authenticationHeaderValues)
+    /// <summary>
+    /// Sends a request with what its place took before, if that is kept, and answers a Basic or a Digest challenge: once with Basic, once with
+    /// Digest and once more where the server says that its nonce had grown old. A challenge after that goes to the caller: the credentials are
+    /// wrong.
+    /// </summary>
+    /// <param name="request">The request.</param>
+    /// <param name="hop">What its sendings share; its credentials are this method's to set.</param>
+    /// <param name="authUri">What the program's credentials are looked up by: the request's URI, or the proxy's.</param>
+    /// <param name="async">False for a caller that blocks its own thread.</param>
+    /// <param name="credentials">The program's credentials.</param>
+    /// <param name="preAuthCredentials">What was taken before and may go unasked, and where what is taken now is kept; null: nothing is kept, and
+    /// every request is refused first.</param>
+    /// <param name="isProxyAuth">True where a proxy's challenge is answered.</param>
+    /// <param name="inner">What sends.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The answer.</returns>
+    /// <exception cref="HttpRequestException">A sending failed, or the content could not be sent a second time.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    private static async ValueTask<HttpResponseMessage> SendWithAuthAsync(HttpRequestMessage request, RequestHop hop, Uri authUri, bool async, ICredentials credentials,
+        PreAuthCredentialCache? preAuthCredentials, bool isProxyAuth, HttpMessageHandlerStage inner, CancellationToken cancellationToken)
+    {
+        PreAuthCredential? preAuthCredential = null;
+        var digest = default(DigestAnswer);
+        HttpResponseMessage? response = null;
+        try
+        {
+            // If preauth is enabled, or this is proxy auth, what this place took before goes with the request: Basic's
+            // credentials written anew, or the next answer of a Digest session.
+            if (preAuthCredentials?.GetCredential(request) is { } kept)
             {
-                if (StringComparer.OrdinalIgnoreCase.Equals(NegotiateScheme, ahv.Scheme) || StringComparer.OrdinalIgnoreCase.Equals(NtlmScheme, ahv.Scheme))
+                if (kept.Session is { } session)
                 {
-                    return true;
+                    digest = await TrySetDigestAuthToken(request, hop, session, isProxyAuth, cancellationToken).ConfigureAwait(false);
+                    if (digest.IsSet)
+                        preAuthCredential = kept;
+                }
+                else if (GetBasicToken(kept.Credential, kept.Composed) is { } token)
+                {
+                    hop.Authorize(isProxyAuth, token);
+                    preAuthCredential = kept;
                 }
             }
 
-            return false;
-        }
+            (response, var challenge) = await SendWithNtAuthAsync(request, hop, authUri, async, credentials, isProxyAuth, inner, cancellationToken).ConfigureAwait(false);
+            // What came with an answer that let the request in: Digest's next nonce, and its proof.
+            if (digest.IsSet && !IsAuthenticationChallenge(response, isProxyAuth))
+                preAuthCredentials!.Learn(request, preAuthCredential!, digest.ReadInformation(request, response, isProxyAuth));
 
-        private static bool TryGetValidAuthenticationChallengeForScheme(string scheme, AuthenticationType authenticationType, Uri uri, ICredentials credentials,
-            HttpHeaderValueCollection<AuthenticationHeaderValue> authenticationHeaderValues, out AuthenticationChallenge challenge)
-        {
-            challenge = default;
-
-            if (!TryGetChallengeDataForScheme(scheme, authenticationHeaderValues, out string? challengeData))
+            switch (challenge.AuthenticationType)
             {
-                return false;
-            }
-
-            NetworkCredential? credential = credentials.GetCredential(uri, scheme);
-            if (credential == null)
-            {
-                // We have no credential for this auth type, so we can't respond to the challenge.
-                // We'll continue to look for a different auth type that we do have a credential for.
-                if (NetEventSource.Log.IsEnabled())
-                {
-                    NetEventSource.AuthenticationInfo(uri, $"Authentication scheme '{scheme}' supported by server, but not by client.");
-                }
-                return false;
-            }
-
-            challenge = new AuthenticationChallenge(authenticationType, scheme, credential, challengeData);
-            if (NetEventSource.Log.IsEnabled())
-            {
-                NetEventSource.AuthenticationInfo(uri, $"Authentication scheme '{scheme}' selected. Client username={challenge.Credential.UserName}");
-            }
-            return true;
-        }
-
-        private static bool TryGetAuthenticationChallenge(HttpResponseMessage response, bool isProxyAuth, Uri authUri, ICredentials credentials, out AuthenticationChallenge challenge)
-        {
-            if (!IsAuthenticationChallenge(response, isProxyAuth))
-            {
-                challenge = default;
-                return false;
-            }
-
-            // Try to get a valid challenge for the schemes we support, in priority order.
-            HttpHeaderValueCollection<AuthenticationHeaderValue> authenticationHeaderValues = GetResponseAuthenticationHeaderValues(response, isProxyAuth);
-            if (NetEventSource.Log.IsEnabled())
-            {
-                NetEventSource.AuthenticationInfo(authUri, $"{(isProxyAuth ? "Proxy" : "Server")} authentication requested with WWW-Authenticate header value '{authenticationHeaderValues}'");
-            }
-            return
-                TryGetValidAuthenticationChallengeForScheme(NegotiateScheme, AuthenticationType.Negotiate, authUri, credentials, authenticationHeaderValues, out challenge) ||
-                TryGetValidAuthenticationChallengeForScheme(NtlmScheme, AuthenticationType.Ntlm, authUri, credentials, authenticationHeaderValues, out challenge) ||
-                TryGetValidAuthenticationChallengeForScheme(DigestScheme, AuthenticationType.Digest, authUri, credentials, authenticationHeaderValues, out challenge) ||
-                TryGetValidAuthenticationChallengeForScheme(BasicScheme, AuthenticationType.Basic, authUri, credentials, authenticationHeaderValues, out challenge);
-        }
-
-        private static bool TryGetRepeatedChallenge(HttpResponseMessage response, string scheme, bool isProxyAuth, out string? challengeData)
-        {
-            challengeData = null;
-
-            if (!IsAuthenticationChallenge(response, isProxyAuth))
-            {
-                return false;
-            }
-
-            if (!TryGetChallengeDataForScheme(scheme, GetResponseAuthenticationHeaderValues(response, isProxyAuth), out challengeData))
-            {
-                // We got another challenge status code, but couldn't find the challenge for the scheme we're handling currently.
-                // Just stop processing auth.
-                return false;
-            }
-
-            return true;
-        }
-
-        private static bool IsAuthenticationChallenge(HttpResponseMessage response, bool isProxyAuth)
-        {
-            return isProxyAuth ?
-                response.StatusCode == HttpStatusCode.ProxyAuthenticationRequired :
-                response.StatusCode == HttpStatusCode.Unauthorized;
-        }
-
-        private static HttpHeaderValueCollection<AuthenticationHeaderValue> GetResponseAuthenticationHeaderValues(HttpResponseMessage response, bool isProxyAuth)
-        {
-            return isProxyAuth ?
-                response.Headers.ProxyAuthenticate :
-                response.Headers.WwwAuthenticate;
-        }
-
-        private static void SetRequestAuthenticationHeaderValue(HttpRequestMessage request, AuthenticationHeaderValue headerValue, bool isProxyAuth)
-        {
-            if (isProxyAuth)
-            {
-                request.Headers.ProxyAuthorization = headerValue;
-            }
-            else
-            {
-                request.Headers.Authorization = headerValue;
-            }
-        }
-
-        private static void SetBasicAuthToken(HttpRequestMessage request, NetworkCredential credential, bool isProxyAuth)
-        {
-            string authString = !string.IsNullOrEmpty(credential.Domain) ?
-                credential.Domain + "\\" + credential.UserName + ":" + credential.Password :
-                credential.UserName + ":" + credential.Password;
-
-            string base64AuthString = Convert.ToBase64String(Encoding.UTF8.GetBytes(authString));
-
-            SetRequestAuthenticationHeaderValue(request, new AuthenticationHeaderValue(BasicScheme, base64AuthString), isProxyAuth);
-        }
-
-        private static async ValueTask<bool> TrySetDigestAuthToken(HttpRequestMessage request, NetworkCredential credential, DigestResponse digestResponse, bool isProxyAuth)
-        {
-            string? parameter = await GetDigestTokenForCredential(credential, request, digestResponse).ConfigureAwait(false);
-
-            // Any errors in obtaining parameter return false and we don't proceed with auth
-            if (string.IsNullOrEmpty(parameter))
-            {
-                if (NetEventSource.Log.IsEnabled())
-                {
-                    NetEventSource.AuthenticationError(request.RequestUri, $"Unable to find 'Digest' authentication token when authenticating with {(isProxyAuth ? "proxy" : "server")}");
-                }
-                return false;
-            }
-
-            var headerValue = new AuthenticationHeaderValue(DigestScheme, parameter);
-            SetRequestAuthenticationHeaderValue(request, headerValue, isProxyAuth);
-            return true;
-        }
-
-        private static ValueTask<HttpResponseMessage> InnerSendAsync(HttpRequestMessage request, bool async, bool isProxyAuth, bool doRequestAuth, HttpConnectionPool pool, CancellationToken cancellationToken)
-        {
-            return isProxyAuth ?
-                pool.SendWithVersionDetectionAndRetryAsync(request, async, doRequestAuth, cancellationToken) :
-                pool.SendWithProxyAuthAsync(request, async, doRequestAuth, cancellationToken);
-        }
-
-        private static async ValueTask<HttpResponseMessage> SendWithAuthAsync(HttpRequestMessage request, Uri authUri, bool async, ICredentials credentials, bool preAuthenticate, bool isProxyAuth, bool doRequestAuth, HttpConnectionPool pool, CancellationToken cancellationToken)
-        {
-            // If preauth is enabled and this isn't proxy auth, try to get a basic credential from the
-            // preauth credentials cache, and if successful, set an auth header for it onto the request.
-            // Currently we only support preauth for Basic.
-            NetworkCredential? preAuthCredential = null;
-            Uri? preAuthCredentialUri = null;
-            if (preAuthenticate)
-            {
-                Debug.Assert(pool.PreAuthCredentials != null);
-                (Uri uriPrefix, NetworkCredential credential)? preAuthCredentialPair;
-                lock (pool.PreAuthCredentials)
-                {
-                    // Just look for basic credentials.  If in the future we support preauth
-                    // for other schemes, this will need to search in order of precedence.
-                    Debug.Assert(pool.PreAuthCredentials.GetCredential(authUri, NegotiateScheme) == null);
-                    Debug.Assert(pool.PreAuthCredentials.GetCredential(authUri, NtlmScheme) == null);
-                    Debug.Assert(pool.PreAuthCredentials.GetCredential(authUri, DigestScheme) == null);
-                    preAuthCredentialPair = pool.PreAuthCredentials.GetCredential(authUri, BasicScheme);
-                }
-
-                if (preAuthCredentialPair != null)
-                {
-                    (preAuthCredentialUri, preAuthCredential) = preAuthCredentialPair.Value;
-                    SetBasicAuthToken(request, preAuthCredential, isProxyAuth);
-                }
-            }
-
-            HttpResponseMessage response = await InnerSendAsync(request, async, isProxyAuth, doRequestAuth, pool, cancellationToken).ConfigureAwait(false);
-
-            if (TryGetAuthenticationChallenge(response, isProxyAuth, authUri, credentials, out AuthenticationChallenge challenge))
-            {
-                switch (challenge.AuthenticationType)
-                {
-                    case AuthenticationType.Digest:
-                        if (CredentialCache.DefaultCredentials == credentials)
-                        {
-                            // The DefaultCredentials applies only to NTLM, negotiate, and Kerberos-based authentication.
+                case AuthenticationType.Digest:
+                    // Retry in case of nonce timeout in server. (A request that went with a kept session counts for nothing here: a server
+                    // that forgot its nonces cannot tell that this one was its own, so its refusal says nothing about the password.)
+                    for (var attempt = 0; attempt < 2 && challenge.AuthenticationType == AuthenticationType.Digest; attempt++)
+                    {
+                        if (attempt > 0 && !IsServerNonceStale(challenge))
                             break;
-                        }
-
-                        var digestResponse = new DigestResponse(challenge.ChallengeData);
-                        if (await TrySetDigestAuthToken(request, challenge.Credential, digestResponse, isProxyAuth).ConfigureAwait(false))
-                        {
-                            response.Dispose();
-                            response = await InnerSendAsync(request, async, isProxyAuth, doRequestAuth, pool, cancellationToken).ConfigureAwait(false);
-
-                            // Retry in case of nonce timeout in server.
-                            if (TryGetRepeatedChallenge(response, challenge.SchemeName, isProxyAuth, out string? challengeData))
-                            {
-                                digestResponse = new DigestResponse(challengeData);
-                                if (IsServerNonceStale(digestResponse) &&
-                                    await TrySetDigestAuthToken(request, challenge.Credential, digestResponse, isProxyAuth).ConfigureAwait(false))
-                                {
-                                    response.Dispose();
-                                    response = await InnerSendAsync(request, async, isProxyAuth, doRequestAuth, pool, cancellationToken).ConfigureAwait(false);
-                                }
-                            }
-                        }
-                        break;
-
-                    case AuthenticationType.Basic:
-                        if (CredentialCache.DefaultCredentials == credentials)
-                        {
-                            // The DefaultCredentials applies only to NTLM, negotiate, and Kerberos-based authentication.
+                        // Any errors in making the session or its answer: we don't proceed with auth
+                        if (DigestSession.Create(challenge, AsksForUtf8(challenge.ChallengeData)) is not { } session)
                             break;
-                        }
-
-                        if (preAuthCredential != null)
+                        var credential = challenge.Credential;
+                        digest.Dispose();
+                        digest = default;
+                        try
                         {
-                            if (NetEventSource.Log.IsEnabled())
-                            {
-                                NetEventSource.AuthenticationError(authUri, $"Pre-authentication with {(isProxyAuth ? "proxy" : "server")} failed.");
-                            }
-
-                            if (challenge.Credential == preAuthCredential)
-                            {
-                                // Pre auth failed, and user supplied credentials are still same, we can stop there.
-                                break;
-                            }
-
-                            // Pre-auth credentials have changed, continue with the new ones.
-                            // The old ones will be removed below.
+                            digest = await TrySetDigestAuthToken(request, hop, session, isProxyAuth, cancellationToken).ConfigureAwait(false);
                         }
-
+                        finally
+                        {
+                            // (the answer holds it from here on, until this request is over; what is kept holds it for itself)
+                            session.Release();
+                        }
+                        if (!digest.IsSet)
+                            break;
                         response.Dispose();
-                        SetBasicAuthToken(request, challenge.Credential, isProxyAuth);
-                        response = await InnerSendAsync(request, async, isProxyAuth, doRequestAuth, pool, cancellationToken).ConfigureAwait(false);
+                        response = null;
+                        (response, challenge) = await SendWithNtAuthAsync(request, hop, authUri, async, credentials, isProxyAuth, inner, cancellationToken).ConfigureAwait(false);
+                        if (preAuthCredentials is not null && !IsAuthenticationChallenge(response, isProxyAuth))
+                            preAuthCredentials.Add(request, credential, digest.ReadInformation(request, response, isProxyAuth), instead: preAuthCredential);
+                    }
+                    break;
 
-                        if (preAuthenticate)
-                        {
-                            switch (response.StatusCode)
-                            {
-                                case HttpStatusCode.ProxyAuthenticationRequired:
-                                case HttpStatusCode.Unauthorized:
-                                    if (NetEventSource.Log.IsEnabled())
-                                    {
-                                        NetEventSource.AuthenticationError(authUri, $"Pre-authentication with {(isProxyAuth ? "proxy" : "server")} failed.");
-                                    }
-                                    break;
-
-                                default:
-                                    lock (pool.PreAuthCredentials!)
-                                    {
-                                        // remove previously cached (failing) creds
-                                        if (preAuthCredentialUri != null)
-                                        {
-                                            if (NetEventSource.Log.IsEnabled())
-                                            {
-                                                NetEventSource.Info(pool.PreAuthCredentials, $"Removing Basic credential from cache, uri={preAuthCredentialUri}, username={preAuthCredential!.UserName}");
-                                            }
-
-                                            pool.PreAuthCredentials.Remove(preAuthCredentialUri, BasicScheme);
-                                        }
-
-                                        try
-                                        {
-                                            if (NetEventSource.Log.IsEnabled())
-                                            {
-                                                NetEventSource.Info(pool.PreAuthCredentials, $"Adding Basic credential to cache, uri={authUri}, username={challenge.Credential.UserName}");
-                                            }
-                                            pool.PreAuthCredentials.Add(authUri, BasicScheme, challenge.Credential);
-                                        }
-                                        catch (ArgumentException)
-                                        {
-                                            // The credential already existed.
-                                            if (NetEventSource.Log.IsEnabled())
-                                            {
-                                                NetEventSource.Info(pool.PreAuthCredentials, $"Basic credential present in cache, uri={authUri}, username={challenge.Credential.UserName}");
-                                            }
-                                        }
-                                    }
-                                    break;
-                            }
-                        }
+                case AuthenticationType.Basic:
+                    if (preAuthCredential is { Session: null } && ReferenceEquals(challenge.Credential, preAuthCredential.Credential))
+                    {
+                        // Pre auth failed, and user supplied credentials are still same, we can stop there.
                         break;
-                }
-            }
+                    }
 
-            if (NetEventSource.Log.IsEnabled() && response.StatusCode == HttpStatusCode.Unauthorized)
-            {
-                NetEventSource.AuthenticationError(authUri, $"{(isProxyAuth ? "Proxy" : "Server")} authentication failed.");
+                    // Pre-auth credentials have changed, continue with the new ones.
+                    // The old ones will be removed below.
+                    var composed = AsksForUtf8(challenge.ChallengeData);
+                    if (GetBasicToken(challenge.Credential, composed) is { } basic)
+                    {
+                        var credential = challenge.Credential;
+                        hop.Authorize(isProxyAuth, basic);
+                        response.Dispose();
+                        response = null;
+                        (response, _) = await SendWithNtAuthAsync(request, hop, authUri, async, credentials, isProxyAuth, inner, cancellationToken).ConfigureAwait(false);
+                        // remove previously cached (failing) creds, and keep these
+                        if (preAuthCredentials is not null && !IsAuthenticationChallenge(response, isProxyAuth))
+                            preAuthCredentials.Add(request, credential, composed, instead: preAuthCredential);
+                    }
+                    break;
             }
 
             return response;
         }
-
-        public static ValueTask<HttpResponseMessage> SendWithProxyAuthAsync(HttpRequestMessage request, Uri proxyUri, bool async, ICredentials proxyCredentials, bool doRequestAuth, HttpConnectionPool pool, CancellationToken cancellationToken)
+        catch
         {
-            return SendWithAuthAsync(request, proxyUri, async, proxyCredentials, preAuthenticate: false, isProxyAuth: true, doRequestAuth, pool, cancellationToken);
+            // The program gets the exception and no answer. One that is here still - its ICredentials threw, its content failed - would hold its
+            // connection until the garbage collector found it.
+            response?.Dispose();
+            throw;
         }
-
-        public static ValueTask<HttpResponseMessage> SendWithRequestAuthAsync(HttpRequestMessage request, bool async, ICredentials credentials, bool preAuthenticate, HttpConnectionPool pool, CancellationToken cancellationToken)
+        finally
         {
-            Debug.Assert(request.RequestUri != null);
-            return SendWithAuthAsync(request, request.RequestUri, async, credentials, preAuthenticate, isProxyAuth: false, doRequestAuth: true, pool, cancellationToken);
+            digest.Dispose();
+            // Whatever this hop sends next is another matter: a proxy's loop runs once for each message of the origin's.
+            hop.Authorize(isProxyAuth, null);
         }
     }
+
+    /// <summary>Sends a request through a proxy that reads it, and answers the proxy's 407.</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="hop">What its sendings share.</param>
+    /// <param name="proxyUri">The proxy's URI: what its credentials are looked up by.</param>
+    /// <param name="async">False for a caller that blocks its own thread.</param>
+    /// <param name="proxyCredentials">The proxy's credentials.</param>
+    /// <param name="kept">What the proxy took before. Always kept, unlike an origin's: whatever goes through a proxy is one space (RFC 7617 2.2), and
+    /// no other server ever reads what is meant for it.</param>
+    /// <param name="exchange">One exchange over the proxy, with that hop.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The answer: the origin's, or the proxy's last 407.</returns>
+    /// <exception cref="HttpRequestException">A sending failed.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static ValueTask<HttpResponseMessage> SendWithProxyAuthAsync(HttpRequestMessage request, RequestHop hop, Uri proxyUri, bool async, ICredentials proxyCredentials,
+        PreAuthCredentialCache kept, HttpMessageHandlerStage exchange, CancellationToken cancellationToken) =>
+        SendWithAuthAsync(request, hop, proxyUri, async, proxyCredentials, kept, isProxyAuth: true, exchange, cancellationToken);
+
+    /// <summary>Sends a request to its origin, and answers the origin's 401.</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="hop">What its sendings share.</param>
+    /// <param name="async">False for a caller that blocks its own thread.</param>
+    /// <param name="credentials">The program's credentials.</param>
+    /// <param name="preAuthCredentials">What origins took before, with <see cref="HttpAsmClientOptions.PreAuthenticate"/>; null without.</param>
+    /// <param name="connection">The connection's stage.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The answer; the last 401 where nothing better is to be had.</returns>
+    /// <exception cref="HttpRequestException">A sending failed.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    public static ValueTask<HttpResponseMessage> SendWithRequestAuthAsync(HttpRequestMessage request, RequestHop hop, bool async, ICredentials credentials,
+        PreAuthCredentialCache? preAuthCredentials, HttpConnectionHandler connection, CancellationToken cancellationToken) =>
+        SendWithAuthAsync(request, hop, request.RequestUri!, async, credentials, preAuthCredentials, isProxyAuth: false, connection, cancellationToken);
 }

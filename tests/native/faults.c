@@ -3314,13 +3314,13 @@ static int h3_origin_steps(int run, httpasm_server *client)
  * URI as a proxy's origin would. */
 
 /* tunnel_asked: on_tunnel of the steps below. A dial's first CONNECT goes as the options say (0); each refused one is answered from
- * inside the call with a value. context: the server whose worker asks; upstream: unused; tunnel, refusal: as httpasm.h gives
- * them. Returns 1 when the answer was posted, 0 when none comes: the refusal stands then (an answer refused for memory). */
+ * inside the call with a value; how its way ended (tunnel 0) changes nothing. context: the server whose worker asks; upstream: unused; tunnel, refusal: as
+ * httpasm.h gives them. Returns 1 when the answer was posted, 0 when none comes: the refusal stands then (an answer refused for memory). */
 static int tunnel_asked(void *context, httpasm_upstream *upstream, uint64_t tunnel, const httpasm_client_response *refusal)
 {
     static const char value[] = "Basic ZmF1bHRzOmZhdWx0cw==";
     (void)upstream;
-    return refusal != NULL && httpasm_upstream_tunnel_authorize(context, tunnel, (const uint8_t *)value, sizeof value - 1) == 0;
+    return tunnel != 0 && refusal != NULL && httpasm_upstream_tunnel_authorize(context, tunnel, (const uint8_t *)value, sizeof value - 1) == 0;
 }
 
 /* proxied: an upstream of one member, a proxy at port of 127.0.0.1, with upstream_steps' short windows and for the same reason.

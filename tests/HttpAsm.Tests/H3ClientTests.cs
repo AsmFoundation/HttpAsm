@@ -197,6 +197,21 @@ public sealed class H3ClientTests
         Assert.NotEqual(0u, head.Flags & 0x0008);                          // HTTPASM_RESPONSE_HEAD_NO_BODY
     }
 
+    /// <summary>(M5's client, C5) httpasm_client_cancel is not for a QUIC client, whose waits are on a datagram socket: it is
+    /// refused (-EOPNOTSUPP), and the connection goes on as if nothing had been said.</summary>
+    [Fact]
+    public void RefusesToBeCancelled()
+    {
+        Platform.RequireLinuxX64();
+        using var tickets = new TlsTickets();
+        using QuicServerConfig quic = ServerConfig(tickets);
+        using var server = new TestServer(Echo, workers: 1, edit: quic.Options());
+        using HttpsClientConfig config = ClientConfig();
+        using AsmClient client = Connect(server.Port, config);
+        Assert.Equal(-95, client.Cancel());
+        Assert.Equal(0, client.Send("GET", "/").Result);
+    }
+
     /// <summary>A request without an authority of its own goes with the connect's server_name as its :authority (RFC 9114
     /// 4.3.1: an https request names its authority, by :authority rather than Host); one with an authority sends that;
     /// without a server name either, the request is refused before anything is sent (H2_MISSING: the server's own rule),

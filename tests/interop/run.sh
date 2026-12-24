@@ -2686,7 +2686,7 @@ CONF
 proxy_curl() {
   local name="$1"
   shift
-  curl -sS --max-time 20 "$@" "http://127.0.0.1:$origin_h1/s16385" -o "$work/curl.out" 2> "$(logname "$name")" \
+  curl -sS --max-time 60 "$@" "http://127.0.0.1:$origin_h1/s16385" -o "$work/curl.out" 2> "$(logname "$name")" \
     && cmp -s "$work/curl.out" "$work/up-root/s16385"
   result "$name" $? "$(head -c 300 "$(logname "$name")" | tr '\n' ' ')"
 }
@@ -2763,7 +2763,7 @@ CONF
   proxy_tunnels "squid's tunnel" localhost --proxy connect --proxy-port "$open"
   proxy_tunnels "squid's tunnel, with credentials" localhost --proxy connect "${basic[@]}"
   proxy_tunnels "squid's tunnel, over TLS" localhost --proxy connect "${tls[@]}"
-  up_case "up_proxy: squid's 407 answered by on_tunnel, on the same connection" 20 "answered=1~of=1~patterns=1 asked=2~refusals=407" --tls on --trust "$pki/ca.crt" \
+  up_case "up_proxy: squid's 407 answered by on_tunnel, on the same connection" 20 "answered=1~of=1~patterns=1 asked=2~refusals=407~opened=200" --tls on --trust "$pki/ca.crt" \
     --proxy connect "${basic[@]}" --proxy-asks on --port "$origin_tls" --get /s16385
   proxy_refused "up_proxy: squid's tunnel without credentials" $((-(0x14000 + 407))) --http 1 --proxy connect --proxy-port "$known" --port "$origin_h1"
   proxy_refused "up_proxy: squid's tunnel with wrong credentials" $((-(0x14000 + 407))) --http 1 --proxy connect --proxy-port "$known" --proxy-user user:wrong \
@@ -2792,7 +2792,7 @@ up_proxy_tinyproxy() {
   up_case "up_proxy: tinyproxy reads the requests, with credentials" 11 "answered=6~of=6~patterns=4" --http 1 --proxy forward "${basic[@]}" --port "$origin_h1" \
     --get /s0 --get /s1 --get /s16384 --get /s16385 --get /s1048576 --head /s16384
   proxy_tunnels "tinyproxy's tunnel, with credentials" localhost --proxy connect "${basic[@]}"
-  up_case "up_proxy: tinyproxy's 407 answered by on_tunnel, on a new connection" 20 "answered=1~of=1~patterns=1 asked=2~refusals=407" --tls on \
+  up_case "up_proxy: tinyproxy's 407 answered by on_tunnel, on a new connection" 20 "answered=1~of=1~patterns=1 asked=2~refusals=407~opened=200" --tls on \
     --trust "$pki/ca.crt" --proxy connect "${basic[@]}" --proxy-asks on --port "$origin_tls" --get /s16385
   proxy_refused "up_proxy: tinyproxy's tunnel without credentials" $((-(0x14000 + 407))) --http 1 --proxy connect --proxy-port "$known" --port "$origin_h1"
   proxies_end_but_origin

@@ -545,6 +545,32 @@ public sealed class ProxyTests
     }
 
     /// <summary>
+    /// (M5's client, C5) An upstream that says every time that it did not process the request takes none for now: 503, as a server of ours refuses a request over HTTP/1.1, not 502.
+    /// </summary>
+    [Fact]
+    public unsafe void AnswersForAnUpstreamThatProcessesNothing()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                peer.SendU32(H2Peer.RstStream, request.Stream, H2Peer.RefusedStream);
+            }
+        });
+        using var proxy = new TestProxy([("full.test", origin.Port)], options: o =>
+        {
+            o.Members[0].Flags = UpstreamAbi.MemberH2c;
+            return o;
+        });
+        using var server = new TestServer(Native.ProxyHandlerFunction, proxy.Pointer, workers: 1);
+        using var connection = new RawConnection(server.Port);
+        Assert.Equal(503, Get(connection, "full.test").Status);
+        origin.AssertNoFailures();
+    }
+
+    /// <summary>
     /// (The merge of phase G into M5's branch, 2026-12-12: phase G was written before M4's IPv6 listener.) An IPv6
     /// client has no address a rule's IPv4 network can hold: while any rule exists it is refused 403 - even under an
     /// allow-all 0.0.0.0/0 that would serve every IPv4 client -, fail closed, and nothing goes upstream.

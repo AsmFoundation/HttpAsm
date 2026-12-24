@@ -592,6 +592,36 @@ public sealed class H3ClientRulesTests
     }
 
     /// <summary>
+    /// (M5's client, C5) The interim answers before one final answer have one section's bound together, 64 KiB as RFC 9114 4.2.2 counts them: eight of 8 KiB pass, for every request anew; with one
+    /// octet more the request ends as one whose head is too large (H3_EXCESSIVE_LOAD), and the connection goes on.
+    /// </summary>
+    [Fact]
+    public void BoundsInterimAnswersTogether()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new H3ScriptServer((s, r) =>
+        {
+            for (int i = 0; i < 8; i++)
+            {
+                // ":status" and its three digits are 42 octets as counted, "x-h" is 35 and its value's.
+                s.Write(r.Stream, s.Head(r.Stream, (":status", "103"), ("x-h", new string('v', 8192 - 42 - 35 + (r.Path == "/past" && i == 7 ? 1 : 0)))), fin: false);
+            }
+
+            if (r.Path != "/past")
+            {
+                Ok(s, r);
+            }
+        }, settings: []);
+        using HttpsClientConfig config = H3ClientTests.ClientConfig();
+        using AsmClient client = H3ClientTests.Connect(server.Port, config);
+        AssertOk(client);
+        AssertOk(client);
+        Assert.Equal(-(Rule + 13), client.Send("GET", "/past").Result);
+        server.Await(e => e.Kind == QuicApi.EventStopSending && e.A == 8 && e.B == H3Codes.ExcessiveLoad, "the STOP_SENDING");
+        AssertOk(client);
+    }
+
+    /// <summary>
     /// Field sections past what the client takes, refused as the request's error (H3_EXCESSIVE_LOAD: the connection goes
     /// on): a HEADERS frame larger than its 64 KiB room (refused unread), a head of more records than HTTP/1.1's client
     /// keeps (128 fields and :status: TOO_MANY_FIELDS), one whose decoded size passes our SETTINGS_MAX_FIELD_SECTION_SIZE

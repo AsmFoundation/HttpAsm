@@ -1,0 +1,333 @@
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Text;
+using HttpAsm.Net.Http;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// (M5's client, C5) What a program hears when a request fails, and what it does not hear about one it gave up: held to .NET's handler, case by case (<see cref="SideBySide"/>), since programs decide by
+/// <see cref="HttpRequestException.HttpRequestError"/> whether to try again. Until 2026-12-24 ours was <see cref="HttpRequestError.Unknown"/> in all of these.
+/// </summary>
+public sealed class HttpClientErrorTests
+{
+    /// <summary>An answer that breaks off or does not read is the same kind of failure over the three handlers, whoever reads its content.</summary>
+    /// <param name="answer">What the server sends before it closes.</param>
+    /// <param name="error">The kind.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("HTTP/1.1 200 OK\r\nContent-Le", nameof(HttpRequestError.ResponseEnded))]
+    [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort", nameof(HttpRequestError.ResponseEnded))]
+    [InlineData("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel", nameof(HttpRequestError.ResponseEnded))]
+    [InlineData("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nno size\r\n", nameof(HttpRequestError.InvalidResponse))]
+    [InlineData("HTTP/1.1 20x OK\r\nContent-Length: 0\r\n\r\n", nameof(HttpRequestError.InvalidResponse))]
+    [InlineData("HTTP/1.1 200 OK\r\nContent Length: 0\r\n\r\n", nameof(HttpRequestError.InvalidResponse))]
+    [InlineData("SSH-2.0-OpenSSH_9.9\r\n\r\n", nameof(HttpRequestError.InvalidResponse))]
+    public async Task TellsWhatWasWrongWithAnAnswer(string answer, string error)
+    {
+        Platform.RequireLinuxX64();
+        SideBySideRun run = await SideBySide.AgreeAsync(_ => UpstreamReply.Raw(answer, close: true), SideBySide.Get("/"));
+        Assert.Equal($"HttpRequestException: {error}", run.Program);
+    }
+
+    /// <summary>A server that takes a new connection and closes it without a word: .NET's handler asks it three times more, ours not again - a connection that carried nothing before says by its close what
+    /// the server thinks of the request, where one that stood idle may have been closed for its age, and there both ask again (RFC 9112 9.3.1). The failure is the same.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task AsksOnceWhereANewConnectionIsClosed()
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            SideBySideRun run = await SideBySide.RunAsync(which, () => _ => UpstreamReply.Hangup, SideBySide.Get("/"));
+            Assert.Equal("HttpRequestException: ResponseEnded", run.Program);
+            Assert.Equal(which == SideBySideHandler.DotNet ? 4 : 1, run.Requests.Count);
+        }
+    }
+
+    /// <summary>A server that says of a request each time that it did not process it (HTTP/2's REFUSED_STREAM, or a GOAWAY that takes no stream) is asked three times more, by .NET's handler and by
+    /// ours; then the request fails, with the same kind.</summary>
+    /// <param name="goAway">The server answers with GOAWAY rather than with RST_STREAM.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GivesUpOnAServerThatProcessesNothing(bool goAway)
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in new[] { SideBySideHandler.DotNet, SideBySideHandler.Workers })     // (the blocking engine speaks HTTP/1.1 alone)
+        {
+            int asked = 0;
+            using var origin = new RawH2Origin((peer, _) =>
+            {
+                peer.Handshake();
+                while (peer.ReadRequest() is { } request)
+                {
+                    Interlocked.Increment(ref asked);
+                    if (goAway)
+                    {
+                        peer.SendGoAway(0, H2Peer.NoError);
+                        peer.WaitForClose();
+                        return;
+                    }
+
+                    peer.SendU32(H2Peer.RstStream, request.Stream, H2Peer.RefusedStream);
+                }
+            });
+            using HttpClient client = SideBySide.Client(which);
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{origin.Port}/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, TestContext.Current.CancellationToken));
+            Assert.True(failure is { HttpRequestError: HttpRequestError.HttpProtocolError, InnerException: HttpIOException { HttpRequestError: HttpRequestError.HttpProtocolError } }, $"{which}: {failure}");
+            Assert.True(Volatile.Read(ref asked) == 4, $"{which} asked {asked} times");
+        }
+    }
+
+    /// <summary>A server that sends interim answers and no other: every handler gives it up once they come to more than a head may, 64 KiB, and says which limit it was.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task GivesUpOnAServerThatNeverComesToItsAnswer()
+    {
+        Platform.RequireLinuxX64();
+        byte[] many = Encoding.Latin1.GetBytes(string.Concat(Enumerable.Repeat("HTTP/1.1 102 Processing\r\n\r\n", 1_000)));
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            using var origin = new RawUpstream((socket, _) =>
+            {
+                RawUpstream.ReadHead(socket);
+                while (true)
+                {
+                    socket.Send(many);                                      // (until the client closes: the socket's error ends this thread)
+                }
+            });
+            using HttpClient client = SideBySide.Client(which);
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"http://127.0.0.1:{origin.Port}/", TestContext.Current.CancellationToken));
+            Assert.True(failure.HttpRequestError == HttpRequestError.ConfigurationLimitExceeded, $"{which}: {failure}");
+        }
+    }
+
+    /// <summary>A content that breaks off while a program reads its stream fails that read, with the kind on the exception; so does one whose framing does not read.</summary>
+    /// <param name="first">The answer's head and the good beginning of its content.</param>
+    /// <param name="rest">What the server sends once the program has the head; then it closes.</param>
+    /// <param name="error">The kind.</param>
+    /// <returns>The test.</returns>
+    /// <remarks>The blocking engine reads an answer whole before the program sees it, so there the request fails. The workers' engine too fails the request where what is wrong came in one piece with the
+    /// head: .NET's hands the head out first even then. So the server waits here until the program has it.</remarks>
+    [Theory]
+    [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort", "", HttpRequestError.ResponseEnded)]
+    [InlineData("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n", "no size\r\n", HttpRequestError.InvalidResponse)]
+    public async Task TellsAReaderWhatWasWrongWithItsContent(string first, string rest, HttpRequestError error)
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in new[] { SideBySideHandler.DotNet, SideBySideHandler.Workers })
+        {
+            using var headed = new ManualResetEventSlim();
+            using var origin = new RawUpstream((socket, _) =>
+            {
+                RawUpstream.ReadHead(socket);
+                socket.Send(Encoding.Latin1.GetBytes(first));
+                headed.Wait(TimeSpan.FromSeconds(10));                      // (past that the program has no head, and the test fails by itself)
+                if (rest.Length > 0)
+                {
+                    socket.Send(Encoding.Latin1.GetBytes(rest));
+                }
+            });
+            using HttpClient client = SideBySide.Client(which);
+            using HttpResponseMessage response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/", HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+            headed.Set();
+            await using Stream stream = await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
+            var failure = await Assert.ThrowsAsync<HttpIOException>(() => stream.CopyToAsync(new MemoryStream(), TestContext.Current.CancellationToken));
+            Assert.True(failure.HttpRequestError == error, $"{which}: {failure}");
+        }
+    }
+
+    /// <summary>A server that is not there: the kind, and inside it the socket's own word, which programs look for.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task TellsThatNobodyListens()
+    {
+        Platform.RequireLinuxX64();
+        int port = ScriptedUpstream.ClosedPort();
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            using HttpClient client = SideBySide.Client(which);
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"http://127.0.0.1:{port}/", TestContext.Current.CancellationToken));
+            Assert.True(failure is { HttpRequestError: HttpRequestError.ConnectionError, InnerException: SocketException { SocketErrorCode: SocketError.ConnectionRefused } }, $"{which}: {failure}");
+        }
+    }
+
+    /// <summary>A name that nobody has: the kind, and inside it the resolver's own word. (RFC 6761 6.4: "invalid" never resolves.)</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task TellsThatANameHasNoAddress()
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            using HttpClient client = SideBySide.Client(which);
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync("http://nobody.invalid/", TestContext.Current.CancellationToken));
+            Assert.True(failure is { HttpRequestError: HttpRequestError.NameResolutionError, InnerException: SocketException }, $"{which}: {failure}");
+        }
+    }
+
+    /// <summary>A name longer than the 255 characters that a resolver takes: a failed request, not the resolver's complaint about an argument. (What is inside differs: that complaint in ours, a socket's
+    /// error without a name in .NET's.)</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task TellsThatANameIsTooLong()
+    {
+        Platform.RequireLinuxX64();
+        string host = string.Join('.', Enumerable.Repeat(new string('a', 60), 5));
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            using HttpClient client = SideBySide.Client(which);
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"http://{host}/", TestContext.Current.CancellationToken));
+            Assert.True(failure is { HttpRequestError: HttpRequestError.ConnectionError, InnerException: not null }, $"{which}: {failure}");
+        }
+    }
+
+    /// <summary>A server whose certificate nobody vouches for: the kind, and inside it the exception by which programs tell a certificate from a cable.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task TellsThatACertificateIsNotTrusted()
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        using var server = new TlsOrigin(pki.Server, connection => TlsOrigin.ReadHead(connection.Stream));
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            using HttpClient client = SideBySide.Client(which);             // (no root of the test's is given, so the system's judge)
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"https://localhost:{server.Port}/", TestContext.Current.CancellationToken));
+            Assert.True(failure is { HttpRequestError: HttpRequestError.SecureConnectionError, InnerException: AuthenticationException }, $"{which}: {failure}");
+        }
+    }
+
+    /// <summary>A request that its program has given up already goes nowhere, by either way of sending: a server would carry it out for nobody.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task SendsNothingForARequestGivenUp()
+    {
+        Platform.RequireLinuxX64();
+        SideBySideRun run = await SideBySide.AgreeAsync(_ => UpstreamReply.Ok("done"), async (client, origin) =>
+        {
+            Assert.Equal("done", await client.GetStringAsync(origin, TestContext.Current.CancellationToken));      // (so that a connection stands ready)
+            var over = new CancellationToken(canceled: true);
+            var waited = await Assert.ThrowsAsync<TaskCanceledException>(() => client.PostAsync(origin, new StringContent("an order"), over));
+            Assert.Equal(over, waited.CancellationToken);
+            Assert.ThrowsAny<OperationCanceledException>(() => client.Send(new HttpRequestMessage(HttpMethod.Get, origin), over));
+            return await client.GetStringAsync(new Uri(origin, "/after"), TestContext.Current.CancellationToken);
+        });
+        Assert.Equal(["/", "/after"], run.Requests.Select(request => request.Target));
+    }
+}
+
+/// <summary>
+/// (M5's client, C5) A copy of an answer's content hands on what came: a program that passes an event stream on to a client of its own, or shows a download's progress, waits for nothing that is not there
+/// yet. Found by the content codings' part on 2026-12-24: until then a copy waited until a megabyte had come, or the answer's end.
+/// </summary>
+public sealed class HttpClientCopyTests
+{
+    /// <summary>A program's own stream: what it was given, and a signal at each time.</summary>
+    private sealed class Taker : Stream
+    {
+        /// <summary>What came, all of it.</summary>
+        private readonly MemoryStream _taken = new();
+
+        /// <summary>Released once for each write.</summary>
+        internal SemaphoreSlim Came { get; } = new(0);
+
+        /// <summary>What came so far.</summary>
+        internal byte[] Taken => _taken.ToArray();
+
+        /// <inheritdoc/>
+        public override bool CanRead => false;
+
+        /// <inheritdoc/>
+        public override bool CanSeek => false;
+
+        /// <inheritdoc/>
+        public override bool CanWrite => true;
+
+        /// <inheritdoc/>
+        public override long Length => throw new NotSupportedException();
+
+        /// <inheritdoc/>
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        /// <inheritdoc/>
+        public override void Flush()
+        {
+        }
+
+        /// <inheritdoc/>
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        /// <inheritdoc/>
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        /// <inheritdoc/>
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        /// <inheritdoc/>
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            _taken.Write(buffer, offset, count);
+            Came.Release();
+        }
+
+        /// <inheritdoc/>
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            _taken.Write(buffer.Span);
+            Came.Release();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    /// <summary>
+    /// The server sends one event and the next one only after the program has the first: a copy that waits for more than came never ends (the server gives up after 10 s, and the copy then fails). With
+    /// and without a length known from the head; copied by the content and by its stream; .NET's handler beside ours.
+    /// </summary>
+    /// <param name="chunked">Whether the head names no length.</param>
+    /// <param name="byStream">Whether the program copies the content's stream, not the content.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task HandsOnWhatCame(bool chunked, bool byStream)
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in new[] { SideBySideHandler.DotNet, SideBySideHandler.Workers })
+        {
+            var taker = new Taker();
+            using var origin = new RawUpstream((socket, _) =>
+            {
+                RawUpstream.ReadHead(socket);
+                socket.Send(chunked ? "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\nfirst.\n\r\n"u8 : "HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\nfirst.\n"u8);
+                if (!taker.Came.Wait(TimeSpan.FromSeconds(10)))
+                {
+                    return;                                                 // the program has nothing yet: the connection closes, and its copy fails
+                }
+
+                socket.Send(chunked ? "8\r\nsecond.\n\r\n0\r\n\r\n"u8 : "second.\n"u8);
+                RawUpstream.WaitForClose(socket);
+            });
+            using HttpClient client = SideBySide.Client(which);
+            using HttpResponseMessage response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/events", HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+            if (byStream)
+            {
+                await using Stream stream = await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
+                await stream.CopyToAsync(taker, TestContext.Current.CancellationToken);
+            }
+            else
+            {
+                await response.Content.CopyToAsync(taker, TestContext.Current.CancellationToken);
+            }
+
+            Assert.True("first.\nsecond.\n"u8.SequenceEqual(taker.Taken), $"{which}");
+        }
+    }
+}

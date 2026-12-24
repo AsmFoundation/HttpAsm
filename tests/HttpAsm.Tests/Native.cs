@@ -3103,6 +3103,29 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_client_connect")]
     internal static partial nint ClientConnect(HttpAsmAddress* address, uint timeoutMs, int* error);
 
+    /// <summary>httpasm_client *httpasm_client_create(void) (M5's client, C5): a client without a connection.</summary>
+    /// <returns>The client, or null.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_create")]
+    internal static partial nint ClientCreate();
+
+    /// <summary>int httpasm_client_open(client, address, timeout_ms, config, options) (M5's client, C5): its one
+    /// connection, over TLS with a config.</summary>
+    /// <param name="client">The client, not opened before.</param>
+    /// <param name="address">IPv4 or IPv6 and its port.</param>
+    /// <param name="timeoutMs">The connect and I/O timeout (0: none).</param>
+    /// <param name="config">An initialized configuration (kept by pointer), or null: in the clear.</param>
+    /// <param name="options">The connection's options, or null.</param>
+    /// <returns>0; what the connects give as *error; -EISCONN; -ECANCELED.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_open")]
+    internal static partial int ClientOpen(nint client, HttpAsmAddress* address, uint timeoutMs, TlsClientConfig* config, TlsClientOptions* options);
+
+    /// <summary>int httpasm_client_cancel(client) (M5's client, C5): the calls of the client's own thread end with
+    /// -ECANCELED. Never beside or after <see cref="ClientClose"/>.</summary>
+    /// <param name="client">The client.</param>
+    /// <returns>0, or -EOPNOTSUPP for a QUIC client.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_cancel")]
+    internal static partial int ClientCancel(nint client);
+
     /// <summary>int httpasm_client_send(client, request, body, length, response).</summary>
     /// <param name="client">The client.</param>
     /// <param name="request">The request.</param>
@@ -3541,7 +3564,7 @@ internal static unsafe partial class Native
     /// <param name="length">Its length.</param>
     /// <param name="done">void (*)(void *context, httpasm_exchange *, const httpasm_client_response *, int error).</param>
     /// <param name="context">done's first argument.</param>
-    /// <returns>0, -EINVAL, -ECANCELED, -HTTPASM_ERROR_* or -ENOMEM.</returns>
+    /// <returns>0, -EINVAL, -ECANCELED, -(HTTPASM_ERROR_RULE + a rule) or -ENOMEM.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_exchange_send")]
     internal static partial int ExchangeSend(nint exchange, nint upstream, HttpRequest* request, byte* body, nuint length, nint done, nint context);
 
@@ -3554,7 +3577,7 @@ internal static unsafe partial class Native
     /// <param name="length">Its length.</param>
     /// <param name="done">void (*)(void *context, httpasm_exchange *, const httpasm_client_response *, int error).</param>
     /// <param name="context">done's first argument.</param>
-    /// <returns>0, -EINVAL, -ECANCELED, -HTTPASM_ERROR_* or -ENOMEM.</returns>
+    /// <returns>0, -EINVAL, -ECANCELED, -(HTTPASM_ERROR_RULE + a rule) or -ENOMEM.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_post")]
     internal static partial int UpstreamPost(nint server, nint upstream, HttpRequest* request, byte* body, nuint length, nint done, nint context);
 
@@ -3567,7 +3590,7 @@ internal static unsafe partial class Native
     /// <param name="length">Its length.</param>
     /// <param name="done">void (*)(void *context, httpasm_exchange *, const httpasm_client_response *, int error).</param>
     /// <param name="context">done's first argument.</param>
-    /// <returns>0, -EINVAL, -ECANCELED, -HTTPASM_ERROR_* or -ENOMEM.</returns>
+    /// <returns>0, -EINVAL, -ECANCELED, -(HTTPASM_ERROR_RULE + a rule) or -ENOMEM.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_post_borrowed")]
     internal static partial int UpstreamPostBorrowed(nint server, nint upstream, HttpRequest* request, byte* body, nuint length, nint done, nint context);
 
@@ -3592,7 +3615,7 @@ internal static unsafe partial class Native
     /// <param name="head">void (*)(void *context, httpasm_upstream_stream *, const httpasm_client_response *, int error).</param>
     /// <param name="onBody">int (*)(void *context, const uint8_t *octets, size_t length, int status).</param>
     /// <param name="context">Both callbacks' first argument, and httpasm_upstream_cancel's key.</param>
-    /// <returns>0, -EINVAL, -ECANCELED, -HTTPASM_ERROR_* or -ENOMEM.</returns>
+    /// <returns>0, -EINVAL, -ECANCELED, -(HTTPASM_ERROR_RULE + a rule) or -ENOMEM.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_post_streamed")]
     internal static partial int UpstreamPostStreamed(nint server, nint upstream, HttpRequest* request, byte* body, nuint length,
         uint flags, nint head, nint onBody, nint context);
@@ -3642,7 +3665,7 @@ internal static unsafe partial class Native
     /// <param name="onSent">on_sent: void (*)(void *context, httpasm_upstream_piece *, int status).</param>
     /// <param name="context">The callbacks' context and the cancel's key.</param>
     /// <param name="stream">Where the upload's handle goes (NULL unless 0 is returned).</param>
-    /// <returns>0; -EINVAL; -ECANCELED (not running); -HTTPASM_ERROR_*; -ENOMEM.</returns>
+    /// <returns>0; -EINVAL; -ECANCELED (not running); -(HTTPASM_ERROR_RULE + a rule); -ENOMEM.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_post_upload")]
     internal static partial int UpstreamPostUpload(nint server, nint upstream, HttpRequest* request, nuint length, uint flags,
         nint head, nint onBody, nint onSent, nint context, nint* stream);
