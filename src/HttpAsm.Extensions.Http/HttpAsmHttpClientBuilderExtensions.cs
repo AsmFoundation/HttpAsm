@@ -82,12 +82,30 @@ public static class HttpAsmHttpClientBuilderExtensions
         return Use(builder, configure);
     }
 
-    /// <summary>The three overloads' work: the primary handler built from fresh options, and the infinite handler
+    /// <summary>(C5) Carries the client's requests with an <see cref="HttpAsmHandler"/> of options made before, one handler for the client's
+    /// life: <see cref="HttpAsmClientOptions"/>, or <see cref="SocketsHttpHandlerOptions"/>, .NET's names for the same, which convert to
+    /// them.</summary>
+    /// <param name="builder">The client's builder (<c>AddHttpClient</c>'s).</param>
+    /// <param name="options">The options; every handler the factory builds copies them then, so a change made before its first client still
+    /// counts. Footgun: their <see cref="HttpAsmClientOptions.Cookies"/> is one store, shared by every client name that is given the same
+    /// options.</param>
+    /// <returns><paramref name="builder"/>, for chaining.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="builder"/> or <paramref name="options"/> is null.</exception>
+    public static IHttpClientBuilder UseHttpAsm(this IHttpClientBuilder builder, HttpAsmClientOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(options);
+        return Use(builder, null, options);
+    }
+
+    /// <summary>The overloads' work: the primary handler built from the options, and the infinite handler
     /// lifetime.</summary>
     /// <param name="builder">The client's builder, checked by the caller.</param>
     /// <param name="configure">The caller's options delegate, or null for the defaults.</param>
+    /// <param name="ready">(C5) The caller's own options, or null for fresh ones each time.</param>
     /// <returns><paramref name="builder"/>.</returns>
-    private static IHttpClientBuilder Use(IHttpClientBuilder builder, Action<HttpAsmClientOptions, IServiceProvider>? configure)
+    private static IHttpClientBuilder Use(IHttpClientBuilder builder, Action<HttpAsmClientOptions, IServiceProvider>? configure,
+        HttpAsmClientOptions? ready = null)
     {
         // One registry per service provider, however many names use HttpAsm: the provider disposes it, and it the
         // handlers (HttpAsmHandlers' remarks: the factory itself never disposes an active handler).
@@ -96,7 +114,7 @@ public static class HttpAsmHttpClientBuilderExtensions
         {
             // Fresh options for every handler the factory builds (with an infinite lifetime, one per client name, unless
             // a later SetHandlerLifetime rotates them): a handler copies its options, so nothing is shared between two.
-            var options = new HttpAsmClientOptions();
+            var options = ready ?? new HttpAsmClientOptions();
             configure?.Invoke(options, services);
             var handler = new HttpAsmHandler(options);
             // Recorded before the factory sees it: a provider disposed meanwhile disposes the handler and throws here.
