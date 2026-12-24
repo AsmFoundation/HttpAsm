@@ -23,7 +23,8 @@
  * arithmetic) and 2048 (v3's own k = 16 square and product); the ASN.1 reader, PEM and the
  * private keys' loader over secret key files (encodings(), keys()); PKCS #12's password, its
  * KDF and PBKDF1 on secret inputs, and its two loaders over the real .p12, .pfx and encrypted key
- * files of every writer with the password secret (pkcs12(), M3 step 5); TLS 1.3's key schedule
+ * files of every writer with the password secret (pkcs12(), M3 step 5); HTTP's Basic and Digest with
+ * the user name and the password secret (credentials(), M5's client, C5); TLS 1.3's key schedule
  * (every derivation from a secret IKM) and record layer (keys from a secret traffic secret,
  * secret contents sealed and opened, a forged record refused) for its three suites; and the
  * server engine (engine()): 13 whole handshakes against a client of this file's own, the
@@ -168,6 +169,7 @@ static void hashes(void)
         httpasm_sha224(data, n, out);       /* and through the truncated SHA-2s (PBKDF2's PRFs) */
         httpasm_sha512_224(data, n, out);
         httpasm_sha512_256(data, n, out);
+        httpasm_md5(data, n, out);          /* C5: HTTP Digest's passwords pass through it */
         httpasm_sha384(data, n, out);
         httpasm_sha512(data, n, out);
         httpasm_sha3_256(data, n, out);
@@ -3657,6 +3659,152 @@ static void hpke(const char *tier)
     }
 }
 
+/* ct_digest_hex: the digits of a text's digest by one of Digest's hashes (0 MD5, 1 SHA-256, 2 SHA-512-256), for the server's side of
+ * credentials() below: on public octets. */
+static void ct_digest_hex(int hash, const char *text, char out[65])
+{
+    uint8_t raw[32];
+    size_t n = hash == 0 ? 16 : 32;
+    if (hash == 0)
+        httpasm_md5((const uint8_t *)text, strlen(text), raw);
+    else if (hash == 1)
+        httpasm_sha256((const uint8_t *)text, strlen(text), raw);
+    else
+        httpasm_sha512_256((const uint8_t *)text, strlen(text), raw);
+    for (size_t i = 0; i < n; i++)
+        snprintf(out + 2 * i, 3, "%02x", raw[i]);
+}
+
+/* credentials (M5's client, C5): HTTP's Basic and Digest with the user name and the password secret, as clients keep them. Basic at
+ * lengths around its groups, and refused for a colon and a control character (the verdict is public, where the octet stands is not).
+ * Digest with each hash, plain and -sess, with and without a qop, with auth-int over a secret content: a session made, two requests
+ * answered, the server's proof checked, right and wrong, another nonce taken, the session wiped. A user name that the challenge lets go
+ * hashed (userhash) stays secret throughout; one that goes out in the clear is public where it is written (digest.asm says where). */
+static void credentials(const char *tier)
+{
+    static const char *const users[] = { "Mufasa", "", "a \"name\" with \\", "J\xC3\xA4s\xC3\xB8n Doe" };
+    static const char *const passwords[] = { "Circle of Life", "", "p\xC3\xA4ss:w\"\\", "a password that is longer than any hash's block is, for one of them has a hundred and twenty-eight octets: here they are ." };
+    static uint8_t user[64], password[160], text[1024], expected[1024];
+    for (size_t i = 0; i < 4; i++)
+        for (size_t j = 0; j < 4; j++) {
+            size_t u = strlen(users[i]), p = strlen(passwords[j]), n = httpasm_basic_text_length(u, p);
+            memcpy(user, users[i], u);
+            memcpy(password, passwords[j], p);
+            expect(httpasm_basic_write(expected, sizeof expected, user, u, password, p) == (int64_t)n, "basic_write (public)", tier);
+            secret(user, u);
+            secret(password, p);
+            expect(httpasm_basic_write(text, sizeof text, user, u, password, p) == (int64_t)n, "basic_write", tier);
+            public(text, sizeof text);
+            expect(memcmp(text, expected, n) == 0, "basic_write (the text)", tier);
+            public(user, sizeof user);
+            public(password, sizeof password);
+        }
+    memcpy(user, "Mu:asa", 6);
+    memcpy(password, "Circle\x01of", 9);
+    secret(user, 6);
+    secret(password, 9);
+    expect(httpasm_basic_write(text, sizeof text, user, 6, password, 9) == -HTTPASM_ERROR_AUTH_USER, "basic_write (a colon)", tier);
+    expect(httpasm_basic_write(text, sizeof text, user, 2, password, 9) == -HTTPASM_ERROR_AUTH_PASSWORD, "basic_write (a control character)", tier);
+    public(user, sizeof user);
+    public(password, sizeof password);
+
+    static const struct { int hash; int session; const char *qop; const char *value; } challenges[] = {
+        { 0, 0, "auth", "Digest realm=\"a \\\"realm\\\"\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", qop=\"auth,auth-int\", opaque=\"5ccc\", userhash=true" },
+        { 0, 0, NULL, "Digest realm=\"a \\\"realm\\\"\", nonce=\"short\"" },
+        { 0, 1, "auth", "Digest realm=\"a \\\"realm\\\"\", nonce=\"n\", qop=auth, algorithm=MD5-sess" },
+        { 1, 0, "auth", "Digest realm=\"a \\\"realm\\\"\", nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", qop=auth, algorithm=SHA-256" },
+        { 1, 1, "auth-int", "Digest realm=\"a \\\"realm\\\"\", nonce=\"n\", qop=auth-int, algorithm=SHA-256-sess, userhash=true" },
+        { 2, 0, "auth", "Digest realm=\"a \\\"realm\\\"\", nonce=\"5TsQWLVdgBdmrQ0XsxbDODV+57QdFR34I9HAbC/RVvkK\", qop=auth, algorithm=SHA-512-256, userhash=true" },
+        { 2, 1, "auth-int", "Digest realm=\"a \\\"realm\\\"\", nonce=\"n\", qop=auth-int, algorithm=SHA-512-256-sess" },
+    };
+    static const uint8_t draw[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    static const char target[] = "/dir/index.html?a=b";
+    static uint8_t memory[4096] __attribute__((aligned(16))), next[4096] __attribute__((aligned(16))), content[100], digest[32];
+    for (size_t c = 0; c < sizeof challenges / sizeof challenges[0]; c++)
+        for (size_t i = 0; i < 4; i++) {
+            const char *value = challenges[c].value;
+            size_t offset = 0, u = strlen(users[i]), p = strlen(passwords[i]);
+            httpasm_challenge challenge;
+            expect(httpasm_challenge_next((const uint8_t *)value, strlen(value), &offset, &challenge) == 1, "challenge_next", tier);
+            memcpy(user, users[i], u);
+            memcpy(password, passwords[i], p);
+            secret(user, u);
+            secret(password, p);
+            httpasm_digest *session = (httpasm_digest *)memory;
+            expect(httpasm_digest_init(session, sizeof memory, &challenge, user, u, password, p, draw, sizeof draw) == 0, "digest_init", tier);
+            httpasm_digest_request request = { .method = (const uint8_t *)"POST", .method_length = 4, .target = (const uint8_t *)target, .target_length = sizeof target - 1 };
+            httpasm_sha512_ctx h;
+            fill(content, sizeof content, (unsigned)c);
+            secret(content, sizeof content);
+            httpasm_digest_content_init(session, &h);
+            httpasm_digest_content_update(session, &h, content, sizeof content);
+            httpasm_digest_content_final(session, &h, digest);
+            const char *qop = challenges[c].qop;
+            int integrity = qop != NULL && strcmp(qop, "auth-int") == 0;
+            request.content = integrity ? digest : NULL;
+            int64_t n = 0;
+            for (int twice = 0; twice < 2; twice++) {
+                n = httpasm_digest_write(session, &request, text, sizeof text);
+                public(&n, sizeof n);
+                expect(n > 0, "digest_write", tier);
+                public(text, sizeof text);
+            }
+            /* The server's proof for the second request, made here of public copies by the RFC's formulas. */
+            char a1[65], a2[65], line[700], proof[65], cnonce[20] = "", nonce[80];
+            text[n] = 0;
+            const char *at = strstr((const char *)text, "cnonce=\"");
+            if (at != NULL)
+                memcpy(cnonce, at + 8, 16);
+            at = strstr(value, "nonce=\"") + 7;
+            snprintf(nonce, sizeof nonce, "%.*s", (int)strcspn(at, "\""), at);
+            snprintf(line, sizeof line, "%s:a \"realm\":%s", users[i], passwords[i]);
+            ct_digest_hex(challenges[c].hash, line, a1);
+            if (challenges[c].session) {
+                snprintf(line, sizeof line, "%s:%s:%s", a1, nonce, cnonce);
+                ct_digest_hex(challenges[c].hash, line, a1);
+            }
+            public(content, sizeof content);
+            public(digest, sizeof digest);
+            char body[65] = "";
+            if (integrity)
+                for (size_t k = 0; k < 32; k++)
+                    snprintf(body + 2 * k, 3, "%02x", digest[k]);
+            snprintf(line, sizeof line, integrity ? ":%s:%s" : ":%s%s", target, body);
+            ct_digest_hex(challenges[c].hash, line, a2);
+            if (qop != NULL)
+                snprintf(line, sizeof line, "%s:%s:00000002:%s:%s:%s", a1, nonce, cnonce, qop, a2);
+            else
+                snprintf(line, sizeof line, "%s:%s:%s", a1, nonce, a2);
+            ct_digest_hex(challenges[c].hash, line, proof);
+            snprintf(line, sizeof line, "rspauth=\"%s\", nextnonce=\"another nonce, longer than the one before it was\"", proof);
+            expect(httpasm_digest_verify(session, &request, (const uint8_t *)line, strlen(line)) == 1, "digest_verify", tier);
+            line[9 + 5] ^= 1;
+            expect(httpasm_digest_verify(session, &request, (const uint8_t *)line, strlen(line)) == -HTTPASM_ERROR_AUTH_PROOF, "digest_verify (another's)", tier);
+            /* the next nonce's session */
+            httpasm_digest *after = (httpasm_digest *)next;
+            expect(httpasm_digest_next(session, (const uint8_t *)line, strlen(line), after, sizeof next) == 1, "digest_next", tier);
+            n = httpasm_digest_write(after, &request, text, sizeof text);
+            public(&n, sizeof n);
+            expect(n > 0, "digest_write (the next nonce)", tier);
+            public(text, sizeof text);
+            httpasm_digest_wipe(session);
+            httpasm_digest_wipe(after);
+            public(memory, sizeof memory);
+            public(next, sizeof next);
+            public(user, sizeof user);
+            public(password, sizeof password);
+        }
+    /* a user name refused: the verdict alone is public */
+    size_t offset = 0;
+    httpasm_challenge challenge;
+    httpasm_challenge_next((const uint8_t *)challenges[0].value, strlen(challenges[0].value), &offset, &challenge);
+    memcpy(user, "Mu:asa", 6);
+    secret(user, 6);
+    expect(httpasm_digest_init((httpasm_digest *)memory, sizeof memory, &challenge, user, 6, password, 0, draw, sizeof draw) == -HTTPASM_ERROR_AUTH_USER,
+           "digest_init (a colon)", tier);
+    public(user, sizeof user);
+}
+
 /* checks: every primitive at every tier valgrind's CPU offers (a tier whose features equal the
  * one before is skipped: valgrind's CPU tops out below it). */
 static void quic(const char *tier);         /* QUIC's packet protection: defined below */
@@ -3693,6 +3841,7 @@ static void *checks(void *unused)
         encodings(names[t]);
         keys(names[t]);
         pkcs12(names[t]);
+        credentials(names[t]);
         tls13(names[t]);
         quic(names[t]);
         engine(names[t]);
