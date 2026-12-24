@@ -28,6 +28,9 @@
 ;   - Field values are sent as valid field-value: no CTL but HTAB, no leading or trailing
 ;     whitespace (RFC9110-2.2-5#1).
 ;   - Requests put Host first (RFC9110-7.2-4#2) and carry exactly one framing.
+;   - (M5's client, C5) A request for an HTTP proxy (HTTPASM_REQUEST_ABSOLUTE) names its target whole:
+;     "http://", the authority and an origin-form target (RFC9112-3.2.2-1), "*" as the authority alone
+;     (3.2.4), Host all the same (RFC9112-3.2.2-6).
 ; Return values: > 0 the octets written; 0 the output was too small (nothing usable written);
 ; < 0 -HTTPASM_ERROR_* (nothing written).
 ; =============================================================================
@@ -57,6 +60,8 @@ s_expect:       db "Expect: 100-continue", 13, 10
 s_expect_len    equ $ - s_expect
 s_host:         db "Host: "
 s_host_len      equ $ - s_host
+s_http_uri:     db "http://"                    ; (M5's client, C5)
+s_http_uri_len  equ $ - s_http_uri
 s_colon:        db ": "
 s_crlf:         db 13, 10
 s_space_crlf:   db " ", 13, 10
@@ -633,7 +638,9 @@ httpasm_h1_write_response:
 ;   HTTPASM_REQUEST_CONTENT_LENGTH with content_length, or HTTPASM_REQUEST_CHUNKED (not both);
 ;   HTTPASM_REQUEST_CLOSE adds Connection: close; HTTPASM_REQUEST_EXPECT_CONTINUE adds Expect,
 ;   but only to a request with content (chunked, or a Content-Length above 0): without content
-;   the flag is ignored (RFC9110-10.1.1-11.1).
+;   the flag is ignored (RFC9110-10.1.1-11.1). (M5's client, C5) HTTPASM_REQUEST_ABSOLUTE writes a
+;   target in origin-form or "*" as an http URI, the authority in it, which must then name a host;
+;   a target in any other form stays as it is (an absolute one, CONNECT's).
 ;   Always HTTP/1.1. Returns the head's length, 0 if cap is too small, or -HTTPASM_ERROR_METHOD
 ;   / _TARGET / _TARGET_FORM (a form the method does not take, as the parser refuses it) /
 ;   _AUTHORITY / _FIELD_NAME / _FIELD_VALUE / _FRAMING_FIELD / _CONTENT_LENGTH (a length past
@@ -790,6 +797,9 @@ httpasm_h1_write_request:
     add     r11, r10
     HA_URI_HOST r10, r11, r8, r9, rax, eax, al, rdx, edx, .bad_authority
 .authority_ok:
+    test    dword [r14 + httpasm_request.flags], HTTPASM_REQUEST_ABSOLUTE
+    jnz     .host_named
+.host_checked:
     mov     eax, [r14 + httpasm_request.flags]
     and     eax, HTTPASM_REQUEST_CONTENT_LENGTH | HTTPASM_REQUEST_CHUNKED
     cmp     eax, HTTPASM_REQUEST_CONTENT_LENGTH | HTTPASM_REQUEST_CHUNKED
@@ -817,10 +827,14 @@ httpasm_h1_write_request:
     jae     .full
     mov     byte [rbx], ' '
     inc     rbx
+    test    dword [r14 + httpasm_request.flags], HTTPASM_REQUEST_ABSOLUTE
+    jnz     .absolute
+.put_target:
     mov     rsi, [r14 + httpasm_request.target]
     mov     edx, [r14 + httpasm_request.target_length]
     call    wr_put
     jc      .full
+.target_put:
     lea     rsi, [rel s_request_tail]
     mov     edx, s_request_tail_len
     call    wr_put
@@ -895,6 +909,44 @@ httpasm_h1_write_request:
     mov     rax, rbx
     sub     rax, r12
     jmp     .return
+.host_named:
+    ; (M5's client, C5) HTTPASM_REQUEST_ABSOLUTE: an http URI names a host (RFC 9110 4.2.1), which Host
+    ; alone need not. A target that stays as it is asks for nothing.
+    mov     rax, [r14 + httpasm_request.target]
+    movzx   eax, byte [rax]
+    cmp     al, '/'
+    je      .host_wanted
+    cmp     al, '*'
+    jne     .host_checked                   ; in absolute-form already, or CONNECT's
+.host_wanted:
+    cmp     dword [r14 + httpasm_request.authority_length], 0
+    je      .bad_authority
+    mov     rax, [r14 + httpasm_request.authority]
+    cmp     byte [rax], ':'
+    je      .bad_authority                  ; a port without a host
+    jmp     .host_checked
+.absolute:
+    ; (M5's client, C5) "http://" and the authority before an origin-form target, and alone for "*": the
+    ; last proxy of a chain makes "*" of an empty path again (RFC 9112 3.2.4).
+    mov     rax, [r14 + httpasm_request.target]
+    movzx   eax, byte [rax]
+    cmp     al, '/'
+    je      .absolute_uri
+    cmp     al, '*'
+    jne     .put_target
+.absolute_uri:
+    lea     rsi, [rel s_http_uri]
+    mov     edx, s_http_uri_len
+    call    wr_put
+    jc      .full
+    mov     rsi, [r14 + httpasm_request.authority]
+    mov     edx, [r14 + httpasm_request.authority_length]
+    call    wr_put
+    jc      .full
+    mov     rax, [r14 + httpasm_request.target]
+    cmp     byte [rax], '*'
+    je      .target_put
+    jmp     .put_target
 .full:
     xor     eax, eax
     jmp     .return

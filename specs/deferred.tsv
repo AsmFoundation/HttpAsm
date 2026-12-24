@@ -57,7 +57,7 @@ RFC9113-10.4-4			design	no pushed response is ever used or cached: our HTTP/2 cl
 RFC9113-10.5-2			design	no stream is ever "reserved (remote)", so none is there to limit: our HTTP/2 client takes no push: its preface disables it (SETTINGS_ENABLE_PUSH 0: HttpClient has no pushed responses to give) and any PUSH_PROMISE ends the connection with PROTOCOL_ERROR (uh2.asm's uh2_frame; RFC9113-6.5.2-2.4.1#2, UpstreamH2Tests.EndsTheConnectionOnItsErrors)
 RFC9113-9.1-4#1			design	each upstream keeps its own connections under its one TLS configuration (its client certificate) and server name (its TLS options): upstreams naming different servers or certificates for one address never share a connection, and one upstream never mixes them
 RFC9113-8.3.1-2.3.3#3			M6	"other servers" than origin servers are intermediaries; an origin server may compare :authority and Host as it likes
-RFC9113-8.5-6#*			M6	frames on a CONNECT tunnel: tunnels come with the proxy role; the server refuses to start one (ServerTests.RefusesToStartATunnel)
+RFC9113-8.5-6#*			M6	frames on a CONNECT stream: the client asks proxies for tunnels over HTTP/1.1 alone, and the server refuses to start one (ServerTests.RefusesToStartATunnel); a proxy's come with that role
 RFC9113-5.3.2-5#1			M6	streams are answered as their handlers finish; scheduling by priority comes with RFC 9218's extensible priorities, an extension still undecided
 RFC9113-5.3.2-5#2			option	the server reads no meaning into the absence of priority signals: it uses none
 RFC9113-6.7-5#2			M6	not followed in M1: a PING's ACK joins the connection's output in arrival order, and only TCP back-pressure ever holds that output; moving it ahead of frames already queued (one may be half sent) belongs with priorities
@@ -146,7 +146,6 @@ RFC9110-9.1-9#2			app	every method reaches the handler: which others it implemen
 RFC9110-9.2.1-6			app	a resource owner's rule
 RFC9110-9.3.2-2#2			app	which fields a HEAD answer carries is the handler's (the library keeps Content-Length: ServerTests.AnswersHeadWithoutTheBody)
 RFC9110-9.3.4-10#1			app	a rule for designing services
-RFC9110-9.3.6-2			M6	a client's CONNECT: tunnels come with the proxy role
 RFC9110-9.3.7-4			app	what an OPTIONS answer says is the handler's
 RFC9110-9.3.8-*			app	TRACE is the handler's to answer, and what a request carries its caller's
 RFC9110-10.1.4-6			M5	the C ABI client sends no TE of its own; the HttpClient handler builds TE (and its connection option)

@@ -5396,7 +5396,7 @@ internal sealed class H2Peer : IDisposable
 
     /// <summary>Error codes (RFC 9113 7).</summary>
     public const uint NoError = 0x0, ProtocolError = 0x1, InternalError = 0x2, FlowControlError = 0x3, FrameSizeError = 0x6,
-        RefusedStream = 0x7, Cancel = 0x8, CompressionError = 0x9;
+        RefusedStream = 0x7, Cancel = 0x8, CompressionError = 0x9, Http11Required = 0xd;
 
     /// <summary>The client preface (RFC 9113 3.4).</summary>
     private static readonly byte[] Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"u8.ToArray();
@@ -5760,6 +5760,11 @@ internal sealed class H2Peer : IDisposable
             kept.Enqueue(frame);
         }
     }
+
+    /// <summary>(C5) The :path of a stream whose field block was read, its request whole or not.</summary>
+    /// <param name="stream">The stream.</param>
+    /// <returns>The path.</returns>
+    public string Path(int stream) => fields[stream].Single(f => f.Name == ":path").Value;
 
     /// <summary>Reads one frame (kept ones first), field blocks decoded on the way.</summary>
     /// <returns>The frame, or null when the client closed the connection.</returns>

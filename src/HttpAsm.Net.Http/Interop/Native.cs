@@ -368,6 +368,9 @@ internal unsafe struct HttpAsmUpstreamOptions
     public nint OnAlternative;
     /// <summary>(C4c) <see cref="OnAlternative"/>'s first argument; null with it.</summary>
     public nint AlternativeContext;
+    /// <summary>(C5) const httpasm_upstream_proxy *: how members that are proxies lead to the origin; null: they are the origin, as
+    /// every one is until the handler takes a proxy.</summary>
+    public nint Proxy;
 }
 
 /// <summary>

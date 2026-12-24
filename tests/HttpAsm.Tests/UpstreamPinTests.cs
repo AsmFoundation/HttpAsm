@@ -1,0 +1,1032 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using Mode = HttpAsm.Tests.UpstreamExpectTests.Mode;
+using Next = HttpAsm.Tests.StreamOrigin.Next;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// (M5's client, C5) Pinned connections (httpasm.h): the connection over which a challenge of NTLM's or Negotiate's came waits for the one request that
+/// names it. What pins and what does not; that nobody else's request ever goes there; every way the wait can end, seen by the worker or found when the
+/// request comes; what a request hears that names a connection which is gone, busy or another upstream's; content held for the server's word, which such
+/// a challenge releases. <see cref="UpstreamPinPathTests"/> has the ways a connection can lead: TLS, HTTP/2, HTTP/3, a proxy.
+/// </summary>
+public sealed unsafe class UpstreamPinTests
+{
+    /// <summary>HTTPASM_ERROR_HTTP11_REQUIRED.</summary>
+    internal const int Http11Required = 0x20000;
+
+    /// <summary>Linux's errno's, as the library gives them.</summary>
+    private const int Einval = -22, Ebusy = -16, Enotconn = -107, Ecanceled = -125, Econnreset = -104, Etimedout = -110;
+
+    /// <summary>A challenge that pins, whole: its body has two octets.</summary>
+    private const string Challenge = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM\r\nContent-Length: 2\r\n\r\nno";
+
+    /// <summary>The same challenge's head, and its body for later.</summary>
+    private const string ChallengeHead = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM\r\nContent-Length: 6\r\n\r\nbe", ChallengeRest = "gone";
+
+    /// <summary>What becomes of the connection an answer came over (public: a theory's parameter).</summary>
+    public enum After
+    {
+        /// <summary>It waits for the request that names it.</summary>
+        Pinned,
+
+        /// <summary>It is anybody's again.</summary>
+        Idle,
+
+        /// <summary>It closes.</summary>
+        Closed,
+    }
+
+    /// <summary>Runs a test against an upstream of one member on 127.0.0.1, in the clear, and releases it.</summary>
+    /// <param name="port">The member's port.</param>
+    /// <param name="test">The test's code.</param>
+    /// <param name="change">Changes the options, or null.</param>
+    private static void Against(int port, Action<nint> test, Func<UpstreamOptions, UpstreamOptions>? change = null)
+    {
+        nint upstream = TestProxy.Upstream(port, change);
+        try
+        {
+            test(upstream);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>A body whose octets differ from their neighbors, so that one out of place shows.</summary>
+    /// <param name="count">Its octets.</param>
+    /// <returns>It.</returns>
+    internal static byte[] Pattern(int count) => [.. Enumerable.Range(0, count).Select(i => (byte)((i * 31) ^ (i >> 8)))];
+
+    /// <summary>Waits for something that another thread brings about.</summary>
+    /// <param name="condition">It.</param>
+    /// <param name="what">What did not happen, for the message.</param>
+    internal static void Until(Func<bool> condition, string what) => Assert.True(SpinWait.SpinUntil(condition, 20_000), what);
+
+    // ---- the exchange -----------------------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// The exchange as NTLM has it: a request is refused, the first message goes over the connection of that refusal, the second over the connection of
+    /// the challenge - each named by the answer before it, under a number of its own -, and the connection is authenticated, and anybody's, afterwards.
+    /// In whichever way the request is posted; its content goes whole with every message. Other requests come and go meanwhile, from every worker,
+    /// and none of them ever goes there.
+    /// </summary>
+    /// <param name="mode">How the request is posted.</param>
+    [Theory]
+    [InlineData(Mode.Copied)]
+    [InlineData(Mode.Borrowed)]
+    [InlineData(Mode.Streamed)]
+    [InlineData(Mode.Lent)]
+    [InlineData(Mode.Upload)]
+    [InlineData(Mode.Chunked)]
+    public void CarriesAnExchangeOverOneConnection(Mode mode)
+    {
+        Platform.RequireLinuxX64();
+        var session = new SessionOrigin();
+        using var origin = new ScriptedUpstream(session.Answer);
+        using var engine = new StreamEngine(workers: 3);
+        Against(origin.Port, up =>
+        {
+            byte[] body = Pattern(100_000);
+            StreamCall Send(string? authorization, ulong connection) =>
+                engine.Message(up, new PinMessage(authorization, connection, mode) { Body = body, Target = "/private" }).Finish();
+            string[] Others() => [.. Enumerable.Range(0, 6).Select(_ => engine.Message(up, new PinMessage { Flags = 0, Target = "/open" })).ToArray()
+                .Select(call => call.Finish().Text)];
+
+            StreamCall refused = Send(null, 0);
+            Assert.Equal((0, 401), refused.Outcome);
+            Assert.All(Others(), text => Assert.Equal("open", text));
+            StreamCall challenged = Send("NTLM one-alice", refused.Connection);
+            Assert.Equal((0, 401), challenged.Outcome);
+            Assert.Contains("WWW-Authenticate: NTLM challenge-alice", challenged.Lines);
+            Assert.All(Others(), text => Assert.Equal("open", text));
+            StreamCall entered = Send("NTLM two-alice", challenged.Connection);
+            Assert.Equal((0, 200), entered.Outcome);
+            Assert.Equal("in alice", entered.Text);
+
+            Assert.All([refused.Connection, challenged.Connection], n => Assert.True(n >> 63 == 1 && (n & 0xFFFFFF) < 3, $"the number {n:x}"));
+            Assert.NotEqual(refused.Connection, challenged.Connection);
+            Assert.Equal(0ul, entered.Connection);
+            UpstreamRequest[] mine = [.. origin.Requests.Where(r => r.Target == "/private")];
+            Assert.Single(mine.Select(r => r.Connection).Distinct());
+            Assert.Equal([1, 2, 3], mine.Select(r => r.Index));
+            Assert.All(mine, r => Assert.Equal(body, r.Body));
+            Assert.Empty(session.Violations);
+            Assert.Contains("in alice", Others());                                  // it was used last on its worker, so it is taken first there
+        });
+    }
+
+    /// <summary>
+    /// What pins is a challenge that a message can follow, and nothing else: a 401's WWW-Authenticate, or a 407's Proxy-Authenticate, that offers one of the
+    /// two schemes - among others, in any field line, in any case - and an answer that leaves its connection open. A request that comes afterwards and names
+    /// nothing says what became of the connection: it goes there, or it does not.
+    /// </summary>
+    /// <param name="answer">The answer, a CRLF written as |.</param>
+    /// <param name="after">What becomes of its connection.</param>
+    [Theory]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM|Content-Length: 2||no", After.Pinned)]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: Negotiate|Content-Length: 0||", After.Pinned)]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||no", After.Pinned)]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: Basic realm=\"x\", nTLM|Content-Length: 2||no", After.Pinned)]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: Digest realm=\"x\", nonce=\"y\"|WWW-Authenticate: Negotiate|Content-Length: 2||no", After.Pinned)]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM|Transfer-Encoding: chunked||2;x|no|0|T: x||", After.Pinned)]
+    [InlineData("HTTP/1.1 407 P|Proxy-Authenticate: Negotiate|Content-Length: 2||no", After.Pinned)]
+    [InlineData("HTTP/1.0 401 U|WWW-Authenticate: NTLM|Connection: keep-alive|Content-Length: 2||no", After.Pinned)]
+    [InlineData("HTTP/1.1 102 P||HTTP/1.1 401 U|WWW-Authenticate: NTLM|Content-Length: 2||no", After.Pinned)]
+    [InlineData("HTTP/1.1 200 K|WWW-Authenticate: Negotiate oRQwEqADCgEB|Content-Length: 2||no", After.Idle)]
+    [InlineData("HTTP/1.1 403 F|WWW-Authenticate: NTLM|Content-Length: 2||no", After.Idle)]
+    [InlineData("HTTP/1.1 401 U|Proxy-Authenticate: NTLM|Content-Length: 2||no", After.Idle)]
+    [InlineData("HTTP/1.1 407 P|WWW-Authenticate: NTLM|Content-Length: 2||no", After.Idle)]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: Basic realm=\"NTLM\"|Content-Length: 2||no", After.Idle)]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLMv2|Content-Length: 2||no", After.Idle)]
+    [InlineData("HTTP/1.1 401 U|Content-Length: 2||no", After.Idle)]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM|Connection: close|Content-Length: 2||no", After.Closed)]
+    [InlineData("HTTP/1.0 401 U|WWW-Authenticate: NTLM|Content-Length: 2||no", After.Closed)]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM|Content-Length: 2||no and more", After.Closed)]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM||no", After.Closed)]
+    public void PinsAChallengeThatAMessageCanFollow(string answer, After after)
+    {
+        Platform.RequireLinuxX64();
+        bool untilClose = !answer.Contains("Content-Length", StringComparison.Ordinal) && !answer.Contains("chunked", StringComparison.Ordinal);
+        using var origin = new ScriptedUpstream(r => r.Target == "/next" ? UpstreamReply.Ok("next")
+            : UpstreamReply.Raw(answer.Replace("|", "\r\n", StringComparison.Ordinal), untilClose));
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            StreamCall first = engine.Message(up, new PinMessage()).Finish();
+            Assert.Equal(0, first.HeadError);
+            Assert.Equal(answer.Contains("Content-Length: 0", StringComparison.Ordinal) ? "" : "no", first.Text);
+            Assert.Equal(after == After.Pinned, first.Connection != 0);
+            Assert.Equal((0, 200), engine.Message(up, new PinMessage { Target = "/next" }).Finish().Outcome);
+            Assert.Equal(after == After.Idle ? 1 : 2, origin.Requests.Last().Connection);
+            if (after == After.Pinned)
+            {
+                Assert.Equal((0, 200), engine.Message(up, new PinMessage(Connection: first.Connection) { Target = "/next" }).Finish().Outcome);
+                Assert.Equal((1, 2), (origin.Requests.Last().Connection, origin.Requests.Last().Index));
+            }
+        });
+    }
+
+    /// <summary>
+    /// It is the request that asks: without HTTPASM_REQUEST_PIN nothing is pinned, nor where it asked for its connection's end; and a HEAD, whose 401 has
+    /// a length and no body, pins as a GET does.
+    /// </summary>
+    [Fact]
+    public void PinsOnlyWhereTheRequestAsked()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new ScriptedUpstream(r => UpstreamReply.Raw(r.Method == "HEAD" ? Challenge[..^2] : Challenge));
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            Assert.Equal(0ul, engine.Message(up, new PinMessage { Flags = 0 }).Finish().Connection);
+            Assert.Equal(0ul, engine.Message(up, new PinMessage { Flags = Abi.RequestPin | Abi.RequestClose }).Finish().Connection);
+            Until(() => origin.PeerCloses == 1, "the connection whose request asked for its end stayed open");
+            Assert.Equal([(1, 1), (1, 2)], origin.Requests.Select(r => (r.Connection, r.Index)));
+            StreamCall head = engine.Message(up, new PinMessage { Method = "HEAD" }).Finish();
+            Assert.NotEqual(0ul, head.Connection);
+            Assert.Equal((0, 401), engine.Message(up, new PinMessage(Connection: head.Connection) { Method = "HEAD" }).Finish().Outcome);
+            Assert.Equal((2, 2), (origin.Requests.Last().Connection, origin.Requests.Last().Index));
+        });
+    }
+
+    /// <summary>
+    /// The whole exchange from inside the callbacks, each message posted by the done() of the answer before it: the connection is not yet anybody's then,
+    /// and the post is taken only once it waits. A streamed answer whose body is still to come is another matter: the message posted from its head() is
+    /// too early.
+    /// </summary>
+    [Fact]
+    public void TakesTheNextMessageFromInsideDone()
+    {
+        Platform.RequireLinuxX64();
+        var session = new SessionOrigin();
+        using var origin = new ScriptedUpstream(session.Answer);
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            using var ended = new ManualResetEventSlim();
+            StreamCall? last = null;
+            string?[] messages = [null, "NTLM one-alice", "NTLM two-alice", null];
+            void Post(int index, ulong connection) => engine.Message(up, new PinMessage(messages[index], connection)
+            {
+                OnAnswer = call =>
+                {
+                    if (index == messages.Length - 1)
+                    {
+                        last = call;
+                        ended.Set();
+                    }
+                    else
+                    {
+                        Post(index + 1, call.Connection);
+                    }
+                },
+            });
+            Post(0, 0);
+            Assert.True(ended.Wait(20_000, TestContext.Current.CancellationToken), "the chain never ended");
+            Assert.Equal((0, 200), last!.Outcome);
+            Assert.Equal([(1, 1), (1, 2), (1, 3), (1, 4)], origin.Requests.Select(r => (r.Connection, r.Index)));
+            Assert.Empty(session.Violations);
+        });
+    }
+
+    /// <summary>
+    /// A pool of one connection: whoever waits for room waits while it is pinned, and gets it when the exchange ends, or when it is given back. The
+    /// message itself needs no room: it goes at once.
+    /// </summary>
+    /// <param name="givenBack">It is given back, or the message comes.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HoldsItsPlaceAgainstThoseThatWaitForRoom(bool givenBack)
+    {
+        Platform.RequireLinuxX64();
+        var session = new SessionOrigin();
+        using var origin = new ScriptedUpstream(session.Answer);
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            StreamCall refused = engine.Message(up, new PinMessage(givenBack ? null : "NTLM one-alice")).Finish();
+            StreamCall[] waiting = [.. Enumerable.Range(0, 3).Select(_ => engine.Message(up, new PinMessage { Flags = 0, Target = "/open" }))];
+            Pause.AtLeast(150);
+            Assert.Single(origin.Requests);
+            if (givenBack)
+            {
+                Assert.Equal(0, engine.Unpin(refused.Connection));
+            }
+            else
+            {
+                Assert.Equal((0, 200), engine.Message(up, new PinMessage("NTLM two-alice", refused.Connection)).Finish().Outcome);
+            }
+
+            Assert.All(waiting, call => Assert.Equal((0, 200), call.Finish().Outcome));
+            Assert.Equal(1, origin.Connections);
+            Assert.Empty(session.Violations);
+        }, o => o with { MaxConnections = 1 });
+    }
+
+    // ---- how the wait ends ------------------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// A server that closes the connection while it waits, resets it, or speaks out of turn ends the wait: the request that names it hears -ENOTCONN, was
+    /// never sent, and never goes elsewhere. Whether the worker saw it before the request came, or finds it when it looks at the connection it is to take.
+    /// </summary>
+    /// <param name="how">What the server does.</param>
+    /// <param name="unseen">The worker is held in the callback until the server has done it, and the request is posted there.</param>
+    [Theory]
+    [InlineData("closes", false)]
+    [InlineData("closes", true)]
+    [InlineData("resets", false)]
+    [InlineData("resets", true)]
+    [InlineData("speaks", false)]
+    [InlineData("speaks", true)]
+    public void EndsWhenTheServerEndsTheConnection(string how, bool unseen)
+    {
+        Platform.RequireLinuxX64();
+        using var answered = new ManualResetEventSlim();
+        using var acted = new ManualResetEventSlim();
+        using var origin = new StreamOrigin((socket, request) =>
+        {
+            if (request.Target == "/after")
+            {
+                socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nafter"u8);
+                return Next.Serve;
+            }
+
+            socket.Send(Encoding.ASCII.GetBytes(Challenge));
+            answered.Wait(20_000);
+            switch (how)
+            {
+                case "closes":
+                    socket.Shutdown(SocketShutdown.Send);
+                    break;
+                case "resets":
+                    socket.LingerState = new LingerOption(true, 0);
+                    socket.Close();
+                    break;
+                default:
+                    socket.Send("HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n"u8);
+                    break;
+            }
+
+            acted.Set();
+            return Next.Hold;
+        });
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            StreamCall? named = null;
+            StreamCall refused = engine.Message(up, new PinMessage
+            {
+                OnAnswer = call =>
+                {
+                    answered.Set();
+                    if (unseen)
+                    {
+                        acted.Wait(20_000);
+                        named = engine.Message(up, new PinMessage(Connection: call.Connection));
+                    }
+                },
+            }).Finish();
+            Assert.NotEqual(0ul, refused.Connection);
+            Assert.True(acted.Wait(20_000, TestContext.Current.CancellationToken), "the server never acted");
+            if (!unseen)
+            {
+                Pause.AtLeast(100);
+                named = engine.Message(up, new PinMessage(Connection: refused.Connection));
+            }
+
+            Assert.Equal((Enotconn, -1), named!.Finish().Outcome);
+            Assert.Equal((0, 200), engine.Message(up, new PinMessage { Target = "/after" }).Finish().Outcome);
+            Assert.Equal(["/", "/after"], origin.Requests.Select(r => r.Target));
+        });
+    }
+
+    /// <summary>
+    /// Nobody comes: the wait lasts as long as an answer may take, response_timeout_ms, and then the connection closes. Not keepalive_ms, which is shorter
+    /// here and closes an idle connection long before. (Where there is no response window, two minutes: HA_UP_PINNED_MS.)
+    /// </summary>
+    [Fact]
+    public void WaitsAsLongAsAnAnswerMayTake()
+    {
+        Platform.RequireLinuxX64();
+        var session = new SessionOrigin();
+        using var origin = new ScriptedUpstream(session.Answer);
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            StreamCall challenged = engine.Message(up, new PinMessage("NTLM one-alice")).Finish();
+            Pause.AtLeast(400);
+            Assert.Equal(0, origin.PeerCloses);
+            Assert.Equal((0, 200), engine.Message(up, new PinMessage("NTLM two-alice", challenged.Connection)).Finish().Outcome);
+            Until(() => origin.PeerCloses == 1, "an idle connection stayed open past keepalive_ms");
+
+            var clock = Stopwatch.StartNew();
+            StreamCall forgotten = engine.Message(up, new PinMessage("NTLM one-alice")).Finish();
+            Until(() => origin.PeerCloses == 2, "a pinned connection stayed open for good");
+            Assert.InRange(clock.ElapsedMilliseconds, 900, 10_000);
+            Assert.Equal((Enotconn, -1), engine.Message(up, new PinMessage("NTLM two-alice", forgotten.Connection)).Finish().Outcome);
+            Assert.Equal(0, engine.Unpin(forgotten.Connection));                            // (gone: nothing happens)
+            Assert.Equal(2, origin.Connections);
+            Assert.Empty(session.Violations);
+        }, o => o with { ResponseTimeoutMs = 1000, KeepaliveMs = 50 });
+    }
+
+    /// <summary>
+    /// A stop closes the connections that wait, at once and not after its grace, on every worker; a request that names one, and an unpin, hear that the
+    /// server is not running. After another start the number names nothing, and no new one is like it.
+    /// </summary>
+    [Fact]
+    public void EndsWhenTheServerStops()
+    {
+        Platform.RequireLinuxX64();
+        var session = new SessionOrigin();
+        using var origin = new ScriptedUpstream(session.Answer);
+        using var engine = new StreamEngine(2);
+        Against(origin.Port, up =>
+        {
+            StreamCall[] refused = [engine.Message(up, new PinMessage()).Finish(), engine.Message(up, new PinMessage()).Finish()];
+            Assert.Equal([0ul, 1ul], refused.Select(c => c.Connection & 0xFFFFFF).Order());
+            var clock = Stopwatch.StartNew();
+            Native.ServerStop(engine.Server);
+            Assert.InRange(clock.ElapsedMilliseconds, 0, 5_000);
+            Until(() => origin.PeerCloses == 2, "a pinned connection outlived its server's stop");
+            Assert.Equal(Ecanceled, engine.Unpin(refused[0].Connection));
+            Assert.Equal(Ecanceled, engine.TryMessage(engine.Server, up, new PinMessage(Connection: refused[0].Connection), out _));
+
+            Assert.Equal(0, Native.ServerStart(engine.Server));
+            StreamCall again = engine.Message(up, new PinMessage()).Finish();
+            Assert.DoesNotContain(again.Connection, refused.Select(c => c.Connection));
+            Assert.Equal(0, engine.Unpin(refused[0].Connection));
+            Assert.Equal((Enotconn, -1), engine.Message(up, new PinMessage(Connection: refused[0].Connection)).Finish().Outcome);
+            Assert.Equal((0, 401), engine.Message(up, new PinMessage(Connection: again.Connection)).Finish().Outcome);
+        });
+    }
+
+    /// <summary>An answer that comes while the server stops pins nothing: nobody could post the request that names it.</summary>
+    [Fact]
+    public void PinsNothingWhileTheServerStops()
+    {
+        Platform.RequireLinuxX64();
+        var gate = new Gate();
+        using var origin = new StreamOrigin((socket, request) =>
+        {
+            if (request.Target == "/")
+            {
+                gate.Pass();
+            }
+
+            socket.Send(Encoding.ASCII.GetBytes(Challenge));
+            return Next.Serve;
+        });
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            StreamCall call = engine.Message(up, new PinMessage());
+            Until(() => origin.Requests.Count == 1, "the request never came");
+            var stop = new Thread(() => Native.ServerStop(engine.Server)) { IsBackground = true };
+            stop.Start();
+            Until(() => engine.TryMessage(engine.Server, up, new PinMessage { Flags = 0, Target = "/probe" }, out StreamCall probe) == Ecanceled
+                || probe.Finish().HeadError == Ecanceled, "the server never began to stop");
+            gate.Open();
+            Assert.Equal((0, 401), call.Finish().Outcome);
+            Assert.Equal(0ul, call.Connection);
+            Assert.True(stop.Join(20_000), "the stop never ended");
+        });
+    }
+
+    /// <summary>
+    /// The upstream's last owner lets go while a connection waits: nobody can name it any more, and it closes at its worker's next turn, as an idle one
+    /// does, long before its wait's end.
+    /// </summary>
+    [Fact]
+    public void EndsWhenTheUpstreamsLastOwnerLetsGo()
+    {
+        Platform.RequireLinuxX64();
+        var session = new SessionOrigin();
+        using var origin = new ScriptedUpstream(session.Answer);
+        using var engine = new StreamEngine(1);
+        nint upstream = TestProxy.Upstream(origin.Port);
+        StreamCall refused = engine.Message(upstream, new PinMessage()).Finish();
+        Assert.NotEqual(0ul, refused.Connection);
+        Native.UpstreamDestroy(upstream);
+        Assert.Equal(0, engine.Unpin(1ul << 63));                               // (a turn of that worker's; the number is nobody's)
+        Until(() => origin.PeerCloses == 1, "a pinned connection outlived its upstream");
+        Assert.Equal(0, engine.Unpin(refused.Connection));
+    }
+
+    /// <summary>
+    /// Given back while it waits, a connection is anybody's again and its number names nothing; given back twice, nothing happens. A connection past
+    /// lifetime_ms closes instead: only its exchange kept it.
+    /// </summary>
+    /// <param name="past">It is past its lifetime.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GoesBackToItsPoolWhenItIsGivenBack(bool past)
+    {
+        Platform.RequireLinuxX64();
+        var session = new SessionOrigin();
+        using var origin = new ScriptedUpstream(session.Answer);
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            StreamCall refused = engine.Message(up, new PinMessage()).Finish();
+            Pause.AtLeast(past ? 400 : 1);
+            Assert.Equal(0, engine.Unpin(refused.Connection));
+            Assert.Equal(0, engine.Unpin(refused.Connection));
+            Assert.Equal((0, 200), engine.Message(up, new PinMessage { Target = "/open" }).Finish().Outcome);
+            Assert.Equal(past ? (2, 1) : (1, 2), (origin.Requests.Last().Connection, origin.Requests.Last().Index));
+            Assert.Equal((Enotconn, -1), engine.Message(up, new PinMessage(Connection: refused.Connection)).Finish().Outcome);
+            if (past)
+            {
+                Until(() => origin.PeerCloses >= 1, "a connection past its lifetime went back to its pool");
+            }
+        }, o => o with { LifetimeMs = past ? 300u : 60_000u });
+    }
+
+    /// <summary>
+    /// Given back while its answer is still on its way, a connection is anybody's once that answer is whole. Until then its number is over already, and
+    /// so is its exchange.
+    /// </summary>
+    [Fact]
+    public void GoesBackAtItsAnswersEndWhenItIsGivenBackBefore()
+    {
+        Platform.RequireLinuxX64();
+        var gate = new Gate();
+        using var origin = new StreamOrigin((socket, request) =>
+        {
+            if (request.Target == "/after")
+            {
+                socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nafter"u8);
+                return Next.Serve;
+            }
+
+            socket.Send(Encoding.ASCII.GetBytes(ChallengeHead));
+            gate.Pass();
+            socket.Send(Encoding.ASCII.GetBytes(ChallengeRest));
+            return Next.Serve;
+        });
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            StreamCall refused = engine.Message(up, new PinMessage(Mode: Mode.Streamed));
+            refused.WaitHead();
+            Assert.NotEqual(0ul, refused.Connection);
+            Assert.Equal(0, engine.Unpin(refused.Connection));
+            // (The unpin went first onto the worker's stack: this one's answer says that it was taken.)
+            Assert.Equal((Enotconn, -1), engine.Message(up, new PinMessage(Connection: refused.Connection)).Finish().Outcome);
+            gate.Open();
+            Assert.Equal("begone", refused.Finish().Text);
+            Assert.Equal((0, 200), engine.Message(up, new PinMessage { Target = "/after" }).Finish().Outcome);
+            Assert.Equal(1, origin.Connections);
+        });
+    }
+
+    /// <summary>
+    /// A connection's lifetime ends it between two exchanges, not inside one: the messages go over it, each answer may pin it again, and it closes after
+    /// the answer that pins nothing.
+    /// </summary>
+    [Fact]
+    public void OutlivesItsLifetimeForItsExchange()
+    {
+        Platform.RequireLinuxX64();
+        var session = new SessionOrigin();
+        using var origin = new ScriptedUpstream(session.Answer);
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            StreamCall refused = engine.Message(up, new PinMessage()).Finish();
+            Pause.AtLeast(300);
+            StreamCall challenged = engine.Message(up, new PinMessage("NTLM one-alice", refused.Connection)).Finish();
+            Assert.Equal((0, 401), challenged.Outcome);
+            Assert.NotEqual(0ul, challenged.Connection);
+            Pause.AtLeast(300);
+            Assert.Equal(0, origin.PeerCloses);
+            StreamCall entered = engine.Message(up, new PinMessage("NTLM two-alice", challenged.Connection)).Finish();
+            Assert.Equal((0, 200), entered.Outcome);
+            Assert.Equal(1, origin.Connections);
+            Until(() => origin.PeerCloses == 1, "it stayed open past its lifetime after its exchange");
+            Assert.Empty(session.Violations);
+        }, o => o with { LifetimeMs = 200 });
+    }
+
+    // ---- the request that names it ----------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// A request over a connection that it named fails with it, and is never sent again: not where the server closes without an answer - a GET over a kept
+    /// connection goes elsewhere then, which its twin that named nothing shows -, not at the response window's end, not canceled. The number was over when it
+    /// was taken.
+    /// </summary>
+    /// <param name="how">How it ends.</param>
+    /// <param name="error">What the request hears.</param>
+    [Theory]
+    [InlineData("closes", Econnreset)]
+    [InlineData("silent", Etimedout)]
+    [InlineData("canceled", Ecanceled)]
+    public void FailsWithItsConnectionAndGoesNowhereElse(string how, int error)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new ScriptedUpstream(r => r.Target switch
+        {
+            "/named" => how == "closes" ? UpstreamReply.Hangup : UpstreamReply.Quiet,
+            "/twin" => r.Index > 1 ? UpstreamReply.Hangup : UpstreamReply.Ok("elsewhere"),
+            _ => UpstreamReply.Raw(Challenge),
+        });
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            StreamCall refused = engine.Message(up, new PinMessage()).Finish();
+            StreamCall named = engine.Message(up, new PinMessage(Connection: refused.Connection) { Target = "/named" });
+            Until(() => origin.Requests.Count == 2, "the message never came");
+            if (how == "canceled")
+            {
+                Assert.Equal(0, named.Cancel());
+            }
+
+            Assert.Equal((error, -1), named.Finish().Outcome);
+            Assert.Equal((Enotconn, -1), engine.Message(up, new PinMessage(Connection: refused.Connection)).Finish().Outcome);
+            Assert.Equal([(1, "/"), (1, "/named")], origin.Requests.Select(r => (r.Connection, r.Target)));
+
+            Assert.Equal((0, 401), engine.Message(up, new PinMessage { Flags = 0 }).Finish().Outcome);          // (a kept connection for the twin)
+            Assert.Equal((0, 200), engine.Message(up, new PinMessage { Flags = 0, Target = "/twin" }).Finish().Outcome);
+            Assert.Equal([2, 2, 3], origin.Requests.Skip(2).Select(r => r.Connection));
+        }, o => o with { ResponseTimeoutMs = 500 });
+    }
+
+    /// <summary>
+    /// A request that names a connection whose answer is not whole yet comes too early: -EBUSY, nothing sent, and the number holds: once the caller has
+    /// read that answer to its end, or has given up the rest of it, the same request goes.
+    /// </summary>
+    /// <param name="drained">The rest is given up (httpasm_upstream_drain), or read.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void IsBusyUntilTheAnswerThatNamedItIsWhole(bool drained)
+    {
+        Platform.RequireLinuxX64();
+        var gate = new Gate();
+        using var origin = new StreamOrigin((socket, request) =>
+        {
+            if (request.Index > 1)
+            {
+                socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nin"u8);
+                return Next.Serve;
+            }
+
+            socket.Send(Encoding.ASCII.GetBytes(ChallengeHead));
+            gate.Pass();
+            socket.Send(Encoding.ASCII.GetBytes(ChallengeRest));
+            return Next.Serve;
+        });
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            StreamCall refused = engine.Message(up, new PinMessage(Mode: Mode.Streamed));
+            refused.WaitHead();
+            var next = new PinMessage(Connection: refused.Connection);
+            Assert.Equal((Ebusy, -1), engine.Message(up, next).Finish().Outcome);
+            Assert.Equal((Ebusy, -1), engine.Message(up, next with { Mode = Mode.Streamed }).Finish().Outcome);
+            if (drained)
+            {
+                Assert.Equal(0, refused.Drain(1 << 20, 10_000));
+                Assert.Equal((Ebusy, -1), engine.Message(up, next).Finish().Outcome);
+            }
+
+            gate.Open();
+            if (drained)
+            {
+                Assert.Equal(1, refused.WaitEnd());
+            }
+            else
+            {
+                Assert.Equal("begone", refused.Finish().Text);
+            }
+
+            Assert.Equal((0, 200), engine.Message(up, next).Finish().Outcome);
+            Assert.Equal(1, origin.Connections);
+            Assert.Equal(2, origin.Requests.Count);
+        });
+    }
+
+    /// <summary>
+    /// A number that is over, that no answer ever had, or that is another upstream's names nothing there: -ENOTCONN, in whichever way the request is posted,
+    /// an upload's pieces given back unsent. The other upstream's connection waits on, for its own.
+    /// </summary>
+    /// <param name="mode">How the request is posted.</param>
+    [Theory]
+    [InlineData(Mode.Copied)]
+    [InlineData(Mode.Borrowed)]
+    [InlineData(Mode.Streamed)]
+    [InlineData(Mode.Lent)]
+    [InlineData(Mode.Upload)]
+    [InlineData(Mode.Chunked)]
+    public void FindsNoConnectionByANumberThatIsOver(Mode mode)
+    {
+        Platform.RequireLinuxX64();
+        var session = new SessionOrigin();
+        using var origin = new ScriptedUpstream(session.Answer);
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up => Against(origin.Port, other =>
+        {
+            StreamCall used = engine.Message(up, new PinMessage()).Finish();
+            StreamCall challenged = engine.Message(up, new PinMessage("NTLM one-alice", used.Connection)).Finish();
+            StreamCall others = engine.Message(other, new PinMessage("NTLM one-bob")).Finish();
+            foreach (ulong number in new[] { used.Connection, others.Connection, others.Connection + (1ul << 24), (1ul << 63) | (1ul << 62), 1ul << 63 })
+            {
+                StreamCall named = engine.Message(up, new PinMessage("NTLM two-alice", number, mode) { Body = Pattern(3000) }).Finish();
+                Assert.Equal((Enotconn, -1), named.Outcome);
+                Assert.All(named.SentPieces, p => Assert.InRange(p.Status, Ecanceled, Enotconn));    // (-ECANCELED: taken after the end)
+            }
+
+            Assert.Equal((0, 200), engine.Message(up, new PinMessage("NTLM two-alice", challenged.Connection, mode) { Body = Pattern(3000) }).Finish().Outcome);
+            Assert.Equal((0, 200), engine.Message(other, new PinMessage("NTLM two-bob", others.Connection, mode) { Body = Pattern(3000) }).Finish().Outcome);
+            Assert.Equal(5, origin.Requests.Count);
+            Assert.Empty(session.Violations);
+        }));
+    }
+
+    /// <summary>
+    /// What cannot be a number of this server's is the caller's mistake, said at once by every post and by the unpin: one without its top bit (a tunnel's
+    /// question, a count), or of a worker the server has not. Nothing is posted.
+    /// </summary>
+    [Fact]
+    public void RefusesWhatCannotBeANumber()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new ScriptedUpstream(_ => UpstreamReply.Ok("never"));
+        using var engine = new StreamEngine(2);
+        using var asleep = new StreamEngine(1, start: false);
+        Against(origin.Port, up =>
+        {
+            foreach (ulong number in new[] { 1ul, (1ul << 24) | 1, ulong.MaxValue >> 1, (1ul << 63) | 2, ulong.MaxValue })
+            {
+                foreach (Mode mode in Enum.GetValues<Mode>())
+                {
+                    Assert.Equal(Einval, engine.TryMessage(engine.Server, up, new PinMessage(Connection: number, Mode: mode) { Body = [1, 2, 3] }, out _));
+                }
+
+                Assert.Equal(Einval, engine.Unpin(number));
+            }
+
+            Assert.Equal(0, engine.Unpin((1ul << 63) | 1));                                 // (a worker there is: nothing found)
+            Assert.Equal(Einval, engine.Unpin(0));
+            Assert.Equal(Einval, Native.UpstreamUnpin(0, 1ul << 63));
+            Assert.Equal(Ecanceled, asleep.Unpin(1ul << 63));
+            Assert.Equal(Einval, asleep.Unpin(1));
+            Assert.Equal(0, Native.UpstreamEndPoint(null, null));
+            Pause.AtLeast(50);
+            Assert.Empty(origin.Requests);
+        });
+    }
+
+    /// <summary>
+    /// Two requests that name one connection, taken in one turn of the worker: the first has it, the second hears that it is gone. Neither waits for the
+    /// other.
+    /// </summary>
+    [Fact]
+    public void GoesToTheFirstOfTwo()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new ScriptedUpstream(r => r.Index == 1 ? UpstreamReply.Raw(Challenge) : UpstreamReply.Ok(r.Target));
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            StreamCall[] both = [];
+            StreamCall refused = engine.Message(up, new PinMessage
+            {
+                OnAnswer = call => both =
+                [
+                    engine.Message(up, new PinMessage(Connection: call.Connection) { Target = "/first" }),
+                    engine.Message(up, new PinMessage(Connection: call.Connection) { Target = "/second" }),
+                ],
+            }).Finish();
+            Assert.Equal([(0, 200), (Enotconn, -1)], both.Select(c => c.Finish().Outcome));
+            Assert.Equal("/first", both[0].Text);
+            Assert.Equal(2, origin.Requests.Count);
+            Assert.NotEqual(0ul, refused.Connection);
+        });
+    }
+
+    // ---- content held for the server's word -------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// A request that expects 100 (Continue) and hears a session challenge instead sends its content all the same, for only so does the connection live on:
+    /// every message of the exchange, the content whole each time, whichever way it is handed over, the challenge whole in one read or cut in its head and
+    /// in its body. The window is 30 s: nothing but the challenge can have released the content.
+    /// </summary>
+    /// <param name="mode">How the content is handed over.</param>
+    /// <param name="cut">The challenge comes in three reads.</param>
+    [Theory]
+    [InlineData(Mode.Copied, false)]
+    [InlineData(Mode.Copied, true)]
+    [InlineData(Mode.Borrowed, false)]
+    [InlineData(Mode.Streamed, false)]
+    [InlineData(Mode.Streamed, true)]
+    [InlineData(Mode.Lent, false)]
+    [InlineData(Mode.Upload, false)]
+    [InlineData(Mode.Upload, true)]
+    [InlineData(Mode.Chunked, false)]
+    public void SendsHeldContentForAChallengeThatPins(Mode mode, bool cut)
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(3 << 20);
+        var session = new SessionOrigin();
+        var seen = new ConcurrentQueue<(int Connection, string? Expect, int Early, bool Whole)>();
+        using var origin = new RawUpstream((socket, number) =>
+        {
+            var reader = new RequestReader(socket);
+            while (reader.ReadHead())
+            {
+                int early = reader.Ahead;
+                string? authorization = reader.Field("Authorization");
+                if (authorization == "NTLM two-alice")
+                {
+                    socket.Send("HTTP/1.1 100 Continue\r\n\r\n"u8);
+                }
+                else
+                {
+                    byte[] answer = Encoding.ASCII.GetBytes(session.Text(number, authorization, "/"));
+                    int[] ends = cut ? [30, answer.Length - 1, answer.Length] : [answer.Length];
+                    int at = 0;
+                    foreach (int end in ends)
+                    {
+                        socket.Send(answer.AsSpan(at, end - at));
+                        at = end;
+                        Pause.AtLeast(cut ? 60 : 0);
+                    }
+                }
+
+                byte[]? content = reader.ReadBody();
+                seen.Enqueue((number, reader.Field("Expect"), early, content?.SequenceEqual(body) == true));
+                if (authorization == "NTLM two-alice")
+                {
+                    socket.Send(Encoding.ASCII.GetBytes(session.Text(number, authorization, "/")));
+                }
+            }
+        });
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            StreamCall Send(string? authorization, ulong connection) => engine.Message(up, new PinMessage(authorization, connection, mode)
+            {
+                Body = body, Flags = Abi.RequestPin | Abi.RequestExpectContinue,
+            }).Finish();
+            StreamCall refused = Send(null, 0);
+            Assert.Equal((0, 401, "no"), (refused.HeadError, refused.Status, refused.Text));
+            StreamCall challenged = Send("NTLM one-alice", refused.Connection);
+            Assert.Equal((0, 401, "no"), (challenged.HeadError, challenged.Status, challenged.Text));
+            StreamCall entered = Send("NTLM two-alice", challenged.Connection);
+            Assert.Equal((0, 200, "in alice"), (entered.HeadError, entered.Status, entered.Text));
+            Assert.Equal([(1, "100-continue", 0, true), (1, "100-continue", 0, true), (1, "100-continue", 0, true)], seen);
+            if (mode is Mode.Upload or Mode.Chunked)
+            {
+                Assert.All([refused, challenged, entered], c => Assert.Equal([(-1, 0), (0, 0), (1, 0), (2, 0)], c.SentPieces));
+            }
+        }, o => o with { ExpectTimeoutMs = 30_000 });
+    }
+
+    /// <summary>
+    /// Content stays held where nobody can answer the refusal on that connection: any other final answer, a session challenge that closes its connection, one
+    /// to a request that did not ask for the pin. It is not sent, and the connection closes, as ever.
+    /// </summary>
+    /// <param name="answer">The answer, a CRLF written as |.</param>
+    /// <param name="flags">The request's flags beside the expectation.</param>
+    [Theory]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: Basic realm=\"x\"|Content-Length: 2||no", Abi.RequestPin)]
+    [InlineData("HTTP/1.1 413 L|Content-Length: 2||no", Abi.RequestPin)]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM|Connection: close|Content-Length: 2||no", Abi.RequestPin)]
+    [InlineData("HTTP/1.1 401 U|WWW-Authenticate: NTLM|Content-Length: 2||no", 0u)]
+    public void KeepsHeldContentWhereNoMessageFollows(string answer, uint flags)
+    {
+        Platform.RequireLinuxX64();
+        int came = -1;
+        using var origin = new RawUpstream((socket, _) =>
+        {
+            var reader = new RequestReader(socket);
+            Assert.True(reader.ReadHead());
+            socket.Send(Encoding.ASCII.GetBytes(answer.Replace("|", "\r\n", StringComparison.Ordinal)));
+            int count = reader.Ahead;
+            byte[] buffer = new byte[4096];
+            for (int n; (n = socket.Receive(buffer)) > 0;)
+            {
+                count += n;
+            }
+
+            Volatile.Write(ref came, count);
+        });
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            StreamCall call = engine.Message(up, new PinMessage { Body = Pattern(50_000), Flags = flags | Abi.RequestExpectContinue }).Finish();
+            Assert.Equal((0, "no", 0ul), (call.HeadError, call.Text, call.Connection));
+            Until(() => Volatile.Read(ref came) >= 0, "the connection stayed open behind content that was never sent");
+            Assert.Equal(0, Volatile.Read(ref came));
+        }, o => o with { ExpectTimeoutMs = 30_000 });
+    }
+
+    /// <summary>
+    /// The challenge behind a 100 (Continue) in the same read: without the pin that is a final answer first, and the content stays
+    /// (UpstreamExpectTests); a session challenge releases it here too. And once the window has released the content, a challenge is any answer's like.
+    /// </summary>
+    /// <param name="window">The window releases it (the server says nothing until the content came), or the server's two answers in one.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SendsHeldContentBesideTheServersOwnWord(bool window)
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(200_000);
+        using var origin = new RawUpstream((socket, _) =>
+        {
+            var reader = new RequestReader(socket);
+            while (reader.ReadHead())
+            {
+                if (!window)
+                {
+                    socket.Send(Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n" + Challenge));
+                }
+
+                Assert.Equal(body, reader.ReadBody());
+                if (window)
+                {
+                    socket.Send(Encoding.ASCII.GetBytes(Challenge));
+                }
+            }
+        });
+        using var engine = new StreamEngine(1);
+        Against(origin.Port, up =>
+        {
+            ulong connection = 0;
+            for (int i = 0; i < 3; i++)
+            {
+                StreamCall call = engine.Message(up, new PinMessage(Connection: connection)
+                {
+                    Body = body, Flags = Abi.RequestPin | Abi.RequestExpectContinue,
+                }).Finish();
+                Assert.Equal((0, 401), call.Outcome);
+                Assert.NotEqual(0ul, call.Connection);
+                connection = call.Connection;
+            }
+
+            Assert.Equal(1, origin.Connections);
+        }, o => o with { ExpectTimeoutMs = window ? 50u : 30_000u });
+    }
+
+    // ---- everything at once -----------------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Many exchanges at once, from many threads, over one upstream on three workers, with everything that can go wrong drawn at random: a refusal given
+    /// back or forgotten, a message canceled, a server that closes after an answer or instead of one, strangers' requests between all of it. Whatever comes, no
+    /// message is ever on a connection that did not see the one before, no stranger ever in between, no exchange that ran through is anybody else's, and
+    /// each request hears one of the endings the header names.
+    /// </summary>
+    [Fact]
+    public void NeverMixesTwoExchanges()
+    {
+        Platform.RequireLinuxX64();
+        var session = new SessionOrigin();
+        int asked = 0;
+        using var origin = new ScriptedUpstream(r =>
+        {
+            int turn = Interlocked.Increment(ref asked);
+            UpstreamReply reply = session.Answer(r);
+            return turn % 23 == 0 ? UpstreamReply.Hangup : turn % 31 == 0 ? reply with { Close = true } : reply;
+        });
+        using var engine = new StreamEngine(3);
+        var failures = new ConcurrentQueue<Exception>();
+        var endings = new ConcurrentDictionary<int, int>();
+        int entered = 0;
+        Against(origin.Port, up =>
+        {
+            Thread[] threads = [.. Enumerable.Range(0, 12).Select(t => new Thread(() =>
+            {
+                var random = new Random(t);
+                try
+                {
+                    for (int i = 0; i < 60; i++)
+                    {
+                        Exchange(up, $"{t}.{i}", random);
+                    }
+                }
+                catch (Exception e)
+                {
+                    failures.Enqueue(e);
+                }
+            }) { IsBackground = true })];
+            foreach (Thread thread in threads)
+            {
+                thread.Start();
+            }
+
+            foreach (Thread thread in threads)
+            {
+                Assert.True(thread.Join(120_000), "an exchange never ended");
+            }
+
+            Assert.Empty(failures);
+            Assert.Empty(session.Violations);
+            Assert.All(endings.Keys, e => Assert.Contains(e, new[] { 0, Enotconn, Econnreset, Ecanceled, Etimedout }));
+            Assert.True(entered > 300, $"{entered} exchanges ran through: {string.Join(", ", endings.OrderBy(p => p.Key))}");
+        }, o => o with { ResponseTimeoutMs = 400, KeepaliveMs = 200, TryDurationMs = 20_000 });
+
+        void Exchange(nint up, string name, Random random)
+        {
+            Mode Way() => random.Next(4) switch { 0 => Mode.Copied, 1 => Mode.Borrowed, 2 => Mode.Streamed, _ => Mode.Upload };
+            StreamCall Send(string? authorization, ulong connection)
+            {
+                StreamCall call = engine.Message(up, new PinMessage(authorization, connection, Way()) { Body = Pattern(random.Next(3, 9000)), Target = "/private" });
+                if (random.Next(20) == 0)
+                {
+                    call.Cancel();
+                }
+
+                call.WaitHead();
+                if (call.Stream != 0)
+                {
+                    int end = call.ReadToEnd(4096);
+                    endings.AddOrUpdate(end == 1 ? 0 : end, 1, (_, n) => n + 1);
+                }
+
+                endings.AddOrUpdate(call.HeadError, 1, (_, n) => n + 1);
+                return call;
+            }
+
+            for (int attempt = 0; attempt < 6; attempt++)
+            {
+                StreamCall stranger = engine.Message(up, new PinMessage { Flags = 0, Target = "/open" });
+                StreamCall refused = Send(null, 0);
+                if (refused.Connection != 0 && random.Next(8) == 0)
+                {
+                    Assert.Equal(0, engine.Unpin(refused.Connection));
+                    continue;
+                }
+
+                if (random.Next(12) == 0)
+                {
+                    continue;                                                       // forgotten: its wait ends it
+                }
+
+                StreamCall challenged = Send($"NTLM one-{name}", refused.Connection);
+                if (challenged.Status != 401 || challenged.Connection == 0 || random.Next(12) == 0)
+                {
+                    continue;
+                }
+
+                StreamCall last = Send($"NTLM two-{name}", challenged.Connection);
+                stranger.WaitHead();
+                if (last.Status == 200)
+                {
+                    Assert.Equal($"in {name}", last.Text);
+                    Interlocked.Increment(ref entered);
+                    return;
+                }
+            }
+        }
+    }
+}

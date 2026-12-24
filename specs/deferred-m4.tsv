@@ -22,7 +22,6 @@
 # ---- RFC 9931 (security considerations for optimistic protocol transitions in HTTP/1.1)
 RFC9931-6.2-2.1			M6	a WebSocket client's rule: the client opens no WebSocket (RFC 6455's upgrade, RFC 8441, RFC 9220 are M6's)
 RFC9931-6.3-*			M6	a connect-udp client's (MASQUE, RFC 9298): the client proxies no UDP yet - M6's
-RFC9931-8-2			M6	a proxy client's: the client sends no CONNECT on anyone's behalf (CONNECT tunnels are M6's)
 RFC9931-8-7			option	the mitigation is never disabled: a CONNECT's connection never persists (h1/request.asm), since the server cannot know a client waits for a 2xx before it sends a tunnel's octets
 # ---- RFC 9438 (CUBIC), RFC 9406 (HyStart++), RFC 9959 (Careful Resume): decided in M4 step 5c/5d (docs/DESIGN.md)
 RFC9438-4.7-5			option	fast convergence stays on: a connection cannot tell that it is the only flow on its path, and one wrongly off yields bandwidth slower when others come
@@ -57,7 +56,6 @@ RFC9287-3.2-2			spec	addressed to the authors of extensions that give the bit a 
 # caller says, HTTP/3 by httpasm_client_connect_quic. (M5's client has it since C4c: UpstreamRaceTests.AltSvc.cs.)
 RFC7838-2-p12			option	not made visible: done() says the version an answer came over (httpasm_response_head.version, 30), not the service
 RFC7838-2.1-p2			option	none imposed: an alternative proves itself the origin by the certificate for the origin's name (2.1-p1)
-RFC7838-2.4-p4			app	whether a request goes through a proxy is the caller's to know: it posts such a request to an upstream whose member has no HTTP/3 (httpasm_upstream_member.flags), which hears no alternative
 RFC7838-3-p5#*			design	the library's advertisement names "h3" alone, token octets with nothing to percent-encode (AltSvcTests: 3-p7); a handler's own Alt-Svc goes as the handler wrote it, checked as any field value
 RFC7838-3-p8			design	the library's advertisement percent-encodes nothing (3-p5#*'s reason); a handler's own Alt-Svc is the handler's
 RFC7838-3-p23			option	deviated from, M4 step 7d's decision: HTTP/2's answers carry the field, not an ALTSVC frame - every client of RFC 7838 reads the field, and curl reads nothing else (docs/DESIGN.md, 7d)
@@ -185,9 +183,9 @@ RFC9114-4.2.1-2#1			option	not taken: a Cookie field goes as one field line; a r
 RFC9114-4.3.1-2.12.1#1			design	the library translates no HTTP/1.1 request to HTTP/3: it is no intermediary
 RFC9114-4.3.1-2.12.1#3			design	the library converts no HTTP/3 request to HTTP/1.1: it is no intermediary
 RFC9114-4.4-8#1			option	no extension permits frames on a CONNECT stream; CONNECT opens no tunnel here
-RFC9114-4.4-9			M6	a CONNECT client's (CONNECT tunnels are M6's)
-RFC9114-4.4-11#*			M6	a CONNECT proxy's (CONNECT tunnels are M6's)
-RFC9114-4.4-12			M6	a CONNECT proxy's (CONNECT tunnels are M6's)
+RFC9114-4.4-9			M6	a client's CONNECT over HTTP/3: ours asks proxies for tunnels over HTTP/1.1 alone
+RFC9114-4.4-11#*			M6	a CONNECT proxy's, a role M6 decides
+RFC9114-4.4-12			M6	a CONNECT proxy's, a role M6 decides
 RFC9114-4.6-4#*			design	each promise takes the next push ID (h3.asm's h3_promise: 0, 1, 2 ...), so no push ID is promised twice
 RFC9114-4.6-9#*			option	no push is taken: the client never sends MAX_PUSH_ID, and a PUSH_PROMISE or push stream closes its connection (H3_ID_ERROR: H3ClientRulesTests)
 RFC9114-4.6-10#*			option	no push is taken (4.6-9#*'s reason)
@@ -224,7 +222,7 @@ RFC9114-3.2-2#*			design	the connect's server_name goes as TLS's server_name ext
 RFC9114-4.1.1-1#2			design	the server answers every request it began processing - the handler's answer, or its own early ones (413, 417, 431) and 400 for a malformed head before it stops the reading (h3.asm's refusals); it cancels only what was never processed (4.1.1-3)
 RFC9114-4.1.1-4#1			design	H3_REQUEST_REJECTED goes for a request whose reading the client reset before it was whole, one at or past a GOAWAY, or by httpasm_exchange_refuse - the caller's word that nothing was processed (4.1.1-3: H3ServerTests.AnswersFromAnotherThreadAndRefusesWithRequestRejected)
 RFC9114-4.3-2			design	the writers write the pseudo-fields 4.3 defines alone (the client's :method, :scheme, :authority and :path; the server's :status), and a caller's field named with ':' is no token, refused (the field rules: HTTPASM_ERROR_FIELD_NAME)
-RFC9114-4.4-8#2			M6	a CONNECT stream's frames: CONNECT opens no tunnel here (the server answers it with an error; tunnels are M6's)
+RFC9114-4.4-8#2			M6	a CONNECT stream's frames: over HTTP/3 CONNECT opens no tunnel here (the server answers it with an error, the client sends none; a proxy's are M6's)
 RFC9114-5.1-2#2			design	the server sends nothing to keep an idle connection: no PING of its own, the idle timeout ending it (RFC 9000 10.1)
 RFC9114-6.1-2#1			app	the caller's: a server's stream limits and flow control windows are its QUIC configuration's (httpasm_quic_config.params) - the tests' give 100 bidirectional streams (H3ClientTests.SendsManyAtOnce runs past them) and non-zero windows
 RFC9114-6.1-3			design	the client allows the server no bidirectional stream (initial_max_streams_bidi 0: client_quic.asm's parameters), so QUIC refuses one at once (RFC 9000 4.6: STREAM_LIMIT_ERROR) - a connection error before HTTP/3 ever sees the stream

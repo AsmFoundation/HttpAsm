@@ -221,6 +221,29 @@ internal static unsafe partial class Native
     /// <returns>1 or 0.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_digest_covers")]
     internal static partial int DigestCovers(void* digest, byte* origin, nuint originLength, byte* target, nuint targetLength);
+
+    /// <summary>int httpasm_tls_server_end_point(certificate, length, out[64]): the certificate's hash that RFC 5929 4 binds a token with.</summary>
+    /// <param name="certificate">The certificate's DER.</param>
+    /// <param name="length">Its octets.</param>
+    /// <param name="output">Receives the hash; untouched where there is none.</param>
+    /// <returns>The hash's octets: 32, 48 or 64; 0: none.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_tls_server_end_point")]
+    internal static partial int TlsServerEndPoint(byte* certificate, nuint length, byte* output);
+
+    /// <summary>int httpasm_upstream_unpin(server, connection): gives a pinned connection back to its pool, from any thread.</summary>
+    /// <param name="server">The server whose worker holds it.</param>
+    /// <param name="connection">The number an answer's head named.</param>
+    /// <returns>0, -EINVAL, -ECANCELED or -ENOMEM.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_unpin")]
+    internal static partial int UpstreamUnpin(nint server, ulong connection);
+
+    /// <summary>int httpasm_upstream_end_point(answer, out[64]): what binds a token to the TLS connection an answer came over. Inside the
+    /// callback that brought the answer alone.</summary>
+    /// <param name="answer">The answer, or null.</param>
+    /// <param name="output">Receives the hash.</param>
+    /// <returns>Its octets, or 0: nothing binds.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_end_point")]
+    internal static partial int UpstreamEndPoint(ClientResponse* answer, byte* output);
 }
 
 /// <summary>httpasm_md5_ctx (httpasm.h, struct id 114), 112 octets: a running MD5 hash. A copy forks it.</summary>

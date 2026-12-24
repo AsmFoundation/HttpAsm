@@ -116,6 +116,8 @@ s_https:            db "https"              ; ("http": its first four octets)
 s_slash:            db "/"
 s_close:            db "close"
 s_keep_alive:       db "keep-alive"
+s_kerberos:         db "kerberos"
+s_credssp:          db "credssp"
 
 section .text
 
@@ -337,7 +339,8 @@ PH_DIGEST           equ 408     ; the client's leaf certificate's SHA-256
 PH_SLOT             equ 440     ; the reader count's offset (reader_leave)
 PH_END              equ 448     ; the request's fields' end
 PH_STRINGS          equ 456     ; the area's next free string octet
-PH_EARLY            equ 464     ; 1: an Early-Data field was kept
+PH_EARLY            equ 464     ; 1: an Early-Data field was kept (a byte; the first eight octets are zeroed together)
+PH_CLOSE            equ 468     ; (M5's client, C5) HTTPASM_REQUEST_CLOSE: its credentials may authenticate the connection; or 0 (dword)
 PH_LOCALS           equ 472     ; HA_PROXY_LOCAL octets
 PH_FRAME            equ PH_LOCALS + HA_PROXY_LOCAL  ; six pushes + this (8 mod 16): aligned
 global httpasm_proxy_handler:function (httpasm_proxy_handler.end - httpasm_proxy_handler)
@@ -506,6 +509,11 @@ httpasm_proxy_handler:
     movdqu  [r14], xmm0
     movdqu  [r14 + 16], xmm1
     add     r14, httpasm_field_size
+    cmp     word [r15 + httpasm_field.id], HA_FIELD_AUTHORIZATION
+    jne     .skip
+    mov     rdi, r15
+    call    connection_bound                ; (C5) eax = HTTPASM_REQUEST_CLOSE, or 0
+    or      [rsp + PH_CLOSE], eax
 .skip:
     add     r15, httpasm_field_size
     jmp     .copy
@@ -628,7 +636,8 @@ httpasm_proxy_handler:
 .early_done:
 
     ; The request itself: method, target (an absolute-form one as origin-form), authority as
-    ; Host, the fields above; HTTP/1.1, keep-alive (the client's own close is its connection's).
+    ; Host, the fields above; HTTP/1.1, keep-alive (the client's own close is its connection's) -
+    ; (C5) unless its credentials may speak for the whole upstream connection, which then ends with the answer.
     lea     rdi, [rsp + PH_REQUEST]
     xor     eax, eax
     mov     ecx, httpasm_request_size / 8
@@ -657,6 +666,8 @@ httpasm_proxy_handler:
     shr     rcx, 5
     mov     [rsp + PH_REQUEST + httpasm_request.field_count], ecx
     mov     byte [rsp + PH_REQUEST + httpasm_request.version], 11
+    mov     eax, [rsp + PH_CLOSE]
+    mov     [rsp + PH_REQUEST + httpasm_request.flags], eax
 
     ; Sent: from here the exchange is the worker's, answered in proxy_done.
     mov     rdi, rbx
@@ -1273,6 +1284,55 @@ listed:
 .out:
     pop     r13
     pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; connection_bound: (M5's client, C5) whether an Authorization field may hold credentials that authenticate the connection they come
+;   over rather than their request: NTLM's and Negotiate's (RFC 4559), Kerberos' (squid 6.13's third) and CredSSP's (WinRM's, whose client
+;   sends its messages over one connection). The upstream serves whatever comes over that connection afterwards as this client's, so
+;   nobody else's request may (RFC 4559 6). One of these schemes anywhere in the value counts, and so does a value that cannot be read
+;   to its end: what the upstream makes of it is not known here.
+;   In: rdi = the field. Out: eax = HTTPASM_REQUEST_CLOSE, or 0: it speaks for its request alone. Clobbers the caller-saved registers.
+;   Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+CB_OFFSET           equ 0       ; how far the value was read
+CB_CHALLENGE        equ 8       ; httpasm_challenge: credentials have a challenge's form (RFC 9110 11.4)
+CB_FRAME            equ 48      ; one push + 48: aligned for the calls
+    times -(CB_CHALLENGE + httpasm_challenge_size > CB_FRAME) db 0  ; (an assembly-time check: emits nothing)
+align 16
+connection_bound:
+    push    rbx
+    sub     rsp, CB_FRAME
+    mov     rbx, rdi
+    mov     qword [rsp + CB_OFFSET], 0
+.next:
+    mov     rdi, [rbx + httpasm_field.value]
+    mov     esi, [rbx + httpasm_field.value_length]
+    lea     rdx, [rsp + CB_OFFSET]
+    lea     rcx, [rsp + CB_CHALLENGE]
+    call    httpasm_challenge_next
+    test    eax, eax
+    jz      .out                            ; the end
+    js      .bound
+    test    dword [rsp + CB_CHALLENGE + httpasm_challenge.id], HTTPASM_AUTH_NTLM | HTTPASM_AUTH_NEGOTIATE
+    jnz     .bound
+    mov     rsi, [rsp + CB_CHALLENGE + httpasm_challenge.scheme]
+    mov     ecx, [rsp + CB_CHALLENGE + httpasm_challenge.scheme_length]
+    lea     rdi, [rel s_kerberos]
+    cmp     ecx, 8
+    je      .name
+    lea     rdi, [rel s_credssp]
+    cmp     ecx, 7
+    jne     .next
+.name:
+    call    ieq
+    test    eax, eax
+    jz      .next
+.bound:
+    mov     eax, HTTPASM_REQUEST_CLOSE
+.out:
+    add     rsp, CB_FRAME
     pop     rbx
     ret
 

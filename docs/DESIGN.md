@@ -9904,6 +9904,18 @@ loops:
   its idle connections at the end of its worker's turn and goes once empty.
   `httpasm_upstream_destroy` now releases the caller's reference: a program may release an
   upstream as soon as a proxy holds it.
+- **Credentials that authenticate a connection** (put right on 2026-12-24; found by M5's C5, reading for its
+  own client). Under NTLM and Negotiate a client proves who it is once, and whatever comes over that
+  connection afterwards is served as that client's. The proxy put such an upstream connection back into its
+  pool, and the next client was answered as somebody else: shown in eight ways by
+  `ProxyTests.SharesNoConnectionThatAClientAuthenticated` on the code before. Now a request whose Authorization
+  names one of these schemes, squid's Kerberos and WinRM's CredSSP among them, or cannot be read to its end,
+  goes with `Connection: close`, and its upstream connection ends with its answer (RFC 4559 6 asks proxies for
+  that care). Negotiate with Kerberos works so; NTLM, whose three messages need one connection, does not,
+  as in nginx without its `ntlm` directive. To an HTTP/2 member nothing closes: IIS and ASP.NET Core take
+  these schemes over HTTP/1.1 alone.
+  *Open, for phase G to decide:* letting NTLM through, by pinning an upstream connection to the client's own
+  (C5's `HTTPASM_REQUEST_PIN`, which `httpasm_exchange_send` does not take) and ending it with that.
 - **Proven:** `PeerTests` (6) and `ProxyTests` (21) on both backends - routing, 421 and 501,
   every forwarding rule against a scripted upstream's raw head, the answer's fields, bodies by
   length and chunked, origin-form targets, HTTP/2 cookies, HEAD over HTTP/1.1 and HTTP/2, the
@@ -12841,3 +12853,68 @@ int httpasm_tls_server_end_point(const uint8_t *certificate, size_t length, uint
   one handler's are. Where they are not, ask with the last message for the connection to be closed (`HTTPASM_REQUEST_CLOSE`).
 - **How it will be proven:** a scripted server that says on which connection each message came; a cut, a cancel, a stop, a timeout and an unpin at each point between two messages, on both backends, in the clear and
   over TLS; `faults.c`'s allocations; a second request posted at every moment, which must never land on a pinned connection; `leftovers.c` for the credentials; mutants of each row of the table.
+
+**C5, proxies: the design** (2026-12-24, before its code). Between a worker and an origin may stand an HTTP proxy, in the clear or over TLS, or a SOCKS one. A member is what is dialled, so here it is the proxy, and its
+flags go on saying what is spoken with the origin. How the one leads to the other is a pointer in the options. `tunnel.asm` has all of it, between a dial's connect and what follows the connect today.
+
+```c
+typedef struct httpasm_upstream_proxy {     /* id 118; httpasm_upstream_options.proxy, copied by create; NULL: no proxy */
+    httpasm_upstream_proxy_kind kind;       /* HTTPASM_UPSTREAM_PROXY_FORWARD 1, _CONNECT 2, _SOCKS4 3, _SOCKS4A 4, _SOCKS5 5 */
+    uint32_t port;                          /* the origin as the proxy is told it, its port and its host: a name, an IPv4 */
+    const uint8_t *host;                    /*   address, an IPv6 one in brackets. FORWARD: 0 and NULL */
+    const uint8_t *authorization;           /* FORWARD, CONNECT: Proxy-Authorization's value */
+    const uint8_t *user, *password;         /* SOCKS 5's (RFC 1929); user is SOCKS 4's user id too */
+    const httpasm_field *fields;            /* CONNECT's other fields: User-Agent */
+    uint32_t host_length, authorization_length, user_length, password_length, field_count, reserved;
+    const httpasm_tls13_client_config *tls;             /* FORWARD, CONNECT: TLS to the proxy itself; NULL: in the clear */
+    const httpasm_tls13_client_options *tls_options;    /*   under the proxy's name */
+    httpasm_upstream_tunnel_fn on_tunnel;   /* CONNECT: asked before each one; NULL: nobody is */
+    void *tunnel_context;
+} httpasm_upstream_proxy;
+typedef int (*httpasm_upstream_tunnel_fn)(void *context, httpasm_upstream *upstream, uint64_t tunnel, const httpasm_client_response *refusal);
+int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, const uint8_t *value, size_t length);
+```
+
+- **FORWARD is no tunnel.** Requests to any http origin share the connections to the proxy. The head is written in absolute-form (RFC 9112 3.2.2) from the request's own authority and target - one already absolute stays as
+  it is -, with `authorization` unless the request has a Proxy-Authorization of its own. A 407 is an ordinary answer on an ordinary connection: what the part `credentials` builds for a 401, the connection that a request
+  keeps included, serves here unchanged.
+- **The others make a tunnel to one origin,** in which the member speaks what it speaks without a proxy. The proxy resolves the name; SOCKS 4 knows addresses alone, and create refuses it a name. CONNECT's head is
+  written once, by create, through the library's own writer and its checks; its answer is read by our response parser with its limits. Any 2xx opens the tunnel, and the octets behind it are the tunnel's first. SOCKS'
+  messages are the core's (`httpasm_socks_next`, id 119: octets in, the next message out), for tests and a fuzzer to feed. HTTP/3 does not pass: create answers -EOPNOTSUPP for a member that speaks it.
+- **A refused tunnel is the dial's matter, not the request's.** `on_tunnel` is called on the worker before each CONNECT: with `refusal` NULL for a dial's first, then with the proxy's answer to the last one, any but a 2xx,
+  its status and its fields. It returns 0 - a first CONNECT goes as the options say, a refused one stays refused - or 1: `httpasm_upstream_tunnel_authorize` brings the value (NULL: as 0) at once or later, from any thread, and the
+  dial waits for it.
+  - *Why not hand the 407 out as the request's answer:* over HTTP/2 many requests wait for one dial; what a proxy says must never pass for the origin's answer; and NTLM needs its three messages on one connection, which
+    the dial holds already, so the connection kept for a request (`credentials`) is not needed here.
+  - *Why ask before the first:* a Digest value is good for one CONNECT (squid 6.13 took one twice and refused the next, `stale=true`), and a caller who knows what the proxy wants saves the refusal that .NET's handler,
+    which sends nothing unasked, pays for every tunnel.
+  - `tunnel` is a number, new each time: an answer that comes late, twice or never finds nothing and leaks nothing.
+  - The next CONNECT takes the same connection where the proxy keeps it (squid does), else a new one (tinyproxy 1.11.2 closes), to which the dial moves with its requests, its window and its place. After 16 CONNECTs
+    a refusal stands.
+- **States.** A dial stays one dial from the connect to the end of the origin's handshake: one timer, `connect_timeout_ms` for all of it, one place on the timer heap and on the member's list. So cancels, stops, limits and
+  failures find it as they find a TLS handshake today, and conn.state says what it says there: US_HANDSHAKE while it waits for octets, US_HS_SEND for room. No compare of the states changes. The step is in a block of its
+  own (`upx.tunnel`, gone once the tunnel is open): the proxy's TLS; CONNECT asked for, sent, its answer's head, a refusal's content (read out, 64 KiB at most, to keep the connection); SOCKS 5's methods, user name and
+  request; SOCKS 4's request. One write a step, and its answer whole before the next: microsocks 1.0.5 loses a request that comes with the greeting.
+- **The second TLS layer.** A layer (`struc tlsc`) names the one below it, 0 for the socket; `upx.tls` is the top one. Only two of its routines touch the socket: `utls_flush` seals a layer's records into the one below
+  instead, and `utls_fill` reads that one's plaintext instead. Nothing above changes. "All out" is said when both have nothing left, and a read ends when both are empty, so no octet waits for an event that does not come.
+  A close says goodbye from the top down. Towards an origin in the clear, a TLS proxy's layer is the only one.
+- **Keyed by what.** A pool is one upstream's on one worker, as ever: so an upstream is a proxy and an origin for a tunnel, a proxy alone for FORWARD. Several proxies to one origin are several members, which rest and take
+  turns. The origin's TLS configuration and name stay in the options, the proxy's are here. The handler's key grows by the proxy (.NET's: kind, host, port, TLS name, proxy, identity).
+- **What a request hears.** HTTPASM_ERROR_PROXY (0x10000) marks all that failed before a request could go:
+
+| What failed | The error, less its sign | What follows |
+|---|---|---|
+| the proxy: not reached, closed, silent to the window's end | HTTPASM_ERROR_PROXY + the errno | a failed dial: the request fails (FAIL_FAST), or the proxy rests |
+| its TLS: its certificate, an alert | HTTPASM_ERROR_PROXY + the TLS code (0x1000 + the alert) | whoever waits fails, none goes again |
+| CONNECT refused | HTTPASM_ERROR_PROXY_STATUS (0x14000) + the status | the same |
+| an answer that is no HTTP | HTTPASM_ERROR_PROXY + HTTPASM_ERROR_RULE (0x3000) + the rule | the same |
+| SOCKS 5, SOCKS 4 refused | HTTPASM_ERROR_PROXY_SOCKS5 (0x15000), _SOCKS4 (0x15100) + the reply's code | the same |
+| SOCKS 5: no method, the user; an answer that is no SOCKS | _METHOD (0x15200) + the method, _USER (0x15300) + the status; _ANSWER (0x15400) | the same |
+| inside the open tunnel; this side's own (no memory, no descriptor) | as without a proxy | as without a proxy |
+
+- **What else differs from a connection without a proxy.** How far the origin is the kernel cannot say: its round trip ends at the proxy, and HTTP/2's windows would take an origin across an ocean for a near one. They go
+  by the origin's first answer through the tunnel. `:scheme` goes by the member, not by there being a layer. The value, the user and the password are wiped with every block that held them, a FORWARD request's octets
+  among them, and no branch, address or system call depends on one.
+- **Without a proxy** a dial and a post meet one compare each, and a TLS connection one at each read and write of its socket: measured before and after.
+- **Found on the way.** Our parser refuses a 2xx to CONNECT whose Content-Length it cannot read ("x", "5, 6"), where RFC 9112 6.3 has a client ignore the field: to be put right here. .NET's handler (release/10.0) opens a
+  tunnel for a 200 alone, and sends no HTTP/2 in the clear through an HTTP proxy (VersionNegotiationError).

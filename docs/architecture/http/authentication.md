@@ -98,6 +98,10 @@ Their challenges are read here, and their answers are not made: they are the ope
 through `NegotiateAuthentication`. They authenticate a connection rather than a request, so they need more of the
 [upstream client](../engine/upstream.md) than a header field.
 
+**HttpAsm's reverse proxy keeps them apart.** Whatever comes over a connection that a client authenticated is served as that
+client's, so the proxy closes an upstream connection with the answer to such credentials and never gives it to anyone else. Negotiate
+with Kerberos works through it, each request with credentials of its own. NTLM does not: its three messages need one connection.
+
 ## Secrets
 
 - **No branch, no memory address and no system call depends** on a password, on the hash that Digest makes of it, or on a user
