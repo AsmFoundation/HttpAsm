@@ -108,7 +108,7 @@ public sealed class UpstreamPostTests
     }
 
     /// <summary>
-    /// A member that refuses every dial fails the request in done() with -ECONNREFUSED once its try window passed; the
+    /// A member that refuses every dial fails the request in done() with ECONNREFUSED (<see cref="DialError"/>) once its try window passed; the
     /// upstream reference the post took is released (the caller's own release frees it).
     /// </summary>
     [Fact]
@@ -121,7 +121,7 @@ public sealed class UpstreamPostTests
         {
             Assert.Equal(0, engine.Post(up, "GET", "/"));
             PostEngine.Done done = engine.Wait(1)[0];
-            Assert.Equal(Econnrefused, done.Error);
+            Assert.Equal(DialError.Of(Econnrefused), done.Error);
             Assert.Equal(-1, done.Status);
         }
         finally

@@ -666,8 +666,8 @@ struc client
     .max_input:         resq 1  ; httpasm_client_limit's bound on the input's octets (0: none)
     .deadline:          resq 1  ; the current send's end, CLOCK_MONOTONIC milliseconds (0: none)
     .total:             resd 1  ; httpasm_client_limit's milliseconds for each send (0: none)
-    .timeout:           resd 1  ; the connect's timeout_ms: each wait's bound (0: none), which a
-                                ; deadline's poll keeps as SO_RCVTIMEO and SO_SNDTIMEO do
+    .timeout:           resd 1  ; the connect's timeout_ms, or (C5) httpasm_client_timeout's: each wait's
+                                ; bound (0: none), which a deadline's poll keeps as SO_RCVTIMEO and SO_SNDTIMEO do
     .quic:              resq 1  ; (M4 step 9) the QUIC block (struc qclient, client_quic.asm): the client speaks
                                 ; HTTP/3 over it, .fd its UDP socket; 0: a TCP client
     .secret:            resq 1  ; (M5's client, C5) a request's own credentials stand among wbuf's first octets, up to here: wiped once its
@@ -2227,6 +2227,15 @@ US_HELD             equ 13      ; (C4c) a race's TCP side, connected: its TLS ha
 US_PINNED           equ 14      ; (C5) idle, but for one request alone, which names it: IN, as US_IDLE (pinned.asm). Above the
                                 ; handshake's states too, so that an answer's event compares no more than before: the range
                                 ; compares look for it where they look for a handshake
+; DIAL_ERROR r32: (C5) a failed dial's error as its requests hear it: an errno gets HTTPASM_ERROR_CONNECT, by which it is told apart from
+; the same errno of a connection that was open; a TLS failure's code, a proxy's, and one that has the bit already, say by themselves
+; what they are. In: a negative error. Clobbers the flags.
+%macro DIAL_ERROR 1
+    cmp     %1, -4096
+    jle     %%told
+    sub     %1, HTTPASM_ERROR_CONNECT
+%%told:
+%endmacro
 ; Defaults of httpasm_upstream_options (DESIGN.md, phase G: Caddy's settings for the homelab's
 ; applications, which fastrun's activators depend on)
 HA_UP_CONNECT_MS    equ 3000

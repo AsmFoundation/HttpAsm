@@ -366,6 +366,11 @@ internal sealed unsafe class AsmClient : IDisposable
     /// <param name="totalMs">Each send's milliseconds (0: none).</param>
     public void Limit(nuint maxResponse, uint totalMs) => Native.ClientLimit(client, maxResponse, totalMs);
 
+    /// <summary>(M5's client, C5) Bounds each later wait anew (httpasm_client_timeout).</summary>
+    /// <param name="timeoutMs">The milliseconds; 0: none.</param>
+    /// <returns>0, or -ENOTCONN.</returns>
+    public int Timeout(uint timeoutMs) => Native.ClientTimeout(client, timeoutMs);
+
     /// <summary>(M4 step 12c) httpasm_client_update_keys: a QUIC client's key update, its next packets under the next
     /// generation of keys.</summary>
     /// <returns>0, or the call's -errno.</returns>
@@ -724,6 +729,61 @@ public sealed class ClientTests
         Assert.Equal("final", client.Send("GET", "/").Text);
         Assert.Equal(ErrorRule.Of(ParseError.HeadTooLarge), client.Send("GET", "/").Result);
         Assert.Equal(-107, client.Send("GET", "/").Result);
+    }
+
+    /// <summary>
+    /// (M5's client, C5) The connect's bound holds for every later wait until the client is given another: none, and an answer that comes after twice the connect's time is read; 100 ms, and the
+    /// same answer comes too late (-ETIMEDOUT), the connection closed. Under a deadline of the whole send (httpasm_client_limit) the nearer of the two counts, there too.
+    /// </summary>
+    /// <param name="total">A deadline of the whole send, far away, or 0 for none: the waits are the socket's own then, and polls otherwise.</param>
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(20_000u)]
+    public unsafe void WaitsAsLongAsItIsTold(uint total)
+    {
+        Platform.RequireLinuxX64();
+        const string late = CannedServer.Pause + "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlate";
+        using var server = new CannedServer([late, late], close: false, pauseMs: 400);
+        using var client = new AsmClient(server.Port, timeoutMs: 200);
+        client.Limit(0, total);
+        Assert.Equal(0, client.Timeout(0));
+        Assert.Equal("late", client.Send("GET", "/").Text);
+        Assert.Equal(0, client.Timeout(100));
+        Assert.Equal(-110, client.Send("GET", "/").Result);
+        Assert.Equal(-107, client.Timeout(0));
+        Assert.Equal(-22, Native.ClientTimeout(0, 0));
+    }
+
+    /// <summary>
+    /// (M5's client, C5) The bound is the sends' too: a server that reads nothing for more than twice the connect's time has all of a request larger than the sockets hold once the client has none.
+    /// </summary>
+    [Fact]
+    public void SendsAsLongAsItIsTold()
+    {
+        Platform.RequireLinuxX64();
+        const int octets = 32 << 20;
+        using var origin = new RawUpstream((socket, _) =>
+        {
+            Pause.AtLeast(500);
+            (string _, List<byte> rest) = RawUpstream.ReadHead(socket);
+            byte[] buffer = new byte[1 << 20];
+            for (int came = rest.Count; came < octets;)
+            {
+                int read = socket.Receive(buffer);
+                if (read == 0)
+                {
+                    return;                                                 // the client gave up
+                }
+
+                came += read;
+            }
+
+            socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nall"u8);
+        });
+        using var client = new AsmClient(origin.Port, timeoutMs: 200);
+        Assert.Equal(0, client.Timeout(0));
+        ClientResult sent = client.Send("POST", "/", new byte[octets]);
+        Assert.Equal((0, "all"), (sent.Result, sent.Text));
     }
 
     /// <summary>

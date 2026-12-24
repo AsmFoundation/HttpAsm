@@ -218,6 +218,21 @@ typedef struct httpasm_request {
  * codes (0x1000 to 0x11FF) and the fetch's (0x2001 on), so no code is two things. */
 #define HTTPASM_ERROR_RULE                0x3000
 
+/* (M5's client, C5) No connection to the origin came of an asynchronous upstream's dial. Every code that has this bit, its
+ * sign left out - (-error & HTTPASM_ERROR_CONNECT) != 0 -, is an errno besides, and says that nothing of the request was
+ * sent on the connection that failed, so that the request may go again, whatever its method. (If the library had sent it
+ * before, over an earlier connection, it sent it again with the same right alone: the server had said that it had not
+ * processed it, or its method may be repeated.) The same errno without the bit is that of a connection that was open and
+ * failed with the request on it. No other code has the bit.
+ *   ECONNREFUSED                      nothing listens there - or, without HTTPASM_UPSTREAM_FAIL_FAST, no member could
+ *                                     take the request within try_duration_ms
+ *   EHOSTUNREACH, ENETUNREACH, ...    the connect's own
+ *   ETIMEDOUT                         connect_timeout_ms passed, in the connect or in the TLS or QUIC handshake after it
+ *   ECONNRESET, EPIPE                 the server closed or reset the connection inside the handshake
+ * A handshake that TLS ended says so by its alert (HTTPASM_ERROR_TLS_ALERT), and what lies in a proxy's way by
+ * HTTPASM_ERROR_PROXY. The blocking client's connects return the errno alone: there is no request they could mean. */
+#define HTTPASM_ERROR_CONNECT             0x8000
+
 /* (M5's client, C5) The way through a proxy failed (httpasm_socks_read, and an upstream behind a proxy). Every
  * code that has this bit, its sign left out - (-error & HTTPASM_ERROR_PROXY) != 0 -, says two things: that what
  * failed lies between this client and the origin, and that nothing of the request was sent towards the origin,
@@ -9192,6 +9207,14 @@ void httpasm_client_close(httpasm_client *client);
  * on. */
 void httpasm_client_limit(httpasm_client *client, size_t max_response, uint32_t total_ms);
 
+/* (M5's client, C5) What each later wait of a connected client may take, in the place of the connect's
+ * timeout_ms, which holds for them until this is called: room to send, the response's next octets, over HTTP/3
+ * the server's next datagram. 0: no bound, for a caller who gives a connect little time and an answer as much as
+ * it needs; from another thread httpasm_client_cancel still ends the call. httpasm_client_limit's total_ms bounds
+ * a send besides, whichever is nearer. Returns 0; -EINVAL (a NULL client); -ENOTCONN (not connected yet, or no
+ * more); the socket's own -errno. */
+int httpasm_client_timeout(httpasm_client *client, uint32_t timeout_ms);
+
 /* (M4 step 9) HTTP/3 over QUIC (RFC 9114, RFC 9000): a client on one QUIC connection to address
  * (IPv4 or IPv6, its port in host order) from a connected UDP socket, the handshake complete before
  * it returns - QUIC version 1 first with version 2 offered (RFC 9368), ALPN "h3" - and its control
@@ -10182,11 +10205,13 @@ typedef enum httpasm_upstream_member_flags {
 typedef enum httpasm_upstream_flags {
     HTTPASM_UPSTREAM_FAIL_FAST = 1,     /* a failed dial - a connect refused or timed out, a TLS
                                            handshake cut short or timed out - fails its request at once
-                                           with its own error, and no member rests: a client's
+                                           with its own error, HTTPASM_ERROR_CONNECT added to an errno,
+                                           and no member rests: a client's
                                            semantics, one origin and a dial per request that needs one
                                            (HttpAsmHandler's). Without it, a proxy's: the member rests
                                            fail_duration_ms and the request is tried elsewhere for
-                                           try_duration_ms, then fails with -ECONNREFUSED. (C4d) A
+                                           try_duration_ms, then fails with -(HTTPASM_ERROR_CONNECT +
+                                           ECONNREFUSED). (C4d) A
                                            connection more, beside others that serve, does neither
                                            when it fails (the two flags below) */
     HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS = 2, /* (M5's client, C3a step 3) .NET's
@@ -10568,7 +10593,8 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
 /* The answer to httpasm_exchange_send, on the exchange's own worker. response: the whole
  * answer (1xx skipped; the body decoded, a chunked body's trailers apart), its pointers valid
  * only until done() returns; or NULL with error < 0:
- *   -ECONNREFUSED  no member could take the request within try_duration_ms
+ *   -(HTTPASM_ERROR_CONNECT + an errno)  (M5's client, C5) no connection to the origin came of it, and the request may go again,
+ *                  whatever its method: the dial's own error, or ECONNREFUSED: no member could take it within try_duration_ms
  *   -ETIMEDOUT     the response head, or a body's next octets, did not come in time (or the
  *                  request waited past response_timeout_ms for a connection - (C3a step 3) to
  *                  an HTTP/2 member, for a stream)

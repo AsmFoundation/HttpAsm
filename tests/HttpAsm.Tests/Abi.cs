@@ -1230,6 +1230,21 @@ internal static class ErrorRule
     public static int Of(ParseError rule) => -(Base + (int)rule);
 }
 
+/// <summary>
+/// (M5's client, C5) How an asynchronous upstream tells its requests of a dial that failed (httpasm.h's HTTPASM_ERROR_CONNECT): -(<see cref="Base"/> + the errno), apart from the same errno of
+/// a connection that was open.
+/// </summary>
+internal static class DialError
+{
+    /// <summary>HTTPASM_ERROR_CONNECT.</summary>
+    public const int Base = 0x8000;
+
+    /// <summary>What a request hears of a dial's errno.</summary>
+    /// <param name="error">The errno, below 0 as the kernel gives it.</param>
+    /// <returns>-(<see cref="Base"/> + the errno).</returns>
+    public static int Of(int error) => error - Base;
+}
+
 /// <summary>httpasm.h's HTTPASM_ERROR_* values (public: theory tests take them as parameters).</summary>
 public enum ParseError
 {

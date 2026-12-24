@@ -269,13 +269,31 @@ The handler copies the options when it is built: changing them afterwards change
 
 - **No response timeout of its own**, as with .NET's handler: `HttpClient.Timeout` and the request's token end a
   request at once - in the worker, its connection closed rather than kept busy.
-- **A connect that fails fails its request at once**, with its own error (`ECONNREFUSED`, `ETIMEDOUT`, the TLS alert);
-  the next request dials again.
+- **A connect that fails fails its request at once** ([what a program catches](#when-a-request-fails)); the next request
+  dials again.
 - **`IdleTimeout` or `ConnectionLifetime` at zero** reuses nothing: every request asks the server to close.
 - **`MaxResponseDrainSize` or `ResponseDrainTimeout` at zero** drains nothing: a response disposed before its end
   closes its connection (over HTTP/2 and HTTP/3, its stream alone, as it does with any limit).
 - **Host names** are resolved once a minute rather than for every request; a request that fails makes the next one
   resolve its name again.
+
+## When a request fails
+
+What a program catches is what .NET's handler has it catch, so a retry policy written for the one holds for the other. The
+exception's message names the library's own code.
+
+| What happened | What is thrown | .NET's own exception inside |
+|---|---|---|
+| The name does not resolve | `HttpRequestException`: `NameResolutionError` | `SocketException` |
+| Nothing listens there, no route leads there | `HttpRequestException`: `ConnectionError` | `SocketException` |
+| `ConnectTimeout` passed | `TaskCanceledException` | `TimeoutException` |
+| The TLS handshake failed: the certificate, the alert, a server that closed in it | `HttpRequestException`: `SecureConnectionError` | `AuthenticationException` |
+| The connection ended before the answer did | `HttpRequestException`: `ResponseEnded` | `HttpIOException` |
+| What came is no HTTP | `HttpRequestException`: `InvalidResponse` | `HttpIOException` |
+| A head of more than 64 KiB, or that much of interim answers (1xx) | `HttpRequestException`: `ConfigurationLimitExceeded` | - |
+| The server said four times that it did not take the request; or it left a keep-alive ping unanswered | `HttpRequestException`: `HttpProtocolError` | `HttpIOException` |
+
+A response's stream throws the `HttpIOException` itself, with the same kind.
 
 ## Footguns
 

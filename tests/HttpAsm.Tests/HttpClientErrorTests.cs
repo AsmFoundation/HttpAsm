@@ -187,6 +187,61 @@ public sealed class HttpClientErrorTests
         }
     }
 
+    /// <summary>A server that takes the connection and says nothing in the TLS handshake: once the program's ConnectTimeout passed the request ends as one that was cancelled, with a
+    /// <see cref="TimeoutException"/> inside by which programs tell it from a token of their own.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task TellsThatAConnectTookTooLong()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawUpstream((socket, _) => RawUpstream.WaitForClose(socket));
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            using HttpClient client = SideBySide.Client(which, dotnet => dotnet.ConnectTimeout = TimeSpan.FromMilliseconds(300));
+            var failure = await Assert.ThrowsAsync<TaskCanceledException>(() => client.GetStringAsync($"https://localhost:{origin.Port}/", TestContext.Current.CancellationToken));
+            Assert.True(failure.InnerException is TimeoutException && !TestContext.Current.CancellationToken.IsCancellationRequested, $"{which}: {failure}");
+        }
+    }
+
+    /// <summary>A server that closes the connection, or resets it, inside the TLS handshake: no answer broke off there, there was no connection to carry one.</summary>
+    /// <param name="reset">It resets rather than closes.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TellsThatAServerClosedInsideTheHandshake(bool reset)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawUpstream((socket, _) =>
+        {
+            socket.Receive(new byte[4096]);                                 // the ClientHello
+            if (reset)
+            {
+                socket.LingerState = new LingerOption(true, 0);
+            }
+        });
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            using HttpClient client = SideBySide.Client(which);
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"https://localhost:{origin.Port}/", TestContext.Current.CancellationToken));
+            Assert.True(failure.HttpRequestError == HttpRequestError.SecureConnectionError, $"{which}: {failure}");
+        }
+    }
+
+    /// <summary>ConnectTimeout bounds the connect, not the answer: one that comes after three times as long is read, by the engine too whose client keeps one bound for both.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task WaitsForAnAnswerLongerThanForAConnect()
+    {
+        Platform.RequireLinuxX64();
+        SideBySideRun run = await SideBySide.AgreeAsync(_ =>
+        {
+            Pause.AtLeast(900);
+            return UpstreamReply.Ok("late");
+        }, SideBySide.Get("/"), dotnet => dotnet.ConnectTimeout = TimeSpan.FromMilliseconds(300));
+        Assert.Contains("\"late\"", run.Program, StringComparison.Ordinal);
+    }
+
     /// <summary>A server whose certificate nobody vouches for: the kind, and inside it the exception by which programs tell a certificate from a cable.</summary>
     /// <returns>The test.</returns>
     [Fact]

@@ -3149,6 +3149,14 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_client_limit")]
     internal static partial void ClientLimit(nint client, nuint maxResponse, uint totalMs);
 
+    /// <summary>int httpasm_client_timeout(client, timeout_ms) (M5's client, C5): each later wait's bound, in the place of
+    /// the connect's.</summary>
+    /// <param name="client">The client.</param>
+    /// <param name="timeoutMs">The milliseconds (0: none).</param>
+    /// <returns>0; -EINVAL (no client); -ENOTCONN.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_timeout")]
+    internal static partial int ClientTimeout(nint client, uint timeoutMs);
+
     /// <summary>int httpasm_resolve(context, host, addresses, capacity) (M3 step 7d): getaddrinfo's IPv4 addresses
     /// of a name, each once.</summary>
     /// <param name="context">Unused.</param>

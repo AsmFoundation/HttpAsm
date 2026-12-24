@@ -374,8 +374,9 @@ public sealed class HttpClientTlsTests
         Assert.True(closed.Wait(10_000, TestContext.Current.CancellationToken), "the connection was never closed");
     }
 
-    /// <summary>A handshake that outlasts the connect timeout fails the request (the dial's window covers it): the
-    /// connection is closed, and the request does not wait for the 30 s response timeout.</summary>
+    /// <summary>A handshake that outlasts the connect timeout fails the request (the dial's window covers it), (C5) as a cancellation
+    /// with a <see cref="TimeoutException"/> inside, .NET's way: the connection is closed, and the request does not wait for the 30 s
+    /// response timeout.</summary>
     /// <param name="engine">The engine.</param>
     [Theory]
     [InlineData(HttpAsmClientEngine.Workers)]
@@ -399,13 +400,13 @@ public sealed class HttpClientTlsTests
         }));
         var clock = Stopwatch.StartNew();
 
-        await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"https://localhost:{upstream.Port}/", TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<TaskCanceledException>(() => client.GetStringAsync($"https://localhost:{upstream.Port}/", TestContext.Current.CancellationToken));
 
         // Both engines fail at the 500 ms timeout: the workers engine's upstream fails fast (HTTPASM_UPSTREAM_FAIL_FAST,
         // C1's options - before them it rested the member and waited its 5 s try window), the blocking client's
         // handshake runs under the same timeout.
         Assert.True(clock.ElapsedMilliseconds < 4_000, $"the request failed after {clock.ElapsedMilliseconds} ms");
-        Assert.Contains("ETIMEDOUT", (await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"https://localhost:{upstream.Port}/again", TestContext.Current.CancellationToken))).Message);
+        Assert.Contains("ETIMEDOUT", (await Assert.ThrowsAsync<TaskCanceledException>(() => client.GetStringAsync($"https://localhost:{upstream.Port}/again", TestContext.Current.CancellationToken))).Message);
         Assert.True(closed.Wait(10_000, TestContext.Current.CancellationToken), "the connection was never closed");
     }
 

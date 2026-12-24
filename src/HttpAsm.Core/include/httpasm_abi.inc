@@ -166,6 +166,10 @@ HTTPASM_ERROR_TLS_PEER              equ 0x0100
 ; 0x11FF) and the fetch's (0x2001 on), so no code is two things.
 HTTPASM_ERROR_RULE                  equ 0x3000
 
+; (M5's client, C5) No connection to the origin came of an asynchronous upstream's dial: added to the errno that says why, which without
+; it is that of a connection that was open. Nothing of the request went out on it.
+HTTPASM_ERROR_CONNECT               equ 0x8000
+
 ; (M5's client, C5) A proxy between the client and the origin failed, or refused to connect: HTTPASM_ERROR_PROXY added to
 ; the errno, the TLS code or the rule that says how; or what the proxy itself said, each kind of answer with a base
 ; of its own (httpasm.h has every code in words). Nothing of the request went out.

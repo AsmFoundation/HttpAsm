@@ -328,7 +328,7 @@ internal sealed class BlockingEngine : IClientEngine
             if (hop is not null)
                 hop.Error = pinned is not null && result == -71 ? Errors.NotConnected : result;
             if (opened != 0)
-                throw Errors.Failure(opened, $"HttpAsm's client could not connect to {origin.Authority}");
+                throw Errors.Failure(Errors.OfDial(opened), $"HttpAsm's client could not connect to {origin.Authority}", timed: pool.Timed);
             // A reused client found unusable may go again on a new connection: -EPROTO (71) is the library's
             // "octets came while idle", always found before anything is sent, so any request may; -ECONNRESET (104)
             // is its "the server closed the idle connection" but also a reset after the request left, which the
@@ -535,6 +535,9 @@ internal sealed class BlockingEngine : IClientEngine
         /// (<see cref="HttpAsmClientOptions.ConnectionLifetime"/> infinite).</summary>
         private readonly long _lifetimeMs;
 
+        /// <summary>(C5) Whether the program gave its connects a time.</summary>
+        internal bool Timed => _connectTimeout != 0;
+
         /// <summary>A pool for one origin.</summary>
         /// <param name="origin">The origin.</param>
         /// <param name="engine">The engine (its options, and its TLS setup for an https origin).</param>
@@ -544,9 +547,8 @@ internal sealed class BlockingEngine : IClientEngine
             _engine = engine;
             var options = engine._options;
             _room = new SemaphoreSlim(options.MaxConnectionsPerOrigin, options.MaxConnectionsPerOrigin);
-            // The blocking client's timeout bounds its connect and every read and write alike (0: none), so the
-            // connect timeout is the only one C0 can give it - over TLS, the handshake's bound too.
-            _connectTimeout = options.ConnectTimeout == Timeout.InfiniteTimeSpan ? 0u : (uint)options.ConnectTimeout.TotalMilliseconds;
+            // (0: none.) The connect's bound, over TLS the handshake's too; Open takes it off the connection behind them.
+            _connectTimeout = options.ConnectTimeout == Timeout.InfiniteTimeSpan ? 0u : (uint)Math.Max(1, (long)options.ConnectTimeout.TotalMilliseconds);     // (0 is none)
             Reuses = options.ReusesConnections;
             Codings = options.AskedCodings;
             _idleMs = options.IdleTimeout == Timeout.InfiniteTimeSpan ? 0 : (long)options.IdleTimeout.TotalMilliseconds;
@@ -602,10 +604,20 @@ internal sealed class BlockingEngine : IClientEngine
         {
             // (2026-12-18) The library's one address type: IPv4 or IPv6, read during the connect only.
             var address = HttpAsmAddress.From(_origin.Address, _origin.Port);
+            int opened;
             if (!_origin.Tls)
-                return Native.ClientOpen(client, &address, _connectTimeout, null, null);
-            var tls = _engine.TlsSetup();                                   // (made by Rent, and the options with it: nothing of this throws)
-            return Native.ClientOpen(client, &address, _connectTimeout, tls.Config, tls.OptionsFor(_origin));
+            {
+                opened = Native.ClientOpen(client, &address, _connectTimeout, null, null);
+            }
+            else
+            {
+                var tls = _engine.TlsSetup();                               // (made by Rent, and the options with it: nothing of this throws)
+                opened = Native.ClientOpen(client, &address, _connectTimeout, tls.Config, tls.OptionsFor(_origin));
+            }
+            // (C5) The library keeps the connect's bound for every later wait. Until 2026-12-25 it stayed, and an answer that took longer than a connect may failed its request.
+            if (opened == 0 && Timed)
+                _ = Native.ClientTimeout(client, 0);                        // (refused only for a connection that is gone, as the send will be)
+            return opened;
         }
 
         /// <summary>Keeps a client whose connection stays open for the next request; (C1) once the engine was disposed,
@@ -704,6 +716,11 @@ internal static class Errors
     /// <summary>(C5) -ENOTCONN: the connection that a request had to go over was gone, and nothing was sent.</summary>
     internal const int NotConnected = -107;
 
+    /// <summary>(C5) A failed dial's errno as the workers' engine tells it, for the blocking client's connect, which returns the errno alone.</summary>
+    /// <param name="code">What it returned, below 0.</param>
+    /// <returns>An errno with <see cref="Native.ErrorConnect"/>; a TLS failure's code as it is, for it says by itself what it is.</returns>
+    internal static int OfDial(int code) => code > -0x1000 ? code - Native.ErrorConnect : code;
+
     /// <summary>A negative code as text: the errno's name for the usual ones, the rule's number for an HTTP rule, (C1)
     /// the alert's name and sender for a TLS failure.</summary>
     /// <param name="code">A negative code from the library.</param>
@@ -725,6 +742,9 @@ internal static class Errors
         101 => "the network is unreachable (ENETUNREACH)",
         113 => "no route to the host (EHOSTUNREACH)",
         Unprocessed => "the server said each time, the first and three more, that it had not processed the request, which may safely be sent again (EAGAIN)",
+        // (C5) a dial's: the errno says it, but for a server that closed, which says more where it is told when
+        Native.ErrorConnect + 104 or Native.ErrorConnect + 32 => "the server closed the connection inside the handshake (ECONNRESET)",
+        >= Native.ErrorConnect and < Native.ErrorConnect + 0x1000 => Describe(code + Native.ErrorConnect),
         >= Native.ErrorTlsAlert and < Native.ErrorTlsAlert + 2 * Native.ErrorTlsPeer => TlsFailure(-code - Native.ErrorTlsAlert),
         Native.ErrorHttp11Required => "the server takes this request over HTTP/1.1 alone (HTTP_1_1_REQUIRED), and its version policy allows nothing so low: use HttpVersionPolicy.RequestVersionOrLower",
         >= Rule and < Rule + 0x1000 => $"an HTTP rule was broken (HTTPASM_ERROR {-code - Rule})",
@@ -737,15 +757,21 @@ internal static class Errors
     /// </summary>
     /// <param name="code">The library's negative code.</param>
     /// <param name="what">What failed, the message's beginning.</param>
-    /// <returns>The exception, not thrown yet.</returns>
+    /// <param name="timed">Whether the program gave its connects a time (<see cref="HttpAsmClientOptions.ConnectTimeout"/>), which is what passed then when a dial ends with ETIMEDOUT.</param>
+    /// <param name="quic">Whether the request could go over HTTP/3 alone: its handshake is no TLS of its own to .NET's handler, but the connection's.</param>
+    /// <returns>The exception, not thrown yet: an <see cref="HttpRequestException"/>, or where the program's ConnectTimeout passed a <see cref="TaskCanceledException"/> with a
+    /// <see cref="TimeoutException"/> inside, as .NET's handler and <see cref="HttpClient.Timeout"/> have it.</returns>
     /// <remarks>What the library does not tell apart is not told apart here: a server that closes before its answer and one that resets the connection are both
-    /// <see cref="HttpRequestError.ResponseEnded"/>, where .NET's handler leaves the second <see cref="HttpRequestError.Unknown"/>; and a connect whose window passed is a
-    /// <see cref="HttpRequestError.ConnectionError"/>, where .NET's throws an <see cref="OperationCanceledException"/> with a <see cref="TimeoutException"/>. The exception inside an
+    /// <see cref="HttpRequestError.ResponseEnded"/>, where .NET's handler leaves the second <see cref="HttpRequestError.Unknown"/>. The exception inside an
     /// <see cref="HttpRequestError.HttpProtocolError"/> is the base of .NET's, <see cref="HttpProtocolException"/>, for the code the server gave is not told.</remarks>
-    internal static HttpRequestException Failure(int code, string what)
+    internal static Exception Failure(int code, string what, bool timed = false, bool quic = false)
     {
         var text = $"{what}: {Describe(code)}.";
+        if (timed && -code == Native.ErrorConnect + 110)
+            return new TaskCanceledException(text, new TimeoutException("No connection was made within the handler's ConnectTimeout."));
         var kind = KindOf(code);
+        if (quic && kind == HttpRequestError.SecureConnectionError && !IsTlsFailure(code))
+            kind = HttpRequestError.ConnectionError;
         Exception? inner = kind switch
         {
             HttpRequestError.ConnectionError => new SocketException((int)SocketErrorOf(code)),
@@ -762,10 +788,11 @@ internal static class Errors
     /// <returns>The kind; <see cref="HttpRequestError.Unknown"/> for what none of them says (no memory).</returns>
     internal static HttpRequestError KindOf(int code) => -code switch
     {
-        111 or 110 or 113 or 101 or 99 or 97 => HttpRequestError.ConnectionError,
+        Native.ErrorConnect + 104 or Native.ErrorConnect + 32 => HttpRequestError.SecureConnectionError,
+        >= Native.ErrorConnect and < Native.ErrorConnect + 0x1000 => HttpRequestError.ConnectionError,
         104 or 32 => HttpRequestError.ResponseEnded,
         71 => HttpRequestError.InvalidResponse,
-        Unprocessed => HttpRequestError.HttpProtocolError,
+        Unprocessed or 110 => HttpRequestError.HttpProtocolError,           // 110: an open connection went silent, a ping of ours unanswered (KeepAlivePingTimeout)
         90 or Rule + Native.ErrorHeadTooLarge or Rule + Native.ErrorTooManyFields => HttpRequestError.ConfigurationLimitExceeded,
         >= Native.ErrorTlsAlert and < Native.ErrorTlsAlert + 2 * Native.ErrorTlsPeer => HttpRequestError.SecureConnectionError,
         >= Rule and < Rule + 0x1000 => HttpRequestError.InvalidResponse,
@@ -775,14 +802,17 @@ internal static class Errors
     /// <summary>The errno of a failed connect as .NET names it, for the <see cref="SocketException"/> that a program may look for.</summary>
     /// <param name="code">One of <see cref="KindOf"/>'s connection errors.</param>
     /// <returns>Its name.</returns>
-    private static SocketError SocketErrorOf(int code) => -code switch
+    private static SocketError SocketErrorOf(int code) => (-code & 0xFFF) switch                 // (without Native.ErrorConnect)
     {
         111 => SocketError.ConnectionRefused,
         110 => SocketError.TimedOut,
         113 => SocketError.HostUnreachable,
         101 => SocketError.NetworkUnreachable,
         99 => SocketError.AddressNotAvailable,
-        _ => SocketError.AddressFamilyNotSupported,                         // 97: what is left of them
+        97 => SocketError.AddressFamilyNotSupported,
+        104 or 32 => SocketError.ConnectionReset,
+        23 or 24 => SocketError.TooManyOpenSockets,
+        _ => SocketError.SocketError,                                       // (what no connect says as a rule)
     };
 
     /// <summary>(C1) Whether a code is a TLS failure, -(HTTPASM_ERROR_TLS_ALERT + alert [+ HTTPASM_ERROR_TLS_PEER]): a

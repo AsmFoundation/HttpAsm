@@ -68,10 +68,10 @@ public sealed unsafe partial class UpstreamH3Tests
     }
 
     /// <summary>
-    /// Dials that fail, each with its own error and at once where the network says so: nothing listens (ICMP: -ECONNREFUSED,
-    /// well inside the dial's window), nothing answers (-ETIMEDOUT at its end), no protocol in common (TLS's alert,
+    /// Dials that fail, each with its own error and at once where the network says so: nothing listens (ICMP: ECONNREFUSED,
+    /// well inside the dial's window), nothing answers (ETIMEDOUT at its end), no protocol in common (TLS's alert,
     /// no_application_protocol, from the server), a protocol other than h3 chosen from what was offered (-EPROTO), TLS
-    /// options the handshake refuses at once (-EINVAL: a server name too long). And without FAIL_FAST the member rests and
+    /// options the handshake refuses at once (EINVAL: a server name too long). (C5) An errno is told as a dial's (<see cref="DialError"/>). And without FAIL_FAST the member rests and
     /// the request goes to the next one.
     /// </summary>
     [Fact]
@@ -86,10 +86,10 @@ public sealed unsafe partial class UpstreamH3Tests
         using var both = new H3UpstreamConfig(protocols: ["h3", "hq-interop"]);
         using var engine = new H2Engine();
         var clock = Stopwatch.StartNew();
-        Assert.Equal(Econnrefused, Once(engine, client.Upstream(1)));
+        Assert.Equal(DialError.Of(Econnrefused), Once(engine, client.Upstream(1)));
         Assert.True(clock.ElapsedMilliseconds < 2_000, $"the refusal took {clock.ElapsedMilliseconds} ms");
         clock.Restart();
-        Assert.Equal(Etimedout, Once(engine, client.Upstream(nobody, o => o with { ConnectTimeoutMs = 300 })));
+        Assert.Equal(DialError.Of(Etimedout), Once(engine, client.Upstream(nobody, o => o with { ConnectTimeoutMs = 300 })));
         Assert.InRange(clock.ElapsedMilliseconds, 290, 5_000);
         using var other = new RawH3Origin((_, _) => { }, protocols: ["h9"]);         // (as long as "h3")
         using var alike = new H3UpstreamConfig(protocols: ["h3", "h9"]);
@@ -99,7 +99,7 @@ public sealed unsafe partial class UpstreamH3Tests
         Assert.Equal(Eproto, Once(engine, both.Upstream(hq.Port)));
         nuint length = client.Options->ServerNameLength;
         client.Options->ServerNameLength = 300;
-        Assert.Equal(Einval, Once(engine, client.Upstream(hq.Port)));
+        Assert.Equal(DialError.Of(Einval), Once(engine, client.Upstream(hq.Port)));
         client.Options->ServerNameLength = length;
         using var origin = new RawH3Origin((peer, request) => peer.Answer(request.Stream, "second"u8.ToArray()));
         UpstreamMember* members = stackalloc UpstreamMember[2];
@@ -269,7 +269,7 @@ public sealed unsafe partial class UpstreamH3Tests
             origin.Deaf = true;
             never.Wait();
             origin.Deaf = false;                                    // (its last probe, sent as it was given up, stays unheard)
-            Assert.Equal(Etimedout, never.Error);
+            Assert.Equal(DialError.Of(Etimedout), never.Error);     // (its connection ended by its pings, it went again: the second dial is the one that failed)
             Assert.Equal("ok", Get(engine, upstream).BodyText);
             Assert.Equal(3, origin.Peers().Count);
         }, o => o with { PingDelayMs = 100, PingTimeoutMs = 1_000, Flags = o.Flags | UpstreamAbi.PingAlways });

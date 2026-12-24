@@ -1331,7 +1331,8 @@ internal sealed class WorkersEngine : IClientEngine
             if (error == Ecanceled && pending.Token.IsCancellationRequested)
                 pending.Completion?.TrySetCanceled(pending.Token);
             else
-                pending.Completion?.TrySetException(Errors.Failure(error, "HttpAsm's client engine failed the request"));
+                pending.Completion?.TrySetException(Errors.Failure(error, $"HttpAsm's client engine failed the request to {pending.Origin.Authority}",
+                    timed: pending.Engine._connectTimeoutMs != uint.MaxValue, quic: pending.Origin.Kind is ProtocolKind.Http3));
             return;
         }
         var content = ResponseBuilder.Content(new ReadOnlySpan<byte>(response->Body, checked((int)response->BodyLength)));

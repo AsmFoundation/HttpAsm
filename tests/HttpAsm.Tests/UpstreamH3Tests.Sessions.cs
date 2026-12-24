@@ -252,7 +252,7 @@ public sealed unsafe partial class UpstreamH3Tests
             origin.Deaf = true;
             H2Call failed = engine.Send(upstream, "GET", "/");
             failed.Wait();
-            Assert.Equal(-110, failed.Error);
+            Assert.Equal(DialError.Of(-110), failed.Error);
             Pause.AtLeast(50);
             origin.Deaf = false;
             Assert.Equal("2 /", Ask(engine, upstream));

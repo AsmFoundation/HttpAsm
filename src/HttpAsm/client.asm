@@ -686,6 +686,66 @@ httpasm_client_limit:
 .end:
 
 ; -----------------------------------------------------------------------------
+; int httpasm_client_timeout(httpasm_client *client, uint32_t timeout_ms)
+;   (M5's client, C5) What each later wait may take, in the place of the connect's timeout_ms, which holds until this is called;
+;   0: no bound. For a caller who gives a connect little time and an answer much. A TCP client's waits are bounded by the socket
+;   itself (SO_SNDTIMEO, SO_RCVTIMEO: 0 is none to it too), and under a deadline by client_wait, which reads the field, as a QUIC
+;   client's do.
+;   Out: eax = 0; -EINVAL (no client); -ENOTCONN (not connected, or no more); the socket's -errno: the bounds are then as they were,
+;   but for the sends' if only the reads' was refused. Keeps the callee-saved registers.
+; -----------------------------------------------------------------------------
+global httpasm_client_timeout:function (httpasm_client_timeout.end - httpasm_client_timeout)
+align 16
+httpasm_client_timeout:
+    push    rbx
+    push    r12
+    sub     rsp, 24                         ; a struct timeval
+    mov     rbx, rdi
+    mov     r12d, esi
+    mov     eax, -EINVAL
+    test    rbx, rbx
+    jz      .out
+    mov     eax, -ENOTCONN
+    cmp     dword [rbx + client.open], 0
+    je      .out
+    cmp     qword [rbx + client.quic], 0
+    jne     .kept
+    mov     eax, esi
+    xor     edx, edx
+    mov     ecx, 1000
+    div     ecx
+    mov     [rsp], rax                      ; seconds
+    imul    rdx, rdx, 1000
+    mov     [rsp + 8], rdx                  ; microseconds
+    mov     edi, [rbx + client.fd]
+    mov     esi, SOL_SOCKET
+    mov     edx, SO_SNDTIMEO
+    mov     r10, rsp
+    mov     r8d, 16
+    mov     eax, SYS_setsockopt
+    syscall
+    test    eax, eax
+    js      .out
+    mov     edi, [rbx + client.fd]
+    mov     esi, SOL_SOCKET
+    mov     edx, SO_RCVTIMEO
+    mov     r10, rsp
+    mov     r8d, 16
+    mov     eax, SYS_setsockopt
+    syscall
+    test    eax, eax
+    js      .out
+.kept:
+    mov     [rbx + client.timeout], r12d
+    xor     eax, eax
+.out:
+    add     rsp, 24
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_clock_ms: rax = CLOCK_MONOTONIC in milliseconds - the deadlines' clock, never set back
 ;   (httpasm_client_limit's here, httpasm_fetch's in fetch.asm). The system call itself, not
 ;   the C library's: no call, so any stack alignment will do. Clobbers rcx, rdx, rsi, rdi, r11

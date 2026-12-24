@@ -4458,7 +4458,7 @@ public sealed unsafe class UpstreamH2Tests
 
     /// <summary>
     /// A dial nobody answers (the member's accept queue full: the SYN dropped) ends at connect_timeout_ms with every
-    /// request waiting on the connection failing -ETIMEDOUT: at once under HTTPASM_UPSTREAM_FAIL_FAST, nothing sent
+    /// request waiting on the connection failing ETIMEDOUT (<see cref="DialError"/>): at once under HTTPASM_UPSTREAM_FAIL_FAST, nothing sent
     /// again; without it, once the member rested and each request's try window passed.
     /// </summary>
     /// <param name="failFast">The upstream's HTTPASM_UPSTREAM_FAIL_FAST.</param>
@@ -4482,8 +4482,8 @@ public sealed unsafe class UpstreamH2Tests
             H2Call second = engine.Send(upstream, "GET", "/2");
             first.Wait();
             second.Wait();
-            Assert.Equal(Etimedout, first.Error);
-            Assert.Equal(Etimedout, second.Error);
+            Assert.Equal(DialError.Of(Etimedout), first.Error);
+            Assert.Equal(DialError.Of(Etimedout), second.Error);
         }
         finally
         {
@@ -4533,7 +4533,7 @@ public sealed unsafe class UpstreamH2Tests
     /// <summary>
     /// A cancel while the connection still dials (nobody answers its SYN) takes the request off the queue with
     /// -ECANCELED and sends nothing - no frame may go before the preface -; the request left on the queue fails with the
-    /// dial's -ETIMEDOUT once connect_timeout_ms passed.
+    /// dial's ETIMEDOUT (<see cref="DialError"/>) once connect_timeout_ms passed.
     /// </summary>
     [Fact]
     public void CancelsWhileTheConnectionDials()
@@ -4555,7 +4555,7 @@ public sealed unsafe class UpstreamH2Tests
             cancelled.Wait();
             Assert.Equal(Ecanceled, cancelled.Error);
             left.Wait();
-            Assert.Equal(Etimedout, left.Error);
+            Assert.Equal(DialError.Of(Etimedout), left.Error);
         }
         finally
         {
@@ -4709,7 +4709,7 @@ public sealed unsafe class UpstreamH2Tests
             var clock = Stopwatch.StartNew();
             H2Call call = engine.Send(upstream, "GET", "/refused");
             call.Wait();
-            Assert.Equal(atOnce ? -101 : -111, call.Error);              // -ENETUNREACH, -ECONNREFUSED
+            Assert.Equal(DialError.Of(atOnce ? -101 : -111), call.Error);   // -ENETUNREACH, -ECONNREFUSED
             Assert.True(clock.ElapsedMilliseconds < 1_000, $"the failure took {clock.ElapsedMilliseconds} ms");
         }
         finally
@@ -4721,7 +4721,7 @@ public sealed unsafe class UpstreamH2Tests
     /// <summary>
     /// An upstream that loses its last owner while its HTTP/2 connection still dials (nobody answers the SYN) keeps that
     /// connection for the request on its queue: the pool's close at the worker's next turn takes no new request but
-    /// leaves the dial going, and the request fails with the dial's -ETIMEDOUT at connect_timeout_ms (fail fast).
+    /// leaves the dial going, and the request fails with the dial's ETIMEDOUT (<see cref="DialError"/>) at connect_timeout_ms (fail fast).
     /// </summary>
     [Fact]
     public void KeepsAQueueThroughItsUpstreamsLastOwner()
@@ -4745,7 +4745,7 @@ public sealed unsafe class UpstreamH2Tests
             wake.Wait();
             Assert.Equal("awake", wake.BodyText);
             queued.Wait();
-            Assert.Equal(Etimedout, queued.Error);
+            Assert.Equal(DialError.Of(Etimedout), queued.Error);
         }
         finally
         {

@@ -637,6 +637,8 @@ static int client_calls(void)
     uint64_t open_args[KEPT_ARGS] = { (uint64_t)client, (uint64_t)&address, 3000 };
     uint64_t send_args[KEPT_ARGS] = { (uint64_t)client, (uint64_t)&request, 0, 0, (uint64_t)&response };
     uint64_t client_args[KEPT_ARGS] = { (uint64_t)client };
+    uint64_t timeout_args[KEPT_ARGS] = { (uint64_t)client, 1000 };
+    check("httpasm_client_timeout, without a connection", (const void *)httpasm_client_timeout, timeout_args, (int64_t)(uint32_t)-ENOTCONN);
     check("httpasm_client_open, where nobody listens", (const void *)httpasm_client_open, open_args, (int64_t)(uint32_t)-ECONNREFUSED);
     check("httpasm_client_open, again", (const void *)httpasm_client_open, open_args, (int64_t)(uint32_t)-EISCONN);
     check("httpasm_client_send, without a connection", (const void *)httpasm_client_send, send_args, (int64_t)(uint32_t)-ENOTCONN);

@@ -29,8 +29,8 @@ answer stays valid until the next call on the client.
 
 ## Bounds
 
-`timeout_ms` bounds the connect and each later wait, not their sum. `httpasm_client_limit` adds two bounds
-to every later send: `max_response` octets of input (a Content-Length past it fails at once) and `total_ms`
+`timeout_ms` bounds the connect and each later wait, not their sum; `httpasm_client_timeout` gives the later ones a bound of
+their own, or none. `httpasm_client_limit` adds two bounds to every later send: `max_response` octets of input (a Content-Length past it fails at once) and `total_ms`
 for the whole send, writing and reading together. Under `total_ms` every wait is a poll for the time left,
 sends never block, and an interrupted or empty call is made again: only the time ends a send.
 

@@ -554,6 +554,7 @@ extern httpasm_client_cancel        ; int (client): from another thread, its cal
 extern httpasm_client_send          ; int (client, request, body, length, response)
 extern httpasm_client_close         ; void (client)
 extern httpasm_client_limit         ; void (client, size_t max_response, uint32_t total_ms) (M3 step 7d)
+extern httpasm_client_timeout       ; int (client, uint32_t timeout_ms): each later wait's bound (M5's client, C5)
 extern httpasm_client_connect_tls   ; httpasm_client * (const httpasm_address *, timeout_ms, config, options, int *error)
                                     ;  (M2 step 5)
 extern httpasm_client_tls           ; const httpasm_tls13_connection * (client): its TLS state, or 0

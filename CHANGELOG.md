@@ -35,6 +35,17 @@ held the request, a thread of the pool and one of the origin's connections. Both
 - A `User-Agent` of several products, as .NET's typed `UserAgent` property holds it, goes out with spaces between them. It had gone out with commas, "a/1, (b), c/2".
 - A host name longer than any name is fails its request with an `HttpRequestException`. The resolver's `ArgumentOutOfRangeException` had come out. Not released yet.
 
+### Changed: a failed dial says that it was one (2026-12-25)
+
+An asynchronous upstream told its requests of a dial that failed with the errno alone, so `-ETIMEDOUT` was a connect that took too long as well as an answer, and `-ECONNRESET` a server that closed
+inside the TLS handshake as well as one that closed under a request. A dial's errno has `HTTPASM_ERROR_CONNECT` added now, and nothing of the request was sent on it.
+
+- `-ECONNREFUSED`, for a request no member could take in time, is `-(HTTPASM_ERROR_CONNECT + ECONNREFUSED)`. A TLS alert's code and a proxy's stay as they are, and so do the blocking client's connects.
+- `HttpAsmHandler` tells such failures as .NET's handler does: `SecureConnectionError` for a server that closes inside the handshake, a `TaskCanceledException` with a `TimeoutException` inside once
+  `ConnectTimeout` passed. They had been `ResponseEnded` and `ConnectionError`. A keep-alive ping that nobody answers is an `HttpProtocolError`; it had been a `ConnectionError`.
+- `httpasm_client_timeout` gives a connected blocking client's waits a bound of their own. `HttpAsmHandler` over `HttpAsmClientEngine.Blocking` needed it: `ConnectTimeout` had bounded every wait for
+  an answer too. Not released yet.
+
 ### Fixed: a server could keep a client asking, or reading, for as long as it liked (2026-12-25)
 
 - **A request that no server processes ends.** Over HTTP/2 and HTTP/3 a server may say that it did not process a request (REFUSED_STREAM, a GOAWAY, H3_REQUEST_REJECTED), and the

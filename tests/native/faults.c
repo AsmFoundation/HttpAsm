@@ -3199,7 +3199,7 @@ static int h3_origin_upload(httpasm_server *client, httpasm_upstream *upstream)
 
 /* h3_origin_race: (C4c) a raced member on the scripted origin's port, where TCP is refused at once, so HTTP/3's side is the only
  * one that can open; and so is each request that must leave it. In turn: a GET the origin sends lower, whose TCP dial is refused
- * (ha_race_lower: -ECONNREFUSED is its end); a GET answered on the same connection, which the origin then closes; and, the
+ * (ha_race_lower: a dial's ECONNREFUSED is its end); a GET answered on the same connection, which the origin then closes; and, the
  * origin gone (*running cleared, its thread joined), a GET whose dial is HTTP/3's alone - it worked last time -, refused, and
  * TCP's after it, refused too (ha_race_failed). Every allocation of these dials fails in turn, the TCP side's among them:
  * this process's own failures, which must neither count against the origin nor lose a request. Returns 0 when each ended so,
@@ -3209,14 +3209,14 @@ static int h3_origin_race(httpasm_server *client, httpasm_upstream *upstream, pt
     httpasm_request get = request_of("GET", "/", 0);
     atomic_store(&h3_origin.wait, 1);
     atomic_store(&h3_origin.how, H3O_LOWER);
-    int result = post_expect(client, upstream, &get, NULL, 0, -ECONNREFUSED, 0, 0);
+    int result = post_expect(client, upstream, &get, NULL, 0, -(HTTPASM_ERROR_CONNECT + ECONNREFUSED), 0, 0);
     atomic_store(&h3_origin.how, H3O_CLOSE);
     if (result == 0)
         result = post_expect(client, upstream, &get, NULL, 0, 0, 200, 2);
     h3_origin_stop(thread);
     *running = 0;
     if (result == 0)
-        result = post_expect(client, upstream, &get, NULL, 0, -ECONNREFUSED, 0, 0);
+        result = post_expect(client, upstream, &get, NULL, 0, -(HTTPASM_ERROR_CONNECT + ECONNREFUSED), 0, 0);
     return result;
 }
 

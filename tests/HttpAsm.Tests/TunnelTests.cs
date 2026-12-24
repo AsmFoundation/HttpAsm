@@ -431,7 +431,7 @@ public sealed class TunnelTests
         using var never = new TunnelUpstream { Proxies = [silent.Port], Member = UpstreamAbi.MemberTls, OriginTls = tls, Change = o => o with { ConnectTimeoutMs = 300 } }.Open();
         H2Call late = engine.Send(never.Pointer, "GET", "/");
         late.Wait();
-        Assert.Equal(-Etimedout, late.Error);
+        Assert.Equal(DialError.Of(-Etimedout), late.Error);
 
         using var cut = new ScriptedProxy(hop =>
         {
@@ -444,7 +444,7 @@ public sealed class TunnelTests
         using var ended = new TunnelUpstream { Proxies = [cut.Port], Member = UpstreamAbi.MemberTls, OriginTls = tls }.Open();
         H2Call reset = engine.Send(ended.Pointer, "GET", "/");
         reset.Wait();
-        Assert.Equal(-Econnreset, reset.Error);
+        Assert.Equal(DialError.Of(-Econnreset), reset.Error);
 
         using var early = new ScriptedProxy(hop =>
         {
