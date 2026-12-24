@@ -1395,6 +1395,7 @@ tunnel_ask:
     sub     rsp, 8                          ; aligned for the calls
     test    rcx, rcx
     jz      .number
+    mov     [rcx + httpasm_client_response.head + httpasm_response_head.library], rbx   ; httpasm_upstream_end_point: the proxy's TLS
     ; Whether the next goes on this connection stands where a response says so of itself.
     test    dword [r12 + utunnel.flags], UTF_KEPT
     jnz     .number

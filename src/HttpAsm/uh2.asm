@@ -1601,7 +1601,8 @@ ha_uh2_unstart:
 
 ; -----------------------------------------------------------------------------
 ; uh2_requeue: the requests waiting for a stream go elsewhere (uh2_retry: ha_up_dispatch places each again, counted
-;   as an attempt so its try window bounds it): no new stream may start on this connection.
+;   as an attempt so its try window bounds it): no new stream may start on this connection. (C5) Where its server wants
+;   HTTP/1.1 (UH2F_LOWER) they end instead, with -HTTPASM_ERROR_HTTP11_REQUIRED.
 ;   In: rbx = conn, r12 = uh2. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1620,9 +1621,16 @@ uh2_requeue:
     jz      .out
     mov     rsi, r13
     mov     r13, [r13 + usend.h2_next]
+    test    dword [r12 + uh2.flags], UH2F_LOWER
+    jnz     .lower
     mov     rdi, r14
     mov     edx, -ECONNRESET
     call    uh2_retry
+    jmp     .each
+.lower:
+    mov     rdi, rsi
+    mov     esi, -HTTPASM_ERROR_HTTP11_REQUIRED
+    call    uh2_fail_request
     jmp     .each
 .out:
     pop     r15
@@ -3661,7 +3669,8 @@ uh2_priority:
 ; -----------------------------------------------------------------------------
 ; uh2_rst: RST_STREAM (6.4) - uh2_frame's handler contract. On stream 0, or an idle one, PROTOCOL_ERROR; a length other
 ;   than 4, FRAME_SIZE_ERROR. A stream that is gone: ignored. REFUSED_STREAM says the server did not process it (8.7):
-;   it goes again (uh2_retry); any other code ends its request with -ECONNRESET (no RST of ours: 5.4.2).
+;   it goes again (uh2_retry); any other code ends its request with -ECONNRESET (no RST of ours: 5.4.2) - but HTTP_1_1_REQUIRED
+;   in the place of an answer (C5), as IIS sends it for NTLM and Negotiate: -HTTPASM_ERROR_HTTP11_REQUIRED, for the caller to ask over HTTP/1.1.
 ;   (C3a step 2) A streamed body's stream (UST_HEAD: its head went to head()) never goes again, whatever the code - a
 ;   second head() would break its contract -: it ends -ECONNRESET, its reader hearing it after what the stream holds
 ;   (uh2_end). (C3b) Nor does an upload one of whose pieces went back to its caller (UST_PIECED): its body could not
@@ -3699,6 +3708,12 @@ uh2_rst:
 .reset:
     mov     rdi, r15
     mov     esi, -ECONNRESET
+    cmp     eax, H2_HTTP_1_1_REQUIRED
+    jne     .code_known
+    test    dword [r15 + usend.h2_flags], UH2S_FINAL
+    jnz     .code_known                     ; (C5) after its answer's head the code says nothing any more
+    mov     esi, -HTTPASM_ERROR_HTTP11_REQUIRED
+.code_known:
     call    uh2_end                         ; (step 2: uh2_fail_request's for an answer that did not stream)
 .done:
     xor     eax, eax
@@ -3942,7 +3957,8 @@ uh2_ping_send:
 ;   queue does (uh2_retry, uh2_requeue); those at or below it finish here, and the connection closes when none is left
 ;   (uh2_settle). A later GOAWAY may only lower the last id. (C3a step 2) A streamed body's stream past it - a server
 ;   that answered a stream it says it did not process - is not sent again (its head went to head()): it ends
-;   -ECONNRESET (uh2_end); (C3b) so does an upload one of whose pieces went back to its caller (UST_PIECED).
+;   -ECONNRESET (uh2_end); (C3b) so does an upload one of whose pieces went back to its caller (UST_PIECED). (C5) With the code
+;   HTTP_1_1_REQUIRED nothing goes again: streams and queue end -HTTPASM_ERROR_HTTP11_REQUIRED, but the one whose answer had begun.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_goaway:
@@ -3954,6 +3970,10 @@ uh2_goaway:
     mov     eax, [r13]
     bswap   eax
     and     eax, H2_MAX_WINDOW              ; the last stream id (its reserved bit ignored)
+    cmp     dword [r13 + 4], H2_HTTP_1_1_REQUIRED << 24     ; (big-endian)
+    jne     .code_known
+    or      dword [r12 + uh2.flags], UH2F_LOWER
+.code_known:
     call    uh2_going_away
     xor     eax, eax
     jmp     .out
@@ -3972,7 +3992,8 @@ uh2_goaway:
 ; uh2_going_away: (uh2_goaway's work, for HTTP/3's GOAWAY too: C4a) the server takes no stream past an id: no new one starts
 ;   here from now on (UH2F_GOAWAY, the slot left), the open ones past it - never processed - go again elsewhere, or end
 ;   -ECONNRESET where they may not (a head already delivered, a piece already given back), and so does the queue. Over
-;   HTTP/3 each of those is reset first (H3_REQUEST_CANCELLED): QUIC would go on sending its content.
+;   HTTP/3 each of those is reset first (H3_REQUEST_CANCELLED): QUIC would go on sending its content. (C5) Under UH2F_LOWER
+;   none goes again: uh2_goaway says what they hear.
 ;   In: rbx = conn, r12 = its block, eax = the last usend.h2_id the server may have taken (a later call only lowers it).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -4008,6 +4029,8 @@ uh2_going_away:
 .unlink:
     mov     rdi, r13
     call    uh2_unlink
+    test    dword [r12 + uh2.flags], UH2F_LOWER
+    jnz     .lower
     test    dword [r13 + usend.stream], UST_HEAD | UST_PIECED
     jnz     .streamed                       ; (step 2) its head went to head(), (C3b) or a piece: never sent again
     mov     rdi, r14
@@ -4015,9 +4038,15 @@ uh2_going_away:
     mov     edx, -ECONNRESET
     call    uh2_retry
     jmp     .next
+.lower:
+    ; (C5) An upload's pieces that went back do not matter: its caller may have it whole still, for HTTP/1.1.
+    mov     esi, -HTTPASM_ERROR_HTTP11_REQUIRED
+    test    dword [r13 + usend.stream], UST_HEAD
+    jz      .ended
 .streamed:
-    mov     rdi, r13
     mov     esi, -ECONNRESET
+.ended:
+    mov     rdi, r13
     call    uh2_end
 .next:
     mov     r13, r15

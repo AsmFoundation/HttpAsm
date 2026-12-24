@@ -75,7 +75,8 @@ typedef struct httpasm_request {
     uint16_t error;             /* HTTPASM_ERROR_* when parsing failed, else 0 */
     uint16_t reserved0;
     uint32_t reserved1;
-    uint64_t reserved2;
+    uint64_t connection;        /* (M5's client, C5) a post to an upstream: the pinned connection it goes over, as an
+                                   answer's head named it ("Pinned connections"); 0: any. No parser sets it */
 } httpasm_request;
 
 #define HTTPASM_REQUEST_KEEP_ALIVE      0x0001  /* the connection persists after the response */
@@ -96,6 +97,9 @@ typedef struct httpasm_request {
  * never sent it, and its exchange answers a PUSH_PROMISE. Set on the promised exchange's request
  * view alone. */
 #define HTTPASM_REQUEST_PUSHED          0x0200
+/* (M5's client, C5) For a post to an upstream alone, which no parser sets: when its answer is a challenge of NTLM or
+ * Negotiate, the connection is pinned, for the request that answers it ("Pinned connections"). */
+#define HTTPASM_REQUEST_PIN             0x0400
 /* (M5's client, C5) For httpasm_h1_write_request alone, which no parser sets: the request goes to an HTTP
  * proxy, whose request-line names the whole URI (RFC 9112 3.2.2). A target in origin-form is written behind
  * "http://" and the authority, "*" as the authority alone (3.2.4); one in absolute-form already stays as it is.
@@ -261,6 +265,12 @@ typedef struct httpasm_request {
 /* What answered speaks no SOCKS, or another version than it was asked in */
 #define HTTPASM_ERROR_PROXY_SOCKS_ANSWER  0x15400
 
+/* (M5's client, C5) An upstream's server wants this request over HTTP/1.1, and answered nothing of it: it reset the
+ * stream with HTTP_1_1_REQUIRED (RFC 9113 7), as a server does that takes NTLM and Negotiate over HTTP/1.1 alone, or said so
+ * of the whole connection in a GOAWAY that left the request out, or with H3_VERSION_FALLBACK (RFC 9114 8.1) where the
+ * member speaks no lower version. The same request may do over an upstream whose members speak HTTP/1.1 alone. */
+#define HTTPASM_ERROR_HTTP11_REQUIRED     0x20000
+
 /* What a server answers (48 octets), for httpasm_h1_write_response. flags is in and out. */
 typedef struct httpasm_response {
     const httpasm_field *fields;    /* the handler's fields; never Content-Length,
@@ -304,8 +314,10 @@ typedef struct httpasm_response_head {
     uint8_t reserved0;
     uint16_t error;                 /* HTTPASM_ERROR_* when parsing failed */
     uint16_t reserved1;
-    uint64_t reserved2;
-    uint64_t reserved3;
+    uint64_t connection;            /* (M5's client, C5) an upstream's answer to a request with HTTPASM_REQUEST_PIN: the
+                                       connection it came over, pinned: it waits, once this answer is whole, for the
+                                       request that names it ("Pinned connections"). 0: none waits */
+    uint64_t library;               /* (C5) the library's own (httpasm_upstream_end_point) */
 } httpasm_response_head;
 
 #define HTTPASM_RESPONSE_HEAD_CONTENT_LENGTH 0x0001 /* the body is content_length octets */
@@ -5565,6 +5577,15 @@ int httpasm_tls13_version(const httpasm_tls13_connection *c);
 int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uint8_t **list,
                                     size_t *length);
 
+/* (M5's client, C5) "tls-server-end-point" (RFC 5929 4): what binds an authentication to the TLS connection it goes over,
+ * so that a token somebody passes on over a connection of their own is of no use to them. certificate[0..length) is the
+ * DER of the certificate the server showed: the first entry of httpasm_tls13_peer_certificates. Writes its hash, by the
+ * hash of its own signature's algorithm, SHA-256 where that is MD5 or SHA-1, and returns the octets: 32, 48 or 64. 0: no
+ * certificate, or one that RFC 5929 gives no hash to - signed without one (Ed25519, Ed448) or with two -, or whose hash
+ * is not known here (SHA-224, the SHA-512 truncations, SHA-3's, SHA-1 inside RSASSA-PSS). The prefix
+ * "tls-server-end-point:" is the caller's to put before it. */
+int httpasm_tls_server_end_point(const uint8_t *certificate, size_t length, uint8_t out[64]);
+
 /* ------------------------------------------------------------------------------------------
  * TLS 1.3's QUIC mode (M4 step 3; RFC 9001 4, 8): the engine's handshake for a QUIC transport.
  * QUIC carries the handshake messages in CRYPTO frames, one byte stream per encryption level,
@@ -9615,7 +9636,9 @@ typedef enum httpasm_upstream_member_flags {
                                            CONNECT is refused (-EOPNOTSUPP). GOAWAY sends the streams the server
                                            did not take again on a new connection, as does
                                            REFUSED_STREAM; any other RST_STREAM fails its request with
-                                           -ECONNRESET; a malformed answer fails with
+                                           -ECONNRESET ((C5) HTTP_1_1_REQUIRED with
+                                           -HTTPASM_ERROR_HTTP11_REQUIRED, a GOAWAY's too, whose streams do not
+                                           go again then); a malformed answer fails with
                                            -(HTTPASM_ERROR_RULE + the rule), and a connection error of
                                            the server's with -EPROTO (GOAWAY sent first) */
     HTTPASM_UPSTREAM_MEMBER_H3 = 4      /* (M5's client, C4a) HTTP/3 (RFC 9114) over QUIC by prior
@@ -9965,6 +9988,48 @@ int httpasm_upstream_alternative(httpasm_upstream *upstream, uint32_t member, co
  * windows. From any thread, while the caller holds its reference; NULL does nothing. */
 void httpasm_upstream_network_changed(httpasm_upstream *upstream);
 
+/* (M5's client, C5) Pinned connections. NTLM and Negotiate (RFC 4559) authenticate a connection, not a request: the
+ * client's first token, the server's, and the client's second go over one, and nobody else's request may come between.
+ * So a post may keep the connection that its answer came over, and the next post name it:
+ *
+ *   1. Post every request that these schemes may have to answer for with HTTPASM_REQUEST_PIN.
+ *   2. An answer that is their challenge - a 401 whose WWW-Authenticate, or a 407 whose Proxy-Authenticate, offers one of
+ *      the two - pins its connection: its head's connection is a number, not 0. Once that answer is whole, to done() or
+ *      with its body's last call, a drained one's too, the connection waits, and no other request goes over it.
+ *   3. Post the next message with that number in its connection, and HTTPASM_REQUEST_PIN again, for its answer may be
+ *      one more challenge. It goes over that connection, or over none: done() hears -ENOTCONN when the connection is
+ *      gone, -EBUSY when the answer that named it is not whole yet, and nothing was sent. It never goes elsewhere, for a
+ *      second token means nothing to a connection that did not see the first.
+ *   4. Any other answer pins nothing: its connection goes back to its pool, as ever. Who has no answer to a challenge
+ *      gives the connection back with httpasm_upstream_unpin.
+ *
+ * The head's connection is 0, and the next message goes wherever a request goes, when the answer closes its connection,
+ * when the request asked for that (HTTPASM_REQUEST_CLOSE), over HTTP/2 and HTTP/3, and while the server stops. A
+ * connection that waits counts among its member's (max_connections), but the request that names it needs no room. The
+ * wait ends by itself when the origin closes the connection, when the server whose worker keeps it stops, at that
+ * worker's next turn after the upstream's last owner released it, and after response_timeout_ms or two minutes, whichever
+ * is less; lifetime_ms does not end it.
+ * A request that expects 100 (Continue) and hears such a challenge instead sends its content all the same, whatever its
+ * length, for the connection to live on; after any other final answer the content stays, and the connection closes.
+ *
+ * Footgun: a connection that was authenticated speaks for its user with every later request, and it goes back to a pool
+ * that all the upstream's requests share. So they must all be that user's. Where they are not, send the last message
+ * with HTTPASM_REQUEST_CLOSE. */
+
+/* Gives a pinned connection back to its pool, from any thread: nobody will name it. One whose answer is still on its way
+ * goes back when that is whole; one past its lifetime closes; one that is gone already: nothing happens. Returns 0;
+ * -EINVAL (a NULL server, or a number that no answer of it can have had); -ECANCELED (the server is not running: its
+ * connections closed); -ENOMEM (the connection closes when its wait ends). Footgun: the server must outlive the call, as
+ * for a post. */
+int httpasm_upstream_unpin(httpasm_server *server, uint64_t connection);
+
+/* What binds a token to the TLS connection an answer came over (httpasm_tls_server_end_point, of the certificate its
+ * server showed), inside the callback that brought it: done() or head() for a request with HTTPASM_REQUEST_PIN, pinned
+ * or not - or on_tunnel for a refusal, whose connection is the one to the proxy. Returns the octets written, 32, 48 or
+ * 64; 0: nothing binds, for the connection is in the clear, or HTTP/2's or HTTP/3's, or the certificate gives none.
+ * Footgun: not after the callback returned: the connection that answer points to may be gone. */
+int httpasm_upstream_end_point(const httpasm_client_response *answer, uint8_t out[64]);
+
 /* (M5's client, C5) The answer to on_tunnel's question tunnel, for which it returned 1: Proxy-Authorization's value for
  * the CONNECT that waits for it (copied: the caller's may go), or NULL: none after all, as if on_tunnel had returned 0. From any
  * thread, on_tunnel's own call included; server is the one whose worker asks. What becomes of it the requests
@@ -9987,6 +10052,9 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
  *   -EMSGSIZE      the answer is larger than max_response
  *   -(HTTPASM_ERROR_PROXY + ...)  (M5's client, C5) the way through a proxy failed: nothing was sent to the origin
  *   -HTTPASM_ERROR_* an invalid answer (its framing, its head, an interim 101)
+ *   -HTTPASM_ERROR_HTTP11_REQUIRED (M5's client, C5) the server wants the request over HTTP/1.1
+ *   -ENOTCONN, -EBUSY (C5) the pinned connection the request named is gone, or its answer is not
+ *                  whole yet: nothing was sent
  *   -ENOMEM, -ECANCELED (the server stopped first)
  * The exchange may be answered here (httpasm_exchange_respond applies at once) or sent on again
  * (httpasm_exchange_send). A done() that does neither leaves it deferred, to be answered later
@@ -10037,6 +10105,8 @@ int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream
  * for that body) - where .NET's handler sends a small body, or any body after a success, to keep its connection.
  * Without content the flag is dropped (RFC 9110 10.1.1: no expectation without content). A request repeated on
  * another connection after its body was released sends it at once (RFC 9110 10.1.1 lets a client).
+ * (M5's client, C5) HTTPASM_REQUEST_PIN is kept too, and the request's connection: "Pinned connections" says of both. A
+ * connection that is no number of this server's: -EINVAL.
  * Footgun: httpasm_server_destroy frees the workers - a post that may run during or after it reads freed memory;
  * stop the server, and let every posting thread finish its call, before destroying it. Only on a worker that ends
  * through a failed start does done run on another thread: the one that called httpasm_server_start (only a post held

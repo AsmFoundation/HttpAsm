@@ -54,7 +54,7 @@ struc httpasm_request
     .error:             resw 1  ; HTTPASM_ERROR_* when parsing failed, else 0
     .reserved0:         resw 1
     .reserved1:         resd 1
-    .reserved2:         resq 1
+    .connection:        resq 1  ; (M5's client, C5) an upstream's request: the pinned connection it must go over; 0: any
 endstruc
 
 ; httpasm_request.flags
@@ -70,6 +70,8 @@ HTTPASM_REQUEST_EARLY_DATA      equ 0x0100  ; (HTTPS, M2 step 5) the request's h
                                             ; data: replayable (RFC 8470: 425 unless harmless twice)
 HTTPASM_REQUEST_PUSHED          equ 0x0200  ; (M4 step 8) a request the server promised itself (server push:
                                             ; httpasm_exchange_push) - its exchange answers a PUSH_PROMISE
+HTTPASM_REQUEST_PIN             equ 0x0400  ; (M5's client, C5) an upstream's request: a session challenge that answers it pins its
+                                            ; connection to the caller
 HTTPASM_REQUEST_ABSOLUTE        equ 0x0800  ; (M5's client, C5) httpasm_h1_write_request: the target as an http URI, for an HTTP
                                             ; proxy (RFC 9112 3.2.2)
 
@@ -175,6 +177,10 @@ HTTPASM_ERROR_PROXY_SOCKS_METHOD    equ 0x15200     ; + the method it chose, non
 HTTPASM_ERROR_PROXY_SOCKS_USER      equ 0x15300     ; + the status that refused the user name and password (RFC 1929 2)
 HTTPASM_ERROR_PROXY_SOCKS_ANSWER    equ 0x15400     ; an answer that is no SOCKS message
 
+; (M5's client, C5) An upstream's server serves this request over HTTP/1.1 alone (HTTP/2's HTTP_1_1_REQUIRED, HTTP/3's
+; H3_VERSION_FALLBACK where no member of the upstream speaks a lower version), and did nothing of it.
+HTTPASM_ERROR_HTTP11_REQUIRED       equ 0x20000
+
 ; -----------------------------------------------------------------------------
 ; httpasm_response: what a server answers (48 octets), for httpasm_h1_write_response. flags is
 ; in and out: the writer reports how the body must be framed.
@@ -214,8 +220,8 @@ struc httpasm_response_head
     .reserved0:         resb 1
     .error:             resw 1  ; HTTPASM_ERROR_* when parsing failed
     .reserved1:         resw 1
-    .reserved2:         resq 1
-    .reserved3:         resq 1
+    .connection:        resq 1  ; (M5's client, C5) the connection that waits for the request that names it; 0: none does
+    .library:           resq 1  ; (C5) the library's own (httpasm_upstream_end_point)
 endstruc
 
 HTTPASM_RESPONSE_HEAD_CONTENT_LENGTH equ 0x0001 ; the body is content_length octets

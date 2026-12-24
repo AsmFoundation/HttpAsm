@@ -371,6 +371,7 @@ extern httpasm_tls13_request_certificate ; int (connection): 0, -1 (post-handsha
 extern httpasm_tls13_negotiated      ; int (connection, *suite, *group, *scheme): 0, 1, 2, -1
 extern httpasm_tls13_version         ; int (connection): 0x0304, 0x0303 (M3 step 9), 0 before settled
 extern httpasm_tls13_peer_certificates ; int (connection, *list, *length): entries, -1 before the client's Certificate
+extern httpasm_tls_server_end_point ; int (certificate, length, uint8_t out[64]): (M5's client, C5) RFC 5929 4's hash of it; 0: none
 ; TLS 1.3's QUIC mode (M4 step 3; httpasm.h: "TLS 1.3's QUIC mode")
 extern httpasm_tls13_quic_server_init ; int (connection, config, memory, length, params, n, context, n): 0, -1
 extern httpasm_tls13_quic_client_init ; int (connection, config, memory, length, options, params, n): as client_init
@@ -778,6 +779,8 @@ extern httpasm_upstream_alternative ; int (upstream, member, httpasm_alt_svc *, 
                                     ;  there, or (NULL, NULL) at its own address again; from any thread
 extern httpasm_upstream_network_changed ; void (upstream): (C4c) alternatives that do not persist, and every failure, forgotten
 extern httpasm_upstream_tunnel_authorize ; int (server, uint64_t tunnel, value, length): (C5) on_tunnel's answer, from any thread
+extern httpasm_upstream_unpin       ; int (server, uint64_t connection): (C5) a pinned connection back to its pool, from any thread
+extern httpasm_upstream_end_point   ; int (httpasm_client_response *answer, uint8_t out[64]): (C5) what binds a token to its TLS; 0: nothing
 extern httpasm_exchange_send        ; int (exchange, upstream, request, body, length, done, context)
 extern httpasm_upstream_post        ; int (server, upstream, request, body, length, done, context): from any thread (M5's client)
 extern httpasm_upstream_post_borrowed ; int (server, upstream, request, body, length, done, context): the body lent until done() (M5's client, C1)

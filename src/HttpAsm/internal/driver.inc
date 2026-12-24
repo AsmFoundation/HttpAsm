@@ -1557,6 +1557,14 @@ struc uanswer
     .octets:                    ; the value: a secret (ha_tunnel_answer_free wipes it)
 endstruc
 UANSWER_WORKER      equ 24      ; a number's lowest bits: the index of the worker that asked
+; (C5) An unpin on its way to the worker (httpasm_upstream_unpin): a record on the posts' stack too, told by its mark. Its number is made
+; as a question's is, with the top bit set: a question's never has it, so neither is ever taken for the other (pinned.asm).
+struc unpin
+    .next:              resq 1
+    .number:            resq 1
+    .mark:              resq 1  ; HA_POST_UNPIN
+endstruc
+UNPIN_TOP           equ 63      ; that bit
 ; (C4e) One member's keeping place, every worker's: TLS sessions and address tokens, each used once, the newest first. All are of the
 ; endpoint that gave the newest.
 US_KEPT             equ 8       ; of each kind at most: a server gives one or two a connection, and each later connection - one a
@@ -1645,6 +1653,8 @@ struc upool
                                 ; HTTP/1.1 on this worker (the downgrade, uh2.asm): its requests go the
                                 ; HTTP/1.1 way from then, as .NET's pool stops trying HTTP/2 - until a
                                 ; connection of it chooses h2 again (ha_uh2_adopt clears it)
+    .pinned:            resq 1  ; (C5) its connections that wait for a request that names them (US_PINNED, chained as idle ones are,
+                                ; by upx.next_idle and .prev_idle): pinned.asm's. On no idle list, so no other request finds one
 endstruc
 ; One request on its way (httpasm_exchange_send): serialized once, so a retry on another
 ; connection sends the very same octets, and the caller's request may live on its stack.
@@ -1767,6 +1777,7 @@ struc usend
     .h3_stream:         resq 1  ; (C4a) an HTTP/3 stream's own state (struc uh3s: its reader, the octets QUIC still
                                 ; reads), or 0: HTTP/2's, or a stream that left its connection
     .h2_response:       resb httpasm_client_response_size  ; the answer done() gets, built here
+    .pin:               resq 1  ; (C5) the pinned connection a post names (httpasm_request.connection): it goes over that one or over none; 0: any
 endstruc
 ; usend.h2_flags (uh2.asm)
 UH2S_FINAL          equ 1       ; the final head came: DATA and trailers may follow
@@ -1914,6 +1925,8 @@ UH2F_EARLY          equ 2097152 ; (C4e) HTTP/3 shaking hands with a session that
                                 ; (ha_uh3_early), streams already; until the handshake's end, or another takes them
 UH2F_SECURE         equ 4194304 ; (C5) its member speaks TLS: its requests' :scheme is https. The member says it, not the connection's having a
                                 ; layer, which may be a proxy's before an origin in the clear
+UH2F_LOWER          equ 8388608 ; (C5) its GOAWAY's code was HTTP_1_1_REQUIRED: what the server did not take is not sent again, for the next
+                                ; connection of HTTP/2 would hear the same: it ends -HTTPASM_ERROR_HTTP11_REQUIRED
 
 ; -----------------------------------------------------------------------------
 ; (M5's client, C4a) HTTP/3 in the upstream client (uh3.asm; docs/DESIGN.md section 7, "C4a's design"): a connection to a
@@ -2074,6 +2087,9 @@ UST_RELAYED         equ 131072  ; (C4e) it carries Early-Data (an intermediary's
                                 ; is its answer
 UST_SECRET          equ 262144  ; (C5) a secret is among its octets (.bytes, .length: a proxy's user name and password): HA_FREE_OCTETS
                                 ; wipes them. Set before the record is known to another thread; gone with the wipe
+UST_PIN             equ 524288  ; (C5) HTTPASM_REQUEST_PIN: a session challenge that answers it pins its connection (pinned.asm)
+UST_PIN_SHIFT       equ 9       ; from the request's flag
+    times -(HTTPASM_REQUEST_PIN << UST_PIN_SHIFT != UST_PIN) db 0   ; (an assembly-time check: emits nothing)
 ; HA_FREE_OCTETS record: (C5) a request's octets (usend.bytes) go, wiped before where a secret is among them - every free of theirs is this
 ; one, so that no way a request can end leaves one behind. The register given must be one a call keeps. .bytes stays as it was: whoever
 ; goes on with the record writes it. Clobbers the caller-saved registers.
@@ -2094,8 +2110,11 @@ PIECE_MARK          equ httpasm_upstream_piece.library + 16     ; HA_POST_PIECE,
 HA_POST_PIECE       equ 1                                       ; no done() is at 1: a record whose done() this is, is
                                                                 ; a piece
 HA_POST_TUNNEL      equ 2                                       ; (C5) nor at 2: on_tunnel's answer (struc uanswer)
+HA_POST_UNPIN       equ 3                                       ; (C5) nor at 3: an unpin (struc unpin)
     times -(uanswer.next != usend.next) db 0                    ; (assembly-time checks: they emit nothing)
     times -(uanswer.mark != usend.done) db 0
+    times -(unpin.next != usend.next) db 0
+    times -(unpin.mark != usend.done) db 0
 HA_READ_DRAIN       equ 0x80000000  ; .read_flags' mark of a drain's post - never a read's flag: httpasm_upstream_read
                                 ; refuses every flag but HTTPASM_UPSTREAM_READ_FILL
 ; What follows a C_UPSTREAM conn in its block (UPX: its offset).
@@ -2138,6 +2157,7 @@ struc upx
     .alt_hash:          resq 1
     .alt_ms:            resq 1
     .tunnel:            resq 1  ; (C5) its way through a proxy, while the dial is on it (struc utunnel: tunnel.asm); 0: open, or none to go
+    .pinned:            resq 1  ; (C5) the number under which the answer in hand pinned it, or the one it waits with (US_PINNED); 0: not pinned
 endstruc
 ; An answer whose input passes this moves once into a mapping of its own, which then grows with
 ; mremap: the kernel moves page tables, not octets, so a 64 MiB answer is never copied as it grows
@@ -2181,6 +2201,9 @@ US_H2               equ 12      ; (M5's client, C3a) an H2C member's connection 
 US_HELD             equ 13      ; (C4c) a race's TCP side, connected: its TLS handshake waits a moment for QUIC's answer
                                 ; (race.asm) - IN: the server's close. One of the handshake's states to every range
                                 ; compare, as its number says: above US_HANDSHAKE
+US_PINNED           equ 14      ; (C5) idle, but for one request alone, which names it: IN, as US_IDLE (pinned.asm). Above the
+                                ; handshake's states too, so that an answer's event compares no more than before: the range
+                                ; compares look for it where they look for a handshake
 ; Defaults of httpasm_upstream_options (DESIGN.md, phase G: Caddy's settings for the homelab's
 ; applications, which fastrun's activators depend on)
 HA_UP_CONNECT_MS    equ 3000
@@ -2194,6 +2217,7 @@ HA_UP_PING_TIMEOUT_MS equ 20000 ; (C3c) .NET's SocketsHttpHandler.KeepAlivePingT
 HA_UP_QUIC_REST_MS  equ 600000  ; (C4c) .NET's: an authority whose HTTP/3 failed is not tried for 10 minutes
 HA_UP_MAX_RESPONSE  equ 64 * 1024 * 1024    ; the owner: past 8 MiB, grow rather than fail
 HA_UP_HEAP_INITIAL  equ 64      ; timer slots to start with; the heap doubles as it needs
+HA_UP_PINNED_MS     equ 120000  ; (C5) a pinned connection waits this long at most, whatever response_ms: .NET's handler gives none
 ; (M5's client, C0) worker.up_posted's value while no thread of the worker takes its posts: never a
 ; record's address (malloc's are 16-aligned), and above 0 (an open, empty stack), so "anything to
 ; take" is one unsigned compare (above HA_POSTS_CLOSED).
@@ -2236,6 +2260,10 @@ extern ha_up_quiet          ; (rdi = conn, C_READ_PAUSED): stream_quiet - it wai
 extern ha_up_tls_layer      ; (rdi = conn, rsi = configuration, rdx = options) -> eax 0, -ENOMEM, -EINVAL: a TLS layer on top, its hello due
 extern ha_up_tls_shake      ; (rdi = conn) -> eax 0 the top layer's handshake ended, 1 it waits, 2 it failed: esi = error, edx = UF_*
 extern ha_up_wipe           ; (rdi = octets, or 0, rsi = count): zeroed; rdi kept; clobbers rax, rcx
+; and pinned.asm's connections
+extern ha_up_assign         ; (rdi = conn, off every list, found open, rsi = usend): up_assign - it carries the request
+extern ha_up_idle           ; (rdi = conn, its last answer done with): up_idle - idle: on its list, its timer the keep-alive
+extern ha_up_tls_idle       ; (rdi = conn) -> eax 0 or -1: utls_idle - whether an idle TLS connection is still good
 extern ha_up_unsecret       ; (rdi = usend, UST_SECRET): its octets wiped, the mark gone; clobbers rax, rcx, rdx, rsi, rdi
 ; tunnel.asm's entries: an upstream's proxy, and a dial's way through it
 extern ha_tunnel_create     ; (rdi = upstream, rsi = httpasm_upstream_proxy *) -> eax 0, -EINVAL, -EOPNOTSUPP, -ENOMEM
@@ -2248,6 +2276,14 @@ extern ha_tunnel_over       ; (rdi = conn): the dial's window ended in an upstre
 extern ha_tunnel_drop       ; (rdi = conn): its way's block wiped and freed
 extern ha_tunnel_answered   ; (rdi = worker, rsi = struc uanswer): on_tunnel's answer came
 extern ha_tunnel_answer_free    ; (rdi = struc uanswer): wiped and freed
+; pinned.asm's entries (C5): a connection that a request can keep
+extern ha_pin_worker        ; (rdi = server, rsi = a number) -> rax the worker it names, or 0: none can have had it; clobbers rcx, rdx
+extern ha_pin_answer        ; (rdi = conn, a final head whole, its request UST_PIN) -> eax 0, 1 it pins, 2 it would, its content first
+extern ha_pin_wait          ; (rdi = conn, upx.pinned set, its answer done with): US_PINNED, for the request that names it
+extern ha_pin_take          ; (rdi = pool, rsi = usend, .pin set): over that connection, or done() hears why not
+extern ha_pin_released      ; (rdi = worker, rsi = struc unpin): an unpin came
+extern ha_pin_unlink        ; (rdi = conn, US_PINNED): off its pool's list; clobbers rax, rcx, rdx
+extern ha_pin_close         ; (rdi = pool): every connection that waits there closes
 ; uh2.asm's entries (HTTP/2 to an H2C member)
 extern ha_uh2_take          ; (rdi = pool, esi = member, rdx = usend) -> eax 0, or -errno with edx as ha_up_open's
 extern ha_uh2_connected     ; (rdi = conn): its dial ended well: the preface, the queued streams

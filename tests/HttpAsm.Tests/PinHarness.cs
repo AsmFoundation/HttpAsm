@@ -1,0 +1,335 @@
+using System.Collections.Concurrent;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// One message of an exchange that authenticates a connection, or any other request a test posts beside it: what goes into httpasm_request, and
+/// which of the posts carries it.
+/// </summary>
+/// <param name="Authorization">Its Authorization value, or null: none.</param>
+/// <param name="Connection">httpasm_request.connection: the pinned connection it names, or 0.</param>
+/// <param name="Mode">How it is posted, and its body handed over.</param>
+internal sealed record PinMessage(string? Authorization = null, ulong Connection = 0, UpstreamExpectTests.Mode Mode = UpstreamExpectTests.Mode.Copied)
+{
+    /// <summary>The request's HTTPASM_REQUEST_* flags: it may pin its connection, unless a test says otherwise.</summary>
+    public uint Flags { get; init; } = Abi.RequestPin;
+
+    /// <summary>The method; null: GET without a body, POST with one.</summary>
+    public string? Method { get; init; }
+
+    /// <summary>The target.</summary>
+    public string Target { get; init; } = "/";
+
+    /// <summary>The body, or null. An upload has one.</summary>
+    public byte[]? Body { get; init; }
+
+    /// <summary>The field that carries <see cref="Authorization"/>.</summary>
+    public string Field { get; init; } = "Authorization";
+
+    /// <summary>Runs on the worker inside done() or head(), once the answer is recorded: a test's hold on that moment.</summary>
+    public Action<StreamCall>? OnAnswer { get; init; }
+}
+
+/// <summary>(M5's client, C5) What the streamed posts' engine has for pinned connections.</summary>
+internal sealed unsafe partial class StreamEngine
+{
+    /// <summary>Posts a message, its body in whichever way it says. An upload's pieces are not sent: <see cref="Message"/> does that.</summary>
+    /// <param name="server">The server: this engine's, or 0 for a NULL.</param>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="message">It.</param>
+    /// <param name="call">The call, kept by the engine; released already where the post was refused.</param>
+    /// <returns>The post's result.</returns>
+    public int TryMessage(nint server, nint upstream, PinMessage message, out StreamCall call)
+    {
+        call = new StreamCall(this, pull: true) { OnAnswer = message.OnAnswer };
+        byte[] body = message.Body ?? [];
+        string method = message.Method ?? (message.Body is null ? "GET" : "POST");
+        const string authority = "post.test";
+        using var fields = new NativeFields(message.Authorization is null ? [] : [(message.Field, message.Authorization)]);
+        byte[] text = Encoding.Latin1.GetBytes(method + message.Target + authority);
+        nint stream = 0;
+        int result;
+        fixed (byte* t = text)
+        fixed (byte* b = body)
+        {
+            var request = new HttpRequest
+            {
+                Method = t, MethodLength = (uint)method.Length,
+                Target = t + method.Length, TargetLength = (uint)message.Target.Length,
+                Authority = t + method.Length + message.Target.Length, AuthorityLength = (uint)authority.Length,
+                Fields = fields.Pointer, FieldCount = fields.Count, Flags = message.Flags, Connection = message.Connection,
+            };
+            byte* lent = body.Length > 0 && message.Mode is UpstreamExpectTests.Mode.Borrowed or UpstreamExpectTests.Mode.Lent ? call.Own(body) : null;
+            nuint length = (nuint)body.Length;
+            nint head = StreamCall.HeadCallback, each = StreamCall.BodyCallback;
+            result = message.Mode switch
+            {
+                UpstreamExpectTests.Mode.Copied => Native.UpstreamPost(server, upstream, &request, b, length, head, call.Context),
+                UpstreamExpectTests.Mode.Borrowed => Native.UpstreamPostBorrowed(server, upstream, &request, lent, length, head, call.Context),
+                UpstreamExpectTests.Mode.Streamed =>
+                    Native.UpstreamPostStreamed(server, upstream, &request, b, length, StreamAbi.Pull, head, each, call.Context),
+                UpstreamExpectTests.Mode.Lent =>
+                    Native.UpstreamPostStreamed(server, upstream, &request, lent, length, StreamAbi.Pull | StreamAbi.Lent, head, each, call.Context),
+                _ => Native.UpstreamPostUpload(server, upstream, &request, message.Mode == UpstreamExpectTests.Mode.Upload ? length : UploadAbi.LengthUnknown,
+                    StreamAbi.Pull, head, each, StreamCall.SentCallback, call.Context, &stream),
+            };
+        }
+
+        call.Upload = stream;
+        if (result != 0)
+        {
+            Forget(call);
+        }
+
+        return result;
+    }
+
+    /// <summary>Posts a message; an upload's body follows at once in three pieces, as far as the upload lives.</summary>
+    /// <param name="upstream">The upstream.</param>
+    /// <param name="message">It.</param>
+    /// <returns>The call (the engine releases it).</returns>
+    /// <exception cref="InvalidOperationException">The post was refused.</exception>
+    public StreamCall Message(nint upstream, PinMessage message)
+    {
+        int result = TryMessage(Server, upstream, message, out StreamCall call);
+        if (result != 0)
+        {
+            throw new InvalidOperationException($"the post was refused: {result}");
+        }
+
+        if (call.Upload != 0)
+        {
+            byte[] body = message.Body!;
+            int third = body.Length / 3;
+            try
+            {
+                Assert.Equal(0, call.Send(body.AsSpan(0, third)));
+                Assert.Equal(0, call.Send(body.AsSpan(third, third)));
+                Assert.Equal(0, call.Send(body.AsSpan(2 * third), last: true));
+            }
+            catch (InvalidOperationException)
+            {
+                // Its request ended already: it named a connection that is gone. Nothing takes the rest.
+            }
+        }
+
+        return call;
+    }
+
+    /// <summary>httpasm_upstream_unpin on this engine's server.</summary>
+    /// <param name="connection">The number.</param>
+    /// <returns>Its result.</returns>
+    public int Unpin(ulong connection) => Native.UpstreamUnpin(Server, connection);
+
+    /// <summary>Runs an action on the worker, between two of its turns' posts: a request to a port that refuses it, whose done() runs it.</summary>
+    /// <param name="act">The action: it may hold the worker for a while.</param>
+    /// <param name="nowhere">An upstream on a closed port, FAIL_FAST.</param>
+    /// <returns>The call: done once its head() ran.</returns>
+    public StreamCall OnWorker(nint nowhere, Action act) =>
+        Message(nowhere, new PinMessage { Flags = 0, OnAnswer = _ => act() });
+}
+
+/// <summary>(M5's client, C5) What a streamed post's record has for pinned connections.</summary>
+internal sealed unsafe partial class StreamCall
+{
+    /// <summary>The answer's httpasm_response_head.connection: the number of the connection it pinned, 0 for none.</summary>
+    public ulong Connection { get; private set; }
+
+    /// <summary>What httpasm_upstream_end_point wrote inside the callback: empty where it said 0.</summary>
+    public byte[] EndPoint { get; private set; } = [];
+
+    /// <summary>The answer's field lines, "Name: value".</summary>
+    public List<string> Lines { get; } = [];
+
+    /// <summary>Runs on the worker inside done() or head(), once the answer is recorded.</summary>
+    public Action<StreamCall>? OnAnswer { get; init; }
+
+    /// <summary>Waits for the answer to its last octet: a streamed body is read to its end.</summary>
+    /// <returns>This.</returns>
+    public StreamCall Finish()
+    {
+        WaitHead();
+        Assert.Empty(Failures);
+        if (Stream != 0)
+        {
+            Assert.Equal(1, ReadToEnd(1 << 16));
+        }
+
+        return this;
+    }
+
+    /// <summary>Its error and its answer's status, once <see cref="Finish"/> or <see cref="WaitHead"/> returned: what most tests compare.</summary>
+    public (int Error, int Status) Outcome => (HeadError, Status);
+
+    /// <summary>The answer's body, however it came.</summary>
+    public string Text => WholeBody ?? Encoding.Latin1.GetString(Body);
+
+    /// <summary>head(), or done(): what an answer says of its connection, read while it may be.</summary>
+    /// <param name="response">The answer, or null: a failure.</param>
+    partial void Answered(ClientResponse* response)
+    {
+        if (response is not null)
+        {
+            Connection = response->Head.Connection;
+            byte* hash = stackalloc byte[64];
+            EndPoint = new ReadOnlySpan<byte>(hash, Native.UpstreamEndPoint(response, hash)).ToArray();
+            for (uint i = 0; i < response->Head.FieldCount; i++)
+            {
+                HttpField f = response->Head.Fields[i];
+                Lines.Add(Encoding.Latin1.GetString(f.Name, (int)f.NameLength) + ": " + Encoding.Latin1.GetString(f.Value, (int)f.ValueLength));
+            }
+        }
+    }
+}
+
+/// <summary>
+/// An origin's side of a scheme that authenticates connections, in NTLM's shape and with none of its cryptography: "NTLM one-NAME" is answered 401 with
+/// "NTLM challenge-NAME", "NTLM two-NAME" on the same connection opens it for NAME, and from then on every request there is NAME's. It keeps a record
+/// of whatever may never happen: a message on a connection that did not see the one before, or a stranger's request between two.
+/// </summary>
+internal sealed class SessionOrigin
+{
+    /// <summary>What a connection has seen.</summary>
+    /// <param name="Stage">0: nothing; 1: message one; 2: it is open.</param>
+    /// <param name="Name">Whose.</param>
+    private sealed record State(int Stage, string Name);
+
+    /// <summary>Each connection's state.</summary>
+    private readonly ConcurrentDictionary<int, State> states = new();
+
+    /// <summary>What went wrong, a sentence each: a test asserts it empty.</summary>
+    public ConcurrentQueue<string> Violations { get; } = new();
+
+    /// <summary>What an open connection says to a request, after "in " and the name.</summary>
+    public string Body { get; init; } = "";
+
+    /// <summary>It is a proxy: it refuses with 407 and Proxy-Authenticate.</summary>
+    public bool IsProxy { get; init; }
+
+    /// <summary>The answer to one request, by the connection it came on.</summary>
+    /// <param name="r">The request.</param>
+    /// <returns>The answer; the connection stays open.</returns>
+    public UpstreamReply Answer(UpstreamRequest r) => UpstreamReply.Raw(Text(r.Connection, r.Header("Authorization"), r.Target));
+
+    /// <summary>The answer's octets.</summary>
+    /// <param name="connection">The connection.</param>
+    /// <param name="authorization">The request's Authorization, or a proxy's Proxy-Authorization, or null.</param>
+    /// <param name="target">Its target: "/open" is for everybody, but on a connection in the middle of an exchange.</param>
+    /// <returns>Them.</returns>
+    public string Text(int connection, string? authorization, string target)
+    {
+        State state = states.GetValueOrDefault(connection) ?? new State(0, "");
+        if (authorization?.StartsWith("NTLM one-", StringComparison.Ordinal) == true)
+        {
+            string name = authorization["NTLM one-".Length..];
+            if (state.Stage == 1)
+            {
+                Violations.Enqueue($"connection {connection}: message one of {name} in the middle of {state.Name}'s");
+            }
+
+            states[connection] = new State(1, name);
+            return Refuse($"NTLM challenge-{name}");
+        }
+
+        if (authorization?.StartsWith("NTLM two-", StringComparison.Ordinal) == true)
+        {
+            string name = authorization["NTLM two-".Length..];
+            if (state != new State(1, name))
+            {
+                Violations.Enqueue($"connection {connection}: message two of {name} where {state} was");
+                return Refuse("NTLM");
+            }
+
+            states[connection] = state = new State(2, name);
+        }
+        else if (state.Stage == 1)
+        {
+            Violations.Enqueue($"connection {connection}: a request to {target} in the middle of {state.Name}'s exchange");
+        }
+
+        return state.Stage == 2 ? Say($"in {state.Name}{Body}") : target == "/open" ? Say("open") : Refuse("NTLM");
+    }
+
+    /// <summary>A 200 with this body.</summary>
+    /// <param name="body">It.</param>
+    /// <returns>Its octets.</returns>
+    private static string Say(string body) => $"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n\r\n{body}";
+
+    /// <summary>A 401, or a proxy's 407, with this challenge.</summary>
+    /// <param name="challenge">It.</param>
+    /// <returns>Its octets.</returns>
+    private string Refuse(string challenge) => (IsProxy ? $"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: {challenge}"
+        : $"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}") + "\r\nContent-Length: 2\r\n\r\nno";
+}
+
+/// <summary>A raw origin's reading of one request after the other on a connection: its head, and its body whichever way it is framed.</summary>
+/// <param name="socket">The connection, or a TLS bridge's inner end of it.</param>
+internal sealed class RequestReader(Socket socket)
+{
+    /// <summary>The octets read and not yet a request's.</summary>
+    private readonly List<byte> input = [];
+
+    /// <summary>Room for a read.</summary>
+    private readonly byte[] buffer = new byte[65536];
+
+    /// <summary>The head of the request read last, or "".</summary>
+    public string Head { get; private set; } = "";
+
+    /// <summary>How many octets lie behind the head that nobody asked for yet: what the client sent of a body unbidden.</summary>
+    public int Ahead => input.Count;
+
+    /// <summary>Reads the next request's head.</summary>
+    /// <returns>False: the connection ended before it.</returns>
+    public bool ReadHead()
+    {
+        while (true)
+        {
+            for (int i = 0; i + 3 < input.Count; i++)
+            {
+                if (input[i] == '\r' && input[i + 1] == '\n' && input[i + 2] == '\r' && input[i + 3] == '\n')
+                {
+                    Head = Encoding.Latin1.GetString(input.GetRange(0, i).ToArray());
+                    input.RemoveRange(0, i + 4);
+                    return true;
+                }
+            }
+
+            int n = socket.Receive(buffer);
+            if (n == 0)
+            {
+                return false;
+            }
+
+            input.AddRange(buffer.AsSpan(0, n));
+        }
+    }
+
+    /// <summary>A field of the last head.</summary>
+    /// <param name="name">Its name.</param>
+    /// <returns>Its value, or null.</returns>
+    public string? Field(string name) => Head.Split("\r\n").Skip(1).Select(l => l.Split(": ", 2))
+        .FirstOrDefault(p => string.Equals(p[0], name, StringComparison.OrdinalIgnoreCase))?[1];
+
+    /// <summary>Reads the body the last head announced.</summary>
+    /// <returns>It; null when the connection ended inside it.</returns>
+    public byte[]? ReadBody()
+    {
+        if (Field("Transfer-Encoding") is not null)
+        {
+            return StreamOrigin.ReadChunked(socket, input, buffer, []);
+        }
+
+        int length = int.Parse(Field("Content-Length") ?? "0", System.Globalization.CultureInfo.InvariantCulture);
+        if (!StreamOrigin.Fill(socket, input, buffer, length))
+        {
+            return null;
+        }
+
+        byte[] body = [.. input.GetRange(0, length)];
+        input.RemoveRange(0, length);
+        return body;
+    }
+}

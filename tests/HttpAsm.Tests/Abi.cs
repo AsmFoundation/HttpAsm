@@ -89,8 +89,8 @@ internal unsafe struct HttpRequest
     /// <summary>Unused.</summary>
     public uint Reserved1;
 
-    /// <summary>Unused.</summary>
-    public ulong Reserved2;
+    /// <summary>(M5's client, C5) The pinned connection a post goes over, as an answer's head named it; 0: any.</summary>
+    public ulong Connection;
 }
 
 /// <summary>httpasm_h1_limits (httpasm.h): 16 octets; zero fields take the defaults.</summary>
@@ -186,11 +186,11 @@ internal unsafe struct ResponseHead
     /// <summary>Unused.</summary>
     public ushort Reserved1;
 
-    /// <summary>Unused.</summary>
-    public ulong Reserved2;
+    /// <summary>(M5's client, C5) The pinned connection an upstream's answer came over, which waits for the request that names it; 0: none.</summary>
+    public ulong Connection;
 
-    /// <summary>Unused.</summary>
-    public ulong Reserved3;
+    /// <summary>(C5) The library's own: what httpasm_upstream_end_point finds the connection by.</summary>
+    public ulong Library;
 }
 
 /// <summary>httpasm_h1_chunked (httpasm.h): the chunked decoder's state, 32 octets.</summary>
@@ -1183,6 +1183,10 @@ internal static class Abi
     /// <summary>HTTPASM_REQUEST_EARLY_DATA (HTTPS, M2 step 5): the head began in TLS 0-RTT data,
     /// which an attacker may replay - the handler's to refuse (425) or act on.</summary>
     public const uint RequestEarlyData = 0x0100;
+
+    /// <summary>HTTPASM_REQUEST_PIN (M5's client, C5): a post whose answer, when it is a challenge of NTLM's or Negotiate's, pins its
+    /// connection.</summary>
+    public const uint RequestPin = 0x0400;
 
     /// <summary>HTTPASM_REQUEST_ABSOLUTE (M5's client, C5): the request writer names the target whole, for an HTTP proxy.</summary>
     public const uint RequestAbsolute = 0x0800;
