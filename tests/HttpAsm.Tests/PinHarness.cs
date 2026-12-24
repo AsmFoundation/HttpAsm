@@ -265,6 +265,37 @@ internal sealed class SessionOrigin
         : $"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}") + "\r\nContent-Length: 2\r\n\r\nno";
 }
 
+/// <summary>The library's own sockets, which only this process's descriptors show.</summary>
+internal static unsafe class OwnSocket
+{
+    /// <summary>Ends the sending side of the library's end of a connection: it goes on looking open to a read, and the next write fails at once, with
+    /// nothing written. No server can bring that about at a moment of a test's choosing.</summary>
+    /// <param name="port">The port it is bound to: the origin's peer.</param>
+    /// <param name="origin">The port it is connected to.</param>
+    /// <exception cref="InvalidOperationException">No socket of this process has both, or it could not be shut down.</exception>
+    public static void EndWriting(int port, int origin)
+    {
+        byte* address = stackalloc byte[128];                               // sockaddr_storage
+        foreach (string entry in Directory.EnumerateFileSystemEntries("/proc/self/fd"))
+        {
+            int fd = int.Parse(Path.GetFileName(entry), System.Globalization.CultureInfo.InvariantCulture);
+            int length = 128;
+            if (Native.SocketName(fd, address, ref length) != 0 || *(ushort*)address != 2 || ((address[2] << 8) | address[3]) != port)
+            {
+                continue;                                                   // (2: AF_INET)
+            }
+
+            length = 128;
+            if (Native.PeerName(fd, address, ref length) == 0 && ((address[2] << 8) | address[3]) == origin && Native.ShutdownSocket(fd, 1) == 0)
+            {
+                return;
+            }
+        }
+
+        throw new InvalidOperationException($"no socket of this process goes from port {port} to {origin}");
+    }
+}
+
 /// <summary>A raw origin's reading of one request after the other on a connection: its head, and its body whichever way it is framed.</summary>
 /// <param name="socket">The connection, or a TLS bridge's inner end of it.</param>
 internal sealed class RequestReader(Socket socket)

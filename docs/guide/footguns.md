@@ -37,6 +37,9 @@
 - **Without `httpasm_client_limit`, the server sets the cost:** `timeout_ms` bounds each wait, not their sum.
 - **With 0-RTT, the handshake's failures fail the next call,** not the connect.
 - **Every pointer in an answer dies at the client's next call.**
+- **A tunnel's value may be good once.** An upstream behind a proxy sends its options' `Proxy-Authorization` with every CONNECT, which Basic allows and
+  Digest does not: a scheme that never says the same twice belongs in `on_tunnel`.
+- **`on_tunnel` runs on a worker, whose other connections wait meanwhile.** Return 1 and answer from another thread when the value takes time.
 
 ## QUIC
 

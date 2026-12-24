@@ -19,6 +19,8 @@ core's codecs and engines from them. It lives in `src/HttpAsm/`, one file per pa
 | `client.asm`, `client_quic.asm` | The client: HTTP/1.1 in the clear or over TLS, and HTTP/3 over QUIC |
 | `upstream.asm`, `uh2.asm`, `uh3.asm` | The upstream client, asynchronous on the workers: its pools and HTTP/1.1, HTTP/2, HTTP/3 |
 | `race.asm`, `altsvc.asm`, `sessions.asm` | Which of HTTP/3 and TCP carries an origin's requests, where its HTTP/3 is, and what later connections resume |
+| `tunnel.asm` | The upstream client's way through a proxy: requests to one that reads them, tunnels by CONNECT and SOCKS |
+| `pinned.asm` | The upstream client's connections that one caller keeps for its next request, as NTLM and Negotiate need |
 | `proxy.asm` | The proxy: a handler that routes requests by host to upstreams |
 | `fetch.asm`, `online.asm` | Fetching what certificates name, and online verification with its shared cache |
 | `trust.asm` | Trust stores from files and directories |
@@ -56,3 +58,4 @@ the connection's socket with the worker's UDP sockets and a QUIC connection per 
 - [Timers and timeouts](timers.md): the idle windows, the minimum data rate, QUIC's timer heap.
 - [The client](client.md): HTTP/1.1, HTTPS and HTTP/3 from the calling thread.
 - [The upstream client](upstream.md): HTTP/1.1, HTTP/2 and HTTP/3 on the workers, posted from any thread.
+- [Proxies and tunnels](tunnels.md): that client behind an HTTP proxy or a SOCKS server.
