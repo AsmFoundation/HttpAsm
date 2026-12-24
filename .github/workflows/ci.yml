@@ -296,6 +296,11 @@ jobs:
       - *build
       - *openssl
 
+      - name: The archives that peers are built from, each pinned (tests/tools.sh)
+        # nghttp3's, OpenSSL's, ngtcp2's and curl's: tests/interop/run.sh builds peers from them, and one whose archive is not there
+        # fails the run. (The tests and the fuzzers fetch theirs themselves; until 2026-12-24 the tests ran first, on the same machine.)
+        run: bash tests/tools.sh
+
       - name: Interop peers - the system's (GnuTLS, nginx, h2o, nghttp and nghttpd; ninja for BoringSSL's bssl; NSS's certutil for the browsers' HTTP/3; msquic for .NET's)
         # (installing nginx and h2o starts their services on ports 80 and 443; the cases run their
         # own instances on free ports; (M4 step 8) nghttp2-client's nghttp takes HTTP/2 pushes;
