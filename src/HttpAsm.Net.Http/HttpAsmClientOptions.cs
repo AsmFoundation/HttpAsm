@@ -1,3 +1,5 @@
+using System.Net;
+
 namespace HttpAsm.Net.Http;
 
 /// <summary>
@@ -13,9 +15,11 @@ namespace HttpAsm.Net.Http;
 /// C3c adds .NET's HTTP/2 options - <see cref="EnableMultipleHttp2Connections"/>, <see cref="KeepAlivePingDelay"/>,
 /// <see cref="KeepAlivePingTimeout"/> and <see cref="KeepAlivePingPolicy"/> -, C3e
 /// <see cref="Http2ConnectionPerWorker"/>, the HTTP/2 connection model that lost the default, C4d .NET's
-/// <see cref="EnableMultipleHttp3Connections"/>, and C4e <see cref="EnableEarlyData"/>; the other options of the
-/// design's list (redirects, decompression, cookies, credentials, pipelining) come with the phases that build them,
-/// each refused with the fix named until then rather than silently ignored. Like .NET's own handler, no option bounds
+/// <see cref="EnableMultipleHttp3Connections"/>, and C4e <see cref="EnableEarlyData"/>. C5 adds what lies above the connection -
+/// <see cref="MaxRedirects"/>, <see cref="Cookies"/>, <see cref="Decompression"/>, <see cref="Credentials"/>,
+/// <see cref="PreAuthenticate"/>, <see cref="Proxy"/> and <see cref="DefaultProxyCredentials"/> -: one setting for each thing, where 0
+/// or null turns it off, so that no two can disagree (the owner's pick of 2026-12-24, "Short, one each");
+/// <see cref="SocketsHttpHandlerOptions"/> has .NET's names for all of them and converts to these. Like .NET's own handler, no option bounds
 /// a response's wait: <see cref="System.Net.Http.HttpClient.Timeout"/> and the request's token do, and either ends the
 /// request at once.
 /// </remarks>
@@ -367,6 +371,113 @@ public sealed class HttpAsmClientOptions
     /// </remarks>
     public bool Http2ConnectionPerWorker { get; set; }
 
+    /// <summary>
+    /// (C5) How many redirects a request follows, one after another; 50 by default, as .NET's handler. 0 follows none: a 3xx answer is
+    /// handed back as it came, its Location the caller's to read. Past the limit the last 3xx answer is handed back, not an exception.
+    /// </summary>
+    /// <remarks>
+    /// Footgun: a server chooses where a redirect leads. In a program that fetches addresses other people give it, a stranger's answer
+    /// can lead to one inside its network that no stranger can reach: set 0 there, and judge each Location before following it.
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">Set below 0.</exception>
+    public int MaxRedirects
+    {
+        get => _maxRedirects;
+        set => _maxRedirects = value >= 0
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, "0 (none followed) or more");
+    }
+
+    /// <summary>50: SocketsHttpHandler's own.</summary>
+    private int _maxRedirects = 50;
+
+    /// <summary>
+    /// (C5) The cookies: kept from every answer and sent back where they belong, in HttpAsm's own store (the owner's pick of 2026-12-24,
+    /// "Ours alone"). A new one by default, as .NET's handler keeps cookies by default; null keeps none and sends none. Give one store
+    /// to several handlers to share what they know, or keep a reference to read a session's cookie.
+    /// </summary>
+    /// <remarks>
+    /// Footgun, .NET's own: one handler sends one set of cookies, whoever asks. A web server that shares a client among its users sends
+    /// one user's session with the next user's request: set null there.
+    /// </remarks>
+    public HttpAsmCookies? Cookies { get; set; } = new();
+
+    /// <summary>
+    /// (C5) The content codings undone for the caller: gzip, deflate, Brotli and Zstandard, all of them by default (the owner's pick of
+    /// 2026-12-24, "And decompress"), where .NET's handler undoes none until asked. A request then says that it takes them, and its
+    /// answer's content is read as plain octets, without the Content-Encoding and Content-Length that spoke of the coded ones.
+    /// <see cref="DecompressionMethods.None"/> asks for none and undoes none.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// While nobody set this, what a program did not ask for is kept from surprising it: a request that names its own Accept-Encoding
+    /// gets its answer as it came. Once set, whatever to, the rule is .NET's: every answer in one of these codings is decoded,
+    /// whatever the request said. Either way a request for a range asks for no coding: a range of coded octets decodes to nothing.
+    /// </para>
+    /// <para>
+    /// The type is .NET's; <c>Zstandard</c> is a member of it from .NET 11 on, and 8 under .NET 10, where
+    /// <see cref="DecompressionMethods.All"/> means it too.
+    /// </para>
+    /// </remarks>
+    public DecompressionMethods Decompression
+    {
+        get => _decompression ?? DecompressionMethods.All;
+        set => _decompression = value;
+    }
+
+    /// <summary>Null while nobody set <see cref="Decompression"/>: the codings are the same as All's, the rule is not.</summary>
+    private DecompressionMethods? _decompression;
+
+    /// <summary>(C5) Whether a program chose <see cref="Decompression"/> itself: then .NET's rule holds for a request that names its own
+    /// Accept-Encoding.</summary>
+    internal bool DecompressionIsSet => _decompression is not null;
+
+    /// <summary>
+    /// (C5) What answers a server that asks who is there (401): null, the default, leaves the 401 to the caller. A
+    /// <see cref="CredentialCache"/> ties each credential to a place and a scheme.
+    /// </summary>
+    /// <remarks>
+    /// Footgun, .NET's own: a <see cref="NetworkCredential"/> given here directly is for any server that asks, whoever it is. Only
+    /// a <see cref="CredentialCache"/> is asked again after a redirect.
+    /// </remarks>
+    public ICredentials? Credentials { get; set; }
+
+    /// <summary>
+    /// (C5) Whether <see cref="Credentials"/> go with a request before the server asks, once it asked for them at that place: it saves
+    /// the 401 and the second request each time. False by default, as in .NET's handler; the first request to a place goes without
+    /// either way.
+    /// </summary>
+    public bool PreAuthenticate { get; set; }
+
+    /// <summary>
+    /// (C5) What stands between the handler and the servers: null for nothing. While nobody set it, the system's -
+    /// <see cref="HttpClient.DefaultProxy"/>, which reads HTTP_PROXY, HTTPS_PROXY, ALL_PROXY and NO_PROXY - as for .NET's handler.
+    /// A <see cref="WebProxy"/> brings its own credentials.
+    /// </summary>
+    /// <remarks>The proxy is asked for each request, a redirect's too, where it leads (<see cref="IWebProxy.GetProxy"/>); its address
+    /// says how it is spoken to: http, https, socks4, socks4a or socks5.</remarks>
+    public IWebProxy? Proxy
+    {
+        get => _proxyIsSet ? _proxy : HttpClient.DefaultProxy;
+        set => (_proxy, _proxyIsSet) = (value, true);
+    }
+
+    /// <summary>What <see cref="Proxy"/> was set to; nothing while <see cref="_proxyIsSet"/> is false.</summary>
+    private IWebProxy? _proxy;
+
+    /// <summary>False until <see cref="Proxy"/> is set: the system's is looked up at the first request, not when options are made.</summary>
+    private bool _proxyIsSet;
+
+    /// <summary>(C5) Whether a program chose <see cref="Proxy"/> itself, null included; <see cref="DefaultProxyCredentials"/> are for the
+    /// system's alone.</summary>
+    internal bool ProxyIsSet => _proxyIsSet;
+
+    /// <summary>
+    /// (C5) What answers the system's proxy when it asks who is there (407), where <see cref="Proxy"/> was left alone and the system's
+    /// settings name no user. A proxy set there brings its own (<see cref="IWebProxy.Credentials"/>), and these are not used.
+    /// </summary>
+    public ICredentials? DefaultProxyCredentials { get; set; }
+
     /// <summary>(C3c) A keep-alive ping's window checked as .NET's handler checks its own - at least one second, or
     /// infinite - and within what the library's millisecond fields hold.</summary>
     /// <param name="value">The span.</param>
@@ -417,6 +528,14 @@ public sealed class HttpAsmClientOptions
         _keepAlivePingTimeout = _keepAlivePingTimeout,
         _keepAlivePingPolicy = _keepAlivePingPolicy,
         Http2ConnectionPerWorker = Http2ConnectionPerWorker,
+        _maxRedirects = _maxRedirects,
+        Cookies = Cookies,                          // the same store: a program reads there what the handler kept
+        _decompression = _decompression,
+        Credentials = Credentials,                  // the program's own object, asked at each challenge
+        PreAuthenticate = PreAuthenticate,
+        _proxy = _proxy,
+        _proxyIsSet = _proxyIsSet,
+        DefaultProxyCredentials = DefaultProxyCredentials,
     };
 }
 

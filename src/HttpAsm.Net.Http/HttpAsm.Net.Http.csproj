@@ -21,7 +21,36 @@
     <PackageId>HttpAsm.Net.Http</PackageId>
     <Description>An HttpClient handler whose HTTP/1.1, TLS and connections are x86-64 assembly (HttpAsm), Linux x64.</Description>
     <PackageTags>httpclient;http;tls;assembly</PackageTags>
+    <!-- Files of Stages/ began as copies of .NET's (MIT); the notice goes into the package too. -->
+    <PackageLicenseExpression>Apache-2.0 AND MIT</PackageLicenseExpression>
   </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="/" Visible="false" />
+  </ItemGroup>
+  <!--
+    Stages/ (M5's client, C5: the owner's word of 2026-12-24, "Start with a copy from .net's source code"): what lies above
+    the connection, begun as .NET's own files. One that no part has taken over yet is .NET's text as it is, which does not
+    build here, and is named below; the part that takes it over takes its line out.
+  -->
+  <ItemGroup>
+    <!-- the part "content codings" -->
+    <Compile Remove="Stages/DecompressionHandler.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- the part "redirects and cookies" -->
+    <Compile Remove="Stages/RedirectHandler.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- the part "credentials" -->
+    <Compile Remove="Stages/AuthenticationHelper.cs" />
+    <Compile Remove="Stages/AuthenticationHelper.Digest.cs" />
+    <Compile Remove="Stages/AuthenticationHelper.NtAuth.cs" />
+    <Compile Remove="Stages/PreAuthCredentialCache.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- the part "proxies" -->
+    <Compile Remove="Stages/HttpConnectionPoolManager.cs" />
+  </ItemGroup>
   <ItemGroup>
     <!-- libhttpasm.so, delivered by AsmFoundation.Sdk to runtimes/linux-x64/native/. -->
     <ProjectReference Include="../HttpAsm/HttpAsm.asmproj" />

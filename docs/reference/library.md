@@ -55,7 +55,10 @@ uint32_t httpasm_abi_version(void);
  * 93 httpasm_h3_event, 94 httpasm_h3_setting, 95 httpasm_h3_reader (HTTPASM_H3_READER_SIZE),
  * 96 httpasm_quic_seal_item, 97 httpasm_xdp_frame_view, 98 httpasm_xdp_stats,
  * 99 httpasm_upstream_member, 100 httpasm_upstream_options (phase G), 101 httpasm_proxy_route,
- * 102 httpasm_access_rule, 103 httpasm_proxy_options (phase G2), 104 httpasm_upstream_piece (M5's client, C2); 0 for
- * any other value. */
+ * 102 httpasm_access_rule, 103 httpasm_proxy_options (phase G2), 104 httpasm_upstream_piece (M5's client, C2),
+ * 105 httpasm_alt_svc (C4c), 106 httpasm_decoder_io, 110 httpasm_redirect, 111 httpasm_cookie_request,
+ * 112 httpasm_cookie, 113 httpasm_cookies_options, 114 httpasm_md5_ctx, 115 httpasm_challenge,
+ * 116 httpasm_auth_param, 117 httpasm_digest_request, 118 httpasm_upstream_proxy, 119 httpasm_socks (C5);
+ * 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 ```

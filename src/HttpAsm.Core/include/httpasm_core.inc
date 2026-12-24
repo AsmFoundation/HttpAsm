@@ -98,6 +98,21 @@ extern httpasm_sha512_224
 extern httpasm_sha512_256_init
 extern httpasm_sha512_256_final
 extern httpasm_sha512_256
+extern ha_md5_blocks        ; MD5's compression (M5's client, C5): state rdi (4 dwords), rdx 64-octet
+                            ; blocks at rsi; keeps rdi, rbx, rbp, r12-r15, and uses no vector
+                            ; register and no stack (crypto/md5.asm)
+extern httpasm_md5_init     ; the C ABI's MD5 (crypto/md5.asm), for HTTP Digest (semantics/digest.asm)
+extern httpasm_md5_update   ; and nothing else
+extern httpasm_md5_final
+extern httpasm_md5
+extern ha_base64_groups     ; ecx groups of 3 octets at r14, which lie ahead of them in the same room, ->
+                            ; 4 Base64 characters each at rbx, both moved past them, in constant time;
+                            ; clobbers rax, rcx, rdx, r8-r11, xmm0-xmm2 (asn1/pem.asm; C5)
+extern ha_base64_in_place   ; rsi octets that lie at the end of the room of their Base64 text at rdi
+                            ; -> that text, rax its length (semantics/basic.asm; C5)
+extern ha_auth_refused      ; eax = 1 when rsi[0..rcx) holds a control character or the octet r8d, in
+                            ; constant time; clobbers rcx, rdx, xmm0, xmm1, xmm3, xmm4, which the
+                            ; caller clears (semantics/basic.asm; C5)
 extern ha_aes_ct_encrypt8   ; v1 AES of eight blocks: keys rdi (expanded), esi rounds, rdx in, rcx
                             ; out (crypto/aes.asm); keeps rdi, rsi, rdx, rcx, rbx, rbp, r12-r15
 extern ha_aes_ct_expand     ; v1's round keys from key rdi to rsi ((rounds + 1) * 128 octets)

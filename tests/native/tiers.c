@@ -1803,6 +1803,41 @@ static int pem_write_tiers(long randoms)
     return 0;
 }
 
+/* basic_write_tiers (M5's client, C5): HTTP Basic's text by versions (semantics/basic.asm over asn1/pem.asm's Base64) - v1's three
+ * octets at a time, v2's twelve, loaded from four octets before them, which are the text's own room - for user names and passwords of 0
+ * to 60 octets each, in a room of exactly the text's length that ends against the guard page: every tier's text must be v1's, and v1's
+ * the Base64 written here a bit field at a time. Returns 0, or 1 at the first difference. */
+static int basic_write_tiers(long randoms)
+{
+    static const char set[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    long checked = 0;
+    for (long i = 0; i < randoms; i++) {
+        uint8_t joined[128], expected[200] = "Basic ";
+        size_t u = (size_t)(rng() % 61), p = (size_t)(rng() % 61), n = u + 1 + p, length = httpasm_basic_text_length(u, p);
+        for (size_t k = 0; k < n; k++)
+            joined[k] = k == u ? ':' : (uint8_t)(0x80 | rng());
+        joined[n] = joined[n + 1] = 0;
+        for (size_t k = 0; k < (n + 2) / 3 * 4; k++) {
+            uint32_t group = (uint32_t)joined[k / 4 * 3] << 16 | (uint32_t)joined[k / 4 * 3 + 1] << 8 | joined[k / 4 * 3 + 2];
+            expected[6 + k] = (uint8_t)(k / 4 * 3 + k % 4 > n ? '=' : set[group >> (18 - 6 * (k % 4)) & 63]);
+        }
+        for (size_t t = 0; t < TIERS; t++) {
+            uint64_t features = httpasm_cpu_limit(caps[t]);
+            uint8_t *out = page_end - length;
+            memset(out, 0xC3, length);
+            int64_t a = httpasm_basic_write(out, length, joined, u, joined + u + 1, p);
+            if (a != (int64_t)length || memcmp(out, expected, length) != 0) {
+                fprintf(stderr, "httpasm_basic_write at %s (features %#llx) answers %lld for %zu and %zu octets: %.*s, not %.*s\n", cap_names[t],
+                        (unsigned long long)features, (long long)a, u, p, (int)length, out, (int)length, expected);
+                return 1;
+            }
+            checked++;
+        }
+    }
+    printf("httpasm_basic_write: %ld texts at every tier, every one the Base64 written here\n", checked);
+    return 0;
+}
+
 /* pem_layout: der[0..n) (n at most 3,000) as a CERTIFICATE block laid out as PEM files are, in
  * text. The longest text it makes is about 18,060 octets (4,000 characters, a CRLF after every
  * four, 12,000 octets of whitespace runs at the most), so a text with one octet inserted still
@@ -3929,6 +3964,8 @@ int main(int argc, char **argv)
         failed = rc2_tiers(randoms / 100);
     if (!failed)
         failed = pem_write_tiers(randoms / 100);
+    if (!failed)
+        failed = basic_write_tiers(randoms / 100);
     if (!failed)
         failed = pem_read_tiers(randoms / 100);
     if (!failed)

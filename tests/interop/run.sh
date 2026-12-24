@@ -152,9 +152,15 @@
 # sends new data before what it lost, so a receiver that holds less than it advertised stalls it for good, as our server
 # did until 2026-12-23. It needs dotnet and libmsquic (Microsoft's package of that name, or its folder in HTTPASM_MSQUIC).
 #
+# And (M5's client, C5) HTTP authentication, the peer "auth": httpasm-auth (tests/interop/auth.c: refused, it answers the strongest
+# challenge, then sends requests under one nonce) against servers that judge every answer by code of their own - Apache's
+# mod_auth_digest (MD5, qop=auth; it refuses a count that is not the next one, and proves with each answer that it knows the password
+# too) and mod_auth_basic, lighttpd's mod_auth (MD5, SHA-256 and SHA-512-256, a choice of two), nginx's Basic and squid's Digest, a proxy that asks
+# for each tunnel -, in the clear: a wrong password refused, a nonce grown old taken for one, user names that need quoting, a POST, and CONNECT.
+#
 # Usage: tests/interop/run.sh [Release|Debug] [PEER...]   (PEER: curl openssl gnutls bssl rustls
 #   browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic aioquic_server ossl_server browsers_h3 curl_h3,
-#   (M5's client, C3d step 2, C4f, C4g, C5) up_h2 up_h3 up_proxy dotnet_h3,
+#   (M5's client, C3d step 2, C4f, C4g, C5) up_h2 up_h3 up_proxy dotnet_h3 auth,
 #   default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
 #   10c) names the versions whose cases run: "1.3 1.2" (default), "1.3" (each peer's peer_*
 #   function) or "1.2" (its tls12_*). HTTPASM_DOTNET_EXE: the schannel cases' dotnet.exe (default
@@ -178,7 +184,7 @@ if [ "${1:-}" = "Release" ] || [ "${1:-}" = "Debug" ]; then
 fi
 peers=("$@")
 [ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic
-                                   aioquic_server ossl_server browsers_h3 curl_h3 up_h2 up_h3 up_proxy dotnet_h3)
+                                   aioquic_server ossl_server browsers_h3 curl_h3 up_h2 up_h3 up_proxy dotnet_h3 auth)
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cache="${HTTPASM_CACHE:-$HOME/.cache/httpasm}"
 work="$cache/interop"
@@ -234,6 +240,9 @@ cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$here/src/HttpAsm/in
 # (M5's client, C3d step 2) and the asynchronous upstream client as a program, httpasm-upget
 cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$here/src/HttpAsm/include" \
   "$here/tests/interop/upget.c" -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -lpthread -o "$work/upget" || exit 2
+# (M5's client, C5) and HTTP authentication as a program, httpasm-auth
+cc -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I "$here/src/HttpAsm/include" \
+  "$here/tests/interop/auth.c" -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -o "$work/auth" || exit 2
 
 # ---- the test PKI: a CA, and per kind a key and a certificate it issued, for "localhost" (made once)
 pki="$work/pki"
@@ -3036,10 +3045,171 @@ peer_dotnet_h3() {
 # tls12_dotnet_h3: nothing - QUIC is TLS 1.3's alone (RFC 9001 4.2).
 tls12_dotnet_h3() { :; }
 
+# ===== (M5's client, C5) httpasm-auth - the library's Basic and Digest (tests/interop/auth.c) - against Apache, lighttpd and nginx.
+
+# auth_case NAME EXPECT AUTH-ARGS...: httpasm-auth against the running server; passes when its output holds a line matching each of
+# EXPECT's extended regular expressions whole (space-separated; "~" stands for a space). (Its exit status says only whether every
+# request was let in, which a case of a wrong password does not want: EXPECT's "taken=" line says how many were.)
+auth_case() {
+  local name="$1" expect="$2"
+  shift 2
+  local log re
+  log="$(logname "$name")"
+  timeout 60 "$work/auth" "$@" > "$log" 2>&1
+  for re in $expect; do
+    re="${re//\~/ }"
+    grep -qxE -- "$re" "$log" || { result "$name" 1 "no line ${re} in: $(tr '\n' ' ' < "$log" | head -c 400)"; return; }
+  done
+  result "$name" 0
+}
+
+# peer_auth: each server on a free port, its user files made here: "Mufasa", and a name with a quote, a backslash and a space.
+peer_auth() {
+  local d="$work/auth-servers" port modules password="Circle of Life" odd='The "Lion" \ King'
+  rm -rf "${d:?}"
+  mkdir -p "$d/www/md5" "$d/www/sha256" "$d/www/sha512" "$d/www/either" "$d/www/digest" "$d/www/old" "$d/www/basic" "$d/tmp"
+  for name in md5 sha256 sha512 either digest old basic; do echo "let in" > "$d/www/$name/page"; done
+  python3 - "$d" "$password" "$odd" <<'FILES' || { result "auth: the user files" 1 "python3 could not make them"; return; }
+import hashlib, sys
+d, password, odd = sys.argv[1:]
+def line(user, realm, hash):
+    return "%s:%s:%s\n" % (user, realm, hashlib.new(hash, ("%s:%s:%s" % (user, realm, password)).encode()).hexdigest())
+open(d + "/apache.digest", "w").write("".join(line(u, "apache", "md5") for u in ("Mufasa", odd)))
+open(d + "/lighttpd.digest", "w").write("".join(line("Mufasa", r, h) for r, h in (("r-md5", "md5"), ("r-sha256", "sha256"), ("r-sha512", "sha512_256"), ("r-either", "sha256"), ("r-either", "md5"))))
+open(d + "/basic", "w").write("Mufasa:{PLAIN}%s\n" % password)
+open(d + "/basic-sha", "w").write("Mufasa:{SHA}%s\n" % __import__("base64").b64encode(hashlib.sha1(password.encode()).digest()).decode())
+FILES
+
+  # Apache: its own configuration, no file of the system's but its modules
+  modules=/usr/lib/apache2/modules
+  if command -v apache2 >/dev/null && [ -f "$modules/mod_auth_digest.so" ]; then
+    port="$(free_port)"
+    { printf 'ServerRoot %s\nServerName localhost\nListen 127.0.0.1:%s\nPidFile %s/apache.pid\nErrorLog %s/apache.log\nMutex file:%s/tmp\n' "$d" "$port" "$d" "$d" "$d"
+      printf 'KeepAlive On\nDocumentRoot %s/www\n' "$d"
+      for name in mpm_event authn_core authn_file authz_core authz_user auth_basic auth_digest; do printf 'LoadModule %s_module %s/mod_%s.so\n' "$name" "$modules" "$name"; done
+      for name in digest old; do
+        printf '<Location /%s>\nAuthType Digest\nAuthName apache\nAuthDigestProvider file\nAuthUserFile %s/apache.digest\nRequire valid-user\n' "$name" "$d"
+        [ "$name" = old ] && echo 'AuthDigestNonceLifetime 1'
+        echo '</Location>'
+      done
+      printf '<Location /basic>\nAuthType Basic\nAuthName apache\nAuthBasicProvider file\nAuthUserFile %s/basic-sha\nRequire valid-user\n</Location>\n' "$d"
+    } > "$d/apache.conf"
+    APACHE_RUN_DIR="$d" apache2 -d "$d" -f "$d/apache.conf" -DFOREGROUND > "$(logname auth.apache)" 2>&1 &
+    peer_pid=$!
+    if wait_port "$port"; then
+      auth_case "auth: Apache - Digest with MD5, twenty requests under one nonce, each proven" \
+        "challenge~status=401~scheme=digest~strength=1~offers=auth request=1~status=200~count=1~qop=auth~proof=proven~next=0~stale=0 request=20~status=200~count=20~qop=auth~proof=proven~next=0~stale=0 taken=20~of=20~proven=20" \
+        --port "$port" --path /digest/page --user Mufasa --password "$password" --requests 20
+      auth_case "auth: Apache - Digest, a user name with quotes, a backslash and spaces" "taken=3~of=3~proven=3" \
+        --port "$port" --path /digest/page --user "$odd" --password "$password"
+      auth_case "auth: Apache - Digest, a query in the target" "taken=3~of=3~proven=3" --port "$port" --path '/digest/page?a=b,c&d=%22' --user Mufasa --password "$password"
+      auth_case "auth: Apache - Digest, a wrong password refused, its nonce not old" "request=1~status=401~count=1~qop=auth~proof=none~next=0~stale=0 taken=0~of=2~proven=0" \
+        --port "$port" --path /digest/page --user Mufasa --password "circle of life" --requests 2
+      auth_case "auth: Apache - Digest, a nonce that grew old, renewed" "request=2~status=200~count=1~qop=auth~proof=proven~next=[01]~stale=1 taken=3~of=3~proven=3" \
+        --port "$port" --path /old/page --user Mufasa --password "$password" --pause-ms 2100
+      auth_case "auth: Apache - Basic" "challenge~status=401~scheme=basic~strength=0~offers=none taken=3~of=3~proven=0" --port "$port" --path /basic/page --user Mufasa --password "$password"
+      auth_case "auth: Apache - Basic, a wrong password refused" "taken=0~of=3~proven=0" --port "$port" --path /basic/page --user Mufasa --password x
+    else
+      result "auth: Apache started" 1 "$(cat "$(logname auth.apache)" "$d/apache.log" 2>/dev/null | tail -c 300)"
+    fi
+    stop_peer
+  else
+    skip "auth: Apache" "apache2 is not installed"
+  fi
+
+  # lighttpd: Digest with each hash, and one place that offers two of them
+  if command -v lighttpd >/dev/null; then
+    port="$(free_port)"
+    { printf 'server.document-root = "%s/www"\nserver.bind = "127.0.0.1"\nserver.port = %s\nserver.errorlog = "%s/lighttpd.log"\n' "$d" "$port" "$d"
+      printf 'server.modules = ("mod_auth", "mod_authn_file")\nauth.backend = "htdigest"\nauth.backend.htdigest.userfile = "%s/lighttpd.digest"\nauth.require = (\n' "$d"
+      while read -r name algorithm; do
+        printf '  "/%s/" => ("method" => "digest", "realm" => "r-%s", "require" => "valid-user", "algorithm" => "%s"),\n' "$name" "$name" "$algorithm"
+      done <<'PLACES'
+md5 MD5
+sha256 SHA-256
+sha512 SHA-512-256
+either MD5|SHA-256
+PLACES
+      echo ')'
+    } > "$d/lighttpd.conf"
+    lighttpd -D -f "$d/lighttpd.conf" > "$(logname auth.lighttpd)" 2>&1 &
+    peer_pid=$!
+    if wait_port "$port"; then
+      auth_case "auth: lighttpd - Digest with MD5, twenty requests under one nonce" "challenge~status=401~scheme=digest~strength=1~offers=auth taken=20~of=20~proven=0" \
+        --port "$port" --path /md5/page --user Mufasa --password "$password" --requests 20
+      auth_case "auth: lighttpd - Digest with SHA-256" "challenge~status=401~scheme=digest~strength=2~offers=auth taken=5~of=5~proven=0" \
+        --port "$port" --path /sha256/page --user Mufasa --password "$password" --requests 5
+      auth_case "auth: lighttpd - Digest with SHA-512-256" "challenge~status=401~scheme=digest~strength=2~offers=auth taken=5~of=5~proven=0" \
+        --port "$port" --path /sha512/page --user Mufasa --password "$password" --requests 5
+      auth_case "auth: lighttpd - Digest, SHA-256 taken where MD5 is offered too" "challenge~status=401~scheme=digest~strength=2~offers=auth taken=3~of=3~proven=0" \
+        --port "$port" --path /either/page --user Mufasa --password "$password"
+      auth_case "auth: lighttpd - Digest, a wrong password refused" "taken=0~of=2~proven=0" --port "$port" --path /sha256/page --user Mufasa --password x --requests 2
+      auth_case "auth: lighttpd - Digest for a POST with a content" "challenge~status=401~scheme=digest~strength=2~offers=auth taken=3~of=3~proven=0" \
+        --port "$port" --path /sha256/page --user Mufasa --password "$password" --post "a content"
+    else
+      result "auth: lighttpd started" 1 "$(cat "$(logname auth.lighttpd)" "$d/lighttpd.log" 2>/dev/null | tail -c 300)"
+    fi
+    stop_peer
+  else
+    skip "auth: lighttpd" "lighttpd is not installed"
+  fi
+
+  # nginx: Basic alone is its own
+  if command -v nginx >/dev/null; then
+    port="$(free_port)"
+    { printf 'daemon off;\nmaster_process off;\npid %s/nginx.pid;\nerror_log %s/nginx.log;\nevents { worker_connections 64; }\nhttp {\n  access_log off;\n' "$d" "$d"
+      for name in client_body proxy fastcgi uwsgi scgi; do printf '  %s_temp_path %s/tmp/%s;\n' "$name" "$d" "$name"; done
+      printf '  server { listen 127.0.0.1:%s; root %s/www; auth_basic "nginx"; auth_basic_user_file %s/basic; }\n}\n' "$port" "$d" "$d"
+    } > "$d/nginx.conf"
+    nginx -c "$d/nginx.conf" > "$(logname auth.nginx)" 2>&1 &
+    peer_pid=$!
+    if wait_port "$port"; then
+      auth_case "auth: nginx - Basic" "challenge~status=401~scheme=basic~strength=0~offers=none taken=3~of=3~proven=0" --port "$port" --path /basic/page --user Mufasa --password "$password"
+      auth_case "auth: nginx - Basic, a wrong password refused" "taken=0~of=3~proven=0" --port "$port" --path /basic/page --user Mufasa --password x
+    else
+      result "auth: nginx started" 1 "$(cat "$(logname auth.nginx)" "$d/nginx.log" 2>/dev/null | tail -c 300)"
+    fi
+    stop_peer
+  else
+    skip "auth: nginx" "nginx is not installed"
+  fi
+
+  # squid: a proxy that asks for each tunnel (here to its own port: something has to listen there). A nonce count that comes twice makes the
+  # nonce stale to it (6.13), so twenty tunnels under one nonce say that every count was new. It runs under a name of its own (-n): the files it
+  # keeps in /dev/shm are called by it, and where the system's squid runs already, as another user, one more "squid" cannot make them ("File exists")
+  local helper
+  helper="$(ls /usr/lib/squid/digest_file_auth /usr/lib64/squid/digest_file_auth 2>/dev/null | head -1)"
+  if command -v squid >/dev/null && [ -n "$helper" ]; then
+    port="$(free_port)"
+    printf 'Mufasa:%s\n' "$password" > "$d/squid.digest"
+    { printf 'auth_param digest program %s %s/squid.digest\nauth_param digest realm squid\nacl known proxy_auth REQUIRED\n' "$helper" "$d"
+      printf 'http_access allow known\nhttp_access deny all\nhttp_port 127.0.0.1:%s\npid_filename %s/squid.pid\ncache_log %s/squid.log\n' "$port" "$d" "$d"
+      printf 'access_log none\ncache_store_log none\ncoredump_dir %s\ncache deny all\nshutdown_lifetime 0 seconds\nvisible_hostname interop\n' "$d"
+    } > "$d/squid.conf"
+    squid -N -n interopauth -f "$d/squid.conf" > "$(logname auth.squid)" 2>&1 &
+    peer_pid=$!
+    if wait_port "$port"; then
+      auth_case "auth: squid - Digest for twenty tunnels under one nonce" \
+        "challenge~status=407~scheme=digest~strength=1~offers=auth request=1~status=200~count=1~qop=auth~proof=none~next=0~stale=0 request=20~status=200~count=20~qop=auth~proof=none~next=0~stale=0 taken=20~of=20~proven=0" \
+        --port "$port" --connect "127.0.0.1:$port" --user Mufasa --password "$password" --requests 20
+      auth_case "auth: squid - Digest for a tunnel, a wrong password refused" "request=1~status=407~count=1~qop=auth~proof=none~next=0~stale=0 taken=0~of=2~proven=0" \
+        --port "$port" --connect "127.0.0.1:$port" --user Mufasa --password x --requests 2
+    else
+      result "auth: squid started" 1 "$(cat "$(logname auth.squid)" "$d/squid.log" 2>/dev/null | tail -c 300)"
+    fi
+    stop_peer
+  else
+    skip "auth: squid" "squid, or its digest_file_auth, is not installed"
+  fi
+}
+
+# tls12_auth: nothing - its cases go in the clear, where a server's own code is all that judges them.
+tls12_auth() { :; }
+
 for p in "${peers[@]}"; do
   case "$p" in
     curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|hqossl|h3ossl|nghttp|aioquic|aioquic_server) ;;
-    ossl_server|schannel|browsers_h3|curl_h3|up_h2|up_h3|up_proxy|dotnet_h3) ;;
+    ossl_server|schannel|browsers_h3|curl_h3|up_h2|up_h3|up_proxy|dotnet_h3|auth) ;;
     *) echo "run.sh: unknown peer $p" >&2; exit 2 ;;
   esac
   # (10c) each peer's TLS 1.3 cases, then its TLS 1.2 cases, as HTTPASM_INTEROP_TLS names them -

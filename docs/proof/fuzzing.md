@@ -1,7 +1,7 @@
 # Fuzzing
 
 Every parser in HttpAsm takes bytes from the network, a file or a peer it does not trust. Each one has a
-fuzzer, and so do the whole server and client: 69 fuzzers in `tests/fuzz/`.
+fuzzer, and so do the whole server and client: 77 fuzzers in `tests/fuzz/`.
 
 ## How a fuzzer runs
 
@@ -35,6 +35,9 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 | `qpack_nghttp3` | nghttp3 1.19.0's QPACK |
 | `zlib`, `brotli`, `zstd` | zlib 1.3.1, Brotli's and Zstandard's reference libraries: every stream decoded by both |
 | `socks` | A client's side of SOCKS 4, 4a and 5 written in the harness from RFC 1928, RFC 1929 and the texts of SOCKS 4: every message and every verdict |
+| `redirect` | uriparser 1.0.3, wherever both texts are URI references by RFC 3986's grammar; and, for every input, RFC 3986 5.2 and the rules of a redirect written out in the harness |
+| `cookie`, `cookies` | RFC 6265's algorithms written out in C beside the harnesses: the grammar, and a store that is a list, given every call that the real one is given |
+| `challenge`, `credentials` | A reader of the fields and Digest's formulas, written a second time in the harness: every challenge, parameter, text and verdict the same |
 | `xdp_frame` | A frame reader written in the harness from RFC 791, 768, 8200 and 1071: the same verdict on every input, the same view of every frame taken, and each frame built again from that view read back the same |
 
 ## The fuzzers
@@ -42,6 +45,8 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 | Area | Fuzzers |
 |---|---|
 | HTTP/1.1 | `h1_request`, `h1_request_diff`, `h1_response`, `h1_write`, `chunked`, `url`, `alt_svc` |
+| Redirects and cookies | `redirect`, `cookie`, `cookies` |
+| Authentication | `challenge` (the challenges and parameters read), `credentials` (Basic's and Digest's answers) |
 | HTTP/2 and HPACK | `h2_request`, `h2_client`, `h2_reads`, `hpack`, `hpack_nghttp2` |
 | HTTP/3 and QPACK | `h3_frame`, `h3_request`, `h3_client`, `qpack`, `qpack_nghttp3` |
 | QUIC | `quic_codec`, `quic_protect`, `quic_conn`, `quic_heap`, `quic_table`, `quic_server`, `quic_client` |

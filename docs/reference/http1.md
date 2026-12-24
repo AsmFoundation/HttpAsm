@@ -71,7 +71,9 @@ int64_t httpasm_h1_parse_trailers(uint8_t *buf, size_t len, size_t *scan_from,
  * RFC 9112 5.2 requires of a user agent. Returns the head's length, 0 incomplete (*scan_from as
  * for httpasm_h1_parse_request, a stale one past len included), -400 (close and discard;
  * head->error names the rule) or -431. A 1xx comes back with HTTPASM_RESPONSE_HEAD_NO_BODY; read
- * the final response after it. */
+ * the final response after it. Any 2xx to CONNECT opens the tunnel (HTTPASM_RESPONSE_HEAD_TUNNEL): the
+ * octets behind the head are the tunnel's, and a Content-Length or Transfer-Encoding among its fields is
+ * ignored (RFC 9112 6.3), whatever it holds. */
 int64_t httpasm_h1_parse_response(uint8_t *buf, size_t len, size_t *scan_from,
                                   const httpasm_h1_limits *limits, uint32_t request_method,
                                   httpasm_response_head *head, httpasm_field *fields);
@@ -100,7 +102,9 @@ int64_t httpasm_h1_write_response(uint8_t *out, size_t cap, httpasm_response *re
  * Host), fields; flags HTTPASM_REQUEST_CONTENT_LENGTH (with content_length) or _CHUNKED, _CLOSE,
  * _EXPECT_CONTINUE (written only when the request has content: chunked, or a length above 0).
  * Always HTTP/1.1. Returns the length, 0 if cap is too small, or -HTTPASM_ERROR_* (a
- * content_length past 2^63 - 1: -HTTPASM_ERROR_CONTENT_LENGTH, as for responses). */
+ * content_length past 2^63 - 1: -HTTPASM_ERROR_CONTENT_LENGTH, as for responses). (M5's client, C5) For an
+ * HTTP proxy, HTTPASM_REQUEST_ABSOLUTE writes the target as an http URI, Host all the same (RFC 9112 3.2.2);
+ * an authority that names no host is then -HTTPASM_ERROR_AUTHORITY. */
 int64_t httpasm_h1_write_request(uint8_t *out, size_t cap, const httpasm_request *request);
 ```
 

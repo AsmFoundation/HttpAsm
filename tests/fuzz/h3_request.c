@@ -82,7 +82,7 @@ static int same_view(const httpasm_request *a, const httpasm_field *afields, con
         && a->field_count == b->field_count && a->content_length == b->content_length && a->flags == b->flags
         && a->head_length == b->head_length && a->method_id == b->method_id && a->version == b->version
         && a->target_form == b->target_form && a->error == b->error && a->reserved0 == b->reserved0
-        && a->reserved1 == b->reserved1 && a->reserved2 == b->reserved2;
+        && a->reserved1 == b->reserved1 && a->connection == b->connection;
 }
 
 /* LLVMFuzzerTestOneInput: libFuzzer's entry, once per input. Always returns 0. */

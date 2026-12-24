@@ -129,6 +129,7 @@ The owner's decisions, from the brainstorm of 2026-11-21 to 2026-11-23:
 | 2026-12-19 | **HTTP/2: one connection per origin by default, one per worker as a public option** (C3e, measured on worker1; section 7, "C3e"; the owner's pick "A public option", offered beside keeping it internal): on four cores one connection an origin cost less CPU than .NET's handler in every scenario (1.137 to 2.525) and less than a connection a worker in all of them; a connection a worker carries 1 MiB answers 1.29 times faster and passes one connection's stream limit. `HttpAsmClientOptions.Http2ConnectionPerWorker`, false by default; since C4 HTTP/3's switch too. |
 | 2026-12-22 | **HTTP/3 is raced against TCP from an origin's first request on; early data is an option, off** (the owner's "go" for C4 and two picks of options shown as pages; section 7, "C4's plan"): "Race from the first request", with the comment "Do it smartly using our incredible assembly skills", beside .NET's rule (HTTP/3 only after an Alt-Svc answer, the next request waiting for QUIC) and a background dial after Alt-Svc. The race runs in the worker, and TLS over TCP waits for QUIC a little longer than the round trip that the TCP connect measured, so that where both would answer one handshake is computed, not two. And "An option, off" for 0-RTT (`HttpAsmClientOptions.EnableEarlyData`): whoever watches the network can repeat it. |
 | 2026-12-24 | **What nobody disposed goes with the garbage collector, as with .NET's own handler** (C4h; section 7, "C4h"): a response that can be reached no more gives its connection or stream back, and a handler ends with its workers and connections, by finalizers. Until then both stayed for good. It costs a streamed answer some 1,600 instructions, 1% of one of 64 KiB. |
+| 2026-12-24 | **What a program sees of C5** (section 7, "C5's plan"; three questions shown as pages, each option with what really goes over the wire or what .NET's class really did). (1) A plain `new HttpAsmHandler()`: "And decompress" - what .NET's handler does (redirects followed, cookies kept, the system's proxy used), and decompression besides -, beside .NET's behavior as it is and nothing unasked; with the comment "Start with a copy from .net's source code (no decompile, clone to refs/dotnet)". (2) The cookies' store: "Ours alone", beside ours with .NET's `CookieContainer` accepted and .NET's alone. (3) The settings' names: "Short, one each" (`MaxRedirects`, `Cookies`, `Decompression`, `Credentials`, `PreAuthenticate`, `Proxy`, `DefaultProxyCredentials`; 0 or null is off), beside .NET's ten; with the comment "But a second class acceptable with .NET's names that converts to the httpasm's options with short ones". |
 | 2026-12-10 | **AF_XDP is built whole, opt-in, for zero-copy NICs only** (M4 step 11; the owner's pick of three shown as pages after the prototype's measure - measured and not built, receive only, all for zero-copy NICs): in VM 920 AF_XDP could run in copy mode only (veth and virtio-net refuse `XDP_ZEROCOPY`), where its sends cost 5.5x the kernel UDP's CPU an octet (GSO's trains lost) and its receives 10% less (step 11's record). So the datapath refuses a NIC without zero-copy (a test-only switch lets the tests run it in copy mode), and its speed stays unmeasured - nothing claimed - until a zero-copy NIC on a spare port exists. |
 | 2026-12-07 | **Teardown is tested under glibc's checked allocator** (M4 step 6b): `tests/run-linux.sh`'s `run_heap` runs the tests tagged `Heap=checked` - answers and zombie connections left to a stop, a restart or a destroy - again on both backends with `libc_malloc_debug.so` and `MALLOC_CHECK_=3`, where a double free aborts instead of corrupting the heap quietly. It was found by `drain_queues` freeing an HTTP/2 zombie at the first of its two queued answers, which the plain allocator let pass with the suite green. |
 | 2026-12-07 | **The server listens on IPv6** (M4 step 6a; the architecture's "IPv6 for both listeners"): the options' IPv4-only `bind_address` became `address4` beside `address6` and `scope_id`, a hard break. **Which families listen**: the flags `HTTPASM_SERVER_IPV4` / `_IPV6` when either is set; else each family whose address is set; else both on their unspecified addresses, IPv6 left out only where the kernel has none - so a server told 127.0.0.1 never listens on every IPv6 interface, and one told nothing serves both. An unknown flag fails create. |
@@ -9903,6 +9904,18 @@ loops:
   its idle connections at the end of its worker's turn and goes once empty.
   `httpasm_upstream_destroy` now releases the caller's reference: a program may release an
   upstream as soon as a proxy holds it.
+- **Credentials that authenticate a connection** (put right on 2026-12-24; found by M5's C5, reading for its
+  own client). Under NTLM and Negotiate a client proves who it is once, and whatever comes over that
+  connection afterwards is served as that client's. The proxy put such an upstream connection back into its
+  pool, and the next client was answered as somebody else: shown in eight ways by
+  `ProxyTests.SharesNoConnectionThatAClientAuthenticated` on the code before. Now a request whose Authorization
+  names one of these schemes, squid's Kerberos and WinRM's CredSSP among them, or cannot be read to its end,
+  goes with `Connection: close`, and its upstream connection ends with its answer (RFC 4559 6 asks proxies for
+  that care). Negotiate with Kerberos works so; NTLM, whose three messages need one connection, does not,
+  as in nginx without its `ntlm` directive. To an HTTP/2 member nothing closes: IIS and ASP.NET Core take
+  these schemes over HTTP/1.1 alone.
+  *Open, for phase G to decide:* letting NTLM through, by pinning an upstream connection to the client's own
+  (C5's `HTTPASM_REQUEST_PIN`, which `httpasm_exchange_send` does not take) and ending it with that.
 - **Proven:** `PeerTests` (6) and `ProxyTests` (21) on both backends - routing, 421 and 501,
   every forwarding rule against a scripted upstream's raw head, the answer's fields, bodies by
   length and chunked, origin-form targets, HTTP/2 cookies, HEAD over HTTP/1.1 and HTTP/2, the
@@ -12679,8 +12692,167 @@ resolving of a reference, a challenge's and a cookie's grammar. What keeps conne
 order .NET's has: content codings outermost, then redirects, then credentials, then the exchange, whose head carries the cookies; the proxy is chosen for each hop. A request that needs none of it pays for one look at the
 answer's status, and for nothing else.
 
+**The handler's side begins as a copy of .NET's source** (the owner's word, 2026-12-24): dotnet/runtime at the tag v10.0.16 (e90aefe1), the release the tests run on, cloned to `refs/dotnet`, which git ignores - never decompiled. Its stages above the connection
+(`RedirectHandler.cs`, `DecompressionHandler.cs`, `AuthenticationHelper*.cs`, `HttpEnvironmentProxy*.cs` and what they use) come into `src/HttpAsm.Net.Http` as they are, under their MIT license and with its notice kept, in a commit of their own; then what computes in them is replaced by
+the library's functions, piece by piece, .NET's handler beside ours in the tests. So whatever nobody decided otherwise behaves as .NET's does, and the history shows each departure. The connections, and with them SOCKS and CONNECT, are not copied: they are the engine's.
+
+**Decompression is on where nobody asked,** which .NET's never is, so what an application did not expect must not break it: a request that names its own `Accept-Encoding` gets its answer as it came, and a request for a range asks for no coding (a range would be one of the coded octets); a program
+that sets `Decompression` itself gets .NET's rule, where a request's own `Accept-Encoding` changes nothing.
+
 **What a part is done with:** its rules of the registry proven or deferred for a true reason; every block and edge run or listed; its parsers fuzzed, against another implementation wherever one exists; its
 secrets under the constant-time check; mutants caught; tests that run .NET's own handler as the reference wherever the two should agree; its cost against .NET's; and its pages.
+
+**C5, credentials** (2026-12-24, branch `c5-credentials`: 6288371c, e2559a4a, fdb26a10 and what follows them). Stage 1a, what computes: MD5 (`crypto/md5.asm`), the reader of challenges and the choice among them
+(`semantics/challenge.asm`), Basic (`basic.asm`), Digest (`digest.asm`), 26 functions of the C ABI in `httpasm.h`'s section "HTTP authentication" and under "Hashes". What it does for a reader is on the page
+`docs/architecture/http/authentication.md`; here is why it is so, what it costs, and what went wrong on the way.
+
+- **The reader takes what .NET's takes, and says where it stops.** A challenge refused is a request that fails, and nobody else reads the field for us, so nothing can hide in what is passed over. .NET's and curl's
+  readers were read first (release/10.0, 8.17), then ours held to .NET's on 40,000 damaged values: wherever .NET's gives schemes and parameters, ours gives the same. One case came from that comparison:
+  `realm="DOMAIN\"`, from servers that write a Windows domain and know no quoting. The `\` would quote the last quote and the string never close. So a `\` before the quote that ends the whole value is an octet, is
+  hashed as one, and goes back doubled. Three things end the walk (a string that never closes, an octet no field may hold, a member without a scheme), and what came before stands.
+- **The order is .NET's:** Negotiate, NTLM, Digest, Basic. Among Digest's challenges a SHA-2 goes before MD5, and the server's order decides the rest (RFC 7616 3.7). SHA-256 and SHA-512-256 count alike: neither is
+  known to be weaker.
+- **A Digest session is one block of memory, and only three places of its text ever change:** target, count, response. The rest of the field is written once, and so is the hash of `H(A1) ":" nonce ":"`, a running
+  one that each request copies. A request then hashes its method and target, and a count, a cnonce and a digest. The nonce's part is the text's last, so that a new nonce makes a new session of a copy of what
+  precedes it.
+- **A new nonce makes a new session beside the old one,** never a change of it: other threads may be writing in the old one, and a lock or a copy per request would cost all of them, for something that happens once
+  in thousands of requests. What changes in a session is one number, by `lock xadd`. 64 bits wide, so that it cannot come round: past eight digits every call is refused (`HTTPASM_ERROR_AUTH_COUNT`).
+- **One cnonce a session,** made of the caller's random octets. RFC 7616 does not say whether it changes from one request to the next; `-sess` hashes the first one into A1 for as long as the session lasts, so there
+  it is best the same; and one that stays lets the text be made once. Its purpose, that a server cannot choose all that is hashed with the password (5.9 to 5.11), it serves as well. That the caller gives the octets
+  made two comparisons possible: a session made of .NET's or curl's own cnonce must write their response.
+- **What is refused:** a colon in a user name, where .NET and curl send what the server will read as another user; a control character in either; a parameter given twice, which RFC 9110 11.2 forbids and two readers
+  would read in two ways; a qop that names nothing known; `-sess` without a qop. **What is not:** a missing realm (empty, as curl has it), an empty qop (as if absent), a missing algorithm (MD5, and then none is
+  written back).
+- **A `domain` on another origin covers nothing.** RFC 7616 3.3 lets the client send its credentials there on the challenging server's word alone. Path prefixes on the same origin count, without a path boundary, as
+  the RFC words it. A proxy's `domain` is ignored, as it must be.
+- **MD5 has one version.** Four others were built and measured on the VM's Platinum in 41 paired rounds, in cycles a block over 256 blocks: the textbook's 252, with round 2's two halves added one by one 227 (kept),
+  with `lea` 230, with BMI1's `andn` 227, with AVX-512's `vpternlogd` 204; OpenSSL 3.5's 238. AVX-512 would save some 25 cycles a block, and a Digest answer hashes two to four blocks: less than a tenth of a
+  microsecond in a request of many, for a version that valgrind cannot run and most machines never would.
+- **The RFC's third example is wrong.** 3.9.2's SHA-512-256 response was made with SHA-512 cut to 256 bits, which is another hash: erratum 4897, reported and not judged by the editors. The values of FIPS 180-4 were
+  computed with Python's hashlib, and curl and lighttpd compute the same.
+
+**What it costs** (`benchmarks/credentials.cs`, one core of the team's VM, a Platinum 8269CY; 41 paired rounds; `benchmarks/results/2026-12-24-1315-credentials.md`):
+
+| ns, medians | HttpAsm | .NET | .NET's over ours (range) |
+|---|---:|---:|---:|
+| MD5 of 16 octets | 112.5 | 797.3 | 7.09 (6.39 to 7.97) |
+| of 1 KiB | 1564.5 | 2333.1 | 1.49 (1.49 to 1.51) |
+| of 16 KiB | 23444.7 | 25206.3 | 1.08 (1.07 to 1.08) |
+| Basic's field (at v1: 79, 1.23) | 64.5 | 98.7 | 1.54 (1.47 to 1.67) |
+| a request's credentials in a Digest session, MD5 | 392.6 | 5231.9 | 13.33 (12.50 to 14.05) |
+| the same, SHA-256 | 1322.5 | 5978.6 | 4.52 (4.38 to 4.76) |
+| SHA-256-sess | 1321.9 | 7602.8 | 5.75 (5.58 to 6.02) |
+| SHA-512-256 | 933.4 | - | - |
+| from a challenge to the first credentials, MD5 | 1729.5 | 6752.6 | 3.82 (3.42 to 4.09) |
+| the same, SHA-256 | 3167.1 | 7515.7 | 2.36 (2.12 to 2.46) |
+| one Basic challenge read and chosen | 51.6 | 208.4 | 4.02 (3.91 to 4.18) |
+| Digest among four challenges in three fields | 592.4 | 1413.0 | 2.38 (2.29 to 2.51) |
+
+.NET's handler hashes everything for each request and allocates 3.4 to 5.6 KB for it, ours nothing on .NET's heap. Basic was level at first (102 ns against 96): its octets were looked at and encoded one and three at
+a time. Sixteen at a time with SSE2, and twelve with SSSE3 by the PEM writer's method, whose step loads the four octets before its own - they are always the room's -, brought it to 65.
+
+- **How it is proven:** the RFCs' own examples; 317 tests (among them 3,000 random sessions against a model written from the formulas, 40,000 damaged fields against .NET's reader, .NET's handler and curl given the
+  same challenges); two fuzzers, 8.3 million inputs; Apache, lighttpd, nginx and squid (`tests/interop/run.sh auth`); every block and edge but MD5's guard; 291 mutants, 284 caught, 6 of the others equivalent and one
+  retired with the loop it mutated (the row in `docs/proof/mutation.md`); valgrind (`ct.c`), and `tests/native/residue.c`.
+- **What a call leaves behind, asked differently.** The older check (`stack.c`) looks for the secret's own octets. But a hash's schedule or its state between two blocks is worth as much, and so is an octet xored
+  with a constant. `residue.c` runs a call twice with two secrets and compares everything it left. On its first run it found the first octet of the password, xored with 0x7F, in `r10`. The rest of the library's
+  secrets could be asked the same way.
+- **Traps.**
+  - A register that a routine names in its "clobbers" may hold a secret when it returns: `ha_auth_refused` leaves octets' traces in several, and its callers must clear them.
+  - `residue.c` finds only what differs between its two secrets. It first had two of one kind, refused at one place, and did not miss the clearing of `rcx`, which tells whether one of the last characters is a "/",
+    nor of `xmm4`, which tells where a refused octet stands: the clearing of the first was taken out for that as dead. It asks with a long pair and a short one now, which differ in both. A mutant that such a check
+    misses says first of all: look at the secrets.
+  - `H(A1)` is a whole block of SHA-256 (64 digits) and half a block of SHA-512, so only with SHA-512-256 does a request's last block still hold it: its schedule on the stack is wiped after each request, for the
+    other two only the registers.
+  - In a quoted value `\\` is one octet. Reading it as two quoting slashes made `"a\\uth"` name `auth`; the reader that finds the option had the fault, the one that undoes the value had not. Writing the fuzzers'
+    second reference, which undoes first and splits after, showed it.
+  - "The same nonce" is the same meaning, not the same spelling: `nextnonce="\n"` for a nonce `n` would have begun its count again at 1.
+  - Apache's `AuthDigestNonceLifetime` counts whole seconds, and its proof (`rspauth`) comes with every answer, a refusal excepted.
+- **For stage 2** (the handler):
+  - `HttpClient`'s users give .NET strings: Unicode's form C, which RFC 7617 2.1 and RFC 7616 4 want under `charset="UTF-8"`, is `string.Normalize`'s, before the UTF-8.
+  - .NET's handler uses a Digest nonce once and pre-authenticates Basic alone. A session kept for its protection space saves the refused request before each one; that is a difference a program can see (one request
+    where there were two), so whether `PreAuthenticate` governs it is the owner's.
+  - A 401 without `stale` to a request that used a remembered nonce deserves one more try with the new challenge: a server that forgot its nonces cannot tell they were its own.
+  - A wrong `rspauth`: proposed is to give the answer to the caller, take no `nextnonce` from it and drop the session, for the answer may be anybody's and the RFC names no consequence.
+  - For a CONNECT .NET's handler names and hashes "/", the path of its proxy's URI. RFC 7616 3.4.6 wants the request-target, the origin's host and port, as curl has it. squid 6.13 compares it with nothing and takes
+    both; a proxy that keeps to the RFC refuses .NET's. `httpasm_digest_write` hashes what its caller names: name host:port.
+  - Over HTTP/2 and HTTP/3 a choice without Negotiate and NTLM (`schemes`) answers a server that offers Digest or Basic beside them, where .NET's gives up.
+
+**C5, credentials, stage 1b: a connection that a request can keep** (designed 2026-12-24, not built: to be agreed first). NTLM and Negotiate (RFC 4559, [MS-NTHT]) authenticate a connection: the client's first token,
+the server's, and the client's second go over one, and no other request may come between. .NET computes the tokens (`NegotiateAuthentication`); the engine has to offer the connection.
+
+- **What .NET does** (v10.0.16's sources). *Over HTTP/1.1* it holds the connection of every request from its first message on (`Acquire`) and answers a session's challenge inside that: the 401 drained, the next
+  token sent on the same connection with the whole content again, until the context says it is done; a 401 that closes its connection moves it to a new one (`DetachFromPool`). Where the server closes it before
+  anything of an answer, and no content had been sent, the whole begins again, three times at most. The token is bound to the TLS connection (`tls-server-end-point`, RFC 5929). Afterwards the connection goes back to
+  the pool, authenticated, for whatever request of that handler comes next. Through a proxy it goes on only where the answer has `Proxy-Support: Session-Based-Authentication`. *Over HTTP/2 and HTTP/3* the 401 goes
+  to the caller: that loop is in the HTTP/1.1 path alone, and Negotiate is chosen first all the same, so a server that offers Basic or Digest beside it is not answered either. A server that resets the stream with
+  HTTP_1_1_REQUIRED, as IIS's documentation says Windows does for these schemes, fails the request: .NET sends only REFUSED_STREAM again (HTTP/3's H3_VERSION_FALLBACK does go lower). curl goes to HTTP/1.1 by itself
+  for NTLM.
+- **A request asks for it, the answer names it, the next request names it back.**
+
+```c
+#define HTTPASM_REQUEST_PIN  0x0400         /* an upstream's request: a 401 or 407 to it that offers NTLM or Negotiate pins its
+                                               connection to the caller */
+uint64_t httpasm_request.connection;        /* (was reserved2) the connection this request must go over, as an answer named it; 0: any */
+uint64_t httpasm_response_head.connection;  /* (was reserved2) the connection that waits, once this answer is whole, for the request that
+                                               names it; 0: none does */
+uint64_t httpasm_response_head.library;     /* (was reserved3) the library's own */
+#define HTTPASM_ERROR_HTTP11_REQUIRED  0x20000  /* the server serves this request over HTTP/1.1 alone, and nothing of it was done */
+
+/* Gives a pinned connection back to its pool, from any thread; one whose answer is still on its way: at that answer's end; one that
+ * is gone: nothing. 0; -EINVAL (no number of a worker's); -ECANCELED (the server is not running); -ENOMEM (it closes by its timer then). */
+int httpasm_upstream_unpin(httpasm_server *server, uint64_t connection);
+/* Inside the callback that brought an answer: what binds a token to the TLS of the connection it came over (RFC 5929 4). Its octets, 32,
+ * 48 or 64; 0: in the clear, over HTTP/2 or 3, or a certificate for which the RFC defines none. */
+int httpasm_upstream_end_point(const httpasm_client_response *answer, uint8_t out[64]);
+/* The core's: a certificate's hash by its own signature's algorithm, SHA-256 where that is MD5 or SHA-1. */
+int httpasm_tls_server_end_point(const uint8_t *certificate, size_t length, uint8_t out[64]);
+```
+
+  Every post takes both, whole, lent, streamed or an upload, for they are the request's own. What pins is what .NET calls a session challenge, a 401 that offers one of the two schemes, and a 407 likewise: one look
+  of our own reader at such a status. After any other answer nobody has a message to send, so neither the way that succeeds nor Basic and Digest need a call, and no connection is held for nothing. ("Pinned" is
+  squid's word for it; "keep" would lie too close to `HTTPASM_REQUEST_KEEP_ALIVE`, which is another thing.) `connection` is 0 where the answer closes its connection or the request asked for that, over HTTP/2 and
+  HTTP/3, and while the server stops; the next message then goes wherever a request goes, and its answer names the connection it came over.
+- **A number, not a handle,** made as `on_tunnel`'s are: the worker's index in the lowest 24 bits, above it a count of the process's, so that none comes twice, after a restart either; the top bit set, so that
+  neither kind is ever taken for the other. There is nothing to free and nothing that can dangle: a number that is over is not found, and a caller that forgets has forgotten a number. The post goes to the worker
+  that it names instead of the next one in turn.
+- **On the worker** a pinned connection is in a state of its own, US_PINNED, on a list of its pool's. It is not on the idle list, so no other request is ever placed on it; it counts as open, but the request that
+  names it needs no room, so a pool of one connection cannot lock up. Each way it can end:
+
+| While | What ends it | What the caller hears |
+|---|---|---|
+| its answer is on its way | a cancel, a timeout, a reset, the worker's end: as any request's; the connection closes | that request's failure; the number is over |
+| it waits | the server closes it, or sends anything but a session ticket or a key update | the request that names it: `-ENOTCONN`, nothing sent |
+| it waits | nobody comes within `response_timeout_ms`, two minutes at most, for the handler's is none. Not `keepalive_ms`: with `PooledConnectionIdleTimeout` zero the handler's is a millisecond, and .NET's authenticates all the same | the same |
+| it waits | a stop begins, or the upstream's last owner lets go: closed as the idle ones are | the post's own `-ECANCELED` |
+| it waits | `httpasm_upstream_unpin`: back to the pool, or closed where it is past its lifetime | |
+| it waits | the request that names it: looked at as an idle one is, then taken | the next answer |
+
+  A request that names a connection goes over that one or over none: never a retry elsewhere, for a client's second token means nothing to a connection that did not see the first. One that is posted before the
+  answer's end - done(), or the last call for its body, a drained one's too - hears `-EBUSY`; a number of no worker's is the post's `-EINVAL`. A connection's lifetime does not end it while it is pinned, only when it
+  would go back. All other requests pay two tests of a flag, to be measured.
+- **A held body goes all the same.** A request that expects 100 (Continue) and hears a session challenge instead sends its content then, whatever its size, as .NET's does. After any other final answer the engine
+  keeps the body and closes the connection (`expect_refuse`). For these schemes that would close every message's connection, and the authentication would never succeed. The answer waits in the input until the body
+  left, as what follows a 100 does today.
+- **HTTP_1_1_REQUIRED** is told by `uh2_rst` where the answer has not begun, and for H3_VERSION_FALLBACK where the upstream has no TCP side; the handler then sends the request again to the origin's HTTP/1.1
+  upstream, which it has had since C3e.
+- **A request's credentials go with it.** One that carries Authorization or Proxy-Authorization gets the mark UST_SECRET, by which the part `proxies` wipes a record's octets wherever they are freed. Today a copy of
+  a Basic password stays in freed memory. The request writer looks up every field's name already, so it can tell whether one of the two was there, for two compares a field. HTTP/3 takes the octets out of their
+  record (`uh3s.kept`): wiped there as well. So is what HPACK and QPACK wrote of them, once the output that held it has left.
+- **Where it goes.** A file of its own, `pinned.asm`. In `upstream.asm` a compare or a call at the three posts (the flag, the number, its worker), at a held body's answer, where an answer is delivered and its
+  connection returned (`stream_head`, `up_complete`), in `up_fail` (never elsewhere), and beside US_IDLE's own in `ha_up_event`, `ha_up_expire`, `up_close`, `ha_up_stop` and `post_cancel`. Of the routines that
+  `proxies` changes it needs two: `ha_up_posted` (mark 3 is an unpin; a request that names a connection goes to that one, past `up_dispatch`) and `up_prepare` (what the writer said of credentials, before the first
+  free: one instruction). So it is built on that part's merged code.
+- **Beside the part `proxies`** (read as a9f6de8d has it). A tunnel's 407 never reaches a request: `on_tunnel` hears it, and the dial holds the connection and its timer, so nothing of the above is needed there. A
+  407 to a request in absolute-form is an ordinary answer and pins as a 401 does, and so does the 401 of an origin inside a tunnel. NTLM and Negotiate in `on_tunnel` lack two things, both fields of `refusal->head`
+  that `tunnel_ask` can set:
+  - *`connection`, the number of the question whose CONNECT was refused.* Each question has a new number, and nothing says which one it follows. Where two dials go on at once the caller cannot tell whose challenge
+    it reads, and NTLM's second message is computed from the first one's context.
+  - *`library`*, so that `httpasm_upstream_end_point` tells the proxy's end point: .NET binds the proxy's token to the proxy's TLS.
+- **Footgun, for `httpasm.h`:** a connection once authenticated speaks for its user with every later request on it. It goes back to a pool that all the upstream's requests share, so they must all be that user's, as
+  one handler's are. Where they are not, ask with the last message for the connection to be closed (`HTTPASM_REQUEST_CLOSE`).
+- **How it will be proven:** a scripted server that says on which connection each message came; a cut, a cancel, a stop, a timeout and an unpin at each point between two messages, on both backends, in the clear and
+  over TLS; `faults.c`'s allocations; a second request posted at every moment, which must never land on a pinned connection; `leftovers.c` for the credentials; mutants of each row of the table.
 
 **C5, proxies: the design** (2026-12-24, before its code). Between a worker and an origin may stand an HTTP proxy, in the clear or over TLS, or a SOCKS one. A member is what is dialled, so here it is the proxy, and its
 flags go on saying what is spoken with the origin. How the one leads to the other is a pointer in the options. `tunnel.asm` has all of it, between a dial's connect and what follows the connect today.

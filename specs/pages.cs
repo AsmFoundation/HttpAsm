@@ -375,10 +375,12 @@ internal static class Pages
             + "nothing to TLS 1.2 past the documents of milestone 3.",
         ["RFC2268"] = "`Rc2Tests`: the RFC's eight test vectors read from the pinned text, and a model of the RFC in C# held "
             + "to them and to .NET on random keys.",
-        ["RFC1321"] = "Being built with milestone 5's credentials (Digest's first algorithm): the RFC's own test suite, and .NET's MD5 on "
-            + "random messages.",
-        ["RFC1952"] = "Being built with milestone 5's content codings: what gzip and zlib write, decompressed octet for octet, and a fuzzer "
-            + "beside zlib.",
+        ["RFC1321"] = "`Md5Tests`: the RFC's own test suite (A.5), and .NET's MD5 on random messages of every length to 1,000 octets and on "
+            + "messages cut at every place; its constants computed again from the RFC's formula by `specs/md5.cs`, in CI; the "
+            + "`credentials` fuzzer.",
+        ["RFC1952"] = "`ContentCodingTests` (what gzip and .NET's zlib-ng write, undone octet for octet however it is cut; every "
+            + "combination of a member's optional fields; members back to back; each check broken), `Crc32Tests` (section 8's CRC held "
+            + "to its definition) and the fuzzer `coding_deflate`, which holds the decoder to zlib's verdicts.",
         ["RFC3986"] = "Being built with milestone 5's redirects: the examples of its section 5.4, normal and abnormal, and .NET's Uri on "
             + "random references.",
         ["UNICODE32-DATA"] = "RFC 4518's tables are built from it by `specs/ldapprep.cs`, which CI runs with `--check`: the "

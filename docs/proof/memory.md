@@ -64,3 +64,10 @@ refusal, a cancel, a stop, nor an allocation that failed on the way. Each run fi
 **What it found first was its own.** The dynamic linker binds a function at its first call, and saves every vector register on the stack while it
 does. The test's proxy had just opened a record, and a register still held it. The library is linked with every function bound when it is
 loaded, so no call of its own goes that way.
+
+A search finds only what it looks for, and a secret can stay behind in another form: a hash's message schedule, or its state
+between two blocks, is worth as much as the password it came from. So `tests/native/residue` runs each function of
+[HTTP's Basic and Digest](../architecture/http/authentication.md) twice, with two passwords of one length at one address, on
+one painted stretch of stack and from the same registers. Whatever differs afterwards, in any octet of the stack or in any
+register, was made of the password. Nothing may differ but the response itself, which goes over the network. Two controls,
+one that forgets its frame and one that forgets a vector register, must be seen first.

@@ -188,6 +188,30 @@ else
     -L "$lib" -l:libhttpasm.so -Wl,-rpath,"$lib" -lpthread -o "$serve"
 fi
 port=$(( 20000 + RANDOM % 20000 ))
+# (C5) The coded contents, where a scenario asks for one: the orders of a shop as JSON, from a fixed seed, coded as servers do it. FILES names a
+# folder made before instead, for a measuring host without python3, gzip, brotli and zstd: json-1m and json-16k, each with .gz, .zz, .br and .zst.
+serve_files=()
+case " $scenarios " in *gzip*|*" br"*|*zstd*|*deflate*|*json*)
+  files="${FILES:-$work/files}"
+  if [ -z "${FILES:-}" ]; then
+    mkdir -p "$files"
+    python3 - "$files" <<'MAKE' || { echo "httpclient.sh: the contents could not be made" >&2; exit 1; }
+import json, random, sys, zlib
+r = random.Random(20261224)
+words = "blue green steel paper cotton glass small large round flat lamp chair table shelf cable frame cover case stand box".split()
+for name, size in (("json-1m", 1 << 20), ("json-16k", 1 << 14)):
+    text = "["
+    while len(text) < size:
+        text += json.dumps({"id": r.randrange(10**9), "name": " ".join(r.sample(words, 3)), "price": round(r.uniform(1, 900), 2), "stock": r.randrange(500), "tags": r.sample(words, 2),
+                            "added": f"2026-{r.randrange(1, 13):02}-{r.randrange(1, 29):02}T{r.randrange(24):02}:{r.randrange(60):02}:00Z"}) + ","
+    data = text[:size].encode()
+    open(f"{sys.argv[1]}/{name}", "wb").write(data)
+    open(f"{sys.argv[1]}/{name}.zz", "wb").write(zlib.compress(data, 6))
+MAKE
+    for f in json-1m json-16k; do gzip -6 -n -k "$files/$f"; brotli -q 5 -k "$files/$f"; zstd -q -3 -k "$files/$f"; done || { echo "httpclient.sh: gzip, brotli or zstd is missing (or give FILES)" >&2; exit 1; }
+  fi
+  serve_files=(--files "$files") ;;
+esac
 # (C1's https) TLS=on: the certificates made by the bench itself (the measuring host may have no openssl), the server
 # presenting the leaf with http/1.1 alone over ALPN, the clients trusting the root (exported for every run below).
 scheme=http
@@ -208,7 +232,7 @@ if [ "$tls" = on ]; then
   [ "$h3" = on ] && serve_tls=(--cert "$work/tls/server.pem" --key "$work/tls/server.key" --h3 on --flight 1024)
   export HTTPCLIENT_BENCH_TRUST="$work/tls/ca.pem"
 fi
-taskset -c "$server_cpus" "$serve" --port "$port" --bind 127.0.0.1 --workers "$server_workers" "${serve_tls[@]}" > "$work/serve.log" 2>&1 &
+taskset -c "$server_cpus" "$serve" --port "$port" --bind 127.0.0.1 --workers "$server_workers" "${serve_tls[@]}" "${serve_files[@]}" > "$work/serve.log" 2>&1 &
 serve_pid=$!
 # Stop the server whatever ends the script.
 trap 'kill "$serve_pid" 2>/dev/null; wait "$serve_pid" 2>/dev/null; rm -rf "$work"' EXIT
@@ -260,6 +284,19 @@ scenario_args() {
     stream-64k) echo "/bytes/67108864 1 67108864 0 keep 65536 0" ;;
     streams) echo "/bytes/1048576 32 1048576 0 keep 65536 0" ;;
     slow-reader) echo "/bytes/16777216 1 16777216 0 keep 65536 1" ;;
+    # (C5) What lies above the connection: the tenth field names what both handlers are set to beside their defaults. gzip, br, zstd and deflate: a
+    # JSON text of 1 MiB coded once by the reference tools (gzip -6, brotli -q 5, zstd -3), decoded by the client, its cost an octet of
+    # text; -16k: one of 16 KiB with 32 in flight, an API's answers. plain-json: the same text as it is, what decoding adds to.
+    # Leave sockets out of zstd: .NET 10 has no decoder for it (.NET 11 does), and its handler hands the coded octets over.
+    gzip|br|zstd|deflate) echo "/coded/$1/json-1m 4 1048576 0 keep 0 0 bytes none decompress" ;;
+    gzip-16k|br-16k|zstd-16k) echo "/coded/${1%-16k}/json-16k 32 16384 0 keep 0 0 bytes none decompress" ;;
+    plain-json) echo "/coded/identity/json-1m 4 1048576" ;;
+    # redirect: every request sent on once. cookie: one cookie kept, sent with every request. private: credentials sent ahead.
+    redirect) echo "/hop/1 32 128" ;;
+    cookie) echo "/cookie 32 128" ;;
+    private) echo "/private 32 128 0 keep 0 0 bytes none credentials" ;;
+    # forward: small, through an HTTP proxy in the clear - the server itself, which answers for every origin (serve.c's header).
+    forward) echo "/bytes/128 32 128 0 keep 0 0 bytes none proxy" ;;
     *) echo "httpclient.sh: no scenario named $1" >&2; exit 2 ;;
   esac
 }
@@ -271,7 +308,7 @@ for round in $(seq "$rounds"); do
   # Every other round runs the kinds in reverse, so a drift over the round hits each kind from both sides.
   [ $(( round % 2 )) -eq 0 ] && order="$(echo "$kinds" | tr ' ' '\n' | tac | tr '\n' ' ')"
   for scenario in $scenarios; do
-    read -r path inflight expected upload close readsize readdelay content expect < <(scenario_args "$scenario")
+    read -r path inflight expected upload close readsize readdelay content expect above < <(scenario_args "$scenario")
     for token in $order; do
       # A kind may name a build of its own - LABEL:KIND@DIR runs KIND from DIR/httpclient-bench.dll, a whole bench
       # output with its own HttpAsm.Net.Http and libhttpasm.so beside it, and reports it as LABEL - so rival builds
@@ -290,7 +327,9 @@ for round in $(seq "$rounds"); do
       [ "${close:-}" = close ] && closeflag=1
       expectflag=""
       [ "${expect:-}" = expect ] && expectflag=1
-      line="$(HTTPCLIENT_BENCH_CLOSE="$closeflag" HTTPCLIENT_BENCH_EXPECT="$expectflag" HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" HTTPCLIENT_BENCH_READ="${readsize:-0}" \
+      decompressflag=""; credentialsflag=""; proxyurl=""
+      case "${above:-}" in decompress) decompressflag=1 ;; credentials) credentialsflag=1 ;; proxy) proxyurl="http://$host:$port" ;; esac
+      line="$(HTTPCLIENT_BENCH_DECOMPRESS="$decompressflag" HTTPCLIENT_BENCH_CREDENTIALS="$credentialsflag" HTTPCLIENT_BENCH_PROXY="$proxyurl" HTTPCLIENT_BENCH_CLOSE="$closeflag" HTTPCLIENT_BENCH_EXPECT="$expectflag" HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" HTTPCLIENT_BENCH_READ="${readsize:-0}" \
         HTTPCLIENT_BENCH_READ_DELAY_MS="${readdelay:-0}" HTTPCLIENT_BENCH_UPLOAD_CONTENT="${content:-bytes}" "${keep[@]}" "$dotnet" "$dll" "$kind" "$scheme://$host:$port$path" \
         "$inflight" "$seconds" "$expected" 2> "$work/err")" || code=$?
       read -r _ requests octets failures cpu wall user sys minflt nvcsw nivcsw alloc gen0 gen1 gen2 <<< "$line"
@@ -318,7 +357,7 @@ done
   echo
   for scenario in $scenarios; do
     unit="us/request"; scale=1000000; per=requests
-    case "$scenario" in large|upload|stream-16k|stream-64k|streams|slow-reader) unit="ns/octet"; scale=1000000000; per=octets ;; esac
+    case "$scenario" in large|upload|stream-16k|stream-64k|streams|slow-reader|gzip|br|zstd|deflate|plain-json) unit="ns/octet"; scale=1000000000; per=octets ;; esac
     echo "## $scenario ($unit of the client's CPU)"
     echo
     echo "| round | kind | requests/s | cost | ratio (sockets / kind) |"

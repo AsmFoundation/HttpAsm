@@ -178,7 +178,7 @@ public sealed unsafe class AltSvcReadTests
         Platform.RequireLinuxX64();
         Assert.Equal(528u, Native.StructSize(105));
         Assert.Equal((uint)Unsafe.SizeOf<AltSvc>(), Native.StructSize(105));
-        Assert.Equal(0u, Native.StructSize(106));
+        Assert.Equal(0u, Native.StructSize(122));
     }
 
     /// <summary>Values, and what each holds: "protocol host port ma persist" for an alternative (host "-": the origin's own),

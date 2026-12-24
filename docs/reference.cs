@@ -130,6 +130,8 @@ internal sealed class Header
         new("CPU tiers", "cpu", "CPU tiers", "Basics"),
         new("Randomness", "random", "Randomness", "Basics"),
         new("Field rules", "field-rules", "Field rules", "HTTP"),
+        // (M5's client, C5) Challenges, Basic, Digest: what a client answers a 401 or a 407 with.
+        new("HTTP authentication", "authentication", "Authentication", "HTTP"),
         new("HTTP/1.1 (RFC 9112)", "http1", "HTTP/1.1", "HTTP"),
         new("HPACK (RFC 7541)", "hpack", "HPACK", "HTTP"),
         new("HTTP/2 (RFC 9113)", "http2", "HTTP/2", "HTTP"),
@@ -138,6 +140,9 @@ internal sealed class Header
         new("The server (Linux)", "server", "The server", "Server and client"),
         new("The client (Linux)", "client", "The client", "Server and client"),
         new("SOCKS, a client's side", "socks", "SOCKS", "Server and client"),
+        // What lies above the wire (M5's client, C5): where an answer sends a client next, and the cookies that go along.
+        new("Redirects (M5's client, C5)", "redirects", "Redirects", "HTTP"),
+        new("Cookies (M5's client, C5)", "cookies", "Cookies", "HTTP"),
         // Phase G (the gateway's library parts), merged into M5's branch on 2026-12-12: the asynchronous client
         // inside the server's workers, and the proxy handler built on it.
         new("Upstreams (phase G)", "upstreams", "Upstreams", "Server and client"),
@@ -187,6 +192,7 @@ internal sealed class Header
         new("FFDHE (RFC 7919)", "ffdhe", "FFDHE", "Cryptography"),
         new("RSA signatures", "rsa", "RSA", "Cryptography"),
         new("Compression (RFC 1950", "compression", "Compression", "Compression"),
+        new("Content codings (RFC 9110 8.4)", "content-codings", "Content codings", "Compression"),
     ];
 
     /// <summary>A banner's first or last line: "/* ---..." or " * ---... */" (twenty dashes at least).</summary>

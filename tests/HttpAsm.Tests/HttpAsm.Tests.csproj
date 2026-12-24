@@ -63,6 +63,8 @@
     <None Include="../../specs/deferred-m5.tsv" Link="specs/deferred-m5.tsv" CopyToOutputDirectory="PreserveNewest" />
     <!-- RFC 7541 itself: the HPACK tests read Appendix C's examples from the pinned file. -->
     <None Include="../../specs/rfc/rfc7541.txt" Link="specs/rfc/rfc7541.txt" CopyToOutputDirectory="PreserveNewest" />
+    <!-- RFC 3986 itself: UriResolveTests reads section 5.4's examples from the pinned file. -->
+    <None Include="../../specs/rfc/rfc3986.txt" Link="specs/rfc/rfc3986.txt" CopyToOutputDirectory="PreserveNewest" />
     <!-- RFC 8439 itself: the ChaCha20-Poly1305 tests read its test vectors (section 2.8.2 and
          Appendix A) from the pinned file, so no octet of them is copied by hand. -->
     <None Include="../../specs/rfc/rfc8439.txt" Link="specs/rfc/rfc8439.txt" CopyToOutputDirectory="PreserveNewest" />

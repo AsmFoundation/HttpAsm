@@ -1,0 +1,3 @@
+Digest nonce="1", Basic realm="x",e, NTLM, Digest nonce=2,algorithm=SHA-256
+Bearer, Basic
+B, Bearer realm=0

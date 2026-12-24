@@ -54,7 +54,7 @@ struc httpasm_request
     .error:             resw 1  ; HTTPASM_ERROR_* when parsing failed, else 0
     .reserved0:         resw 1
     .reserved1:         resd 1
-    .reserved2:         resq 1
+    .connection:        resq 1  ; (M5's client, C5) an upstream's request: the pinned connection it must go over; 0: any
 endstruc
 
 ; httpasm_request.flags
@@ -70,6 +70,8 @@ HTTPASM_REQUEST_EARLY_DATA      equ 0x0100  ; (HTTPS, M2 step 5) the request's h
                                             ; data: replayable (RFC 8470: 425 unless harmless twice)
 HTTPASM_REQUEST_PUSHED          equ 0x0200  ; (M4 step 8) a request the server promised itself (server push:
                                             ; httpasm_exchange_push) - its exchange answers a PUSH_PROMISE
+HTTPASM_REQUEST_PIN             equ 0x0400  ; (M5's client, C5) an upstream's request: a session challenge that answers it pins its
+                                            ; connection to the caller
 HTTPASM_REQUEST_ABSOLUTE        equ 0x0800  ; (M5's client, C5) httpasm_h1_write_request: the target as an http URI, for an HTTP
                                             ; proxy (RFC 9112 3.2.2)
 
@@ -139,6 +141,14 @@ HTTPASM_ERROR_QPACK_DECODER_STREAM  equ 40  ; a decoder instruction refused: QPA
 HTTPASM_ERROR_QPACK_LIMIT           equ 41  ; init: a capacity or blocked count past the maximum, or memory too small; an undrained queue
 HTTPASM_ERROR_QPACK_TOO_LARGE       equ 42  ; a field section holds an integer past 62 bits, or is 2 GiB or more: a stream error
                                             ; QPACK_DECOMPRESSION_FAILED (RFC 9204 7.4), the table intact
+; (M5's client, C5) HTTP authentication: why no answer was made, or what a server failed to prove.
+HTTPASM_ERROR_AUTH_CHALLENGE        equ 60  ; no Digest challenge that can be answered
+HTTPASM_ERROR_AUTH_USER             equ 61  ; a user name with a colon or a control character
+HTTPASM_ERROR_AUTH_PASSWORD         equ 62  ; Basic: a password with a control character
+HTTPASM_ERROR_AUTH_COUNT            equ 63  ; the nonce was counted to its end, 2^32 - 1
+HTTPASM_ERROR_AUTH_CONTENT          equ 64  ; qop=auth-int, and no digest of the content
+HTTPASM_ERROR_AUTH_PROOF            equ 65  ; Authentication-Info's rspauth is not this request's
+HTTPASM_ERROR_AUTH_MEMORY           equ 66  ; a session's memory too small, or too few random octets
 
 ; HTTPS clients (M2 step 5): a TLS failure as an error code. httpasm_client_connect_tls and
 ; httpasm_client_send answer -(HTTPASM_ERROR_TLS_ALERT + the alert's description), plus
@@ -166,6 +176,10 @@ HTTPASM_ERROR_PROXY_SOCKS4          equ 0x15100     ; + SOCKS 4's result code
 HTTPASM_ERROR_PROXY_SOCKS_METHOD    equ 0x15200     ; + the method it chose, none that was offered (0xFF: none will do)
 HTTPASM_ERROR_PROXY_SOCKS_USER      equ 0x15300     ; + the status that refused the user name and password (RFC 1929 2)
 HTTPASM_ERROR_PROXY_SOCKS_ANSWER    equ 0x15400     ; an answer that is no SOCKS message
+
+; (M5's client, C5) An upstream's server serves this request over HTTP/1.1 alone (HTTP/2's HTTP_1_1_REQUIRED, HTTP/3's
+; H3_VERSION_FALLBACK where no member of the upstream speaks a lower version), and did nothing of it.
+HTTPASM_ERROR_HTTP11_REQUIRED       equ 0x20000
 
 ; -----------------------------------------------------------------------------
 ; httpasm_response: what a server answers (48 octets), for httpasm_h1_write_response. flags is
@@ -206,8 +220,8 @@ struc httpasm_response_head
     .reserved0:         resb 1
     .error:             resw 1  ; HTTPASM_ERROR_* when parsing failed
     .reserved1:         resw 1
-    .reserved2:         resq 1
-    .reserved3:         resq 1
+    .connection:        resq 1  ; (M5's client, C5) the connection that waits for the request that names it; 0: none does
+    .library:           resq 1  ; (C5) the library's own (httpasm_upstream_end_point)
 endstruc
 
 HTTPASM_RESPONSE_HEAD_CONTENT_LENGTH equ 0x0001 ; the body is content_length octets
@@ -294,6 +308,21 @@ endstruc
 
 HTTPASM_SHA1_DIGEST             equ 20      ; octets of a digest
 HTTPASM_SHA1_BLOCK              equ 64      ; octets of a block (HMAC's key padding)
+
+; -----------------------------------------------------------------------------
+; httpasm_md5_ctx: a running MD5 hash (RFC 1321; M5's client, C5: HTTP Digest's oldest algorithm, and nothing else's),
+; 112 octets (struct id 114): SHA-256's layout field for field, the state's last four dwords zero. httpasm_md5_init sets
+; it, _update feeds it, _final writes the digest and wipes it; copying it forks the hash.
+; -----------------------------------------------------------------------------
+struc httpasm_md5_ctx
+    .state:             resd 8      ; A to D of RFC 1321 3.3, as native dwords, then four zeros
+    .length:            resq 1      ; octets fed so far, the buffered ones included
+    .buffer:            resb 64     ; the next block's first .buffered octets
+    .buffered:          resd 1      ; 0-63
+    .reserved:          resd 1
+endstruc
+
+HTTPASM_MD5_DIGEST              equ 16      ; octets of a digest
 
 ; The truncated SHA-2s (M3 step 2, RFC 8018 B.1.2's PRFs): SHA-224 in an httpasm_sha256_ctx,
 ; SHA-512/224 and SHA-512/256 in an httpasm_sha512_ctx, each its own H(0) and digest length.
@@ -1270,6 +1299,189 @@ struc httpasm_alt_svc
     .protocol:                      resb 256        ; its ALPN name, the percent-encoding undone
     .host:                          resb 256        ; a uri-host
 endstruc
+
+; (M5's client, C5) One redirect: what httpasm_redirect_next is told of a request and its answer, and what it says of the next
+; request (88 octets, struct id 110). httpasm.h documents each field.
+struc httpasm_redirect
+    .uri:                           resq 1  ; in: the URI the answered request was sent for, absolute
+    .location:                      resq 1  ; in: the answer's Location, or 0: none
+    .next:                          resq 1  ; in: the room for the next URI
+    .uri_length:                    resd 1
+    .location_length:               resd 1
+    .next_capacity:                 resd 1  ; in: HTTPASM_URI_ROOM octets at least
+    .flags:                         resd 1  ; in: HTTPASM_REDIRECT_CONTENT, _CONTENT_ONCE
+    .status:                        resw 1  ; in: the answer's
+    .method:                        resw 1  ; in: the request's HTTPASM_METHOD_*, 0 for any other
+    .followed:                      resd 1  ; in: the redirects followed for this request before
+    .most:                          resd 1  ; in: as many are followed; 0: HTTPASM_REDIRECT_MOST
+    .next_length:                   resd 1  ; out, from here on
+    .next_flags:                    resd 1  ; HTTPASM_NEXT_*
+    .next_method:                   resw 1  ; HTTPASM_METHOD_GET, or .method
+    .next_port:                     resw 1  ; host byte order
+    .authority:                     resd 1  ; offsets into .next: what Host says ...
+    .authority_length:              resd 1
+    .host_length:                   resd 1  ; ... whose first octets are the host
+    .target:                        resd 1  ; the path and the query
+    .target_length:                 resd 1
+    .reserved:                      resd 1
+endstruc
+HTTPASM_REDIRECT_MOST               equ 50      ; .NET's MaxAutomaticRedirections
+
+; httpasm_redirect.flags
+HTTPASM_REDIRECT_CONTENT            equ 1       ; the request had content
+HTTPASM_REDIRECT_CONTENT_ONCE       equ 2       ; which cannot be sent a second time
+
+; httpasm_redirect.next_flags
+HTTPASM_NEXT_SECURE                 equ 1       ; https
+HTTPASM_NEXT_CROSSES                equ 2       ; another origin than the request's
+HTTPASM_NEXT_RESEND                 equ 4       ; the content goes again
+HTTPASM_NEXT_BARE                   equ 8       ; the request became a GET: neither content nor the fields about it
+HTTPASM_NEXT_ENCODED_HOST           equ 16      ; the host holds percent-encodings: a name for IDNA before it can be looked up
+
+; httpasm_redirect_next's answers
+HTTPASM_REDIRECT_NONE               equ 0       ; the answer is no redirect, or names no place
+HTTPASM_REDIRECT_FOLLOW             equ 1
+HTTPASM_REDIRECT_MALFORMED          equ 2       ; no http or https URI: no host, no such port
+HTTPASM_REDIRECT_SCHEME             equ 3       ; another scheme
+HTTPASM_REDIRECT_USERINFO           equ 4       ; a user before the host
+HTTPASM_REDIRECT_DOWNGRADE          equ 5       ; from https to http
+HTTPASM_REDIRECT_SPENT              equ 6       ; the content would have to go again, and cannot
+HTTPASM_REDIRECT_LIMIT              equ 7       ; .most were followed
+
+; (C5) What a cookie is received from or sent with: one request, as far as cookies ask (40 octets, struct id 111).
+struc httpasm_cookie_request
+    .host:                          resq 1  ; its URI's host, whatever its case, without the port
+    .target:                        resq 1  ; its path; a "?" and what follows are passed over
+    .host_length:                   resd 1
+    .target_length:                 resd 1
+    .now:                           resq 1  ; ms since 1970-01-01T00:00:00Z
+    .flags:                         resd 1  ; HTTPASM_COOKIE_SECURE: over https
+    .reserved:                      resd 1
+endstruc
+
+; (C5) A cookie: as a Set-Cookie value describes one (httpasm_cookie_read), as a store keeps it, as a caller gives one (80 octets,
+; struct id 112).
+struc httpasm_cookie
+    .name:                          resq 1
+    .value:                         resq 1
+    .domain:                        resq 1
+    .path:                          resq 1  ; 0: none given (the default-path)
+    .name_length:                   resd 1
+    .value_length:                  resd 1
+    .domain_length:                 resd 1  ; 0: none given (the request's host alone)
+    .path_length:                   resd 1
+    .expires:                       resq 1  ; ms; with HTTPASM_COOKIE_PERSISTENT
+    .created:                       resq 1
+    .accessed:                      resq 1
+    .flags:                         resd 1  ; HTTPASM_COOKIE_*
+    .reserved:                      resd 1
+endstruc
+HTTPASM_COOKIE_PERSISTENT           equ 1       ; it has a lifetime of its own (RFC 6265 5.3's persistent-flag)
+HTTPASM_COOKIE_SECURE               equ 2       ; secure-only-flag; of a request: it goes over https
+HTTPASM_COOKIE_HTTP_ONLY            equ 4       ; http-only-flag
+HTTPASM_COOKIE_HOST_ONLY            equ 8       ; host-only-flag
+HTTPASM_COOKIE_SAME_SITE            equ 0x30    ; the SameSite attribute's bits: 0 none (or a value unknown), and
+HTTPASM_COOKIE_SAME_SITE_LAX        equ 0x10
+HTTPASM_COOKIE_SAME_SITE_STRICT     equ 0x20
+HTTPASM_COOKIE_SAME_SITE_NONE       equ 0x30
+HTTPASM_COOKIE_FLAGS                equ 0x3F
+HTTPASM_COOKIE_NEVER                equ 253402300799999 ; the last date a cookie's times reach: 9999-12-31T23:59:59.999Z
+
+; What became of a Set-Cookie value (httpasm_cookie_read, httpasm_cookies_receive)
+HTTPASM_SET_COOKIE_KEPT             equ 0
+HTTPASM_SET_COOKIE_EXPIRED          equ 1       ; it was over when it came: what it names is gone from the store
+HTTPASM_SET_COOKIE_MALFORMED        equ 2       ; no "=" before the first ";", or no name before that
+HTTPASM_SET_COOKIE_CONTROL          equ 3       ; it holds a control character
+HTTPASM_SET_COOKIE_TOO_LONG         equ 4
+HTTPASM_SET_COOKIE_DOMAIN           equ 5       ; its Domain does not cover the host it came from
+HTTPASM_SET_COOKIE_PUBLIC_SUFFIX    equ 6       ; its Domain is one under which anyone registers
+HTTPASM_SET_COOKIE_INSECURE         equ 7       ; Secure, and not from https
+HTTPASM_SET_COOKIE_PREFIX           equ 8       ; not what its name's __Secure- or __Host- promises
+HTTPASM_SET_COOKIE_SHADOWS          equ 9       ; not from https, and before a Secure one of its name
+HTTPASM_SET_COOKIE_FULL             equ 10      ; not from https, and only a Secure one could make room
+
+; (C5) httpasm_cookies_create's options (32 octets, struct id 113). Zero fields take their defaults.
+struc httpasm_cookies_options
+    .max_cookies:                   resd 1  ; in all; 0: HTTPASM_COOKIES_MOST
+    .max_per_domain:                resd 1  ; of one domain; 0: HTTPASM_COOKIES_PER_DOMAIN
+    .max_octets:                    resd 1  ; a name and its value together, and a path; 0: HTTPASM_COOKIE_OCTETS
+    .flags:                         resd 1  ; zero
+    .public_suffix:                 resq 1  ; httpasm_public_suffix_fn, or 0: domains of one label alone
+    .context:                       resq 1
+endstruc
+HTTPASM_COOKIES_MOST                equ 3000    ; RFC 6265 6.1's least
+HTTPASM_COOKIES_PER_DOMAIN          equ 180     ; what the browsers keep (6.1's least is 50)
+HTTPASM_COOKIE_OCTETS               equ 4096    ; 6.1's least
+; httpasm_cookies_clear's flag
+HTTPASM_COOKIES_SESSION             equ 1       ; only the cookies without HTTPASM_COOKIE_PERSISTENT
+
+; -----------------------------------------------------------------------------
+; (M5's client, C5) HTTP authentication (RFC 9110 11, RFC 7616, RFC 7617; semantics/challenge.asm, basic.asm and
+; digest.asm). httpasm.h documents each field and each value.
+; -----------------------------------------------------------------------------
+; httpasm_challenge: one challenge of a WWW-Authenticate or Proxy-Authenticate value (32 octets, struct id 115).
+struc httpasm_challenge
+    .scheme:                        resq 1  ; const uint8_t *: its name, as the value spells it
+    .text:                          resq 1  ; const uint8_t *: its token68 or its parameters; 0: the scheme alone
+    .scheme_length:                 resd 1
+    .text_length:                   resd 1
+    .id:                            resd 1  ; HTTPASM_AUTH_*; 0: a scheme that has none
+    .flags:                         resd 1  ; HTTPASM_CHALLENGE_*
+endstruc
+
+; httpasm_auth_param: one parameter of a challenge, or of an Authentication-Info value (32 octets, struct id 116).
+struc httpasm_auth_param
+    .name:                          resq 1  ; const uint8_t *
+    .value:                         resq 1  ; const uint8_t *: a quoted-string's without its DQUOTEs, else as it stands
+    .name_length:                   resd 1
+    .value_length:                  resd 1
+    .id:                            resd 1  ; HTTPASM_AUTH_PARAM_*; 0: a name that has none
+    .flags:                         resd 1  ; HTTPASM_AUTH_PARAM_QUOTED, _ESCAPED
+endstruc
+
+; httpasm_digest_request: the request a Digest answer is for (40 octets, struct id 117).
+struc httpasm_digest_request
+    .method:                        resq 1  ; const uint8_t *
+    .target:                        resq 1  ; const uint8_t *: the request-target as the request carries it
+    .content:                       resq 1  ; const uint8_t *: the content's digest (httpasm_digest_content_final), or 0
+    .method_length:                 resd 1
+    .target_length:                 resd 1
+    .count:                         resd 1  ; out: its nonce count; 0 without qop
+    .qop:                           resd 1  ; out: the qop it was answered with, HTTPASM_DIGEST_AUTH, _AUTH_INT, or 0
+endstruc
+
+; The schemes: a bit each, so a set of them is one number (httpasm_auth_choose), the stronger the higher.
+HTTPASM_AUTH_BASIC              equ 0x0001
+HTTPASM_AUTH_DIGEST             equ 0x0002
+HTTPASM_AUTH_NTLM               equ 0x0004
+HTTPASM_AUTH_NEGOTIATE          equ 0x0008
+
+HTTPASM_CHALLENGE_TOKEN68       equ 0x0001  ; .text is a token68, not parameters
+HTTPASM_CHALLENGE_PROXY         equ 0x0002  ; a proxy's: Digest's "domain" means nothing then (RFC 7616 3.3)
+
+HTTPASM_AUTH_PARAM_QUOTED       equ 0x0001  ; the value was a quoted-string
+HTTPASM_AUTH_PARAM_ESCAPED      equ 0x0002  ; ... and holds quoted-pairs (httpasm_auth_param_value undoes them)
+
+; The parameters' names: RFC 9110's realm, RFC 7616's and RFC 7617's.
+HTTPASM_AUTH_PARAM_REALM        equ 1
+HTTPASM_AUTH_PARAM_DOMAIN       equ 2
+HTTPASM_AUTH_PARAM_NONCE        equ 3
+HTTPASM_AUTH_PARAM_OPAQUE       equ 4
+HTTPASM_AUTH_PARAM_STALE        equ 5
+HTTPASM_AUTH_PARAM_ALGORITHM    equ 6
+HTTPASM_AUTH_PARAM_QOP          equ 7
+HTTPASM_AUTH_PARAM_CHARSET      equ 8
+HTTPASM_AUTH_PARAM_USERHASH     equ 9
+HTTPASM_AUTH_PARAM_NEXTNONCE    equ 10
+HTTPASM_AUTH_PARAM_RSPAUTH      equ 11
+HTTPASM_AUTH_PARAM_CNONCE       equ 12
+HTTPASM_AUTH_PARAM_NC           equ 13
+
+; Digest's qualities of protection (httpasm_digest_qop, httpasm_digest_request.qop).
+HTTPASM_DIGEST_AUTH             equ 0x0001
+HTTPASM_DIGEST_AUTH_INT         equ 0x0002
+
+HTTPASM_DIGEST_RANDOM           equ 12      ; the fewest random octets a cnonce is made of
 
 ; (M5's client, C5) A SOCKS client's handshake, httpasm_socks_write's and httpasm_socks_read's (40 octets, struct id 119).
 struc httpasm_socks
@@ -3159,5 +3371,33 @@ HTTPASM_CPU_CAP_V1      equ 0
 HTTPASM_CPU_CAP_V2      equ HTTPASM_CPU_V2 | HTTPASM_CPU_AESNI | HTTPASM_CPU_CLMUL | HTTPASM_CPU_SHA | HTTPASM_CPU_GFNI
 HTTPASM_CPU_CAP_V3      equ HTTPASM_CPU_CAP_V2 | HTTPASM_CPU_V3 | HTTPASM_CPU_BMI2 | HTTPASM_CPU_ADX | HTTPASM_CPU_VAES | HTTPASM_CPU_VCLMUL | HTTPASM_CPU_SHA512
 HTTPASM_CPU_CAP_V4      equ HTTPASM_CPU_CAP_V3 | HTTPASM_CPU_V4 | HTTPASM_CPU_IFMA | HTTPASM_CPU_VBMI | HTTPASM_CPU_VBMI2
+
+; -----------------------------------------------------------------------------
+; Content codings (httpasm.h: "Content codings"; M5's client, C5): httpasm_decoder_*.
+; -----------------------------------------------------------------------------
+HTTPASM_CODING_GZIP             equ 1       ; "gzip", "x-gzip" (RFC 1952)
+HTTPASM_CODING_DEFLATE          equ 2       ; "deflate": the ZLIB format (RFC 1950), or raw DEFLATE
+HTTPASM_CODING_BR               equ 3       ; "br" (RFC 7932)
+HTTPASM_CODING_ZSTD             equ 4       ; "zstd" (RFC 8878, 9659)
+
+; httpasm_decoder_io (32 octets, struct id 106): what one call may read and write, moved on by it.
+struc httpasm_decoder_io
+    .in:                resq 1  ; const uint8_t *: the next octet to read
+    .in_left:           resq 1  ; size_t
+    .out:               resq 1  ; uint8_t *: where the next octet goes
+    .out_left:          resq 1  ; size_t
+endstruc
+
+; httpasm_decoder_decode's answers
+HTTPASM_DECODER_INPUT           equ 0       ; every octet of input was taken, and more are wanted
+HTTPASM_DECODER_OUTPUT          equ 1       ; the room is full, and there is more
+HTTPASM_DECODER_DONE            equ 2       ; the stream is whole
+HTTPASM_DECODER_ROOM            equ 3       ; more memory is wanted: httpasm_decoder_wanted, _move
+; and its errors, negated
+HTTPASM_ERROR_CODING_HEADER     equ 0x4001  ; the format's header does not read
+HTTPASM_ERROR_CODING_DATA       equ 0x4002  ; the compressed data do not read
+HTTPASM_ERROR_CODING_CHECK      equ 0x4003  ; the octets are not those the check was made over
+HTTPASM_ERROR_CODING_WINDOW     equ 0x4004  ; a window larger than the coding allows
+HTTPASM_ERROR_CODING_DICTIONARY equ 0x4005  ; a dictionary is asked for: HTTP defines none
 
 %endif

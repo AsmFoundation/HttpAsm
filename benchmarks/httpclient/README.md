@@ -27,6 +27,13 @@ CPU time per request from the process itself.
 | `workers-perworker` (HTTP/2) | `workers` with each worker's own HTTP/2 connection to the origin: the connection model C3e measured against the default (`HttpAsmClientOptions.Http2ConnectionPerWorker`, public since the owner's pick of 2026-12-19). |
 | `workers-multi`, `sockets-multi` (HTTP/2, not by default) | `workers` and `sockets` with `EnableMultipleHttp2Connections`: another connection once one carries as many streams as the server allows. `sockets-multi` sets no TLS trust of its own: HTTP/2 in the clear alone. |
 
+## Above the connection (C5)
+
+`gzip`, `br`, `zstd` and `deflate` read a JSON text of 1 MiB as a server coded it (`gzip -6`, `brotli -q 5`, `zstd -3`), `gzip-16k`, `br-16k` and `zstd-16k` one of 16 KiB with 32
+requests in flight, and `plain-json` the text as it is; `redirect` is sent on once, `cookie` sends one cookie, `private` sends credentials ahead, `forward` goes through an HTTP proxy.
+Both handlers are set alike for each (`HTTPCLIENT_BENCH_DECOMPRESS`, `_CREDENTIALS`, `_PROXY`), whatever either does by default. The texts are made at the start (python3, gzip, brotli
+and zstd), or come from a folder made before (`FILES`). .NET 10 has no Zstandard: leave `sockets` out there.
+
 C0's reports of 2026-12-14 also have `netsockets`, a third engine (.NET's sockets doing the I/O, HttpAsm's HTTP/1.1
 writer and parser framing each buffer), which cost more than `SocketsHttpHandler` in every scenario and was removed by
 the owner's pick that day.

@@ -23,7 +23,15 @@
  *                     what tests/native/xdp.sh's later case holds AF_XDP's flush to; the process waits for
  *                     such answers before it restarts or ends the server (an answer into a destroyed server
  *                     would touch freed memory);
- *   anything else     the small page.
+ *   GET /coded/CODING/NAME (M5's client, C5) --files' NAME as it was coded beforehand, with its Content-Encoding: CODING is
+ *                     gzip (the file NAME.gz), deflate (NAME.zz, the zlib format), br (NAME.br), zstd (NAME.zst) or
+ *                     identity (NAME itself, and no such field); 404 for one that is not there. The request's
+ *                     Accept-Encoding is not asked: benchmarks/httpclient measures a client that undoes one coding;
+ *   GET /hop/N        (C5) a redirect, 302, to /hop/N-1, N at most 100; /hop/0 answers 128 octets of 'x';
+ *   GET /cookie       (C5) 128 octets of 'x', and a Set-Cookie "sid" to a client that brings none;
+ *   GET /private      (C5) 128 octets of 'x' to a request with Basic credentials, whatever they are; 401 to any other;
+ *   anything else     the small page. (C5) A target in absolute-form is asked for by its path: so this server is an
+ *                     HTTP proxy's stand-in too, one that answers for every origin itself.
  *
  * Options (each a word and its value, any order):
  *   --port N           the port (default 4433; 0: any, printed)
@@ -94,6 +102,7 @@
  *   --flight N         (M5's client, C4g, with --h3 on) the packets each QUIC connection may have in flight
  *                      (httpasm_quic_config.flight, 16 to 65,536; default the library's, 256): a client's benchmark gives
  *                      more, for with 256 of them this server is what bounds a client's 1 MiB answers, not the client
+ *   --files DIRECTORY  (M5's client, C5) what /coded/ serves, read whole at the start: at most 64 files
  *   --xdp IFNAME       (M4 step 11c, with --h3 on; root) HTTP/3's datagrams on IFNAME's own rings through AF_XDP
  *                      (options.xdp_ifindex); the stop then prints "httpasm-serve: xdp received R handed H refused F
  *                      sent S fallbacks B sockets N zero-copy Z" (httpasm_server_xdp_stats) before it stops the server
@@ -115,6 +124,7 @@
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <net/if.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -125,6 +135,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -165,6 +176,7 @@ static struct {
     int xdp_copy;                       /* (M4 step 11c) --xdp-copy on: HTTPASM_SERVER_XDP_COPY */
     int restart;                        /* (M4 step 11c) --restart on (1): one stop and start in the same process,
                                            SIGUSR1 between; now (2): the start at once after the stop */
+    const char *files;                  /* (M5's client, C5) --files: the directory /coded/ serves, or NULL */
     const char *other_address;          /* (M4 step 11c) --other-address: the other family's address, set in the
                                            options without its flag, or NULL */
 } opt ={ .port = 4433, .bind = "127.0.0.1", .alpn = "h2,http/1.1", .tickets = 2 };
@@ -316,6 +328,75 @@ static void keylog(void *context, const char *label, const uint8_t random[32], c
    pages are touched once, at start). */
 static uint8_t x64m[64 << 20];
 
+/* (M5's client, C5) --files' contents, by the names they have on disk: read once, before the server starts, and never changed. */
+static struct {
+    char name[256];
+    uint8_t *data;
+    size_t length;
+} coded[64];
+static unsigned coded_count;
+
+/* load_coded: every regular file of --files' directory into coded. Exits 2 for a directory that cannot be read, or that holds more
+ * than coded has room for: a benchmark that asks for a file left out would measure a 404. */
+static void load_coded(void)
+{
+    DIR *directory = opendir(opt.files);
+    if (directory == NULL)
+        usage("--files: the directory cannot be read");
+    for (struct dirent *entry; (entry = readdir(directory)) != NULL;) {
+        if (entry->d_name[0] == '.')
+            continue;
+        if (coded_count == sizeof coded / sizeof coded[0])
+            usage("--files: more files than this server keeps");
+        char path[4096];
+        if (snprintf(path, sizeof path, "%s/%s", opt.files, entry->d_name) >= (int)sizeof path)
+            usage("--files: a path too long");
+        snprintf(coded[coded_count].name, sizeof coded[0].name, "%s", entry->d_name);
+        coded[coded_count].data = read_file(path, &coded[coded_count].length);
+        coded_count++;
+    }
+    closedir(directory);
+}
+
+/* answer_coded: /coded/CODING/NAME.
+ *   exchange  the request's; rest, length  what follows "/coded/". */
+static void answer_coded(httpasm_exchange *exchange, const uint8_t *rest, size_t length)
+{
+    static const struct {
+        const char *coding, *suffix;
+    } codings[] = { { "gzip", ".gz" }, { "deflate", ".zz" }, { "br", ".br" }, { "zstd", ".zst" }, { "identity", "" } };
+    for (size_t c = 0; c < sizeof codings / sizeof codings[0]; c++) {
+        size_t n = strlen(codings[c].coding);
+        if (length <= n + 1 || memcmp(rest, codings[c].coding, n) != 0 || rest[n] != '/')
+            continue;
+        size_t stem = length - n - 1;
+        for (unsigned i = 0; i < coded_count; i++)
+            if (strlen(coded[i].name) == stem + strlen(codings[c].suffix) && memcmp(coded[i].name, rest + n + 1, stem) == 0
+                && strcmp(coded[i].name + stem, codings[c].suffix) == 0) {
+                const httpasm_field encoding = { (const uint8_t *)"content-encoding", (const uint8_t *)codings[c].coding, 16, (uint32_t)n, 0, 0, 0 };
+                httpasm_exchange_respond(exchange, 200, &encoding, codings[c].suffix[0] != '\0', coded[i].data, coded[i].length);
+                return;
+            }
+    }
+    httpasm_exchange_respond(exchange, 404, NULL, 0, NULL, 0);
+}
+
+/* has_field: whether the request has a field of this name (lower case) whose value holds text.
+ * Returns 1 or 0. */
+static int has_field(const httpasm_request *r, const char *name, const char *text)
+{
+    size_t n = strlen(name), t = strlen(text);
+    for (uint32_t i = 0; i < r->field_count; i++) {
+        const httpasm_field *f = &r->fields[i];
+        if (f->name_length != n || f->value_length < t || strncasecmp((const char *)f->name, name, n) != 0)
+            continue;
+        for (size_t at = 0; at + t <= f->value_length; at++)
+            if (memcmp(f->value + at, text, t) == 0)
+                return 1;
+    }
+    return 0;
+}
+
 /* target_starts: whether the request-target starts with prefix (its length into *n). */
 static int target_starts(const httpasm_request *r, const char *prefix, size_t *n)
 {
@@ -383,6 +464,17 @@ static void handler(void *context, httpasm_exchange *exchange)
     (void)context;
     const httpasm_request *r = httpasm_exchange_request(exchange);
     size_t n;
+    httpasm_request by_path;
+    if (r->target_form == HTTPASM_TARGET_ABSOLUTE) {
+        /* (C5) "http://any.origin/bytes/128", as a request to a proxy names it: the routes below read its path */
+        const uint8_t *end = r->target + r->target_length, *path = r->target;
+        for (int slashes = 0; path < end && slashes < 3; slashes += *path == '/', path += slashes < 3)
+            ;
+        by_path = *r;
+        by_path.target = path;
+        by_path.target_length = (uint32_t)(end - path);
+        r = &by_path;
+    }
     if (target_starts(r, "/later/", &n)) {
         /* (M4 step 11c) the delay's digits, 1 to 10,000 ms and nothing after them (else 400); deferred, then handed
            to a detached thread - one that cannot be made, or memory that cannot be had, answers 503 here at once (a
@@ -417,6 +509,37 @@ static void handler(void *context, httpasm_exchange *exchange)
             later_count(-1);
             httpasm_exchange_respond(exchange, 503, NULL, 0, NULL, 0);
         }
+        return;
+    }
+    if (target_starts(r, "/coded/", &n)) {
+        answer_coded(exchange, r->target + n, r->target_length - n);
+        return;
+    }
+    if (target_starts(r, "/hop/", &n)) {
+        /* (C5) a chain of redirects, its Location relative as most servers write it */
+        unsigned hops = 0;
+        for (size_t i = n; i < r->target_length && r->target[i] >= '0' && r->target[i] <= '9' && hops <= 100; i++)
+            hops = hops * 10 + (unsigned)(r->target[i] - '0');
+        if (hops == 0 || hops > 100) {
+            httpasm_exchange_respond(exchange, hops == 0 ? 200 : 400, NULL, 0, x64m, hops == 0 ? 128 : 0);
+            return;
+        }
+        char where[16];
+        int length = snprintf(where, sizeof where, "/hop/%u", hops - 1);
+        const httpasm_field location = { (const uint8_t *)"location", (const uint8_t *)where, 8, (uint32_t)length, 0, 0, 0 };
+        httpasm_exchange_respond(exchange, 302, &location, 1, NULL, 0);
+        return;
+    }
+    if (target_starts(r, "/cookie", &n) && r->target_length == n) {
+        static const char session[] = "sid=0123456789abcdef0123456789abcdef; Path=/; HttpOnly";
+        static const httpasm_field set = { (const uint8_t *)"set-cookie", (const uint8_t *)session, 10, sizeof session - 1, 0, 0, 0 };
+        httpasm_exchange_respond(exchange, 200, &set, !has_field(r, "cookie", "sid="), x64m, 128);
+        return;
+    }
+    if (target_starts(r, "/private", &n) && r->target_length == n) {
+        static const httpasm_field ask = { (const uint8_t *)"www-authenticate", (const uint8_t *)"Basic realm=\"private\"", 16, 21, 0, 0, 0 };
+        int known = has_field(r, "authorization", "Basic ");
+        httpasm_exchange_respond(exchange, known ? 200 : 401, &ask, !known, x64m, known ? 128 : 0);
         return;
     }
     if (target_starts(r, "/bytes/", &n)) {
@@ -733,6 +856,8 @@ int main(int argc, char **argv)
             opt.suite_count = numbers(value, opt.suites, 4);
         else if (strcmp(name, "--group-order") == 0)
             opt.group_order = strcmp(value, "on") == 0;
+        else if (strcmp(name, "--files") == 0)
+            opt.files = value;
         else if (strcmp(name, "--alpn") == 0)
             opt.alpn = value;
         else if (strcmp(name, "--tickets") == 0)
@@ -795,6 +920,8 @@ int main(int argc, char **argv)
     if ((opt.cert == NULL) != (opt.key == NULL))
         usage("--cert and --key go together");
     memset(x64m, 'x', sizeof x64m);
+    if (opt.files != NULL)
+        load_coded();
 
     /* TLS: the key, the chain, the configuration */
     static httpasm_tls13_server_config config;

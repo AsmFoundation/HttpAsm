@@ -30,6 +30,12 @@
     href: http/push.md
   - name: Alt-Svc
     href: http/alt-svc.md
+  - name: Redirects
+    href: http/redirects.md
+  - name: Cookies
+    href: http/cookies.md
+  - name: Authentication
+    href: http/authentication.md
   - name: Limits, floods and timeouts
     href: http/limits.md
 - name: QUIC

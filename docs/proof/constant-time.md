@@ -31,6 +31,8 @@ offers (v1, v2, v3), and the engines whole:
   secret throughout;
 - the private keys' loaders over secret key files, PKCS #12 files opened with a secret password, the
   password-based key derivations;
+- HTTP's Basic and Digest with the user name and the password secret, for every hash Digest has: the sessions made, requests
+  answered, the server's proofs checked, right and wrong;
 - a proxy's credentials, from the call that takes them to the socket: SOCKS' messages, an upstream made with each kind's, a callback's answers,
   and whole dials and requests through a proxy, in the clear and over TLS.
 
@@ -43,7 +45,7 @@ CI runs it on every push (`tests/ct/run.sh`).
 
 Some values computed from a secret are public by design, and are made defined where they are computed
 (`HA_DECLASSIFY`, which the ConstantTime build turns into valgrind's client request and every other build
-into nothing). There are 109 such sites, each commented in its source with the reason, in 32 files. They
+into nothing). There are 116 such sites, each commented in its source with the reason, in 34 files. They
 fall into a few kinds:
 
 - **A verdict:** whether an AEAD tag, a signature or a Finished message verified. The peer learns it

@@ -1,7 +1,7 @@
 # Reference
 
 The C ABI of `libhttpasm.so`, section by section, as `httpasm.h` declares it: every function, structure and callback
-with its contract - what it takes, what it returns, what it refuses, its footguns - in the header's own words. 498 functions and 138 types in 60 sections.
+with its contract - what it takes, what it returns, what it refuses, its footguns - in the header's own words. 554 functions and 160 types in 65 sections.
 
 > [!NOTE]
 > **Not released yet.** The ABI's version is 0 (`httpasm_abi_version`), and nothing is promised before the first
@@ -35,11 +35,14 @@ with its contract - what it takes, what it returns, what it refuses, its footgun
 | Section | Declares |
 |---|---|
 | [Field rules](field-rules.md) | 5 functions, 1 type |
+| [Authentication](authentication.md) | 22 functions, 4 types |
 | [HTTP/1.1](http1.md) | 8 functions, no type |
 | [HPACK](hpack.md) | 8 functions, 1 type |
 | [HTTP/2](http2.md) | 6 functions, no type |
 | [QPACK](qpack.md) | 17 functions, 2 types |
 | [HTTP/3](http3.md) | 7 functions, 3 types |
+| [Redirects](redirects.md) | 3 functions, 4 types |
+| [Cookies](cookies.md) | 14 functions, 7 types |
 
 ## Server and client
 
@@ -47,7 +50,8 @@ with its contract - what it takes, what it returns, what it refuses, its footgun
 |---|---|
 | [The server](server.md) | 19 functions, 6 types |
 | [The client](client.md) | 10 functions, 2 types |
-| [Upstreams](upstreams.md) | 14 functions, 13 types |
+| [SOCKS](socks.md) | 2 functions, 1 type |
+| [Upstreams](upstreams.md) | 17 functions, 16 types |
 | [The proxy](proxy.md) | 5 functions, 5 types |
 
 ## QUIC
@@ -64,7 +68,7 @@ with its contract - what it takes, what it returns, what it refuses, its footgun
 |---|---|
 | [TLS 1.3: key schedule and records](tls13-records.md) | 10 functions, 1 type |
 | [TLS 1.2: records and key schedule](tls12-records.md) | 17 functions, 2 types |
-| [The TLS engine](tls-engine.md) | 23 functions, 17 types |
+| [The TLS engine](tls-engine.md) | 24 functions, 17 types |
 | [TLS: QUIC's mode](tls-quic.md) | 9 functions, no type |
 | [TLS: the engines' validation](tls-validation.md) | 11 functions, no type |
 | [HPKE](hpke.md) | 8 functions, 2 types |
@@ -98,7 +102,7 @@ with its contract - what it takes, what it returns, what it refuses, its footgun
 
 | Section | Declares |
 |---|---|
-| [Hashes](hashes.md) | 39 functions, 4 types |
+| [Hashes](hashes.md) | 43 functions, 5 types |
 | [MACs and key derivation](macs.md) | 41 functions, 7 types |
 | [AES](aes.md) | 6 functions, 1 type |
 | [AES-GCM](aes-gcm.md) | 3 functions, 1 type |
@@ -119,3 +123,4 @@ with its contract - what it takes, what it returns, what it refuses, its footgun
 | Section | Declares |
 |---|---|
 | [Compression](compression.md) | 11 functions, no type |
+| [Content codings](content-codings.md) | 7 functions, 2 types |

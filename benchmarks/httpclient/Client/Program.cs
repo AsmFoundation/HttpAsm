@@ -134,6 +134,14 @@ if (http3 && kind == "sockets" && !(OperatingSystem.IsLinux() && QuicConnection.
     return 2;
 }
 
+// (C5) What lies above the connection, set alike for both handlers, so that neither does work the other is spared. HTTPCLIENT_BENCH_DECOMPRESS=1: every
+// content coding undone. HTTPCLIENT_BENCH_CREDENTIALS=1: a user and a password for any server, sent ahead once a place asked for them
+// (PreAuthenticate). HTTPCLIENT_BENCH_PROXY=<uri>: every request through that proxy; without it neither handler asks the system for one.
+// Redirects are followed and cookies kept by both handlers' defaults.
+var decompress = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_DECOMPRESS") == "1";
+var credentials = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_CREDENTIALS") == "1" ? new NetworkCredential("bench", "a password of some length") : null;
+var proxy = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_PROXY") is { Length: > 0 } p ? new WebProxy(p) : null;
+
 long requests = 0, octets = 0, failures = 0;
 using var stop = new CancellationTokenSource();
 // A loop is given its own number: it starts at that target, so several loops spread over a mixed list at once.
@@ -145,8 +153,8 @@ switch (kind)
         // (C1's https) With a trust file, the root alone is trusted, revocation not checked (a private root has no
         // CRL): the same judgement HttpAsmHandler makes, so neither side skips work the other does.
         client = new HttpClient(trustRoot is null
-            ? new SocketsHttpHandler()
-            : new SocketsHttpHandler
+            ? Above(new SocketsHttpHandler())
+            : Above(new SocketsHttpHandler
             {
                 SslOptions = new SslClientAuthenticationOptions
                 {
@@ -157,18 +165,18 @@ switch (kind)
                         RevocationMode = X509RevocationMode.NoCheck,
                     },
                 },
-            });
+            }));
         break;
     case "alone":
         client = new HttpClient(new AloneHandler((int)expected));
         break;
     case "blocking":
-        client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = HttpAsmClientEngine.Blocking, Tls = Trust(trustRoot) }));
+        client = new HttpClient(new HttpAsmHandler(AboveOurs(new HttpAsmClientOptions { Engine = HttpAsmClientEngine.Blocking, Tls = Trust(trustRoot) })));
         break;
     case "workers":
         // One worker by default: the process is held to one CPU ("1 core everywhere"), so a second loop would only
         // share it. (C3e) HTTPCLIENT_BENCH_WORKERS gives one per CPU when the process has more.
-        client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = HttpAsmClientEngine.Workers, Workers = workerCount, Tls = Trust(trustRoot) }));
+        client = new HttpClient(new HttpAsmHandler(AboveOurs(new HttpAsmClientOptions { Engine = HttpAsmClientEngine.Workers, Workers = workerCount, Tls = Trust(trustRoot) })));
         break;
     case "workers-perworker":
     case "workers-multi":
@@ -203,6 +211,21 @@ switch (kind)
     default:
         Console.Error.WriteLine($"httpclient-bench: no kind named {kind}");
         return 2;
+}
+// (C5) What HTTPCLIENT_BENCH_DECOMPRESS, _CREDENTIALS and _PROXY ask for, on .NET's handler and on ours: the same settings, whatever either has by default.
+SocketsHttpHandler Above(SocketsHttpHandler handler)
+{
+    handler.AutomaticDecompression = decompress ? DecompressionMethods.All : DecompressionMethods.None;
+    (handler.Credentials, handler.PreAuthenticate) = (credentials, credentials is not null);
+    (handler.Proxy, handler.UseProxy) = (proxy, proxy is not null);
+    return handler;
+}
+HttpAsmClientOptions AboveOurs(HttpAsmClientOptions options)
+{
+    options.Decompression = decompress ? DecompressionMethods.All : DecompressionMethods.None;
+    (options.Credentials, options.PreAuthenticate) = (credentials, credentials is not null);
+    options.Proxy = proxy;
+    return options;
 }
 // (C1, 2026-12-16) HTTPCLIENT_BENCH_CLOSE=1: every request carries Connection: close, so each goes on a connection of
 // its own - over https, a full handshake and the chain's validation each - for httpclient.sh's connect scenario.
