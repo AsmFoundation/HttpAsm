@@ -137,6 +137,9 @@ internal sealed class Header
         new("(M4 step 7b) HTTP/3's frames", "http3", "HTTP/3", "HTTP"),
         new("The server (Linux)", "server", "The server", "Server and client"),
         new("The client (Linux)", "client", "The client", "Server and client"),
+        // What lies above the wire (M5's client, C5): where an answer sends a client next, and the cookies that go along.
+        new("Redirects (M5's client, C5)", "redirects", "Redirects", "HTTP"),
+        new("Cookies (M5's client, C5)", "cookies", "Cookies", "HTTP"),
         // Phase G (the gateway's library parts), merged into M5's branch on 2026-12-12: the asynchronous client
         // inside the server's workers, and the proxy handler built on it.
         new("Upstreams (phase G)", "upstreams", "Upstreams", "Server and client"),

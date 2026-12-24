@@ -1258,6 +1258,121 @@ struc httpasm_alt_svc
     .host:                          resb 256        ; a uri-host
 endstruc
 
+; (M5's client, C5) One redirect: what httpasm_redirect_next is told of a request and its answer, and what it says of the next
+; request (88 octets, struct id 110). httpasm.h documents each field.
+struc httpasm_redirect
+    .uri:                           resq 1  ; in: the URI the answered request was sent for, absolute
+    .location:                      resq 1  ; in: the answer's Location, or 0: none
+    .next:                          resq 1  ; in: the room for the next URI
+    .uri_length:                    resd 1
+    .location_length:               resd 1
+    .next_capacity:                 resd 1  ; in: HTTPASM_URI_ROOM octets at least
+    .flags:                         resd 1  ; in: HTTPASM_REDIRECT_CONTENT, _CONTENT_ONCE
+    .status:                        resw 1  ; in: the answer's
+    .method:                        resw 1  ; in: the request's HTTPASM_METHOD_*, 0 for any other
+    .followed:                      resd 1  ; in: the redirects followed for this request before
+    .most:                          resd 1  ; in: as many are followed; 0: HTTPASM_REDIRECT_MOST
+    .next_length:                   resd 1  ; out, from here on
+    .next_flags:                    resd 1  ; HTTPASM_NEXT_*
+    .next_method:                   resw 1  ; HTTPASM_METHOD_GET, or .method
+    .next_port:                     resw 1  ; host byte order
+    .authority:                     resd 1  ; offsets into .next: what Host says ...
+    .authority_length:              resd 1
+    .host_length:                   resd 1  ; ... whose first octets are the host
+    .target:                        resd 1  ; the path and the query
+    .target_length:                 resd 1
+    .reserved:                      resd 1
+endstruc
+HTTPASM_REDIRECT_MOST               equ 50      ; .NET's MaxAutomaticRedirections
+
+; httpasm_redirect.flags
+HTTPASM_REDIRECT_CONTENT            equ 1       ; the request had content
+HTTPASM_REDIRECT_CONTENT_ONCE       equ 2       ; which cannot be sent a second time
+
+; httpasm_redirect.next_flags
+HTTPASM_NEXT_SECURE                 equ 1       ; https
+HTTPASM_NEXT_CROSSES                equ 2       ; another origin than the request's
+HTTPASM_NEXT_RESEND                 equ 4       ; the content goes again
+HTTPASM_NEXT_BARE                   equ 8       ; the request became a GET: neither content nor the fields about it
+HTTPASM_NEXT_ENCODED_HOST           equ 16      ; the host holds percent-encodings: a name for IDNA before it can be looked up
+
+; httpasm_redirect_next's answers
+HTTPASM_REDIRECT_NONE               equ 0       ; the answer is no redirect, or names no place
+HTTPASM_REDIRECT_FOLLOW             equ 1
+HTTPASM_REDIRECT_MALFORMED          equ 2       ; no http or https URI: no host, no such port
+HTTPASM_REDIRECT_SCHEME             equ 3       ; another scheme
+HTTPASM_REDIRECT_USERINFO           equ 4       ; a user before the host
+HTTPASM_REDIRECT_DOWNGRADE          equ 5       ; from https to http
+HTTPASM_REDIRECT_SPENT              equ 6       ; the content would have to go again, and cannot
+HTTPASM_REDIRECT_LIMIT              equ 7       ; .most were followed
+
+; (C5) What a cookie is received from or sent with: one request, as far as cookies ask (40 octets, struct id 111).
+struc httpasm_cookie_request
+    .host:                          resq 1  ; its URI's host, whatever its case, without the port
+    .target:                        resq 1  ; its path; a "?" and what follows are passed over
+    .host_length:                   resd 1
+    .target_length:                 resd 1
+    .now:                           resq 1  ; ms since 1970-01-01T00:00:00Z
+    .flags:                         resd 1  ; HTTPASM_COOKIE_SECURE: over https
+    .reserved:                      resd 1
+endstruc
+
+; (C5) A cookie: as a Set-Cookie value describes one (httpasm_cookie_read), as a store keeps it, as a caller gives one (80 octets,
+; struct id 112).
+struc httpasm_cookie
+    .name:                          resq 1
+    .value:                         resq 1
+    .domain:                        resq 1
+    .path:                          resq 1  ; 0: none given (the default-path)
+    .name_length:                   resd 1
+    .value_length:                  resd 1
+    .domain_length:                 resd 1  ; 0: none given (the request's host alone)
+    .path_length:                   resd 1
+    .expires:                       resq 1  ; ms; with HTTPASM_COOKIE_PERSISTENT
+    .created:                       resq 1
+    .accessed:                      resq 1
+    .flags:                         resd 1  ; HTTPASM_COOKIE_*
+    .reserved:                      resd 1
+endstruc
+HTTPASM_COOKIE_PERSISTENT           equ 1       ; it has a lifetime of its own (RFC 6265 5.3's persistent-flag)
+HTTPASM_COOKIE_SECURE               equ 2       ; secure-only-flag; of a request: it goes over https
+HTTPASM_COOKIE_HTTP_ONLY            equ 4       ; http-only-flag
+HTTPASM_COOKIE_HOST_ONLY            equ 8       ; host-only-flag
+HTTPASM_COOKIE_SAME_SITE            equ 0x30    ; the SameSite attribute's bits: 0 none (or a value unknown), and
+HTTPASM_COOKIE_SAME_SITE_LAX        equ 0x10
+HTTPASM_COOKIE_SAME_SITE_STRICT     equ 0x20
+HTTPASM_COOKIE_SAME_SITE_NONE       equ 0x30
+HTTPASM_COOKIE_FLAGS                equ 0x3F
+HTTPASM_COOKIE_NEVER                equ 253402300799999 ; the last date a cookie's times reach: 9999-12-31T23:59:59.999Z
+
+; What became of a Set-Cookie value (httpasm_cookie_read, httpasm_cookies_receive)
+HTTPASM_SET_COOKIE_KEPT             equ 0
+HTTPASM_SET_COOKIE_EXPIRED          equ 1       ; it was over when it came: what it names is gone from the store
+HTTPASM_SET_COOKIE_MALFORMED        equ 2       ; no "=" before the first ";", or no name before that
+HTTPASM_SET_COOKIE_CONTROL          equ 3       ; it holds a control character
+HTTPASM_SET_COOKIE_TOO_LONG         equ 4
+HTTPASM_SET_COOKIE_DOMAIN           equ 5       ; its Domain does not cover the host it came from
+HTTPASM_SET_COOKIE_PUBLIC_SUFFIX    equ 6       ; its Domain is one under which anyone registers
+HTTPASM_SET_COOKIE_INSECURE         equ 7       ; Secure, and not from https
+HTTPASM_SET_COOKIE_PREFIX           equ 8       ; not what its name's __Secure- or __Host- promises
+HTTPASM_SET_COOKIE_SHADOWS          equ 9       ; not from https, and before a Secure one of its name
+HTTPASM_SET_COOKIE_FULL             equ 10      ; not from https, and only a Secure one could make room
+
+; (C5) httpasm_cookies_create's options (32 octets, struct id 113). Zero fields take their defaults.
+struc httpasm_cookies_options
+    .max_cookies:                   resd 1  ; in all; 0: HTTPASM_COOKIES_MOST
+    .max_per_domain:                resd 1  ; of one domain; 0: HTTPASM_COOKIES_PER_DOMAIN
+    .max_octets:                    resd 1  ; a name and its value together, and a path; 0: HTTPASM_COOKIE_OCTETS
+    .flags:                         resd 1  ; zero
+    .public_suffix:                 resq 1  ; httpasm_public_suffix_fn, or 0: domains of one label alone
+    .context:                       resq 1
+endstruc
+HTTPASM_COOKIES_MOST                equ 3000    ; RFC 6265 6.1's least
+HTTPASM_COOKIES_PER_DOMAIN          equ 180     ; what the browsers keep (6.1's least is 50)
+HTTPASM_COOKIE_OCTETS               equ 4096    ; 6.1's least
+; httpasm_cookies_clear's flag
+HTTPASM_COOKIES_SESSION             equ 1       ; only the cookies without HTTPASM_COOKIE_PERSISTENT
+
 ; httpasm_x509_crl_extensions: what httpasm_crl_extensions read (176 octets, struct id 56). The
 ; authority key identifier's three fields keep httpasm_x509_extensions' spacing (ex_p_aki).
 struc httpasm_x509_crl_extensions

@@ -108,10 +108,12 @@ RFC9110-4.1-3			spec	rule names imported from RFC 3986: the rules that use them 
 RFC9110-4.2.2-6			M2	https comes with TLS
 RFC9110-4.3.3-*			M2	https comes with TLS
 RFC9110-4.3.4-*			M3	verifying a server's identity comes with certificates
-RFC9110-4.2.2-4#1			M5	targets from URIs are the HttpClient handler's to build; the C ABI client sends the target its caller writes
-RFC9110-4.2.4-3			M5	targets from URIs are the HttpClient handler's to build; the C ABI writer already refuses userinfo in Host (H1MessageTests.WritesRequests) but sends the target its caller writes
 RFC9110-4.2.3-7#1			option	no normalization: targets reach the handler as received
 RFC9110-4.2.3-7#2			app	how resources are named is the application's
+RFC9110-9.2.1-5			app	no user is asked anything here: a program sees which method each request has (and what a redirect makes of it: httpasm_redirect.next_method)
+RFC9110-10.1.3-1			design	no Referer is ever generated: one goes out only where the program wrote it, and stays behind at a redirect to another origin (RedirectTests.SaysWhichFieldsGoAlong)
+RFC9110-10.1.3-7			design	as 10.1.3-1: no Referer unless the program writes one, which is the exclusion this asks for
+RFC9110-10.1.3-8			app	as 10.1.3-1: how much of a URI a Referer tells is the program's, which writes it
 RFC9110-5.3-1			option	HTTP/1.1 delivers each field line as received; HTTP/2 joins only cookies, as RFC 9113 8.2.3 asks (Http2FrameTests.JoinsCookies)
 RFC9110-5.3-3			app	the caller's fields are written as given (which may repeat is each field's definition); the library's own (Date, Content-Length, Transfer-Encoding, Connection, Host) are written once and refused from the caller (H1MessageTests.RefusesFieldsItCannotSend)
 RFC9110-5.4-3			option	not taken: the client fails a response past its limits
