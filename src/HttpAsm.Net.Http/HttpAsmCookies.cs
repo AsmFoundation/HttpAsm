@@ -310,14 +310,15 @@ public sealed class HttpAsmCookies : IEnumerable<HttpAsmCookie>
     public void SetCookie(string uri, string setCookie) => SetCookie(Parsed(uri), setCookie);
 
     /// <summary>Takes the cookie with this one's name, domain and path away: <c>foreach (var c in cookies.GetCookies(uri)) cookies.Remove(c);</c> logs out of a site.</summary>
-    /// <param name="cookie">What names it; nothing else in it is looked at.</param>
+    /// <param name="cookie">What names it; its value and all the rest are not looked at.</param>
     /// <returns>Whether there was one.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="cookie"/> is null.</exception>
     public bool Remove(HttpAsmCookie cookie)
     {
         ArgumentNullException.ThrowIfNull(cookie);
-        // (what could not have been added is not there)
-        return Volatile.Read(ref _store) is { } store && HostText(cookie) is { } domain && WhyNoOctets(cookie) is null && store.Remove(cookie, domain);
+        HttpAsmCookie named = cookie with { Value = "" };               // (whatever it is, it keeps nothing here)
+        // (and what no cookie can be named is not there)
+        return Volatile.Read(ref _store) is { } store && HostText(named) is { } domain && WhyNoOctets(named) is null && store.Remove(named, domain);
     }
 
     /// <summary>Takes every cookie away: whoever was logged in anywhere is not any more. A request on its way has its cookies already, and its answer may bring new ones.</summary>
