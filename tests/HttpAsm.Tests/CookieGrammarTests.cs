@@ -513,7 +513,7 @@ public sealed unsafe class CookieGrammarTests
 
     // ---- domains and paths (5.1.3, 5.1.4) ---------------------------------------------------------------------
 
-    /// <summary>httpasm_cookie_domain_match with each text at its own guard page.</summary>
+    /// <summary>httpasm_cookie_domain_match with each text at its own guard page; an empty domain is a null one, of which no octet may be read.</summary>
     /// <param name="hostPages">The host's pages.</param>
     /// <param name="domainPages">The domain's.</param>
     /// <param name="host">The host.</param>
@@ -521,7 +521,8 @@ public sealed unsafe class CookieGrammarTests
     /// <returns>Whether it matches.</returns>
     private static bool DomainMatches(GuardedBuffer hostPages, GuardedBuffer domainPages, string host, string domain)
     {
-        int answer = Native.CookieDomainMatch(hostPages.AtPageEnd(Encoding.Latin1.GetBytes(host)), (nuint)host.Length, domainPages.AtPageEnd(Encoding.Latin1.GetBytes(domain)), (nuint)domain.Length);
+        int answer = Native.CookieDomainMatch(hostPages.AtPageEnd(Encoding.Latin1.GetBytes(host)), (nuint)host.Length,
+            domain.Length == 0 ? null : domainPages.AtPageEnd(Encoding.Latin1.GetBytes(domain)), (nuint)domain.Length);
         Assert.InRange(answer, 0, 1);
         return answer == 1;
     }
@@ -568,6 +569,18 @@ public sealed unsafe class CookieGrammarTests
         using GuardedBuffer hostPages = new(), domainPages = new();
         Assert.Equal(matches, DomainMatches(hostPages, domainPages, host, domain));
         Assert.Equal(matches, CookieModel.DomainMatch(host, domain));
+    }
+
+    /// <summary>What lies before a host in memory is no part of it: a longer domain does not match, though the octets before the host would complete it.</summary>
+    [Fact]
+    public void MatchesTheHostAlone()
+    {
+        Platform.RequireLinuxX64();
+        using GuardedBuffer pages = new(), domainPages = new();
+        byte* text = pages.AtPageEnd(".www.example.com"u8), domain = domainPages.AtPageEnd("www.example.com"u8);
+        Assert.Equal(1, Native.CookieDomainMatch(text + 1, 15, domain, 15));
+        Assert.Equal(0, Native.CookieDomainMatch(text + 5, 11, domain, 15));
+        Assert.Equal(0, Native.CookiePathMatch(text + 5, 11, domain, 15));
     }
 
     /// <summary>domain-match over every host and every domain of up to five octets of a small alphabet, and every octet beside each letter's other case,

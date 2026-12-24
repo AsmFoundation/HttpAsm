@@ -3,6 +3,8 @@ using System.Net.Http;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace HttpAsm.Tests;
 
@@ -168,7 +170,25 @@ public sealed class RedirectTests
         // a host that is no name yet: percent-encoded as the grammar has it, for IDNA to convert
         { "http://a/", "http://B\u00c3\u00bccher.Example/", 1, "http://b%C3%BCcher.example/", "b%C3%BCcher.example", 18 },
         { "http://a/", "http://%C3%bc:81/", 1, "http://%C3%bc:81/", "%C3%bc:81", 18 },
-        { "http://a/", "http://b c/", 1, "http://b%20c/", "b%20c", 18 },
+        { "http://a/", "http://%62%2D%2e%5f%7E%21c/", 1, "http://%62%2D%2e%5f%7E%21c/", "%62%2D%2e%5f%7E%21c", 18 },
+        { "http://a/", "http://%65%6F%7a.x/", 1, "http://%65%6F%7a.x/", "%65%6F%7a.x", 18 },
+        // ... but one that hides what no host may hold is none, as it is to the browsers: decoded it would be another place
+        { "http://a/", "http://b c/", 2, "http://b%20c/", "", 0 },
+        { "http://a/", "http://b%2Fc.example/", 2, "http://b%2Fc.example/", "", 0 },
+        { "http://a/", "http://b%2f.c.example/", 2, "http://b%2f.c.example/", "", 0 },
+        { "http://a/", "http://B%40c/", 2, "http://B%40c/", "", 0 },
+        { "http://a/", "http://b%3A80/", 2, "http://b%3A80/", "", 0 },
+        { "http://a/", "http://b%3Fc/", 2, "http://b%3Fc/", "", 0 },
+        { "http://a/", "http://b%25c/", 2, "http://b%25c/", "", 0 },
+        { "http://a/", "http://%5B::1%5D/", 2, "http://%5B::1%5D/", "", 0 },
+        { "http://a/", "http://b%5B/", 2, "http://b%5B/", "", 0 },
+        { "http://a/", "http://b%5D/", 2, "http://b%5D/", "", 0 },
+        { "http://a/", "http://b%00/", 2, "http://b%00/", "", 0 },
+        { "http://a/", "http://b%7F/", 2, "http://b%7F/", "", 0 },
+        { "http://a/", "http://b%5C/", 2, "http://b%5C/", "", 0 },
+        { "http://a/", "http://b%23c/", 2, "http://b%23c/", "", 0 },
+        { "http://a/", "http://b<c>/", 2, "http://b%3Cc%3E/", "", 0 },
+        { "http://a/", "http://b%zz/", 2, "http://b%25zz/", "", 0 },
         // another scheme, its URI told all the same
         { "http://a/", "ftp://b/x", 3, "ftp://b/x", "", 0 },
         { "http://a/", "mailto:x@y", 3, "mailto:x@y", "", 0 },
@@ -240,6 +260,81 @@ public sealed class RedirectTests
         Assert.Equal(authority.Length == 0 ? 0 : 1, said.Method);
     }
 
+    /// <summary>What two spellings of one URL have in common, for <see cref="GoesWhereTheBrowsersGo"/>: the browsers leave a "%" that starts no escape as it is,
+    /// and a "\" in a fragment; they encode the "'" of a query.</summary>
+    /// <param name="url">The URL.</param>
+    /// <returns>It with the three written one way.</returns>
+    private static string Alike(string url) => url.Replace("%25", "%", StringComparison.Ordinal).Replace("%27", "'", StringComparison.Ordinal).Replace("%5C", "\\", StringComparison.Ordinal);
+
+    /// <summary>
+    /// The browsers' own cases (web-platform-tests' urltestdata.json, pinned by tests/tools.sh), each a Location for the page its base names: this goes where they go. Every
+    /// difference is one of these, and the case is held to it: the host's own form is a later step's (IDNA, an IPv4 address in short or hexadecimal, IPv6's shortest), and
+    /// what browsers mend is refused - a user before the host, a scheme or "//" with too few or too many slashes behind it - or, like port 0, blocked by them later.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9110-10.2.2-2", "RFC9110-4.2.4-4")]
+    public void GoesWhereTheBrowsersGo()
+    {
+        Platform.RequireLinuxX64();
+        using JsonDocument cases = JsonDocument.Parse(File.ReadAllText(Vectors.Path("wpt/urltestdata.json")));
+        int same = 0, refused = 0, hosts = 0, mended = 0;
+        foreach (JsonElement one in cases.RootElement.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.Object))
+        {
+            string input, page = "http://page.invalid/";
+            try
+            {
+                input = one.GetProperty("input").GetString()!;
+                page = one.GetProperty("base").GetString() ?? page;
+            }
+            catch (InvalidOperationException)
+            {
+                continue;                   // (a lone surrogate: no field holds one)
+            }
+
+            string? href = one.TryGetProperty("failure", out _) ? null : one.GetProperty("href").GetString()!;
+            bool absolute = one.GetProperty("base").ValueKind == JsonValueKind.Null;
+            // An http page; an input that says all of a URL where the case has no base; no control that no field holds, nor a tab (which the browsers drop).
+            if (!page.StartsWith("http", StringComparison.Ordinal) || (absolute && !Regex.IsMatch(input, "\\A\\s*https?:[/\\\\]{2}", RegexOptions.IgnoreCase)) || input.Any(c => c is '\r' or '\n' or '\t' or '\0')
+                || (href is not null && !href.StartsWith("http", StringComparison.Ordinal)))
+            {
+                continue;
+            }
+
+            Said said = Next(Encoding.Latin1.GetString(Encoding.UTF8.GetBytes(page)), Encoding.Latin1.GetString(Encoding.UTF8.GetBytes(input)));
+            string what = $"{input} on {page}: {(RedirectAnswer)said.Answer} {said.Next}, and the browsers' {href ?? "failure"}";
+            bool followed = (RedirectAnswer)said.Answer is RedirectAnswer.Follow or RedirectAnswer.Downgrade;
+            if (!followed && href is null)
+            {
+                refused++;
+            }
+            else if (!followed)
+            {
+                Assert.True((RedirectAnswer)said.Answer switch
+                {
+                    RedirectAnswer.None => string.IsNullOrWhiteSpace(input),
+                    RedirectAnswer.UserInfo => input.Contains('@'),
+                    RedirectAnswer.Malformed => href!.Contains(":0/", StringComparison.Ordinal) || Regex.IsMatch(input, "\\A\\s*(?:https?:(?![/\\\\]{2})|(?:https?:)?[/\\\\]{3})") || input.Contains("{}", StringComparison.Ordinal),
+                    _ => false,
+                }, what);
+                mended++;
+            }
+            else if (said.Flags.HasFlag(NextFlags.EncodedHost) || CookieModel.IsAddress(said.Host))
+            {
+                Assert.True(href is null || Alike(href[href.IndexOf('/', 8)..]) == Alike(said.Next[said.Next.IndexOf('/', 8)..]), what);
+                hosts++;
+            }
+            else
+            {
+                // (the page's own user goes along there, and nowhere here)
+                Assert.True(href is not null && Alike(Regex.Replace(href, "\\A(https?://)[^/@]*@", "$1")) == Alike(said.Next), what);
+                same++;
+            }
+        }
+
+        // (the same, refused by both, the same but for the host's form, refused here alone)
+        Assert.Equal((158, 158, 109, 45), (same, refused, hosts, mended));
+    }
+
     /// <summary>Which origins are one (4.3.1, 4.3.2): the same scheme, host - its letters' case aside - and port, a default one said or not.</summary>
     /// <param name="uri">The request's URI.</param>
     /// <param name="location">The Location.</param>
@@ -252,6 +347,9 @@ public sealed class RedirectTests
     [InlineData("http://a.example:81/", "http://a.example:0081/x", true)]
     [InlineData("http://u:p@a.example/", "http://a.example/x", true)]
     [InlineData("http://[::A]/", "http://[::a]/", true)]
+    [InlineData("http://b%C3%BCcher.example/", "/x", true)]
+    [InlineData("http://b%C3%bccher.example/", "http://B%c3%BCcher.example/x", true)]
+    [InlineData("http://b%C3%BCcher.example/", "http://b%C3%BDcher.example/x", false)]
     [InlineData("http://a.example/", "http://a.example:81/", false)]
     [InlineData("http://a.example:81/", "http://a.example/", false)]
     [InlineData("http://a.example:443/", "https://a.example/", false)]
@@ -277,7 +375,7 @@ public sealed class RedirectTests
         Platform.RequireLinuxX64();
         foreach (string uri in new[]
         {
-            "", "/a", "a/b", "http:", "http:a", "http://", "http:///a", "http://:80/", "http://a:0/", "http://a:65536/", "http://a b/", "http://[::1/", "http://u@/", "ftp://a/", "//a/b", "http://a`/",
+            "", "/a", "a/b", "http:", "http:a", "http://", "http:///a", "http://:80/", "http://a:0/", "http://a:65536/", "http://a b/", "http://a%20b/", "http://a%2Fb/", "http://[::1/", "http://u@/", "ftp://a/", "//a/b", "http://a`/",
         })
         {
             Assert.Equal(-1, Next(uri, "/x").Answer);
@@ -340,6 +438,7 @@ public sealed class RedirectTests
         ("Accept", 0), ("Accept-Encoding", 0), ("User-Agent", 0), ("X-Api-Key", 0), ("If-None-Match", 0), ("If-Modified-Since", 0), ("Range", 0), ("TE", 0), ("Connection", 0), ("Upgrade", 0),
         ("Set-Cookie", 0), ("Cookies", 0), ("Contents", 0), ("Content", 0), ("Conten-Type", 0), ("Content_Type", 0), ("Digesu", 0), ("Eigest", 0), ("Digests", 0), ("Diges", 0),
         ("Repr-Diges", 0), ("Repr-Digest2", 0), ("Repr-Digess", 0), ("Rept-Digest", 0), ("Want-Digest", 0), ("", 0), ("a", 0),
+        ("Content\rType", 0), ("Repr\rDigest", 0),          // (no name of a field, but nor are they these: the fuzzer's)
     ];
 
     /// <summary>

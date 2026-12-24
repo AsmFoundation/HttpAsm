@@ -40,6 +40,7 @@ CK_NAME_MOST    equ 255                     ; a host's or a domain's octets (DNS
 CK_NAME_ROOM    equ 288                     ; one in lower case, zeros behind it as far as a 16-octet step or the hash looks
 CK_LISTS        equ 256                     ; the domains a host can have cookies for: one for each octet it could begin at
 CK_TRIES        equ 64                      ; a reader's tries before it waits for the lock as a writer does
+CK_LOOKS        equ 64                      ; looks at the lock before its holder - off its CPU, then - is given this one
 CK_LEAST        equ 128                     ; the smallest block of a cookie; each class is twice the one before
 CK_CLASSES      equ 12                      ; the largest: a name and a value of 64 KiB, and a path as long
 CK_OCTETS_MOST  equ 65536                   ; httpasm_cookies_options.max_octets' most
@@ -60,7 +61,7 @@ struc ck
     .seed:          resq 2
     .pad_line:      resb 16
     ; what only the lock's holder looks at
-    .lock:          resd 1                  ; bit 0 (ha_known_lock)
+    .lock:          resd 1                  ; bit 0: somebody holds it (ck_lock)
     .secure:        resd 1                  ; how many of the cookies are Secure
     .ring:          resq 2                  ; as a cookie's .older and .newer: the newest, the oldest
     .next_id:       resq 1
@@ -142,13 +143,45 @@ endstruc
     inc     dword [%1 + ck.version]
 %endmacro
 
-; CK_LOCK store / CK_UNLOCK store. CK_LOCK clobbers rax, rcx, rdi, r11.
-%macro CK_LOCK 1
-    lea     rdi, [%1 + ck.lock - uknown.lock]
-    call    ha_known_lock
-%endmacro
+; CK_UNLOCK store: what ck_lock took.
 %macro CK_UNLOCK 1
     mov     dword [%1 + ck.lock], 0         ; (a plain store: others only ever set the bit, which is set)
+%endmacro
+
+; CK_SAME a, b, n, t8: ZF set when the n octets at a and at b are the same; n, a 64-bit register, is 1 or more. From the last one down: names of
+; one site differ at their ends. Clobbers n and t8.
+%macro CK_SAME 4
+%%octet:
+    mov     %4, [%1 + %3 - 1]
+    cmp     %4, [%2 + %3 - 1]
+    jne     %%differ
+    dec     %3
+    jnz     %%octet
+%%differ:
+%endmacro
+
+; CK_SOONEST: the cookie in rbp's struc cp is about to be in the store, rbx: what expires first there. Before it is, so that nobody comes past its
+; time and finds it; and should it not come in after all, somebody sweeps for nothing. Clobbers rax.
+%macro CK_SOONEST 0
+    test    dword [rbp + cp.cookie + httpasm_cookie.flags], HTTPASM_COOKIE_PERSISTENT
+    jz      %%no
+    mov     rax, [rbp + cp.cookie + httpasm_cookie.expires]
+    cmp     rax, [rbx + ck.soonest]
+    jge     %%no
+    mov     [rbx + ck.soonest], rax
+%%no:
+%endmacro
+
+; CK_RECOUNT cookie: the cookie in rbp's struc cp takes the place of this one: one Secure cookie more, or less, or as many. Clobbers rax, rcx.
+%macro CK_RECOUNT 1
+    mov     eax, [rbp + cp.cookie + httpasm_cookie.flags]
+    and     eax, HTTPASM_COOKIE_SECURE
+    mov     ecx, [%1 + co.flags]
+    and     ecx, HTTPASM_COOKIE_SECURE
+    sub     eax, ecx
+    sar     eax, 1
+    times -(HTTPASM_COOKIE_SECURE != 2) db 0
+    add     [rbx + ck.secure], eax
 %endmacro
 
 ; CK_SECOND now, out: a time in ms (a qword in memory, not relative to rax, rcx or rdx) without what is less than a second. By the
@@ -170,10 +203,34 @@ ck_root:            db "/"
 
 section .text
     times -(co.newer != co.older + 8 || co_size != 96 || cp.cookie != 0) db 0   ; (assembly-time checks: nothing emitted)
+    times -(ck.lock != 64) db 0             ; (on another cache line than what readers look at)
 
 ; =============================================================================
-; Names, domains and memory
+; The lock, names, domains and memory
 ; =============================================================================
+
+; -----------------------------------------------------------------------------
+; ck_lock: the store is this thread's to change, until CK_UNLOCK. Its holders are quick, so whoever waits looks again and again, by loads
+;   alone: a try would take the lock's cache line from the holder, who needs it to let go. When it takes long the holder has lost its CPU,
+;   and gets this one.
+;   In: rbx = store. Clobbers rax, rcx, r11.
+; -----------------------------------------------------------------------------
+align 16
+ck_lock:
+    lock bts dword [rbx + ck.lock], 0
+    jc      .wait
+    ret
+.wait:
+    mov     ecx, CK_LOOKS
+.look:
+    pause
+    cmp     dword [rbx + ck.lock], 0
+    je      ck_lock
+    dec     ecx
+    jnz     .look
+    mov     eax, SYS_sched_yield
+    syscall
+    jmp     .wait
 
 ; -----------------------------------------------------------------------------
 ; ck_name: a host's or a domain's name in lower case, zeros behind it.
@@ -427,6 +484,7 @@ ck_lookup:
     call    ck_hash
     CK_FIND
     mov     r12, rdi
+    mov     r10, rax
     xor     r13d, r13d
     test    r12, r12
     jz      .out
@@ -445,13 +503,13 @@ ck_lookup:
     lea     rsi, [r13 + co.text]
     mov     rdi, [rbp + cp.cookie + httpasm_cookie.name]
     mov     ecx, r9d
-    repe    cmpsb
+    CK_SAME rsi, rdi, rcx, al
     jne     .next
     mov     ecx, [r13 + co.pair_length]
     lea     rsi, [r13 + co.text + rcx]
     mov     rdi, [rbp + cp.cookie + httpasm_cookie.path]
     mov     ecx, r8d
-    repe    cmpsb
+    CK_SAME rsi, rdi, rcx, al
     je      .out
 .next:
     mov     r13, [r13 + co.next]
@@ -459,6 +517,7 @@ ck_lookup:
 .none:
     xor     r13d, r13d
 .out:
+    mov     rax, r10
     ret
 
 ; -----------------------------------------------------------------------------
@@ -479,17 +538,15 @@ ck_put:
     push    r14
     push    r15
     sub     rsp, PUT_FRAME
-    CK_LOCK rbx
+    call    ck_lock
     mov     rsi, [rbp + cp.now]
     cmp     rsi, [rbx + ck.soonest]
     jl      .fresh
     call    ck_sweep
 .fresh:
-    ; What came in the clear must not stand before what came over https: a client would send both, and a server take the first (the draft's
-    ; 5.7, step 16). Nor may it take one away, so this comes before what an expired one does.
-    mov     eax, [rbp + cp.secure]
-    or      eax, [rbp + cp.cookie + httpasm_cookie.flags]
-    test    eax, HTTPASM_COOKIE_SECURE
+    ; What came in the clear (it is not Secure then) must not stand before what came over https: a client would send both, and a server take
+    ; the first (the draft's 5.7, step 16). Nor may it take one away, so this comes before what an expired one does.
+    test    dword [rbp + cp.secure], HTTPASM_COOKIE_SECURE
     jnz     .identity
     cmp     dword [rbx + ck.secure], 0
     je      .identity
@@ -518,7 +575,7 @@ ck_put:
     ; expired went above)
     xor     r14d, r14d
     test    r13, r13
-    jnz     .block                          ; it takes a place that is there
+    jnz     .renew                          ; it takes a place that is there
     test    r12, r12
     jz      .total
     mov     eax, [r12 + cd.count]
@@ -554,14 +611,38 @@ ck_put:
     jnz     .block
     mov     dword [rsp + PUT_RESULT], HTTPASM_SET_COOKIE_FULL
     jmp     .answer
+.renew:
+    ; ---- a new value for a cookie that is there, which is what most Set-Cookie fields are: when the size of its block fits still, into that one. Then
+    ; no pointer in the store changes, and no cache line but the cookie's own and the version's leaves the other CPUs that have them.
+    call    .class
+    cmp     ecx, [r13 + co.class]
+    jne     .block
+    CK_SOONEST
+    CK_CHANGE rbx
+    CK_RECOUNT r13
+    mov     eax, [rbp + cp.cookie + httpasm_cookie.flags]
+    mov     [r13 + co.flags], eax
+    mov     rax, [rbp + cp.cookie + httpasm_cookie.expires]
+    mov     [r13 + co.expires], rax
+    mov     rax, [rbp + cp.cookie + httpasm_cookie.accessed]
+    mov     [r13 + co.accessed], rax
+    ; (its name is the same: the value from behind the "=" on, then the path, which moves with the value's end)
+    mov     eax, [r13 + co.name_length]
+    lea     rdi, [r13 + co.text + rax + 1]
+    mov     rsi, [rbp + cp.cookie + httpasm_cookie.value]
+    mov     ecx, [rbp + cp.cookie + httpasm_cookie.value_length]
+    lea     eax, [rax + rcx + 1]
+    mov     [r13 + co.pair_length], eax
+    call    ha_copy_short
+    add     rdi, rcx
+    mov     rsi, [rbp + cp.cookie + httpasm_cookie.path]
+    mov     ecx, [r13 + co.path_length]
+    call    ha_copy_short
+    CK_CHANGED rbx
+    jmp     .kept
 .block:
     ; ---- r15: a block that holds it, r12 a domain when it has none yet; whatever memory it takes is had before anything changes
-    mov     eax, [rbp + cp.cookie + httpasm_cookie.name_length]
-    add     eax, [rbp + cp.cookie + httpasm_cookie.value_length]
-    add     eax, [rbp + cp.cookie + httpasm_cookie.path_length]
-    add     eax, co.text                    ; (+ 1 for the "=", - 1 for the logarithm)
-    bsr     ecx, eax
-    sub     ecx, 6                          ; 0: up to 128 octets
+    call    .class
     mov     [rsp + PUT_CLASS], ecx
     mov     rax, [rbx + ck.free + rcx * 8]
     test    rax, rax
@@ -633,14 +714,7 @@ ck_put:
     mov     ecx, [rbp + cp.cookie + httpasm_cookie.path_length]
     mov     [r15 + co.path_length], ecx
     call    ha_copy_short
-    ; what expires first now
-    test    dword [r15 + co.flags], HTTPASM_COOKIE_PERSISTENT
-    jz      .place
-    mov     rax, [r15 + co.expires]
-    cmp     rax, [rbx + ck.soonest]
-    jge     .place
-    mov     [rbx + ck.soonest], rax         ; (no reader is misled: it comes to sweep when that is past, and finds this cookie or none)
-.place:
+    CK_SOONEST
     test    r13, r13
     jz      .insert
     ; ---- in the old one's place: its creation (11.3), and so its place on both lists
@@ -665,14 +739,7 @@ ck_put:
 .replaced_last:
     mov     [rsi + co.newer], r15
     mov     [rdi + co.older], r15
-    mov     eax, [r15 + co.flags]
-    and     eax, HTTPASM_COOKIE_SECURE
-    mov     ecx, [r13 + co.flags]
-    and     ecx, HTTPASM_COOKIE_SECURE
-    sub     eax, ecx
-    sar     eax, 1                          ; one Secure cookie more, or less, or as many
-    times -(HTTPASM_COOKIE_SECURE != 2) db 0
-    add     [rbx + ck.secure], eax
+    CK_RECOUNT r13
     mov     ecx, [r13 + co.class]
     mov     rax, [rbx + ck.free + rcx * 8]
     mov     [r13 + co.next], rax
@@ -775,6 +842,16 @@ ck_put:
     pop     r12
     ret
 
+; .class: ecx = the size of block that holds the cookie in rbp's struc cp: CK_LEAST octets doubled so many times. Clobbers rax.
+.class:
+    mov     eax, [rbp + cp.cookie + httpasm_cookie.name_length]
+    add     eax, [rbp + cp.cookie + httpasm_cookie.value_length]
+    add     eax, [rbp + cp.cookie + httpasm_cookie.path_length]
+    add     eax, co.text                    ; (+ 1 for the "=", - 1 for the logarithm)
+    bsr     ecx, eax
+    sub     ecx, 6                          ; 0: up to 128 octets
+    ret
+
 ; .older: r14 = the cookie to go, of r14 and rdi: the one with the earlier last access, or creation when that is one second. Clobbers rax.
 .older:
     mov     rax, [rdi + co.accessed]
@@ -813,7 +890,7 @@ ck_shadows:
     jne     .cookie
     lea     rsi, [r12 + co.text]
     mov     rdi, [rbp + cp.cookie + httpasm_cookie.name]
-    repe    cmpsb
+    CK_SAME rsi, rdi, rcx, al
     jne     .cookie
     mov     rax, [r12 + co.domain]
     lea     rdi, [rax + cd.text]
@@ -1239,7 +1316,7 @@ httpasm_cookies_remove:
     mov     rbp, rsp
     call    ck_given
     jc      .none                           ; (what no cookie is named)
-    CK_LOCK rbx
+    call    ck_lock
     call    ck_lookup
     test    r13, r13
     jz      .unlock
@@ -1277,7 +1354,7 @@ httpasm_cookies_clear:
     push    rbx
     mov     rbx, rdi
     mov     r8d, esi
-    CK_LOCK rbx
+    call    ck_lock
     CK_CHANGE rbx
     lea     r9, [rbx + ck.ring - co.older]
     mov     rdi, [r9 + co.newer]
@@ -1623,11 +1700,11 @@ httpasm_cookies_write:
     pause
     dec     dword [rsp + WR_TRIES]
     jns     .try
-    CK_LOCK rbx
+    call    ck_lock
     mov     eax, [rbx + ck.version]
     jmp     .steady
 .sweep:
-    CK_LOCK rbx                             ; (rsi: now)
+    call    ck_lock                         ; (rsi: now)
     call    ck_sweep
     CK_UNLOCK rbx
     jmp     .swept
@@ -1663,7 +1740,7 @@ httpasm_cookies_list:
     mov     [rsp + LS_COUNT], r8
     cmp     dword [rsi + httpasm_cookie_request.host_length], CK_NAME_MOST
     ja      .no_host
-    CK_LOCK rbx
+    call    ck_lock
     mov     rax, [rbp + cm.request]
     mov     rsi, [rax + httpasm_cookie_request.now]
     cmp     rsi, [rbx + ck.soonest]

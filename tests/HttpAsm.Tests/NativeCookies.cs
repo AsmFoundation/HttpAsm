@@ -117,6 +117,27 @@ internal static unsafe partial class Native
     /// <returns>The octets needed, whatever the size.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_cookies_list")]
     internal static partial long CookiesList(nint cookies, CookieRequest* of, void* room, nuint size, uint* count);
+
+    /// <summary>mallinfo2(3): what malloc has given out, over all of its arenas.</summary>
+    /// <returns>Its ten counts: octets mapped on their own are the fifth, octets in use the eighth.</returns>
+    [LibraryImport("libc", EntryPoint = "mallinfo2")]
+    private static partial MallocCounts Mallinfo2();
+
+    /// <summary>struct mallinfo2: ten size_t.</summary>
+    [System.Runtime.CompilerServices.InlineArray(10)]
+    private struct MallocCounts
+    {
+        /// <summary>The first; the others follow it.</summary>
+        private nuint count;
+    }
+
+    /// <summary>The octets of memory the process has from malloc: the library's blocks, and the runtime's own, so that only a large difference says anything.</summary>
+    /// <returns>Their number.</returns>
+    internal static long MemoryInUse()
+    {
+        MallocCounts counts = Mallinfo2();
+        return (long)(counts[4] + counts[7]);
+    }
 }
 
 /// <summary>What became of a Set-Cookie value (httpasm.h, HTTPASM_SET_COOKIE_*).</summary>

@@ -15,7 +15,8 @@
 ;   - from https to http (.NET's handler's rule too), and to any scheme but these two. .NET's handler would send HTTP to an "ftp"
 ;     or a "mailto" Location's host and port;
 ;   - a Location with a userinfo: "likely being used to obscure the authority" (4.2.4), an error to who receives it;
-;   - no host, a host that is none (3.2.2 of RFC 3986), port 0 or one past 65535;
+;   - no host, a host that is none (3.2.2 of RFC 3986) or that hides what none may hold behind percent-encodings, port 0 or one past
+;     65535;
 ;   - more than so many for one request (15.4: "a client SHOULD detect and intervene in cyclical redirections").
 ; =============================================================================
 default rel
@@ -25,6 +26,9 @@ default rel
 
 extern ha_uri_split                         ; semantics/resolve.asm: (rdi = text, rsi = octets, rdx = struc uri_parts, ecx)
 extern ha_uri_resolve                       ; its (rdi = room, rsi, rdx = the base, rcx, r8 = the reference, r9 = struc uri_written, eax = URI_*)
+
+; The delimiters among a request-target's octets, by their distance from 0x20: what no host may hold.
+HOST_DELIMITERS equ 1 << ('%' - 0x20) | 1 << ('/' - 0x20) | 1 << (':' - 0x20) | 1 << ('?' - 0x20) | 1 << ('@' - 0x20) | 1 << ('[' - 0x20) | 1 << (']' - 0x20)
 
 section .text
 
@@ -49,15 +53,36 @@ redirect_authority:
 .literal:
     inc     r8
     cmp     byte [r8], ']'
-    jne     .literal
-    inc     r8
+    jne     .literal                        ; (the "]" itself is passed over below, as a name's octet)
 .name:
     cmp     r8, rdx
     jae     .default
-    cmp     byte [r8], ':'
+    movzx   eax, byte [r8]
+    cmp     al, ':'
     je      .port
     inc     r8
-    jmp     .name
+    cmp     al, '%'
+    jne     .name
+    ; What an escape stands for must be able to stand in a host: past 0x7F it is a name's, before IDNA. A space, a control or a delimiter
+    ; is no host's, and would lead whoever decodes "a.example%2F.b.example" to another one. (No browser goes there either.)
+    movzx   eax, byte [r8]
+    movzx   eax, byte [r10 + rax]
+    movzx   r11d, byte [r8 + 1]
+    movzx   r11d, byte [r10 + r11]
+    add     r8, 2
+    shl     eax, 4
+    or      eax, r11d
+    cmp     eax, 0x80
+    jae     .name
+    test    byte [r9 + rax], HA_CC_TARGET
+    jz      .none
+    sub     eax, 0x20                       ; (its class begins above that)
+    cmp     eax, 64
+    jae     .name
+    mov     r11, HOST_DELIMITERS
+    bt      r11, rax
+    jnc     .name
+    jmp     .none
 .port:
     cmp     r8, rsi
     je      .none                           ; a port without a host
@@ -187,12 +212,10 @@ httpasm_redirect_next:
     mov     eax, URI_FRAGMENT | URI_NO_USERINFO
     call    ha_uri_resolve                  ; (the request's URI has a scheme: always one)
     mov     [rbx + httpasm_redirect.next_length], eax
-    ; Its scheme: http or https, whose names differ in their length.
+    ; Its scheme: http or https, whose names differ in their length (a shorter one has its ":" among the four octets).
     xor     r15d, r15d                      ; r15d: HTTPASM_NEXT_*
     mov     eax, HTTPASM_REDIRECT_SCHEME
     mov     rcx, [rsp + RD_NEXT + uri_written.scheme]
-    cmp     rcx, 4
-    jb      .out
     cmp     dword [r13], 'http'
     jne     .out
     cmp     rcx, 4
@@ -354,13 +377,20 @@ httpasm_redirect_next:
     jne     .crosses
     mov     rsi, [rsp + RD_HOST]
 .same:
+    ; (both sides folded: in the normal form a percent-encoding's digits are as they came)
     movzx   eax, byte [rsi + rcx - 1]
+    movzx   edi, byte [r14 + rcx - 1]
     lea     edx, [rax - 'A']
     cmp     edx, 'Z' - 'A'
     ja      .folded
-    or      al, 0x20
+    or      eax, 0x20
 .folded:
-    cmp     al, [r14 + rcx - 1]
+    lea     edx, [rdi - 'A']
+    cmp     edx, 'Z' - 'A'
+    ja      .next_folded
+    or      edi, 0x20
+.next_folded:
+    cmp     eax, edi
     jne     .crosses
     dec     ecx
     jnz     .same
@@ -485,16 +515,23 @@ httpasm_redirect_keeps:
     je      .digest
     cmp     rsi, 8
     jb      .stays
-    mov     rax, 0x2020202020202020         ; (a name's octets are a token's: no other one becomes a letter of these)
+    ; (0x20 set makes a letter of its other case alone, but a "-" of a CR too, which is looked at by itself)
+    mov     rax, 0x2020202020202020
     mov     rcx, [rdi]
     or      rcx, rax
     mov     rdx, 'content-'
     cmp     rcx, rdx
+    jne     .repr
+    cmp     byte [rdi + 7], '-'
     je      .goes
+    jmp     .stays
+.repr:
     cmp     rsi, 11
     jne     .stays
     mov     rdx, 'repr-dig'
     cmp     rcx, rdx
+    jne     .stays
+    cmp     byte [rdi + 4], '-'
     jne     .stays
     mov     ecx, [rdi + 7]
     or      ecx, eax

@@ -180,6 +180,7 @@ public sealed class CookieStoreTests
         { "10.0.0.1", "1", 6, "" },
         { "example", "example", 0, "example" },
         { "example", ".EXAMPLE", 0, "example" },
+        { "example", "elpmaxe", 6, "" },
         { "[::1]", "[::1]", 0, "[::1]" },
         // and so is what the caller says is one (here b.a.example)
         { "b.a.example", "b.a.example", 0, "b.a.example" },
@@ -333,6 +334,17 @@ public sealed class CookieStoreTests
         Assert.Equal(SetCookieAnswer.Shadows, later.Receive("http://a.example/", "n=2", 10_000));
         Assert.True(later.Remove("n", "a.example"));
         Assert.Equal(SetCookieAnswer.Kept, later.Receive("http://a.example/", "n=2", 10_000));
+        // it guards its name whatever else goes: as many of others as there are Secure ones, which must not be counted for it
+        using var among = new Pair();
+        among.Receive("https://a.example/", "n=1; Secure");
+        among.Receive("https://a.example/", "m=1; Secure");
+        foreach (string other in new[] { "x", "y" })
+        {
+            among.Receive("http://a.example/", $"{other}=1");
+            Assert.True(among.Remove(other, "a.example"));
+        }
+
+        Assert.Equal(SetCookieAnswer.Shadows, among.Receive("http://a.example/", "n=2"));
         // and a cookie that is replaced by one without Secure guards nothing any more
         later.Receive("https://a.example/", "n=1; Secure", 10_000);
         later.Receive("https://a.example/", "n=1", 10_000);
@@ -353,7 +365,7 @@ public sealed class CookieStoreTests
             ("__Secure-a=1; Secure", true), ("__Secure-a=1; Secure; Domain=a.example", true), ("__Secure-a=1; Secure; Path=/x", true), ("__secure-a=1; Secure", true), ("__Secure-=1; Secure", true),
             ("__Secure-a=1", false), ("__SECURE-a=1", false), ("__secure-=1", false), ("__sEcUrE-a=1; HttpOnly", false),
             ("__Host-a=1; Secure; Path=/", true), ("__host-a=1; Path=/; Secure", true), ("__HOST-=1; Secure; Path=/", true),
-            ("__Host-a=1; Path=/", false), ("__Host-a=1; Secure", false), ("__Host-a=1; Secure; Path=/x", false), ("__Host-a=1; Secure; Path=x", false),
+            ("__Host-a=1; Path=/", false), ("__Host-=1; Path=/", false), ("__host-=1; Secure", false), ("__Host-a=1; Secure", false), ("__Host-a=1; Secure; Path=/x", false), ("__Host-a=1; Secure; Path=x", false),
             ("__Host-a=1; Secure; Path=/; Domain=www.a.example", false), ("__Host-a=1; Secure; Path=/; Domain=a.example", false), ("__hOsT-a=1; Secure; Path=/; Domain=a.example", false),
             ("__Host-a=1; Secure; Path=/; Domain=", true),
             // names that only look alike promise nothing
@@ -453,6 +465,8 @@ public sealed class CookieStoreTests
         Assert.Equal("", pair.Write("http://b.example/", start + 1_000_000_000));
         Assert.Equal(1u, pair.Store.Count);
         Assert.Equal("d=4", pair.Write("http://a.example/", NativeCookie.Never));
+        // a cookie without a lifetime is never over, not even at the last ms there is
+        Assert.Equal(SetCookieAnswer.Kept, pair.Receive("http://a.example/", "d=4", NativeCookie.Never));
         // over when it comes: it takes what it names away, and is not kept (how a server deletes a cookie, 3.1)
         Assert.Equal(SetCookieAnswer.Expired, pair.Receive("http://a.example/", "d=; Expires=Sun, 06 Nov 1994 08:49:37 GMT", start));
         Assert.Equal(SetCookieAnswer.Expired, pair.Receive("http://a.example/", "d=; Max-Age=0", start));
@@ -670,6 +684,89 @@ public sealed class CookieStoreTests
         Assert.Equal(2, store.List("http:///").Count);                      // (no host: all of them)
         Assert.Equal(SetCookieAnswer.Domain, store.Receive($"http://{longest}/", $"a=b; Domain={tooLong}"));
         Assert.Equal(SetCookieAnswer.Domain, store.Receive($"http://{longest}/", $"a=b; Domain={new string('.', 300)}"));
+        Assert.Equal(SetCookieAnswer.PublicSuffix, store.Receive($"http://{longest}/", $"a=b; Domain={new string('a', 255)}"));
+        Assert.Equal(SetCookieAnswer.Domain, store.Receive($"http://{longest}/", $"a=b; Domain={new string('a', 256)}"));
+
+        // no host is longer than a name can be, wherever it ends
+        store.Clear();
+        store.Receive("http://a.example/", "a=b; Domain=a.example");
+        Assert.Equal("a=b", store.Write($"http://{new string('w', 245)}.a.example/"));
+        Assert.Single(store.List($"http://{new string('w', 245)}.a.example/"));
+        Assert.Equal("", store.Write($"http://{new string('w', 246)}.a.example/"));
+        Assert.Empty(store.List($"http://{new string('w', 246)}.a.example/"));
+    }
+
+    /// <summary>A clock may run before 1970: a last access is kept to the second there too, towards 1970 as C has a division go, and lifetimes count on.</summary>
+    [Fact]
+    public void KeepsTimesBefore1970()
+    {
+        Platform.RequireLinuxX64();
+        using var pair = new Pair();
+        pair.Receive("http://a.example/", "a=1; Max-Age=2", -5_500);
+        pair.Set(new KeptCookie("b", "2", "a.example", "/", CookieFlags.None, 0, -7_777, -1), -5_500);
+        Assert.Equal([(-7_777, 0), (-5_500, -5_000)], pair.List(null, -5_500).Select(c => (c.Created, c.Accessed)));
+        Assert.Equal("b=2; a=1", pair.Write("http://a.example/", -3_501));
+        Assert.Equal([-3_000, -3_000], pair.List(null, -3_501).Select(c => c.Accessed));
+        Assert.Equal("b=2", pair.Write("http://a.example/", -3_500));
+        Assert.Equal("a=3", pair.Receive("http://a.example/", "a=3; Expires=Thu, 01 Jan 1970 00:00:00 GMT", -1) == SetCookieAnswer.Kept ? pair.Write("http://a.example/", -1)[^3..] : "");
+        Assert.Equal("b=2", pair.Write("http://a.example/", 0));
+    }
+
+    /// <summary>Hosts and domains are one name whatever their letters' case, at every length and place: kept in lower case, and found by any other. No octet but a letter
+    /// has another case.</summary>
+    [Fact]
+    [Requirement("RFC6265-5.3-p2")]
+    public void KeepsNamesInLowerCase()
+    {
+        Platform.RequireLinuxX64();
+        const string letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        for (int length = 1; length <= 80; length++)
+        {
+            using var pair = new Pair();
+            string host = string.Concat(Enumerable.Range(length, length).Select(i => letters[i % 26])) + ".Example";
+            pair.Receive($"http://{host}/", "a=1");
+            pair.Receive($"http://{host}/", $"b=2; Domain={host}");
+            Assert.All(pair.List(), c => Assert.Equal(CookieModel.Lower(host), c.Domain));
+            Assert.Equal("a=1; b=2", pair.Write($"http://{host.ToLowerInvariant()}/"));
+            Assert.Equal("a=1; b=2", pair.Write($"http://{host.ToUpperInvariant()}/"));
+            Assert.Equal("b=2", pair.Write($"http://x.{host}/"));
+        }
+
+        for (int octet = 0x21; octet < 256; octet++)
+        {
+            if (octet is '/' or '*' or 0x7F)
+            {
+                continue;                   // (what ends a host in these tests' URIs)
+            }
+
+            using var pair = new Pair();
+            string host = $"a{(char)octet}b.example";
+            pair.Receive($"http://{host}/", "a=1");
+            Assert.Equal(CookieModel.Lower(host), Assert.Single(pair.List()).Domain);
+            Assert.Equal(octet is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') ? "a=1" : "", pair.Write($"http://a{(char)(octet ^ 0x20)}b.example/"));
+        }
+    }
+
+    /// <summary>What goes makes room for what comes: a store at its limits, whose cookies of every size and whose domains change all the time, takes no more memory. (Were the
+    /// blocks not used again, the 50,000 cookies would take some 50 MB, and their domains 17.)</summary>
+    [Fact]
+    public void UsesItsMemoryAgain()
+    {
+        Platform.RequireLinuxX64();
+        using var store = new CookieStore(maxCookies: 50, maxPerDomain: 10);
+        var random = new Random(50);
+        long before = 0;
+        for (int i = 0; i < 55_000; i++)
+        {
+            if (i == 5000)
+            {
+                before = Native.MemoryInUse();
+            }
+
+            store.Receive($"http://h{random.Next(200)}.example/", $"n{random.Next(3)}={new string('v', random.Next(4) switch { 0 => 10, 1 => 100, 2 => 700, _ => 3000 })}", i);
+        }
+
+        Assert.InRange(Native.MemoryInUse() - before, long.MinValue, 4 << 20);
     }
 
     /// <summary>A host may lie below more domains than anybody has: 127 above it in 255 octets, or 254 of nothing but dots; each one's cookies are found.</summary>
@@ -849,7 +946,7 @@ public sealed class CookieStoreTests
         using var pair = new Pair(maxCookies, maxPerDomain, maxOctets, d => d is "b.a.example" or "a.a.a");
         var random = new Random(seed);
         string[] hosts = ["a.example", "www.a.example", "x.www.a.example", "b.a.example", "x.b.a.example", "A.Example", "example", "localhost", "10.0.0.1", "[::1]", "a.example.", "aa.example", "a.a.a.a.a"];
-        string[] targets = ["/", "", "/x", "/x/", "/x/y", "/x/y/z", "/xy", "/x?y/z", "*", "/X"], paths = ["/", "/x", "/x/", "/x/y", "x", "", "/" + new string('p', 70), "/x/y/z/w"];
+        string[] targets = ["/", "", "/x", "/x/", "/x/y", "/x/y/z", "/xy", "/x?y/z", "*", "/X"], paths = ["/", "/x", "/x/", "/x/y", "/y", "/X", "x", "", "/" + new string('p', 70), "/x/y/z/w"];
         string[] domains = ["a.example", ".a.example", "www.a.example", "b.a.example", "example", "com", "10.0.0.1", "0.0.1", "a.example.", "a.a.a", "a.a", "A.EXAMPLE", ""];
         string[] names = ["a", "b", "c", "A", "ab", "__Secure-a", "__host-b", "__Host-b", "__secure"];
         long now = 1_700_000_000_123;
@@ -939,9 +1036,10 @@ public sealed class CookieStoreTests
     }
 
     /// <summary>
-    /// Readers in four threads while two others change the store: every Cookie value is one state of it. One writer counts three cookies up in turn, so that a
-    /// reader who saw two of its steps mixed would see a later one ahead of an earlier; the other makes and removes cookies of many sizes, whose blocks are used again,
-    /// so that one who believed a length or an octet of a block that had gone would see a value that is not of one letter, or not of its length.
+    /// Readers in six threads while three others change the store: every Cookie value is one state of it. One writer counts three cookies up in turn, so that a
+    /// reader who saw two of its steps mixed would see a later one ahead of an earlier; one makes and removes cookies of many sizes, whose blocks are used again,
+    /// so that whoever believed a length or an octet of a block that had gone would see a value that is not of one letter, or not of its length; and one has a domain
+    /// come and go with its only cookie.
     /// </summary>
     [Fact]
     public async Task AnswersOneStateWhateverOthersDo()
@@ -949,72 +1047,90 @@ public sealed class CookieStoreTests
         Platform.RequireLinuxX64();
         using var store = new CookieStore();
         var crowd = new Crowd(store.Handle);
-        Task[] threads = [.. new[] { crowd.Count, crowd.Churn, crowd.Read, crowd.Read, crowd.Read, crowd.Read, crowd.List }.Select(a => Task.Factory.StartNew(a, TaskCreationOptions.LongRunning))];
+        Task[] threads = [.. new[] { crowd.Count, crowd.Churn, crowd.Blink, crowd.Read, crowd.Read, crowd.Read, crowd.ReadBlink, crowd.ReadBlink, crowd.List }.Select(a => Task.Factory.StartNew(a, TaskCreationOptions.LongRunning))];
         await Task.Delay(3000, TestContext.Current.CancellationToken);
         crowd.Over = true;
         await Task.WhenAll(threads);
         Assert.True(crowd.Failures.IsEmpty, $"{crowd.Failures.Count}: {string.Join('\n', crowd.Failures.Take(5))}");
-        Assert.True(crowd.Distinct > 100 && crowd.Changes > 1000, $"{crowd.Distinct} answers unlike the one before, {crowd.Changes} changes");
+        Assert.True(crowd.Answers > 1000 && crowd.Changes > 1000, $"{crowd.Answers} answers, {crowd.Changes} changes");
         // and what is left is a store like any other: what one thread sees is what it counts
         Assert.Equal((int)store.Count, store.List().Count);
         Assert.Equal((int)store.Count, store.Clear());
         Assert.Empty(store.List());
     }
 
-    /// <summary>What the threads of <see cref="AnswersOneStateWhateverOthersDo"/> do with one store until it is over, each with memory of its own.</summary>
+    /// <summary>What the threads of <see cref="AnswersOneStateWhateverOthersDo"/> do with one store until it is over, each with memory of its own. They work on octets made beforehand:
+    /// a reader must come back so fast that it meets a writer in the few dozen ns in which an answer could be of two states.</summary>
     /// <param name="store">The store.</param>
     private sealed unsafe class Crowd(nint store)
     {
+        /// <summary>How many values there are: the count goes round.</summary>
+        private const int Numbers = 1024;
+
         /// <summary>What went wrong.</summary>
         public System.Collections.Concurrent.ConcurrentQueue<string> Failures { get; } = new();
 
         /// <summary>Set: every thread ends.</summary>
         public volatile bool Over;
 
-        /// <summary>The answers that were not the one their reader had just before.</summary>
-        public long Distinct;
+        /// <summary>The answers read.</summary>
+        public long Answers;
 
         /// <summary>The changes made.</summary>
         public long Changes;
 
-        /// <summary>A value that tells its own letter and length.</summary>
-        /// <param name="count">Its number.</param>
-        /// <returns>"count-letters".</returns>
-        private static string Value(int count) => $"{count}-{new string((char)('a' + (count % 26)), count * 37 % 300)}";
+        /// <summary>A value's letters, which its number tells: how many.</summary>
+        /// <param name="number">The number.</param>
+        /// <returns>Up to 2,999.</returns>
+        private static int Letters(int number) => number * 379 % 3000;
 
-        /// <summary>Whether a text is a <see cref="Value"/>.</summary>
-        /// <param name="text">The text.</param>
-        /// <param name="count">Its number.</param>
-        /// <returns>Whether it is one, whole.</returns>
-        private static bool IsValue(string text, out int count) => int.TryParse(text.Split('-')[0], out count) && text == Value(count);
+        /// <summary>A Set-Cookie value.</summary>
+        /// <param name="name">The cookie's name.</param>
+        /// <param name="number">Its value's number.</param>
+        /// <param name="attributes">What follows, with its ";".</param>
+        /// <returns>"name=number-letters" and the attributes.</returns>
+        private static byte[] SetCookie(string name, int number, string attributes) =>
+            Encoding.ASCII.GetBytes($"{name}={number}-{new string((char)('a' + (number % 26)), Letters(number))}{attributes}");
+
+        /// <summary>Whether a text is a value of ours, whole.</summary>
+        /// <param name="text">"number-letters", it should be.</param>
+        /// <param name="number">Its number.</param>
+        /// <returns>Whether every octet is what the number says.</returns>
+        private static bool IsValue(ReadOnlySpan<byte> text, out int number)
+        {
+            int dash = text.IndexOf((byte)'-');
+            return System.Buffers.Text.Utf8Parser.TryParse(text, out number, out int read) && read == dash && text.Length - dash - 1 == Letters(number)
+                && text[(dash + 1)..].IndexOfAnyExcept((byte)('a' + (number % 26))) < 0;
+        }
 
         /// <summary>One Set-Cookie value.</summary>
-        /// <param name="from">The host it comes from.</param>
+        /// <param name="host">The host it comes from.</param>
         /// <param name="value">The value.</param>
-        private void Receive(string from, string value)
+        private void Receive(ReadOnlySpan<byte> host, byte[] value)
         {
-            byte[] host = Encoding.ASCII.GetBytes(from), octets = Encoding.ASCII.GetBytes(value);
-            fixed (byte* h = host, v = octets, t = "/x/y"u8)
+            fixed (byte* h = host, v = value, t = "/x/y"u8)
             {
                 var request = new CookieRequest { Host = h, HostLength = (uint)host.Length, Target = t, TargetLength = 4 };
-                int answer = Native.CookiesReceive(store, &request, v, (nuint)octets.Length);
+                int answer = Native.CookiesReceive(store, &request, v, (nuint)value.Length);
                 if (answer is not (0 or 1))
                 {
-                    Failures.Enqueue($"{value}: {answer}");
+                    Failures.Enqueue($"received: {answer}");
                 }
             }
 
-            Interlocked.Increment(ref Changes);
+            Changes++;                      // (each thread's own store would be tidier: a count that is a little low says as much)
         }
 
-        /// <summary>Counts three cookies up in turn: p is never behind q, nor q behind r, nor r more than one behind p.</summary>
+        /// <summary>Counts three cookies up in turn: at any moment p is as far as q or one further, and q as far as r or one further, but not both.</summary>
         public void Count()
         {
-            for (int count = 0; !Over; count++)
+            byte[][] p = [.. Enumerable.Range(0, Numbers).Select(i => SetCookie("p", i, "; Path=/"))], q = [.. Enumerable.Range(0, Numbers).Select(i => SetCookie("q", i, "; Path=/; Domain=a.example"))],
+                r = [.. Enumerable.Range(0, Numbers).Select(i => SetCookie("r", i, "; Path=/x"))];
+            for (int count = 0; !Over; count = (count + 1) % Numbers)
             {
-                Receive("www.a.example", $"p={Value(count)}; Path=/");
-                Receive("www.a.example", $"q={Value(count)}; Path=/; Domain=a.example");
-                Receive("www.a.example", $"r={Value(count)}; Path=/x");
+                Receive("www.a.example"u8, p[count]);
+                Receive("www.a.example"u8, q[count]);
+                Receive("www.a.example"u8, r[count]);
             }
         }
 
@@ -1022,48 +1138,84 @@ public sealed class CookieStoreTests
         public void Churn()
         {
             var random = new Random(7);
-            while (!Over)
+            (byte[] Host, byte[] Value)[] all = [.. Enumerable.Range(0, 4096).Select(_ =>
             {
                 int i = random.Next(60);
-                Receive(i % 2 == 0 ? "www.a.example" : $"h{i}.a.example", $"n{i}={Value(random.Next(1000))}; Path={(i % 3 == 0 ? "/x/y" : "/")}{(random.Next(2) == 0 ? "; Max-Age=0" : "")}");
+                return (Encoding.ASCII.GetBytes(i % 2 == 0 ? "www.a.example" : $"h{i}.a.example"),
+                    SetCookie($"n{i}", random.Next(Numbers), $"; Path={(i % 3 == 0 ? "/x/y" : "/")}{(random.Next(2) == 0 ? "; Max-Age=0" : "")}"));
+            })];
+            while (!Over)
+            {
+                (byte[] host, byte[] value) = all[random.Next(all.Length)];
+                Receive(host, value);
+            }
+        }
+
+        /// <summary>One cookie, the only one of its domain, comes and goes: its domain's block is freed, and filled anew under the same name.</summary>
+        public void Blink()
+        {
+            byte[][] values = [.. Enumerable.Range(0, 64).Select(i => SetCookie("b", i, "; Path=/; Domain=blink.example"))];
+            byte[] over = SetCookie("b", 0, "; Path=/; Domain=blink.example; Max-Age=0");
+            for (int count = 0; !Over; count = (count + 1) % values.Length)
+            {
+                Receive("www.blink.example"u8, values[count]);
+                Receive("www.blink.example"u8, over);
+            }
+        }
+
+        /// <summary>Asks for that one cookie: it is there, whole, or it is not.</summary>
+        public void ReadBlink()
+        {
+            byte[] room = new byte[1 << 13];
+            fixed (byte* h = "www.blink.example"u8, t = "/"u8, at = room)
+            {
+                var request = new CookieRequest { Host = h, HostLength = 17, Target = t, TargetLength = 1 };
+                while (!Over)
+                {
+                    var answer = new ReadOnlySpan<byte>(at, (int)Native.CookiesWrite(store, &request, at, (nuint)room.Length));
+                    if (answer.Length > 0 && (!answer.StartsWith("b="u8) || !IsValue(answer[2..], out _)))
+                    {
+                        Failures.Enqueue($"blinked: {Encoding.Latin1.GetString(answer)}");
+                    }
+                }
             }
         }
 
         /// <summary>Asks for one request's cookies, and holds every answer to what one state of the store can be.</summary>
         public void Read()
         {
-            byte[] room = new byte[1 << 16];
-            string before = "";
+            byte[] room = new byte[1 << 18];
+            bool counting = false;
             fixed (byte* h = "www.a.example"u8, t = "/x/y"u8, at = room)
             {
                 var request = new CookieRequest { Host = h, HostLength = 13, Target = t, TargetLength = 4 };
                 while (!Over)
                 {
-                    string cookie = Encoding.ASCII.GetString(at, (int)Native.CookiesWrite(store, &request, at, (nuint)room.Length));
-                    if (cookie == before)
-                    {
-                        continue;
-                    }
-
-                    Interlocked.Increment(ref Distinct);
-                    before = cookie;
+                    var rest = new ReadOnlySpan<byte>(at, (int)Native.CookiesWrite(store, &request, at, (nuint)room.Length));
                     int p = -1, q = -1, r = -1;
-                    foreach (string pair in cookie.Split("; ", StringSplitOptions.RemoveEmptyEntries))
+                    while (rest.Length > 0)
                     {
-                        string[] sides = pair.Split('=');
-                        if (sides.Length != 2 || !IsValue(sides[1], out int count))
+                        int end = rest.IndexOf("; "u8);
+                        ReadOnlySpan<byte> pair = end < 0 ? rest : rest[..end];
+                        rest = end < 0 ? default : rest[(end + 2)..];
+                        int equals = pair.IndexOf((byte)'=');
+                        if (equals < 1 || !IsValue(pair[(equals + 1)..], out int number))
                         {
-                            Failures.Enqueue($"torn: {pair}");
+                            Failures.Enqueue($"torn: {Encoding.Latin1.GetString(pair)}");
                             continue;
                         }
 
-                        (p, q, r) = sides[0] switch { "p" => (count, q, r), "q" => (p, count, r), "r" => (p, q, count), _ => (p, q, r) };
+                        (p, q, r) = pair[0] switch { (byte)'p' => (number, q, r), (byte)'q' => (p, number, r), (byte)'r' => (p, q, number), _ => (p, q, r) };
                     }
 
-                    if (!(p >= q && q >= r && r >= p - 1))
+                    counting |= r >= 0;     // (from the first round on all three are always there)
+                    int ahead = (p - q + Numbers) % Numbers, behind = (q - r + Numbers) % Numbers;
+                    if (counting && (p < 0 || q < 0 || r < 0 || ahead + behind > 1))
                     {
                         Failures.Enqueue($"mixed: {p}, {q}, {r}");
                     }
+
+                    Answers++;
                 }
             }
         }
@@ -1082,10 +1234,9 @@ public sealed class CookieStoreTests
                     for (uint i = 0; i < count && size <= room.Length; i++)
                     {
                         NativeCookie cookie = ((NativeCookie*)at)[i];
-                        string value = Encoding.ASCII.GetString(cookie.Value, (int)cookie.ValueLength);
-                        if (!IsValue(value, out _))
+                        if (!IsValue(new ReadOnlySpan<byte>(cookie.Value, (int)cookie.ValueLength), out _))
                         {
-                            Failures.Enqueue($"listed: {value}");
+                            Failures.Enqueue($"listed: {Encoding.Latin1.GetString(cookie.Value, (int)cookie.ValueLength)}");
                         }
                     }
 

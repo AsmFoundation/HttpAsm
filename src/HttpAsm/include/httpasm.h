@@ -9111,12 +9111,14 @@ int64_t httpasm_online_staple(httpasm_online *online, httpasm_chain_result *resu
  * fragment the reference's own. A reference with a scheme needs no base (NULL, 0). Returns the result's octets, not
  * NUL-terminated; -1 when neither text has a scheme, or one is 4 GiB or longer; -2 when capacity is less than
  * HTTPASM_URI_ROOM of the two lengths, whatever the result would have needed. out must not overlap the texts.
- * What no grammar allows is read, never refused, each octet as browsers read it where they agree:
+ * What no grammar allows is read, never refused:
  *   - whitespace round the reference is no part of it;
- *   - an octet no URI may hold - a control, a space, one of < > \ ^ ` { | } and DQUOTE, anything past 0x7E - and a
- *     "%" that starts no escape are percent-encoded, each octet by itself: a letter of UTF-8, or of Latin-1, becomes
- *     its own octets' escapes (.NET's Uri, given Latin-1 octets as a string, writes the two octets such a letter has
- *     in UTF-8);
+ *   - an octet no URI may hold - a control, a space, one of < > \ ^ ` { | } and DQUOTE, anything past 0x7E - is
+ *     percent-encoded, each octet by itself, as browsers do it: a letter of UTF-8, or of Latin-1, becomes its own
+ *     octets' escapes (.NET's Uri, given Latin-1 octets as a string, writes the two octets such a letter has in
+ *     UTF-8);
+ *   - a "%" that starts no escape becomes "%25", as .NET's Uri has it (browsers send it as it is, which no
+ *     request-target may hold);
  *   - "[", "]" and a second "#" stay as they are: they are reserved, and to encode one would name another resource;
  *   - in an http or https URI a "\" before the query is a "/", and "http:g" on an http base is "g" (5.2.2's lenient
  *     parser);
@@ -9141,8 +9143,9 @@ typedef enum httpasm_next_flags {
     HTTPASM_NEXT_RESEND = 4,            /* with the content again */
     HTTPASM_NEXT_BARE = 8,              /* it became a GET: without content, nor the fields that describe one */
     HTTPASM_NEXT_ENCODED_HOST = 16      /* its host holds percent-encodings: a name in UTF-8 that must become its
-                                           A-labels (IDNA) before it can be looked up. .NET's Uri does not parse
-                                           such a host; decode it first */
+                                           A-labels (IDNA) before it can be looked up. Decoded it holds no
+                                           delimiter, space or control. .NET's Uri does not parse such a host;
+                                           decode it first */
 } httpasm_next_flags;
 
 /* What httpasm_redirect_next answers: HTTPASM_REDIRECT_FOLLOW, or why the answer is the caller's own. When several
@@ -9152,8 +9155,9 @@ typedef enum httpasm_redirect_answer {
     HTTPASM_REDIRECT_NONE = 0,          /* no redirect: another status than 300, 301, 302, 303, 307 and 308, no
                                            Location or an empty one, a CONNECT */
     HTTPASM_REDIRECT_FOLLOW = 1,        /* the next request is in the structure */
-    HTTPASM_REDIRECT_MALFORMED = 2,     /* the Location names no place: no host, or one that is none; port 0, or
-                                           none that exists */
+    HTTPASM_REDIRECT_MALFORMED = 2,     /* the Location names no place: no host; one that no host can be, or that
+                                           hides behind percent-encodings what none may hold ("a.example%2F.b");
+                                           port 0, or none that exists */
     HTTPASM_REDIRECT_SCHEME = 3,        /* another scheme than http and https */
     HTTPASM_REDIRECT_USERINFO = 4,      /* a user before its host ("https://bank.example@evil.example/"), which is
                                            an error in what a server sends (RFC 9110 4.2.4) */

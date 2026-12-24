@@ -250,12 +250,10 @@ ha_uri_resolve:
     mov     rcx, [r12 + uri_parts.scheme]
     test    rcx, rcx
     jz      .relative
-    ; "http:g" on an http base is "g": the scheme passed over when it is the base's and names no authority. "http" and "https"
-    ; differ in their length, so that two of http's with schemes of one length have the same one.
+    ; "http:g" on an http base is "g": a scheme that is the base's is passed over (with an authority behind it that comes to the
+    ; same). "http" and "https" differ in their length, so that two of http's with schemes of one length have the same one.
     cmp     qword [r12 + uri_parts.http], 0
     je      .scheme
-    cmp     qword [r12 + uri_parts.authority], 0
-    jne     .scheme
     cmp     qword [rsp + UR_BASE + uri_parts.http], 0
     je      .scheme
     cmp     rcx, [rsp + UR_BASE + uri_parts.scheme]

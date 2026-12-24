@@ -630,9 +630,7 @@ ha_host_is_address:
     dec     rdx
     jmp     .back
 .start:
-    cmp     rdx, rcx
-    je      .no                             ; an empty label
-    movzx   eax, byte [rdx]
+    movzx   eax, byte [rdx]                 ; (an empty label has the "." behind it here: no digit)
     cmp     al, '0'
     je      .zero
     sub     eax, '0'
