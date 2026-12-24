@@ -18,8 +18,10 @@ public sealed class HttpClientDecompressionMemoryTests
     private static readonly byte[] Text = CodedContent.Text(300_000);
 
     /// <summary>A client over the handler, one worker.</summary>
+    /// <param name="engine">What carries its requests.</param>
     /// <returns>The client.</returns>
-    private static HttpClient Client() => new(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 })) { Timeout = TimeSpan.FromSeconds(30) };
+    private static HttpClient Client(HttpAsmClientEngine engine = HttpAsmClientEngine.Workers) =>
+        new(new HttpAsmHandler(new HttpAsmClientOptions { Engine = engine, Workers = 1 })) { Timeout = TimeSpan.FromSeconds(30) };
 
     /// <summary>
     /// A content may end at every point there is - its end, its middle, before its first octet, at a fault in it, at a token, at a disposal while it waits - and gives its decoder back there, not when a
@@ -307,29 +309,46 @@ public sealed class HttpClientDecompressionMemoryTests
     }
 
     /// <summary>
-    /// Contents disposed from another thread at any moment - before a read, while it waits, while it decodes, at its end - beside contents that are read whole: no block of memory is given to a second content
-    /// while the first one's read still writes into it, so each of the others comes out as it is, and in the end nothing is left.
+    /// Contents disposed from another thread at any moment - before a read, while it waits, while it decodes, at its end - beside contents that are read whole: neither a decoder's memory nor the pooled array a
+    /// whole body lies in is given to a second content while the first one's read still uses it. So everything that is read is what was sent, up to the disposal in the ones and to the end in the others, and
+    /// in the end nothing is left.
     /// </summary>
+    /// <param name="engine">What carries the requests: the blocking one hands over whole bodies, in pooled arrays from 85,000 octets on.</param>
     /// <returns>The test.</returns>
-    [Fact]
-    public async Task ADisposalAtAnyMomentHarmsNobody()
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task ADisposalAtAnyMomentHarmsNobody(HttpAsmClientEngine engine)
     {
         Platform.RequireLinuxX64();
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (byte[] Content, byte[] Coded, string Coding)[] pages = [.. CodedContent.Every.Select((coding, i) => CodedContent.Text(100_000 + (i * 50_000), i)).Zip(CodedContent.Every, (content, coding) => (content, CodedContent.Code(coding, content), coding))];
+        // Texts, whose coded octets are few, and octets that nobody can compress, whose are as many as they.
+        (byte[] Content, byte[] Coded, string Coding)[] pages =
+        [
+            .. from i in Enumerable.Range(0, 2 * CodedContent.Every.Length)
+               let coding = CodedContent.Every[i % CodedContent.Every.Length]
+               let content = i < CodedContent.Every.Length ? CodedContent.Text(100_000 + (i * 50_000), i) : Noise(100_000 + (i * 30_000), i)
+               select (content, CodedContent.Code(coding, content), coding),
+        ];
         using var server = new ScriptedUpstream(request =>
         {
             (_, byte[] coded, string coding) = pages[int.Parse(request.Target[1..], null)];
             return CodedContent.Answer(coded, $"Content-Encoding: {CodedContent.Name(coding)}");
         });
-        using HttpClient client = Client();
+        using HttpClient client = Client(engine);
         string url = $"http://127.0.0.1:{server.Port}/";
         int disposedInTime = 0;
+
+        static byte[] Noise(int length, int seed)
+        {
+            byte[] noise = new byte[length];
+            new Random(seed).NextBytes(noise);
+            return noise;
+        }
 
         async Task Read(int worker)
         {
             var random = new Random(worker);
-            byte[] buffer = new byte[60_000];
             for (int i = 0; i < 60; i++)
             {
                 int page = random.Next(pages.Length);
@@ -344,20 +363,33 @@ public sealed class HttpClientDecompressionMemoryTests
             byte[] buffer = new byte[20_000];
             for (int i = 0; i < 200; i++)
             {
-                HttpResponseMessage response = await client.GetAsync(url + random.Next(pages.Length), HttpCompletionOption.ResponseHeadersRead, ct);
+                int page = random.Next(pages.Length), at = 0;
+                HttpResponseMessage response = await client.GetAsync(url + page, HttpCompletionOption.ResponseHeadersRead, ct);
                 Stream stream = await response.Content.ReadAsStreamAsync(ct);
                 IDisposable victim = random.Next(2) == 0 ? response : stream;
-                int spins = random.Next(20_000);
+                int spins = random.Next(i % 2 == 0 ? 1000 : 20_000);                        // (a content that came whole is read in less than a millisecond)
+                bool begun = false;
                 Task disposal = Task.Run(() =>
                 {
+                    Volatile.Write(ref begun, true);
                     Thread.SpinWait(spins);
                     victim.Dispose();
                 }, ct);
+                while (!Volatile.Read(ref begun))
+                {
+                    await Task.Yield();                             // (a content that came whole is read without a wait: it would be over before a busy pool came to the disposal)
+                }
+
                 try
                 {
-                    while (await stream.ReadAsync(buffer, ct) > 0)
+                    int n;
+                    while ((n = await stream.ReadAsync(buffer, ct)) > 0)
                     {
+                        Assert.True(pages[page].Content.AsSpan(at, n).SequenceEqual(buffer.AsSpan(0, n)), $"{pages[page].Coding}: other octets at {at}, before or under the disposal");
+                        at += n;
                     }
+
+                    Assert.Equal(pages[page].Content.Length, at);
                 }
                 catch (ObjectDisposedException)
                 {
@@ -370,7 +402,7 @@ public sealed class HttpClientDecompressionMemoryTests
         }
 
         await Task.WhenAll([.. Enumerable.Range(0, 4).Select(i => Read(i)), .. Enumerable.Range(10, 4).Select(i => Disturb(i))]);
-        Assert.InRange(disposedInTime, 50, 800);                                            // (else the disposals came too late to disturb anybody)
+        Assert.InRange(disposedInTime, 10, 800);                                            // (else the disposals came too late to disturb anybody)
         ulong before = Native.HeapInUse();
         await Task.WhenAll(Enumerable.Range(20, 4).Select(i => Disturb(i)));
         long grown = (long)Native.HeapInUse() - (long)before;

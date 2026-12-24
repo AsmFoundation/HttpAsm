@@ -904,19 +904,21 @@ public sealed class HttpClientDecompressionTests
     }
 
     /// <summary>
-    /// A content given up in the middle lets its connection go as without a coding: a rest that is small is read by the worker, and the connection carries the next request; a large one closes it.
+    /// A content given up in the middle, or before its first octet, lets its connection go as without a coding: a rest that is small is read by the worker, and the connection carries the next request; a
+    /// large one closes it.
     /// </summary>
-    /// <param name="length">The coded content's rest behind what is read, some 200,000 octets or some 3,000,000.</param>
-    /// <param name="connections">The connections two requests take.</param>
+    /// <param name="length">The content's octets, which nobody can compress: 200,000, or 3,000,000, more than a worker drops (<see cref="HttpAsmClientOptions.MaxResponseDrainSize"/>).</param>
+    /// <param name="read">How many of them are read.</param>
     /// <returns>The test.</returns>
     [Theory]
-    [InlineData(200_000, 1)]
-    [InlineData(3_000_000, 2)]
-    public async Task LetsTheConnectionGo(int length, int connections)
+    [InlineData(200_000, 1000)]
+    [InlineData(200_000, 0)]
+    [InlineData(3_000_000, 1000)]
+    [InlineData(3_000_000, 0)]
+    public async Task LetsTheConnectionGo(int length, int read)
     {
         Platform.RequireLinuxX64();
         CancellationToken ct = TestContext.Current.CancellationToken;
-        // Octets nobody can compress: as many are sent as stand for them.
         byte[] content = new byte[length];
         new Random(5).NextBytes(content);
         byte[] coded = CodedContent.Code("gzip", content);
@@ -928,21 +930,26 @@ public sealed class HttpClientDecompressionTests
             return StreamOrigin.Next.Serve;
         });
         using HttpClient client = Client();
-        using (HttpResponseMessage response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/", HttpCompletionOption.ResponseHeadersRead, ct))
+        bool same = false;
+        for (int wait = 1; wait <= 512 && !same; wait *= 2)
         {
-            Stream stream = await response.Content.ReadAsStreamAsync(ct);
-            byte[] read = new byte[1000];
-            await stream.ReadExactlyAsync(read, ct);
-            Assert.Equal(content[..1000], read);
+            using (HttpResponseMessage response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/", HttpCompletionOption.ResponseHeadersRead, ct))
+            {
+                Stream stream = await response.Content.ReadAsStreamAsync(ct);
+                byte[] beginning = new byte[read];
+                await stream.ReadExactlyAsync(beginning, ct);
+                Assert.Equal(content[..read], beginning);
+            }
+
+            // (The worker reads the rest first, as it comes: a request that is there before it is through takes another connection. So the time it has grows with each try.)
+            await Task.Delay(wait, ct);
+            Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{origin.Port}/next", ct));
+            UpstreamRequest[] two = [.. origin.Requests.TakeLast(2)];
+            same = two[0].Connection == two[1].Connection;
+            Assert.False(same && length > 1 << 20, "a connection was kept that three megabytes were still to come on");
         }
 
-        Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{origin.Port}/next", ct));
-        Assert.Equal(connections, origin.Connections);
-
-        // One that nobody read a single octet of goes the same way.
-        (await client.GetAsync($"http://127.0.0.1:{origin.Port}/", HttpCompletionOption.ResponseHeadersRead, ct)).Dispose();
-        Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{origin.Port}/next", ct));
-        Assert.Equal((2 * connections) - 1, origin.Connections);
+        Assert.Equal(length <= 1 << 20, same);
     }
 
     /// <summary>A content is handed out once, as every content off the network: the same stream again to who asks again, a refusal to a second copy; once buffered it is read as often as one likes.</summary>
