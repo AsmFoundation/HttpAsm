@@ -653,7 +653,7 @@ public sealed class TunnelTests
             Assert.Equal(0, own.Error);
 
             // An authority that names no host has no URI: the post itself is refused.
-            Assert.Equal($"httpasm_upstream_post: {-(int)ParseError.Authority}",
+            Assert.Equal($"httpasm_upstream_post: {ErrorRule.Of(ParseError.Authority)}",
                 Assert.Throws<InvalidOperationException>(() => engine.Send(upstream.Pointer, "GET", "/", authority: null)).Message);
         }
 

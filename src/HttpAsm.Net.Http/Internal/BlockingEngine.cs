@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net.Http;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using HttpAsm.Net.Http.Interop;
 
 namespace HttpAsm.Net.Http.Internal;
@@ -249,7 +251,7 @@ internal sealed class BlockingEngine : IClientEngine
             if (reused && attempt == 0
                 && (result == -71 || ((result == -104 || Errors.IsTlsFailure(result)) && IsIdempotent(request.Method))))
                 continue;
-            throw new HttpRequestException($"HttpAsm's client failed the request: {Errors.Describe(result)}.");
+            throw Errors.Failure(result, "HttpAsm's client failed the request");
         }
     }
 
@@ -418,7 +420,7 @@ internal sealed class BlockingEngine : IClientEngine
             else
                 client = Native.ClientConnect(&address, _connectTimeout, &error);
             if (client == 0)
-                throw new HttpRequestException($"HttpAsm's client could not connect to {_origin.Authority}: {Errors.Describe(error)}.");
+                throw Errors.Failure(error, $"HttpAsm's client could not connect to {_origin.Authority}");
             return new Lease(client, false, now);
         }
 
@@ -528,11 +530,65 @@ internal static class Errors
         12 => "out of memory (ENOMEM)",
         22 => "invalid argument (EINVAL)",
         // (C1) a dial's own failures, which a request now fails with at once (HTTPASM_UPSTREAM_FAIL_FAST)
+        97 => "this machine has no such address family (EAFNOSUPPORT)",
+        99 => "this machine has no address to connect from (EADDRNOTAVAIL)",
         101 => "the network is unreachable (ENETUNREACH)",
         113 => "no route to the host (EHOSTUNREACH)",
         >= Native.ErrorTlsAlert and < Native.ErrorTlsAlert + 2 * Native.ErrorTlsPeer => TlsFailure(-code - Native.ErrorTlsAlert),
         >= Rule and < Rule + 0x1000 => $"an HTTP rule was broken (HTTPASM_ERROR {-code - Rule})",
         _ => $"error {code}",
+    };
+
+    /// <summary>
+    /// What a program catches for a request that failed: an <see cref="HttpRequestException"/> whose <see cref="HttpRequestException.HttpRequestError"/> says what kind of failure it was, as .NET's
+    /// handler says it, so that a program which decides by it - again, elsewhere, not at all - decides alike over either handler; with the exception inside that .NET's has there.
+    /// </summary>
+    /// <param name="code">The library's negative code.</param>
+    /// <param name="what">What failed, the message's beginning.</param>
+    /// <returns>The exception, not thrown yet.</returns>
+    /// <remarks>What the library does not tell apart is not told apart here: a server that closes before its answer and one that resets the connection are both
+    /// <see cref="HttpRequestError.ResponseEnded"/>, where .NET's handler leaves the second <see cref="HttpRequestError.Unknown"/>; and a connect whose window passed is a
+    /// <see cref="HttpRequestError.ConnectionError"/>, where .NET's throws an <see cref="OperationCanceledException"/> with a <see cref="TimeoutException"/>.</remarks>
+    internal static HttpRequestException Failure(int code, string what)
+    {
+        var text = $"{what}: {Describe(code)}.";
+        var kind = KindOf(code);
+        Exception? inner = kind switch
+        {
+            HttpRequestError.ConnectionError => new SocketException((int)SocketErrorOf(code)),
+            HttpRequestError.SecureConnectionError => new AuthenticationException(text),
+            HttpRequestError.ResponseEnded or HttpRequestError.InvalidResponse => new HttpIOException(kind, text),
+            _ => null,
+        };
+        return new HttpRequestException(kind, text, inner);
+    }
+
+    /// <summary>What kind of failure a code is, in .NET's words for a failed request.</summary>
+    /// <param name="code">The library's negative code, of a request that was sent or a connection that was dialled; a request that the library refused before that is the caller's mistake, and
+    /// none of these.</param>
+    /// <returns>The kind; <see cref="HttpRequestError.Unknown"/> for what none of them says (no memory).</returns>
+    internal static HttpRequestError KindOf(int code) => -code switch
+    {
+        111 or 110 or 113 or 101 or 99 or 97 => HttpRequestError.ConnectionError,
+        104 or 32 => HttpRequestError.ResponseEnded,
+        71 => HttpRequestError.InvalidResponse,
+        90 or Rule + Native.ErrorHeadTooLarge or Rule + Native.ErrorTooManyFields => HttpRequestError.ConfigurationLimitExceeded,
+        >= Native.ErrorTlsAlert and < Native.ErrorTlsAlert + 2 * Native.ErrorTlsPeer => HttpRequestError.SecureConnectionError,
+        >= Rule and < Rule + 0x1000 => HttpRequestError.InvalidResponse,
+        _ => HttpRequestError.Unknown,
+    };
+
+    /// <summary>The errno of a failed connect as .NET names it, for the <see cref="SocketException"/> that a program may look for.</summary>
+    /// <param name="code">One of <see cref="KindOf"/>'s connection errors.</param>
+    /// <returns>Its name.</returns>
+    private static SocketError SocketErrorOf(int code) => -code switch
+    {
+        111 => SocketError.ConnectionRefused,
+        110 => SocketError.TimedOut,
+        113 => SocketError.HostUnreachable,
+        101 => SocketError.NetworkUnreachable,
+        99 => SocketError.AddressNotAvailable,
+        _ => SocketError.AddressFamilyNotSupported,                         // 97: what is left of them
     };
 
     /// <summary>(C1) Whether a code is a TLS failure, -(HTTPASM_ERROR_TLS_ALERT + alert [+ HTTPASM_ERROR_TLS_PEER]): a

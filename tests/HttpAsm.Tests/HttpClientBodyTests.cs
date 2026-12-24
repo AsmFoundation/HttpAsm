@@ -2,6 +2,7 @@ using System.Net.Http;
 using HttpAsm.Net.Http;
 using PooledBodyContent = HttpAsm.Net.Http.Internal.PooledBodyContent;
 using ResponseBuilder = HttpAsm.Net.Http.Internal.ResponseBuilder;
+using SmallBodyContent = HttpAsm.Net.Http.Internal.SmallBodyContent;
 
 namespace HttpAsm.Tests;
 
@@ -32,14 +33,15 @@ public sealed class HttpClientBodyTests
 
     /// <summary>
     /// A body one octet below the threshold is a plain array's content: it reads again after its stream was read
-    /// and disposed, as ByteArrayContent always has.
+    /// and disposed, as ByteArrayContent always has. Without a Content-Length of the server's it names none, as .NET's handler does - where ByteArrayContent would name its array's.
     /// </summary>
     [Fact]
     public async Task KeepsSmallBodiesInPlainArraysThatReadAgain()
     {
         byte[] body = Pattern(ResponseBuilder.PoolThreshold - 1);
         using HttpContent content = ResponseBuilder.Content(body);
-        Assert.IsType<ByteArrayContent>(content);
+        Assert.IsType<SmallBodyContent>(content);
+        Assert.Null(content.Headers.ContentLength);
         await using (Stream stream = await content.ReadAsStreamAsync(TestContext.Current.CancellationToken))
         {
             var copy = new MemoryStream();
@@ -61,7 +63,7 @@ public sealed class HttpClientBodyTests
         byte[] body = Pattern(ResponseBuilder.PoolThreshold);
         using HttpContent content = ResponseBuilder.Content(body);
         Assert.IsType<PooledBodyContent>(content);
-        Assert.Equal(body.Length, content.Headers.ContentLength);
+        Assert.Null(content.Headers.ContentLength);                 // (the server's field says it, where the answer has one)
         Stream stream = await content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
         var copy = new MemoryStream();
         await stream.CopyToAsync(copy, TestContext.Current.CancellationToken);
