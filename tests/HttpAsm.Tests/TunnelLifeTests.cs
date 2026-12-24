@@ -126,6 +126,68 @@ public sealed class TunnelLifeTests
     }
 
     /// <summary>
+    /// Behind the grant lie 40,000 octets more, in one write, on a connection whose input a refusal of 30,000 octets had made large before. An HTTP/2 origin may
+    /// speak first: its SETTINGS are heard, and frames of a type nobody knows passed over, however many of them the tunnel's reader had taken with the
+    /// grant. Before TLS they are no server's: the handshake refuses them, and none is written past the layer's own input.
+    /// </summary>
+    /// <param name="tls">Whether the origin's TLS is expected behind the grant.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TakesWhatLiesBehindTheGrant(bool tls)
+    {
+        Platform.RequireLinuxX64();
+        byte[] behind =
+        [
+            .. H2Peer.Frame(H2Peer.Settings, 0, 0, []), .. H2Peer.Frame(0x21, 0, 0, new byte[16_000]), .. H2Peer.Frame(0x21, 0, 0, new byte[16_000]),
+            .. H2Peer.Frame(0x21, 0, 0, new byte[8_000]),
+        ];
+        using var proxy = new ScriptedProxy(hop =>
+        {
+            hop.ReadHead();
+            hop.Send($"HTTP/1.1 407 No\r\nX-Wide: {new string('w', 30_000)}\r\nContent-Length: 0\r\n\r\n");
+            hop.ReadHead();
+            hop.Send([.. Encoding.Latin1.GetBytes(Opens), .. behind]);
+            if (tls)
+            {
+                hop.ReadToEnd();
+                return;
+            }
+
+            using var peer = new H2Peer(hop.Socket);
+            peer.ReadPreface();
+            H2Request request = peer.ReadRequest()!;
+            peer.Respond(request.Stream, 200, "heard"u8.ToArray());
+            peer.ReadRequest();
+        });
+        using var originTls = tls ? new HttpsClientConfig(["http/1.1"]) : null;
+        nint server = 0;
+        using var upstream = new TunnelUpstream
+        {
+            Proxies = [proxy.Port], Member = tls ? UpstreamAbi.MemberTls : UpstreamAbi.MemberH2c, OriginTls = originTls,
+            OnTunnel = ask => ask.Status == 0 ? 0 : TunnelUpstream.Authorize(server, ask.Tunnel, "Basic x") == 0 ? 1 : 0,
+        }.Open();
+        using (var engine = new H2Engine())
+        {
+            server = engine.Server;
+            H2Call call = engine.Send(upstream.Pointer, "GET", "/");
+            call.Wait();
+            if (tls)
+            {
+                Assert.InRange(-call.Error, 0x1000, 0x11FF);                            // (the origin's TLS, not the proxy's: the tunnel stood)
+            }
+            else
+            {
+                Assert.Equal((0, "heard"), (call.Error, call.BodyText));
+            }
+        }
+
+        Assert.Empty(upstream.Failures);
+        Assert.Equal(1, proxy.Connections);
+        proxy.AssertNoFailures();
+    }
+
+    /// <summary>
     /// A reader that pauses leaves octets in both layers - plaintext of the lower one's record, records of the upper's -, and no event comes for what left the
     /// socket already: each read goes on from them. Pulled in odd sizes, and pushed with a pause after every chunk.
     /// </summary>

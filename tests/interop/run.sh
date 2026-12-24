@@ -126,6 +126,12 @@
 # sizes and kinds of request, trailers, connections that resume the one before and send early data, both as aioquic's
 # server saw them, a server that takes QUIC version 2 alone, and the race against TCP where only UDP answers.
 #
+# The peer "up_proxy" (C5), its way through a proxy, written apart from ours as well: squid (an HTTP proxy that reads requests and
+# tunnels, in the clear and over TLS, with Basic credentials), tinyproxy (which closes after a refusal, where squid does not), microsocks
+# (SOCKS 5 with a user name) and OpenSSH's ssh -D (SOCKS 4, 4a and 5), each in front of nginx - HTTP/1.1 and HTTP/2, in the clear and over TLS 1.3
+# with the chain validated through the tunnel - and each with what it refuses: no credentials, wrong ones, a port that is not
+# allowed, an origin that is not there. curl goes through each of them first: what it cannot do is the setup's fault, not ours.
+#
 # And (M4 step 12d) the server's HTTP/3 against the clients people run. The peer "browsers_h3": Chromium (its network
 # stack's own QUIC and HTTP/3, Google's QUICHE, on BoringSSL) and Firefox (neqo on NSS) through Playwright
 # (tests/interop/browser_h3.py) against httpasm-serve --h3 on, each trusting the test CA through an NSS database made for
@@ -154,7 +160,7 @@
 #
 # Usage: tests/interop/run.sh [Release|Debug] [PEER...]   (PEER: curl openssl gnutls bssl rustls
 #   browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic aioquic_server ossl_server browsers_h3 curl_h3,
-#   (M5's client, C3d step 2, C4f, C4g, C5) up_h2 up_h3 dotnet_h3 auth,
+#   (M5's client, C3d step 2, C4f, C4g, C5) up_h2 up_h3 up_proxy dotnet_h3 auth,
 #   default all; and schannel, only when named). HTTPASM_INTEROP_TLS (M3 step
 #   10c) names the versions whose cases run: "1.3 1.2" (default), "1.3" (each peer's peer_*
 #   function) or "1.2" (its tls12_*). HTTPASM_DOTNET_EXE: the schannel cases' dotnet.exe (default
@@ -178,7 +184,7 @@ if [ "${1:-}" = "Release" ] || [ "${1:-}" = "Debug" ]; then
 fi
 peers=("$@")
 [ "${#peers[@]}" -eq 0 ] && peers=(curl openssl gnutls bssl rustls browsers nginx h2o quictls quicossl hqossl h3ossl nghttp aioquic
-                                   aioquic_server ossl_server browsers_h3 curl_h3 up_h2 up_h3 dotnet_h3 auth)
+                                   aioquic_server ossl_server browsers_h3 curl_h3 up_h2 up_h3 up_proxy dotnet_h3 auth)
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cache="${HTTPASM_CACHE:-$HOME/.cache/httpasm}"
 work="$cache/interop"
@@ -2630,6 +2636,235 @@ tls12_up_h2() {
   stop_peer
 }
 
+# ===== (M5's client, C5) httpasm-upget through proxies written apart from ours: squid, tinyproxy, microsocks, OpenSSH's ssh -D.
+
+# proxy_pids: what the peer started beside $peer_pid (nginx, the origin), ended by proxies_end.
+proxy_pids=()
+
+# proxies_end: every process of the peer stopped, squid's helpers with their squid.
+proxies_end() {
+  local p
+  for p in "${proxy_pids[@]}"; do kill -TERM "$p" 2>/dev/null; done
+  for p in "${proxy_pids[@]}"; do wait "$p" 2>/dev/null; done
+  proxy_pids=()
+  stop_peer
+}
+
+# proxy_origin: nginx with the pattern's files on four ports: $origin_h1 and $origin_h2 (HTTP/1.1, and HTTP/2 by prior knowledge) in the
+# clear, $origin_tls (either, by ALPN) over TLS 1.3; and $origin_none, where nothing listens. On both loopbacks: "localhost" is the proxies' to
+# resolve, and squid and microsocks take ::1 for it. Returns 1 when it did not start.
+proxy_origin() {
+  local d="$work/up-proxy-nginx"
+  origin_h1="$(free_port)"; origin_h2="$(free_port)"; origin_tls="$(free_port)"; origin_none="$(free_port)"
+  mkdir -p "$d/tmp"
+  cat > "$d/nginx.conf" <<CONF
+daemon off;
+master_process off;
+worker_processes 1;
+pid $d/nginx.pid;
+error_log $d/error.log;
+events { worker_connections 64; }
+http {
+  access_log off;
+  client_body_temp_path $d/tmp/body; proxy_temp_path $d/tmp/proxy; fastcgi_temp_path $d/tmp/fastcgi;
+  uwsgi_temp_path $d/tmp/uwsgi; scgi_temp_path $d/tmp/scgi;
+  server {
+    listen 127.0.0.1:$origin_h1; listen [::1]:$origin_h1;
+    listen 127.0.0.1:$origin_h2 http2; listen [::1]:$origin_h2 http2;
+    listen 127.0.0.1:$origin_tls ssl http2; listen [::1]:$origin_tls ssl http2;
+    ssl_certificate $pki/rsa.crt; ssl_certificate_key $pki/rsa.key; ssl_protocols TLSv1.3;
+    root $work/up-root;
+  }
+}
+CONF
+  nginx -c "$d/nginx.conf" -p "$d" > "$(logname up_proxy-nginx.server)" 2>&1 &
+  peer_pid=$!
+  wait_port "$origin_h1"
+}
+
+# proxy_curl NAME CURL-ARGS...: the control: curl gets /s16385 of the HTTP/1.1 origin through a proxy, every octet.
+proxy_curl() {
+  local name="$1"
+  shift
+  curl -sS --max-time 20 "$@" "http://127.0.0.1:$origin_h1/s16385" -o "$work/curl.out" 2> "$(logname "$name")" \
+    && cmp -s "$work/curl.out" "$work/up-root/s16385"
+  result "$name" $? "$(head -c 300 "$(logname "$name")" | tr '\n' ' ')"
+}
+
+# proxy_tunnels NAME HOST UPGET-ARGS...: what every tunnel must carry, to the origin named HOST: HTTP/1.1 and HTTP/2, in the clear and over TLS, the chain
+# validated for "localhost" through it.
+proxy_tunnels() {
+  local name="$1" host="$2"
+  shift 2
+  local sizes=(--get /s0 --get /s1 --get /s16384 --get /s16385 --get /s1048576 --head /s16384) all="answered=6~of=6~patterns=4"
+  up_case "up_proxy: $name - HTTP/1.1 in the clear" 11 "$all" --http 1 --host "$host" --port "$origin_h1" "$@" "${sizes[@]}"
+  up_case "up_proxy: $name - HTTP/2 in the clear, 32 requests at once" 20 "answered=32~of=32~patterns=32" --host "$host" --port "$origin_h2" "$@" \
+    --many on --repeat 32 --get /s16385
+  up_case "up_proxy: $name - HTTP/1.1 over TLS" 11 "$all" --http 1 --tls on --trust "$pki/ca.crt" --host "$host" --port "$origin_tls" "$@" "${sizes[@]}"
+  up_case "up_proxy: $name - HTTP/2 over TLS" 20 "$all" --tls on --trust "$pki/ca.crt" --host "$host" --port "$origin_tls" "$@" "${sizes[@]}"
+}
+
+# proxy_refused NAME ERROR UPGET-ARGS...: a request that must hear ERROR (httpasm.h's code, below 0), and nothing else.
+proxy_refused() {
+  local name="$1" error="$2" log
+  shift 2
+  log="$(logname "$name")"
+  timeout 60 "$work/upget" "$@" --get /s1 > "$log" 2>&1
+  grep -q "^request=0 .* result=$error " "$log"
+  result "$name" $? "not $error: $(grep '^request=' "$log" | head -c 300)"
+}
+
+# up_proxy_squid: an HTTP proxy that keeps its connection after a 407: requests it reads, and tunnels; open and behind Basic, in the clear and over TLS.
+up_proxy_squid() {
+  command -v squid >/dev/null || { skip "up_proxy: squid" "squid is not installed"; return; }
+  local d="$work/up-squid" helper open known secure i
+  helper="$(ls /usr/lib/squid/basic_ncsa_auth /usr/lib64/squid/basic_ncsa_auth 2>/dev/null | head -1)"
+  [ -n "$helper" ] || { skip "up_proxy: squid" "squid's basic_ncsa_auth is not there"; return; }
+  open="$(free_port)"; known="$(free_port)"; secure="$(free_port)"
+  mkdir -p "$d"
+  printf 'user:%s\n' "$(openssl passwd -apr1 secret)" > "$d/passwd"
+  cat > "$d/squid.conf" <<CONF
+auth_param basic program $helper $d/passwd
+auth_param basic realm interop
+acl open localport $open
+acl known proxy_auth REQUIRED
+acl origins port $origin_h1 $origin_h2 $origin_tls $origin_none
+http_access deny !origins
+http_access allow open
+http_access allow known
+http_access deny all
+http_port 127.0.0.1:$open
+http_port 127.0.0.1:$known
+https_port 127.0.0.1:$secure tls-cert=$pki/ecdsa.crt tls-key=$pki/ecdsa.key
+pid_filename $d/squid.pid
+cache_log $d/cache.log
+access_log none
+cache_store_log none
+coredump_dir $d
+cache deny all
+shutdown_lifetime 0 seconds
+visible_hostname interop
+CONF
+  # (-n: its shared memory in /dev/shm is called by its service's name, and a squid of another user that runs already, as apt starts
+  # one, holds the default name's: "File exists")
+  squid -N -n interopproxy -f "$d/squid.conf" > "$(logname up_proxy-squid.server)" 2>&1 &
+  proxy_pids+=($!)
+  wait_port "$open" && wait_port "$secure" || { result "up_proxy: squid started" 1 "$(tail -c 300 "$d/cache.log" 2>/dev/null | tr '\n' ' ')"; return; }
+  # (its credentials' helpers start with it: the first request with credentials waits for them)
+  proxy_curl "up_proxy: curl through squid" -x "http://127.0.0.1:$known" --proxy-user user:secret
+  proxy_curl "up_proxy: curl through squid over TLS" -x "https://localhost:$secure" --proxy-cacert "$pki/ca.crt" --proxy-user user:secret
+  local basic=(--proxy-port "$known" --proxy-user user:secret) tls=(--proxy-port "$secure" --proxy-tls on --proxy-trust "$pki/ca.crt" --proxy-user user:secret)
+  local sizes=(--get /s0 --get /s1 --get /s16384 --get /s16385 --get /s1048576 --head /s16384) all="answered=6~of=6~patterns=4"
+  up_case "up_proxy: squid reads the requests" 11 "$all" --http 1 --proxy forward --proxy-port "$open" --port "$origin_h1" "${sizes[@]}"
+  up_case "up_proxy: squid reads the requests, with credentials" 11 "$all" --http 1 --proxy forward "${basic[@]}" --port "$origin_h1" "${sizes[@]}"
+  up_case "up_proxy: squid reads the requests, over TLS" 11 "$all" --http 1 --proxy forward "${tls[@]}" --port "$origin_h1" "${sizes[@]}"
+  up_case "up_proxy: squid's own 407 is an answer" 11 "request=0~.*~status=407~.* answered=1~of=1~patterns=0" --http 1 --proxy forward --proxy-port "$known" \
+    --port "$origin_h1" --get /s1
+  proxy_tunnels "squid's tunnel" localhost --proxy connect --proxy-port "$open"
+  proxy_tunnels "squid's tunnel, with credentials" localhost --proxy connect "${basic[@]}"
+  proxy_tunnels "squid's tunnel, over TLS" localhost --proxy connect "${tls[@]}"
+  up_case "up_proxy: squid's 407 answered by on_tunnel, on the same connection" 20 "answered=1~of=1~patterns=1 asked=2~refusals=407" --tls on --trust "$pki/ca.crt" \
+    --proxy connect "${basic[@]}" --proxy-asks on --port "$origin_tls" --get /s16385
+  proxy_refused "up_proxy: squid's tunnel without credentials" $((-(0x14000 + 407))) --http 1 --proxy connect --proxy-port "$known" --port "$origin_h1"
+  proxy_refused "up_proxy: squid's tunnel with wrong credentials" $((-(0x14000 + 407))) --http 1 --proxy connect --proxy-port "$known" --proxy-user user:wrong \
+    --port "$origin_h1"
+  proxy_refused "up_proxy: a port squid does not allow" $((-(0x14000 + 403))) --http 1 --proxy connect --proxy-port "$open" --port 9
+  proxy_refused "up_proxy: squid finds no origin" $((-(0x14000 + 503))) --http 1 --proxy connect --proxy-port "$open" --port "$origin_none"
+  # The proxy's own certificate: another name (bad_certificate, 42), and no anchor for it (unknown_ca, 48), told as the proxy's
+  proxy_refused "up_proxy: squid under another name" $((-(0x10000 + 0x1000 + 42))) --http 1 --proxy connect "${tls[@]}" --proxy-name other.test --port "$origin_h1"
+  proxy_refused "up_proxy: squid under no anchor" $((-(0x10000 + 0x1000 + 48))) --http 1 --proxy connect --proxy-port "$secure" --proxy-tls on \
+    --proxy-trust "$pki/rsa.leaf" --port "$origin_h1"
+  proxies_end_but_origin
+}
+
+# up_proxy_tinyproxy: an HTTP proxy of HTTP/1.0 answers, which closes after a refusal.
+up_proxy_tinyproxy() {
+  command -v tinyproxy >/dev/null || { skip "up_proxy: tinyproxy" "tinyproxy is not installed"; return; }
+  local d="$work/up-tinyproxy" known
+  known="$(free_port)"
+  mkdir -p "$d"
+  printf 'Port %s\nListen 127.0.0.1\nBasicAuth user secret\nTimeout 20\nMaxClients 50\n' "$known" > "$d/tinyproxy.conf"
+  tinyproxy -d -c "$d/tinyproxy.conf" > "$(logname up_proxy-tinyproxy.server)" 2>&1 &
+  proxy_pids+=($!)
+  wait_port "$known" || { result "up_proxy: tinyproxy started" 1; return; }
+  proxy_curl "up_proxy: curl through tinyproxy" -x "http://127.0.0.1:$known" --proxy-user user:secret
+  local basic=(--proxy-port "$known" --proxy-user user:secret)
+  up_case "up_proxy: tinyproxy reads the requests, with credentials" 11 "answered=6~of=6~patterns=4" --http 1 --proxy forward "${basic[@]}" --port "$origin_h1" \
+    --get /s0 --get /s1 --get /s16384 --get /s16385 --get /s1048576 --head /s16384
+  proxy_tunnels "tinyproxy's tunnel, with credentials" localhost --proxy connect "${basic[@]}"
+  up_case "up_proxy: tinyproxy's 407 answered by on_tunnel, on a new connection" 20 "answered=1~of=1~patterns=1 asked=2~refusals=407" --tls on \
+    --trust "$pki/ca.crt" --proxy connect "${basic[@]}" --proxy-asks on --port "$origin_tls" --get /s16385
+  proxy_refused "up_proxy: tinyproxy's tunnel without credentials" $((-(0x14000 + 407))) --http 1 --proxy connect --proxy-port "$known" --port "$origin_h1"
+  proxies_end_but_origin
+}
+
+# up_proxy_microsocks: SOCKS 5 with a user name.
+up_proxy_microsocks() {
+  command -v microsocks >/dev/null || { skip "up_proxy: microsocks" "microsocks is not installed"; return; }
+  local open known
+  open="$(free_port)"; known="$(free_port)"
+  microsocks -i 127.0.0.1 -p "$open" > "$(logname up_proxy-microsocks.server)" 2>&1 &
+  proxy_pids+=($!)
+  microsocks -i 127.0.0.1 -p "$known" -u user -P secret > "$(logname up_proxy-microsocks-user.server)" 2>&1 &
+  proxy_pids+=($!)
+  wait_port "$open" && wait_port "$known" || { result "up_proxy: microsocks started" 1; return; }
+  proxy_curl "up_proxy: curl through microsocks" -x "socks5h://127.0.0.1:$known" --proxy-user user:secret
+  proxy_tunnels "microsocks" localhost --proxy socks5 --proxy-port "$open"
+  proxy_tunnels "microsocks, with a user name, to an address" 127.0.0.1 --proxy socks5 --proxy-port "$known" --proxy-user user:secret
+  proxy_refused "up_proxy: microsocks takes no wrong password" $((-(0x15300 + 2))) --http 1 --proxy socks5 --proxy-port "$known" --proxy-user user:wrong \
+    --port "$origin_h1"
+  proxy_refused "up_proxy: microsocks wants a user name" $((-(0x15200 + 255))) --http 1 --proxy socks5 --proxy-port "$known" --port "$origin_h1"
+  proxy_refused "up_proxy: microsocks finds no origin" $((-(0x15000 + 5))) --http 1 --proxy socks5 --proxy-port "$open" --port "$origin_none"
+  proxies_end_but_origin
+}
+
+# up_proxy_openssh: ssh -D, SOCKS 4, 4a and 5, through an sshd of this run's own (its keys made here, on loopback alone).
+up_proxy_openssh() {
+  local sshd d="$work/up-ssh" server port i
+  sshd="$(command -v sshd || ls /usr/sbin/sshd 2>/dev/null)"
+  [ -n "$sshd" ] && command -v ssh >/dev/null || { skip "up_proxy: OpenSSH" "ssh or sshd is not installed"; return; }
+  server="$(free_port)"; port="$(free_port)"
+  rm -rf "${d:?}"; mkdir -p "$d"; chmod 700 "$d"
+  ssh-keygen -q -t ed25519 -N '' -f "$d/host" && ssh-keygen -q -t ed25519 -N '' -f "$d/client" && cp "$d/client.pub" "$d/authorized" && chmod 600 "$d/authorized"
+  printf 'Port %s\nListenAddress 127.0.0.1\nHostKey %s/host\nAuthorizedKeysFile %s/authorized\nStrictModes no\nUsePAM no\nPidFile %s/pid\nPasswordAuthentication no\n' \
+    "$server" "$d" "$d" "$d" > "$d/sshd.conf"
+  "$sshd" -D -e -f "$d/sshd.conf" > "$(logname up_proxy-sshd.server)" 2>&1 &
+  proxy_pids+=($!)
+  wait_port "$server" || { result "up_proxy: sshd started" 1 "$(tail -c 300 "$(logname up_proxy-sshd.server)" | tr '\n' ' ')"; return; }
+  ssh -N -F none -i "$d/client" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile="$d/known" -o ExitOnForwardFailure=yes -o BatchMode=yes \
+    -p "$server" -D "127.0.0.1:$port" 127.0.0.1 > "$(logname up_proxy-ssh.server)" 2>&1 &
+  proxy_pids+=($!)
+  wait_port "$port" || { result "up_proxy: ssh -D started" 1 "$(tail -c 300 "$(logname up_proxy-ssh.server)" | tr '\n' ' ')"; return; }
+  proxy_curl "up_proxy: curl through ssh -D" -x "socks4a://127.0.0.1:$port"
+  proxy_tunnels "ssh -D, SOCKS 4" 127.0.0.1 --proxy socks4 --proxy-port "$port" --proxy-user somebody:
+  proxy_tunnels "ssh -D, SOCKS 4a" localhost --proxy socks4a --proxy-port "$port"
+  proxy_tunnels "ssh -D, SOCKS 5" localhost --proxy socks5 --proxy-port "$port"
+  proxies_end_but_origin
+}
+
+# proxies_end_but_origin: one proxy's processes stopped, nginx left for the next.
+proxies_end_but_origin() {
+  local kept="$peer_pid"
+  peer_pid=""
+  proxies_end
+  peer_pid="$kept"
+}
+
+# peer_up_proxy: the four, each skipped where it is not installed.
+peer_up_proxy() {
+  command -v nginx >/dev/null || { skip "up_proxy" "nginx, the origin, is not installed"; return; }
+  up_root || { result "up_proxy: the pattern's files made" 1; return; }
+  proxy_origin || { result "up_proxy: nginx started" 1 "$(head -c 300 "$(logname up_proxy-nginx.server)" | tr '\n' ' ')"; return; }
+  up_proxy_squid
+  up_proxy_tinyproxy
+  up_proxy_microsocks
+  up_proxy_openssh
+  proxies_end
+}
+
+# tls12_up_proxy: nothing - which TLS the origin speaks does not change what a proxy is.
+tls12_up_proxy() { :; }
+
 # ===== (M5's client, C4f) httpasm-upget over HTTP/3 - the upstream client's HTTP/3, its sessions and early data and its
 # race - against two servers written apart from ours, each connection's chain validated against the test CA.
 #
@@ -2974,7 +3209,7 @@ tls12_auth() { :; }
 for p in "${peers[@]}"; do
   case "$p" in
     curl|openssl|gnutls|bssl|rustls|browsers|nginx|h2o|quictls|quicossl|hqossl|h3ossl|nghttp|aioquic|aioquic_server) ;;
-    ossl_server|schannel|browsers_h3|curl_h3|up_h2|up_h3|dotnet_h3|auth) ;;
+    ossl_server|schannel|browsers_h3|curl_h3|up_h2|up_h3|up_proxy|dotnet_h3|auth) ;;
     *) echo "run.sh: unknown peer $p" >&2; exit 2 ;;
   esac
   # (10c) each peer's TLS 1.3 cases, then its TLS 1.2 cases, as HTTPASM_INTEROP_TLS names them -

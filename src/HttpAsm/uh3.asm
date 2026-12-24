@@ -1970,7 +1970,8 @@ uh3_take:
 
 ; -----------------------------------------------------------------------------
 ; uh3_give: a stream's block is done with: the section it was gathering, the content it kept and (C4b) the blocks of its
-;   copied pieces go, and the block back to the pool (or freed, when it is one of its own).
+;   copied pieces go, and the block back to the pool (or freed, when it is one of its own) - (C5) its request's head wiped
+;   first where credentials are in it.
 ;   In: r12, rdi = the block; called with rsp 16-aligned. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1995,6 +1996,10 @@ uh3_give:
     call    free wrt ..plt
     jmp     .copies
 .block:
+    mov     esi, [r14 + uh3s.secret]
+    test    esi, esi
+    jnz     .secret
+.wiped:
     test    dword [r14 + uh3s.flags], UH3S_LARGE
     jnz     .large
     mov     rax, [r12 + uh3.blocks]
@@ -2006,6 +2011,10 @@ uh3_give:
     mov     rdi, r14
     pop     r14
     jmp     free wrt ..plt                  ; (a tail call)
+.secret:
+    lea     rdi, [r14 + uh3s.octets]
+    call    ha_up_wipe
+    jmp     .wiped
 
 ; -----------------------------------------------------------------------------
 ; ha_uh3_headers: (uh2_headers_out's place, its contract) a request's field list (conn.fields) as its stream's HEADERS: a
@@ -2016,6 +2025,8 @@ uh3_give:
 ;   with (uh3s.data_head).
 ;   A list past the server's SETTINGS_MAX_FIELD_SECTION_SIZE is not sent (RFC 9114 4.2.2: a client that knows the limit
 ;   should not) - the request fails with HEAD_TOO_LARGE, as one past our own room.
+;   (C5) A request's credentials stay in the section until the server acknowledged it, for QUIC sends it again from there:
+;   the block says how far they reach (uh3s.secret), and they are wiped as it is given back.
 ;   In: rbx = conn, r12 = its block, rdi = usend, esi = the list's records, r8d = H2_FLAG_END_STREAM (no content) or 0;
 ;   called with rsp 16-aligned.
 ;   Out: eax = 0 (usend.h2_id and .h3_stream set), or nothing sent: -ENOMEM, -(HTTPASM_ERROR_RULE + HEAD_TOO_LARGE), or
@@ -2094,6 +2105,12 @@ ha_uh3_headers:
     mov     rcx, rax
     add     rbp, rax                        ; the octets so far
     rep     movsb
+    test    dword [r13 + usend.stream], UST_SECRET
+    jz      .plain
+    lea     rax, [r15 + rbp - uh3s.octets]
+    sub     rax, r14
+    mov     [r14 + uh3s.secret], eax        ; (the section's end, from the block's first octet of room)
+.plain:
     cmp     dword [rsp + HD_END], 0
     jne     .write
     ; Content follows. Its length known, it is one DATA frame, whose head goes with ours - or waits with the content for the
@@ -2572,7 +2589,8 @@ uh3_acked:
 ; -----------------------------------------------------------------------------
 ; ha_uh3_own: a request's content is about to leave its caller's memory or its record's - head() gives a lent body back
 ;   (uh2_stream_head), an answer's end frees the record (uh3_finish): what QUIC may still read of it moves to the stream's
-;   block first. A copied body's octets (the record's .bytes) go with it as they are; a lent one's rest is copied, and the
+;   block first. A copied body's octets (the record's .bytes) go with it as they are - (C5) but for the head before them, which is
+;   wiped now where it holds credentials: the record's mark of them does not go along -; a lent one's rest is copied, and the
 ;   stream reads the copy (httpasm_quic_stream_detach). Nothing to do when all of it was acknowledged, or the side was reset -
 ;   nor (C4b) for an upload, whose pieces are lent past head() and settled at the answer's end alone (uh3_finish).
 ;   In: rbx, r12, rdi = usend (open); called with rsp 16-aligned. Out: eax = 0, or -ENOMEM (nothing changed). Clobbers the
@@ -2599,6 +2617,11 @@ ha_uh3_own:
     jmp     .out
 .copied:
     and     dword [r14 + uh3s.flags], ~UH3S_COPIED
+    test    dword [r13 + usend.stream], UST_SECRET
+    jz      .unmarked
+    mov     rdi, r13                        ; (QUIC reads the section, encoded from that head long ago, and the body behind it)
+    call    ha_up_unsecret
+.unmarked:
     mov     rax, [r13 + usend.bytes]
     mov     [r14 + uh3s.kept], rax
     mov     qword [r13 + usend.bytes], 0    ; the block's now

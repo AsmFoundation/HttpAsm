@@ -120,6 +120,10 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     {
         ArgumentNullException.ThrowIfNull(request);
         var stages = Stages();
+        // A program that has given its request up already gets no answer, so its server must not get the request: a POST would be carried out for nobody. (.NET's handler asks here too; until
+        // 2026-12-24 the workers engine sent it, and the cancel only ended the wait for its answer.)
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<HttpResponseMessage>(cancellationToken);
         return Refusal(request) is { } refusal
             ? Task.FromException<HttpResponseMessage>(refusal)
             : stages.SendAsync(request, async: true, cancellationToken).AsTask();
@@ -142,6 +146,7 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         // C0's engines are asynchronous at heart (the blocking one too: its exchange runs on the pool); a synchronous
         // send waits for that. Footgun, as for any sync-over-async: never call it on a thread the response needs.
         var stages = Stages();
+        cancellationToken.ThrowIfCancellationRequested();                   // (nothing is sent for a request given up already: SendAsync says why)
         if (Refusal(request) is { } refusal)
             throw refusal;
         return stages.SendAsync(request, async: false, cancellationToken).AsTask().GetAwaiter().GetResult();

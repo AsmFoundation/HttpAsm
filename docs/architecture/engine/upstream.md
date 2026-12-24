@@ -26,6 +26,7 @@ the posts alone.
 | `race.asm` | Which of HTTP/3 and TCP carries an origin's requests |
 | `altsvc.asm` | Where an origin's HTTP/3 is, as its answers say |
 | `sessions.asm` | The TLS sessions and address tokens kept for later HTTP/3 connections |
+| `tunnel.asm` | The way through a proxy, where the members are proxies (see [Proxies and tunnels](tunnels.md)) |
 | `proxy.asm` | The proxy: a handler that routes by host to upstreams and relays |
 
 ## An upstream
@@ -169,5 +170,6 @@ that: a worker inherits its starter's policy, and changes none but the usual one
 
 - **An exchange that came over QUIC cannot be sent on:** `httpasm_exchange_send` answers `-EOPNOTSUPP` for it.
 - **TLS over TCP resumes no session.** HTTP/3's connections do.
-- **CONNECT and server push are refused.**
+- **A CONNECT of the caller's own and server push are refused.** A tunnel is a dial's, not a request's: an upstream makes them through
+  [its proxies](tunnels.md).
 - **No resolver:** members are addresses. `HttpAsmHandler` resolves names, and dials one address of each.

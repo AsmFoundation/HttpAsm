@@ -198,7 +198,9 @@ internal abstract class StreamedBody : IValueTaskSource<int>
             return new ObjectDisposedException(nameof(StreamedContent), "The response's body was disposed before it was read to its end.");
         if (status == Ecanceled && token.IsCancellationRequested)
             return new OperationCanceledException(token);
-        return new HttpIOException(HttpRequestError.ResponseEnded, $"HttpAsm's client engine: the response's body failed: {Errors.Describe(status)}.");
+        // (What broke the body's rules - a chunk that does not read - is an invalid answer; all else that ends one is its end.)
+        var kind = Errors.KindOf(status) is (HttpRequestError.InvalidResponse or HttpRequestError.ConfigurationLimitExceeded) and var told ? told : HttpRequestError.ResponseEnded;
+        return new HttpIOException(kind, $"HttpAsm's client engine: the response's body failed: {Errors.Describe(status)}.");
     }
 
     /// <summary>The exception for a read the library refused at once (a read or resume made as the engine stops).</summary>
@@ -509,13 +511,14 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
     }
 
     /// <summary>
-    /// Writes the rest of the body to a stream in fill reads: what the read-ahead buffer holds first, then one pooled
-    /// buffer of the body's length (at most <see cref="FillPiece"/>; <paramref name="bufferSize"/> is not read - the
-    /// fewer the hand-offs the cheaper) lent again and again, each answered once full or at the body's end and written
-    /// on. A 1 MiB answer read by GetByteArrayAsync is one hand-off from the worker.
+    /// Writes the rest of the body to a stream: what the read-ahead buffer holds first, then one pooled buffer lent again and again and written on. Into a buffer of HttpClient's
+    /// (GetByteArrayAsync, GetStringAsync, a buffered GetAsync) or a plain <see cref="MemoryStream"/> by fill reads, each answered once full or at the body's end, of the body's length and at most
+    /// <see cref="FillPiece"/>: a 1 MiB answer is one hand-off from the worker. Into any other stream by reads that are answered with what came.
     /// </summary>
+    /// <remarks>Until 2026-12-24 every copy went by fill reads. A program that copied an event stream to a client of its own, or a slow download to a file, was given nothing until a megabyte had come or the
+    /// answer ended; .NET's handler hands on what comes. Nobody sees the octets of a buffer before the last one came, so there the fewer hand-offs cost nothing.</remarks>
     /// <param name="destination">The target.</param>
-    /// <param name="bufferSize">Not read: the fill reads' size is the body's.</param>
+    /// <param name="bufferSize">Not read: the reads' size goes by the target and the body's length.</param>
     /// <param name="hold">(C4h) The caller's hold, kept until the end was written: between two reads, while the target takes its octets, a copy is all that holds the body.</param>
     /// <param name="token">Cancels the copy, ending the body in its worker.</param>
     /// <returns>When the body's end was written.</returns>
@@ -531,7 +534,7 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
         }
         if (_ahead is { } spare)
         {
-            // The read-ahead buffer is not lent now (no read is on its way): back to the engine before the fills.
+            // The read-ahead buffer is not lent now (no read is on its way): back to the engine before the copy's own reads.
             _ahead = null;
             Engine.ReturnAhead(spare);
         }
@@ -540,14 +543,17 @@ internal sealed class PullBody(WorkersEngine engine, nint stream, WorkersEngine.
             hold.Ended();
             return;                                                     // all of it was read ahead: no buffer to rent
         }
-        var size = (int)Math.Clamp(_length ?? FillPiece, 1, FillPiece);
+        // (A stream of a program's own may be made of MemoryStream: the type itself, then, not what derives from it.)
+        var buffers = destination.GetType() == typeof(MemoryStream) || destination.GetType().Assembly == typeof(HttpClient).Assembly;
+        var most = buffers ? FillPiece : WorkersEngine.AheadSize;
+        var size = (int)Math.Clamp(_length ?? most, 1, most);
         var buffer = ArrayPool<byte>.Shared.Rent(size);
         try
         {
             int n;
-            // Each fill read is answered only when complete (full, ended or failed): the worker holds the buffer until
-            // then, and never after - the pool gets it back only once the last read was answered.
-            while ((n = await Lend(buffer.AsMemory(0, size), hold, token, Native.ReadFill).ConfigureAwait(false)) > 0)
+            // The worker holds the buffer until its read is answered, and never after - the pool gets it back only once the
+            // last read was answered.
+            while ((n = await Lend(buffer.AsMemory(0, size), hold, token, buffers ? Native.ReadFill : 0).ConfigureAwait(false)) > 0)
                 await destination.WriteAsync(buffer.AsMemory(0, n), token).ConfigureAwait(false);
             hold.Ended();
         }

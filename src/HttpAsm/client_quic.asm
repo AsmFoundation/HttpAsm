@@ -135,7 +135,9 @@ QR_SECTION          equ 4           ; (or'ed) a HEADERS frame's section is being
 ; A request's block (malloc'd): its link and stream, then the octets the core reads until the FIN is acknowledged.
 QB_NEXT             equ 0           ; the next block on qclient.blocks
 QB_STREAM           equ 8           ; the stream it was written to
-QB_DATA             equ 32          ; HEADERS' head (written just before the section: 16 octets of room), the section
+QB_SECRET           equ 16          ; (M5's client, C5) its request's own credentials are in it: the octets from its beginning to the
+                                    ; section's end, wiped before it is freed (qc_block_gone); 0: none
+QB_DATA             equ 40          ; HEADERS' head (written just before the section: 16 octets of room), the section
 
 ; One request of an exchange that opened its stream (qclient.slots: the call's k-th stream opened, first_stream + 4k,
 ; is slot k - the core gives a client's bidirectional streams in order and we open no others, so a stream's slot is
@@ -749,7 +751,7 @@ ha_qc_free:
     jz      .session
     mov     rax, [rdi + QB_NEXT]
     mov     [r12 + qclient.blocks], rax
-    call    free wrt ..plt
+    call    qc_block_gone
     jmp     .blocks
 .session:
     call    qc_drop_session
@@ -1416,7 +1418,7 @@ qc_rejected:
     jz      .state
     mov     rax, [rdi + QB_NEXT]
     mov     [r12 + qclient.blocks], rax
-    call    free wrt ..plt
+    call    qc_block_gone
     jmp     .blocks
 .state:
     xor     eax, eax
@@ -2657,10 +2659,21 @@ qc_open:
     rep     movsb
     add     rdx, [rsp + OP_SECTION]         ; the octets so far
     mov     [rsp + OP_SIZE], rdx            ; (OP_SIZE's count was judged: the slot holds the write's length now)
+    mov     rdi, r13                        ; (C5) credentials of the caller's in it?
+    call    ha_request_secret
+    mov     rdi, [rsp + OP_BLOCK]
+    mov     qword [rdi + QB_SECRET], 0
+    test    eax, eax
+    jz      .plain
+    mov     rax, [rsp + OP_START]
+    add     rax, [rsp + OP_SIZE]
+    sub     rax, rdi
+    mov     [rdi + QB_SECRET], rax
+.plain:
     test    r15, r15
     jz      .write                          ; no body: no DATA (a content-length, when sent, says 0)
     mov     rdi, [rsp + OP_START]
-    add     rdi, rdx
+    add     rdi, [rsp + OP_SIZE]
     mov     esi, 16
     xor     edx, edx                        ; HTTPASM_H3_FRAME_DATA
     mov     rcx, r15
@@ -2694,7 +2707,7 @@ qc_open:
     ; rounds find over before they open anything - so this guards a case that cannot come.) The block goes; the stream
     ; is reset and its request fails as the connection's end would fail it.
     mov     rdi, [rsp + OP_BLOCK]
-    call    free wrt ..plt
+    call    qc_block_gone
     mov     rdi, rbp
     mov     esi, -ECONNRESET
     mov     edx, HTTPASM_H3_REQUEST_CANCELLED
@@ -2846,6 +2859,7 @@ qc_open_hq:
     test    rax, rax
     jz      .no_memory_opened
     mov     r15, rax
+    mov     qword [r15 + QB_SECRET], 0      ; (a line that has no fields brings no credentials)
     mov     dword [r15 + QB_DATA], 'GET '
     lea     rdi, [r15 + QB_DATA + 4]
     mov     rsi, [r13 + httpasm_request.target]
@@ -3105,7 +3119,7 @@ qc_restart:
 ; -----------------------------------------------------------------------------
 ; qc_block_free: the block written to stream rdi leaves the list and is freed (none listed: nothing). The list is singly
 ;   linked (QB_NEXT is a block's first qword, as qclient.blocks is the list's): the link that points at it is made to
-;   point past it. In: r12, rdi = the stream; called with rsp 16-aligned (free's tail call then finds it as a call
+;   point past it. In: r12, rdi = the stream; called with rsp 16-aligned (the tail call then finds it as a call
 ;   would). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -3123,9 +3137,20 @@ qc_block_free:
     mov     rdx, [rcx + QB_NEXT]
     mov     [rax], rdx
     mov     rdi, rcx
-    jmp     free wrt ..plt                  ; (a tail call)
+    jmp     qc_block_gone                   ; (a tail call)
 .none:
     ret
+
+; -----------------------------------------------------------------------------
+; qc_block_gone: (M5's client, C5) a request's block, off its list, is freed - wiped first up to its section's end where the
+;   request's own credentials are in it.
+;   In: rdi = the block, .QB_SECRET written; called with rsp 16-aligned. Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+qc_block_gone:
+    mov     rsi, [rdi + QB_SECRET]
+    call    ha_up_wipe                      ; (a leaf: no octets for 0; rdi kept)
+    jmp     free wrt ..plt                  ; (a tail call)
 
 ; -----------------------------------------------------------------------------
 ; qc_acked: the server acknowledged a stream's octets (ACKED: a the stream, b the octets, EF_FIN with the FIN). A

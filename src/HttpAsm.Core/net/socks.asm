@@ -315,6 +315,7 @@ httpasm_socks_write:
 .request_4_whole:
     mov     ecx, SOCKS_REPLY
     mov     edx, -1
+    HA_DECLASSIFY r10                       ; its sign alone counts: whether the user id holds a NUL, which the caller is told
     test    r10d, r10d
     cmovs   r14d, edx                       ; refused, and
     mov     edx, SOCKS_START                ; (a mov leaves the flags)

@@ -423,13 +423,14 @@ internal sealed class PooledBodyContent : HttpContent
     protected override void SerializeToStream(Stream stream, TransportContext? context, CancellationToken cancellationToken) =>
         stream.Write(Body().Span);
 
-    /// <summary>The body's length, always known.</summary>
-    /// <param name="length">The octets.</param>
-    /// <returns>True.</returns>
+    /// <summary>Not told, though it is known: whoever asks a content's headers for its length is answered from the answer's Content-Length field, or, once the content is buffered, from its buffer. A
+    /// length told here would be kept among the headers as a Content-Length that the server never sent - beside "Transfer-Encoding: chunked", say.</summary>
+    /// <param name="length">0.</param>
+    /// <returns>False, as .NET's own handler answers for every content it makes.</returns>
     protected override bool TryComputeLength(out long length)
     {
-        length = _length;
-        return true;
+        length = 0;
+        return false;
     }
 
     /// <summary>A read-only stream over the body, valid until the content is disposed.</summary>
@@ -593,6 +594,22 @@ internal sealed class PooledBodyContent : HttpContent
 }
 
 /// <summary>
+/// A small body, read as often as a caller likes: <see cref="ByteArrayContent"/> but for one thing, that it does not tell its length (<see cref="PooledBodyContent"/> says why).
+/// </summary>
+/// <param name="array">The body, whose array this content owns.</param>
+internal sealed class SmallBodyContent(byte[] array) : ByteArrayContent(array)
+{
+    /// <summary>Not told, though it is known: the headers would keep it as a Content-Length that the server never sent.</summary>
+    /// <param name="length">0.</param>
+    /// <returns>False.</returns>
+    protected override bool TryComputeLength(out long length)
+    {
+        length = 0;
+        return false;
+    }
+}
+
+/// <summary>
 /// Builds an <see cref="HttpResponseMessage"/> from a parsed head and a body copied out of native memory: the status,
 /// the version, each field into the response's or its content's headers (as .NET sorts them), the body as the
 /// content.
@@ -601,7 +618,7 @@ internal static class ResponseBuilder
 {
     /// <summary>
     /// Bodies this large and larger go into a pooled array (<see cref="PooledBodyContent"/>); smaller ones into a plain
-    /// array of their own (<see cref="ByteArrayContent"/>, read as often as a caller likes). 85,000 octets is the
+    /// array of their own (<see cref="SmallBodyContent"/>, read as often as a caller likes). 85,000 octets is the
     /// collector's large object threshold: a plain array below it is a gen0 allocation, collected cheaply in place,
     /// while one above it takes fresh large-object pages and drives full collections - what pooling saves. C1's
     /// buffer study measured pooling every body against this: the same cost for 128-octet answers, within the
@@ -618,7 +635,7 @@ internal static class ResponseBuilder
     internal static HttpContent Content(ReadOnlySpan<byte> body)
     {
         if (body.Length < PoolThreshold)
-            return new ByteArrayContent(body.ToArray());
+            return new SmallBodyContent(body.ToArray());
         var array = ArrayPool<byte>.Shared.Rent(body.Length);
         body.CopyTo(array);
         return new PooledBodyContent(array, body.Length);
@@ -660,6 +677,14 @@ internal static class ResponseBuilder
                 _ => HttpVersion.Version11,
             },
         };
+        // HTTP/1's status line has a reason phrase, the server's own words for the status ("404 Nothing here"), or none, which reads empty; without a word from here the property would make
+        // them up from the status. HTTP/2 and 3 have none, and there it does, as with .NET's handler. (Our parser let no control character but a tab through, so the setter refuses nothing.)
+        if (head->Version is 10 or 11)
+        {
+            var reason = new ReadOnlySpan<byte>(head->Reason, (int)head->ReasonLength);
+            var usual = response.ReasonPhrase;                              // the status's, one string for the process
+            response.ReasonPhrase = usual is not null && Ascii.Equals(reason, usual) ? usual : Encoding.Latin1.GetString(reason);
+        }
         response.Content = content;
         for (var i = 0; i < head->FieldCount; i++)
         {
