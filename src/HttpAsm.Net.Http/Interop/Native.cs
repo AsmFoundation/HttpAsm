@@ -1029,6 +1029,7 @@ internal static unsafe partial class Native
         Check(StructTlsClientOptions, sizeof(HttpAsmTlsClientOptions), nameof(HttpAsmTlsClientOptions));
         Check(StructQuicConfig, sizeof(HttpAsmQuicConfig), nameof(HttpAsmQuicConfig));
         Check(StructAltSvc, sizeof(HttpAsmAltSvc), nameof(HttpAsmAltSvc));
+        Check(StructDecoderIo, sizeof(HttpAsmDecoderIo), nameof(HttpAsmDecoderIo));
 
         // One structure's mirror against the library's own size for it.
         static void Check(uint id, int managed, string name)

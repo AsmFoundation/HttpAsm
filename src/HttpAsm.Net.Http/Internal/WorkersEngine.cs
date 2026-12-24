@@ -110,6 +110,9 @@ internal sealed class WorkersEngine : IClientEngine
     /// request then asks the server to close (Connection: close), the upstream closing after the answer.</summary>
     private readonly bool _reuse;
 
+    /// <summary>(C5) What the requests' heads ask for (<see cref="HttpAsmClientOptions.AskedCodings"/>).</summary>
+    private readonly string? _codings;
+
     /// <summary>(C1) The https origins' shared TLS setup, made at the first one's upstream (<see cref="TlsSetup"/>) and
     /// freed last by <see cref="Dispose"/>, once the server and every upstream - which hold pointers into it - are gone.</summary>
     private TlsClient? _tls;
@@ -275,6 +278,7 @@ internal sealed class WorkersEngine : IClientEngine
             : (uint)Math.Max(1, (long)options.ConnectTimeout.TotalMilliseconds);
         // (C1) The pool's windows: a zero one means no reuse at all (_reuse), which the requests themselves carry.
         _reuse = options.ReusesConnections;
+        _codings = options.AskedCodings;
         _keepaliveMs = options.IdleTimeout == Timeout.InfiniteTimeSpan
             ? uint.MaxValue
             : (uint)Math.Max(1, (long)options.IdleTimeout.TotalMilliseconds);
@@ -652,7 +656,7 @@ internal sealed class WorkersEngine : IClientEngine
                 throw new ObjectDisposedException(nameof(HttpAsmHandler));
             var upstream = UpstreamOf(origin);
             var scratch = t_scratch ??= new RequestScratch();
-            scratch.Encode(pending.Request, origin, length);
+            scratch.Encode(pending.Request, origin, length, _codings);
             var fieldCount = scratch.FieldCount;
             Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
             HttpAsmRequest native;
@@ -782,7 +786,7 @@ internal sealed class WorkersEngine : IClientEngine
         nint upstream, nint context)
     {
         var scratch = t_scratch ??= new RequestScratch();
-        scratch.Encode(request, origin, body?.Length);
+        scratch.Encode(request, origin, body?.Length, _codings);
         var fieldCount = scratch.FieldCount;
         Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
         HttpAsmRequest native;
@@ -817,7 +821,7 @@ internal sealed class WorkersEngine : IClientEngine
         out nint stream)
     {
         var scratch = t_scratch ??= new RequestScratch();
-        scratch.Encode(request, origin, null);       // the library frames the head itself (its length, or chunked)
+        scratch.Encode(request, origin, null, _codings);       // the library frames the head itself (its length, or chunked)
         var fieldCount = scratch.FieldCount;
         Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
         HttpAsmRequest native;
