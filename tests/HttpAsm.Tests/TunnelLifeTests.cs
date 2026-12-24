@@ -819,7 +819,8 @@ public sealed class TunnelLifeTests
 
     /// <summary>
     /// The kernel's round trip ends at the proxy, which here is next door whatever is behind it: it is not asked, and the origin's acknowledgment of our SETTINGS is
-    /// timed instead. One that takes 30 ms makes the origin far, and its streams' windows are raised to 1 MiB; one that comes at once leaves them at 64 KiB.
+    /// timed instead. One that takes 30 ms makes the origin far, and its streams' windows are raised to 1 MiB; one that comes at once leaves them at 64 KiB:
+    /// at once, on a machine whose threads may be late, is right behind the grant, in the same write - it is there when our SETTINGS go.
     /// </summary>
     /// <param name="spoken">What the origin speaks.</param>
     /// <param name="far">Whether the acknowledgment takes its time.</param>
@@ -833,22 +834,36 @@ public sealed class TunnelLifeTests
         const uint first = 1 << 16, wide = 1 << 20;
         byte[] body = UpstreamH2Tests.Pattern(200_000);
         var grants = new ConcurrentQueue<IReadOnlyList<uint>>();
-        using var origin = new RawH2Origin((peer, _) =>
+        void Answer(H2Peer peer)
         {
-            peer.ReadPreface();
-            peer.SendSettings();
             int s = peer.Next().Stream;                                                 // (its SETTINGS are read before, and acknowledged there)
             peer.SendHeaders(s, false, (":status", "200"), ("content-length", $"{body.Length}"));
             peer.SendBody(s, body, true);
             peer.Sync();
             grants.Enqueue(peer.Grants(s));
             peer.WaitForClose();
+        }
+
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.ReadPreface();
+            peer.SendSettings();
+            Answer(peer);
         }, tls: spoken == Spoken.Http2Tls ? _ => UpstreamH2TlsTests.Engine("h2") : null);
         using var proxy = new ScriptedProxy(hop =>
         {
             hop.ReadHead();
-            hop.Send(Opens);
-            hop.Relay(origin.Port, delayMs: far ? 15 : 0);
+            if (far)
+            {
+                hop.Send(Opens);
+                hop.Relay(origin.Port, delayMs: 15);
+                return;
+            }
+
+            hop.Send([.. Encoding.Latin1.GetBytes(Opens), .. H2Peer.Frame(H2Peer.Settings, 0, 0, []), .. H2Peer.Frame(H2Peer.Settings, H2Peer.Ack, 0, [])]);
+            using var peer = new H2Peer(hop.Socket);
+            peer.ReadPreface();
+            Answer(peer);                                                               // (a second acknowledgment, which says nothing new)
         });
         using var tls = spoken == Spoken.Http2Tls ? new HttpsClientConfig(["h2"]) : null;
         using var kernel = new KernelRoundTrip(far ? 5 : 1_000_000);                    // (what the kernel says of the proxy: the opposite of the truth)
@@ -866,7 +881,7 @@ public sealed class TunnelLifeTests
                 break;
             }
 
-            // (a busy machine makes a near origin's thread late by a millisecond; not twenty times in a row)
+            // (a busy machine may stop the worker for a millisecond between its SETTINGS and what lies behind the grant; not twenty times in a row)
             Assert.True(!far && attempt < 20, $"attempt {attempt}: {grants.Last()[0]}, not {expected[0]}");
         }
 
