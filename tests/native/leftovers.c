@@ -1,0 +1,774 @@
+/*
+ * leftovers.c - (M5's client, C5) what a secret leaves behind in this process's memory: a proxy's credentials, given to the
+ * library in every way there is and used, are looked for in every octet the process can read and write - the heap, freed blocks
+ * among it, the stacks of threads that ended, the library's data - once the upstream that held them is gone. None may be left; and
+ * while the upstream lives exactly one copy of its own may be there, whatever its dials and requests went through.
+ *
+ * The secret is 36 letters drawn anew for each case. This program knows it only masked (secret_masked), and looks for it in
+ * three pieces of 12, any of which counts: free() writes into a freed block's first octets, so a block that was not wiped may have
+ * lost its first piece and still hold the others. What the caller hands in is wiped the moment the call that took it returned, as
+ * httpasm.h has a caller do; the proxy that hears the secret forgets it (pp_forget) before anyone looks.
+ *
+ * The cases: CONNECT with the options' credentials, granted at once and after a refusal, in the clear and over TLS to the proxy; CONNECT
+ * whose value on_tunnel brings, from inside the call; an answer nobody waits for (a wrong number), and one the stop finds on
+ * its way; SOCKS 5's password and SOCKS 4's user id; requests to a proxy that reads them, with the options' credentials and with one of
+ * their own, answered, streamed, uploaded, refused for a field no request may have, given up for want of memory at each of their allocations,
+ * and cancelled while their answer was awaited; and an upstream whose create refused an origin after it had copied everything.
+ *
+ * Each case runs in a process of its own, where everything happens for the first time, and then all of them in one, where they find
+ * what the others left. A control comes first in each: a copy freed without a wipe must be found, or a clean run would prove nothing.
+ *
+ * What this cannot see: registers. The library's own functions are bound when it is loaded (BIND_NOW), so none of its calls goes through the
+ * dynamic linker's resolver, which would write every vector register to the stack; this program is linked alike (build.sh says why).
+ *
+ * Usage: leftovers [uring]
+ * Exit status: 0 when nothing was left; 1 when a case left something, or its requests went otherwise than they should (printed).
+ * Build: tests/native/build.sh.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+
+#include "httpasm.h"
+#include "proxy_peer.h"
+
+/* The secret: its octets, and the pieces it is looked for in. */
+#define SECRET 36
+#define PIECE 12
+#define PIECES (SECRET / PIECE)
+
+/* The secret as this program keeps it: each octet with every bit turned (no letter's is a letter then). */
+static uint8_t secret_masked[SECRET];
+
+/* malloc: the C library's, but for the one of this thread's calls that fail_in counts down to (0: none), which finds no memory. (It interposes on every
+ * malloc of the process, libhttpasm.so's too, and the blocks are the C library's own, so its free and realloc serve them.) */
+extern void *__libc_malloc(size_t n);
+static _Thread_local int fail_in;
+void *malloc(size_t n)
+{
+    if (fail_in > 0 && --fail_in == 0) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return __libc_malloc(n);
+}
+
+/* The scenario's servers' flags: HTTPASM_SERVER_URING, or 0. */
+static uint16_t io_flags;
+
+/* The case that runs, for the reports, and how many failed. */
+static const char *case_name;
+static int failures;
+
+/* fail: the running case failed, and why. */
+static void fail(const char *why, long number)
+{
+    printf("leftovers: FAILED: %s: %s (%ld)\n", case_name, why, number);
+    failures++;
+}
+
+/* wipe: octets[0..n) zeroed, as no compiler may leave out. */
+static void wipe(void *octets, size_t n)
+{
+    volatile uint8_t *p = octets;
+    while (n-- > 0)
+        *p++ = 0;
+}
+
+/* draw: a new secret, masked from its first moment on. */
+static void draw(void)
+{
+    if (httpasm_random(secret_masked, sizeof secret_masked) != 0)
+        abort();
+    for (size_t i = 0; i < SECRET; i++)
+        secret_masked[i] = (uint8_t)~('a' + secret_masked[i] % 26);
+}
+
+/* reveal: the secret written to out[0..SECRET), octet by octet: no copy of it is made on the way. */
+static void reveal(uint8_t *out)
+{
+    volatile uint8_t *o = out;
+    for (size_t i = 0; i < SECRET; i++)
+        o[i] = (uint8_t)~secret_masked[i];
+}
+
+/* revealed: the secret after prefix, in a block of its own that hidden() takes back: what a caller hands to the library. */
+static uint8_t *revealed(const char *prefix)
+{
+    size_t n = strlen(prefix);
+    uint8_t *p = malloc(n + SECRET);
+    if (p == NULL)
+        abort();
+    memcpy(p, prefix, n);
+    reveal(p + n);
+    return p;
+}
+
+/* hidden: a block of revealed()'s wiped and freed: the caller's own copy is gone. */
+static void hidden(uint8_t *block, const char *prefix)
+{
+    wipe(block, strlen(prefix) + SECRET);
+    free(block);
+}
+
+/* seen: how often each piece of the secret stands in memory this process can read and write: /proc/self/maps' private mappings, whole. Octets
+ * are compared masked, one by one, so that looking puts no piece of it anywhere. tell: print each piece's place too. */
+static void seen(long counts[PIECES], int tell)
+{
+    memset(counts, 0, PIECES * sizeof counts[0]);
+    FILE *maps = fopen("/proc/self/maps", "re");
+    if (maps == NULL)
+        abort();
+    static char line[4096];
+    while (fgets(line, sizeof line, maps) != NULL) {
+        unsigned long from, to;
+        char rights[5];
+        if (sscanf(line, "%lx-%lx %4s", &from, &to, rights) != 3 || rights[0] != 'r' || rights[1] != 'w' || strstr(line, "[vv") != NULL)
+            continue;
+        const volatile uint8_t *p = (const volatile uint8_t *)from, *end = (const volatile uint8_t *)to;
+        for (; end - p >= PIECE; p++) {
+            for (int piece = 0; piece < PIECES; piece++) {
+                const uint8_t *m = secret_masked + piece * PIECE;
+                if ((uint8_t)~p[0] != m[0])
+                    continue;
+                int i = 1;
+                while (i < PIECE && (uint8_t)~p[i] == m[i])
+                    i++;
+                if (i < PIECE)
+                    continue;
+                counts[piece]++;
+                if (tell)
+                    printf("leftovers:   piece %d at %p, %ld octets into %.*s\n", piece, (const void *)p,
+                           (long)(p - (const volatile uint8_t *)from), (int)strcspn(line, "\n"), line);
+            }
+        }
+    }
+    fclose(maps);
+}
+
+/* expect: every piece of the secret is in memory exactly so many times, now or at one of nine looks more: a worker frees a request once its done()
+ * returned, which this thread does not see. when: what the case is at. */
+static void expect(const char *when, long copies)
+{
+    long counts[PIECES];
+    for (int tries = 0; tries < 10; tries++) {
+        int right = 1;
+        seen(counts, 0);
+        for (int piece = 0; piece < PIECES; piece++)
+            right &= counts[piece] == copies;
+        if (right)
+            return;
+        usleep(20000);
+    }
+    printf("leftovers: FAILED: %s, %s: its pieces are there %ld, %ld and %ld times, not %ld\n", case_name, when, counts[0], counts[1], counts[2], copies);
+    seen(counts, 1);
+    failures++;
+}
+
+/* ---- The world: an origin that answers "ok", a server that never listens, whose worker carries the requests, TLS for a proxy. */
+
+/* handler: the origin's: whatever is asked, "ok". (No request of these cases brings the secret here: a proxy's is the proxy's.) */
+static void handler(void *context, httpasm_exchange *exchange)
+{
+    (void)context;
+    httpasm_exchange_respond(exchange, 200, NULL, 0, (const uint8_t *)"ok", 2);
+}
+
+static httpasm_server *origin;                  /* "ok", on 127.0.0.1 */
+static uint16_t origin_port;
+static httpasm_server *client;                  /* the worker the requests go out on: each case's own */
+
+/* serve: a server started, or this program's end: nothing fails here. */
+static httpasm_server *serve(httpasm_handler run, uint16_t flags)
+{
+    httpasm_server_options o;
+    memset(&o, 0, sizeof o);
+    o.handler = run;
+    o.workers = 1;
+    o.flags = flags | io_flags;
+    o.address4 = htonl(INADDR_LOOPBACK);
+    int error = 0;
+    httpasm_server *s = httpasm_server_create(&o, &error);
+    if (s == NULL || httpasm_server_start(s) != 0) {
+        printf("leftovers: a server could not start (%d)\n", error);
+        exit(1);
+    }
+    return s;
+}
+
+/* The proxy's credential for TLS: tests/fuzz/tls_server.c's Ed25519 key and its self-signed certificate (faults.c's and stack.c's too: a
+ * test pair, no secret of anyone's), and the client's configuration, which has no trust store. */
+static const uint8_t key_der[48] = {
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+    0x05, 0x55, 0x06, 0x5a, 0xde, 0x7a, 0x65, 0xe3, 0x96, 0x71, 0x53, 0x36, 0x26, 0x7d, 0x7b, 0x22,
+    0xc8, 0x82, 0xde, 0x0a, 0xa2, 0xd4, 0x8a, 0xc0, 0x61, 0x68, 0xee, 0x4e, 0x6e, 0x82, 0xa8, 0x41,
+};
+static httpasm_private_key tls_key;
+static httpasm_tls13_server_config tls_server;
+static httpasm_tls13_client_config tls_client;
+static uint8_t tls_server_certificate[512], tls_client_certificate[8];
+static const uint8_t http11[] = "\x08http/1.1";
+
+static const uint8_t certificate[312] = {
+    0x30, 0x82, 0x01, 0x34, 0x30, 0x81, 0xe7, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14, 0x4b, 0xd7,
+    0x09, 0x49, 0xd0, 0xc0, 0xda, 0x8f, 0x6a, 0xb7, 0x51, 0x2a, 0x28, 0x13, 0x87, 0x8a, 0x3e, 0x94,
+    0x3f, 0xe2, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x30, 0x0f, 0x31, 0x0d, 0x30, 0x0b, 0x06,
+    0x03, 0x55, 0x04, 0x03, 0x0c, 0x04, 0x66, 0x75, 0x7a, 0x7a, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x36,
+    0x31, 0x31, 0x32, 0x38, 0x30, 0x34, 0x32, 0x35, 0x34, 0x31, 0x5a, 0x18, 0x0f, 0x32, 0x31, 0x32,
+    0x36, 0x31, 0x31, 0x30, 0x34, 0x30, 0x34, 0x32, 0x35, 0x34, 0x31, 0x5a, 0x30, 0x0f, 0x31, 0x0d,
+    0x30, 0x0b, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x04, 0x66, 0x75, 0x7a, 0x7a, 0x30, 0x2a, 0x30,
+    0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00, 0x43, 0xdf, 0x9b, 0xa0, 0x7b, 0xcb, 0xf6,
+    0xd3, 0x6f, 0x1f, 0x2d, 0x95, 0xe6, 0x84, 0xa4, 0xf1, 0x5e, 0x5a, 0x34, 0xa3, 0x60, 0xf8, 0x54,
+    0x64, 0x3a, 0xd4, 0xc9, 0x53, 0x34, 0xcd, 0x2a, 0x19, 0xa3, 0x53, 0x30, 0x51, 0x30, 0x1d, 0x06,
+    0x03, 0x55, 0x1d, 0x0e, 0x04, 0x16, 0x04, 0x14, 0xb9, 0x3c, 0xa5, 0x04, 0x44, 0xe6, 0x1f, 0x04,
+    0x43, 0x15, 0xba, 0x69, 0x64, 0xd7, 0xf6, 0xeb, 0xe9, 0xba, 0x58, 0x90, 0x30, 0x1f, 0x06, 0x03,
+    0x55, 0x1d, 0x23, 0x04, 0x18, 0x30, 0x16, 0x80, 0x14, 0xb9, 0x3c, 0xa5, 0x04, 0x44, 0xe6, 0x1f,
+    0x04, 0x43, 0x15, 0xba, 0x69, 0x64, 0xd7, 0xf6, 0xeb, 0xe9, 0xba, 0x58, 0x90, 0x30, 0x0f, 0x06,
+    0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff, 0x30, 0x05,
+    0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x41, 0x00, 0x1f, 0xdd, 0x64, 0x30, 0x0f, 0x64, 0x6b, 0xb9,
+    0xee, 0x3a, 0x8b, 0xd2, 0x47, 0x5e, 0xb4, 0x84, 0xb9, 0x80, 0xbf, 0x58, 0xe4, 0x8e, 0xaa, 0x8d,
+    0x90, 0x65, 0xea, 0x58, 0xb1, 0x19, 0xce, 0x52, 0x4a, 0x5b, 0x4f, 0x95, 0x26, 0x93, 0x22, 0x4e,
+    0x04, 0x59, 0x01, 0x8d, 0x30, 0x03, 0x03, 0xbd, 0x58, 0x2d, 0x9e, 0x5e, 0x72, 0x0a, 0x13, 0xf5,
+    0xc7, 0x1e, 0xed, 0xc8, 0x82, 0x0c, 0x5b, 0x0b,
+};
+
+/* tls_ready: both configurations made. Returns 0, or -1. */
+static int tls_ready(void)
+{
+    const uint8_t *chain[1] = { certificate };
+    size_t lengths[1] = { sizeof certificate };
+    if (httpasm_private_key_load(&tls_key, key_der, sizeof key_der) != HTTPASM_KEY_ED25519)
+        return -1;
+    tls_server.key = &tls_key;
+    tls_server.random = tls_client.random = httpasm_tls_random;
+    tls_server.time = tls_client.time = httpasm_tls_time;
+    tls_server.alpn = tls_client.alpn = http11;
+    tls_server.alpn_length = tls_client.alpn_length = sizeof http11 - 1;
+    return httpasm_tls13_server_config_init(&tls_server, chain, lengths, 1, tls_server_certificate, sizeof tls_server_certificate) != 0
+           || httpasm_tls13_client_config_init(&tls_client, NULL, NULL, 0, tls_client_certificate, sizeof tls_client_certificate) != 0 ? -1 : 0;
+}
+
+/* ---- Requests and their ends. */
+
+/* outcome: how a request ended: done()'s, or head()'s and the body's. */
+struct outcome {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int ended;
+    int error;
+    int status;
+};
+#define OUTCOME { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0 }
+
+/* over: o's end, told once. */
+static void over(struct outcome *o, int status, int error)
+{
+    pthread_mutex_lock(&o->lock);
+    o->ended = 1;
+    o->status = status;
+    o->error = error;
+    pthread_cond_signal(&o->cond);
+    pthread_mutex_unlock(&o->lock);
+}
+
+/* done: a posted request's. */
+static void done(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
+{
+    (void)exchange;
+    over(context, response != NULL ? response->head.status : 0, error);
+}
+
+/* head: a streamed request's: a whole answer, or a failure, ends it; a body on its way does when it ends (body). */
+static void head(void *context, httpasm_upstream_stream *stream, const httpasm_client_response *response, int error)
+{
+    if (stream == NULL)
+        over(context, response != NULL ? response->head.status : 0, error);
+}
+
+/* body: a streamed answer's: its end alone counts. */
+static int body(void *context, const uint8_t *octets, size_t length, int status)
+{
+    (void)octets;
+    (void)length;
+    if (status != 0)
+        over(context, status == 1 ? 200 : 0, status == 1 ? 0 : status);
+    return 0;
+}
+
+/* sent: an upload's pieces come back: they are static, nothing to do. */
+static void sent(void *context, httpasm_upstream_piece *piece, int status)
+{
+    (void)context;
+    (void)piece;
+    (void)status;
+}
+
+/* ended: waits for o's end. Returns its status, or its error (below 0). */
+static int ended(struct outcome *o)
+{
+    pthread_mutex_lock(&o->lock);
+    while (!o->ended)
+        pthread_cond_wait(&o->cond, &o->lock);
+    pthread_mutex_unlock(&o->lock);
+    return o->error != 0 ? o->error : o->status;
+}
+
+/* get: a GET of target for "a", with fields. */
+static httpasm_request get(const char *target, httpasm_field *fields, uint32_t count)
+{
+    httpasm_request r;
+    memset(&r, 0, sizeof r);
+    r.method = (const uint8_t *)"GET";
+    r.method_length = 3;
+    r.target = (const uint8_t *)target;
+    r.target_length = (uint32_t)strlen(target);
+    r.authority = (const uint8_t *)"a";
+    r.authority_length = 1;
+    r.fields = fields;
+    r.field_count = count;
+    return r;
+}
+
+/* ask: a GET of target through upstream, its answer waited for. Returns its status, or its error. */
+static int ask(httpasm_upstream *upstream, const char *target)
+{
+    struct outcome o = OUTCOME;
+    httpasm_request r = get(target, NULL, 0);
+    int posted = httpasm_upstream_post(client, upstream, &r, NULL, 0, done, &o);
+    return posted != 0 ? posted : ended(&o);
+}
+
+/* made: an upstream of one member, the proxy at port, or NULL with the error in *refused. */
+static httpasm_upstream *made(uint16_t port, const httpasm_upstream_proxy *proxy, int *refused)
+{
+    httpasm_upstream_member member;
+    memset(&member, 0, sizeof member);
+    member.address.family = AF_INET;
+    member.address.port = port;
+    member.address.address[0] = 127;
+    member.address.address[3] = 1;
+    httpasm_upstream_options uo;
+    memset(&uo, 0, sizeof uo);
+    uo.members = &member;
+    uo.member_count = 1;
+    uo.flags = HTTPASM_UPSTREAM_FAIL_FAST;
+    uo.proxy = proxy;
+    return httpasm_upstream_create(&uo, refused);
+}
+
+/* The thread that calls create: what the call left on its stack stays as it is while the thread waits (released: until it may end), for nothing else runs
+ * there; the next create ends it and has one of its own. */
+static struct {
+    uint16_t port;
+    const httpasm_upstream_proxy *proxy;
+    int *refused;
+    httpasm_upstream *upstream;
+    sem_t done, released;
+    pthread_t thread;
+    int runs;
+} maker;
+
+/* make_deep: create called 16 KiB further down the stack than the wait after it. */
+static __attribute__((noinline)) void make_deep(void)
+{
+    volatile uint8_t depth[16 << 10];
+    depth[0] = depth[sizeof depth - 1] = 0;
+    maker.upstream = made(maker.port, maker.proxy, maker.refused);
+}
+
+/* make: the thread. unused: pthread's argument. Returns NULL. */
+static void *make(void *unused)
+{
+    (void)unused;
+    make_deep();
+    sem_post(&maker.done);
+    while (sem_wait(&maker.released) != 0)
+        ;
+    return NULL;
+}
+
+/* maker_ends: the thread that called create last ends, and its stack with it. */
+static void maker_ends(void)
+{
+    if (!maker.runs)
+        return;
+    sem_post(&maker.released);
+    pthread_join(maker.thread, NULL);
+    maker.runs = 0;
+}
+
+/* through: made's upstream, made on a thread whose stack is kept to be looked at. */
+static httpasm_upstream *through(uint16_t port, const httpasm_upstream_proxy *proxy, int *refused)
+{
+    maker_ends();
+    maker.port = port;
+    maker.proxy = proxy;
+    maker.refused = refused;
+    sem_init(&maker.done, 0, 0);
+    sem_init(&maker.released, 0, 0);
+    if (pthread_create(&maker.thread, NULL, make, NULL) != 0)
+        abort();
+    maker.runs = 1;
+    while (sem_wait(&maker.done) != 0)
+        ;
+    return maker.upstream;
+}
+
+/* tunnel: CONNECT's settings for origin.test. */
+static httpasm_upstream_proxy tunnel(httpasm_upstream_proxy_kind kind)
+{
+    httpasm_upstream_proxy p;
+    memset(&p, 0, sizeof p);
+    p.kind = kind;
+    if (kind != HTTPASM_UPSTREAM_PROXY_FORWARD) {
+        p.host = (const uint8_t *)(kind == HTTPASM_UPSTREAM_PROXY_SOCKS4 ? "192.0.2.1" : "origin.test");
+        p.host_length = (uint32_t)strlen((const char *)p.host);
+        p.port = 80;
+    }
+    return p;
+}
+
+/* begin: a case begins: its name, a secret of its own, a worker of its own. */
+static void begin(const char *name)
+{
+    case_name = name;
+    draw();
+    client = serve(NULL, HTTPASM_SERVER_NO_LISTEN);
+}
+
+/* finish: the case's upstream goes and its worker with it - its connections, its pool, its stack -, and nothing of the secret may be left. */
+static void finish(httpasm_upstream *upstream)
+{
+    httpasm_server_stop(client);
+    httpasm_server_destroy(client);
+    httpasm_upstream_destroy(upstream);
+    pp_forget();
+    expect("everything gone", 0);
+    maker_ends();
+}
+
+/* ---- The cases. */
+
+static const char refused_once[] = "HTTP/1.1 407 No\r\nContent-Length: 2\r\n\r\nno";
+static const char refused_and_closed[] = "HTTP/1.1 407 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+static const pp_refusal refusals[2] = {
+    { refused_once, sizeof refused_once - 1, 0 },
+    { refused_and_closed, sizeof refused_and_closed - 1, 1 },
+};
+
+/* control: a copy freed as it is must be found, all but what free() writes over it. */
+static void control(void)
+{
+    case_name = "the control";
+    draw();
+    expect("before it", 0);
+    free(revealed("Basic "));
+    long counts[PIECES];
+    seen(counts, 0);
+    if (counts[PIECES - 1] != 1)
+        fail("a copy freed without a wipe was not found", counts[PIECES - 1]);
+    draw();                                     /* (that one stays where it is: every case has a secret of its own) */
+}
+
+/* options_connect: the options' credentials, on every CONNECT. over_tls: whether the proxy speaks TLS. */
+static void options_connect(int over_tls)
+{
+    begin(over_tls ? "CONNECT with the options' credentials, over TLS" : "CONNECT with the options' credentials");
+    pp_script script = { .tls = over_tls ? &tls_server : NULL, .origin = origin_port };
+    int port = pp_start(&script), error = 0;
+    uint8_t *value = revealed("Basic ");
+    httpasm_upstream_proxy p = tunnel(HTTPASM_UPSTREAM_PROXY_CONNECT);
+    p.authorization = value;
+    p.authorization_length = 6 + SECRET;
+    p.tls = over_tls ? &tls_client : NULL;
+    httpasm_upstream *upstream = through((uint16_t)port, &p, &error);
+    hidden(value, "Basic ");
+    expect("made", 1);
+    int status = upstream != NULL ? ask(upstream, "/") : error;
+    if (status != 200)
+        fail("the request was not answered", status);
+    pp_stop();
+    pp_forget();
+    expect("its tunnel open", 1);
+    finish(upstream);
+}
+
+/* The value on_tunnel hands over: put together in the call and wiped there. */
+static int asked_error;
+
+/* answered: on_tunnel: every question answered from inside the call with the secret. */
+static int answered(void *context, httpasm_upstream *upstream, uint64_t number, const httpasm_client_response *refusal)
+{
+    (void)context;
+    (void)upstream;
+    if (refusal == NULL)
+        return 0;
+    uint8_t *value = revealed("NTLM ");
+    /* A number nobody waits for beside the one that is asked: its record finds no dial, and goes. */
+    asked_error = httpasm_upstream_tunnel_authorize(client, number + ((uint64_t)1 << 40), value, 5 + SECRET);
+    if (asked_error == 0)
+        asked_error = httpasm_upstream_tunnel_authorize(client, number, value, 5 + SECRET);
+    hidden(value, "NTLM ");
+    return asked_error == 0;
+}
+
+/* asked_connect: CONNECT refused twice, each time answered by on_tunnel: on the same connection, then on a new one. unused: every case has one
+ * argument. */
+static void asked_connect(int unused)
+{
+    (void)unused;
+    begin("CONNECT with on_tunnel's credentials");
+    pp_script script = { .origin = origin_port, .refusals = refusals, .refusal_count = 2 };
+    int port = pp_start(&script), error = 0;
+    httpasm_upstream_proxy p = tunnel(HTTPASM_UPSTREAM_PROXY_CONNECT);
+    p.on_tunnel = answered;
+    httpasm_upstream *upstream = through((uint16_t)port, &p, &error);
+    int status = upstream != NULL ? ask(upstream, "/") : error;
+    if (status != 200 || asked_error != 0)
+        fail("the request was not answered", status);
+    pp_stop();
+    pp_forget();
+    expect("its tunnel open", 0);
+    finish(upstream);
+}
+
+/* later: on_tunnel: the answer comes from whoever reads the number. */
+static _Atomic uint64_t waiting;
+static int later(void *context, httpasm_upstream *upstream, uint64_t number, const httpasm_client_response *refusal)
+{
+    (void)context;
+    (void)upstream;
+    (void)refusal;
+    atomic_store(&waiting, number);
+    return 1;
+}
+
+/* unheard: answers that find nobody: the dial was cancelled, the worker is stopping. unused: every case has one argument. */
+static void unheard(int unused)
+{
+    (void)unused;
+    begin("answers nobody waits for");
+    pp_script script = { .origin = origin_port };
+    int port = pp_start(&script), error = 0;
+    httpasm_upstream_proxy p = tunnel(HTTPASM_UPSTREAM_PROXY_CONNECT);
+    p.on_tunnel = later;
+    httpasm_upstream *upstream = through((uint16_t)port, &p, &error);
+    struct outcome o = OUTCOME;
+    httpasm_request r = get("/", NULL, 0);
+    atomic_store(&waiting, 0);
+    if (upstream == NULL || httpasm_upstream_post(client, upstream, &r, NULL, 0, done, &o) != 0) {
+        fail("the request was not posted", error);
+    } else {
+        while (atomic_load(&waiting) == 0)
+            usleep(1000);
+        httpasm_upstream_cancel(client, &o);
+        if (ended(&o) != -ECANCELED)
+            fail("the request was not cancelled", o.error);
+        uint8_t *value = revealed("Basic ");
+        for (int i = 0; i < 100; i++)           /* (the last of them meet the worker's end) */
+            if (httpasm_upstream_tunnel_authorize(client, atomic_load(&waiting), value, 6 + SECRET) != 0)
+                fail("an answer was refused", i);
+        hidden(value, "Basic ");
+    }
+    pp_stop();
+    finish(upstream);
+}
+
+/* socks: a SOCKS server's user name and password; version 4 has a user id alone, and a server that is none: its dial fails after the
+ * message went. */
+static void socks(int version)
+{
+    begin(version == 5 ? "SOCKS 5's password" : "SOCKS 4's user id");
+    pp_script script = { .origin = origin_port, .socks = version == 5 };
+    int port = pp_start(&script), error = 0;
+    uint8_t *secret = revealed("");
+    httpasm_upstream_proxy p = tunnel(version == 5 ? HTTPASM_UPSTREAM_PROXY_SOCKS5 : HTTPASM_UPSTREAM_PROXY_SOCKS4);
+    p.user = version == 5 ? (const uint8_t *)"user" : secret;
+    p.user_length = version == 5 ? 4 : SECRET;
+    p.password = version == 5 ? secret : NULL;
+    p.password_length = version == 5 ? SECRET : 0;
+    httpasm_upstream *upstream = through((uint16_t)port, &p, &error);
+    hidden(secret, "");
+    expect("made", 1);
+    /* (an HTTP proxy hears SOCKS 4 as the beginning of a head and waits for its end: the request is cancelled there) */
+    struct outcome o = OUTCOME;
+    httpasm_request r = get("/", NULL, 0);
+    if (upstream == NULL || httpasm_upstream_post(client, upstream, &r, NULL, 0, done, &o) != 0) {
+        fail("the request was not posted", error);
+    } else {
+        if (version == 4) {
+            usleep(50000);
+            httpasm_upstream_cancel(client, &o);
+        }
+        if (ended(&o) != (version == 5 ? 200 : -ECANCELED))
+            fail("the request ended otherwise", o.error);
+    }
+    pp_stop();
+    pp_forget();
+    expect("its way gone", 1);
+    finish(upstream);
+}
+
+/* forward: requests to an HTTP proxy that reads them, with the options' credentials, or - own - with some of their own; posted, streamed,
+ * uploaded, refused by the writer, and cancelled while they wait for an answer. */
+static void forward(int own)
+{
+    begin(own ? "a request's own Proxy-Authorization" : "the options' credentials in every request");
+    pp_script script = { .reads = 1 };
+    int port = pp_start(&script), error = 0;
+    httpasm_upstream_proxy p = tunnel(HTTPASM_UPSTREAM_PROXY_FORWARD);
+    uint8_t *value = revealed("Basic ");
+    if (!own) {
+        p.authorization = value;
+        p.authorization_length = 6 + SECRET;
+    }
+    httpasm_upstream *upstream = through((uint16_t)port, &p, &error);
+    if (!own)
+        hidden(value, "Basic ");
+    expect("made", 1);                          /* (the upstream's, or the caller's) */
+    static const uint8_t pad[6000] = { 'p' };   /* (its first octet alone is a letter: no value may hold the others) */
+    static uint8_t wide[6000];
+    memset(wide, 'w', sizeof wide);
+    /* The credentials first, then more than the head's first room takes: they stand in the part that is thrown away. */
+    httpasm_field fields[2] = {
+        { (const uint8_t *)"Proxy-Authorization", value, 19, 6 + SECRET, 0, 0, 0 },
+        { (const uint8_t *)"X-Wide", wide, 6, sizeof wide, 0, 0, 0 },
+    };
+    if (!own)
+        fields[0] = fields[1];
+    const uint32_t count = own ? 2 : 1;
+    struct outcome plain = OUTCOME, streamed = OUTCOME, uploaded = OUTCOME, slow = OUTCOME;
+    httpasm_request r = get("/", fields, count);
+    if (httpasm_upstream_post(client, upstream, &r, NULL, 0, done, &plain) != 0 || ended(&plain) != 200)
+        fail("the request was not answered", plain.error);
+    expect("a request answered", 1);
+    if (httpasm_upstream_post_streamed(client, upstream, &r, NULL, 0, 0, head, body, &streamed) != 0 || ended(&streamed) != 200)
+        fail("the streamed request was not answered", streamed.error);
+    expect("a request streamed", 1);
+    static httpasm_upstream_piece piece;
+    static const uint8_t content[4] = "body";
+    memset(&piece, 0, sizeof piece);
+    piece.octets = content;
+    piece.length = sizeof content;
+    piece.flags = HTTPASM_UPSTREAM_PIECE_LAST;
+    httpasm_request post = r;
+    post.method = (const uint8_t *)"POST";
+    post.method_length = 4;
+    httpasm_upstream_stream *upload = NULL;
+    if (httpasm_upstream_post_upload(client, upstream, &post, sizeof content, 0, head, body, sent, &uploaded, &upload) != 0
+        || httpasm_upstream_send(client, upload, &piece) != 0 || ended(&uploaded) != 200)
+        fail("the upload was not answered", uploaded.error);
+    expect("an upload answered", 1);
+    /* Refused by the writer once the head was begun, for a value no field may have. */
+    httpasm_field wrong[3] = { fields[0], fields[1], { (const uint8_t *)"X-Wrong", pad, 7, sizeof pad, 0, 0, 0 } };
+    if (!own)
+        wrong[1] = fields[0];
+    httpasm_request refused = get("/", wrong, 3);
+    struct outcome never = OUTCOME;
+    if (httpasm_upstream_post(client, upstream, &refused, NULL, 0, done, &never) >= 0)
+        fail("a field that no request may have was taken", 0);
+    expect("a request refused", 1);
+    /* No memory for one of its blocks: the head's first, which is too small, its second, the record's. The part of a head, or the whole of one, is written by
+     * then. */
+    for (int k = 1, posted = -ENOMEM; posted != 0; k++) {
+        struct outcome short_of = OUTCOME;
+        fail_in = k;
+        posted = httpasm_upstream_post(client, upstream, &r, NULL, 0, done, &short_of);
+        fail_in = 0;
+        if (posted == 0 ? ended(&short_of) != 200 || k < 4 : posted != -ENOMEM)
+            fail("a request short of memory ended otherwise", k);
+        expect("a request short of memory", 1);
+    }
+    /* Cancelled while its answer is awaited. */
+    r = get("/slow", fields, count);
+    if (httpasm_upstream_post(client, upstream, &r, NULL, 0, done, &slow) != 0) {
+        fail("the slow request was not posted", 0);
+    } else {
+        usleep(50000);
+        httpasm_upstream_cancel(client, &slow);
+        if (ended(&slow) != -ECANCELED)
+            fail("the slow request was not cancelled", slow.error);
+    }
+    if (own)
+        hidden(value, "Basic ");
+    pp_stop();
+    pp_forget();
+    expect("answered", own ? 0 : 1);
+    finish(upstream);
+}
+
+/* refused_create: everything named, everything copied, and an origin that no request can name: create refuses it at the last moment. unused:
+ * every case has one argument. */
+static void refused_create(int unused)
+{
+    (void)unused;
+    begin("a create that is refused");
+    int error = 0;
+    uint8_t *value = revealed("Basic ");
+    httpasm_upstream_proxy p = tunnel(HTTPASM_UPSTREAM_PROXY_CONNECT);
+    p.host = (const uint8_t *)"no origin";
+    p.host_length = 9;
+    p.authorization = value;
+    p.authorization_length = 6 + SECRET;
+    httpasm_upstream *upstream = through(origin_port, &p, &error);
+    hidden(value, "Basic ");
+    if (upstream != NULL || error != -EINVAL)
+        fail("create took it", error);
+    expect("refused", 0);
+    finish(upstream);
+}
+
+/* The cases, each with its argument. */
+static const struct {
+    void (*run)(int);
+    int with;
+} cases[] = {
+    { options_connect, 0 }, { options_connect, 1 }, { asked_connect, 0 }, { unheard, 0 }, { socks, 5 }, { socks, 4 }, { forward, 0 }, { forward, 1 },
+    { refused_create, 0 },
+};
+#define CASES ((int)(sizeof cases / sizeof cases[0]))
+
+/* world: the control and then the cases from first to last, with an origin of their own, in this process. Returns how many failed. */
+static int world(int first, int last)
+{
+    if (tls_ready() != 0) {
+        printf("leftovers: the TLS configurations were refused\n");
+        return 1;
+    }
+    origin = serve(handler, 0);
+    origin_port = httpasm_server_port(origin);
+    control();
+    for (int i = first; i <= last; i++)
+        cases[i].run(cases[i].with);
+    httpasm_server_stop(origin);
+    httpasm_server_destroy(origin);
+    return failures;
+}
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    io_flags = argc > 1 && strcmp(argv[1], "uring") == 0 ? HTTPASM_SERVER_URING : 0;
+    int bad = 0;
+    for (int i = 0; i < CASES; i++) {
+        pid_t child = fork();                   /* (no thread runs yet: the child is this program at its beginning) */
+        if (child == 0)
+            exit(world(i, i) == 0 ? 0 : 1);
+        int status = -1;
+        if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            printf("leftovers: FAILED: case %d alone (%s %d)\n", i, status >= 0 && WIFSIGNALED(status) ? "signal" : "status",
+                   status >= 0 && WIFSIGNALED(status) ? WTERMSIG(status) : status);
+            bad++;
+        }
+    }
+    bad += world(0, CASES - 1);
+    printf("leftovers: %s\n", bad == 0 ? "no secret was left behind" : "FAILED");
+    return bad == 0 ? 0 : 1;
+}

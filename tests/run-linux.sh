@@ -240,12 +240,14 @@ run_native() {
   # backends (epoll once kept their registrations: a spinning worker and freed memory used); a
   # stopped listener and a failed start's refuse connections, and a restart's takes them all (a
   # listener the child held once kept listening: connections queued nowhere, then reset).
+  # tests/native/leftovers (M5's client, C5): a proxy's credentials looked for in all the process's memory once their upstream is
+  # gone, on both backends.
   # tests/native/keylog (4f): the key log logs both sides (this configuration's library), and the
   # NoKeyLog configuration's refuses one (keylog-off: RFC 9850 1.1's conditional compilation).
-  echo "run-linux.sh: tests/native/fallback, signals, faults, floods, dates and forks (epoll, io_uring), random, stack, keylog, resolve, deadline, registers, cpu and tiers, natively" >&2
+  echo "run-linux.sh: tests/native/fallback, signals, faults, floods, dates and forks (epoll, io_uring), random, stack, keylog, resolve, deadline, registers, leftovers, cpu and tiers, natively" >&2
   on_linux "$linux_env set -e; b=$bin; bash '$repo/tests/native/build.sh' $config \$b >/dev/null; \$b/fallback; \$b/signals; \$b/faults; \
     $floods_env \$b/floods; $floods_env HTTPASM_TEST_IO=uring \$b/floods; \$b/dates; HTTPASM_TEST_IO=uring \$b/dates; \
-    \$b/forks; HTTPASM_TEST_IO=uring \$b/forks; \$b/random; \$b/stack; \$b/keylog on; \$b/keylog-off off; \$b/resolve; \$b/deadline; \$b/registers; \$b/cpu; \$b/tiers" || code=$?
+    \$b/forks; HTTPASM_TEST_IO=uring \$b/forks; \$b/random; \$b/stack; \$b/keylog on; \$b/keylog-off off; \$b/resolve; \$b/deadline; \$b/registers; \$b/leftovers; \$b/leftovers uring; \$b/cpu; \$b/tiers" || code=$?
   # The CPU detection on CPUs this machine is not: tests/native/cpu under SDE's models, each
   # with the x86-64 level it must reach exactly, from SSE3-only (p4p) to AVX-512 with SHA512
   # (future), the AVX-512-less hybrids (adl, arl) included; then under the synthetic CPUs of
