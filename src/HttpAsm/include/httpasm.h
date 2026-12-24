@@ -6268,8 +6268,8 @@ typedef struct httpasm_challenge {
  * several into one (RFC 9110 11.6.1). Returns:
  *   1   a challenge, in *challenge;
  *   0   the value's end;
- *   -1  nothing that can be read: *offset stays, so each later call answers so again. What came
- *       before stands. A quoted-string that never closes does it, an octet no field value may hold,
+ *   -1  nothing that can be read: *offset stays where that begins, so each later call answers so
+ *       again. What came before stands. A quoted-string that never closes does it, an octet no field value may hold,
  *       a parameter with no scheme before it, and a value of 2 GiB or more.
  * More is taken than RFC 9110's grammar allows, for a challenge refused is a request that fails: a
  * value without its quotes that is no token (realm=NETGEAR DG834G, nonce=ab/c==), a value that is not

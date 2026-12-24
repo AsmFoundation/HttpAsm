@@ -11,6 +11,7 @@
 ; Secrets: the user name and the password. No branch and no address depends on an octet of either, but for the one verdict
 ; above; only their lengths show, as they do in the text's. The octets are put together at the end of the text's own room and
 ; encoded there, so that no copy of them is ever anywhere else: once the text is whole it has written over all of them.
+; Both loops take many octets a step: a client that sends its credentials unasked writes this field for every request.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -45,7 +46,7 @@ httpasm_basic_text_length:
 ; ha_base64_in_place: the Base64 text (RFC 4648 4, padded) of octets that lie at the end of its own room.
 ;   In: rdi = the text's first octet, rsi = n, the octets (fewer than 2^31): they lie in the last n of the 4 * ceil(n / 3)
 ;   octets from rdi on. Out: rax = the text's length; the text over them. Keeps rbx, rbp, r12-r15.
-;   Clobbers rcx, rdx, rdi, rsi, r8-r11 and the flags, and leaves the last group's octets in some of them.
+;   Clobbers rcx, rdx, rdi, rsi, r8-r11, xmm0-xmm2 and the flags, and leaves octets in some of them: the caller clears them.
 ;   Constant time in the octets. Memory: that room alone.
 ;   Group k is read at 4 * ceil(n / 3) - n + 3k and written at 4k: at least one ahead for the last whole group, further
 ;   for those before it (n mod 3 = 0; four and three ahead for the others). What is left behind the whole groups, one octet
@@ -103,34 +104,81 @@ ha_base64_in_place:
     ret
 .end:
 
+; BA_JUDGE: of xmm0's sixteen octets those that are refused marked in xmm4 (0xFF): a control character, or the octet that fills xmm3.
+; Clobbers xmm0, xmm1.
+%macro BA_JUDGE 0
+    movdqa  xmm1, xmm0
+    pminub  xmm1, [rel ha_x16_1f]
+    pcmpeqb xmm1, xmm0                      ; at most 0x1F: unchanged
+    por     xmm4, xmm1
+    movdqa  xmm1, xmm0
+    pcmpeqb xmm1, [rel ha_x16_7f]
+    por     xmm4, xmm1
+    pcmpeqb xmm0, xmm3
+    por     xmm4, xmm0
+%endmacro
+
 ; -----------------------------------------------------------------------------
 ; ha_auth_refused: whether octets hold a control character (RFC 5234 B.1's CTL: 0x00 to 0x1F, 0x7F) or one octet more, without
-; a branch or an address that says which, or where: a user name's and a password's, here and for Digest.
-;   In: rsi = the octets, rcx = how many, r8d = the one octet more. Out: eax = 1 or 0. Clobbers rcx, rdx, r9-r11, the flags,
-;   and leaves the first octet's traces in rdx and r9-r11: the caller clears them.
+; a branch or an address that says which, or where: a user name's and a password's, here and for Digest. Sixteen at a time from the
+; last to the first. Fewer than sixteen are loaded in two or three pieces that may hold an octet twice, which changes no verdict.
+;   In: rsi = the octets, rcx = how many, r8d = the one octet more. Out: eax = 1 or 0. Clobbers rcx, rdx, the flags, xmm0, xmm1,
+;   xmm3, xmm4, and leaves octets' traces in rdx and those: the caller clears them. Memory: reads rsi[0..rcx) only.
 ; -----------------------------------------------------------------------------
 global ha_auth_refused:function hidden (ha_auth_refused.end - ha_auth_refused)
 align 16
 ha_auth_refused:
-    xor     eax, eax
+    pxor    xmm4, xmm4
+    movd    xmm3, r8d
+    punpcklbw xmm3, xmm3
+    pshuflw xmm3, xmm3, 0
+    punpcklqdq xmm3, xmm3
+    cmp     rcx, 16
+    jb      .few
+.sixteen:
+    movdqu  xmm0, [rsi + rcx - 16]
+    BA_JUDGE
+    sub     rcx, 16
+    cmp     rcx, 16
+    jae     .sixteen
     test    rcx, rcx
-    jz      .out
-.octet:
+    jz      .verdict
+    movdqu  xmm0, [rsi]                     ; the first ones, with some of those behind them again
+    jmp     .judge
+.few:
+    cmp     ecx, 8
+    jb      .fewer
+    movq    xmm0, [rsi]
+    movhps  xmm0, [rsi + rcx - 8]
+    jmp     .judge
+.fewer:
+    cmp     ecx, 4
+    jb      .fewest
+    movd    xmm0, [rsi]
+    movd    xmm1, [rsi + rcx - 4]
+    punpckldq xmm0, xmm1
+    punpcklqdq xmm0, xmm0                   ; (all sixteen are judged: none may be a zero of ours)
+    jmp     .judge
+.fewest:
+    test    ecx, ecx
+    jz      .verdict
+    movzx   eax, byte [rsi]                 ; the first, the last, and the one between them, or one of them again
     movzx   edx, byte [rsi + rcx - 1]
-    lea     r9d, [rdx - 0x20]               ; negative below SP
-    mov     r10d, edx
-    xor     r10d, 0x7F
-    sub     r10d, 1                         ; negative for DEL
-    mov     r11d, edx
-    xor     r11d, r8d
-    sub     r11d, 1                         ; negative for the one more
-    or      eax, r9d
-    or      eax, r10d
-    or      eax, r11d
-    dec     rcx
-    jnz     .octet
-    shr     eax, 31                         ; any of them negative: the verdict
-.out:
+    shl     edx, 8
+    or      edx, eax
+    shr     ecx, 1
+    movzx   eax, byte [rsi + rcx]
+    imul    eax, eax, 0x01010000
+    or      eax, edx
+    movd    xmm0, eax
+    pshufd  xmm0, xmm0, 0
+.judge:
+    BA_JUDGE
+.verdict:
+    pmovmskb ecx, xmm4
+    xor     eax, eax
+    test    ecx, ecx
+    setnz   al
     ret
 .end:
 
@@ -205,14 +253,15 @@ httpasm_basic_write:
 .password:
     mov     rax, -HTTPASM_ERROR_AUTH_PASSWORD
 .clean:
-    ; What the look at each octet, the copies and the encoder left of them in registers (tests/native/residue.c).
+    ; What the look at the octets, the copies and the encoder left of them in registers (tests/native/residue.c).
     pxor    xmm0, xmm0
+    pxor    xmm1, xmm1
+    pxor    xmm2, xmm2
+    pxor    xmm4, xmm4
     xor     ecx, ecx
     xor     edx, edx
     xor     r8d, r8d
     xor     r9d, r9d
-    xor     r10d, r10d
-    xor     r11d, r11d
     jmp     .out
 .short:
     xor     eax, eax

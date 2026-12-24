@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -7,11 +9,12 @@ using System.Text.RegularExpressions;
 namespace HttpAsm.Tests;
 
 /// <summary>
-/// (M5's client, C5) HTTP's Basic and Digest against .NET's own handler, SocketsHttpHandler: it is given the same challenges, the same user
-/// and the same password over a real connection, and what it sends must be what this library writes - for Basic octet for octet, for
-/// Digest the same response to the same cnonce, count, qop and target (.NET puts its parameters in another order). So two
-/// implementations that share no line compute one answer. Where .NET departs from RFC 7616, its answer is not asked for: it knows no
-/// SHA-512-256, and hashes a realm or a nonce with its quoting slashes still in it.
+/// (M5's client, C5) HTTP's Basic and Digest against .NET's own handler, SocketsHttpHandler, and against curl: each is given the same
+/// challenges, the same user and the same password over a real connection, and what it sends must be what this library writes - for
+/// Basic octet for octet, for Digest the same response to the same cnonce, count, qop and target (both put their parameters in another
+/// order). So three implementations that share no line compute one answer. Where one departs from RFC 7616, its answer is not asked
+/// for: .NET knows no SHA-512-256, and hashes a realm or a nonce with its quoting slashes still in it, which curl does not; curl
+/// takes no digest of a content for auth-int, and sends a name past US-ASCII as raw octets.
 /// </summary>
 public sealed class DigestPeerTests
 {
@@ -188,6 +191,73 @@ public sealed class DigestPeerTests
         using (DigestSession session = DigestSession.Make(challenge, user, password, cnonce ?? "AAAAAAAAAAAAAAAA"))
         {
             ours = session.Write(method, target, qop == "auth-int" ? Encoding.ASCII.GetBytes(content!) : null).Text;
+        }
+
+        Assert.Equal(Parameters(theirs), Parameters(ours));
+    }
+
+    /// <summary>What curl --digest sends for a request to an origin with a challenge.</summary>
+    /// <param name="challenge">The challenge.</param>
+    /// <param name="user">The user name, without a colon.</param>
+    /// <param name="password">The password.</param>
+    /// <param name="target">The path and query.</param>
+    /// <returns>Its Authorization value; null when it sent none: it does not know the algorithm.</returns>
+    /// <remarks>Skips the test where there is no curl.</remarks>
+    private static string? WhatCurlSends(string challenge, string user, string password, string target)
+    {
+        using var origin = new ChallengingOrigin(challenge);
+        try
+        {
+            using var curl = Process.Start(new ProcessStartInfo("curl", ["--silent", "--noproxy", "*", "--max-time", "30", "--output", "/dev/null", "--digest", "--user", $"{user}:{password}",
+                $"http://127.0.0.1:{origin.Port}{target}"]))!;
+            curl.WaitForExit();
+        }
+        catch (Win32Exception)
+        {
+            Assert.Skip("curl is not installed");
+        }
+
+        return origin.Credentials.SingleOrDefault();
+    }
+
+    /// <summary>
+    /// Digest as curl has it: its cnonce is the Base64 of the octets it drew, twelve or thirty-two of them by its version, so a session made of
+    /// those octets has the same one; then every parameter is the same, the response above all. An algorithm that this curl does not know, as
+    /// versions before 8.7 do not know SHA-512-256, skips its case.
+    /// </summary>
+    /// <param name="algorithm">The algorithm; null: none is named.</param>
+    /// <param name="qop">The qop; null: none is offered.</param>
+    /// <param name="user">The user name.</param>
+    /// <param name="realm">The realm, as it stands between its quotes.</param>
+    /// <param name="more">More of the challenge.</param>
+    [Theory]
+    [InlineData(null, null, "Mufasa", "testrealm@host.com", "")]
+    [InlineData(null, "auth", "Mufasa", "testrealm@host.com", ", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"")]
+    [InlineData("MD5", "auth,auth-int", "Mufasa", "a \\\"quoted\\\" \\\\ realm", "")]
+    [InlineData("MD5", null, "The \"Lion\" \\ King", "testrealm@host.com", ", opaque=\"x\"")]
+    [InlineData("MD5-sess", "auth", "Mufasa", "testrealm@host.com", "")]
+    [InlineData("SHA-256", "auth", "Mufasa", "a \\\"quoted\\\" realm", ", userhash=true")]
+    [InlineData("SHA-256-sess", "auth", "The \"Lion\" \\ King", "testrealm@host.com", ", opaque=\"x\"")]
+    [InlineData("SHA-512-256", "auth", "Mufasa", "testrealm@host.com", "")]
+    [InlineData("SHA-512-256-sess", "auth", "Mufasa", "testrealm@host.com", ", userhash=true")]
+    public void AnswersAsCurlAnswers(string? algorithm, string? qop, string user, string realm, string more)
+    {
+        Platform.RequireLinuxX64();
+        const string password = "Circle Of: Life", nonce = "dcd98b7102dd2f0e8b11d0f600bfb0c093", target = "/dir/index.html?a=b&c=d%20e";
+        string challenge = $"Digest realm=\"{realm}\", nonce=\"{nonce}\"{(algorithm is null ? "" : $", algorithm={algorithm}")}{(qop is null ? "" : $", qop=\"{qop}\"")}{more}";
+        string? theirs = WhatCurlSends(challenge, user, password, target);
+        if (theirs is null && algorithm?.StartsWith("SHA-512", StringComparison.Ordinal) == true)
+        {
+            Assert.Skip("this curl does not know SHA-512-256");
+        }
+
+        Assert.NotNull(theirs);
+        string? cnonce = Regex.Match(theirs, "cnonce=\"([0-9A-Za-z+/=]+)\"") is { Success: true } m ? m.Groups[1].Value : null;
+        Assert.Equal(qop is not null, cnonce is not null);
+        string ours;
+        using (DigestSession session = DigestSession.Make(challenge, user, password, cnonce ?? "AAAAAAAAAAAAAAAA"))
+        {
+            ours = session.Write("GET", target).Text;
         }
 
         Assert.Equal(Parameters(theirs), Parameters(ours));

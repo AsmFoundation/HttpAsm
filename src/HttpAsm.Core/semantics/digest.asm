@@ -801,14 +801,10 @@ httpasm_digest_init:
     HA_DECLASSIFY rax                       ; a user name that cannot be sent: its owner is told so
     test    eax, eax
     jnz     .bad_user
-    ; The structure: zeros, then what the challenge decided.
-    pxor    xmm0, xmm0
+    ; The structure: every other field of it is written below.
     xor     eax, eax
-.zero:
-    movdqu  [rbx + rax], xmm0
-    add     eax, 16
-    cmp     eax, DG.text
-    jb      .zero
+    mov     [rbx + DG.count], rax
+    mov     [rbx + DG.domain_length], eax   ; (a proxy's challenge writes none)
     mov     eax, [rsp + IN_READ + DP.flags]
     and     eax, DG_QOP
     mov     [rbx + DG.flags], eax

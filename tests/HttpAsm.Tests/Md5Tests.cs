@@ -93,6 +93,21 @@ public sealed unsafe class Md5Tests
     }
 
     /// <summary>
+    /// A context that is started holds what the header says and nothing of what was there: the initial state (RFC 1321 3.3), four zeros
+    /// where SHA-256's state goes on, no octet fed and none waiting.
+    /// </summary>
+    [Fact]
+    public void StartsOverWhateverWasThere()
+    {
+        Platform.RequireLinuxX64();
+        Md5Context h;
+        new Span<byte>(&h, sizeof(Md5Context)).Fill(0xA5);
+        Native.Md5Init(&h);
+        Assert.Equal([0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0, 0, 0, 0], new ReadOnlySpan<uint>(h.State, 8).ToArray());
+        Assert.Equal((0ul, 0u, 0u), (h.Length, h.Buffered, h.Reserved));
+    }
+
+    /// <summary>
     /// A running hash's octets are its whole state: a copy taken halfway goes on as a hash of its own (Digest's sessions keep one
     /// so, behind H(A1) and the nonce). And final wipes the context to zeros: it held the message's last octets, a password's.
     /// </summary>

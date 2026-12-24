@@ -105,12 +105,32 @@ through `NegotiateAuthentication`. They authenticate a connection rather than a 
 - **A session is as good as the password** to that server: with the hash it holds anybody can answer in the user's name.
   `httpasm_digest_wipe` ends it.
 
+## What it costs
+
+Measured on 2026-12-24 beside the code that .NET 10's own handler runs for the same work, both called from C#, on one core of a
+Xeon Platinum 8269CY; medians of 41 paired rounds:
+
+| Work | HttpAsm | .NET |
+|---|---:|---:|
+| Basic's field from a user name and a password | 65 ns | 99 ns |
+| One request's Digest credentials, MD5 | 0.39 µs | 5.2 µs |
+| The same with SHA-256 | 1.32 µs | 6.0 µs |
+| From a challenge to the first request's credentials, MD5 | 1.7 µs | 6.8 µs |
+| The same with SHA-256 | 3.2 µs | 7.5 µs |
+| The challenge to answer found among four in three fields | 0.59 µs | 1.4 µs |
+
+.NET computes everything anew for each request. That CPU has no SHA extensions, with which SHA-256 takes a quarter of the time (see
+[Cryptography](../../benchmarks/crypto.md)).
+
 ## Proven by
 
 - **The documents' own examples:** RFC 1321's test suite for MD5, RFC 7617's texts, RFC 7616's three examples octet for
   octet - the one with SHA-512-256 as its [erratum 4897](https://www.rfc-editor.org/errata/eid4897) has it, for the RFC's was made with
   another hash.
-- **Other implementations:** .NET's own readers on tens of thousands of damaged fields; .NET's handler, given the same challenge, sends the
-  same response; Apache, lighttpd and nginx let its answers in, twenty under one nonce, and Apache's own proofs are taken.
+- **Other implementations:** .NET's own readers on tens of thousands of damaged fields; .NET's handler and curl, given the same
+  challenge, send the same response; Apache, lighttpd and nginx let its answers in, twenty under one nonce, and Apache's own proofs are
+  taken.
 - **A model written from the RFC's formulas,** over thousands of random sessions, and two fuzzers that hold every function to a
   reference written a second time in C, at every CPU tier.
+- **Deliberate mistakes:** almost three hundred, each made in the code on purpose to see a check fail (see
+  [Mutation testing](../../proof/mutation.md)).

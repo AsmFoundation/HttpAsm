@@ -8,7 +8,8 @@
  * same before it: then whatever differs afterwards was made of the secret. Nothing may differ, but for what the call gives out to
  * everybody: the response of a request, and the user name's hash where Digest sends that (known_word).
  *
- * The calls: httpasm_basic_write, and what it refuses; and for challenges of each hash, plain and -sess, with and without a qop, with userhash:
+ * The calls: httpasm_md5 of the password (its stack alone: what a hash leaves in registers is its caller's to clear, as with the library's
+ * other hashes); httpasm_basic_write, and what it refuses; and for challenges of each hash, plain and -sess, with and without a qop, with userhash:
  * httpasm_digest_init, httpasm_digest_write, httpasm_digest_verify of a wrong proof (what the right one would have been is no less a
  * secret), httpasm_digest_next. At each CPU tier the machine has.
  * Two controls come first, each of which must be seen: a function that leaves the password in its frame, and one that leaves half of it
@@ -143,16 +144,20 @@ static int leaves_in_frame(const uint8_t *secret)
     return copy[0] == 0;
 }
 
-/* The secrets: two of each, alike in length and in the kinds of octets they hold, so that a call goes the same way for both. */
-static const char *const users[2] = { "Mufasa the lion", "Zazuzu our bird" };
-static const char *const passwords[2] = { "Circle of Life, and more to be hashed", "Square my Beef: not fewer 0f octets, " };
+/* The secrets: two of each, of one length, so that a call goes the same way for both, and otherwise as different as they can be: the last
+ * octets of one password are 63 in Base64, the other's are not. A second pair is so short that it is looked at an octet at a time. */
+static const char *const all_users[2][2] = { { "Mufasa the lion", "Zazuzu our bird" }, { "Leo", "sim" } };
+static const char *const all_passwords[2][2] = { { "Circle of Life, and more to be hash\xFF\xF0", "Square my Beef: not fewer 0f octets, " }, { "\xFF\xF0?", "abc" } };
+static const char *const *users = all_users[0], *const *passwords = all_passwords[0];
+/* The octet of a name or a password that is refused stands at another place in each of the two: where it stands is no less theirs. */
+static size_t refused_at(const char *secret, int which) { return which == 0 ? 0 : strlen(secret) - 1; }
 static uint8_t user[32], password[64];
 
 /* Everything a call reads or writes, at the same addresses for both secrets. */
 static uint8_t memory[2048] __attribute__((aligned(16))), after[2048] __attribute__((aligned(16))), text[1024];
 static httpasm_challenge challenge;
 static httpasm_digest_request request;
-static uint8_t body[32];
+static uint8_t body[32], digest[16];
 static const uint8_t draw[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
 static const char wrong[] = "rspauth=\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"", wrong_md5[] = "rspauth=\"0123456789abcdef0123456789abcdef\"";
 static const char next_nonce[] = "nextnonce=\"another nonce\"";
@@ -170,7 +175,7 @@ static const char *const challenges[] = {
     "Digest realm=\"http-auth@example.org\", nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", qop=\"auth-int\", algorithm=SHA-512-256",
 };
 
-enum kind { IN_FRAME, IN_XMM7, BASIC, BASIC_USER, BASIC_PASSWORD, INIT, INIT_USER, WRITE, VERIFY, NEXT };
+enum kind { IN_FRAME, IN_XMM7, HASH, BASIC, BASIC_USER, BASIC_PASSWORD, INIT, INIT_USER, WRITE, VERIFY, NEXT };
 
 /* What a call left, for each of the two secrets; and what it gave out, which may be left: hashes in hexadecimal digits. */
 static struct left {
@@ -208,9 +213,9 @@ static int64_t run(enum kind kind, int which)
     memcpy(user, users[which], strlen(users[which]));
     memcpy(password, passwords[which], strlen(passwords[which]));
     if (kind == BASIC_USER || kind == INIT_USER)
-        user[3] = ':';                                  /* refused, both secrets at the same octet */
+        user[refused_at(users[which], which)] = ':';
     if (kind == BASIC_PASSWORD)
-        password[3] = 1;
+        password[refused_at(passwords[which], which)] = 1;
     const uint64_t u = strlen(users[which]), p = strlen(passwords[which]);
     memset(text, 0, sizeof text);
     memset(after, 0, sizeof after);
@@ -228,6 +233,10 @@ static int64_t run(enum kind kind, int which)
     case IN_XMM7:
         function = (const void *)leaves_in_xmm7;
         a[0] = (uint64_t)password;
+        break;
+    case HASH:
+        function = (const void *)httpasm_md5;
+        a[0] = (uint64_t)password, a[1] = p, a[2] = (uint64_t)digest;
         break;
     case BASIC:
     case BASIC_USER:
@@ -273,7 +282,10 @@ static int64_t run(enum kind kind, int which)
         exit(2);
     if (kind == WRITE)
         between(l, 0, "response=\"");
-    if (kind != BASIC && strstr((const char *)text, "userhash=true") != NULL)
+    if (kind == HASH)
+        for (int i = 0; i < 16; i++)
+            snprintf(l->known[0] + 2 * i, 3, "%02x", digest[i]);
+    if (kind >= INIT && strstr((const char *)text, "userhash=true") != NULL)
         between(l, 1, "username=\"");
     httpasm_digest_wipe((httpasm_digest *)memory);
     return (int64_t)l->registers[0];
@@ -319,7 +331,7 @@ static int look(const char *what, const char *tier, enum kind kind, int64_t expe
     int64_t one = run(kind, 0), other = run(kind, 1);      /* (each whole: a declarator's initializer is sequenced) */
     size_t at = 0, n;
     int seen = 0, quiet = kind == IN_FRAME || kind == IN_XMM7;
-    if (one != other || (expected == A_LENGTH ? one <= 0 : one != expected)) {
+    if (kind != HASH && (one != other || (expected == A_LENGTH ? one <= 0 : one != expected))) {
         printf("residue: %s at %s: answered %lld and %lld\n", what, tier, (long long)one, (long long)other);
         failures++;
         return 0;
@@ -333,12 +345,13 @@ static int look(const char *what, const char *tier, enum kind kind, int64_t expe
     }
     n = differences(left[0].state, left[1].state, 0, STATE_HEADER, &at);
     n += differences(left[0].state, left[1].state, STATE_BEGINS, STATE, &at);
-    if (n != 0) {
+    if (kind != HASH && n != 0) {
         seen = 1;
         if (!quiet)
             printf("residue: %s at %s: %zu words of the vector registers differ, the first at %zu of XSAVE's area\n", what, tier, n, at);
     }
-    if ((n = differences((const uint8_t *)left[0].registers, (const uint8_t *)left[1].registers, 0, sizeof left[0].registers, &at)) != 0) {
+    n = differences((const uint8_t *)left[0].registers, (const uint8_t *)left[1].registers, 0, sizeof left[0].registers, &at);
+    if (kind != HASH && n != 0) {
         seen = 1;
         if (!quiet)
             printf("residue: %s at %s: general register %zu differs: %016llx and %016llx\n", what, tier, at / 8, (unsigned long long)left[0].registers[at / 8],
@@ -357,42 +370,58 @@ static int look(const char *what, const char *tier, enum kind kind, int64_t expe
     return seen;
 }
 
+/* every_call: each call at one tier with the pair of secrets that `users` and `passwords` name. Returns how many. */
+static int every_call(const char *tier)
+{
+    static const struct { const char *name; enum kind kind; int64_t expected; } kinds[] = {
+        { "digest_init", INIT, 0 }, { "digest_init, a user name refused", INIT_USER, 0xFFFFFFFF & -(int64_t)HTTPASM_ERROR_AUTH_USER }, { "digest_write", WRITE, A_LENGTH },
+        { "digest_verify", VERIFY, 0xFFFFFFFF & -(int64_t)HTTPASM_ERROR_AUTH_PROOF }, { "digest_next", NEXT, 1 },
+    };
+    int calls = 4;
+    look("md5", tier, HASH, 0);
+    look("basic_write", tier, BASIC, A_LENGTH);
+    look("basic_write, a user name refused", tier, BASIC_USER, -HTTPASM_ERROR_AUTH_USER);
+    look("basic_write, a password refused", tier, BASIC_PASSWORD, -HTTPASM_ERROR_AUTH_PASSWORD);
+    for (size_t i = 0; i < sizeof challenges / sizeof challenges[0]; i++) {
+        size_t offset = 0;
+        char what[256];
+        if (httpasm_challenge_next((const uint8_t *)challenges[i], strlen(challenges[i]), &offset, &challenge) != 1) {
+            fprintf(stderr, "residue: no challenge: %s\n", challenges[i]);
+            exit(2);
+        }
+        for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
+            snprintf(what, sizeof what, "%s (%s)", kinds[k].name, challenges[i]);
+            look(what, tier, kinds[k].kind, kinds[k].expected);
+            calls++;
+        }
+    }
+    return calls;
+}
+
 int main(void)
 {
     static const struct { const char *name; uint64_t cap; } tiers[] = {
         { "v1", HTTPASM_CPU_CAP_V1 }, { "v2", HTTPASM_CPU_CAP_V2 }, { "v3", HTTPASM_CPU_CAP_V3 }, { "v4", HTTPASM_CPU_ALL },
     };
-    if (strlen(users[0]) != strlen(users[1]) || strlen(passwords[0]) != strlen(passwords[1])) {
-        fprintf(stderr, "residue: two secrets of different lengths\n");
-        return 2;
-    }
     memset(body, 0x5C, sizeof body);
     __asm__ volatile("xsave64 %0" : "=m"(spent_before) : "a"(0xE7), "d"(0) : "memory");
-    int controls = look("the first control", "any tier", IN_FRAME, 0) + look("the second control", "any tier", IN_XMM7, 0);
+    int controls = look("the first control", "any tier", IN_FRAME, 0);
+    controls += look("the second control", "any tier", IN_XMM7, 0);
     if (controls != 2 || failures != 0) {
         fprintf(stderr, "residue: %d of the 2 controls were seen: this check sees nothing\n", controls);
         return 1;
     }
     int calls = 0;
-    for (size_t t = 0; t < sizeof tiers / sizeof tiers[0]; t++) {
-        httpasm_cpu_limit(tiers[t].cap);
-        look("basic_write", tiers[t].name, BASIC, A_LENGTH);
-        look("basic_write, a user name refused", tiers[t].name, BASIC_USER, -HTTPASM_ERROR_AUTH_USER);
-        look("basic_write, a password refused", tiers[t].name, BASIC_PASSWORD, -HTTPASM_ERROR_AUTH_PASSWORD);
-        calls += 3;
-        for (size_t i = 0; i < sizeof challenges / sizeof challenges[0]; i++) {
-            size_t offset = 0;
-            char what[256];
-            if (httpasm_challenge_next((const uint8_t *)challenges[i], strlen(challenges[i]), &offset, &challenge) != 1)
-                return 2;
-            static const struct { const char *name; enum kind kind; int64_t expected; } kinds[] = {
-                { "digest_init", INIT, 0 }, { "digest_init, a user name refused", INIT_USER, 0xFFFFFFFF & -(int64_t)HTTPASM_ERROR_AUTH_USER }, { "digest_write", WRITE, A_LENGTH }, { "digest_verify", VERIFY, 0xFFFFFFFF & -(int64_t)HTTPASM_ERROR_AUTH_PROOF }, { "digest_next", NEXT, 1 },
-            };
-            for (size_t k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
-                snprintf(what, sizeof what, "%s (%s)", kinds[k].name, challenges[i]);
-                look(what, tiers[t].name, kinds[k].kind, kinds[k].expected);
-                calls++;
-            }
+    for (int pair = 0; pair < 2; pair++) {
+        users = all_users[pair];
+        passwords = all_passwords[pair];
+        if (strlen(users[0]) != strlen(users[1]) || strlen(passwords[0]) != strlen(passwords[1])) {
+            fprintf(stderr, "residue: two secrets of different lengths\n");
+            return 2;
+        }
+        for (size_t t = 0; t < sizeof tiers / sizeof tiers[0]; t++) {
+            httpasm_cpu_limit(tiers[t].cap);
+            calls += every_call(tiers[t].name);
         }
     }
     httpasm_cpu_limit(HTTPASM_CPU_ALL);

@@ -107,7 +107,7 @@ section .text
 align 16
 au_name:
     cmp     ecx, 9
-    ja      .none                           ; longer than any name there is
+    ja      .none                           ; longer than any name there is (a row's one octet of length could not tell 9 from 265)
     mov     r11d, 8
     cmp     ecx, r11d
     cmovb   r11d, ecx                       ; the octets that a row's first eight hold

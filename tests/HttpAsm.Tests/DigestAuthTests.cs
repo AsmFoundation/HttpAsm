@@ -307,6 +307,9 @@ public sealed unsafe class DigestAuthTests
     [InlineData("nonce=\"1\", algorithm=MD5-sess", 0, false)]
     [InlineData("nonce=\"1\", algorithm=SHA-256-sess, qop=\"\"", 0, false)]
     [InlineData("nonce=\"1\", qop=\"auth-conf\"", 0, false)]
+    [InlineData("nonce=\"1\", qop=\"four\"", 0, false)]
+    [InlineData("nonce=\"1\", qop=\"xauth\"", 0, false)]
+    [InlineData("nonce=\"1\", qop=\"xauth-int\"", 0, false)]
     [InlineData("nonce=\"1\", qop=\"auth\\\\\"", 0, false)]
     [InlineData("nonce=\"1\", qop=\"a\\\\uth\"", 0, false)]
     [InlineData("nonce=\"1\", qop=\"auth\\\\,x\"", 0, false)]
@@ -426,6 +429,34 @@ public sealed unsafe class DigestAuthTests
     }
 
     /// <summary>
+    /// What a session is made of besides its hashes: a charset says nothing of userhash, whatever its value; a user name whose first octet alone
+    /// is past US-ASCII goes in the extended notation; and the room that httpasm_digest_size asks for holds a challenge whose every octet is
+    /// written back as two (a bare value's "\"s), and a user name whose every octet is written as three.
+    /// </summary>
+    [Fact]
+    public void HoldsWhatGrows()
+    {
+        Platform.RequireLinuxX64();
+        using (DigestSession session = DigestSession.Make("Digest nonce=\"1\", charset=true", "u", "p", RfcCnonce))
+        {
+            Assert.Contains("username=\"u\"", session.Write("GET", "/").Text, StringComparison.Ordinal);
+        }
+
+        using (DigestSession session = DigestSession.Make("Digest nonce=\"1\"", [0xE9, (byte)'a'], [], new byte[12], out int error)!)
+        {
+            Assert.Equal(0, error);
+            Assert.Contains("username*=UTF-8''%E9a,", session.Write("GET", "/").Text, StringComparison.Ordinal);
+        }
+
+        Raw realm = Raw.Bare(new string('\\', 3_001)), nonce = Raw.Bare(new string('\\', 2_000)), opaque = Raw.Bare(new string('\\', 1_000));
+        byte[] user = new byte[2_000];
+        user.AsSpan().Fill(0xFF);
+        using DigestSession large = DigestSession.Make($"Digest realm={realm.Wire}, nonce={nonce.Wire}, opaque={opaque.Wire}, algorithm=SHA-512-256-sess, qop=auth", user, [], new byte[48], out _)!;
+        var model = new DigestModel("SHA-512-256-sess", user, Encoding.ASCII.GetBytes(realm.Meaning), [], Encoding.ASCII.GetBytes(nonce.Meaning), Convert.ToBase64String(new byte[48]));
+        Assert.Equal(Answer(model, realm, nonce, opaque, false, "GET", "/", "auth", 1, null), large.Write("GET", "/").Text);
+    }
+
+    /// <summary>
     /// The target goes between DQUOTEs and must agree with the request's (3.4.6): one that is empty, or holds an octet no request-target
     /// may, at any place, is refused - no DQUOTE, "\", space or line end of it ever reaches the field - and uses no count; so is a
     /// request without its content's digest where the server takes auth-int alone.
@@ -456,6 +487,8 @@ public sealed unsafe class DigestAuthTests
         }
 
         Assert.Equal(-4, session.Write("GET", "").Result);
+        DigestRequest none = default;                                               // no octets at an address nobody may read: none is read
+        Assert.Equal(-4, Native.DigestWrite(session.Pointer, &none, null, nuint.MaxValue));
         Assert.Equal(sent + 1, session.Write("GET", "http://www.example.org/pub/WWW/").Count);          // an absolute-URI stays one
         using DigestSession integrity = DigestSession.Make("Digest nonce=\"1\", qop=\"auth-int\"", "u", "p", RfcCnonce);
         Assert.Equal(-64, integrity.Write("GET", "/").Result);
@@ -581,8 +614,8 @@ public sealed unsafe class DigestAuthTests
 
         foreach (string wrong in new[]
         {
-            Echoes(proof[1..]), Echoes(proof + "0"), Echoes(""), Echoes(new string('0', 200)), Echoes(proof, "0000000b"), Echoes(proof, "c"), Echoes(proof, "00000000c"), Echoes(proof, "\"\""),
-            Echoes(proof, cnonce: RfcCnonce[1..]), Echoes(proof, cnonce: "g" + RfcCnonce[1..]), Echoes(proof, cnonce: RfcCnonce[..^1] + "K"), Echoes(proof, cnonce: ""), Echoes(proof, cnonce: new string('x', 100)),
+            Echoes(proof[1..]), Echoes(proof + "0"), Echoes(""), Echoes(new string('0', 200)), Echoes(proof, "0000000b"), Echoes(proof, "c"), Echoes(proof, "00000000c"), Echoes(proof, "0000000c0"), Echoes(proof, "\"\""),
+            Echoes(proof, cnonce: RfcCnonce[1..]), Echoes(proof, cnonce: RfcCnonce[..^1]), Echoes(proof, cnonce: RfcCnonce + "x"), Echoes(proof, cnonce: "g" + RfcCnonce[1..]), Echoes(proof, cnonce: RfcCnonce[..^1] + "K"), Echoes(proof, cnonce: ""), Echoes(proof, cnonce: new string('x', 100)),
             Echoes(proof, qop: "auth-conf"), Echoes(proof, qop: "\"auth,auth-int\""), Echoes(proof, qop: "\"\""), Echoes(proof) + $", rspauth=\"{proof}\"", Echoes(proof) + ", nc=0000000c", Echoes(proof) + ", qop=auth",
             Echoes(model.Response("GET", "/dir/index.html", "auth", 12)), Echoes(model.Response("", "/dir/index.htm", "auth", 12)), Echoes(model.Response("", "/dir/index.html", "auth", 11)),
         })
@@ -623,6 +656,7 @@ public sealed unsafe class DigestAuthTests
         Assert.Equal(1, old.Verify(plain, $"rspauth=\"{proof}\""));
         Assert.Equal(1, old.Verify(plain, $"rspauth=\"{proof}\", nc=1, cnonce=\"?\""));          // (they are no part of it)
         Assert.Equal(-65, old.Verify(plain, $"rspauth=\"{proof}\", qop=auth"));
+        Assert.Equal(-65, old.Verify(plain, $"rspauth=\"{oldModel.Response("", "/", "auth", 0)}\", qop=auth"));       // (one that nobody was asked for)
         Assert.Equal(-65, old.Verify(plain, $"rspauth=\"{proof[..^1]}{(proof[^1] == '0' ? '1' : '0')}\""));
     }
 
@@ -754,6 +788,11 @@ public sealed unsafe class DigestAuthTests
     [InlineData("a", "http://h", "/a", false)]
     [InlineData("ftp://h/a", "http://h", "/a", false)]
     [InlineData("http://@/a", "http://`", "/a", false)]
+    [InlineData("http://[::1]/a", "http://[::1]", "/a", true)]
+    [InlineData("http://[/a", "http://{", "/a", false)]
+    [InlineData("HTTP://AZaz09.-/a", "http://azaz09.-", "/a", true)]
+    [InlineData("http://hh/a", "http://h", "h/a", false)]
+    [InlineData("http://h", "http://h\", nonce=\"1\"", "/a", false)]
     [InlineData("\\/a", "http://h", "/a", true)]
     [InlineData("/x", "", "/x", true)]
     [InlineData("a:80/x", "a", "/x", true)]

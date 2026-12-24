@@ -568,6 +568,37 @@ public sealed unsafe class ChallengeTests
         Assert.Equal(expected, read.Select(p => $"{p.Name}={p.Value}"));
     }
 
+    /// <summary>
+    /// Where nothing can be read any more both walks stay at the octet where that begins, past the separators before it: so a caller can say
+    /// where a field went wrong, and what it says is not the comma after the last good member.
+    /// </summary>
+    /// <param name="challenges">Whether the value is read as challenges; else as parameters.</param>
+    /// <param name="value">The value.</param>
+    /// <param name="at">Where the walk stays.</param>
+    [Theory]
+    [InlineData(true, "Basic, \t,  =x", 11)]
+    [InlineData(true, "Basic realm=\"a\",  Digest nonce=\"1", 18)]
+    [InlineData(true, "  realm=\"x\"", 2)]
+    [InlineData(false, "a=b,  c=\"d", 6)]
+    [InlineData(false, "a=b  \u0001", 5)]
+    [InlineData(false, "  \"loose", 2)]
+    public void StaysWhereItCannotReadOn(bool challenges, string value, int at)
+    {
+        Platform.RequireLinuxX64();
+        using var guard = new GuardedBuffer();
+        byte* text = guard.AtPageEnd(Encoding.Latin1.GetBytes(value));
+        nuint offset = 0, length = (nuint)value.Length;
+        Challenge c;
+        AuthParam p;
+        int kind;
+        do
+        {
+            kind = challenges ? Native.ChallengeNext(text, length, &offset, &c) : Native.AuthParamNext(text, length, &offset, &p);
+        }
+        while (kind == 1);
+        Assert.Equal((-1, (nuint)at), (kind, offset));
+    }
+
     /// <summary>A length of 2 GiB or more is refused before anything is read (no address of these is mapped), and one octet less is
     /// not refused for its length: the walk starts at the offset it is given.</summary>
     [Fact]

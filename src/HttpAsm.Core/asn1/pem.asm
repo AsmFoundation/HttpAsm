@@ -1171,13 +1171,10 @@ httpasm_pem_write:
 ; PEM_B64_SWAR maps all four at once: measured 2.1x mapping each by PEM_B64_CHAR (20.1 us for
 ; 16 KiB, was 41.7; benchmarks/README.md).
 ; Constant time in the octets. Clobbers rax, rcx, rdx, r8-r11.
-;   (M5's client, C5) ha_base64_groups is the same entry, hidden: HTTP's credentials are Base64 too
-;   (semantics/basic.asm). A group is read before its characters are written, so octets that lie one
-;   or more ahead of their characters are encoded where they are.
+;   (M5's client, C5) A group is read before its characters are written, so octets that lie one or
+;   more ahead of their characters are encoded where they are (ha_base64_groups).
 ; -----------------------------------------------------------------------------
-global ha_base64_groups:function hidden (pem_w_v1.end - ha_base64_groups)
 align 16
-ha_base64_groups:
 pem_w_v1:
     mov     r11d, ecx
 .group:
@@ -1212,4 +1209,33 @@ pem_w_v1:
     jmp     .group
 .done:
     ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_base64_groups: (M5's client, C5) pem_w_v1 for octets that are encoded where they lie, HTTP's
+;   credentials (semantics/basic.asm's ha_base64_in_place): with SSSE3 four groups a step.
+;   In: ecx = groups; r14 = the octets, rbx = their characters, both advanced. The octets lie at
+;   least as many ahead of their characters as there are groups left, and nothing but them behind.
+;   So with four groups or more the four octets before r14 are the caller's too, and a step loads
+;   from there: never past the last octet, where the room may end at a page nobody may read. Its
+;   sixteen characters end before the next step's octets.
+;   Constant time in the octets. Clobbers rax, rcx, rdx, r8-r11, xmm0-xmm2, and leaves octets in them.
+; -----------------------------------------------------------------------------
+global ha_base64_groups:function hidden (ha_base64_groups.end - ha_base64_groups)
+align 16
+ha_base64_groups:
+    HA_CPU_PICK1 HTTPASM_CPU_V2, .v2
+    jmp     pem_w_v1
+.v2_step:
+    movdqu  xmm0, [r14 - 4]
+    psrldq  xmm0, 4
+    PEM_W_V2_STEP
+    movdqu  [rbx], xmm0
+    add     r14, 12
+    add     rbx, 16
+    sub     ecx, 4
+.v2:
+    cmp     ecx, 4
+    jae     .v2_step
+    jmp     pem_w_v1                        ; (0 to 3 groups: a tail call)
 .end:

@@ -168,7 +168,7 @@ httpasm_md5_update:
     mov     ecx, 64
     sub     ecx, eax                        ; the octets it lacks (1-63)
     cmp     r13, rcx
-    jb      .keep                           ; still not a block
+    jb      .keep                           ; still not a block (a full one could wait, too: the next call compresses it)
     lea     rdi, [rbx + httpasm_md5_ctx.buffer + rax]
     mov     rsi, r12
     call    ha_copy_short                   ; keeps rcx

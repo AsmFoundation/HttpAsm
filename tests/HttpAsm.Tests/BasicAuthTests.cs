@@ -152,6 +152,32 @@ public sealed unsafe class BasicAuthTests
         Assert.Equal("-61", Write("a:b"u8.ToArray(), "\u0001"u8.ToArray()));
     }
 
+    /// <summary>
+    /// The refused octets at every place of a name and of a password of 1 to 50 octets, and their neighbours that are not: the octets are
+    /// looked at sixteen, eight, four or one at a time by how many there are, and no place of any length may be passed over.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC7617-2-p22")]
+    public void RefusesThemAtEveryPlaceOfEveryLength()
+    {
+        Platform.RequireLinuxX64();
+        for (int length = 1; length <= 50; length++)
+        {
+            for (int at = 0; at < length; at++)
+            {
+                foreach (byte c in "\0\u001F\u007F: ~9;"u8)
+                {
+                    byte[] odd = new byte[length];
+                    odd.AsSpan().Fill(0x80);
+                    odd[at] = c;
+                    bool control = c is < 0x20 or 0x7F;
+                    Assert.True((control || c == ':') == (Write(odd, []) == "-61"), $"{c:x2} at {at} of a name of {length}");
+                    Assert.True(control == (Write([], odd) == "-62"), $"{c:x2} at {at} of a password of {length}");
+                }
+            }
+        }
+    }
+
     /// <summary>Lengths past what any field holds: SIZE_MAX, whichever of the two is as long, and nothing written into a room said to be
     /// as large (no address of these is mapped).</summary>
     [Fact]
@@ -195,6 +221,8 @@ public sealed unsafe class BasicAuthTests
     [InlineData("/docs/index.html", "", false)]
     [InlineData("", "/", false)]
     [InlineData("*", "*", false)]
+    [InlineData("/x", "*", false)]
+    [InlineData("/a/b", "xa/c", false)]
     [InlineData("http://example.com/docs/", "http://example.com/docs/", false)]
     [Requirement("RFC7617-2.2-p1")]
     public void KnowsTheAuthenticationScope(string authenticated, string target, bool covered)
