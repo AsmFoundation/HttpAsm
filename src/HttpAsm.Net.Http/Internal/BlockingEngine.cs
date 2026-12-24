@@ -479,6 +479,7 @@ internal static class Errors
     internal static string Describe(int code) => -code switch
     {
         104 => "the connection was reset (ECONNRESET)",
+        32 => "the server had closed the connection (EPIPE)",
         110 => "timed out (ETIMEDOUT)",
         111 => "connection refused (ECONNREFUSED)",
         107 => "not connected (ENOTCONN)",

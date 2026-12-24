@@ -67,7 +67,8 @@ for name in "${names[@]}"; do
   # build has it (Coverage).
   if [ "$name" = server ] || [ "$name" = client ] || [ "$name" = server_tls ] || [ "$name" = client_tls ] || [ "$name" = fetch ] \
     || [ "$name" = crl_load ] || [ "$name" = online ] || [ "$name" = quic_server ] || [ "$name" = quic_heap ] \
-    || [ "$name" = quic_table ] || [ "$name" = quic_client ] || [ "$name" = h2_client ] || [ "$name" = h3_client ]; then
+    || [ "$name" = quic_table ] || [ "$name" = quic_client ] || [ "$name" = h2_client ] || [ "$name" = h2_reads ] \
+    || [ "$name" = h3_client ]; then
     mapfile -t lib < <(find "src/HttpAsm/obj/$config" -name '*.o' -not -path '*/stubs/*' | sort)
   else
     mapfile -t lib < <(find "src/HttpAsm/obj/$config" \( -name 'cpu_abi.o' -o -name 'coverage_rt.o' \) | sort)
@@ -110,9 +111,9 @@ for name in "${names[@]}"; do
       mapfile -t refs < <(codec_objects "$name" "$out/refs" cc -O1 -g -w)
       includes=(-I "$(codec_include "$name" "$out/refs")")
       ;;
-    h2_client)
+    h2_client|h2_reads)
       # (M5's client, C3d step 3) the whole library (above) and nghttp2's HPACK, hpack_nghttp2's objects: the
-      # independent reading of the answers the client accepts. Its own seeds.
+      # independent reading of the answers the client accepts, (C4h) h2_reads' of its requests. Each its own seeds.
       ng="$out/refs/nghttp2-1.71.0"
       if [ ! -d "$ng/lib" ]; then
         mkdir -p "$ng"

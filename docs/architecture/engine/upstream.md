@@ -75,6 +75,9 @@ answered before closed without an octet of its answer.
   taken for dead, and its waiting requests go to a new one.
 - **A reader that waits holds back its own stream:** a streamed body's window is granted back as its reader takes octets,
   while the connection's other streams go on.
+- **An answer whose end came before its reader** leaves its connection and waits on the worker with what it holds. Reads
+  take that as usual, the last one with the end. Until its final status was told a drain or a cancel ends it there, and
+  so does the worker's own end.
 
 ## How far an answer may come ahead of its reader
 

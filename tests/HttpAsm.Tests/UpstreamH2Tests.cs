@@ -1452,7 +1452,7 @@ public sealed unsafe class UpstreamH2Tests
 
     /// <summary>
     /// (C3a step 2) The end of a paused body waits for its resume: the stream leaves the connection at END_STREAM and its
-    /// record waits detached with the last octets held - a cancel then finds nothing to end (the answer is whole) - and
+    /// record waits detached with the last octets held, and
     /// the resume delivers them with status 1 in one call. The connection, unharmed, carries the next request.
     /// </summary>
     [Fact]
@@ -1482,7 +1482,6 @@ public sealed unsafe class UpstreamH2Tests
             StreamCall call = streams.Post(upstream, "/ends", pull: false, push: (_, index) => index == 0 ? 1 : 0);
             call.WaitHead();
             Assert.True(ended.Wait(10_000, TestContext.Current.CancellationToken), "the origin never ended the body");
-            Assert.Equal(0, call.Cancel());                         // posted: it finds nothing to end
             Assert.Equal(0, call.Resume());
             Assert.Equal(1, call.WaitEnd());
             Assert.Equal(body, call.Body);
@@ -1598,7 +1597,7 @@ public sealed unsafe class UpstreamH2Tests
     /// <summary>
     /// (C3a step 2) A body whose end came before its reader took it outlives its connection: at END_STREAM the stream
     /// leaves the connection, which closes at the server's GOAWAY (nothing open on it), and the record waits detached
-    /// with what it holds - a cancel finds nothing to end - until the reads take it, the last with status 1.
+    /// with what it holds until the reads take it, the last with status 1.
     /// </summary>
     [Fact]
     public void ReadsTheRestOfABodyThatEndedFirst()
@@ -1626,12 +1625,79 @@ public sealed unsafe class UpstreamH2Tests
             StreamCall call = streams.Post(upstream, "/ended", pull: true);
             call.WaitHead();
             Assert.True(closed.Wait(10_000, TestContext.Current.CancellationToken), "the connection stayed open");
-            Assert.Equal(0, call.Cancel());                         // the answer is whole: nothing to end
             Assert.Equal((20000, 0), call.Read(20_000));
             Assert.Equal((20000, 0), call.Read(20_000));
             Assert.Equal((10000, 1), call.Read(20_000));
             Assert.Equal(body, call.Body);
             Assert.All(call.Calls, c => Assert.True(c.InReadBuffer, "an on_body call outside the read's buffer"));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C4h) A cancel ends a streamed answer as long as its final status was not told: also one whose end, or failure, came before its reader took what it holds, so that no
+    /// connection carries it any more. on_body hears -ECANCELED at once and the rest is dropped. The cancel had found nothing there, and its caller waited for good, the record kept
+    /// with its octets (tests/fuzz/h2_reads.c found it). Three such answers wait: each cancel ends its own, wherever it stands among them.
+    /// </summary>
+    /// <param name="mode">"pulled": no read was made; "read": one was answered with a part; "paused": a pushed body paused by its first octets; "reset": the server reset the stream
+    /// behind its octets, which nobody read.</param>
+    [Theory]
+    [InlineData("pulled")]
+    [InlineData("read")]
+    [InlineData("paused")]
+    [InlineData("reset")]
+    public void CancelsAStreamWhoseEndCameFirst(string mode)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            for (int i = 0; i < 3; i++)
+            {
+                int s = peer.Next().Stream;
+                peer.SendHeaders(s, false, (":status", "200"));
+                peer.SendData(s, Pattern(1_000), false);
+                peer.SendData(s, Pattern(2_000), mode != "reset");
+                if (mode == "reset")
+                {
+                    peer.SendU32(H2Peer.RstStream, s, H2Peer.Cancel);
+                }
+            }
+
+            peer.Respond(peer.Next().Stream, 200, "their ends came before this"u8.ToArray());
+            peer.Respond(peer.Next().Stream, 200, "after"u8.ToArray());
+            peer.WaitForClose();
+        });
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            StreamCall[] calls = [.. Enumerable.Range(0, 3).Select(i => streams.Post(upstream, $"/{i}", pull: mode != "paused", push: (_, _) => 1))];
+            StreamCall marker = streams.PostWhole(upstream, "/marker");
+            marker.WaitHead();
+            Assert.Equal("their ends came before this", marker.WholeBody);
+            if (mode == "read")
+            {
+                Assert.All(calls, call => Assert.Equal((700, 0), call.Read(700)));
+            }
+
+            foreach (int i in new[] { 1, 0, 2 })
+            {
+                int before = calls[i].Calls.Count;
+                Assert.Equal(0, calls[i].Cancel());
+                Assert.Equal(Ecanceled, calls[i].WaitEnd());
+                Assert.Equal(before + 1, calls[i].Calls.Count);
+                Assert.Equal(0, calls[i].Calls[^1].Length);
+            }
+
+            Assert.Equal(0, calls[1].Cancel());                     // told its end: a cancel finds nothing now
+            StreamCall after = streams.PostWhole(upstream, "/after");
+            after.WaitHead();
+            Assert.Equal("after", after.WholeBody);                 // (the connection never noticed)
             origin.AssertNoFailures();
         }
         finally

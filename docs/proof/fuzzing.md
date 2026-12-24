@@ -1,7 +1,7 @@
 # Fuzzing
 
 Every parser in HttpAsm takes bytes from the network, a file or a peer it does not trust. Each one has a
-fuzzer, and so do the whole server and client: 66 fuzzers in `tests/fuzz/`.
+fuzzer, and so do the whole server and client: 67 fuzzers in `tests/fuzz/`.
 
 ## How a fuzzer runs
 
@@ -41,7 +41,7 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 | Area | Fuzzers |
 |---|---|
 | HTTP/1.1 | `h1_request`, `h1_request_diff`, `h1_response`, `h1_write`, `chunked`, `url`, `alt_svc` |
-| HTTP/2 and HPACK | `h2_request`, `h2_client`, `hpack`, `hpack_nghttp2` |
+| HTTP/2 and HPACK | `h2_request`, `h2_client`, `h2_reads`, `hpack`, `hpack_nghttp2` |
 | HTTP/3 and QPACK | `h3_frame`, `h3_request`, `h3_client`, `qpack`, `qpack_nghttp3` |
 | QUIC | `quic_codec`, `quic_protect`, `quic_conn`, `quic_heap`, `quic_table`, `quic_server`, `quic_client` |
 | AF_XDP | `xdp_frame` (the Ethernet, IP and UDP headers the datapath reads and writes) |
@@ -54,6 +54,11 @@ The QUIC server and client fuzzers drive the whole program against a hostile pee
 QUIC core: `quic_server` feeds the server's datapath, `quic_client` plays a server to the HTTP/3 client.
 `h2_client` plays a hostile HTTP/2 server to the upstream client over a socket: the client must call its
 callback once, close every connection the server closed, and answer only what the octets say.
+`h2_reads` plays an HTTP/2 server that keeps to the client's windows, as real ones do, to as many as four requests at
+once, each answer taken whole, pushed or pulled. What it looks for is not a malformed frame but an order: every octet must
+come at its place, a request may fail only where the input did it something, a server short of credit must get some, and
+what was sent must reach its reader without anything more being sent. How far the server is, which the client
+asks the kernel, a seccomp filter answers as the input says.
 `h3_client` plays `quic_client`'s hostile server to the upstream client, which dials again as it likes: an input has
 several connections, the later ones resuming the earlier ones' sessions with requests in early data, and the
 server's script goes on from one to the next. Every request must end once, an answer must be one the server wrote,
@@ -80,6 +85,7 @@ Longer runs close a step's work, each input at every tier. Some of them, as reco
 | 2026-12-11 | Milestone 4's 13 fuzzers - QUIC's codec, protection, connection, both roles, tables and heap, TLS's QUIC mode, HTTP/3's frames and requests, QPACK and its differential against nghttp3, AF_XDP's frames - two hours each, all at once | 3.40 billion: `xdp_frame` 1.11 billion and `quic_codec` 1.07 billion, down to the whole-connection fuzzers, `quic_client` 105,000 and `quic_server` 27,000 | Nothing in the library. `h3_frame`'s reference model had not followed a rule added for h3spec (a frame whose length passes 8 refused at its header): the model was updated, the input made a seed, and `h3_frame` ran its two hours again. The corpora were merged: 13 fuzzers' 3,318 inputs before, 3,812 after |
 | 2026-12-23 | `h3_client`, new: 25 minutes in four processes, after its first find was fixed; and `quic_client`, moved onto the same hostile server, 10 minutes in four | `h3_client` 178,146, `quic_client` 35,852 | Within `h3_client`'s first 400 inputs: every HTTP/3 connection of a worker shared one QPACK decoder and encoder, which take nothing more after a refusal, so one server's malformed field section ended HTTP/3 to every other server. Each connection has its own now, and a test with two servers holds it. Nothing after that |
 | 2026-12-23 | `quic_conn`, its connections given a pool of one block that grows into memory of the harness's own: 15 minutes in four processes, and 25 in four after the fix | 1,332,213, then 3,165,549 | A client's CONNECTION_CLOSE in its very first datagram: the connection ended without ever telling CLOSED, on which a program frees what it keeps for it. The next call tells it now; the input is in the corpus. Nothing in the pool, and nothing after the fix |
+| 2026-12-24 | `h2_reads`, new: 25 minutes in twelve processes, after its find was fixed; beside it `quic_conn` and `h2_client` for 15 and `h3_client` for 20 minutes in four each | `h2_reads` 5,413,720, `quic_conn` 2,846,118, `h2_client` 185,036, `h3_client` 174,118 | Within `h2_reads`' first 20 inputs: a streamed answer whose last octets came before its reader took them could not be cancelled. The cancel found nothing to end, the final call never came, and the octets stayed in memory: of `HttpAsmHandler` too, where its draining is off. A cancel ends such an answer now. Nothing after that |
 
 ## What fuzzing does not cover
 

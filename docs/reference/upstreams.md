@@ -448,6 +448,7 @@ void httpasm_upstream_network_changed(httpasm_upstream *upstream);
  *                  request waited past response_timeout_ms for a connection - (C3a step 3) to
  *                  an HTTP/2 member, for a stream)
  *   -ECONNRESET    the upstream closed or reset the connection before the answer was whole
+ *   -EPIPE         the same, met by a send
  *   -EMSGSIZE      the answer is larger than max_response
  *   -HTTPASM_ERROR_* an invalid answer (its framing, its head, an interim 101)
  *   -ENOMEM, -ECANCELED (the server stopped first)
@@ -547,7 +548,8 @@ int httpasm_upstream_post_borrowed(httpasm_server *server, httpasm_upstream *ups
  * -ECANCELED) on itself; a lent body is the caller's again from then. The cancel is posted to every worker, as a
  * request is posted, and each takes it after the posts that came before it - so a cancel made after its post returned
  * always finds the request unless it ended first; a request already answered or failed is left as it is, done() as
- * it came. Returns 0; -EINVAL (a NULL argument); -ECANCELED (the server is not running: a stop ends every request
+ * it came - (C4h) a streamed answer only once on_body told its final status: whatever of it still waits for its reader, a
+ * cancel ends it. Returns 0; -EINVAL (a NULL argument); -ECANCELED (the server is not running: a stop ends every request
  * itself); -ENOMEM (nothing done: the request goes on to its own end).
  * Footgun: the context is the request's key - reuse one only once its done() ran and its last cancel returned, or a
  * cancel may end the request that has it next; the server must outlive the call, as for a post. */
@@ -625,7 +627,8 @@ typedef int (*httpasm_upstream_body)(void *context, const uint8_t *octets, size_
  * that stream's server alone, the connection and its other streams going on, and holds no response timeout. A body
  * whose end, or failure, came while its reader waited stays with the octets held: the reader gets them, then the end
  * - status 1 with the last ones, or the failure on its own (a fill read short of full gets the failure, its octets
- * dropped). A cancel after the body's end finds nothing to end: the answer is whole.
+ * dropped). A cancel ends such a body too, as it ends any whose final status was not told yet: -ECANCELED, what is held
+ * dropped.
  * (C3e) "Came with its head" over HTTP/2: the frames right after the head in the read that brought it are its stream's
  * DATA alone, its data in one frame at most, the last with END_STREAM - and the request's own content has all gone (a
  * GET's at its HEADERS): head() gets it whole, the body lent from the connection's input until it returns. Measured on

@@ -5,7 +5,7 @@ What HttpAsm protects, how, and what it leaves to the program.
 ## Untrusted input
 
 Everything that comes from the network is untrusted: every parser bounds what it reads by its input, refuses what
-its document refuses, and is fuzzed - 62 fuzzers, at every CPU tier, with inputs that end at an inaccessible page so
+its document refuses, and is fuzzed - 67 fuzzers, at every CPU tier, with inputs that end at an inaccessible page so
 a read past the input faults. HTTP's parsers are strict where leniency is what request smuggling feeds on: a bare LF,
 Transfer-Encoding with Content-Length, and a coding other than chunked last are refused. HTTP/2's and HTTP/3's
 request rules are one text, so the versions cannot read one request two ways. See [Proof](../proof/index.md).

@@ -2153,6 +2153,7 @@ extern ha_uh2_fail          ; (rdi = conn, esi = error, edx = kind UF_*): up_fai
 extern ha_uh2_closing       ; (rdi = conn): up_close's part: out of its slot, the gathered block freed
 extern ha_uh2_stop          ; (rdi = conn): the worker stops (or its upstream lost its owners)
 extern ha_uh2_cancel        ; (rdi = conn, rsi = context) -> eax 1: it carried the posted request, now cancelled
+extern ha_uh2_cancel_detached ; (rdi = worker, rsi = context): (C4h) the same for a stream whose end came first: on no connection
 extern ha_uh2_control       ; (rdi = usend): (C3a step 2) stream_control's resume or read of an HTTP/2 stream
 extern ha_uh2_drain         ; (rdi = usend): (C3a step 2) stream_control's drain of an HTTP/2 stream
 extern ha_uh2_end_detached  ; (rdi = worker): (C3a step 2) the worker ends: its detached streams end -ECANCELED

@@ -302,6 +302,42 @@ public sealed unsafe partial class UpstreamH3Tests
     }
 
     /// <summary>
+    /// (C4h) A cancel ends a streamed answer whose end came before its reader took what it holds, as over HTTP/2 (UpstreamH2Tests' CancelsAStreamWhoseEndCameFirst): QUIC has let
+    /// the stream go by then, so the server hears nothing of it.
+    /// </summary>
+    [Fact]
+    public void CancelsAStreamWhoseEndCameFirst()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH3Origin((peer, request) =>
+        {
+            if (request.Path == "/ok")
+            {
+                peer.Answer(request.Stream, "ok"u8.ToArray());
+            }
+            else
+            {
+                peer.Write(request.Stream, peer.Head(request.Stream, (":status", "200")), fin: false);
+            }
+        });
+        Against(origin, upstream =>
+        {
+            using var streams = new StreamEngine(1);
+            StreamCall call = streams.Post(upstream, "/given-up", pull: true);
+            call.WaitHead();
+            origin.Do(peer => peer.Write(0, H3Peer.Data(UpstreamH2Tests.Pattern(3_000)), fin: true));
+            StreamCall ok = streams.PostWhole(upstream, "/ok");                     // answered behind the body's end
+            ok.WaitHead();
+            Assert.Equal("ok", ok.WholeBody);
+            Assert.Equal((700, 0), call.Read(700));
+            Assert.Equal(0, call.Cancel());
+            Assert.Equal(Ecanceled, call.WaitEnd());
+            Assert.Equal([(700, 0), (0, Ecanceled)], call.Calls.Select(c => (c.Length, c.Status)));
+            Assert.Empty(origin.CancelCodes());                                     // (its end had come: no STOP_SENDING, no RESET_STREAM)
+        });
+    }
+
+    /// <summary>
     /// How a connection's end reads, by who ended it and why (RFC 9000 10.2, 20.1): the server's CONNECTION_REFUSED is
     /// -ECONNREFUSED, another transport error of its -ECONNRESET, a close of HTTP/3's -ECONNRESET - H3_VERSION_FALLBACK too,
     /// from a member that has no TCP to go back to -, the stateless reset of a server that knows the connection no longer (10.3)

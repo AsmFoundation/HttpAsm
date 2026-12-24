@@ -68,6 +68,7 @@ where the code could be wrong and the suite would stay green.
 | How a client's workers are scheduled | `upstream.asm`'s rule for `SCHED_BATCH` - the count, the timed waits, the rest - and what `worker_main` asks when a worker starts | 27 | 23 caught: 17 at once, 6 by tests written or put right for them. 4 change nothing a test could see - a millisecond once in ten, a rest's bound two minutes away -, each said beside its code |
 | QUIC's receive buffers | `udp.asm`'s `ha_udp_room` and the three places that call it, under a kernel limit that grants what it asks and under a default larger than that | 9 | All caught |
 | How far an answer may come ahead of its reader | `quic_stream.asm`'s rule for a window that grows, `quic_flow.asm`'s frame that tells it, the two HTTP/3 clients' setting; `uh2.asm`'s credit next to a server and from afar, which server is far, and the reads answered as a turn ends | 79 | 75 caught, two of them by tests written for them: a width that no stream grew to, noted all the same, would have widened the server's own narrower streams, and an answer held whole would have lost its raised window after its first megabyte. 2 retired with checks that decided nothing. 2 show only where memory runs out at one place, or by what the stack held before, each said beside its code |
+| An answer given up after its end came | `upstream.asm`'s and `uh2.asm`'s last look, among the streams whose end came before their reader | 5 | 4 caught; 1 equivalent, a second look for a request just ended |
 
 ## What the mutants found
 
@@ -108,6 +109,9 @@ Some rounds found what the tests could not see, though the code was right:
   took them by the clock of before the pause, so no threshold could have failed it; the test of a policy the program chose used `SCHED_IDLE`,
   which the kernel itself lets nobody leave; and nothing asked whether an idle worker sleeps, where one that timed every wait would wake a
   thousand times a second for as long as the client lives. Each has a test that says it now.
+- **A fuzzer has blind spots too,** and mutants show them. `h2_reads` was judged alone by the 54 mutants of `uh2.asm` that the windows' tests had met: it catches 29, 28 of them
+  by the inputs every test run replays. Two of its checks came from mutants it had let pass: credit is counted from what the reader took, not only against
+  the widest window; and a reset must be heard behind every octet sent before it. Two of its seeds did too: what a minute of fuzzing had found, every test run finds now. What it cannot see is speed.
 - **AF_XDP's datapath:** in copy mode, the only mode the tests' veth pairs have, the kernel sends what waits
   on an AF_XDP socket whenever an arriving datagram polls it, so a send path that never woke the kernel
   passed every case; and QUIC sends a lost datagram again, so frames shared between the receive and send

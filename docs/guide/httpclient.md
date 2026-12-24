@@ -171,7 +171,7 @@ with .NET's own handler:
   connection for the next request - unless more is left than `MaxResponseDrainSize` (known at once from a
   Content-Length; then the connection closes at once), the drain takes longer than `ResponseDrainTimeout`, or the
   body ends with the connection's close. A body disposed while a read of it waits on another thread closes its
-  connection.
+  connection. All this is HTTP/1.1's: over HTTP/2 and HTTP/3 the stream alone ends, at once, and the connection goes on.
 - **A body is read once**: a second stream or serialization of its content is refused, as .NET's handler refuses a
   network body read twice.
 - A failure after the head - the server cut the body short, a reset - fails the read that meets it with an
@@ -227,7 +227,7 @@ The handler copies the options when it is built: changing them afterwards change
   the next request dials again.
 - **`IdleTimeout` or `ConnectionLifetime` at zero** reuses nothing: every request asks the server to close.
 - **`MaxResponseDrainSize` or `ResponseDrainTimeout` at zero** drains nothing: a response disposed before its end
-  closes its connection.
+  closes its connection (over HTTP/2 and HTTP/3, its stream alone, as it does with any limit).
 - **Host names** are resolved once a minute rather than for every request; a request that fails makes the next one
   resolve its name again.
 

@@ -4735,7 +4735,7 @@ ha_uh2_stop:
 ;   (the reset sent, a queued request taking the stream's room); one still dialling sends nothing before its preface.
 ;   An exchange's request (usend.exchange set) is never a post's. (C3a step 2) A streamed body's stream hears it in
 ;   on_body, at once whatever it holds (stream_finish, as C2's cancel); one whose end came first is detached, on no
-;   connection - the answer is whole, so a cancel finds nothing, as with a request already answered.
+;   connection: up_cancel looks for it after them all (ha_uh2_cancel_detached).
 ;   In: rdi = conn, rsi = context. Out: eax = 1 (it carried the request), 0.
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -6061,5 +6061,31 @@ ha_uh2_end_detached:
     jmp     .each
 .out:
     pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_uh2_cancel_detached: (C4h) up_cancel's last look, once no pool and no connection has the posted request whose callbacks get this
+;   context: a streamed answer whose end came before its reader took what it holds. Its caller was told no end yet, so it hears one now, -ECANCELED,
+;   and what it holds is dropped - as over HTTP/1.1, where the connection still carries such a body. To leave it, the whole answer being here, was a
+;   trap: a caller that gives up reads no more, and waited for a final status that never came, while the record kept what it held.
+;   Only posts' answers stream: none is an exchange's.
+;   In: rdi = worker, rsi = context. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_uh2_cancel_detached:function hidden (ha_uh2_cancel_detached.end - ha_uh2_cancel_detached)
+align 16
+ha_uh2_cancel_detached:
+    mov     rdi, [rdi + worker.up_detached]
+.each:
+    test    rdi, rdi
+    jz      .out
+    cmp     [rdi + usend.context], rsi
+    je      .found
+    mov     rdi, [rdi + usend.h2_next]
+    jmp     .each
+.found:
+    mov     esi, -ECANCELED
+    jmp     uh2_fail_request                ; (a tail call) off the list, and its on_body hears it
+.out:
     ret
 .end:

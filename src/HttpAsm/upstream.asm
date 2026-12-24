@@ -1942,7 +1942,9 @@ post_cancel:
 ;   short, as an aborted .NET request shows it - and the pool is kicked, so a request waiting for
 ;   room takes the closed one's place. (C3a) On an HTTP/2 connection - waiting for a stream, or one -
 ;   only the request ends: its stream is reset (RST_STREAM CANCEL), the connection and its other
-;   streams go on (ha_uh2_cancel). Either way done() hears -ECANCELED, here and now (no send is
+;   streams go on (ha_uh2_cancel). (C4h) In neither: a streamed answer whose end came before its reader took
+;   what it holds waits on the worker's list, and ends there (ha_uh2_cancel_detached). Every way done(), or on_body,
+;   hears -ECANCELED, here and now (no send is
 ;   under way: worker.in_send is 0), after which a lent body is the caller's again. A request this
 ;   worker does not hold - answered already, another worker's, or a server exchange's (usend.exchange
 ;   set: only posts are cancelled) - is left as it is.
@@ -2007,7 +2009,7 @@ up_cancel:
     xor     r13d, r13d                      ; the heap's index
 .connection:
     cmp     r13, [rbx + worker.uheap_count]
-    jae     .out
+    jae     .detached
     mov     rax, [rbx + worker.uheap]
     mov     rdi, [rax + r13 * 8]
     cmp     qword [rdi + UPX + upx.h2], 0
@@ -2038,6 +2040,11 @@ up_cancel:
     call    up_fail                         ; closed (off the heap), done() hears -ECANCELED
     mov     rdi, r14
     call    pool_kick                       ; a request waiting for room takes the closed one's place
+    jmp     .out
+.detached:
+    mov     rdi, rbx
+    mov     rsi, r12
+    call    ha_uh2_cancel_detached
 .out:
     pop     r15
     pop     r14

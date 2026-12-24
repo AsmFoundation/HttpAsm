@@ -10,6 +10,16 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Fixed: a cancelled HTTP/2 or HTTP/3 answer that nobody had read to its end (2026-12-24)
+
+A streamed answer whose last octets came before its reader took them waits in the library for the reads that take them. `httpasm_upstream_cancel` found nothing
+to end there, for the answer was whole: a caller that gave it up and waited for `on_body`'s final status waited for good, and the octets held stayed in memory. A cancel
+ends such an answer now with `-ECANCELED`, as it does over HTTP/1.1.
+
+- `HttpAsmHandler` leaked with it: a response over HTTP/2 or HTTP/3 disposed unread, with `MaxResponseDrainSize` or `ResponseDrainTimeout` at zero, kept what had come of its
+  body - up to 64 KiB from a server nearby, up to 16 MiB from a far one - until the handler was disposed. With their defaults it did only where a disposal met a read on another
+  thread. Not released yet.
+
 ### Added: large answers at the speed of their path, over HTTP/2 and HTTP/3 (2026-12-23)
 
 An answer comes no faster than its stream's receive window a round trip, and a client's windows were fixed: 64 KiB over HTTP/2, 1 MiB over HTTP/3. From
