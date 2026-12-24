@@ -27,9 +27,7 @@ namespace HttpAsm.Net.Http;
 /// (C5) What lies above the connection is there too: an answer's content codings are undone, gzip, deflate, Brotli and Zstandard
 /// (<see cref="HttpAsmClientOptions.Decompression"/>), redirects are followed (<see cref="HttpAsmClientOptions.MaxRedirects"/>), cookies kept and sent
 /// (<see cref="HttpAsmClientOptions.Cookies"/>), and a server's challenge is answered (<see cref="HttpAsmClientOptions.Credentials"/>).
-/// Everything else - proxies - comes with the later phases and is refused
-/// until then with an exception naming the phase, never served some other way (the owner's rule for the server, kept
-/// for the client).
+/// Proxies come with C5's last part: until then <see cref="HttpAsmClientOptions.Proxy"/> is not looked at, and every request goes to its origin directly.
 /// </para>
 /// <para>
 /// Two engines carry the requests (<see cref="HttpAsmClientOptions.Engine"/>): HttpAsm's own event loops by default,

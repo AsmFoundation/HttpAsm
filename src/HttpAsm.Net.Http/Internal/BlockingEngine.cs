@@ -187,7 +187,16 @@ internal sealed class BlockingEngine : IClientEngine
             var pool = pinned?.Pool ?? _pools.GetOrAdd(origin, static (o, engine) => new ClientPool(o, engine), this);
             // (C5) A client that waited has its room still.
             if (pinned is null)
-                await pool.WaitForRoomAsync(cancellationToken).ConfigureAwait(false);
+            {
+                try
+                {
+                    await pool.WaitForRoomAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw Errors.Cancelled(cancellationToken);              // (the semaphore's own is the base class)
+                }
+            }
             try
             {
                 // The exchange blocks: it runs on a pool thread so the caller's thread is never the one held. Task.Run's
@@ -323,7 +332,7 @@ internal sealed class BlockingEngine : IClientEngine
             }
             pool.Discard(client);
             if (result == Ecanceled)
-                throw new OperationCanceledException(cancellationToken);
+                throw Errors.Cancelled(cancellationToken);
             // (C5) What the hop hears: of a connection that waited, that it was gone before anything was sent, where the code says so much - -EPROTO does, as the next lines have it.
             if (hop is not null)
                 hop.Error = pinned is not null && result == -71 ? Errors.NotConnected : result;
@@ -758,6 +767,24 @@ internal static class Errors
             _ => null,
         };
         return new HttpRequestException(kind, text, inner);
+    }
+
+    /// <summary>
+    /// (C5) What a request under way, or a read, ends with whose token was cancelled: a <see cref="TaskCanceledException"/> wherever it was, as .NET's handler has it, for there are programs that catch it by this name.
+    /// Its base class, which <see cref="CancellationToken.ThrowIfCancellationRequested"/> throws, would pass them by.
+    /// </summary>
+    /// <param name="token">The token.</param>
+    /// <returns>The exception, not thrown yet; its message is .NET's own for a cancellation.</returns>
+    /// <remarks>Seen by whoever disposes the <see cref="HttpClient"/> under a request, or has no HttpClient around the handler: a token of the caller's own HttpClient tells with an exception of its own, whatever came.</remarks>
+    internal static TaskCanceledException Cancelled(CancellationToken token) => new(new OperationCanceledException().Message, null, token);
+
+    /// <summary>(C5) Ends what a cancelled token wants ended (<see cref="Cancelled"/>): in the place of the token's own method.</summary>
+    /// <param name="token">The token.</param>
+    /// <exception cref="TaskCanceledException">It is cancelled.</exception>
+    internal static void ThrowIfCancelled(CancellationToken token)
+    {
+        if (token.IsCancellationRequested)
+            throw Cancelled(token);
     }
 
     /// <summary>What kind of failure a code is, in .NET's words for a failed request.</summary>

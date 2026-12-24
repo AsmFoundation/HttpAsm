@@ -932,28 +932,31 @@ public sealed class HttpClientRedirectTests
             between.Cancel();
             return (302, "/to");
         });
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+        await Assert.ThrowsAsync<TaskCanceledException>(async () =>
             await new RedirectHandler(50, inner, disableAuthOnRedirect: false).SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://a.example/from"), async: true, between.Token));
         Assert.Single(inner.Asked);
     }
 
-    /// <summary>A token cancelled, and a timeout that passes, while a later hop waits: the request ends then, as at the first hop.</summary>
+    /// <summary>A token cancelled, a timeout that passes, a client disposed while a later hop waits: the request ends then, as at the first hop.</summary>
     /// <param name="which">Whose handler.</param>
-    /// <param name="byTimeout">HttpClient.Timeout ends it, else the caller's token.</param>
+    /// <param name="by">What ends it.</param>
     /// <returns>The test.</returns>
     [Theory]
-    [InlineData(SideBySideHandler.DotNet, false)]
-    [InlineData(SideBySideHandler.DotNet, true)]
-    [InlineData(SideBySideHandler.Workers, false)]
-    [InlineData(SideBySideHandler.Workers, true)]
-    [InlineData(SideBySideHandler.Blocking, false)]
-    [InlineData(SideBySideHandler.Blocking, true)]
-    public async Task EndsAtTheCallersWordAtALaterHop(SideBySideHandler which, bool byTimeout)
+    [InlineData(SideBySideHandler.DotNet, "token")]
+    [InlineData(SideBySideHandler.DotNet, "timeout")]
+    [InlineData(SideBySideHandler.DotNet, "disposal")]
+    [InlineData(SideBySideHandler.Workers, "token")]
+    [InlineData(SideBySideHandler.Workers, "timeout")]
+    [InlineData(SideBySideHandler.Workers, "disposal")]
+    [InlineData(SideBySideHandler.Blocking, "token")]
+    [InlineData(SideBySideHandler.Blocking, "timeout")]
+    [InlineData(SideBySideHandler.Blocking, "disposal")]
+    public async Task EndsAtTheCallersWordAtALaterHop(SideBySideHandler which, string by)
     {
         Platform.RequireLinuxX64();
         SideBySideRun run = await SideBySide.RunAsync(which, () => request => request.Target == "/from" ? Moved(302, "/to") : UpstreamReply.Quiet, async (client, origin) =>
         {
-            if (byTimeout)
+            if (by == "timeout")
             {
                 client.Timeout = TimeSpan.FromMilliseconds(500);
             }
@@ -967,16 +970,20 @@ public sealed class HttpClientRedirectTests
                 await Task.Delay(1, Token);
             }
 
-            if (!byTimeout)
+            if (by == "token")
             {
                 await source.CancelAsync();
+            }
+            else if (by == "disposal")
+            {
+                client.Dispose();
             }
 
             // (HttpClient's exception, with a TimeoutException inside where its own time ran out)
             Exception end = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sending);
             return $"{SideBySide.Describe(end)}{(end.InnerException is TimeoutException ? ", TimeoutException" : "")}";
         });
-        Assert.Equal(byTimeout ? "TaskCanceledException, TimeoutException" : "TaskCanceledException", run.Program);
+        Assert.Equal(by == "timeout" ? "TaskCanceledException, TimeoutException" : "TaskCanceledException", run.Program);
     }
 
     // ------------------------------------------------------------------------------------------------- with the other stages, and TLS

@@ -524,7 +524,7 @@ internal sealed class DecompressedStream : Stream
                     else
                         destination.Write(room, 0, decoded);
                     // Nothing else stops a content that goes on for gigabytes out of what came already: its target may be memory, which looks at no token, and no read of the body notices a disposal.
-                    cancellationToken.ThrowIfCancellationRequested();
+                    Errors.ThrowIfCancelled(cancellationToken);
                     ObjectDisposedException.ThrowIf(Volatile.Read(ref _use) == Closing, this);
                 }
                 Came(async

@@ -168,7 +168,7 @@ internal sealed class RequestBody : Stream
     /// <exception cref="HttpRequestException">The body would pass <see cref="Array.MaxLength"/> octets.</exception>
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        Errors.ThrowIfCancelled(cancellationToken);
         Take(buffer);
         return ValueTask.CompletedTask;
     }
@@ -184,7 +184,7 @@ internal sealed class RequestBody : Stream
     /// <exception cref="HttpRequestException">The body would pass <see cref="Array.MaxLength"/> octets.</exception>
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        Errors.ThrowIfCancelled(cancellationToken);
         Take(buffer.AsMemory(offset, count));
         return Task.CompletedTask;
     }

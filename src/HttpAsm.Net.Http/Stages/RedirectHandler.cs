@@ -98,7 +98,7 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
             }
 
             // Issue the redirected request - unless nobody waits for it any more: an engine that has begun one lets the server carry it out.
-            cancellationToken.ThrowIfCancellationRequested();
+            Errors.ThrowIfCancelled(cancellationToken);
             response = await _innerHandler.SendAsync(request, async, cancellationToken).ConfigureAwait(false);
         }
 
