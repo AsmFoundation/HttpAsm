@@ -120,9 +120,9 @@ public sealed unsafe class UpstreamPathTests
             }
 
             Assert.True(outcomes[0].Error < 0, $"a malformed status-line: {outcomes[0].Error}");
-            Assert.Equal(-(int)ParseError.Chunk, outcomes[1].Error);
+            Assert.Equal(ErrorRule.Of(ParseError.Chunk), outcomes[1].Error);
             Assert.True(outcomes[2].Error < 0, $"a trailer without its colon: {outcomes[2].Error}");
-            Assert.Equal(-(int)ParseError.Status, outcomes[3].Error);
+            Assert.Equal(ErrorRule.Of(ParseError.Status), outcomes[3].Error);
             Assert.Equal(Emsgsize, outcomes[4].Error);
             Assert.Equal(Emsgsize, outcomes[5].Error);
             Assert.Equal(0, outcomes[6].Error);

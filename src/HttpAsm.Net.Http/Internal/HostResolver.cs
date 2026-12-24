@@ -59,13 +59,13 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
         }
         catch (SocketException e)
         {
-            throw new HttpRequestException($"The name '{name}' did not resolve: {e.Message}", e);
+            throw new HttpRequestException(HttpRequestError.NameResolutionError, $"The name '{name}' did not resolve: {e.Message}", e);
         }
         // IPv4 first when the name has it (as before IPv6 was served); else IPv6 (2026-12-18). An answer with neither -
         // a resolver's empty list - names no server.
         var address = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork)
                       ?? addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetworkV6)
-                      ?? throw new HttpRequestException($"The name '{name}' resolved to no IPv4 or IPv6 address.");
+                      ?? throw new HttpRequestException(HttpRequestError.NameResolutionError, $"The name '{name}' resolved to no IPv4 or IPv6 address.");
         _names[name] = (address, now + (long)Lifetime.TotalMilliseconds);
         return address;
     }

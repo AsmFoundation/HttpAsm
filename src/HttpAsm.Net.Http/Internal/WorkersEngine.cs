@@ -1254,7 +1254,7 @@ internal sealed partial class WorkersEngine : IClientEngine
             else if (ProxyErrors.Is(error))
                 pending.Completion?.TrySetException(ProxyErrors.Failure(error, pending.Way));
             else
-                pending.Completion?.TrySetException(new HttpRequestException($"HttpAsm's client engine failed the request: {Errors.Describe(error)}."));
+                pending.Completion?.TrySetException(Errors.Failure(error, "HttpAsm's client engine failed the request"));
             return;
         }
         var content = ResponseBuilder.Content(new ReadOnlySpan<byte>(response->Body, checked((int)response->BodyLength)));

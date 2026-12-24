@@ -39,12 +39,13 @@ public sealed unsafe class UpstreamH2PingTests
         {
             peer.Handshake();
             int s = peer.Next().Stream;
+            var quiet = Stopwatch.StartNew();                       // before the last octets go: the client's silence begins later, however long this thread then waits for a CPU
             peer.SendHeaders(s, false, (":status", "200"));
             for (int i = 0; i < 2; i++)
             {
-                var quiet = Stopwatch.StartNew();                   // the client hears nothing more from here
                 H2Frame ping = peer.ExpectFrame(H2Peer.Ping);
                 pings.Enqueue((quiet.ElapsedMilliseconds, ping));
+                quiet.Restart();
                 peer.SendFrame(H2Peer.Ping, H2Peer.Ack, 0, ping.Payload);
             }
 
@@ -172,6 +173,8 @@ public sealed unsafe class UpstreamH2PingTests
     /// policy it sends none. Either way it answers the server's own PING (ACK, the same octets), and the keep-alive
     /// (1000 ms) closes it as without pings: they never keep an unused connection open.
     /// </summary>
+    /// <remarks>Counted are the pings that come after the client's ACK: it reads the server's PING behind the answer, so only from there on does it know that nothing waits. One sent before
+    /// is a ping for the request, which either policy asks for once its answer is late - as it is where the machine is.</remarks>
     /// <param name="always">HTTPASM_UPSTREAM_PING_ALWAYS set.</param>
     [Theory]
     [InlineData(false)]
@@ -205,7 +208,11 @@ public sealed unsafe class UpstreamH2PingTests
                         continue;
                     }
 
-                    pings.Enqueue(idle.ElapsedMilliseconds);
+                    if (answered != null)
+                    {
+                        pings.Enqueue(idle.ElapsedMilliseconds);
+                    }
+
                     peer.SendFrame(H2Peer.Ping, H2Peer.Ack, 0, frame.Payload);
                 }
             }

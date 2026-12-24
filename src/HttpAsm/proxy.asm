@@ -682,7 +682,7 @@ httpasm_proxy_handler:
     add     rsp, 16
     test    eax, eax
     jz      .done
-    ; Refused, nothing sent: -HTTPASM_ERROR_* (the HTTP/1.1 writer refused a field an HTTP/2
+    ; Refused, nothing sent: -(HTTPASM_ERROR_RULE + a rule) (the HTTP/1.1 writer refused a field an HTTP/2
     ; request may carry), -ENOMEM, -ECANCELED (the server stops).
     mov     esi, 502
     cmp     eax, -ENOMEM

@@ -297,7 +297,7 @@ public sealed unsafe class UpstreamTests
             Assert.Equal(502, c.ReadResponse().Status);
         }
 
-        Assert.Contains(-25, forwarder.Errors);            // -HTTPASM_ERROR_STATUS
+        Assert.Contains(ErrorRule.Of(ParseError.Status), forwarder.Errors);
     }
 
     /// <summary>
