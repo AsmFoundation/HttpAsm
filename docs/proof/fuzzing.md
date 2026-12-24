@@ -78,7 +78,7 @@ answer itself. An error that says that nothing was sent must be true.
 
 `pinned` plays a hostile origin to callers who keep a connection from one message to the next, as NTLM needs. A message that names a connection
 must come over that one, right behind the message whose answer named it, once or not at all, and nobody else's request between the two, whatever the origin
-said, and whatever the caller did with the connection: named it, gave it back, forgot it, or named it twice.
+said, and whatever the caller did with the connection: named it, gave it back, closed it, forgot it, or named it twice.
 
 ## In CI, and as tests
 

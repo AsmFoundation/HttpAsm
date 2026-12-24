@@ -5,18 +5,21 @@
  * answer named; somebody else's requests go beside them.
  *
  * What an authenticated connection says it says in its user's name. So, for every input:
- *   - a message that names a connection comes over that one, right behind the message whose answer named it, once or not at all;
- *   - nobody else's request comes over a connection that waits for its caller;
- *   - a connection waits only after a 401 or a 407 in whose octets one of the two schemes stands;
+ *   - a message that names a connection comes over that one, right behind the message whose answer named it, once or not at all; not at all when the
+ *     connection was given back, or closed, before;
+ *   - nobody else's request comes over a connection that waits for its caller, and nobody's over one that its caller closed;
+ *   - a connection waits only after a 401 or a 407 in whose octets one of the two schemes stands, or after any other answer with a token behind
+ *     one's name: the server's last word;
  *   - -ENOTCONN is told of a message that names a connection, and only where nothing of it came; and -EBUSY never, for nobody here names a connection before
  *     its answer is whole;
  *   - done() - or a streamed answer's last call - comes once for each request, within 4 s, and every connection is closed by the client once the origin ended
  *     its side.
  *
  * The input. Its first octet: 1, the callers' answers are streamed; 2, their messages have content; 4, held for a 100 (Continue); 8, somebody else's
- * request beside each message; 16, a pool of one connection; 32, the next message is sent from inside the callback that ended the last. The second: two bits
- * for each answer that names a connection: 0, the next message names it; 1, it is given back first, and the next message names it all the same; 2, it is
- * forgotten, and the next message goes anywhere (in a pool of one connection there would be nowhere: 1 then); 3, two messages name it at once. The rest is what the origin says: a piece for each message as its head is there, and
+ * request beside each message; 16, a pool of one connection; 32, the next message is sent from inside the callback that ended the last; 64, what a caller
+ * would give back it closes instead. The second: two bits for each answer that names a connection: 0, the next message names it; 1, it is given back
+ * first, and the next message names it all the same; 2, it is forgotten, and the next message goes anywhere (in a pool of one connection there would be
+ * nowhere: 1 then); 3, two messages name it at once. The rest is what the origin says: a piece for each message as its head is there, and
  * one more once its content is. A piece ends with 0xFE and an octet: 0, the connection stays; 1, it ends (FIN); 2, a reset. 0xFE and 3: a pause, and the
  * piece goes on. An answer that is not whole when its piece ended, and does not end within MESSAGE_MS, is ended by the origin's FIN.
  */
@@ -43,7 +46,7 @@
 /* The requests of one input by their number, which their target says ("/7"): the caller's messages, the second one that names the same connection as each of
  * them, and somebody else's. */
 enum { STEPS = 4, DOUBLES = STEPS, STRANGERS = 2 * STEPS, IDS = 3 * STEPS };
-enum { STREAMED = 1, CONTENT = 2, HELD = 4, BESIDE = 8, NARROW = 16, INSIDE = 32 };     /* the first octet's bits */
+enum { STREAMED = 1, CONTENT = 2, HELD = 4, BESIDE = 8, NARROW = 16, INSIDE = 32, CLOSES = 64 };        /* the first octet's bits */
 enum { NAMES, GIVES_BACK, FORGETS, TWICE };                                             /* the second's */
 
 static httpasm_server *server;
@@ -52,7 +55,8 @@ static httpasm_upstream *upstreams[2];          /* [1]: a pool of one connection
 /* ---- The input in flight. */
 
 static uint8_t flags, choices;
-static int offered;                             /* whether one of the two schemes stands anywhere in what the origin says: an answer may be read from octets said behind the last one */
+enum { NAMED = 1, TOKEN = 2 };
+static int offered;                             /* whether one of the two schemes stands anywhere in what the origin says, and what may be a token behind one: an answer may be read from octets said behind the last one */
 
 /* What the origin says to each of the caller's messages: as its head is there, and as its content is. */
 static struct piece {
@@ -69,6 +73,7 @@ static struct call {
     _Atomic int names;                          /* the request whose answer named the connection that this one names; -1: none. Before it is posted */
     _Atomic int told;                           /* its answer pinned the connection it came over */
     _Atomic int released;                       /* that connection may be anybody's again: set before it is given back */
+    _Atomic int closed;                         /* it may be nobody's: set before it is closed */
     _Atomic int came;                           /* how often it came to the origin */
 } calls[IDS];
 static sem_t event;                             /* a call ended, or the caller has no more to send */
@@ -145,6 +150,7 @@ static void arrives(struct connection *c, int id, size_t content)
     if (names >= 0) {
         FUZZ_CHECK(before == names, "message %d names the connection of %d's answer, and came behind %d", id, names, before);
         FUZZ_CHECK(times == 1, "message %d, which names a connection, came %d times", id, times);
+        FUZZ_CHECK(!atomic_load(&calls[names].released) && !atomic_load(&calls[names].closed), "message %d came over the connection of %d's answer, whose caller had let go of it", id, names);
     } else if (before >= 0) {
         FUZZ_CHECK(!atomic_load(&calls[before].told) || atomic_load(&calls[before].released), "request %d came over the connection that %d's answer named", id, before);
     }
@@ -266,11 +272,12 @@ static void *origin_main(void *unused)
 
 static void goes_on(int id);
 
-/* gives_back: the connection that request id's answer named is anybody's again. */
+/* gives_back: the connection that request id's answer named is anybody's again, or closes. */
 static void gives_back(int id)
 {
-    atomic_store(&calls[id].released, 1);
-    FUZZ_CHECK(httpasm_upstream_unpin(server, calls[id].number) == 0, "the connection of %d's answer cannot be given back", id);
+    int (*const lets_go)(httpasm_server *, uint64_t) = flags & CLOSES ? httpasm_upstream_unpin_close : httpasm_upstream_unpin;
+    atomic_store(flags & CLOSES ? &calls[id].closed : &calls[id].released, 1);
+    FUZZ_CHECK(lets_go(server, calls[id].number) == 0, "nobody lets go of the connection of %d's answer", id);
 }
 
 /* ends: a request's end: a message's leads to the next one, here - inside the callback, before anybody hears of the end - or on the thread that waits. */
@@ -296,8 +303,7 @@ static void hears_head(struct call *call, const httpasm_client_response *respons
     if (call->number == 0)
         return;
     FUZZ_CHECK(id < STRANGERS, "somebody else's answer pins its connection");
-    FUZZ_CHECK(call->status == 401 || call->status == 407, "a %d pins its connection", call->status);
-    FUZZ_CHECK(offered, "a connection is pinned, and nobody offered either scheme");
+    FUZZ_CHECK(offered & (call->status == 401 || call->status == 407 ? NAMED : TOKEN), "a %d pins its connection, and the origin said nothing for it", call->status);
     atomic_store(&call->told, 1);
 }
 
@@ -412,14 +418,16 @@ static void set_up(void)
         connections[i].fd = -1;
 }
 
-/* offers: whether "NTLM" or "Negotiate", in any case, stands in octets[0..n), the marks of a pause in it passed over. */
+/* offers: whether "NTLM" or "Negotiate", in any case, stands in octets[0..n) (NAMED), and whitespace, a fold's too, and an octet that a token may have behind
+ * one of them (TOKEN); the marks of a pause in it passed over. */
 static int offers(const uint8_t *octets, size_t n)
 {
     static const char *const names[2] = { "ntlm", "negotiate" };
+    int found = 0;
     for (int which = 0; which < 2; which++)
         for (size_t i = 0; i < n; i++) {
-            size_t k = 0;
-            for (size_t at = i; at < n && names[which][k] != 0; at++) {
+            size_t k = 0, at = i;
+            for (; at < n && names[which][k] != 0; at++) {
                 if (octets[at] == 0xFE && at + 1 < n && octets[at + 1] == 3)
                     at++;
                 else if ((octets[at] | 0x20) == names[which][k])
@@ -427,10 +435,22 @@ static int offers(const uint8_t *octets, size_t n)
                 else
                     break;
             }
-            if (names[which][k] == 0)
-                return 1;
+            if (names[which][k] != 0)
+                continue;
+            found |= NAMED;
+            int spaces = 0;
+            for (; at < n; at++) {
+                if (octets[at] == 0xFE && at + 1 < n && octets[at + 1] == 3)
+                    at++;
+                else if (octets[at] == ' ' || octets[at] == '\t' || octets[at] == '\r' || octets[at] == '\n')
+                    spaces++;
+                else
+                    break;
+            }
+            if (spaces > 0 && at < n && octets[at] != 0 && strchr("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/", octets[at]) != NULL)
+                found |= TOKEN;
         }
-    return 0;
+    return found;
 }
 
 /* waits: until every request that was posted has ended. */
@@ -490,6 +510,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         atomic_store(&call->ended, 0);
         atomic_store(&call->told, 0);
         atomic_store(&call->released, 0);
+        atomic_store(&call->closed, 0);
         atomic_store(&call->came, 0);
         atomic_store(&call->names, -1);
         call->error = call->status = 0;
