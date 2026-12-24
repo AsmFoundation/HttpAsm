@@ -493,7 +493,8 @@ ha_h1_fields:
     add     r14, r15
     mov     ecx, [r12 + h1ctx.mode]
     cmp     ecx, HA_H1_TRAILER
-    je      .next_line                      ; trailers carry no framing (RFC 9110 6.5.1)
+    jae     .next_line                      ; trailers carry no framing (RFC 9110 6.5.1); (M5's client, C5) a 2xx to
+                                            ; CONNECT's is ignored, whatever it holds (HA_H1_TUNNEL)
     cmp     ax, HA_FIELD_CONTENT_LENGTH
     je      .content_length
     cmp     ax, HA_FIELD_TRANSFER_ENCODING
@@ -648,9 +649,10 @@ ha_h1_fields:
     ; SP and keep the value (RFC9112-5.2-6): the CRLF before this line becomes SP SP in the
     ; buffer, so the previous field's value runs on into this line. Directly after the
     ; status-line there is no field to continue, and refusing is allowed (RFC9112-2.2-8). A
-    ; framing field is never joined: its rule already ran on the first line.
-    cmp     dword [r12 + h1ctx.mode], HA_H1_RESPONSE
-    jne     .obs_fold_refused
+    ; framing field is never joined: its rule already ran on the first line - but (M5's client, C5) in
+    ; a 2xx to CONNECT, where none runs.
+    test    dword [r12 + h1ctx.mode], 1
+    jnz     .obs_fold_refused               ; (h1.inc: a request's and a trailer section's are odd)
     mov     eax, [r12 + h1ctx.count]
     test    eax, eax
     jz      .obs_fold_refused
@@ -658,6 +660,8 @@ ha_h1_fields:
     shl     rax, 5
     add     rax, [r12 + h1ctx.fields]
     mov     [r12 + h1ctx.record], rax
+    cmp     dword [r12 + h1ctx.mode], HA_H1_TUNNEL
+    je      .obs_fold_join
     movzx   ecx, word [rax + httpasm_field.id]
     cmp     ecx, HA_FIELD_CONTENT_LENGTH
     je      .obs_fold_refused
@@ -665,6 +669,7 @@ ha_h1_fields:
     je      .obs_fold_refused
     cmp     ecx, HA_FIELD_CONNECTION
     je      .obs_fold_refused
+.obs_fold_join:
     mov     word [rbx + r13 - 2], 0x2020    ; the CRLF that ended the previous line
     lea     rdi, [rbx + r13]
     lea     rsi, [rbp + 2]

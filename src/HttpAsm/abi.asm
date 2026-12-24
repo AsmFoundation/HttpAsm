@@ -178,7 +178,9 @@ struct_sizes:
     dd httpasm_challenge_size                       ; 115-117: HTTP authentication (C5: semantics/challenge.asm, digest.asm)
     dd httpasm_auth_param_size
     dd httpasm_digest_request_size
-    dd 0, 0, 0, 0                                   ; 118-121: (C5) reserved for proxies
+    dd httpasm_upstream_proxy_size                  ; 118-121: (C5) proxies: an upstream's (tunnel.asm)
+    dd httpasm_socks_size                           ; 119: a SOCKS handshake (socks.asm)
+    dd 0, 0
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text

@@ -29,6 +29,7 @@
 ;   - The codecs are the core's, as the blocking client uses them (client.asm): the request
 ;     writer, the response parser, the chunked decoder, the trailer parser. The response is read
 ;     with the same rules, made resumable: a state per step (US_*), advanced as octets arrive.
+;   - (M5's client, C5) Behind a proxy a dial has a way to go between its connect and what follows one here: tunnel.asm's.
 ;
 ; Retries: a request goes to another connection only when it provably never left (the dial
 ; failed; a kept-alive connection was found closed before it was written), or when it is
@@ -90,8 +91,9 @@ section .text
 ;   known (HTTPASM_UPSTREAM_MEMBER_PLAIN, _TLS, - C3a - _H2C and - C4a - _H3, - C4c - raced ones), its reserved field zero; so is
 ;   the policy. The members are copied; a zero setting takes its default
 ;   (driver.inc's HA_UP_*). Each member's rest starts at 0 (not resting).
+;   (C5) A proxy between the members and the origin is ha_tunnel_create's to judge.
 ;   In: rdi = options, rsi = error (may be NULL).
-;   Out: rax = the upstream, or 0 with *error = -EINVAL (a check failed) or -ENOMEM.
+;   Out: rax = the upstream, or 0 with *error = -EINVAL (a check failed), -ENOMEM or (C5) -EOPNOTSUPP (HTTP/3 through a proxy).
 ; -----------------------------------------------------------------------------
 global httpasm_upstream_create:function (httpasm_upstream_create.end - httpasm_upstream_create)
 align 16
@@ -344,6 +346,16 @@ httpasm_upstream_create:
     test    rax, rax
     jz      .fail
 .keeps_nothing:
+    ; (C5) The members are proxies: how they lead to the origin, judged and copied.
+    mov     rsi, [rbx + httpasm_upstream_options.proxy]
+    test    rsi, rsi
+    jz      .no_proxy
+    mov     rdi, r13
+    call    ha_tunnel_create                ; eax = 0, -EINVAL, -EOPNOTSUPP or -ENOMEM
+    mov     r15d, eax
+    test    eax, eax
+    jnz     .fail                           ; (what it made goes with the upstream)
+.no_proxy:
     ; (C1) the lifetime (0: no limit, no default) and the flags, as given
     mov     eax, [rbx + httpasm_upstream_options.lifetime_ms]
     mov     [r13 + upstream.lifetime_ms], eax
@@ -442,9 +454,43 @@ upstream_free:
     mov     rdi, rbx
     call    ha_kept_free                    ; (C4e)
     mov     rdi, rbx
+    call    ha_tunnel_free                  ; (C5)
+    mov     rdi, rbx
     call    free wrt ..plt
     pop     rbx
     ret
+
+; -----------------------------------------------------------------------------
+; ha_up_wipe: (C5) octets that held a secret, zeroed before their memory goes back. None (rdi 0): nothing.
+;   In: rdi = the octets, or 0, rsi = their count. Keeps rdi. Clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+global ha_up_wipe:function hidden (ha_up_wipe.end - ha_up_wipe)
+align 16
+ha_up_wipe:
+    test    rdi, rdi
+    jz      .out
+    push    rdi
+    xor     eax, eax
+    mov     rcx, rsi
+    rep     stosb
+    pop     rdi
+.out:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_up_unsecret: (C5) a request's octets wiped, and its record's mark of a secret among them gone: what .bytes names from here on is none
+;   (HA_FREE_OCTETS: they are freed next).
+;   In: rdi = usend (UST_SECRET). Clobbers rax, rcx, rdx, rsi, rdi.
+; -----------------------------------------------------------------------------
+global ha_up_unsecret:function hidden (ha_up_unsecret.end - ha_up_unsecret)
+align 16
+ha_up_unsecret:
+    lock and dword [rdi + usend.stream], ~UST_SECRET    ; (locked: another thread may set UST_QUEUED)
+    mov     rsi, [rdi + usend.length]
+    mov     rdi, [rdi + usend.bytes]
+    jmp     ha_up_wipe                      ; (a tail call)
+.end:
 
 ; -----------------------------------------------------------------------------
 ; pool_free: a worker's pool goes - its three arrays and itself - and with it the pool's reference
@@ -559,6 +605,7 @@ httpasm_exchange_send:
     mov     rdx, r14
     xor     ecx, ecx                        ; the body copied: the caller's may go on return
     mov     r8d, HTTPASM_REQUEST_CLOSE      ; (C2) no expectation: an exchange's body is whole in hand
+    mov     r9, [rbp + upstream.forward]    ; (C5)
     call    up_prepare
     test    rax, rax
     js      .out                            ; -HTTPASM_ERROR_* (nothing sent) or -ENOMEM: eax holds it
@@ -592,8 +639,7 @@ httpasm_exchange_send:
     jmp     .out
 
 .no_memory_send:
-    mov     rdi, [r12 + usend.bytes]        ; the block, then the record: nothing was sent
-    call    free wrt ..plt
+    HA_FREE_OCTETS r12                      ; the block, then the record: nothing was sent
     mov     rdi, r12
     call    free wrt ..plt
     mov     eax, -ENOMEM
@@ -622,10 +668,12 @@ httpasm_exchange_send:
 ;   (C1's write side) A borrowed body (ecx = 1: httpasm_upstream_post_borrowed) is not copied: the
 ;   block holds the head alone, and the record names the caller's body, which the caller keeps
 ;   unchanged until done() - up_write sends the two pieces with one sendmsg.
+;   (C5) For an HTTP proxy that reads the requests the request-line names the whole URI (HTTPASM_REQUEST_ABSOLUTE), and the proxy's
+;   own credentials join the head (ha_tunnel_line): UST_SECRET marks a record that holds any.
 ;   In: rdi = request, rsi = body (the caller checked it: not NULL when length is not 0),
 ;       rdx = length, ecx = 1 to borrow the body, 0 to copy it, (C2) 2 for an upload's head alone;
 ;       r8d = the caller's flags kept: HTTPASM_REQUEST_CLOSE (an exchange's), and
-;       HTTPASM_REQUEST_EXPECT_CONTINUE too (a post's).
+;       HTTPASM_REQUEST_EXPECT_CONTINUE too (a post's); (C5) r9 = upstream.forward.
 ;   Out: rax = the record - .bytes, .length, .method, .close, .hold, .body and .body_length set; .next,
 ;   .error, .attempts, .upstream and .worker 0; .exchange, .done, .context and .started left for
 ;   the caller - or a negative rax: -HTTPASM_ERROR_* (the writer refused the request) or -ENOMEM,
@@ -638,6 +686,8 @@ PRE_CAP     equ 96      ; the serialized block's capacity
 PRE_BYTES   equ 104     ; the block
 PRE_TOTAL   equ 112     ; its octets: head and body
 PRE_KEEP    equ 120     ; (C2) the caller's flags kept (r8d at entry: the calls below clobber r8)
+PRE_SECRET  equ 124     ; (C5) UST_SECRET, or 0
+PRE_PROXY   equ 128     ; (C5) the HTTP proxy that reads it, or 0
 PRE_FRAME   equ 136     ; four pushes + 136: aligned for the calls
 ; httpasm_request must fit the room for its copy (PRE_CAP): a larger one fails the assembly ("TIMES
 ; value -1 is negative"). An assembly-time check, not an %if: the coverage build preprocesses each
@@ -655,7 +705,8 @@ up_prepare:
     mov     r14, rdx                        ; length
     mov     ebx, ecx                        ; borrow (1), copy (0) or (C2) an upload's head alone (2): rbx is the
                                             ; record only at the end
-    mov     [rsp + PRE_KEEP], r8d
+    mov     [rsp + PRE_KEEP], r8            ; (and PRE_SECRET 0: the flags' upper half is)
+    mov     [rsp + PRE_PROXY], r9
 
     ; The request with this client's framing (as httpasm_client_send frames it).
     lea     rdi, [rsp + PRE_REQUEST]
@@ -694,6 +745,9 @@ up_prepare:
     or      dword [rsp + PRE_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH
     mov     [rsp + PRE_REQUEST + httpasm_request.content_length], r14
 .framed:
+    cmp     qword [rsp + PRE_PROXY], 0
+    jne     .proxied
+.addressed:
 
     ; Serialized once, head then body in one block (a borrowed body: the head alone). The head's
     ; size is not known before writing it: its room starts at HA_UP_HEAD_ROOM and doubles until it
@@ -714,6 +768,9 @@ up_prepare:
     test    rax, rax
     jnz     .written
     mov     rdi, [rsp + PRE_BYTES]          ; too small: twice the head's room
+    cmp     dword [rsp + PRE_SECRET], 0
+    jne     .wipe_part
+.part_wiped:
     call    free wrt ..plt
     mov     rax, [rsp + PRE_CAP]
     sub     rax, r12
@@ -725,6 +782,9 @@ up_prepare:
     js      .refused
     mov     rdi, [rsp + PRE_BYTES]
     add     rdi, rax
+    cmp     qword [rsp + PRE_PROXY], 0
+    jne     .credentials
+.head_whole:
     mov     rsi, r13
     mov     rcx, r12
     rep     movsb                           ; the body after the head (nothing for none, or borrowed)
@@ -780,6 +840,8 @@ up_prepare:
     cmovz   rcx, rax
     mov     [rbx + usend.body], rcx
     ; (M5's client, C2) Not streamed (httpasm_upstream_post_streamed sets its own), no stream yet.
+    mov     eax, [rsp + PRE_SECRET]
+    mov     [rbx + usend.stream], rax       ; (C5: a secret's mark, or 0; and .read_flags)
     xor     eax, eax
     mov     [rbx + usend.on_body], rax
     mov     [rbx + usend.stream_conn], rax
@@ -788,7 +850,6 @@ up_prepare:
     mov     [rbx + usend.lent], rax
     mov     [rbx + usend.lent_capacity], rax
     mov     [rbx + usend.lent_filled], rax
-    mov     [rbx + usend.stream], rax       ; (and .read_flags)
     mov     [rbx + usend.drain_left], rax
     mov     [rbx + usend.drain_ms], rax     ; (and .drain_pad)
     ; (C2) No upload (httpasm_upstream_post_upload sets its own): stream_release reads .pieces_out for every stream.
@@ -807,15 +868,46 @@ up_prepare:
     mov     rax, rbx
     jmp     .out
 
+.proxied:
+    ; (C5) To an HTTP proxy that reads it: the whole URI, and the proxy's credentials in a line of ours, whose room is behind the head
+    ; with the body's (r12 counts it until .head_whole).
+    or      dword [rsp + PRE_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_ABSOLUTE
+    mov     rdi, [rsp + PRE_PROXY]
+    lea     rsi, [rsp + PRE_REQUEST]
+    call    ha_tunnel_line                  ; rax = the line's octets, or 0: none of ours; edx = UST_SECRET or 0
+    mov     [rsp + PRE_SECRET], edx
+    mov     [rsp + PRE_TOTAL], rax          ; (the line's, until the total is known)
+    add     r12, rax
+    jmp     .addressed
+.credentials:
+    mov     rcx, [rsp + PRE_TOTAL]
+    test    rcx, rcx
+    jz      .head_whole
+    sub     r12, rcx
+    mov     rsi, [rsp + PRE_PROXY]
+    call    ha_tunnel_line_put              ; rdi = the head's end now
+    mov     rax, rdi
+    sub     rax, [rsp + PRE_BYTES]          ; its octets
+    jmp     .head_whole
+.wipe_part:
+    mov     rsi, [rsp + PRE_CAP]            ; part of a head with the caller's own credentials in it
+    call    ha_up_wipe                      ; (rdi kept)
+    jmp     .part_wiped
 .refused:
     mov     rbx, rax                        ; -HTTPASM_ERROR_* (rax, sign-extended): nothing sent
+    jmp     .free_bytes
+.no_memory_bytes:
+    mov     rbx, -ENOMEM                    ; (all 64 bits: the callers test rax's sign)
+.free_bytes:
     mov     rdi, [rsp + PRE_BYTES]
+    cmp     dword [rsp + PRE_SECRET], 0
+    je      .free_plain
+    mov     rsi, [rsp + PRE_CAP]
+    call    ha_up_wipe
+.free_plain:
     call    free wrt ..plt
     mov     rax, rbx
     jmp     .out
-.no_memory_bytes:
-    mov     rdi, [rsp + PRE_BYTES]
-    call    free wrt ..plt
 .no_memory:
     mov     rax, -ENOMEM                    ; (all 64 bits: the callers test rax's sign)
 .out:
@@ -928,6 +1020,7 @@ httpasm_upstream_post:
     mov     rdx, r14
     mov     ecx, [rsp + PST_MODE]           ; borrowed (httpasm_upstream_post_borrowed) or copied
     mov     r8d, HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE  ; (C2) a post's expectation kept
+    mov     r9, [rbp + upstream.forward]    ; (C5)
     call    up_prepare
     test    rax, rax
     js      .out                            ; -HTTPASM_ERROR_* or -ENOMEM: eax holds it
@@ -976,8 +1069,7 @@ httpasm_upstream_post:
     ; it. The post's reference goes, then the block and the record; the caller hears -ECANCELED.
     mov     rdi, rbp
     call    httpasm_upstream_destroy
-    mov     rdi, [r12 + usend.bytes]
-    call    free wrt ..plt
+    HA_FREE_OCTETS r12
     mov     rdi, r12
     call    free wrt ..plt
     mov     eax, -ECANCELED
@@ -1174,6 +1266,7 @@ httpasm_upstream_post_streamed:
     shr     ecx, 1
     and     ecx, 1                          ; up_prepare's mode: 1 lent (HTTPASM_UPSTREAM_STREAM_LENT), 0 copied
     mov     r8d, HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE  ; (C2) a post's expectation kept
+    mov     r9, [rbp + upstream.forward]    ; (C5)
     call    up_prepare
     test    rax, rax
     js      .out                            ; -HTTPASM_ERROR_* or -ENOMEM: eax holds it
@@ -1190,7 +1283,7 @@ httpasm_upstream_post_streamed:
     jz      .mode_set
     mov     eax, UST_PULL
 .mode_set:
-    mov     [r12 + usend.stream], eax       ; (no other thread knows the record yet: a plain store)
+    or      [r12 + usend.stream], eax       ; (no other thread knows the record yet: a plain store; C5: beside a secret's mark)
     mov     [r12 + usend.upstream], rbp
     mov     rdi, rbp
     call    ha_up_retain                    ; the post's reference, until the worker's pool has one
@@ -1419,6 +1512,7 @@ httpasm_upstream_post_upload:
     mov     rdx, r14
     mov     ecx, 2                          ; up_prepare's mode 2: the head alone, framed for the pieces
     mov     r8d, HTTPASM_REQUEST_CLOSE | HTTPASM_REQUEST_EXPECT_CONTINUE  ; (C2) a post's expectation kept
+    mov     r9, [rbp + upstream.forward]    ; (C5)
     call    up_prepare
     test    rax, rax
     js      .out                            ; -HTTPASM_ERROR_* or -ENOMEM: eax holds it
@@ -1444,7 +1538,7 @@ httpasm_upstream_post_upload:
     jz      .mode_set
     or      eax, UST_PULL
 .mode_set:
-    mov     [r12 + usend.stream], eax       ; (no other thread knows the record yet: a plain store)
+    or      [r12 + usend.stream], eax       ; (no other thread knows the record yet: a plain store; C5: beside a secret's mark)
     mov     [r12 + usend.upstream], rbp
     mov     rdi, rbp
     call    ha_up_retain                    ; the post's reference, until the worker's pool has one
@@ -1481,8 +1575,7 @@ httpasm_upstream_post_upload:
     mov     qword [rcx], 0                  ; refused: no stream
     mov     rdi, rbp
     call    httpasm_upstream_destroy
-    mov     rdi, [r12 + usend.bytes]
-    call    free wrt ..plt
+    HA_FREE_OCTETS r12
     mov     rdi, r12
     call    free wrt ..plt
     mov     eax, -ECANCELED
@@ -1595,10 +1688,8 @@ ha_up_posted:
     mov     r13, r12
     mov     r12, [r13 + usend.next]
     mov     qword [r13 + usend.next], 0     ; (a waiting list chains it anew: up_dispatch)
-    cmp     qword [r13 + usend.done], 0
-    je      .cancel_record                  ; (C1) a cancel, not a request
-    cmp     qword [r13 + usend.done], HA_POST_PIECE
-    je      .piece                          ; (C2) an upload's piece: taken while stopping too
+    cmp     qword [r13 + usend.done], HA_POST_TUNNEL
+    jbe     .no_request                     ; (no done() is there) a cancel, an upload's piece or (C5) on_tunnel's answer
     test    dword [r13 + usend.stream], UST_HEAD
     jnz     .stream_control                 ; (C2) a resume or read of a body on its way: served while stopping too
     cmp     dword [rbx + worker.stopping], 0
@@ -1627,6 +1718,14 @@ ha_up_posted:
 .cancel:
     mov     rdi, r13
     call    post_cancel
+    jmp     .each
+.no_request:
+    cmp     qword [r13 + usend.done], HA_POST_PIECE
+    je      .piece                          ; (C2) an upload's piece: taken while stopping too
+    jb      .cancel_record                  ; (C1) a cancel, not a request
+    mov     rdi, rbx                        ; (C5) on_tunnel's answer: a dial on its way goes on while stopping too
+    mov     rsi, r13
+    call    ha_tunnel_answered
     jmp     .each
 .cancel_record:
     ; Ended here even while stopping: a request still on its way finishes within the grace, and a
@@ -1886,6 +1985,8 @@ post_cancel:
     je      .record
     cmp     qword [rdi + usend.done], HA_POST_PIECE
     je      .piece                          ; (C2) an upload's piece
+    cmp     qword [rdi + usend.done], HA_POST_TUNNEL
+    je      ha_tunnel_answer_free           ; (C5: a tail call) on_tunnel's answer: its dial ended with the worker
     test    dword [rdi + usend.stream], UST_HEAD
     jnz     .stream                         ; (C2) a stream's resume or read: no new request
     test    dword [rdi + usend.stream], UST_UPLOAD
@@ -1899,8 +2000,7 @@ post_cancel:
     xor     edx, edx                        ; no answer
     mov     ecx, -ECANCELED
     call    [rbx + usend.done]
-    mov     rdi, [rbx + usend.bytes]
-    call    free wrt ..plt
+    HA_FREE_OCTETS rbx
     mov     rdi, rbx
     pop     rbx
     jmp     free wrt ..plt                  ; (a tail call: the record last)
@@ -2275,6 +2375,10 @@ up_dispatch:
 .fail_fast:
     mov     rdi, r12
     mov     esi, eax
+    cmp     qword [rcx + upstream.proxy], 0
+    je      .whose
+    sub     esi, HTTPASM_ERROR_PROXY        ; (C5) the proxy could not be reached, whatever the origin
+.whose:
     call    up_fail_request
     jmp     .out
 .none:
@@ -2308,6 +2412,10 @@ up_dispatch:
     jmp     .out
 .give_up:
     mov     esi, -ECONNREFUSED
+    cmp     qword [rcx + upstream.proxy], 0
+    je      .refusal
+    sub     esi, HTTPASM_ERROR_PROXY        ; (C5) no proxy would take it
+.refusal:
     mov     eax, -ETIMEDOUT
     cmp     r15d, 2
     cmove   esi, eax
@@ -2933,28 +3041,61 @@ may_repeat:
 ; =============================================================================
 
 ; -----------------------------------------------------------------------------
-; utls_start: a TLS member's connection, its dial done: its block (TLS_ALIGN-aligned, the header
-;   zeroed), the engine started under the upstream's configuration and options
-;   (httpasm_tls13_client_init), upx.tls set, and the handshake begun (utls_handshake: the
+; utls_start: a TLS member's connection, its dial done: its layer (utls_layer) under the upstream's configuration and
+;   options, and the handshake begun (utls_handshake: the
 ;   ClientHello out). No memory: the request fails with -ENOMEM, as a post that finds none does;
 ;   a start the engine refuses (its random source failed, or a configuration with a trust store
 ;   and options naming no server: nothing to judge the certificate by) fails it with -EINVAL.
-;   In: rdi = conn (US_CONNECTING, dialed; C4c: or US_HELD). Clobbers the caller-saved registers.
+;   In: rdi = conn (US_CONNECTING, dialed; C4c: or US_HELD; C5: or its tunnel open). Clobbers the caller-saved registers.
 ;   Keeps rbx, rbp, r12-r15. (C4c: ha_up_tls_start to race.asm.)
 ; -----------------------------------------------------------------------------
 global ha_up_tls_start:function hidden
 align 16
 ha_up_tls_start:
 utls_start:
+    push    rbx                             ; one push: aligned for the calls
+    mov     rbx, rdi
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    mov     rsi, [rax + upstream.tls_config]
+    mov     rdx, [rax + upstream.tls_options]
+    call    utls_layer                      ; eax = 0, -ENOMEM or -EINVAL
+    mov     rdi, rbx
+    test    eax, eax
+    jnz     .fail
+    call    utls_handshake
+    pop     rbx
+    ret
+.fail:
+    mov     esi, eax
+    mov     edx, UF_NONE
+    call    up_fail
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; utls_layer: a TLS layer on top of a connection: its block (TLS_ALIGN-aligned, the header
+;   zeroed), the engine started under a configuration and options (httpasm_tls13_client_init), upx.tls the new layer,
+;   its hello due (US_HS_SEND: the caller runs the handshake). (C5) The layer that was there, a proxy's, is the one below
+;   from here on (tlsc.under); and what the tunnel had for the origin's side already - octets behind the answer that opened
+;   it - leaves the connection's input for the layer's own: they are its first records.
+;   In: rdi = conn, rsi = httpasm_tls13_client_config *, rdx = httpasm_tls13_client_options * or 0. Out: eax = 0; -ENOMEM, or
+;   -EINVAL (the engine refused to start: utls_start says when), the connection as it was.
+;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15. (C5: ha_up_tls_layer to tunnel.asm.)
+; -----------------------------------------------------------------------------
+global ha_up_tls_layer:function hidden
+align 16
+ha_up_tls_layer:
+utls_layer:
     push    rbx
     push    r12
     push    r13
-    sub     rsp, 16                         ; posix_memalign's answer; three pushes + 16: aligned
+    push    r14
+    sub     rsp, 24                         ; posix_memalign's answer; four pushes + 24: aligned
     mov     rbx, rdi
-    mov     rax, [rbx + UPX + upx.pool]
-    mov     r13, [rax + upool.upstream]
-    mov     rcx, [r13 + upstream.tls_config]
-    mov     rdx, [rcx + httpasm_tls13_client_config.memory]
+    mov     r13, rsi                        ; the configuration
+    mov     r14, rdx                        ; the options
+    mov     rdx, [r13 + httpasm_tls13_client_config.memory]
     add     rdx, TLSC_SIZE + TLS_IN_SIZE
     mov     rdi, rsp
     mov     esi, TLS_ALIGN
@@ -2966,38 +3107,47 @@ utls_start:
     xor     eax, eax                        ; the wipe, never garbage
     mov     ecx, tlsc_size / 8
     rep     stosq
-    mov     rcx, [r13 + upstream.tls_config]
-    mov     rax, [rcx + httpasm_tls13_client_config.memory]
+    mov     rax, [r13 + httpasm_tls13_client_config.memory]
     lea     rax, [r12 + TLSC_SIZE + rax]
     mov     [r12 + tlsc.tin], rax
     mov     rdi, r12
-    mov     rsi, rcx                        ; the configuration
+    mov     rsi, r13                        ; the configuration
     lea     rdx, [r12 + TLSC_SIZE]
-    mov     rcx, [rcx + httpasm_tls13_client_config.memory]
-    mov     r8, [r13 + upstream.tls_options]
+    mov     rcx, [r13 + httpasm_tls13_client_config.memory]
+    mov     r8, r14
     call    httpasm_tls13_client_init       ; 0, or -1 / -3 (no session is offered: never -2)
     test    eax, eax
     jnz     .refused
+    mov     rcx, [rbx + conn.rlen]
+    test    rcx, rcx
+    jnz     .came                           ; (C5)
+.hello:
+    mov     rax, [rbx + UPX + upx.tls]
+    mov     [r12 + tlsc.under], rax         ; (C5: a proxy's layer, or 0)
     mov     [rbx + UPX + upx.tls], r12
     mov     dword [rbx + conn.state], US_HS_SEND
-    mov     rdi, rbx
-    call    utls_handshake
+    xor     eax, eax
     jmp     .out
+.came:
+    ; (tunnel.asm reads no more at once than fits here: TUNNEL_READ)
+    mov     [r12 + tlsc.tin_len], rcx
+    mov     rdi, [r12 + tlsc.tin]
+    mov     rsi, [rbx + conn.rbuf]
+    rep     movsb
+    mov     [rbx + conn.rlen], rcx          ; 0
+    jmp     .hello
 .refused:
     mov     rdi, r12
     call    httpasm_tls13_wipe              ; a start whose draw failed wrote the connection
     mov     rdi, r12
     call    free wrt ..plt
-    mov     esi, -EINVAL
-    jmp     .fail
+    mov     eax, -EINVAL
+    jmp     .out
 .no_memory:
-    mov     esi, -ENOMEM
-.fail:
-    mov     rdi, rbx
-    mov     edx, UF_NONE
-    call    up_fail
+    mov     eax, -ENOMEM
 .out:
-    add     rsp, 16
+    add     rsp, 24
+    pop     r14
     pop     r13
     pop     r12
     pop     rbx
@@ -3006,24 +3156,31 @@ utls_start:
 ; -----------------------------------------------------------------------------
 ; utls_flush: the engine's output to the socket, as much as it takes now (sendto, MSG_NOSIGNAL |
 ;   MSG_DONTWAIT: a vanished server is an error code, never SIGPIPE, and nothing waits), each part
-;   sent taken off it (httpasm_tls13_output_done).
-;   In: rdi = conn (upx.tls set). Out: rax = 0 when all of it went; 1 when the socket is full (the
-;   rest stays queued: the caller waits for OUT); the socket's -errno. Clobbers the caller-saved
+;   sent taken off it (httpasm_tls13_output_done). (C5) A layer over another seals its records into that one instead, whose own
+;   then go the same way: all of it went once neither has any left.
+;   In: rdi = conn (upx.tls set); (C5) utls_layer_flush: rsi = one of its layers. Out: rax = 0 when all of it went; 1 when the
+;   socket is full (the
+;   rest stays queued: the caller waits for OUT); the socket's -errno, (C5) or -ENOTCONN: the layer below takes no data any more.
+;   Clobbers the caller-saved
 ;   registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_up_tls_flush:function hidden
 align 16
 ha_up_tls_flush:
 utls_flush:
+    mov     rsi, [rdi + UPX + upx.tls]
+utls_layer_flush:
     push    rbx
     push    r12
     sub     rsp, 24                         ; [rsp] the output's address; two pushes + 24: aligned
     mov     rbx, rdi
-    mov     r12, [rbx + UPX + upx.tls]
+    mov     r12, rsi
 .more:
     mov     rdi, r12
     mov     rsi, rsp
     call    httpasm_tls13_output            ; rax = the octets queued (0: none)
+    cmp     qword [r12 + tlsc.under], 0
+    jne     .layer
     test    rax, rax
     jz      .out
     mov     edi, [rbx + conn.fd]
@@ -3051,11 +3208,42 @@ utls_flush:
     pop     r12
     pop     rbx
     ret
+.layer:
+    ; (C5) Over another layer: into that one, as much as its output has room for; when it has none, or nothing is left here, its own
+    ; records go first.
+    test    rax, rax
+    jz      .below
+    mov     rdi, [r12 + tlsc.under]
+    mov     rsi, [rsp]
+    mov     rdx, rax
+    call    httpasm_tls13_send              ; the octets it took (0: its output is full); -1: it takes none any more
+    test    rax, rax
+    js      .closed
+    jz      .room
+    mov     rdi, r12
+    mov     rsi, rax
+    call    httpasm_tls13_output_done
+    jmp     .more
+.room:
+    mov     rdi, rbx
+    mov     rsi, [r12 + tlsc.under]
+    call    utls_layer_flush
+    test    rax, rax
+    jz      .more
+    jmp     .out                            ; the socket is full, or failed
+.below:
+    mov     rdi, rbx
+    mov     rsi, [r12 + tlsc.under]
+    call    utls_layer_flush
+    jmp     .out
+.closed:
+    mov     rax, -ENOTCONN
+    jmp     .out
 
 ; -----------------------------------------------------------------------------
 ; utls_record: one whole record from tin to the engine (httpasm_tls13_receive opens it in place),
 ;   as client.asm's ct_record, a session ticket not saved (no session is resumed here).
-;   In: rdi = conn (upx.tls set). Out: eax = the event's kind (HTTPASM_TLS_EVENT_*: DATA with
+;   In: rdi = conn (upx.tls set); (C5) utls_layer_record: rsi = one of its layers. Out: eax = the event's kind (HTTPASM_TLS_EVENT_*: DATA with
 ;   tlsc.pt and pt_len set to its plaintext; CLOSED with TC_PEER_CLOSED set); -1 when tin holds no
 ;   whole record (the partial one moved to tin's start, so tin's room takes the rest); or -2 for
 ;   the connection's failure, TC_FAILED set and rdx = its code, -(HTTPASM_ERROR_TLS_ALERT + the
@@ -3064,11 +3252,12 @@ utls_flush:
 ; -----------------------------------------------------------------------------
 align 16
 utls_record:
+    mov     rsi, [rdi + UPX + upx.tls]
+utls_layer_record:
     push    rbx
     push    r12
     sub     rsp, 40                         ; [rsp] the event (32); two pushes + 40: aligned
-    mov     rbx, rdi
-    mov     r12, [rbx + UPX + upx.tls]
+    mov     r12, rsi
     mov     rsi, [r12 + tlsc.tin]
     mov     rax, [r12 + tlsc.tin_off]
     mov     rdx, [r12 + tlsc.tin_len]
@@ -3134,14 +3323,22 @@ utls_record:
 ; -----------------------------------------------------------------------------
 ; utls_fill: the socket's octets into tin's room (recvfrom, MSG_DONTWAIT). Called only when tin
 ;   holds no whole record, the partial one at tin's start: tin's room holds a record whole (the
-;   engine refuses a longer one at its header), so it is never full here.
-;   In: rdi = conn (upx.tls set). Out: rax = octets read (> 0); 0 at the end of the stream;
-;   -EAGAIN; the socket's -errno. Clobbers rax, rcx, rdx, rsi, rdi, r8-r11. Keeps the rest.
+;   engine refuses a longer one at its header), so it is never full here. (C5) A layer over another is filled with that one's
+;   plaintext, which it reads from the socket until there is none (utls_layer_recv): so this layer's reader waits for the socket
+;   only once both are empty. A TLS failure of the layer below is told as a broken connection: it says nothing of this one's server.
+;   In: rdi = conn (upx.tls set); (C5) utls_layer_fill: rsi = one of its layers. Out: rax = octets read (> 0); 0 at the end of the
+;   stream;
+;   -EAGAIN; the socket's -errno. Clobbers rax, rcx, rdx, rsi, rdi, r8-r11 (C5: over a layer, the caller-saved registers). Keeps the
+;   rest.
 ; -----------------------------------------------------------------------------
 align 16
 utls_fill:
+    mov     rsi, [rdi + UPX + upx.tls]
+utls_layer_fill:
     push    rbx
-    mov     rbx, [rdi + UPX + upx.tls]
+    mov     rbx, rsi
+    cmp     qword [rbx + tlsc.under], 0
+    jne     .layer
     mov     edi, [rdi + conn.fd]
 .again:
     mov     rsi, [rbx + tlsc.tin]
@@ -3161,26 +3358,42 @@ utls_fill:
 .out:
     pop     rbx
     ret
+.layer:
+    mov     rsi, [rbx + tlsc.tin]
+    add     rsi, [rbx + tlsc.tin_len]
+    mov     edx, TLS_IN_SIZE
+    sub     rdx, [rbx + tlsc.tin_len]
+    mov     rcx, [rbx + tlsc.under]
+    call    utls_layer_recv                 ; (one push: aligned) as the socket answers, or a TLS failure's code
+    cmp     rax, -4095
+    jge     .judge
+    mov     rax, -ECONNRESET                ; (below every errno: that code)
+.judge:
+    test    rax, rax
+    jle     .out
+    add     [rbx + tlsc.tin_len], rax
+    jmp     .out
 
 ; -----------------------------------------------------------------------------
-; utls_handshake: the TLS handshake as far as the socket lets it go now - the engine's flights out
-;   (utls_flush), the server's records in (utls_fill) and to the engine (utls_record) - until
-;   CONNECTED: then our last flight out, the protocol checked (none chosen, or "http/1.1": any
-;   other is not this client's to speak, -EPROTO), and the connection's request sent (US_SENDING,
-;   up_write). A full socket waits for OUT (US_HS_SEND), an empty one for IN (US_HANDSHAKE). The
-;   server's close or a socket error ends the dial as a failed one (up_fail, UF_DIAL: the member
-;   rests, the request goes elsewhere); a TLS failure - an alert of ours or the server's - fails
-;   the request with its code, ours sent first (best effort): the next member would answer alike.
-;   In: rdi = conn (US_HS_SEND or US_HANDSHAKE, upx.tls set). Clobbers the caller-saved
-;   registers. Keeps rbx, rbp, r12-r15.
+; utls_shake: the top layer's TLS handshake as far as the socket lets it go now: the engine's flights out
+;   (utls_flush), the server's records in (utls_fill) and to the engine (utls_record), until CONNECTED and our last flight
+;   is out. (C5: apart from what a member's handshake leads to, utls_handshake, for a proxy's leads elsewhere: ha_up_tls_shake
+;   to tunnel.asm.)
+;   In: rdi = conn (US_HS_SEND or US_HANDSHAKE, upx.tls set). Out: eax = 0: it ended well; 1: it waits, for OUT with a full
+;   socket (US_HS_SEND), for IN with an empty one (US_HANDSHAKE), the events asked for; 2: it failed: esi = the error - the
+;   socket's, -ECONNRESET at the server's close, a TLS failure's code (our alert sent first, best effort), -EPROTO for data
+;   before its time -, edx = UF_DIAL for the first two, else UF_NONE.
+;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
-UH_NAME     equ 0       ; httpasm_tls13_alpn's answer: the protocol's name; or a failure's code
-UH_FRAME    equ 8       ; two pushes + 8: aligned for the calls
+USH_CODE    equ 0       ; a failure's code
+USH_FRAME   equ 8       ; two pushes + 8: aligned for the calls
+global ha_up_tls_shake:function hidden
 align 16
-utls_handshake:
+ha_up_tls_shake:
+utls_shake:
     push    rbx
     push    r12
-    sub     rsp, UH_FRAME
+    sub     rsp, USH_FRAME
     mov     rbx, rdi
     mov     r12, [rbx + UPX + upx.tls]
 .flush:
@@ -3223,8 +3436,61 @@ utls_handshake:
 .interest:
     mov     rdi, rbx
     call    ha_set_interest
+    mov     eax, 1
     jmp     .out
 .connected:
+    xor     eax, eax
+    jmp     .out
+.unexpected:
+    mov     esi, -EPROTO
+    mov     edx, UF_NONE
+    jmp     .failed
+.tls_failed:
+    mov     [rsp + USH_CODE], rdx
+    mov     rdi, rbx
+    call    utls_flush                      ; our alert, if ours (best effort)
+    mov     esi, [rsp + USH_CODE]
+    mov     edx, UF_NONE
+    jmp     .failed
+.closed:
+    mov     esi, -ECONNRESET
+    mov     edx, UF_DIAL
+    jmp     .failed
+.io_failed:
+    mov     esi, eax
+    mov     edx, UF_DIAL
+.failed:
+    mov     eax, 2
+.out:
+    add     rsp, USH_FRAME
+    pop     r12
+    pop     rbx
+    ret
+
+; -----------------------------------------------------------------------------
+; utls_handshake: a member's TLS handshake as far as the socket lets it go now (utls_shake) - until
+;   CONNECTED: then the protocol checked (none chosen, or "http/1.1": any
+;   other is not this client's to speak, -EPROTO), and the connection's request sent (US_SENDING,
+;   up_write). A full socket waits for OUT (US_HS_SEND), an empty one for IN (US_HANDSHAKE). The
+;   server's close or a socket error ends the dial as a failed one (up_fail, UF_DIAL: the member
+;   rests, the request goes elsewhere); a TLS failure - an alert of ours or the server's - fails
+;   the request with its code, ours sent first (best effort): the next member would answer alike.
+;   In: rdi = conn (US_HS_SEND or US_HANDSHAKE, upx.tls set). Clobbers the caller-saved
+;   registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+UH_NAME     equ 0       ; httpasm_tls13_alpn's answer: the protocol's name
+UH_FRAME    equ 8       ; two pushes + 8: aligned for the calls
+align 16
+utls_handshake:
+    push    rbx
+    push    r12
+    sub     rsp, UH_FRAME
+    mov     rbx, rdi
+    call    utls_shake                      ; eax = 0 it ended, 1 it waits, 2 it failed: esi = the error, edx = the kind
+    cmp     eax, 1
+    je      .out
+    ja      .fail
+    mov     r12, [rbx + UPX + upx.tls]
     mov     rdi, r12
     lea     rsi, [rsp + UH_NAME]
     call    httpasm_tls13_alpn              ; rax = the name's octets (0: none chosen)
@@ -3301,21 +3567,6 @@ utls_handshake:
 .unexpected:
     mov     esi, -EPROTO
     mov     edx, UF_NONE
-    jmp     .fail
-.tls_failed:
-    mov     [rsp + UH_NAME], rdx            ; the failure's code
-    mov     rdi, rbx
-    call    utls_flush                      ; our alert, if ours (best effort)
-    mov     esi, [rsp + UH_NAME]
-    mov     edx, UF_NONE
-    jmp     .fail
-.closed:
-    mov     esi, -ECONNRESET
-    mov     edx, UF_DIAL
-    jmp     .fail
-.io_failed:
-    mov     esi, eax
-    mov     edx, UF_DIAL
 .fail:
     ; (C3a step 4) A connection that waited to learn its protocol fails its whole queue on a TLS failure or a
     ; protocol it cannot speak (UF_NONE becomes UH2_REFUSED): the next connection would meet the same; a dial's
@@ -3340,6 +3591,7 @@ utls_handshake:
 ;   read (utls_fill) when tin holds no whole one; records with no plaintext (a session ticket, a
 ;   key update) taken on the way, what the engine queues for them sent as far as the socket takes
 ;   it (the rest goes with the next flush).
+;   (C5) utls_layer_recv: the same of one of the connection's layers, rcx: a proxy's, below an origin's (utls_fill).
 ;   In: rdi = conn (upx.tls set), rsi = where, rdx = the room (> 0). Out: rax = octets copied
 ;   (> 0); 0 at the server's close_notify (the end of the stream); -EAGAIN when nothing more is
 ;   there now; -ECONNRESET at a FIN without close_notify (an incomplete close, RFC 9112 9.8); the
@@ -3350,13 +3602,15 @@ global ha_up_tls_recv:function hidden
 align 16
 ha_up_tls_recv:
 utls_recv:
+    mov     rcx, [rdi + UPX + upx.tls]
+utls_layer_recv:
     push    rbx
     push    r12
     push    r13
     push    r14
     sub     rsp, 8                          ; four pushes + 8: aligned for the calls
     mov     rbx, rdi
-    mov     r12, [rbx + UPX + upx.tls]
+    mov     r12, rcx
     mov     r13, rsi                        ; where
     mov     r14, rdx                        ; the room
 .again:
@@ -3366,7 +3620,8 @@ utls_recv:
     test    dword [r12 + tlsc.flags], TC_PEER_CLOSED
     jnz     .end                            ; nothing is read after close_notify (RFC 9846 6.1)
     mov     rdi, rbx
-    call    utls_record
+    mov     rsi, r12
+    call    utls_layer_record
     cmp     eax, -1
     je      .fill
     cmp     eax, -2
@@ -3376,7 +3631,8 @@ utls_recv:
     cmp     eax, HTTPASM_TLS_EVENT_DATA
     je      .again                          ; its plaintext next (an empty one: the next record)
     mov     rdi, rbx
-    call    utls_flush                      ; what the engine queued for it, as far as it goes
+    mov     rsi, r12
+    call    utls_layer_flush                ; what the engine queued for it, as far as it goes
     test    rax, rax
     js      .out
     jmp     .again
@@ -3392,7 +3648,8 @@ utls_recv:
     jmp     .out
 .fill:
     mov     rdi, rbx
-    call    utls_fill
+    mov     rsi, r12
+    call    utls_layer_fill
     test    rax, rax
     jg      .again
     js      .out                            ; -EAGAIN, or the socket's -errno
@@ -3404,7 +3661,8 @@ utls_recv:
 .failed:
     mov     r13, rdx
     mov     rdi, rbx
-    call    utls_flush                      ; our alert, if ours (best effort)
+    mov     rsi, r12
+    call    utls_layer_flush                ; our alert, if ours (best effort)
     mov     rax, r13
 .out:
     add     rsp, 8
@@ -3473,7 +3731,7 @@ utls_idle:
 ; utls_free: a TLS connection's layer at its close (up_close): close_notify queued - the engine
 ;   refuses it after a failure, or before the handshake ended: nothing goes then - and sent as far
 ;   as the socket takes it now; then the engine wiped and the block freed (its keys are secrets),
-;   upx.tls cleared.
+;   upx.tls cleared. (C5) Every layer so, from the top down: each one's goodbye goes through those below it.
 ;   In: rdi = conn (upx.tls set, its socket still open). Clobbers the caller-saved registers.
 ;   Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -3483,6 +3741,7 @@ utls_free:
     push    r12
     sub     rsp, 8                          ; two pushes + 8: aligned for the calls
     mov     rbx, rdi
+.layer:
     mov     r12, [rbx + UPX + upx.tls]
     test    dword [r12 + tlsc.flags], TC_OPEN
     jz      .wipe                           ; never connected: nothing to close
@@ -3493,11 +3752,14 @@ utls_free:
     mov     rdi, rbx
     call    utls_flush                      ; best effort: a full socket drops it
 .wipe:
-    mov     qword [rbx + UPX + upx.tls], 0
+    mov     rax, [r12 + tlsc.under]
+    mov     [rbx + UPX + upx.tls], rax      ; (0: that was all)
     mov     rdi, r12
     call    httpasm_tls13_wipe
     mov     rdi, r12
     call    free wrt ..plt
+    cmp     qword [rbx + UPX + upx.tls], 0
+    jne     .layer
     add     rsp, 8
     pop     r12
     pop     rbx
@@ -3552,9 +3814,14 @@ ha_up_event:
     jmp     .out
 .handshake:
     mov     rdi, rbx                        ; (esi: the events, untouched since the entry)
+    cmp     qword [rbx + UPX + upx.tunnel], 0
+    jne     .on_its_way                     ; (C5) through a proxy still
     cmp     qword [rbx + UPX + upx.tls], 0
     je      .no_layer
     call    utls_handshake
+    jmp     .out
+.on_its_way:
+    call    ha_tunnel_event
     jmp     .out
 .no_layer:
     cmp     dword [rbx + conn.state], US_HELD
@@ -3580,10 +3847,13 @@ ha_up_event:
     mov     eax, [rsp]
     neg     eax                             ; -errno, or 0
     jnz     .dial_failed
-    ; (C1) A TLS member's connection shakes hands first (utls_start), still inside the dial's
-    ; window: its timer stays the connect timer until the request is sent.
     mov     rcx, [rbx + UPX + upx.pool]
     mov     rcx, [rcx + upool.upstream]
+    cmp     qword [rcx + upstream.tunnel], 0
+    jne     .tunnel                         ; (C5) to a proxy, and there is more to do before the origin is reached
+.linked:
+    ; (C1) A TLS member's connection shakes hands first (utls_start), still inside the dial's
+    ; window: its timer stays the connect timer until the request is sent.
     mov     rcx, [rcx + upstream.members]
     mov     eax, [rbx + UPX + upx.member]
     imul    eax, eax, httpasm_upstream_member_size
@@ -3612,12 +3882,29 @@ ha_up_event:
     jmp     .out
 .h2_connected:
     mov     rdi, rbx
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    cmp     qword [rax + upstream.tunnel], 0
+    jne     .h2_through                     ; (C5) its first frames may have come behind the tunnel's answer
     call    ha_uh2_connected
+    jmp     .out
+.h2_through:
+    call    ha_uh2_tls_open
+    jmp     .out
+.tunnel:
+    mov     rdi, rbx
+    call    ha_tunnel_start
     jmp     .out
 .dial_failed:
     mov     rdi, rbx
     mov     esi, eax
     mov     edx, UF_DIAL
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    cmp     qword [rax + upstream.proxy], 0
+    je      .whose
+    sub     esi, HTTPASM_ERROR_PROXY        ; (C5) the proxy could not be reached, whatever the origin
+.whose:
     call    up_fail
     jmp     .out
 .idle:
@@ -3638,6 +3925,24 @@ ha_up_event:
     pop     r12
     pop     rbx
     ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_up_linked: (C5) the way through a proxy ended at an open tunnel (tunnel.asm): from here the connection is what a connect to the origin
+;   itself leaves (ha_up_event.linked) - the member's TLS, HTTP/2's preface, or the request.
+;   In: rdi = conn (its .tunnel gone). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_up_linked:function hidden (ha_up_linked.end - ha_up_linked)
+align 16
+ha_up_linked:
+    push    rbx
+    push    r12
+    push    r13
+    sub     rsp, 16                         ; ha_up_event's frame, and its registers
+    mov     rbx, rdi
+    mov     rcx, [rbx + UPX + upx.pool]
+    mov     rcx, [rcx + upool.upstream]
+    jmp     ha_up_event.linked
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -3914,9 +4219,11 @@ stream_pause:
 ; level-triggered: with a set of 0 a reset connection would wake the worker on every wait for as long as its caller
 ; does not read. So the set becomes EPOLLONESHOT alone - one report at most, then the registration disarmed - and
 ; conn.pad says so, as ha_set_interest keeps it: the stream's next read changes the set (IN), which arms it again.
-; The server's own connections never pause so; this stays in upstream.asm.
+; The server's own connections never pause so; this stays in upstream.asm (C5: ha_up_quiet to tunnel.asm, whose dial waits for its caller).
 ;   In: rdi = conn. Clobbers rax, rcx, rdx, rsi, rdi, r8-r11.
+global ha_up_quiet:function hidden
 align 16
+ha_up_quiet:
 stream_quiet:
     mov     rax, [rdi + conn.worker]
     cmp     dword [rax + worker.uring], 0
@@ -3967,8 +4274,7 @@ stream_release:
     jne     .out                            ; (C2) a piece is still lent: its answer frees it
     push    rbx                             ; one push: aligned for the call
     mov     rbx, rdi
-    mov     rdi, [rbx + usend.bytes]        ; (0: freed with the head)
-    call    free wrt ..plt
+    HA_FREE_OCTETS rbx                      ; (0: freed with the head)
     mov     rdi, rbx
     pop     rbx
     jmp     free wrt ..plt                  ; (a tail call: the record last)
@@ -4512,8 +4818,7 @@ stream_head:
     mov     [rbx + UPX + upx.response + httpasm_client_response.body_length], rax
     mov     [rbx + UPX + upx.response + httpasm_client_response.trailers], rax
     mov     [rbx + UPX + upx.response + httpasm_client_response.trailer_count], rax   ; (and .result)
-    mov     rdi, [r12 + usend.bytes]
-    call    free wrt ..plt
+    HA_FREE_OCTETS r12
     xor     eax, eax
     mov     [r12 + usend.bytes], rax
     mov     [r12 + usend.body], rax
@@ -5043,9 +5348,11 @@ section .text
 ; so a large answer is copied at most once however far it grows (the owner's note on answers past
 ; 8 MiB). up_complete gives a mapped input back when the connection idles.
 ;   In: rdi = conn. Out: eax = 0, -EMSGSIZE (already at the most an answer may take) or
-;   -ENOMEM. Clobbers the caller-saved registers.
+;   -ENOMEM. Clobbers the caller-saved registers. (C5: ha_up_input_grow to tunnel.asm: an answer to CONNECT.)
 ; -----------------------------------------------------------------------------
+global ha_up_input_grow:function hidden
 align 16
+ha_up_input_grow:
 input_grow:
     push    rbx
     push    r12
@@ -5658,8 +5965,7 @@ up_deliver:
 .unanswered:
     xor     r15d, r15d                      ; nothing was applied: nothing to drive
 .answered:
-    mov     rdi, [rbx + usend.bytes]
-    call    free wrt ..plt
+    HA_FREE_OCTETS rbx
     mov     rdi, rbx
     call    free wrt ..plt
     mov     rax, r15
@@ -5739,9 +6045,11 @@ drive_client:
 ; fails with the error (UF_NONE). (C3a) An HTTP/2 connection's failure - a dial, a timeout - is
 ; ha_uh2_fail's: its requests are its streams and its queue, each judged there.
 ;   In: rdi = conn, esi = the error (-errno or -HTTPASM_ERROR_*), edx = the kind.
-;   Clobbers the caller-saved registers.
+;   Clobbers the caller-saved registers. (C5: ha_up_fail to tunnel.asm.)
 ; -----------------------------------------------------------------------------
+global ha_up_fail:function hidden
 align 16
+ha_up_fail:
 up_fail:
     cmp     qword [rdi + UPX + upx.h2], 0
     jne     ha_uh2_fail                     ; (C3a: a tail call, the same contract)
@@ -5826,6 +6134,11 @@ up_close:
     mov     rcx, [rcx + upool.open]
     mov     eax, [rbx + UPX + upx.member]
     dec     dword [rcx + rax * 4]
+    cmp     qword [rbx + UPX + upx.tunnel], 0
+    je      .linked
+    mov     rdi, rbx
+    call    ha_tunnel_drop                  ; (C5) closed on its way through a proxy
+.linked:
     ; (M5's client, C1) A TLS connection's layer goes first, while the socket is still open: its
     ; close_notify, as far as the socket takes it now, then the secrets wiped (utls_free).
     cmp     qword [rbx + UPX + upx.tls], 0
@@ -6216,6 +6529,13 @@ ha_up_expire:
 .dial_failed:
     mov     edx, UF_DIAL                    ; a dial - (C1) its TLS handshake too - that takes too
                                             ; long is the member's
+    mov     rax, [r12 + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    cmp     qword [rax + upstream.proxy], 0
+    je      .timed_out
+    mov     rdi, r12
+    call    ha_tunnel_over                  ; (C5) the proxy's, or in the open tunnel the origin's
+    jmp     .timers
 .timed_out:
     mov     rdi, r12
     mov     esi, -ETIMEDOUT

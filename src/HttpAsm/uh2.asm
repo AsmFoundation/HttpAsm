@@ -538,7 +538,12 @@ uh2_create:
     mov     rcx, [rcx + upool.upstream]
     imul    eax, [rbx + UPX + upx.member], httpasm_upstream_member_size
     add     rax, [rcx + upstream.members]
-    test    dword [rax + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_H3
+    mov     eax, [rax + httpasm_upstream_member.flags]
+    test    eax, HTTPASM_UPSTREAM_MEMBER_TLS
+    jz      .clear
+    or      dword [r12 + uh2.flags], UH2F_SECURE    ; (C5) what its requests' :scheme says
+.clear:
+    test    eax, HTTPASM_UPSTREAM_MEMBER_H3
     jz      .input
     or      dword [r12 + uh2.flags], UH2F_RACE
 .input:
@@ -772,7 +777,11 @@ uh2_open:
 ;   read - its SETTINGS may be among them, sent at once (RFC 9113 3.4; TLS 1.3's 0.5-RTT data) -, since no readiness
 ;   comes for octets the handshake's reads already took off the socket. Inside that read the connection is BUSY, as in
 ;   any turn of it (ha_uh2_event).
-;   In: rdi = conn (TLS, open, with its block). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+;   (C5) Through a proxy's tunnel an H2C member's connection opens so too: its server's first frames may lie behind the answer that
+;   opened the tunnel, in the input already, or in the proxy's TLS layer. How far the server is the kernel cannot say there: its
+;   acknowledgment of the SETTINGS that go here is timed (uh2_settings, uh2_far).
+;   In: rdi = conn (TLS, open, with its block; C5: or its tunnel open). Clobbers the caller-saved registers. Keeps rbx, rbp,
+;   r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_uh2_tls_open:function hidden (ha_uh2_tls_open.end - ha_uh2_tls_open)
 align 16
@@ -785,12 +794,23 @@ ha_uh2_tls_open:
     test    dword [r12 + uh2.flags], UH2F_RACE
     jz      .connected
     call    ha_race_gather                  ; (C4d: rdi) streams: its upstream's one worker, where it asked for one
-    mov     rdi, rbx
 .connected:
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    cmp     qword [rax + upstream.tunnel], 0
+    jne     .through                        ; (C5)
+.open:
+    mov     rdi, rbx
     call    ha_uh2_connected                ; (rdi = conn) the preface, the queue, the settle - or it failed there
     test    dword [rbx + conn.flags], C_CLOSED | C_ZOMBIE
     jnz     .out                            ; no room for the preface: closed, its queue elsewhere
     or      dword [r12 + uh2.flags], UH2F_BUSY
+    cmp     qword [rbx + conn.rlen], 0
+    je      .read
+    call    uh2_frames                      ; (C5) what lay behind the tunnel's answer; eax = 1: closed
+    test    eax, eax
+    jnz     .out
+.read:
     call    uh2_read                        ; eax = 1: the connection closed (failed)
     test    eax, eax
     jnz     .out
@@ -800,6 +820,11 @@ ha_uh2_tls_open:
     pop     r12
     pop     rbx
     ret
+.through:
+    call    ha_up_clock
+    neg     rax
+    mov     [r12 + uh2.path], rax           ; when our SETTINGS went, below 0 until they are acknowledged
+    jmp     .open
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -1689,11 +1714,8 @@ uh2_start:
     lea     rax, [rel s_scheme]
     lea     rcx, [rel s_http]
     mov     r8d, 4
-    test    dword [r12 + uh2.flags], UH2F_H3
-    jnz     .secure                         ; (C4a) QUIC is TLS 1.3 always
-    cmp     qword [rbx + UPX + upx.tls], 0
-    je      .scheme
-.secure:
+    test    dword [r12 + uh2.flags], UH2F_H3 | UH2F_SECURE  ; (C4a) QUIC is TLS 1.3 always
+    jz      .scheme
     lea     rcx, [rel s_https]
     mov     r8d, 5
 .scheme:
@@ -3791,7 +3813,15 @@ uh2_settings:
     jmp     .out
 .ack:
     test    r14d, r14d
-    jz      .done                           ; our SETTINGS taken (nothing waits on it in this step)
+    jnz     .frame_size
+    ; Our SETTINGS taken: nothing waits on it but, (C5) through a proxy's tunnel, how long that took.
+    cmp     qword [r12 + uh2.path], 0
+    jge     .done
+    call    ha_up_clock
+    add     rax, [r12 + uh2.path]
+    or      rax, 1                          ; (never 0, which says that there is no tunnel)
+    mov     [r12 + uh2.path], rax
+    jmp     .done
 .frame_size:
     mov     edi, H2_FRAME_SIZE_ERROR
     jmp     .error
@@ -4858,14 +4888,12 @@ uh2_stream_head:
     mov     rsi, [r13 + usend.h2_data]
     mov     rcx, r14
     rep     movsb
-    mov     rdi, [r13 + usend.bytes]
-    call    free wrt ..plt                  ; the head's octets: sent already
+    HA_FREE_OCTETS r13                      ; the head's octets: sent already
     mov     [r13 + usend.bytes], r15        ; (stream_release frees it with the record)
     mov     [r13 + usend.h2_data], r15
     jmp     .lent_back
 .content_gone:
-    mov     rdi, [r13 + usend.bytes]
-    call    free wrt ..plt
+    HA_FREE_OCTETS r13
     mov     qword [r13 + usend.bytes], 0
 .lent_back:
     xor     eax, eax
@@ -5409,8 +5437,9 @@ uh2_credit:
 ;   acknowledgment back for the answer to carry it, so next to a server whose answers take 5 ms that one climbs to 4 ms in a dozen
 ;   requests. From UH2_FAR_US on its streams begin with UH2_FAR_WINDOW (uh2.first_window), those open take it over (uh2.window), and
 ;   windows grow by that round trip (uh2.rtt_us); from nearer uh2.window is UH2_STREAM_WINDOW, which says that the kernel was asked. One
-;   that does not say (before Linux 4.6, or refused): near.
-;   In: rbx = conn, r12 = uh2 (uh2.window 0). Clobbers rax, rcx, rdx, rsi, rdi, r8, r10, r11.
+;   that does not say (before Linux 4.6, or refused): near. (C5) Through a proxy the kernel's round trip ends there: the server's
+;   acknowledgment of our SETTINGS was timed instead (uh2.path), or is out still: as long as that, at least, it is.
+;   In: rbx = conn, r12 = uh2 (uh2.window 0). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 TCP_INFO            equ 11          ; IPPROTO_TCP's option: struct tcp_info
 TCPI_MIN_RTT        equ 148         ; its tcpi_min_rtt, us (0xFFFFFFFF: nothing measured, every segment sent twice - far then)
@@ -5419,6 +5448,9 @@ FAR_ROOM            equ 168         ; those and the length, 8-aligned and past t
 align 16
 uh2_far:
     sub     rsp, FAR_ROOM
+    mov     rax, [r12 + uh2.path]
+    test    rax, rax
+    jnz     .through
     mov     edi, [rbx + conn.fd]
     mov     esi, IPPROTO_TCP
     mov     edx, TCP_INFO
@@ -5429,9 +5461,15 @@ uh2_far:
                                             ; read, which no test sees while that is little: mutation testing's HW24)
     mov     eax, SYS_getsockopt
     syscall
-    mov     dword [r12 + uh2.window], UH2_STREAM_WINDOW
     mov     eax, [rsp + TCPI_MIN_RTT]
-    cmp     eax, UH2_FAR_US
+    jmp     .known
+.through:
+    jns     .known
+    call    ha_up_clock                     ; (FAR_ROOM leaves rsp aligned)
+    add     rax, [r12 + uh2.path]
+.known:
+    mov     dword [r12 + uh2.window], UH2_STREAM_WINDOW
+    cmp     rax, UH2_FAR_US
     jb      .near
     mov     [r12 + uh2.rtt_us], rax
     mov     dword [r12 + uh2.first_window], UH2_FAR_WINDOW

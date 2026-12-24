@@ -1184,6 +1184,9 @@ internal static class Abi
     /// which an attacker may replay - the handler's to refuse (425) or act on.</summary>
     public const uint RequestEarlyData = 0x0100;
 
+    /// <summary>HTTPASM_REQUEST_ABSOLUTE (M5's client, C5): the request writer names the target whole, for an HTTP proxy.</summary>
+    public const uint RequestAbsolute = 0x0800;
+
     /// <summary>The HTTPASM_METHOD_* ids, by method.</summary>
     public static readonly IReadOnlyDictionary<string, int> Methods = new Dictionary<string, int>
     {
@@ -4358,6 +4361,10 @@ internal unsafe struct UpstreamOptions
 
     /// <summary>(C4c) Its first argument.</summary>
     public nint AlternativeContext;
+
+    /// <summary>(C5) The members are proxies, and lead to the origin as this says (copied by create); null: they are the
+    /// origin.</summary>
+    public UpstreamProxy* Proxy;
 }
 
 /// <summary>Phase G's constants (httpasm.h, "Upstreams").</summary>
