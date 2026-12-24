@@ -749,7 +749,7 @@ public sealed unsafe class ContentCodingTests
         Assert.Equal((Coding.Input, 17_051_968L), (claim.Answer, claim.Wanted));
 
         byte* nothing = stackalloc byte[16];
-        using var little = new GuardedRoom(200_000);
+        using var little = new CodingRoom(200_000);
         foreach ((uint coding, long room) in Rooms)
         {
             Assert.Equal(-22, Native.DecoderInit(little.End - (room - 1), (nuint)(room - 1), coding));
@@ -856,7 +856,7 @@ public sealed unsafe class ContentCodingTests
         foreach ((uint coding, byte[] body, string name) in Bodies(content))
         {
             nuint room = Native.DecoderRoom(coding);
-            using var block = new GuardedRoom((long)room);
+            using var block = new CodingRoom((long)room);
             byte* d = block.End - room;
             Assert.Equal(0, Native.DecoderInit(d, room, coding));
             var io = default(DecoderIo);
