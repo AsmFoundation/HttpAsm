@@ -1,0 +1,18 @@
+# deferred-m5.tsv - the requirement rows of milestone 5's documents that no test proves, and why.
+#
+# RegistryTests.AccountsForEveryM5Row is the gate (docs/DESIGN.md section 7, "C5's plan"): every row of RFC 6265, 7616, 7617, 4559, 1928, 1929 and 9659 in
+# requirements.tsv is either named by a test ([Requirement]) or matched by a rule here; the FIRST rule that matches speaks for a row, so narrow rules come
+# before broad ones, and a stale rule fails the gate (specs/deferred.tsv says how, and what the kinds option, design, spec and app mean).
+#
+# C5 in the milestone's column: the row's part is being built. None may be left when C5 is done: each becomes a test's, or a rule of its own with a true reason.
+#
+# Columns (tab-separated): match (a row id, or a glob with * over ids), actor (empty: any), keyword (empty: any), milestone (where the work belongs), reason.
+#
+# match	actor	keyword	milestone	reason
+RFC6265-*			C5	being built: cookies (the part "redirects and cookies")
+RFC7616-*			C5	being built: Digest (the part "credentials")
+RFC7617-*			C5	being built: Basic (the part "credentials")
+RFC4559-*			C5	being built: Negotiate (the part "credentials")
+RFC1928-*			C5	being built: SOCKS 5 (the part "proxies")
+RFC1929-*			C5	being built: SOCKS 5's user names (the part "proxies")
+RFC9659-*			C5	being built: Zstandard's window (the part "content codings")

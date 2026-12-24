@@ -12662,3 +12662,22 @@ grow while they are what the server waits for. For distance that was built. Next
 **C4 is complete** (2026-12-24). `HttpAsmHandler` speaks HTTP/3 to https origins, raced against TCP from an origin's first request on, with content both ways, cancels, sessions resumed and,
 where asked for, early data; large answers come at the speed of their path, over HTTP/2 as well; and an answer can be ended wherever it stands, one that its program forgot by the garbage collector. Its proof is C4f's to C4h's above.
 Next: C5, above the wire.
+
+**C5's plan, above the wire** (2026-12-24, the owner's "You are now a lead orchestrator of 4 opus 5.6 subagents, you are to orchestrate C5. go"). Four parts, built side by side, each on a branch and in a worktree of its
+own (`c5-codecs`, `c5-redirects`, `c5-credentials`, `c5-proxies`) from one ground commit, and merged into `m5` one after another by the session that leads them, which also designs what they share, runs CI and
+measures. What was decided before holds (2026-12-12): everything but the caller's callbacks in assembly, each piece measured against .NET's own; NTLM and Negotiate stay .NET's
+(`NegotiateAuthentication`), and so does the choice of a proxy (`IWebProxy`, `HttpClient.DefaultProxy`).
+
+- **Content codings** (`codecs`): gzip, deflate, Brotli and Zstandard decoded as the body comes, in pieces of any size on either side. The decoders of M2's certificate compression take a whole input and give a whole
+  output; these keep their state between calls, and their window. RFC 1950, 1951, 1952, 7932, 8878, 9659 and RFC 9110 8.4 and 12.5.3.
+- **Redirects and cookies** (`redirects`): a Location resolved against its request (RFC 3986 5.2), RFC 9110 15.4's rules for what the next request is, and a cookie store that keeps to RFC 6265.
+- **Credentials** (`credentials`): challenges read (RFC 9110 11), Basic (RFC 7617) and Digest (RFC 7616, so MD5 too) answered, and what Negotiate and NTLM need of the engine: a connection that a request can keep.
+- **Proxies** (`proxies`): CONNECT tunnels and requests in absolute-form through an HTTP proxy, itself in the clear or over TLS, and SOCKS 4, 4a and 5.
+
+**Where the code lives.** What only computes is the core's, without a system call or an allocation, and a function of the C ABI, so that any caller has it and a test can feed it every input: decoders, digests, the
+resolving of a reference, a challenge's and a cookie's grammar. What keeps connections is the workers' (`upstream.asm` and a file beside it for tunnels). The handler composes them, one file for each part, in the
+order .NET's has: content codings outermost, then redirects, then credentials, then the exchange, whose head carries the cookies; the proxy is chosen for each hop. A request that needs none of it pays for one look at the
+answer's status, and for nothing else.
+
+**What a part is done with:** its rules of the registry proven or deferred for a true reason; every block and edge run or listed; its parsers fuzzed, against another implementation wherever one exists; its
+secrets under the constant-time check; mutants caught; tests that run .NET's own handler as the reference wherever the two should agree; its cost against .NET's; and its pages.

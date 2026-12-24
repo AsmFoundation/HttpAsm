@@ -178,6 +178,31 @@ public sealed class RegistryTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// The documents milestone 5 must account for, row by row (docs/DESIGN.md, "C5's plan"): cookies (RFC 6265), the Digest and Basic
+    /// schemes (RFC 7616, 7617) and Negotiate's use in HTTP (RFC 4559), SOCKS 5 with its user names (RFC 1928, 1929), and the window a
+    /// Zstandard content coding may ask for (RFC 9659). M5's documents without a BCP 14 keyword give no rows and are left out - RFC 1321
+    /// (MD5), RFC 1952 (gzip) and RFC 3986 (URIs, whose reference resolution a redirect needs): their proof is their own examples and
+    /// differential tests. HTTP's own rules for a client - redirects, credentials, content codings - are rows of RFC 9110 and 9112, which
+    /// milestone 1's gate accounts for.
+    /// </summary>
+    private static readonly string[] M5Documents = ["RFC6265", "RFC7616", "RFC7617", "RFC4559", "RFC1928", "RFC1929", "RFC9659"];
+
+    /// <summary>
+    /// M5's gate, as M4's: every row of <see cref="M5Documents"/> is proven by a test that names it, or deferred in
+    /// specs/deferred-m5.tsv with a milestone or a kind (option, design, spec, app) and a reason, the same staleness rules holding;
+    /// and every row the registry assigns to M5 belongs to one of the documents named here. While C5 is being built, a rule
+    /// marked C5 stands for each part's rows that no test proves yet: C5 is not finished while one is left.
+    /// </summary>
+    [Fact]
+    public void AccountsForEveryM5Row()
+    {
+        string[] outside = Registry.Rows.Values.Where(r => r.Milestone == "M5" && !M5Documents.Contains(r.Document))
+            .Select(r => r.Document).Distinct().ToArray();
+        Assert.True(outside.Length == 0, "M5 rows of documents the gate does not name: " + string.Join(", ", outside));
+        AccountFor(M5Documents, "deferred-m5.tsv");
+    }
+
+    /// <summary>
     /// A milestone's accounting: each row of the documents proven by a test or matched by a rule
     /// of the deferral file (the first that matches speaks for it); the per-document report to
     /// the test output; and the gate's three failures - rules naming an exact id a test proves,
@@ -222,7 +247,7 @@ public sealed class RegistryTests(ITestOutputHelper output)
 }
 
 /// <summary>
-/// One rule of specs/deferred.tsv (M1), specs/deferred-m2.tsv (M2), deferred-m3.tsv (M3) or deferred-m4.tsv (M4): rows it matches are
+/// One rule of specs/deferred.tsv (M1), specs/deferred-m2.tsv (M2), deferred-m3.tsv (M3), deferred-m4.tsv (M4) or deferred-m5.tsv (M5): rows it matches are
 /// not proven in that milestone, for the reason it gives. Columns: match (an id, or a glob with *
 /// over ids), actor (empty: any), keyword (empty: any), milestone (where the work belongs, or
 /// the kind of reason: option, design, spec, app), reason.

@@ -2,7 +2,7 @@
 
 Each document HttpAsm implements is pinned by its SHA-256, and every MUST, SHOULD and MAY in its text, with each grammar block, is a row of the requirement registry. A row is proven by a test that names it, deferred by a rule that gives its reason, or open. These pages are written by `specs/pages.cs` from the registry, the tests' names and the deferral rules, and change only when those do.
 
-**In all:** 93 documents, 5,509 rows: 3,154 proven, 2,247 deferred, 108 open. 10 documents give no rows: test data proves them.
+**In all:** 103 documents, 5,678 rows: 3,154 proven, 2,416 deferred, 108 open. 13 documents give no rows: test data proves them.
 
 ## Milestone 1: HTTP/1.1 and HTTP/2
 
@@ -119,6 +119,22 @@ Each document HttpAsm implements is pinned by its SHA-256, and every MUST, SHOUL
 | [RFC 8813](rfc8813.md) | Clarifications for Elliptic Curve Cryptography Subject Public Key Information | 2 | 0 | 2 | 0 |
 | [RFC 9295](rfc9295.md) | Clarifications for Ed25519, Ed448, X25519, and X448 Algorithm Identifiers | 10 | 0 | 10 | 0 |
 | **All** | | **1,414** | **1,000** | **414** | **0** |
+
+## Milestone 5: the .NET interfaces
+
+| Document | Title | Rows | Proven | Deferred | Open |
+|---|---|---:|---:|---:|---:|
+| [RFC 6265](rfc6265.md) | HTTP State Management Mechanism | 63 | 0 | 63 | 0 |
+| [RFC 7616](rfc7616.md) | HTTP Digest Access Authentication | 74 | 0 | 74 | 0 |
+| [RFC 7617](rfc7617.md) | The 'Basic' HTTP Authentication Scheme | 10 | 0 | 10 | 0 |
+| [RFC 1321](rfc1321.md) | The MD5 Message-Digest Algorithm | 0 | 0 | 0 | 0 |
+| [RFC 4559](rfc4559.md) | SPNEGO-based Kerberos and NTLM HTTP Authentication in Microsoft Windows | 1 | 0 | 1 | 0 |
+| [RFC 1928](rfc1928.md) | SOCKS Protocol Version 5 | 18 | 0 | 18 | 0 |
+| [RFC 1929](rfc1929.md) | Username/Password Authentication for SOCKS V5 | 1 | 0 | 1 | 0 |
+| [RFC 1952](rfc1952.md) | GZIP file format specification version 4.3 | 0 | 0 | 0 | 0 |
+| [RFC 9659](rfc9659.md) | Window Sizing for Zstandard Content Encoding | 2 | 0 | 2 | 0 |
+| [RFC 3986](rfc3986.md) | Uniform Resource Identifier (URI): Generic Syntax | 0 | 0 | 0 | 0 |
+| **All** | | **169** | **0** | **169** | **0** |
 
 ## Not taken by a milestone yet
 

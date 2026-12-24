@@ -8,8 +8,8 @@
 //
 // A row's status is the gate's: proven when a test names it ([Requirement("RFC9001-5.2-8")]);
 // otherwise deferred when its document belongs to a milestone's gate (RegistryTests' M1Documents,
-// M2Documents, M3Documents, M4Documents) and a rule of that gate's file (specs/deferred.tsv,
-// deferred-m2.tsv, deferred-m3.tsv, deferred-m4.tsv) matches it - the first rule that matches speaks for
+// M2Documents, M3Documents, M4Documents, M5Documents) and a rule of that gate's file (specs/deferred.tsv,
+// deferred-m2.tsv, deferred-m3.tsv, deferred-m4.tsv, deferred-m5.tsv) matches it - the first rule that matches speaks for
 // it, as in the gate; otherwise open (a document no gate has taken yet: HTTP caching's).
 //
 // Commands (a .NET 10 file-based app; run them from the repository root):
@@ -62,7 +62,7 @@ catch (InvalidDataException e)
 /// <summary>A document specs/documents.json pins.</summary>
 /// <param name="Id">Its id, the rows' prefix ("RFC9001", "X690", "UNICODE32-DATA").</param>
 /// <param name="Title">Its title.</param>
-/// <param name="Milestone">The milestone that took it ("M1" .. "M4"), or "open".</param>
+/// <param name="Milestone">The milestone that took it ("M1" .. "M5"), or "open".</param>
 /// <param name="Html">Where a reader finds it.</param>
 /// <param name="Sha256">The pinned file's SHA-256, hex: the rows come from exactly that file.</param>
 internal sealed record Document(string Id, string Title, string Milestone, string Html, string Sha256);
@@ -138,6 +138,7 @@ internal sealed class Registry
                 LoadGate(tests, specs, "M2", "M2Documents", "deferred-m2.tsv"),
                 LoadGate(tests, specs, "M3", "M3Documents", "deferred-m3.tsv"),
                 LoadGate(tests, specs, "M4", "M4Documents", "deferred-m4.tsv"),
+                LoadGate(tests, specs, "M5", "M5Documents", "deferred-m5.tsv"),
             ],
             Named = LoadNamed(tests),
         };
@@ -343,6 +344,7 @@ internal static class Pages
         ("M2", "Milestone 2: TLS 1.3 and cryptography"),
         ("M3", "Milestone 3: TLS 1.2 and certificates"),
         ("M4", "Milestone 4: QUIC and HTTP/3"),
+        ("M5", "Milestone 5: the .NET interfaces"),
         ("open", "Not taken by a milestone yet"),
     ];
 
@@ -373,6 +375,12 @@ internal static class Pages
             + "nothing to TLS 1.2 past the documents of milestone 3.",
         ["RFC2268"] = "`Rc2Tests`: the RFC's eight test vectors read from the pinned text, and a model of the RFC in C# held "
             + "to them and to .NET on random keys.",
+        ["RFC1321"] = "Being built with milestone 5's credentials (Digest's first algorithm): the RFC's own test suite, and .NET's MD5 on "
+            + "random messages.",
+        ["RFC1952"] = "Being built with milestone 5's content codings: what gzip and zlib write, decompressed octet for octet, and a fuzzer "
+            + "beside zlib.",
+        ["RFC3986"] = "Being built with milestone 5's redirects: the examples of its section 5.4, normal and abnormal, and .NET's Uri on "
+            + "random references.",
         ["UNICODE32-DATA"] = "RFC 4518's tables are built from it by `specs/ldapprep.cs`, which CI runs with `--check`: the "
             + "inputs proven consistent, every code point read back, NFKC held to .NET's on 200,000 strings. `NameTests` "
             + "holds the library's preparation to an oracle written apart (`tests/oracles/ldapprep.py`) over Python's own "
@@ -477,7 +485,7 @@ internal static class Pages
             $"{N(marks.Length)} marks are listed in all: {N(marks.Count(m => m[1] == "taken"))} taken edges, "
             + $"{N(marks.Count(m => m[1] == "fall"))} fall-through edges and {N(marks.Count(m => m[1] == "block"))} blocks");
         string milestones = Text(table);
-        foreach ((string milestone, string label) in new[] { ("M1", "1: "), ("M2", "2: "), ("M3", "3: "), ("M4", "4: "), ("open", "Not taken yet") })
+        foreach ((string milestone, string label) in new[] { ("M1", "1: "), ("M2", "2: "), ("M3", "3: "), ("M4", "4: "), ("M5", "5: "), ("open", "Not taken yet") })
         {
             var part = summary.Where(s => s.Document.Milestone == milestone).ToList();
             int rowless = part.Count(s => s.Rows == 0);

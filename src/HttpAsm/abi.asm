@@ -171,6 +171,10 @@ struct_sizes:
     dd httpasm_proxy_options_size
     dd httpasm_upstream_piece_size                  ; 104: an upload's piece (M5's client, C2: upstream.asm)
     dd httpasm_alt_svc_size                         ; 105: an Alt-Svc value's alternative (M5's client, C4c)
+    dd 0, 0, 0, 0                                   ; 106-109: (M5's client, C5) reserved for the content codings
+    dd 0, 0, 0, 0                                   ; 110-113: (C5) reserved for redirects and cookies
+    dd 0, 0, 0, 0                                   ; 114-117: (C5) reserved for credentials
+    dd 0, 0, 0, 0                                   ; 118-121: (C5) reserved for proxies
 STRUCT_SIZES equ ($ - struct_sizes) / 4
 
 section .text
