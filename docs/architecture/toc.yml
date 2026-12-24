@@ -150,3 +150,5 @@
     href: engine/client.md
   - name: The upstream client
     href: engine/upstream.md
+  - name: Proxies and tunnels
+    href: engine/tunnels.md

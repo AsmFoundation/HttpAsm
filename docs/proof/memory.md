@@ -55,3 +55,12 @@ A secret copied to the stack stays in memory after its function returns, where a
 could leak it. Functions that hold keys, keystream or intermediate secrets wipe their frames and clear the
 vector registers they used before they return. `tests/native/stack` checks it where it matters most: no
 octet of TLS 1.2's key block is left on the stack after its derivation, at v1 and at the best tier.
+
+What the upstream client keeps on the heap is checked whole. `tests/native/leftovers` gives it a proxy's credentials in every way there is - for
+CONNECT, for SOCKS, in requests to a proxy that reads them, from a callback - and then searches everything the process can read and write, freed blocks and
+the stacks of threads that ended among it. While the upstream lives there is one copy, its own. Once it is gone there is none: not after an answer or a
+refusal, a cancel, a stop, nor an allocation that failed on the way. Each run first proves that it would find one.
+
+**What it found first was its own.** The dynamic linker binds a function at its first call, and saves every vector register on the stack while it
+does. The test's proxy had just opened a record, and a register still held it. The library is linked with every function bound when it is
+loaded, so no call of its own goes that way.
