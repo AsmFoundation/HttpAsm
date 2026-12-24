@@ -60,7 +60,7 @@ public sealed class HttpClientDecompressionTests
     /// <returns>The test.</returns>
     [Theory]
     [MemberData(nameof(EnginesAndCodings))]
-    [Requirement("RFC9110-8.4.1.3-1", "RFC9110-8.4.1-2")]
+    [Requirement("RFC9110-8.4.1.3-1")]
     public async Task ReadsEveryCoding(HttpAsmClientEngine engine, string coding)
     {
         Platform.RequireLinuxX64();
@@ -285,10 +285,11 @@ public sealed class HttpClientDecompressionTests
         Assert.Equal(left ?? "", string.Join(", ", response.Content.Headers.ContentEncoding));
     }
 
-    /// <summary>A Content-Encoding that is no name of a coding known here is the program's to read: the content comes as it was sent.</summary>
+    /// <summary>A Content-Encoding that is no name of a coding known here, or no name at all, is the program's to read: the content comes as it was sent.</summary>
     /// <param name="value">The field's value.</param>
     /// <returns>The test.</returns>
     [Theory]
+    [Requirement("RFC9110-8.4.1-2")]
     [InlineData("compress")]
     [InlineData("identity")]
     [InlineData("gzip;q=1")]
