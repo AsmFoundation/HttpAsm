@@ -2940,7 +2940,8 @@ PLACES
   fi
 
   # squid: a proxy that asks for each tunnel (here to its own port: something has to listen there). A nonce count that comes twice makes the
-  # nonce stale to it (6.13), so twenty tunnels under one nonce say that every count was new
+  # nonce stale to it (6.13), so twenty tunnels under one nonce say that every count was new. It runs under a name of its own (-n): the files it
+  # keeps in /dev/shm are called by it, and where the system's squid runs already, as another user, one more "squid" cannot make them ("File exists")
   local helper
   helper="$(ls /usr/lib/squid/digest_file_auth /usr/lib64/squid/digest_file_auth 2>/dev/null | head -1)"
   if command -v squid >/dev/null && [ -n "$helper" ]; then
@@ -2950,7 +2951,7 @@ PLACES
       printf 'http_access allow known\nhttp_access deny all\nhttp_port 127.0.0.1:%s\npid_filename %s/squid.pid\ncache_log %s/squid.log\n' "$port" "$d" "$d"
       printf 'access_log none\ncache_store_log none\ncoredump_dir %s\ncache deny all\nshutdown_lifetime 0 seconds\nvisible_hostname interop\n' "$d"
     } > "$d/squid.conf"
-    squid -N -f "$d/squid.conf" > "$(logname auth.squid)" 2>&1 &
+    squid -N -n interopauth -f "$d/squid.conf" > "$(logname auth.squid)" 2>&1 &
     peer_pid=$!
     if wait_port "$port"; then
       auth_case "auth: squid - Digest for twenty tunnels under one nonce" \
