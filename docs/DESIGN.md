@@ -12755,3 +12755,70 @@ a time. Sixteen at a time with SSE2, and twelve with SSSE3 by the PEM writer's m
   - A 401 without `stale` to a request that used a remembered nonce deserves one more try with the new challenge: a server that forgot its nonces cannot tell they were its own.
   - A wrong `rspauth`: proposed is to give the answer to the caller, take no `nextnonce` from it and drop the session, for the answer may be anybody's and the RFC names no consequence.
   - Over HTTP/2 and HTTP/3 a choice without Negotiate and NTLM (`schemes`) answers a server that offers Digest or Basic beside them, where .NET's gives up.
+
+**C5, credentials, stage 1b: a connection that a request can keep** (designed 2026-12-24, not built: to be agreed first). NTLM and Negotiate (RFC 4559, [MS-NTHT]) authenticate a connection: the client's first token,
+the server's, and the client's second go over one, and no other request may come between. .NET computes the tokens (`NegotiateAuthentication`); the engine has to offer the connection.
+
+- **What .NET does** (release/10.0's sources). *Over HTTP/1.1* it holds the connection of every request from its first message on and answers a session's challenge inside that: the 401 drained, the next token sent
+  on the same connection with the whole content again, until the context says it is done; a 401 that closes its connection moves it to a new one. The token is bound to the TLS connection (`tls-server-end-point`, RFC
+  5929). Afterwards the connection goes back to the pool, authenticated, for whatever request of that handler comes next. Through a proxy it goes on only where the answer has `Proxy-Support:
+  Session-Based-Authentication`. *Over HTTP/2 and HTTP/3* the 401 goes to the caller: that loop is in the HTTP/1.1 path alone, and Negotiate is chosen first all the same, so a server that offers Basic or Digest
+  beside it is not answered either. A server that resets the stream with HTTP_1_1_REQUIRED, as IIS's documentation says Windows does for these schemes, fails the request: .NET sends only REFUSED_STREAM again
+  (HTTP/3's H3_VERSION_FALLBACK does go lower). curl goes to HTTP/1.1 by itself for NTLM.
+- **A request asks for it, the answer names it, the next request names it back.**
+
+```c
+#define HTTPASM_REQUEST_KEEP  0x0400        /* an upstream's request: a 401 or 407 to it that offers NTLM or Negotiate keeps its
+                                               connection for the caller */
+uint64_t httpasm_request.connection;        /* (was reserved2) the connection this request must go over, as an answer named it; 0: any */
+uint64_t httpasm_response_head.connection;  /* (was reserved2) the connection that waits, once this answer is whole, for the request that
+                                               names it; 0: none does */
+
+/* Gives a connection that waits back to its pool, from any thread; one whose answer is still on its way: at that answer's end; one that
+ * is gone: nothing. 0; -EINVAL (no number of a worker's); -ECANCELED (the server is not running); -ENOMEM (it closes by its timer then). */
+int httpasm_upstream_release(httpasm_server *server, uint64_t connection);
+/* Inside head() or done(): what binds a token to the connection's TLS (RFC 5929 4). Its octets, 32, 48 or 64; 0: in the clear, or a
+ * certificate for which the RFC defines none. */
+int httpasm_upstream_end_point(httpasm_server *server, uint64_t connection, uint8_t out[64]);
+/* The core's: a certificate's hash by its own signature's algorithm, SHA-256 where that is MD5 or SHA-1. */
+int httpasm_tls_server_end_point(const uint8_t *certificate, size_t length, uint8_t out[64]);
+```
+
+  Every post takes both, whole, lent, streamed or an upload, for they are the request's own. Kept is what .NET calls a session challenge, a 401 that offers one of the two schemes, and a 407 likewise: one look of our
+  own reader at such a status. After any other answer nobody has a message to send, so neither the way that succeeds nor Basic and Digest need a call, and no connection is held for nothing. `connection` is 0 where
+  the answer closes its connection or the request asked for that, over HTTP/2 and HTTP/3, and while the server stops; the next message then goes wherever a request goes, and its answer names the connection it came
+  over.
+- **A number, not a handle,** made as `on_tunnel`'s are: the worker's index in the lowest 24 bits, the rest a count of the process's, so that none comes twice, after a restart either. There is nothing to free and
+  nothing that can dangle: a number that is over is not found, and a caller that forgets has forgotten a number. The post goes to the worker that it names instead of the next one in turn.
+- **On the worker** a kept connection is in a state of its own, US_KEPT, on a list of its pool's. It is not on the idle list, so no other request is ever placed on it; it counts as open, but the request that names
+  it needs no room, so a pool of one connection cannot lock up. Each way it can end:
+
+| While | What ends it | What the caller hears |
+|---|---|---|
+| its answer is on its way | a cancel, a timeout, a reset, the worker's end: as any request's; the connection closes | that request's failure; the number is over |
+| it waits | the server closes it, or sends anything but a session ticket or a key update | the request that names it: `-ENOTCONN`, nothing sent |
+| it waits | nobody comes within `response_timeout_ms`, two minutes at most, for the handler's is none. Not `keepalive_ms`: with `PooledConnectionIdleTimeout` zero the handler's is a millisecond, and .NET's authenticates all the same | the same |
+| it waits | a stop begins, or the upstream's last owner lets go: closed as the idle ones are | the post's own `-ECANCELED` |
+| it waits | `httpasm_upstream_release`: back to the pool, or closed where it is past its lifetime | |
+| it waits | the request that names it: looked at as an idle one is, then taken | the next answer |
+
+  A request that names a connection goes over that one or over none: never a retry elsewhere, for a client's second token means nothing to a connection that did not see the first. One that is posted before the
+  answer's end - done(), or the last call for its body, a drained one's too - hears `-EBUSY`; a number of no worker's is the post's `-EINVAL`. A connection's lifetime does not end it while it is kept, only when it
+  would go back. All other requests pay two tests of a flag, to be measured.
+- **A held body goes all the same.** A request that expects 100 (Continue) and hears a session challenge instead sends its content then, whatever its size, as .NET's does. After any other final answer the engine
+  keeps the body and closes the connection (`expect_refuse`). For these schemes that would close every message's connection, and the authentication would never succeed. The answer waits in the input until the body
+  left, as what follows a 100 does today.
+- **HTTP_1_1_REQUIRED** gets an error of its own (`HTTPASM_ERROR_HTTP11_REQUIRED`, told by `uh2_rst` where the answer has not begun, and for H3_VERSION_FALLBACK where the upstream has no TCP side), for the handler
+  to send the request again to the origin's HTTP/1.1 upstream, which it has had since C3e.
+- **Beside the part `proxies`,** whose engine (a9f6de8d) was built meanwhile and read for this. A tunnel's 407 never reaches a request: `on_tunnel` hears it, and the dial holds the connection and its timer. Nothing
+  of the above is needed there. A 407 to a request in absolute-form is an ordinary answer, kept as a 401 is, and so is the 401 of an origin inside a tunnel. Three things I would share:
+  - *One count for both kinds of number,* so that none can mean two things, and `httpasm_upstream_end_point` takes a question's too, inside `on_tunnel`: .NET binds the proxy's token to the proxy's TLS. The top layer
+    of the moment is the right one in both cases.
+  - *`refusal->head.connection`, the number of the question whose CONNECT was refused.* Each question has a new number, and nothing says which one it follows. Where two workers dial at once the caller cannot tell
+    whose challenge it reads, and NTLM's second message is computed from the first one's context.
+  - *`UST_SECRET`* on every request with a field marked HTTPASM_FIELD_FLAG_NEVER_INDEXED, as `httpasm.h` wants credentials marked. The record's octets are then wiped wherever it ends. Today a copy of a Basic
+    password stays in freed memory.
+- **Footgun, for `httpasm.h`:** a connection once authenticated speaks for its user with every later request on it. It goes back to a pool that all the upstream's requests share, so they must all be that user's, as
+  one handler's are. Where they are not, ask with the last message for the connection to be closed (`HTTPASM_REQUEST_CLOSE`).
+- **How it will be proven:** a scripted server that says on which connection each message came; a cut, a cancel, a stop, a timeout and a release at each point between two messages, on both backends, in the clear and
+  over TLS; `faults.c`'s allocations; a second request posted at every moment, which must never land on a kept connection; mutants of each row of the table.
