@@ -78,7 +78,8 @@ Every request asks for its cookies, from any thread, and they change rarely. So 
   it changes something, and even again after; a reader who saw it odd, or another number the second time,
   starts over. After 64 tries it waits for the writers' lock instead.
 - **A stale pointer never faults.** What readers walk lies in blocks that stay the store's own until it is
-  destroyed, and a cookie's block becomes only another cookie's block of the same size.
+  destroyed, and a cookie's block becomes only another cookie's block of the same size. (`tests/native/cookies` runs a
+  reader and a writer in every order of their instructions: see [The native checks](../../proof/native.md).)
 - **A cookie's last access is kept to the second,** so threads that send the same cookies do not write to them
   each time.
 

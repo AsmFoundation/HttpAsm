@@ -24,6 +24,10 @@ such fault loud.
   corrupting the heap quietly, and freed memory reads back as `0xA5`, so a use after free shows as wrong
   data or a fault. It was adopted after the plain allocator let a double free pass with the suite green
   (an HTTP/2 connection freed at the first of its two queued answers, 2026-12-07).
+- **Memory used again under a reader.** Who reads a [cookie store](../architecture/http/cookies.md) takes no lock, and may
+  follow a pointer to a block that has become another cookie's. `tests/native/cookies` puts a change between each two
+  instructions of such a reader, with an inaccessible page behind every piece of the store's memory: nobody may touch
+  it. Taking out the look at the store's version that keeps the lengths of two cookies from being mixed makes it fault.
 - **Leaks.** Three judges. LeakSanitizer ends every fuzzing run; it found a leak in HTTP/2's answer to a stream answered
   early (see [Fuzzing](fuzzing.md)). The `Heap=checked` tests run with a tracker in front of that allocator
   (`tests/native/leaks.c`), which follows every block the library asks for: once the tests have destroyed their

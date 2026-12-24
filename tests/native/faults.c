@@ -4254,8 +4254,8 @@ static int trust_steps(void)
 
 /* cookie_steps: (M5's client, C5) a cookie store's life: created, twelve cookies received from as many hosts, destroyed. They make it ask for
  * memory in each way it does: for its first piece (4 KiB), for one when a cookie does not fit what is left (the longer ones), and for one
- * when the cookie did and its domain does not - the eighth, whose 256 octets the first piece's last 448 take, with 192 left for a
- * domain's 384. A refusal (-ENOMEM) must leave the store as it was, and the cookie must be taken when it comes again. Returns 0; 18 when
+ * when the cookie did and its domain does not: a small cookie takes 128 octets and its domain 320, the eighth cookie 256, so that the ninth
+ * finds 320 octets left and its domain 192. A refusal (-ENOMEM) must leave the store as it was, and the cookie must be taken when it comes again. Returns 0; 18 when
  * a call told of a failure; SCENARIO_PARTIAL when the store was not what it said. */
 static int cookie_steps(void)
 {
@@ -4269,7 +4269,7 @@ static int cookie_steps(void)
         return error < 0 ? 18 : SCENARIO_PARTIAL;
     for (int i = 0; i < 12; i++) {
         char host[16];
-        size_t length = i < 7 ? 10 : i == 7 ? 150 : 1000 * (size_t)(i - 7);
+        size_t length = i == 7 ? 150 : i < 9 ? 10 : 1000 * (size_t)(i - 8);
         httpasm_cookie_request request = { .host = (const uint8_t *)host, .target = (const uint8_t *)"/", .target_length = 1 };
         request.host_length = (uint32_t)snprintf(host, sizeof host, "h%d.example", i);
         int answer = httpasm_cookies_receive(store, &request, value, length);
