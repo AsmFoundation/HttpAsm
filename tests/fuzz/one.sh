@@ -100,6 +100,9 @@ source_objects() {
 # shellcheck source=codecs.sh
 . "$repo/tests/fuzz/codecs.sh"
 TOOLS="$repo/tests/.tools"
+# uriparser, the redirects' reference (M5's client, C5), shared with replay.sh.
+# shellcheck source=uriparser.sh
+. "$repo/tests/fuzz/uriparser.sh"
 
 # The fuzzer's references: objects to link and the include directories its source needs; and
 # the fuzzer whose seeds and dictionary it shares (a differential fuzzer reads its plain
@@ -127,6 +130,11 @@ case "$name" in
     mapfile -t refs < <(codec_objects "$name" "$work/refs" clang "${refcflags[@]}")
     includes=(-I "$(codec_include "$name" "$work/refs")")
     ;;
+  redirect)
+    # (M5's client, C5) uriparser resolves the same references.
+    mapfile -t refs < <(uriparser_objects "$TOOLS" "$work/refs" clang "${refcflags[@]}")
+    includes=(-DURI_NO_UNICODE -DURI_STATIC_BUILD -I "$work/refs/uriparser-1.0.3/include")
+    ;;
   h2_client|h2_reads)
     # (M5's client, C3d step 3) the upstream client's HTTP/2 against a hostile server in the process: the whole
     # library, as client's (the drivers, the upstream client, uh2.asm), and nghttp2's HPACK inflater - the
@@ -135,7 +143,7 @@ case "$name" in
     mapfile -t refs < <(find src/HttpAsm/obj/Fuzz -name '*.o' -not -path '*/stubs/*' -not -name 'cpu_abi.o' | sort; nghttp2_objects)
     includes=(-I "$work/refs/nghttp2-1.71.0/lib/includes")
     ;;
-  server|client|server_tls|client_tls|fetch|crl_load|online|quic_server|quic_heap|quic_table|quic_client|h3_client)
+  server|client|server_tls|client_tls|fetch|crl_load|online|quic_server|quic_heap|quic_table|quic_client|h3_client|cookies)
     # The whole library, not only cpu_abi.o: the drivers (server.c), the client (client.c), the
     # fetcher over it and the CRL file loader (fetch.c, crl_load.c: M3 step 7d), the online
     # verification over the fetcher (online.c: 7d's second part) are what these fuzzers are for. The SDK's
@@ -146,7 +154,8 @@ case "$name" in
     # the driver's timer heap called directly (timers.o: internal to the library); quic_table, the driver's
     # connection ID table through its hidden test entry points (quic_driver.o). (M4 step 9d) quic_client,
     # the HTTP/3 client (client_quic.o over client.o) against a hostile server of the library's own QUIC; (M5's
-    # client, C4f) h3_client, the upstream client over HTTP/3 (uh3.o over uh2.o) against the same.
+    # client, C4f) h3_client, the upstream client over HTTP/3 (uh3.o over uh2.o) against the same; (C5) cookies, the
+    # cookie store (cookies.o).
     mapfile -t refs < <(find src/HttpAsm/obj/Fuzz -name '*.o' -not -path '*/stubs/*' -not -name 'cpu_abi.o' | sort)
     case "$name" in server_tls) twin=server ;; client_tls) twin=client ;; esac
     ;;
