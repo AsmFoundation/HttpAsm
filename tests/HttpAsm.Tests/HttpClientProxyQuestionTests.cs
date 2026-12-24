@@ -35,6 +35,10 @@ public sealed class HttpClientProxyQuestionTests
         /// <summary>Every value given, as the very array that was: wiped once the library has it.</summary>
         internal ConcurrentQueue<byte[]> Given { get; } = new();
 
+        /// <summary>Waits until every value given is wiped. It is so soon after the library took it, but not at once: a request may have its answer, or its failure, before the thread that handed the value over has come back.</summary>
+        /// <returns>When it is so; a failure after ten seconds.</returns>
+        internal Task WipedAsync() => ProxyCases.UntilAsync(() => Given.All(value => value.All(octet => octet == 0)), "every value wiped");
+
         /// <summary>How each dial that asked ended.</summary>
         internal ConcurrentQueue<TunnelEnd> Ends { get; } = new();
 
@@ -160,7 +164,7 @@ public sealed class HttpClientProxyQuestionTests
 
         Assert.Equal(["CONNECT origin.test:80 HTTP/1.1 | host: origin.test:80", "CONNECT origin.test:80 HTTP/1.1 | host: origin.test:80 | proxy-authorization: Basic bWU6c2VjcmV0"], through.Heads.Select(head => ProxyCases.Text(head)));
         Assert.Equal((keeps ? 1 : 2, 1), (through.Connections, origin.Connections));
-        Assert.All(answers.Given, value => Assert.All(value, octet => Assert.Equal(0, octet)));
+        await answers.WipedAsync();
         through.AssertNoFailures();
     }
 
@@ -296,7 +300,7 @@ public sealed class HttpClientProxyQuestionTests
         Assert.Equal(["one.test:80", "two.test:80"], answers.Questions.Select(heard => heard.Question.Origin));
         Assert.Equal(2, through.Heads.Count);
         Assert.Equal(2, answers.Given.Count);
-        Assert.All(answers.Given, value => Assert.All(value, octet => Assert.Equal(0, octet)));
+        await answers.WipedAsync();
     }
 
     /// <summary>An answer that takes its time is waited for, though a rule asks a first one to be there at once; so is a refusal's, while other requests go on.</summary>
@@ -399,7 +403,7 @@ public sealed class HttpClientProxyQuestionTests
         var refused = await Assert.ThrowsAsync<HttpRequestException>(() => SendAsync(engine, Server(through, answers.Answer)));
         Assert.Equal((HttpRequestError.ProxyTunnelError, HttpStatusCode.ProxyAuthenticationRequired), (refused.HttpRequestError, refused.StatusCode));
         Assert.Equal((16, 1), (through.Heads.Count, through.Connections));
-        Assert.All(answers.Given, value => Assert.All(value, octet => Assert.Equal(0, octet)));
+        await answers.WipedAsync();
     }
 
     /// <summary>
@@ -423,7 +427,7 @@ public sealed class HttpClientProxyQuestionTests
         Assert.Equal(HttpStatusCode.ProxyAuthenticationRequired, refused.StatusCode);
         Assert.InRange(Environment.TickCount64 - begun, 0, 5_000);
         Assert.Equal(["CONNECT origin.test:80 HTTP/1.1 | host: origin.test:80"], through.Heads.Select(head => ProxyCases.Text(head)));
-        Assert.All(answers.Given, value => Assert.All(value, octet => Assert.Equal(0, octet)));
+        await answers.WipedAsync();
     }
 
     /// <summary>Credentials answer a 407 and nothing else: a proxy that refuses with another status is not told who asks, though its answer has a challenge.</summary>
