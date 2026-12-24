@@ -49,6 +49,10 @@ connection.** It is a callback the program sets, never on by default, and a NoKe
   judged as without a proxy, and what the proxy says for itself never passes for the server's answer. A SOCKS proxy is told its
   password in the clear. `HttpAsmHandler` goes through the proxies that the machine's `http_proxy` and its like name, unless its `Proxy`
   is set ([Proxies](httpclient.md#proxies)).
+- **How much of a compressed answer to read:** a few octets can stand for gigabytes, and `HttpAsmHandler` decodes what it is
+  asked to read. It decodes nothing ahead of its reader and holds 24 MiB at the most, the largest window br has;
+  `HttpClient.MaxResponseContentBufferSize` bounds what HttpClient's own methods read. See
+  [Content codings](httpclient.md#content-codings).
 
 ## Algorithms refused
 

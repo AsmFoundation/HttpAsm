@@ -7,8 +7,8 @@ as it is.
 > [!NOTE]
 > **Its phases so far.** HTTP/1.1 in the clear and over TLS 1.3 or 1.2, HTTP/2, and HTTP/3 over https, for the requests
 > that ask for them (below), to IPv4 and IPv6 addresses and to names that resolve to one (a name's IPv4 address first when
-> it has both), through HTTP and SOCKS proxies; response bodies streamed as the caller reads them, request bodies sent
-> whole or streamed as they are written, connections pooled per origin. Redirects, cookies, decompression and credentials come next; a
+> it has both), through HTTP and SOCKS proxies; response bodies streamed as the caller reads them and decompressed on the way,
+> request bodies sent whole or streamed as they are written, connections pooled per origin. Redirects, cookies and credentials come next; a
 > request that needs one is refused with an exception naming what is missing, never served some other way. Linux x64
 > only: elsewhere the first request throws `PlatformNotSupportedException`, and building the handler still works
 > everywhere.
@@ -232,6 +232,51 @@ with .NET's own handler:
 - A failure after the head - the server cut the body short, a reset - fails the read that meets it with an
   `HttpIOException` (`ResponseEnded`), as .NET's handler reports it.
 
+## Content codings
+
+A plain handler reads compressed answers. Its requests ask for `gzip, deflate, br, zstd`, and a content that comes in one of
+them is decoded while it is read: the program sees the text, and neither the `Content-Encoding` nor the `Content-Length`,
+which spoke of the compressed octets. .NET's handler does this once `AutomaticDecompression` is set, and not before.
+
+`HttpAsmClientOptions.Decompression` says which codings, in .NET's own type, `DecompressionMethods`; `None` asks for none and
+decodes none. `Zstandard` is a member of that type from .NET 11 on. Under .NET 10 it is `(DecompressionMethods)8`, and in `All`.
+
+**Setting the option changes the rule, not only the list.** While nobody sets it, the handler keeps out of the way of a
+program that knows nothing of it. Once it is set, to whatever, .NET's rule holds:
+
+| | Left alone | Set |
+|---|---|---|
+| A request that names no codings | asks for all four, in what is sent: its own headers stay as they are | has the set ones added to its headers |
+| A request with an `Accept-Encoding` of its own | is sent as it is, and its answer comes as the server sent it | has the missing ones added, and its answer is decoded |
+| A `HEAD` request | asks for none | asks as any other |
+| A content that cannot be decoded | `HttpRequestException` from `HttpClient`'s methods and `HttpIOException` from the content's stream: `InvalidResponse`, or `ResponseEnded` where it stops in the middle | `InvalidDataException` from both |
+
+- **What came is read at once**, before more is waited for. Where a server flushes its compressed stream, the reader has
+  everything up to there: the lines of an event stream come as they are sent.
+- **Several codings of one content** (`Content-Encoding: gzip, br`) are undone one after another, the last one first: up to
+  one that is unknown or not set, and four at the most. The field then names what is left.
+- **A part of a content (206) is never decoded**, since a part of compressed octets decodes to nothing. A request for a range
+  therefore asks for `identity`, unless it names codings itself.
+- **What it holds** while a content is read: a buffer of 256 KiB at the most, and a decoder of 127 KiB. br's and zstd's grow
+  with the content, up to the window the server compressed it with: 24 MiB for br and 9 MiB for zstd at the most. Both
+  go back at the content's end. The process keeps decoders of up to 1 MiB for the next answers, one for each
+  processor, and frees those that two full garbage collections found unused.
+
+### Where it differs from .NET's handler
+
+Set or left alone, and each on purpose:
+
+| | `SocketsHttpHandler` (.NET 10) | `HttpAsmHandler`, and why | For the other way |
+|---|---|---|---|
+| A content that stops in the middle of its coding | hands over the beginning as if it were all | fails: half a document must not pass for a whole one. What came before is read first | read the stream, and catch the exception at its end |
+| `Content-Encoding: gzip, br` | undoes `br`; the program gets gzip | undoes both | set the codings to undo: `Brotli` alone leaves gzip |
+| `zstd` and `x-gzip` | come as they were sent (.NET 11 has zstd) | are decoded; RFC 9110 has `x-gzip` mean `gzip` | leave `Zstandard` out |
+| A request with a `Range` | asks for the codings; then it fails over the part, or hands over what the part's first octets decode to | asks for none, and the part comes as it was sent | none: a part cannot be decoded |
+| Answers without content: to HEAD, 204, 304 | lose their `Content-Encoding` and `Content-Length`, with nothing decoded | keep them: they speak of what a GET would bring | - |
+| A broken `br` content, with the option set | `InvalidOperationException` | `InvalidDataException`, as for every other coding | catch both |
+| A chunked message cut off right behind its `br` stream | is not noticed | fails (`ResponseEnded`), as with every other coding | - |
+| A second copy of a content that was copied already | `ArgumentException` | `InvalidOperationException`, as for every content read twice | `LoadIntoBufferAsync` first |
+
 ## Request bodies
 
 - **`ByteArrayContent`, `StringContent`, `FormUrlEncodedContent` and `ReadOnlyMemoryContent`** hold their octets
@@ -273,6 +318,7 @@ with .NET's own handler:
 | `KeepAlivePingDelay` | infinite (no pings) | `KeepAlivePingDelay` |
 | `KeepAlivePingTimeout` | 20 seconds | `KeepAlivePingTimeout` |
 | `KeepAlivePingPolicy` | `Always` | `KeepAlivePingPolicy` |
+| `Decompression` | gzip, deflate, br and zstd, by the handler's own rule ([Content codings](#content-codings)) | `AutomaticDecompression` (`None`) |
 | `Proxy` | the machine's settings ([Proxies](#proxies)) | `Proxy` and `UseProxy` |
 | `DefaultProxyCredentials` | none | `DefaultProxyCredentials` |
 
@@ -323,6 +369,12 @@ The handler copies the options when it is built: changing them afterwards change
 - **`EnableEarlyData` lets a stranger repeat a GET.** Whoever watches the network can record a connection's first packets and send them to the
   server again, which may answer the request twice, or later than it was meant. Turn it on only for origins where a repeated GET changes
   nothing that matters.
+- **An `Accept-Encoding` of your own turns decoding off** while `Decompression` is left alone. A
+  `DefaultRequestHeaders.AcceptEncoding` that a program had for another handler brings compressed octets: take it out, or
+  set `Decompression`.
+- **A few compressed octets can stand for gigabytes.** Nothing is decoded before it is read, and
+  `HttpClient.MaxResponseContentBufferSize` counts decoded octets: lower it (it is 2 GB) where a program reads strangers'
+  answers whole, and count for yourself where you read a stranger's stream.
 - **Redirects are returned, not followed**, until the phase that brings them: a 3xx answer is the response.
 
 What it costs against `SocketsHttpHandler`, measured: [the HttpClient handler's benchmarks](../benchmarks/httpclient.md).

@@ -314,8 +314,8 @@ jobs:
         # certificate errors, so without it neither speaks HTTP/3 to the server at all); (M5's client, C3d step 2)
         # nghttp2-server's nghttpd, one of the HTTP/2 servers httpasm-upget - the upstream client - is run against; (C4g)
         # libmsquic, .NET's QUIC, from Microsoft's own repository, which the runner's image has; (C5) apache2, lighttpd and
-        # squid, whose Digest judges ours (their services, where the ports are free, stay as they are: the cases run their own),
-        # and squid, tinyproxy and microsocks, the proxies the upstream client goes through (OpenSSH, the fourth, is in the image)
+        # squid, whose Digest judges ours (their services, where the ports are free, stay as they are: the cases run their own), and squid,
+        # tinyproxy and microsocks, the proxies that httpasm-upget goes through (OpenSSH, the fourth, is in the image)
         run: sudo apt-get update -q && sudo apt-get install -y -q gnutls-bin nginx h2o ninja-build nghttp2-client nghttp2-server libnss3-tools libmsquic apache2 lighttpd squid tinyproxy microsocks
 
       - name: Interop peers' builds (BoringSSL's bssl, rustls's examples, Playwright's browsers), cached by their pins

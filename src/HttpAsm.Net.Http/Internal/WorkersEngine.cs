@@ -7,6 +7,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using HttpAsm.Net.Http.Interop;
+using HttpAsm.Net.Http.Stages;
 
 namespace HttpAsm.Net.Http.Internal;
 
@@ -110,6 +111,9 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// <summary>(C1) Whether a connection may carry another request: false when either window is zero, and every
     /// request then asks the server to close (Connection: close), the upstream closing after the answer.</summary>
     private readonly bool _reuse;
+
+    /// <summary>(C5) What the requests' heads ask for (<see cref="HttpAsmClientOptions.AskedCodings"/>).</summary>
+    private readonly string? _codings;
 
     /// <summary>(C1) The https origins' shared TLS setup, made at the first one's upstream (<see cref="TlsSetup"/>) and
     /// freed last by <see cref="Dispose"/>, once the server and every upstream - which hold pointers into it - are gone.</summary>
@@ -276,6 +280,7 @@ internal sealed partial class WorkersEngine : IClientEngine
             : (uint)Math.Max(1, (long)options.ConnectTimeout.TotalMilliseconds);
         // (C1) The pool's windows: a zero one means no reuse at all (_reuse), which the requests themselves carry.
         _reuse = options.ReusesConnections;
+        _codings = options.AskedCodings;
         _keepaliveMs = options.IdleTimeout == Timeout.InfiniteTimeSpan
             ? uint.MaxValue
             : (uint)Math.Max(1, (long)options.IdleTimeout.TotalMilliseconds);
@@ -366,8 +371,12 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// <exception cref="ObjectDisposedException">The engine was disposed before the request was posted.</exception>
     /// <exception cref="HttpRequestException">The library refused the request (nothing posted), or head() failed it.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled while the request was on its way.</exception>
-    public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, CancellationToken cancellationToken)
+    public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, CancellationToken cancellationToken)
     {
+        // (C3e) An origin whose server chose HTTP/1.1 over h2 is spoken to in HTTP/1.1 from then on (Route): its own
+        // upstream, its requests spread over the workers. (C5) But a connection that waits for this request is looked for
+        // where it was made, whatever that answer - perhaps the very one it came with - changed for the others.
+        origin = hop?.Connection?.Origin ?? Route(origin);
         // (C1's write side) A request with content of the four kept types is sent with the content's own memory lent to
         // the worker (since C2 httpasm_upstream_post_streamed's HTTPASM_UPSTREAM_STREAM_LENT, before it
         // httpasm_upstream_post_borrowed), whatever its size: C1's write side measured a lent body level with a copied
@@ -376,9 +385,9 @@ internal sealed partial class WorkersEngine : IClientEngine
         // SendUploadAsync). A request without content posts as before, with no extra async level.
         return request.Content is { } content
             ? RequestBody.Keeps(content)
-                ? SendWithBodyAsync(request, origin, content, cancellationToken)
-                : SendUploadAsync(request, origin, content, cancellationToken)
-            : PostAsync(request, origin, null, cancellationToken);
+                ? SendWithBodyAsync(request, origin, hop, content, cancellationToken)
+                : SendUploadAsync(request, origin, hop, content, cancellationToken)
+            : PostAsync(request, origin, hop, null, cancellationToken);
     }
 
     /// <summary>
@@ -391,20 +400,11 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// <remarks>Requests sent before the first answer came all take the Either upstream (on one worker); from the first
     /// HTTP/1.1 answer on, none does. Either is only ever a request HTTP/1.1 may carry (2.0 under
     /// <see cref="HttpVersionPolicy.RequestVersionOrLower"/>, 1.1 under <see cref="HttpVersionPolicy.RequestVersionOrHigher"/>),
-    /// so nothing that must be HTTP/2 is sent as HTTP/1.1 here. (C5) The stage asks before it sends, where <see cref="SendAsync"/> asked itself until
-    /// then: a request that goes again over the connection of its 401 must find it in the upstream it came from, whatever that answer
-    /// taught.</remarks>
-    public Origin Route(Origin origin) =>
+    /// so nothing that must be HTTP/2 is sent as HTTP/1.1 here.</remarks>
+    internal Origin Route(Origin origin) =>
         origin.Kind == ProtocolKind.Either && _http11Chosen.ContainsKey(origin)
             ? origin with { Kind = ProtocolKind.Http11 }
             : origin;
-
-    /// <summary>(C3e) The origin a request's answer may show the server's choice for: its own when it is
-    /// <see cref="ProtocolKind.Either"/> (h2 and http/1.1 offered), else null - no choice to note
-    /// (<see cref="Pending.Either"/>).</summary>
-    /// <param name="origin">The request's routed origin.</param>
-    /// <returns>The origin, or null.</returns>
-    private static Origin? EitherOf(Origin origin) => origin.Kind == ProtocolKind.Either ? origin : null;
 
     /// <summary>(C3e) head()'s note of the server's choice: an answer in HTTP/1.x to a request whose server could have
     /// chosen h2 sends that origin's later requests as HTTP/1.1 (<see cref="Route"/>). Called on the worker; once per
@@ -413,8 +413,8 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// <param name="version">The answer's version (httpasm_response_head.version: 10 or 11, 20 over HTTP/2).</param>
     private static void NoteChoice(Pending pending, byte version)
     {
-        if (pending.Either is { } either && version < 20)
-            pending.Engine._http11Chosen.TryAdd(either, 0);
+        if (pending.Origin.Kind == ProtocolKind.Either && version < 20)
+            pending.Engine._http11Chosen.TryAdd(pending.Origin, 0);
     }
 
     /// <summary>Reads a request's body whole - the content's own memory for the types that keep it, else a pooled copy
@@ -422,6 +422,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// request's task completed (head(): the worker lends it back at the answer's head, or the request's failure).</summary>
     /// <param name="request">The request.</param>
     /// <param name="origin">Its origin.</param>
+    /// <param name="hop">(C5) What answers a challenge, or null.</param>
     /// <param name="content">Its content.</param>
     /// <param name="cancellationToken">Cancels the content's serialization, and the wait (as <see cref="PostAsync"/>
     /// says).</param>
@@ -430,12 +431,20 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// <exception cref="HttpRequestException">The content failed or broke its declared length, the library refused the
     /// request, or head() failed it.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled.</exception>
-    private async Task<HttpResponseMessage> SendWithBodyAsync(HttpRequestMessage request, Origin origin, HttpContent content,
+    private async Task<HttpResponseMessage> SendWithBodyAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, HttpContent content,
         CancellationToken cancellationToken)
     {
         using var body = await RequestBody.ReadAsync(content, cancellationToken).ConfigureAwait(false);
-        return await PostAsync(request, origin, body.Memory, cancellationToken).ConfigureAwait(false);
+        return await PostAsync(request, origin, hop, body.Memory, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// (C5) The contents that still write themselves though their request has its answer: a server may answer over HTTP/2 or HTTP/3 before it has read all of an upload, and the answer does not wait for the content (<see cref="SendUploadAsync"/>). A
+    /// repeat with credentials, or a redirect, would then have one content write itself twice at once, a stream's octets shared out between the two; so the next sending waits here for the one before.
+    /// </summary>
+    /// <remarks>Weak: neither a content nor its task is kept alive by it. A content whose writing never ends - it waits for something of its own that never comes - holds its next sending until that one's token is cancelled, as it holds the first
+    /// one in .NET's handler.</remarks>
+    private static readonly ConditionalWeakTable<HttpContent, Task> s_writing = new();
 
     /// <summary>
     /// (C2: the owner's pick of 2026-12-18, "The rest of C2": streamed uploads) Sends a request whose content streams
@@ -448,6 +457,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// </summary>
     /// <param name="request">The request.</param>
     /// <param name="origin">Its origin.</param>
+    /// <param name="hop">(C5) What answers a challenge, or null.</param>
     /// <param name="content">Its content (not one of the kept types).</param>
     /// <param name="cancellationToken">Ends the request in its worker (httpasm_upstream_cancel), and the content's
     /// serialization.</param>
@@ -463,14 +473,20 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// the answer: a content stuck in its own code cannot hold the response back - its failure is observed, and its
     /// later writes refused, once the request ended.
     /// </remarks>
-    private async Task<HttpResponseMessage> SendUploadAsync(HttpRequestMessage request, Origin origin, HttpContent content,
+    private async Task<HttpResponseMessage> SendUploadAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, HttpContent content,
         CancellationToken cancellationToken)
     {
         // The fast refusal; a disposal after it reaches the upload's post (PostUploadNow, PostWholeNow), which refuses too.
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(HttpAsmHandler));
+        if (s_writing.TryGetValue(content, out var before) && !before.IsCompleted)
+        {
+            // How it ended is told already, to whoever sent it; the token alone ends this wait with an exception.
+            await before.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
         var declared = content.Headers.ContentLength;
-        var pending = new Pending(this, request, cancellationToken) { Either = EitherOf(origin), Way = origin.Way };
+        var pending = new Pending(this, request, origin, hop, cancellationToken);
         var handle = GCHandle.Alloc(pending);
         pending.Handle = handle;
         pending.Context = GCHandle.ToIntPtr(handle);
@@ -492,18 +508,27 @@ internal sealed partial class WorkersEngine : IClientEngine
             throw failure as HttpRequestException
                   ?? new HttpRequestException($"HttpAsm's client engine: the request's content failed: {failure.Message}", failure);
         }
+        catch (HttpRequestException) when (pending.GoesLower)
+        {
+            // (C5) Below, once this sending let go of what it holds.
+        }
         finally
         {
             // The writer's failure, if any, is observed whenever it comes - never awaited here (see the remarks).
             _ = writing.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            // (C5) But whoever sends this content again waits for it.
+            if (!writing.IsCompleted)
+                s_writing.AddOrUpdate(content, writing);
             pending.Sent();
         }
+        return await SendUploadAsync(request, origin with { Kind = ProtocolKind.Http11 }, hop, content, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Posts a request to a worker and waits for its head() (done()'s place in a streamed post).</summary>
     /// <param name="request">The request.</param>
     /// <param name="origin">Its origin.</param>
+    /// <param name="hop">(C5) What answers a challenge, or null.</param>
     /// <param name="body">Its whole body, lent to the worker until head() (pinned here until then); null for a request
     /// without content.</param>
     /// <param name="cancellationToken">Ends the request: the worker that holds it is told (httpasm_upstream_cancel), drops
@@ -519,12 +544,12 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// request can still be on its way to a worker when another request takes the same handle value, and every worker
     /// takes a cancel after the posts made before it. A lent body stays pinned until then too.
     /// </remarks>
-    private async Task<HttpResponseMessage> PostAsync(HttpRequestMessage request, Origin origin, ReadOnlyMemory<byte>? body,
+    private async Task<HttpResponseMessage> PostAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, ReadOnlyMemory<byte>? body,
         CancellationToken cancellationToken)
     {
         // A lent body stays pinned until head() has run: the worker reads it from this address, a retry included.
         using var pin = body is { } lent ? lent.Pin() : default;
-        var pending = new Pending(this, request, cancellationToken) { Either = EitherOf(origin), Way = origin.Way };
+        var pending = new Pending(this, request, origin, hop, cancellationToken);
         var handle = GCHandle.Alloc(pending);
         pending.Handle = handle;
         var result = -1;                            // stays non-zero unless the post took the request
@@ -536,15 +561,19 @@ internal sealed partial class WorkersEngine : IClientEngine
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(HttpAsmHandler));
             var upstream = UpstreamOf(origin, request);
-            result = Post(request, origin, body, pin, upstream, GCHandle.ToIntPtr(handle));
+            result = Post(pending, body, pin, upstream, GCHandle.ToIntPtr(handle));
         }
         finally
         {
             Interlocked.Decrement(ref _posting);
             // Nothing was posted - refused, or an exception before or inside the post (disposed, no upstream, the
-            // encoder's refusal): head() will never run for this handle, so it goes here or never.
+            // encoder's refusal): head() will never run for this handle, so it goes here or never. (C5: and so does the
+            // connection that waited for the request.)
             if (result != 0)
+            {
                 handle.Free();
+                pending.Over?.Release();
+            }
         }
         if (result != 0)
             throw new HttpRequestException($"HttpAsm's client engine refused the request: {Errors.Describe(result)}.");
@@ -558,6 +587,10 @@ internal sealed partial class WorkersEngine : IClientEngine
             using (cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending))
                 return await pending.Completion!.Task.ConfigureAwait(false);
         }
+        catch (HttpRequestException) when (pending.GoesLower)
+        {
+            // (C5) Below, once this sending let go of what it holds.
+        }
         finally
         {
             // head() has run (the task is complete) and the registration is disposed (a cancel under way returned):
@@ -565,6 +598,10 @@ internal sealed partial class WorkersEngine : IClientEngine
             // its own reference too (Pending.ReleaseHandle: whichever comes last frees it).
             pending.Sent();
         }
+        // (C5) The server takes this request over HTTP/1.1 alone, and did nothing of it (Pending.GoesLower): it goes again so.
+        // The origin's other requests stay where they are, for a server says this of a request, not of itself: IIS does of the
+        // places that want NTLM or Negotiate, or a client's certificate.
+        return await PostAsync(request, origin with { Kind = ProtocolKind.Http11 }, hop, body, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Asks the workers to end a posted request (httpasm_upstream_cancel); a request that ended first is left as
@@ -580,6 +617,31 @@ internal sealed partial class WorkersEngine : IClientEngine
             // the request to its own end - the wait goes on, the answer or the response timeout ends it.
             if (Volatile.Read(ref _disposed) == 0)
                 Native.UpstreamCancel(_server, context);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _posting);
+        }
+    }
+
+    /// <summary>Whether a request asks its server to close the connection after the answer: (C1) without reuse each one does - (C5) but a message of NTLM's or Negotiate's, whose answer may
+    /// ask for one more over that connection (<see cref="RequestHop.Converses"/>) -, and one whose own Connection field says so.</summary>
+    /// <param name="pending">The request.</param>
+    /// <param name="scratch">Its encoded head.</param>
+    /// <returns>True when it does.</returns>
+    private bool Closes(Pending pending, RequestScratch scratch) =>
+        scratch.CloseRequested || (!_reuse && pending.Hop is not { Converses: true });
+
+    /// <summary>(C5) Gives a connection back that waited for a request nobody will send (<see cref="PinnedConnection"/>), inside the posting guard. A disposed engine's are closed already;
+    /// and where the library refuses (no memory), the connection closes when its own wait ends, two minutes after it began.</summary>
+    /// <param name="connection">Its number, as an answer's head named it.</param>
+    private void Unpin(ulong connection)
+    {
+        Interlocked.Increment(ref _posting);
+        try
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+                Native.UpstreamUnpin(_server, connection);
         }
         finally
         {
@@ -629,7 +691,7 @@ internal sealed partial class WorkersEngine : IClientEngine
             if (Volatile.Read(ref _disposed) != 0)
                 throw new ObjectDisposedException(nameof(HttpAsmHandler));
             var upstream = UpstreamOf(origin, pending.Request);
-            return PostUpload(pending.Request, origin, declared, upstream, pending.Context, out stream);
+            return PostUpload(pending, origin, declared, upstream, out stream);
         }
         finally
         {
@@ -656,19 +718,21 @@ internal sealed partial class WorkersEngine : IClientEngine
                 throw new ObjectDisposedException(nameof(HttpAsmHandler));
             var upstream = UpstreamOf(origin, pending.Request);
             var scratch = t_scratch ??= new RequestScratch();
-            scratch.Encode(pending.Request, origin, length);
+            scratch.Encode(pending.Request, origin, length, _codings, pending.Hop);
             var fieldCount = scratch.FieldCount;
             Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
             HttpAsmRequest native;
             fixed (byte* text = scratch.Text)
             fixed (HttpAsmField* f = fields)
             {
-                scratch.Fill(&native, f, text, close: !_reuse || scratch.CloseRequested, expect: scratch.ExpectRequested);
+                scratch.Fill(&native, f, text, close: Closes(pending, scratch), expect: scratch.ExpectRequested);
+                pending.Name(&native);
                 var head = (nint)(delegate* unmanaged[Cdecl]<nint, nint, HttpAsmClientResponse*, int, void>)&OnHead;
                 var onBody = (nint)(delegate* unmanaged[Cdecl]<nint, byte*, nuint, int, int>)&OnBody;
                 var flags = Native.StreamPull | (length > 0 ? Native.StreamLent : 0u);
-                return Native.UpstreamPostStreamed(_server, upstream, &native, length > 0 ? body : null, (nuint)length, flags,
+                var result = Native.UpstreamPostStreamed(_server, upstream, &native, length > 0 ? body : null, (nuint)length, flags,
                     head, onBody, pending.Context);
+                return pending.Posted(scratch, result);
             }
         }
         finally
@@ -775,18 +839,16 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// or whole, when it came with its head. (C2 measured the whole path - httpasm_upstream_post and _post_borrowed,
     /// done() with the body copied out - against it on 2026-12-18 and removed it: it was the cheaper in no
     /// scenario.)</summary>
-    /// <param name="request">The request.</param>
-    /// <param name="origin">Its origin.</param>
+    /// <param name="pending">The request, its origin and (C5) its hop.</param>
     /// <param name="body">Its whole body, or null for a request without content.</param>
     /// <param name="pin">The body's pin (its address); default without a body.</param>
     /// <param name="upstream">The origin's upstream.</param>
     /// <param name="context">The pending request's GCHandle, head()'s context.</param>
     /// <returns>The post's result: 0, or what it refused with.</returns>
-    private unsafe int Post(HttpRequestMessage request, Origin origin, ReadOnlyMemory<byte>? body, in MemoryHandle pin,
-        nint upstream, nint context)
+    private unsafe int Post(Pending pending, ReadOnlyMemory<byte>? body, in MemoryHandle pin, nint upstream, nint context)
     {
         var scratch = t_scratch ??= new RequestScratch();
-        scratch.Encode(request, origin, body?.Length);
+        scratch.Encode(pending.Request, pending.Origin, body?.Length, _codings, pending.Hop);
         var fieldCount = scratch.FieldCount;
         Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
         HttpAsmRequest native;
@@ -796,32 +858,32 @@ internal sealed partial class WorkersEngine : IClientEngine
             // (C1) Without reuse each request asks the server to close (Connection: close): the upstream then closes
             // the connection after the answer rather than keeping it idle - as for a request whose own Connection
             // field asked to close (HttpRequestHeaders.ConnectionClose).
-            scratch.Fill(&native, f, text, close: !_reuse || scratch.CloseRequested, expect: scratch.ExpectRequested);
+            scratch.Fill(&native, f, text, close: Closes(pending, scratch), expect: scratch.ExpectRequested);
+            pending.Name(&native);
             // (C2) The answer streams from its head: head() is OnHead, the body's deliveries OnBody; a body lent until
             // the head (PostAsync keeps it pinned until its task completes, which OnHead does).
             var head = (nint)(delegate* unmanaged[Cdecl]<nint, nint, HttpAsmClientResponse*, int, void>)&OnHead;
             var onBody = (nint)(delegate* unmanaged[Cdecl]<nint, byte*, nuint, int, int>)&OnBody;
             var flags = Native.StreamPull | (body is not null ? Native.StreamLent : 0u);
-            return Native.UpstreamPostStreamed(_server, upstream, &native, body is not null ? (byte*)pin.Pointer : null,
+            var result = Native.UpstreamPostStreamed(_server, upstream, &native, body is not null ? (byte*)pin.Pointer : null,
                 (nuint)(body?.Length ?? 0), flags, head, onBody, context);
+            return pending.Posted(scratch, result);
         }
     }
 
     /// <summary>(C2's uploads) Encodes the request and posts it as an upload (httpasm_upstream_post_upload): its head
     /// framed by the content's declared length, or chunked without one; the answer handed over at its head as any
     /// request's (OnHead), its body pulled; pieces given back to OnSent.</summary>
-    /// <param name="request">The request.</param>
+    /// <param name="pending">The request, (C5) its hop, and its GCHandle, the callbacks' context.</param>
     /// <param name="origin">Its origin.</param>
     /// <param name="declared">The content's declared length, or null: chunked.</param>
     /// <param name="upstream">The origin's upstream.</param>
-    /// <param name="context">The pending request's GCHandle.</param>
     /// <param name="stream">The upload's handle, or 0 when refused.</param>
     /// <returns>The post's result: 0, or what it refused with.</returns>
-    private unsafe int PostUpload(HttpRequestMessage request, Origin origin, long? declared, nint upstream, nint context,
-        out nint stream)
+    private unsafe int PostUpload(Pending pending, Origin origin, long? declared, nint upstream, out nint stream)
     {
         var scratch = t_scratch ??= new RequestScratch();
-        scratch.Encode(request, origin, null);       // the library frames the head itself (its length, or chunked)
+        scratch.Encode(pending.Request, origin, null, _codings, pending.Hop);       // the library frames the head itself (its length, or chunked)
         var fieldCount = scratch.FieldCount;
         Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
         HttpAsmRequest native;
@@ -830,12 +892,14 @@ internal sealed partial class WorkersEngine : IClientEngine
         fixed (byte* text = scratch.Text)
         fixed (HttpAsmField* f = fields)
         {
-            scratch.Fill(&native, f, text, close: !_reuse || scratch.CloseRequested, expect: scratch.ExpectRequested);
+            scratch.Fill(&native, f, text, close: Closes(pending, scratch), expect: scratch.ExpectRequested);
+            pending.Name(&native);
             var head = (nint)(delegate* unmanaged[Cdecl]<nint, nint, HttpAsmClientResponse*, int, void>)&OnHead;
             var onBody = (nint)(delegate* unmanaged[Cdecl]<nint, byte*, nuint, int, int>)&OnBody;
             var onSent = (nint)(delegate* unmanaged[Cdecl]<nint, HttpAsmUploadPiece*, int, void>)&OnSent;
             result = Native.UpstreamPostUpload(_server, upstream, &native, declared is { } length ? (nuint)length : Native.LengthUnknown,
-                Native.StreamPull, head, onBody, onSent, context, &handle);
+                Native.StreamPull, head, onBody, onSent, pending.Context, &handle);
+            result = pending.Posted(scratch, result);
         }
         stream = handle;
         return result;
@@ -1173,7 +1237,11 @@ internal sealed partial class WorkersEngine : IClientEngine
             // (C3e) An answer shows which protocol the server chose where it had a choice: HTTP/1.1 sends the origin's
             // later requests that way (Route), as .NET's handler stops offering h2 to it.
             if (response is not null)
+            {
                 NoteChoice(pending, response->Head.Version);
+                if (pending.Hop is not null)
+                    Keep(pending, pending.Hop, response);
+            }
             // (C2's uploads) The upload ends here: its last piece left (an answer), or it failed - no piece goes after.
             pending.Upload?.End(stream == 0 ? error : 0);
             if (stream == 0)
@@ -1193,6 +1261,28 @@ internal sealed partial class WorkersEngine : IClientEngine
             pending.Body?.Abandon();
             pending.Completion?.TrySetException(e);
         }
+    }
+
+    /// <summary>
+    /// (C5) What the hop is told of an answer, on the worker and before the request's task completes: the connection that waits for the next message, where the answer is a challenge of NTLM's or Negotiate's
+    /// and its connection lives on, and what binds a token to that connection's TLS - which can be read here alone, for once the callback returned the connection may be gone.
+    /// </summary>
+    /// <param name="pending">The request.</param>
+    /// <param name="hop">Its hop.</param>
+    /// <param name="response">The answer.</param>
+    private static unsafe void Keep(Pending pending, RequestHop hop, HttpAsmClientResponse* response)
+    {
+        ref var head = ref response->Head;
+        if (head.Connection != 0)
+            hop.Kept = new PinnedConnection(pending.Engine, head.Connection, pending.Origin);
+        // A challenge that closes its connection keeps none, and its token is bound all the same, to the certificate that this connection showed: which one the next will show, nobody knows before it is
+        // made. Every other answer is spared the certificate's hash.
+        else if (head.Status is not (401 or 407) || head.Version >= 20 || (head.Flags & Native.HeadKeepAlive) != 0)
+            return;
+        var end = stackalloc byte[Native.EndPointMost];
+        var length = Native.UpstreamEndPoint(response, end);
+        if (length > 0)
+            hop.EndPoint = new ReadOnlySpan<byte>(end, length).ToArray();
     }
 
     /// <summary>(C2) on_body, on the worker: the body's delivery. Never throws (the body's own code does not; anything
@@ -1249,12 +1339,13 @@ internal sealed partial class WorkersEngine : IClientEngine
     {
         if (response is null)
         {
+            pending.Failed(error);
             if (error == Ecanceled && pending.Token.IsCancellationRequested)
                 pending.Completion?.TrySetCanceled(pending.Token);
             else if (ProxyErrors.Is(error))
-                pending.Completion?.TrySetException(ProxyErrors.Failure(error, pending.Way));
+                pending.Completion?.TrySetException(ProxyErrors.Failure(error, pending.Origin.Way));
             else
-                pending.Completion?.TrySetException(Errors.Failure(error, pending.Way is null ? "HttpAsm's client engine failed the request" : $"HttpAsm's client engine failed the request {pending.Way}"));
+                pending.Completion?.TrySetException(Errors.Failure(error, pending.Origin.Way is not { } way ? "HttpAsm's client engine failed the request" : $"HttpAsm's client engine failed the request {way}"));
             return;
         }
         var content = ResponseBuilder.Content(new ReadOnlySpan<byte>(response->Body, checked((int)response->BodyLength)));
@@ -1342,8 +1433,10 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// (C2) and its streamed body, once its head came.</summary>
     /// <param name="engine">The engine that posted it (whose server a cancel goes to).</param>
     /// <param name="request">The request.</param>
+    /// <param name="origin">Where it goes, as <see cref="Route"/> or the connection that waits for it says.</param>
+    /// <param name="hop">(C5) What answers a challenge, or null: this sending begins with it (<see cref="RequestHop.Begin"/>).</param>
     /// <param name="token">The caller's token: a -ECANCELED it asked for ends the task as canceled.</param>
-    internal sealed class Pending(WorkersEngine engine, HttpRequestMessage request, CancellationToken token)
+    internal sealed class Pending(WorkersEngine engine, HttpRequestMessage request, Origin origin, RequestHop? hop, CancellationToken token)
     {
         /// <summary>(C2) References to <see cref="Handle"/>: the send's (PostAsync, until its task completed and its
         /// token's registration is gone), a streamed body's (until its final status) and an upload's (until its writer
@@ -1353,13 +1446,63 @@ internal sealed partial class WorkersEngine : IClientEngine
         /// <summary>The engine that posted it.</summary>
         internal WorkersEngine Engine { get; } = engine;
 
-        /// <summary>(C3e) The request's origin when its server chooses between h2 and http/1.1
-        /// (<see cref="ProtocolKind.Either"/>): head() notes an HTTP/1.x answer against it
-        /// (<see cref="WorkersEngine.NoteChoice"/>). Null for every other kind.</summary>
-        internal Origin? Either { get; init; }
+        /// <summary>The request's origin: (C3e) head() notes an HTTP/1.x answer against it where its server chooses between h2
+        /// and http/1.1 (<see cref="WorkersEngine.NoteChoice"/>), (C5) a connection that waits for the next message is kept
+        /// under it, and a failure names the proxy on the way there.</summary>
+        internal Origin Origin { get; } = origin;
 
-        /// <summary>(C5) The proxy between the request and its origin, for the exception of a way that failed; null without one.</summary>
-        internal ProxyWay? Way { get; init; }
+        /// <summary>(C5) What answers a challenge, and hears what the answer keeps; null for a request without credentials to
+        /// answer with.</summary>
+        internal RequestHop? Hop { get; } = hop;
+
+        /// <summary>(C5) The connection the request goes over, or over none; null: over any. The library's once the request is
+        /// posted (<see cref="Posted"/>); given back by <see cref="Sent"/> where it never was.</summary>
+        internal PinnedConnection? Over { get; } = (PinnedConnection?)hop?.Begin();
+
+        /// <summary>(C5) The server answered nothing but that it takes this request over HTTP/1.1 alone.</summary>
+        private bool _http11Required;
+
+        /// <summary>
+        /// (C5) Whether the failed request goes again over HTTP/1.1: its server did nothing of it but say that it must
+        /// (HTTP_1_1_REQUIRED, RFC 9113 7), and the version policy allows it, as it does wherever the server had the choice.
+        /// Never twice, for the origin is then one that speaks HTTP/1.1 alone. .NET's handler fails such a request.
+        /// </summary>
+        internal bool GoesLower => _http11Required && Origin.Kind is ProtocolKind.Either or ProtocolKind.Any;
+
+        /// <summary>(C5) head() heard a failure: noted for the hop, whose stages tell a connection that was gone from a request that was
+        /// lost, and for <see cref="GoesLower"/>.</summary>
+        /// <param name="error">It.</param>
+        internal void Failed(int error)
+        {
+            _http11Required = error == -Native.ErrorHttp11Required;
+            if (Hop is not null)
+                Hop.Error = error;
+        }
+
+        /// <summary>(C5) Says in the native request what the hop asks for: that a challenge of NTLM's or Negotiate's keeps its connection
+        /// for the next message, and which connection this one goes over. Nothing without a hop: the library then
+        /// looks at no challenge.</summary>
+        /// <param name="native">The request, filled.</param>
+        internal unsafe void Name(HttpAsmRequest* native)
+        {
+            if (Hop is null)
+                return;
+            native->Flags |= Native.RequestPin;
+            native->Connection = Over?.Number ?? 0;
+        }
+
+        /// <summary>(C5) The post returned: the credentials are wiped out of the head's buffer, which the library copied, and the connection that
+        /// waited is this request's from now on - or, after a refusal, still nobody's.</summary>
+        /// <param name="scratch">The encoded head.</param>
+        /// <param name="result">What the post returned.</param>
+        /// <returns><paramref name="result"/>.</returns>
+        internal int Posted(RequestScratch scratch, int result)
+        {
+            scratch.Wipe();
+            if (result == 0)
+                Over?.Take();
+            return result;
+        }
 
         /// <summary>The request's GC handle (this object): the callbacks' context.</summary>
         internal GCHandle Handle { get; set; }
@@ -1386,6 +1529,7 @@ internal sealed partial class WorkersEngine : IClientEngine
         internal void Sent()
         {
             Completion = null;
+            Over?.Release();                                        // (C5: an upload that ended before it was posted; else nothing)
             ReleaseHandle();
         }
 
@@ -1411,5 +1555,18 @@ internal sealed partial class WorkersEngine : IClientEngine
                 return;
             Engine.Cancel(Context);
         }
+    }
+
+    /// <summary>(C5) A connection that a worker keeps for the next message of NTLM or Negotiate (httpasm.h, "Pinned connections"), by the number the library gave it.</summary>
+    /// <param name="engine">The engine whose worker has it.</param>
+    /// <param name="number">Its number: none comes twice in a process, so that one whose wait is over names nothing.</param>
+    /// <param name="origin">The origin whose upstream it belongs to: the library looks for it there alone.</param>
+    internal sealed class PinnedConnection(WorkersEngine engine, ulong number, Origin origin) : KeptConnection(origin)
+    {
+        /// <summary>Its number, for the request that goes over it.</summary>
+        internal ulong Number => number;
+
+        /// <inheritdoc/>
+        protected override void GiveBack() => engine.Unpin(number);
     }
 }

@@ -10,6 +10,47 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Added: a blocking client that another thread can stop (2026-12-24)
+
+A call of the blocking client over TCP ended when its server answered, closed, or let the client's own time limits pass; nothing else could end it. `httpasm_client_cancel`, called from any
+thread, ends whatever a call on that client waits for - a connect, a TLS handshake, room to send, the answer's next octet - with `-ECANCELED`, and every later call on it. The connection
+closes with it; the server may have the request all the same.
+
+- `httpasm_client_create` and `httpasm_client_open` make a client in two steps, so that there is one to cancel while it connects. `httpasm_client_connect` and `httpasm_client_connect_tls`
+  are the two steps in one and keep their contracts.
+- An HTTP/3 client answers `-EOPNOTSUPP`: `httpasm_client_limit` bounds its calls. Not released yet.
+
+### Fixed: `HttpAsmHandler` over its blocking engine heard no cancel (2026-12-24)
+
+With `HttpAsmClientEngine.Blocking` a request that had begun ended with its answer or not at all: neither its token nor `HttpClient.Timeout` reached it, and a server that never answered
+held the request, a thread of the pool and one of the origin's connections. Both end it at once now, wherever it waits. Not released yet.
+
+### Fixed: where `HttpAsmHandler` differed from .NET's handler without a reason (2026-12-24)
+
+- A request whose token was cancelled before it was sent is not sent. The workers engine had sent it, and only the wait for its answer ended.
+- An answer without a Content-Length shows none. One of our own making had stood beside the server's `Transfer-Encoding: chunked`.
+- `ReasonPhrase` is the server's own over HTTP/1.1, empty where the server gave none.
+- `HttpRequestException.HttpRequestError` says what failed (the name, the connection, TLS, a cut or a broken answer), with .NET's own exception inside; it had been `Unknown` for all of them.
+- A copy of a content to a stream of the program's writes what came as it comes. It had gathered a megabyte first, so an event stream passed on stood still. Not released yet.
+
+### Changed: an upstream tells a broken rule apart from an errno (2026-12-24)
+
+A request that the asynchronous upstream client refuses to write, and an HTTP/1.1 answer it cannot read, end with `-(HTTPASM_ERROR_RULE + rule)`, as `httpasm_client_send` has told them. They
+had ended with the rule's bare number, so -12 was a control character in a field as well as `ENOMEM`. Who compares with `-HTTPASM_ERROR_*` there adds the base. Not released yet.
+
+### Changed: a status line may end with its code (2026-12-24)
+
+`HTTP/1.1 200` without the space that RFC 9112 4 asks of a server behind the code is read as an answer without a reason, by `httpasm_h1_parse_response` and by every client over it, as
+browsers, curl and .NET's client read it. Any other octet in that place is refused as before. Not released yet.
+
+### Fixed: the reverse proxy gave one client's authenticated connection to the next (2026-12-24)
+
+NTLM and Negotiate prove who a client is for a whole connection, and `httpasm_proxy_*` gave the upstream connection that such credentials went over back to its pool: another client's
+request that came over it was served as the first one's. An upstream connection ends now with the answer to a request whose `Authorization` names NTLM, Negotiate, Kerberos or CredSSP, or
+cannot be read; every other scheme goes over shared connections as before.
+
+- NTLM does not get through the proxy, for its messages need one connection; Negotiate with Kerberos does. Not released yet.
+
 ### Fixed: responses and handlers that nobody disposed (2026-12-24)
 
 A response over `HttpAsmHandler` that a program neither read to its end nor disposed held its connection for good, and over HTTP/2 or HTTP/3 its stream: after 100 of them on one

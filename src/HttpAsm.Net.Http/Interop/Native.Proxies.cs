@@ -109,14 +109,4 @@ internal static unsafe partial class Native
     /// waits on, to the end of its window: say null then.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_tunnel_authorize")]
     internal static partial int UpstreamTunnelAuthorize(nint server, ulong tunnel, byte* value, nuint length);
-
-    /// <summary>
-    /// What binds a token to the TLS connection an answer came over (RFC 5929's tls-server-end-point), inside the callback that brought the answer: for
-    /// on_tunnel's refusal, the connection with the proxy.
-    /// </summary>
-    /// <param name="answer">The answer, as the callback got it.</param>
-    /// <param name="endPoint">64 octets of room.</param>
-    /// <returns>The octets written, 32, 48 or 64; 0: in the clear, or a certificate that gives none.</returns>
-    [LibraryImport(Library, EntryPoint = "httpasm_upstream_end_point")]
-    internal static partial int UpstreamEndPoint(HttpAsmClientResponse* answer, byte* endPoint);
 }

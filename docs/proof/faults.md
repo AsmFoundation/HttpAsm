@@ -24,7 +24,8 @@ One run of the scenario is a whole life, through the public API as any caller dr
   a mapping of its own, kept for the connection's next answer (in use); a 17 MiB answer on the same
   connection, which grows that kept mapping with `mremap` and gives it back the moment it is done (no idle
   connection holds more than 16 MiB); a request on the connection again, or on a new one when giving the
-  input back failed; a cancel to a server of two workers, whose two records are both allocated before either is
+  input back failed; two messages over a connection that their caller keeps between them, as NTLM needs, and then gives
+  back for the next request; a cancel to a server of two workers, whose two records are both allocated before either is
   pushed (so a lack of memory leaves no worker with half a cancel); a request the server's own handler sends
   upstream; and the proxy - its create, a request whose
   4 KB cookie needs the handler's heap area, a live update. A posted request must reach its

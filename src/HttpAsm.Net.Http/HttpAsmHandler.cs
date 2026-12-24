@@ -23,9 +23,11 @@ namespace HttpAsm.Net.Http;
 /// C2 streams bodies both ways; (C3c) the workers engine speaks HTTP/2 - over TLS when ALPN chooses it, in the clear by
 /// prior knowledge - and (C4d) HTTP/3 over https, for requests whose version and policy ask for them, as .NET's handler
 /// reads them. A request that HTTP/3 or a lower version may carry finds out which from the first: both are dialled, and
-/// the one that opens first answers (the owner's pick of 2026-12-22). (C5) It reaches the servers through the proxies that
+/// the one that opens first answers (the owner's pick of 2026-12-22).
+/// (C5) An answer's content codings are undone: gzip, deflate, Brotli and Zstandard
+/// (<see cref="HttpAsmClientOptions.Decompression"/>). The handler reaches the servers through the proxies that
 /// <see cref="HttpAsmClientOptions.Proxy"/> or the machine's settings name.
-/// Everything else - redirects, cookies, decompression, credentials - comes with the later phases and is refused
+/// Everything else - redirects, cookies, credentials - comes with the later phases and is refused
 /// until then with an exception naming the phase, never served some other way (the owner's rule for the server, kept
 /// for the client).
 /// </para>
@@ -203,12 +205,17 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             };
             _engine = engine;
             // Innermost first; .NET's order (HttpMessageHandlerStage's remarks). Each part of C5 puts its stage in its place here.
-            HttpMessageHandlerStage stages = new HttpConnectionHandler(engine, _names, proxy, proxyCredentials);
+            var connection = new HttpConnectionHandler(engine, _names, proxy, proxyCredentials);
+            HttpMessageHandlerStage stages = connection;
             // -- credentials: around the connection, so that each hop of a redirect is challenged and answered on its own
+            if (_options.Credentials is { } credentials)
+                stages = new AuthenticationHandler(connection, credentials, _options.PreAuthenticate);
 
             // -- redirects: around the credentials
 
             // -- content codings: outermost, so that what a redirect or a challenge carried is never decoded
+            if ((_options.Decompression & DecompressionHandler.Known) != 0)
+                stages = new DecompressionHandler(_options.Decompression, _options.DecompressionIsSet, stages);
 
             Volatile.Write(ref _stages, stages);
             return stages;

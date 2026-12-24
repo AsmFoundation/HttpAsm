@@ -278,8 +278,8 @@ enum { ROLE_OTHERS, ROLE_SCENARIO, ROLES };
  * member's four, the scripted origin's two, the TLS members' two that speak h2 -, which make it 48; (C4b) 64 since its
  * HTTP/3 steps - the H3 member's four, the scripted QUIC origin's two -, which make it 54, room for ten more; (C4c)
  * the race's two make it 56, and 55 since /vast and the request after it are one step (2026-12-23); (C4d) 57 with one
- * connection more beside a full one, over HTTP/2 and over HTTP/3; (C4e) 58 with sessions resumed; (C5) 63 with the five
- * through proxies, and 80 since. */
+ * connection more beside a full one, over HTTP/2 and over HTTP/3; (C4e) 58 with sessions resumed; (C5) 64 with the five
+ * through proxies and the one with a pinned connection, and 80 since. */
 #define STEPS 80
 
 /* step: the scenario's step, moved on by its own thread alone (step_enter) and only once the
@@ -684,7 +684,7 @@ static void step_reset(void)
  * only between connections (step), so no other thread is allocating for the step before - or, where a
  * connection is kept, after a request whose answer leaves the worker nothing to allocate once its done()
  * has run (upstream_steps' /vast is followed by one for that). The last table takes any step past STEPS
- * (never: the scenario has 63). Rests first when asked to (step_rest_ms). */
+ * (never: the scenario has 64). Rests first when asked to (step_rest_ms). */
 static void step_enter(const char *name)
 {
     if (step_rest_ms != 0)
@@ -874,6 +874,9 @@ static void handler(void *context, httpasm_exchange *exchange)
         httpasm_exchange_respond(exchange, 200, NULL, 0, vast_body, sizeof vast_body);
     } else if (target_is(r, "/forward") && forward_upstream != NULL) {
         forward(exchange);
+    } else if (target_is(r, "/session")) {
+        static const httpasm_field ntlm = { (const uint8_t *)"www-authenticate", (const uint8_t *)"NTLM", 16, 4, 0, 0, 0 };
+        httpasm_exchange_respond(exchange, 401, &ntlm, 1, (const uint8_t *)"no", 2);
     } else if (target_is(r, "/large-head")) {
         static const httpasm_field large = { (const uint8_t *)"x-large", large_value, 7, sizeof large_value, 0, 0, 0 };
         httpasm_exchange_respond(exchange, 200, &large, 1, (const uint8_t *)"ok", 2);
@@ -1600,6 +1603,7 @@ struct post_outcome {
     int error;                  /* its error (0: answered) */
     int status;                 /* the answer's status, or 0 */
     size_t length;              /* the answer's body length, or 0 */
+    uint64_t connection;        /* (C5) the connection it pinned, or 0 */
 };
 
 /* post_done: a posted request's done() (httpasm_upstream_post's), on the worker that carried it: records the outcome
@@ -1612,6 +1616,7 @@ static void post_done(void *context, httpasm_exchange *exchange, const httpasm_c
     o->error = error;
     o->status = response != NULL ? response->head.status : 0;
     o->length = response != NULL ? response->body_length : 0;
+    o->connection = response != NULL ? response->head.connection : 0;
     o->done = 1;
     pthread_cond_signal(&o->cond);
     pthread_mutex_unlock(&o->lock);
@@ -1623,7 +1628,7 @@ static void post_done(void *context, httpasm_exchange *exchange, const httpasm_c
  * post refused, or done() heard an error - each a failure the sweeps made, reported as the API reported it. */
 static int post_wait(httpasm_server *server, httpasm_upstream *upstream, const char *target, size_t expected)
 {
-    struct post_outcome o = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
+    struct post_outcome o = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0 };
     httpasm_request request;
     memset(&request, 0, sizeof request);
     request.method = (const uint8_t *)"GET";
@@ -1674,7 +1679,7 @@ static httpasm_request request_of(const char *method, const char *target, uint32
 static int post_expect(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
                        const uint8_t *body, size_t length, int error, int status, size_t expected)
 {
-    struct post_outcome o = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
+    struct post_outcome o = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0 };
     if (httpasm_upstream_post(server, upstream, request, body, length, post_done, &o) != 0)
         return 16;
     pthread_mutex_lock(&o.lock);
@@ -1860,6 +1865,27 @@ static int stream_get(httpasm_server *server, httpasm_upstream *upstream, const 
             ;
     int end = stream_wait_final(&o, 0);
     return end == 1 && o.status == status && o.total == expected ? 0 : 16;
+}
+
+/* session_steps: (C5) a pinned connection (httpasm.h): two challenges of a session scheme over one connection, the second request
+ * naming what the first one's answer pinned, then the connection given back and a request of nobody's in particular over it.
+ * Under the sweeps the look at the pinned connection fails (the request that names it then hears -ENOTCONN, which this
+ * reports as the step's failure), or the unpin has no memory: the connection waits its window out, and the last request dials.
+ * client, upstream: upstream_steps'. Returns 0, or 16. */
+static int session_steps(httpasm_server *client, httpasm_upstream *upstream)
+{
+    struct post_outcome first = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0 };
+    struct post_outcome second = first;
+    httpasm_request get = request_of("GET", "/session", HTTPASM_REQUEST_PIN);
+    if (post_begin(client, upstream, &get, &first) != 0 || post_finish(&first, 401, 2) != 0 || first.connection == 0)
+        return 16;
+    get.connection = first.connection;
+    if (post_begin(client, upstream, &get, &second) != 0 || post_finish(&second, 401, 2) != 0 || second.connection == 0)
+        return 16;
+    int unpinned = httpasm_upstream_unpin(client, second.connection);
+    if (unpinned != 0 && unpinned != -ENOMEM)
+        return 16;
+    return post_wait(client, upstream, "/", 2);
 }
 
 /* h2c_steps: the upstream client's HTTP/2 against the scenario's own cleartext server (port): an upstream of one H2C
@@ -2479,7 +2505,7 @@ static int origin_hold(httpasm_server *client)
         httpasm_request get = request_of("GET", "/", 0);
         if (httpasm_upstream_post_streamed(client, upstream, &get, NULL, 0, HTTPASM_UPSTREAM_STREAM_PULL, stream_head,
                                            stream_body, &o) == 0) {
-            struct post_outcome second = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
+            struct post_outcome second = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0 };
             int posted = 16;
             if (stream_wait_head(&o) != NULL) {
                 /* the first read, then the marker: not stream_read_wait, which waits for the read's answer - the
@@ -2520,8 +2546,8 @@ static int origin_held(httpasm_server *client)
         httpasm_request get = request_of("GET", "/", 0);
         if (httpasm_upstream_post_streamed(client, upstream, &get, NULL, 0, HTTPASM_UPSTREAM_STREAM_PULL, stream_head,
                                            stream_body, &o) == 0) {
-            struct post_outcome second = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
-            struct post_outcome third = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
+            struct post_outcome second = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0 };
+            struct post_outcome third = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0 };
             int marked = 16, held = 16;
             if (stream_wait_head(&o) != NULL) {
                 int calls = stream_read_lent(client, &o, buffer, sizeof buffer);
@@ -2602,7 +2628,7 @@ static int origin_upload(httpasm_server *client)
                 if (httpasm_upstream_send(client, stream, &pieces[i]) == 0)
                     lent++;
             pthread_mutex_unlock(&o.lock);
-            struct post_outcome second = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
+            struct post_outcome second = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0 };
             httpasm_request get = request_of("GET", "/", 0);
             int posted = post_begin(client, upstream, &get, &second);
             int end = stream_wait_final(&o, lent);
@@ -2661,7 +2687,7 @@ static void post_wait_ms(struct post_outcome *o, int ms)
 static int more_gets(httpasm_server *client, httpasm_upstream *upstream, int together, size_t length)
 {
     struct stream_outcome first = STREAM_OUTCOME;
-    struct post_outcome second = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
+    struct post_outcome second = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0 };
     httpasm_request get = request_of("GET", "/", 0);
     if (httpasm_upstream_post_streamed(client, upstream, &get, NULL, 0, 0, stream_head, stream_body, &first) != 0)
         return 16;
@@ -3131,7 +3157,7 @@ static int h3_origin_lent(httpasm_server *client, httpasm_upstream *upstream, in
     static uint8_t body[100000];
     httpasm_request post = request_of("POST", "/", 0);
     if (!streamed) {
-        struct post_outcome whole = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
+        struct post_outcome whole = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0 };
         if (httpasm_upstream_post_borrowed(client, upstream, &post, body, sizeof body, post_done, &whole) != 0)
             return 16;
         return post_finish(&whole, 200, 2);
@@ -3164,7 +3190,7 @@ static int h3_origin_upload(httpasm_server *client, httpasm_upstream *upstream)
     pieces[0].length = pieces[1].length = sizeof octets;
     pieces[1].flags = HTTPASM_UPSTREAM_PIECE_LAST;
     int lent = upload_lend(client, stream, &o, pieces, 2);
-    struct post_outcome mark = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0 };
+    struct post_outcome mark = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0 };
     int posted = post_begin(client, upstream, &get, &mark);
     int end = stream_wait_final(&o, lent);
     int answered = posted == 0 ? post_finish(&mark, 200, 2) : 16;
@@ -3415,7 +3441,7 @@ static int tunnel_steps(uint16_t port, int run, httpasm_server *client)
  * that never listens (HTTPASM_SERVER_NO_LISTEN, M5's client engine) and requests posted to it - /huge, whose 2 MiB answer
  * grows its input once into a mapping, kept (in use); /vast on the same connection, 17 MiB, the kept mapping grown by
  * mremap and given back at once past 16 MiB (its fresh block's failure closes the connection); then / (on the kept
- * connection, or a new dial after that failure); then /forward, which the cleartext server's own handler sends upstream (httpasm_exchange_send: the record, the
+ * connection, or a new dial after that failure); then (C5) a pinned connection (session_steps); then /forward, which the cleartext server's own handler sends upstream (httpasm_exchange_send: the record, the
  * exchange's worker's pool, its timer heap, the dial); then G2's proxy, its default route the same upstream, run by a
  * server of its own - its create, a request needing the handler's heap area, a live update; then (C3d step 4) the
  * client's HTTP/2, from the same server that never listens: an H2C member on this server (h2c_steps) and a scripted
@@ -3469,6 +3495,9 @@ static int upstream_steps(uint16_t port, int run, int quic)
         result = post_wait(client, upstream, "/vast", sizeof vast_body);
     if (client != NULL && result == 0)
         result = post_wait(client, upstream, "/", 2);
+    step_enter("the upstream client: a pinned connection, named by a second request, then given back (httpasm_upstream_unpin)");
+    if (client != NULL && result == 0)
+        result = session_steps(client, upstream);
     /* (M5's C1, 2026-12-14: the owner's "Cancel in the worker, now") httpasm_upstream_cancel to a server of two workers
      * that never listens: one record a worker, both allocated before either is pushed - so the sweep fails the first
      * (nothing to give back) and the second (the first given back), and the cancel answers -ENOMEM with nothing pushed;

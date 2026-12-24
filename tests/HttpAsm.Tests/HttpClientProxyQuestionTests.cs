@@ -120,7 +120,7 @@ public sealed class HttpClientProxyQuestionTests
     private static async Task<string> SendAsync(WorkersEngine engine, ProxyServer proxy, string host = "origin.test", CancellationTokenSource? cancel = null)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, $"http://{host}/");
-        using HttpResponseMessage response = await engine.SendAsync(request, new Origin(IPAddress.Loopback, proxy.Port, host, Way: new ProxyWay(proxy, host, 80)), cancel?.Token ?? TestContext.Current.CancellationToken);
+        using HttpResponseMessage response = await engine.SendAsync(request, new Origin(IPAddress.Loopback, proxy.Port, host, Way: new ProxyWay(proxy, host, 80)), null, cancel?.Token ?? TestContext.Current.CancellationToken);
         return await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
     }
 

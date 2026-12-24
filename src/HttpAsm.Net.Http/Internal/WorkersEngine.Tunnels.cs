@@ -195,7 +195,7 @@ internal sealed partial class WorkersEngine
         ref var head = ref refusal->Head;
         if (head.Status != 407)
             return 0;
-        var room = stackalloc byte[64];
+        var room = stackalloc byte[Native.EndPointMost];
         var endPoint = new ReadOnlySpan<byte>(room, Native.UpstreamEndPoint(refusal, room)).ToArray();
         var question = new TunnelQuestion(way.Target, tunnel, head.Connection, head.Status, Values(ref head, "Proxy-Authenticate"u8), (head.Flags & Native.HeadKeepAlive) != 0, endPoint);
         // (the flow of whoever sent a request last on this thread is none of the credentials')
