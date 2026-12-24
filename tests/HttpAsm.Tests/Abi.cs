@@ -4564,3 +4564,67 @@ internal static class ProxyAbi
     /// <summary>httpasm_struct_size's index of httpasm_proxy_options.</summary>
     public const uint OptionsStruct = 103;
 }
+
+/// <summary>httpasm_decoder_io (httpasm.h, C5): what one call of a content coding's decoder may read and write, 32 octets,
+/// moved on by the call.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct DecoderIo
+{
+    /// <summary>The next octet of the body.</summary>
+    public byte* In;
+
+    /// <summary>How many are there.</summary>
+    public nuint InLeft;
+
+    /// <summary>Where the next octet of the content goes.</summary>
+    public byte* Out;
+
+    /// <summary>How many fit.</summary>
+    public nuint OutLeft;
+}
+
+/// <summary>The content codings' constants (httpasm.h, "Content codings", C5).</summary>
+internal static class Coding
+{
+    /// <summary>HTTPASM_CODING_GZIP.</summary>
+    public const uint Gzip = 1;
+
+    /// <summary>HTTPASM_CODING_DEFLATE: the ZLIB format, or raw DEFLATE.</summary>
+    public const uint Deflate = 2;
+
+    /// <summary>HTTPASM_CODING_BR.</summary>
+    public const uint Br = 3;
+
+    /// <summary>HTTPASM_CODING_ZSTD.</summary>
+    public const uint Zstd = 4;
+
+    /// <summary>HTTPASM_DECODER_INPUT: all input used, more wanted; at a body's end it was cut short.</summary>
+    public const int Input = 0;
+
+    /// <summary>HTTPASM_DECODER_OUTPUT: the room is full, and there is more.</summary>
+    public const int Output = 1;
+
+    /// <summary>HTTPASM_DECODER_DONE: a whole body.</summary>
+    public const int Done = 2;
+
+    /// <summary>HTTPASM_DECODER_ROOM: a larger block is needed.</summary>
+    public const int Room = 3;
+
+    /// <summary>HTTPASM_ERROR_CODING_HEADER, negated.</summary>
+    public const int BadHeader = -0x4001;
+
+    /// <summary>HTTPASM_ERROR_CODING_DATA, negated.</summary>
+    public const int BadData = -0x4002;
+
+    /// <summary>HTTPASM_ERROR_CODING_CHECK, negated.</summary>
+    public const int BadCheck = -0x4003;
+
+    /// <summary>HTTPASM_ERROR_CODING_WINDOW, negated.</summary>
+    public const int BadWindow = -0x4004;
+
+    /// <summary>HTTPASM_ERROR_CODING_DICTIONARY, negated.</summary>
+    public const int BadDictionary = -0x4005;
+
+    /// <summary>httpasm_struct_size's index of httpasm_decoder_io.</summary>
+    public const uint IoStruct = 106;
+}

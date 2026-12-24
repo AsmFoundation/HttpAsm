@@ -781,4 +781,16 @@ extern httpasm_proxy_handler        ; void (context = proxy, exchange): an httpa
 extern httpasm_proxy_tls_select     ; const httpasm_tls13_server_config * (context = proxy, const httpasm_address *peer):
                                     ;  a tls_select
 
+; -----------------------------------------------------------------------------
+; Content codings (M5's client, C5; httpasm.h: "Content codings"): the constants, HTTPASM_CODING_*, HTTPASM_DECODER_*
+; and HTTPASM_ERROR_CODING_*, and httpasm_decoder_io are in httpasm_abi.inc
+; -----------------------------------------------------------------------------
+extern httpasm_coding               ; uint32_t (const uint8_t *name, size_t length): HTTPASM_CODING_* or 0
+extern httpasm_crc32                ; uint32_t (uint32_t crc, const uint8_t *p, size_t n)
+extern httpasm_decoder_room         ; size_t (uint32_t coding)
+extern httpasm_decoder_init         ; int (httpasm_decoder *d, size_t room, uint32_t coding)
+extern httpasm_decoder_decode       ; int (httpasm_decoder *d, httpasm_decoder_io *io)
+extern httpasm_decoder_wanted       ; size_t (const httpasm_decoder *d)
+extern httpasm_decoder_move         ; int (httpasm_decoder *to, size_t room, httpasm_decoder *from)
+
 %endif

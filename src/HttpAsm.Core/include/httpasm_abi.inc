@@ -3129,4 +3129,32 @@ HTTPASM_CPU_CAP_V2      equ HTTPASM_CPU_V2 | HTTPASM_CPU_AESNI | HTTPASM_CPU_CLM
 HTTPASM_CPU_CAP_V3      equ HTTPASM_CPU_CAP_V2 | HTTPASM_CPU_V3 | HTTPASM_CPU_BMI2 | HTTPASM_CPU_ADX | HTTPASM_CPU_VAES | HTTPASM_CPU_VCLMUL | HTTPASM_CPU_SHA512
 HTTPASM_CPU_CAP_V4      equ HTTPASM_CPU_CAP_V3 | HTTPASM_CPU_V4 | HTTPASM_CPU_IFMA | HTTPASM_CPU_VBMI | HTTPASM_CPU_VBMI2
 
+; -----------------------------------------------------------------------------
+; Content codings (httpasm.h: "Content codings"; M5's client, C5): httpasm_decoder_*.
+; -----------------------------------------------------------------------------
+HTTPASM_CODING_GZIP             equ 1       ; "gzip", "x-gzip" (RFC 1952)
+HTTPASM_CODING_DEFLATE          equ 2       ; "deflate": the ZLIB format (RFC 1950), or raw DEFLATE
+HTTPASM_CODING_BR               equ 3       ; "br" (RFC 7932)
+HTTPASM_CODING_ZSTD             equ 4       ; "zstd" (RFC 8878, 9659)
+
+; httpasm_decoder_io (32 octets, struct id 106): what one call may read and write, moved on by it.
+struc httpasm_decoder_io
+    .in:                resq 1  ; const uint8_t *: the next octet to read
+    .in_left:           resq 1  ; size_t
+    .out:               resq 1  ; uint8_t *: where the next octet goes
+    .out_left:          resq 1  ; size_t
+endstruc
+
+; httpasm_decoder_decode's answers
+HTTPASM_DECODER_INPUT           equ 0       ; every octet of input was taken, and more are wanted
+HTTPASM_DECODER_OUTPUT          equ 1       ; the room is full, and there is more
+HTTPASM_DECODER_DONE            equ 2       ; the stream is whole
+HTTPASM_DECODER_ROOM            equ 3       ; more memory is wanted: httpasm_decoder_wanted, _move
+; and its errors, negated
+HTTPASM_ERROR_CODING_HEADER     equ 0x4001  ; the format's header does not read
+HTTPASM_ERROR_CODING_DATA       equ 0x4002  ; the compressed data do not read
+HTTPASM_ERROR_CODING_CHECK      equ 0x4003  ; the octets are not those the check was made over
+HTTPASM_ERROR_CODING_WINDOW     equ 0x4004  ; a window larger than the coding allows
+HTTPASM_ERROR_CODING_DICTIONARY equ 0x4005  ; a dictionary is asked for: HTTP defines none
+
 %endif

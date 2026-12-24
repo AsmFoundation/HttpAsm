@@ -68,7 +68,7 @@ public sealed unsafe class ZlibTests
     /// <param name="level">"net:" and a CompressionLevel's name, or "zlib:" and 0 to 9.</param>
     /// <returns>The ZLIB stream.</returns>
     /// <exception cref="InvalidOperationException">zlib's compress2 failed.</exception>
-    private static byte[] Compress(byte[] data, string level)
+    internal static byte[] Compress(byte[] data, string level)
     {
         if (level.StartsWith("zlib:", StringComparison.Ordinal))
         {
@@ -105,7 +105,7 @@ public sealed unsafe class ZlibTests
     /// <param name="name">The input's name.</param>
     /// <returns>Its octets.</returns>
     /// <exception cref="ArgumentException">A name not listed.</exception>
-    private static byte[] Input(string name)
+    internal static byte[] Input(string name)
     {
         var random = new Random(name.GetHashCode(StringComparison.Ordinal) & 0x7FFF);
         byte[] Bytes(int n)
@@ -240,7 +240,7 @@ public sealed unsafe class ZlibTests
     /// a wrong Adler-32, and DEFLATE data that ends before its final block.
     /// </summary>
     /// <returns>Each stream, by name.</returns>
-    private static Dictionary<string, byte[]> Malformed()
+    internal static Dictionary<string, byte[]> Malformed()
     {
         (uint, int)[] fixedLit = DeflateCraft.Canonical(DeflateCraft.FixedLiterals);
         (uint, int)[] fixedDist = DeflateCraft.Canonical(DeflateCraft.FixedDistances);

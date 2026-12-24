@@ -59,7 +59,8 @@ httpasm_abi_version:
 ;   99 httpasm_upstream_member, 100 httpasm_upstream_options (phase G); 101 httpasm_proxy_route,
 ;   102 httpasm_access_rule, 103 httpasm_proxy_options (phase G2) - phase G numbered them 44 to 48 on its own
 ;   branch, merged into M5's on 2026-12-12 after M3 and M4 had taken 44 to 98; 104 httpasm_upstream_piece (M5's
-;   client, C2: an upload's piece); 105 httpasm_alt_svc (C4c); 0 for anything else.
+;   client, C2: an upload's piece); 105 httpasm_alt_svc (C4c); 106 httpasm_decoder_io (C5); 0
+;   for anything else.
 ;   In: edi. Out: eax. Clobbers rcx and the flags.
 ; -----------------------------------------------------------------------------
 section .rodata
@@ -171,7 +172,8 @@ struct_sizes:
     dd httpasm_proxy_options_size
     dd httpasm_upstream_piece_size                  ; 104: an upload's piece (M5's client, C2: upstream.asm)
     dd httpasm_alt_svc_size                         ; 105: an Alt-Svc value's alternative (M5's client, C4c)
-    dd 0, 0, 0, 0                                   ; 106-109: (M5's client, C5) reserved for the content codings
+    dd httpasm_decoder_io_size                      ; 106-109: content codings (M5's client, C5: compress/coding.asm)
+    dd 0, 0, 0                                      ;  (three not used)
     dd 0, 0, 0, 0                                   ; 110-113: (C5) reserved for redirects and cookies
     dd 0, 0, 0, 0                                   ; 114-117: (C5) reserved for credentials
     dd 0, 0, 0, 0                                   ; 118-121: (C5) reserved for proxies
