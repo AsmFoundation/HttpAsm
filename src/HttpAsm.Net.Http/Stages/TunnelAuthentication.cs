@@ -32,17 +32,14 @@ internal sealed class TunnelAuthentication(Uri proxy, ICredentials credentials, 
         /// <summary>What the proxy took before and went with the first CONNECT unasked; null: nothing did.</summary>
         public PreAuthCredential? Unasked { get; set; }
 
-        /// <summary>The program's credentials that the last CONNECT carried in Basic or Digest; null for none, or for NTLM and Negotiate, which nobody keeps.</summary>
+        /// <summary>What the last CONNECT carried in Basic; null for another scheme, or for none.</summary>
+        public BasicValue? Basic { get; set; }
+
+        /// <summary>What it carried in Digest; null likewise.</summary>
+        public DigestValue? Digest { get; set; }
+
+        /// <summary>The program's credentials that <see cref="Digest"/>'s session was made of.</summary>
         public NetworkCredential? Credential { get; set; }
-
-        /// <summary>Basic: whether they went in Unicode's form C.</summary>
-        public bool Composed { get; set; }
-
-        /// <summary>The Digest session the last CONNECT was answered in, held; null for another scheme.</summary>
-        public DigestSession? Session { get; set; }
-
-        /// <summary>The nonce count that CONNECT got, and its quality of protection.</summary>
-        public (uint Count, uint Qop) Answered { get; set; }
 
         /// <summary>How many challenges were answered with Basic, and with Digest.</summary>
         public int Basics { get; set; }
@@ -72,8 +69,8 @@ internal sealed class TunnelAuthentication(Uri proxy, ICredentials credentials, 
             Conversation = null;
             Binding?.Dispose();
             Binding = null;
-            Session?.Release();
-            Session = null;
+            Digest?.Dispose();
+            Digest = null;
         }
     }
 
@@ -115,22 +112,31 @@ internal sealed class TunnelAuthentication(Uri proxy, ICredentials credentials, 
     {
         if (kept.GetCredential(null) is not { } known)
             return null;
-        var value = known.Session is { } session ? SetDigest(dial, session) : AuthenticationHelper.GetBasicToken(known.Credential, known.Composed);
-        if (value is not null)
-            (dial.Unasked, dial.Credential, dial.Composed) = (known, known.Credential, known.Composed);
+        if (known.Session is { } session)
+            SetDigest(dial, session, known.Credential);
+        else
+            dial.Basic = known.Basic;
+        AuthorizationValue? said = dial.Digest is { } digest ? digest : dial.Basic;
+        if (said?.ToArray() is not { } value)
+        {
+            dial.Dispose();
+            dial.Basic = null;
+            return null;
+        }
+        dial.Unasked = known;
         return value;
     }
 
-    /// <summary>Answers a CONNECT in a Digest session, and notes how, for the proof that may come back.</summary>
-    /// <param name="dial">The dial; the session it was answered in before goes.</param>
+    /// <summary>Sets what a dial's next CONNECT carries in a Digest session, by which the proof that may come back is judged too.</summary>
+    /// <param name="dial">The dial; what the CONNECT before carried goes. It has no <see cref="Dial.Digest"/> afterwards where the session was dropped meanwhile.</param>
     /// <param name="session">The session.</param>
-    /// <returns>The value; null where the session was dropped meanwhile, or can answer nothing more.</returns>
-    private static byte[]? SetDigest(Dial dial, DigestSession session)
+    /// <param name="credential">The credentials it was made of.</param>
+    private static void SetDigest(Dial dial, DigestSession session, NetworkCredential credential)
     {
+        dial.Digest?.Dispose();
+        (dial.Digest, dial.Credential, dial.Basic) = (null, credential, null);
         if (!session.TryHold())
-            return null;
-        dial.Session?.Release();
-        dial.Session = session;
+            return;
         byte[]? content = null;
         if (session.WantsContent)
         {
@@ -138,9 +144,8 @@ internal sealed class TunnelAuthentication(Uri proxy, ICredentials credentials, 
             using var none = new DigestContentStream(session);
             content = none.Final();
         }
-        var value = session.Answer("CONNECT", dial.Origin, content, out var count, out var qop);
-        dial.Answered = (count, qop);
-        return value;
+        dial.Digest = DigestValue.For(session, "CONNECT", dial.Origin, content);
+        session.Release();                                                  // (the value holds it for itself)
     }
 
     /// <summary>The answer after a refusal.</summary>
@@ -195,7 +200,7 @@ internal sealed class TunnelAuthentication(Uri proxy, ICredentials credentials, 
             // The proxy's answer to the last message. Without one of its own it means no; and over another connection there is nothing to go on with.
             return question.SameConnection
                    && AuthenticationHelper.TryGetChallengeDataForScheme(dial.Scheme, question.Challenges, isProxyAuth: true, out var next) && next is { Length: > 0 }
-                ? AuthenticationHelper.GetMessage(conversation, dial.Scheme, next, out _)
+                ? AuthenticationHelper.GetMessage(conversation, dial.Scheme, next, out _)?.ToArray()
                 : null;
         }
 
@@ -203,9 +208,10 @@ internal sealed class TunnelAuthentication(Uri proxy, ICredentials credentials, 
         switch (challenge.AuthenticationType)
         {
             case AuthenticationHelper.AuthenticationType.Negotiate or AuthenticationHelper.AuthenticationType.Ntlm:
-                (dial.Scheme, dial.Credential) = (challenge.AuthenticationType, null);
+                dial.Digest?.Dispose();
+                (dial.Scheme, dial.Basic, dial.Digest) = (challenge.AuthenticationType, null, null);
                 (dial.Conversation, dial.Binding) = await AuthenticationHelper.ConverseAsync(challenge, null, proxy, isProxyAuth: true, question.EndPoint is { Length: > 0 } endPoint ? endPoint : null, cancellationToken).ConfigureAwait(false);
-                return AuthenticationHelper.GetMessage(dial.Conversation, dial.Scheme, challenge.ChallengeData, out _);
+                return AuthenticationHelper.GetMessage(dial.Conversation, dial.Scheme, challenge.ChallengeData, out _)?.ToArray();
 
             case AuthenticationHelper.AuthenticationType.Digest:
                 // (One that went unasked counts for nothing: a proxy that forgot its nonces cannot tell that it was its own.)
@@ -214,20 +220,19 @@ internal sealed class TunnelAuthentication(Uri proxy, ICredentials credentials, 
                 dial.Digests++;
                 if (DigestSession.Create(challenge, AuthenticationHelper.AsksForUtf8(challenge.ChallengeData)) is not { } session)
                     return null;
-                dial.Credential = challenge.Credential;
-                var value = SetDigest(dial, session);
-                session.Release();                                          // (the dial holds it from here on)
-                return value;
+                SetDigest(dial, session, challenge.Credential);
+                session.Release();                                          // (what the dial carries holds it from here on)
+                return dial.Digest?.ToArray();
 
             case AuthenticationHelper.AuthenticationType.Basic:
                 // The same credentials a second time: they are wrong.
                 if (dial.Basics > 0 || (dial.Unasked is { Session: null } unasked && ReferenceEquals(unasked.Credential, challenge.Credential)))
                     return null;
                 dial.Basics++;
-                dial.Session?.Release();
-                dial.Session = null;
-                (dial.Credential, dial.Composed) = (challenge.Credential, AuthenticationHelper.AsksForUtf8(challenge.ChallengeData));
-                return AuthenticationHelper.GetBasicToken(dial.Credential, dial.Composed);
+                dial.Digest?.Dispose();
+                dial.Digest = null;
+                dial.Basic = BasicValue.For(challenge.Credential, AuthenticationHelper.AsksForUtf8(challenge.ChallengeData));
+                return dial.Basic?.ToArray();
 
             default:
                 return null;
@@ -272,20 +277,19 @@ internal sealed class TunnelAuthentication(Uri proxy, ICredentials credentials, 
             _ = AuthenticationHelper.GetMessage(conversation, dial.Scheme, last, out var status);
             return status <= NegotiateAuthenticationStatusCode.ContinueNeeded;
         }
-        if (dial.Credential is not { } credential)
-            return true;                                                    // (it asked for nothing)
+        // (neither of the two: it asked for nothing)
         var wentUnasked = dial.Unasked is not null && dial.Basics + dial.Digests == 0;
-        if (dial.Session is { } session)
+        if (dial.Digest is { } digest)
         {
-            var after = session.After("CONNECT", dial.Origin, dial.Answered.Count, dial.Answered.Qop, end.Information);
+            var after = digest.ReadInformation(end.Information);
             if (wentUnasked)
                 kept.Learn(null, dial.Unasked!, after);
             else
-                kept.Add(null, credential, after, instead: dial.Unasked);
+                kept.Add(null, dial.Credential!, after, instead: dial.Unasked);
         }
-        else if (!wentUnasked)
+        else if (dial.Basic is { } basic && !wentUnasked)
         {
-            kept.Add(null, credential, dial.Composed, instead: dial.Unasked);
+            kept.Add(null, basic, instead: dial.Unasked);
         }
         return true;
     }

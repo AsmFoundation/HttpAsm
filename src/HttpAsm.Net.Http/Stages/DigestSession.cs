@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -22,9 +21,6 @@ internal sealed unsafe class DigestSession
     /// <summary>The random octets a session is made with: as many as the library uses.</summary>
     private const int RandomOctets = 48;
 
-    /// <summary>The most octets of an answer that are written on the stack; most are half as long.</summary>
-    private const int OnStack = 1024;
-
     /// <summary>The native session; 0 once freed.</summary>
     private nint _session;
 
@@ -45,7 +41,7 @@ internal sealed unsafe class DigestSession
     /// the newer one does for both.</summary>
     internal string Space { get; }
 
-    /// <summary>Whether the server takes no answer that leaves the content out (qop=auth-int alone): <see cref="Answer"/> then needs its digest.</summary>
+    /// <summary>Whether the server takes no answer that leaves the content out (qop=auth-int alone): <see cref="Write"/> then needs its digest.</summary>
     internal bool WantsContent { get; }
 
     /// <summary>Makes a session of a challenge.</summary>
@@ -55,8 +51,8 @@ internal sealed unsafe class DigestSession
     /// <exception cref="HttpRequestException">The kernel gives no random octets: with others, a server could choose all that the password is hashed with.</exception>
     internal static DigestSession? Create(in AuthenticationHelper.AuthenticationChallenge challenge, bool composed)
     {
-        using var user = new SecretText(challenge.Credential.UserName, composed);
-        using var password = new SecretText(challenge.Credential.Password, composed);
+        using var user = new SecretText(challenge.Credential.UserName, composed, stackalloc byte[SecretText.OnStack]);
+        using var password = new SecretText(challenge.Credential.Password, composed, stackalloc byte[SecretText.OnStack]);
         var random = stackalloc byte[RandomOctets];
         var refused = Native.Random(random, RandomOctets);
         if (refused != 0)
@@ -161,39 +157,35 @@ internal sealed unsafe class DigestSession
         _session = 0;
     }
 
-    /// <summary>The credentials of one request: the field's value. Each call uses up one count of the nonce, whether or not the request is ever sent.</summary>
+    /// <summary>Writes the credentials of one request: the field's value (<see cref="DigestValue"/>). Each one uses up one count of the nonce, whether or not the request is ever sent.</summary>
     /// <param name="method">The request's method.</param>
     /// <param name="target">Its target: what goes as uri.</param>
     /// <param name="content">Its content's digest (<see cref="DigestContentStream"/>), or null.</param>
-    /// <param name="count">The count it got.</param>
-    /// <param name="qop">The quality of protection it got.</param>
-    /// <returns>The value, for whoever gets it to wipe; null for none: the nonce was counted to its end, or the server wants the content's digest and there is none.</returns>
-    internal byte[]? Answer(string method, string target, byte[]? content, out uint count, out uint qop)
+    /// <param name="room">Where to.</param>
+    /// <param name="most">Where the room is too small, how much will do.</param>
+    /// <param name="count">Receives the count it got, where one was written.</param>
+    /// <param name="qop">Receives the quality of protection it got, likewise.</param>
+    /// <returns>The value's octets; 0 where the room is too small; below 0 for none: the nonce was counted to its end, or the server wants the content's digest and there is none.</returns>
+    internal int Write(byte[] method, byte[] target, byte[]? content, Span<byte> room, out int most, ref uint count, ref uint qop)
     {
-        (count, qop) = (0, 0);
-        byte[] name = Encoding.ASCII.GetBytes(method), uri = Encoding.ASCII.GetBytes(target);
-        var most = Native.DigestTextLength(_session, (nuint)uri.Length);
-        if (most > (nuint)Array.MaxLength)
-            return null;
-        byte[]? rented = null;
-        Span<byte> text = most <= OnStack ? stackalloc byte[OnStack] : rented = ArrayPool<byte>.Shared.Rent((int)most);
-        long length;
-        fixed (byte* m = name)
-        fixed (byte* u = uri)
+        most = 0;
+        var length = Native.DigestTextLength(_session, (nuint)target.Length);
+        if (length > (nuint)Array.MaxLength)
+            return -1;
+        most = (int)length;
+        long written;
+        fixed (byte* m = method)
+        fixed (byte* u = target)
         fixed (byte* c = content)
-        fixed (byte* t = text)
+        fixed (byte* r = room)
         {
-            var request = new HttpAsmDigestRequest { Method = m, MethodLength = (uint)name.Length, Target = u, TargetLength = (uint)uri.Length, Content = c };
-            length = Native.DigestWrite(_session, &request, t, most);
-            (count, qop) = (request.Count, request.Qop);
+            var request = new HttpAsmDigestRequest { Method = m, MethodLength = (uint)method.Length, Target = u, TargetLength = (uint)target.Length, Content = c };
+            written = Native.DigestWrite(_session, &request, r, (nuint)room.Length);
+            if (written > 0)
+                (count, qop) = (request.Count, request.Qop);
         }
         GC.KeepAlive(this);
-        var value = length > 0 ? text[..(int)length].ToArray() : null;
-        if (length > 0)
-            CryptographicOperations.ZeroMemory(text[..(int)length]);
-        if (rented is not null)
-            ArrayPool<byte>.Shared.Return(rented);
-        return value;
+        return (int)written;
     }
 
     /// <summary>The session for the requests after one that was let in, by what its answer says (RFC 7616 3.5).</summary>
@@ -203,20 +195,19 @@ internal sealed unsafe class DigestSession
     /// <param name="qop">The quality of protection it got.</param>
     /// <param name="information">The answer's Authentication-Info values.</param>
     /// <returns>A session held for the caller: this one, or the one with the next nonce; null where the proof is wrong.</returns>
-    internal DigestSession? After(string method, string target, uint count, uint qop, byte[][] information)
+    internal DigestSession? After(byte[] method, byte[] target, uint count, uint qop, byte[][] information)
     {
         foreach (var line in information)
         {
-            byte[] name = Encoding.ASCII.GetBytes(method), uri = Encoding.ASCII.GetBytes(target);
             nint memory = 0;
             try
             {
-                fixed (byte* m = name)
-                fixed (byte* u = uri)
+                fixed (byte* m = method)
+                fixed (byte* u = target)
                 fixed (byte* i = line)
                 {
                     // Without the answer's content, whose end has not come yet: a proof that covers it (auth-int) counts as none.
-                    var request = new HttpAsmDigestRequest { Method = m, MethodLength = (uint)name.Length, Target = u, TargetLength = (uint)uri.Length, Count = count, Qop = qop };
+                    var request = new HttpAsmDigestRequest { Method = m, MethodLength = (uint)method.Length, Target = u, TargetLength = (uint)target.Length, Count = count, Qop = qop };
                     if (Native.DigestVerify(_session, &request, i, (nuint)line.Length) == Native.DigestProofWrong)
                         return null;
                     var size = Native.DigestNextSize(_session, (nuint)line.Length);
@@ -274,7 +265,7 @@ internal sealed unsafe class DigestSession
 
     /// <summary>Ends a content's digest.</summary>
     /// <param name="hash">The running hash, pinned; wiped.</param>
-    /// <returns>The digest, as <see cref="Answer"/> takes it.</returns>
+    /// <returns>The digest, as <see cref="Write"/> takes it.</returns>
     internal byte[] EndContent(HttpAsmContentHash* hash)
     {
         var digest = new byte[Native.ContentDigestMost];
