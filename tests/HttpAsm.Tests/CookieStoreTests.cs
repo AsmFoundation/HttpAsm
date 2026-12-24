@@ -585,6 +585,12 @@ public sealed class CookieStoreTests
 
         pair.Receive("http://f.example/", "i=1", 22_000);
         Assert.Equal("defhi", string.Concat(pair.List(null, 22_000).Select(c => c.Name)));
+        // of two that came in one ms, the one that came first, wherever its path puts it among those that are sent
+        using var tie = new Pair(maxPerDomain: 2);
+        tie.Receive("http://a.example/", "a=1; Path=/", 1000);
+        tie.Receive("http://a.example/", "b=1; Path=/x", 1000);
+        tie.Receive("http://a.example/", "c=1; Path=/x/y", 1000);
+        Assert.Equal("c=1; b=1", tie.Write("http://a.example/x/y", 1000));
         // the last of a domain's cookies pushed out by the next of the same domain, whose list begins anew
         using var one = new Pair(maxCookies: 1);
         for (int i = 0; i < 10; i++)
@@ -979,6 +985,95 @@ public sealed class CookieStoreTests
     /// <param name="from">The texts.</param>
     /// <returns>One of them.</returns>
     private static string Pick(Random random, string[] from) => from[random.Next(from.Length)];
+
+    /// <summary>
+    /// Two hosts whose names the store's hash makes one number of are two hosts still: neither gets the other's cookies, takes their place or removes them. By chance two such names
+    /// meet once in 2^32 of them; here they are computed, some millions of tries, from the store's own random key.
+    /// </summary>
+    /// <remarks>It reads the key where src/HttpAsm/cookies.asm keeps it, and then the hash of the domain it finds in its bucket (struct ck: the buckets at 16, the mask at 24, the key at 32;
+    /// struct cd: the hash at 8), so that a change of either's layout, or of the hash, fails here instead of leaving nothing tested.</remarks>
+    /// <param name="length">The second name's octets; the first has 16.</param>
+    [Theory]
+    [InlineData(16)]
+    [InlineData(15)]
+    public unsafe void KeepsTwoNamesOfOneHashApart(int length)
+    {
+        Platform.RequireLinuxX64();
+        using var store = new CookieStore();
+        ulong seed = ((ulong*)store.Handle)[4], multiplier = ((ulong*)store.Handle)[5];
+        ulong Step(ulong word, ulong state)
+        {
+            ulong high = Math.BigMul(word ^ state, multiplier, out ulong low);
+            return high ^ low;
+        }
+
+        // The hash takes 8 octets a step: with one second word for the first name, the second name's follows from what the two first words came to, and is a name's now and then.
+        var random = new Random(16 * length);
+        ulong first = NameWord(random), second = NameWord(random), state = Step(first, seed ^ 16), other, rest;
+        const ulong Last = 0xFFUL << 56;
+        do
+        {
+            other = NameWord(random);
+            ulong difference = state ^ Step(other, seed ^ (ulong)length);
+            second = length == 16 ? second : (second & ~Last) | (difference & Last);     // (15 octets: the 16th is the zero behind them)
+            rest = second ^ difference;
+        }
+        while (!IsNameWord(rest, length - 8) || !IsNameWord(second, 8));
+
+        string one = Name(first, second)[..16], two = Name(other, rest)[..length];
+        Assert.Equal(SetCookieAnswer.Kept, store.Receive($"http://{one}/", "a=1"));
+        ulong hash = Step(second, state);
+        ulong* domain = ((ulong**)((ulong*)store.Handle)[2])[hash & ((uint*)store.Handle)[6]];
+        Assert.True(domain != null && domain[1] == hash, "the store's hash, or where it lies, is another one than this test computes");
+        Assert.Equal("", store.Write($"http://{two}/"));
+        Assert.Equal(SetCookieAnswer.Kept, store.Receive($"http://{two}/", "a=2"));
+        // (each of the two is met first in the bucket by one of these)
+        Assert.Equal(("a=1", "a=2"), (store.Write($"http://{one}/"), store.Write($"http://{two}/")));
+        Assert.Equal(SetCookieAnswer.Kept, store.Receive($"http://{one}/", "a=3"));
+        Assert.Equal(SetCookieAnswer.Kept, store.Receive($"http://{two}/", "a=4"));
+        Assert.Equal((2u, "a=3", "a=4"), (store.Count, store.Write($"http://{one}/"), store.Write($"http://{two}/")));
+        Assert.True(store.Remove("a", two));
+        Assert.Equal(("a=3", ""), (store.Write($"http://{one}/"), store.Write($"http://{two}/")));
+        Assert.True(store.Remove("a", one));
+        Assert.Equal(0u, store.Count);
+    }
+
+    /// <summary>Eight octets of a host's name, as a word of memory.</summary>
+    /// <param name="random">What chooses them.</param>
+    /// <returns>The word: letters, and digits from 0 to 5.</returns>
+    private static ulong NameWord(Random random)
+    {
+        ulong word = 0, chosen = (ulong)random.NextInt64();
+        for (int i = 0; i < 64; i += 8, chosen >>= 5)
+        {
+            word |= (ulong)"abcdefghijklmnopqrstuvwxyz012345"[(int)(chosen & 31)] << i;
+        }
+
+        return word;
+    }
+
+    /// <summary>Whether a word's first octets could be a name's, and no others are there.</summary>
+    /// <param name="word">The word.</param>
+    /// <param name="octets">How many of its octets the name has.</param>
+    /// <returns>Letters and digits, then zeros.</returns>
+    private static bool IsNameWord(ulong word, int octets)
+    {
+        for (int i = 0; i < 8; i++, word >>= 8)
+        {
+            if (i < octets ? !char.IsAsciiLetterLower((char)(byte)word) && !char.IsAsciiDigit((char)(byte)word) : (byte)word != 0)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>A name of two words.</summary>
+    /// <param name="first">Its first eight octets.</param>
+    /// <param name="second">The next.</param>
+    /// <returns>Sixteen characters.</returns>
+    private static string Name(ulong first, ulong second) => Encoding.Latin1.GetString([.. BitConverter.GetBytes(first), .. BitConverter.GetBytes(second)]);
 
     /// <summary>Three thousand domains in one store, met in any order, come and go: each is found among those that share its bucket.</summary>
     [Fact]
