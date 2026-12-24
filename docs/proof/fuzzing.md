@@ -37,6 +37,7 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 | `redirect` | uriparser 1.0.3, wherever both texts are URI references by RFC 3986's grammar; and, for every input, RFC 3986 5.2 and the rules of a redirect written out in the harness |
 | `cookie`, `cookies` | RFC 6265's algorithms written out in C beside the harnesses: the grammar, and a store that is a list, given every call that the real one is given |
 | `challenge`, `credentials` | A reader of the fields and Digest's formulas, written a second time in the harness: every challenge, parameter, text and verdict the same |
+| `endpoint` | A reading of the signature's algorithm written in the harness: the hash that RFC 5929 names for the certificate, or none |
 | `socks` | A client's side of SOCKS 4, 4a and 5 written in the harness from RFC 1928, RFC 1929 and the texts of SOCKS 4: every message and every verdict |
 | `xdp_frame` | A frame reader written in the harness from RFC 791, 768, 8200 and 1071: the same verdict on every input, the same view of every frame taken, and each frame built again from that view read back the same |
 
@@ -46,7 +47,7 @@ Some fuzzers hold HttpAsm to an implementation written apart from it, input by i
 |---|---|
 | HTTP/1.1 | `h1_request`, `h1_request_diff`, `h1_response`, `h1_write`, `chunked`, `url`, `alt_svc` |
 | Redirects and cookies | `redirect`, `cookie`, `cookies` |
-| Authentication | `challenge` (the challenges and parameters read), `credentials` (Basic's and Digest's answers) |
+| Authentication | `challenge` (the challenges and parameters read), `credentials` (Basic's and Digest's answers), `endpoint` (the certificate's hash that a token is bound to), `pinned` (the connection that one caller keeps for it) |
 | HTTP/2 and HPACK | `h2_request`, `h2_client`, `h2_reads`, `hpack`, `hpack_nghttp2` |
 | HTTP/3 and QPACK | `h3_frame`, `h3_request`, `h3_client`, `qpack`, `qpack_nghttp3` |
 | QUIC | `quic_codec`, `quic_protect`, `quic_conn`, `quic_heap`, `quic_table`, `quic_server`, `quic_client` |
@@ -74,6 +75,10 @@ and a request that may not go twice is seen again only where the server said it 
 `tunnel` plays a hostile proxy to the upstream client: an input is a dialogue, over as many connections as the client makes of it. Every message to
 the proxy must be the one that is due, octet for octet, and a request may come only over a connection whose last answer granted it, as the harness reads that
 answer itself. An error that says that nothing was sent must be true.
+
+`pinned` plays a hostile origin to callers who keep a connection from one message to the next, as NTLM needs. A message that names a connection
+must come over that one, right behind the message whose answer named it, once or not at all, and nobody else's request between the two, whatever the origin
+said, and whatever the caller did with the connection: named it, gave it back, forgot it, or named it twice.
 
 ## In CI, and as tests
 
