@@ -355,15 +355,15 @@ public sealed class TunnelLifeTests
             hop.Send(Opens);
             var spoil = new Thread(() =>
             {
-                asked.Wait(TunnelAbi.Patience);
-                Pause.AtLeast(200);
                 try
                 {
+                    asked.Wait(TunnelAbi.Patience);
+                    Pause.AtLeast(200);
                     hop.Socket.Send([23, 3, 3, 0, 32, .. new byte[32]]);                // a record that opens under no key
                 }
                 catch (Exception e) when (e is SocketException or ObjectDisposedException)
                 {
-                    // the client went
+                    // the client went, or the test, failed before it released this
                 }
             }) { IsBackground = true };
             spoil.Start();

@@ -408,6 +408,11 @@ internal sealed class ProxyHop(ScriptedProxy proxy, Stream stream, Socket socket
                 // the other side went first
             }
         }
+        finally
+        {
+            // Before the queue goes: a thread that still takes from it would throw where nobody catches, which ends the whole process without a failed test.
+            sender?.Join(TunnelAbi.Patience);
+        }
     }
 
     // ---- a SOCKS server's side, written from RFC 1928, RFC 1929 and SOCKS4.protocol
