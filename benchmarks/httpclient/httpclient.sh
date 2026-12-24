@@ -78,6 +78,10 @@
 # as HttpAsmHandler's own have: at the library's 256 the server bounded the 1 MiB answers, not the client (worker1,
 # 2026-12-23, one core: HttpAsmHandler's worker busy 0.65 of its CPU at 172 answers a second, and 0.93 at 202 with 1,024;
 # four cores: 148 and 242, .NET's handler 165 and 188).
+# PROXY=<uri> (C5, 2026-12-25): every scenario goes through this proxy, http:// or socks5://, for both handlers. It is started
+# outside and stays (squid, microsocks: PROXY_NAME says which, for the report), on CPUs that are not the client's. With TLS=on each
+# connection is a tunnel, so connect costs a request the way through the proxy beside its handshake, and small what a kept tunnel
+# adds: nothing should. In the clear an http:// proxy reads every request; the scenario forward is that with httpasm-serve as the proxy.
 # The server: httpasm-serve (tests/interop/serve.c) in the clear, built here against the worktree's
 # Release library, its workers on SERVER_CPUS: four CPUs against the client's one, so it is never the
 # limit.
@@ -327,7 +331,7 @@ for round in $(seq "$rounds"); do
       [ "${close:-}" = close ] && closeflag=1
       expectflag=""
       [ "${expect:-}" = expect ] && expectflag=1
-      decompressflag=""; credentialsflag=""; proxyurl=""
+      decompressflag=""; credentialsflag=""; proxyurl="${PROXY:-}"
       case "${above:-}" in decompress) decompressflag=1 ;; credentials) credentialsflag=1 ;; proxy) proxyurl="http://$host:$port" ;; esac
       line="$(HTTPCLIENT_BENCH_DECOMPRESS="$decompressflag" HTTPCLIENT_BENCH_CREDENTIALS="$credentialsflag" HTTPCLIENT_BENCH_PROXY="$proxyurl" HTTPCLIENT_BENCH_CLOSE="$closeflag" HTTPCLIENT_BENCH_EXPECT="$expectflag" HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" HTTPCLIENT_BENCH_READ="${readsize:-0}" \
         HTTPCLIENT_BENCH_READ_DELAY_MS="${readdelay:-0}" HTTPCLIENT_BENCH_UPLOAD_CONTENT="${content:-bytes}" "${keep[@]}" "$dotnet" "$dll" "$kind" "$scheme://$host:$port$path" \
@@ -352,6 +356,7 @@ done
   [ "$h3" = on ] && echo "- over HTTP/3 alone (H3=on): version 3.0 under RequestVersionExact for every kind, https to httpasm-serve's P-256 leaf over QUIC (1,024 packets in flight a connection), every kind trusting the bench's root alone; sockets over $msquic; the workers kinds with $workers worker(s)"
   [ "$tls" = on ] && [ "$h3" = off ] && echo "- over TLS (TLS=on): https to httpasm-serve's P-256 leaf, $([ "$h2" = on ] && echo h2 || echo http/1.1) over ALPN, every kind trusting the bench's root alone"
   [ "$h2" = on ] && echo "- over HTTP/2 alone (H2=on): version 2.0 under RequestVersionExact for every kind ($([ "$tls" = on ] && echo "ALPN's h2" || echo "prior knowledge in the clear")); the workers kinds with $workers worker(s) - workers one HTTP/2 connection per origin (its default), workers-perworker one per worker"
+  [ -n "${PROXY:-}" ] && echo "- every request through a proxy, ${PROXY%%:*}://${PROXY_NAME:+ ($PROXY_NAME)}"
   echo "- tree: $repo ($measured); $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"
   echo "- the client on CPU $client_cpu ($kept), httpasm-serve's $server_workers workers on $server_cpus; $rounds rounds of $seconds s after a 2 s warm-up; $("$dotnet" --list-runtimes | grep -m1 'Microsoft.NETCore.App 10\.' | cut -d' ' -f1-2) (the bench's net10.0)"
   echo

@@ -188,7 +188,12 @@ The address says how the proxy is spoken to:
 - **`ConnectTimeout` covers the whole way:** the proxy, the tunnel, the server's TLS handshake.
 - **Credentials** are the proxy's own (`IWebProxy.Credentials`), or `DefaultProxyCredentials` where it has none. A SOCKS 5
   proxy is told the name and the password if it wants them, a SOCKS 4 one the name. They are asked for with every request, so a
-  new password is used from the next one on. What an HTTP proxy asks for (407) is not answered yet: it comes with the credentials.
+  new password is used from the next one on.
+- **An HTTP proxy that wants to know who asks (407)** is answered with Negotiate, NTLM, Digest or Basic, the strongest of those it
+  offers that there are credentials for. They are looked up by the proxy's address, never by the server's. What it took once goes
+  with every later request and every later tunnel. A second refusal stands: it is the answer of a request that the proxy reads,
+  and the end of a tunnel. A request that the proxy reads is sent again with its content, so one whose content can be read
+  only once fails there unless the proxy took the credentials before, or the request has `ExpectContinue`.
 - **When the way fails,** the exception says so as .NET's handler does. A proxy that would not open the tunnel is a
   `ProxyTunnelError`, with its status in `StatusCode`; one that was not found, not reached or not trusted a
   `NameResolutionError`, a `ConnectionError` or a `SecureConnectionError`. The message names the proxy. The server got nothing
@@ -208,6 +213,9 @@ The address says how the proxy is spoken to:
 | A 2xx to CONNECT that is not 200 | Is a refusal | Opens the tunnel (RFC 9110 9.3.6) | - |
 | A proxy that closes in place of answering a CONNECT | Is asked sixteen times | Is asked once: that was its answer | Send the request again |
 | The `User-Agent` in a CONNECT | Is the last request's, whatever server that went to | Is the first one's to this server | - |
+| A proxy that took the credentials before | Is asked without them again, and refuses each request and each new tunnel once | Gets them at once | - |
+| The proxy and the server both ask | What the proxy was told goes twice. One that counts (Digest) refuses the second | Each is told what is theirs, once | - |
+| A server that asks in NTLM, whose name only the proxy knows | Fails (`SocketException`) | Is named as the URI names it | Set the `Host` header |
 | A connect whose only request was cancelled | Goes on for five seconds | Ends at once | - |
 
 ## Response bodies

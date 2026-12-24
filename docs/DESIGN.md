@@ -12940,13 +12940,17 @@ make one, through a type that .NET keeps to itself.
 - **Names.** Only the proxy's own is looked up here; the server's is the proxy's to resolve, but for SOCKS 4. A request that failed makes the next one look up the proxy's name again.
 - **A program's own Host header** names the server to the server - in its field, in its TLS handshake, in its certificate - and never to the proxy: the request-line and CONNECT say where the URI leads. (The library alone takes a request-line's host from the authority, so
   `RequestScratch.Encode` writes the whole URI itself in that one case.)
+- **Where a request goes is chosen once for each place** (`RequestHop.Place`), however often credentials send it there: a connection that waits for the next message of NTLM's or Negotiate's is found on its own way alone, and an `IWebProxy` asked again may say something
+  else. .NET's asks once for a place, too.
+- **A 407 comes in two places.** A proxy that reads the request answers it with one, and `ProxyAuthentication.SendAsync` sends it again, inside the loop that answers a server's 401: both write what they have to say on the request's hop, each in a field of its own. One that is
+  asked for a tunnel refuses the CONNECT, which no request ever sees, and `on_tunnel` asks. What the proxy took is kept for both together, by the proxy's address.
 - **The engine** (`WorkersEngine.Tunnels.cs`) makes one upstream for each way. A proxy with credentials gets `on_tunnel`, whose context is the engine by a weak handle: nothing of a proxy keeps a handler alive that its program forgot. A dial's first question is answered inside the
   call where the answer is there at once; a refusal's is copied and asked on .NET's pool, without the flow of whoever sent the last request, for a program's credentials may take their time. The end of a dial that asked goes to whoever answered it (`ProxyAuthentication.TunnelOver`),
   on the worker: it lets go of what was kept for the dial, and may refuse an open tunnel whose proxy did not prove itself. A judge that throws has refused it. Answers are given until the last worker has ended, not until the handler is disposed: a request on its way may finish
   within the stop's grace, and its dial waits for that answer. A value that no field may have is refused by the library, and the dial is told that there is none. Every value is wiped once the library has it.
 - **The blocking engine** goes through no proxy. It refuses the request in words that name the proxy, the server and both ways out, and sends nothing: to go to the server directly is what the program, or its machine's settings, ruled out.
 
-What a program catches, held to .NET's handler case by case (`HttpClientProxyTests`, `HttpClientSocksTests`):
+What a program catches, held to .NET's handler case by case (`HttpClientProxyTests`, `HttpClientSocksTests`, `HttpClientProxyAuthenticationTests`):
 
 | What failed | `HttpRequestError` | Inside |
 |---|---|---|
@@ -12974,3 +12978,10 @@ What a program catches, held to .NET's handler case by case (`HttpClientProxyTes
 | a CONNECT that the proxy closed on is sent sixteen times | once (the same) | a new connection's close is the proxy's word on the request |
 | an https proxy hears nothing of the protocol it is asked in | hears http/1.1 by ALPN (`SaysWhatItAsksAProxyIn`) | a proxy that speaks HTTP/2 too must know (RFC 7301) |
 | goes on with a dial for five seconds after its only request was cancelled | ends it at once (`EndsARequestThatWaitsBehindAProxy`) | nobody waits for it |
+| is refused by a proxy that wants credentials at each request it reads and at each tunnel | once for the handler's life (`SendsUnaskedWhatTheProxyTook`, `SharesItBetweenRequestsAndTunnels`) | whatever goes through a proxy is one space (RFC 7617 2.2) |
+| names "/" as Digest's uri in a CONNECT | names the CONNECT's own target (`LetsTheUserThrough`) | RFC 7616 3.4.6; curl does |
+| writes what it tells a proxy into the program's request, and sends it once more with what it tells the server | each sending has its own, and the program's request stays as it was (`AnswersTheProxyAndTheServer`, `PutsItsCredentialsInThePlaceOfTheProgramsField`) | a proxy that counts refuses the copy, and in the middle of a server's NTLM that ends the request |
+| looks a server's name up for NTLM though the proxy alone may know it: `SocketException` | takes the name as it stands then (`NamesAServerThatTheProxyAloneKnows`) | behind a proxy that is the rule and not a fault |
+| leaves what NTLM tells an https proxy unbound | binds it to the proxy's certificate (`BindsItsMessagesToTheProxysCertificate`) | as what it tells a server (RFC 5929) |
+| asks the program's credentials twice for one answer | once (`AsksForCredentialsByTheProxysAddress`) | they may ask a person |
+| a tunnel's request given up while the program's credentials think waits for them | ends at once (`IsGivenUpWhileTheCredentialsThink`) | the dial asks them, not the request |
