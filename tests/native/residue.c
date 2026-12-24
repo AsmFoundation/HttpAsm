@@ -1,6 +1,7 @@
 /*
  * residue.c - what a call leaves of a secret where nobody looks after it: on the stack below its caller, and in the registers a callee
- * may leave anything in. (M5's client, C5) HTTP's Basic and Digest: the user name, the password, H(A1) and everything made of them.
+ * may leave anything in. (M5's client, C5) HTTP's Basic and Digest: the user name, the password, H(A1) and everything made of them; and the
+ * writers of a request's head, of the Authorization field in it.
  *
  * Looking for the secret itself is not enough: a hash's message schedule, its state between two blocks or a digest's words in the other
  * byte order give it away as well as its octets do, and no list of such forms is ever whole. So each call runs twice, with two
@@ -11,9 +12,12 @@
  * The calls: httpasm_md5 of the password (its stack alone: what a hash leaves in registers is its caller's to clear, as with the library's
  * other hashes); httpasm_basic_write, and what it refuses; and for challenges of each hash, plain and -sess, with and without a qop, with userhash:
  * httpasm_digest_init, httpasm_digest_write, httpasm_digest_verify of a wrong proof (what the right one would have been is no less a
- * secret), httpasm_digest_next. At each CPU tier the machine has.
- * Two controls come first, each of which must be seen: a function that leaves the password in its frame, and one that leaves half of it
- * in xmm7. And each call must keep rbx, rbp, r12 to r15, the stack pointer and a clear direction flag, as registers.c has it.
+ * secret), httpasm_digest_next. And httpasm_h1_write_request, httpasm_hpack_encode, with and without Huffman's code, and httpasm_qpack_encode, whose dynamic
+ * tables may take what they like: their stack, and the encoder's own memory, which lives as long as its connection and may know nothing of a field that is
+ * never indexed, not a hash of it either (RFC 7541 7.1.3, RFC 9204 7.1.3). At each CPU tier the machine has.
+ * Three controls come first, each of which must be seen: a function that leaves the password in its frame, one that leaves half of it
+ * in xmm7, and an encoder whose table takes a field that is no credential's. And each call must keep rbx, rbp, r12 to r15, the stack pointer and a clear direction
+ * flag, as registers.c has it.
  *
  * Usage: residue
  * Exit status: 0 when nothing was left; 1 when something was (printed: where, and the two values); 2 on a setup error.
@@ -153,8 +157,18 @@ static const char *const *users = all_users[0], *const *passwords = all_password
 static size_t refused_at(const char *secret, int which) { return which == 0 ? 0 : strlen(secret) - 1; }
 static uint8_t user[32], password[64];
 
+/* The Authorization field's value for the writers of a head: two of the same characters in another order, so that Huffman's code makes as many octets of both. */
+static const char *const all_values[2][2] = { { "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ", "Basic F2clNHIuVGcvpjbpRGZhxWQQZt" }, { "k3Y", "Y3k" } };
+static const char *const *values = all_values[0];
+static char value[64];
+/* The names it goes by: the last is no credential's, so an encoder's table takes it. */
+static const char bearing[] = "authorization", ordinary[] = "x-token";
+
 /* Everything a call reads or writes, at the same addresses for both secrets. */
 static uint8_t memory[2048] __attribute__((aligned(16))), after[2048] __attribute__((aligned(16))), text[1024];
+static uint8_t encoder[32 * 1024] __attribute__((aligned(64)));
+static httpasm_field fields[2];
+static httpasm_request message;
 static httpasm_challenge challenge;
 static httpasm_digest_request request;
 static uint8_t body[32], digest[16];
@@ -175,11 +189,11 @@ static const char *const challenges[] = {
     "Digest realm=\"http-auth@example.org\", nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", qop=\"auth-int\", algorithm=SHA-512-256",
 };
 
-enum kind { IN_FRAME, IN_XMM7, HASH, BASIC, BASIC_USER, BASIC_PASSWORD, INIT, INIT_USER, WRITE, VERIFY, NEXT };
+enum kind { IN_FRAME, IN_XMM7, IN_TABLE, HASH, HEAD_H1, HEAD_HPACK, HEAD_HPACK_CODED, HEAD_QPACK, BASIC, BASIC_USER, BASIC_PASSWORD, INIT, INIT_USER, WRITE, VERIFY, NEXT };
 
 /* What a call left, for each of the two secrets; and what it gave out, which may be left: hashes in hexadecimal digits. */
 static struct left {
-    uint8_t stack[DEPTH], state[STATE];
+    uint8_t stack[DEPTH], state[STATE], encoder[sizeof encoder];
     uint64_t registers[REGISTERS];
     char known[2][65];
 } left[2];
@@ -203,6 +217,22 @@ static void between(struct left *l, int at, const char *name)
         snprintf(l->known[at], sizeof l->known[at], "%.*s", (int)strcspn(found + strlen(name), "\""), found + strlen(name));
 }
 
+/* encoding: an encoder made in `encoder` outside the call that is looked at, with a dynamic table of 4,096 octets that takes what it may: QPACK's, or
+ * HPACK's with flags. */
+static void encoding(int qpack, uint32_t flags)
+{
+    int made;
+    if (qpack)
+        made = httpasm_qpack_encoder_init(encoder, sizeof encoder, 4096, 16, HTTPASM_QPACK_HUFFMAN | HTTPASM_QPACK_DYNAMIC | HTTPASM_QPACK_INDEX_ALL) == 0
+               && httpasm_qpack_encoder_settings((httpasm_qpack_encoder *)encoder, 4096, 16) == 0;
+    else
+        made = httpasm_hpack_init(encoder, sizeof encoder, 4096, flags | HTTPASM_HPACK_INDEX_ALL) == 0;
+    if (!made) {
+        fprintf(stderr, "residue: an encoder was refused\n");
+        exit(2);
+    }
+}
+
 /* run: one kind of call with the secrets of one kind, and what it left kept. Returns its answer. */
 static int64_t run(enum kind kind, int which)
 {
@@ -219,6 +249,20 @@ static int64_t run(enum kind kind, int which)
     const uint64_t u = strlen(users[which]), p = strlen(passwords[which]);
     memset(text, 0, sizeof text);
     memset(after, 0, sizeof after);
+    memset(encoder, 0, sizeof encoder);
+    memcpy(value, values[which], strlen(values[which]));
+    fields[0] = (httpasm_field){ (const uint8_t *)(kind == IN_TABLE ? ordinary : bearing), (const uint8_t *)value,
+                                 (uint32_t)strlen(kind == IN_TABLE ? ordinary : bearing), (uint32_t)strlen(values[which]), 0, 0, 0 };
+    fields[1] = (httpasm_field){ (const uint8_t *)"accept", (const uint8_t *)"*/*", 6, 3, 0, 0, 0 };
+    memset(&message, 0, sizeof message);
+    message.method = (const uint8_t *)"GET";
+    message.method_length = 3;
+    message.target = (const uint8_t *)"/";
+    message.target_length = 1;
+    message.authority = (const uint8_t *)"a";
+    message.authority_length = 1;
+    message.fields = fields;
+    message.field_count = 2;
     memset(&request, 0, sizeof request);
     request.method = (const uint8_t *)"GET";
     request.method_length = 3;
@@ -237,6 +281,22 @@ static int64_t run(enum kind kind, int which)
     case HASH:
         function = (const void *)httpasm_md5;
         a[0] = (uint64_t)password, a[1] = p, a[2] = (uint64_t)digest;
+        break;
+    case HEAD_H1:
+        function = (const void *)httpasm_h1_write_request;
+        a[0] = (uint64_t)text, a[1] = sizeof text, a[2] = (uint64_t)&message;
+        break;
+    case IN_TABLE:
+    case HEAD_HPACK:
+    case HEAD_HPACK_CODED:
+        encoding(0, kind == HEAD_HPACK ? 0 : HTTPASM_HPACK_HUFFMAN);
+        function = (const void *)httpasm_hpack_encode;
+        a[0] = (uint64_t)encoder, a[1] = (uint64_t)fields, a[2] = 2, a[3] = (uint64_t)text, a[4] = sizeof text;
+        break;
+    case HEAD_QPACK:
+        encoding(1, 0);
+        function = (const void *)httpasm_qpack_encode;
+        a[0] = (uint64_t)encoder, a[1] = 0, a[2] = (uint64_t)fields, a[3] = 2, a[4] = (uint64_t)text, a[5] = sizeof text;
         break;
     case BASIC:
     case BASIC_USER:
@@ -277,6 +337,7 @@ static int64_t run(enum kind kind, int which)
     memcpy(l->stack, stack, sizeof stack);
     memcpy(l->state, spent_after, sizeof spent_after);
     memcpy(l->registers, spent_registers, sizeof spent_registers);
+    memcpy(l->encoder, encoder, sizeof encoder);
     /* what goes over the network: the response, and a hashed user name */
     if (kind == INIT && httpasm_digest_write((httpasm_digest *)memory, &request, text, sizeof text) <= 0)
         exit(2);
@@ -330,7 +391,8 @@ static int look(const char *what, const char *tier, enum kind kind, int64_t expe
 {
     int64_t one = run(kind, 0), other = run(kind, 1);      /* (each whole: a declarator's initializer is sequenced) */
     size_t at = 0, n;
-    int seen = 0, quiet = kind == IN_FRAME || kind == IN_XMM7;
+    int seen = 0, quiet = kind <= IN_TABLE;
+    const int passing = kind >= HASH && kind <= HEAD_QPACK;        /* what these leave in registers is their caller's to clear */
     if (kind != HASH && (one != other || (expected == A_LENGTH ? one <= 0 : one != expected))) {
         printf("residue: %s at %s: answered %lld and %lld\n", what, tier, (long long)one, (long long)other);
         failures++;
@@ -343,15 +405,22 @@ static int look(const char *what, const char *tier, enum kind kind, int64_t expe
                    DEPTH - at, left[0].stack[at], left[0].stack[at + 1], left[0].stack[at + 2], left[0].stack[at + 3], left[1].stack[at], left[1].stack[at + 1],
                    left[1].stack[at + 2], left[1].stack[at + 3]);
     }
+    if ((n = differences(left[0].encoder, left[1].encoder, 0, sizeof left[0].encoder, &at)) != 0) {
+        seen = 1;
+        if (!quiet)
+            printf("residue: %s at %s: %zu words of the encoder differ, the first %zu octets into it: %02x%02x%02x%02x and %02x%02x%02x%02x\n", what, tier, n, at,
+                   left[0].encoder[at], left[0].encoder[at + 1], left[0].encoder[at + 2], left[0].encoder[at + 3], left[1].encoder[at], left[1].encoder[at + 1],
+                   left[1].encoder[at + 2], left[1].encoder[at + 3]);
+    }
     n = differences(left[0].state, left[1].state, 0, STATE_HEADER, &at);
     n += differences(left[0].state, left[1].state, STATE_BEGINS, STATE, &at);
-    if (kind != HASH && n != 0) {
+    if (!passing && n != 0) {
         seen = 1;
         if (!quiet)
             printf("residue: %s at %s: %zu words of the vector registers differ, the first at %zu of XSAVE's area\n", what, tier, n, at);
     }
     n = differences((const uint8_t *)left[0].registers, (const uint8_t *)left[1].registers, 0, sizeof left[0].registers, &at);
-    if (kind != HASH && n != 0) {
+    if (!passing && n != 0) {
         seen = 1;
         if (!quiet)
             printf("residue: %s at %s: general register %zu differs: %016llx and %016llx\n", what, tier, at / 8, (unsigned long long)left[0].registers[at / 8],
@@ -377,8 +446,12 @@ static int every_call(const char *tier)
         { "digest_init", INIT, 0 }, { "digest_init, a user name refused", INIT_USER, 0xFFFFFFFF & -(int64_t)HTTPASM_ERROR_AUTH_USER }, { "digest_write", WRITE, A_LENGTH },
         { "digest_verify", VERIFY, 0xFFFFFFFF & -(int64_t)HTTPASM_ERROR_AUTH_PROOF }, { "digest_next", NEXT, 1 },
     };
-    int calls = 4;
+    int calls = 8;
     look("md5", tier, HASH, 0);
+    look("h1_write_request", tier, HEAD_H1, A_LENGTH);
+    look("hpack_encode", tier, HEAD_HPACK, A_LENGTH);
+    look("hpack_encode, Huffman's code", tier, HEAD_HPACK_CODED, A_LENGTH);
+    look("qpack_encode", tier, HEAD_QPACK, A_LENGTH);
     look("basic_write", tier, BASIC, A_LENGTH);
     look("basic_write, a user name refused", tier, BASIC_USER, -HTTPASM_ERROR_AUTH_USER);
     look("basic_write, a password refused", tier, BASIC_PASSWORD, -HTTPASM_ERROR_AUTH_PASSWORD);
@@ -407,15 +480,17 @@ int main(void)
     __asm__ volatile("xsave64 %0" : "=m"(spent_before) : "a"(0xE7), "d"(0) : "memory");
     int controls = look("the first control", "any tier", IN_FRAME, 0);
     controls += look("the second control", "any tier", IN_XMM7, 0);
-    if (controls != 2 || failures != 0) {
-        fprintf(stderr, "residue: %d of the 2 controls were seen: this check sees nothing\n", controls);
+    controls += look("the third control", "any tier", IN_TABLE, A_LENGTH);
+    if (controls != 3 || failures != 0) {
+        fprintf(stderr, "residue: %d of the 3 controls were seen: this check sees nothing\n", controls);
         return 1;
     }
     int calls = 0;
     for (int pair = 0; pair < 2; pair++) {
         users = all_users[pair];
         passwords = all_passwords[pair];
-        if (strlen(users[0]) != strlen(users[1]) || strlen(passwords[0]) != strlen(passwords[1])) {
+        values = all_values[pair];
+        if (strlen(users[0]) != strlen(users[1]) || strlen(passwords[0]) != strlen(passwords[1]) || strlen(values[0]) != strlen(values[1])) {
             fprintf(stderr, "residue: two secrets of different lengths\n");
             return 2;
         }
@@ -429,6 +504,6 @@ int main(void)
         printf("residue: FAILED: %d of %d calls\n", failures, calls);
         return 1;
     }
-    printf("residue: both controls seen; %d calls with two secrets each left nothing that differs, on the stack or in a register\n", calls);
+    printf("residue: the three controls seen; %d calls with two secrets each left nothing that differs, on the stack, in a register or in an encoder\n", calls);
     return 0;
 }

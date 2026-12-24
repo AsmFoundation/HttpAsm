@@ -671,7 +671,7 @@ struc client
     .quic:              resq 1  ; (M4 step 9) the QUIC block (struc qclient, client_quic.asm): the client speaks
                                 ; HTTP/3 over it, .fd its UDP socket; 0: a TCP client
     .secret:            resq 1  ; (M5's client, C5) a request's own credentials stand among wbuf's first octets, up to here: wiped once its
-                                ; head left, and before wbuf goes (client_unsecret); 0: none
+                                ; head left, before wbuf grows, and as the connection is given up (client_unsecret); 0: none
 endstruc
 
 ; -----------------------------------------------------------------------------
@@ -2005,9 +2005,8 @@ struc uh3s
     .copies:            resq 1  ; blocks of small pieces' octets, copied and their pieces given back at once (struc uh3k),
                                 ; in the stream's order, or 0
     .copies_last:       resq 1  ; the one the next small piece goes in, or 0
-    .secret:            resd 1  ; (C5) its request's credentials are among the first of .octets, up to here: wiped as the block is given back
+    .secret:            resq 1  ; (C5) its request's credentials are among the first of .octets, up to here: wiped as the block is given back
                                 ; (uh3_give) - the pool keeps it for as long as the connection lives; 0: none
-    .secret_pad:        resd 1
     .reader:            resb HTTPASM_H3_READER_SIZE     ; the response's frames
     .octets:                    ; HEADERS' head (written just before the section: 16 octets of room), the section, DATA's
 endstruc

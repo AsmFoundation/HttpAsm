@@ -22,8 +22,8 @@
  * requests still in their output; and through the blocking client. Their origin is meant to read them, so it is another process. HTTP/3 writes
  * them in Huffman's code, which is looked for as well.
  *
- * Each case runs in a process of its own, where everything happens for the first time, and then all of them in one, where they find
- * what the others left. A control comes first in each: a copy freed without a wipe must be found, or a clean run would prove nothing.
+ * Each case runs in a process of its own, where everything happens for the first time - as many of them at once as there are CPUs -, and then all of them in one,
+ * where they find what the others left. A control comes first in each: a copy freed without a wipe must be found, or a clean run would prove nothing.
  *
  * What this cannot see: registers. The library's own functions are bound when it is loaded (BIND_NOW), so none of its calls goes through the
  * dynamic linker's resolver, which would write every vector register to the stack; this program is linked alike (build.sh says why).
@@ -35,7 +35,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include <pthread.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -81,9 +83,11 @@ void *malloc(size_t n)
 /* The scenario's servers' flags: HTTPASM_SERVER_URING, or 0. */
 static uint16_t io_flags;
 
-/* The case that runs, for the reports, and how many failed. */
+/* The case that runs, for the reports, and how many failed. alone: it has the process to itself; then it lets its worker end with requests on their way, for whose
+ * answers the stop waits its 5 s. */
 static const char *case_name;
 static int failures;
+static int alone;
 
 /* fail: the running case failed, and why. */
 static void fail(const char *why, long number)
@@ -822,14 +826,29 @@ static struct {
     uint16_t tls;               /* HTTP/1.1 and HTTP/2, whichever the client offers */
 } elsewhere;
 
+/* first_time: whether this target, of 39 octets at most, is asked for the first time on this thread, which remembers the last 64: each server has one worker. */
+static int first_time(const uint8_t *target, size_t n)
+{
+    static _Thread_local struct {
+        size_t n;
+        uint8_t octets[39];
+    } asked[64];
+    static _Thread_local unsigned next;
+    for (size_t i = 0; i < sizeof asked / sizeof asked[0]; i++)
+        if (asked[i].n == n && memcmp(asked[i].octets, target, n) == 0)
+            return 0;
+    asked[next % 64].n = n;
+    memcpy(asked[next++ % 64].octets, target, n);
+    return 1;
+}
+
 /* elsewhere_handler: the origin's: "ok" to a request that brings "Bearer " and as many octets behind it as the secret has, 400 to any other; but 256 KiB
- * to one for /large, nothing ever to one for /slow, and to every other one for /again over HTTP/2 and HTTP/3 that it was not processed (RFC 9113 8.7, RFC 9114
- * 4.1.1), after which it goes again. */
+ * to one for /large, nothing ever to one for /slow, and the first time to one for /again/ and more, over HTTP/2 and HTTP/3, that it was not processed (RFC 9113 8.7,
+ * RFC 9114 4.1.1), after which it goes again. */
 static void elsewhere_handler(void *context, httpasm_exchange *exchange)
 {
     (void)context;
     static const uint8_t large[256 << 10];
-    static _Atomic unsigned again;
     const httpasm_request *r = httpasm_exchange_request(exchange);
     int bears = 0;
     for (uint32_t i = 0; i < r->field_count; i++)
@@ -838,7 +857,7 @@ static void elsewhere_handler(void *context, httpasm_exchange *exchange)
         httpasm_exchange_respond(exchange, 400, NULL, 0, NULL, 0);
     else if (r->target_length == 5 && memcmp(r->target, "/slow", 5) == 0)
         httpasm_exchange_defer(exchange);
-    else if (r->target_length == 6 && memcmp(r->target, "/again", 6) == 0 && r->version >= 20 && atomic_fetch_add(&again, 1) % 2 == 0)
+    else if (r->target_length > 7 && r->target_length < 40 && memcmp(r->target, "/again/", 7) == 0 && r->version >= 20 && first_time(r->target, r->target_length))
         httpasm_exchange_refuse(exchange, 503, 0);
     else if (r->target_length == 6 && memcmp(r->target, "/large", 6) == 0)
         httpasm_exchange_respond(exchange, 200, NULL, 0, large, sizeof large);
@@ -1043,11 +1062,14 @@ static void own(int way)
         { "one refused before its body was whole", "/", 0, sizeof content, COPIED, 0 },
         { "one with a lent body, refused before that was whole", "/", 0, sizeof content, LENT, 0 },
         { "one refused before its body was whole, streamed", "/", 0, sizeof content, STREAMED, 0 },
-        { "one sent again", "/again", 0, 0, COPIED, 200 },
-        { "one with a body sent again", "/again", 0, 50000, COPIED, 200 },
+        { "one sent again", NULL, 0, 0, COPIED, 200 },      /* (NULL: a target nobody asked for before) */
+        { "one with a body sent again", NULL, 0, 50000, COPIED, 200 },
     };
     for (size_t i = 0; upstream != NULL && i < sizeof asks / sizeof asks[0]; i++) {
-        int status = bear(upstream, asks[i].target, value, asks[i].octets, asks[i].length, asks[i].how);
+        static int news;
+        char again[40];
+        snprintf(again, sizeof again, "/again/%d/%d", (int)getpid(), news++);
+        int status = bear(upstream, asks[i].target != NULL ? asks[i].target : again, value, asks[i].octets, asks[i].length, asks[i].how);
         if (asks[i].status != 0 && status != asks[i].status)
             fail(asks[i].what, status);
         expect(asks[i].what, 1);
@@ -1118,23 +1140,26 @@ static void own(int way)
     static struct outcome last;
     last = (struct outcome)OUTCOME;
     r = bearing("/slow", value, 0, 0, fields);
-    if (upstream != NULL && httpasm_upstream_post(client, upstream, &r, NULL, 0, done, &last) != 0)
+    if (alone && upstream != NULL && httpasm_upstream_post(client, upstream, &r, NULL, 0, done, &last) != 0)
         fail("the last request was not posted", 0);
     usleep(50000);
     hidden(value, "Bearer ");
     finish(upstream);
 }
 
-/* unread: a socket on 127.0.0.1 that takes connections, or datagrams, and never reads one. Returns it, its port in *port. */
+/* unread: a socket on 127.0.0.1 that takes connections, or datagrams, and never reads one. Its connections' windows are 64 KiB and stay so: without a size of its own
+ * the kernel would widen them as soon as somebody reads. Returns it, its port in *port. */
 static int unread(int kind, uint16_t *port)
 {
+    const int window = 64 << 10;
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     socklen_t n = sizeof a;
     int fd = socket(AF_INET, kind | SOCK_CLOEXEC, 0);
-    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof a) != 0 || (kind == SOCK_STREAM && listen(fd, 128) != 0)
+    if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &window, sizeof window) != 0 || bind(fd, (struct sockaddr *)&a, sizeof a) != 0
+        || (kind == SOCK_STREAM && listen(fd, 128) != 0)
         || getsockname(fd, (struct sockaddr *)&a, &n) != 0)
         abort();
     *port = ntohs(a.sin_port);
@@ -1142,7 +1167,7 @@ static int unread(int kind, uint16_t *port)
 }
 
 /* own_unread: a hundred requests, 6 MB of heads, to a server that never reads: over HTTP/2 in the clear their connection's output holds what the socket did not take;
- * over TLS and QUIC the handshake is waited for, and over HTTP/1.1 their answers. Half are cancelled, the others end with their worker. */
+ * over TLS and QUIC the handshake is waited for, and over HTTP/1.1 their answers. Half are cancelled, the others end with their worker (alone; all are cancelled else). */
 static void own_unread(int way)
 {
     uint8_t *value = own_begins("requests nobody reads", way);
@@ -1161,13 +1186,65 @@ static void own_unread(int way)
     }
     hidden(value, "Bearer ");
     usleep(100000);
-    for (int i = 0; upstream != NULL && i < posts; i += 2) {
+    for (int i = 0; upstream != NULL && i < posts; i += alone ? 2 : 1) {
         httpasm_upstream_cancel(client, &many[i]);
         if (ended(&many[i]) != -ECANCELED)
             fail("a request was not cancelled", many[i].error);
     }
     finish(upstream);
     close(fd);
+}
+
+/* taken: what a connection has to read, up to most octets, dropped; it ends early when nothing came for 200 ms. */
+static void taken(int fd, size_t most)
+{
+    static uint8_t room[256 << 10];
+    struct pollfd p = { fd, POLLIN, 0 };
+    while (most > 0 && poll(&p, 1, 200) > 0) {
+        const ssize_t n = read(fd, room, most < sizeof room ? most : sizeof room);
+        if (n <= 0)
+            break;
+        most -= (size_t)n;
+    }
+    wipe(room, sizeof room);                    /* (the secret comes by here) */
+}
+
+/* own_moved: an HTTP/2 output of which a part left while the rest waits moves to its room's beginning when more must fit. What it moved away from is behind its end then, where
+ * nothing may ever be written again. A hundred requests, 6 MB, and a server that reads 2 of them; fifty more, for which the output's 7.7 MB are too few; then the server reads the
+ * rest. The requests are cancelled, their connection lives on, its output empty: nothing of them may be there. way: every case has one argument. */
+static void own_moved(int way)
+{
+    uint8_t *value = own_begins("an output that moved", way);
+    uint16_t port = 0;
+    int listener = unread(SOCK_STREAM, &port), fd = -1;
+    httpasm_upstream *upstream = toward(way, port);
+    static struct outcome many[150];
+    const int posts = sizeof many / sizeof many[0];
+    httpasm_field fields[2];
+    httpasm_request r = bearing("/", value, 60000, 0, fields);
+    for (int i = 0; i < posts; i++) {
+        if (i == 100) {
+            fd = accept(listener, NULL, NULL);
+            taken(fd, 2 << 20);
+            usleep(50000);
+        }
+        many[i] = (struct outcome)OUTCOME;
+        int posted = upstream != NULL ? httpasm_upstream_post(client, upstream, &r, NULL, 0, done, &many[i]) : -1;
+        if (posted != 0)
+            fail("a request was not posted", posted);
+    }
+    hidden(value, "Bearer ");
+    taken(fd, (size_t)-1);
+    for (int i = 0; upstream != NULL && i < posts; i++) {
+        httpasm_upstream_cancel(client, &many[i]);
+        if (ended(&many[i]) != -ECANCELED)
+            fail("a request was not cancelled", many[i].error);
+    }
+    taken(fd, (size_t)-1);
+    expect("everything cancelled, the connection open", 0);
+    finish(upstream);
+    close(fd);
+    close(listener);
 }
 
 /* own_blocking: the same through the client that waits (httpasm_client_send), which lives on between its requests as an upstream's connection does. Over HTTP/3 a request's octets stay
@@ -1225,6 +1302,7 @@ static void own_blocking(int way)
             httpasm_client_limit(c, 0, 300);
         if (c == NULL || httpasm_client_send(c, &r, NULL, 0, &answer) != -ETIMEDOUT)
             fail("a head nobody reads was sent", error);
+        expect("a head nobody reads, its client still there", 1);
         httpasm_client_close(c);
         close(fd);
     } else if (way == HTTP3) {
@@ -1248,7 +1326,7 @@ static const struct {
     { refused_create, 0 },
     { own, HTTP1 }, { own, HTTP1_TLS }, { own, HTTP2 }, { own, HTTP2_TLS }, { own, HTTP3 },
     { own_unread, HTTP1 }, { own_unread, HTTP1_TLS }, { own_unread, HTTP2 }, { own_unread, HTTP2_TLS }, { own_unread, HTTP3 },
-    { own_blocking, HTTP1 }, { own_blocking, HTTP1_TLS }, { own_blocking, HTTP3 },
+    { own_blocking, HTTP1 }, { own_blocking, HTTP1_TLS }, { own_blocking, HTTP3 }, { own_moved, HTTP2 },
 };
 #define CASES ((int)(sizeof cases / sizeof cases[0]))
 
@@ -1269,28 +1347,65 @@ static int world(int first, int last)
     return failures;
 }
 
+/* apart: every case in a process of its own, one a CPU of ours at once. Returns how many failed. */
+static int apart(void)
+{
+    cpu_set_t cpus;
+    const int most = sched_getaffinity(0, sizeof cpus, &cpus) == 0 ? CPU_COUNT(&cpus) : 1;
+    pid_t children[CASES];
+    int begun = 0, running = 0, bad = 0;
+    while (begun < CASES || running > 0) {
+        if (begun < CASES && running < most) {
+            pid_t child = fork();               /* (no thread runs yet: the child is this program at its beginning) */
+            if (child == 0) {
+                alone = 1;
+                exit(world(begun, begun) == 0 ? 0 : 1);
+            }
+            if (child < 0) {
+                printf("leftovers: FAILED: no process for case %d\n", begun);
+                bad++;
+            } else {
+                running++;
+            }
+            children[begun++] = child;
+            continue;
+        }
+        int status = -1, i = 0;
+        pid_t child = wait(&status);
+        while (i < begun && children[i] != child)
+            i++;
+        if (i == begun) {                       /* (the origin, which ends after this process) */
+            printf("leftovers: FAILED: the origin ended\n");
+            return bad + 1;
+        }
+        running--;
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            printf("leftovers: FAILED: case %d alone (%s %d)\n", i, WIFSIGNALED(status) ? "signal" : "status",
+                   WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+            bad++;
+        }
+    }
+    return bad;
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     io_flags = argc > 1 && strcmp(argv[1], "uring") == 0 ? HTTPASM_SERVER_URING : 0;
+    /* Every block comes from the one heap, and the system gets none of it back. The C library gives a large block a mapping of its own at first, and free() unmaps it: whatever was
+     * in it nobody would ever see here, while in a program that has freed one before the next such block is the heap's, and stays (mallopt(3), M_MMAP_THRESHOLD). */
+    mallopt(M_MMAP_MAX, 0);
+    mallopt(M_TRIM_THRESHOLD, 1 << 30);
+    mallopt(M_ARENA_MAX, 1);
     elsewhere_begins();
     const int one = argc > 2 ? atoi(argv[2]) : -1;
     if (one >= CASES)
         return 1;
-    if (one >= 0)
+    if (one >= 0) {
+        alone = 1;
         return world(one, one) == 0 ? 0 : 1;
-    int bad = 0;
-    for (int i = 0; i < CASES; i++) {
-        pid_t child = fork();                   /* (no thread runs yet: the child is this program at its beginning) */
-        if (child == 0)
-            exit(world(i, i) == 0 ? 0 : 1);
-        int status = -1;
-        if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            printf("leftovers: FAILED: case %d alone (%s %d)\n", i, status >= 0 && WIFSIGNALED(status) ? "signal" : "status",
-                   status >= 0 && WIFSIGNALED(status) ? WTERMSIG(status) : status);
-            bad++;
-        }
     }
+    int bad = apart();
     bad += world(0, CASES - 1);
     printf("leftovers: %s\n", bad == 0 ? "no secret was left behind" : "FAILED");
     return bad == 0 ? 0 : 1;
