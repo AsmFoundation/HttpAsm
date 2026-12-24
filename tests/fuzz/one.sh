@@ -155,8 +155,8 @@ case "$name" in
     # the driver's timer heap called directly (timers.o: internal to the library); quic_table, the driver's
     # connection ID table through its hidden test entry points (quic_driver.o). (M4 step 9d) quic_client,
     # the HTTP/3 client (client_quic.o over client.o) against a hostile server of the library's own QUIC; (M5's
-    # client, C4f) h3_client, the upstream client over HTTP/3 (uh3.o over uh2.o) against the same; (C5) tunnel, its
-    # way through a proxy (tunnel.o over socks.o) against a hostile one; and cookies, the cookie store (cookies.o).
+    # client, C4f) h3_client, the upstream client over HTTP/3 (uh3.o over uh2.o) against the same; (C5) cookies, the
+    # cookie store (cookies.o); tunnel, the upstream client's way through a proxy (tunnel.o over socks.o) against a hostile one.
     mapfile -t refs < <(find src/HttpAsm/obj/Fuzz -name '*.o' -not -path '*/stubs/*' -not -name 'cpu_abi.o' | sort)
     case "$name" in server_tls) twin=server ;; client_tls) twin=client ;; esac
     ;;

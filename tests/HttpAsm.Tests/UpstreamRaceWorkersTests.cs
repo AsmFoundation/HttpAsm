@@ -169,7 +169,8 @@ public sealed unsafe class UpstreamRaceWorkersTests
                     Pause.AtLeast(10);
                 }
 
-                Pause.AtLeast(50);
+                // Over TLS an HTTP/1.1 connection dialled just before the change is used until its lifetime is over, by the worker that has it: the count waits for the last one's end.
+                Pause.AtLeast(version == 20 ? 350 : 50);
                 Assert.Equal(1, Workers(engine, upstream, version));
             }, o => o with { Flags = o.Flags | UpstreamAbi.OneWorker, ConnectTimeoutMs = 9_000, LifetimeMs = version == 20 ? 300u : 0u }, udp: udp as RawH3Origin);
         }

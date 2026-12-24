@@ -670,6 +670,8 @@ struc client
                                 ; deadline's poll keeps as SO_RCVTIMEO and SO_SNDTIMEO do
     .quic:              resq 1  ; (M4 step 9) the QUIC block (struc qclient, client_quic.asm): the client speaks
                                 ; HTTP/3 over it, .fd its UDP socket; 0: a TCP client
+    .secret:            resq 1  ; (M5's client, C5) a request's own credentials stand among wbuf's first octets, up to here: wiped once its
+                                ; head left, and before wbuf goes (client_unsecret); 0: none
 endstruc
 
 ; -----------------------------------------------------------------------------
@@ -1670,6 +1672,7 @@ struc usend
     .context:           resq 1
     .bytes:             resq 1  ; the request: its head, then its body (malloc'd)
     .length:            resq 1
+    .head:              resq 1  ; (C5) of these, its head's: where credentials are in it (UST_SECRET) this much is wiped, not the body behind it
     .started:           resq 1  ; monotonic ms of its first attempt: try_ms counts from here
     .method:            resd 1  ; HTTPASM_METHOD_* (HEAD and CONNECT decide the response's framing)
     .close:             resd 1  ; 1: the request asked to close, so the connection closes after
@@ -1883,6 +1886,9 @@ struc uh2
     .ready_pad:         resd 1
     .path:              resq 1  ; (C5) through a proxy's tunnel, where the kernel's round trip ends at the proxy: how long the server took to
                                 ; acknowledge our SETTINGS (us); until it did, less than 0: when they went, its sign turned; 0: no tunnel
+    .secret:            resq 1  ; (C5) requests' credentials (UST_SECRET) stand among the output's first octets, up to here, in HEADERS that wait or
+                                ; that left: wiped as the output empties (uh2_flush), grows or goes (connection.asm); 0: none. (The output
+                                ; is one buffer for as long as the connection lives: nothing else would ever write over them for sure)
 endstruc
 ; Sizes of both multiplexed protocols (C4a: here from uh2.asm)
 UH2_LIST_SIZE       equ 65536       ; our SETTINGS_MAX_HEADER_LIST_SIZE: .NET's MaxResponseHeadersLength, 64 KiB
@@ -2001,6 +2007,9 @@ struc uh3s
     .copies:            resq 1  ; blocks of small pieces' octets, copied and their pieces given back at once (struc uh3k),
                                 ; in the stream's order, or 0
     .copies_last:       resq 1  ; the one the next small piece goes in, or 0
+    .secret:            resd 1  ; (C5) its request's credentials are among the first of .octets, up to here: wiped as the block is given back
+                                ; (uh3_give) - the pool keeps it for as long as the connection lives; 0: none
+    .secret_pad:        resd 1
     .reader:            resb HTTPASM_H3_READER_SIZE     ; the response's frames
     .octets:                    ; HEADERS' head (written just before the section: 16 octets of room), the section, DATA's
 endstruc
@@ -2090,8 +2099,9 @@ UST_LATER           equ 65536   ; (C4e) not for early data: it has content, or a
                                 ; server answered 425 (Too Early)
 UST_RELAYED         equ 131072  ; (C4e) it carries Early-Data (an intermediary's, whose client sent it in early data: RFC 8470 5.1): a 425
                                 ; is its answer
-UST_SECRET          equ 262144  ; (C5) a secret is among its octets (.bytes, .length: a proxy's user name and password): HA_FREE_OCTETS
-                                ; wipes them. Set before the record is known to another thread; gone with the wipe
+UST_SECRET          equ 262144  ; (C5) a secret is in its head (.bytes, .head): a proxy's credentials (ha_tunnel_line), or the caller's
+                                ; own (ha_request_secret). HA_FREE_OCTETS wipes it, and whoever writes that head anew for HTTP/2 or HTTP/3
+                                ; wipes that (uh2.secret, uh3s.secret). Set before the record is known to another thread; gone with the wipe
 UST_PIN             equ 524288  ; (C5) HTTPASM_REQUEST_PIN: a session challenge that answers it pins its connection (pinned.asm)
 UST_PIN_SHIFT       equ 9       ; from the request's flag
     times -(HTTPASM_REQUEST_PIN << UST_PIN_SHIFT != UST_PIN) db 0   ; (an assembly-time check: emits nothing)
@@ -2265,11 +2275,12 @@ extern ha_up_quiet          ; (rdi = conn, C_READ_PAUSED): stream_quiet - it wai
 extern ha_up_tls_layer      ; (rdi = conn, rsi = configuration, rdx = options) -> eax 0, -ENOMEM, -EINVAL: a TLS layer on top, its hello due
 extern ha_up_tls_shake      ; (rdi = conn) -> eax 0 the top layer's handshake ended, 1 it waits, 2 it failed: esi = error, edx = UF_*
 extern ha_up_wipe           ; (rdi = octets, or 0, rsi = count): zeroed; rdi kept; clobbers rax, rcx
+extern ha_request_secret    ; (rdi = httpasm_request) -> eax UST_SECRET when it brings credentials of its caller's, or 0
 ; and pinned.asm's connections
 extern ha_up_assign         ; (rdi = conn, off every list, found open, rsi = usend): up_assign - it carries the request
 extern ha_up_idle           ; (rdi = conn, its last answer done with): up_idle - idle: on its list, its timer the keep-alive
 extern ha_up_tls_idle       ; (rdi = conn) -> eax 0 or -1: utls_idle - whether an idle TLS connection is still good
-extern ha_up_unsecret       ; (rdi = usend, UST_SECRET): its octets wiped, the mark gone; clobbers rax, rcx, rdx, rsi, rdi
+extern ha_up_unsecret       ; (rdi = usend, UST_SECRET): its head wiped, the mark gone; clobbers rax, rcx, rdx, rsi, rdi
 ; tunnel.asm's entries: an upstream's proxy, and a dial's way through it
 extern ha_tunnel_create     ; (rdi = upstream, rsi = httpasm_upstream_proxy *) -> eax 0, -EINVAL, -EOPNOTSUPP, -ENOMEM
 extern ha_tunnel_free       ; (rdi = upstream): its proxy wiped and freed

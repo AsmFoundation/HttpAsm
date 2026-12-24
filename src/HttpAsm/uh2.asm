@@ -1268,6 +1268,7 @@ uh2_timer:
 ;   UH2F_TLS_OUT asks for OUT while records wait, wherever the frames are (wsent counts the octets sealed).
 ;   In: rdi = conn. Out: eax = 0, or -errno (the send failed: the connection is to fail; over TLS, -ENOTCONN when the
 ;   engine takes no data any more). Clobbers rax, rcx, rdx, rsi, rdi, r8-r11. Keeps rbx, rbp, r12-r15.
+;   (C5) Where requests' credentials were in what left (uh2.secret), their place is zeroed before the output is used again or lies idle.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_flush:
@@ -1301,12 +1302,21 @@ uh2_flush:
     xor     eax, eax                        ; full: the rest waits for OUT
     jmp     .out
 .empty:
+    cmp     qword [r12 + uh2.secret], 0
+    jne     .wipe
+.wiped:
     xor     eax, eax
     mov     [rbx + conn.wlen], rax
     mov     [rbx + conn.wsent], rax
 .out:
     pop     rbx
     ret
+.wipe:
+    mov     rdi, [rbx + conn.wbuf]
+    mov     rsi, [r12 + uh2.secret]
+    mov     qword [r12 + uh2.secret], 0
+    call    ha_up_wipe
+    jmp     .wiped
 .tls:
     mov     rdi, rbx
     call    ha_up_tls_flush                 ; rax = 0 every record out, 1 the socket full, < 0 its error
@@ -1980,6 +1990,8 @@ uh2_pseudo:
 ;   and a frame header for each piece), so the encoder's table changes only when the block goes out.
 ;   The block is encoded where the first frame's payload starts; split, its pieces move to their places from the last
 ;   back (each moves 9 octets further per piece before it), so no octet is overwritten before it moved.
+;   (C5) A request's credentials are in the block as they are, never indexed (RFC 7541 7.1.3): the output is marked up to the block's end
+;   (uh2.secret), to be wiped there once it left.
 ;   In: rbx = conn, r12 = uh2, rdi = usend, esi = the list's records, r8d = H2_FLAG_END_STREAM or 0.
 ;   Out: eax = 0, or -ENOMEM (nothing written, no id taken). Clobbers the caller-saved registers. Keeps rbx, rbp,
 ;   r12-r15.
@@ -2042,8 +2054,7 @@ uh2_headers_out:
     call    uh2_header
     lea     rax, [rbp + H2_FRAME_HEADER]
     add     [rbx + conn.wlen], rax
-    xor     eax, eax
-    jmp     .out
+    jmp     .written
 .split:
     ; k = ceil(L / F) pieces; piece i (from 0) is at P + 9 + i*F now, and goes to P + 9 + i*(9 + F).
     lea     rax, [rbp - 1]
@@ -2111,6 +2122,15 @@ uh2_headers_out:
     imul    rax, rax, H2_FRAME_HEADER
     add     rax, rbp
     add     [rbx + conn.wlen], rax
+.written:
+    test    dword [r13 + usend.stream], UST_SECRET
+    jz      .plain
+    ; The mark never moves back: what left the output's front since (ha_output_reserve) leaves older octets where they stood, behind its end.
+    mov     rax, [rbx + conn.wlen]
+    cmp     rax, [r12 + uh2.secret]
+    jb      .plain
+    mov     [r12 + uh2.secret], rax
+.plain:
     xor     eax, eax
 .out:
     add     rsp, HO_FRAME

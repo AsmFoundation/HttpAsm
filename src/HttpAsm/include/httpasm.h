@@ -10535,7 +10535,7 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
  *   -EPIPE         the same, met by a send
  *   -EMSGSIZE      the answer is larger than max_response
  *   -(HTTPASM_ERROR_PROXY + ...)  (M5's client, C5) the way through a proxy failed: nothing was sent to the origin
- *   -HTTPASM_ERROR_* an invalid answer (its framing, its head, an interim 101)
+ *   -(HTTPASM_ERROR_RULE + a rule's HTTPASM_ERROR_*)  an invalid answer (its framing, its head, an interim 101)
  *   -HTTPASM_ERROR_HTTP11_REQUIRED (M5's client, C5) the server wants the request over HTTP/1.1
  *   -ENOTCONN, -EBUSY (C5) the pinned connection the request named is gone, or its answer is not
  *                  whole yet: nothing was sent
@@ -10561,7 +10561,7 @@ typedef void (*httpasm_upstream_done)(void *context, httpasm_exchange *exchange,
  * (RFC 9110 9.2.2) was sent on a reused connection that closed before any octet of the answer
  * came (RFC 9112 9.3.1). Returns 0; -EINVAL (not in its handler or done(), a NULL argument);
  * -EOPNOTSUPP (an exchange over QUIC - HTTP/3, hq-interop - not served yet: nothing sent, the
- * exchange unchanged); -HTTPASM_ERROR_* (the request writer refused it: nothing sent, the
+ * exchange unchanged); -(HTTPASM_ERROR_RULE + a rule) (the request writer refused it: nothing sent, the
  * exchange unchanged); -ENOMEM. */
 int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream,
                           const httpasm_request *request, const uint8_t *body, size_t length,
@@ -10579,7 +10579,7 @@ int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream
  * ends the rest - and any posted while it runs, which the worker takes and ends - with -ECANCELED in done; a post that
  * races a stop either lands before the worker's end (and hears -ECANCELED in done) or is refused here. Returns 0;
  * -EINVAL (a NULL argument, a body pointer missing for a length); -ECANCELED (the server is not running - never
- * started, or stopped - or the worker in turn already ended: nothing posted, done never called); -HTTPASM_ERROR_* (the
+ * started, or stopped - or the worker in turn already ended: nothing posted, done never called); -(HTTPASM_ERROR_RULE + a rule) (the
  * writer refused the request: nothing posted, done never called); -ENOMEM.
  * (C2: the owner's pick of 2026-12-18, "The rest of C2") HTTPASM_REQUEST_EXPECT_CONTINUE in the request's flags -
  * the only flag kept besides HTTPASM_REQUEST_CLOSE - with content (a length above 0; for an upload, unknown or above
@@ -10634,7 +10634,7 @@ typedef void (*httpasm_upstream_head)(void *context, httpasm_upstream_stream *st
 
 /* (C2) A streamed body's octets, on the worker: octets[0..length), valid until it returns, and status 0 (more to come),
  * 1 (the body's end: no call follows) or < 0 (the body failed - -ECONNRESET, -ETIMEDOUT, -ECANCELED, -EMSGSIZE,
- * -HTTPASM_ERROR_*: no call follows). Pushed (the post without HTTPASM_UPSTREAM_STREAM_PULL): called as the worker
+ * -(HTTPASM_ERROR_RULE + a rule): no call follows). Pushed (the post without HTTPASM_UPSTREAM_STREAM_PULL): called as the worker
  * decodes the body, each time with what is there; a nonzero return pauses the connection's reads until
  * httpasm_upstream_resume (the return of a call with status != 0 is not read). Pulled: called once for each
  * httpasm_upstream_read, octets that read's buffer and length what was put in it - and once with no read waiting
