@@ -1045,6 +1045,10 @@ public sealed class CookieStoreTests
         /// <summary>How many values there are: the count goes round.</summary>
         private const int Numbers = 1024;
 
+        /// <summary>The path the readers ask for, and one cookie's own: long, so that a value written over another one moves it, and a reader who came too early would see
+        /// it half moved - and not send the cookie.</summary>
+        private static readonly string Deep = "/x/y/" + new string('z', 1000);
+
         /// <summary>What went wrong.</summary>
         public System.Collections.Concurrent.ConcurrentQueue<string> Failures { get; } = new();
 
@@ -1054,7 +1058,7 @@ public sealed class CookieStoreTests
         /// <summary>The answers read.</summary>
         public long Answers;
 
-        /// <summary>The changes made.</summary>
+        /// <summary>The changes made, about: the writers count without waiting for each other.</summary>
         public long Changes;
 
         /// <summary>A value's letters, which its number tells: how many.</summary>
@@ -1096,14 +1100,15 @@ public sealed class CookieStoreTests
                 }
             }
 
-            Changes++;                      // (each thread's own store would be tidier: a count that is a little low says as much)
+            Changes++;
         }
 
-        /// <summary>Counts three cookies up in turn: at any moment p is as far as q or one further, and q as far as r or one further, but not both.</summary>
+        /// <summary>Counts three cookies up in turn: at any moment p is as far as q or one further, and q as far as r or one further, but not both. Two values of three go into the
+        /// block that is there, the others into another.</summary>
         public void Count()
         {
             byte[][] p = [.. Enumerable.Range(0, Numbers).Select(i => SetCookie("p", i, "; Path=/"))], q = [.. Enumerable.Range(0, Numbers).Select(i => SetCookie("q", i, "; Path=/; Domain=a.example"))],
-                r = [.. Enumerable.Range(0, Numbers).Select(i => SetCookie("r", i, "; Path=/x"))];
+                r = [.. Enumerable.Range(0, Numbers).Select(i => SetCookie("r", i, $"; Path={Deep}"))];
             for (int count = 0; !Over; count = (count + 1) % Numbers)
             {
                 Receive("www.a.example"u8, p[count]);
@@ -1164,9 +1169,10 @@ public sealed class CookieStoreTests
         {
             byte[] room = new byte[1 << 18];
             bool counting = false;
-            fixed (byte* h = "www.a.example"u8, t = "/x/y"u8, at = room)
+            byte[] target = Encoding.ASCII.GetBytes(Deep);
+            fixed (byte* h = "www.a.example"u8, t = target, at = room)
             {
-                var request = new CookieRequest { Host = h, HostLength = 13, Target = t, TargetLength = 4 };
+                var request = new CookieRequest { Host = h, HostLength = 13, Target = t, TargetLength = (uint)target.Length };
                 while (!Over)
                 {
                     var rest = new ReadOnlySpan<byte>(at, (int)Native.CookiesWrite(store, &request, at, (nuint)room.Length));
