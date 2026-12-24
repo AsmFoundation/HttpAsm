@@ -202,7 +202,7 @@ internal sealed class BlockingEngine : IClientEngine
     private static unsafe HttpResponseMessage Exchange(HttpRequestMessage request, Origin origin, ClientPool pool, RequestBody? body)
     {
         var scratch = t_scratch ??= new RequestScratch();
-        scratch.Encode(request, origin, body?.BodyLength);
+        scratch.Encode(request, origin, body?.BodyLength, pool.Codings);
         var octets = body is null ? default : body.Memory.Span;
         var fieldCount = scratch.FieldCount;
         // The field records live on this thread's stack for the call alone; a request with more fields than a
@@ -374,6 +374,7 @@ internal sealed class BlockingEngine : IClientEngine
             // connect timeout is the only one C0 can give it - over TLS, the handshake's bound too.
             _connectTimeout = options.ConnectTimeout == Timeout.InfiniteTimeSpan ? 0u : (uint)options.ConnectTimeout.TotalMilliseconds;
             Reuses = options.ReusesConnections;
+            Codings = options.AskedCodings;
             _idleMs = options.IdleTimeout == Timeout.InfiniteTimeSpan ? 0 : (long)options.IdleTimeout.TotalMilliseconds;
             _lifetimeMs = options.ConnectionLifetime == Timeout.InfiniteTimeSpan ? 0 : (long)options.ConnectionLifetime.TotalMilliseconds;
         }
@@ -381,6 +382,9 @@ internal sealed class BlockingEngine : IClientEngine
         /// <summary>(C1) Whether a client may carry another request (no zero window): when not, each request asks the
         /// server to close, and its client is closed after the answer.</summary>
         internal bool Reuses { get; }
+
+        /// <summary>(C5) What the requests' heads ask for (<see cref="HttpAsmClientOptions.AskedCodings"/>).</summary>
+        internal string? Codings { get; }
 
         /// <summary>Waits until a connection may be used: one per request in flight, at most the option's count.</summary>
         /// <param name="cancellationToken">Cancels the wait.</param>
