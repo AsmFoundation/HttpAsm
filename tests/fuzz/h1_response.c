@@ -14,6 +14,8 @@
  *   - the framing is exactly one of RFC 9112 6.3's outcomes (Content-Length, chunked, until
  *     close, no body, tunnel), with HEAD, 1xx, 204 and 304 never framing a body, a 2xx to
  *     CONNECT a tunnel, and keep-alive never with a body that runs until the close;
+ *   - (M5's client, C5) a 2xx to CONNECT ignores its framing fields whatever they hold: the same octets with those fields'
+ *     names made unknown ones give the same result, the same error, the same flags and the same fields but for their ids;
  *   - resumption: the response arriving in two to five reads (cut where the input's hash
  *     says, fuzz.h), each parse resuming from the scan_from the last left, gives exactly the
  *     one-shot result, and leaves the buffer as the one-shot parse does (an obs-fold is
@@ -22,6 +24,8 @@
  * A broken requirement aborts with its reason (FUZZ_CHECK), which libFuzzer reports as a crash.
  */
 #include "fuzz.h"
+
+#include <strings.h>
 
 enum { MAX_FIELDS = 128 };
 
@@ -134,6 +138,43 @@ static int same_parse(const parse *a, const parse *b, size_t size)
         && memcmp(a->after, b->after, size) == 0;
 }
 
+/* unframe: the framing fields' names in p[0..n) - Content-Length, Transfer-Encoding, Connection, at a line's start and with
+ * their colon right behind - made names that frame nothing, as long: their first letter an "x". */
+static void unframe(uint8_t *p, size_t n)
+{
+    static const char *const names[] = { "content-length:", "transfer-encoding:", "connection:" };
+    for (size_t i = 2; i < n; i++) {
+        if (p[i - 2] != '\r' || p[i - 1] != '\n')
+            continue;
+        for (size_t k = 0; k < sizeof names / sizeof names[0]; k++) {
+            size_t length = strlen(names[k]);
+            if (n - i >= length && strncasecmp((const char *)p + i, names[k], length) == 0)
+                p[i] = 'x';
+        }
+    }
+}
+
+/* check_ignored: p, the outcome of response[0..n) for CONNECT whose status is a 2xx's, beside the outcome of the same octets
+ * unframed (above): RFC 9112 6.3 item 2 has the client ignore those fields, so nothing they hold may show. */
+static void check_ignored(const parse *p, const uint8_t *response, size_t n)
+{
+    static parse other;
+    uint8_t *buf = fuzz_place(response, n);
+    unframe(buf, n);
+    parse_once(&other, buf, n, n, HTTPASM_METHOD_CONNECT, 0);
+    FUZZ_CHECK(p->result == other.result && p->head.error == other.head.error, "%lld (error %u), without framing fields %lld (error %u)",
+               (long long)p->result, p->head.error, (long long)other.result, other.head.error);
+    if (p->result <= 0)
+        return;
+    FUZZ_CHECK(p->head.flags == other.head.flags && p->head.field_count == other.head.field_count, "flags 0x%x and %u fields, without framing fields 0x%x and %u",
+               p->head.flags, p->head.field_count, other.head.flags, other.head.field_count);
+    for (uint32_t i = 0; i < p->head.field_count; i++) {
+        const httpasm_field *a = &p->fields[i], *b = &other.fields[i];
+        FUZZ_CHECK(a->name == b->name && a->name_length == b->name_length && a->value == b->value && a->value_length == b->value_length && a->flags == b->flags,
+                   "field %u lies elsewhere without framing fields", i);
+    }
+}
+
 /* LLVMFuzzerTestOneInput: libFuzzer's entry, once per input. Always returns 0. */
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
@@ -150,6 +191,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         uint8_t *buf = fuzz_place(response, n);
         parse_once(&now, buf, n, n, method, 0);
         check_parse(&now, buf, n, method);
+        if (method == HTTPASM_METHOD_CONNECT && n >= 12 && response[8] == ' ' && response[9] == '2')
+            check_ignored(&now, response, n);
 
         /* Resumption: the response arrives in up to four reads (cut where the input's hash
          * says, fuzz.h), on a fresh copy, each parse resuming from the scan_from the last one

@@ -2860,7 +2860,7 @@ uh3_stopped:
 ;   request is wanted now), and the request ends -ECONNRESET - but one the server says it did not process
 ;   (H3_REQUEST_REJECTED, RFC 9114 4.1.1) goes again, unless its answer's head was delivered or a piece of its upload went
 ;   back: REFUSED_STREAM's rule (uh2_rst). (C4c) So does one it would serve over a lower version alone (H3_VERSION_FALLBACK),
-;   to a raced member: over TCP.
+;   to a raced member: over TCP. (C5) Where the member has none, and no answer began, it ends -HTTPASM_ERROR_HTTP11_REQUIRED.
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -2902,6 +2902,12 @@ uh3_reset:
 .ends:
     mov     rdi, r15
     mov     esi, -ECONNRESET
+    cmp     r13, HTTPASM_H3_VERSION_FALLBACK
+    jne     .code_known
+    test    dword [r15 + usend.h2_flags], UH2S_FINAL
+    jnz     .code_known
+    mov     esi, -HTTPASM_ERROR_HTTP11_REQUIRED
+.code_known:
     call    ha_uh2_end
 .out:
     pop     r15

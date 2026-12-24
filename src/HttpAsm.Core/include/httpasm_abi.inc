@@ -54,7 +54,7 @@ struc httpasm_request
     .error:             resw 1  ; HTTPASM_ERROR_* when parsing failed, else 0
     .reserved0:         resw 1
     .reserved1:         resd 1
-    .reserved2:         resq 1
+    .connection:        resq 1  ; (M5's client, C5) an upstream's request: the pinned connection it must go over; 0: any
 endstruc
 
 ; httpasm_request.flags
@@ -70,6 +70,10 @@ HTTPASM_REQUEST_EARLY_DATA      equ 0x0100  ; (HTTPS, M2 step 5) the request's h
                                             ; data: replayable (RFC 8470: 425 unless harmless twice)
 HTTPASM_REQUEST_PUSHED          equ 0x0200  ; (M4 step 8) a request the server promised itself (server push:
                                             ; httpasm_exchange_push) - its exchange answers a PUSH_PROMISE
+HTTPASM_REQUEST_PIN             equ 0x0400  ; (M5's client, C5) an upstream's request: a session challenge that answers it pins its
+                                            ; connection to the caller
+HTTPASM_REQUEST_ABSOLUTE        equ 0x0800  ; (M5's client, C5) httpasm_h1_write_request: the target as an http URI, for an HTTP
+                                            ; proxy (RFC 9112 3.2.2)
 
 ; httpasm_request.method_id: the methods of RFC 9110 section 9.3, and PATCH (RFC 5789)
 HTTPASM_METHOD_GET              equ 1
@@ -162,6 +166,21 @@ HTTPASM_ERROR_TLS_PEER              equ 0x0100
 ; 0x11FF) and the fetch's (0x2001 on), so no code is two things.
 HTTPASM_ERROR_RULE                  equ 0x3000
 
+; (M5's client, C5) A proxy between the client and the origin failed, or refused to connect: HTTPASM_ERROR_PROXY added to
+; the errno, the TLS code or the rule that says how; or what the proxy itself said, each kind of answer with a base
+; of its own (httpasm.h has every code in words). Nothing of the request went out.
+HTTPASM_ERROR_PROXY                 equ 0x10000
+HTTPASM_ERROR_PROXY_STATUS          equ 0x14000     ; + the status that refused CONNECT
+HTTPASM_ERROR_PROXY_SOCKS5          equ 0x15000     ; + SOCKS 5's reply code (RFC 1928 6)
+HTTPASM_ERROR_PROXY_SOCKS4          equ 0x15100     ; + SOCKS 4's result code
+HTTPASM_ERROR_PROXY_SOCKS_METHOD    equ 0x15200     ; + the method it chose, none that was offered (0xFF: none will do)
+HTTPASM_ERROR_PROXY_SOCKS_USER      equ 0x15300     ; + the status that refused the user name and password (RFC 1929 2)
+HTTPASM_ERROR_PROXY_SOCKS_ANSWER    equ 0x15400     ; an answer that is no SOCKS message
+
+; (M5's client, C5) An upstream's server serves this request over HTTP/1.1 alone (HTTP/2's HTTP_1_1_REQUIRED, HTTP/3's
+; H3_VERSION_FALLBACK where no member of the upstream speaks a lower version), and did nothing of it.
+HTTPASM_ERROR_HTTP11_REQUIRED       equ 0x20000
+
 ; -----------------------------------------------------------------------------
 ; httpasm_response: what a server answers (48 octets), for httpasm_h1_write_response. flags is
 ; in and out: the writer reports how the body must be framed.
@@ -201,8 +220,8 @@ struc httpasm_response_head
     .reserved0:         resb 1
     .error:             resw 1  ; HTTPASM_ERROR_* when parsing failed
     .reserved1:         resw 1
-    .reserved2:         resq 1
-    .reserved3:         resq 1
+    .connection:        resq 1  ; (M5's client, C5) the connection that waits for the request that names it; 0: none does
+    .library:           resq 1  ; (C5) the library's own (httpasm_upstream_end_point)
 endstruc
 
 HTTPASM_RESPONSE_HEAD_CONTENT_LENGTH equ 0x0001 ; the body is content_length octets
@@ -1463,6 +1482,24 @@ HTTPASM_DIGEST_AUTH             equ 0x0001
 HTTPASM_DIGEST_AUTH_INT         equ 0x0002
 
 HTTPASM_DIGEST_RANDOM           equ 12      ; the fewest random octets a cnonce is made of
+
+; (M5's client, C5) A SOCKS client's handshake, httpasm_socks_write's and httpasm_socks_read's (40 octets, struct id 119).
+struc httpasm_socks
+    .host:                          resq 1  ; in: the origin: a name, an IPv4 address, an IPv6 one (bare, or in brackets)
+    .user:                          resq 1  ; in: SOCKS 5's user name, SOCKS 4's user id
+    .password:                      resq 1  ; in: SOCKS 5's
+    .host_length:                   resd 1
+    .user_length:                   resd 1  ; 0: none
+    .password_length:               resd 1
+    .port:                          resw 1  ; in: the origin's, host byte order
+    .version:                       resb 1  ; in: HTTPASM_SOCKS_4, _4A or _5
+    .state:                         resb 1  ; 0 to begin with; HTTPASM_SOCKS_OPEN once the tunnel is open
+endstruc
+HTTPASM_SOCKS_4                     equ 4
+HTTPASM_SOCKS_5                     equ 5
+HTTPASM_SOCKS_4A                    equ 0x4A
+HTTPASM_SOCKS_OPEN                  equ 6
+HTTPASM_SOCKS_MESSAGE_MAX           equ 520         ; the longest message: SOCKS 4a's request with a user id and a name of 255
 
 ; httpasm_x509_crl_extensions: what httpasm_crl_extensions read (176 octets, struct id 56). The
 ; authority key identifier's three fields keep httpasm_x509_extensions' spacing (ex_p_aki).
@@ -3334,5 +3371,33 @@ HTTPASM_CPU_CAP_V1      equ 0
 HTTPASM_CPU_CAP_V2      equ HTTPASM_CPU_V2 | HTTPASM_CPU_AESNI | HTTPASM_CPU_CLMUL | HTTPASM_CPU_SHA | HTTPASM_CPU_GFNI
 HTTPASM_CPU_CAP_V3      equ HTTPASM_CPU_CAP_V2 | HTTPASM_CPU_V3 | HTTPASM_CPU_BMI2 | HTTPASM_CPU_ADX | HTTPASM_CPU_VAES | HTTPASM_CPU_VCLMUL | HTTPASM_CPU_SHA512
 HTTPASM_CPU_CAP_V4      equ HTTPASM_CPU_CAP_V3 | HTTPASM_CPU_V4 | HTTPASM_CPU_IFMA | HTTPASM_CPU_VBMI | HTTPASM_CPU_VBMI2
+
+; -----------------------------------------------------------------------------
+; Content codings (httpasm.h: "Content codings"; M5's client, C5): httpasm_decoder_*.
+; -----------------------------------------------------------------------------
+HTTPASM_CODING_GZIP             equ 1       ; "gzip", "x-gzip" (RFC 1952)
+HTTPASM_CODING_DEFLATE          equ 2       ; "deflate": the ZLIB format (RFC 1950), or raw DEFLATE
+HTTPASM_CODING_BR               equ 3       ; "br" (RFC 7932)
+HTTPASM_CODING_ZSTD             equ 4       ; "zstd" (RFC 8878, 9659)
+
+; httpasm_decoder_io (32 octets, struct id 106): what one call may read and write, moved on by it.
+struc httpasm_decoder_io
+    .in:                resq 1  ; const uint8_t *: the next octet to read
+    .in_left:           resq 1  ; size_t
+    .out:               resq 1  ; uint8_t *: where the next octet goes
+    .out_left:          resq 1  ; size_t
+endstruc
+
+; httpasm_decoder_decode's answers
+HTTPASM_DECODER_INPUT           equ 0       ; every octet of input was taken, and more are wanted
+HTTPASM_DECODER_OUTPUT          equ 1       ; the room is full, and there is more
+HTTPASM_DECODER_DONE            equ 2       ; the stream is whole
+HTTPASM_DECODER_ROOM            equ 3       ; more memory is wanted: httpasm_decoder_wanted, _move
+; and its errors, negated
+HTTPASM_ERROR_CODING_HEADER     equ 0x4001  ; the format's header does not read
+HTTPASM_ERROR_CODING_DATA       equ 0x4002  ; the compressed data do not read
+HTTPASM_ERROR_CODING_CHECK      equ 0x4003  ; the octets are not those the check was made over
+HTTPASM_ERROR_CODING_WINDOW     equ 0x4004  ; a window larger than the coding allows
+HTTPASM_ERROR_CODING_DICTIONARY equ 0x4005  ; a dictionary is asked for: HTTP defines none
 
 %endif

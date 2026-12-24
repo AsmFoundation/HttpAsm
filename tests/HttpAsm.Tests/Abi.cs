@@ -89,8 +89,8 @@ internal unsafe struct HttpRequest
     /// <summary>Unused.</summary>
     public uint Reserved1;
 
-    /// <summary>Unused.</summary>
-    public ulong Reserved2;
+    /// <summary>(M5's client, C5) The pinned connection a post goes over, as an answer's head named it; 0: any.</summary>
+    public ulong Connection;
 }
 
 /// <summary>httpasm_h1_limits (httpasm.h): 16 octets; zero fields take the defaults.</summary>
@@ -186,11 +186,11 @@ internal unsafe struct ResponseHead
     /// <summary>Unused.</summary>
     public ushort Reserved1;
 
-    /// <summary>Unused.</summary>
-    public ulong Reserved2;
+    /// <summary>(M5's client, C5) The pinned connection an upstream's answer came over, which waits for the request that names it; 0: none.</summary>
+    public ulong Connection;
 
-    /// <summary>Unused.</summary>
-    public ulong Reserved3;
+    /// <summary>(C5) The library's own: what httpasm_upstream_end_point finds the connection by.</summary>
+    public ulong Library;
 }
 
 /// <summary>httpasm_h1_chunked (httpasm.h): the chunked decoder's state, 32 octets.</summary>
@@ -1183,6 +1183,13 @@ internal static class Abi
     /// <summary>HTTPASM_REQUEST_EARLY_DATA (HTTPS, M2 step 5): the head began in TLS 0-RTT data,
     /// which an attacker may replay - the handler's to refuse (425) or act on.</summary>
     public const uint RequestEarlyData = 0x0100;
+
+    /// <summary>HTTPASM_REQUEST_PIN (M5's client, C5): a post whose answer, when it is a challenge of NTLM's or Negotiate's, pins its
+    /// connection.</summary>
+    public const uint RequestPin = 0x0400;
+
+    /// <summary>HTTPASM_REQUEST_ABSOLUTE (M5's client, C5): the request writer names the target whole, for an HTTP proxy.</summary>
+    public const uint RequestAbsolute = 0x0800;
 
     /// <summary>The HTTPASM_METHOD_* ids, by method.</summary>
     public static readonly IReadOnlyDictionary<string, int> Methods = new Dictionary<string, int>
@@ -4358,6 +4365,10 @@ internal unsafe struct UpstreamOptions
 
     /// <summary>(C4c) Its first argument.</summary>
     public nint AlternativeContext;
+
+    /// <summary>(C5) The members are proxies, and lead to the origin as this says (copied by create); null: they are the
+    /// origin.</summary>
+    public UpstreamProxy* Proxy;
 }
 
 /// <summary>Phase G's constants (httpasm.h, "Upstreams").</summary>
@@ -4563,4 +4574,68 @@ internal static class ProxyAbi
 
     /// <summary>httpasm_struct_size's index of httpasm_proxy_options.</summary>
     public const uint OptionsStruct = 103;
+}
+
+/// <summary>httpasm_decoder_io (httpasm.h, C5): what one call of a content coding's decoder may read and write, 32 octets,
+/// moved on by the call.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct DecoderIo
+{
+    /// <summary>The next octet of the body.</summary>
+    public byte* In;
+
+    /// <summary>How many are there.</summary>
+    public nuint InLeft;
+
+    /// <summary>Where the next octet of the content goes.</summary>
+    public byte* Out;
+
+    /// <summary>How many fit.</summary>
+    public nuint OutLeft;
+}
+
+/// <summary>The content codings' constants (httpasm.h, "Content codings", C5).</summary>
+internal static class Coding
+{
+    /// <summary>HTTPASM_CODING_GZIP.</summary>
+    public const uint Gzip = 1;
+
+    /// <summary>HTTPASM_CODING_DEFLATE: the ZLIB format, or raw DEFLATE.</summary>
+    public const uint Deflate = 2;
+
+    /// <summary>HTTPASM_CODING_BR.</summary>
+    public const uint Br = 3;
+
+    /// <summary>HTTPASM_CODING_ZSTD.</summary>
+    public const uint Zstd = 4;
+
+    /// <summary>HTTPASM_DECODER_INPUT: all input used, more wanted; at a body's end it was cut short.</summary>
+    public const int Input = 0;
+
+    /// <summary>HTTPASM_DECODER_OUTPUT: the room is full, and there is more.</summary>
+    public const int Output = 1;
+
+    /// <summary>HTTPASM_DECODER_DONE: a whole body.</summary>
+    public const int Done = 2;
+
+    /// <summary>HTTPASM_DECODER_ROOM: a larger block is needed.</summary>
+    public const int Room = 3;
+
+    /// <summary>HTTPASM_ERROR_CODING_HEADER, negated.</summary>
+    public const int BadHeader = -0x4001;
+
+    /// <summary>HTTPASM_ERROR_CODING_DATA, negated.</summary>
+    public const int BadData = -0x4002;
+
+    /// <summary>HTTPASM_ERROR_CODING_CHECK, negated.</summary>
+    public const int BadCheck = -0x4003;
+
+    /// <summary>HTTPASM_ERROR_CODING_WINDOW, negated.</summary>
+    public const int BadWindow = -0x4004;
+
+    /// <summary>HTTPASM_ERROR_CODING_DICTIONARY, negated.</summary>
+    public const int BadDictionary = -0x4005;
+
+    /// <summary>httpasm_struct_size's index of httpasm_decoder_io.</summary>
+    public const uint IoStruct = 106;
 }

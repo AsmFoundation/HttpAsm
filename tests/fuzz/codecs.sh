@@ -1,6 +1,7 @@
 # =============================================================================
 # codecs.sh - what the certificate compression fuzzers (tests/fuzz/zlib.c, brotli.c, zstd.c: M2
-# step 4g) compile of their references, sourced by tests/fuzz/one.sh (libFuzzer builds) and
+# step 4g) and the content codings' (coding_deflate.c, coding_brotli.c, coding_zstd.c: M5's client,
+# C5) compile of their references, sourced by tests/fuzz/one.sh (libFuzzer builds) and
 # tests/fuzz/replay.sh (the replays, and the coverage gate through them), so both build the same
 # code. tests/tools.sh pins the release archives.
 #   zlib 1.3.1: the library without its gz* file functions.
@@ -67,6 +68,15 @@ codec_objects() {
     fi
     printf '%s\n' "$obj"
   done
+}
+
+# codec_of FUZZER: the codec whose reference a fuzzer of either family is held to.
+codec_of() {
+  case "$1" in
+    coding_deflate) printf zlib ;;
+    coding_*) printf '%s' "${1#coding_}" ;;
+    *) printf '%s' "$1" ;;
+  esac
 }
 
 # codec_include CODEC REFS: the include directory the fuzzer's source needs.

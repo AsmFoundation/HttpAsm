@@ -751,7 +751,7 @@ fetch_run:
     mov     [rsp + FR_REQUEST + httpasm_request.error], ax
     mov     [rsp + FR_REQUEST + httpasm_request.reserved0], ax
     mov     [rsp + FR_REQUEST + httpasm_request.reserved1], eax
-    mov     [rsp + FR_REQUEST + httpasm_request.reserved2], rax
+    mov     [rsp + FR_REQUEST + httpasm_request.connection], rax
     mov     rdi, rbx
     lea     rsi, [rsp + FR_REQUEST]
     mov     rdx, r8

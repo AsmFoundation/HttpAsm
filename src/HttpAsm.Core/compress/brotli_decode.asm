@@ -31,6 +31,13 @@
 default rel
 %include "httpasm_core.inc"
 
+; The tables compress/coding_brotli.asm reads too. (It copies a word 24 octets at a time from its first octet,
+; or up to nine after it: what lies behind br_dictionary here is as many octets long.)
+global br_ndbits:data hidden (25)
+global br_doffset:data hidden (25 * 4)
+global br_transforms:data hidden (BR_TRANSFORMS * 32)
+global br_dictionary:data hidden (BR_DICTIONARY_SIZE)
+
 section .rodata
 %include "generated/brotli_tables.inc"
 align 16

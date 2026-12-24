@@ -110,9 +110,9 @@ for name in "${names[@]}"; do
       twin=h1_request
       export HTTPASM_FUZZ_TRIAGE="$repo/tests/fuzz/h1_request_diff.triage"
       ;;
-    zlib|brotli|zstd)
-      mapfile -t refs < <(codec_objects "$name" "$out/refs" cc -O1 -g -w)
-      includes=(-I "$(codec_include "$name" "$out/refs")")
+    zlib|brotli|zstd|coding_deflate|coding_brotli|coding_zstd)
+      mapfile -t refs < <(codec_objects "$(codec_of "$name")" "$out/refs" cc -O1 -g -w)
+      includes=(-I "$(codec_include "$(codec_of "$name")" "$out/refs")")
       ;;
     redirect)
       # (M5's client, C5) uriparser resolves the same references (uriparser.sh).

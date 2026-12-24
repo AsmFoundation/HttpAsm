@@ -75,7 +75,8 @@ typedef struct httpasm_request {
     uint16_t error;             /* HTTPASM_ERROR_* when parsing failed, else 0 */
     uint16_t reserved0;
     uint32_t reserved1;
-    uint64_t reserved2;
+    uint64_t connection;        /* (M5's client, C5) a post to an upstream: the pinned connection it goes over, as an
+                                   answer's head named it ("Pinned connections"); 0: any. No parser sets it */
 } httpasm_request;
 
 #define HTTPASM_REQUEST_KEEP_ALIVE      0x0001  /* the connection persists after the response */
@@ -96,6 +97,14 @@ typedef struct httpasm_request {
  * never sent it, and its exchange answers a PUSH_PROMISE. Set on the promised exchange's request
  * view alone. */
 #define HTTPASM_REQUEST_PUSHED          0x0200
+/* (M5's client, C5) For a post to an upstream alone, which no parser sets: when its answer is a challenge of NTLM or
+ * Negotiate, the connection is pinned, for the request that answers it ("Pinned connections"). */
+#define HTTPASM_REQUEST_PIN             0x0400
+/* (M5's client, C5) For httpasm_h1_write_request alone, which no parser sets: the request goes to an HTTP
+ * proxy, whose request-line names the whole URI (RFC 9112 3.2.2). A target in origin-form is written behind
+ * "http://" and the authority, "*" as the authority alone (3.2.4); one in absolute-form already stays as it is.
+ * The authority must name a host. */
+#define HTTPASM_REQUEST_ABSOLUTE        0x0800
 
 /* Methods of RFC 9110 section 9.3, and PATCH (RFC 5789). Methods are case-sensitive. */
 #define HTTPASM_METHOD_GET      1
@@ -209,6 +218,59 @@ typedef struct httpasm_request {
  * codes (0x1000 to 0x11FF) and the fetch's (0x2001 on), so no code is two things. */
 #define HTTPASM_ERROR_RULE                0x3000
 
+/* (M5's client, C5) The way through a proxy failed (httpasm_socks_read, and an upstream behind a proxy). Every
+ * code that has this bit, its sign left out - (-error & HTTPASM_ERROR_PROXY) != 0 -, says two things: that what
+ * failed lies between this client and the origin, and that nothing of the request was sent towards the origin,
+ * so the same request may go another way, whatever its method. No other code has the bit.
+ * Added to a code below 0x4000 it leaves that code its meaning, with the proxy where the origin would be:
+ *   ECONNREFUSED                      nothing listens at the proxy's address and port
+ *   EHOSTUNREACH, ENETUNREACH         no route leads to the proxy
+ *   ETIMEDOUT                         the tunnel was not open in time: the proxy is silent, or waits itself
+ *   ECONNRESET, EPIPE                 the proxy closed the connection before the tunnel was open
+ *   HTTPASM_ERROR_TLS_ALERT + alert   no TLS connection to the proxy itself: its certificate is not trusted, or
+ *                                     is another name's, or the two have no version or cipher in common; with
+ *                                     HTTPASM_ERROR_TLS_PEER it is the proxy that ended it
+ *   HTTPASM_ERROR_RULE + rule         what it answered to CONNECT is no HTTP/1.1 response
+ * The others say what the proxy itself said: */
+#define HTTPASM_ERROR_PROXY               0x10000
+/* + the status with which it refused CONNECT:
+ *   407   it wants a user name and a password, or others than it was given
+ *   403   it does not allow this origin
+ *   502, 503, 504   it could not reach the origin, or not in time
+ *   any other       as the status says */
+#define HTTPASM_ERROR_PROXY_STATUS        0x14000
+/* + SOCKS 5's reply (RFC 1928 6):
+ *   1   the SOCKS server failed; it says no more
+ *   2   its rules do not allow this connection
+ *   3   it cannot reach the origin's network
+ *   4   it cannot reach the origin's host
+ *   5   the origin refused the connection
+ *   6   the way to the origin was too long (a time to live ran out)
+ *   7   it does not know CONNECT
+ *   8   it cannot connect to an address of this kind
+ *   any other   a failure that RFC 1928 does not name */
+#define HTTPASM_ERROR_PROXY_SOCKS5        0x15000
+/* + SOCKS 4's result:
+ *   91  the SOCKS server rejected the request, or failed
+ *   92  it could not ask this machine's identd who its user is
+ *   93  this machine's identd names another user than the user id
+ *   any other   a result that the protocol does not name */
+#define HTTPASM_ERROR_PROXY_SOCKS4        0x15100
+/* + the method SOCKS 5's server chose:
+ *   255 none of those offered: it wants a user name and a password where none was given, or some other proof
+ *   any other   one that was not offered */
+#define HTTPASM_ERROR_PROXY_SOCKS_METHOD  0x15200
+/* + the status (RFC 1929 2), 1 to 255: SOCKS 5's server does not accept the user name and the password */
+#define HTTPASM_ERROR_PROXY_SOCKS_USER    0x15300
+/* What answered speaks no SOCKS, or another version than it was asked in */
+#define HTTPASM_ERROR_PROXY_SOCKS_ANSWER  0x15400
+
+/* (M5's client, C5) An upstream's server wants this request over HTTP/1.1, and answered nothing of it: it reset the
+ * stream with HTTP_1_1_REQUIRED (RFC 9113 7), as a server does that takes NTLM and Negotiate over HTTP/1.1 alone, or said so
+ * of the whole connection in a GOAWAY that left the request out, or with H3_VERSION_FALLBACK (RFC 9114 8.1) where the
+ * member speaks no lower version. The same request may do over an upstream whose members speak HTTP/1.1 alone. */
+#define HTTPASM_ERROR_HTTP11_REQUIRED     0x20000
+
 /* What a server answers (48 octets), for httpasm_h1_write_response. flags is in and out. */
 typedef struct httpasm_response {
     const httpasm_field *fields;    /* the handler's fields; never Content-Length,
@@ -252,8 +314,10 @@ typedef struct httpasm_response_head {
     uint8_t reserved0;
     uint16_t error;                 /* HTTPASM_ERROR_* when parsing failed */
     uint16_t reserved1;
-    uint64_t reserved2;
-    uint64_t reserved3;
+    uint64_t connection;            /* (M5's client, C5) an upstream's answer to a request with HTTPASM_REQUEST_PIN: the
+                                       connection it came over, pinned: it waits, once this answer is whole, for the
+                                       request that names it ("Pinned connections"). 0: none waits */
+    uint64_t library;               /* (C5) the library's own (httpasm_upstream_end_point) */
 } httpasm_response_head;
 
 #define HTTPASM_RESPONSE_HEAD_CONTENT_LENGTH 0x0001 /* the body is content_length octets */
@@ -346,9 +410,10 @@ uint32_t httpasm_abi_version(void);
  * 96 httpasm_quic_seal_item, 97 httpasm_xdp_frame_view, 98 httpasm_xdp_stats,
  * 99 httpasm_upstream_member, 100 httpasm_upstream_options (phase G), 101 httpasm_proxy_route,
  * 102 httpasm_access_rule, 103 httpasm_proxy_options (phase G2), 104 httpasm_upstream_piece (M5's client, C2),
- * 105 httpasm_alt_svc (C4c), 110 httpasm_redirect, 111 httpasm_cookie_request, 112 httpasm_cookie,
- * 113 httpasm_cookies_options, 114 httpasm_md5_ctx, 115 httpasm_challenge, 116 httpasm_auth_param,
- * 117 httpasm_digest_request (C5); 0 for any other value. */
+ * 105 httpasm_alt_svc (C4c), 106 httpasm_decoder_io, 110 httpasm_redirect, 111 httpasm_cookie_request,
+ * 112 httpasm_cookie, 113 httpasm_cookies_options, 114 httpasm_md5_ctx, 115 httpasm_challenge,
+ * 116 httpasm_auth_param, 117 httpasm_digest_request, 118 httpasm_upstream_proxy, 119 httpasm_socks (C5);
+ * 0 for any other value. */
 uint32_t httpasm_struct_size(uint32_t which);
 
 /* ------------------------------------------------------------------------------------------
@@ -5514,6 +5579,15 @@ int httpasm_tls13_version(const httpasm_tls13_connection *c);
 int httpasm_tls13_peer_certificates(const httpasm_tls13_connection *c, const uint8_t **list,
                                     size_t *length);
 
+/* (M5's client, C5) "tls-server-end-point" (RFC 5929 4): what binds an authentication to the TLS connection it goes over,
+ * so that a token somebody passes on over a connection of their own is of no use to them. certificate[0..length) is the
+ * DER of the certificate the server showed: the first entry of httpasm_tls13_peer_certificates. Writes its hash, by the
+ * hash of its own signature's algorithm, SHA-256 where that is MD5 or SHA-1, and returns the octets: 32, 48 or 64. 0: no
+ * certificate, or one that RFC 5929 gives no hash to - signed without one (Ed25519, Ed448) or with two -, or whose hash
+ * is not known here (SHA-224, the SHA-512 truncations, SHA-3's, SHA-1 inside RSASSA-PSS). The prefix
+ * "tls-server-end-point:" is the caller's to put before it. */
+int httpasm_tls_server_end_point(const uint8_t *certificate, size_t length, uint8_t out[64]);
+
 /* ------------------------------------------------------------------------------------------
  * TLS 1.3's QUIC mode (M4 step 3; RFC 9001 4, 8): the engine's handshake for a QUIC transport.
  * QUIC carries the handshake messages in CRYPTO frames, one byte stream per encryption level,
@@ -6156,6 +6230,137 @@ int64_t httpasm_zstd_compress(uint8_t *out, size_t capacity, const uint8_t *in, 
 size_t httpasm_zstd_compress_bound(size_t length);
 
 /* ------------------------------------------------------------------------------------------
+ * Content codings (RFC 9110 8.4): gzip (RFC 1952), deflate (RFC 1950, 1951), br (RFC 7932) and
+ * zstd (RFC 8878, 9659) undone as they come (M5's client, C5). The octets of a body go in piece
+ * by piece, in pieces of any size, and the content comes out into room of any size; however both
+ * are cut, the octets and the end are the same.
+ *
+ *     size_t room = httpasm_decoder_room(coding);
+ *     httpasm_decoder *d = malloc(room);
+ *     httpasm_decoder_init(d, room, coding);
+ *     httpasm_decoder_io io = { body, body_length, out, out_size };
+ *     int r = httpasm_decoder_decode(d, &io);
+ *
+ * One decoder for all of them, in one block of the caller's memory: nothing is allocated, and there
+ * is nothing to free but that block. gzip and deflate live in what they begin with. The windows of
+ * br and zstd are as large as the body's own header says: the decoder begins small and asks
+ * (HTTPASM_DECODER_ROOM), and the caller gives more, or gives the body up. That is how a caller
+ * bounds what a stranger's body can make it hold; the most each coding ever asks for stands at
+ * httpasm_decoder_wanted.
+ *
+ * Nothing here is secret: a body's octets are the caller's, and how long decoding takes depends on
+ * them. Footgun: a few octets can stand for millions (a "bomb"). The decoder never holds more than
+ * its block, and stops when the room is full; how much of a body to read is the caller's to bound.
+ *
+ * The other way there is no such interface: "Compression", above, makes whole bodies at once, of
+ * "deflate" (httpasm_zlib_compress), "br" and "zstd". Footgun: a "zstd" body may need no window of
+ * more than 8 MiB (RFC 9659 3), and the window of httpasm_zstd_compress's frame is its content: give
+ * it no more than 8 MiB at a time. Frames back to back are one body.
+ * ------------------------------------------------------------------------------------------ */
+
+/* The codings. */
+#define HTTPASM_CODING_GZIP     1       /* "gzip", "x-gzip" */
+#define HTTPASM_CODING_DEFLATE  2       /* "deflate": the ZLIB format, or raw DEFLATE */
+#define HTTPASM_CODING_BR       3       /* "br" */
+#define HTTPASM_CODING_ZSTD     4       /* "zstd" */
+
+/* The coding that name[0..length) - one content-coding token of a Content-Encoding or an
+ * Accept-Encoding field - stands for, in letters of either case (RFC 9110 8.4.1); "x-gzip" is
+ * gzip (8.4.1.3). 0 for every other name: "identity", which is no coding, and "compress", which
+ * the library does not undo, among them. A field's list is split, and its weights are read, by
+ * the caller. name may be NULL with a length of 0. */
+uint32_t httpasm_coding(const uint8_t *name, size_t length);
+
+/* The CRC-32 of p[0..n) (ISO 3309, RFC 1952 8: gzip's check) continued from crc: 0 for a new
+ * checksum, a previous answer to go on over more octets; zlib's crc32() in its argument order. By
+ * carry-less multiplication where the CPU has it, else by tables; the same answer from both. p may
+ * be NULL when n is 0. */
+uint32_t httpasm_crc32(uint32_t crc, const uint8_t *p, size_t n);
+
+/* A decoder: opaque, in memory of the caller's of httpasm_decoder_room octets or more, aligned as
+ * malloc aligns. Footgun: it may not be copied or moved by memcpy (it holds addresses of its own
+ * tables): httpasm_decoder_move carries it elsewhere. One thread at a time. */
+typedef struct httpasm_decoder httpasm_decoder;
+
+/* What one call of httpasm_decoder_decode may read and write (32 octets; struct id 106). The call
+ * moves in and out on and lessens in_left and out_left by what it used, so the same structure serves
+ * the next call as it is. */
+typedef struct httpasm_decoder_io {
+    const uint8_t *in;                  /* the next octet of the body; may be NULL with in_left 0 */
+    size_t in_left;                     /* how many are there: 0 is allowed at any time */
+    uint8_t *out;                       /* where the next octet of the content goes; may be NULL
+                                           with out_left 0 */
+    size_t out_left;                    /* how many fit: 0 is allowed at any time */
+} httpasm_decoder_io;
+
+/* httpasm_decoder_decode's answers */
+#define HTTPASM_DECODER_INPUT   0       /* every octet of the input is used, and the body goes on. At
+                                           the body's end this means that it was cut short */
+#define HTTPASM_DECODER_OUTPUT  1       /* the room is full, and there is more: call again with more
+                                           room, with more input or without */
+#define HTTPASM_DECODER_DONE    2       /* what was given is a whole body: the stream ended, and
+                                           in_left octets of input behind it are not part of it */
+#define HTTPASM_DECODER_ROOM    3       /* (br, zstd) the decoder needs a larger block to go on:
+                                           httpasm_decoder_wanted, httpasm_decoder_move */
+/* and its errors, negated: the body is broken, whatever comes after */
+#define HTTPASM_ERROR_CODING_HEADER     0x4001  /* it does not begin as its format does */
+#define HTTPASM_ERROR_CODING_DATA       0x4002  /* the compressed data do not read */
+#define HTTPASM_ERROR_CODING_CHECK      0x4003  /* the content's checksum or its length is not the
+                                                   one the body gives for it */
+#define HTTPASM_ERROR_CODING_WINDOW     0x4004  /* a window larger than the coding allows: more than
+                                                   16 MiB (br), more than 8 MiB (zstd, RFC 9659) */
+#define HTTPASM_ERROR_CODING_DICTIONARY 0x4005  /* it was made with a dictionary: HTTP's codings
+                                                   have none */
+
+/* The octets of memory a decoder of coding begins with; 0 for a coding there is not. */
+size_t httpasm_decoder_room(uint32_t coding);
+
+/* Begins the decoding of one body in the room octets at d, whatever they held (a block may serve one
+ * body after another). br and zstd use what is there beyond httpasm_decoder_room from the start: a
+ * caller that keeps the larger block of an earlier body spares the next one like it the asking. 0, or
+ * -EINVAL for a coding there is not or a room smaller than httpasm_decoder_room's. */
+int httpasm_decoder_init(httpasm_decoder *d, size_t room, uint32_t coding);
+
+/* Decodes what io->in has into the room at io->out, as far as both go, moves both on and answers why
+ * it stopped (HTTPASM_DECODER_*), or -HTTPASM_ERROR_CODING_* for a broken body: then every octet
+ * before the fault was given out, however the input was cut, and every later call answers so again.
+ * What is taken:
+ *   gzip     members back to back, each with its optional fields, the header's CRC-16 and the
+ *            content's CRC-32 and length checked. Octets behind a member that do not begin another
+ *            are not part of the body, and are left (RFC 1952 has no rule for them; other decoders
+ *            pass over them as well).
+ *   deflate  the ZLIB format, its header and its Adler-32 checked; or raw DEFLATE, which some servers
+ *            send under this name (RFC 9110 8.4.1.2), told apart by the first octet, whose low four
+ *            bits are 8 in a ZLIB header.
+ *   br       one stream, its window 16 MiB at the most.
+ *   zstd     frames back to back, skippable ones passed over, each frame's window 8 MiB at the most
+ *            (RFC 9659 3), its content's checksum and length checked where it gives them.
+ * After HTTPASM_DECODER_DONE a gzip member or a zstd frame may follow in a later call, so a caller
+ * that has more input gives it; for br and deflate, whose streams are whole then, every later call
+ * answers so again and uses nothing.
+ * Footgun: the decoder works ahead by what its window holds, so HTTPASM_DECODER_OUTPUT with in_left 0
+ * is common, and more output comes without more input. A body has ended well only with
+ * HTTPASM_DECODER_DONE: one cut short answers HTTPASM_DECODER_INPUT for ever, and is no error to the
+ * decoder, which cannot know that nothing more will come. */
+int httpasm_decoder_decode(httpasm_decoder *d, httpasm_decoder_io *io);
+
+/* The octets of memory the decoder needs in all, the least it can be moved into: after
+ * HTTPASM_DECODER_ROOM more than it has, else what it has or less. What each coding begins with, and
+ * the most it ever asks for:
+ *   gzip, deflate   78,912 octets and no more
+ *   br             119,616, and up to 25,178,944: a window of 16 MiB, and the tables of 768 prefix codes
+ *   zstd           129,536, and up to  9,067,200: a window of 8 MiB, and room to gather a block
+ * It asks for what the body's own header names, for content that may never come: a caller that will not
+ * give a stranger so much compares, and gives the body up. */
+size_t httpasm_decoder_wanted(const httpasm_decoder *d);
+
+/* Carries a decoder into the room octets at to, which must not overlap the old ones; the old block is
+ * then the caller's to free, and to is the decoder. After HTTPASM_DECODER_ROOM it goes on there with
+ * the same input (what it had not used is still in the io); it may be moved at any other time as well. 0,
+ * or -EINVAL when room is less than httpasm_decoder_wanted answers: nothing is changed then. */
+int httpasm_decoder_move(httpasm_decoder *to, size_t room, httpasm_decoder *from);
+
+/* ------------------------------------------------------------------------------------------
  * Field rules (RFC 9110 sections 5.1, 5.5, 5.6.2)
  * ------------------------------------------------------------------------------------------ */
 
@@ -6525,7 +6730,9 @@ int64_t httpasm_h1_parse_trailers(uint8_t *buf, size_t len, size_t *scan_from,
  * RFC 9112 5.2 requires of a user agent. Returns the head's length, 0 incomplete (*scan_from as
  * for httpasm_h1_parse_request, a stale one past len included), -400 (close and discard;
  * head->error names the rule) or -431. A 1xx comes back with HTTPASM_RESPONSE_HEAD_NO_BODY; read
- * the final response after it. */
+ * the final response after it. Any 2xx to CONNECT opens the tunnel (HTTPASM_RESPONSE_HEAD_TUNNEL): the
+ * octets behind the head are the tunnel's, and a Content-Length or Transfer-Encoding among its fields is
+ * ignored (RFC 9112 6.3), whatever it holds. */
 int64_t httpasm_h1_parse_response(uint8_t *buf, size_t len, size_t *scan_from,
                                   const httpasm_h1_limits *limits, uint32_t request_method,
                                   httpasm_response_head *head, httpasm_field *fields);
@@ -6542,7 +6749,9 @@ int64_t httpasm_h1_write_response(uint8_t *out, size_t cap, httpasm_response *re
  * Host), fields; flags HTTPASM_REQUEST_CONTENT_LENGTH (with content_length) or _CHUNKED, _CLOSE,
  * _EXPECT_CONTINUE (written only when the request has content: chunked, or a length above 0).
  * Always HTTP/1.1. Returns the length, 0 if cap is too small, or -HTTPASM_ERROR_* (a
- * content_length past 2^63 - 1: -HTTPASM_ERROR_CONTENT_LENGTH, as for responses). */
+ * content_length past 2^63 - 1: -HTTPASM_ERROR_CONTENT_LENGTH, as for responses). (M5's client, C5) For an
+ * HTTP proxy, HTTPASM_REQUEST_ABSOLUTE writes the target as an http URI, Host all the same (RFC 9112 3.2.2);
+ * an authority that names no host is then -HTTPASM_ERROR_AUTHORITY. */
 int64_t httpasm_h1_write_request(uint8_t *out, size_t cap, const httpasm_request *request);
 
 /* One chunk (len >= 1): hex size CRLF data CRLF. Returns the length, 0 if cap is too small, or
@@ -9399,6 +9608,67 @@ int64_t httpasm_online_staple(httpasm_online *online, httpasm_chain_result *resu
                               size_t capacity, int64_t *expires, void *work, size_t work_size);
 
 /* ------------------------------------------------------------------------------------------
+ * SOCKS, a client's side (M5's client, C5): the handshake that opens a tunnel to an origin
+ * through a SOCKS server, sans-I/O: httpasm_socks_write gives the message that is due, and
+ * httpasm_socks_read takes the answer to it. SOCKS 5 is RFC 1928, with RFC 1929's user name and
+ * password; SOCKS 4 and 4a have no RFC, and are read as their author published them
+ * (SOCKS4.protocol and SOCKS4A.protocol, Ying-Da Lee).
+ *
+ * The caller connects to the server and then, until state is HTTPASM_SOCKS_OPEN:
+ *   1. calls httpasm_socks_write and sends what it wrote, all of it;
+ *   2. receives, and calls httpasm_socks_read with all it has of the answer, until that is
+ *      not 0: octets of the answer (drop them; more may be behind them only once the tunnel is
+ *      open, and are then the origin's), or an error, after which the connection is of no use.
+ * One message at a time: a server may lose what comes before it answered (microsocks does).
+ *
+ * Who resolves the origin's name: the server, with SOCKS 5 and 4a. SOCKS 4 connects to IPv4
+ * addresses alone, and IPv6 ones are SOCKS 5's.
+ *
+ * Footgun: SOCKS encrypts nothing. SOCKS 5's user name and password go to the server in the
+ * clear (RFC 1929 3), and what the tunnel carries is as open as it was. What the caller holds
+ * of them after the message is sent - out, too - is the caller's to wipe.
+ * ------------------------------------------------------------------------------------------ */
+
+/* One handshake (40 octets, struct id 119): where to and as whom, the caller's, and how far it is, the library's.
+ * What it points to must stay as it is until the tunnel is open. */
+typedef struct httpasm_socks {
+    const uint8_t *host;                /* the origin: a name of visible ASCII but ":" (an internationalized one's
+                                           A-labels); an IPv4 address; an IPv6 one, bare or in brackets, without
+                                           a zone */
+    const uint8_t *user;                /* SOCKS 5's user name, offered beside no authentication at all: the
+                                           server chooses; SOCKS 4's and 4a's user id. NULL: none */
+    const uint8_t *password;            /* SOCKS 5's; NULL: none */
+    uint32_t host_length;               /* 1 to 255 for a name */
+    uint32_t user_length;               /* 255 at most; 0: none */
+    uint32_t password_length;           /* 255 at most; 0 for SOCKS 4 and 4a, and without a user name */
+    uint16_t port;                      /* the origin's, in host byte order; not 0 */
+    uint8_t version;                    /* HTTPASM_SOCKS_5, HTTPASM_SOCKS_4 or HTTPASM_SOCKS_4A */
+    uint8_t state;                      /* 0 to begin with; HTTPASM_SOCKS_OPEN: the tunnel is open; every other
+                                           value is the library's own */
+} httpasm_socks;
+
+#define HTTPASM_SOCKS_4            4
+#define HTTPASM_SOCKS_5            5
+#define HTTPASM_SOCKS_4A           0x4A
+#define HTTPASM_SOCKS_OPEN         6    /* httpasm_socks.state */
+#define HTTPASM_SOCKS_MESSAGE_MAX  520  /* the longest message there is: room for it fits every one */
+
+/* The message that is due, into out[0..capacity): its octets, its answer due next; 0: none is due - an answer is, or
+ * the tunnel is open, or the server refused; -1: refused, nothing to send, the handshake where it was: a version not
+ * known, a port of 0, a host that is no name and no address or none this version can ask for (a name or an IPv6
+ * address over SOCKS 4, an IPv6 one over 4a), a length past 255, a password for SOCKS 4 or 4a or without a user name,
+ * a user id with a NUL in it for SOCKS 4 or 4a - or too little room. The first call judges all but the room, before
+ * anything is sent: a handshake that began can only fail at the server's end. */
+int httpasm_socks_write(httpasm_socks *socks, uint8_t *out, size_t capacity);
+
+/* The answer that is due, in[0..length) of it so far. Returns its octets once it is whole: a message is due, or the
+ * tunnel is open (state); 0: it is not whole yet - call again with all of it and more behind -, or none is due; or below 0,
+ * the server refused or is none: -(HTTPASM_ERROR_PROXY_SOCKS5 + reply), -(HTTPASM_ERROR_PROXY_SOCKS4 + result),
+ * -(HTTPASM_ERROR_PROXY_SOCKS_METHOD + method), -(HTTPASM_ERROR_PROXY_SOCKS_USER + status) or
+ * -HTTPASM_ERROR_PROXY_SOCKS_ANSWER, each told as soon as its octet is there. Close the connection then. */
+int httpasm_socks_read(httpasm_socks *socks, const uint8_t *in, size_t length);
+
+/* ------------------------------------------------------------------------------------------
  * Redirects (M5's client, C5): where an answer sends a client next (RFC 9110 15.4), and a URI
  * reference resolved against its base (RFC 3986 5). Neither sends anything, allocates anything
  * or keeps anything: a program asks after each 3xx, and makes the next request of the answer.
@@ -9831,7 +10101,9 @@ typedef enum httpasm_upstream_member_flags {
                                            CONNECT is refused (-EOPNOTSUPP). GOAWAY sends the streams the server
                                            did not take again on a new connection, as does
                                            REFUSED_STREAM; any other RST_STREAM fails its request with
-                                           -ECONNRESET; a malformed answer fails with
+                                           -ECONNRESET ((C5) HTTP_1_1_REQUIRED with
+                                           -HTTPASM_ERROR_HTTP11_REQUIRED, a GOAWAY's too, whose streams do not
+                                           go again then); a malformed answer fails with
                                            -(HTTPASM_ERROR_RULE + the rule), and a connection error of
                                            the server's with -EPROTO (GOAWAY sent first) */
     HTTPASM_UPSTREAM_MEMBER_H3 = 4      /* (M5's client, C4a) HTTP/3 (RFC 9114) over QUIC by prior
@@ -9971,8 +10243,85 @@ typedef struct httpasm_upstream_member {
 typedef void (*httpasm_upstream_alternative_fn)(void *context, httpasm_upstream *upstream, uint32_t member,
                                                 const httpasm_alt_svc *alternative);
 
-/* An upstream's settings (112 octets: 72 in M5's C1, 80 with C2's expectation window, 88 with C3c's ping, 96 with
- * C4a's quic, 112 with C4c's on_alternative).
+/* (M5's client, C5) How an upstream's members lead to the origin when they are proxies
+ * (httpasm_upstream_options.proxy). A member is what is dialled, so its address is the proxy's then; its flags go on
+ * saying what is spoken with the origin, and the options' tls and tls_options are the origin's still. Several members
+ * are several proxies to one origin, which rest and take turns as ever. HTTP/3 goes through none of them. */
+typedef enum httpasm_upstream_proxy_kind {
+    HTTPASM_UPSTREAM_PROXY_FORWARD = 1, /* an HTTP proxy that reads each request and sends it on: the way to origins
+                                           whose scheme is http. The request-line names the whole URI (RFC 9112
+                                           3.2.2), "http://", the request's authority and its target, so requests to
+                                           any origin share the connections, and one upstream serves them all. What
+                                           the proxy answers for itself, a 407 (Proxy Authentication Required) too,
+                                           comes to done() as any answer does. HTTP/1.1 alone: every member is
+                                           HTTPASM_UPSTREAM_MEMBER_PLAIN */
+    HTTPASM_UPSTREAM_PROXY_CONNECT = 2, /* an HTTP proxy that is asked for a tunnel (RFC 9110 9.3.6), which any 2xx
+                                           opens. Whatever a member can speak goes through it, but HTTP/3 */
+    HTTPASM_UPSTREAM_PROXY_SOCKS4 = 3,  /* a SOCKS 4 server: a tunnel to an IPv4 address */
+    HTTPASM_UPSTREAM_PROXY_SOCKS4A = 4, /* SOCKS 4a: or to a name, which the server resolves */
+    HTTPASM_UPSTREAM_PROXY_SOCKS5 = 5   /* SOCKS 5 (RFC 1928): to a name, an IPv4 or an IPv6 address */
+} httpasm_upstream_proxy_kind;
+
+/* (C5) CONNECT is about to be sent: who has its Proxy-Authorization? Called on the worker for each CONNECT of a dial -
+ * the first, refusal NULL, and the next after every answer that is no 2xx, refusal that answer: its status and its
+ * fields, valid during the call alone, its content read out before and dropped (body NULL). Return
+ *   0  nobody: the first CONNECT goes with the options' authorization, or without one; a refusal stands, and the
+ *      requests that wait for the tunnel hear -(HTTPASM_ERROR_PROXY_STATUS + its status);
+ *   1  the answer comes: httpasm_upstream_tunnel_authorize(server, tunnel, ...), from inside this call or any time
+ *      later, from any thread. The dial waits for it, within its connect_timeout_ms.
+ * tunnel is a number for this one question, unlike any other in the process: an answer that comes too late, twice or
+ * never finds nothing and leaves nothing behind.
+ * HTTPASM_RESPONSE_HEAD_KEEP_ALIVE in refusal's head.flags says that the next CONNECT goes on the same connection -
+ * what a connection proves by itself, as NTLM does, holds there alone; without it the dial goes on over a new one. A
+ * dial sends 16 CONNECTs at most: the last refusal stands.
+ * Footgun: it runs inside the worker's loop, for several dials at once when several workers dial: be quick, and answer
+ * from another thread what takes time. Return 1 without ever answering, and the dial holds its requests to the end of
+ * its window (-(HTTPASM_ERROR_PROXY + ETIMEDOUT)). */
+typedef int (*httpasm_upstream_tunnel_fn)(void *context, httpasm_upstream *upstream, uint64_t tunnel,
+                                          const httpasm_client_response *refusal);
+
+/* (C5) An upstream's proxy (104 octets, struct id 118). Copied by httpasm_upstream_create, every octet its pointers
+ * name too, but for the two TLS ones, which are kept as they are and must outlive the upstream. Zero what a kind does
+ * not have: create refuses it (-EINVAL), as it refuses an origin, a field or a value that no request may have.
+ * What a request hears when the way fails has HTTPASM_ERROR_PROXY in it (its block above has every code in words): nothing of it
+ * went to the origin. connect_timeout_ms covers the whole way, from the connect to the end of the origin's TLS
+ * handshake. A proxy that is not reached, or closes, or is silent, is a failed dial (HTTPASM_UPSTREAM_FAIL_FAST, or
+ * the member rests); one that refuses fails the requests that wait for the tunnel, for another connection would
+ * hear the same.
+ * The value, the user and the password are secrets to the library: no branch, address or system call depends on one,
+ * and what held one is wiped before it is freed. */
+typedef struct httpasm_upstream_proxy {
+    httpasm_upstream_proxy_kind kind;
+    uint32_t port;                      /* the origin's, 1 to 65535 (FORWARD: 0) */
+    const uint8_t *host;                /* the origin's (FORWARD: NULL): a name, which the proxy resolves; an IPv4
+                                           address; an IPv6 one in brackets. SOCKS 4 knows IPv4 addresses alone, and
+                                           4a no IPv6 one */
+    const uint8_t *authorization;       /* FORWARD, CONNECT: Proxy-Authorization's value ("Basic dXNlcjpwYXNz"),
+                                           sent unasked: with every request that has no such field of its own, with
+                                           every CONNECT for which on_tunnel brings no other. NULL: none */
+    const uint8_t *user;                /* SOCKS 5: the user name, offered beside no authentication at all; SOCKS 4
+                                           and 4a: the user id. NULL: none */
+    const uint8_t *password;            /* SOCKS 5: the password. NULL: none */
+    const httpasm_field *fields;        /* CONNECT: its other fields - User-Agent -, but Host and what the request
+                                           writer owns, and Proxy-Authorization, which has its place above */
+    uint32_t host_length;               /* 1 to 255 (FORWARD: 0) */
+    uint32_t authorization_length;      /* 1 MiB at most */
+    uint32_t user_length;               /* 255 at most */
+    uint32_t password_length;           /* 255 at most, 0 without a user */
+    uint32_t field_count;
+    uint32_t reserved;                  /* zero */
+    const httpasm_tls13_client_config *tls;  /* FORWARD, CONNECT: TLS to the proxy itself, below whatever is spoken
+                                           with the origin; NULL: in the clear. Its ALPN list offers no h2: HTTP/1.1
+                                           is what a proxy is asked in here. Footgun: a configuration with no trust
+                                           store takes any certificate, and the proxy is told credentials */
+    const httpasm_tls13_client_options *tls_options;  /* the proxy's name, for SNI and its certificate, as the
+                                           options' is the origin's; NULL: none */
+    httpasm_upstream_tunnel_fn on_tunnel;  /* CONNECT: asked before each one; NULL: nobody is, and a refusal stands */
+    void *tunnel_context;               /* its first argument */
+} httpasm_upstream_proxy;
+
+/* An upstream's settings (120 octets: 72 in M5's C1, 80 with C2's expectation window, 88 with C3c's ping, 96 with
+ * C4a's quic, 112 with C4c's on_alternative, 120 with C5's proxy).
  * A zero field takes its default. */
 typedef struct httpasm_upstream_options {
     const httpasm_upstream_member *members;  /* copied by create */
@@ -10060,12 +10409,15 @@ typedef struct httpasm_upstream_options {
                                            host - another port - need no resolver, and are used
                                            either way */
     void *alternative_context;          /* its first argument */
+    const httpasm_upstream_proxy *proxy;  /* (C5) the members are proxies, and lead to the origin as this says; NULL:
+                                           they are the origin */
 } httpasm_upstream_options;
 
 /* An upstream with these settings, shared by every worker of every server that uses it. NULL
  * on failure with *error = -EINVAL (no members, more than 64, a port of 0, a family other than
  * AF_INET and AF_INET6, a member's reserved field set, a policy, a member kind or a flag not
- * known, (C1) TLS settings that do not agree, (C4a) QUIC's likewise) or -ENOMEM; error may be
+ * known, (C1) TLS settings that do not agree, (C4a) QUIC's likewise, (C5) a proxy that is not as httpasm_upstream_proxy
+ * wants it), -ENOMEM, or (C5) -EOPNOTSUPP: a member speaks HTTP/3, which no proxy here carries; error may be
  * NULL. */
 httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *options, int *error);
 
@@ -10101,6 +10453,58 @@ int httpasm_upstream_alternative(httpasm_upstream *upstream, uint32_t member, co
  * windows. From any thread, while the caller holds its reference; NULL does nothing. */
 void httpasm_upstream_network_changed(httpasm_upstream *upstream);
 
+/* (M5's client, C5) Pinned connections. NTLM and Negotiate (RFC 4559) authenticate a connection, not a request: the
+ * client's first token, the server's, and the client's second go over one, and nobody else's request may come between.
+ * So a post may keep the connection that its answer came over, and the next post name it:
+ *
+ *   1. Post every request that these schemes may have to answer for with HTTPASM_REQUEST_PIN.
+ *   2. An answer that is their challenge - a 401 whose WWW-Authenticate, or a 407 whose Proxy-Authenticate, offers one of
+ *      the two - pins its connection: its head's connection is a number, not 0. Once that answer is whole, to done() or
+ *      with its body's last call, a drained one's too, the connection waits, and no other request goes over it.
+ *   3. Post the next message with that number in its connection, and HTTPASM_REQUEST_PIN again, for its answer may be
+ *      one more challenge. It goes over that connection, or over none: done() hears -ENOTCONN when the connection is
+ *      gone, -EBUSY when the answer that named it is not whole yet, and nothing was sent. It never goes elsewhere, for a
+ *      second token means nothing to a connection that did not see the first.
+ *   4. Any other answer pins nothing: its connection goes back to its pool, as ever. Who has no answer to a challenge
+ *      gives the connection back with httpasm_upstream_unpin.
+ *
+ * The head's connection is 0, and the next message goes wherever a request goes, when the answer closes its connection,
+ * when the request asked for that (HTTPASM_REQUEST_CLOSE), over HTTP/2 and HTTP/3, and while the server stops. A
+ * connection that waits counts among its member's (max_connections), but the request that names it needs no room. The
+ * wait ends by itself when the origin closes the connection, when the server whose worker keeps it stops, at that
+ * worker's next turn after the upstream's last owner released it, and after response_timeout_ms or two minutes, whichever
+ * is less; lifetime_ms does not end it.
+ * A request that expects 100 (Continue) and hears such a challenge instead sends its content all the same, whatever its
+ * length, for the connection to live on; after any other final answer the content stays, and the connection closes.
+ *
+ * Footgun: a connection that was authenticated speaks for its user with every later request, and it goes back to a pool
+ * that all the upstream's requests share. So they must all be that user's. Where they are not, send the last message
+ * with HTTPASM_REQUEST_CLOSE. */
+
+/* Gives a pinned connection back to its pool, from any thread: nobody will name it. One whose answer is still on its way
+ * goes back when that is whole; one past its lifetime closes; one that is gone already: nothing happens. Returns 0;
+ * -EINVAL (a NULL server, or a number that no answer of it can have had); -ECANCELED (the server is not running: its
+ * connections closed); -ENOMEM (the connection closes when its wait ends). Footgun: the server must outlive the call, as
+ * for a post. */
+int httpasm_upstream_unpin(httpasm_server *server, uint64_t connection);
+
+/* What binds a token to the TLS connection an answer came over (httpasm_tls_server_end_point, of the certificate its
+ * server showed), inside the callback that brought it: done() or head() for a request with HTTPASM_REQUEST_PIN, pinned
+ * or not - or on_tunnel for a refusal, whose connection is the one to the proxy. Returns the octets written, 32, 48 or
+ * 64; 0: nothing binds, for the connection is in the clear, or HTTP/2's or HTTP/3's, or the certificate gives none.
+ * Footgun: not after the callback returned: the connection that answer points to may be gone. */
+int httpasm_upstream_end_point(const httpasm_client_response *answer, uint8_t out[64]);
+
+/* (M5's client, C5) The answer to on_tunnel's question tunnel, for which it returned 1: Proxy-Authorization's value for
+ * the CONNECT that waits for it (copied: the caller's may go), or NULL: none after all, as if on_tunnel had returned 0. From any
+ * thread, on_tunnel's own call included; server is the one whose worker asks. What becomes of it the requests
+ * tell: a dial that ended meanwhile - its window passed, its requests were cancelled, the server stopped - or
+ * was answered already takes nothing, and that is no error. Returns 0; -EINVAL (a NULL server, a number that is none, a
+ * value of no octets, of more than 1 MiB, or with an octet no field value may have: a control character but HTAB,
+ * whitespace at an end); -ECANCELED (the server is not running); -ENOMEM (nothing posted: the dial waits on).
+ * Footgun: the server must outlive the call, as for a post. */
+int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, const uint8_t *value, size_t length);
+
 /* The answer to httpasm_exchange_send, on the exchange's own worker. response: the whole
  * answer (1xx skipped; the body decoded, a chunked body's trailers apart), its pointers valid
  * only until done() returns; or NULL with error < 0:
@@ -10111,7 +10515,11 @@ void httpasm_upstream_network_changed(httpasm_upstream *upstream);
  *   -ECONNRESET    the upstream closed or reset the connection before the answer was whole
  *   -EPIPE         the same, met by a send
  *   -EMSGSIZE      the answer is larger than max_response
+ *   -(HTTPASM_ERROR_PROXY + ...)  (M5's client, C5) the way through a proxy failed: nothing was sent to the origin
  *   -HTTPASM_ERROR_* an invalid answer (its framing, its head, an interim 101)
+ *   -HTTPASM_ERROR_HTTP11_REQUIRED (M5's client, C5) the server wants the request over HTTP/1.1
+ *   -ENOTCONN, -EBUSY (C5) the pinned connection the request named is gone, or its answer is not
+ *                  whole yet: nothing was sent
  *   -ENOMEM, -ECANCELED (the server stopped first)
  * The exchange may be answered here (httpasm_exchange_respond applies at once) or sent on again
  * (httpasm_exchange_send). A done() that does neither leaves it deferred, to be answered later
@@ -10162,6 +10570,8 @@ int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream
  * for that body) - where .NET's handler sends a small body, or any body after a success, to keep its connection.
  * Without content the flag is dropped (RFC 9110 10.1.1: no expectation without content). A request repeated on
  * another connection after its body was released sends it at once (RFC 9110 10.1.1 lets a client).
+ * (M5's client, C5) HTTPASM_REQUEST_PIN is kept too, and the request's connection: "Pinned connections" says of both. A
+ * connection that is no number of this server's: -EINVAL.
  * Footgun: httpasm_server_destroy frees the workers - a post that may run during or after it reads freed memory;
  * stop the server, and let every posting thread finish its call, before destroying it. Only on a worker that ends
  * through a failed start does done run on another thread: the one that called httpasm_server_start (only a post held
@@ -10389,6 +10799,13 @@ int httpasm_upstream_send(httpasm_server *server, httpasm_upstream_stream *strea
  *      ("https" over TLS, else "http"), X-Forwarded-Host (the authority as received), and
  *      Early-Data: 1 for a request that came in TLS 0-RTT data (RFC 8470 5.1). HTTP/2's cookie
  *      fields are joined into one, "; " between them (RFC 9113 8.2.3).
+ *      Credentials that authenticate a connection - Authorization with NTLM, Negotiate, Kerberos
+ *      or CredSSP, or one that cannot be read to its end - end the upstream connection they go
+ *      over with their answer, so no other client's request is served as this one's (RFC 4559 6).
+ *      Negotiate with Kerberos works so, each request with credentials of its own. NTLM does not:
+ *      its three messages need one connection, and the third is refused. (To an upstream member
+ *      that speaks HTTP/2 nothing closes: IIS and ASP.NET Core take these schemes over HTTP/1.1
+ *      alone.)
  *   5. The answer: its status, its end-to-end fields (the same hop-by-hop ones left behind, and
  *      Content-Length and Date, which the server writes itself), its body; a HEAD's answer keeps
  *      the upstream's Content-Length. An upstream that fails: 504 when it timed out, 503 when the

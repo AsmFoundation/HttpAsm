@@ -538,7 +538,12 @@ uh2_create:
     mov     rcx, [rcx + upool.upstream]
     imul    eax, [rbx + UPX + upx.member], httpasm_upstream_member_size
     add     rax, [rcx + upstream.members]
-    test    dword [rax + httpasm_upstream_member.flags], HTTPASM_UPSTREAM_MEMBER_H3
+    mov     eax, [rax + httpasm_upstream_member.flags]
+    test    eax, HTTPASM_UPSTREAM_MEMBER_TLS
+    jz      .clear
+    or      dword [r12 + uh2.flags], UH2F_SECURE    ; (C5) what its requests' :scheme says
+.clear:
+    test    eax, HTTPASM_UPSTREAM_MEMBER_H3
     jz      .input
     or      dword [r12 + uh2.flags], UH2F_RACE
 .input:
@@ -772,7 +777,11 @@ uh2_open:
 ;   read - its SETTINGS may be among them, sent at once (RFC 9113 3.4; TLS 1.3's 0.5-RTT data) -, since no readiness
 ;   comes for octets the handshake's reads already took off the socket. Inside that read the connection is BUSY, as in
 ;   any turn of it (ha_uh2_event).
-;   In: rdi = conn (TLS, open, with its block). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+;   (C5) Through a proxy's tunnel an H2C member's connection opens so too: its server's first frames may lie behind the answer that
+;   opened the tunnel, in the input already, or in the proxy's TLS layer. How far the server is the kernel cannot say there: its
+;   acknowledgment of the SETTINGS that go here is timed (uh2_settings, uh2_far).
+;   In: rdi = conn (TLS, open, with its block; C5: or its tunnel open). Clobbers the caller-saved registers. Keeps rbx, rbp,
+;   r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_uh2_tls_open:function hidden (ha_uh2_tls_open.end - ha_uh2_tls_open)
 align 16
@@ -785,12 +794,23 @@ ha_uh2_tls_open:
     test    dword [r12 + uh2.flags], UH2F_RACE
     jz      .connected
     call    ha_race_gather                  ; (C4d: rdi) streams: its upstream's one worker, where it asked for one
-    mov     rdi, rbx
 .connected:
+    mov     rax, [rbx + UPX + upx.pool]
+    mov     rax, [rax + upool.upstream]
+    cmp     qword [rax + upstream.tunnel], 0
+    jne     .through                        ; (C5)
+.open:
+    mov     rdi, rbx
     call    ha_uh2_connected                ; (rdi = conn) the preface, the queue, the settle - or it failed there
     test    dword [rbx + conn.flags], C_CLOSED | C_ZOMBIE
     jnz     .out                            ; no room for the preface: closed, its queue elsewhere
     or      dword [r12 + uh2.flags], UH2F_BUSY
+    cmp     qword [rbx + conn.rlen], 0
+    je      .read
+    call    uh2_frames                      ; (C5) what lay behind the tunnel's answer; eax = 1: closed
+    test    eax, eax
+    jnz     .out
+.read:
     call    uh2_read                        ; eax = 1: the connection closed (failed)
     test    eax, eax
     jnz     .out
@@ -800,6 +820,11 @@ ha_uh2_tls_open:
     pop     r12
     pop     rbx
     ret
+.through:
+    call    ha_up_clock
+    neg     rax
+    mov     [r12 + uh2.path], rax           ; when our SETTINGS went, below 0 until they are acknowledged
+    jmp     .open
 .end:
 
 ; -----------------------------------------------------------------------------
@@ -1576,7 +1601,8 @@ ha_uh2_unstart:
 
 ; -----------------------------------------------------------------------------
 ; uh2_requeue: the requests waiting for a stream go elsewhere (uh2_retry: ha_up_dispatch places each again, counted
-;   as an attempt so its try window bounds it): no new stream may start on this connection.
+;   as an attempt so its try window bounds it): no new stream may start on this connection. (C5) Where its server wants
+;   HTTP/1.1 (UH2F_LOWER) they end instead, with -HTTPASM_ERROR_HTTP11_REQUIRED.
 ;   In: rbx = conn, r12 = uh2. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
@@ -1595,9 +1621,16 @@ uh2_requeue:
     jz      .out
     mov     rsi, r13
     mov     r13, [r13 + usend.h2_next]
+    test    dword [r12 + uh2.flags], UH2F_LOWER
+    jnz     .lower
     mov     rdi, r14
     mov     edx, -ECONNRESET
     call    uh2_retry
+    jmp     .each
+.lower:
+    mov     rdi, rsi
+    mov     esi, -HTTPASM_ERROR_HTTP11_REQUIRED
+    call    uh2_fail_request
     jmp     .each
 .out:
     pop     r15
@@ -1689,11 +1722,8 @@ uh2_start:
     lea     rax, [rel s_scheme]
     lea     rcx, [rel s_http]
     mov     r8d, 4
-    test    dword [r12 + uh2.flags], UH2F_H3
-    jnz     .secure                         ; (C4a) QUIC is TLS 1.3 always
-    cmp     qword [rbx + UPX + upx.tls], 0
-    je      .scheme
-.secure:
+    test    dword [r12 + uh2.flags], UH2F_H3 | UH2F_SECURE  ; (C4a) QUIC is TLS 1.3 always
+    jz      .scheme
     lea     rcx, [rel s_https]
     mov     r8d, 5
 .scheme:
@@ -3639,7 +3669,8 @@ uh2_priority:
 ; -----------------------------------------------------------------------------
 ; uh2_rst: RST_STREAM (6.4) - uh2_frame's handler contract. On stream 0, or an idle one, PROTOCOL_ERROR; a length other
 ;   than 4, FRAME_SIZE_ERROR. A stream that is gone: ignored. REFUSED_STREAM says the server did not process it (8.7):
-;   it goes again (uh2_retry); any other code ends its request with -ECONNRESET (no RST of ours: 5.4.2).
+;   it goes again (uh2_retry); any other code ends its request with -ECONNRESET (no RST of ours: 5.4.2) - but HTTP_1_1_REQUIRED
+;   in the place of an answer (C5), as IIS sends it for NTLM and Negotiate: -HTTPASM_ERROR_HTTP11_REQUIRED, for the caller to ask over HTTP/1.1.
 ;   (C3a step 2) A streamed body's stream (UST_HEAD: its head went to head()) never goes again, whatever the code - a
 ;   second head() would break its contract -: it ends -ECONNRESET, its reader hearing it after what the stream holds
 ;   (uh2_end). (C3b) Nor does an upload one of whose pieces went back to its caller (UST_PIECED): its body could not
@@ -3677,6 +3708,12 @@ uh2_rst:
 .reset:
     mov     rdi, r15
     mov     esi, -ECONNRESET
+    cmp     eax, H2_HTTP_1_1_REQUIRED
+    jne     .code_known
+    test    dword [r15 + usend.h2_flags], UH2S_FINAL
+    jnz     .code_known                     ; (C5) after its answer's head the code says nothing any more
+    mov     esi, -HTTPASM_ERROR_HTTP11_REQUIRED
+.code_known:
     call    uh2_end                         ; (step 2: uh2_fail_request's for an answer that did not stream)
 .done:
     xor     eax, eax
@@ -3791,7 +3828,15 @@ uh2_settings:
     jmp     .out
 .ack:
     test    r14d, r14d
-    jz      .done                           ; our SETTINGS taken (nothing waits on it in this step)
+    jnz     .frame_size
+    ; Our SETTINGS taken: nothing waits on it but, (C5) through a proxy's tunnel, how long that took.
+    cmp     qword [r12 + uh2.path], 0
+    jge     .done
+    call    ha_up_clock
+    add     rax, [r12 + uh2.path]
+    or      rax, 1                          ; (never 0, which says that there is no tunnel)
+    mov     [r12 + uh2.path], rax
+    jmp     .done
 .frame_size:
     mov     edi, H2_FRAME_SIZE_ERROR
     jmp     .error
@@ -3912,7 +3957,8 @@ uh2_ping_send:
 ;   queue does (uh2_retry, uh2_requeue); those at or below it finish here, and the connection closes when none is left
 ;   (uh2_settle). A later GOAWAY may only lower the last id. (C3a step 2) A streamed body's stream past it - a server
 ;   that answered a stream it says it did not process - is not sent again (its head went to head()): it ends
-;   -ECONNRESET (uh2_end); (C3b) so does an upload one of whose pieces went back to its caller (UST_PIECED).
+;   -ECONNRESET (uh2_end); (C3b) so does an upload one of whose pieces went back to its caller (UST_PIECED). (C5) With the code
+;   HTTP_1_1_REQUIRED nothing goes again: streams and queue end -HTTPASM_ERROR_HTTP11_REQUIRED, but the one whose answer had begun.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_goaway:
@@ -3924,6 +3970,10 @@ uh2_goaway:
     mov     eax, [r13]
     bswap   eax
     and     eax, H2_MAX_WINDOW              ; the last stream id (its reserved bit ignored)
+    cmp     dword [r13 + 4], H2_HTTP_1_1_REQUIRED << 24     ; (big-endian)
+    jne     .code_known
+    or      dword [r12 + uh2.flags], UH2F_LOWER
+.code_known:
     call    uh2_going_away
     xor     eax, eax
     jmp     .out
@@ -3942,7 +3992,8 @@ uh2_goaway:
 ; uh2_going_away: (uh2_goaway's work, for HTTP/3's GOAWAY too: C4a) the server takes no stream past an id: no new one starts
 ;   here from now on (UH2F_GOAWAY, the slot left), the open ones past it - never processed - go again elsewhere, or end
 ;   -ECONNRESET where they may not (a head already delivered, a piece already given back), and so does the queue. Over
-;   HTTP/3 each of those is reset first (H3_REQUEST_CANCELLED): QUIC would go on sending its content.
+;   HTTP/3 each of those is reset first (H3_REQUEST_CANCELLED): QUIC would go on sending its content. (C5) Under UH2F_LOWER
+;   none goes again: uh2_goaway says what they hear.
 ;   In: rbx = conn, r12 = its block, eax = the last usend.h2_id the server may have taken (a later call only lowers it).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -3978,6 +4029,8 @@ uh2_going_away:
 .unlink:
     mov     rdi, r13
     call    uh2_unlink
+    test    dword [r12 + uh2.flags], UH2F_LOWER
+    jnz     .lower
     test    dword [r13 + usend.stream], UST_HEAD | UST_PIECED
     jnz     .streamed                       ; (step 2) its head went to head(), (C3b) or a piece: never sent again
     mov     rdi, r14
@@ -3985,9 +4038,15 @@ uh2_going_away:
     mov     edx, -ECONNRESET
     call    uh2_retry
     jmp     .next
+.lower:
+    ; (C5) An upload's pieces that went back do not matter: its caller may have it whole still, for HTTP/1.1.
+    mov     esi, -HTTPASM_ERROR_HTTP11_REQUIRED
+    test    dword [r13 + usend.stream], UST_HEAD
+    jz      .ended
 .streamed:
-    mov     rdi, r13
     mov     esi, -ECONNRESET
+.ended:
+    mov     rdi, r13
     call    uh2_end
 .next:
     mov     r13, r15
@@ -4858,14 +4917,12 @@ uh2_stream_head:
     mov     rsi, [r13 + usend.h2_data]
     mov     rcx, r14
     rep     movsb
-    mov     rdi, [r13 + usend.bytes]
-    call    free wrt ..plt                  ; the head's octets: sent already
+    HA_FREE_OCTETS r13                      ; the head's octets: sent already
     mov     [r13 + usend.bytes], r15        ; (stream_release frees it with the record)
     mov     [r13 + usend.h2_data], r15
     jmp     .lent_back
 .content_gone:
-    mov     rdi, [r13 + usend.bytes]
-    call    free wrt ..plt
+    HA_FREE_OCTETS r13
     mov     qword [r13 + usend.bytes], 0
 .lent_back:
     xor     eax, eax
@@ -5409,8 +5466,9 @@ uh2_credit:
 ;   acknowledgment back for the answer to carry it, so next to a server whose answers take 5 ms that one climbs to 4 ms in a dozen
 ;   requests. From UH2_FAR_US on its streams begin with UH2_FAR_WINDOW (uh2.first_window), those open take it over (uh2.window), and
 ;   windows grow by that round trip (uh2.rtt_us); from nearer uh2.window is UH2_STREAM_WINDOW, which says that the kernel was asked. One
-;   that does not say (before Linux 4.6, or refused): near.
-;   In: rbx = conn, r12 = uh2 (uh2.window 0). Clobbers rax, rcx, rdx, rsi, rdi, r8, r10, r11.
+;   that does not say (before Linux 4.6, or refused): near. (C5) Through a proxy the kernel's round trip ends there: the server's
+;   acknowledgment of our SETTINGS was timed instead (uh2.path), or is out still: as long as that, at least, it is.
+;   In: rbx = conn, r12 = uh2 (uh2.window 0). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 TCP_INFO            equ 11          ; IPPROTO_TCP's option: struct tcp_info
 TCPI_MIN_RTT        equ 148         ; its tcpi_min_rtt, us (0xFFFFFFFF: nothing measured, every segment sent twice - far then)
@@ -5419,6 +5477,9 @@ FAR_ROOM            equ 168         ; those and the length, 8-aligned and past t
 align 16
 uh2_far:
     sub     rsp, FAR_ROOM
+    mov     rax, [r12 + uh2.path]
+    test    rax, rax
+    jnz     .through
     mov     edi, [rbx + conn.fd]
     mov     esi, IPPROTO_TCP
     mov     edx, TCP_INFO
@@ -5429,9 +5490,15 @@ uh2_far:
                                             ; read, which no test sees while that is little: mutation testing's HW24)
     mov     eax, SYS_getsockopt
     syscall
-    mov     dword [r12 + uh2.window], UH2_STREAM_WINDOW
     mov     eax, [rsp + TCPI_MIN_RTT]
-    cmp     eax, UH2_FAR_US
+    jmp     .known
+.through:
+    jns     .known
+    call    ha_up_clock                     ; (FAR_ROOM leaves rsp aligned)
+    add     rax, [r12 + uh2.path]
+.known:
+    mov     dword [r12 + uh2.window], UH2_STREAM_WINDOW
+    cmp     rax, UH2_FAR_US
     jb      .near
     mov     [r12 + uh2.rtt_us], rax
     mov     dword [r12 + uh2.first_window], UH2_FAR_WINDOW

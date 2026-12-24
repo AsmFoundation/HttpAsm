@@ -126,9 +126,10 @@ case "$name" in
     includes=(-I "$repo/tests/.tools/llhttp-9.4.4" -I "$repo/tests/.tools/picohttpparser-dd573d8")
     twin=h1_request
     ;;
-  zlib|brotli|zstd)
-    mapfile -t refs < <(codec_objects "$name" "$work/refs" clang "${refcflags[@]}")
-    includes=(-I "$(codec_include "$name" "$work/refs")")
+  zlib|brotli|zstd|coding_deflate|coding_brotli|coding_zstd)
+    # the certificate compression codecs, and (M5's client, C5) the content codings undone piece by piece
+    mapfile -t refs < <(codec_objects "$(codec_of "$name")" "$work/refs" clang "${refcflags[@]}")
+    includes=(-I "$(codec_include "$(codec_of "$name")" "$work/refs")")
     ;;
   redirect)
     # (M5's client, C5) uriparser resolves the same references.

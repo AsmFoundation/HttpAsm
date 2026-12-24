@@ -23,7 +23,8 @@
 ;      with a body, not interim ones, and never open a tunnel.
 ;   2. A 2xx to CONNECT, 204 included (RFC 9110 9.3.6: "Any 2xx"): the connection becomes a
 ;      tunnel after the head (TUNNEL with NO_BODY); Content-Length and Transfer-Encoding are
-;      ignored (RFC9112-6.3-2.2). Checked before item 1's 204, which would otherwise hide it.
+;      ignored (RFC9112-6.3-2.2), whatever they hold: (M5's client, C5) one that cannot be read
+;      refused the head until 2026-12-24. Checked before item 1's 204, which would otherwise hide it.
 ;   3. Transfer-Encoding: chunked as the final coding means chunked. Any other final coding
 ;      means the body runs until the server closes (item 4). In an HTTP/1.0 response the
 ;      framing is faulty (RFC9112-6.1-16): refused.
@@ -187,6 +188,15 @@ httpasm_h1_parse_response:
     cmp     r9d, 12
     jb      .status_digit
     mov     [r14 + httpasm_response_head.status], ax
+    ; (M5's client, C5) A 2xx to CONNECT: the framing fields' rules do not run (item 2). The one-pass
+    ; flow runs them, and hands what they refuse to this one.
+    cmp     dword [rsp + RS_FRAME_METHOD], HTTPASM_METHOD_CONNECT
+    jne     .status_known
+    sub     eax, 200
+    cmp     eax, 100
+    jae     .status_known
+    mov     dword [r13 + h1ctx.mode], HA_H1_TUNNEL
+.status_known:
     cmp     byte [rbx + 12], ' '
     jne     .bad_status_line
     ; reason-phrase: up to the CR, no CTL but HTAB.

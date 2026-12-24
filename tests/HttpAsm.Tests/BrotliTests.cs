@@ -83,7 +83,7 @@ public sealed unsafe class BrotliTests
     /// <param name="quality">0 to 11.</param>
     /// <param name="window">WBITS, 10 to 24.</param>
     /// <returns>The stream.</returns>
-    private static byte[] Encode(byte[] data, int quality, int window)
+    internal static byte[] Encode(byte[] data, int quality, int window)
     {
         byte[] output = new byte[BrotliEncoder.GetMaxCompressedLength(data.Length)];
         Assert.True(BrotliEncoder.TryCompress(data, output, out int n, quality, window));

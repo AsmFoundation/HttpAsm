@@ -339,12 +339,12 @@ public sealed unsafe class DigestAuthTests
     {
         Platform.RequireLinuxX64();
         // (One entry ends inside a quoted-string: no reader hands out such a challenge, so its text is given by hand below.)
-        using var text = new GuardedRoom(parameters.Length);
+        using var text = new PaintedRoom(parameters.Length);
         Encoding.Latin1.GetBytes(parameters, text.Span);
         Challenge c = new() { Scheme = text.At, SchemeLength = 6, Id = 2, Text = text.At, TextLength = (uint)parameters.Length };
         Assert.Equal((strength, stale ? 1 : 0), (Native.DigestStrength(&c), Native.DigestStale(&c)));
         byte[] twelve = new byte[12];
-        using var memory = new GuardedRoom(8 * 512);
+        using var memory = new PaintedRoom(8 * 512);
         fixed (byte* r = twelve)
         {
             Assert.Equal(strength == 0 ? -60 : 0, Native.DigestInit(memory.At, 8 * 512, &c, r, 0, r, 0, r, 12));
