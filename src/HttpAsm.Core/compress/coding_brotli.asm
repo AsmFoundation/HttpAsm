@@ -27,7 +27,7 @@
 ;   The memory begins with room for the codes of an ordinary page and for 64 KiB of window. A meta-block's
 ;   header names its length, and the decoder asks for a larger window (HTTPASM_DECODER_ROOM) when what there is
 ;   would not hold it: the window the stream names at the most, 16 MiB. The tables of its prefix codes lie in an
-;   arena that is asked for in the same way, twice as large each time: 8 MiB for the most codes the format allows,
+;   arena that is asked for in the same way, twice as large each time: 6 MiB for the most codes the format allows,
 ;   256 of each kind, all as long as they can be.
 ;
 ; WHAT MAKES IT FAST (the figures: docs/DESIGN.md, "C5, content codings")
@@ -61,11 +61,10 @@ CDB_CLEN_ROOT   equ 5                       ; the code length code: its longest 
 
 CDB_ARENA_FIRST equ 40960                   ; the arena to begin with: an ordinary page's codes
 CDB_ARENA_LARGE equ 262144                  ; and the least once a larger window is asked for
-CDB_ARENA_MOST  equ 8 << 20                 ; what is enough whatever the codes are: 256 of each kind whose tables have as
-                                            ;  many entries as .code reckons with (7.3 MiB), 6 codes of block switches, both
-                                            ;  context maps
-CDB_ARENA_STEP  equ 16384                   ; what an arena grows by at the least: more than any prefix code's table takes
-CDB_LEAD        equ 64                      ; octets before the window: a context looks two back (64: a cache line's)
+CDB_ARENA_MOST  equ 6 << 20                 ; what is enough whatever the codes are (CDB_CODES_MOST)
+CDB_ARENA_STEP  equ 16384                   ; what an arena grows by at the least: more than any code's table takes
+%define CDB_LEAD 64                         ; octets before the window: a context looks two back (64: a cache line's;
+                                            ;  %define: a %rep asks)
 CDB_BEHIND      equ 512                     ; what the ring has beyond the farthest distance: a copy writes ahead of
                                             ;  itself, and must not write over what the next ones reach
 CDB_WINDOW_FIRST equ 65536 + CDB_BEHIND     ; the window to begin with
@@ -82,6 +81,23 @@ CDB_ALPHABET_COMMANDS equ 704
 CDB_ALPHABET_COUNTS equ 26
 CDB_ALPHABET_DISTANCES equ 520              ; the most: 16 + 120 + (48 << 3)
 BR_TRANSFORMS   equ 121
+
+; CDB_TABLE_MOST(first, symbols, an entry's octets): what the table of a prefix code takes of the arena at the most. Its first
+; table has 2^first entries. The second tables have one for each symbol - their codes of one length fill them - but for those
+; in which codes of two lengths or more meet. The codes come in the order of their lengths, so each such table's longest
+; length is longer than that of the one before it: they are of 4, 8, ... 2^(15 - first) entries at the most, 2^(16 - first)
+; less 4 in all. 8 octets before the table say how many bits it is read by, and it ends at a multiple of 8.
+%define CDB_TABLE_MOST(first, symbols, entry) (((1 << (first)) + (symbols) + (1 << (16 - (first))) - 4) * (entry) + 16)
+; What a meta-block's header puts there before its codes: the block switches' of three categories, both context maps, and the
+; code that the second one is read by (the first one's has gone by then). It fits into the first arena, so nothing looks for it
+CDB_HEADER_MOST equ 3 * (CDB_TABLE_MOST(CDB_PLAIN_ROOT, 258, 4) + CDB_TABLE_MOST(CDB_PLAIN_ROOT, CDB_ALPHABET_COUNTS, 4)) \
+                    + 64 * 256 + 4 * 256 + 16 + CDB_TABLE_MOST(CDB_PLAIN_ROOT, 256 + 16, 4)
+; and the most there ever is: that, and 256 codes of each kind
+CDB_CODES_MOST  equ CDB_HEADER_MOST + 256 * (CDB_TABLE_MOST(CDB_LITERAL_ROOT, 256, 4) \
+                    + CDB_TABLE_MOST(CDB_COMMAND_ROOT, CDB_ALPHABET_COMMANDS, 8) + CDB_TABLE_MOST(CDB_DISTANCE_ROOT, CDB_ALPHABET_DISTANCES, 8))
+section .text                               ; (the assembler refuses a count below 0)
+    times -(CDB_HEADER_MOST > CDB_ARENA_FIRST) db 0
+    times -(CDB_CODES_MOST > CDB_ARENA_MOST) db 0
 
 ; An entry of a table. All kinds have in bits 0-5 the bits the symbol takes, extra bits included, and in 8-15 those of
 ; its code, where its extra bits begin. CDB_E_RARE marks what a loop does not read at once: a second table, whose place
@@ -384,9 +400,7 @@ cdb_states:
     dd  ha_coding_brotli.lengths - cdb_states
     dd  ha_coding_brotli.ended - cdb_states
     dd  ha_coding_brotli.done - cdb_states
-%rep CDB_COPY - CDB_STORED + 1
-    dd  ha_coding_brotli.region - cdb_states
-%endrep
+    times CDB_COPY - CDB_STORED + 1 dd ha_coding_brotli.region - cdb_states
 
 section .text align=64
 
@@ -811,6 +825,8 @@ ha_coding_brotli:
     CD_ENTER CDB_FRAME
 
     CD_TURN
+    cmp     dword [rsp + cf.starved], 0
+    jne     .hungry
     mov     eax, [r13 + cd.state]
     cmp     eax, CDB_COPY
     ja      .failed_before
@@ -1849,10 +1865,8 @@ align 32
     sub     ecx, edi
     shl     r9d, cl
     mov     esi, [r13 + cdb.arena_at]
-    lea     ecx, [rsi + r9 + 7]
+    lea     ecx, [rsi + r9 + 7]             ; (it fits: CDB_HEADER_MOST)
     and     ecx, -8
-    cmp     ecx, [r13 + cdb.arena_end]
-    ja      .arena_full
     mov     [r13 + cdb.arena_at], ecx
     mov     [r13 + cdb.maps + r8 * 4], esi
     mov     [r13 + cdb.codes + r8 * 4], eax
@@ -2012,20 +2026,18 @@ align 32
     jmp     .region
 
 .code:
-    ; ---- a prefix code (3.2 to 3.5): first whether the arena has room for the largest table it can need: the first table,
-    ; an entry for each symbol, and what the second tables leave unused in which codes of two lengths or more meet: at most
-    ; one table for each step from a length to the next, of 2^(15 - its first table's bits) entries
+    ; ---- a prefix code (3.2 to 3.5): first whether the arena has room for the largest table it can need (CDB_TABLE_MOST)
     mov     dword [r13 + cd.state], CDB_CODE
     mov     eax, [r13 + cdb.group]
     movzx   r8d, byte [r13 + cdb.roots + rax]
-    mov     ecx, 15
+    mov     edx, 1
+    mov     esi, 1
+    mov     ecx, 16
     sub     ecx, r8d
-    lea     edx, [rcx - 1]
     shl     edx, cl
     mov     ecx, r8d
-    mov     esi, 1
     shl     esi, cl
-    add     edx, esi
+    lea     edx, [rdx + rsi - 4]
     add     edx, [r13 + cdb.alphabet]
     mov     ecx, 2
     cmp     eax, CDB_G_COMMAND

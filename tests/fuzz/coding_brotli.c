@@ -3,10 +3,10 @@
  * (httpasm_decoder_*, M5's client, C5) against Brotli 1.1.0, compiled in from its pinned release archive
  * (tests/tools.sh; never part of HttpAsm).
  *
- * The input: a configuration octet, then the octets, as tests/fuzz/brotli.c's: its low nibble picks the
- * reference encoder's quality for the round trip (0 to 11; more as 11; 10 and 11 only for inputs under 4
- * KiB, which they compress slowly), bits 4-5 its window (10, 16, 22 or 24 bits), bits 6-7 its mode
- * (generic, text, font; 3 generic). Every input requires:
+ * The input: a configuration octet, then the octets (so the inputs of tests/fuzz/brotli.c serve here as well).
+ * Its low nibble picks the reference encoder's quality for the round trip (0 to 11; more as 11; 10 and 11
+ * only for inputs under 4 KiB, which they compress slowly), bits 4-5 its window (10, 16, 22 or 24 bits),
+ * bits 6-7 its mode (generic, text, font; 3 generic). Every input requires:
  *   - the octets read as a br body: the same end as the reference's streaming decoder (coding_compare):
  *     whole, cut short or broken, a window too large told apart; and the same content before it, but that
  *     the reference keeps back what it had not handed on when it met a fault;
