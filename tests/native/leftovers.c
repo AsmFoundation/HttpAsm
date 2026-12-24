@@ -504,12 +504,12 @@ static void options_connect(int over_tls)
 /* The value on_tunnel hands over: put together in the call and wiped there. */
 static int asked_error;
 
-/* answered: on_tunnel: every question answered from inside the call with the secret. */
+/* answered: on_tunnel: every refusal answered from inside the call with the secret; nothing to say to a dial's first question, nor to its end. */
 static int answered(void *context, httpasm_upstream *upstream, uint64_t number, const httpasm_client_response *refusal)
 {
     (void)context;
     (void)upstream;
-    if (refusal == NULL)
+    if (refusal == NULL || number == 0)
         return 0;
     uint8_t *value = revealed("NTLM ");
     /* A number nobody waits for beside the one that is asked: its record finds no dial, and goes. */
@@ -540,13 +540,15 @@ static void asked_connect(int unused)
     finish(upstream);
 }
 
-/* later: on_tunnel: the answer comes from whoever reads the number. */
+/* later: on_tunnel: the answer comes from whoever reads the number, which stays there when the dial's way is over. */
 static _Atomic uint64_t waiting;
 static int later(void *context, httpasm_upstream *upstream, uint64_t number, const httpasm_client_response *refusal)
 {
     (void)context;
     (void)upstream;
     (void)refusal;
+    if (number == 0)
+        return 0;
     atomic_store(&waiting, number);
     return 1;
 }

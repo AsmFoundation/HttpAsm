@@ -334,7 +334,7 @@ public sealed class TunnelLifeTests
         }
 
         hop.End();
-        up.Join(5_000);
+        up.Join(TunnelAbi.Patience);
     }, certificate);
 
     /// <summary>The proxy's own TLS breaks while a request is under way - an alert, garbage for a record -: the request hears a broken connection, not
@@ -355,7 +355,7 @@ public sealed class TunnelLifeTests
             hop.Send(Opens);
             var spoil = new Thread(() =>
             {
-                asked.Wait(20_000);
+                asked.Wait(TunnelAbi.Patience);
                 Pause.AtLeast(200);
                 try
                 {
@@ -380,7 +380,7 @@ public sealed class TunnelLifeTests
         using var streams = new StreamEngine(workers: 1);
         StreamCall upload = streams.PostUpload(upstream.Pointer, "/never", 1_000_000, pull: false);
         Assert.Equal(0, upload.Send(new byte[1_000], false));
-        Assert.True(SpinWait.SpinUntil(() => proxy.Connections == 2, 10_000));
+        Assert.True(SpinWait.SpinUntil(() => proxy.Connections == 2, TunnelAbi.Patience));
         asked.Release(2);
         if (spoken == Spoken.Tls)
         {
@@ -606,7 +606,7 @@ public sealed class TunnelLifeTests
                     calls = [engine.Send(upstream.Pointer, "GET", "/a"), .. streams ? new[] { engine.Send(upstream.Pointer, "GET", "/b") } : []];
                 }
 
-                Assert.True(held.Wait(20_000, TestContext.Current.CancellationToken), "the dial never came so far");
+                Assert.True(held.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken), "the dial never came so far");
                 if (stop)
                 {
                     engine.Dispose();
@@ -628,7 +628,7 @@ public sealed class TunnelLifeTests
                 // HTTP/1.1's dial goes with its request; one that is shared stays for whoever comes next, until its server's end.
                 if (stop || (!streams && step != Step.OriginsTls))
                 {
-                    Assert.True(ended.Wait(20_000, TestContext.Current.CancellationToken), $"the connection stayed open: streams {streams}, stop {stop}");
+                    Assert.True(ended.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken), $"the connection stayed open: streams {streams}, stop {stop}");
                 }
 
                 Assert.Equal(1, proxy.Connections);
@@ -670,7 +670,7 @@ public sealed class TunnelLifeTests
             Assert.InRange(proxy.Connections, 1, 2);
         }
 
-        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref open) == 0, 10_000), "a tunnel outlived its server");
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref open) == 0, TunnelAbi.Patience), "a tunnel outlived its server");
         int before = proxy.Connections;
         using (var short_ = new TunnelUpstream { Proxies = [proxy.Port], Change = o => o with { KeepaliveMs = 100 } }.Open())
         using (var engine = new H2Engine())
@@ -680,7 +680,7 @@ public sealed class TunnelLifeTests
                 H2Call call = engine.Send(short_.Pointer, "GET", "/");
                 call.Wait();
                 Assert.Equal(0, call.Error);
-                Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref open) == 0, 10_000), "the idle tunnel stayed open");
+                Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref open) == 0, TunnelAbi.Patience), "the idle tunnel stayed open");
                 Assert.Equal(before + round, proxy.Connections);
             }
         }
@@ -749,7 +749,7 @@ public sealed class TunnelLifeTests
             {
                 if (r.Pseudo(":path") == "/0")
                 {
-                    both.Wait(20_000);
+                    both.Wait(TunnelAbi.Patience);
                 }
 
                 peer.Respond(r.Stream, 200, Encoding.Latin1.GetBytes(r.Pseudo(":path")));
@@ -774,7 +774,7 @@ public sealed class TunnelLifeTests
         }.Open();
         using var engine = new H2Engine();
         H2Call first = engine.Send(upstream.Pointer, "GET", "/0");
-        Assert.True(SpinWait.SpinUntil(() => origin.Connections == 1, 10_000));
+        Assert.True(SpinWait.SpinUntil(() => origin.Connections == 1, TunnelAbi.Patience));
         Pause.AtLeast(100);                                                             // (its SETTINGS came)
         H2Call second = engine.Send(upstream.Pointer, "GET", "/1");
         first.Wait();
@@ -875,7 +875,7 @@ public sealed class TunnelLifeTests
             StreamCall call = engine.Post(upstream.Pointer, "/", pull: false);
             Assert.Equal(1, call.WaitEnd());
             Assert.True(body.AsSpan().SequenceEqual(call.Body), "another body came");
-            Assert.True(SpinWait.SpinUntil(() => grants.Count == attempt, 10_000));
+            Assert.True(SpinWait.SpinUntil(() => grants.Count == attempt, TunnelAbi.Patience));
             if (grants.Last()[0] == expected[0])
             {
                 break;

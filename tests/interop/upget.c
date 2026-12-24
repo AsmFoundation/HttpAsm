@@ -16,7 +16,7 @@
  * output as lines of KEY=VALUE pairs, for a script to check:
  *
  *   create=0|-errno                                      the upstream's create (0: made; then the server's start)
- *   asked=N refusals=S,S                                 (C5) with --proxy-asks, last: how often on_tunnel was called, and the statuses that
+ *   asked=N refusals=S,S opened=S                        (C5) with --proxy-asks, last: how often on_tunnel was asked, and the statuses that
  *                                                        refused a CONNECT, in order
  *   request=N method=M path=P result=R status=S version=V length=L pattern=ok|no|- text=T sent=K trailers=F
  *                                                        one per request, in order, numbered on through the rounds: R
@@ -430,22 +430,29 @@ static void make_basic(void)
     basic[at] = '\0';
 }
 
-/* (C5) on_tunnel's calls, and what refused a CONNECT before each: the worker's to write, main's to read once the server stopped. */
+/* (C5) on_tunnel's questions, what refused a CONNECT before each, and the status that opened the last tunnel: the worker's to write, main's to read once the
+ * server stopped. */
 static unsigned asked;
 static char refusals[128];
+static unsigned opened;
 
 /* on_tunnel: --proxy-asks: a dial's first CONNECT goes without credentials (0); a 407 is answered with them, once: one that comes again stands.
- *   refusal  what refused the CONNECT before, or NULL. */
-static int on_tunnel(void *context, httpasm_upstream *through, uint64_t tunnel, const httpasm_client_response *refusal)
+ *   tunnel   the question's number, or 0: the dial's way is over.
+ *   answer   what the proxy said to the CONNECT before, or NULL. */
+static int on_tunnel(void *context, httpasm_upstream *through, uint64_t tunnel, const httpasm_client_response *answer)
 {
     (void)context;
     (void)through;
+    if (tunnel == 0) {
+        opened = answer->head.status;
+        return 0;
+    }
     asked++;
-    if (refusal == NULL)
+    if (answer == NULL)
         return 0;
     size_t at = strlen(refusals);
-    snprintf(refusals + at, sizeof refusals - at, "%s%u", at > 0 ? "," : "", refusal->head.status);
-    return at == 0 && refusal->head.status == 407 && basic[0] != '\0'
+    snprintf(refusals + at, sizeof refusals - at, "%s%u", at > 0 ? "," : "", answer->head.status);
+    return at == 0 && answer->head.status == 407 && basic[0] != '\0'
            && httpasm_upstream_tunnel_authorize(server, tunnel, (const uint8_t *)basic, strlen(basic)) == 0;
 }
 
@@ -755,7 +762,7 @@ int main(int argc, char **argv)
 
     httpasm_server_stop(server);
     if (opt.proxy_asks)
-        printf("asked=%u refusals=%s\n", asked, refusals);
+        printf("asked=%u refusals=%s opened=%u\n", asked, refusals, opened);
     httpasm_server_destroy(server);
     httpasm_upstream_destroy(upstream);
     httpasm_trust_store_free(proxy_store);
