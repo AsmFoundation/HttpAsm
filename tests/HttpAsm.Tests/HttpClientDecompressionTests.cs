@@ -274,6 +274,33 @@ public sealed class HttpClientDecompressionTests
         Assert.All(server.Requests, request => Assert.Equal([Asked], request.All("Accept-Encoding")));
     }
 
+    /// <summary>Of a chain of answers the last alone is decoded, the one the program gets. What comes with a challenge or a redirect is nobody's to read, and one that is not what its Content-Encoding says stands in
+    /// no request's way. Every request of the chain asks for the codings, and the program's own message is none the wiser.</summary>
+    /// <param name="engine">What carries the requests.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task UndoesTheLastAnswerAlone(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] content = CodedContent.Text(3000), nothing = CodedContent.Latin("no gzip at all");
+        using var server = new ScriptedUpstream(request => (request.Target, request.Header("Authorization")) switch
+        {
+            ("/from", null) => CodedContent.Answer(nothing, "Content-Encoding: gzip\r\nWWW-Authenticate: Basic realm=\"here\"", status: "401 Unauthorized"),
+            ("/from", _) => CodedContent.Answer(nothing, "Content-Encoding: gzip\r\nLocation: /to", status: "302 Found"),
+            _ => CodedContent.Answer(CodedContent.Code("gzip", content), "Content-Encoding: gzip"),
+        });
+        using HttpClient client = Client(engine, options => options.Credentials = new NetworkCredential("user", "password"));
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{server.Port}/from");
+        using HttpResponseMessage response = await client.SendAsync(request, ct);
+        Assert.Equal(content, await response.Content.ReadAsByteArrayAsync(ct));
+        Assert.Equal(["/from", "/from", "/to"], server.Requests.Select(sent => sent.Target));
+        Assert.All(server.Requests, sent => Assert.Equal([Asked], sent.All("Accept-Encoding")));
+        Assert.False(request.Headers.Contains("Accept-Encoding"));
+    }
+
     /// <summary>With <see cref="DecompressionMethods.None"/> nothing is asked for and nothing undone, as by .NET's handler, whose default that is; so too with a bit that stands for no coding.</summary>
     /// <param name="methods">The option.</param>
     /// <returns>The test.</returns>
