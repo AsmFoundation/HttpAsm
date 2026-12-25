@@ -12955,6 +12955,90 @@ int httpasm_tls_server_end_point(const uint8_t *certificate, size_t length, uint
 - **How it will be proven:** a scripted server that says on which connection each message came; a cut, a cancel, a stop, a timeout and an unpin at each point between two messages, on both backends, in the clear and
   over TLS; `faults.c`'s allocations; a second request posted at every moment, which must never land on a pinned connection; `leftovers.c` for the credentials; mutants of each row of the table.
 
+**C5, credentials in the handler** (2026-12-25, branch `c5-h-credentials`: 68a48f24, 10c7475d and what follows them). The library reads challenges, computes Basic and Digest and keeps a connection for a request (its two sections above);
+.NET's `NegotiateAuthentication` makes NTLM's and Kerberos' messages. This one is what the handler does with both: when it answers, with what, over which connection, what it keeps for the next request, and what it leaves behind.
+
+*The stage* (`AuthenticationHandler`) stands directly around the connection's, and only while the program gave credentials. Its loops are .NET's, by name and order (`AuthenticationHelper`): the outer one answers for a request (Basic, Digest), the inner one for a
+connection (NTLM, Negotiate), and both run once more, further in, for a proxy that reads requests. All sendings of one request to one place share a **hop** (`RequestHop`): what its credentials are, which connection the next sending must go over, which one the
+last answer kept, and why the last sending failed. A redirect's next hop gets a new one, so nothing meant for one place reaches another.
+
+- **A parameter, not a mark on the request.** .NET's handler writes the credentials into `request.Headers`; from there they show in every log of `RequestMessage`, and its redirects' stage has to take them out again. A mark in `request.Options` would cost each request a dictionary and let the
+  program read them. A handler without credentials passes null and pays for nothing.
+- **What a hop holds is not a value but what makes one** (`AuthorizationValue`): Basic's is the program's credentials object, Digest's a session with the request's method and target, NTLM's a message. It writes itself into the head at each sending, and the head's buffer is wiped
+  once the library has read it: so the password is in the clear for the length of one call, where a value kept in the hop was for as long as the server took to answer. And in memory that is never moved: the garbage collector had left dozens of copies of Basic's value
+  behind (`HttpClientCredentialsMemoryTests` searches the whole process for every form of a password; its first run is why this is so). A Digest session is native memory, counted by its holders, wiped by the last.
+- **A kept connection is an object** (`KeptConnection`), whichever engine made it: for the workers the library's number, for the blocking engine a client that is not given back to its pool. It names the origin it was made for, since an origin's later requests may
+  be routed elsewhere. It is used once: taken by the sending that names it, or given back, or closed. Closed is what it is wherever the server may be waiting for something that will not come, or did not prove who it is; the next request there would be a stranger in the middle
+  of a conversation, or would take that server's word for granted.
+
+*What becomes of a refusal:*
+
+| | Answered with | How often | Over |
+|---|---|---|---|
+| Basic | the user and password, a domain in front of the name | once | any connection |
+| Digest | a session made of the challenge | once; once more where the server calls its nonce old (`stale`) | any |
+| NTLM, Negotiate | one message after another, the whole request with each | until the server lets it in or has no more to say; from the beginning, three times at most, where the connection had gone before anything was sent over it | the connection the challenge came by; the first message over any |
+| what went unasked (`PreAuthenticate`) and was refused | the new challenge, but never the same Basic credentials | as above | |
+
+The program's `ICredentials` is asked scheme by scheme, the strongest first, each once (.NET's asks twice).
+
+*Kept for the next request* (`PreAuthCredentialCache`), with `PreAuthenticate` for origins and always for a proxy: Basic with the space around the path that took it, Digest sessions with the space the challenge named. Read without a lock, replaced whole. Where the program's credentials are a
+`CredentialCache`, it is asked at each request whether it still has that object for that place. A session goes on with the server's next nonce, ends at a wrong proof, and all of them are wiped when the handler is disposed.
+
+*A CONNECT* is dialled by the engine, on its own thread and for several requests at once, so the same rules stand there taken apart (`TunnelAuthentication`): asked before each CONNECT, told when a dial is over, with a dial's state kept by its last question's
+number in between. Either end may come first: an answer still being computed for a dial that is over finds that out and puts everything away.
+
+*Weighed:*
+
+| Question | Chosen | Turned down | Why |
+|---|---|---|---|
+| what the next sending carries | what makes the value | its octets in an array; in native memory; in pinned arrays from a pool | octets of any kind lie there while the server thinks. Native memory needs somebody to free it, pinned arrays a pool; writing the value where it is sent needs neither, and saves a copy |
+| what `PreAuthenticate` means for Digest | a kept session | .NET's: each request refused first | the option says "whether credentials go with a request before the server asks", and a refused request costs a round trip each time |
+| a wrong `rspauth` | the answer goes to the program, the session ends | an exception | the RFC names no consequence and a server need not prove anything; but nothing is learnt from such an answer |
+| Negotiate over HTTP/2 | Digest or Basic where they are offered beside, else the request again over HTTP/1.1 | .NET's: the 401 | it is what the user of the program would do by hand |
+| a connection named by a sending that never took it (cancelled, its content failed) | closed | given back, as it was at first | whoever names it cannot know what its server waits for, and a connection is cheaper than somebody else's request in the middle of a conversation |
+
+*Where it departs from .NET's handler,* each with the test that runs both:
+
+| .NET 10's | Ours | Why |
+|---|---|---|
+| the credentials stay in `RequestMessage.Headers` | are never there (`LeavesNoCredentialsInTheRequest`) | a log of a request shows no password |
+| `PreAuthenticate` writes over the program's own Authorization | sends the program's; after a 401 its own (`KeepsToTheRequestAndItsServer`) | whoever writes a bearer token means it |
+| sends one server's password to another at the same address, named by the request's Host field | does not (the same) | they are two servers |
+| keeps Basic for `/some` below `/something`, whatever the case | whole segments, case told apart (`SendsBasicUnaskedWithinItsSpace`) | RFC 7617 2.2; the neighbour may be somebody else's |
+| sends what a `CredentialCache` had, until it is refused | asks the cache again (`ForgetsWhatTheProgramTookOut`) | a user who logged out |
+| each Digest request is refused first, each nonce used once | a session kept, under `PreAuthenticate` (`KeepsADigestSession`) | a round trip less |
+| a proxy refuses the first request to every place | what a proxy took goes with every request and every CONNECT (`HttpClientTunnelAuthenticationTests`) | RFC 7617 2.2: whatever goes through a proxy is one space |
+| CONNECT's Digest names "/" | names host and port (the same) | RFC 7616 3.4.6; curl does |
+| of several Digests the first | the strongest (`PrefersTheStrongerDigest`) | RFC 7616 3.7 |
+| gives up on a challenge without quotes, with a comma missing, without a realm; and where a Digest nobody can compute stands before Basic | answers (`AnswersWhereDotNetGivesUp`) | browsers and curl do |
+| hashes a content's text for `qop=auth-int` | its octets (`CoversTheContentWhereTheServerWantsThat`) | what is sent is octets |
+| sends a user name with a colon | gives the 401 to the program (`SendsNoNameThatItsSchemeCannotCarry`) | the server would read another user, and a part of the name as the password |
+| `charset="UTF-8"` changes nothing | brings names and passwords into Unicode's form C (`SendsUtf8InTheFormTheServerAsksFor`) | RFC 7617 2.1: another keyboard's accent is the same password |
+| over HTTP/2 and HTTP/3 a 401 that offers Negotiate goes to the program, whatever else it offers | see above (`HttpClientAuthenticationVersionsTests`) | the request can be answered |
+| HTTP_1_1_REQUIRED fails the request | sends it again over HTTP/1.1 where its policy allows that (`GoesLowerWhereTheServerRequiresIt`) | RFC 9113 7; Windows' servers say it for these schemes |
+| a challenge that closes its connection is answered all the same, and the program hears what was found on a connection that is gone | the request fails with `UserAuthenticationError`, which says why (`SaysWhyAClosingChallengeCannotBeAnswered`) | the answer means nothing elsewhere |
+| a message meant for a connection that is gone goes over the next one | the conversation begins anew (`BeginsAnewWhereItsConnectionIsGone`) | the same |
+| a broken NTLM token throws `FormatException` or `ArgumentOutOfRangeException` at the program | the 401 is the program's (`GivesUpOnABrokenChallenge`) | a server's fault is no exception of the program's |
+| gives a request up whose first refusal is longer than it reads for nothing | goes on over another connection (`GoesOnAfterAnEndlessRefusal`) | the first message may go over any |
+| lets a `SocketException` out where the service's name cannot be looked up | takes the URI's own name (the proxies' `NamesAServerThatTheProxyAloneKnows`) | behind a proxy the proxy alone may know it |
+
+*Found on the way, in what was there:* a content that still wrote itself when its answer came was sent a second time at once, both from one stream (the redirects' part found it too; `s_writing`); the blocking engine let a content's own exceptions out as they were.
+
+*Found in others' code* (none of it reported to anybody):
+
+- **gss-ntlmssp 1.2.0 leaks three pthread keys with every password it is given,** Kerberos' too, since GSS-API tries a password on every mechanism. A process has 1,024: from the 337th conversation on none of its NTLM works any more. A loop over `NegotiateAuthentication`
+  alone shows it: 1,020 keys free at first, 4 at the 337th.
+- **.NET 10's own SPNEGO** (`System.Net.Security.UseManagedNtlm`) comes to NTLM only without gss-ntlmssp - with it, a user whom Kerberos does not know ends it with `UnknownCredentials` -, and to Kerberos only with it: without, NTLM is all it offers, though a ticket is there.
+- **.NET 10's NTLM keeps the array it returned** as its first message and hashes it into the last (the MIC): whoever wipes that array breaks the conversation. And it reads past the end of a token that is cut short.
+- **mod_auth_gssapi 1.6.4 with gss-ntlmssp** leaves the MIC out of SPNEGO's last word, which GSS-API's own client then refuses, whoever's handler carries it.
+
+*Proof.* .NET's own cases (v10.0.16: `HttpClientHandlerTest.Authentication.cs`, `NtAuthTests*.cs`, `.BasicAuth.cs`, and what `SocketsHttpHandlerTest.cs`, `PostScenarioTest.cs` and `RemoteServer.cs` ask of credentials) were gone through one by one and became cases of these tests, but for those that
+take Windows or somebody's server on the internet. The judges are written from the documents and share nothing with either handler: `CredentialCheck` and `DigestGuard` (RFC 7616: each count of a nonce once, an old nonce told from an unknown one), `NtlmGuard` ([MS-NLMP]: the proof, the
+code over all three messages, the service's name, the binding to the TLS connection). A request is given up at every moment of its conversation, and nothing may ever come where it may not (`LeavesNothingBehindWhereItIsGivenUp`: made strict, it found the row "closed" of the table above).
+From outside (`tests/interop/credentials/run.sh`, `HttpClientCredentialsInteropTests`): an MIT Kerberos realm of its own, Apache's mod_auth_gssapi, mod_auth_digest and mod_auth_basic, gss-ntlmssp's NTLM, lighttpd's Digest and nginx's Basic, with .NET's handler and curl beside; among them a server whose
+last word is wrong, over whose connection nothing more goes.
+
 **C5, proxies: the design** (2026-12-24, before its code). Between a worker and an origin may stand an HTTP proxy, in the clear or over TLS, or a SOCKS one. A member is what is dialled, so here it is the proxy, and its
 flags go on saying what is spoken with the origin. How the one leads to the other is a pointer in the options. `tunnel.asm` has all of it, between a dial's connect and what follows the connect today.
 

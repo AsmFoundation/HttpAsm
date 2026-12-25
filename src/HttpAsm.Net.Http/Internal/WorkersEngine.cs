@@ -576,7 +576,7 @@ internal sealed class WorkersEngine : IClientEngine
             if (result != 0)
             {
                 handle.Free();
-                pending.Over?.Release();
+                pending.Over?.Close();
             }
         }
         if (result != 0)
@@ -636,16 +636,17 @@ internal sealed class WorkersEngine : IClientEngine
     private bool Closes(Pending pending, RequestScratch scratch) =>
         scratch.CloseRequested || (!_reuse && pending.Hop is not { Converses: true });
 
-    /// <summary>(C5) Gives a connection back that waited for a request nobody will send (<see cref="PinnedConnection"/>), inside the posting guard. A disposed engine's are closed already;
+    /// <summary>(C5) Lets go of a connection that waited for a request nobody will send (<see cref="PinnedConnection"/>), inside the posting guard. A disposed engine's are closed already;
     /// and where the library refuses (no memory), the connection closes when its own wait ends, two minutes after it began.</summary>
     /// <param name="connection">Its number, as an answer's head named it.</param>
-    private void Unpin(ulong connection)
+    /// <param name="close">True: it closes. False: it goes back to its pool, for any request.</param>
+    private void Unpin(ulong connection, bool close)
     {
         Interlocked.Increment(ref _posting);
         try
         {
             if (Volatile.Read(ref _disposed) == 0)
-                Native.UpstreamUnpin(_server, connection);
+                _ = close ? Native.UpstreamUnpinClose(_server, connection) : Native.UpstreamUnpin(_server, connection);
         }
         finally
         {
@@ -1447,7 +1448,7 @@ internal sealed class WorkersEngine : IClientEngine
         internal RequestHop? Hop { get; } = hop;
 
         /// <summary>(C5) The connection the request goes over, or over none; null: over any. The library's once the request is
-        /// posted (<see cref="Posted"/>); given back by <see cref="Sent"/> where it never was.</summary>
+        /// posted (<see cref="Posted"/>); closed by <see cref="Sent"/> where it never was.</summary>
         internal PinnedConnection? Over { get; } = (PinnedConnection?)hop?.Begin();
 
         /// <summary>(C5) The server answered nothing but that it takes this request over HTTP/1.1 alone.</summary>
@@ -1520,7 +1521,7 @@ internal sealed class WorkersEngine : IClientEngine
         internal void Sent()
         {
             Completion = null;
-            Over?.Release();                                        // (C5: an upload that ended before it was posted; else nothing)
+            Over?.Close();                                          // (C5: an upload that ended before it was posted; else nothing)
             ReleaseHandle();
         }
 
@@ -1558,9 +1559,10 @@ internal sealed class WorkersEngine : IClientEngine
         internal ulong Number => number;
 
         /// <inheritdoc/>
-        protected override void GiveBack() => engine.Unpin(number);
+        /// <remarks>An engine that keeps no connections (<see cref="_reuse"/>) closes it: the conversation alone kept it open, and in the millisecond that the library leaves an idle one there, another request would find it.</remarks>
+        protected override void GiveBack() => engine.Unpin(number, close: !engine._reuse);
 
         /// <inheritdoc/>
-        protected override void Drop() => engine.Unpin(number);
+        protected override void Drop() => engine.Unpin(number, close: true);
     }
 }
