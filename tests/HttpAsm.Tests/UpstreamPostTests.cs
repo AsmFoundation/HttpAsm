@@ -22,6 +22,9 @@ public sealed class UpstreamPostTests
     /// <summary>-ECONNREFUSED: no member could take the request in its try window.</summary>
     private const int Econnrefused = -111;
 
+    /// <summary>-ETIMEDOUT: the time for an answer passed.</summary>
+    private const int Etimedout = -110;
+
     /// <summary>
     /// A server that never listens takes no way of delivering requests and nothing to serve them with: a handler, ring
     /// slots, a TLS or a QUIC configuration beside the flag is refused (-EINVAL), each a caller's mistake. Alone, it is
@@ -128,6 +131,53 @@ public sealed class UpstreamPostTests
         {
             Native.UpstreamDestroy(up);
         }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) Why no member took a request in its time is told, for one kind may be asked elsewhere at once and the other is only busy. A member that refused a dial and rests for longer than the request may wait is a dial that
+    /// failed (<see cref="DialError"/>): for the request whose dial it was, and for the next one, which finds the member resting and dials nothing. A member whose one connection is taken up by an answer that goes on is none: -ETIMEDOUT as
+    /// it is, and once the time for an answer has passed rather than the shorter one for finding a member.
+    /// </summary>
+    [Fact]
+    public void TellsARestingMemberFromAFullOne()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawUpstream((socket, _) =>
+        {
+            RawUpstream.ReadHead(socket);
+            socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n"u8);
+            for (int i = 0; i < 15; i++)
+            {
+                Pause.AtLeast(150);                                         // (each octet well within the time for an answer, all of them far beyond it)
+                socket.Send("."u8);
+            }
+
+            RawUpstream.WaitForClose(socket);
+        });
+        using var engine = new PostEngine(workers: 1);
+        nint resting = TestProxy.Upstream(ScriptedUpstream.ClosedPort(), o => o with { TryDurationMs = 100, FailDurationMs = 20_000 });
+        nint full = TestProxy.Upstream(origin.Port, o => o with { MaxConnections = 1, TryDurationMs = 100, ResponseTimeoutMs = 800 });
+        try
+        {
+            Assert.Equal(0, engine.Post(resting, "GET", "/"));
+            Assert.Equal((DialError.Of(Econnrefused), -1), Told(engine.Wait(1)[0]));
+            Assert.Equal(0, engine.Post(resting, "GET", "/"));
+            Assert.Equal((DialError.Of(Econnrefused), -1), Told(engine.Wait(1)[0]));    // (no dial of its own: what it is told is why the member rests)
+
+            Assert.Equal(0, engine.Post(full, "GET", "/long"));
+            Assert.Equal(0, engine.Post(full, "GET", "/waits"));
+            PostEngine.Done[] both = engine.Wait(2);
+            Assert.Equal((Etimedout, -1), Told(both[0]));                   // the one that waited, while the other's answer still came
+            Assert.Equal((0, 200), Told(both[1]));
+            Assert.Equal(new string('.', 15), both[1].Body);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(resting);
+            Native.UpstreamDestroy(full);
+        }
+
+        static (int Error, int Status) Told(PostEngine.Done done) => (done.Error, done.Status);
     }
 
     /// <summary>
@@ -282,7 +332,9 @@ public sealed class UpstreamPostTests
     /// <summary>
     /// A posted body leaves framed as an exchange's would (up_prepare, which httpasm_exchange_send shares): its
     /// Content-Length from its length, its octets after the head; a POST, PUT or PATCH without one says
-    /// Content-Length: 0 (RFC 9110 8.6: methods that define content), a GET none.
+    /// Content-Length: 0 (RFC 9110 8.6: methods that define content), a GET none - and (C5) any method says it whose
+    /// caller says that there is content, of no octets (HTTPASM_REQUEST_CONTENT_LENGTH): no octets, whatever the request
+    /// says in its own content_length, or the server would wait for them.
     /// </summary>
     [Fact]
     public void FramesAPostedBodyAsAnExchangesWould()
@@ -301,7 +353,8 @@ public sealed class UpstreamPostTests
             Assert.Equal(0, engine.Post(up, "PUT", "/put"));
             Assert.Equal(0, engine.Post(up, "PATCH", "/patch"));
             Assert.Equal(0, engine.Post(up, "GET", "/get"));
-            Assert.All(engine.Wait(3), d => Assert.Equal(200, d.Status));
+            Assert.Equal(0, engine.PostFlagged(up, "DELETE", "/delete", Abi.RequestContentLength, claimed: 5));
+            Assert.All(engine.Wait(4), d => Assert.Equal(200, d.Status));
             UpstreamRequest[] seen = [.. upstream.Requests];
             Assert.Equal("11", seen[0].Header("Content-Length"));
             Assert.Equal("0", seen[1].Header("Content-Length"));
@@ -309,6 +362,7 @@ public sealed class UpstreamPostTests
             Assert.Equal("0", seen.Single(r => r.Target == "/put").Header("Content-Length"));
             Assert.Equal("0", seen.Single(r => r.Target == "/patch").Header("Content-Length"));
             Assert.Null(seen.Single(r => r.Target == "/get").Header("Content-Length"));
+            Assert.Equal("0", seen.Single(r => r.Target == "/delete").Header("Content-Length"));
         }
         finally
         {
@@ -534,15 +588,16 @@ internal sealed unsafe class PostEngine : IDisposable
     public int PostLent(nint upstream, string method, string target, byte[]? body, params (string Name, string Value)[] fields) =>
         PostCore(Server, upstream, method, target, body, (nuint)(body?.Length ?? 0), 0, fields, lent: true);
 
-    /// <summary>Posts a bodyless request with the request flags given (HTTPASM_REQUEST_*: the writer keeps only
-    /// HTTPASM_REQUEST_CLOSE of a caller's).</summary>
+    /// <summary>Posts a bodyless request with the request flags given (HTTPASM_REQUEST_*: of a caller's the writer keeps
+    /// HTTPASM_REQUEST_CLOSE and HTTPASM_REQUEST_CONTENT_LENGTH, and an expectation where there is content).</summary>
     /// <param name="upstream">The upstream.</param>
     /// <param name="method">The method.</param>
     /// <param name="target">The target.</param>
     /// <param name="flags">The request's flags.</param>
+    /// <param name="claimed">What the request itself says its content's length is (httpasm_request.content_length), which a post does not go by.</param>
     /// <returns>httpasm_upstream_post's result.</returns>
-    public int PostFlagged(nint upstream, string method, string target, uint flags) =>
-        PostCore(Server, upstream, method, target, null, 0, flags, []);
+    public int PostFlagged(nint upstream, string method, string target, uint flags, ulong claimed = 0) =>
+        PostCore(Server, upstream, method, target, null, 0, flags, [], claimed: claimed);
 
     /// <summary>Posts with every argument the caller's, the request's flags included.</summary>
     /// <param name="server">The server (0 for a NULL).</param>
@@ -555,9 +610,10 @@ internal sealed unsafe class PostEngine : IDisposable
     /// <param name="fields">Extra fields.</param>
     /// <param name="lent">True to lend the body (httpasm_upstream_post_borrowed): the caller keeps it pinned until done().</param>
     /// <param name="context">done()'s context: the engine's own (0), or a request's (<see cref="PostTagged"/>).</param>
+    /// <param name="claimed">The request's own content_length, beside <paramref name="length"/>.</param>
     /// <returns>The post's result.</returns>
     private int PostCore(nint server, nint upstream, string method, string target, byte[]? body, nuint length, uint flags,
-        (string Name, string Value)[] fields, bool lent = false, nint context = 0)
+        (string Name, string Value)[] fields, bool lent = false, nint context = 0, ulong claimed = 0)
     {
         if (context == 0)
         {
@@ -576,7 +632,7 @@ internal sealed unsafe class PostEngine : IDisposable
                 Method = at, MethodLength = (uint)method.Length,
                 Target = at + method.Length, TargetLength = (uint)target.Length,
                 Authority = at + method.Length + target.Length, AuthorityLength = (uint)authority.Length,
-                Fields = records, FieldCount = (uint)fields.Length, Flags = flags,
+                Fields = records, FieldCount = (uint)fields.Length, Flags = flags, ContentLength = claimed,
             };
             at += method.Length + target.Length + authority.Length;
             for (int i = 0; i < fields.Length; i++)

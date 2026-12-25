@@ -338,12 +338,13 @@ internal sealed class RequestScratch
         }
         request->Fields = fields;
         request->FieldCount = (uint)FieldCount;
-        // A body, even an empty one, is framed by its length; a request without content sends none (the writer then
-        // writes Content-Length: 0 only for the methods that define a body, RFC 9110 8.6).
-        if (BodyLength is { } length)
+        // A body, even an empty one, is framed by its length, whatever the method. A request without content says so too where its method defines content (RFC 9110 8.6), which the writer knows of
+        // POST, PUT and PATCH, and nobody of a method that the standard has not: "Content-Length: 0" then, as .NET's handler has it, for a server may want a length of a PROPFIND. (TRACE, which .NET's
+        // sends with one too, goes without: it may have no content at all.)
+        if (BodyLength is not null || MethodId == 0)
         {
             request->Flags |= Native.RequestContentLength;
-            request->ContentLength = (ulong)length;
+            request->ContentLength = (ulong)(BodyLength ?? 0);
         }
         if (close)
             request->Flags |= Native.RequestClose;

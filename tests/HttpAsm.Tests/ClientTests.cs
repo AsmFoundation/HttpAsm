@@ -122,6 +122,9 @@ internal sealed unsafe class AsmClient : IDisposable
     /// the client's default, https; "" a pointer with length 0, which must mean the same.</summary>
     public string? Scheme { get; set; }
 
+    /// <summary>(M5's client, C5) Every request's own content_length (httpasm_request), which a send does not go by: the length is its argument.</summary>
+    public ulong Claimed { get; set; }
+
     /// <summary>
     /// HTTPS (M2 step 5): httpasm_client_connect_tls to 127.0.0.1 - the connect and the whole
     /// handshake - reported rather than thrown, so the tests of its refusals use it too.
@@ -236,6 +239,7 @@ internal sealed unsafe class AsmClient : IDisposable
                 Method = mp, MethodLength = (uint)m.Length, Target = tp, TargetLength = (uint)t.Length,
                 Authority = a is null ? null : a.Pointer, AuthorityLength = (uint)(a?.Length ?? 0), Fields = native.Pointer,
                 FieldCount = native.Count, Flags = flags, Scheme = s is null ? null : s.Pointer, SchemeLength = (uint)(s?.Length ?? 0),
+                ContentLength = Claimed,
             };
             ClientResponse response;
             // (9d) Counted in until the answer is copied out: the response points into the client's buffers, which a
@@ -603,6 +607,13 @@ public sealed class ClientTests
         Assert.Equal("POST /c  0", client.Send("POST", "/c").Text);           // a POST names its empty body
         Assert.Equal("PUT /p  0", client.Send("PUT", "/p").Text);             // so do PUT and PATCH (RFC9110-8.6-5#1)
         Assert.Equal("PATCH /q  0", client.Send("PATCH", "/q").Text);
+        Assert.Equal("DELETE /r  -", client.Send("DELETE", "/r").Text);         // no other does by itself (8.6-5#2),
+        Assert.Equal("DELETE /r  0", client.Send("DELETE", "/r", "", Abi.RequestContentLength).Text);   // but at its caller's word: there is content, of no octets
+        Assert.Equal("REPORT /s  0", client.Send("REPORT", "/s", "", Abi.RequestContentLength).Text);
+        client.Claimed = 5;                                                     // (what the request says of its own is not gone by: the server would wait for 5)
+        Assert.Equal("REPORT /s xy 2", client.Send("REPORT", "/s", "xy", Abi.RequestContentLength).Text);
+        Assert.Equal("DELETE /r  0", client.Send("DELETE", "/r", "", Abi.RequestContentLength).Text);
+        client.Claimed = 0;
         Assert.Equal("POST /g line\r\n 6", client.Send("POST", "/g", "line\r\n").Text);   // a final CRLF counts in the length
         ClientResult head = client.Send("HEAD", "/d");
         Assert.Equal(200, head.Status);

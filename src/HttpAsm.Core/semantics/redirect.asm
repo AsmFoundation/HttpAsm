@@ -68,8 +68,6 @@ redirect_authority:
     je      .none                           ; (RFC 9110 4.2.1, 4.2.2: an empty host is rejected)
     mov     r9d, r11d
     and     r9d, HA_CC_UPPER
-    cmp     r8, rdx
-    jae     .default
     jmp     .port
 .whole_rule:
     ; Anything else is held to the rule that every HTTP version's authority is.
@@ -116,12 +114,10 @@ redirect_authority:
     jmp     .none
 .named:
     mov     r9d, 1                          ; (what its letters are was not looked at)
-    cmp     r8, rdx
-    jae     .default
 .port:
     lea     rdi, [r8 + 1]
     cmp     rdi, rdx
-    jae     .default                        ; ":" alone (RFC 3986 3.2.3)
+    jae     .default                        ; no ":", or nothing behind it (RFC 3986 3.2.3)
     xor     eax, eax
 .digit:
     movzx   r11d, byte [rdi]

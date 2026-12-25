@@ -85,7 +85,8 @@ public sealed class H3ClientEdgesTests
     /// content-length each request came with): a :scheme given goes as given; one given with no octets (a pointer, length
     /// 0) is none - the client's https -; an authority given with no octets is none too - the connect's server name -;
     /// PUT, PATCH, DELETE, OPTIONS and TRACE in one httpasm_client_send_many, the first two with content-length 0 (they
-    /// define content: RFC 9110 8.6), the others with none; a body on a method that defines none (DELETE, GET) with its
+    /// define content: RFC 9110 8.6), the others with none, unless the caller says that there is content (DELETE again, with
+    /// HTTPASM_REQUEST_CONTENT_LENGTH); a body on a method that defines none (DELETE, GET) with its
     /// content-length all the same, and echoed; and a request of 4,100 fields, whose list outgrows the client's first room
     /// (128 KiB of records and names) - grown, then refused for the server's SETTINGS_MAX_FIELD_SECTION_SIZE (64 KiB),
     /// nothing sent - after which the connection serves the next.
@@ -110,10 +111,10 @@ public sealed class H3ClientEdgesTests
         client.Authority = "127.0.0.1";
         (string, string)[] none = [];
         (int result, ClientResult[] answers) = client.SendMany([("PUT", "/put", 0u, none), ("PATCH", "/patch", 0u, none),
-            ("DELETE", "/delete", 0u, none), ("OPTIONS", "/options", 0u, none), ("TRACE", "/trace", 0u, none)]);
+            ("DELETE", "/delete", 0u, none), ("OPTIONS", "/options", 0u, none), ("TRACE", "/trace", 0u, none), ("DELETE", "/empty", Abi.RequestContentLength, none)]);
         Assert.Equal(0, result);
         Assert.All(answers, a => Assert.Equal((0, 200, ""), (a.Result, a.Status, a.Text)));
-        Assert.Equal(["0", "0", "none", "none", "none"], answers.Select(a => a.Field("x-content-length")));
+        Assert.Equal(["0", "0", "none", "none", "none", "0"], answers.Select(a => a.Field("x-content-length")));
         foreach (string method in new[] { "DELETE", "GET" })
         {
             ClientResult bodied = client.Send(method, "/bodied", "xyz");

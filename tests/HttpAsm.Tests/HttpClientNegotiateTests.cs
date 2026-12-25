@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
@@ -65,10 +66,20 @@ public sealed partial class HttpClientNegotiateTests
     /// <returns>For each its method and target, the connection it came by, its message, its content's octets.</returns>
     private static string[] Requests(SideBySideRun run) => [.. run.Requests.Select(r => $"{r.Method} {r.Target} on {r.Connection}: {Message(r.Header("Authorization"))}{(r.Body.Length > 0 ? $", {r.Body.Length} octets" : "")}")];
 
-    /// <summary>A run as a text by which handlers can be compared, the messages by their numbers: each has random octets in it.</summary>
+    /// <summary>What the first messages of a run ask of the server: NTLM's flags ([MS-NLMP] 2.2.2.5), among them whether what follows is to be signed.</summary>
+    /// <param name="run">The run.</param>
+    /// <returns>Each first message's flags.</returns>
+    private static string Flags(SideBySideRun run) => string.Join(' ', run.Requests.Select(r => r.Header("Authorization")).Where(authorization => Message(authorization) == "1").Select(authorization =>
+    {
+        ReadOnlySpan<byte> octets = Convert.FromBase64String(Token().Match(authorization!).Groups["token"].Value);
+        return BinaryPrimitives.ReadUInt32LittleEndian(octets[(octets.IndexOf("NTLMSSP\0"u8) + 12)..]).ToString("x8", CultureInfo.InvariantCulture);
+    }));
+
+    /// <summary>A run as a text by which handlers can be compared, the messages by their numbers and the first ones' flags: each has random octets in it.</summary>
     /// <param name="run">The run.</param>
     /// <returns>The text.</returns>
-    private static string Comparable(SideBySideRun run) => $"{string.Join("\n", Requests(run))}\n{Token().Replace(run.Program, m => $"{m.Groups["scheme"].Value} token")}\n";
+    private static string Comparable(SideBySideRun run) =>
+        $"{string.Join("\n", Requests(run))}\nflags {Flags(run)}\n{Token().Replace(run.Program, m => $"{m.Groups["scheme"].Value} token")}\n";
 
     /// <summary>Runs a case with the three handlers, each against a guard of its own, and holds ours to what .NET's did.</summary>
     /// <param name="make">Makes a guard.</param>
@@ -181,6 +192,82 @@ public sealed partial class HttpClientNegotiateTests
         Assert.Equal(3, run.Requests.Count);
     }
 
+    /// <summary>A program's own credentials: for each scheme its own.</summary>
+    /// <param name="of">The credentials for a scheme's name.</param>
+    private sealed class Chosen(Func<string, NetworkCredential?> of) : ICredentials
+    {
+        /// <inheritdoc/>
+        public NetworkCredential? GetCredential(Uri uri, string authType) => of(authType);
+    }
+
+    /// <summary>
+    /// A server that has heard enough of NTLM, at the first message or at the last, and offers Basic then: the program's credentials for that are sent, as with .NET's handler. And of a handler that keeps no connections each request says so, but for one in the middle of a
+    /// conversation: what comes after it is in none.
+    /// </summary>
+    /// <param name="after">The message that the server has had enough at.</param>
+    /// <param name="keeps">Whether the handler keeps connections.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("1", true)]
+    [InlineData("1", false)]
+    [InlineData("3", true)]
+    [InlineData("3", false)]
+    public async Task AnswersWhatIsOfferedInItsPlace(string after, bool keeps)
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            var guard = new NtlmGuard("NTLM");
+            SideBySideRun run = await SideBySide.RunAsync(which, () => r => r.Header("Authorization") == "Basic dTpw" ? UpstreamReply.Ok("in by another way")
+                : Message(r.Header("Authorization")) == after ? UpstreamReply.Raw("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\nContent-Length: 2\r\n\r\nno") : guard.Answer(r), Requests(1), h =>
+            {
+                h.Credentials = new Chosen(scheme => scheme switch { "NTLM" => Right(), "Basic" => new NetworkCredential("u", "p"), _ => null });
+                h.PooledConnectionIdleTimeout = keeps ? TimeSpan.FromMinutes(1) : TimeSpan.Zero;
+            });
+            Assert.Equal((which, "200 in by another way"), (which, run.Program));
+            Assert.Equal(after == "1" ? ["-", "1", "?"] : (string[])["-", "1", "3", "?"], run.Requests.Select(r => Message(r.Header("Authorization"))));
+            if (which != SideBySideHandler.DotNet)
+            {
+                Assert.Equal((which, keeps ? "" : after == "1" ? "- ?" : "- 3 ?"), (which, SaidToClose(run)));
+            }
+        }
+    }
+
+    /// <summary>The requests of a run that say that their connection is to close.</summary>
+    /// <param name="run">The run.</param>
+    /// <returns>Their messages (<see cref="Message"/>).</returns>
+    private static string SaidToClose(SideBySideRun run) =>
+        string.Join(' ', run.Requests.Where(r => r.Header("Connection") == "close").Select(r => Message(r.Header("Authorization"))));
+
+    /// <summary>
+    /// A connection that breaks under a message: nobody knows what the server made of the request, so the conversation begins anew only with one that does no more twice than once (RFC 9110 9.2.2), and has no content; any other fails.
+    /// </summary>
+    /// <param name="method">The method.</param>
+    /// <param name="content">Whether the request has content.</param>
+    /// <param name="again">Whether it may go again.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("GET", false, true)]
+    [InlineData("DELETE", false, true)]
+    [InlineData("PUT", true, false)]
+    [InlineData("POST", false, false)]
+    public async Task BeginsAnewAfterAResetWithWhatMayGoTwice(string method, bool content, bool again)
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in new[] { SideBySideHandler.Workers, SideBySideHandler.Blocking })
+        {
+            var guard = new NtlmGuard("NTLM");
+            SideBySideRun run = await SideBySide.RunAsync(which, () => r => r is { Connection: 1, Index: 2 } ? new UpstreamReply(null, Close: true) { Reset = true } : guard.Answer(r), async (client, origin) =>
+            {
+                using var request = new HttpRequestMessage(new HttpMethod(method), origin) { Content = content ? new StringContent("content") : null };
+                using HttpResponseMessage response = await client.SendAsync(request, Ends);
+                return $"{(int)response.StatusCode}";
+            }, h => h.Credentials = Right());
+            Assert.Equal((which, again ? "200" : "HttpRequestException"), (which, run.Program.Split(':')[0]));
+            Assert.Equal((which, again ? "- 1 - 1 3" : "- 1"), (which, string.Join(' ', run.Requests.Select(r => Message(r.Header("Authorization"))))));
+        }
+    }
+
     /// <summary>
     /// A refusal that closes its connection: the first one may, for the messages can go over another; a challenge may not, since its answer has to come over the same one, and the program is told what is wrong with the server.
     /// </summary>
@@ -252,7 +339,44 @@ public sealed partial class HttpClientNegotiateTests
         }
     }
 
-    /// <summary>A server that closes every connection in the middle: the conversation begins four times, as often as .NET's handler begins it, and then the request fails.</summary>
+    /// <summary>
+    /// A server that grows tired of a connection while the program thinks about its credentials - asks a person, say -, and says so before it closes it: 408 (Request Timeout), which nobody asked for (RFC 9110 15.5.9). It is no answer to the message that was to go there, so the
+    /// conversation begins anew over another connection. Over the blocking client, which looks at its connection before it sends; the workers hear of it as it comes.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task BeginsAnewWhereItsServerGrewTired()
+    {
+        Platform.RequireLinuxX64();
+        var guard = new NtlmGuard("NTLM");
+        using ManualResetEventSlim asked = new(), tired = new();
+        using var server = new RawUpstream((socket, connection) =>
+        {
+            var reader = new RequestReader(socket);
+            for (int index = 1; reader.ReadHead(); index++)
+            {
+                socket.Send(Encoding.Latin1.GetBytes(guard.Text(connection, index, reader.Field("Authorization"), "/").Text));
+                if (connection == 1)
+                {
+                    asked.Wait(TimeSpan.FromSeconds(30));
+                    socket.Send("HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"u8);
+                    tired.Set();
+                    return;
+                }
+            }
+        });
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Blocking, h => h.Credentials = new Chosen(_ =>
+        {
+            asked.Set();
+            Assert.True(tired.Wait(TimeSpan.FromSeconds(30)));
+            return Right();
+        }));
+        Assert.Equal("in", await client.GetStringAsync(new Uri($"http://127.0.0.1:{server.Port}/"), Ends));
+        Assert.Empty(guard.Violations);
+        Assert.Single(guard.Admitted);
+    }
+
+    /// <summary>A server that closes every connection in the middle: the conversation begins four times, as often as .NET's handler begins it, and then the request fails, and says that the server went without an answer.</summary>
     /// <returns>The test.</returns>
     /// <remarks>.NET's begins anew only where it finds the connection closed before it sends: on a busy machine the close may come a moment later, and it gives up at once.</remarks>
     [Fact]
@@ -266,6 +390,11 @@ public sealed partial class HttpClientNegotiateTests
             Assert.StartsWith("HttpRequestException", run.Program, StringComparison.Ordinal);
             int connections = run.Requests.Max(r => r.Connection);
             Assert.Equal((which, 4), (which, which == SideBySideHandler.DotNet && connections is >= 1 and < 4 ? 4 : connections));
+            if (which != SideBySideHandler.DotNet)
+            {
+                // Whether the connection was found gone before a message was sent over it or went away under one: no answer came either way.
+                Assert.Equal((which, "HttpRequestException: ResponseEnded"), (which, run.Program));
+            }
         }
     }
 
@@ -500,6 +629,11 @@ public sealed partial class HttpClientNegotiateTests
             Assert.Empty(guard.Violations);
             // The second request cannot come by the connection that the first one opened: each has a conversation of its own.
             Assert.Equal((which, 2), (which, guard.Admitted.Count));
+            if (which != SideBySideHandler.DotNet)
+            {
+                // every request says that its connection is to close, but the one whose answer has to be answered over it
+                Assert.Equal((which, "- 3 - 3"), (which, SaidToClose(run)));
+            }
         }
     }
 
@@ -541,6 +675,9 @@ public sealed partial class HttpClientNegotiateTests
             {
                 Assert.Equal((which, "200 in"), (which, run.Program));
                 Assert.Empty(guard.Violations);
+                // (nothing is tried over the connection that was given up)
+                Assert.Equal((which, which == SideBySideHandler.Workers ? "- on 1, 1 on 2, 3 on 2" : "- on 1, 1 on 1, 3 on 1"),
+                    (which, string.Join(", ", run.Requests.Select(r => $"{Message(r.Header("Authorization"))} on {r.Connection}"))));
             }
         }
     }

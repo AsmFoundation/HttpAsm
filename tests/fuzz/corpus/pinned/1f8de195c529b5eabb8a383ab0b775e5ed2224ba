@@ -1,0 +1,6 @@
+,HTTP/1.1 210 x
+WWW-Authenticate: NegotiDigest non,ne=cB
+Content-Length: 2
+
+ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ 21ÿÿÿÿÿÿÿÿÿÿÿ5 x
+ÿÿÿÿPÿrox

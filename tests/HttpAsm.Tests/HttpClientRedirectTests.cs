@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using HttpAsm.Net.Http;
+using HttpAsm.Net.Http.Internal;
 using HttpAsm.Net.Http.Stages;
 
 namespace HttpAsm.Tests;
@@ -1021,16 +1022,48 @@ public sealed class HttpClientRedirectTests
         });
         Assert.Equal(["/from"], run.Requests.Select(request => request.Target));
 
-        // The same at the stage alone, where the moment between the two is certain.
+        // The same over an engine from a script, where the moment between the two is certain.
         using var between = new CancellationTokenSource();
-        var inner = new ScriptedStage(_ =>
+        using var engine = new ScriptedEngine(_ =>
         {
             between.Cancel();
             return (302, "/to");
         });
-        await Assert.ThrowsAsync<TaskCanceledException>(async () =>
-            await new RedirectHandler(50, inner, disableAuthOnRedirect: false).SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://a.example/from"), async: true, between.Token));
-        Assert.Single(inner.Asked);
+        using var connection = new HttpConnectionHandler(engine, new HostResolver(), proxy: null, proxyCredentials: null);
+        var stages = new RedirectHandler(50, connection, disableAuthOnRedirect: false);
+        await Assert.ThrowsAsync<TaskCanceledException>(async () => await stages.SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1/from"), async: true, between.Token));
+        Assert.Single(engine.Asked);
+    }
+
+    /// <summary>An engine that answers from a script, for what the stages do between two exchanges.</summary>
+    /// <param name="answer">Says for a URI the status, and the Location or null.</param>
+    private sealed class ScriptedEngine(Func<Uri, (int Status, string? Location)> answer) : IClientEngine
+    {
+        /// <summary>What answers.</summary>
+        private readonly ScriptedStage stage = new(answer);
+
+        /// <summary>The URIs it was asked for, in order.</summary>
+        public List<Uri> Asked => stage.Asked;
+
+        /// <summary>Yes.</summary>
+        public bool SpeaksHttp2 => true;
+
+        /// <summary>Yes; no test here has one.</summary>
+        public bool GoesThroughProxies => true;
+
+        /// <summary>Answers.</summary>
+        /// <param name="request">The request.</param>
+        /// <param name="origin">Unused.</param>
+        /// <param name="hop">Unused.</param>
+        /// <param name="cancellationToken">Unused.</param>
+        /// <returns>The answer.</returns>
+        public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, CancellationToken cancellationToken) =>
+            stage.SendAsync(request, async: true, cancellationToken).AsTask();
+
+        /// <summary>It holds nothing.</summary>
+        public void Dispose()
+        {
+        }
     }
 
     /// <summary>A token cancelled, a timeout that passes, a client disposed while a later hop waits: the request ends then, as at the first hop.</summary>

@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text;
 using HttpAsm.Net.Http;
+using HttpAsm.Net.Http.Internal;
 
 namespace HttpAsm.Tests;
 
@@ -379,6 +380,19 @@ public sealed class HttpClientErrorTests
             var failure = await Assert.ThrowsAsync<TaskCanceledException>(() => client.GetStringAsync($"https://localhost:{origin.Port}/", TestContext.Current.CancellationToken));
             Assert.True(failure.InnerException is TimeoutException && !TestContext.Current.CancellationToken.IsCancellationRequested, $"{which}: {failure}");
         }
+    }
+
+    /// <summary>
+    /// Without a ConnectTimeout it is the kernel that gives up on a server that never answers a connect, after some two minutes: too long for a test over the network, so what the engines ask is asked here directly. No time of the
+    /// program's passed, so nothing was cancelled: the connect failed, with the socket's own word inside. The same code under a ConnectTimeout is that time's end (<see cref="TellsThatAConnectTookTooLong"/>).
+    /// </summary>
+    [Fact]
+    public void TellsTheKernelsOwnTimeLimitAsAFailedConnect()
+    {
+        int timedOut = DialError.Of(-110);                                  // (ETIMEDOUT)
+        Exception failure = Errors.Failure(timedOut, "a connect", timed: false);
+        Assert.True(failure is HttpRequestException { HttpRequestError: HttpRequestError.ConnectionError, InnerException: SocketException { SocketErrorCode: SocketError.TimedOut } }, failure.ToString());
+        Assert.IsType<TaskCanceledException>(Errors.Failure(timedOut, "a connect", timed: true));
     }
 
     /// <summary>A server that closes the connection, or resets it, inside the TLS handshake: no answer broke off there, there was no connection to carry one.</summary>

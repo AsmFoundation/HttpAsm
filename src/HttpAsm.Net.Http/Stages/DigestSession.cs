@@ -30,16 +30,21 @@ internal sealed unsafe class DigestSession
     /// <summary>A session over memory that belongs to it from now on.</summary>
     /// <param name="session">The memory, a session made in it.</param>
     /// <param name="space">See <see cref="Space"/>.</param>
-    private DigestSession(nint session, string space)
+    /// <param name="depth">See <see cref="Depth"/>.</param>
+    private DigestSession(nint session, string space, int depth)
     {
         _session = session;
-        Space = space;
+        (Space, Depth) = (space, depth);
         WantsContent = Native.DigestQop(session) == Native.DigestAuthInt;
     }
 
     /// <summary>What tells the server's protection spaces apart: the challenge's realm and its domain, as they came. Of two sessions with the same credentials and the same space,
     /// the newer one does for both.</summary>
     internal string Space { get; }
+
+    /// <summary>How deep the space lies: the characters of the longest path that the challenge's domain names, 0 where it names none and means the whole origin. Of two sessions that cover a request the deeper one is the
+    /// closer one; where a domain names several places, its longest path stands for all of them.</summary>
+    internal int Depth { get; }
 
     /// <summary>Whether the server takes no answer that leaves the content out (qop=auth-int alone): <see cref="Write"/> then needs its digest.</summary>
     internal bool WantsContent { get; }
@@ -72,7 +77,7 @@ internal sealed unsafe class DigestSession
                 memory = (nint)NativeMemory.Alloc(size);
                 if (Native.DigestInit(memory, size, &native, u, (nuint)user.Octets.Length, p, (nuint)password.Octets.Length, random, RandomOctets) != 0)
                     return null;
-                var session = new DigestSession(memory, SpaceOf(text, native.TextLength));
+                var session = new DigestSession(memory, SpaceOf(text, native.TextLength, out var depth), depth);
                 memory = 0;                                                 // the session's from now on
                 return session;
             }
@@ -103,8 +108,9 @@ internal sealed unsafe class DigestSession
     /// <summary>A challenge's realm and domain, as <see cref="Space"/> keeps them.</summary>
     /// <param name="text">The challenge's parameters.</param>
     /// <param name="length">Their octets.</param>
+    /// <param name="depth">Receives what <see cref="Depth"/> keeps.</param>
     /// <returns>The two, a line each; both empty where the challenge names neither.</returns>
-    private static string SpaceOf(byte* text, uint length)
+    private static string SpaceOf(byte* text, uint length, out int depth)
     {
         const uint Realm = 1, Domain = 2;                                   // HTTPASM_AUTH_PARAM_*
         string realm = "", domain = "";
@@ -116,6 +122,19 @@ internal sealed unsafe class DigestSession
                 realm = Encoding.Latin1.GetString(param.Value, (int)param.ValueLength);
             else if (param.Id == Domain)
                 domain = Encoding.Latin1.GetString(param.Value, (int)param.ValueLength);
+        }
+        depth = 0;
+        foreach (var part in domain.AsSpan().Split(' '))
+        {
+            var uri = domain.AsSpan(part);
+            if (uri.IndexOf("://") is >= 0 and var scheme)
+            {
+                // (a URI with its origin in front: its path begins at the slash behind that, and is "/" without one)
+                uri = uri[(scheme + 3)..];
+                var path = uri.IndexOf('/');
+                uri = path < 0 ? "/" : uri[path..];
+            }
+            depth = Math.Max(depth, uri.Length);
         }
         return $"{realm}\n{domain}";
     }
@@ -216,7 +235,7 @@ internal sealed unsafe class DigestSession
                     memory = (nint)NativeMemory.Alloc(size);
                     if (Native.DigestNext(_session, i, (nuint)line.Length, memory, size) != 1)
                         continue;
-                    var next = new DigestSession(memory, Space);
+                    var next = new DigestSession(memory, Space, Depth);
                     memory = 0;                                             // that one's from now on
                     return next;
                 }
