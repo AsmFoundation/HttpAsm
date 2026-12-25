@@ -357,7 +357,8 @@ using var client = new HttpClient(new HttpAsmHandler())
 };
 ```
 
-`HttpResponseMessage.Version` is the answer's own: 3.0, 2.0, 1.1 or 1.0, whatever the request asked for.
+`HttpResponseMessage.Version` is the answer's own: 3.0, 2.0, 1.1 or 1.0, whatever the request asked for. A request of version 1.0
+goes as one of 1.1 does, and any version that is not among these four is refused.
 
 - **Over TLS** the server chooses between the protocols offered over TCP (ALPN): `h2` and `http/1.1` where HTTP/1.1 is allowed
   too, `h2` alone where it is not - and a server that cannot speak HTTP/2 then fails the request.
@@ -524,7 +525,8 @@ differs between the two classes is the content codings': .NET's name begins with
   request takes the next connection, a POST too. A server that closes just as the request comes is another matter: it may
   have acted on it, so an idempotent request (not a streamed upload) goes again and any other fails with `ResponseEnded`.
   An `IdleTimeout` below the server's own avoids that moment.
-- **`IdleTimeout` or `ConnectionLifetime` at zero** reuses nothing: every request asks the server to close.
+- **`IdleTimeout` or `ConnectionLifetime` at zero** reuses nothing: every request asks the server to close. Without an end they
+  are at `Timeout.InfiniteTimeSpan`, and at anything past 24 days (`TimeSpan.MaxValue`) too, as the two windows of the pings are.
 - **`MaxResponseDrainSize` or `ResponseDrainTimeout` at zero** drains nothing: a response disposed before its end
   closes its connection (over HTTP/2 and HTTP/3, its stream alone, as it does with any limit).
 - **Host names** are resolved once a minute rather than for every request, and a name's IPv4 address is taken first where it has
@@ -537,6 +539,9 @@ exception's message names the library's own code.
 
 | What happened | What is thrown | .NET's own exception inside |
 |---|---|---|
+| The request names no absolute URI | `InvalidOperationException` | - |
+| It asks for a version or a scheme that is none of HTTP's, or for `TransferEncodingChunked` in HTTP/1.0 | `NotSupportedException` | - |
+| It sets `TransferEncodingChunked` and has no content | `HttpRequestException`: `Unknown` | `InvalidOperationException` |
 | The name does not resolve | `HttpRequestException`: `NameResolutionError` | `SocketException` |
 | Nothing listens there, no route leads there | `HttpRequestException`: `ConnectionError` | `SocketException` |
 | `ConnectTimeout` passed | `TaskCanceledException` | `TimeoutException` |

@@ -185,8 +185,7 @@ internal sealed class RequestScratch
             cookies = null;
         _used = 0;
         FieldCount = 0;
-        var method = request.Method.Method;
-        (_method, _methodLength) = Append(method);
+        (_method, _methodLength) = Append(NameOf(request.Method));
         MethodId = MethodIdOf(request.Method);
         // (C1) The request's own Host header, when set (HttpRequestHeaders.Host: virtual hosting by address), is the Host
         // field, as .NET's handler sends it; else the origin's authority. (Until 2026-12-16 the header was dropped.)
@@ -511,6 +510,26 @@ internal sealed class RequestScratch
         _used += Encoding.ASCII.GetBytes(s, 0, s.Length, Text, offset);
         return (offset, s.Length);
     }
+
+    /// <summary>
+    /// (C5) A method as it goes out: a known one in capital letters, however a program wrote it. Methods are case-sensitive (RFC 9110 9.1), and a server that is asked to "post" answers that it knows no such method; .NET's handler sends these
+    /// ten in capitals, and any other as it is written.
+    /// </summary>
+    /// <param name="method">The request's method.</param>
+    /// <returns>Its name: what whoever signs the request must sign, too (a Digest).</returns>
+    internal static string NameOf(HttpMethod method) => MethodIdOf(method) switch
+    {
+        Native.MethodGet => "GET",
+        Native.MethodHead => "HEAD",
+        Native.MethodPost => "POST",
+        Native.MethodPut => "PUT",
+        Native.MethodDelete => "DELETE",
+        Native.MethodConnect => "CONNECT",
+        Native.MethodOptions => "OPTIONS",
+        Native.MethodTrace => "TRACE",
+        Native.MethodPatch => "PATCH",
+        _ => method == HttpMethod.Query ? "QUERY" : method.Method,          // (the library has no number for QUERY)
+    };
 
     /// <summary>The library's id for a method (httpasm.h's HTTPASM_METHOD_*), or 0 for one it does not number.</summary>
     /// <param name="method">The method.</param>

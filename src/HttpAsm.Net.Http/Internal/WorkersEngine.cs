@@ -286,10 +286,10 @@ internal sealed partial class WorkersEngine : IClientEngine
         // (C1) The pool's windows: a zero one means no reuse at all (_reuse), which the requests themselves carry.
         _reuse = options.ReusesConnections;
         _codings = options.AskedCodings;
-        _keepaliveMs = options.IdleTimeout == Timeout.InfiniteTimeSpan
+        _keepaliveMs = HttpAsmClientOptions.IsEndless(options.IdleTimeout)
             ? uint.MaxValue
             : (uint)Math.Max(1, (long)options.IdleTimeout.TotalMilliseconds);
-        _lifetimeMs = options.ConnectionLifetime == Timeout.InfiniteTimeSpan
+        _lifetimeMs = HttpAsmClientOptions.IsEndless(options.ConnectionLifetime)
             ? 0u
             : (uint)Math.Max(1, (long)options.ConnectionLifetime.TotalMilliseconds);
         // (C2) The drain's limits: a positive window of less than a millisecond still drains (rounded up); zero turns
@@ -317,10 +317,10 @@ internal sealed partial class WorkersEngine : IClientEngine
                    | (options.EnableEarlyData ? Native.UpstreamEarlyData : 0u);
         _h3ConnectTimeoutMs = HandshakeWindow(_connectTimeoutMs);
         _quicIdleMs = QuicIdleTimeout(_keepaliveMs);
-        _pingDelayMs = options.KeepAlivePingDelay == Timeout.InfiniteTimeSpan
+        _pingDelayMs = HttpAsmClientOptions.IsEndless(options.KeepAlivePingDelay)
             ? 0u
             : (uint)Math.Ceiling(options.KeepAlivePingDelay.TotalMilliseconds);
-        _pingTimeoutMs = options.KeepAlivePingTimeout == Timeout.InfiniteTimeSpan
+        _pingTimeoutMs = HttpAsmClientOptions.IsEndless(options.KeepAlivePingTimeout)
             ? uint.MaxValue
             : (uint)Math.Ceiling(options.KeepAlivePingTimeout.TotalMilliseconds);
         _server = StartServer(workers, options.IoBackend);
