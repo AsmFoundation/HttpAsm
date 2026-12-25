@@ -2324,7 +2324,14 @@ read_ready:
     call    ha_conn_close
     jmp     .out
 .drain:
-    ; After a closing response: read and discard until the peer closes.
+    ; After a closing response: read and discard until the peer closes, or the linger ends (ha_conn_expire). (M5's client, C5)
+    ; HA_LINGER_READS reads a turn, and what is left is reported again at the next wait, for the readiness is level-triggered: a peer
+    ; that sends as fast as it is read had the worker for itself here until 2026-12-25, for as long as it liked - every other
+    ; connection of that worker waited, and the linger's end too, which the worker looks at between its turns. (Under io_uring each
+    ; of these reads is a turn of its own.)
+    push    r14                             ; (a register that a system call leaves alone; nothing is called with it here)
+    mov     r14d, HA_LINGER_READS
+.drain_read:
     mov     edi, [r13 + conn.fd]
     mov     rsi, [r13 + conn.rbuf]
     mov     rdx, [r13 + conn.rcap]
@@ -2333,13 +2340,19 @@ read_ready:
     xor     r9d, r9d
     mov     eax, SYS_recvfrom
     syscall
+    cmp     rax, -EINTR
+    je      .drain_read
     test    rax, rax
-    jg      .drain
+    jle     .drained
+    dec     r14d
+    jnz     .drain_read
+.drained:
+    pop     r14
     cmp     rax, -EAGAIN
     je      .out
-    cmp     rax, -EINTR
-    je      .drain
-    jmp     .close
+    test    rax, rax
+    jg      .out                            ; its reads are used up: the rest is the next turn's
+    jmp     .close                          ; the peer closed, or its connection broke
 .deferred_event:
     ; Deferred: only EPOLLRDHUP was asked for. The peer finished sending, but may still read
     ; the answer (a half-close after the request): keep the connection, stop asking. Its FIN

@@ -104,6 +104,7 @@ HA_DEFAULT_IDLE_MS  equ 60000       ; idle and request-head timeout
 HA_DEFAULT_MIN_RATE equ 240         ; octets a second a transfer keeps to earn another idle window
                                     ; (ha_conn_expire; ASP.NET Core Kestrel's MinRequestBodyDataRate)
 HA_LINGER_MS        equ 2000        ; after a closing response: read and discard this long, then close
+HA_LINGER_READS     equ 16          ; (M5's client, C5) and so many reads of such a socket in one turn of its worker (server.asm)
 HA_STOP_GRACE_MS    equ 5000        ; httpasm_server_stop waits this long for in-flight exchanges
 HA_SCHED_REST_MS    equ 1000        ; (C4g) SCHED_BATCH rests this long once a client engine's worker was woken late under it, and
                                     ; twice as long each time after (upstream.asm)
