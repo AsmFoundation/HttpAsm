@@ -47,7 +47,7 @@ internal static partial class AuthenticationHelper
             // The content's digest is asked for only by a server that takes nothing else: reading a whole content before it is sent costs
             // more than the protection is worth where the server offers to do without (qop="auth,auth-int").
             var content = session.WantsContent ? await GetContentDigestAsync(request.Content, session, cancellationToken).ConfigureAwait(false) : null;
-            var value = DigestValue.For(session, request.Method.Method, DigestTarget(request), content);
+            var value = DigestValue.For(session, RequestScratch.NameOf(request.Method), DigestTarget(request), content);
             hop.Authorize(isProxyAuth, value);
             return value;
         }
