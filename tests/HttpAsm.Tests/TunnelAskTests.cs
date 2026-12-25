@@ -992,15 +992,18 @@ public sealed class TunnelAskTests
         Platform.RequireLinuxX64();
         using var origin = new EchoOrigin(Spoken.Http2);
         using var closed = new ManualResetEventSlim();
+        using var questioned = new ManualResetEventSlim();
         using var proxy = new ScriptedProxy(hop =>
         {
             if (hop.Number == 1)
             {
                 if (refused)
                 {
+                    // The refusal has to be read before the reset, which throws away what waits in the socket: then nobody would ask. Its question says that it was. (Until 2026-12-25 a pause
+                    // of 100 ms stood here, and on a machine without time the test waited for that question for ever.)
                     hop.ReadHead();
                     hop.Send("HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n");
-                    Pause.AtLeast(100);
+                    questioned.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken);
                 }
 
                 if (reset)
@@ -1034,6 +1037,7 @@ public sealed class TunnelAskTests
                 }
 
                 asked.Add((ask.Tunnel, Native.Gettid()), TestContext.Current.CancellationToken);
+                questioned.Set();
                 return 1;
             },
         }.Open();
@@ -1043,7 +1047,8 @@ public sealed class TunnelAskTests
             calls = [.. Enumerable.Range(0, 3).Select(i => engine.Send(upstream.Pointer, "GET", $"/{i}"))];
         }
 
-        (ulong tunnel, int thread) = asked.Take(TestContext.Current.CancellationToken);
+        Assert.True(asked.TryTake(out (ulong Tunnel, int Thread) question, TunnelAbi.Patience, TestContext.Current.CancellationToken), "on_tunnel was never asked");
+        (ulong tunnel, int thread) = question;
         Assert.True(closed.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken));
         Assert.Equal(0, engine.Cancel(calls[1]));
         calls[1].Wait();
