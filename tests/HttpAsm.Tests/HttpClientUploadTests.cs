@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Http;
 using System.Net.Security;
@@ -7,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using HttpAsm.Net.Http;
 using RequestBody = HttpAsm.Net.Http.Internal.RequestBody;
+using UploadBody = HttpAsm.Net.Http.Internal.UploadBody;
 
 namespace HttpAsm.Tests;
 
@@ -187,6 +189,266 @@ public sealed class HttpClientUploadTests
         Assert.True(first.Wait(20_000, TestContext.Current.CancellationToken), "the first part never reached the upstream");
         content.Go();
         await Expect(sending, body, HttpAsmClientEngine.Workers, "a content that flushes, then waits");
+    }
+
+    /// <summary>
+    /// (C5) A content that completes its serialization and goes on writing all the same, from a task of its own that nobody waited for, is refused with .NET's exception, whatever it writes and however large, and its request is what it was before.
+    /// Until 2026-12-25 the workers' engine lent such a write to a worker behind the content's last piece, though it had let go of the request's handle, by which the worker gives a piece back; and the blocking engine, where the octets found no room,
+    /// gave the array that it was sending from back to the pool.
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet)]
+    [InlineData(SideBySideHandler.Workers)]
+    [InlineData(SideBySideHandler.Blocking)]
+    public async Task RefusesWhatAContentWritesBehindItsEnd(SideBySideHandler which)
+    {
+        Platform.RequireLinuxX64();
+        byte[] octets = Pattern(20_000);
+        var came = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var may = new SemaphoreSlim(0);
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            byte[] got = ReadWhole(socket);
+            came.TrySetResult();
+            may.Wait(TimeSpan.FromSeconds(20));                             // (the request is under way until then)
+            string said = Digest(got);
+            socket.Send(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {said.Length}\r\n\r\n{said}"));
+            RawUpstream.WaitForClose(socket);
+        });
+        using HttpClient client = SideBySide.Client(which);
+        var content = new KeepingContent(octets);
+        Task<HttpResponseMessage> sending = client.PostAsync($"http://127.0.0.1:{upstream.Port}/", content, TestContext.Current.CancellationToken);
+        await came.Task.WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken);
+        Stream stream = content.Target!;
+        foreach (int size in new[] { 1, 20_000, 3 * UploadBody.PieceSize })
+        {
+            byte[] more = new byte[size];
+            await Assert.ThrowsAsync<ObjectDisposedException>(async () => await stream.WriteAsync(more, TestContext.Current.CancellationToken));
+            Assert.Throws<ObjectDisposedException>(() => stream.Write(more, 0, size));
+        }
+
+        may.Release();
+        using HttpResponseMessage response = await sending;
+        Assert.Equal(Digest(octets), await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+    }
+
+    /// <summary>A request's head and its body, which comes in chunks or with its length.</summary>
+    /// <param name="socket">The connection.</param>
+    /// <param name="head">Called between the two.</param>
+    /// <returns>The body's octets.</returns>
+    private static byte[] ReadWhole(Socket socket, Action? head = null)
+    {
+        (string text, List<byte> rest) = RawUpstream.ReadHead(socket);
+        head?.Invoke();
+        byte[] buffer = new byte[65536];
+        if (text.Contains("\r\nTransfer-Encoding: chunked", StringComparison.OrdinalIgnoreCase))
+        {
+            return StreamOrigin.ReadChunked(socket, rest, buffer, []) ?? [];
+        }
+
+        Assert.True(StreamOrigin.Fill(socket, rest, buffer, (int)RawUpstream.ContentLength(text)));
+        return [.. rest];
+    }
+
+    /// <summary>
+    /// (C5) A content that writes from two tasks at once, which no stream allows, gets a word for it and harms nobody: a write beside one that goes on is refused, and of those that were taken each block goes out whole, in its writer's order, none twice and
+    /// none lost, whoever flushes meanwhile. Until 2026-12-25 both filled one piece of pooled memory, or lent it to a worker twice, and on the lab the process ended with "free(): double free detected".
+    /// </summary>
+    /// <param name="engine">The engine.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task TakesOneWriterAtATime(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        byte[] got = [];
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            for (; ; )
+            {
+                Volatile.Write(ref got, ReadWhole(socket));
+                socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"u8);
+            }
+        });
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1, Engine = engine }));
+        int refused = 0;
+        for (int round = 0; refused == 0 || round < 4; round++)             // (two writes met in the first round of each run on the lab, hundreds of times)
+        {
+            Assert.True(round < 50, "no two writes ever met");
+            var content = new CrossingContent(150, round);
+            using (HttpResponseMessage response = await client.PostAsync($"http://127.0.0.1:{upstream.Port}/", content, TestContext.Current.CancellationToken))
+            {
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            }
+
+            refused += content.Refused;
+            List<int>[] came = [[], []];
+            byte[] octets = Volatile.Read(ref got);
+            for (int at = 0; at < octets.Length;)
+            {
+                int writer = octets[at] - 0xA0;
+                Assert.InRange(writer, 0, 1);
+                came[writer].Add(BinaryPrimitives.ReadInt32LittleEndian(octets.AsSpan(at + 1)));
+                int length = BinaryPrimitives.ReadInt32LittleEndian(octets.AsSpan(at + 5));
+                Assert.InRange(length, 9, octets.Length - at);
+                Assert.Equal(-1, octets.AsSpan(at + 9, length - 9).IndexOfAnyExcept((byte)(0xA0 + writer)));
+                at += length;
+            }
+
+            Assert.Equal(content.Taken[0], came[0]);
+            Assert.Equal(content.Taken[1], came[1]);
+        }
+    }
+
+    /// <summary>A content of two tasks that write blocks at once, and a third that flushes all the while. A block is its writer, its number, its length, and then its writer over and over.</summary>
+    /// <param name="blocks">How many each writes.</param>
+    /// <param name="seed">What their lengths come from.</param>
+    private sealed class CrossingContent(int blocks, int seed) : HttpContent
+    {
+        /// <summary>How many were refused.</summary>
+        private int refused;
+
+        /// <summary>The numbers of the blocks that were taken, by writer.</summary>
+        public List<int>[] Taken { get; } = [[], []];
+
+        /// <summary>How many were refused, for the other's write went on.</summary>
+        public int Refused => refused;
+
+        /// <inheritdoc/>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            using var over = new CancellationTokenSource();
+            Task flushing = Task.Run(async () =>
+            {
+                while (!over.IsCancellationRequested)
+                {
+                    await stream.FlushAsync(CancellationToken.None);
+                    await Task.Yield();
+                }
+            });
+            await Task.WhenAll(Task.Run(() => WriteBlocksAsync(stream, 0)), Task.Run(() => WriteBlocksAsync(stream, 1)));
+            await over.CancelAsync();
+            await flushing;
+        }
+
+        /// <summary>Writes one writer's blocks: most of a few KB, which share a piece with others, some of up to 3 MB, whose memory is lent as it is.</summary>
+        /// <param name="stream">Where to.</param>
+        /// <param name="writer">0 or 1.</param>
+        /// <returns>When each was taken or refused.</returns>
+        private async Task WriteBlocksAsync(Stream stream, int writer)
+        {
+            var random = new Random((seed * 2) + writer);
+            for (int number = 0; number < blocks; number++)
+            {
+                byte[] block = new byte[9 + random.Next(random.Next(20) == 0 ? 3_000_000 : 20_000)];
+                block.AsSpan().Fill((byte)(0xA0 + writer));
+                BinaryPrimitives.WriteInt32LittleEndian(block.AsSpan(1), number);
+                BinaryPrimitives.WriteInt32LittleEndian(block.AsSpan(5), block.Length);
+                try
+                {
+                    await stream.WriteAsync(block);
+                    Taken[writer].Add(number);
+                }
+                catch (InvalidOperationException)
+                {
+                    Interlocked.Increment(ref refused);
+                }
+            }
+        }
+
+        /// <inheritdoc/>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// (C5) Beside a write that waits for room, for its server reads nothing yet, a second one is refused at once, and a flush is no writer: it returns, and whoever writes does it when that write is through. The request goes on as if neither had come.
+    /// </summary>
+    /// <param name="large">The write that waits is one of 32 MiB, lent as it is; else a small one that finds every piece lent.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RefusesAWriteBesideOneThatWaits(bool large)
+    {
+        Platform.RequireLinuxX64();
+        using var may = new ManualResetEventSlim();
+        using var upstream = new RawUpstream((socket, _) =>
+        {
+            string said = Digest(ReadWhole(socket, () => may.Wait(TimeSpan.FromSeconds(20))));
+            socket.Send(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {said.Length}\r\n\r\n{said}"));
+            RawUpstream.WaitForClose(socket);
+        });
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }));
+        byte[] octets = Pattern(32 << 20);
+        var content = new WaitingContent(octets, large ? octets.Length : 10_000, may);
+        using HttpResponseMessage response = await client.PostAsync($"http://127.0.0.1:{upstream.Port}/", content, TestContext.Current.CancellationToken);
+        Assert.Equal(Digest(octets.AsSpan(0, content.Written)), await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+    }
+
+    /// <summary>A content that writes until a write waits, tries another one and a flush beside it, has the server read on, and ends.</summary>
+    /// <param name="octets">What it writes, as much of it as goes before one waits.</param>
+    /// <param name="each">The octets of a write.</param>
+    /// <param name="may">Set when the server is to read on.</param>
+    private sealed class WaitingContent(byte[] octets, int each, ManualResetEventSlim may) : HttpContent
+    {
+        /// <summary>How many octets were written.</summary>
+        public int Written { get; private set; }
+
+        /// <inheritdoc/>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            Task writing;
+            do
+            {
+                writing = stream.WriteAsync(octets.AsMemory(Written, each)).AsTask();
+                Written += each;
+            }
+            while (await Task.WhenAny(writing, Task.Delay(500)) == writing);
+            Assert.Contains("one writer at a time", (await Assert.ThrowsAsync<InvalidOperationException>(async () => await stream.WriteAsync(new byte[1]))).Message, StringComparison.Ordinal);
+            Assert.Throws<InvalidOperationException>(() => stream.Write([1], 0, 1));
+            await stream.FlushAsync();
+            stream.Flush();
+            Assert.False(writing.IsCompleted);
+            may.Set();
+            await writing;
+        }
+
+        /// <inheritdoc/>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    /// <summary>A content that writes its octets, flushes, and keeps the stream when it is done.</summary>
+    /// <param name="octets">The octets.</param>
+    private sealed class KeepingContent(byte[] octets) : HttpContent
+    {
+        /// <summary>What it was written to.</summary>
+        public Stream? Target { get; private set; }
+
+        /// <inheritdoc/>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            Target = stream;
+            await stream.WriteAsync(octets);
+            await stream.FlushAsync();
+        }
+
+        /// <inheritdoc/>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
     }
 
     /// <summary>

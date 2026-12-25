@@ -22,7 +22,7 @@ namespace HttpAsm.Net.Http.Internal;
 /// the kept memory is the content's - so the engines dispose a body only once the library no longer reads it (after
 /// done() for a lent body), and the request, its content with it, must outlive the send, as for any handler. Only the
 /// four exact types are kept: a subclass may override its serialization (a pooled buffer written and then reused),
-/// so it is copied like any content. Not thread-safe, as no stream is.</para>
+/// so it is copied like any content. One writer at a time, as for any stream, and (C5) held to it (<see cref="OneWriter"/>).</para>
 /// </remarks>
 internal sealed class RequestBody : Stream
 {
@@ -49,9 +49,13 @@ internal sealed class RequestBody : Stream
     /// <summary>
     /// (C5) False while the content writes itself: a disposal is the content's own then, and says that it has no more to write, not that nobody reads the body any more. A StreamWriter or a GZipStream around this stream disposes it with
     /// itself, and it is that disposal which writes their last octets. Until 2026-12-25 it gave the octets away, and such a content went out empty, without a word where it declares no length.
+    /// Once it is true the library reads the array, and a write is refused (<see cref="_writer"/>): one that found no room took a larger array and gave this one back to the pool, for others to write into while it was sent.
     /// </summary>
     /// <remarks>The workers' engine sends such a content whole too (<see cref="UploadBody"/>). .NET's handler takes the disposal for misuse, and ends the request's connection by it.</remarks>
     private bool _wrote;
+
+    /// <summary>(C5) Who writes: two at once would give the array back to the pool twice, and another request would send what lies in it.</summary>
+    private OneWriter _writer;
 
     /// <summary>A body for a content that declares <paramref name="declared"/> octets (null: unknown).</summary>
     /// <param name="declared">The content's <see cref="System.Net.Http.Headers.HttpContentHeaders.ContentLength"/>.</param>
@@ -80,7 +84,7 @@ internal sealed class RequestBody : Stream
         try
         {
             await content.CopyToAsync(body, cancellationToken).ConfigureAwait(false);
-            body._wrote = true;
+            body.EndWriting();
             // A content that breaks its declared length would otherwise leave framed by the octets it wrote - other
             // than its headers said ("Sent N request content bytes, but Content-Length promised M" in .NET's own).
             if (body._declared is { } declared && declared != body.BodyLength)
@@ -90,7 +94,7 @@ internal sealed class RequestBody : Stream
         catch (Exception e)
         {
             // The array would otherwise stay rented: nobody else holds the body.
-            body._wrote = true;
+            body.EndWriting();
             body.Dispose();
             ThrowFailure(e);
             throw;
@@ -134,26 +138,53 @@ internal sealed class RequestBody : Stream
     /// <summary>The body's octets.</summary>
     internal int BodyLength => _kept.IsEmpty ? _length : _kept.Length;
 
+    /// <summary>(C5) The content is through: nobody writes any more, and the octets are the engine's from here on. A write that the content did not wait for ends first; it is a copy in memory, so it is waited for awake.</summary>
+    private void EndWriting()
+    {
+        _writer.Close();
+        for (var spin = new SpinWait(); !_writer.TryEnd();)
+            spin.SpinOnce();
+        _wrote = true;
+    }
+
     /// <summary>Takes a write: the content's first write kept as it is when it may be, else copied.</summary>
     /// <param name="memory">The octets, the content's own memory.</param>
     /// <exception cref="HttpRequestException">The body would pass <see cref="Array.MaxLength"/> octets.</exception>
+    /// <exception cref="ObjectDisposedException">(C5) The content had ended already.</exception>
+    /// <exception cref="InvalidOperationException">(C5) Another write goes on still.</exception>
     private void Take(ReadOnlyMemory<byte> memory)
     {
         if (memory.IsEmpty)
             return;
-        if (_keeping)
+        _writer.EnterWrite();
+        try
         {
-            // The first octets of a content that serializes its own immutable buffer: kept, never copied.
-            _keeping = false;
-            _kept = memory;
-            return;
-        }
+            if (_keeping)
+            {
+                // The first octets of a content that serializes its own immutable buffer: kept, never copied.
+                _keeping = false;
+                _kept = memory;
+                return;
+            }
 
-        Copy(memory.Span);
+            Copy(memory.Span);
+        }
+        finally
+        {
+            LeaveWrite();
+        }
+    }
+
+    /// <summary>(C5) Whoever wrote leaves. A flush that was asked for meanwhile has nothing to do here (<see cref="Flush"/>).</summary>
+    private void LeaveWrite()
+    {
+        while (_writer.LeaveWrite())
+        {
+        }
     }
 
     /// <summary>Copies octets after the body's, first copying a kept first write - a second write means the body is
-    /// not one piece of the content's memory after all.</summary>
+    /// not one piece of the content's memory after all. (C5) By whoever is in (<see cref="_writer"/>).</summary>
     /// <param name="octets">The octets.</param>
     /// <exception cref="HttpRequestException">The body would pass <see cref="Array.MaxLength"/> octets.</exception>
     private void Copy(ReadOnlySpan<byte> octets)
@@ -177,7 +208,22 @@ internal sealed class RequestBody : Stream
     /// <summary>Takes octets, copying them (a span cannot be kept).</summary>
     /// <param name="buffer">The octets.</param>
     /// <exception cref="HttpRequestException">The body would pass <see cref="Array.MaxLength"/> octets.</exception>
-    public override void Write(ReadOnlySpan<byte> buffer) => Copy(buffer);
+    /// <exception cref="ObjectDisposedException">(C5) The content had ended already.</exception>
+    /// <exception cref="InvalidOperationException">(C5) Another write goes on still.</exception>
+    public override void Write(ReadOnlySpan<byte> buffer)
+    {
+        if (buffer.IsEmpty)
+            return;
+        _writer.EnterWrite();
+        try
+        {
+            Copy(buffer);
+        }
+        finally
+        {
+            LeaveWrite();
+        }
+    }
 
     /// <summary>Takes octets: kept when they are the first write of a content that may be kept, else copied.</summary>
     /// <param name="buffer">The array.</param>

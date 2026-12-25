@@ -32,7 +32,7 @@ namespace HttpAsm.Net.Http.Internal;
 /// bodies. Until the post there is no request in a worker: a cancel or a failure then ends the request here.
 /// </para>
 /// <para>
-/// Threads: the content writes from its own (one writer at a time, as for any stream); the worker gives pieces back on
+/// Threads: the content writes from its own (one writer at a time, as for any stream, and (C5) held to it: <see cref="OneWriter"/>); the worker gives pieces back on
 /// its thread (<see cref="Returned"/>) and ends the upload with the request's final status (<see cref="End"/>). The gate
 /// serializes the sends with that end - no piece is sent after the upload's final status, the library's rule - and a
 /// write after it fails (<see cref="UploadEndedException"/>).
@@ -98,6 +98,9 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <summary>The pieces lent and not back yet (at most <see cref="Window"/>), so on_sent's pointer finds its piece.</summary>
     private readonly UploadPiece?[] _lent = new UploadPiece?[Window];
 
+    /// <summary>(C5) Who is at the stream: what is "the writer's alone" below belongs to whoever is in here.</summary>
+    private OneWriter _writer;
+
     /// <summary>The piece being filled, or null (the writer's alone).</summary>
     private UploadPiece? _current;
 
@@ -113,7 +116,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <summary>The request's final status came - head()'s, or that of an answer's body which streams -: nothing more is sent (under the gate).</summary>
     private bool _ended;
 
-    /// <summary>The writer ended (under the gate).</summary>
+    /// <summary>The writer ended (under the gate): no piece is lent any more, for the request's handle, by which the worker gives one back, may be another request's by then.</summary>
     private bool _writerDone;
 
     /// <summary>The handle's reference went (under the gate): once.</summary>
@@ -171,6 +174,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
             if (expect && !await MayWriteAsync(token).ConfigureAwait(false))
                 return;
             await content.CopyToAsync(this, token).ConfigureAwait(false);
+            await EndWritingAsync().ConfigureAwait(false);
             if (declared is { } length && length != _written)
                 throw new HttpRequestException($"The request's content wrote {_written} octets, but its Content-Length declared {length}.");
             // The last write completed the declared length and went as the last piece itself: the body is whole.
@@ -200,7 +204,40 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
         }
         finally
         {
+            // (C5) For a content that failed, or was given up: a task of its own may write still, into the piece that goes back to the pool here. The request has ended by now, or was told to, so no write waits for long.
+            await EndWritingAsync().ConfigureAwait(false);
             Finish();
+        }
+    }
+
+    /// <summary>(C5) The content is through: nobody new writes, and a write that it did not wait for is waited for here, so that what is left in the piece being filled is this method's caller's alone, for good. At once, where the content wrote as
+    /// contents do.</summary>
+    /// <returns>When nobody is at the stream any more. Asked again, at once.</returns>
+    private async ValueTask EndWritingAsync()
+    {
+        _writer.Close();
+        for (var spin = new SpinWait(); !_writer.TryEnd();)
+        {
+            if (spin.NextSpinWillYield)
+                await Task.Delay(1).ConfigureAwait(false);                  // (such a write may wait for room, as long as the server takes to read)
+            else
+                spin.SpinOnce();
+        }
+    }
+
+    /// <summary>(C5) Whoever wrote leaves, and does the flush that somebody asked for meanwhile (<see cref="Flush"/>).</summary>
+    private void LeaveWrite()
+    {
+        while (_writer.LeaveWrite())
+        {
+            try
+            {
+                FlushHeld();
+            }
+            catch (UploadEndedException)
+            {
+                // The write itself went well, and whoever asked for the flush is gone: the next write hears that the request ended.
+            }
         }
     }
 
@@ -243,22 +280,32 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <returns>When every octet is in a piece, or left from the write's own memory.</returns>
     /// <exception cref="HttpRequestException">The content wrote past its declared length.</exception>
     /// <exception cref="UploadEndedException">The request ended.</exception>
+    /// <exception cref="ObjectDisposedException">(C5) The content had ended already.</exception>
+    /// <exception cref="InvalidOperationException">(C5) Another write goes on still.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled.</exception>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask WriteCoreAsync(ReadOnlyMemory<byte> buffer, CancellationToken token)
     {
-        while (!buffer.IsEmpty)
+        _writer.EnterWrite();
+        try
         {
-            // A large write goes as it is: the copy into pieces is what such a write costs most (a MemoryStream's
-            // CopyToAsync writes its whole buffer at once). A partial piece ahead of it is topped up first (Copy).
-            if (buffer.Length >= DirectSize && _current is not { Filled: > 0 })
+            while (!buffer.IsEmpty)
             {
-                await LendDirectAsync(buffer, token).ConfigureAwait(false);
-                return;
+                // A large write goes as it is: the copy into pieces is what such a write costs most (a MemoryStream's
+                // CopyToAsync writes its whole buffer at once). A partial piece ahead of it is topped up first (Copy).
+                if (buffer.Length >= DirectSize && _current is not { Filled: > 0 })
+                {
+                    await LendDirectAsync(buffer, token).ConfigureAwait(false);
+                    return;
+                }
+                // A small piece first, unless this upload outgrew them or the write would (Copy grows a small one anyway).
+                _current ??= await TakeAsync(token, large: _grown || buffer.Length >= FirstPieceSize).ConfigureAwait(false);
+                buffer = buffer[Copy(buffer.Span)..];
             }
-            // A small piece first, unless this upload outgrew them or the write would (Copy grows a small one anyway).
-            _current ??= await TakeAsync(token, large: _grown || buffer.Length >= FirstPieceSize).ConfigureAwait(false);
-            buffer = buffer[Copy(buffer.Span)..];
+        }
+        finally
+        {
+            LeaveWrite();
         }
     }
 
@@ -378,7 +425,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
         int refused;
         lock (_gate)
         {
-            if (_ended || _status < 0)
+            if (_ended || _status < 0 || _writerDone)
             {
                 refused = _status < 0 ? _status : Ecanceled;
             }
@@ -417,16 +464,28 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <param name="buffer">The octets.</param>
     /// <exception cref="HttpRequestException">The content wrote past its declared length.</exception>
     /// <exception cref="UploadEndedException">The request ended.</exception>
+    /// <exception cref="ObjectDisposedException">(C5) The content had ended already.</exception>
+    /// <exception cref="InvalidOperationException">(C5) Another write goes on still.</exception>
     public override void Write(ReadOnlySpan<byte> buffer)
     {
-        while (!buffer.IsEmpty)
+        if (buffer.IsEmpty)
+            return;
+        _writer.EnterWrite();
+        try
         {
-            if (_current is null)
+            while (!buffer.IsEmpty)
             {
-                _room.Wait();
-                _current = Rented(large: _grown || buffer.Length >= FirstPieceSize);
+                if (_current is null)
+                {
+                    _room.Wait();
+                    _current = Rented(large: _grown || buffer.Length >= FirstPieceSize);
+                }
+                buffer = buffer[Copy(buffer)..];
             }
-            buffer = buffer[Copy(buffer)..];
+        }
+        finally
+        {
+            LeaveWrite();
         }
     }
 
@@ -440,9 +499,25 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
 
     /// <summary>A flush sends what was written: the piece being filled is lent now, partial (an interactive content's
     /// octets leave when it says so, not when a piece fills) - the upload posted first when it was not. (C5) Before the first octet it sends the request's head by itself, as with .NET's handler: who flushes with nothing to say yet wants the server to hear of the
-    /// request, for it may speak first. gRPC's clients open every stream of messages so.</summary>
+    /// request, for it may speak first. gRPC's clients open every stream of messages so. (C5) Beside a write - a timer's flush - it is the writer who does it, as it leaves (<see cref="OneWriter"/>).</summary>
     /// <exception cref="UploadEndedException">The request ended.</exception>
     public override void Flush()
+    {
+        if (!_writer.TryEnterFlush())
+            return;
+        try
+        {
+            FlushHeld();
+        }
+        finally
+        {
+            _writer.LeaveFlush();
+        }
+    }
+
+    /// <summary>The flush itself, by whoever is at the stream: <see cref="Flush"/>, or a writer who leaves (<see cref="LeaveWrite"/>).</summary>
+    /// <exception cref="UploadEndedException">The request ended.</exception>
+    private void FlushHeld()
     {
         if (_current is { Filled: > 0 })
         {
@@ -537,7 +612,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     {
         int status;
         lock (_gate)
-            status = _ended || _status < 0 ? (_status < 0 ? _status : Ecanceled) : 0;
+            status = _ended || _status < 0 || _writerDone ? (_status < 0 ? _status : Ecanceled) : 0;
         if (status != 0)
         {
             _room.Release();
@@ -557,7 +632,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
         int refused;
         lock (_gate)
         {
-            if (_ended || _status < 0)
+            if (_ended || _status < 0 || _writerDone)
             {
                 refused = _status < 0 ? _status : Ecanceled;
             }
