@@ -64,7 +64,8 @@ connection.** It is a callback the program sets, never on by default, and a NoKe
 - **How much of a compressed answer to read:** a few octets can stand for gigabytes, and `HttpAsmHandler` decodes what it is
   asked to read. It decodes nothing ahead of its reader and holds 22 MiB at the most for each coding of a content, what br's largest
   window takes, and undoes four codings at the most; `HttpClient.MaxResponseContentBufferSize` bounds what HttpClient's own methods
-  read. See [Content codings](httpclient.md#content-codings).
+  read. See [Content codings](httpclient.md#content-codings). Under the `Blocking` engine that bound comes too late: it reads every
+  answer whole first, up to 2 GB ([the engines](httpclient.md#the-engines)).
 
 ## Algorithms refused
 

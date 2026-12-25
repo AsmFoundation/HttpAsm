@@ -405,6 +405,10 @@ Footgun: under `Blocking`, every request in flight holds a thread-pool thread fo
 threads slowly: 256 requests at a time to a server that takes 50 ms for each went through at 143 a second, where that server allows
 5,120 and `Workers` reached them ([the measurement](../benchmarks/httpclient.md#in-the-clear)).
 
+Footgun: `Blocking` reads an answer whole before the program sees its head, and holds it in memory till then: 2 GB, if the server
+sends so much. `HttpClient.MaxResponseContentBufferSize` does not make it less, nor does reading the answer as a stream. Choose
+`Workers` for servers that are not your own: it holds back what nobody has read yet.
+
 ## The options
 
 | `HttpAsmClientOptions` | Default | `SocketsHttpHandler`'s counterpart |
