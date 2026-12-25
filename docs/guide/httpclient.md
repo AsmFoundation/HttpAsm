@@ -476,7 +476,9 @@ The handler copies the options when it is built: changing them afterwards change
 [moves over](httpclient-moving.md). One default differs between the two classes, the content codings': .NET's name begins with none.
 
 - **No response timeout of its own**, as with .NET's handler: `HttpClient.Timeout` and the request's token end a
-  request at once - in the worker, its connection closed rather than kept busy.
+  request at once - in the worker, its connection closed rather than kept busy. Footgun: both count until the answer is
+  handed over, and with `ResponseHeadersRead` or `GetStreamAsync` that is at its head. From there a server that says nothing
+  more holds its reader until the token of that read is cancelled: give each `ReadAsync` one.
 - **A connect that fails fails its request at once** ([what a program catches](#when-a-request-fails)); the next request
   dials again.
 - **A connection that the server closed while it idled fails no request.** Its end is seen before anything is sent, and the
@@ -525,7 +527,7 @@ exception's message names the library's own code.
 | The connection ended before the answer did | `HttpRequestException`: `ResponseEnded` | `HttpIOException` |
 | What came is no HTTP, or has [a form that is refused](httpclient-moving.md#messages) | `HttpRequestException`: `InvalidResponse` | `HttpIOException` |
 | The request's header fields come to more than an HTTP/2 or HTTP/3 server says that it takes. Nothing was sent, and the message has the number | `HttpRequestException` | - |
-| A head of more than 64 KiB or 128 fields (255 over HTTP/2 and HTTP/3), or 64 KiB of interim answers (1xx) | `HttpRequestException`: `ConfigurationLimitExceeded` | - |
+| A head of more than 64 KiB or 128 fields (255 over HTTP/2 and HTTP/3), or 64 KiB of interim answers (1xx); under `Blocking` a content of more than 2 GB | `HttpRequestException`: `ConfigurationLimitExceeded` | - |
 | Over HTTP/2 or HTTP/3 the server broke the request off, or ended the connection, by an error code; or it broke a rule itself | `HttpRequestException`: `HttpProtocolError` | `HttpProtocolException`, the code in its `ErrorCode` |
 | The server said that it did nothing with the request: four times, or once of a [content that cannot be asked again](#request-bodies) | `HttpRequestException`: `HttpProtocolError` | `HttpProtocolException`: `REFUSED_STREAM` (7) or `H3_REQUEST_REJECTED` (0x10b) |
 | It left a keep-alive ping unanswered | `HttpRequestException`: `HttpProtocolError` | `HttpProtocolException`: `PROTOCOL_ERROR` (1), as .NET's; over HTTP/3, where QUIC gives a silent connection up, `HttpIOException` |

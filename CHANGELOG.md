@@ -13,7 +13,7 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 ### Added: redirects, cookies, credentials, proxies and content codings in the `HttpClient` handler (2026-12-25)
 
 `HttpAsmHandler` does above the connection what an application expects of .NET's handler. Each part began as .NET's own code (dotnet/runtime v10.0.16, MIT: `THIRD-PARTY-NOTICES.txt`); what computes in it is the
-library's now, and tests run .NET's handler beside this one. Where the two differ it is on purpose, and [the guide](docs/guide/httpclient.md) says where, and why.
+library's now, and tests run .NET's handler beside this one. Where the two differ, [Coming from SocketsHttpHandler](docs/guide/httpclient-moving.md) says how, and why, and what is not there yet.
 
 - **Compressed answers are read as text:** gzip, deflate, Brotli and Zstandard, asked for and undone where nobody says otherwise (.NET's handler does so once it is told). A request that names its own
   `Accept-Encoding` gets its answer as it came. `HttpAsmClientOptions.Decompression` sets the codings, and .NET's rule with them.
