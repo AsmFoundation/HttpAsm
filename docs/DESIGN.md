@@ -12755,10 +12755,29 @@ The second was built. `System.Net.Cookie` would have saved two types and cost th
 - **A content in two places at once.** Over HTTP/2 and HTTP/3 a server may answer before it has read the content. That ended the upload, but not the content's own code, which was still in a read of the program's stream; a 307 sent the same content again, which set the stream back to its beginning under that read.
   (`ReadsAContentFromOnePlaceAtATime` saw both there; its server got the content whole by luck.) The workers' engine now remembers a content whose writing outlived its request, and sends it again once that has ended (`s_writing`). .NET's handler waits for the end of its own contents before it hands an answer over, and of a program's own type not at all.
 - **A hop that nobody waits for.** Only the outermost handler asked the token, so a request cancelled while its redirect came was posted all the same, and the server carried it out: a second POST, perhaps. The stage asks before each hop. Every stage that repeats a request has to.
+- **A cancel had two names.** .NET's handler ends a cancelled request with `TaskCanceledException` wherever it was. Ours threw its base class from the blocking engine, from a body's reads and copies and between two hops: whoever catches the derived one around a handler without an `HttpClient`, or disposes the
+  client under a request, was passed by. One place makes it now (`Errors.Cancelled`).
 - **The blocking engine could not end a request that had begun,** whether by a token or by `HttpClient.Timeout`: a server that said nothing held the first run of these tests for twenty minutes. The library's client has got a cancel for it since (d3d496ef).
 
 *.NET's own cases* (v10.0.16: `HttpClientHandlerTest.AutoRedirect.cs`, `.Cookies.cs`, what `RemoteServer.cs`, `IdnaProtocolTests.cs` and `SocketsHttpHandlerTest.cs` ask of redirects and cookies) were gone through one by one, and became cases of these tests. Left out: metrics and
-diagnostics (C6), a redirect through a proxy (with the proxies' part), a 401's second request (with the credentials').
+diagnostics (C6), and a redirect through a proxy (with the proxies' part).
+
+*What it costs* is counted, not timed: seven others used the lab's machine all the while, so `httpclient.sh` learned to count the client's own instructions over its timed window (`COUNT=on`). One core, HTTP/1.1 in the clear, 32 requests in flight, on a Xeon E5-2690 v2
+(`benchmarks/results/2026-12-25-0003-httpclient.md`; from round to round within one or two in a hundred, the blocking engine's within six):
+
+| own instructions a request | .NET's handler | workers | workers before this part | blocking | blocking before |
+|---|---:|---:|---:|---:|---:|
+| that needs neither | 17,496 | 18,679 | 17,573 | 19,530 | 17,961 |
+| that takes a cookie along | 22,042 | 20,104 | | 20,342 | |
+| that is sent on once | 35,767 | 40,982 | | 41,347 | |
+
+- **A request that needs neither pays 1,100** over the workers, and 200 octets of garbage: nearly all of it is the frame of one more `await`, which .NET's chain has at the same place; the empty store and the look for Set-Cookie are some 100. Every stage above the connection costs as much. Where the
+  whole chain's figures ask for less, the stages have to share one frame.
+- **A cookie costs 1,400 more than none,** .NET's 4,500.
+- **A redirect costs 3,600 more than two requests that need neither,** .NET's 800. Most of the difference is the library's: by the profile it takes 3,100 to read the request's URI and the Location octet by octet and to write the next URI, which `Uri` then reads again, as it does in .NET's handler.
+  The stage's own time for a redirect is 1.6 microseconds, in a request of some 100, on no hot path: left as it is.
+
+By the clock of that crowded machine the workers' engine took less CPU than .NET's handler in each of the ten rounds: 1.9 to 2.3 times less for a request that needs neither, 1.2 to 2.1 for a redirect, 1.2 to 2.2 for a cookie.
 
 **C5, credentials** (2026-12-24, branch `c5-credentials`: 6288371c, e2559a4a, fdb26a10 and what follows them). Stage 1a, what computes: MD5 (`crypto/md5.asm`), the reader of challenges and the choice among them
 (`semantics/challenge.asm`), Basic (`basic.asm`), Digest (`digest.asm`), 26 functions of the C ABI in `httpasm.h`'s section "HTTP authentication" and under "Hashes". What it does for a reader is on the page
