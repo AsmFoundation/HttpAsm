@@ -13091,7 +13091,7 @@ int httpasm_tls_server_end_point(const uint8_t *certificate, size_t length, uint
 - **What it costs,** counted with callgrind on a C client that posts `GET /bytes/128` (`benchmarks/upstream/cost.sh`; `benchmarks/results/2026-12-25-0406-upstream-cost.md`): a request that needs neither runs 41 to 64 instructions more
   than before both changes, 22 to 42 of them for the pins and 17 to 26 for the look at its fields, of 2,752 (HTTP/1.1, 32 in flight) to 16,601 (HTTP/3, one). One that brings an `Authorization` of 135 octets runs some 320 more
   over HTTP/1.1 and 490 over HTTP/2 and HTTP/3; most of these are octets that `rep stosb` zeroes, counted one by one. With `HTTPASM_REQUEST_PIN` an answer costs 109 more since the last word pins too, for both of its
-  fields are looked for.
+  fields are looked for. In 18 paired rounds on the lab, alone there, none of it showed in time: medians of 0.99 to 1.04 over what was before, and 0.99 to 1.04 for one library against itself.
 - **Traps.**
   - *A freed block that nobody sees proves nothing.* The C library gives a large block a mapping of its own at first, and `free` unmaps it: four of the wipes could be taken out and `leftovers` stayed clean. In a program that has
     freed one before, the next such block is the heap's, and stays. The check takes everything from one heap now (`mallopt`: no mappings, no trimming, one arena).
