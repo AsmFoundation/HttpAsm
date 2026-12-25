@@ -12950,6 +12950,20 @@ make one, through a type that .NET keeps to itself.
   within the stop's grace, and its dial waits for that answer. A value that no field may have is refused by the library, and the dial is told that there is none. Every value is wiped once the library has it.
 - **The blocking engine** goes through no proxy. It refuses the request in words that name the proxy, the server and both ways out, and sends nothing: to go to the server directly is what the program, or its machine's settings, ruled out.
 
+**.NET's own tests of its proxies** (its `HttpClientHandlerTest.Proxy.cs`, `HttpClientHandlerTest.DefaultProxyCredentials.cs`, `SocksProxyTest.cs`, and what `SocketsHttpHandlerTest.cs` and `HttpConnectionKeyTest.cs` have of them), gone through name by name: each has its
+like in the classes below, where both handlers are held to it. Left out are `WinHttpHandler`'s (`Proxy_SslProxyUnsupported_Throws`), Windows' lists of proxies (`MultiProxy_PAC_Failover_Succeeds`), `WebRequest.DefaultWebProxy`'s, and `HttpEnvironmentProxyTest`: the class
+that reads the environment is .NET's own and chooses for both handlers, so one run through each is enough (`FindsTheSystemsProxyInTheEnvironment`). Its activities and metrics are C6's.
+
+**Against other people's proxies** (`tests/interop/proxies/run.sh`, on the lab, 2026-12-25): squid 6.13 (in the clear and over TLS, open, and asking in Basic, Digest, NTLM and Negotiate, the last two judged by Samba 4.22.11), tinyproxy 1.11.2, microsocks 1.0.5 and
+OpenSSH 10.0p2's `ssh -D` in SOCKS 4, 4a and 5; behind them nginx 1.26.3 and httpasm-serve. Files compared octet by octet, 640 requests at 32 at once, contents of up to 3 MB given back, over HTTP/1.1 and HTTP/2, in the clear and over TLS, and refusals by their names:
+182 of 182 cases with our handler, 150 of 155 with .NET's. With GSS-API's NTLM (gss-ntlmssp 1.2.0) in the place of .NET's own: 96 of 96 of squid's, .NET's 73 of 75. What it showed:
+
+- **Squid reads 65,535 octets of a content that it refuses, and no more,** though its 407 says that the connection stays; it never answers the next request there (seen with a raw socket: 65,000 octets do, 70,000 do not). So a larger content in the first request through such a
+  proxy ends with the request's own timeout, over either handler. A request whose content waits for the proxy's word (Expect: 100-continue) gets through, for the next one takes another connection; the guide says so. NTLM and Negotiate have to stay on theirs: there only a
+  connection that was let in before carries a large content. (curl sends NTLM's first message without the content; .NET's handler does not, nor does ours.) .NET's handler, which keeps nothing of a proxy's, meets this with each large content: two of its failures.
+- **tinyproxy closes with a refusal, and does not read on:** the reset may overtake the 407. .NET's other three failures are of requests that tinyproxy reads: an answer that ended too soon, twice, and a content whose connection broke.
+- **Squid's own NTLM helper, `ntlm_fake_auth`,** sends a challenge whose target name lies outside of the message. Ours takes that for no challenge and hands the 407 on; .NET's own NTLM throws `ArgumentOutOfRangeException` out of the request.
+
 What a program catches, held to .NET's handler case by case (`HttpClientProxyTests`, `HttpClientSocksTests`, `HttpClientProxyAuthenticationTests`):
 
 | What failed | `HttpRequestError` | Inside |

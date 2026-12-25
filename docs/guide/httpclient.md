@@ -193,12 +193,14 @@ The address says how the proxy is spoken to:
   offers that there are credentials for. They are looked up by the proxy's address, never by the server's. What it took once goes
   with every later request and every later tunnel. A second refusal stands: it is the answer of a request that the proxy reads,
   and the end of a tunnel. A request that the proxy reads is sent again with its content, so one whose content can be read
-  only once fails there unless the proxy took the credentials before, or the request has `ExpectContinue`.
+  only once fails there unless the proxy took the credentials before, or the request has `ExpectContinue`. Set that for a
+  content of more than 64 KiB too, where it may be the first thing such a proxy sees: squid stops reading a content that it
+  refused there, and the request would wait until its timeout.
 - **When the way fails,** the exception says so as .NET's handler does. A proxy that would not open the tunnel is a
   `ProxyTunnelError`, with its status in `StatusCode`; one that was not found, not reached or not trusted a
-  `NameResolutionError`, a `ConnectionError` or a `SecureConnectionError`. The message names the proxy. The server got nothing
-  of such a request, so it can go again, whatever its method. What a proxy that reads the requests says for itself, a 502 say,
-  is an answer like any other.
+  `NameResolutionError`, a `ConnectionError` or a `SecureConnectionError`. The message names the proxy. Such a request can
+  safely go again, whatever its method. What a proxy that reads the requests says for itself, a 502 say, is an answer like any
+  other.
 - **The `Blocking` engine goes through no proxy.** It refuses a request that has one before it (`NotSupportedException`): it does
   not go around it.
 
