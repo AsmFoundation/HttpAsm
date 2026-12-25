@@ -315,32 +315,42 @@ internal sealed class BlockingEngine : IClientEngine
             }
             if (result == 0)
             {
-                // The response's pointers are into the client's buffer: copy the body and build the message before
-                // the client goes back to the pool, where another thread may use it at once.
-                // A large body into a pooled array its content gives back once read (ResponseBuilder.Content).
-                var copy = ResponseBuilder.Content(new ReadOnlySpan<byte>(answer.Body, checked((int)answer.BodyLength)));
-                var response = ResponseBuilder.Build(request, &answer.Head, copy, pool.Cookies);
-                if (answer.TrailerCount != 0)
-                    Trailers.Add(response, answer.Trailers, answer.TrailerCount);
-                // (C1) A request that asked to close (no reuse) leaves its client closed whatever the answer said: the
-                // library closes the socket after it, and a client kept would answer the next request -ENOTCONN.
-                // (C5) Nor is one kept, for anybody, whose token was cancelled: the callback may have come behind the answer, and a cancelled client is so for good - the next request's would fail by it.
-                var lives = (answer.Head.Flags & Native.HeadKeepAlive) != 0 && !closes && !cancellationToken.IsCancellationRequested;
-                // (C5) A word of NTLM's or Negotiate's: its client waits, in the hop's hands, for the next message or for a look at the server's proof.
-                if (hop is not null && Speaks(&answer.Head))
+                try
                 {
-                    hop.EndPoint = EndPointOf(client);
-                    if (lives)
+                    // The response's pointers are into the client's buffer: copy the body and build the message before
+                    // the client goes back to the pool, where another thread may use it at once.
+                    // A large body into a pooled array its content gives back once read (ResponseBuilder.Content).
+                    var copy = ResponseBuilder.Content(new ReadOnlySpan<byte>(answer.Body, checked((int)answer.BodyLength)));
+                    var response = ResponseBuilder.Build(request, &answer.Head, copy, pool.Cookies);
+                    if (answer.TrailerCount != 0)
+                        Trailers.Add(response, answer.Trailers, answer.TrailerCount);
+                    // (C1) A request that asked to close (no reuse) leaves its client closed whatever the answer said: the
+                    // library closes the socket after it, and a client kept would answer the next request -ENOTCONN.
+                    // (C5) Nor is one kept, for anybody, whose token was cancelled: the callback may have come behind the answer, and a cancelled client is so for good - the next request's would fail by it.
+                    var lives = (answer.Head.Flags & Native.HeadKeepAlive) != 0 && !closes && !cancellationToken.IsCancellationRequested;
+                    // (C5) A word of NTLM's or Negotiate's: its client waits, in the hop's hands, for the next message or for a look at the server's proof.
+                    if (hop is not null && Speaks(&answer.Head))
                     {
-                        hop.Kept = new PinnedClient(pool, lease, origin);
-                        return response;
+                        hop.EndPoint = EndPointOf(client);
+                        if (lives)
+                        {
+                            hop.Kept = new PinnedClient(pool, lease, origin);
+                            return response;
+                        }
                     }
+                    if (lives && pool.Reuses)
+                        pool.Return(lease);
+                    else
+                        pool.Discard(client);
+                    return response;
                 }
-                if (lives && pool.Reuses)
-                    pool.Return(lease);
-                else
+                catch
+                {
+                    // (C5) Nothing was made of what came: there is no memory for its content, as a rule. The client goes, and its connection with it: it holds all of that answer, and nobody else knows of it. (Until 2026-12-25 it
+                    // stayed, socket and answer, for as long as the process: with the program that has no memory to lose.)
                     pool.Discard(client);
-                return response;
+                    throw;
+                }
             }
             pool.Discard(client);
             if (result == Ecanceled)
@@ -602,8 +612,9 @@ internal sealed class BlockingEngine : IClientEngine
             Reuses = options.ReusesConnections;
             Codings = options.AskedCodings;
             Cookies = options.Cookies;
-            _idleMs = options.IdleTimeout == Timeout.InfiniteTimeSpan ? 0 : (long)options.IdleTimeout.TotalMilliseconds;
-            _lifetimeMs = options.ConnectionLifetime == Timeout.InfiniteTimeSpan ? 0 : (long)options.ConnectionLifetime.TotalMilliseconds;
+            // (a window of less than a millisecond is one, as the workers' engine has it: 0 is none)
+            _idleMs = options.IdleTimeout == Timeout.InfiniteTimeSpan ? 0 : Math.Max(1, (long)options.IdleTimeout.TotalMilliseconds);
+            _lifetimeMs = options.ConnectionLifetime == Timeout.InfiniteTimeSpan ? 0 : Math.Max(1, (long)options.ConnectionLifetime.TotalMilliseconds);
         }
 
         /// <summary>(C1) Whether a client may carry another request (no zero window): when not, each request asks the
@@ -647,9 +658,12 @@ internal sealed class BlockingEngine : IClientEngine
             if (_origin.Tls)
                 _engine.TlsSetup().OptionsFor(_origin.Host, _origin.HostIsAddress);
             var client = Native.ClientCreate();
-            return client != 0
-                ? new Lease(client, client, false, now)
-                : throw Errors.Failure(-12, $"HttpAsm's client could not connect to {_origin.Authority}");
+            if (client == 0)
+                throw Errors.Failure(-12, $"HttpAsm's client could not connect to {_origin.Authority}");
+            // (C5) An answer is read whole here, into the library's memory first: one that no array of .NET's can hold ends as soon as it is known for one, where it would else grow for as long as its server sends. (HttpClient's own bound,
+            // MaxResponseContentBufferSize, is as large by default, and sees an answer only once it is here.)
+            Native.ClientLimit(client, (nuint)Array.MaxLength, 0);
+            return new Lease(client, client, false, now);
         }
 
         /// <summary>(C5) A new client's connection - (C1) over TLS for an https origin: the connect, then the whole handshake, inside the connect timeout.</summary>

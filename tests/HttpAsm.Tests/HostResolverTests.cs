@@ -13,6 +13,9 @@ namespace HttpAsm.Tests;
 /// </summary>
 public sealed class HostResolverTests
 {
+    /// <summary>When a question that should have its answer by now has failed: these tests ask name servers that say nothing.</summary>
+    private static readonly TimeSpan Soon = TimeSpan.FromSeconds(20);
+
     /// <summary>A lookup that answers each name with the addresses given and counts its calls.</summary>
     private sealed class Lookup(params IPAddress[] answer)
     {
@@ -40,7 +43,7 @@ public sealed class HostResolverTests
     {
         long now = 1_000;
         var lookup = new Lookup(IPAddress.Parse("10.0.0.1"));
-        var names = new HostResolver(lookup.Resolve, () => now);
+        var names = new HostResolver(lookup.Resolve, () => now) { Patience = Timeout.InfiniteTimeSpan };
         var token = TestContext.Current.CancellationToken;
 
         Assert.Equal(IPAddress.Parse("10.0.0.1"), await names.ResolveAsync("example.test", token));
@@ -59,7 +62,7 @@ public sealed class HostResolverTests
     public async Task LooksANameUpAgainOnceForgotten()
     {
         var lookup = new Lookup(IPAddress.Parse("10.0.0.1"));
-        var names = new HostResolver(lookup.Resolve, () => 0);
+        var names = new HostResolver(lookup.Resolve, () => 0) { Patience = Timeout.InfiniteTimeSpan };
         var token = TestContext.Current.CancellationToken;
         await names.ResolveAsync("a.test", token);
         await names.ResolveAsync("b.test", token);
@@ -73,31 +76,151 @@ public sealed class HostResolverTests
     }
 
     /// <summary>
-    /// (C5) Of two lookups of a name at once the later answer is kept, and what was made of the other one's is over with it: whoever kept that asks again (<see cref="HostResolver.Holds"/>), so that no two addresses of one name are in use for the
-    /// rest of a minute. An address that was forgotten is over for everybody who has it, and one that was looked up since is not.
+    /// (C5) A crowd that asks for one name at once - the first requests of a program, or those that come as its minute ends - waits for one lookup, and all of it gets the same answer. Whoever gives up ends its own waiting alone. (Until 2026-12-25
+    /// each of them began a lookup of its own; .NET's Dns runs those of one name one after another, and the last of the crowd waited for all.)
     /// </summary>
     [Fact]
-    public async Task KeepsTheLaterOfTwoLookupsAlone()
+    public async Task LooksANameUpOnceForACrowd()
     {
         CancellationToken token = TestContext.Current.CancellationToken;
-        var answers = new Queue<TaskCompletionSource<IPAddress[]>>([new(), new()]);
-        TaskCompletionSource<IPAddress[]>[] both = [.. answers];
-        var names = new HostResolver((_, _) => answers.Dequeue().Task, () => 0);
-        ValueTask<KeptAddress> one = names.KeptAsync("a.test", token), two = names.KeptAsync("a.test", token);
+        long now = 0;
+        int calls = 0;
+        TaskCompletionSource<IPAddress[]> answer = new();
+        var names = new HostResolver((_, _) =>
+        {
+            Interlocked.Increment(ref calls);
+            return Volatile.Read(ref answer).Task;
+        }, () => Volatile.Read(ref now)) { Patience = Timeout.InfiniteTimeSpan };
 
-        both[0].SetResult([IPAddress.Parse("10.0.0.1")]);
-        KeptAddress first = await one;
+        for (int round = 1; round <= 2; round++)                            // (the second one has an address already, whose minute is over)
+        {
+            using var impatient = CancellationTokenSource.CreateLinkedTokenSource(token);
+            Task<KeptAddress> givenUp = names.KeptAsync("a.test", impatient.Token).AsTask();
+            Task<KeptAddress>[] crowd = [.. Enumerable.Range(0, 100).Select(_ => names.KeptAsync("a.test", token).AsTask())];
+            await impatient.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => givenUp.WaitAsync(Soon, token));
+            Assert.DoesNotContain(crowd, asked => asked.IsCompleted);
+
+            var address = new IPAddress([10, 0, 0, (byte)round]);
+            answer.SetResult([address]);
+            KeptAddress[] found = await Task.WhenAll(crowd).WaitAsync(Soon, token);
+            Assert.All(found, kept => Assert.Same(found[0], kept));
+            Assert.Equal((address, round), (found[0].Address, Volatile.Read(ref calls)));
+
+            Volatile.Write(ref answer, new TaskCompletionSource<IPAddress[]>());
+            Interlocked.Add(ref now, 60_000);
+        }
+    }
+
+    /// <summary>
+    /// (C5) A name server that is out takes no address away that requests go by. Whether it fails or says nothing at all, the address of before goes on past its minute, for another one each time: the name is asked for no oftener than that, and nobody waits in
+    /// between. So does an address that was forgotten: it may be the server that failed, and not its address. (Until 2026-12-25 the requests failed as their minute ended, though their connections stood: <see cref="HttpClientPlacesTests.GoesOnWhileItsNameServerIsOut"/>.)
+    /// </summary>
+    /// <param name="silent">Whether it says nothing, rather than that it cannot say.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task KeepsAnAddressWhileTheNameServerIsOut(bool silent)
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        IPAddress before = IPAddress.Parse("10.0.0.1"), after = IPAddress.Parse("10.0.0.2");
+        long now = 0;
+        int calls = 0;
+        var silence = new TaskCompletionSource<IPAddress[]>();
+        Task<IPAddress[]> says = Task.FromResult<IPAddress[]>([before]);
+        var names = new HostResolver((_, _) =>
+        {
+            Interlocked.Increment(ref calls);
+            return Volatile.Read(ref says);
+        }, () => Volatile.Read(ref now)) { Patience = silent ? TimeSpan.FromMilliseconds(1) : Timeout.InfiniteTimeSpan };
+        KeptAddress kept = await names.KeptAsync("a.test", token).AsTask().WaitAsync(Soon, token);
+
+        Volatile.Write(ref says, silent ? silence.Task : Task.FromException<IPAddress[]>(new SocketException((int)SocketError.TryAgain)));
+        for (int minute = 1; minute <= 3; minute++)
+        {
+            Interlocked.Add(ref now, 60_000);
+            Assert.False(names.Holds(kept));
+            kept = await names.KeptAsync("a.test", token).AsTask().WaitAsync(Soon, token);
+            Assert.Equal((before, true), (kept.Address, names.Holds(kept)));
+            Assert.Same(kept, await names.KeptAsync("a.test", token).AsTask().WaitAsync(Soon, token));
+            Assert.Equal(silent ? 2 : 1 + minute, Volatile.Read(ref calls)); // (no second lookup beside one that still waits for its answer)
+        }
+
+        names.Forget("a.test");
+        Assert.False(names.Holds(kept));
+        kept = await names.KeptAsync("a.test", token).AsTask().WaitAsync(Soon, token);
+        Assert.Equal((before, true), (kept.Address, names.Holds(kept)));
+
+        // It is back, and says another address: that counts from the next lookup on, and a silence that ends with it ends the address of before at once.
+        if (silent)
+        {
+            silence.SetResult([after]);
+        }
+        else
+        {
+            Volatile.Write(ref says, Task.FromResult<IPAddress[]>([after]));
+            Interlocked.Add(ref now, 60_000);
+        }
+
+        while (names.Holds(kept))
+        {
+            await Task.Delay(1, token);
+        }
+
+        Assert.Equal(after, await names.ResolveAsync("a.test", token).AsTask().WaitAsync(Soon, token));
+    }
+
+    /// <summary>(C5) A name server that says that there is no such name is believed, whenever it says so: the address of before is gone, and no silence brings it back.</summary>
+    /// <param name="late">Whether it says so only when the request that asked has gone on with the address of before.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DropsAnAddressWhoseNameIsGone(bool late)
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        long now = 0;
+        var gone = new TaskCompletionSource<IPAddress[]>();
+        Task<IPAddress[]> says = Task.FromResult<IPAddress[]>([IPAddress.Parse("10.0.0.1")]);
+        var names = new HostResolver((_, _) => Volatile.Read(ref says), () => Volatile.Read(ref now)) { Patience = late ? TimeSpan.FromMilliseconds(1) : Timeout.InfiniteTimeSpan };
+        KeptAddress kept = await names.KeptAsync("a.test", token).AsTask().WaitAsync(Soon, token);
+
+        Volatile.Write(ref says, gone.Task);
+        Interlocked.Add(ref now, 60_000);
+        if (late)
+        {
+            kept = await names.KeptAsync("a.test", token).AsTask().WaitAsync(Soon, token);
+            Assert.True(names.Holds(kept));
+        }
+
+        gone.SetException(new SocketException((int)SocketError.HostNotFound));
+        while (names.Holds(kept))
+        {
+            await Task.Delay(1, token);
+        }
+
+        HttpRequestException none = await Assert.ThrowsAsync<HttpRequestException>(() => names.ResolveAsync("a.test", token).AsTask().WaitAsync(Soon, token));
+        Assert.Equal(HttpRequestError.NameResolutionError, none.HttpRequestError);
+        Volatile.Write(ref says, Task.FromException<IPAddress[]>(new SocketException((int)SocketError.TryAgain)));
+        await Assert.ThrowsAsync<HttpRequestException>(() => names.ResolveAsync("a.test", token).AsTask().WaitAsync(Soon, token));
+    }
+
+    /// <summary>(C5) An address that was forgotten is over for everybody who has it (<see cref="HostResolver.Holds"/>), and one that was looked up since is not: whoever made something of the first asks again.</summary>
+    [Fact]
+    public async Task EndsAForgottenAddressForEverybody()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        var lookup = new Lookup(IPAddress.Parse("10.0.0.1"));
+        var names = new HostResolver(lookup.Resolve, () => 0) { Patience = Timeout.InfiniteTimeSpan };
+        KeptAddress first = await names.KeptAsync("a.test", token);
+        names.Forget("b.test");
         Assert.True(names.Holds(first));
-        both[1].SetResult([IPAddress.Parse("10.0.0.2")]);
-        KeptAddress second = await two;
-        Assert.Equal((IPAddress.Parse("10.0.0.1"), IPAddress.Parse("10.0.0.2")), (first.Address, second.Address));
+        names.Forget("a.test");
+        Assert.False(names.Holds(first));
+
+        KeptAddress second = await names.KeptAsync("a.test", token);
+        Assert.NotSame(first, second);
         Assert.Equal((false, true), (names.Holds(first), names.Holds(second)));
         Assert.Same(second, await names.KeptAsync("a.test", token));
-
-        names.Forget("b.test");
-        Assert.True(names.Holds(second));
-        names.Forget("a.test");
-        Assert.False(names.Holds(second));
     }
 
     /// <summary>The first IPv4 address is taken (an IPv6 one before it skipped); (2026-12-18, one address type

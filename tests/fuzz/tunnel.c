@@ -122,6 +122,7 @@ static _Atomic int unprocessed;                 /* whether anything said may be 
 static _Atomic int unsure;                      /* the proxy talked on behind a refusal: which octets answer what this file cannot say any more, so no status is
                                                  * compared */
 static int unclosed;                            /* connections the client left open: the proxy's thread's, read once it ended */
+static int deaf;                                /* whether the proxy reset a connection: a request may have been on its way to it then, which nobody heard. The same thread's */
 static int question_heard;                      /* the question whose value the last CONNECT had that the proxy heard whole, on any connection; 0: none. The same thread's */
 
 /* ---- This file's own reading of what the proxy said. */
@@ -572,6 +573,14 @@ static int messages(void)
     return n;
 }
 
+/* heard_out: the proxy leaves, or the client went while it still spoke: what the client had said before lies in the socket still, behind its reset too, and is judged as everything is - the request
+ * perhaps whose answer it has: it closes once it has it, and with octets behind the answer unread that is a reset, which the proxy meets at its next word. */
+static void heard_out(int fd)
+{
+    while (hear(fd, 0) > 0)
+        (void)messages();
+}
+
 /* serve: one connection from its first message to its end: each message judged, then the script's next octets said. */
 static void serve(int fd)
 {
@@ -616,12 +625,16 @@ static void serve(int fd)
             const size_t frame = from >= 12 ? from - 12 : 0;
             if (way->h2c && disowned(c.said + frame, c.said_length - frame))
                 atomic_store(&unprocessed, 1);
-            if (say(fd, c.said + from, c.said_length - from) != 0)
+            if (say(fd, c.said + from, c.said_length - from) != 0) {
+                heard_out(fd);
                 return;
+            }
             if (cut == 3) {
                 if (!late())
                     usleep(200);
             } else if (cut == 2) {
+                heard_out(fd);
+                deaf = 1;                       /* (what is on its way still is lost with the connection) */
                 struct linger now = { 1, 0 };
                 setsockopt(fd, SOL_SOCKET, SO_LINGER, &now, sizeof now);
                 return;
@@ -818,7 +831,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     atomic_store(&several, 0);
     for (int i = 0; i < 16; i++)
         atomic_store(&heads[i], 0);
-    unclosed = question_heard = 0;
+    unclosed = question_heard = deaf = 0;
     pthread_t thread;
     FUZZ_CHECK(pthread_create(&thread, NULL, proxy_main, NULL) == 0, "the proxy's thread");
 
@@ -865,8 +878,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     int came = atomic_load(&requests);
     int proxys = done_error < 0 && (-done_error & HTTPASM_ERROR_PROXY) != 0;
     FUZZ_CHECK(!proxys || came == 0 || atomic_load(&unprocessed), "error %d says that the request may go another way, and %d requests came", done_error, came);
-    FUZZ_CHECK(done_error != 0 || came > 0, "an answer, and no request came");
-    FUZZ_CHECK(done_error != 0 || way->h2c || atomic_load(&unsure) || done_status == atomic_load(&answered_status), "answered with %d, and the proxy said %d",
+    FUZZ_CHECK(done_error != 0 || came > 0 || deaf, "an answer, and no request came");
+    FUZZ_CHECK(done_error != 0 || way->h2c || atomic_load(&unsure) || deaf || done_status == atomic_load(&answered_status), "answered with %d, and the proxy said %d",
                done_status, atomic_load(&answered_status));
     /* Without the bit and without a request that came: this program's own cancel, or a tunnel that stood and then broke, with the request in it or before it
      * left. Whatever the error is, it is the origin's: a malformed answer of the origin's too, when the reset behind it took the request with it. */

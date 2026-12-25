@@ -69,7 +69,7 @@ public sealed class HttpAsmHandler : HttpMessageHandler
 
     /// <summary>(C1) The hosts' addresses, each kept a minute rather than looked up for every request (which cost the
     /// workers engine 83 us a request: <see cref="HostResolver"/>'s remarks).</summary>
-    private readonly HostResolver _names = new();
+    private readonly HostResolver _names;
 
     private bool _disposed;
 
@@ -88,6 +88,7 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     {
         ArgumentNullException.ThrowIfNull(options);
         _options = options.Clone();
+        _names = new HostResolver(limit: _options.ConnectTimeout);
     }
 
     /// <summary>Whether this process can use the handler at all: Linux on x64, the only build of libhttpasm.so.</summary>
@@ -96,6 +97,9 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     /// <summary>The handler's own copy of its options, for the tests (HttpClientFactoryTests reads what UseHttpAsm
     /// built): never change it - the engine read it once, when the first request made it.</summary>
     internal HttpAsmClientOptions Options => _options;
+
+    /// <summary>(C5) The handler's resolver, for the tests: that it has its time from the options.</summary>
+    internal HostResolver Names => _names;
 
     /// <summary>Whether the handler was disposed, for the tests (whether IHttpClientFactory ever disposes the handler
     /// UseHttpAsm gave it).</summary>
