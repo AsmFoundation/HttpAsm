@@ -132,6 +132,10 @@ internal sealed unsafe class RawH3Origin : IDisposable
     /// <summary>What the origin's thread threw (it ended then), or null.</summary>
     public Exception? Failure { get; private set; }
 
+    /// <summary>(C5) For a script that goes by more than a request's coming: called on the origin's thread at each of its turns - ten milliseconds apart at the most - for every connection, with what
+    /// happened to it since the turn before (often nothing). What it writes leaves with the same turn. Null: nothing is called.</summary>
+    public Action<H3Peer, IReadOnlyList<QuicSeen>>? Turn { get; init; }
+
     /// <summary>Whether a datagram is lost: from a client (true) or to one, and its count in that direction from 1. Set it
     /// before the first request; null: none is.</summary>
     public Func<bool, int, bool>? Lose { get; set; }
@@ -709,6 +713,7 @@ internal sealed class H3Peer : IDisposable
     internal void Handle()
     {
         List<QuicSeen> events = Connection.Events;
+        int before = handled;
         for (; handled < events.Count; handled++)
         {
             QuicSeen e = events[handled];
@@ -744,6 +749,8 @@ internal sealed class H3Peer : IDisposable
                 }
             }
         }
+
+        origin.Turn?.Invoke(this, events.GetRange(before, handled - before));
     }
 
     /// <summary>Frees the connection and QPACK's codecs.</summary>
