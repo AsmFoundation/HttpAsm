@@ -1,0 +1,7 @@
+
+HTTP/1.1 401 x
+WWW-Authenticate: NTLM
+Content-Length: 001 x
+h: 1
+
+in

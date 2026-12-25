@@ -71,6 +71,8 @@ where the code could be wrong and the suite would stay green.
 | An answer given up after its end came | `upstream.asm`'s and `uh2.asm`'s last look, among the streams whose end came before their reader | 5 | 4 caught; 1 equivalent, a second look for a request just ended |
 | HTTP authentication | `md5.asm`, `challenge.asm`, `basic.asm`, `digest.asm`: the readers, both schemes, and what clears a password's traces | 291 | 284 caught: 217 of the first 237 at once and 17 by tests written for them; 23 of 26 later ones at once; and 27 of 28 mistakes in the clearing, which no test sees, by the check that runs a call with two secrets - some of them only once its secrets differed where it mattered. 6 change nothing a caller could see, as a block that may go either of two ways; 1 retired with a loop that did nothing |
 | Credentials that authenticate a connection, through the reverse proxy | `proxy.asm`'s look at an Authorization field, and the end of the upstream connection | 14 | All caught, 2 by cases written for them (a scheme whose name begins as another's; one that only looks like it, before one that is) |
+| A connection that one caller keeps | `pinned.asm`, `endpoint.asm`, and each place in `upstream.asm`, `uh2.asm`, `uh3.asm` and `tunnel.asm` that meets a request or a connection with a number | 122 | 118 caught: 112 at once, 5 by tests written or sharpened for them - a last word that ends its connection, which only a streamed head tells before that; a certificate of which nothing but the algorithm reads -, 1 by HTTP/2's own tests, which had not been asked at first. 3 retired with code that decided nothing. 1 changes no answer, said beside its code |
+| What stays of a request's own credentials | Every wipe, and every mark that leads to one, in `upstream.asm`, `connection.asm`, `uh2.asm`, `uh3.asm`, `client.asm` and `client_quic.asm`; judged by `tests/native/leftovers`, which searches the process's memory | 27 | 21 caught at once, 5 once the check met the case they are for; 1 wiped nothing, for a head is judged whole before any of it is written: that code went, and a mutant of what stands there now is caught |
 
 ## What the mutants found
 
@@ -107,6 +109,10 @@ Beyond the tests they asked for, rounds found defects the suite had not:
 
 Some rounds found what the tests could not see, though the code was right:
 
+- **A request's credentials in freed memory:** a check that searches memory finds only what is still there, and only where the case it plays has happened. Large blocks
+  had mappings of their own, which `free` gives back to the system; an output that was to move had grown in place, for the kernel had widened a socket's buffer; and every server had read a
+  request, and acknowledged it, before it answered. So five wipes could be left out and nothing was found. The check takes all of its memory from one heap now, says itself whether an output
+  moved, and has an origin that answers at a request's first octet.
 - **A client's workers under `SCHED_BATCH`:** the test of a burst that is no rate posted its hundred requests from behind a held worker, which
   took them by the clock of before the pause, so no threshold could have failed it; the test of a policy the program chose used `SCHED_IDLE`,
   which the kernel itself lets nobody leave; and nothing asked whether an idle worker sleeps, where one that timed every wait would wake a
