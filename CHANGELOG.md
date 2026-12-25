@@ -10,6 +10,12 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Fixed: HTTP/3 connections that stood still for good (2026-12-25)
+
+A QUIC connection could lose the place of a stream that was over. It took an acknowledgment that came late: the stream's last octets had been taken for lost and stood in line to go again. From then on a server allowed its client one request fewer
+at a time, and a client had one stream fewer of its own. Of a connection that allows a hundred requests at a time one of the hundred was gone each time; one that allows a single request stood still, and every later one waited until its timeout.
+It was so in everything here that speaks QUIC: the server, both HTTP/3 clients, and the core for whoever drives it. The place is free now when the call that tells the stream's end returns, wherever the stream stood in line. Not released yet.
+
 ### Added: redirects, cookies, credentials, proxies and content codings in the `HttpClient` handler (2026-12-25)
 
 `HttpAsmHandler` does above the connection what an application expects of .NET's handler. Each part began as .NET's own code (dotnet/runtime v10.0.16, MIT: `THIRD-PARTY-NOTICES.txt`); what computes in it is the

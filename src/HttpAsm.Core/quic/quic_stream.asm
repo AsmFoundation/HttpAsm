@@ -41,13 +41,15 @@
 ;
 ; A stream leaves its slot (ha_quic_settle) once both parts are over and told: receiving - its FIN
 ; told and its data consumed to the final size, or its reset told, or stopped by us with the final
-; size known; sending - its FIN and every octet acknowledged, or our reset acknowledged.
+; size known; sending - its FIN and every octet acknowledged, or our reset acknowledged. (M5's client) It is out of its send
+; list by then, wherever it stood (quic_flow.asm's ha_quic_unlist), so its slot is free when the call that tells its end returns.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
 %include "quic/conn.inc"
 
 extern ha_quic_sendable
+extern ha_quic_unlist
 extern ha_quic_ids_reclaim
 extern ha_quic_ids_report
 extern ha_quic_ids_pending
@@ -810,7 +812,10 @@ ha_quic_owe:
 
 ; -----------------------------------------------------------------------------
 ; ha_quic_settle - frees the stream's slot when it is over: both parts done (SS_RECV_DONE and
-; SS_SEND_DONE: done and told), nothing waiting to be told or sent for it, in no list.
+; SS_SEND_DONE: done and told), nothing waiting to be told or sent for it, in no list. (Of the lists, the news and the control list
+; settle a stream as they let it go. The send lists do not, and hold none whose sending is over: whatever ends that takes it out of
+; its list first - ha_quic_unlist. SS_LISTED_SEND is asked all the same: a slot freed with a list still naming it would be worse than
+; one kept.)
 ;   In: rbx the connection, r12 the stream. Clobbers the caller-saved registers (and the stream:
 ;   after a free, r12 points at a free slot - the caller must not use it as the stream).
 ; -----------------------------------------------------------------------------
@@ -2481,40 +2486,9 @@ httpasm_quic_stream_priority:
     jz      .refused
     test    dword [r12 + ha_quic_stream.state], SS_LISTED_SEND
     jz      .set
-    ; Out of its list (a scan: the lists are short, the call rare), into the new one below.
-    movzx   ecx, byte [r12 + ha_quic_stream.urgency]
-    mov     r8, r12
-    sub     r8, [rbx + ha_quic_conn.streams]
-    shr     r8, HQ_STREAM_SHIFT
-    inc     r8d                             ; its slot + 1
-    xor     r9d, r9d                        ; the one before it (+1)
-    mov     eax, [rbx + ha_quic_conn.send_head + rcx * 4]
-.scan:
-    cmp     eax, r8d
-    je      .unlink
-    mov     r9d, eax
-    dec     eax
-    shl     rax, HQ_STREAM_SHIFT
-    add     rax, [rbx + ha_quic_conn.streams]
-    mov     eax, [rax + ha_quic_stream.next_send]
-    jmp     .scan                           ; (it is in the list: SS_LISTED_SEND)
-.unlink:
-    mov     eax, [r12 + ha_quic_stream.next_send]
-    test    r9d, r9d
-    jz      .unlink_head
-    lea     edx, [r9 - 1]
-    shl     rdx, HQ_STREAM_SHIFT
-    add     rdx, [rbx + ha_quic_conn.streams]
-    mov     [rdx + ha_quic_stream.next_send], eax
-    jmp     .unlinked
-.unlink_head:
-    mov     [rbx + ha_quic_conn.send_head + rcx * 4], eax
-.unlinked:
-    cmp     [rbx + ha_quic_conn.send_tail + rcx * 4], r8d
-    jne     .relisted
-    mov     [rbx + ha_quic_conn.send_tail + rcx * 4], r9d
-.relisted:
-    and     dword [r12 + ha_quic_stream.state], ~SS_LISTED_SEND
+    ; Out of its list, into the new one's end. (Without a walk since M5's client: a peer names streams in PRIORITY_UPDATE frames, a
+    ; hundred a datagram, and a connection may have thousands waiting in one list.)
+    call    ha_quic_unlist
     mov     [r12 + ha_quic_stream.urgency], r13b
     call    ha_quic_sendable
     jmp     .done

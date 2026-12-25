@@ -24,6 +24,12 @@
 ; frame of any of the three kinds - STREAMS_BLOCKED too - whose limit rose between its owing and its
 ; packet is dropped there, never written at the new limit: each names a limit its sender is blocked at.
 ;
+; (M5's client) A send list holds streams that may have something to send, and none whose sending is over: one that ends
+; while it stands in its list leaves it at once (ha_quic_unlist), from any place. That happens in two ways: the acknowledgment of
+; octets that waited to go again comes after all, or a reset's comes while more urgent streams took every packet. The pass over the lists
+; would have come to it at its turn; but only what tells a stream's end frees its slot, and that had been and gone by then, the stream
+; kept by its list alone.
+;
 ; Acknowledgment (ha_quic_stream_acked): a STREAM frame's range joins the stream's acknowledged
 ; prefix or its small set of ranges above it; the stream's frames in flight are counted, and when none
 ; is left and nothing waits to be sent again every octet sent is acknowledged - so a full range set
@@ -115,6 +121,7 @@ ha_quic_sendable:
     inc     ecx
     movzx   eax, byte [r12 + ha_quic_stream.urgency]
     mov     edx, [rbx + ha_quic_conn.send_tail + rax * 4]
+    mov     [r12 + ha_quic_stream.prev_send], edx
     test    edx, edx
     jz      .first
     dec     edx
@@ -126,6 +133,52 @@ ha_quic_sendable:
     mov     [rbx + ha_quic_conn.send_head + rax * 4], ecx
 .tail:
     mov     [rbx + ha_quic_conn.send_tail + rax * 4], ecx
+.done:
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; ha_quic_unlist - (M5's client) the stream out of its urgency's send list, from any place in it and without a walk (the links go
+; both ways); one in no list is left as it is. For a stream with nothing left that it may send, for one about to change its urgency
+; (.urgency still the old one's), and as a stream's sending ends (the file's header): called before ha_quic_settle, which frees no
+; slot that a list still names. Until M5's client such a stream stayed for the pass to come upon, which settled nothing: its slot was
+; lost for the connection's life, and with a peer's stream a stream of the peer's credit - a connection that allowed one request at a time
+; stood still after the first, and any other after as many as it allowed.
+;   In: rbx the connection, r12 the stream. Clobbers rax, rcx, rdx, r8.
+; -----------------------------------------------------------------------------
+global ha_quic_unlist:function hidden (ha_quic_unlist.end - ha_quic_unlist)
+align 16
+ha_quic_unlist:
+    test    dword [r12 + ha_quic_stream.state], SS_LISTED_SEND
+    jz      .done
+    and     dword [r12 + ha_quic_stream.state], ~SS_LISTED_SEND
+    mov     rax, r12
+    sub     rax, [rbx + ha_quic_conn.streams]
+    shr     rax, HF_SHIFT_STREAM
+    inc     eax                             ; the stream as the links name it: its slot + 1
+    movzx   ecx, byte [r12 + ha_quic_stream.urgency]
+    mov     edx, [r12 + ha_quic_stream.next_send]
+    xor     r8d, r8d                        ; the one before it: none, when it is the first
+    cmp     [rbx + ha_quic_conn.send_head + rcx * 4], eax
+    je      .first
+    mov     r8d, [r12 + ha_quic_stream.prev_send]
+    lea     eax, [r8 - 1]
+    shl     rax, HF_SHIFT_STREAM
+    add     rax, [rbx + ha_quic_conn.streams]
+    mov     [rax + ha_quic_stream.next_send], edx
+    jmp     .behind
+.first:
+    mov     [rbx + ha_quic_conn.send_head + rcx * 4], edx
+.behind:
+    test    edx, edx
+    jz      .last
+    dec     edx
+    shl     rdx, HF_SHIFT_STREAM
+    add     rdx, [rbx + ha_quic_conn.streams]
+    mov     [rdx + ha_quic_stream.prev_send], r8d
+    ret
+.last:
+    mov     [rbx + ha_quic_conn.send_tail + rcx * 4], r8d
 .done:
     ret
 .end:
@@ -629,6 +682,7 @@ ha_quic_flow_out:
     mov     edx, [r12 + ha_quic_stream.next_send]
     mov     [rbx + ha_quic_conn.send_head + rax * 4], edx
     mov     dword [r12 + ha_quic_stream.next_send], 0
+    mov     [r12 + ha_quic_stream.prev_send], ecx   ; (the new first one's says nothing now: conn.inc)
     dec     ecx
     shl     rcx, HF_SHIFT_STREAM
     add     rcx, [rbx + ha_quic_conn.streams]
@@ -636,14 +690,7 @@ ha_quic_flow_out:
     mov     [rbx + ha_quic_conn.send_tail + rax * 4], r14d
     jmp     .stream
 .unlist:
-    mov     rax, [rsp + 24]
-    mov     edx, [r12 + ha_quic_stream.next_send]
-    mov     [rbx + ha_quic_conn.send_head + rax * 4], edx
-    test    edx, edx
-    jnz     .unlisted
-    mov     [rbx + ha_quic_conn.send_tail + rax * 4], edx
-.unlisted:
-    and     dword [r12 + ha_quic_stream.state], ~SS_LISTED_SEND
+    call    ha_quic_unlist                  ; (keeps rdi, the cursor; one that .stream_frame found acknowledged to its end left already)
     jmp     .stream
 .next_urgency:
     inc     qword [rsp + 24]
@@ -1193,6 +1240,7 @@ ha_quic_frames_acked:
     test    dword [r12 + ha_quic_stream.state], SS_RESET_OUT
     jz      .next
     or      dword [r12 + ha_quic_stream.state], SS_SEND_DONE
+    call    ha_quic_unlist                  ; (more urgent streams may have kept it waiting in its list since before the reset)
     call    ha_quic_settle
     jmp     .next
 .stream:
@@ -1418,6 +1466,7 @@ ha_quic_stream_acked:
     cmp     rax, [r12 + ha_quic_stream.send_end]
     jne     .done
     or      dword [r12 + ha_quic_stream.state], SS_SEND_DONE
+    call    ha_quic_unlist                  ; (it may wait there to go again: the report pass, telling its end, frees its slot)
 .done:
     pop     r8
     ret

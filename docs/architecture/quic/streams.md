@@ -62,6 +62,8 @@ let a response's grow to 16 MiB.
 A connection holds stream slots for the peer's streams (its transport parameters' `initial_max_streams_bidi`
 and `_uni`) and its own (`config.streams`, 16 by default), 65,536 at most in all. A slot of the peer's is raised
 again (MAX_STREAMS) only as one of its streams ends.
+A stream's slot is free when the call that tells its end returns, wherever the stream stood meanwhile: one whose octets are
+acknowledged late may be waiting to send them once more, behind streams more urgent than it.
 
 **Footgun:** a stream never consumed to its end, or never finished (FIN or reset), keeps its slot - and a slot
 of the peer's is a stream the peer may not open.
