@@ -26,6 +26,7 @@ the posts alone.
 | `race.asm` | Which of HTTP/3 and TCP carries an origin's requests |
 | `altsvc.asm` | Where an origin's HTTP/3 is, as its answers say |
 | `sessions.asm` | The TLS sessions and address tokens kept for later HTTP/3 connections |
+| `idle.asm` | Which worker a posted request goes to: one where a connection idles (see [below](#where-a-post-goes)) |
 | `pinned.asm` | The connection that one caller keeps from an answer to the next request (see [below](#a-connection-for-one-caller)) |
 | `tunnel.asm` | The way through a proxy, where the members are proxies (see [Proxies and tunnels](tunnels.md)) |
 | `proxy.asm` | The proxy: a handler that routes by host to upstreams and relays |
@@ -54,7 +55,8 @@ What a member speaks is its flags':
 
 1. **On the caller's thread** the request's head is written as HTTP/1.1 writes it, whatever will carry it, and its body
    copied or lent.
-2. **Pushed** onto a worker's lock-free stack. The worker's eventfd is written only if it sleeps.
+2. **Pushed** onto a worker's lock-free stack: over HTTP/1.1 one where a connection idles, or the next in turn (see
+   [below](#where-a-post-goes)). The worker's eventfd is written only if it sleeps.
 3. **The worker takes the stack whole.** Requests of one batch that go to the same HTTP/2 or HTTP/3 connection leave in
    one write.
 4. **Placed.** HTTP/1.1 takes an idle connection, the newest first, or dials. HTTP/2 and HTTP/3 make a stream of it: the
@@ -76,6 +78,33 @@ Two bounds hold against a server that never comes to an answer:
   finds the one of a group that lives.
 - **Its interim answers (1xx) may come to 64 KiB** before one final answer, as much as a head may. Past that the request
   fails with `HTTPASM_ERROR_HEAD_TOO_LARGE`.
+
+## Where a post goes
+
+Each worker has connections of its own, so the worker that a request goes to decides which connection it may have. HTTP/2 and
+HTTP/3 carry all of an origin's requests on one worker where the upstream asks for that (`HTTPASM_UPSTREAM_ONE_WORKER`). HTTP/1.1
+takes a connection a request and has every worker do its part, so there a post looks for a connection first:
+
+1. **Each worker says how many connections to the upstream idle with it** that no request has gone for yet: a count in the
+   upstream, one octet a worker.
+2. **A post takes one off the first count that has any,** from its turn on, and goes to that worker. No other post goes for that
+   connection.
+3. **Where nothing idles the workers take turns,** and the one whose turn it is dials.
+
+So a program that asks one request after the other keeps to one connection, however many workers there are, and one that asks in
+bursts keeps as many as its largest burst had requests.
+
+- **A connection is told of before its answer's end is.** A program that posts its next request from inside that callback finds it
+  there already.
+- **What a worker does not tell of:** a connection that closes behind its answer, one that [one caller keeps](#a-connection-for-one-caller),
+  and one that requests of its own wait for, because the member has as many as `max_connections` allows.
+- **A worker keeps what it said for itself,** and a request that went for a connection says so when it arrives. So nothing is told twice, and the
+  worker writes a count only when it changed.
+- **It is a hint and no promise.** Where the server closed the connection meanwhile the request dials, as it would have in its turn.
+- **While requests are on their way over every connection there is,** every count is 0. A post finds that out with one look at each sixteen workers.
+- **What a proxy sends on** stays with the worker that read the request, and needs no count.
+
+**Footgun:** servers that share an upstream share its counts. A post to one may go for a connection of the other's, and dial beside it.
 
 ## Connections
 

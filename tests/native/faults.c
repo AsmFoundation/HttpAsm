@@ -3571,8 +3571,10 @@ static int upstream_steps(uint16_t port, int run, int quic)
      * that never listens: one record a worker, both allocated before either is pushed - so the sweep fails the first
      * (nothing to give back) and the second (the first given back), and the cancel answers -ENOMEM with nothing pushed;
      * otherwise each worker takes its record and finds no request with the context. The server's own create, start and
-     * stop fail in turn too; a server that could not start is the step's failure, as the client's is above. */
-    step_enter("the upstream client: a cancel (httpasm_upstream_cancel) to a server of two workers");
+     * stop fail in turn too; a server that could not start is the step's failure, as the client's is above. (M5's client, C5) Then
+     * two requests, one after the other: the first one's worker makes the counts of what idles where, and without memory for them both are
+     * answered all the same, only perhaps over two connections. */
+    step_enter("the upstream client: a cancel (httpasm_upstream_cancel) to a server of two workers, then GETs of / there");
     if (run && result == 0) {
         httpasm_server_options co;
         memset(&co, 0, sizeof co);
@@ -3584,6 +3586,8 @@ static int upstream_steps(uint16_t port, int run, int quic)
             int cancelled = httpasm_upstream_cancel(two, &error);   /* a context nothing was posted with */
             if (cancelled != 0 && cancelled != -ENOMEM)
                 result = 16;
+            for (int i = 0; i < 2 && result == 0; i++)
+                result = post_wait(two, upstream, "/", 2);
             httpasm_server_stop(two);
         } else {
             result = 16;

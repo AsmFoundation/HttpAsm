@@ -30,7 +30,8 @@
  * (M5's client, C5) The content codings' decoder: a body of each coding in pieces, until every answer it has was met.
  * (M5's client, C5) An upstream behind a proxy (tunnel_calls): SOCKS' messages and answers, create with all that each kind may name, its
  * refusals, a request to a proxy that reads it, posted, on_tunnel's answer, and the release. Pinned connections' own (pin_calls): both unpins, and what
- * binds a token to a connection and to a certificate. The blocking client in two steps
+ * binds a token to a connection and to a certificate. The four posts of a server with several workers (idle_calls), which look for a connection
+ * that idles before they take their turn. The blocking client in two steps
  * (client_calls): made, opened in vain, cancelled, closed; and opened to a server whose answer to its TLS hello is no TLS.
  * (M5's client, C5) The fields behind a streamed body (trailer_calls), asked for where they may be: inside on_body's last call, on the worker's own stack.
  *
@@ -701,6 +702,162 @@ static int tunnel_calls(void)
     return failed;
 }
 
+/* idle_origin: an origin's thread for idle_calls: one connection taken, and each request on it answered "ok" until it ends.
+ *   listener  the listening socket, cast. Returns NULL. */
+static void *idle_origin(void *listener)
+{
+    static const char answer[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    char request[4096];
+    size_t have = 0;
+    ssize_t n;
+    int s = accept((int)(intptr_t)listener, NULL, NULL);
+    while ((n = recv(s, request + have, sizeof request - 1 - have, 0)) > 0) {
+        have += (size_t)n;
+        request[have] = 0;
+        const char *end = strstr(request, "\r\n\r\n");
+        if (end == NULL || have < (size_t)(end - request) + 4 + (strstr(request, "Content-Length: 2") != NULL ? 2 : 0))
+            continue;                           /* its head, and the two octets some of them bring */
+        have = 0;
+        send(s, answer, sizeof answer - 1, MSG_NOSIGNAL);
+    }
+    close(s);
+    return NULL;
+}
+
+/* What the callbacks of idle_calls' requests tell whoever waits: the end's error, or its answer's octets in all. */
+struct idle_end {
+    int error;
+    size_t length;
+    sem_t done;
+};
+
+/* idle_done: done() of a request whose answer comes whole. */
+static void idle_done(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
+{
+    struct idle_end *end = context;
+    (void)exchange;
+    end->error = error;
+    end->length = error == 0 ? response->body_length : 0;
+    sem_post(&end->done);
+}
+
+/* idle_head: head() of a streamed one: the end already, where the answer came whole or not at all. */
+static void idle_head(void *context, httpasm_upstream_stream *stream, const httpasm_client_response *response, int error)
+{
+    if (stream == NULL)
+        idle_done(context, NULL, response, error);
+}
+
+/* idle_body: its on_body, pushed: the octets counted, the end told. Returns 0: more may come. */
+static int idle_body(void *context, const uint8_t *octets, size_t length, int status)
+{
+    struct idle_end *end = context;
+    (void)octets;
+    end->length += length;
+    if (status != 0) {
+        end->error = status < 0 ? status : 0;
+        sem_post(&end->done);
+    }
+    return 0;
+}
+
+/* idle_sent: an upload's piece came back: it is on the stack of its caller, who waits for the answer. */
+static void idle_sent(void *context, httpasm_upstream_piece *piece, int status)
+{
+    (void)context;
+    (void)piece;
+    (void)status;
+}
+
+/* idle_calls: (M5's client, C5) the four posts under kept_call on a server of three workers, twice each, one request after the other: the first takes its turn,
+ * and each after it looks for a connection that idles and goes for the one there is, whichever worker's turn it is. The origin takes one connection
+ * and no more, so a request that went elsewhere would wait for its answer in vain, five seconds. Returns the failures. */
+static int idle_calls(void)
+{
+    int failed = 0, error = 0;
+    struct sockaddr_in at = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t length = sizeof at;
+    pthread_t origin;
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (bind(listener, (struct sockaddr *)&at, sizeof at) != 0 || listen(listener, 8) != 0 || getsockname(listener, (struct sockaddr *)&at, &length) != 0
+        || pthread_create(&origin, NULL, idle_origin, (void *)(intptr_t)listener) != 0) {
+        printf("registers: FAILED: the posts' origin did not start\n");
+        return 1;
+    }
+    httpasm_upstream_member member;
+    memset(&member, 0, sizeof member);
+    member.address.family = AF_INET;
+    member.address.port = ntohs(at.sin_port);
+    member.address.address[0] = 127;
+    member.address.address[3] = 1;
+    httpasm_upstream_options options;
+    memset(&options, 0, sizeof options);
+    options.members = &member;
+    options.member_count = 1;
+    options.response_timeout_ms = 5000;
+    httpasm_server_options server_options;
+    memset(&server_options, 0, sizeof server_options);
+    server_options.flags = HTTPASM_SERVER_NO_LISTEN;
+    server_options.workers = 3;
+    httpasm_server *server = httpasm_server_create(&server_options, &error);
+    httpasm_upstream *upstream = httpasm_upstream_create(&options, &error);
+    if (server == NULL || httpasm_server_start(server) != 0 || upstream == NULL) {
+        printf("registers: FAILED: the posts' server did not start (%d)\n", error);
+        return 1;
+    }
+    httpasm_request request;
+    memset(&request, 0, sizeof request);
+    request.method = (const uint8_t *)"POST";
+    request.method_length = 4;
+    request.target = (const uint8_t *)"/";
+    request.target_length = 1;
+    request.authority = (const uint8_t *)"origin.test";
+    request.authority_length = 11;
+    struct idle_end end;
+    sem_init(&end.done, 0, 0);
+    httpasm_upstream_stream *upload = NULL;
+    static const uint8_t two[2] = { 'n', 'o' };
+    uint64_t whole[KEPT_ARGS] = { (uint64_t)server, (uint64_t)upstream, (uint64_t)&request, (uint64_t)two, 2, (uint64_t)idle_done, (uint64_t)&end };
+    uint64_t streamed[KEPT_ARGS] = { (uint64_t)server, (uint64_t)upstream, (uint64_t)&request, (uint64_t)two, 2, 0, (uint64_t)idle_head, (uint64_t)idle_body, (uint64_t)&end };
+    uint64_t pieces[KEPT_ARGS] = { (uint64_t)server, (uint64_t)upstream, (uint64_t)&request, 2, 0, (uint64_t)idle_head, (uint64_t)idle_body, (uint64_t)idle_sent,
+                                   (uint64_t)&end, (uint64_t)&upload };
+    const struct {
+        const char *what;
+        const void *function;
+        const uint64_t *args;
+    } posts[4] = { { "httpasm_upstream_post, where something idles", (const void *)httpasm_upstream_post, whole },
+                   { "httpasm_upstream_post_borrowed, where something idles", (const void *)httpasm_upstream_post_borrowed, whole },
+                   { "httpasm_upstream_post_streamed, where something idles", (const void *)httpasm_upstream_post_streamed, streamed },
+                   { "httpasm_upstream_post_upload, where something idles", (const void *)httpasm_upstream_post_upload, pieces } };
+    for (int i = 0; i < 8; i++) {
+        end.error = 0;
+        end.length = 0;
+        check(posts[i % 4].what, posts[i % 4].function, posts[i % 4].args, 0);
+        if (i % 4 == 3) {
+            static httpasm_upstream_piece piece;
+            memset(&piece, 0, sizeof piece);
+            piece.octets = two;
+            piece.length = 2;
+            piece.flags = HTTPASM_UPSTREAM_PIECE_LAST;
+            const uint64_t send_args[KEPT_ARGS] = { (uint64_t)server, (uint64_t)upload, (uint64_t)&piece };
+            check("httpasm_upstream_send", (const void *)httpasm_upstream_send, send_args, 0);
+        }
+        while (sem_wait(&end.done) != 0)
+            ;
+        if (end.error != 0 || end.length != 2) {
+            printf("registers: FAILED: %s: answered with %d, %zu octets\n", posts[i % 4].what, end.error, end.length);
+            failed++;
+        }
+    }
+    httpasm_server_stop(server);
+    httpasm_server_destroy(server);
+    httpasm_upstream_destroy(upstream);
+    shutdown(listener, SHUT_RDWR);              /* (an origin that never had a connection stops waiting for one) */
+    pthread_join(origin, NULL);
+    close(listener);
+    return failed;
+}
+
 /* no_tls: a server's thread: one connection taken, answered with something that is no TLS record, and closed.
  *   listener  the listening socket, cast. Returns NULL. */
 static void *no_tls(void *listener)
@@ -968,6 +1125,7 @@ int main(void)
     failures += tls12_calls();
     failures += coding_calls();
     failures += tunnel_calls();
+    failures += idle_calls();
     failures += client_calls();
     failures += trailer_calls();
 

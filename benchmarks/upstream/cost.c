@@ -1,20 +1,24 @@
 /*
  * cost.c - requests of one kind through the asynchronous upstream client, for cost.sh, which says what one costs.
  *
- * cost PORT TOTAL INFLIGHT MODE [close] [auth] [pin] [forward | connect=PROXY | connects=PROXY | socks5=PROXY]: TOTAL GETs of /bytes/128 (tests/interop/serve.c's) to
- * 127.0.0.1:PORT with httpasm_upstream_post, INFLIGHT at once. Each done() posts the next, so one worker carries them all and no other thread wakes it.
+ * cost PORT TOTAL INFLIGHT MODE [close] [auth] [pin] [workers=N] [forward | connect=PROXY | connects=PROXY | socks5=PROXY]: TOTAL GETs of /bytes/128
+ * (tests/interop/serve.c's) to 127.0.0.1:PORT with httpasm_upstream_post, INFLIGHT at once. Each done() posts the next, so with one worker that one carries
+ * them all and no other thread wakes it, and with more of them every worker posts to every other.
  *   MODE   h1 (HTTP/1.1 in the clear), h1s (over TLS), h2c (HTTP/2 by prior knowledge), h2s (over TLS), h3
  *   close  each asks for the connection to be closed: over HTTP/1.1 every one is a dial
  *   auth   each brings an Authorization field, "Bearer " and 128 letters
  *   pin    each has HTTPASM_REQUEST_PIN
+ *   workers=N  the client's workers: 1 by default
  *   forward         (C5) the server at PORT is an HTTP proxy that reads each request and answers for its origin, as serve.c does for any: h1 alone
  *   connect=PROXY   (C5) through a tunnel to the server, which the HTTP proxy at that port opens (relay.c); connects=PROXY: over TLS to the proxy itself
  *   socks5=PROXY    (C5) the same by a SOCKS 5 server that asks for a user name and a password
- * It prints the wall and the process's CPU time, microseconds a request. The server's certificate is not judged: a fixed one is no part of the question.
+ * It prints the wall and the process's CPU time, microseconds a request, and how many connections are open at the end. The server's certificate is not
+ * judged: a fixed one is no part of the question.
  * Exit status: 0 when every answer was a 200 with 128 octets; 1 when one was not, or nothing began; 2 for a wrong call; 3 where this library cannot send
  * such a request (it is built against older ones too).
  */
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -22,41 +26,63 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "httpasm.h"
 
 static httpasm_server *server;
 static httpasm_upstream *upstream;
 static httpasm_request request;
-static long total, posted, completed, failures;     /* the worker's, once the first are posted */
-static int first_error, first_status;               /* of the first that failed */
+
+/* Requests one after the other: INFLIGHT chains go on beside each other. Each is one thread's at a time - whoever runs its done() - and has a cache line of
+ * its own: a counter that every worker writes would cost more than what is to be measured. */
+struct chain {
+    _Alignas(64) long left;                         /* its requests, the one on its way among them */
+    long failures;
+    int first_error, first_status;                  /* of the first that failed */
+};
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t over = PTHREAD_COND_INITIALIZER;
-static int finished;                                /* under lock */
+static long running;                                /* chains; under lock */
 
-/* done(): counts the answer, posts the next request, and says so when the last one came.
+/* done(): counts the answer, posts its chain's next request, and says so when that was the last one.
+ *   context   its chain
  *   response  the answer, or NULL with an error (a negative errno, or -HTTPASM_ERROR_*) */
 static void done(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
 {
-    (void)context;
+    struct chain *chain = context;
     (void)exchange;
     if (error != 0 || response->head.status != 200 || response->body_length != 128) {
-        if (failures++ == 0) {
-            first_error = error;
-            first_status = error == 0 ? response->head.status : 0;
+        if (chain->failures++ == 0) {
+            chain->first_error = error;
+            chain->first_status = error == 0 ? response->head.status : 0;
         }
     }
-    if (posted < total) {
-        posted++;
-        if (httpasm_upstream_post(server, upstream, &request, NULL, 0, done, NULL) != 0)
+    if (--chain->left > 0) {
+        if (httpasm_upstream_post(server, upstream, &request, NULL, 0, done, chain) != 0)
             abort();                                /* (its done() never comes, and nobody would end the wait) */
+        return;
     }
-    if (++completed == total) {
-        pthread_mutex_lock(&lock);
-        finished = 1;
+    pthread_mutex_lock(&lock);
+    if (--running == 0)
         pthread_cond_signal(&over);
-        pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&lock);
+}
+
+/* The sockets this process has: the client's connections, for it has no others. */
+static int sockets(void)
+{
+    int count = 0;
+    DIR *folder = opendir("/proc/self/fd");
+    for (struct dirent *e; folder != NULL && (e = readdir(folder)) != NULL;) {
+        char name[300], target[64];
+        snprintf(name, sizeof name, "/proc/self/fd/%s", e->d_name);
+        ssize_t length = readlink(name, target, sizeof target - 1);
+        count += length > 7 && memcmp(target, "socket:", 7) == 0;
     }
+    if (folder != NULL)
+        closedir(folder);
+    return count;
 }
 
 /* A clock's reading in seconds. */
@@ -71,16 +97,17 @@ int main(int argc, char **argv)
 {
     if (argc < 5)
         return 2;
-    total = atol(argv[2]);
-    long inflight = atol(argv[3]);
+    long total = atol(argv[2]), inflight = atol(argv[3]);
     const char *mode = argv[4];
-    int close = 0, auth = 0, pin = 0;
+    int close = 0, auth = 0, pin = 0, workers = 1;
     const char *way = NULL;                         /* the way through a proxy, with its port behind a "=" */
     for (int i = 5; i < argc; i++) {
         close |= strcmp(argv[i], "close") == 0;
         auth |= strcmp(argv[i], "auth") == 0;
         pin |= strcmp(argv[i], "pin") == 0;
-        if (strcmp(argv[i], "forward") == 0 || strchr(argv[i], '=') != NULL)
+        if (strncmp(argv[i], "workers=", 8) == 0)
+            workers = atoi(argv[i] + 8);
+        else if (strcmp(argv[i], "forward") == 0 || strchr(argv[i], '=') != NULL)
             way = argv[i];
     }
 #ifndef HTTPASM_REQUEST_PIN
@@ -91,7 +118,7 @@ int main(int argc, char **argv)
     if (way != NULL)
         return 3;
 #endif
-    if (total < 1 || inflight < 1 || inflight > total || (mode[0] != 'h'))
+    if (total < 1 || inflight < 1 || inflight > total || workers < 1 || (mode[0] != 'h'))
         return 2;
     int three = strcmp(mode, "h3") == 0, tls = strlen(mode) == 3 && mode[2] == 's', two = mode[1] == '2';
 
@@ -165,7 +192,7 @@ int main(int argc, char **argv)
     httpasm_server_options o;
     memset(&o, 0, sizeof o);
     o.flags = HTTPASM_SERVER_NO_LISTEN;
-    o.workers = 1;
+    o.workers = (uint32_t)workers;
     server = upstream != NULL ? httpasm_server_create(&o, &error) : NULL;
     if (server == NULL || httpasm_server_start(server) != 0) {
         fprintf(stderr, "cost: no client (%d)\n", error);
@@ -196,22 +223,35 @@ int main(int argc, char **argv)
     if (close)
         request.flags |= HTTPASM_REQUEST_CLOSE;
 
-    posted = inflight;                              /* (before the first post: the worker counts on from here) */
+    struct chain *chains = aligned_alloc(64, (size_t)inflight * sizeof *chains);
+    if (chains == NULL)
+        return 1;
+    memset(chains, 0, (size_t)inflight * sizeof *chains);
+    running = inflight;                             /* (before the first post: a chain may be over before the last one begins) */
     double wall = now(CLOCK_MONOTONIC), cpu = now(CLOCK_PROCESS_CPUTIME_ID);
-    for (long i = 0; i < inflight; i++)
-        if (httpasm_upstream_post(server, upstream, &request, NULL, 0, done, NULL) != 0)
+    for (long i = 0; i < inflight; i++) {
+        chains[i].left = total / inflight + (i < total % inflight);
+        if (httpasm_upstream_post(server, upstream, &request, NULL, 0, done, &chains[i]) != 0)
             return 1;
+    }
     pthread_mutex_lock(&lock);
-    while (!finished)
+    while (running != 0)
         pthread_cond_wait(&over, &lock);
     pthread_mutex_unlock(&lock);
     wall = now(CLOCK_MONOTONIC) - wall;
     cpu = now(CLOCK_PROCESS_CPUTIME_ID) - cpu;
+    int open = sockets();
     httpasm_server_stop(server);
     httpasm_server_destroy(server);
     httpasm_upstream_destroy(upstream);
-    printf("%.3f %.3f\n", wall / (double)total * 1e6, cpu / (double)total * 1e6);
+    printf("%.3f %.3f %d\n", wall / (double)total * 1e6, cpu / (double)total * 1e6, open);
+    long failures = 0;
+    for (long i = 0; i < inflight; i++) {
+        if (chains[i].failures != 0 && failures == 0)
+            fprintf(stderr, "cost: the first failure of a chain: error %d, status %d\n", chains[i].first_error, chains[i].first_status);
+        failures += chains[i].failures;
+    }
     if (failures != 0)
-        fprintf(stderr, "cost: %ld answered, %ld failed (error %d, status %d)\n", completed, failures, first_error, first_status);
+        fprintf(stderr, "cost: %ld of %ld failed\n", failures, total);
     return failures == 0 ? 0 : 1;
 }

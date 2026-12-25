@@ -26,7 +26,8 @@ One run of the scenario is a whole life, through the public API as any caller dr
   connection holds more than 16 MiB); a request on the connection again, or on a new one when giving the
   input back failed; two messages over a connection that their caller keeps between them, as NTLM needs, and then gives
   back for the next request; a cancel to a server of two workers, whose two records are both allocated before either is
-  pushed (so a lack of memory leaves no worker with half a cancel); a request the server's own handler sends
+  pushed (so a lack of memory leaves no worker with half a cancel), and two requests there, the first of which asks for the
+  counts of what idles where (without them both are answered all the same); a request the server's own handler sends
   upstream; and the proxy - its create, a request whose
   4 KB cookie needs the handler's heap area, a live update. A posted request must reach its
   callback whatever fails, so the step waits for each with no time limit: a lost one would hold the child

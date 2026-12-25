@@ -68,10 +68,15 @@ public sealed class HttpAsmClientOptions
     /// (<see cref="Environment.ProcessorCount"/>: its affinity mask, and a container's CPU limit besides). More workers
     /// than the cores the process may use only share those cores.
     /// </summary>
-    /// <remarks><see cref="MaxConnectionsPerOrigin"/> is shared equally among the workers (each counts its own
+    /// <remarks>
+    /// <para>(C5) A request over HTTP/1.1 goes to a worker where a connection to its origin idles, if any has one, and
+    /// else to the next in turn. So requests one after the other keep to one connection, and as many at once as
+    /// connections idle open none, as with .NET's handler, however many workers there are. (C3e) An origin spoken to in
+    /// HTTP/2 or HTTP/3 is carried by one worker, over one connection.</para>
+    /// <para><see cref="MaxConnectionsPerOrigin"/> is shared equally among the workers (each counts its own
     /// connections to an origin), at least one each: a limit below the worker count still lets each worker one
-    /// connection. (C3e) An origin spoken to in HTTP/2 is carried by one worker (one connection per origin), which
-    /// holds the whole limit for it.</remarks>
+    /// connection. The one worker of an HTTP/2 or HTTP/3 origin holds the whole limit for it.</para>
+    /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below 0 or past 1,024.</exception>
     public int Workers
     {

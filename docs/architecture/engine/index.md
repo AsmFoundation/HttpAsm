@@ -21,6 +21,7 @@ core's codecs and engines from them. It lives in `src/HttpAsm/`, one file per pa
 | `upstream.asm`, `uh2.asm`, `uh3.asm` | The upstream client, asynchronous on the workers: its pools and HTTP/1.1, HTTP/2, HTTP/3 |
 | `race.asm`, `altsvc.asm`, `sessions.asm` | Which of HTTP/3 and TCP carries an origin's requests, where its HTTP/3 is, and what later connections resume |
 | `tunnel.asm` | The upstream client's way through a proxy: requests to one that reads them, tunnels by CONNECT and SOCKS |
+| `idle.asm` | Where the upstream client's connections idle, for the requests posted to it |
 | `pinned.asm` | The upstream client's connections that one caller keeps for its next request, as NTLM and Negotiate need |
 | `proxy.asm` | The proxy: a handler that routes requests by host to upstreams |
 | `cookies.asm` | A cookie store that any number of threads may ask |
