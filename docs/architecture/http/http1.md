@@ -55,10 +55,17 @@ and a v2 version SSE4.2 (see [CPU tiers](../cpu-tiers.md)).
 
 `httpasm_h1_parse_response` reads one response head for a request whose method it is told (HEAD and
 CONNECT decide the framing). An obsolete line folding is replaced with spaces in place, as RFC 9112 5.2
-requires of a user agent. A 1xx comes back marked bodiless: the caller reads the final answer after it. A 2xx to CONNECT opens a
+requires of a user agent, before anything looks at the value: a folded Content-Length frames the body by
+all of its lines. A 1xx comes back marked bodiless: the caller reads the final answer after it. A 2xx to CONNECT opens a
 tunnel whatever its framing fields hold, one that cannot be read too (RFC 9112 6.3): the octet behind the head is the tunnel's. A
 status line that ends with its code, without the space that a server must send behind it (RFC 9112 4), is read
-with an empty reason.
+with an empty reason. Blanks behind a chunk's size, which some servers pad to a width though no grammar has it, are
+read in an answer (`HTTPASM_CHUNKED_PADDED`) and refused in a request, whose chunks a proxy in front may read otherwise.
+
+`Keep-Alive: timeout=5, max=100` is what Node and Apache say of a connection that they keep, though no RFC defines the
+two words. The parser tells how long the server waits (`idle_seconds`), and a `timeout` or a `max` of 0 ends the
+connection as `Connection: close` does. Both clients use a connection a second less than its server said, so that no
+request meets the server's close on its way.
 
 ## Writers
 

@@ -681,7 +681,8 @@ public sealed class ClientTests
     /// <summary>
     /// What a canned server sends: an interim 100 is skipped for the final answer; a chunked body
     /// is decoded with its trailers kept apart; an HTTP/1.0 answer without a length ends at the
-    /// close (and ends the connection); an obs-folded field is joined with a space.
+    /// close (and ends the connection); an obs-folded field is joined with a space, a framing field
+    /// before it frames anything; and sizes that a server pads with blanks are read (M5's client, C5).
     /// </summary>
     [Fact]
     [Requirement("RFC9110-15.2-3#1", "RFC9112-7.1-4", "RFC9112-7.1.2-3#2", "RFC9112-5.2-6", "RFC9110-15.2-3#2", "RFC9110-10.1.1-11.3#1",
@@ -694,6 +695,8 @@ public sealed class ClientTests
             "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 199 Unknown Interim\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Sum: 42\r\n\r\n",
             "HTTP/1.1 200 OK\r\nX-Folded: a\r\n  b\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length:\r\n\t6\r\n\r\nfolded",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding:\r\n chunked\r\n\r\n5   \r\nhello\r\n1 \t\r\n!\r\n0   \r\n\r\n",
             "HTTP/1.1 299 \r\nContent-Length: 3\r\n\r\n299",
             "HTTP/1.1 600 Beyond\r\nContent-Length: 3\r\n\r\n600",
             "HTTP/1.1 099 Below\r\nContent-Length: 3\r\n\r\n099",
@@ -711,6 +714,8 @@ public sealed class ClientTests
         Assert.Equal("42", Assert.Single(chunked.Trailers).Value);            // trailers kept, apart
         Assert.Null(chunked.Field("X-Sum"));
         Assert.Equal("a    b", client.Send("GET", "/").Field("X-Folded"));    // CR LF become SP SP (RFC 9112 5.2)
+        Assert.Equal("folded", client.Send("GET", "/").Text);
+        Assert.Equal("hello!", client.Send("GET", "/").Text);
         // Codes the client does not know are taken by their class (299: a 2xx), and invalid ones
         // (600, 099) as final answers framed like a 5xx's; the reason phrase changes nothing.
         ClientResult unknown = client.Send("GET", "/");
@@ -721,6 +726,72 @@ public sealed class ClientTests
         Assert.Equal((99, "099"), (below.Status, below.Text));
         Assert.Equal("same", client.Send("GET", "/").Text);
         Assert.Equal("to the close", client.Send("GET", "/").Text);
+        Assert.Equal(-107, client.Send("GET", "/").Result);
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A server that says how long it keeps an idle connection ("Keep-Alive: timeout=3") is believed, less a second: a request that comes sooner goes over it, one that comes
+    /// later is not sent there and hears -ENOTCONN, as of a connection found closed, for the server's close may be on its way by then. The time runs from the last answer on; what the server
+    /// said last counts, and an answer that says nothing takes nothing back. The five connections wait side by side.
+    /// </summary>
+    /// <returns>Once all are done.</returns>
+    [Fact]
+    public async Task LeavesAnIdleConnectionBeforeItsServerDoes()
+    {
+        Platform.RequireLinuxX64();
+        await Task.WhenAll(
+            Visit(["timeout=3, max=9", "timeout=3, max=8"], 2_050, goesOn: false),
+            Visit(["timeout=2", ""], 1_050, goesOn: false),
+            Visit(["timeout=60", "timeout=2"], 1_050, goesOn: false),
+            Visit(["timeout=2", "timeout=60"], 1_050, goesOn: true),
+            Visit(["timeout=4", null, "", null], 1_800, goesOn: true));
+
+        // One request for each answer's Keep-Alive ("": none), and a last one after a pause; null: a pause between two answers.
+        static Task Visit(string?[] said, int pauseMs, bool goesOn) => Task.Run(() =>
+        {
+            string[] answers = [.. said.OfType<string>().Append("").Select((word, i) => $"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n{(word.Length == 0 ? "" : $"Keep-Alive: {word}\r\n")}\r\n{i}")];
+            using var server = new CannedServer(answers, close: true);
+            using var client = new AsmClient(server.Port);
+            int answered = 0;
+            foreach (string? word in said)
+            {
+                if (word is null)
+                {
+                    Pause.AtLeast(pauseMs);
+                    continue;
+                }
+
+                ClientResult one = client.Send("GET", "/");
+                Assert.Equal((0, $"{answered++}", Abi.HeadKeepAlive), (one.Result, one.Text, one.Flags & Abi.HeadKeepAlive));
+            }
+
+            if (said[^1] is not null)
+            {
+                Pause.AtLeast(pauseMs);
+            }
+
+            ClientResult last = client.Send("GET", "/");
+            Assert.Equal(goesOn ? (0, $"{answered}") : (-107, ""), (last.Result, last.Text));
+        }, TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>
+    /// (M5's client, C5) An answer behind which its server closes, by its Keep-Alive, is the connection's last: no request goes after it, and its flags say so. A timeout of one second is none, less the
+    /// second that the client keeps clear of the server's close.
+    /// </summary>
+    /// <param name="said">What the server says.</param>
+    [Theory]
+    [InlineData("timeout=1")]
+    [InlineData("timeout=0")]
+    [InlineData("max=0")]
+    [InlineData("timeout=60, max=0")]
+    public void ClosesWhereItsServerSaysThatItWill(string said)
+    {
+        Platform.RequireLinuxX64();
+        using var server = new CannedServer([$"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nKeep-Alive: {said}\r\n\r\nok", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno"], close: true);
+        using var client = new AsmClient(server.Port);
+        ClientResult only = client.Send("GET", "/");
+        Assert.Equal((0, "ok", 0u), (only.Result, only.Text, only.Flags & Abi.HeadKeepAlive));
         Assert.Equal(-107, client.Send("GET", "/").Result);
     }
 

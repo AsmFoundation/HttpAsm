@@ -5,7 +5,7 @@
 ; ha_h1_fields parses a head's field lines into the caller's httpasm_field array and applies
 ; the framing rules of one mode as it goes. The rules differ:
 ;   HA_H1_REQUEST   Host, Content-Length, Transfer-Encoding, Connection, Expect, TE, Upgrade
-;   HA_H1_RESPONSE  Content-Length, Transfer-Encoding, Connection
+;   HA_H1_RESPONSE  Content-Length, Transfer-Encoding, Connection; (M5's client, C5) Keep-Alive
 ;   HA_H1_TRAILER   none: trailer fields are flagged HTTPASM_FIELD_FLAG_TRAILER and are
 ;                   never merged into the header section (RFC 9110 6.5.1)
 ;   HA_H1_TUNNEL    none: (M5's client, C5) a 2xx to CONNECT, whose framing fields a client
@@ -36,6 +36,7 @@ HA_SEEN_EXPECT_CONTINUE equ 0x0100
 HA_SEEN_TE_TRAILERS     equ 0x0200
 HA_SEEN_UPGRADE         equ 0x0400
 HA_SEEN_BAD_CODING      equ 0x0800  ; a Transfer-Encoding element that is not a token
+HA_SEEN_LAST            equ 0x1000  ; (M5's client, C5) Keep-Alive's max=0 or timeout=0: nothing follows on the connection
 
 struc h1ctx
     .buf:               resq 1  ; the input
@@ -52,7 +53,7 @@ struc h1ctx
     .error:             resd 1  ; HTTPASM_ERROR_* of the first failure, 0 while none
     .status:            resd 1  ; the status that failure answers with
     .field_flags:       resd 1  ; flags every record of this run gets (TRAILER for trailers)
-    .pad:               resd 1
+    .idle_seconds:      resd 1  ; (C5) the least of Keep-Alive's timeouts, 65,535 at most (HA_H1_RESPONSE only); 0: none heard
 endstruc
 
 extern ha_h1_fields         ; eax = 0, or 1 with h1ctx.error/.status set (see request.asm)

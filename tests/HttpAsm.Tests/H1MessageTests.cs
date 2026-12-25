@@ -387,9 +387,8 @@ public sealed class H1MessageTests
     [InlineData("Content-Length: 99999999999999999999999999\r\n", 1, ParseError.ContentLength)]
     [InlineData("Content-Length: 5\r\nContent-Length: 6\r\n", 2, ParseError.ContentLength)]
     [InlineData("Via: 1.1 p\r\nContent-Length: 0x5\r\nProxy-Agent: q\r\n", 3, ParseError.ContentLength)]
-    [InlineData("Content-Length: 5\r\n 6\r\n", 1, ParseError.ObsFold)]
-    [InlineData("Transfer-Encoding: chunked\r\n , gzip\r\n", 1, ParseError.ObsFold)]
-    [InlineData("Connection: keep-alive,\r\n\tx\r\n", 1, ParseError.ObsFold)]
+    [InlineData("Content-Length: 5\r\n 6\r\n", 1, ParseError.ContentLength)]
+    [InlineData("Content-Length: 5,\r\n\t6\r\nVia: 1.1 p\r\n", 2, ParseError.ContentLength)]
     [Requirement("RFC9110-9.3.6-12#2", "RFC9112-6.3-2.2")]
     public void OpensATunnelWhateverItsFramingFieldsHold(string fields, int count, ParseError error)
     {
@@ -443,9 +442,102 @@ public sealed class H1MessageTests
         Assert.DoesNotContain("first\r\n", joined);
         Assert.Equal(2, r.Fields.Count);
 
-        // Whitespace straight after the status-line, or a folded framing field, is refused.
+        // Whitespace straight after the status-line continues no field: refused.
         Assert.Equal(ParseError.ObsFold, H1Messages.ParseResponse("HTTP/1.1 200 OK\r\n X: y\r\n\r\n").Error);
-        Assert.Equal(ParseError.ObsFold, H1Messages.ParseResponse("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n 0\r\n\r\n").Error);
+        Assert.Equal(ParseError.ObsFold, H1Messages.ParseResponse("HTTP/1.1 200 OK\r\n\tX: y\r\n\r\n").Error);
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A framing field over several lines counts by its whole value: SP goes into the fold's place "prior to interpreting the field value" (RFC 9112 5.2). So the head is the one that
+    /// somebody else has unfolded before, in everything the parser says and in the buffer it leaves; and what that is, is said here too. Until 2026-12-25 such a field was refused.
+    /// </summary>
+    /// <param name="fields">The field lines.</param>
+    /// <param name="flags">The head's flags, or 0: it is refused.</param>
+    /// <param name="length">Its Content-Length; or the error where it is refused.</param>
+    [Theory]
+    [InlineData("Content-Length:\r\n 5\r\n", Abi.HeadContentLength | Abi.HeadKeepAlive, 5)]
+    [InlineData("Content-Length: 5\r\n \t \r\n", Abi.HeadContentLength | Abi.HeadKeepAlive, 5)]
+    [InlineData("Content-Length: 5,\r\n \r\n\t5\r\nX: y\r\n", Abi.HeadContentLength | Abi.HeadKeepAlive, 5)]
+    [InlineData("Content-Length: 5\r\n 6\r\n", 0u, (int)ParseError.ContentLength)]
+    [InlineData("Content-Length: 5,\r\n 6\r\n", 0u, (int)ParseError.ContentLength)]
+    [InlineData("Content-Length: 5\r\n \u0001\r\n", 0u, (int)ParseError.FieldValue)]
+    [InlineData("Transfer-Encoding: gzip,\r\n\tchunked\r\n", Abi.HeadChunked | Abi.HeadKeepAlive, 0)]
+    [InlineData("Transfer-Encoding:\r\n \r\n chunked\r\nContent-Length: 3\r\n", Abi.HeadChunked | Abi.HeadKeepAlive, 0)]
+    [InlineData("Transfer-Encoding: chunked\r\n , gzip\r\n", Abi.HeadUntilClose, 0)]
+    [InlineData("Content-Length: 0\r\nConnection: x,\r\n\tclose\r\n", Abi.HeadContentLength, 0)]
+    [InlineData("Content-Length: 0\r\nConnection: clo\r\n se\r\n", Abi.HeadContentLength | Abi.HeadKeepAlive, 0)]
+    [Requirement("RFC9112-5.2-6")]
+    public void FramesByAFoldedFieldsWholeValue(string fields, uint flags, int length)
+    {
+        Platform.RequireLinuxX64();
+        string folded = $"HTTP/1.1 200 OK\r\nDate: now\r\n{fields}\r\n", unfolded = folded.Replace("\r\n ", "   ", StringComparison.Ordinal).Replace("\r\n\t", "  \t", StringComparison.Ordinal);
+        ParsedResponse r = H1Messages.ParseResponse(folded, 1, out string joined), one = H1Messages.ParseResponse(unfolded, 1, out string same);
+        Assert.Equal((flags == 0 ? -400L : folded.Length, flags, flags == 0 ? 0ul : (ulong)length, flags == 0 ? (ParseError)length : ParseError.None), (r.Result, r.Flags, r.ContentLength, r.Error));
+        Assert.Equal((one.Result, one.Flags, one.ContentLength, one.Error), (r.Result, r.Flags, r.ContentLength, r.Error));
+        Assert.Equal(one.Fields.Select(f => (f.Name, f.Value)), r.Fields.Select(f => (f.Name, f.Value)));
+        Assert.Equal(unfolded, joined);
+        Assert.Equal(unfolded, same);
+    }
+
+    /// <summary>
+    /// (M5's client, C5) What an answer's Keep-Alive says of its connection, as Node and Apache write it: how long the server keeps it idle, the least of several and 65,535 seconds at
+    /// most; and, by a timeout or a max of 0, that nothing follows on it. What is no name, "=" and number says nothing, and an answer that ends its connection has no time to tell.
+    /// </summary>
+    /// <param name="value">Keep-Alive's value.</param>
+    /// <param name="keeps">Whether the connection may carry another request.</param>
+    /// <param name="seconds">How long it is kept, or 0.</param>
+    [Theory]
+    [InlineData("timeout=5, max=100", true, 5)]
+    [InlineData("max=100", true, 0)]
+    [InlineData("TimeOut = 7 ,\tMAX=1", true, 7)]
+    [InlineData("timeout=1", true, 1)]
+    [InlineData("timeout=9,timeout=4, timeout=6", true, 4)]
+    [InlineData("timeout=0065", true, 65)]
+    [InlineData("timeout=65535", true, 65_535)]
+    [InlineData("timeout=65536", true, 65_535)]
+    [InlineData("timeout=99999999999999999999999999", true, 65_535)]
+    [InlineData("timeout=5,\r\n max=1", true, 5)]
+    [InlineData("timeout=\r\n 7", true, 7)]
+    [InlineData("timeout=5\r\n 0", true, 0)]
+    [InlineData("max=0\r\n 5", true, 0)]
+    [InlineData("timeout=0", false, 0)]
+    [InlineData("timeout=5, max=000", false, 0)]
+    [InlineData("max=0 , timeout=5", false, 0)]
+    [InlineData("", true, 0)]
+    [InlineData("300", true, 0)]
+    [InlineData(", ,timeout=3", true, 3)]
+    [InlineData("timeout", true, 0)]
+    [InlineData("timeout=", true, 0)]
+    [InlineData("timeout= , max", true, 0)]
+    [InlineData("timeout:5", true, 0)]
+    [InlineData("timeout=5s", true, 0)]
+    [InlineData("timeout=-1", true, 0)]
+    [InlineData("timeout=\"5\"", true, 0)]
+    [InlineData("timeout=5;max=0", true, 0)]
+    [InlineData("time out=5, timeou=5, timeouts=5, timeour=5, tineout=5, ma=0, maxi=0, mix=0, may=0", true, 0)]
+    public void HearsHowLongAServerWaits(string value, bool keeps, int seconds)
+    {
+        Platform.RequireLinuxX64();
+        string line = $"Keep-Alive: {value}\r\n";
+        ParsedResponse r = H1Messages.ParseResponse($"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n{line}\r\n");
+        Assert.Equal((keeps ? Abi.HeadContentLength | Abi.HeadKeepAlive : Abi.HeadContentLength, seconds), (r.Flags, r.IdleSeconds));
+
+        // HTTP/1.0 keeps a connection only where it says so; an end that is said, or that ends the body, leaves nothing to wait for; a tunnel's fields are nobody's; and a request's Keep-Alive is no word of a server's.
+        r = H1Messages.ParseResponse($"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n{line}Content-Length: 0\r\n\r\n");
+        Assert.Equal((keeps ? Abi.HeadContentLength | Abi.HeadKeepAlive : Abi.HeadContentLength, seconds), (r.Flags, r.IdleSeconds));
+        foreach ((string head, string method, uint flags) in new[]
+        {
+            ("HTTP/1.0 200 OK\r\nContent-Length: 0\r\n", "GET", Abi.HeadContentLength), ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n", "GET", Abi.HeadContentLength),
+            ("HTTP/1.1 200 OK\r\n", "GET", Abi.HeadUntilClose), ("HTTP/1.1 200 OK\r\n", "CONNECT", Abi.HeadTunnel | Abi.HeadNoBody),
+        })
+        {
+            r = H1Messages.ParseResponse($"{head}{line}\r\n", Abi.Methods[method]);
+            Assert.Equal((flags, 0), (r.Flags, r.IdleSeconds));
+        }
+
+        // Over several lines the least counts, and a 0 wherever it stands.
+        r = H1Messages.ParseResponse($"HTTP/1.1 204 No Content\r\nkeep-alive: timeout=2\r\nX: y\r\n{line}\r\n");
+        Assert.Equal((keeps ? Abi.HeadNoBody | Abi.HeadKeepAlive : Abi.HeadNoBody, !keeps ? 0 : seconds == 1 ? 1 : 2), (r.Flags, r.IdleSeconds));
     }
 
     /// <summary>
@@ -656,6 +748,38 @@ public sealed class H1MessageTests
         Platform.RequireLinuxX64();
         Assert.Null(H1Messages.DecodeChunked(Encoding.Latin1.GetBytes(body), 4096, out ChunkedState state, out _));
         Assert.Equal(Abi.ChunkedError, state.State);
+    }
+
+    /// <summary>
+    /// (M5's client, C5) Blanks behind a chunk's size, which some servers pad to a width: no grammar has them, so they are read where the caller says so, for an answer, and refused where not - a request's framing leaves
+    /// two readers no choice. Before an extension they are the grammar's own (BWS) and read either way. Whatever the reads; and past 4,096 octets no more.
+    /// </summary>
+    /// <param name="piece">Octets per read.</param>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(4096)]
+    [Requirement("RFC9110-5.6.3-5#2")]
+    public void ReadsPaddedSizesOnlyWhereItIsTold(int piece)
+    {
+        Platform.RequireLinuxX64();
+        const string padded = "5   \r\nhello\r\n1 \t\r\n,\r\n6\t ;x=y\r\n world\r\n0    \r\n\r\n", plain = "5\r\nhello\r\n1\r\n,\r\n6\t ;x=y\r\n world\r\n0\r\n\r\n";
+        foreach ((string body, uint flags, bool read) in new[] { (padded, Abi.ChunkedPadded, true), (padded, 0u, false), (plain, Abi.ChunkedPadded, true), (plain, 0u, true) })
+        {
+            byte[]? data = H1Messages.DecodeChunked(Encoding.Latin1.GetBytes(body), piece, out ChunkedState state, out byte[] rest, flags);
+            Assert.Equal(read ? "hello, world" : null, data == null ? null : Encoding.Latin1.GetString(data));
+            Assert.Equal(read ? (Abi.ChunkedTrailers, 12ul) : (Abi.ChunkedError, 0ul), (state.State, state.Total));
+            Assert.Equal(read ? "\r\n" : "", Encoding.Latin1.GetString(rest));
+        }
+
+        // What is no padding stays refused: a size of blanks alone, an octet behind them, a line feed without its carriage return, and more of them than any extension may have.
+        foreach (string body in new[] { " \r\n", " 5\r\nhello\r\n", "5 x\r\nhello\r\n", "5 \nhello\r\n", "5 \r\rhello\r\n", $"5{new string(' ', 4097)}\r\nhello\r\n" })
+        {
+            Assert.Null(H1Messages.DecodeChunked(Encoding.Latin1.GetBytes(body), piece, out ChunkedState state, out _, Abi.ChunkedPadded));
+            Assert.Equal(Abi.ChunkedError, state.State);
+        }
+
+        Assert.Equal("hello", Encoding.Latin1.GetString(H1Messages.DecodeChunked(Encoding.Latin1.GetBytes($"5{new string(' ', 4096)}\r\nhello\r\n0\r\n"), piece, out _, out _, Abi.ChunkedPadded)!));
     }
 
     /// <summary>The largest numeral below 2^63 is read; one more digit's worth is refused.</summary>

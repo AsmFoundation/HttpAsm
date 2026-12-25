@@ -1298,6 +1298,7 @@ tunnel_content:
     pxor    xmm0, xmm0
     movdqu  [rbx + conn.chunked], xmm0
     movdqu  [rbx + conn.chunked + 16], xmm0
+    mov     dword [rbx + conn.chunked + httpasm_h1_chunked.flags], HTTPASM_CHUNKED_PADDED   ; (as any answer's)
     mov     ecx, TUNNEL_CONTENT             ; (.scan is 0, as the whole head left it: the search for the trailer section's end uses it next)
     jmp     .set
 .measured:

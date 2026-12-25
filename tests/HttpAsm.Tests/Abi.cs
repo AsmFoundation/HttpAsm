@@ -183,8 +183,8 @@ internal unsafe struct ResponseHead
     /// <summary>HTTPASM_ERROR_* after a refusal.</summary>
     public ushort Error;
 
-    /// <summary>Unused.</summary>
-    public ushort Reserved1;
+    /// <summary>(M5's client, C5) Keep-Alive's timeout: how many seconds the server keeps this connection idle; 0: it does not say.</summary>
+    public ushort IdleSeconds;
 
     /// <summary>(M5's client, C5) The pinned connection an upstream's answer came over, which waits for the request that names it; 0: none.</summary>
     public ulong Connection;
@@ -212,8 +212,8 @@ internal struct ChunkedState
     /// <summary>HEXDIGs of the current chunk-size.</summary>
     public uint SizeDigits;
 
-    /// <summary>Unused.</summary>
-    public uint Reserved;
+    /// <summary>In: HTTPASM_CHUNKED_PADDED, or 0.</summary>
+    public uint Flags;
 }
 
 /// <summary>
@@ -1113,6 +1113,9 @@ internal static class Abi
 
     /// <summary>HTTPASM_CHUNKED_TRAILERS.</summary>
     public const uint ChunkedTrailers = 6;
+
+    /// <summary>HTTPASM_CHUNKED_PADDED: whitespace may end a chunk-size's line.</summary>
+    public const uint ChunkedPadded = 1;
 
     /// <summary>HTTPASM_CHUNKED_ERROR.</summary>
     public const uint ChunkedError = 7;

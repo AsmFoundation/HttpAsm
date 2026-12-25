@@ -270,7 +270,8 @@ public sealed class ServerTests
     /// a length that is no plain number; chunked not the last coding (the length cannot be
     /// known); Transfer-Encoding in HTTP/1.0 (faulty framing); bare LF line ends, whitespace
     /// before the colon and obs-fold (where parsers disagree); Host missing, and Host twice; a
-    /// chunk-size with junk after it; a coding not implemented (501), an expectation not met
+    /// chunk-size with junk after it, and one with blanks that lead to no extension, which a client reads in an answer and
+    /// nobody in a request; a coding not implemented (501), an expectation not met
     /// (417), and a version not supported (505).
     /// </remarks>
     [Theory]
@@ -286,6 +287,7 @@ public sealed class ServerTests
     [InlineData("GET / HTTP/1.1\r\n\r\n", 400)]
     [InlineData("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", 400)]
     [InlineData("POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 x\r\nhello\r\n0\r\n\r\n", 400)]
+    [InlineData("POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\nhello\r\n0\r\n\r\n", 400)]
     [InlineData("POST / HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n", 501)]
     [InlineData("GET / HTTP/1.1\r\nHost: t\r\nExpect: teapot\r\n\r\n", 417)]
     [InlineData("GET / HTTP/2.0\r\nHost: t\r\n\r\n", 505)]

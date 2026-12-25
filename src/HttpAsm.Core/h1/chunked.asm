@@ -6,6 +6,8 @@
 ; Rules, by registry row (specs/requirements.tsv):
 ;   - chunk-size = 1*HEXDIG, at most 16 digits and below 2^63: a larger numeral is refused,
 ;     never wrapped (RFC9112-7.1-3).
+;   - (M5's client, C5) whitespace after a chunk-size leads to a chunk-ext (its BWS), and to the line's end only where the
+;     state's flags say HTTPASM_CHUNKED_PADDED: an answer's, some servers padding their sizes, and no request's.
 ;   - chunk-ext is skipped (RFC9112-7.1.1-3: unrecognized extensions are ignored), up to
 ;     HA_CHUNK_MAX_EXTENSION octets per line (RFC9112-7.1.1-4 asks for a limit). It must not
 ;     hold a control character other than HTAB, so a CR or LF in it cannot split the line
@@ -337,7 +339,7 @@ httpasm_h1_chunked_decode:
     inc     r15
     jmp     .next
 
-.extension_bws:                             ; chunk-ext = *( BWS ";" ... ): whitespace, then ";"
+.extension_bws:                             ; chunk-ext = *( BWS ";" ... ): whitespace, then ";" - or a padded size's CR
     cmp     cl, ';'
     jne     .extension_bws_space
     mov     dword [rbx + httpasm_h1_chunked.state], HTTPASM_CHUNKED_EXTENSION
@@ -347,7 +349,10 @@ httpasm_h1_chunked_decode:
     je      .extension_octet
     cmp     cl, 9
     je      .extension_octet
-    jmp     .malformed                      ; "5 x" or "5 " CRLF: not chunk-ext's grammar
+    cmp     cl, 0x0D
+    jne     .malformed                      ; "5 x": not chunk-ext's grammar
+    test    dword [rbx + httpasm_h1_chunked.flags], HTTPASM_CHUNKED_PADDED
+    jz      .malformed                      ; "5 " CRLF: nor that, but a server's padding
 .to_size_lf:
     mov     dword [rbx + httpasm_h1_chunked.state], HTTPASM_CHUNKED_SIZE_LF
     inc     r15

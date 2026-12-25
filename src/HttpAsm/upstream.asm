@@ -5788,6 +5788,7 @@ up_parse:
     pxor    xmm0, xmm0
     movdqu  [rbx + conn.chunked], xmm0
     movdqu  [rbx + conn.chunked + 16], xmm0
+    mov     dword [rbx + conn.chunked + httpasm_h1_chunked.flags], HTTPASM_CHUNKED_PADDED   ; (C5) an answer's sizes may be padded
     mov     [rbx + UPX + upx.body_end], rax ; the decoded body's end: right after the head
     mov     dword [rbx + conn.state], US_CHUNKED
 .chunk:

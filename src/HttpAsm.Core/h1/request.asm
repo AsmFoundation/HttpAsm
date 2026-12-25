@@ -83,6 +83,7 @@ section .text
 ;   .content_length     Content-Length (RFC 9112 6.3)
 ;   .transfer_encoding  Transfer-Encoding (RFC 9112 6.1, 7.1)
 ;   .connection         Connection: close and keep-alive (RFC 9112 9.3, 9.6)
+;   .keep_alive         Keep-Alive: timeout and max, responses only (M5's client, C5)
 ;   .host               Host (RFC 9112 3.2), requests only
 ;   .expect             Expect: 100-continue (RFC 9110 10.1.1), requests only
 ;   .te                 TE: trailers (RFC 9110 10.1.4), requests only
@@ -98,6 +99,7 @@ section .text
 ;   Clobbers rax, rcx, rdx, rsi, rdi, r9-r11, r14, r15 and the flags. Keeps rbx, rbp, r12, r13
 ;   and every XMM register, which is what lets a caller hold its line position in r13 and its
 ;   vector constants across a rule.
+;   (Requests know no .keep_alive, and responses only the first three and that: each mode's dispatch sees to it.)
 ; -----------------------------------------------------------------------------
 %macro H1_FIELD_RULES 0
 ; ---- Content-Length = 1*DIGIT; a list of identical values is accepted as one (RFC 9112 6.3).
@@ -274,6 +276,97 @@ section .text
     jne     .conn_skip
     jmp     .connection
 
+; ---- Keep-Alive, in a response (M5's client, C5): "timeout=5, max=100" - the server closes this connection once it has idled for
+; 5 seconds, or behind 100 answers more. No RFC defines the two (RFC 2068 19.7.1.1 left the parameters open), but Node and Apache send
+; them, nginx the first where it is told to, and .NET's client heeds them. Heard: a timeout or a max of 0, after which nothing follows
+; on this connection, and the least timeout. An element is a name, "=" and a number, blanks between them allowed; any other says nothing.
+.keep_alive:
+    SKIP_OWS r15, r14
+    cmp     r15, r14
+    jae     .next_line
+    mov     rsi, r14
+    sub     rsi, r15
+    HA_TOKEN_SCAN r15, rsi, rax, rcx, rdx   ; rax = the name's length
+    lea     rdi, [r15 + rax]
+    SKIP_OWS rdi, r14
+    cmp     rdi, r14
+    jae     .ka_next
+    cmp     byte [rdi], '='
+    jne     .ka_next
+    inc     rdi
+    SKIP_OWS rdi, r14
+    cmp     rax, 7
+    je      .ka_timeout
+    cmp     rax, 3
+    jne     .ka_next
+    movzx   ecx, word [r15]
+    or      ecx, 0x2020
+    cmp     ecx, 'ma'
+    jne     .ka_next
+    movzx   ecx, byte [r15 + 2]
+    or      ecx, 0x20
+    cmp     ecx, 'x'
+    jne     .ka_next
+    xor     esi, esi                        ; max
+    jmp     .ka_number
+.ka_timeout:
+    mov     ecx, [r15]
+    or      ecx, 0x20202020
+    cmp     ecx, 'time'
+    jne     .ka_next
+    mov     ecx, [r15 + 3]
+    or      ecx, 0x20202020
+    cmp     ecx, 'eout'
+    jne     .ka_next
+    mov     esi, 1
+.ka_number:                                 ; 1*DIGIT, counted to 65,535, up to the element's end
+    xor     eax, eax
+    mov     r9, rdi                         ; its first octet
+    mov     edx, 65535
+.ka_digit:
+    cmp     rdi, r14
+    jae     .ka_counted
+    movzx   ecx, byte [rdi]
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .ka_counted
+    imul    eax, eax, 10
+    add     eax, ecx
+    cmp     eax, edx
+    cmova   eax, edx
+    inc     rdi
+    jmp     .ka_digit
+.ka_counted:
+    cmp     rdi, r9
+    je      .ka_next                        ; no digit
+    SKIP_OWS rdi, r14
+    cmp     rdi, r14
+    jae     .ka_said
+    cmp     byte [rdi], ','
+    jne     .ka_next                        ; "5s", "5;x": no number
+.ka_said:
+    test    eax, eax
+    jz      .ka_last                        ; either's 0
+    test    esi, esi
+    jz      .ka_next                        ; so many answers more: there is one more, and the last of them says 0, or closes
+    mov     ecx, [r12 + h1ctx.idle_seconds]
+    dec     ecx                             ; (none yet: the largest there is)
+    lea     edx, [rax - 1]
+    cmp     edx, ecx
+    jae     .ka_next
+    mov     [r12 + h1ctx.idle_seconds], eax
+    jmp     .ka_next
+.ka_last:
+    or      dword [r12 + h1ctx.seen], HA_SEEN_LAST
+.ka_next:                                   ; to the next element
+    cmp     r15, r14
+    jae     .next_line
+    movzx   eax, byte [r15]
+    inc     r15
+    cmp     al, ','
+    jne     .ka_next
+    jmp     .keep_alive
+
 ; ---- Host = uri-host [ ":" port ]: once, valid, in every HTTP/1.1 request (RFC 9112 3.2)
 .host:
     test    dword [r12 + h1ctx.seen], HA_SEEN_HOST
@@ -398,9 +491,9 @@ ha_h1_fields:
     jae     .done
     movzx   eax, byte [rbx + r13]
     cmp     al, ' '
-    je      .obs_fold
+    je      .obs_fold_refused
     cmp     al, 9
-    je      .obs_fold
+    je      .obs_fold_refused
 
     ; The name: a token that the colon follows at once. r14 = its length.
     HA_CPU_PICK1 HTTPASM_CPU_V2, .name_v2
@@ -474,6 +567,18 @@ ha_h1_fields:
     cmp     rax, rsi
     jne     .bad_value                      ; a CTL other than HTAB (RFC9110-5.5-5#1, -5#2)
 .value_checked:                             ; rdi, rsi = the value; .line_lf = its line's LF
+    ; A response's line goes on in the next one when that starts with whitespace (obs-fold), and a user agent MUST put SP in the
+    ; fold's place "prior to interpreting the field value" (RFC9112-5.2-6): so it is joined here, before any rule looks at it. (Until
+    ; 2026-12-25 the rules had run on the first line by then, and a folded framing field was refused.)
+    test    dword [r12 + h1ctx.mode], 1
+    jnz     .value_whole                    ; (h1.inc: a request's and a trailer section's are odd: .line refuses the next one)
+    mov     rax, [r12 + h1ctx.line_lf]
+    movzx   ecx, byte [rbx + rax + 1]       ; (there is one: the final empty line's CR at the least)
+    cmp     cl, ' '
+    je      .fold
+    cmp     cl, 9
+    je      .fold
+.value_whole:
     mov     r8, [r12 + h1ctx.record]
     mov     [r8 + httpasm_field.value], rdi
     mov     [r8 + httpasm_field.value_length], esi
@@ -502,7 +607,7 @@ ha_h1_fields:
     cmp     ax, HA_FIELD_CONNECTION
     je      .connection
     cmp     ecx, HA_H1_REQUEST
-    jne     .next_line
+    jne     .response
     cmp     ax, HA_FIELD_HOST
     je      .host
     cmp     ax, HA_FIELD_EXPECT
@@ -516,6 +621,10 @@ ha_h1_fields:
     mov     r13, [r12 + h1ctx.line_lf]
     inc     r13
     jmp     .line
+.response:
+    cmp     ax, HA_FIELD_KEEP_ALIVE
+    je      .keep_alive
+    jmp     .next_line
 
 .done:
     xor     eax, eax
@@ -643,44 +752,23 @@ ha_h1_fields:
 
     H1_FIELD_RULES
 
-.obs_fold:
-    ; A line that starts with whitespace. In a request or a trailer section it is refused
-    ; (RFC9112-5.2-4, RFC9112-2.2-8). In a response, a user agent MUST replace the obs-fold with
-    ; SP and keep the value (RFC9112-5.2-6): the CRLF before this line becomes SP SP in the
-    ; buffer, so the previous field's value runs on into this line. Directly after the
-    ; status-line there is no field to continue, and refusing is allowed (RFC9112-2.2-8). A
-    ; framing field is never joined: its rule already ran on the first line - but (M5's client, C5) in
-    ; a 2xx to CONNECT, where none runs.
-    test    dword [r12 + h1ctx.mode], 1
-    jnz     .obs_fold_refused               ; (h1.inc: a request's and a trailer section's are odd)
-    mov     eax, [r12 + h1ctx.count]
-    test    eax, eax
-    jz      .obs_fold_refused
-    dec     eax
-    shl     rax, 5
-    add     rax, [r12 + h1ctx.fields]
-    mov     [r12 + h1ctx.record], rax
-    cmp     dword [r12 + h1ctx.mode], HA_H1_TUNNEL
-    je      .obs_fold_join
-    movzx   ecx, word [rax + httpasm_field.id]
-    cmp     ecx, HA_FIELD_CONTENT_LENGTH
-    je      .obs_fold_refused
-    cmp     ecx, HA_FIELD_TRANSFER_ENCODING
-    je      .obs_fold_refused
-    cmp     ecx, HA_FIELD_CONNECTION
-    je      .obs_fold_refused
-.obs_fold_join:
-    mov     word [rbx + r13 - 2], 0x2020    ; the CRLF that ended the previous line
+.fold:
+    ; Each CRLF before a line that starts with whitespace becomes SP SP in the buffer, so the value runs on to the end of the last
+    ; such line, and is trimmed and checked once, whole. In: rax = the LF of the line that goes on; r15 = the value's start.
+    mov     word [rbx + rax - 1], 0x2020
+    lea     r13, [rax + 1]                  ; the line that continues it
     lea     rdi, [rbx + r13]
     lea     rsi, [rbp + 2]
     sub     rsi, r13
-    call    ha_find_lf
+    call    ha_find_lf                      ; every line ends in CRLF: it is found
     add     rax, r13
+    movzx   ecx, byte [rbx + rax + 1]
+    cmp     cl, ' '
+    je      .fold
+    cmp     cl, 9
+    je      .fold
     mov     [r12 + h1ctx.line_lf], rax
-    lea     rdx, [rax - 1]                  ; this line's CR: the joined value ends before it
-    mov     r8, [r12 + h1ctx.record]
-    mov     r15, [r8 + httpasm_field.value]
-    sub     r15, rbx                        ; the value's start, as an offset
+    lea     rdx, [rax - 1]                  ; the last one's CR: the joined value ends before it
 .fold_leading:                              ; an empty first part leaves only whitespace in front
     cmp     r15, rdx
     jae     .fold_trailing
@@ -710,11 +798,10 @@ ha_h1_fields:
     HA_FIELD_VALUE_SCAN rdi, rsi, rax, rcx, ecx, rdx, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5
     cmp     rax, rsi
     jne     .bad_value
-    mov     r8, [r12 + h1ctx.record]
-    mov     [r8 + httpasm_field.value], rdi
-    mov     [r8 + httpasm_field.value_length], esi
-    jmp     .next_line
+    jmp     .value_whole
 .obs_fold_refused:
+    ; A line that starts with whitespace and that no line before it took in: a request's or a trailer section's (RFC9112-5.2-4,
+    ; RFC9112-2.2-8), or a response's straight after the status-line, where refusing is allowed (RFC9112-2.2-8): no field goes on there.
     H1_FAIL HTTPASM_ERROR_OBS_FOLD, 400
 .bad_name:
     H1_FAIL HTTPASM_ERROR_FIELD_NAME, 400
@@ -748,6 +835,7 @@ H1_RULE_HOST                equ 4
 H1_RULE_EXPECT              equ 5
 H1_RULE_TE                  equ 6
 H1_RULE_UPGRADE             equ 7
+H1_RULE_KEEP_ALIVE          equ 8       ; (M5's client, C5) responses' alone
 
 section .rodata
 h1_request_rule:
@@ -768,7 +856,7 @@ h1_request_rule:
     times HA_FIELD_COUNT - HA_FIELD_UPGRADE db 0  ; ids up to HA_FIELD_COUNT: COUNT + 1 entries
 
 ; h1_response_rule: the same for ha_h1_fields' response mode, whose rules are the framing ones
-; only (Content-Length, Transfer-Encoding, Connection), built the same way.
+; only (Content-Length, Transfer-Encoding, Connection) and Keep-Alive's, built the same way.
 h1_response_rule:
     times HA_FIELD_CONTENT_LENGTH db 0
     db      H1_RULE_CONTENT_LENGTH
@@ -776,7 +864,9 @@ h1_response_rule:
     db      H1_RULE_TRANSFER_ENCODING
     times HA_FIELD_CONNECTION - HA_FIELD_TRANSFER_ENCODING - 1 db 0
     db      H1_RULE_CONNECTION
-    times HA_FIELD_COUNT - HA_FIELD_CONNECTION db 0
+    times HA_FIELD_KEEP_ALIVE - HA_FIELD_CONNECTION - 1 db 0
+    db      H1_RULE_KEEP_ALIVE
+    times HA_FIELD_COUNT - HA_FIELD_KEEP_ALIVE db 0
 section .text
 
 ; -----------------------------------------------------------------------------
@@ -932,7 +1022,7 @@ ha_h1_fields_v2:
     inc     dword [r12 + h1ctx.count]
 
     ; The mode's rules, by id (h1_request_rule, h1_response_rule: ha_h1_fields' dispatch as a
-    ; table; a response's table names only the framing rules, so the request's never run).
+    ; table; a response's table names only the framing rules and Keep-Alive's, so the request's never run).
     mov     rcx, [rsp]
     movzx   ecx, byte [rcx + rax]
     test    ecx, ecx
@@ -945,7 +1035,9 @@ ha_h1_fields_v2:
     cmp     ecx, H1_RULE_TE
     je      .te
     jb      .expect
-    jmp     .upgrade
+    cmp     ecx, H1_RULE_UPGRADE
+    je      .upgrade
+    jmp     .keep_alive
 .rule_framing:
     cmp     ecx, H1_RULE_TRANSFER_ENCODING
     je      .transfer_encoding
