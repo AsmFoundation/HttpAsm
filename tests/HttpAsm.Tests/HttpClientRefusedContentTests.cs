@@ -390,7 +390,7 @@ public sealed class HttpClientRefusedContentTests
                 if (time == 1)
                 {
                     await stream.WriteAsync(Encoding.ASCII.GetBytes(First), token);
-                    await stream.FlushAsync(token);
+                    await stream.FlushAsync(CancellationToken.None);        // (the refusal may be here already, and cancels the content's token: a flush with that would fail the request)
                     await Task.Delay(60, CancellationToken.None);
                 }
             }));

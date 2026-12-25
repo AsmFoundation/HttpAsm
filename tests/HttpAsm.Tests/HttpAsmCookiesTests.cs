@@ -63,7 +63,8 @@ public sealed class HttpAsmCookiesTests
         Assert.Empty(cookies);
 
         cookies.Add(sid);
-        cookies.Clear();
+        cookies.Add(sid with { Name = "stays", Expires = DateTimeOffset.UtcNow.AddDays(1) });
+        cookies.Clear();                                                                        // (every one, not the session's alone)
         Assert.Equal((0, ""), (cookies.Count, cookies.GetCookieHeader("https://shop.example/")));
     }
 
@@ -108,6 +109,15 @@ public sealed class HttpAsmCookiesTests
         Assert.Equal("stays=1", cookies.GetCookieHeader("http://a.example/"));
         cookies.SetCookie("http://a.example/", "stays=; Expires=Sun, 06 Nov 1994 08:49:37 GMT");        // (how a server takes one back: no exception)
         Assert.Equal(0, cookies.Count);
+
+        var soon = DateTimeOffset.UtcNow.AddMilliseconds(200);
+        HttpAsmCookies others = [new("stays", "1", "a.example"), new("goes", "1", "a.example") { Expires = soon }];
+        while (DateTimeOffset.UtcNow <= soon)
+        {
+            await Task.Delay(20, Token);
+        }
+
+        Assert.Equal(["stays"], others.Select(cookie => cookie.Name));                                  // (nobody asked for anything since: the walk itself looks at the clock)
     }
 
     /// <summary>
@@ -146,6 +156,9 @@ public sealed class HttpAsmCookiesTests
     [InlineData("a", "s3cret", "[::1]:8080", "/", "is no host")]
     [InlineData("a", "s3cret", "user@a.example", "/", "is no host")]
     [InlineData("a", "s3cret", "a.example/x", "/", "is no host")]
+    [InlineData("a", "s3cret", "a.example\\x", "/", "is no host")]
+    [InlineData("a", "s3cret", "a.example?x", "/", "is no host")]
+    [InlineData("a", "s3cret", "a.example#x", "/", "is no host")]
     [InlineData("a", "s3cret", "a b", "/", "is no host")]
     [InlineData("a", "s3cret", "a.example\r\n", "/", "is no host")]
     [InlineData("a", "s3cret", "a..example", "/", "is no host")]
@@ -365,6 +378,16 @@ public sealed class HttpAsmCookiesTests
         Assert.InRange(taken, 1, names.Length - 1);                                             // (both kinds were there)
     }
 
+    /// <summary>A SameSite that is none of the enumeration's, a number that a program cast, has the two bits that the store keeps of it, and touches nothing else of its cookie.</summary>
+    [Fact]
+    public void KeepsASameSiteThatIsNoneFromTheRest()
+    {
+        Platform.RequireLinuxX64();
+        HttpAsmCookies cookies = [new("a", "1", "a.example") { SameSite = (HttpAsmSameSite)0x7FFF_FFF1 }];
+        HttpAsmCookie kept = Assert.Single(cookies);
+        Assert.Equal((HttpAsmSameSite.Lax, true, false, false, null), (kept.SameSite, kept.HostOnly, kept.Secure, kept.HttpOnly, kept.Expires));
+    }
+
     /// <summary>What is no URI of a request with cookies is refused where it is given; a WebSocket's is one; and nobody has cookies for a host longer than any.</summary>
     [Fact]
     public void JudgesAUri()
@@ -380,6 +403,8 @@ public sealed class HttpAsmCookiesTests
             Assert.Throws<ArgumentException>(() => cookies[uri, "a"]);
         }
 
+        string longer = $"http://{string.Join('.', Enumerable.Repeat(new string('a', 63), 5))}/";
+        Assert.Equal((0, ""), (cookies.GetCookies(longer).Count, cookies.GetCookieHeader(longer)));
         Assert.Throws<ArgumentException>(() => cookies.GetCookies(new Uri("/relative", UriKind.Relative)));
         Assert.Throws<UriFormatException>(() => cookies.GetCookies("a.example"));
         Assert.Throws<ArgumentNullException>(() => cookies.GetCookies((string)null!));

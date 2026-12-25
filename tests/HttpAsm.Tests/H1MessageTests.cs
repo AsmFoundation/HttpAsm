@@ -503,6 +503,7 @@ public sealed class H1MessageTests
     [InlineData("max=0\r\n 5", true, 0)]
     [InlineData("timeout=0", false, 0)]
     [InlineData("timeout=5, max=000", false, 0)]
+    [InlineData("timeout=5, MAX=0", false, 0)]
     [InlineData("max=0 , timeout=5", false, 0)]
     [InlineData("", true, 0)]
     [InlineData("300", true, 0)]
@@ -779,8 +780,8 @@ public sealed class H1MessageTests
             Assert.Equal(read ? "\r\n" : "", Encoding.Latin1.GetString(rest));
         }
 
-        // What is no padding stays refused: a size of blanks alone, an octet behind them, a line feed without its carriage return, and more of them than any extension may have.
-        foreach (string body in new[] { " \r\n", " 5\r\nhello\r\n", "5 x\r\nhello\r\n", "5 \nhello\r\n", "5 \r\rhello\r\n", $"5{new string(' ', 4097)}\r\nhello\r\n" })
+        // What is no padding stays refused: a size of blanks alone, an octet behind them - in the carriage return's place too -, a line feed without its carriage return, and more of them than any extension may have.
+        foreach (string body in new[] { " \r\n", " 5\r\nhello\r\n", "5 x\r\nhello\r\n", "5 x\nhello\r\n", "5 \nhello\r\n", "5 \r\rhello\r\n", $"5{new string(' ', 4097)}\r\nhello\r\n" })
         {
             Assert.Null(H1Messages.DecodeChunked(Encoding.Latin1.GetBytes(body), piece, out ChunkedState state, out _, Abi.ChunkedPadded));
             Assert.Equal(Abi.ChunkedError, state.State);

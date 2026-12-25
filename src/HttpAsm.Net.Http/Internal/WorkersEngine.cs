@@ -589,7 +589,7 @@ internal sealed partial class WorkersEngine : IClientEngine
                     await writing.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                     if (upload.ContentFailure is not null || cancellationToken.IsCancellationRequested)
                     {
-                        response.Dispose();
+                        response.Dispose();                             // (it ends in its worker by itself, told by the content's failure or by the token: this lets go of what the answer holds now, not when the collector comes by)
                         Errors.ThrowIfCancelled(cancellationToken);
                         await writing.ConfigureAwait(false);            // (the content's failure, which is told below)
                     }

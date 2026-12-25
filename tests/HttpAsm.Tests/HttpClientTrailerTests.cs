@@ -92,6 +92,8 @@ public sealed class HttpClientTrailerTests
             .. Known(),
             ("grpc-status", "13"), ("grpc-message", "a%20b"),
             ("X-Several", "1"), ("X-Other", "between"), ("X-Several", "2"), ("x-several", "1"),
+            // (a name of .NET's list in other letters is that name)
+            ("wArNiNg", "\"late\""),
             ("X-Empty", ""), ("X-Latin", "\u00e9t\u00e9"), ("X-Utf8", Octets("\u00e9t\u00e9")), ("X-List", "a, b;c=\"d, e\""),
             // (one field is read as UTF-8 where it is that; .NET takes it over HTTP/2 and HTTP/3 alone)
             ("Location", Octets("/caf\u00e9")), ("Location", "/caf\u00e9"),
@@ -432,12 +434,16 @@ public sealed class HttpClientTrailerTests
     /// An answer that the program gave up half read has none, though its end had come with the octets the program took: neither before it was disposed nor after. (Not over the blocking client, whose answers come whole.)
     /// </summary>
     /// <param name="version">The version.</param>
+    /// <param name="byTheThread">The thread reads it, and waits for what it reads.</param>
     /// <returns>The test.</returns>
     [Theory]
-    [InlineData(11)]
-    [InlineData(20)]
-    [InlineData(30)]
-    public async Task AreNoneOfAnAnswerGivenUp(int version)
+    [InlineData(11, false)]
+    [InlineData(11, true)]
+    [InlineData(20, false)]
+    [InlineData(20, true)]
+    [InlineData(30, false)]
+    [InlineData(30, true)]
+    public async Task AreNoneOfAnAnswerGivenUp(int version, bool byTheThread)
     {
         var asked = new Gate();
         await ForEachAsync(version, wire =>
@@ -457,7 +463,15 @@ public sealed class HttpClientTrailerTests
             Stream stream = await response.Content.ReadAsStreamAsync(Ends);
             asked.Open();
             byte[] octets = new byte[3];
-            await stream.ReadExactlyAsync(octets, Ends);
+            if (byTheThread)
+            {
+                stream.ReadExactly(octets);
+            }
+            else
+            {
+                await stream.ReadExactlyAsync(octets, Ends);
+            }
+
             await Task.Delay(50, Ends);                                     // (whatever else came has come by then)
             Assert.True(!response.TrailingHeaders.NonValidated.Any(), $"{which}: an answer read by three octets of ten told {Behind(response)}");
             response.Dispose();

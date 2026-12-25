@@ -6149,7 +6149,7 @@ up_ending:
     cmp     rax, [rdi + UPX + upx.consumed]
     ja      .closes                         ; stray octets: the connection cannot be trusted
     cmp     dword [rdi + conn.state], US_UNTIL_CLOSE
-    je      .closes
+    je      .closes                         ; (mutation testing: the next look says so as well: to a content that the close ends the parser gives no keep-alive)
     test    dword [rdi + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_KEEP_ALIVE
     jz      .closes
     mov     rax, [rdi + UPX + upx.send]
@@ -6157,7 +6157,7 @@ up_ending:
     jne     .closes
     mov     rax, [rdi + conn.worker]
     cmp     dword [rax + worker.stopping], 0
-    jne     .closes
+    jne     .closes                         ; (and here: kept, it would idle until the worker's end closes it, a moment later)
     ; (C5) How long its server keeps it idle (Keep-Alive: timeout=N; up_idle goes by it). What an earlier answer said of that holds
     ; where this one says nothing, as with .NET's client.
     movzx   ecx, word [rdi + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.idle_seconds]

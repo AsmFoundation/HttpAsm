@@ -1640,11 +1640,24 @@ struct post_outcome {
     uint64_t connection;        /* (C5) the connection it pinned, or 0 */
 };
 
+/* no_fault_of_the_servers: (M5's client, C5) INTERNAL_ERROR, HTTP/2's and HTTP/3's, is what the client tells a server when it finds no memory for
+ * octets of its own: no rule that a server can break. So no request may hear it as one, -(HTTPASM_ERROR_PROTOCOL + the code); they are to hear
+ * -ENOMEM. Said, and the child ended by a signal, which judge() reports: no outcome that a failure may have. error: what a callback of the client's
+ * was given (0 and above: nothing failed). */
+static void no_fault_of_the_servers(int error)
+{
+    if (error != -(HTTPASM_ERROR_PROTOCOL + 0x2) && error != -(HTTPASM_ERROR_PROTOCOL + HTTPASM_H3_INTERNAL_ERROR))
+        return;
+    fprintf(stderr, "faults: a request heard of an INTERNAL_ERROR as of a rule that its server broke (%d)\n", error);
+    abort();
+}
+
 /* post_done: a posted request's done() (httpasm_upstream_post's), on the worker that carried it: records the outcome
  * and wakes post_wait. The answer's pointers live only during this call: only numbers are kept. */
 static void post_done(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
 {
     (void)exchange;                                 /* NULL: a posted request has none */
+    no_fault_of_the_servers(error);
     struct post_outcome *o = context;
     pthread_mutex_lock(&o->lock);
     o->error = error;
@@ -1771,6 +1784,7 @@ struct stream_outcome {
  * httpasm.h gives them. */
 static void stream_head(void *context, httpasm_upstream_stream *stream, const httpasm_client_response *response, int error)
 {
+    no_fault_of_the_servers(error);
     struct stream_outcome *o = context;
     pthread_mutex_lock(&o->lock);
     o->headed = 1;
@@ -1796,6 +1810,7 @@ static int stream_body(void *context, const uint8_t *octets, size_t length, int 
 {
     struct stream_outcome *o = context;
     (void)octets;
+    no_fault_of_the_servers(status);
     pthread_mutex_lock(&o->lock);
     o->total += length;
     o->calls++;

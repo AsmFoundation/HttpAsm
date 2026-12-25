@@ -1214,14 +1214,17 @@ public sealed unsafe class UpstreamH2Tests
     /// <param name="limit">What the server allows; null: it does not say.</param>
     /// <param name="multiple">The flag.</param>
     /// <param name="connections">The connections that it takes.</param>
+    /// <param name="late">Only the first hundred come before the connection is open; the others once those are streams, and before the SETTINGS.</param>
     [Theory]
-    [InlineData(null, false, 1)]
-    [InlineData(200, false, 1)]
-    [InlineData(100, false, 1)]
-    [InlineData(null, true, 1)]
-    [InlineData(200, true, 2)]
-    [InlineData(100, true, 3)]
-    public void OpensAHundredStreamsUntilItKnowsTheLimit(int? limit, bool multiple, int connections)
+    [InlineData(null, false, 1, false)]
+    [InlineData(200, false, 1, false)]
+    [InlineData(100, false, 1, false)]
+    [InlineData(null, true, 1, false)]
+    [InlineData(200, true, 2, false)]
+    [InlineData(100, true, 3, false)]
+    [InlineData(null, true, 1, true)]
+    [InlineData(100, true, 3, true)]
+    public void OpensAHundredStreamsUntilItKnowsTheLimit(int? limit, bool multiple, int connections, bool late)
     {
         Platform.RequireLinuxX64();
         const int Requests = 250;
@@ -1258,10 +1261,16 @@ public sealed unsafe class UpstreamH2Tests
         nint upstream = Upstream(origin.Port, o => o with { Flags = o.Flags | (multiple ? UpstreamAbi.MultipleHttp2Connections : 0) });
         try
         {
-            H2Call[] calls;
+            var calls = new List<H2Call>();
             using (engine.Gather())
             {
-                calls = [.. Enumerable.Range(0, Requests).Select(_ => engine.Send(upstream, "GET", "/"))];
+                calls.AddRange(Enumerable.Range(0, late ? 100 : Requests).Select(_ => engine.Send(upstream, "GET", "/")));
+            }
+
+            if (late)
+            {
+                Assert.True(SpinWait.SpinUntil(() => all.CurrentCount <= Requests - 100, 10_000), "the first hundred never were streams");
+                calls.AddRange(Enumerable.Range(0, Requests - 100).Select(_ => engine.Send(upstream, "GET", "/")));
             }
 
             foreach (H2Call call in calls)
@@ -1271,6 +1280,45 @@ public sealed unsafe class UpstreamH2Tests
             }
 
             Assert.Equal(connections, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) The first SETTINGS end the hundred streams that a client opens unasked, and later ones that say nothing of the streams leave their limit as it was (RFC 9113 6.5: each parameter replaces its own value, and no other): one at a time
+    /// here, before and after.
+    /// </summary>
+    [Fact]
+    public void KeepsTheStreamLimitThroughOtherSettings()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((3, 1));                                         // SETTINGS_MAX_CONCURRENT_STREAMS
+            peer.Respond(peer.Next().Stream, 200, "first"u8.ToArray());
+            peer.SendSettings((4, 70_000));                                 // SETTINGS_INITIAL_WINDOW_SIZE
+            peer.Sync();
+            H2Request one = peer.Next();
+            Assert.True(peer.NoFrameFor(H2Peer.Headers, 200), "a second stream beside the only one that the server allows");
+            peer.Respond(one.Stream, 200, "one"u8.ToArray());
+            peer.Respond(peer.Next().Stream, 200, "two"u8.ToArray());
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            H2Call first = engine.Send(upstream, "GET", "/");
+            first.Wait();
+            H2Call one = engine.Send(upstream, "GET", "/"), two = engine.Send(upstream, "GET", "/");
+            one.Wait();
+            two.Wait();
+            Assert.Equal(("first", "one", "two"), (first.BodyText, one.BodyText, two.BodyText));
+            Assert.Equal(1, origin.Connections);
             origin.AssertNoFailures();
         }
         finally
@@ -2050,8 +2098,8 @@ public sealed unsafe class UpstreamH2Tests
     /// <summary>
     /// (C3a step 2) A pulled body goes into the buffers httpasm_upstream_read lends - every on_body call names the read's
     /// own buffer, never more than its room - as the origin sends within the windows: the stream's 64 KiB, granted back
-    /// only for octets a read took, each grant a quarter of the window or more, all of them together no more than the
-    /// body and no less than what the origin needed past its first window.
+    /// only for octets a read took, (C4h) or for the room of the read that waits, each grant a quarter of the window or more, all of them together no
+    /// more than the body and that room, and no less than what the origin needed past its first window.
     /// </summary>
     [Fact]
     public void PullsAStreamedBodyIntoTheReadersBuffers()
@@ -2082,7 +2130,7 @@ public sealed unsafe class UpstreamH2Tests
             Assert.All(call.Calls, c => Assert.InRange(c.Length, 0, 10_000));
             Assert.True(done.Wait(10_000, TestContext.Current.CancellationToken), "the origin never finished");
             Assert.All(grants, g => Assert.True(g >= 16384, $"a grant of {g}"));
-            Assert.InRange(grants.Sum(g => (long)g), 200_000 - 65536, 200_000);
+            Assert.InRange(grants.Sum(g => (long)g), 200_000 - 65536, 200_000 + 10_000);
             origin.AssertNoFailures();
         }
         finally
@@ -5185,7 +5233,7 @@ public sealed unsafe class UpstreamH2Tests
 
         try
         {
-            Assert.Equal(ulong.MaxValue, Native.UpstreamFieldLimit(upstream, 0));
+            Assert.Equal((ulong.MaxValue, ulong.MaxValue), (Native.UpstreamFieldLimit(upstream, 0), Native.UpstreamFieldLimit(0, 0)));
             (int error, string bare) = Send(-1);                            // (its answer comes behind the server's SETTINGS)
             Assert.Equal(0, error);
             int room = limit - int.Parse(bare) - "x-big".Length - 32;
@@ -5216,11 +5264,60 @@ public sealed unsafe class UpstreamH2Tests
     }
 
     /// <summary>
+    /// (M5's client, C5) What each member's server said of the size of a request's fields is that member's alone, wherever it stands in the group: here five, whose servers say 1,000, 2,000 and so on.
+    /// </summary>
+    [Fact]
+    public void KeepsEachMembersFieldLimit()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            peer.Handshake((6, (uint)(1000 * index)));                      // SETTINGS_MAX_HEADER_LIST_SIZE
+            while (peer.ReadRequest() is { } request)
+            {
+                peer.Respond(request.Stream, 200, "ok"u8.ToArray());
+            }
+        });
+        const int members = 5;
+        var group = stackalloc UpstreamMember[members];
+        for (int i = 0; i < members; i++)
+        {
+            group[i] = new UpstreamMember { Address = HttpAsmAddress.Loopback(origin.Port), Flags = UpstreamAbi.MemberH2c };
+        }
+
+        var options = new UpstreamOptions { Members = group, MemberCount = members, Policy = UpstreamAbi.RoundRobin };
+        int error = 0;
+        nint upstream = Native.UpstreamCreate(&options, &error);
+        Assert.NotEqual(0, upstream);
+        try
+        {
+            using var engine = new H2Engine();
+            for (int i = 0; i < members; i++)
+            {
+                H2Call call = engine.Send(upstream, "GET", "/");            // (one after the other: each member's turn)
+                call.Wait();
+                Assert.Equal((0, "ok"), (call.Error, call.BodyText));
+            }
+
+            Assert.Equal([1000UL, 2000UL, 3000UL, 4000UL, 5000UL, ulong.MaxValue], Enumerable.Range(0, members + 1).Select(i => Native.UpstreamFieldLimit(upstream, (uint)i)));
+            Assert.Equal(members, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
     /// (M5's client, C5) A server that served a request and then takes no more (SETTINGS_MAX_CONCURRENT_STREAMS 0) holds nobody: what waits behind it, for the member has the two connections that it may have,
     /// goes over a new one as soon as the other closes. (Until 2026-12-25 it waited there until its window passed, for the first had no stream open and was taken for a server that allows none yet.)
     /// </summary>
-    [Fact]
-    public void LeavesAServerThatTakesNoMore()
+    /// <param name="behind">It waits behind the connection that takes no more; else behind the other one, whose end sends it on.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LeavesAServerThatTakesNoMore(bool behind)
     {
         Platform.RequireLinuxX64();
         using var closed = new ManualResetEventSlim();
@@ -5258,8 +5355,17 @@ public sealed unsafe class UpstreamH2Tests
             H2Call second = engine.Send(upstream, "GET", "/second");
             Assert.True(SpinWait.SpinUntil(() => origin.Connections == 2, 10_000), "no second connection was made");
             Pause.AtLeast(100);                                 // (its one stream is the second request's by now)
+            H2Call? other = behind ? engine.Send(upstream, "GET", "/other") : null;     // (the first to wait does so behind the newer connection, the next behind the one with the shorter row)
+            Pause.AtLeast(50);
             H2Call third = engine.Send(upstream, "GET", "/third");
             Pause.AtLeast(100);
+            if (other is not null)
+            {
+                Assert.Equal(0, engine.Cancel(other));
+                other.Wait();
+                Assert.Equal(Ecanceled, other.Error);
+            }
+
             waits.Set();
             foreach ((H2Call call, string body) in new[] { (second, "2 /second"), (third, "3 /third") })
             {

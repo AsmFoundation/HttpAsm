@@ -345,6 +345,40 @@ public sealed class HttpClientConversationTests
         Assert.EndsWith("\r\n\r\n5\r\nhello\r\n0\r\n\r\n", await server, StringComparison.Ordinal);
     }
 
+    /// <summary>A flush with nothing to send hears that its request failed, as a write does: a content that waits for something of its own, and only says from time to time that it is there, has nothing else to hear it by.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task HearAFailureByAFlush()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            peer.SendU32(H2Peer.RstStream, peer.ExpectFrame(H2Peer.Headers).Stream, H2Peer.InternalError);
+            peer.WaitForClose();
+        });
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers);
+        var said = new Spoken();
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{server.Port}/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = said };
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, Ends));
+        for (int i = 0; ; i++)
+        {
+            Assert.True(i < 2000, "two thousand flushes into a request that failed, and none of them was told");
+            try
+            {
+                await said.SayAsync([]);
+                await Task.Delay(1, Ends);
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+        }
+
+        said.End();
+        server.AssertNoFailures();
+    }
+
     /// <summary>Reads some octets of an answer.</summary>
     /// <param name="answer">The answer's stream.</param>
     /// <param name="count">How many.</param>

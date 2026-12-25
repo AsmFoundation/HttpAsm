@@ -1273,6 +1273,8 @@ tunnel_read:
 ; tunnel_look: a connection waited for on_tunnel's answer, and its CONNECT is about to go: whether it is as it was left. Whatever came over it meanwhile
 ;   answers nothing (RFC9112-9.2-3), however much it looks like an answer: a proxy's 408 (Request Timeout) to a client that said nothing for too long, or more
 ;   behind a refusal than its framing had, a 2xx even. (up_dispatch and ha_pin_take look so before a request takes a connection that idled.)
+;   (Mutation testing: with the stream's end taken for nothing, the answer is the same: the message goes, meets that end, and goes again over a new
+;   connection, as UTF_WAITED has it.)
 ;   In: rbx = conn, nothing in its input. Out: eax = 0: as it was; else it ended, or is in step with nobody: the message goes over another.
 ;   Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------

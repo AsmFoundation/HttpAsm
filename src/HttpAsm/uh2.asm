@@ -1251,10 +1251,10 @@ uh2_ready:
 ;   its queue; now, where the upstream may have another connection, they are
 ;   placed again as if they came at this moment (ha_uh2_take): a stream free elsewhere, a connection on its way, or one more. That
 ;   one takes them all in turn, and spreads what its own limit leaves: one connection more at a time, as .NET's pool opens them. A
-;   server that allows no stream at all yet would answer another connection likewise: they wait, until it allows some. And again when
-;   another connection closed (uh2_room_made).
-;   (Mutation testing: three things here change no answer. Without asking uh2_may_dial first, ha_uh2_take would ask it for each request
-;   and put each back; with the mark left at the end, every turn would do so; and BUSY left, the next turn clears it, before which no
+;   server that allows no stream at all yet would answer another connection likewise: ha_uh2_take puts them back here, until it allows some.
+;   And again when another connection closed (uh2_room_made).
+;   (Mutation testing: four things here change no answer. Without the look at the SETTINGS, or without asking uh2_may_dial first, ha_uh2_take
+;   would look or ask for each request and put each back; with the mark left at the end, every turn would do so; and BUSY left, the next turn clears it, before which no
 ;   request could use the connection: its streams are all taken. BUSY set, though, matters where the dial fails at once, which only
 ;   tests/native/faults.c makes happen: the request comes back here, and a turn inside this one would spread it for ever.)
 ;   In: rbx = conn (open, UH2F_SPREADS, not BUSY), r12 = uh2. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
@@ -1269,13 +1269,6 @@ uh2_spread:
     jz      .over                           ; every one is a stream
     test    dword [r12 + uh2.flags], UH2F_SETTINGS_SEEN | UH2F_H3
     jz      .over
-    ; (C5: asked by whether it ever gave a stream, not by whether one is open. A server that served some and then takes no more - its limit
-    ; lowered to 0, or over HTTP/3 never raised again - left whoever waited here without another connection until their windows passed.)
-    cmp     dword [r12 + uh2.max_streams], 0
-    jne     .gives
-    cmp     dword [r12 + uh2.next_id], 1
-    je      .out
-.gives:
     mov     r14, [rbx + UPX + upx.pool]
     mov     rdi, r14
     mov     esi, [rbx + UPX + upx.member]

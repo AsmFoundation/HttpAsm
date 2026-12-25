@@ -1051,6 +1051,42 @@ public sealed unsafe partial class UpstreamRaceTests
         }
     }
 
+    /// <summary>(M5's client, C5) A member that speaks both protocols has a limit for a request's fields in each, and what the upstream tells is the smaller one, whichever was heard last.</summary>
+    /// <param name="overHttp3">What the server says over HTTP/3, which is heard first.</param>
+    /// <param name="overHttp2">What it says over HTTP/2.</param>
+    [Theory]
+    [InlineData(500, 1000)]
+    [InlineData(2000, 1000)]
+    public void TellsTheSmallerOfBothProtocolsFieldLimits(int overHttp3, int overHttp2)
+    {
+        Platform.RequireLinuxX64();
+        (RawH2Origin tcp, RawH3Origin udp) = OnePort(
+            () => Tcp("h2", serve: (peer, _) =>
+            {
+                peer.Handshake((6, (uint)overHttp2));                       // SETTINGS_MAX_HEADER_LIST_SIZE
+                while (peer.ReadRequest() is { } request)
+                {
+                    peer.Respond(request.Stream, 200, "h2"u8.ToArray());
+                }
+            }, hold: null), t => t.Port,
+            port => new RawH3Origin((peer, request) => peer.Answer(request.Stream, "no"u8.ToArray(), 421), [(H3.MaxFieldSectionSize, (ulong)overHttp3)], port: port));
+        using (tcp)
+        using (udp)
+        {
+            Race(tcp.Port, upstream =>
+            {
+                using var engine = new H2Engine();
+                for (int i = 0; i < 100 && udp.Peers() is not [{ Requests.Count: > 0 }, ..]; i++)
+                {
+                    Assert.Equal((0, "h2"), (Get(engine, upstream) is var call ? call.Error : 0, call.BodyText));       // (421 over HTTP/3, then over TCP: both were heard)
+                    Pause.AtLeast(5);
+                }
+
+                Assert.Equal((ulong)Math.Min(overHttp3, overHttp2), Native.UpstreamFieldLimit(upstream, 0));
+            }, udp: udp);
+        }
+    }
+
     /// <summary>A POST on an HTTP/3 connection that ends before it answered anything may have been processed: it fails, and is
     /// sent once.</summary>
     [Fact]

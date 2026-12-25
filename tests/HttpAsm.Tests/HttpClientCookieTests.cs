@@ -251,7 +251,7 @@ public sealed class HttpClientCookieTests
     }
 
     /// <summary>With content the cookies' field is one of the request's own, before those of its content, and the content arrives whole: from memory, from a stream that ends within the engine's first piece of
-    /// 1 MiB, and from one that goes on past it.</summary>
+    /// 1 MiB, from one that goes on past it, and from a content whose first part goes out before the rest is written.</summary>
     /// <returns>The test.</returns>
     [Fact]
     public async Task GoesWithContentToo()
@@ -262,15 +262,16 @@ public sealed class HttpClientCookieTests
             SideBySideRun run = await SideBySide.RunAsync(which, () => request => request.Target == "/set" ? Sets("a=1; Path=/") : UpstreamReply.Ok("ok"), async (client, origin) =>
             {
                 (await client.GetAsync(new Uri(origin, "/set"), Token)).Dispose();
-                foreach (HttpContent content in (HttpContent[])[new StringContent("b=2"), new StreamContent(new MemoryStream(new byte[300_000])), new StreamContent(new MemoryStream(new byte[1_500_000])), new ByteArrayContent([])])
+                foreach (HttpContent content in (HttpContent[])[new StringContent("b=2"), new StreamContent(new MemoryStream(new byte[300_000])), new StreamContent(new MemoryStream(new byte[1_500_000])), new ByteArrayContent([]),
+                    new HttpClientDisposeTests.InTwoParts(new byte[5], Task.CompletedTask, new byte[6], known: false)])
                 {
                     (await client.PostAsync(new Uri(origin, "/post"), content, Token)).Dispose();
                 }
 
                 return "";
             });
-            Assert.Equal(["-", "a=1", "a=1", "a=1", "a=1"], Cookies(run));
-            Assert.Equal([0, 3, 300_000, 1_500_000, 0], run.Requests.Select(request => request.Body.Length));
+            Assert.Equal(["-", "a=1", "a=1", "a=1", "a=1", "a=1"], Cookies(run));
+            Assert.Equal([0, 3, 300_000, 1_500_000, 0, 11], run.Requests.Select(request => request.Body.Length));
         }
     }
 

@@ -338,6 +338,127 @@ public sealed class UpstreamErrorCodeTests
     }
 
     /// <summary>
+    /// A server that said why it goes, with a GOAWAY that its client has read, and then closed and reset while a content was still on its way to it: the next piece meets a socket that takes nothing any more (EPIPE) before the client has read the
+    /// close. The request hears the server's reason, and not the socket's. (Another answer's head holds the worker meanwhile, so that the piece is what it comes to first.)
+    /// </summary>
+    [Fact]
+    public void HearsTheReasonThoughNothingCanBeSent()
+    {
+        Platform.RequireLinuxX64();
+        using var told = new ManualResetEventSlim();
+        using var held = new ManualResetEventSlim();
+        using var gone = new ManualResetEventSlim();
+        using var go = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            peer.Handshake();
+            int stream = peer.ExpectFrame(H2Peer.Headers).Stream;
+            if (index == 2)
+            {
+                peer.SendHeaders(stream, endStream: false, (":status", "200"));
+                peer.WaitForClose();
+                return;
+            }
+
+            Assert.Equal("first"u8.ToArray(), peer.ExpectFrame(H2Peer.Data).Payload);
+            peer.SendGoAway(stream, 0xb);
+            peer.Sync();                                                    // (the client has read it)
+            told.Set();
+            Assert.True(held.Wait(10_000), "the worker was never held");
+            peer.ShutdownSend();                                            // (first: what a reset alone leaves to a send is ECONNRESET)
+            Pause.AtLeast(20);
+            peer.Abort();
+            gone.Set();
+        });
+        using var engine = new StreamEngine(workers: 1);
+        nint upstream = UpstreamH2Tests.Upstream(origin.Port), other = UpstreamH2Tests.Upstream(origin.Port);
+        try
+        {
+            StreamCall call = engine.PostUpload(upstream, "/", null);
+            Assert.Equal(0, call.Send("first"u8));
+            Assert.True(told.Wait(10_000, TestContext.Current.CancellationToken), "the content never came");
+            engine.Post(other, "/", pull: true, onStream: _ =>
+            {
+                held.Set();
+                go.Wait(10_000);
+            });
+            Assert.True(gone.Wait(10_000, TestContext.Current.CancellationToken), "the server never went");
+            Pause.AtLeast(20);
+            Assert.Equal(0, call.Send("more"u8));
+            go.Set();
+            call.WaitHead();
+            Assert.Equal(CodeError.Ended(0xb), call.HeadError);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            go.Set();
+            Native.UpstreamDestroy(upstream);
+            Native.UpstreamDestroy(other);
+        }
+    }
+
+    /// <summary>
+    /// Acknowledgments that stand behind a content count from there on: a server that takes a little of the content between its PINGs, and never comes as far as the first of a thousand acknowledgments, is given up as one that reads nothing. (The
+    /// client's output holds 1 MiB of the content, and the server takes 32 KiB for every hundred. It is the second thousand that is judged so: the first begins with the acknowledgment of its SETTINGS, which left long ago.)
+    /// </summary>
+    [Fact]
+    [Requirement("RFC9113-10.5-6#2")]
+    public void CountsAcknowledgmentsBehindAContent()
+    {
+        Platform.RequireLinuxX64();
+        using var shut = new ManualResetEventSlim();
+        using var full = new ManualResetEventSlim();
+        int rounds = 0;
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((4, 0x7FFFFFFF));                                // SETTINGS_INITIAL_WINDOW_SIZE
+            peer.AutoGrant = false;
+            peer.SendU32(H2Peer.WindowUpdate, 0, 0x7FFFFFFFu - 65_535);
+            byte[] pings = [.. Enumerable.Repeat(H2Peer.Frame(H2Peer.Ping, 0, 0, [1, 2, 3, 4, 5, 6, 7, 8]), 100).SelectMany(frame => frame)];
+            shut.Set();
+            Assert.True(full.Wait(20_000), "the client's output never filled");
+            try
+            {
+                for (; rounds < 26; rounds++)
+                {
+                    peer.SendRaw(pings);
+                    peer.ReadAhead(32_768);
+                    Pause.AtLeast(10);                                      // (the client reads them, and sends what the socket has room for)
+                }
+            }
+            catch (Exception e) when (e is SocketException or IOException)
+            {
+                // (the client closed the connection: what this server waits for)
+            }
+        }, receiveBuffer: 65_536);
+        using var engine = new StreamEngine(1);
+        nint upstream = UpstreamH2Tests.Upstream(origin.Port);
+        try
+        {
+            StreamCall call = engine.PostUpload(upstream, "/", length: null);
+            Assert.True(SpinWait.SpinUntil(() => shut.IsSet || origin.Failed, 20_000), "the server never had the connection");
+            byte[] piece = new byte[65_536];
+            int pieces = 0;
+            do
+            {
+                Assert.Equal(0, call.Send(piece));
+                pieces++;
+            }
+            while (SpinWait.SpinUntil(() => call.SentPieces.Count >= pieces, 500));     // (a piece comes back once it lies in the output)
+
+            full.Set();
+            call.WaitHead();
+            Assert.Equal(CodeError.Broken(0xb), call.HeadError);                        // ENHANCE_YOUR_CALM
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
     /// A server that pings all through a long upload, as gRPC's servers do to find their window, and reads what comes: its acknowledgments leave with the content, however many they are, though the content keeps the client's output from
     /// ever running empty. That is no flood. (The first count, of those written since the output was last empty, took it for one.)
     /// </summary>

@@ -223,6 +223,7 @@ public sealed unsafe class UpstreamTrailerTests
     [InlineData(20, ":status", "200", (int)ParseError.H2Pseudo)]
     [InlineData(20, "connection", "close", (int)ParseError.H2ConnectionField)]
     [InlineData(20, "te", "gzip", (int)ParseError.H2ConnectionField)]
+    [InlineData(20, "te", "trailerz", (int)ParseError.H2ConnectionField)]
     [InlineData(30, "x-control", "a\u0001b", (int)ParseError.FieldValue)]
     [InlineData(30, "x-Upper", "1", (int)ParseError.FieldName)]
     [InlineData(30, ":status", "200", (int)ParseError.H2Pseudo)]
