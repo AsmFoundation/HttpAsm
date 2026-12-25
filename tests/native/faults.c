@@ -121,7 +121,9 @@
  *      could only turn into a spin. (M5, 2026-12-22) A numbered call is no way to a site whose
  *      number the runs' timing moves: the QUIC client's key update makes three polls after 2 to
  *      26 others, so 3 to 5 of the 48 children met one of them, and now and then a run's none -
- *      so that call fails by its place instead (update_poll_check). And over 24 counting runs of
+ *      so that call fails by its place instead (update_poll_check). (M5's client, C5, 2026-12-25) And so do two
+ *      connects of the upstream client's, which one instruction makes for every dial there is: the one by which a
+ *      dial that a proxy refused goes on over another connection, and TCP's in a race (connect_check). And over 24 counting runs of
  *      each call, 16 sites fell outside every child's number now and then - the TLS server's
  *      first recvfrom, call 1 or 2 as the client's own went before or after it, in one gate run
  *      of four -, so after the numbered calls every site the counting run met has one more
@@ -1205,6 +1207,26 @@ static int scenario_update_poll;
 /* fail_next_call: the next call of the swept system call fails, whatever its number (defined with the supervisor,
  * below: section 4). */
 static void fail_next_call(void);
+
+/* fail_call_after: as fail_next_call, once `passes` calls more have gone through (defined there too). */
+static void fail_call_after(long passes);
+
+/* scenario_connect: (M5's client, C5, 2026-12-25) the one connect of the upstream client's that is refused at once, ENETUNREACH; 0: none. The
+ * scenario names it right before it is made (fail_next_call, fail_call_after): a sweep fails its first SWEEP_LIMIT connects and
+ * SITE_CALLS more from the one place that makes them all, and what each dial does with a refusal differs - the coverage gate's
+ * run of 2026-12-24 had neither of these:
+ *   CONNECT_MOVE  the one by which a dial that its proxy refused, and closed, goes on over another connection (tunnel_asked, on the
+ *                 worker that makes it next): its request must hear that error, the proxy's (tunnel_refused_move);
+ *   CONNECT_RACE  TCP's side of a race, dialled behind QUIC's: refused, it has answered; QUIC fails too, and TCP's error is the one
+ *                 told (race_refused_tcp).
+ * Set by connect_check alone, and cleared by the step that has had its refusal. */
+enum { CONNECT_MOVE = 1, CONNECT_RACE };
+static int scenario_connect;
+
+/* connect_seen: the check's ground: the request whose connect was refused ended (as: post_expect's answer) as it must, which the parent reads in notify_seen;
+ * else that is said and the child ended by a signal, which judge() reports - never passed over as an outcome (defined with the
+ * supervisor). */
+static void connect_seen(int as);
 
 /* build_tls: the key loaded, the ticket key added, the three configurations initialized - and (C3d step 4) the
  * adoption's two (tls_server_h1_config, tls_both_config).
@@ -3236,6 +3258,17 @@ static int h3_origin_race(httpasm_server *client, httpasm_upstream *upstream, pt
     return result;
 }
 
+/* race_refused_tcp: (scenario_connect's CONNECT_RACE) a GET to a raced member nothing is known of, the origin gone from its port: both sides are dialled at once, QUIC's connect
+ * first, and TCP's is refused there and then. QUIC's own refusal comes from the kernel a moment later, and the error told is the one TCP had. client: as h3_origin_race's. */
+static void race_refused_tcp(httpasm_server *client)
+{
+    httpasm_upstream *upstream = h3_upstream(loopback_address(h3_origin.port), H3U_RACED);
+    httpasm_request get = request_of("GET", "/", 0);
+    fail_call_after(1);
+    connect_seen(upstream != NULL ? post_expect(client, upstream, &get, NULL, 0, -(HTTPASM_ERROR_CONNECT + ENETUNREACH), 0, 0) : 16);
+    httpasm_upstream_destroy(upstream);
+}
+
 /* h3_origin_early_gets: (C4e) three GETs in turn, each on a connection of its own, for the origin closes each after its answer: a full
  * handshake, whose tickets and address token are kept (ha_kept_keep's blocks); one that resumes with the GET in its early
  * data; and one whose early data the origin refuses, so that its GET goes again after the handshake. What cannot be kept, or offered,
@@ -3303,6 +3336,8 @@ static int h3_origin_steps(int run, httpasm_server *client)
         httpasm_upstream *upstream = h3_upstream(loopback_address(h3_origin.port), H3U_RACED);
         result = upstream != NULL ? h3_origin_race(client, upstream, thread, &started) : 16;
         httpasm_upstream_destroy(upstream);
+        if (result == 0 && scenario_connect == CONNECT_RACE)
+            race_refused_tcp(client);
     }
     if (started)
         h3_origin_stop(thread);
@@ -3321,12 +3356,15 @@ static int tunnel_asked(void *context, httpasm_upstream *upstream, uint64_t tunn
 {
     static const char value[] = "Basic ZmF1bHRzOmZhdWx0cw==";
     (void)upstream;
+    if (scenario_connect == CONNECT_MOVE && tunnel != 0 && refusal != NULL && (refusal->head.flags & HTTPASM_RESPONSE_HEAD_KEEP_ALIVE) == 0)
+        fail_next_call();                       /* (this worker's: nothing else of the scenario connects meanwhile) */
     return tunnel != 0 && refusal != NULL && httpasm_upstream_tunnel_authorize(context, tunnel, (const uint8_t *)value, sizeof value - 1) == 0;
 }
 
 /* proxied: an upstream of one member, a proxy at port of 127.0.0.1, with upstream_steps' short windows and for the same reason.
  * proxy: how it leads to the origin (copied, but for its TLS pointers); flags: what is spoken with the origin, under tls and
- * options where that is TLS (kept by pointer until the upstream goes), else NULL. Returns it, or NULL (a failure the sweeps made). */
+ * options where that is TLS (kept by pointer until the upstream goes), else NULL. (For scenario_connect it fails fast: a dial's own error is told by no other upstream, whose
+ * requests wait for a member's rest to end.) Returns it, or NULL (a failure the sweeps made). */
 static httpasm_upstream *proxied(uint16_t port, const httpasm_upstream_proxy *proxy, uint32_t flags,
                                  const httpasm_tls13_client_config *tls, const httpasm_tls13_client_options *options)
 {
@@ -3341,6 +3379,7 @@ static httpasm_upstream *proxied(uint16_t port, const httpasm_upstream_proxy *pr
     uo.connect_timeout_ms = 500;
     uo.response_timeout_ms = 1000;
     uo.try_duration_ms = 300;
+    uo.flags = scenario_connect != 0 ? HTTPASM_UPSTREAM_FAIL_FAST : 0;
     uo.proxy = proxy;
     uo.tls = tls;
     uo.tls_options = options;
@@ -3363,6 +3402,18 @@ static int tunnel_get(httpasm_server *client, const pp_script *script, const htt
     httpasm_upstream_destroy(upstream);
     pp_stop();
     return result;
+}
+
+/* tunnel_refused_move: (scenario_connect's CONNECT_MOVE) a GET through this program's proxy, whose script refuses its CONNECT and closes: the connect to go on over is refused in its
+ * turn, and the GET must hear so. client, script, proxy: as tunnel_get's. */
+static void tunnel_refused_move(httpasm_server *client, const pp_script *script, const httpasm_upstream_proxy *proxy)
+{
+    int at = pp_start(script);
+    httpasm_upstream *upstream = at >= 0 ? proxied((uint16_t)at, proxy, HTTPASM_UPSTREAM_MEMBER_PLAIN, NULL, NULL) : NULL;
+    httpasm_request get = request_of("GET", "/", 0);
+    connect_seen(upstream != NULL ? post_expect(client, upstream, &get, NULL, 0, -(HTTPASM_ERROR_PROXY + ENETUNREACH), 0, 0) : 16);
+    httpasm_upstream_destroy(upstream);
+    pp_stop();
 }
 
 /* tunnel_steps: the scenario's cleartext server (port) through proxies, posted from client (upstream_steps' server that never listens), in
@@ -3406,6 +3457,8 @@ static int tunnel_steps(uint16_t port, int run, httpasm_server *client)
         proxy.on_tunnel = tunnel_asked;
         proxy.tunnel_context = client;
         const pp_script script = { .origin = port, .refusals = refusals, .refusal_count = 2 };
+        if (scenario_connect == CONNECT_MOVE)
+            tunnel_refused_move(client, &script, &proxy);
         result = tunnel_get(client, &script, &proxy, HTTPASM_UPSTREAM_MEMBER_PLAIN, NULL, NULL, "/big", sizeof big_body);
     }
     step_enter("the upstream client: HTTP/2 through a SOCKS 5 server that asks for a user name, GETs of / and /huge");
@@ -4909,9 +4962,27 @@ static void fail_next_call(void)
     atomic_store(&notify_fail_at, atomic_load(&notify_calls) + 1);
 }
 
+/* fail_call_after: (M5's client, C5) the same, `passes` calls later: for a call that another always comes before. */
+static void fail_call_after(long passes)
+{
+    atomic_store(&notify_fail_at, atomic_load(&notify_calls) + 1 + passes);
+}
+
 static _Atomic long *notify_seen;           /* a counting run's calls, in memory shared with the
                                                parent (failing runs run side by side, so each
-                                               counts in its own notify_calls) */
+                                               counts in its own notify_calls); connect_check's child, which counts none:
+                                               the connect it was refused, once its request ended as it must */
+
+/* connect_seen: (M5's client, C5) as declared above: as: 0, the request ended as it must. The child goes on with the rest of the scenario, nothing failing any more. */
+static void connect_seen(int as)
+{
+    if (as != 0) {
+        fprintf(stderr, "faults: a request whose connect was refused ended otherwise (scenario_connect %d)\n", scenario_connect);
+        abort();
+    }
+    atomic_store(notify_seen, scenario_connect);
+    scenario_connect = 0;
+}
 
 /* CALL_SITES: the places one system call is made from that a counting run records: the library's own
  * instructions, a few of the C library's. More than these fail the sweep (call_sites_over). */
@@ -5551,6 +5622,7 @@ static void print_sites(int runs)
  *                                      many, and the number of the first;
  *   "faults lasting NAME"              (M4 step 6b) part 2's call NAME;
  *   "faults update-poll"               (M5, 2026-12-22) part 4's key update alone, its first poll failing;
+ *   "faults connects"                  (M5's client, C5) part 4's two connects refused by their place alone;
  *   "faults gso", "faults eagain"      (M4 step 6b) part 5's send-path checks;
  *   "faults defer-nomem"               (M4 step 6b) part 5's deferred-answer check;
  *   "faults exhaustion"                (M4 step 6a) part 3 whole. */
@@ -5575,6 +5647,33 @@ static int update_poll_check(void)
     notify_nr = -1;
     scenario_update_poll = 0;
     scenario_h3_client_first = 0;
+    return result;
+}
+
+/* connect_check: (M5's client, C5, 2026-12-25) section 4's two connects refused by their place (scenario_connect): the whole scenario in a child,
+ * the connect refused in the step that names it. Its request must end as that step says, and the scenario go on to its end by itself. which: CONNECT_MOVE or
+ * CONNECT_RACE. Returns 0, or -1 with the reason printed. */
+static int connect_check(int which)
+{
+    char how[96];
+    const char *name = which == CONNECT_MOVE ? "a refused dial's connect to its proxy" : "TCP's connect in a race";
+    if (notify_seen == NULL && (notify_seen = shared_longs(1)) == NULL)
+        return -1;
+    atomic_store(notify_seen, 0);
+    scenario_connect = which;
+    notify_nr = SYS_connect;
+    notify_err = ENETUNREACH;
+    notify_fail_at = -1;                        /* nothing fails, and nothing is counted, until the scenario names it */
+    int result = in_child(start_supervised, 0, how, sizeof how);
+    if (result != 0) {
+        fprintf(stderr, "faults: %s refused at once: %s\n", name, how);
+    } else if (atomic_load(notify_seen) != which) {
+        fprintf(stderr, "faults: %s: the scenario did not come to it\n", name);
+        result = -1;
+    }
+    notify_fail_at = 0;
+    notify_nr = -1;
+    scenario_connect = 0;
     return result;
 }
 
@@ -6031,6 +6130,11 @@ int main(int argc, char **argv)
         printf("faults: the key update's first poll failing: %s\n", r == 0 ? "answered -ENOMEM, the child ended by itself" : "FAILED");
         return r == 0 ? 0 : 1;
     }
+    if (argc == 2 && strcmp(argv[1], "connects") == 0) {
+        int r = (connect_check(CONNECT_MOVE) != 0) + (connect_check(CONNECT_RACE) != 0);
+        printf("faults: two connects refused by their place: %s\n", r == 0 ? "each told to its request, the children ended by themselves" : "FAILED");
+        return r == 0 ? 0 : 1;
+    }
     if (argc == 3 && strcmp(argv[1], "lasting") == 0) {
         /* faults lasting NAME: (M4 step 6b) one call of part 2 by its name, failing on every call
          * for a whole child's scenario, judged as part 2 judges it. Exit 0 when the child ended by
@@ -6134,6 +6238,9 @@ int main(int argc, char **argv)
     int update_failure = update_poll_check() != 0;
     printf("faults: the key update's first poll failed by its place: %s\n", update_failure ? "FAILED" : "answered with its error");
     sweep_failures += update_failure;
+    int connect_failures = (connect_check(CONNECT_MOVE) != 0) + (connect_check(CONNECT_RACE) != 0);
+    printf("faults: a refused dial's next connect, and TCP's in a race, refused by their place: %s\n", connect_failures ? "FAILED" : "each told to its request");
+    sweep_failures += connect_failures;
     if (outcomes[100] != before_sweep) {
         fprintf(stderr, "faults: %ld supervised children could not install the filter\n", outcomes[100] - before_sweep);
         sweep_failures++;
