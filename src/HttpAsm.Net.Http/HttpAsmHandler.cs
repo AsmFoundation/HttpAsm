@@ -16,18 +16,18 @@ namespace HttpAsm.Net.Http;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Phase C0 (docs/DESIGN.md, section 7, "M5's client"): plain HTTP/1.1 to an IPv4 or (2026-12-18) IPv6 address, or a
-/// name that resolves to one (its first IPv4 address, else its first IPv6 one), whole bodies both ways, connections
-/// pooled per origin; C1 adds https - HTTP/1.1 over TLS 1.3 or 1.2, the handshake and every record HttpAsm's, each
-/// server's chain validated against the system's trust anchors or <see cref="HttpAsmClientOptions.Tls"/>'s roots;
-/// C2 streams bodies both ways; (C3c) the workers engine speaks HTTP/2 - over TLS when ALPN chooses it, in the clear by
-/// prior knowledge - and (C4d) HTTP/3 over https, for requests whose version and policy ask for them, as .NET's handler
-/// reads them. A request that HTTP/3 or a lower version may carry finds out which from the first: both are dialled, and
-/// the one that opens first answers (the owner's pick of 2026-12-22).
-/// (C5) What lies above the connection is there too: an answer's content codings are undone, gzip, deflate, Brotli and Zstandard
+/// It speaks HTTP/1.1, HTTP/2 - over TLS when the server chooses it, in the clear by prior knowledge - and HTTP/3 over https, for requests
+/// whose version and policy ask for them, as .NET's handler reads them. A request that HTTP/3 or a lower version may carry finds out
+/// which from the first: both are dialled, and the one that opens first answers. TLS 1.3 or 1.2, the handshake and every record HttpAsm's, each
+/// server's chain validated against the system's trust anchors or <see cref="HttpAsmClientOptions.Tls"/>'s roots. Of a name's addresses one is used:
+/// its first IPv4 one, or its first IPv6 one where it has no other.
+/// </para>
+/// <para>
+/// What lies above the connection is there too: an answer's content codings are undone, gzip, deflate, Brotli and Zstandard
 /// (<see cref="HttpAsmClientOptions.Decompression"/>), redirects are followed (<see cref="HttpAsmClientOptions.MaxRedirects"/>), cookies kept and sent
 /// (<see cref="HttpAsmClientOptions.Cookies"/>), and a server's challenge is answered (<see cref="HttpAsmClientOptions.Credentials"/>), as a proxy's is.
 /// The servers are reached through the proxies that <see cref="HttpAsmClientOptions.Proxy"/> or the machine's settings name, over HTTP and SOCKS.
+/// Not there yet: client certificates, a connect callback, WebSockets and other upgrades, metrics and traces.
 /// </para>
 /// <para>
 /// Two engines carry the requests (<see cref="HttpAsmClientOptions.Engine"/>): HttpAsm's own event loops by default,
@@ -110,19 +110,20 @@ public sealed class HttpAsmHandler : HttpMessageHandler
         }
     }
 
-    /// <summary>Sends a request asynchronously.</summary>
-    /// <param name="request">The request.</param>
-    /// <param name="cancellationToken">Cancels the request.</param>
-    /// <returns>The response, its body read whole.</returns>
+    /// <summary>Sends a request; its response is there once the head of the answer has come, and the body follows as the caller reads it.</summary>
+    /// <param name="request">The request. A redirect or a refusal that is answered changes it, as with .NET's handler: afterwards its URI is the last place asked.</param>
+    /// <param name="cancellationToken">Cancels the request, wherever it is on its way.</param>
+    /// <returns>The response, for the caller to dispose: until then, or until its body was read to the end, it holds its connection or its stream. (Under
+    /// <see cref="HttpAsmClientEngine.Blocking"/> its body has come whole.)</returns>
     /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
     /// <exception cref="ObjectDisposedException">The handler was disposed.</exception>
     /// <exception cref="PlatformNotSupportedException">Not Linux x64.</exception>
-    /// <exception cref="NotSupportedException">The request needs what phase C0 does not do yet (the message names the
-    /// phase that brings it).</exception>
+    /// <exception cref="NotSupportedException">The request's scheme or version is none that HTTP has; or it needs HTTP/2, HTTP/3 or a proxy, and the engine is
+    /// <see cref="HttpAsmClientEngine.Blocking"/>.</exception>
     /// <exception cref="InvalidOperationException">The loaded libhttpasm.so is not the one this assembly was built
     /// for, or the request's URI is not absolute.</exception>
-    /// <exception cref="HttpRequestException">The connect or the exchange failed.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="HttpRequestException">The connect or the exchange failed: <see cref="HttpRequestException.HttpRequestError"/> says at what, as .NET's handler says it.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled, or <see cref="HttpAsmClientOptions.ConnectTimeout"/> passed.</exception>
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -136,17 +137,17 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             : stages.SendAsync(request, async: true, cancellationToken).AsTask();
     }
 
-    /// <summary>Sends a request, blocking the calling thread until its response is whole.</summary>
-    /// <param name="request">The request.</param>
+    /// <summary>Sends a request, blocking the calling thread until the head of its answer has come (what <see cref="HttpClient.Send(HttpRequestMessage)"/> calls).</summary>
+    /// <param name="request">The request, as <see cref="SendAsync"/> takes it.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
-    /// <returns>The response.</returns>
+    /// <returns>The response, as <see cref="SendAsync"/> returns it.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
     /// <exception cref="ObjectDisposedException">The handler was disposed.</exception>
     /// <exception cref="PlatformNotSupportedException">Not Linux x64.</exception>
-    /// <exception cref="NotSupportedException">The request needs a later phase.</exception>
+    /// <exception cref="NotSupportedException">As <see cref="SendAsync"/>.</exception>
     /// <exception cref="InvalidOperationException">The library does not match, or the URI is not absolute.</exception>
     /// <exception cref="HttpRequestException">The connect or the exchange failed.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled, or <see cref="HttpAsmClientOptions.ConnectTimeout"/> passed.</exception>
     protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);

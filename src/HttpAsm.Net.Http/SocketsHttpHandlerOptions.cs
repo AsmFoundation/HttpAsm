@@ -9,8 +9,7 @@ namespace HttpAsm.Net.Http;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The owner's word of 2026-12-24, beside the pick of short names: "a second class acceptable with .NET's names that converts to the
-/// httpasm's options with short ones". A new program is better served by <see cref="HttpAsmClientOptions"/>: it has more settings, and none of
+/// A new program is better served by <see cref="HttpAsmClientOptions"/>: it has more settings, and none of
 /// its settings can contradict another, where here, as in .NET, a switch stands beside its value and wins over it -
 /// <see cref="AllowAutoRedirect"/>, <see cref="UseCookies"/>, <see cref="UseProxy"/>.
 /// </para>

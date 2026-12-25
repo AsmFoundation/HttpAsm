@@ -3,18 +3,17 @@ using System.Security.Cryptography.X509Certificates;
 namespace HttpAsm.Net.Http;
 
 /// <summary>
-/// How an <see cref="HttpAsmHandler"/>'s https connections judge the servers they reach (phase C1 of docs/DESIGN.md,
-/// section 7, "M5's client"): TLS 1.3 or 1.2 by HttpAsm's own engine, inside the handler's engine (in the workers'
-/// event loops, or the blocking client's call), every server's certificate chain validated by the engine against a
-/// trust store and held to the request's host - its DNS name, sent as the server name, or its address.
+/// How an <see cref="HttpAsmHandler"/>'s https connections judge the servers they reach: TLS 1.3 or 1.2 by HttpAsm's own
+/// engine, every server's certificate chain validated by it against a trust store and held to the request's host - its
+/// DNS name, sent as the server name, or its address; the name in the request's own <c>Host</c> header, where it has one.
 /// </summary>
 /// <remarks>
 /// <para>
-/// The certificate-validation callback .NET's handler offers (its <c>RemoteCertificateValidationCallback</c>) is a
-/// caller's callback, which the design keeps .NET's and brings with C6; until then a server whose chain does not reach
-/// a trusted root, or whose certificate does not name the host, fails the request with the TLS alert our engine sent
-/// (unknown_ca, bad_certificate, certificate_expired ...) named in the exception's message. There is no option that
-/// accepts any certificate.
+/// A server whose chain does not reach a trusted root, or whose certificate does not name the host, fails the request with
+/// the TLS alert our engine sent (unknown_ca, bad_certificate, certificate_expired ...) named in the exception's message.
+/// There is no option that accepts any certificate, and no callback that judges one, as .NET's handler has it
+/// (<c>RemoteCertificateValidationCallback</c>); client certificates cannot be given yet either. Whether a certificate was
+/// revoked is not asked.
 /// </para>
 /// <para>
 /// A handler copies these options when it is built: the certificates' octets are read then, so disposing or changing
@@ -35,7 +34,7 @@ public sealed class HttpAsmTlsOptions
     public X509Certificate2Collection? TrustedRoots { get; set; }
 
     /// <summary>
-    /// (C4e) Whether an HTTP/3 connection may resume the TLS session that an earlier one of this handler's to the same origin was given;
+    /// Whether an HTTP/3 connection may resume the TLS session that an earlier one of this handler's to the same origin was given;
     /// default true, as .NET's <c>SslClientAuthenticationOptions.AllowTlsResume</c>. A resumed handshake exchanges keys as any does but
     /// carries no certificate, which neither side signs or checks again: the server proved its own when the session began, seven days
     /// ago at most. False: each connection's handshake is a full one, its certificate judged anew, and QUIC's address tokens are not
