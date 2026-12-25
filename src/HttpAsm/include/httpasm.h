@@ -6781,8 +6781,8 @@ int64_t httpasm_h1_write_response(uint8_t *out, size_t cap, httpasm_response *re
  * an authority that names no host is then -HTTPASM_ERROR_AUTHORITY.
  * (C5) A TE field goes as "trailers" alone, which tells the server that trailer fields are welcome (gRPC's servers want it), with
  * the connection option it needs ("Connection: TE", or "close, TE": RFC 9110 10.1.4); requests over HTTP/2 and HTTP/3, which have no
- * Connection field, carry TE alone. Any other value is -HTTPASM_ERROR_FRAMING_FIELD: it would offer a transfer coding, and nothing
- * here reads one but chunked. */
+ * Connection field, carry TE alone. Any other value is -HTTPASM_ERROR_FRAMING_FIELD: it would ask for a transfer coding, and nothing
+ * here undoes one but chunked. */
 int64_t httpasm_h1_write_request(uint8_t *out, size_t cap, const httpasm_request *request);
 
 /* One chunk (len >= 1): hex size CRLF data CRLF. Returns the length, 0 if cap is too small, or
@@ -10364,7 +10364,8 @@ typedef enum httpasm_upstream_proxy_kind {
  *   0  nobody: the first CONNECT goes with the options' authorization, or without one; a refusal stands, and the
  *      requests that wait for the tunnel hear -(HTTPASM_ERROR_PROXY_STATUS + its status);
  *   1  the value comes: httpasm_upstream_tunnel_authorize(server, tunnel, ...), from inside this call or any time
- *      later, from any thread. The dial waits for it, within its connect_timeout_ms.
+ *      later, from any thread. The dial waits for it, within its connect_timeout_ms. A proxy that closes meanwhile, or says
+ *      something (a 408 to a client that is silent for too long), ends that connection alone: the CONNECT goes over a new one.
  * tunnel is a number for this one question, unlike any other in the process: a value that comes too late, twice or
  * never finds nothing and leaves nothing behind. answer's head.connection is the number of the question whose CONNECT it
  * refuses: what was begun with that one, as NTLM and Negotiate begin, goes on with this one, and several dials may be on
@@ -10440,8 +10441,8 @@ typedef struct httpasm_upstream_options {
     uint32_t connect_timeout_ms;        /* a dial that takes longer fails (the member rests);
                                            default 3000 */
     uint32_t response_timeout_ms;       /* the response head must come within this of the request
-                                           leaving, and a body must keep moving within it;
-                                           default 30000 */
+                                           leaving, and a body must keep moving within it, the
+                                           request's as well as the answer's; default 30000 */
     uint32_t keepalive_ms;              /* an idle connection closes after this; default 5000.
                                            Footgun: an activator that stops an idle application
                                            only once its connections close (fastrun's) is kept

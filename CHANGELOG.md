@@ -56,6 +56,35 @@ library's now, and tests run .NET's handler beside this one. Where the two diffe
   good. `SendAsync` completes at the head, as with .NET's handler, and .NET's own kinds of content are sent first, for a program disposes them once it has the answer.
 - **A flush sends the request's head,** though nothing is written yet: who flushes then wants the server to speak first. It had sent nothing, and both sides waited. Not released yet.
 
+### Fixed: answers, contents and connections that the `HttpClient` handler lost (2026-12-25)
+
+- **An answer that comes before the request's content has ended is kept.** Over HTTP/2 and HTTP/3 a server may answer whole and want no more of the content; Kestrel does wherever a handler returns without having read its request.
+  A program that sent a `StreamContent` or a `MultipartContent` got an exception in the place of that 401, 413 or 200, which RFC 9113 8.1 forbids a client to throw away.
+- **A connection that was refused, or broke, is told as that** while a content is on its way: `HttpRequestError.ConnectionError` or `ResponseEnded`, as from .NET's handler. By a race it had been "Error while copying content to a
+  stream", which no retry policy knows. A server that takes a request over HTTP/1.1 alone gets it so now for the same reason.
+- **A redirect to a host that has no name** (`http://a%EF%BC%8Fb.example/`, whose letter IDNA makes a slash of) leaves its 3xx answer to the program. It had ended the request with a `UriFormatException`.
+- **A server that writes its own name in another form** - `http://bücher.example/` where the request said `xn--bcher-kva.example`, `http://127.1/` from `127.0.0.1` - is the same origin: the `Cookie`, `Host`, `Referer` and `Origin` that the
+  program wrote go along.
+- **With `HttpAsmClientEngine.Blocking`:** a content that disposes the stream it writes to (a `GZipStream` or a `StreamWriter` that was not told to leave it open) goes out whole, where it had gone out empty and nobody was told; an answer that
+  is disposed while a copy of it still runs keeps its array to itself, where the copy could end with another answer's octets in it; an answer that finds no memory ends its connection, which had stayed open for as long as the process; an answer
+  that no array can hold is refused at its head, or where it passes 2 GB, with `HttpRequestError.ConfigurationLimitExceeded`, where the engine had read on for as long as the server sent; and an `IdleTimeout` or `ConnectionLifetime` of less
+  than a millisecond is a short one, where it had been none. Not released yet.
+
+### Fixed: a request's content that took longer than a window (2026-12-25)
+
+`httpasm.h` says of `response_timeout_ms` that a body must keep moving within it. Uploads in pieces kept to that; a content given whole did not:
+
+- Over HTTP/1.1 it had what was left of the timer before it: the dial's (3 seconds by default), or the keep-alive's over a connection that had idled (5 seconds; a minute in `HttpAsmHandler`), and failed with `-ETIMEDOUT` in its middle. So a POST
+  of 60 MB over a line of 5 Mbit/s failed over the very connection that a GET had just used.
+- Over HTTP/2 a server that opens its windows wide at once says nothing before its answer, so a content that took longer to leave than one window failed, and every other request on the connection with it. (`HttpAsmHandler` sets no such window.)
+
+Each now has the time it needs, as long as it moves. Not released yet.
+
+### Fixed: what a proxy says while nobody asked it answered the next CONNECT (2026-12-25)
+
+While `on_tunnel`'s answer is on its way - a ticket's, a password's that somebody types - the connection to the proxy waits. A proxy that lost its patience (`408`) had that taken for the answer to a CONNECT that had not left yet, for every
+request that waited for the tunnel, and a `2xx` would have opened it. Now whatever came meanwhile moves the dial to a new connection, where the CONNECT goes at once (RFC 9112 9.2). Not released yet.
+
 ### Fixed: a body disposed between two reads seemed to have ended (2026-12-25)
 
 A streamed answer that one thread disposed while another read it could say 0, the end of a body, in the middle of it, over HTTP/1.1 with the workers engine: the end of the worker's own drain of the rest was told to

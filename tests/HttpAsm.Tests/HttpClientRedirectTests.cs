@@ -151,6 +151,43 @@ public sealed class HttpClientRedirectTests
         Assert.Equal("a=1", Encoding.ASCII.GetString(second.Body));
     }
 
+    /// <summary>
+    /// A server that names itself leads to the same origin in whatever form it writes its host: an IDN's own letters, in UTF-8 or percent-encoded, where the request said its A-labels; an address in a longer form or an older one. What belongs to
+    /// that origin goes along then, the session that the program set by hand above all. Another scheme, port or name is another origin still.
+    /// </summary>
+    /// <param name="from">The program's URI.</param>
+    /// <param name="location">The Location, each character an octet.</param>
+    /// <param name="same">Whether that is the request's own origin.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("http://bücher.example/from", "http://b\xC3\xBC\x63her.example/to", true)]
+    [InlineData("http://bücher.example/from", "http://B\xC3\x9C\x43HER.example:80/to", true)]
+    [InlineData("http://bücher.example/from", "//b%C3%BCcher.example/to", true)]
+    [InlineData("http://bücher.example/from", "http://xn--bcher-kva.example/to", true)]
+    [InlineData("https://xn--bcher-kva.example:444/from", "https://b\xC3\xBC\x63her.example:444/to", true)]
+    [InlineData("http://127.0.0.1:81/from", "http://127.1:81/to", true)]
+    [InlineData("http://[2001:db8::1]/from", "http://[2001:DB8:0:0:0:0:0:1]/to", true)]
+    [InlineData("http://bücher.example/from", "http://b\xC3\xBC\x63her.example:81/to", false)]
+    [InlineData("http://bücher.example/from", "https://b\xC3\xBC\x63her.example/to", false)]
+    [InlineData("http://bücher.example/from", "http://b\xC3\xA4\x63her.example/to", false)]
+    [InlineData("http://bucher.example/from", "http://b\xC3\xBC\x63her.example/to", false)]
+    [InlineData("http://127.0.0.1/from", "http://127.2/to", false)]
+    [Requirement("RFC9110-15.4-5")]
+    public async Task KnowsAnOriginByAnyOfItsNames(string from, string location, bool same)
+    {
+        Platform.RequireLinuxX64();
+        var inner = new ScriptedStage(uri => uri.AbsolutePath == "/from" ? (302, Told(location)) : (200, null));
+        using HttpRequestMessage request = Laden(new Uri(from));
+        using HttpResponseMessage answer = await new RedirectHandler(50, inner, disableAuthOnRedirect: false).SendAsync(request, async: true, Token);
+        Assert.Equal((HttpStatusCode.OK, "/to"), (answer.StatusCode, request.RequestUri!.AbsolutePath));
+        foreach (string name in (string[])["Host", "Cookie", "Referer", "Origin"])
+        {
+            Assert.Equal((name, same), (name, request.Headers.NonValidated.Contains(name)));
+        }
+
+        Assert.True(request.Headers.NonValidated.Contains("X-Api-Key") && !request.Headers.NonValidated.Contains("Authorization"));
+    }
+
     /// <summary>A field name of 100 letters, longer than any known one.</summary>
     private static readonly string LongName = "X-" + new string('N', 98);
 
@@ -745,6 +782,37 @@ public sealed class HttpClientRedirectTests
 
         static string? Asked(Uri? uri) =>
             uri is null ? null : $"{uri.Scheme}://{(uri.HostNameType == UriHostNameType.IPv6 ? uri.Host : uri.IdnHost)}{(uri.IsDefaultPort ? "" : $":{uri.Port}")}{uri.PathAndQuery}";
+    }
+
+    /// <summary>
+    /// A host that has no name is no place to go to, so the redirect is the caller's, its content too, whichever octets the server wrote it in: where IDNA makes a "/" or an "@" of a letter, or nothing of all of
+    /// them, and where a label is too long for one. .NET's Uri parses such a host and throws once it is asked for its name, which is at the next hop: its handler fails there with what no caller of a client expects,
+    /// the redirect's answer already gone. (A percent-encoded one its Uri does not take, so that it hands that answer back too.)
+    /// </summary>
+    /// <param name="host">The host in its own letters: a "/" and an "@" as wide as CJK letters, a soft hyphen, and 60 letters that as an A-label would be more than 63.</param>
+    /// <param name="theirs">What .NET's handler throws for one in UTF-8.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("a\uFF0Fb.example", typeof(UriFormatException))]
+    [InlineData("a\uFF20b.example", typeof(UriFormatException))]
+    [InlineData("\u00AD", typeof(UriFormatException))]
+    [InlineData("üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü.example", typeof(HttpRequestException))]
+    public async Task HandsBackAHostThatHasNoName(string host, Type theirs)
+    {
+        Platform.RequireLinuxX64();
+        string raw = $"http://{Encoding.Latin1.GetString(Encoding.UTF8.GetBytes(host))}/to", encoded = $"http://{Uri.EscapeDataString(host)}/to";
+        await Assert.ThrowsAsync(theirs, () => TheirNextAsync("http://first.example/from", raw));
+        Assert.Null(await TheirNextAsync("http://first.example/from", encoded));
+        foreach (string location in (string[])[raw, encoded])
+        {
+            foreach (SideBySideHandler which in (SideBySideHandler[])[SideBySideHandler.Workers, SideBySideHandler.Blocking])
+            {
+                SideBySideRun run = await SideBySide.RunAsync(which, () => request => request.Target == "/from" ? Moved(302, location, content: "over there") : There(request), SideBySide.Get("/from"));
+                Assert.StartsWith("HTTP/1.1 302 ", run.Program, StringComparison.Ordinal);
+                Assert.EndsWith("its content: \"over there\"", run.Program, StringComparison.Ordinal);
+                Assert.Single(run.Requests);
+            }
+        }
     }
 
     /// <summary>Where .NET's handler goes from a 302. It can be told where to connect: whatever host it asks for, it reaches a server of this test's. (Ours cannot, so its stage runs over one that answers from

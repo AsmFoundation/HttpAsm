@@ -134,6 +134,36 @@ public sealed class HttpClientOptionsTests
             Assert.All(heads, h => Assert.Contains("Connection: close", h, StringComparison.OrdinalIgnoreCase));
     }
 
+    /// <summary>(C5) A window of less than a millisecond is a short one, and not none: a connection that idled for longer, or lived for longer, carries no other request. (Until 2026-12-25 the blocking engine rounded it down to 0, which is its
+    /// word for no end, and kept the connection for good.)</summary>
+    /// <param name="engine">The engine.</param>
+    /// <param name="idle">True: it is the idle timeout; false: the lifetime.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers, true)]
+    [InlineData(HttpAsmClientEngine.Workers, false)]
+    [InlineData(HttpAsmClientEngine.Blocking, true)]
+    [InlineData(HttpAsmClientEngine.Blocking, false)]
+    public async Task EndsAWindowOfLessThanAMillisecond(HttpAsmClientEngine engine, bool idle)
+    {
+        Platform.RequireLinuxX64();
+        using var closes = new SemaphoreSlim(0);
+        var heads = new List<string>();
+        using var upstream = KeepAlive(closes, heads);
+        using var client = Client(engine, o =>
+        {
+            if (idle)
+                o.IdleTimeout = TimeSpan.FromMicroseconds(500);
+            else
+                o.ConnectionLifetime = TimeSpan.FromMicroseconds(500);
+        });
+
+        Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/a", TestContext.Current.CancellationToken));
+        await Task.Delay(300, TestContext.Current.CancellationToken);
+        Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/b", TestContext.Current.CancellationToken));
+
+        Assert.Equal(2, upstream.Connections);
+    }
+
     /// <summary>A connection past its lifetime is not reused - though its idle timeout has not passed - and the next
     /// request dials; the old one is closed.</summary>
     /// <param name="engine">The engine.</param>

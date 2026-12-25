@@ -628,6 +628,79 @@ public sealed unsafe class UpstreamPathTests
     }
 
     /// <summary>
+    /// (M5's client, C5) A request has the time it needs to leave, so long as it moves: 24 MiB to a server that takes 2.4 seconds over them pass where a dial, or an idle connection, has one. (Until 2026-12-25 the connection's
+    /// timer was still the one of what it did before: what was left of the dial's time ended a request on a new connection, what was left of the keep-alive's one on a connection that had idled, -ETIMEDOUT in the middle of its content.)
+    /// </summary>
+    /// <param name="reused">Over a connection that had carried a request before.</param>
+    /// <param name="lent">The content lent rather than copied.</param>
+    /// <param name="tls">Over TLS.</param>
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    public void GivesARequestTheTimeItNeedsToLeave(bool reused, bool lent, bool tls)
+    {
+        Platform.RequireLinuxX64();
+        static void Serve(Socket socket, Stream stream)
+        {
+            socket.ReceiveBufferSize = 65536;                               // (a kernel that takes megabytes ahead would hide the wait from the client)
+            byte[] piece = new byte[65536];
+            while (TlsOrigin.ReadHead(stream) is { } head)
+            {
+                long left = RawUpstream.ContentLength(head);
+                for (int taken = 0; left > 0;)
+                {
+                    int n = stream.Read(piece, 0, (int)Math.Min(piece.Length, left));
+                    if (n == 0)
+                    {
+                        return;
+                    }
+
+                    left -= n;
+                    taken += n;
+                    if (taken >= 1 << 20)
+                    {
+                        taken = 0;
+                        Pause.AtLeast(100);
+                    }
+                }
+
+                TlsOrigin.Answer(stream, "all"u8.ToArray());
+            }
+        }
+
+        using var pki = new TlsTestPki();
+        using var config = new HttpsClientConfig(["http/1.1"]);
+        using var secure = new TlsOrigin(pki.Server, c => Serve(c.Socket, c.Stream));
+        using var clear = new RawUpstream((socket, _) => Serve(socket, new NetworkStream(socket)));
+        using var engine = new PostEngine(workers: 1);
+        var member = new UpstreamMember { Address = HttpAsmAddress.Loopback(tls ? secure.Port : clear.Port), Flags = tls ? UpstreamAbi.MemberTls : UpstreamAbi.MemberPlain };
+        UpstreamMember* only = &member;                                     // (a lambda takes no local's address)
+        // (the dial has its whole time where that is not what is asked: a TLS handshake takes long on a machine with much to do)
+        nint up = Upstream([], o => o with { Members = only, MemberCount = 1, Tls = tls ? config.Pointer : null, ConnectTimeoutMs = reused ? 10_000u : 1000, KeepaliveMs = 1000 });
+        try
+        {
+            if (reused)
+            {
+                Assert.Equal(0, engine.Post(up, "GET", "/first"));
+                Assert.Equal((0, "all"), Told(engine.Wait(1)[0]));
+            }
+
+            byte[] body = GC.AllocateArray<byte>(24 << 20, pinned: true);
+            Assert.Equal(0, lent ? engine.PostLent(up, "POST", "/slow", body) : engine.PostRaw(engine.Server, up, "POST", "/slow", body, (nuint)body.Length));
+            Assert.Equal((0, "all"), Told(engine.Wait(1)[0]));
+            GC.KeepAlive(body);
+            Assert.Equal(1, tls ? secure.Connections : clear.Connections);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+
+        static (int Error, string Body) Told(PostEngine.Done done) => (done.Error, done.Body);
+    }
+
+    /// <summary>
     /// An upstream that resets the connection while a large request is still leaving: a POST on a new connection
     /// fails with the write's error (part of it left, and a POST is never repeated); a PUT on a reused connection is
     /// sent again on another (RFC 9112 9.3.1: an idempotent request on a reused connection), and answered there.

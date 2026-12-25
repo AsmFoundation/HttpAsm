@@ -540,4 +540,22 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// <param name="uri">An absolute URI.</param>
     /// <returns>The host.</returns>
     internal static string HostOf(Uri uri) => uri.HostNameType == UriHostNameType.IPv6 ? uri.Host : uri.IdnHost;
+
+    /// <summary>(C5) <see cref="HostOf"/> for a URI that somebody else wrote and no request went to yet: a Location's, a cookie's. .NET's Uri parses hosts that have no name, and says so only where it is asked for the name: what
+    /// IDNA makes a "/" or an "@" of (U+FF0F and U+FF20, as wide as a CJK letter), or nothing at all, has <see cref="Uri.IdnHost"/> throw; and a label that would pass 63 octets as its A-label comes back in its own letters, which no
+    /// field holds and no lookup takes.</summary>
+    /// <param name="uri">An absolute URI.</param>
+    /// <returns>The host; null when it has no name.</returns>
+    internal static string? HostOrNull(Uri uri)
+    {
+        try
+        {
+            var host = HostOf(uri);
+            return Ascii.IsValid(host) ? host : null;
+        }
+        catch (UriFormatException)
+        {
+            return null;                                                    // (Uri has no question that would not throw)
+        }
+    }
 }

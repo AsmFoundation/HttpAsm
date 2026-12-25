@@ -46,6 +46,13 @@ internal sealed class RequestBody : Stream
     /// have.</summary>
     private readonly long? _declared;
 
+    /// <summary>
+    /// (C5) False while the content writes itself: a disposal is the content's own then, and says that it has no more to write, not that nobody reads the body any more. A StreamWriter or a GZipStream around this stream disposes it with
+    /// itself, and it is that disposal which writes their last octets. Until 2026-12-25 it gave the octets away, and such a content went out empty, without a word where it declares no length.
+    /// </summary>
+    /// <remarks>The workers' engine sends such a content whole too (<see cref="UploadBody"/>). .NET's handler takes the disposal for misuse, and ends the request's connection by it.</remarks>
+    private bool _wrote;
+
     /// <summary>A body for a content that declares <paramref name="declared"/> octets (null: unknown).</summary>
     /// <param name="declared">The content's <see cref="System.Net.Http.Headers.HttpContentHeaders.ContentLength"/>.</param>
     /// <param name="keeping">True to keep the content's first write as it is (a content of the four types).</param>
@@ -73,6 +80,7 @@ internal sealed class RequestBody : Stream
         try
         {
             await content.CopyToAsync(body, cancellationToken).ConfigureAwait(false);
+            body._wrote = true;
             // A content that breaks its declared length would otherwise leave framed by the octets it wrote - other
             // than its headers said ("Sent N request content bytes, but Content-Length promised M" in .NET's own).
             if (body._declared is { } declared && declared != body.BodyLength)
@@ -82,6 +90,7 @@ internal sealed class RequestBody : Stream
         catch (Exception e)
         {
             // The array would otherwise stay rented: nobody else holds the body.
+            body._wrote = true;
             body.Dispose();
             ThrowFailure(e);
             throw;
@@ -226,10 +235,12 @@ internal sealed class RequestBody : Stream
         _array = next;
     }
 
-    /// <summary>Gives the array back to the pool (once) and forgets the kept memory.</summary>
+    /// <summary>Gives the array back to the pool (once) and forgets the kept memory: the engine's word that nobody reads the body any more. (C5) By the content, while that writes itself, it does nothing (<see cref="_wrote"/>).</summary>
     /// <param name="disposing">True from <see cref="Stream.Dispose()"/>.</param>
     protected override void Dispose(bool disposing)
     {
+        if (!_wrote)
+            return;
         if (_array.Length != 0)
             ArrayPool<byte>.Shared.Return(_array);
         _array = [];

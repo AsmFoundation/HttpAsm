@@ -402,6 +402,57 @@ public sealed class HttpClientUploadTests
         Assert.True(closed.Wait(20_000, TestContext.Current.CancellationToken), "the upload's connection stayed open");
     }
 
+    /// <summary>
+    /// A content that disposes the stream it writes to, as one does whose StreamWriter or GZipStream closes what it writes into: its request goes out whole, through both engines, chunked or with its length. (.NET's handler fails such a request; none may
+    /// send it with less than its content wrote.)
+    /// </summary>
+    /// <param name="declared">Whether the content's length is declared.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SendsAContentThatDisposesItsStreamWhole(bool declared)
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(r => UpstreamReply.Ok(Digest(r.Body)));
+        foreach (HttpAsmClientEngine engine in new[] { HttpAsmClientEngine.Workers, HttpAsmClientEngine.Blocking })
+        {
+            using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Engine = engine, Workers = 1 }));
+            foreach (int n in new[] { 1, 1000, 200_000 })
+            {
+                byte[] body = Pattern(n);
+                await Expect(client.PostAsync($"http://127.0.0.1:{upstream.Port}/sink", new ClosingContent(body, declared), TestContext.Current.CancellationToken), body, engine, $"{n} octets and the stream disposed");
+            }
+        }
+    }
+
+    /// <summary>A content that disposes the handler's stream once it wrote its body.</summary>
+    /// <param name="body">The body.</param>
+    /// <param name="declared">Whether its length is declared.</param>
+    private sealed class ClosingContent(byte[] body, bool declared) : HttpContent
+    {
+        /// <summary>Writes the body, and disposes the stream.</summary>
+        /// <param name="stream">The handler's stream.</param>
+        /// <param name="context">Unused.</param>
+        /// <returns>When both are done.</returns>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            await using (stream)
+            {
+                await stream.WriteAsync(body);
+            }
+        }
+
+        /// <summary>The body's length, when declared.</summary>
+        /// <param name="length">The length, or 0.</param>
+        /// <returns>Whether it is declared.</returns>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = declared ? body.Length : 0;
+            return declared;
+        }
+    }
+
     /// <summary>A ByteArrayContent subclass: not one of the four exact types, so its body is copied.</summary>
     /// <param name="data">Its octets.</param>
     private sealed class DerivedContent(byte[] data) : ByteArrayContent(data);
