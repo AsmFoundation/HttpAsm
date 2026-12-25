@@ -13054,7 +13054,9 @@ never did either; and no lifetime is cut to 400 days, a browser's rule for its u
 - **Public suffixes:** a Domain of one label is one, and the caller is asked about every other, on the thread that receives and with no lock held. No list ships: built in, it is old before the program is. .NET 10 refuses one
   label too, and has nothing for the others.
 - **SameSite is told, not judged:** a library does not know which site is being visited.
-- **Limits:** 3,000 cookies and 4,096 octets are RFC 6265 6.1's least; 180 of a domain is Chromium's and Firefox's; .NET keeps 300 and 20. What is too long is not kept at all, never cut.
+- **Limits:** 3,000 cookies and 4,096 octets are RFC 6265 6.1's least; 180 is Chromium's and Firefox's number; .NET keeps 300 and 20. The two browsers count a site's, by the public suffix list; here the cookies that name one domain are counted, so
+  a server with many names under its own keeps 180 for each: 21 answers of one with twenty labels below its site pushed 100 other sites' sessions out of a store. A footgun that the header tells
+  (`CookieStoreTests.CountsWhatNamesADomainAndNotASite`). What is too long is not kept at all, never cut.
 - **A cookie is its name, domain and path,** as RFC 6265 has it. The draft adds the host-only-flag, which lets a host keep two cookies that a server cannot tell apart.
 
 *Where .NET's `CookieContainer` departs from RFC 6265.* Of the 217 cases that the RFC's author wrote it answers 56 otherwise, the store none. `CookieContainerTests` holds that number and each line here against the .NET

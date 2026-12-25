@@ -86,9 +86,9 @@ public sealed class HttpAsmCookies : IEnumerable<HttpAsmCookie>
     /// <summary>3,000: RFC 6265 6.1's own number.</summary>
     private readonly int _capacity = 3000;
 
-    /// <summary>As many are kept of one domain; past it that domain's goes that was not used for longest. 180 by default, as browsers have it.</summary>
-    /// <remarks>Without it one server's cookies could push out every other's. Footgun: a domain and each name below it are counted apart, so a server with many names, <c>a.b.c.example</c> and the domains above it, still can, as with .NET's
-    /// CookieContainer. A program that keeps sessions and asks strangers' servers too uses two stores.</remarks>
+    /// <summary>As many are kept of those that name one <see cref="HttpAsmCookie.Domain"/>; past it the one of them goes that was not used for longest. 180 by default, the browsers' number.</summary>
+    /// <remarks>Without it one server's cookies could push out every other's. Footgun: browsers count a whole site's, by a list of public suffixes. Here a domain and each name below it are counted apart, so a server with many names,
+    /// <c>a.b.c.example</c> and the domains above it, still can, as with .NET's CookieContainer. A program that keeps sessions and asks strangers' servers too uses two stores.</remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below 1.</exception>
     public int PerDomainCapacity
     {

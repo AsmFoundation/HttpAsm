@@ -73,6 +73,10 @@ names a time past their expiry.
 domain above it, and so push out what other servers set; .NET's `CookieContainer` has the same weakness. A program that keeps
 sessions and asks strangers' servers too uses two stores.
 
+**Footgun:** the second limit counts the cookies that name a domain. Browsers, whose number 180 is, count a whole
+site's, by their list of public suffixes. So a server with many names under its own keeps 180 for each here, and
+can push every other site's cookies out of a store. Give a server that you do not trust a store of its own.
+
 ## Readers take no lock
 
 Every request asks for its cookies, from any thread, and they change rarely. So a reader waits for nobody:

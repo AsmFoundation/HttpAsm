@@ -10032,7 +10032,11 @@ typedef int (*httpasm_public_suffix_fn)(void *context, const uint8_t *domain, si
 typedef struct httpasm_cookies_options {
     uint32_t max_cookies;               /* kept in all; 0: HTTPASM_COOKIES_MOST. Past it the least recently used
                                            goes */
-    uint32_t max_per_domain;            /* kept of one domain; 0: HTTPASM_COOKIES_PER_DOMAIN */
+    uint32_t max_per_domain;            /* kept of those that name one domain; 0: HTTPASM_COOKIES_PER_DOMAIN.
+                                           Footgun: browsers count a whole site's, by a list of public suffixes; here
+                                           a server with many names under its own keeps as many for each, and can push
+                                           every other site's cookies out. Give one that you do not trust a store of
+                                           its own */
     uint32_t max_octets;                /* of a cookie's name and value together, and of its path, 65536 at most;
                                            0: HTTPASM_COOKIE_OCTETS. A longer one is not kept */
     uint32_t flags;                     /* zero */
@@ -10043,7 +10047,8 @@ typedef struct httpasm_cookies_options {
     void *context;                      /* its first argument */
 } httpasm_cookies_options;
 
-/* The defaults: 3000 and 4096 are the least RFC 6265 asks for (6.1), 180 what browsers keep of a domain (6.1: 50). */
+/* The defaults: 3000 and 4096 are the least RFC 6265 asks for (6.1), 180 is what browsers keep of a site (6.1: 50 of a
+ * domain). */
 #define HTTPASM_COOKIES_MOST 3000
 #define HTTPASM_COOKIES_PER_DOMAIN 180
 #define HTTPASM_COOKIE_OCTETS 4096

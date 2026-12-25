@@ -652,6 +652,34 @@ public sealed class CookieStoreTests
         Assert.Equal(4, pair.List(null, 8000).Count);
     }
 
+    /// <summary>
+    /// The limit of a domain counts the cookies that name it, not a site's: a server with many names under its own keeps as many for each, and enough of them push every other site's cookies out of a full store (httpasm.h's footgun; browsers
+    /// count a site's, by their list of public suffixes).
+    /// </summary>
+    [Fact]
+    public void CountsWhatNamesADomainAndNotASite()
+    {
+        Platform.RequireLinuxX64();
+        using var pair = new Pair(maxCookies: 60, maxPerDomain: 10);
+        for (int i = 0; i < 20; i++)
+        {
+            pair.Receive($"https://{i}.other.example/", "sid=1; Secure", 1000);
+        }
+
+        const string host = "a.b.c.d.e.evil.example";
+        for (string domain = host; domain != "example"; domain = domain[(domain.IndexOf('.') + 1)..])
+        {
+            for (int i = 0; i < 15; i++)
+            {
+                Assert.Equal(SetCookieAnswer.Kept, pair.Receive($"https://{host}/", $"c{i}=1; Domain={domain}", 2000));
+            }
+        }
+
+        List<KeptCookie> kept = pair.List(null, 3000);
+        Assert.All(kept, cookie => Assert.EndsWith("evil.example", cookie.Domain, StringComparison.Ordinal));
+        Assert.Equal(Enumerable.Repeat(10, 6), kept.GroupBy(cookie => cookie.Domain).Select(cookies => cookies.Count()));
+    }
+
     /// <summary>What is longer than the store keeps is not kept at all, by its name and value together or by its path, its own or the default one; half of it
     /// would be another cookie.</summary>
     [Fact]
