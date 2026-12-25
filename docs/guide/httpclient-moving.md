@@ -27,8 +27,9 @@ Going back is the same line again. Only a program with a store of cookies of its
 
 ## Before a service moves
 
-1. **Where does it run?** On Linux x64 with .NET 10 or later, on any x86-64 processor. The oldest kernel that its tests ran on is 5.15,
-   and the only C library glibc: nobody has tried it on Alpine, which has musl.
+1. **Where does it run?** On Linux x64 with .NET 10, on any x86-64 processor. Its tests run on Ubuntu 24.04 and Debian 13 (glibc 2.39 and
+   2.41), on kernels from 5.15 on. With .NET 11, on Alpine (musl) and published with Native AOT it was tried once each, with 200 requests in
+   the clear and 200 over TLS (2026-12-25), and worked; the tests have not run there.
 2. **Does it use something of the next section?** A setting that is missing does not compile. That traces and metrics are
    missing, nobody tells you.
 3. **Does it talk to old servers?** One that has nothing newer than TLS 1.2 with CBC suites is refused
@@ -214,6 +215,7 @@ A server's cookies are read otherwise in places, by the RFC or as browsers read 
 | Answers without content: to HEAD, 204, 304 | Lose their `Content-Encoding` and `Content-Length`, with nothing decoded | Keep them: they speak of what a GET would bring | - |
 | A broken `br` content, with the option set | `InvalidOperationException` | `InvalidDataException`, as for every other coding | Catch both |
 | A chunked message cut off right behind its `br` stream | Is not noticed | Fails (`ResponseEnded`), as with every other coding | - |
+| Trailer fields behind a content in `br` | Are lost over HTTP/2, and over HTTP/1.1 where they come later than the content | Are in `TrailingHeaders`, as behind any other content | - |
 | A second copy of a content that was copied already | `ArgumentException` | `InvalidOperationException`, as for every content read twice | `LoadIntoBufferAsync` first |
 
 ## What does not change
