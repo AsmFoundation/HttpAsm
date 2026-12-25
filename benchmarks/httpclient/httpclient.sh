@@ -10,7 +10,8 @@
 #   dotnet build benchmarks/httpclient/Client -c Release -p:DisableTransitiveProjectReferences=true
 #   benchmarks/httpclient/httpclient.sh [seconds per run, default 8]
 # Environment: ROUNDS (default 5), CLIENT_CPU (default 2: one CPU, "1 core everywhere"), SERVER_CPUS
-# (default 8-11), SERVER_WORKERS (default 4), KINDS (default "sockets alone raw blocking workers"; a kind written
+# (default 8-11), SERVER_WORKERS (default 4), WARMUP (seconds before each run's timed window, default 2: enough on a quiet
+# machine), KINDS (default "sockets alone raw blocking workers"; a kind written
 # LABEL:KIND@DIR runs KIND from the bench output in DIR, with that build's handler and library, reported as LABEL - rival
 # builds in the same rounds; sockets must stay among the kinds, as every ratio's baseline), SERVE (a
 # prebuilt httpasm-serve, for a host without a C compiler; default: built here from tests/interop/serve.c),
@@ -91,6 +92,13 @@
 # waits shows it, so in serial, where the client waits on every round trip, a busy kind's cost is its
 # round trip rather than its work), the kernel's share of that CPU, and per request the minor page
 # faults and the context switches, voluntary (a thread that blocked) and involuntary.
+# COUNT=on (C5, 2026-12-25): beside all that, the instructions a request takes, the client's own and the kernel's for it,
+# counted by perf stat over the timed window alone. For a machine that is not quiet: what others run beside it shares
+# the client's caches and its core's other half, so its CPU time a request swings by half and more from round to round, while the
+# instructions stay within a few in a hundred - once the JIT has settled, which takes longer there (WARMUP=10): after 2 s
+# one kind's took 19,900 to 42,000 a request. They are no time: a ratio of them says who does less, not who is faster by how
+# much, and the kernel's part still depends on how many answers a wake finds. PERF names the command (default "perf";
+# "sudo -n perf" where the machine lets root alone count: kernel.perf_event_paranoid above 1).
 # Nothing else may load the machine meanwhile. On Windows' WSL that includes Windows itself, which no
 # tool inside WSL sees: check its load first (typeperf's Processor(_Total) less vmmemWSL's share).
 #
@@ -100,6 +108,7 @@ set -euo pipefail
 
 seconds="${1:-8}"
 rounds="${ROUNDS:-5}"
+warmup="${WARMUP:-2}"
 client_cpu="${CLIENT_CPU:-2}"
 server_cpus="${SERVER_CPUS:-8-11}"
 server_workers="${SERVER_WORKERS:-4}"
@@ -169,6 +178,29 @@ bench="$repo/benchmarks/httpclient/Client/bin/Release/net10.0/httpclient-bench.d
 for f in "$lib/libhttpasm.so" "$bench" "$dotnet"; do
   [ -e "$f" ] || { echo "httpclient.sh: $f is missing (see Usage)" >&2; exit 2; }
 done
+# (C5) COUNT=on: every client runs with a perf stat attached to it. counted COMMAND...: the command, and beside it perf with
+# its events off, which the client turns on and off itself (HTTPCLIENT_BENCH_COUNT), its counts in counts.txt, one a
+# line. perf ends by itself once the client has; the status is the client's.
+count="${COUNT:-off}"
+case "$count" in on|off) ;; *) echo "httpclient.sh: COUNT is on or off, not $count" >&2; exit 2 ;; esac
+perf="${PERF:-perf}"
+counted() {
+  local client status=0
+  rm -f "$work/commands" "$work/answers" "$work/counts.txt"
+  mkfifo "$work/commands" "$work/answers"
+  HTTPCLIENT_BENCH_COUNT="$work/commands,$work/answers" "$@" &
+  client=$!
+  $perf stat -x, -o "$work/counts.txt" -e instructions:u,instructions:k -p "$client" -D -1 --control "fifo:$work/commands,$work/answers" > /dev/null 2> "$work/perf.err" &
+  wait "$client" || status=$?
+  wait
+  return "$status"
+}
+if [ "$count" = on ]; then
+  # Tried here, for a client waits for its perf: one that may not count, or a virtual CPU without counters, would hold the first run for good.
+  [ "$($perf stat -x, -e instructions:u,instructions:k true 2>&1 | grep -c '^[0-9][0-9]*,')" = 2 ] \
+    || { echo "httpclient.sh: COUNT=on, and \"$perf stat\" counts no instructions here (is it installed? may this user count - kernel.perf_event_paranoid, or PERF=\"sudo -n perf\"? has the CPU counters?)" >&2; exit 2; }
+  keep=(counted "${keep[@]}")
+fi
 work="$(mktemp -d)"
 mkdir -p "$repo/benchmarks/results"
 report="$repo/benchmarks/results/$(date +%F-%H%M)-httpclient.md"
@@ -303,6 +335,8 @@ scenario_args() {
 
 raw="$work/runs.tsv"
 : > "$raw"
+counts="$work/counts.tsv"
+: > "$counts"
 for round in $(seq "$rounds"); do
   order="$kinds"
   # Every other round runs the kinds in reverse, so a drift over the round hits each kind from both sides.
@@ -331,7 +365,7 @@ for round in $(seq "$rounds"); do
       case "${above:-}" in decompress) decompressflag=1 ;; credentials) credentialsflag=1 ;; proxy) proxyurl="http://$host:$port" ;; esac
       line="$(HTTPCLIENT_BENCH_DECOMPRESS="$decompressflag" HTTPCLIENT_BENCH_CREDENTIALS="$credentialsflag" HTTPCLIENT_BENCH_PROXY="$proxyurl" HTTPCLIENT_BENCH_CLOSE="$closeflag" HTTPCLIENT_BENCH_EXPECT="$expectflag" HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" HTTPCLIENT_BENCH_READ="${readsize:-0}" \
         HTTPCLIENT_BENCH_READ_DELAY_MS="${readdelay:-0}" HTTPCLIENT_BENCH_UPLOAD_CONTENT="${content:-bytes}" "${keep[@]}" "$dotnet" "$dll" "$kind" "$scheme://$host:$port$path" \
-        "$inflight" "$seconds" "$expected" 2> "$work/err")" || code=$?
+        "$inflight" "$seconds" "$expected" "$warmup" 2> "$work/err")" || code=$?
       read -r _ requests octets failures cpu wall user sys minflt nvcsw nivcsw alloc gen0 gen1 gen2 <<< "$line"
       # A line without the usage and heap fields is a bench older than this script (built before 2026-12-14): its run
       # is no use to the report's usage table, so it stops here rather than print zeros there.
@@ -342,6 +376,13 @@ for round in $(seq "$rounds"); do
       fi
       printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$round" "$scenario" "$label" "$requests" \
         "$octets" "$cpu" "$wall" "$user" "$sys" "$minflt" "$nvcsw" "$nivcsw" "$alloc" "$gen0" "$gen1" "$gen2" >> "$raw"
+      if [ "$count" = on ]; then
+        # (C5) round, scenario, kind, requests, then the two counts; a run without both is none.
+        awk -F, -v OFS='\t' -v round="$round" -v scenario="$scenario" -v label="$label" -v requests="$requests" '
+          $3 ~ /^instructions:u/ { own = $1 } $3 ~ /^instructions:k/ { kernel = $1 }
+          END { if (own !~ /^[0-9]+$/ || kernel !~ /^[0-9]+$/) exit 1; print round, scenario, label, requests, own, kernel }' "$work/counts.txt" >> "$counts" \
+          || { echo "httpclient.sh: perf counted nothing of $label in $scenario (round $round):" >&2; cat "$work/counts.txt" "$work/perf.err" >&2; exit 1; }
+      fi
       echo "round $round $scenario $label: $requests requests, $cpu s CPU" >&2
     done
   done
@@ -353,7 +394,7 @@ done
   [ "$tls" = on ] && [ "$h3" = off ] && echo "- over TLS (TLS=on): https to httpasm-serve's P-256 leaf, $([ "$h2" = on ] && echo h2 || echo http/1.1) over ALPN, every kind trusting the bench's root alone"
   [ "$h2" = on ] && echo "- over HTTP/2 alone (H2=on): version 2.0 under RequestVersionExact for every kind ($([ "$tls" = on ] && echo "ALPN's h2" || echo "prior knowledge in the clear")); the workers kinds with $workers worker(s) - workers one HTTP/2 connection per origin (its default), workers-perworker one per worker"
   echo "- tree: $repo ($measured); $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"
-  echo "- the client on CPU $client_cpu ($kept), httpasm-serve's $server_workers workers on $server_cpus; $rounds rounds of $seconds s after a 2 s warm-up; $("$dotnet" --list-runtimes | grep -m1 'Microsoft.NETCore.App 10\.' | cut -d' ' -f1-2) (the bench's net10.0)"
+  echo "- the client on CPU $client_cpu ($kept), httpasm-serve's $server_workers workers on $server_cpus; $rounds rounds of $seconds s after a $warmup s warm-up; $("$dotnet" --list-runtimes | grep -m1 'Microsoft.NETCore.App 10\.' | cut -d' ' -f1-2) (the bench's net10.0)"
   echo
   for scenario in $scenarios; do
     unit="us/request"; scale=1000000; per=requests
@@ -401,6 +442,20 @@ done
             al[k] / req[k] / 1024, 1000 * g0[k] / req[k], 1000 * g1[k] / req[k], 1000 * g2[k] / req[k]
       }' "$raw" | sort
     echo
+    if [ "$count" = on ]; then
+      # (C5) All rounds' instructions over all rounds' requests, and the least and the most of one round.
+      echo "| kind | its own instructions / request | least to most | the kernel's / request | least to most | sockets' own / its own |"
+      echo "|---|---:|---:|---:|---:|---:|"
+      awk -F'\t' -v s="$scenario" '
+        $2 == s { k = $3; kinds[k]; req[k] += $4; own[k] += $5; ker[k] += $6; o = $5 / $4; n = $6 / $4
+                  if (!(k in olo) || o < olo[k]) olo[k] = o; if (o > ohi[k]) ohi[k] = o; if (!(k in nlo) || n < nlo[k]) nlo[k] = n; if (n > nhi[k]) nhi[k] = n }
+        END {
+          for (k in kinds)
+            printf "| %s | %.0f | %.0f to %.0f | %.0f | %.0f to %.0f | %s |\n", k, own[k] / req[k], olo[k], ohi[k], ker[k] / req[k], nlo[k], nhi[k], \
+              ("sockets" in kinds) ? sprintf("%.2f", own["sockets"] / req["sockets"] / (own[k] / req[k])) : "-"
+        }' "$counts" | sort
+      echo
+    fi
   done
 } | tee "$report"
 echo "httpclient.sh: report written to $report" >&2
