@@ -119,7 +119,8 @@ public sealed class HttpAsmCookiesTests
     /// <param name="domain">Its domain.</param>
     /// <param name="path">Its path.</param>
     /// <param name="says">What the message says.</param>
-    /// <remarks>What only its value kept out is still a name, a domain and a path, and takes the cookie away that has them.</remarks>
+    /// <remarks>What only its value kept out is still a name, a domain and a path, and takes the cookie away that has them. The last two domains are ones that .NET's Uri parses, but has no name for: IDNA makes a "/" of the
+    /// first one's letter, and would need more than the 63 octets of a label for the second.</remarks>
     [Theory]
     [InlineData("", "v", "a.example", "/", "The cookie has no Name.")]
     [InlineData("a=b", "s3cret", "a.example", "/", "Name 'a=b' holds a \"=\"")]
@@ -147,6 +148,9 @@ public sealed class HttpAsmCookiesTests
     [InlineData("a", "s3cret", "a.example/x", "/", "is no host")]
     [InlineData("a", "s3cret", "a b", "/", "is no host")]
     [InlineData("a", "s3cret", "a.example\r\n", "/", "is no host")]
+    [InlineData("a", "s3cret", "a..example", "/", "is no host")]
+    [InlineData("a", "s3cret", "a\uFF0Fb.example", "/", "is no host")]
+    [InlineData("a", "s3cret", "üüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüüü.example", "/", "is no host")]
     public void SaysWhyACookieCannotBeAdded(string? name, string? value, string? domain, string? path, string says)
     {
         Platform.RequireLinuxX64();
@@ -218,6 +222,8 @@ public sealed class HttpAsmCookiesTests
             Assert.Throws<CookieException>(() => few.Add(new HttpAsmCookie("name", "1234567", "d.example"))).Message, StringComparison.Ordinal);
         Assert.Contains("Cookie 'n' is longer", Assert.Throws<CookieException>(() => few.Add(new HttpAsmCookie("n", "", "d.example") { Path = "/1234567890" })).Message, StringComparison.Ordinal);
         Assert.Contains("Cookie 'name' is longer", Assert.Throws<CookieException>(() => few.SetCookie("http://d.example/", "name=1234567; Path=/")).Message, StringComparison.Ordinal);
+        few.Add(new HttpAsmCookie("n", "", new string('d', 255)));
+        Assert.Contains("Domain is longer than any host name (255 octets)", Assert.Throws<CookieException>(() => few.Add(new HttpAsmCookie("n", "", new string('d', 256)))).Message, StringComparison.Ordinal);
 
         // From http nothing pushes a Secure cookie out, so a store full of them has no room.
         HttpAsmCookies secure = new() { Capacity = 1 };
@@ -292,7 +298,8 @@ public sealed class HttpAsmCookiesTests
         Assert.Equal(["a", "b", "e", "f"], cookies.Select(cookie => cookie.Name));
     }
 
-    /// <summary>Hosts in every form a program has them: an IDN in its own letters or as A-labels, an IPv6 address with or without brackets, in any case. What is told has the form that goes out.</summary>
+    /// <summary>Hosts in every form a program has them: an IDN in its own letters or as A-labels, an IPv6 address with or without brackets, an IPv4 one in its old short forms, in any case. What is told has the form that
+    /// goes out: with another one it would be kept, and no request would ever carry it.</summary>
     /// <param name="domain">The Domain given.</param>
     /// <param name="uri">A URI there.</param>
     /// <param name="told">The Domain told.</param>
@@ -306,6 +313,11 @@ public sealed class HttpAsmCookiesTests
     [InlineData("[2001:DB8::0:1]", "http://[2001:db8:0::1]/", "[2001:db8::1]")]
     [InlineData("127.0.0.1", "http://127.0.0.1:81/", "127.0.0.1")]
     [InlineData("localhost", "http://localhost:81/", "localhost")]
+    [InlineData("127.1", "http://127.0.0.1/", "127.0.0.1")]
+    [InlineData("0x7F000001", "http://127.0.0.1/", "127.0.0.1")]
+    [InlineData("127.0.0.1", "http://2130706433/", "127.0.0.1")]
+    [InlineData("a.example.", "http://a.example./", "a.example.")]
+    [InlineData("Rack.7B", "http://rack.7b/", "rack.7b")]
     public void TakesAHostInAnyForm(string domain, string uri, string told)
     {
         Platform.RequireLinuxX64();
@@ -316,6 +328,41 @@ public sealed class HttpAsmCookiesTests
         cookies.SetCookie(uri, "a=2; Path=/");
         Assert.Equal(["2"], cookies.Select(cookie => cookie.Value));                            // (the same cookie as the server's)
         Assert.True(cookies.Remove(new HttpAsmCookie("a", "", domain)));
+    }
+
+    /// <summary>
+    /// A Domain is taken where .NET's Uri has it for a host, and then a request there carries the cookie; where Uri does not, no request can ever go there, and Add says so. Names at the edges of what it takes: labels
+    /// of digits alone, longer than DNS has them, without a letter, that begin with a "-" or a "_" (the first two may, a later one may not).
+    /// </summary>
+    [Fact]
+    public void TakesTheHostsThatARequestCanHave()
+    {
+        Platform.RequireLinuxX64();
+        string label = new('d', 64);
+        int taken = 0;
+        string[] names =
+        [
+            "_a.example", "a._b.example", "a.b._c.example", "a.b.-c.example", "-", "1.-", "1._a", "1a.-b", "a.1", "1.a", "1.2.3", "1.2.3.4.5", "256.1", "0x", "a.0x7f", "08.1", label, $"a.{label}", $"1.{label}", "a.", "a..", "xn--", "xn--a.example",
+        ];
+        foreach (string name in names)
+        {
+            HttpAsmCookies cookies = new();
+            var cookie = new HttpAsmCookie("n", "v", name);
+            if (Uri.TryCreate($"http://{name}/", UriKind.Absolute, out Uri? uri))
+            {
+                cookies.Add(cookie);
+                Assert.Equal((name, "n=v"), (name, cookies.GetCookieHeader(uri)));
+                Assert.Equal((name, true), (name, cookies.Remove(cookie)));
+                taken++;
+            }
+            else
+            {
+                Assert.Contains("is no host", Assert.Throws<CookieException>(() => cookies.Add(cookie)).Message, StringComparison.Ordinal);
+                Assert.Equal((name, false), (name, cookies.Remove(cookie)));
+            }
+        }
+
+        Assert.InRange(taken, 1, names.Length - 1);                                             // (both kinds were there)
     }
 
     /// <summary>What is no URI of a request with cookies is refused where it is given; a WebSocket's is one; and nobody has cookies for a host longer than any.</summary>
