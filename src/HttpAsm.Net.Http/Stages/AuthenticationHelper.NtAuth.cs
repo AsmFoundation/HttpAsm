@@ -69,6 +69,60 @@ internal static partial class AuthenticationHelper
             ? connection.SendAsync(request, hop, async, cancellationToken)
             : inner.SendAsync(request, async, cancellationToken);
 
+    /// <summary>
+    /// One sending more behind a refusal, with what answers for this request alone: Basic's credentials, or Digest's. A server may offer those beside NTLM or Negotiate, as IIS does, and the connection that its refusal came by waits for the next message of those then
+    /// (<see cref="RequestHop.Kept"/>), which will not come: this sending goes over it, once the refusal was read to its end.
+    /// </summary>
+    /// <param name="request">The request.</param>
+    /// <param name="refusal">The refusal; this method's from now on.</param>
+    /// <param name="hop">What the sendings share; the credentials are set.</param>
+    /// <param name="async">False for a caller that blocks its own thread.</param>
+    /// <param name="inner">What sends.</param>
+    /// <param name="cancellationToken">Cancels the request.</param>
+    /// <returns>The answer.</returns>
+    /// <exception cref="HttpRequestException">The sending failed.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <remarks>Given back to its pool instead, as it was until 2026-12-25, the connection is there for others once its worker has heard of that, and the request that was posted right behind it went to another worker as often as not, which opened one more: a second
+    /// connection, with its handshakes, for a request that had one. (.NET's own tests found it, whose servers take one connection.)</remarks>
+    private static async ValueTask<HttpResponseMessage> SendAgainAsync(HttpRequestMessage request, HttpResponseMessage refusal, RequestHop hop, bool async, HttpMessageHandlerStage inner, CancellationToken cancellationToken)
+    {
+        if (hop.Kept is { } kept)
+        {
+            hop.Connection = kept;
+            hop.Kept = null;
+            var whole = false;
+            try
+            {
+                whole = await DrainAsync(refusal, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                refusal.Dispose();                                          // (once more where it was read to its end, which does nothing)
+                if (!whole)
+                {
+                    kept.Release();
+                    hop.Connection = null;
+                }
+            }
+            if (whole)
+            {
+                try
+                {
+                    return await InnerSendAsync(request, hop, async, inner, cancellationToken).ConfigureAwait(false);
+                }
+                catch (HttpRequestException) when (IsUntouched(request, hop.Error))
+                {
+                    // The server closed it behind its refusal, without a word of that: over any other, as a request goes again whose connection had been its pool's.
+                }
+            }
+        }
+        else
+        {
+            refusal.Dispose();
+        }
+        return await InnerSendAsync(request, hop, async, inner, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>Whether a proxy that read the request says that it keeps a client's connection and the one to the origin together (RFC 4559 6).</summary>
     /// <param name="response">The answer that came through it.</param>
     /// <returns>True when it does.</returns>

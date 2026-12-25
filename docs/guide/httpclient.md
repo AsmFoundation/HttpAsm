@@ -216,8 +216,8 @@ other differences: [Content codings](httpclient-moving.md#content-codings).
   first octet of it, and its request's head as long after it began to wait, though it never flushes; a flush sends both at once.
   (.NET's handler keeps up to 4 KiB over HTTP/1.1 and 32 KiB over HTTP/2 until a flush.)
 - **A content that waits hears that its request is over** - refused, given up, or answered to its end over HTTP/2 or HTTP/3 - by the
-  token that its `SerializeToStreamAsync` was given; a write after that throws `ObjectDisposedException`. The send's own token
-  ends the content only until the answer is there.
+  token that its `SerializeToStreamAsync` was given. A write after that throws an `OperationCanceledException`, or, where the request
+  failed, an `IOException` that says why. The send's own token ends the content only until the answer is there.
   - Footgun: over HTTP/1.1 nobody looks for the answer before the content's end, as with .NET's handler. A server that answers early,
     or closes, is heard with the content's next write.
 - **What was sent arrives, though the answer came first.** Over HTTP/2 and HTTP/3 a server may answer before it has read a content. The connection stays

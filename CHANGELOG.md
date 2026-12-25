@@ -146,6 +146,13 @@ connection that waited for its next request. A connection has sixteen reads a tu
 One `SETTINGS` frame may name the window of a stream 2,730 times, and each of them was carried to every request that was open on the connection: with a thousand of these a megabyte of such frames had the worker take some 175 million steps. A frame
 goes through the open requests once now. Not released yet.
 
+### Fixed: what grpc-dotnet's own tests found in the `HttpClient` handler (2026-12-25)
+
+- **A message written as its call ended** came back to a gRPC program as an `ObjectDisposedException`, once in a while: the write of a content whose request is over threw that, whatever had ended it, and grpc-dotnet makes an `RpcException` of a
+  cancel's exception alone. Such a write throws an `OperationCanceledException` now where the request was cancelled or answered, and an `IOException` where it failed, with the server's error code (`HttpProtocolException`) where there was one, as .NET's
+  handler has it over HTTP/2 and HTTP/3.
+- **Basic or Digest beside NTLM**, as IIS offers them: the answer to such a refusal could open a connection of its own while the refusal's was being given back. It goes over that one now. (.NET's own tests of its handler found this one.) Not released yet.
+
 ### Fixed: a new HTTP/2 connection was asked for more than its server allows (2026-12-25)
 
 A server says how many requests it takes at a time in its first frame, and until that came every request went out at once. Of 201 requests at the same moment to a server that takes a hundred on a connection, the second connection got 101; nobody opened

@@ -13872,8 +13872,8 @@ handler, run over ours (`tests/dotnet-suite`). `CHANGELOG.md` has what each find
   messages of a streaming call away as they are written, its content writes none the second time, and the service hears a whole call without a message and says OK. So a content has to write as many octets again as it had, and to come to its end behind
   the refusal, within a second unless it is one of .NET's own kinds; else the program hears the refusal, by which it may ask again itself. `HttpClientRefusedContentTests` holds both, .NET's handler beside ours.
 - **A read into an empty buffer is a question,** "is there anything?", and the answer has to wait until there is. YARP carries thousands of quiet streams that way without a buffer for any. Ours said yes at once.
-- **What a program is told.** A content hears by its own token that its request is over, for its next write may never come; a send's token means nothing once the answer is there; a late write gets the exception of .NET's streams, by its name; a stream
-  that was disposed says so. Three requests that had failed go: one with `Keep-Alive` or `Proxy-Connection` among its fields, one whose value has a blank at its end, and one that expects a 100 with an empty content, which had waited for
+- **What a program is told.** A content hears by its own token that its request is over, for its next write may never come; a send's token means nothing once the answer is there; a late write gets the exception that .NET's handler has for it over HTTP/2 and
+  HTTP/3, a cancel's or the failure's own, for gRPC's client goes by the first (its tests found that ours had a third); a stream that was disposed says so. Three requests that had failed go: one with `Keep-Alive` or `Proxy-Connection` among its fields, one whose value has a blank at its end, and one that expects a 100 with an empty content, which had waited for
   the word of a server that nobody had asked.
 
 *Two of the tests' own faults cost more than the finds.*

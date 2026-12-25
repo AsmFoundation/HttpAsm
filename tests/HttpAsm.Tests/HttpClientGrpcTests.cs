@@ -242,6 +242,56 @@ public sealed class HttpClientGrpcTests
         }
     }
 
+    /// <summary>
+    /// A program that talks while its call ends, by its own cancel or by the server's word: the message that this overtakes fails as the call does. grpc-dotnet makes that of the exception of a cancel, and of no other: whatever else a content's stream throws goes past it to the
+    /// program. Ours threw another until 2026-12-25, and one call in so many ended with it.
+    /// </summary>
+    /// <param name="way">How it goes.</param>
+    /// <param name="ours">Our handler, or .NET's.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Ways))]
+    public async Task FailsAMessageAsItsCallFails(string way, bool ours)
+    {
+        await using Channel channel = await Channel.OpenAsync(way, ours);
+        for (int round = 0; round < 60; round++)
+        {
+            using var stop = new CancellationTokenSource();
+            using AsyncDuplexStreamingCall<byte[], byte[]> call = channel.Invoker.AsyncDuplexStreamingCall(Calls.Talk, null, EndedBy(stop.Token));
+            await call.RequestStream.WriteAsync("one"u8.ToArray(), Ends);
+            Assert.True(await call.ResponseStream.MoveNext(Ends));
+            bool byTheServer = round % 2 == 0;
+            Task<Exception> talks = Task.Run(async () =>
+            {
+                for (int i = 0; ; i++)
+                {
+                    if (i == 100_000)
+                    {
+                        return new InvalidOperationException("a hundred thousand messages went into a call that is over");
+                    }
+
+                    try
+                    {
+                        await call.RequestStream.WriteAsync(byTheServer && i == 3 ? "enough"u8.ToArray() : [1], Ends);
+                    }
+                    catch (Exception e)
+                    {
+                        return e;
+                    }
+                }
+            }, Ends);
+            if (!byTheServer)
+            {
+                await Task.Delay(round % 7, Ends);
+                await stop.CancelAsync();
+            }
+
+            Exception told = await talks.WaitAsync(TimeSpan.FromSeconds(20), Ends);
+            // (over HTTP/3 .NET's own handler lets its QuicStream's exceptions out at times, "Stream aborted by peer (256)" or the ObjectDisposedException of the stream itself, and its program gets that)
+            Assert.True(told is RpcException || (!ours && way == "h3" && told is QuicException or ObjectDisposedException), $"round {round}: {told}");
+        }
+    }
+
     /// <summary>A deadline that passes while the server is busy: the program hears DeadlineExceeded then, and the server that nobody waits any more.</summary>
     /// <param name="way">How it goes.</param>
     /// <param name="ours">Our handler, or .NET's.</param>

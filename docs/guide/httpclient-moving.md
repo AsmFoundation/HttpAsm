@@ -77,7 +77,7 @@ Going back is the same line again. Only a program with a store of cookies of its
 |---|---|
 | A `Keep-Alive` or `Proxy-Connection` field of your own, options of your own in `Connection`, a `TE` that asks for more than `trailers` | Are left out. The fields that the options name go; `close` is obeyed |
 | A request of version 1.0 | Goes as one of 1.1 |
-| A content of your own that still writes when its answer has ended, over HTTP/2 or HTTP/3 | Ends with the answer: its token is cancelled, and its next write throws `ObjectDisposedException`. .NET's handler sends it to its end |
+| A content of your own that still writes when its answer has ended, over HTTP/2 or HTTP/3 | Ends with the answer: its token is cancelled, and its next write throws an `OperationCanceledException`. .NET's handler sends it to its end |
 | `TransferEncodingChunked = true` on a content that knows its length | Goes in chunks, but for the `Blocking` engine, which sends its `Content-Length` |
 | `RequestHeaderEncodingSelector`, `ResponseHeaderEncodingSelector` | Without them .NET's handler sends ASCII and reads Latin-1, and so does this one |
 | `MaxResponseHeadersLength` | A head may have 64 KiB, .NET's default, and 128 fields, over HTTP/2 and HTTP/3 255 |

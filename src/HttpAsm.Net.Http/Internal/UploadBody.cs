@@ -190,8 +190,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <remarks>(C5) The content has a token of the upload's own, not the send's: once <see cref="HttpClient.SendAsync(HttpRequestMessage)"/> gave the answer, that one is over, and a program that cancels it then - or disposes its source, or whose
     /// timeout runs out - does not mean the content that still goes on beside the answer. Until 2026-12-25 it did.</remarks>
     /// <exception cref="HttpRequestException">The content broke its declared length.</exception>
-    /// <exception cref="ObjectDisposedException">The request ended first (its failure, its cancel, the engine's stop).</exception>
-    /// <exception cref="OperationCanceledException">The send was canceled, or the request ended while the content waited for something.</exception>
+    /// <exception cref="IOException">The request failed first (<see cref="Over"/>).</exception>
+    /// <exception cref="OperationCanceledException">The send was canceled, or the request ended first: its cancel, its answer's end, the engine's stop.</exception>
     /// <exception cref="Exception">Whatever the content's serialization threw.</exception>
     internal async Task WriteAllAsync(HttpContent content)
     {
@@ -270,7 +270,7 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
         {
             Flush();
         }
-        catch (ObjectDisposedException)
+        catch (Exception e) when (TellsOfAnEnd(e))
         {
             // The request is over, which the content hears with its next write.
         }
@@ -300,18 +300,45 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
             {
                 FlushHeld();
             }
-            catch (ObjectDisposedException)
+            catch (Exception e) when (TellsOfAnEnd(e))
             {
                 // The write itself went well, and whoever asked for the flush is gone: the next write hears that the request ended.
             }
         }
     }
 
-    /// <summary>(C5) What a write hears whose request is over - answered, failed, cancelled -: the exception of .NET's streams, which a content's own task that writes on may count on to end it. (Until 2026-12-25 it was one of ours, which no
-    /// program could name.) It is the upload's own end, never the content's failure (<see cref="IsOver"/>).</summary>
+    /// <summary>
+    /// (C5) What a write hears whose request is over. Where the request was cancelled, or its answer ended before the content did, an <see cref="OperationCanceledException"/> with the token that the content was given. Where it failed, that failure, as a read of its
+    /// answer has it: an <see cref="IOException"/>, with the server's error code in it where there was one (<see cref="HttpProtocolException"/>). .NET's handler has the same over HTTP/2 and HTTP/3, and what writes on beside an answer goes by it: gRPC's client says of
+    /// the first that the call is over, and hands any other exception to its program as it is. It is the upload's own end, never the content's failure (<see cref="IsOver"/>).
+    /// </summary>
     /// <param name="status">The library's status (-errno) the upload ended with.</param>
     /// <returns>The exception, to be thrown.</returns>
-    private static ObjectDisposedException Over(int status) => new(null, $"The request is over, and what is written to its content goes nowhere: {Errors.Describe(status)}.");
+    /// <remarks>Until 2026-12-25 it was an <see cref="ObjectDisposedException"/> whatever had happened, and a gRPC program whose call ended while it wrote a message got one, when it came at the wrong moment: grpc-dotnet's own tests found it.</remarks>
+    private Exception Over(int status)
+    {
+        if (status == Ecanceled)
+            return new TaskCanceledException(Volatile.Read(ref _status) == 0
+                ? "The request's answer has ended, and what is written to its content now goes nowhere."
+                : "The request was cancelled, and what is written to its content now goes nowhere.", null, _stop.Token);
+        var text = $"The request failed, and what is written to its content now goes nowhere: {Errors.Describe(status, origin.Kind)}.";
+        return ProtocolErrors.CodeOf(status, origin.Kind) is { } code ? new HttpProtocolException(code, text, null) : new HttpIOException(Errors.KindOf(status), text);
+    }
+
+    /// <summary>(C5) Whether an exception is one that a write or a flush hears whose request is over (<see cref="Over"/>), or whose content is (<see cref="OneWriter"/>).</summary>
+    /// <param name="e">The exception.</param>
+    /// <returns>True for those.</returns>
+    private static bool TellsOfAnEnd(Exception e) => e is OperationCanceledException or IOException or ObjectDisposedException;
+
+    /// <summary>(C5) Whether the request failed, by more than a cancel: whoever waited by the content's token, which is cancelled at the request's end whatever that was, has a failure to tell then.</summary>
+    /// <param name="status">Its status.</param>
+    /// <returns>True where it did.</returns>
+    private bool HasFailed(out int status)
+    {
+        lock (_gate)
+            status = _status;
+        return status < 0 && status != Ecanceled;
+    }
 
     /// <summary>(C5) Whether the request has its end already: its answer's, or a failure's, which the first piece that comes back without having been sent tells a moment before head() does. A write is refused from then on, so what a content
     /// throws afterwards is what became of that, and no reason for the request to fail: whoever waits for it hears the request's own end.</summary>
@@ -327,7 +354,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <param name="cancellationToken">Cancels a wait for room.</param>
     /// <returns>When every octet is in a piece.</returns>
     /// <exception cref="HttpRequestException">The content wrote past its declared length.</exception>
-    /// <exception cref="ObjectDisposedException">The request ended.</exception>
+    /// <exception cref="OperationCanceledException">The request ended, by a cancel or its answer's end (<see cref="Over"/>).</exception>
+    /// <exception cref="IOException">The request ended, by a failure.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled.</exception>
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
         buffer.IsEmpty ? ValueTask.CompletedTask : WriteCoreAsync(buffer, cancellationToken);
@@ -339,7 +367,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <param name="cancellationToken">Cancels a wait for room.</param>
     /// <returns>When every octet is in a piece.</returns>
     /// <exception cref="HttpRequestException">The content wrote past its declared length.</exception>
-    /// <exception cref="ObjectDisposedException">The request ended.</exception>
+    /// <exception cref="OperationCanceledException">The request ended, by a cancel or its answer's end (<see cref="Over"/>).</exception>
+    /// <exception cref="IOException">The request ended, by a failure.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled.</exception>
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
         WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
@@ -351,7 +380,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <param name="token">Cancels a wait for room.</param>
     /// <returns>When every octet is in a piece, or left from the write's own memory.</returns>
     /// <exception cref="HttpRequestException">The content wrote past its declared length.</exception>
-    /// <exception cref="ObjectDisposedException">The request ended.</exception>
+    /// <exception cref="OperationCanceledException">The request ended, by a cancel or its answer's end (<see cref="Over"/>).</exception>
+    /// <exception cref="IOException">The request ended, by a failure.</exception>
     /// <exception cref="ObjectDisposedException">(C5) The content had ended already.</exception>
     /// <exception cref="InvalidOperationException">(C5) Another write goes on still.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled.</exception>
@@ -393,7 +423,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <param name="token">Cancels the wait for room.</param>
     /// <returns>When the worker gave the piece back.</returns>
     /// <exception cref="HttpRequestException">The write passes the declared length.</exception>
-    /// <exception cref="ObjectDisposedException">The request ended (before the lend, or with the piece's return).</exception>
+    /// <exception cref="OperationCanceledException">The request ended (before the lend, or with the piece's return), by a cancel or its answer's end (<see cref="Over"/>).</exception>
+    /// <exception cref="IOException">The request ended (before the lend, or with the piece's return), by a failure.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled while waiting for room.</exception>
     private async ValueTask LendDirectAsync(ReadOnlyMemory<byte> buffer, CancellationToken token)
     {
@@ -429,8 +460,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// </summary>
     /// <param name="buffer">The write: the whole declared body.</param>
     /// <returns>When head() came.</returns>
-    /// <exception cref="ObjectDisposedException">The request ended before the post, the post was refused, or head() came
-    /// with a failure.</exception>
+    /// <exception cref="OperationCanceledException">The request ended before the post, or was cancelled before head() (<see cref="Over"/>).</exception>
+    /// <exception cref="IOException">The post was refused, or head() came with a failure.</exception>
     private async ValueTask LendWholeAsync(ReadOnlyMemory<byte> buffer)
     {
         var back = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -491,7 +522,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <param name="pin">The caller's memory, pinned until the piece's return.</param>
     /// <param name="length">Its octets.</param>
     /// <param name="last">The body's last piece: the write completed the declared length.</param>
-    /// <exception cref="ObjectDisposedException">The upload ended, or the send was refused.</exception>
+    /// <exception cref="OperationCanceledException">The upload ended, or the send was refused, by a cancel or its answer's end (<see cref="Over"/>).</exception>
+    /// <exception cref="IOException">The upload ended, or the send was refused, by a failure.</exception>
     private unsafe void LendFrom(UploadPiece piece, MemoryHandle pin, int length, bool last)
     {
         int refused;
@@ -535,7 +567,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <summary>Takes octets synchronously: a content that writes so blocks while the window is full.</summary>
     /// <param name="buffer">The octets.</param>
     /// <exception cref="HttpRequestException">The content wrote past its declared length.</exception>
-    /// <exception cref="ObjectDisposedException">The request ended.</exception>
+    /// <exception cref="OperationCanceledException">The request ended, by a cancel or its answer's end (<see cref="Over"/>).</exception>
+    /// <exception cref="IOException">The request ended, by a failure.</exception>
     /// <exception cref="ObjectDisposedException">(C5) The content had ended already.</exception>
     /// <exception cref="InvalidOperationException">(C5) Another write goes on still.</exception>
     public override void Write(ReadOnlySpan<byte> buffer)
@@ -566,13 +599,15 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <param name="offset">The first octet's index.</param>
     /// <param name="count">The octets' count.</param>
     /// <exception cref="HttpRequestException">The content wrote past its declared length.</exception>
-    /// <exception cref="ObjectDisposedException">The request ended.</exception>
+    /// <exception cref="OperationCanceledException">The request ended, by a cancel or its answer's end (<see cref="Over"/>).</exception>
+    /// <exception cref="IOException">The request ended, by a failure.</exception>
     public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
 
     /// <summary>A flush sends what was written: the piece being filled is lent now, partial (an interactive content's
     /// octets leave when it says so, not when a piece fills) - the upload posted first when it was not. (C5) Before the first octet it sends the request's head by itself, as with .NET's handler: who flushes with nothing to say yet wants the server to hear of the
     /// request, for it may speak first. gRPC's clients open every stream of messages so. (C5) Beside a write - a timer's flush - it is the writer who does it, as it leaves (<see cref="OneWriter"/>).</summary>
-    /// <exception cref="ObjectDisposedException">The request ended.</exception>
+    /// <exception cref="OperationCanceledException">The request ended, by a cancel or its answer's end (<see cref="Over"/>).</exception>
+    /// <exception cref="IOException">The request ended, by a failure.</exception>
     public override void Flush()
     {
         if (!_writer.TryEnterFlush())
@@ -588,7 +623,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     }
 
     /// <summary>The flush itself, by whoever is at the stream: <see cref="Flush"/>, or a writer who leaves (<see cref="LeaveWrite"/>).</summary>
-    /// <exception cref="ObjectDisposedException">The request ended.</exception>
+    /// <exception cref="OperationCanceledException">The request ended, by a cancel or its answer's end (<see cref="Over"/>).</exception>
+    /// <exception cref="IOException">The request ended, by a failure.</exception>
     private void FlushHeld()
     {
         if (_current is { Filled: > 0 })
@@ -628,7 +664,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <param name="octets">The octets (not empty); a piece is being filled.</param>
     /// <returns>How many were taken.</returns>
     /// <exception cref="HttpRequestException">They pass the declared length (nothing taken).</exception>
-    /// <exception cref="ObjectDisposedException">A full piece could not be lent: the request ended.</exception>
+    /// <exception cref="OperationCanceledException">A full piece could not be lent: the request ended, by a cancel or its answer's end (<see cref="Over"/>).</exception>
+    /// <exception cref="IOException">A full piece could not be lent: the request ended, by a failure.</exception>
     private int Copy(ReadOnlySpan<byte> octets)
     {
         var piece = _current!;
@@ -669,11 +706,19 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <param name="large">A large piece (<see cref="PieceSize"/>), or a small one (<see cref="FirstPieceSize"/>:
     /// also for a piece whose buffer goes unused - a direct lend's, an empty last one).</param>
     /// <returns>An empty piece, its slot taken.</returns>
-    /// <exception cref="ObjectDisposedException">The request ended (the slot given back).</exception>
+    /// <exception cref="OperationCanceledException">The request ended (the slot given back), by a cancel or its answer's end (<see cref="Over"/>).</exception>
+    /// <exception cref="IOException">The request ended (the slot given back), by a failure.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled.</exception>
     private async ValueTask<UploadPiece> TakeAsync(CancellationToken token, bool large = false)
     {
-        await _room.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            await _room.WaitAsync(token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (HasFailed(out var status))
+        {
+            throw Over(status);
+        }
         return Rented(large);
     }
 
@@ -681,7 +726,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// back and refuses.</summary>
     /// <param name="large">A large piece, or a small one.</param>
     /// <returns>An empty piece.</returns>
-    /// <exception cref="ObjectDisposedException">The request ended.</exception>
+    /// <exception cref="OperationCanceledException">The request ended, by a cancel or its answer's end (<see cref="Over"/>).</exception>
+    /// <exception cref="IOException">The request ended, by a failure.</exception>
     private UploadPiece Rented(bool large)
     {
         int status;
@@ -698,7 +744,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// <summary>Lends the piece being filled to the worker: its fields set, kept among the lent (on_sent's pointer finds
     /// it), and sent under the gate - unless the upload ended or failed, which gives it back and refuses.</summary>
     /// <param name="last">The body's last piece.</param>
-    /// <exception cref="ObjectDisposedException">The upload ended, or the send was refused.</exception>
+    /// <exception cref="OperationCanceledException">The upload ended, or the send was refused, by a cancel or its answer's end (<see cref="Over"/>).</exception>
+    /// <exception cref="IOException">The upload ended, or the send was refused, by a failure.</exception>
     private unsafe void Lend(bool last)
     {
         var piece = _current!;
@@ -890,7 +937,8 @@ internal sealed class UploadBody(WorkersEngine engine, WorkersEngine.Pending own
     /// one post with that piece lent whole (or no body), held until head(). (C5) Not one that is to go in chunks. A refusal ends the request here.</summary>
     /// <returns>True when posted whole (or the request ended with the post's refusal); false when the upload streams:
     /// its last piece is the caller's to lend.</returns>
-    /// <exception cref="ObjectDisposedException">The request ended before (a cancel, a failure).</exception>
+    /// <exception cref="OperationCanceledException">The request ended before (a cancel, a failure), by a cancel or its answer's end (<see cref="Over"/>).</exception>
+    /// <exception cref="IOException">The request ended before (a cancel, a failure), by a failure.</exception>
     private unsafe bool PostWhole()
     {
         lock (_gate)

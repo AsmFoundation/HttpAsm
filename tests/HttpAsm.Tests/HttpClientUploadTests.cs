@@ -965,8 +965,8 @@ public sealed class HttpClientUploadTests
     /// <summary>
     /// (C2, large writes lent as they are) A request canceled while its content's one 32 MiB write is lent - the
     /// upstream reads its head and none of its body until the cancel was seen, so the socket's buffers fill and the
-    /// worker holds the write's memory - ends with a cancellation, and the write itself then ends refused (an
-    /// ObjectDisposedException), not sent: the worker gave the memory back with the upload's end. The connection is closed.
+    /// worker holds the write's memory - ends with a cancellation, and so does the write itself then, not
+    /// sent: the worker gave the memory back with the upload's end. The connection is closed.
     /// </summary>
     [Fact]
     public async Task CancelsAnUploadWhileItsWriteIsLent()
@@ -989,7 +989,7 @@ public sealed class HttpClientUploadTests
             client.PostAsync($"http://127.0.0.1:{upstream.Port}/up", content, cancel.Token));
         Exception? outcome = await content.Outcome.WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken);
         canceled.Set();
-        Assert.IsType<ObjectDisposedException>(outcome);
+        Assert.IsAssignableFrom<OperationCanceledException>(outcome);
         Assert.True(closed.Wait(20_000, TestContext.Current.CancellationToken), "the upload's connection stayed open");
     }
 

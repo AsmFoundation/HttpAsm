@@ -405,9 +405,8 @@ internal static partial class AuthenticationHelper
                         }
                         if (digest is null)
                             break;
-                        response.Dispose();
-                        response = null;
-                        response = await InnerSendAsync(request, hop, async, inner, cancellationToken).ConfigureAwait(false);
+                        (refusal, response) = (response, null);
+                        response = await SendAgainAsync(request, refusal, hop, async, inner, cancellationToken).ConfigureAwait(false);
                         if (!IsAuthenticationChallenge(response, isProxyAuth))
                         {
                             preAuthCredentials?.Add(request, credential, digest.ReadInformation(GetInformation(response, isProxyAuth)), instead: preAuthCredential);
@@ -429,9 +428,8 @@ internal static partial class AuthenticationHelper
                     if (BasicValue.For(challenge.Credential, AsksForUtf8(challenge.ChallengeData)) is { } basic)
                     {
                         hop.Authorize(isProxyAuth, basic);
-                        response.Dispose();
-                        response = null;
-                        response = await InnerSendAsync(request, hop, async, inner, cancellationToken).ConfigureAwait(false);
+                        (refusal, response) = (response, null);
+                        response = await SendAgainAsync(request, refusal, hop, async, inner, cancellationToken).ConfigureAwait(false);
                         // remove previously cached (failing) creds, and keep these
                         if (!IsAuthenticationChallenge(response, isProxyAuth))
                             preAuthCredentials?.Add(request, basic, instead: preAuthCredential);
