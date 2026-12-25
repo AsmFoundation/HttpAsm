@@ -95,7 +95,7 @@ public sealed unsafe class UpstreamTrailerTests
 
             Assert.Equal(1, call.WaitEnd());
             Assert.Equal("0123456789", Encoding.ASCII.GetString(call.Body));
-            Assert.Equal(["grpc-status: 7", "grpc-message: no"], call.Trailers);
+            Assert.Equal(["grpc-status: 7", "grpc-message: no"], call.Trailers!);
         });
     }
 
@@ -139,7 +139,7 @@ public sealed unsafe class UpstreamTrailerTests
             taken.Open();
             Assert.Equal(1, call.WaitEnd());
             Assert.Equal([(4, 0), (0, 1)], call.Calls.Select(c => (c.Length, c.Status)));
-            Assert.Equal(["grpc-status: 0"], call.Trailers);
+            Assert.Equal(["grpc-status: 0"], call.Trailers!);
         });
     }
 
@@ -202,7 +202,7 @@ public sealed unsafe class UpstreamTrailerTests
             asked.Open();
             Assert.Equal(1, call.ReadToEnd(100));
             Assert.Equal(1, call.WaitEnd());
-            Assert.Equal([$"x-long: {value}"], call.Trailers);
+            Assert.Equal([$"x-long: {value}"], call.Trailers!);
         });
     }
 
@@ -249,7 +249,7 @@ public sealed unsafe class UpstreamTrailerTests
             asked.Open();
             Assert.Equal(1, sound.ReadToEnd(100));
             Assert.Equal(1, sound.WaitEnd());
-            Assert.Equal(["x-sound: 1"], sound.Trailers);
+            Assert.Equal(["x-sound: 1"], sound.Trailers!);
         });
         Assert.Equal(version == 11 ? 2 : 1, connections);
     }
@@ -337,13 +337,14 @@ public sealed unsafe class UpstreamTrailerTests
             {
                 drained.Open();
                 Assert.Equal(1, call.WaitEnd());
-                Assert.Equal(["grpc-status: 0"], call.Trailers);
+                Assert.Equal(["grpc-status: 0"], call.Trailers!);
             }
             else
             {
                 Assert.Equal(1, call.WaitEnd());
                 Assert.Empty(call.Trailers!);
                 drained.Open();
+                Assert.True(sent.Wait(10_000, TestContext.Current.CancellationToken), "the origin never came to its end");     // (the connection goes with the test: not before)
             }
         });
     }
@@ -400,7 +401,7 @@ public sealed unsafe class UpstreamTrailerTests
             call.WaitHead();
             Assert.Equal(0, call.Stream);
             Assert.Equal("body", call.WholeBody);
-            Assert.Equal(["grpc-status: 0"], call.Trailers);
+            Assert.Equal(["grpc-status: 0"], call.Trailers!);
         });
     }
 
@@ -473,7 +474,7 @@ public sealed class UpstreamTrailerMemoryTests
                             default:
                                 Assert.Equal(1, call.ReadToEnd(100));
                                 Assert.Equal(1, call.WaitEnd());
-                                Assert.Equal([$"x-long: {value}"], call.Trailers);
+                                Assert.Equal([$"x-long: {value}"], call.Trailers!);
                                 break;
                         }
 
@@ -519,23 +520,33 @@ internal sealed class TrailerWire
     /// <summary>HTTP/2's stream.</summary>
     private readonly int stream;
 
+    /// <summary>Finds a field of the request.</summary>
+    private readonly Func<string, string?>? asked;
+
     /// <summary>Takes one request's answer.</summary>
     /// <param name="version">The version.</param>
     /// <param name="target">The request's target.</param>
     /// <param name="send">Sends octets; true: the last.</param>
     /// <param name="section">Encodes and frames a field section; true: the last thing of the answer (null for HTTP/1.1).</param>
     /// <param name="stream">HTTP/2's stream (0 for the others).</param>
-    private TrailerWire(int version, string target, Action<byte[], bool> send, Func<(string Name, string Value)[], bool, byte[]>? section = null, int stream = 0)
+    /// <param name="asked">Finds a field of the request by its name, written small; null: a script that asks for none.</param>
+    internal TrailerWire(int version, string target, Action<byte[], bool> send, Func<(string Name, string Value)[], bool, byte[]>? section = null, int stream = 0, Func<string, string?>? asked = null)
     {
         this.version = version;
         this.send = send;
         this.section = section ?? ((_, _) => throw new InvalidOperationException("HTTP/1.1 frames no field section"));
         this.stream = stream;
+        this.asked = asked;
         Target = target;
     }
 
     /// <summary>The request's target.</summary>
     public string Target { get; }
+
+    /// <summary>What the request said in a field.</summary>
+    /// <param name="name">The field's name, written small.</param>
+    /// <returns>Its value - HTTP/1.1's lines of one name joined by " & ", so that a second one shows -, or null where it has none.</returns>
+    public string? Asked(string name) => asked?.Invoke(name);
 
     /// <summary>Runs a test on an engine of one worker against an origin of a version, whose every answer the script writes, on the origin's thread.</summary>
     /// <param name="version">The version: 11 (in the clear, chunked), 20 (in the clear, prior knowledge) or 30.</param>
@@ -545,9 +556,11 @@ internal sealed class TrailerWire
     public static int Over(int version, Action<TrailerWire> script, Action<StreamEngine, nint> test)
     {
         Platform.RequireLinuxX64();
-        void Run(nint upstream)
+        using var origin = new TrailerOrigin(version, script);
+        using H3UpstreamConfig? http3 = version == 30 ? new H3UpstreamConfig() : null;
+        nint upstream = version switch { 11 => TestProxy.Upstream(origin.Port), 20 => UpstreamH2Tests.Upstream(origin.Port), _ => http3!.Upstream(origin.Port) };
+        using (var streams = new StreamEngine(workers: 1))
         {
-            using var streams = new StreamEngine(workers: 1);
             try
             {
                 test(streams, upstream);
@@ -558,52 +571,16 @@ internal sealed class TrailerWire
             }
         }
 
-        switch (version)
-        {
-            case 11:
-            {
-                using var origin = new StreamOrigin((socket, request) =>
-                {
-                    script(new TrailerWire(11, request.Target, (octets, _) => socket.Send(octets)));
-                    return StreamOrigin.Next.Serve;
-                });
-                Run(TestProxy.Upstream(origin.Port));
-                return origin.Connections;
-            }
-
-            case 20:
-            {
-                using var origin = new RawH2Origin((peer, _) =>
-                {
-                    peer.Handshake();
-                    while (peer.ReadRequest() is { } request)
-                    {
-                        script(new TrailerWire(20, request.Pseudo(":path"), (octets, _) => peer.SendRaw(octets), (fields, end) => Frames(peer, request.Stream, fields, end), request.Stream));
-                    }
-                });
-                Run(UpstreamH2Tests.Upstream(origin.Port));
-                origin.AssertNoFailures();
-                return origin.Connections;
-            }
-
-            default:
-            {
-                using var origin = new RawH3Origin((peer, request) => script(new TrailerWire(30, request.Path, (octets, end) =>
-                {
-                    peer.Write(request.Stream, octets, end);
-                    peer.Flush();
-                }, (fields, _) => peer.Head(request.Stream, fields))), settings: RawH3Origin.NoSettings);
-                using var client = new H3UpstreamConfig();
-                Run(client.Upstream(origin.Port));
-                origin.AssertNoFailure();
-                return origin.Peers().Count;
-            }
-        }
+        origin.AssertNoFailure();
+        return origin.Connections;
     }
 
     /// <summary>The answer's head: 200, its content's length unknown.</summary>
+    /// <param name="fields">What else it has.</param>
     /// <returns>Its octets.</returns>
-    public byte[] Head() => version == 11 ? Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n") : section([(":status", "200")], false);
+    public byte[] Head(params (string Name, string Value)[] fields) => version == 11
+        ? Encoding.Latin1.GetBytes($"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n{string.Concat(fields.Select(f => $"{f.Name}: {f.Value}\r\n"))}\r\n")
+        : section([(":status", "200"), .. fields], false);
 
     /// <summary>Content: a chunk, or a DATA frame.</summary>
     /// <param name="content">The content.</param>
@@ -637,11 +614,101 @@ internal sealed class TrailerWire
     /// <param name="fields">The fields.</param>
     /// <param name="end">The stream ends with it.</param>
     /// <returns>The frames.</returns>
-    private static byte[] Frames(H2Peer peer, int stream, (string Name, string Value)[] fields, bool end)
+    internal static byte[] Frames(H2Peer peer, int stream, (string Name, string Value)[] fields, bool end)
     {
         byte[][] pieces = [.. peer.Block(fields).Chunk(16_384).DefaultIfEmpty([])];
         return [.. pieces.SelectMany((piece, i) => H2Peer.Frame(i == 0 ? H2Peer.Headers : H2Peer.Continuation,
             (i == 0 && end ? H2Peer.EndStream : 0) | (i == pieces.Length - 1 ? H2Peer.EndHeaders : 0), stream, piece))];
+    }
+}
+
+/// <summary>An origin on 127.0.0.1 that speaks one version of HTTP, whose every answer a script writes (<see cref="TrailerWire"/>): the library's tests and the handler's stand before the same one.</summary>
+internal sealed unsafe class TrailerOrigin : IDisposable
+{
+    /// <summary>The origin of the version's own kind.</summary>
+    private readonly IDisposable origin;
+
+    /// <summary>How many connections it took.</summary>
+    private readonly Func<int> connections;
+
+    /// <summary>Asserts that no script failed.</summary>
+    private readonly Action check;
+
+    /// <summary>
+    /// What HTTP/3's origin sent, one native copy of every different piece, by its octets. The connection reads them again until they are acknowledged, and the endpoint of the tests keeps a copy of each write for as long as it lives
+    /// (<see cref="QuicEndpoint.Write"/>): beside a hundred answers, whose trailers a test looks for in the heap, it would find those. The origin's one thread writes them all.
+    /// </summary>
+    private readonly Dictionary<string, NativeOctets> pieces = [];
+
+    /// <summary>Starts it.</summary>
+    /// <param name="version">The version: 11 (in the clear, chunked), 20 (in the clear, prior knowledge) or 30.</param>
+    /// <param name="script">Writes an answer, on the connection's thread.</param>
+    /// <param name="credential">HTTP/3's certificate and key, for a client that asks; null: the one that <see cref="H3UpstreamConfig"/> takes.</param>
+    public TrailerOrigin(int version, Action<TrailerWire> script, TlsInteropTests.Credential? credential = null)
+    {
+        switch (version)
+        {
+            case 11:
+            {
+                var http1 = new StreamOrigin((socket, request) =>
+                {
+                    script(new TrailerWire(11, request.Target, (octets, _) => socket.Send(octets), asked: name => request.All(name) is { Count: > 0 } lines ? string.Join(" & ", lines) : null));
+                    return StreamOrigin.Next.Serve;
+                });
+                (origin, Port, connections, check) = (http1, http1.Port, () => http1.Connections, () => { });
+                break;
+            }
+
+            case 20:
+            {
+                var http2 = new RawH2Origin((peer, _) =>
+                {
+                    peer.Handshake();
+                    while (peer.ReadRequest() is { } request)
+                    {
+                        script(new TrailerWire(20, request.Pseudo(":path"), (octets, _) => peer.SendRaw(octets), (fields, end) => TrailerWire.Frames(peer, request.Stream, fields, end), request.Stream, request.Get));
+                    }
+                });
+                (origin, Port, connections, check) = (http2, http2.Port, () => http2.Connections, http2.AssertNoFailures);
+                break;
+            }
+
+            default:
+            {
+                var http3 = new RawH3Origin((peer, request) => script(new TrailerWire(30, request.Path, (octets, end) =>
+                {
+                    string piece = Convert.ToHexString(octets);
+                    if (!pieces.TryGetValue(piece, out NativeOctets? kept))
+                    {
+                        pieces.Add(piece, kept = new NativeOctets(octets));
+                    }
+
+                    Assert.Equal(0, peer.Connection.WriteNative(request.Stream, kept.Pointer, (nuint)kept.Length, end));
+                    peer.Flush();
+                }, (fields, _) => peer.Head(request.Stream, fields), asked: request.Field)), settings: RawH3Origin.NoSettings, credential: credential);
+                (origin, Port, connections, check) = (http3, http3.Port, () => http3.Peers().Count, http3.AssertNoFailure);
+                break;
+            }
+        }
+    }
+
+    /// <summary>Its port.</summary>
+    public int Port { get; }
+
+    /// <summary>How many connections it took so far.</summary>
+    public int Connections => connections();
+
+    /// <summary>Asserts that no script failed. (HTTP/1.1's origin keeps none: a script of its that throws closes the connection, which its client sees.)</summary>
+    public void AssertNoFailure() => check();
+
+    /// <summary>Stops it and closes its connections; then nobody reads the pieces any more.</summary>
+    public void Dispose()
+    {
+        origin.Dispose();
+        foreach (NativeOctets piece in pieces.Values)
+        {
+            piece.Dispose();
+        }
     }
 }
 

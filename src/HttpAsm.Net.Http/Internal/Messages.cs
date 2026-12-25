@@ -200,6 +200,14 @@ internal sealed class RequestScratch
             }
             if (string.Equals(header.Key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
                 continue;
+            // (C5) TE says what a client takes in a transfer besides chunked. Trailer fields it does, and gRPC sends "te: trailers" with every call; a transfer coding (TE: gzip) it could not read, so a program's wish for one goes no
+            // further than here (the library refuses it: HTTPASM_ERROR_FRAMING_FIELD). The option that belongs into Connection is the writer's, over HTTP/1.1 alone.
+            if (string.Equals(header.Key, "TE", StringComparison.OrdinalIgnoreCase))
+            {
+                if (Names(header.Value, "trailers"))
+                    AddField(header.Key, "trailers");
+                continue;
+            }
             if (hop is not null && hop.Replaces(header.Key))
                 continue;
             // (C1) Expect: 100-continue (HttpRequestHeaders.ExpectContinue) is the writer's too (its own flag writes it,
@@ -255,6 +263,21 @@ internal sealed class RequestScratch
             AddSecret("Authorization"u8, hop.Authorization);
             AddSecret("Proxy-Authorization"u8, hop.ProxyAuthorization);
         }
+    }
+
+    /// <summary>
+    /// (C5) Whether a field that is a comma-separated list has a word among its members, their case aside. A member with parameters behind the word ("trailers;q=1") is another one: no list that is asked here gives its words any.
+    /// </summary>
+    /// <param name="values">The field's values, each a list or a part of one.</param>
+    /// <param name="word">The word.</param>
+    /// <returns>True where one of them is the word.</returns>
+    private static bool Names(HeaderStringValues values, string word)
+    {
+        foreach (var value in values)
+            foreach (var member in value.Split(','))
+                if (member.AsSpan().Trim().Equals(word, StringComparison.OrdinalIgnoreCase))
+                    return true;
+        return false;
     }
 
     /// <summary>(C5) Appends a hop's credentials as a field, written here and nowhere before.</summary>

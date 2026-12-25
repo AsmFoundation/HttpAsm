@@ -30,6 +30,11 @@
          runners need the ASP.NET Core shared framework: run-linux.sh's container is the aspnet
          image, WSL's ~/.dotnet has it, CI's SDK does. -->
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <!-- (M5's client, C5) grpc-dotnet, whose client goes over the HttpClient handler to its own server on Kestrel
+         (HttpClientGrpcTests): what a gRPC program asks of a handler. Four packages, 1.8 MB, with their two for the
+         interfaces; no protobuf and no compiler of its files: the tests' messages are octets. -->
+    <PackageReference Include="Grpc.Net.Client" />
+    <PackageReference Include="Grpc.AspNetCore.Server" />
   </ItemGroup>
 
   <ItemGroup>
