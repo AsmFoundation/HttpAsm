@@ -5966,6 +5966,21 @@ internal sealed class H2Peer : IDisposable
         }
     }
 
+    /// <summary>(C5) The fields of a stream whose field block was read, its request whole or not.</summary>
+    /// <param name="stream">The stream.</param>
+    /// <returns>The fields, pseudo-fields first, as sent.</returns>
+    public IReadOnlyList<HpackField> FieldsOf(int stream) => fields[stream];
+
+    /// <summary>(C5) How many octets of DATA may go to a stream now: what its window and the connection's leave.</summary>
+    /// <param name="stream">The stream.</param>
+    /// <returns>The octets; none may go when it is 0 or less.</returns>
+    public long Room(int stream) => Math.Min(connectionWindow, streamWindows.GetValueOrDefault(stream, initialWindow));
+
+    /// <summary>(C5) Whether there is something of the client's to read, for a server that has other work than to wait for it.</summary>
+    /// <param name="ms">How long it may wait for that.</param>
+    /// <returns>True: <see cref="ReadFrame"/> has something - a frame, or the client's close.</returns>
+    public bool Comes(int ms) => kept.Count > 0 || start != end || socket.Poll(ms * 1000, SelectMode.SelectRead);
+
     /// <summary>(C5) The :path of a stream whose field block was read, its request whole or not.</summary>
     /// <param name="stream">The stream.</param>
     /// <returns>The path.</returns>
