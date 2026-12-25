@@ -98,6 +98,10 @@ internal sealed class WorkersEngine : IClientEngine
     /// <summary>(C1) The handler's TLS options, for the setup made at the first https origin.</summary>
     private readonly HttpAsmTlsOptions _tlsOptions;
 
+    /// <summary>(C5) The handler's cookies (<see cref="HttpAsmClientOptions.Cookies"/>), null for none: each request is encoded with what is for it, and each
+    /// answer's Set-Cookie fields go there before its task completes, on the worker.</summary>
+    private readonly HttpAsmCookies? _cookies;
+
     /// <summary>(C1) An idle connection closes after this (httpasm_upstream_options.keepalive_ms):
     /// <see cref="HttpAsmClientOptions.IdleTimeout"/>, its infinite value as the field's largest (49 days) - the
     /// field's 0 would mean the upstream's own 5 s.</summary>
@@ -268,6 +272,7 @@ internal sealed class WorkersEngine : IClientEngine
     {
         _names = names ?? new HostResolver();
         _tlsOptions = options.Tls;
+        _cookies = options.Cookies;
         // The worker count is settled here rather than left to the server's default (the CPUs the process may run
         // on): the per-worker share of the connection limit needs it, and the server has no call that reports it.
         // .NET's count is the affinity mask too, and a container's CPU limit besides.
@@ -423,8 +428,8 @@ internal sealed class WorkersEngine : IClientEngine
     /// says).</param>
     /// <returns>The response.</returns>
     /// <exception cref="ObjectDisposedException">The engine was disposed before the request was posted.</exception>
-    /// <exception cref="HttpRequestException">The content failed or broke its declared length, the library refused the
-    /// request, or head() failed it.</exception>
+    /// <exception cref="HttpRequestException">The content broke its declared length or failed (<see cref="RequestBody.ThrowFailure"/>:
+    /// what else it may have thrown comes out as it is), the library refused the request, or head() failed it.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled.</exception>
     private async Task<HttpResponseMessage> SendWithBodyAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, HttpContent content,
         CancellationToken cancellationToken)
@@ -432,14 +437,6 @@ internal sealed class WorkersEngine : IClientEngine
         using var body = await RequestBody.ReadAsync(content, cancellationToken).ConfigureAwait(false);
         return await PostAsync(request, origin, hop, body.Memory, cancellationToken).ConfigureAwait(false);
     }
-
-    /// <summary>
-    /// (C5) The contents that still write themselves though their request has its answer: a server may answer over HTTP/2 or HTTP/3 before it has read all of an upload, and the answer does not wait for the content (<see cref="SendUploadAsync"/>). A
-    /// repeat with credentials, or a redirect, would then have one content write itself twice at once, a stream's octets shared out between the two; so the next sending waits here for the one before.
-    /// </summary>
-    /// <remarks>Weak: neither a content nor its task is kept alive by it. A content whose writing never ends - it waits for something of its own that never comes - holds its next sending until that one's token is cancelled, as it holds the first
-    /// one in .NET's handler.</remarks>
-    private static readonly ConditionalWeakTable<HttpContent, Task> s_writing = new();
 
     /// <summary>
     /// (C2: the owner's pick of 2026-12-18, "The rest of C2": streamed uploads) Sends a request whose content streams
@@ -458,28 +455,30 @@ internal sealed class WorkersEngine : IClientEngine
     /// serialization.</param>
     /// <returns>The response.</returns>
     /// <exception cref="ObjectDisposedException">The engine was disposed before the request was posted.</exception>
-    /// <exception cref="HttpRequestException">The library refused the request, head() failed it, or its content
-    /// failed or broke its declared length (the content's own exception inside, as .NET's handler reports it).</exception>
+    /// <exception cref="HttpRequestException">The library refused the request, head() failed it, or its content broke
+    /// its declared length or failed (<see cref="RequestBody.ThrowFailure"/>: what else it may have thrown comes out as it is).</exception>
     /// <exception cref="OperationCanceledException">The token was canceled.</exception>
     /// <remarks>
     /// The request's GC handle has three references here: the send's (until its task completed and its token's
     /// registration is gone), the upload's (until its writer ended and every piece it lent came back: on_sent names
     /// the context until then), and a streamed answer's (until its final status). The writer is never awaited after
     /// the answer: a content stuck in its own code cannot hold the response back - its failure is observed, and its
-    /// later writes refused, once the request ended.
+    /// later writes refused, once the request ended. (C5) Only the same content sent once more, as a redirect or a challenge
+    /// asks, waits for it: <see cref="s_writing"/>.
     /// </remarks>
     private async Task<HttpResponseMessage> SendUploadAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, HttpContent content,
         CancellationToken cancellationToken)
     {
+        // (C5) The same content once more: its last sending may still be in the program's stream (s_writing). However that one ended,
+        // it is over; what it threw was observed there.
+        if (s_writing.TryGetValue(content, out var last) && !last.IsCompleted)
+        {
+            await last.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            Errors.ThrowIfCancelled(cancellationToken);
+        }
         // The fast refusal; a disposal after it reaches the upload's post (PostUploadNow, PostWholeNow), which refuses too.
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(HttpAsmHandler));
-        if (s_writing.TryGetValue(content, out var before) && !before.IsCompleted)
-        {
-            // How it ended is told already, to whoever sent it; the token alone ends this wait with an exception.
-            await before.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            cancellationToken.ThrowIfCancellationRequested();
-        }
         var declared = content.Headers.ContentLength;
         var pending = new Pending(this, request, origin, hop, cancellationToken);
         var handle = GCHandle.Alloc(pending);
@@ -499,9 +498,9 @@ internal sealed class WorkersEngine : IClientEngine
         catch (Exception) when (upload.ContentFailure is { } failure && !cancellationToken.IsCancellationRequested)
         {
             // The content failed or broke its declared length, and its writer ended the request in the worker: the
-            // content's failure is the request's, as .NET's handler reports it (HttpRequestException, the cause inside).
-            throw failure as HttpRequestException
-                  ?? new HttpRequestException($"HttpAsm's client engine: the request's content failed: {failure.Message}", failure);
+            // content's failure is the request's. (Until 2026-12-25 whatever it was went into an HttpRequestException.)
+            RequestBody.ThrowFailure(failure);
+            throw;                                                      // (never reached: the compiler does not read [DoesNotReturn])
         }
         catch (HttpRequestException) when (pending.GoesLower)
         {
@@ -512,13 +511,23 @@ internal sealed class WorkersEngine : IClientEngine
             // The writer's failure, if any, is observed whenever it comes - never awaited here (see the remarks).
             _ = writing.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-            // (C5) But whoever sends this content again waits for it.
             if (!writing.IsCompleted)
-                s_writing.AddOrUpdate(content, writing);
+                s_writing.AddOrUpdate(content, writing);        // (before the caller has the answer, and with it a reason to send this content again)
             pending.Sent();
         }
         return await SendUploadAsync(request, origin with { Kind = ProtocolKind.Http11 }, hop, content, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// (C5) The contents whose request had its answer, or its failure, while they were still writing themselves, each with that writing's end. Over HTTP/2 and HTTP/3 an answer may come before the content's end. It
+    /// ends the upload, but not the content's own code, which runs until its next write is refused: in a read of the program's stream, say. Sent once more meanwhile, as a redirect (307, 308) and a
+    /// challenge ask, the content would read that stream from two places at once, and the server get a mix of both (HttpClientRedirectTests.ReadsAContentFromOnePlaceAtATime found the two there on 2026-12-24).
+    /// </summary>
+    /// <remarks>
+    /// .NET's handler waits for the end of its own contents before it hands any answer over, and for a program's own type not at all; here the answer never waits, and the second sending always does, as long
+    /// as the caller's token allows. Weak: an entry goes with its content. Nearly every content has ended when its answer comes, and has none.
+    /// </remarks>
+    private static readonly ConditionalWeakTable<HttpContent, Task> s_writing = new();
 
     /// <summary>Posts a request to a worker and waits for its head() (done()'s place in a streamed post).</summary>
     /// <param name="request">The request.</param>
@@ -567,7 +576,7 @@ internal sealed class WorkersEngine : IClientEngine
             if (result != 0)
             {
                 handle.Free();
-                pending.Over?.Release();
+                pending.Over?.Close();
             }
         }
         if (result != 0)
@@ -627,16 +636,17 @@ internal sealed class WorkersEngine : IClientEngine
     private bool Closes(Pending pending, RequestScratch scratch) =>
         scratch.CloseRequested || (!_reuse && pending.Hop is not { Converses: true });
 
-    /// <summary>(C5) Gives a connection back that waited for a request nobody will send (<see cref="PinnedConnection"/>), inside the posting guard. A disposed engine's are closed already;
+    /// <summary>(C5) Lets go of a connection that waited for a request nobody will send (<see cref="PinnedConnection"/>), inside the posting guard. A disposed engine's are closed already;
     /// and where the library refuses (no memory), the connection closes when its own wait ends, two minutes after it began.</summary>
     /// <param name="connection">Its number, as an answer's head named it.</param>
-    private void Unpin(ulong connection)
+    /// <param name="close">True: it closes. False: it goes back to its pool, for any request.</param>
+    private void Unpin(ulong connection, bool close)
     {
         Interlocked.Increment(ref _posting);
         try
         {
             if (Volatile.Read(ref _disposed) == 0)
-                Native.UpstreamUnpin(_server, connection);
+                _ = close ? Native.UpstreamUnpinClose(_server, connection) : Native.UpstreamUnpin(_server, connection);
         }
         finally
         {
@@ -713,7 +723,7 @@ internal sealed class WorkersEngine : IClientEngine
                 throw new ObjectDisposedException(nameof(HttpAsmHandler));
             var upstream = UpstreamOf(origin);
             var scratch = t_scratch ??= new RequestScratch();
-            scratch.Encode(pending.Request, origin, length, _codings, pending.Hop);
+            scratch.Encode(pending.Request, origin, length, _codings, pending.Hop, _cookies);
             var fieldCount = scratch.FieldCount;
             Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
             HttpAsmRequest native;
@@ -843,7 +853,7 @@ internal sealed class WorkersEngine : IClientEngine
     private unsafe int Post(Pending pending, ReadOnlyMemory<byte>? body, in MemoryHandle pin, nint upstream, nint context)
     {
         var scratch = t_scratch ??= new RequestScratch();
-        scratch.Encode(pending.Request, pending.Origin, body?.Length, _codings, pending.Hop);
+        scratch.Encode(pending.Request, pending.Origin, body?.Length, _codings, pending.Hop, _cookies);
         var fieldCount = scratch.FieldCount;
         Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
         HttpAsmRequest native;
@@ -878,7 +888,7 @@ internal sealed class WorkersEngine : IClientEngine
     private unsafe int PostUpload(Pending pending, Origin origin, long? declared, nint upstream, out nint stream)
     {
         var scratch = t_scratch ??= new RequestScratch();
-        scratch.Encode(pending.Request, origin, null, _codings, pending.Hop);       // the library frames the head itself (its length, or chunked)
+        scratch.Encode(pending.Request, origin, null, _codings, pending.Hop, _cookies);       // the library frames the head itself (its length, or chunked)
         var fieldCount = scratch.FieldCount;
         Span<HttpAsmField> fields = fieldCount <= 64 ? stackalloc HttpAsmField[fieldCount] : new HttpAsmField[fieldCount];
         HttpAsmRequest native;
@@ -1242,7 +1252,7 @@ internal sealed class WorkersEngine : IClientEngine
             StreamedBody body = new PullBody(pending.Engine, stream, pending, length);
             pending.AddHandleReference();
             pending.Body = body;
-            pending.Completion?.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, new StreamedContent(body)));
+            pending.Completion?.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, new StreamedContent(body), pending.Engine._cookies));
         }
         catch (Exception e)
         {
@@ -1331,11 +1341,12 @@ internal sealed class WorkersEngine : IClientEngine
             if (error == Ecanceled && pending.Token.IsCancellationRequested)
                 pending.Completion?.TrySetCanceled(pending.Token);
             else
-                pending.Completion?.TrySetException(Errors.Failure(error, "HttpAsm's client engine failed the request"));
+                pending.Completion?.TrySetException(Errors.Failure(error, $"HttpAsm's client engine failed the request to {pending.Origin.Authority}",
+                    timed: pending.Engine._connectTimeoutMs != uint.MaxValue, quic: pending.Origin.Kind is ProtocolKind.Http3));
             return;
         }
         var content = ResponseBuilder.Content(new ReadOnlySpan<byte>(response->Body, checked((int)response->BodyLength)));
-        pending.Completion?.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, content));
+        pending.Completion?.TrySetResult(ResponseBuilder.Build(pending.Request, &response->Head, content, pending.Engine._cookies));
     }
 
     /// <summary>
@@ -1437,7 +1448,7 @@ internal sealed class WorkersEngine : IClientEngine
         internal RequestHop? Hop { get; } = hop;
 
         /// <summary>(C5) The connection the request goes over, or over none; null: over any. The library's once the request is
-        /// posted (<see cref="Posted"/>); given back by <see cref="Sent"/> where it never was.</summary>
+        /// posted (<see cref="Posted"/>); closed by <see cref="Sent"/> where it never was.</summary>
         internal PinnedConnection? Over { get; } = (PinnedConnection?)hop?.Begin();
 
         /// <summary>(C5) The server answered nothing but that it takes this request over HTTP/1.1 alone.</summary>
@@ -1510,7 +1521,7 @@ internal sealed class WorkersEngine : IClientEngine
         internal void Sent()
         {
             Completion = null;
-            Over?.Release();                                        // (C5: an upload that ended before it was posted; else nothing)
+            Over?.Close();                                          // (C5: an upload that ended before it was posted; else nothing)
             ReleaseHandle();
         }
 
@@ -1548,6 +1559,10 @@ internal sealed class WorkersEngine : IClientEngine
         internal ulong Number => number;
 
         /// <inheritdoc/>
-        protected override void GiveBack() => engine.Unpin(number);
+        /// <remarks>An engine that keeps no connections (<see cref="_reuse"/>) closes it: the conversation alone kept it open, and in the millisecond that the library leaves an idle one there, another request would find it.</remarks>
+        protected override void GiveBack() => engine.Unpin(number, close: !engine._reuse);
+
+        /// <inheritdoc/>
+        protected override void Drop() => engine.Unpin(number, close: true);
     }
 }

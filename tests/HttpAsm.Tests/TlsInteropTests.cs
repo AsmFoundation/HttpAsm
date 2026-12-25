@@ -9,7 +9,7 @@ namespace HttpAsm.Tests;
 
 /// <summary>
 /// The engine's server against .NET's SslStream as the client: on Linux SslStream is OpenSSL's
-/// TLS 1.3 (3.0 in the WSL image and on CI's runners), an implementation written apart from this
+/// TLS 1.3 (3.0 in the WSL image and on CI's runners, 3.5 on Debian 13), an implementation written apart from this
 /// one. Each handshake runs over loopback TCP, the engine pumped by a thread of the test (records
 /// read off the socket, fed one at a time, its output written back), and carries application data
 /// both ways (an echo) and both sides' close_notify.
@@ -282,7 +282,8 @@ public sealed class TlsInteropTests
     /// certificate, its CertificateVerify in the scheme the key makes, its Finished), the engine
     /// accepts the client's Finished, 20,000 octets go there and back, and each side's
     /// close_notify reaches the other. The engine says what it chose: the suite forced, x25519
-    /// (OpenSSL's share), and rsa_pss_rsae_sha256 or the curve's ECDSA scheme.
+    /// (OpenSSL's share; from 3.5 on X25519MLKEM768, which it sends besides), and rsa_pss_rsae_sha256 or the curve's ECDSA
+    /// scheme.
     /// </summary>
     /// <param name="kind">The key's kind.</param>
     /// <param name="suiteName">The suite forced.</param>
@@ -299,10 +300,11 @@ public sealed class TlsInteropTests
         Assert.Equal(payload, run.Echoed);
         Assert.True(run.ServerSawClose);
         uint scheme = kind switch { "rsa2048" => 0x0804u, "p256" => 0x0403u, "p384" => 0x0503u, _ => 0x0603u };
-        Assert.Equal((2, (uint)suite, (uint)TlsEngine.X25519, scheme), run.Negotiated);
-        // the draws: the random, X25519's scalar, then the salt (RSA-PSS SHA-256) or the hedge
+        bool hybrid = OperatingSystem.IsLinux() && SafeEvpPKeyHandle.OpenSslVersion >= 0x30500000;
+        Assert.Equal((2, (uint)suite, hybrid ? TlsEngine.X25519MlKem768 : (uint)TlsEngine.X25519, scheme), run.Negotiated);
+        // the draws: the random, (hybrid) the encapsulation's message, X25519's scalar, then the salt (RSA-PSS SHA-256) or the hedge
         int last = kind switch { "rsa2048" => 32, "p256" => 32, "p384" => 48, _ => 66 };
-        Assert.Equal([32, 32, last], run.Draws);
+        Assert.Equal(hybrid ? [32, 32, 32, last] : [32, 32, last], run.Draws);
     }
 
     /// <summary>

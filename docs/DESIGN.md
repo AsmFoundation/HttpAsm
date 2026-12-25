@@ -3016,7 +3016,8 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
      they are). The idle check before a request reads records instead of peeking at octets:
      NewSessionTicket (the newest saved, wiped when replaced: `httpasm_client_session`) and
      KeyUpdate are the server's to send while idle; application data is -EPROTO; close_notify or
-     a FIN is -ECONNRESET, the request unsent. A body delimited by the close ends only at
+     a FIN is -ENOTCONN, the request unsent (-ECONNRESET until 2026-12-25, which a reset under the
+     request is as well: M5's client could not tell them apart). A body delimited by the close ends only at
      close_notify: a FIN without it is a truncation, -ECONNRESET (RFC 9112 9.8); a framed answer
      followed by a FIN alone is whole (9.8-4). Records without plaintext met while waiting for an
      answer (a post-handshake CertificateRequest) have the engine's answers sent at once. TLS
@@ -8450,7 +8451,7 @@ picks and the approved architecture review of that day, section 1):
           `httpasm_client_limit` bounds a send whole and its answer's octets. A request either bound ends is
           cancelled and the connection goes on. Between calls nothing runs the connection (the C ABI client is
           blocking, with no thread of its own): a connection left idle past its idle timeout is found over at the
-          next send, -ECONNRESET with nothing sent - documented as httpasm.h's footgun.
+          next send, -ENOTCONN (-ECONNRESET until 2026-12-25) with nothing sent - documented as httpasm.h's footgun.
         - *Tests:* `H3ClientTests` (8, against our own server on both backends: sizes to 3 MiB both ways, HEAD,
           204/304, 100-continue, close, IPv6, authority, Retry, stop and GOAWAY, resumption, limits, every connect
           refusal) and `H3ClientRulesTests` (25, against `H3ScriptServer`, a scripted server on the library's QUIC
@@ -12702,6 +12703,106 @@ that sets `Decompression` itself gets .NET's rule, where a request's own `Accept
 **What a part is done with:** its rules of the registry proven or deferred for a true reason; every block and edge run or listed; its parsers fuzzed, against another implementation wherever one exists; its
 secrets under the constant-time check; mutants caught; tests that run .NET's own handler as the reference wherever the two should agree; its cost against .NET's; and its pages.
 
+**C5, what the parts share** (2026-12-24 and 25, by the session that leads them: 1ad27700, d3d496ef, 4ba10765 and the two after them). Each part takes over a handler of .NET's, so the proof is .NET's own:
+`HttpClientSideBySide.cs` in the tests runs one program against one scripted server under three handlers - .NET's, ours over its workers, ours over the blocking client - and compares what the server read and what the
+program got: fields in their order, content, the exception by its type and kind. Where ours means to differ, the test says so and holds .NET's side as well, so that a .NET which changes is seen. It found more in what
+C0 to C4 had left than in what C5 brought, and most of it was the library saying too little:
+
+- **A call that waits could not be given up.** The handler over the blocking client looked at a request's token before the exchange and never again: a server that said nothing held the request, its thread and its place
+  for good. `httpasm_client_cancel` ends whatever another thread waits for on a client, by shutting its socket down; a client is made before it is opened now (`httpasm_client_create`, `_open`), because a connect has to
+  be given up too. What is hard is the time around the shutdown, and `client.asm` says each with its reason: a socket not known yet (a mark, and both sides write before they read), a connect not begun yet (Linux
+  forgets the shutdown: 2,001 ms of 2,000 waited, so the cancel tries until the connect has begun), a socket being closed, whose number may be somebody else's a moment later (whoever closes waits until no cancel uses
+  it). `tests/native/cancel.c` brings each of these moments about on every run, one thread held in a system call by seccomp's notifications. An answer that comes whole in the moment of the cancel is not given: one that
+  ends where its server closes ends at a cancel too, and nothing tells the two apart.
+- **One code, one meaning.** A program that must not place an order twice asks of a failure whether anything was sent. An errno alone cannot say it: a dial's `-ETIMEDOUT` was an answer's, a reset inside the handshake
+  one under a request, and the writer's rule 12 was `ENOMEM`. Now every way of failing before anything was sent has a code of its own: `HTTPASM_ERROR_CONNECT` on a dial's errno, `HTTPASM_ERROR_PROXY` on what a proxy did,
+  `HTTPASM_ERROR_RULE` on a request the writer refuses, `-EAGAIN` for one that its server says it did not process, `-ENOTCONN` for a connection found gone before the first octet. What is left - `-ECONNRESET`, `-EPIPE`,
+  `-ETIMEDOUT` alone - may have been acted on. The handler's kinds (`HttpRequestError`) and its own repeats follow from these.
+- **A connection that its server closed while it idled** is the commonest failure there is, for every server closes by a timeout of its own and tells nobody. The workers had always looked first; the blocking client
+  looked too, and then said `-ECONNRESET`, so its engine failed a POST at the first such connection and a GET at the second. Passed over now, as many as the pool holds. Before a connection's first answer a TLS failure
+  keeps its code: a server that refuses the client's certificate says so behind the handshake, and a new connection would only hear it again.
+- **What a server may do for ever.** "I did not process it" allows a repeat whatever the method, and was repeated as fast as the server answered: 9,956 times in three seconds over one connection. Three times more now,
+  .NET's number (`MaxConnectionFailureRetries`), with a count of its own, for the members that could not be reached are no refusals. Interim answers were read for as long as they came, 200 MB in 2.8 s: 64 KiB together
+  before one final answer now, one head's own limit, in every protocol and both clients.
+- **What stays different on purpose:** a new connection that its server closes without a word is asked once and not four times; a reset is a `ResponseEnded` as a close is, where .NET says `Unknown`.
+
+**C5, redirects and cookies in the handler** (2026-12-24, branch `c5-h-redirects`: 14c34059, 7d5e7a3a and what follows them). What the library decides - whether and where an answer leads, what the next request is, which cookies are for
+which request - is its own part's section; this one is what the handler does with it.
+
+*The redirects' stage* is .NET's `RedirectHandler.cs` taken over: its loop, its order, its names. What it computed is asked of the library now, in two calls: `httpasm_redirect_next` (is this answer followed, to which URI, with which method, with the
+content or without it) and `httpasm_redirect_keeps` (does this field go along). It stands inside the codings' stage and outside the credentials', and only while `MaxRedirects` is above 0. An answer that is no redirect costs it one look at the status.
+
+At a redirect the answer goes first, what is left of its content read and dropped within the handler's limits, so that its connection is there for the next hop. Then the program's own `HttpRequestMessage` is changed as .NET's handler changes it - `RequestUri`, `Method`,
+`Content`, the fields that stay behind -, the mark `RequestMarks.CredentialsWithheld` is set where the credentials name no place, and the message is sent again. Three things lie between the library, which reads octets, and .NET's `Uri`, which reads letters:
+
+- **A Location's octets go to the library as the server sent them,** never through `Uri`. A program reads the text that .NET's handler would show it (UTF-8 where the octets are that, else Latin-1); the octets are kept beside the answer where they are not all ASCII (`ResponseBuilder.LocationOctets`).
+- **A host with percent-encodings is decoded** before a `Uri` is made of the next address, for `Uri` takes no such host, and the library, which knows no IDNA, writes "bücher.example" so.
+- **A link-local address keeps its zone** while a redirect stays at its origin: no request says a zone, so no server can name one, and without it there is no way back.
+
+*Where it departs from .NET's handler.* Each row is a test that runs .NET's handler beside ours (`HttpClientRedirectTests`):
+
+| | .NET's handler | Ours | Because |
+|---|---|---|---|
+| a Location with a user before its host, `http://bank.example@evil.example/` | goes there | hands the 3xx back | RFC 9110 4.2.4: such a reference is likely there to deceive |
+| a Location with a scheme that is not HTTP's | asks for its path at its host, over HTTP | hands the 3xx back | nobody asked for `ftp:` over HTTP |
+| the program's own Host, Cookie, Referer and Origin, at another origin | go along | stay behind | RFC 9110 15.4: a session set by hand is that origin's alone |
+| `Expect: 100-continue` where a POST became a GET | stays | goes with the content | RFC 9110 10.1.1 forbids it without content |
+| a letter in Latin-1, "/caf\xE9" | asks for "/caf%C3%A9" | asks for "/caf%E9" | the server knows its own name for the place; browsers send it so |
+| a host with percent-encodings, `http://b%C3%BCcher.example/to` | hands the 3xx back | goes there | RFC 3986 3.2.2 |
+| a link-local address with its zone, while the redirect stays there | loses the zone with the request's fragment, or where the server names itself | keeps it | without it there is no way there |
+| a user in the program's own URI | stays in `RequestUri` | goes | nobody is sent it, and `RequestUri` ends in logs |
+
+*Cookies* are written and read in two places, one for each direction, whatever the engine, the protocol, the hop or the status. `RequestScratch.Encode` asks the store with the request's URI and has it write straight into the buffer that the head is built in: behind the program's own
+Cookie value, in one field with it, or in a field behind the others. `ResponseBuilder.Build` gives each Set-Cookie field of an answer to the store, the octets as they lie in the engine's buffer, before anybody sees that answer: so the next hop, the answer to a challenge and the program's
+next request all have them. A store without cookies costs a request one load, and no look at the clock.
+
+*Its public face* was three designs side by side, each with a program's lines for nine uses:
+
+| | .NET's names and its `Cookie` | **A collection of a record of our own** | Text alone |
+|---|---|---|---|
+| read a session's cookie | `cookies.GetCookies(uri)["sid"]?.Value` | `cookies[uri, "sid"]` | `cookies[uri, "sid"]` |
+| what is lost by saving and loading | that a cookie is its host's alone; SameSite; the order | nothing | SameSite; the order |
+| old code that compiles and does something else | `cookie.Expired = true` deletes nothing | none | none |
+| what can be asked of a cookie | most | all | nothing without parsing |
+| to keep and to fuzz | nothing | nothing (.NET's JSON) | a file format and its reader |
+
+The second was built. `System.Net.Cookie` would have saved two types and cost the two traps of its column: whoever saves and loads a session with it sends that session to every host below its own from then on, and .NET's only way to delete a cookie deletes a copy. Decided with it:
+
+- **Everything told is a copy,** and the store is no `ICollection<T>`: `new List<T>(collection)` asks for its count and then copies, and between the two another thread may add.
+- **The indexer reads only.** A second way to set could not say for which hosts and paths.
+- **What a program adds is never dropped in silence:** `Add` and `SetCookie` throw a `CookieException` that names the property, the rule and what to do, and never the value. The handler has nobody to tell, and passes over what a server sends wrong. The rules are the library's: C# looks up which one it was once the library has refused.
+- **Nothing to dispose.** A store may serve several handlers, and one disposed under a request would be a use after free. The native store goes with the collector, once neither a program nor a handler nor a running call holds it. Nothing is counted: a count would be the one thing that threads sending requests all write to.
+- **`IsPublicSuffix` is a function, and no list comes with it:** a list would be old before the program is. It is asked on the thread that reads the answer; where it throws, the cookie is not kept, and `SetCookie` throws the exception on.
+
+*Found on the way, in what was there:*
+
+- **A content in two places at once.** Over HTTP/2 and HTTP/3 a server may answer before it has read the content. That ended the upload, but not the content's own code, which was still in a read of the program's stream; a 307 sent the same content again, which set the stream back to its beginning under that read.
+  (`ReadsAContentFromOnePlaceAtATime` saw both there; its server got the content whole by luck.) The workers' engine now remembers a content whose writing outlived its request, and sends it again once that has ended (`s_writing`). .NET's handler waits for the end of its own contents before it hands an answer over, and of a program's own type not at all.
+- **A hop that nobody waits for.** Only the outermost handler asked the token, so a request cancelled while its redirect came was posted all the same, and the server carried it out: a second POST, perhaps. The stage asks before each hop. Every stage that repeats a request has to.
+- **A cancel had two names.** .NET's handler ends a cancelled request with `TaskCanceledException` wherever it was. Ours threw its base class from the blocking engine, from a body's reads and copies and between two hops: whoever catches the derived one around a handler without an `HttpClient`, or disposes the
+  client under a request, was passed by. One place makes it now (`Errors.Cancelled`).
+- **The blocking engine could not end a request that had begun,** whether by a token or by `HttpClient.Timeout`: a server that said nothing held the first run of these tests for twenty minutes. The library's client has got a cancel for it since (d3d496ef).
+
+*.NET's own cases* (v10.0.16: `HttpClientHandlerTest.AutoRedirect.cs`, `.Cookies.cs`, what `RemoteServer.cs`, `IdnaProtocolTests.cs` and `SocketsHttpHandlerTest.cs` ask of redirects and cookies) were gone through one by one, and became cases of these tests. Left out: metrics and
+diagnostics (C6), and a redirect through a proxy (with the proxies' part).
+
+*What it costs* is counted, not timed: seven others used the lab's machine all the while, so `httpclient.sh` learned to count the client's own instructions over its timed window (`COUNT=on`). One core, HTTP/1.1 in the clear, 32 requests in flight, on a Xeon E5-2690 v2
+(`benchmarks/results/2026-12-25-0003-httpclient.md`; from round to round within one or two in a hundred, the blocking engine's within six):
+
+| own instructions a request | .NET's handler | workers | workers before this part | blocking | blocking before |
+|---|---:|---:|---:|---:|---:|
+| that needs neither | 17,496 | 18,679 | 17,573 | 19,530 | 17,961 |
+| that takes a cookie along | 22,042 | 20,104 | | 20,342 | |
+| that is sent on once | 35,767 | 40,982 | | 41,347 | |
+
+- **A request that needs neither pays 1,100** over the workers, and 200 octets of garbage: nearly all of it is the frame of one more `await`, which .NET's chain has at the same place; the empty store and the look for Set-Cookie are some 100. Every stage above the connection costs as much. Where the
+  whole chain's figures ask for less, the stages have to share one frame.
+- **A cookie costs 1,400 more than none,** .NET's 4,500.
+- **A redirect costs 3,600 more than two requests that need neither,** .NET's 800. Most of the difference is the library's: by the profile it takes 3,100 to read the request's URI and the Location octet by octet and to write the next URI, which `Uri` then reads again, as it does in .NET's handler.
+  The stage's own time for a redirect is 1.6 microseconds, in a request of some 100, on no hot path: left as it is.
+
+By the clock of that crowded machine the workers' engine took less CPU than .NET's handler in each of the ten rounds: 1.9 to 2.3 times less for a request that needs neither, 1.2 to 2.1 for a redirect, 1.2 to 2.2 for a cookie.
+
 **C5, credentials** (2026-12-24, branch `c5-credentials`: 6288371c, e2559a4a, fdb26a10 and what follows them). Stage 1a, what computes: MD5 (`crypto/md5.asm`), the reader of challenges and the choice among them
 (`semantics/challenge.asm`), Basic (`basic.asm`), Digest (`digest.asm`), 26 functions of the C ABI in `httpasm.h`'s section "HTTP authentication" and under "Hashes". What it does for a reader is on the page
 `docs/architecture/http/authentication.md`; here is why it is so, what it costs, and what went wrong on the way.
@@ -12853,6 +12954,90 @@ int httpasm_tls_server_end_point(const uint8_t *certificate, size_t length, uint
   one handler's are. Where they are not, ask with the last message for the connection to be closed (`HTTPASM_REQUEST_CLOSE`).
 - **How it will be proven:** a scripted server that says on which connection each message came; a cut, a cancel, a stop, a timeout and an unpin at each point between two messages, on both backends, in the clear and
   over TLS; `faults.c`'s allocations; a second request posted at every moment, which must never land on a pinned connection; `leftovers.c` for the credentials; mutants of each row of the table.
+
+**C5, credentials in the handler** (2026-12-25, branch `c5-h-credentials`: 68a48f24, 10c7475d and what follows them). The library reads challenges, computes Basic and Digest and keeps a connection for a request (its two sections above);
+.NET's `NegotiateAuthentication` makes NTLM's and Kerberos' messages. This one is what the handler does with both: when it answers, with what, over which connection, what it keeps for the next request, and what it leaves behind.
+
+*The stage* (`AuthenticationHandler`) stands directly around the connection's, and only while the program gave credentials. Its loops are .NET's, by name and order (`AuthenticationHelper`): the outer one answers for a request (Basic, Digest), the inner one for a
+connection (NTLM, Negotiate), and both run once more, further in, for a proxy that reads requests. All sendings of one request to one place share a **hop** (`RequestHop`): what its credentials are, which connection the next sending must go over, which one the
+last answer kept, and why the last sending failed. A redirect's next hop gets a new one, so nothing meant for one place reaches another.
+
+- **A parameter, not a mark on the request.** .NET's handler writes the credentials into `request.Headers`; from there they show in every log of `RequestMessage`, and its redirects' stage has to take them out again. A mark in `request.Options` would cost each request a dictionary and let the
+  program read them. A handler without credentials passes null and pays for nothing.
+- **What a hop holds is not a value but what makes one** (`AuthorizationValue`): Basic's is the program's credentials object, Digest's a session with the request's method and target, NTLM's a message. It writes itself into the head at each sending, and the head's buffer is wiped
+  once the library has read it: so the password is in the clear for the length of one call, where a value kept in the hop was for as long as the server took to answer. And in memory that is never moved: the garbage collector had left dozens of copies of Basic's value
+  behind (`HttpClientCredentialsMemoryTests` searches the whole process for every form of a password; its first run is why this is so). A Digest session is native memory, counted by its holders, wiped by the last.
+- **A kept connection is an object** (`KeptConnection`), whichever engine made it: for the workers the library's number, for the blocking engine a client that is not given back to its pool. It names the origin it was made for, since an origin's later requests may
+  be routed elsewhere. It is used once: taken by the sending that names it, or given back, or closed. Closed is what it is wherever the server may be waiting for something that will not come, or did not prove who it is; the next request there would be a stranger in the middle
+  of a conversation, or would take that server's word for granted.
+
+*What becomes of a refusal:*
+
+| | Answered with | How often | Over |
+|---|---|---|---|
+| Basic | the user and password, a domain in front of the name | once | any connection |
+| Digest | a session made of the challenge | once; once more where the server calls its nonce old (`stale`) | any |
+| NTLM, Negotiate | one message after another, the whole request with each | until the server lets it in or has no more to say; from the beginning, three times at most, where the connection had gone before anything was sent over it | the connection the challenge came by; the first message over any |
+| what went unasked (`PreAuthenticate`) and was refused | the new challenge, but never the same Basic credentials | as above | |
+
+The program's `ICredentials` is asked scheme by scheme, the strongest first, each once (.NET's asks twice).
+
+*Kept for the next request* (`PreAuthCredentialCache`), with `PreAuthenticate` for origins and always for a proxy: Basic with the space around the path that took it, Digest sessions with the space the challenge named. Read without a lock, replaced whole. Where the program's credentials are a
+`CredentialCache`, it is asked at each request whether it still has that object for that place. A session goes on with the server's next nonce, ends at a wrong proof, and all of them are wiped when the handler is disposed.
+
+*A CONNECT* is dialled by the engine, on its own thread and for several requests at once, so the same rules stand there taken apart (`TunnelAuthentication`): asked before each CONNECT, told when a dial is over, with a dial's state kept by its last question's
+number in between. Either end may come first: an answer still being computed for a dial that is over finds that out and puts everything away.
+
+*Weighed:*
+
+| Question | Chosen | Turned down | Why |
+|---|---|---|---|
+| what the next sending carries | what makes the value | its octets in an array; in native memory; in pinned arrays from a pool | octets of any kind lie there while the server thinks. Native memory needs somebody to free it, pinned arrays a pool; writing the value where it is sent needs neither, and saves a copy |
+| what `PreAuthenticate` means for Digest | a kept session | .NET's: each request refused first | the option says "whether credentials go with a request before the server asks", and a refused request costs a round trip each time |
+| a wrong `rspauth` | the answer goes to the program, the session ends | an exception | the RFC names no consequence and a server need not prove anything; but nothing is learnt from such an answer |
+| Negotiate over HTTP/2 | Digest or Basic where they are offered beside, else the request again over HTTP/1.1 | .NET's: the 401 | it is what the user of the program would do by hand |
+| a connection named by a sending that never took it (cancelled, its content failed) | closed | given back, as it was at first | whoever names it cannot know what its server waits for, and a connection is cheaper than somebody else's request in the middle of a conversation |
+
+*Where it departs from .NET's handler,* each with the test that runs both:
+
+| .NET 10's | Ours | Why |
+|---|---|---|
+| the credentials stay in `RequestMessage.Headers` | are never there (`LeavesNoCredentialsInTheRequest`) | a log of a request shows no password |
+| `PreAuthenticate` writes over the program's own Authorization | sends the program's; after a 401 its own (`KeepsToTheRequestAndItsServer`) | whoever writes a bearer token means it |
+| sends one server's password to another at the same address, named by the request's Host field | does not (the same) | they are two servers |
+| keeps Basic for `/some` below `/something`, whatever the case | whole segments, case told apart (`SendsBasicUnaskedWithinItsSpace`) | RFC 7617 2.2; the neighbour may be somebody else's |
+| sends what a `CredentialCache` had, until it is refused | asks the cache again (`ForgetsWhatTheProgramTookOut`) | a user who logged out |
+| each Digest request is refused first, each nonce used once | a session kept, under `PreAuthenticate` (`KeepsADigestSession`) | a round trip less |
+| a proxy refuses the first request to every place | what a proxy took goes with every request and every CONNECT (`HttpClientTunnelAuthenticationTests`) | RFC 7617 2.2: whatever goes through a proxy is one space |
+| CONNECT's Digest names "/" | names host and port (the same) | RFC 7616 3.4.6; curl does |
+| of several Digests the first | the strongest (`PrefersTheStrongerDigest`) | RFC 7616 3.7 |
+| gives up on a challenge without quotes, with a comma missing, without a realm; and where a Digest nobody can compute stands before Basic | answers (`AnswersWhereDotNetGivesUp`) | browsers and curl do |
+| hashes a content's text for `qop=auth-int` | its octets (`CoversTheContentWhereTheServerWantsThat`) | what is sent is octets |
+| sends a user name with a colon | gives the 401 to the program (`SendsNoNameThatItsSchemeCannotCarry`) | the server would read another user, and a part of the name as the password |
+| `charset="UTF-8"` changes nothing | brings names and passwords into Unicode's form C (`SendsUtf8InTheFormTheServerAsksFor`) | RFC 7617 2.1: another keyboard's accent is the same password |
+| over HTTP/2 and HTTP/3 a 401 that offers Negotiate goes to the program, whatever else it offers | see above (`HttpClientAuthenticationVersionsTests`) | the request can be answered |
+| HTTP_1_1_REQUIRED fails the request | sends it again over HTTP/1.1 where its policy allows that (`GoesLowerWhereTheServerRequiresIt`) | RFC 9113 7; Windows' servers say it for these schemes |
+| a challenge that closes its connection is answered all the same, and the program hears what was found on a connection that is gone | the request fails with `UserAuthenticationError`, which says why (`SaysWhyAClosingChallengeCannotBeAnswered`) | the answer means nothing elsewhere |
+| a message meant for a connection that is gone goes over the next one | the conversation begins anew (`BeginsAnewWhereItsConnectionIsGone`) | the same |
+| a broken NTLM token throws `FormatException` or `ArgumentOutOfRangeException` at the program | the 401 is the program's (`GivesUpOnABrokenChallenge`) | a server's fault is no exception of the program's |
+| gives a request up whose first refusal is longer than it reads for nothing | goes on over another connection (`GoesOnAfterAnEndlessRefusal`) | the first message may go over any |
+| lets a `SocketException` out where the service's name cannot be looked up | takes the URI's own name (the proxies' `NamesAServerThatTheProxyAloneKnows`) | behind a proxy the proxy alone may know it |
+
+*Found on the way, in what was there:* a content that still wrote itself when its answer came was sent a second time at once, both from one stream (the redirects' part found it too; `s_writing`); the blocking engine let a content's own exceptions out as they were.
+
+*Found in others' code* (none of it reported to anybody):
+
+- **gss-ntlmssp 1.2.0 leaks three pthread keys with every password it is given,** Kerberos' too, since GSS-API tries a password on every mechanism. A process has 1,024: from the 337th conversation on none of its NTLM works any more. A loop over `NegotiateAuthentication`
+  alone shows it: 1,020 keys free at first, 4 at the 337th.
+- **.NET 10's own SPNEGO** (`System.Net.Security.UseManagedNtlm`) comes to NTLM only without gss-ntlmssp - with it, a user whom Kerberos does not know ends it with `UnknownCredentials` -, and to Kerberos only with it: without, NTLM is all it offers, though a ticket is there.
+- **.NET 10's NTLM keeps the array it returned** as its first message and hashes it into the last (the MIC): whoever wipes that array breaks the conversation. And it reads past the end of a token that is cut short.
+- **mod_auth_gssapi 1.6.4 with gss-ntlmssp** leaves the MIC out of SPNEGO's last word, which GSS-API's own client then refuses, whoever's handler carries it.
+
+*Proof.* .NET's own cases (v10.0.16: `HttpClientHandlerTest.Authentication.cs`, `NtAuthTests*.cs`, `.BasicAuth.cs`, and what `SocketsHttpHandlerTest.cs`, `PostScenarioTest.cs` and `RemoteServer.cs` ask of credentials) were gone through one by one and became cases of these tests, but for those that
+take Windows or somebody's server on the internet. The judges are written from the documents and share nothing with either handler: `CredentialCheck` and `DigestGuard` (RFC 7616: each count of a nonce once, an old nonce told from an unknown one), `NtlmGuard` ([MS-NLMP]: the proof, the
+code over all three messages, the service's name, the binding to the TLS connection). A request is given up at every moment of its conversation, and nothing may ever come where it may not (`LeavesNothingBehindWhereItIsGivenUp`: made strict, it found the row "closed" of the table above).
+From outside (`tests/interop/credentials/run.sh`, `HttpClientCredentialsInteropTests`): an MIT Kerberos realm of its own, Apache's mod_auth_gssapi, mod_auth_digest and mod_auth_basic, gss-ntlmssp's NTLM, lighttpd's Digest and nginx's Basic, with .NET's handler and curl beside; among them a server whose
+last word is wrong, over whose connection nothing more goes.
 
 **C5, proxies: the design** (2026-12-24, before its code). Between a worker and an origin may stand an HTTP proxy, in the clear or over TLS, or a SOCKS one. A member is what is dialled, so here it is the proxy, and its
 flags go on saying what is spoken with the origin. How the one leads to the other is a pointer in the options. `tunnel.asm` has all of it, between a dial's connect and what follows the connect today.

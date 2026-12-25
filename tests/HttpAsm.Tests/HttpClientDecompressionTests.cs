@@ -1,5 +1,8 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO.Compression;
+using System.IO.Pipelines;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
@@ -235,6 +238,39 @@ public sealed class HttpClientDecompressionTests
         using HttpClient client = Client(engine, wrap: inner => new Repeating(3, cloned, inner));
         Assert.Equal(content, await client.GetByteArrayAsync($"http://127.0.0.1:{server.Port}/", TestContext.Current.CancellationToken));
         Assert.Equal(3, server.Requests.Count);
+        Assert.All(server.Requests, request => Assert.Equal([Asked], request.All("Accept-Encoding")));
+    }
+
+    /// <summary>A request that brings a content asks for the codings as one without does, whichever way the content goes: whole, in one piece, in several, or chunked. (The workers engine writes the head in a
+    /// place of its own for each of the first three.)</summary>
+    /// <param name="engine">What carries the requests.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task AsksWithEveryKindOfContent(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] answer = CodedContent.Text(3000), small = CodedContent.Text(300), large = CodedContent.Text(2_500_000);
+        using var server = new ScriptedUpstream(_ => CodedContent.Answer(CodedContent.Code("zstd", answer), "Content-Encoding: zstd"));
+        using HttpClient client = Client(engine);
+        (HttpContent Content, byte[] Octets)[] sent =
+        [
+            (new ByteArrayContent(small), small),
+            (new StreamContent(new MemoryStream(small)), small),
+            (new StreamContent(new MemoryStream(large)), large),
+            // (A decoder's stream is one whose length nobody knows: the workers send its octets in chunks, the blocking engine reads it whole first.)
+            (new StreamContent(new GZipStream(new MemoryStream(CodedContent.Code("gzip", large)), CompressionMode.Decompress)), large),
+        ];
+        foreach ((HttpContent content, _) in sent)
+        {
+            using HttpResponseMessage response = await client.PostAsync($"http://127.0.0.1:{server.Port}/", content, ct);
+            Assert.Equal(answer, await response.Content.ReadAsByteArrayAsync(ct));
+        }
+
+        Assert.Equal(sent.Select(one => one.Octets), server.Requests.Select(request => request.Body));
+        Assert.Equal([null, null, null, engine == HttpAsmClientEngine.Workers ? "chunked" : null], server.Requests.Select(request => request.Header("Transfer-Encoding")));
         Assert.All(server.Requests, request => Assert.Equal([Asked], request.All("Accept-Encoding")));
     }
 
@@ -802,6 +838,64 @@ public sealed class HttpClientDecompressionTests
         return [.. Enumerable.Repeat(frame, 8192).SelectMany(octets => octets)];
     }
 
+    /// <summary>A target that takes everything and looks at no token, as the buffer does that <see cref="HttpClient"/> fills.</summary>
+    private sealed class Unhearing : MemoryStream
+    {
+        /// <summary>Takes the octets, and keeps none.</summary>
+        /// <param name="buffer">The octets.</param>
+        /// <param name="cancellationToken">Not looked at.</param>
+        /// <returns>At once.</returns>
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+    }
+
+    /// <summary>One broken coding of two fails the content as if it stood alone, whichever of the two it is: by the handler's own rule, and by its own name.</summary>
+    /// <param name="applied">The two codings, in the order they were applied.</param>
+    /// <param name="broken">The one whose checksum is wrong.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("gzip, br", "gzip")]
+    [InlineData("gzip, zstd", "zstd")]
+    public async Task FailsAListAsOneCoding(string applied, string broken)
+    {
+        Platform.RequireLinuxX64();
+        byte[] coded = CodedContent.Text(20_000);
+        foreach (string coding in applied.Split(", "))
+        {
+            coded = coding == broken ? Broken(coding, coded, "wrong check") : CodedContent.Code(coding, coded);
+        }
+
+        using var server = new ScriptedUpstream(_ => CodedContent.Answer(coded, $"Content-Encoding: {applied}"));
+        using HttpClient client = Client();
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetByteArrayAsync($"http://127.0.0.1:{server.Port}/", TestContext.Current.CancellationToken));
+        Assert.Equal(HttpRequestError.InvalidResponse, failure.HttpRequestError);
+        Assert.Contains($"\"{broken}\"", Assert.IsType<InvalidDataException>(failure.InnerException?.InnerException).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>A token that is cancelled already is heard before anything is done, though the rest of the content is at hand and nothing would wait: no octet is taken, and the next reader finds them all.
+    /// (Where a read has to go to the body first, the body's stream hears the token too.)</summary>
+    /// <param name="engine">What carries the request.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task HearsATokenBeforeItBegins(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] content = CodedContent.Text(3000);
+        using var server = new ScriptedUpstream(_ => CodedContent.Answer(CodedContent.Code("br", content), "Content-Encoding: br"));
+        using HttpClient client = Client(engine);
+        using HttpResponseMessage response = await client.GetAsync($"http://127.0.0.1:{server.Port}/", HttpCompletionOption.ResponseHeadersRead, ct);
+        Stream stream = await response.Content.ReadAsStreamAsync(ct);
+        await stream.ReadExactlyAsync(new byte[10], ct);
+        var over = new CancellationToken(canceled: true);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stream.ReadAsync(new byte[10], over).AsTask());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stream.CopyToAsync(new Unhearing(), over));
+        var read = new MemoryStream();
+        await stream.CopyToAsync(read, ct);
+        Assert.Equal(content[10..], read.ToArray());
+    }
+
     /// <summary>
     /// A few megabytes that stand for a hundred gigabytes stop where somebody says so, although the decoder never waits for anything: at the limit of what HttpClient buffers, at a token, at HttpClient's own
     /// timeout, at a disposal from another thread, and at the place where the reader has read enough.
@@ -833,7 +927,11 @@ public sealed class HttpClientDecompressionTests
         {
             using HttpResponseMessage response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
             using var enough = new CancellationTokenSource(200);
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => response.Content.CopyToAsync(Stream.Null, enough.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => response.Content.CopyToAsync(new Unhearing(), enough.Token));
+
+            using HttpResponseMessage blocked = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+            using var soon = new CancellationTokenSource(200);
+            Assert.ThrowsAny<OperationCanceledException>(() => blocked.Content.CopyTo(Stream.Null, null, soon.Token));
 
             using HttpResponseMessage given = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
             Stream endless = await given.Content.ReadAsStreamAsync(ct);
@@ -901,6 +999,82 @@ public sealed class HttpClientDecompressionTests
         await Assert.ThrowsAsync<ObjectDisposedException>(() => stream.CopyToAsync(Stream.Null, ct));
         stream.Dispose();
         answer.Dispose();
+    }
+
+    /// <summary>While a copy waits for its target, nothing reads the body, so nothing below would refuse a second reader: the decoded stream does, and the copy loses no octet.</summary>
+    /// <param name="engine">What carries the request.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task LetsNobodyReadBesideACopy(HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] content = CodedContent.Text(400_000);
+        using var server = new ScriptedUpstream(_ => CodedContent.Answer(CodedContent.Code("gzip", content), "Content-Encoding: gzip"));
+        using HttpClient client = Client(engine);
+        using HttpResponseMessage response = await client.GetAsync($"http://127.0.0.1:{server.Port}/", HttpCompletionOption.ResponseHeadersRead, ct);
+        Stream stream = await response.Content.ReadAsStreamAsync(ct);
+        // (A pipe with room for nothing: who writes into it waits until somebody took it.)
+        var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        Task copy = stream.CopyToAsync(pipe.Writer.AsStream(), ct);
+        ReadResult first = await pipe.Reader.ReadAsync(ct);
+        Assert.False(copy.IsCompleted);
+        Assert.Throws<InvalidOperationException>(() => stream.ReadByte());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => stream.ReadAsync(new byte[10], ct).AsTask());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => stream.CopyToAsync(Stream.Null, ct));
+        pipe.Reader.AdvanceTo(first.Buffer.Start);
+        var copied = new MemoryStream();
+        Task rest = pipe.Reader.CopyToAsync(copied, ct);
+        await copy;
+        await pipe.Writer.CompleteAsync();
+        await rest;
+        Assert.Equal(content, copied.ToArray());
+    }
+
+    /// <summary>
+    /// A disposal in the middle of a read takes nothing away that the read still uses. The coded octets of an answer that came whole lie in a pooled array, and whoever rents next would get it, write into it, and
+    /// be decoded in its place. So the read ends as if nobody had disposed anything, and the one after it is refused.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task ADisposalLeavesAReadItsOctets()
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        // Forty megabytes in one read, so that the decoder is at it for long after the array would have changed hands.
+        byte[] text = CodedContent.Text(1_000_000), content = new byte[40 * text.Length];
+        for (int i = 0; i < content.Length; i += text.Length)
+        {
+            text.CopyTo(content, i);
+        }
+
+        byte[] coded = CodedContent.Code("gzip", content);
+        using var server = new ScriptedUpstream(_ => CodedContent.Answer(coded, "Content-Encoding: gzip"));
+        using HttpClient client = Client(HttpAsmClientEngine.Blocking);
+        bool inTheMiddle = false;
+        for (int i = 0; i < 20 && !inTheMiddle; i++)
+        {
+            HttpResponseMessage response = await client.GetAsync($"http://127.0.0.1:{server.Port}/", HttpCompletionOption.ResponseHeadersRead, ct);
+            Stream stream = await response.Content.ReadAsStreamAsync(ct);
+            byte[] room = new byte[content.Length];
+            Task<int> reading = Task.Factory.StartNew(() => stream.Read(room), ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            // (The decoder writes into the reader's own buffer: its first octet says that it is under way.)
+            SpinWait.SpinUntil(() => Volatile.Read(ref room[0]) != 0 || reading.IsCompleted);
+            response.Dispose();
+            // What this thread gave back to the pool is what it gets first.
+            byte[] taken = ArrayPool<byte>.Shared.Rent(coded.Length);
+            taken.AsSpan().Fill(0xFF);
+            inTheMiddle = !reading.IsCompleted;
+            int read = await reading;
+            ArrayPool<byte>.Shared.Return(taken);
+            Assert.Equal(content.Length, read);
+            Assert.True(room.AsSpan().SequenceEqual(content), "the read gave other octets than the content's");
+            Assert.Throws<ObjectDisposedException>(() => stream.Read(room));
+        }
+
+        Assert.True(inTheMiddle, "twenty reads of forty megabytes were each over before a disposal");
     }
 
     /// <summary>

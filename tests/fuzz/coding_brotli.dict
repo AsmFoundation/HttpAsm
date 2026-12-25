@@ -1,0 +1,20 @@
+# coding_brotli.dict - beginnings and ends of Brotli streams (RFC 7932 9.1, 9.2). The format is one of bits: what stands here
+# is what begins or ends at an octet.
+# streams of nothing, at WBITS 16, 10, 18 and 24
+"\x06"
+"\xa1\x01"
+"\x33"
+"\x3f"
+# the last meta-block, empty; and one not the last, stored, of one octet
+"\x03"
+"\x00\x00\x08"
+# metadata of 5 octets at a stream's beginning, and of 1 later on (of none it is what the first word here is)
+"\x2c\x02"
+"\x16\x00"
+# the "large window" header, which RFC 7932 does not have
+"\x11"
+# words of the dictionary that transforms change (Appendix A)
+"time"
+"the "
+"http://"
+" of the "

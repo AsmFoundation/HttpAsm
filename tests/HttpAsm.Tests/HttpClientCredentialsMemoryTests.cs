@@ -1,0 +1,395 @@
+using System.Buffers.Text;
+using System.Globalization;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace HttpAsm.Tests;
+
+/// <summary>
+/// (M5's client, C5) What the handler's credentials leave behind in the process: no memory, however many sessions and conversations there were; and nothing of a password, wherever the garbage collector moved things meanwhile.
+/// In the serial collection, for both measures are the whole process's.
+/// </summary>
+/// <remarks>The program's own <see cref="NetworkCredential"/> has the password as a string for as long as the program likes, in UTF-16, and is not what is looked for: every form that the handler makes of it is.</remarks>
+[Collection(nameof(SerialCollection))]
+public sealed class HttpClientCredentialsMemoryTests
+{
+    /// <summary>The cancellation of the test itself.</summary>
+    private static CancellationToken Ends => TestContext.Current.CancellationToken;
+
+    /// <summary>
+    /// The forms in which a password could lie around once the handler had it, and the search for them through all the memory that the process can write. The forms are made in one block of native memory and never leave it, so that
+    /// the search does not find itself; that block it passes over.
+    /// </summary>
+    private sealed unsafe class Forms : IDisposable
+    {
+        /// <summary>The octets read at a time, and the room for the forms before them.</summary>
+        private const int Piece = 1 << 20, Room = 4096;
+
+        /// <summary>The block: the forms, then what is read.</summary>
+        private readonly byte* block = (byte*)NativeMemory.AllocZeroed(Room + Piece);
+
+        /// <summary>Each form's name, and where it lies in the block.</summary>
+        private readonly List<(string Name, int At, int Length)> all = [];
+
+        /// <summary>Octets of the forms' room in use.</summary>
+        private int used;
+
+        /// <summary>The forms of a user's password.</summary>
+        /// <param name="user">The user name, US-ASCII.</param>
+        /// <param name="password">The password, US-ASCII.</param>
+        /// <param name="realm">Digest's realm: its first hash is a form then, as good as the password at that server.</param>
+        public Forms(string user, string password, string realm)
+        {
+            Encoding.ASCII.GetBytes(password, Add("the password", password.Length));
+            Span<byte> basic = Add("name and password as Basic has them", user.Length + 1 + password.Length);
+            Encoding.ASCII.GetBytes(user, basic);
+            basic[user.Length] = (byte)':';
+            Encoding.ASCII.GetBytes(password, basic[(user.Length + 1)..]);
+            // (a value has "Basic " in front: whatever stands there, these octets are the same)
+            Span<byte> encoded = Add("Basic's value", Base64.GetMaxEncodedToUtf8Length(basic.Length));
+            Base64.EncodeToUtf8(basic, encoded, out _, out _);
+            Span<byte> wide = Add("Basic's value as a string", encoded.Length * 2);
+            for (int i = 0; i < encoded.Length; i++)
+            {
+                wide[2 * i] = encoded[i];
+            }
+
+            Span<byte> first = Add("what Digest hashes first", user.Length + realm.Length + password.Length + 2);
+            Encoding.ASCII.GetBytes(user, first);
+            first[user.Length] = first[user.Length + 1 + realm.Length] = (byte)':';
+            Encoding.ASCII.GetBytes(realm, first[(user.Length + 1)..]);
+            Encoding.ASCII.GetBytes(password, first[(user.Length + realm.Length + 2)..]);
+            Span<byte> hash = Add("its hash", 16);
+            fixed (byte* text = first)
+            fixed (byte* digest = hash)
+            {
+                // (the library's, which leaves nothing on the stack)
+                Native.Md5(text, (nuint)first.Length, digest);
+            }
+
+            Span<byte> hex = Add("its hash in hexadecimal", 32);
+            for (int i = 0; i < 16; i++)
+            {
+                hex[2 * i] = "0123456789abcdef"u8[hash[i] >> 4];
+                hex[(2 * i) + 1] = "0123456789abcdef"u8[hash[i] & 15];
+            }
+        }
+
+        /// <summary>Room for one more form.</summary>
+        /// <param name="name">What the failure calls it.</param>
+        /// <param name="length">Its octets.</param>
+        /// <returns>The room.</returns>
+        private Span<byte> Add(string name, int length)
+        {
+            all.Add((name, used, length));
+            var room = new Span<byte>(block + used, length);
+            used += length;
+            Assert.True(used <= Room, "more forms than there is room for");
+            return room;
+        }
+
+        /// <summary>One of the forms.</summary>
+        /// <param name="index">Which.</param>
+        /// <returns>Its octets, in the block.</returns>
+        public ReadOnlySpan<byte> this[int index] => new(block + all[index].At, all[index].Length);
+
+        /// <summary>Looks for every form.</summary>
+        /// <returns>What was found: the form's name, and the kind of memory with the place in it. No part of a form.</returns>
+        public string[] Search()
+        {
+            var found = new List<string>();
+            int longest = all.Max(form => form.Length);
+            using SafeFileHandle memory = File.OpenHandle("/proc/self/mem", FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            foreach (string line in File.ReadAllLines("/proc/self/maps"))
+            {
+                // "7f0a12000000-7f0a12021000 rw-p 00000000 00:00 0   [heap]"
+                string[] parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (!parts[1].StartsWith("rw", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                long[] ends = [.. parts[0].Split('-').Select(a => long.Parse(a, NumberStyles.HexNumber, CultureInfo.InvariantCulture))];
+                for (long at = ends[0]; at < ends[1]; at += Piece - longest)
+                {
+                    int read;
+                    try
+                    {
+                        read = RandomAccess.Read(memory, new Span<byte>(block + Room, (int)Math.Min(Piece, ends[1] - at)), at);
+                    }
+                    catch (IOException)
+                    {
+                        break;                                              // (a region that went meanwhile)
+                    }
+
+                    foreach ((string name, int start, int length) in all)
+                    {
+                        var form = new ReadOnlySpan<byte>(block + start, length);
+                        for (int from = 0, next; (next = new ReadOnlySpan<byte>(block + Room + from, read - from).IndexOf(form)) >= 0; from += next + 1)
+                        {
+                            long place = at + from + next;
+                            if (place < (long)block || place >= (long)block + Room + Piece)
+                            {
+                                found.Add($"{name} at {place:x} in {(parts.Length > 5 ? parts[5] : "memory without a name")} ({parts[0]})");
+                            }
+                        }
+                    }
+
+                    if (read < Piece)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            return [.. found.Distinct()];
+        }
+
+        /// <summary>Wipes the forms and gives the block back.</summary>
+        public void Dispose()
+        {
+            new Span<byte>(block, Room + Piece).Clear();
+            NativeMemory.Free(block);
+        }
+    }
+
+    /// <summary>
+    /// A server that keeps nothing of what it reads: a request's head comes into native memory, is looked at for an Authorization field and wiped, no part of it ever a string or an array. Whoever has credentials is let in after a while,
+    /// for they are the test's to wait for, not the server's to judge; whoever has none is refused.
+    /// </summary>
+    private sealed unsafe class QuietServer : IDisposable
+    {
+        /// <summary>The most octets of a head.</summary>
+        private const int Room = 16384;
+
+        /// <summary>The listener.</summary>
+        private readonly Socket listener = new(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+
+        /// <summary>The refusal.</summary>
+        private readonly byte[] refusal;
+
+        /// <summary>How long an answer waits.</summary>
+        private readonly int delay;
+
+        /// <summary>Listens on a port of 127.0.0.1.</summary>
+        /// <param name="challenge">The WWW-Authenticate value.</param>
+        /// <param name="delay">How long whoever has credentials waits for the answer, in milliseconds.</param>
+        public QuietServer(string challenge, int delay)
+        {
+            refusal = Encoding.ASCII.GetBytes($"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}\r\nContent-Length: 0\r\n\r\n");
+            this.delay = delay;
+            listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            listener.Listen(64);
+            Start(Accept);
+        }
+
+        /// <summary>Its address.</summary>
+        public Uri Address => new($"http://127.0.0.1:{((IPEndPoint)listener.LocalEndPoint!).Port}/");
+
+        /// <summary>A thread of its own for some work.</summary>
+        /// <param name="work">The work.</param>
+        private static void Start(ThreadStart work) => new Thread(work) { IsBackground = true }.Start();
+
+        /// <summary>Takes connections until <see cref="Dispose"/>.</summary>
+        private void Accept()
+        {
+            try
+            {
+                while (true)
+                {
+                    Socket socket = listener.Accept();
+                    socket.NoDelay = true;
+                    Start(() => Serve(socket));
+                }
+            }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException)
+            {
+                // the end
+            }
+        }
+
+        /// <summary>One connection, request after request; none has content.</summary>
+        /// <param name="socket">It.</param>
+        private void Serve(Socket socket)
+        {
+            byte* room = (byte*)NativeMemory.AllocZeroed(Room);
+            int used = 0;
+            try
+            {
+                using (socket)
+                {
+                    for (int read; (read = socket.Receive(new Span<byte>(room + used, Room - used))) > 0;)
+                    {
+                        used += read;
+                        var head = new Span<byte>(room, used);
+                        if (head.IndexOf("\r\n\r\n"u8) < 0)
+                        {
+                            continue;
+                        }
+
+                        bool knows = head.IndexOf("\r\nAuthorization: "u8) >= 0;
+                        CryptographicOperations.ZeroMemory(head);
+                        used = 0;
+                        if (knows)
+                        {
+                            Thread.Sleep(delay);
+                        }
+
+                        socket.Send(knows ? "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nin"u8 : refusal);
+                    }
+                }
+            }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException)
+            {
+                // the client went
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(new Span<byte>(room, Room));
+                NativeMemory.Free(room);
+            }
+        }
+
+        /// <summary>Takes no more connections.</summary>
+        public void Dispose() => listener.Dispose();
+    }
+
+    /// <summary>Puts one of the forms into an array of .NET's and looks for it: a search that finds nothing must be known to find something.</summary>
+    /// <param name="forms">The forms.</param>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void FindsWhatIsThere(Forms forms)
+    {
+        byte[] planted = GC.AllocateUninitializedArray<byte>(512, pinned: true);
+        for (int form = 0; form < 7; form++)
+        {
+            forms[form].CopyTo(planted.AsSpan(64));
+            Assert.NotEmpty(forms.Search());
+            CryptographicOperations.ZeroMemory(planted);
+        }
+    }
+
+    /// <summary>
+    /// While requests wait for their answers the garbage collector moves everything it can, and leaves what it moved behind where it lay. Once they are answered, nothing that was made of the password is anywhere: not where it was written, not
+    /// where it was moved from. A Digest session that is kept for later requests goes with its handler.
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="scheme">What the server asks for.</param>
+    /// <param name="kept">With PreAuthenticate: what the server took goes with every request after it.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.Workers, "Basic", false)]
+    [InlineData(SideBySideHandler.Workers, "Basic", true)]
+    [InlineData(SideBySideHandler.Workers, "Digest", false)]
+    [InlineData(SideBySideHandler.Workers, "Digest", true)]
+    [InlineData(SideBySideHandler.Blocking, "Basic", false)]
+    [InlineData(SideBySideHandler.Blocking, "Basic", true)]
+    [InlineData(SideBySideHandler.Blocking, "Digest", false)]
+    [InlineData(SideBySideHandler.Blocking, "Digest", true)]
+    public async Task LeavesNoPasswordBehind(SideBySideHandler which, string scheme, bool kept)
+    {
+        Platform.RequireLinuxX64();
+        string user = $"user{Random.Shared.Next()}", password = Convert.ToHexString(RandomNumberGenerator.GetBytes(20));
+        using var forms = new Forms(user, password, "r");
+        Assert.Empty(forms.Search());
+        FindsWhatIsThere(forms);
+        Assert.Empty(forms.Search());
+        using var server = new QuietServer(scheme == "Basic" ? "Basic realm=\"r\"" : "Digest realm=\"r\", nonce=\"n\", qop=\"auth\"", delay: 15);
+        Uri address = server.Address;
+        using (HttpClient client = SideBySide.Client(which, h => (h.Credentials, h.PreAuthenticate, h.MaxConnectionsPerServer) = (new NetworkCredential(user, password), kept, 16)))
+        {
+            for (int round = 0; round < 6; round++)
+            {
+                Task<string[]> all = Task.WhenAll(Enumerable.Range(0, 32).Select(_ => client.GetStringAsync(address, Ends)));
+                while (!all.IsCompleted)
+                {
+                    // (holes between what lives, so that moving it is worth the collector's while)
+                    for (int i = 0; i < 2_000; i++)
+                    {
+                        _ = new byte[100];
+                    }
+
+                    GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+                    await Task.Delay(1, Ends);
+                }
+
+                Assert.All(await all, text => Assert.Equal("in", text));
+            }
+
+            if (scheme == "Basic" || !kept)
+            {
+                Assert.Equal([], forms.Search());
+            }
+        }
+
+        Assert.Equal([], forms.Search());
+    }
+
+    /// <summary>Sessions and conversations by the hundred leave no native memory behind: Digest's, one for each request without PreAuthenticate, those that a next nonce replaced, and NTLM's with its connection; and no connection either.</summary>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="scheme">What the server asks for.</param>
+    /// <param name="kept">With PreAuthenticate.</param>
+    /// <returns>The test.</returns>
+    /// <remarks>The smallest growth of five rounds is the handler's: what .NET's runtime allocates beside it comes and goes.</remarks>
+    [Theory]
+    [InlineData(SideBySideHandler.Workers, "Digest", false)]
+    [InlineData(SideBySideHandler.Workers, "Digest", true)]
+    [InlineData(SideBySideHandler.Workers, "NTLM", false)]
+    [InlineData(SideBySideHandler.Blocking, "Digest", false)]
+    [InlineData(SideBySideHandler.Blocking, "Digest", true)]
+    [InlineData(SideBySideHandler.Blocking, "NTLM", false)]
+    public async Task KeepsNothingOfItsSessionsAndConversations(SideBySideHandler which, string scheme, bool kept)
+    {
+        Platform.RequireLinuxX64();
+        HttpClientNegotiateTests.UseManagedNtlm();
+        // (NTLM's connection closes behind its last message, the third on it, so that each request has a conversation of its own; and each of Digest's answers names the next nonce, so that a kept session is another one after each request)
+        var guard = new NtlmGuard("NTLM") { ClosesWith = 3 };
+        int nonces = 0;
+        UpstreamReply Converse(UpstreamRequest r)
+        {
+            (string text, bool close) = guard.Text(r.Connection, r.Index, r.Header("Authorization"), r.Target);
+            return UpstreamReply.Raw(close ? text.Replace("\r\nContent-Length", "\r\nConnection: close\r\nContent-Length", StringComparison.Ordinal) : text, close);
+        }
+
+        UpstreamReply Answer(UpstreamRequest r) => scheme == "NTLM"
+            ? Converse(r)
+            : r.Header("Authorization") is null
+                ? UpstreamReply.Raw($"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n{Interlocked.Increment(ref nonces)}\", qop=\"auth\"\r\nContent-Length: 0\r\n\r\n")
+                : UpstreamReply.Raw($"HTTP/1.1 200 OK\r\nAuthentication-Info: nextnonce=\"n{Interlocked.Increment(ref nonces)}\"\r\nContent-Length: 2\r\n\r\nin");
+        using var server = new ScriptedUpstream(Answer);
+        using HttpClient client = SideBySide.Client(which, h => (h.Credentials, h.PreAuthenticate, h.MaxConnectionsPerServer) = (new NetworkCredential("rightusername", "rightpassword", "rightdomain"), kept, 4));
+        var address = new Uri($"http://127.0.0.1:{server.Port}/");
+        async Task Round()
+        {
+            for (int i = 0; i < 25; i++)
+            {
+                foreach (string text in await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => client.GetStringAsync(address, Ends))))
+                {
+                    Assert.Equal("in", text);
+                }
+            }
+
+            server.Requests.Clear();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+
+        await Round();
+        await Round();
+        long smallest = long.MaxValue;
+        for (int i = 0; i < 5; i++)
+        {
+            ulong before = Native.HeapInUse();
+            await Round();
+            smallest = Math.Min(smallest, (long)Native.HeapInUse() - (long)before);
+        }
+
+        // (a session is some 700 octets: one left behind by each request would be 70,000 a round)
+        Assert.True(smallest < 20_000, $"the heap grew by {smallest} octets at least in each round of 100 requests");
+    }
+}

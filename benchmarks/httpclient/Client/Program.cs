@@ -64,6 +64,9 @@
 // sockets speaks it through System.Net.Quic, which is msquic: libmsquic.so.2 must be where the loader looks
 // (LD_LIBRARY_PATH; httpclient.sh's MSQUIC), and a run without it ends at once, saying so. raw and blocking speak
 // HTTP/1.1 alone and are refused there.
+// (C5, 2026-12-25) HTTPCLIENT_BENCH_COUNT=<commands>,<answers> (httpclient.sh's COUNT=on): the two named pipes of a perf stat
+// that is attached to this process with its events off. It is told to count when the timed window begins and to stop when it
+// ends, so its counts are those of the window's requests: neither the start nor the warm-up is in them.
 using System.Diagnostics;
 using System.Net;
 using System.Net.Quic;
@@ -135,11 +138,14 @@ if (http3 && kind == "sockets" && !(OperatingSystem.IsLinux() && QuicConnection.
 }
 
 // (C5) What lies above the connection, set alike for both handlers, so that neither does work the other is spared. HTTPCLIENT_BENCH_DECOMPRESS=1: every
-// content coding undone. HTTPCLIENT_BENCH_CREDENTIALS=1: a user and a password for any server, sent ahead once a place asked for them
-// (PreAuthenticate). HTTPCLIENT_BENCH_PROXY=<uri>: every request through that proxy; without it neither handler asks the system for one.
+// content coding undone; =default: so too, but by HttpAsmHandler's rule while nobody set its option, which asks for the codings in the request's head and
+// leaves its message alone (.NET's handler has no such rule: it is set as for 1). HTTPCLIENT_BENCH_CREDENTIALS=1: a user and a password for any server, sent ahead once a place asked for them
+// (PreAuthenticate); =asked: not sent ahead, so that each request is refused first. HTTPCLIENT_BENCH_PROXY=<uri>: every request through that proxy; without it neither handler asks the system for one.
 // Redirects are followed and cookies kept by both handlers' defaults.
-var decompress = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_DECOMPRESS") == "1";
-var credentials = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_CREDENTIALS") == "1" ? new NetworkCredential("bench", "a password of some length") : null;
+var decompressByDefault = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_DECOMPRESS") == "default";
+var decompress = decompressByDefault || Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_DECOMPRESS") == "1";
+var ahead = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_CREDENTIALS") == "1";
+var credentials = ahead || Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_CREDENTIALS") == "asked" ? new NetworkCredential("bench", "a password of some length") : null;
 var proxy = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_PROXY") is { Length: > 0 } p ? new WebProxy(p) : null;
 
 long requests = 0, octets = 0, failures = 0;
@@ -216,14 +222,15 @@ switch (kind)
 SocketsHttpHandler Above(SocketsHttpHandler handler)
 {
     handler.AutomaticDecompression = decompress ? DecompressionMethods.All : DecompressionMethods.None;
-    (handler.Credentials, handler.PreAuthenticate) = (credentials, credentials is not null);
+    (handler.Credentials, handler.PreAuthenticate) = (credentials, ahead);
     (handler.Proxy, handler.UseProxy) = (proxy, proxy is not null);
     return handler;
 }
 HttpAsmClientOptions AboveOurs(HttpAsmClientOptions options)
 {
-    options.Decompression = decompress ? DecompressionMethods.All : DecompressionMethods.None;
-    (options.Credentials, options.PreAuthenticate) = (credentials, credentials is not null);
+    if (!decompressByDefault)
+        options.Decompression = decompress ? DecompressionMethods.All : DecompressionMethods.None;
+    (options.Credentials, options.PreAuthenticate) = (credentials, ahead);
     options.Proxy = proxy;
     return options;
 }
@@ -373,6 +380,8 @@ else
     }, () => Interlocked.Increment(ref failures));
 }
 
+// (C5) Before the load begins: perf is attached to the threads there are now, and counts those that they make.
+using var counter = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_COUNT") is { Length: > 0 } pipes ? new Counter(pipes) : null;
 var tasks = Enumerable.Range(0, concurrency).Select(i => Task.Run(() => loop(i, stop.Token))).ToArray();
 // The warm-up runs the same load: the JIT's tiers settle and the pools fill before anything is counted.
 await Task.Delay(TimeSpan.FromSeconds(warmup));
@@ -385,6 +394,7 @@ var usage0 = Usage.Read();
 // memory, so these say whose allocations drive it.
 long allocated0 = GC.GetTotalAllocatedBytes(precise: false);
 int gen0Collections0 = GC.CollectionCount(0), gen1Collections0 = GC.CollectionCount(1), gen2Collections0 = GC.CollectionCount(2);
+counter?.Tell("enable");
 long r0 = Interlocked.Read(ref requests), o0 = Interlocked.Read(ref octets);
 var wall = Stopwatch.StartNew();
 await Task.Delay(TimeSpan.FromSeconds(seconds));
@@ -395,6 +405,7 @@ long allocated1 = GC.GetTotalAllocatedBytes(precise: false);
 int gen0Collections1 = GC.CollectionCount(0), gen1Collections1 = GC.CollectionCount(1), gen2Collections1 = GC.CollectionCount(2);
 long r1 = Interlocked.Read(ref requests), o1 = Interlocked.Read(ref octets), f1 = Interlocked.Read(ref failures);
 var elapsed = wall.Elapsed.TotalSeconds;
+counter?.Tell("disable");
 stop.Cancel();
 try
 {
@@ -544,6 +555,53 @@ internal readonly record struct Usage(double User, double System, long MinorFaul
     /// <returns>0, or -1 with errno set.</returns>
     [System.Runtime.InteropServices.DllImport("libc.so.6", EntryPoint = "getrusage")]
     private static extern int GetRusage(int who, [System.Runtime.InteropServices.Out] long[] usage);
+}
+
+/// <summary>
+/// (C5) A perf stat that counts what this process does, and is told when: its events are off but for the time between "enable" and "disable". What it counted it writes itself, once this process has ended.
+/// </summary>
+internal sealed class Counter : IDisposable
+{
+    /// <summary>perf's command pipe: a word and a line feed.</summary>
+    private readonly FileStream _commands;
+
+    /// <summary>What perf answers to each command, once it is done: "ack" and a line feed.</summary>
+    private readonly FileStream _answers;
+
+    /// <summary>
+    /// Opens the two pipes of `perf stat -D -1 --control fifo:COMMANDS,ANSWERS`, and returns once perf is attached to every thread there is: one made while it still was at that would
+    /// not be counted, nor any thread that one makes. Waits for good where no perf opens them, which httpclient.sh keeps from happening by trying perf before it begins.
+    /// </summary>
+    /// <param name="pipes">Their paths, the commands' first, a comma between.</param>
+    /// <exception cref="IOException">There is no such pipe, or perf ended while it attached.</exception>
+    internal Counter(string pipes)
+    {
+        var paths = pipes.Split(',');
+        _commands = new FileStream(paths[0], FileMode.Open, FileAccess.Write, FileShare.ReadWrite, bufferSize: 0);
+        _answers = new FileStream(paths[1], FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 0);
+        Tell("ping");                                       // (perf opens the pipes first and attaches then; it answers from the loop that comes after both)
+    }
+
+    /// <summary>Tells perf something, and returns once it is done: so what is counted begins and ends where the caller says. It blocks its thread for the time perf takes to wake.</summary>
+    /// <param name="command">"enable", "disable" or "ping".</param>
+    /// <exception cref="IOException">perf is gone.</exception>
+    internal void Tell(string command)
+    {
+        _commands.Write(Encoding.ASCII.GetBytes(command + "\n"));
+        int octet;
+        while ((octet = _answers.ReadByte()) != '\n')
+        {
+            if (octet < 0)
+                throw new IOException($"perf ended before it answered \"{command}\"");
+        }
+    }
+
+    /// <summary>Closes the pipes. perf goes on until this process has ended.</summary>
+    public void Dispose()
+    {
+        _commands.Dispose();
+        _answers.Dispose();
+    }
 }
 
 /// <summary>

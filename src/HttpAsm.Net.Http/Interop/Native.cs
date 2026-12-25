@@ -666,6 +666,10 @@ internal static unsafe partial class Native
     /// early data (<see cref="HttpAsmClientOptions.EnableEarlyData"/>). Footgun: early data can be replayed.</summary>
     internal const uint UpstreamEarlyData = 64;
 
+    /// <summary>(C5) HTTPASM_ERROR_CONNECT: a failed dial's errno as the workers tell it, -(this + the errno), which without it is that of a connection that was open. The blocking client's own
+    /// connect returns the errno alone (<see cref="Internal.Errors.OfDial"/>).</summary>
+    internal const int ErrorConnect = 0x8000;
+
     /// <summary>(C1) HTTPASM_ERROR_TLS_ALERT: a TLS failure as an error code, -(this + the alert's description
     /// [+ <see cref="ErrorTlsPeer"/>]).</summary>
     internal const int ErrorTlsAlert = 0x1000;
@@ -727,7 +731,7 @@ internal static unsafe partial class Native
     /// </summary>
     /// <param name="client">The client, not opened before.</param>
     /// <param name="address">The address and port (read during the call only).</param>
-    /// <param name="timeoutMilliseconds">Bounds the connect, each wait of the handshake and every later read and write; 0: none.</param>
+    /// <param name="timeoutMilliseconds">Bounds the connect, each wait of the handshake and, until <see cref="ClientTimeout"/> says otherwise, every later read and write; 0: none.</param>
     /// <param name="config">The TLS configuration, initialized and kept by pointer for the client's life; null: in the clear.</param>
     /// <param name="options">The connection's TLS options (read during the call), or null.</param>
     /// <returns>0; -errno; -EPROTO (the server chose another protocol than http/1.1); the TLS failure, -(HTTPASM_ERROR_TLS_ALERT + alert [+ HTTPASM_ERROR_TLS_PEER]); -ECANCELED
@@ -741,6 +745,13 @@ internal static unsafe partial class Native
     /// <returns>0 (a QUIC client's -EOPNOTSUPP: there is none here).</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_client_cancel")]
     internal static partial int ClientCancel(nint client);
+
+    /// <summary>(C5) What each later wait of a connected client may take, in the place of what <see cref="ClientOpen"/> gave the connect.</summary>
+    /// <param name="client">The client, connected.</param>
+    /// <param name="timeoutMilliseconds">The bound; 0: none.</param>
+    /// <returns>0; -ENOTCONN, or the socket's own -errno.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_timeout")]
+    internal static partial int ClientTimeout(nint client, uint timeoutMilliseconds);
 
     /// <summary>Sends a request and reads its final response whole on a blocking client.</summary>
     /// <param name="client">The client.</param>
@@ -1032,6 +1043,10 @@ internal static unsafe partial class Native
         Check(StructQuicConfig, sizeof(HttpAsmQuicConfig), nameof(HttpAsmQuicConfig));
         Check(StructAltSvc, sizeof(HttpAsmAltSvc), nameof(HttpAsmAltSvc));
         Check(StructDecoderIo, sizeof(HttpAsmDecoderIo), nameof(HttpAsmDecoderIo));
+        Check(StructRedirect, sizeof(HttpAsmRedirect), nameof(HttpAsmRedirect));
+        Check(StructCookieRequest, sizeof(HttpAsmCookieRequest), nameof(HttpAsmCookieRequest));
+        Check(StructCookie, sizeof(HttpAsmStoredCookie), nameof(HttpAsmStoredCookie));
+        Check(StructCookiesOptions, sizeof(HttpAsmCookiesOptions), nameof(HttpAsmCookiesOptions));
         Check(StructContentHash, sizeof(HttpAsmContentHash), nameof(HttpAsmContentHash));
         Check(StructChallenge, sizeof(HttpAsmChallenge), nameof(HttpAsmChallenge));
         Check(StructAuthParam, sizeof(HttpAsmAuthParam), nameof(HttpAsmAuthParam));

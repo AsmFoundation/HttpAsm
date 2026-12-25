@@ -418,6 +418,11 @@ internal sealed class ProxyHop(ScriptedProxy proxy, Stream stream, Socket socket
                 // the other side went first
             }
         }
+        finally
+        {
+            // Before the queue goes: a thread that still takes from it would throw where nobody catches, which ends the whole process without a failed test.
+            sender?.Join(TunnelAbi.Patience);
+        }
     }
 
     // ---- a SOCKS server's side, written from RFC 1928, RFC 1929 and SOCKS4.protocol
@@ -524,8 +529,17 @@ internal sealed unsafe class TunnelUpstream : IDisposable
     /// <summary>The last question's number of each dial whose way is not over (under its own lock: every worker asks).</summary>
     private readonly HashSet<ulong> open = [];
 
-    /// <summary>This object, on_tunnel's context.</summary>
-    private GCHandle self;
+    /// <summary>The objects that <see cref="Asked"/> may be called for, by their numbers. on_tunnel's context is such a number and no handle, for a call may
+    /// come after its object went: until the server has stopped (httpasm.h), and a test closes its engine after its upstreams. It then finds nobody here.
+    /// (Until 2026-12-25 it found a freed handle, and threw on the worker's thread, where nobody catches: xUnit's handler for that waits for the
+    /// run's end, and the run waited for the worker.)</summary>
+    private static readonly ConcurrentDictionary<nint, TunnelUpstream> numbered = new();
+
+    /// <summary>The last number given in <see cref="numbered"/>.</summary>
+    private static long lastNumber;
+
+    /// <summary>This object's number there; 0: none yet.</summary>
+    private nint number;
 
     /// <summary>httpasm_upstream_proxy_kind.</summary>
     public uint Kind { get; init; } = TunnelAbi.Connect;
@@ -647,11 +661,7 @@ internal sealed unsafe class TunnelUpstream : IDisposable
             Pointer = 0;
         }
 
-        if (self.IsAllocated)
-        {
-            self.Free();
-        }
-
+        numbered.TryRemove(number, out _);
         foreach (NativeOctets o in octets)
         {
             o.Dispose();
@@ -665,7 +675,8 @@ internal sealed unsafe class TunnelUpstream : IDisposable
     /// <returns>0 with <see cref="Pointer"/> set, or its error.</returns>
     private int Create()
     {
-        self = self.IsAllocated ? self : GCHandle.Alloc(this);
+        number = number != 0 ? number : (nint)Interlocked.Increment(ref lastNumber);
+        numbered[number] = this;
         names[0] = Name(ProxyName);
         names[1] = Name(OriginName);
         using var host = Text(Host);
@@ -696,7 +707,7 @@ internal sealed unsafe class TunnelUpstream : IDisposable
         if (OnTunnel != null)
         {
             proxy.OnTunnel = &Asked;
-            proxy.TunnelContext = GCHandle.ToIntPtr(self);
+            proxy.TunnelContext = number;
         }
 
         proxy = ChangeProxy?.Invoke(proxy) ?? proxy;
@@ -735,15 +746,19 @@ internal sealed unsafe class TunnelUpstream : IDisposable
     }
 
     /// <summary>on_tunnel, on a worker: the call copied out and held to those before it, the test's code asked, or told.</summary>
-    /// <param name="context">This object's handle.</param>
+    /// <param name="context">This object's number (<see cref="numbered"/>).</param>
     /// <param name="upstream">The upstream: this one's.</param>
     /// <param name="tunnel">The question's number, or 0: the way is over.</param>
     /// <param name="answer">What the proxy said to the CONNECT before, or null: a dial's first question.</param>
-    /// <returns>What the test's code returned.</returns>
+    /// <returns>What the test's code returned; 0 once this object is disposed.</returns>
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static int Asked(nint context, nint upstream, ulong tunnel, ClientResponse* answer)
     {
-        var it = (TunnelUpstream)GCHandle.FromIntPtr(context).Target!;
+        if (!numbered.TryGetValue(context, out TunnelUpstream? it))
+        {
+            return 0;
+        }
+
         try
         {
             Assert.Equal(it.Pointer, upstream);

@@ -394,10 +394,13 @@ public sealed class H3ClientEdgesTests
     /// The connection's ends as the client reports them: the server's close with a transport error (PROTOCOL_VIOLATION,
     /// not HTTP/3's: -ECONNRESET); QUIC's idle timeout - the server's 300 ms, and no timeout_ms of the client's to end the
     /// wait first - (-ETIMEDOUT); a close that comes while the client idles, found by the next call's first round
-    /// (-ECONNRESET, nothing sent, then -ENOTCONN); a close under a call that answered one request of two (that answer
+    /// (-ENOTCONN, nothing sent, and again); a close under a call that answered one request of two (that answer
     /// kept, the other -ECONNRESET); a breach of ours followed by the server's close in the same flight - the client's
-    /// own end stands (-EPROTO), the close changing nothing; and the server's stateless reset (RFC 9000 10.3: the token its
-    /// transport parameters gave, at a datagram's end) under a request (-ECONNRESET).
+    /// own end stands (-EPROTO), the close changing nothing; the server's stateless reset (RFC 9000 10.3: the token its
+    /// transport parameters gave, at a datagram's end) under a request (-ECONNRESET); and (C5) a GOAWAY that comes while
+    /// the client idles and takes no more requests (RFC 9114 5.2: -ENOTCONN, nothing sent, the connection closed), and a
+    /// server that refuses the client behind the handshake, before any request: with its alert's code, which a new
+    /// connection would only hear again.
     /// </summary>
     /// <param name="name">The case.</param>
     [Theory]
@@ -407,13 +410,17 @@ public sealed class H3ClientEdgesTests
     [InlineData("under-a-call")]
     [InlineData("after-a-breach")]
     [InlineData("stateless-reset")]
+    [InlineData("goaway-while-idle")]
+    [InlineData("refused-behind-the-handshake")]
     public void ReportsHowTheConnectionEnded(string name)
     {
         Platform.RequireLinuxX64();
         QuicParams parameters = QuicSide.DefaultParams();
         parameters.MaxIdleTimeout = name == "idle-timeout" ? 300ul : 30_000ul;
+        int heard = 0;
         using var server = new H3ScriptServer((s, r) =>
         {
+            Interlocked.Increment(ref heard);
             switch (name)
             {
                 case "transport-error":
@@ -462,7 +469,30 @@ public sealed class H3ClientEdgesTests
                     s.Flush();
                 });
                 Pause.AtLeast(200);
-                Assert.Equal(Econnreset, client.Send("GET", "/").Result);
+                Assert.Equal(Enotconn, client.Send("GET", "/").Result);
+                Assert.Equal(1, heard);
+                break;
+            case "goaway-while-idle":
+                AssertOk(client);
+                server.Do(s =>
+                {
+                    s.Write(s.Control!.Value, H3Wire.Value(H3.Goaway, 4), fin: false);      // (stream 0 was the request it answered)
+                    s.Flush();
+                });
+                Pause.AtLeast(200);
+                Assert.Equal(Enotconn, client.Send("GET", "/").Result);
+                AssertClosedWith(server, H3Codes.NoError);
+                Assert.Equal(1, heard);
+                break;
+            case "refused-behind-the-handshake":
+                server.Do(s =>
+                {
+                    Assert.Equal(0, s.Connection.Close(0x100 + 116, application: false));   // CRYPTO_ERROR: certificate_required
+                    s.Flush();
+                });
+                Pause.AtLeast(200);
+                Assert.Equal(-(0x1000 + 0x100 + 116), client.Send("GET", "/").Result);      // HTTPASM_ERROR_TLS_ALERT, _PEER
+                Assert.Equal(0, heard);
                 break;
             case "under-a-call":
                 (string, string)[] none = [];

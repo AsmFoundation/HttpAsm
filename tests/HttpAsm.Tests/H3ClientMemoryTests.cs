@@ -43,15 +43,14 @@ public sealed class H3ClientMemoryTests
         Assert.True(grown < 16 << 20, $"malloc'd memory grew by {grown} octets over sixteen 2 MiB requests");
     }
 
-    /// <summary>(The HTTP/3 upload stall) The C client's QUIC connection, read white-box for a failure message: driver.inc's
-    /// struc client keeps its QUIC block's address at .quic (0x90, libhttpasm.so's absolute symbol client.quic), and the
-    /// block begins with the connection (client_quic.asm's struc qclient, .conn at 0). Read after the client's call
-    /// returned, so nothing runs in the client meanwhile.</summary>
+    /// <summary>(The HTTP/3 upload stall) The C client's QUIC connection, read white-box for a failure message
+    /// (<see cref="AsmClient.QuicBlock"/>, which begins with it). Read after the client's call returned, so nothing runs in the
+    /// client meanwhile.</summary>
     /// <param name="client">The client.</param>
     /// <returns>The connection's line (<see cref="QuicLoss.Describe"/>), or why there is none.</returns>
     private static unsafe string ClientCore(AsmClient client)
     {
-        byte* block = *(byte**)((byte*)client.Handle + 0x90);
+        byte* block = client.QuicBlock;
         return block is null ? "no QUIC block" : $"{QuicLoss.Describe(block, QuicUdpClient.Now)}; {QuicLoss.Sends(block)}";
     }
 }

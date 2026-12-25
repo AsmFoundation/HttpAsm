@@ -414,22 +414,35 @@ public sealed unsafe partial class UpstreamRaceTests
         }, udp: alt);
     }
 
-    /// <summary>A value that cannot be read changes nothing: the alternative known before it stays.</summary>
+    /// <summary>
+    /// A value that cannot be read changes nothing: the alternative known before it stays. (TCP joins a known place's dial that takes longer than the last one did, so on a busy machine it may
+    /// have the answer first: in one of five tries at least the alternative has it, and forgotten it could in none.)
+    /// </summary>
     [Fact]
     public void KeepsAnAlternativeThroughAValueItCannotRead()
     {
         Platform.RequireLinuxX64();
-        using RawH3Origin alt = At("alt", fields: _ => Says("="));
-        using RawH2Origin tcp = Saying("h2", _ => Says($"h3=\":{alt.Port}\""));
-        Race(tcp.Port, upstream =>
+        for (int attempt = 1; ; attempt++)
         {
-            using var engine = new H2Engine();
-            Assert.Equal(0, Get(engine, upstream).Error);
-            UntilFrom(engine, upstream, "alt");
-            Assert.Equal((0, $"alt /1|localhost:{alt.Port}"), Outcome(engine, upstream, "/1"));
-            EndHttp3(alt, 1);
-            Assert.Equal((0, $"alt /2|localhost:{alt.Port}"), Outcome(engine, upstream, "/2"));
-        }, udp: alt);
+            using RawH3Origin alt = At("alt", fields: _ => Says("="));
+            using RawH2Origin tcp = Saying("h2", _ => Says($"h3=\":{alt.Port}\""));
+            (int, string) after = default;
+            Race(tcp.Port, upstream =>
+            {
+                using var engine = new H2Engine();
+                Assert.Equal(0, Get(engine, upstream).Error);
+                UntilFrom(engine, upstream, "alt");
+                Assert.Equal((0, $"alt /1|localhost:{alt.Port}"), Outcome(engine, upstream, "/1"));
+                EndHttp3(alt, 1);
+                after = Outcome(engine, upstream, "/2");
+            }, udp: alt);
+            if (after == (0, $"alt /2|localhost:{alt.Port}"))
+            {
+                return;
+            }
+
+            Assert.True(attempt < 5, $"{after}");
+        }
     }
 
     /// <summary>

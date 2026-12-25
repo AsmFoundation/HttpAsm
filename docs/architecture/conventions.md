@@ -16,7 +16,7 @@
 ## The C ABI
 
 - **The structures' layouts are fixed.** `httpasm.h` declares them for C, and `httpasm_abi.inc` the same
-  offsets for assembly. `httpasm_struct_size(id)` returns each structure's size, ids 1 to 96, so a binding
+  offsets for assembly. `httpasm_struct_size(id)` returns each structure's size, ids 1 to 119, so a binding
   can check its own copy at run time, and returns 0 for an id it does not know.
 - **The ABI version is 0** (`httpasm_abi_version()`). Nothing is released, and no compatibility is promised
   before the first release: a program checks the version against the header it compiled with.

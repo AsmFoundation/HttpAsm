@@ -228,8 +228,8 @@ public sealed class HttpClientDecompressionMemoryTests
     }
 
     /// <summary>
-    /// The kept decoders: as many as there are processors at the most, each of <see cref="ContentDecoder.MostKept"/> octets at the most; a kept one serves any coding; one that nobody needed between two full
-    /// collections is freed, and one that somebody did is not.
+    /// The kept decoders: as many as there are processors at the most, each of <see cref="ContentDecoder.MostKept"/> octets at the most; a kept one is found from any processor and serves any coding; one that
+    /// nobody needed between two full collections is freed, and one that somebody did is not.
     /// </summary>
     [Fact]
     public void KeepsAFewDecoders()
@@ -244,6 +244,20 @@ public sealed class HttpClientDecompressionMemoryTests
         (int count, long octets) = ContentDecoder.Kept();
         Assert.Equal(Environment.ProcessorCount, count);
         Assert.InRange(octets, count * 129_536L, count * (long)ContentDecoder.MostKept);
+
+        // Each is found, whichever processor this thread is on: no new one is made while one is kept.
+        for (int i = 0; i < count; i++)
+        {
+            many[i] = ContentDecoder.Rent(Library.CodingGzip);
+            Assert.Equal(count - i - 1, ContentDecoder.Kept().Count);
+        }
+
+        foreach (ContentDecoder decoder in many.AsSpan(0, count))
+        {
+            decoder.Return();
+        }
+
+        Assert.Equal(count, ContentDecoder.Kept().Count);
 
         // Every one of them decodes whatever comes, after whatever it decoded before.
         byte[] room = new byte[Text.Length + 1];

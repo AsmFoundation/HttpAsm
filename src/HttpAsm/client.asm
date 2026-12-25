@@ -34,9 +34,9 @@
 ; decoder and every pointer rule above stay as they are. The idle check before a send reads
 ; records instead of peeking at octets: NewSessionTicket and KeyUpdate may come while idle
 ; (the newest ticket is saved as a session, httpasm_client_session), application data may not
-; (-EPROTO), and close_notify or a FIN is the server closing (-ECONNRESET). A FIN without
-; close_notify ends a body delimited by the close as a truncation (-ECONNRESET: RFC 9112 9.8),
-; never as its end. Closing sends close_notify first (RFC 9846 6.1), best effort.
+; (-EPROTO), and close_notify or a FIN is the server closing (-ENOTCONN: nothing was sent). A FIN
+; without close_notify ends a body delimited by the close as a truncation (-ECONNRESET: RFC 9112
+; 9.8), never as its end. Closing sends close_notify first (RFC 9846 6.1), best effort.
 ;
 ; HTTP/3 over QUIC (M4 step 9, client_quic.asm's httpasm_client_connect_quic): a third kind of client, its .quic set.
 ; httpasm_client_send hands such a client to ha_qc_send before anything of HTTP/1.1's runs, free_client closes and wipes
@@ -90,6 +90,14 @@ HA_CLIENT_FIELDS    equ HTTPASM_CLIENT_FIELDS ; response field records: the head
 ; file alone (nasm -E) - an %if over them left this whole file uninstrumented (2026-11-26).
 [absolute 0]
     times (HA_CLIENT_FIELDS > HA_H1_DEFAULT_MAX_FIELDS) - 1 resb 1
+__SECT__
+
+; The tests look at a client's QUIC connection white-box, from its address in .quic (AsmClient.QuicBlock,
+; tests/HttpAsm.Tests/ClientTests.cs): a field added before that member moves it, and they would read whatever
+; stands there instead - on 2026-12-24 a pointer that was none, which ended every suite of CI at that test. So
+; new members go behind it, and the assembler holds its place (as above).
+[absolute 0]
+    times (client.quic == 0x90) - 1 resb 1
 __SECT__
 
 ; (struc client: internal/driver.inc's since M4 step 9, which client_quic.asm shares)
@@ -678,6 +686,66 @@ httpasm_client_limit:
 .end:
 
 ; -----------------------------------------------------------------------------
+; int httpasm_client_timeout(httpasm_client *client, uint32_t timeout_ms)
+;   (M5's client, C5) What each later wait may take, in the place of the connect's timeout_ms, which holds until this is called;
+;   0: no bound. For a caller who gives a connect little time and an answer much. A TCP client's waits are bounded by the socket
+;   itself (SO_SNDTIMEO, SO_RCVTIMEO: 0 is none to it too), and under a deadline by client_wait, which reads the field, as a QUIC
+;   client's do.
+;   Out: eax = 0; -EINVAL (no client); -ENOTCONN (not connected, or no more); the socket's -errno: the bounds are then as they were,
+;   but for the sends' if only the reads' was refused. Keeps the callee-saved registers.
+; -----------------------------------------------------------------------------
+global httpasm_client_timeout:function (httpasm_client_timeout.end - httpasm_client_timeout)
+align 16
+httpasm_client_timeout:
+    push    rbx
+    push    r12
+    sub     rsp, 24                         ; a struct timeval
+    mov     rbx, rdi
+    mov     r12d, esi
+    mov     eax, -EINVAL
+    test    rbx, rbx
+    jz      .out
+    mov     eax, -ENOTCONN
+    cmp     dword [rbx + client.open], 0
+    je      .out
+    cmp     qword [rbx + client.quic], 0
+    jne     .kept
+    mov     eax, esi
+    xor     edx, edx
+    mov     ecx, 1000
+    div     ecx
+    mov     [rsp], rax                      ; seconds
+    imul    rdx, rdx, 1000
+    mov     [rsp + 8], rdx                  ; microseconds
+    mov     edi, [rbx + client.fd]
+    mov     esi, SOL_SOCKET
+    mov     edx, SO_SNDTIMEO
+    mov     r10, rsp
+    mov     r8d, 16
+    mov     eax, SYS_setsockopt
+    syscall
+    test    eax, eax
+    js      .out
+    mov     edi, [rbx + client.fd]
+    mov     esi, SOL_SOCKET
+    mov     edx, SO_RCVTIMEO
+    mov     r10, rsp
+    mov     r8d, 16
+    mov     eax, SYS_setsockopt
+    syscall
+    test    eax, eax
+    js      .out
+.kept:
+    mov     [rbx + client.timeout], r12d
+    xor     eax, eax
+.out:
+    add     rsp, 24
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
 ; ha_clock_ms: rax = CLOCK_MONOTONIC in milliseconds - the deadlines' clock, never set back
 ;   (httpasm_client_limit's here, httpasm_fetch's in fetch.asm). The system call itself, not
 ;   the C library's: no call, so any stack alignment will do. Clobbers rcx, rdx, rsi, rdi, r11
@@ -875,9 +943,12 @@ client_receive:
 ;   rule's HTTPASM_ERROR_*) for a request the writer refuses (nothing sent, the connection
 ;   unchanged) or an invalid response (the connection closed); -errno for I/O (ETIMEDOUT, ECONNRESET when the server closed before
 ;   a whole response, ENOMEM) with the connection closed; -ENOTCONN once it is.
-;   Before sending, the connection must be quiet: -ECONNRESET when the server closed it while
-;   idle (the request was not sent: safe to retry on a new connection), -EPROTO when it sent
-;   octets no request asked for (the connection closes; they are never read as a response).
+;   Before sending, the connection must be quiet: -ENOTCONN when it ended while idle - the server
+;   closed or reset it -, as after any other end of it: the request was not sent, and a new
+;   connection may have it, whatever its method. (Until 2026-12-25 this was -ECONNRESET too, which
+;   says of a request that left that the server may have acted on it: no caller could tell the two
+;   apart.) -EPROTO when it sent octets no request asked for (the connection closes; they are never
+;   read as a response): not sent either.
 ;   Octets that follow a response close the connection the same way, after that response is
 ;   returned (RFC 9112 9.2).
 ;   (C5) -ECANCELED once httpasm_client_cancel was called, whatever became of the request, the connection closed. An answer that
@@ -949,8 +1020,8 @@ httpasm_client_send:
     ; Nothing may be waiting in the socket either: octets the server sent since its last
     ; response answer no request (RFC9112-9.2-3#1), so the connection closes rather than read
     ; them as this request's response (-EPROTO; RFC9112-9.2-3#2). A server that closed the idle
-    ; connection shows here as well, before this request goes out: -ECONNRESET then tells the
-    ; caller it was never sent, so retrying it on a new connection is safe. One non-blocking
+    ; connection, or reset it, shows here as well, before this request goes out: -ENOTCONN then
+    ; tells the caller it was never sent, so retrying it on a new connection is safe. One non-blocking
     ; peek; the usual answer is EAGAIN. HTTPS: the records read instead (ct_idle), which the
     ; server may send while idle - tickets, KeyUpdates - with the same answers for the rest.
     cmp     qword [rbx + client.tls], 0
@@ -958,7 +1029,7 @@ httpasm_client_send:
     call    ct_idle
     test    rax, rax
     jz      .quiet
-    jmp     .broken                         ; -EPROTO, -ECONNRESET, an I/O or TLS failure
+    jmp     .broken                         ; -EPROTO, -ENOTCONN, or the handshake's last word: a TLS failure
 .peek:
     mov     edi, [rbx + client.fd]
     lea     rsi, [rsp + S_PEEK]
@@ -973,8 +1044,7 @@ httpasm_client_send:
     cmp     rax, -EINTR
     je      .quiet                          ; a signal, not the socket: nothing learned, go on
     test    rax, rax
-    js      .io_error_rax                   ; a socket error: the connection closes with it
-    jz      .reset                          ; the server closed: nothing was sent
+    jle     .gone                           ; the server closed (0), or the connection broke: nothing was sent
     mov     rax, -EPROTO                    ; octets no request asked for
     jmp     .broken
 .quiet:
@@ -1404,6 +1474,7 @@ httpasm_client_send:
     add     rax, [rbx + client.fields]
     mov     [r15 + httpasm_client_response.trailers], rax
 .persistence:
+    mov     dword [rbx + client.answered], 1
     ; Octets past this response are not part of it, and answer no request either (one is
     ; outstanding at a time): they are never read as a response (RFC9112-9.2-3#1, 6.3-8#2).
     ; They are dropped with the connection, which can no longer be trusted (RFC9112-9.2-3#2;
@@ -1459,6 +1530,9 @@ httpasm_client_send:
     jmp     .broken
 .reset:
     mov     rax, -ECONNRESET
+    jmp     .broken
+.gone:
+    mov     rax, -ENOTCONN
     jmp     .broken
 .timed_out:
     mov     rax, -ETIMEDOUT
@@ -2184,10 +2258,14 @@ ct_receive:
 ; ct_idle: httpasm_client_send's idle check over TLS: the records already in tin, then what one
 ;   read that does not wait brings. NewSessionTicket (the session saved) and KeyUpdate are the
 ;   server's to send while the connection is idle; application data is not (-EPROTO: it answers
-;   no request, RFC 9112 9.2); close_notify or a FIN is the server closing (-ECONNRESET: nothing
-;   was sent, so the request may go on a new connection).
+;   no request, RFC 9112 9.2); close_notify, a FIN or a reset is the connection's end (-ENOTCONN:
+;   nothing was sent, so the request may go on a new connection). So is a TLS failure - an alert of
+;   the server's, a record that does not open - once a request was answered here. Before that it is
+;   the handshake's last word, and the caller hears its code: a server that refuses the client's
+;   certificate says so behind its own Finished (RFC 9846 4.5.1.3), and a new connection would only
+;   hear it again.
 ;   In: rbx = client (open); called with rsp 16-aligned. Out: rax = 0 (quiet: send), or the
-;   error to close with: -EPROTO, -ECONNRESET, the socket's -errno, or the TLS failure's code
+;   error to close with: -EPROTO, -ENOTCONN, or the TLS failure's code
 ;   (our alert sent first, best effort). Clobbers every caller-saved register.
 ; -----------------------------------------------------------------------------
 align 16
@@ -2205,11 +2283,11 @@ ct_idle:
     cmp     eax, HTTPASM_TLS_EVENT_DATA
     je      .unasked
     cmp     eax, HTTPASM_TLS_EVENT_CLOSED
-    je      .reset
+    je      .gone
     xor     esi, esi
     call    ct_flush                        ; what the engine queued for it, if anything
     test    rax, rax
-    js      .out
+    js      .gone                           ; (the socket takes nothing more: the request would not leave either)
     jmp     .record                         ; a ticket, a KeyUpdate: taken, quietly
 .read:
     mov     edi, [rbx + client.fd]
@@ -2227,8 +2305,7 @@ ct_idle:
     cmp     rax, -EINTR
     je      .quiet                          ; a signal: nothing learned, as the cleartext peek
     test    rax, rax
-    js      .out                            ; a socket error
-    jz      .reset                          ; the server closed (close_notify or not)
+    jle     .gone                           ; the server closed (close_notify or not), or a socket error
     add     [r12 + tlsc.tin_len], rax
     jmp     .record
 .quiet:
@@ -2238,14 +2315,15 @@ ct_idle:
     mov     qword [r12 + tlsc.pt_len], 0    ; never read as a response
     mov     rax, -EPROTO
     jmp     .out
-.reset:
-    mov     rax, -ECONNRESET
-    jmp     .out
 .failed:
     mov     r13, rdx
     mov     esi, MSG_DONTWAIT
     call    ct_flush                        ; our alert, if ours (best effort)
     mov     rax, r13
+    cmp     dword [rbx + client.answered], 0
+    je      .out
+.gone:
+    mov     rax, -ENOTCONN
 .out:
     add     rsp, 8
     pop     r13

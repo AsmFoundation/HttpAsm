@@ -4447,7 +4447,7 @@ uh2_conn_error:
 ;   cannot use (UH2_REFUSED). Every request on it is taken off first - the open streams, the queue -
 ;   and it closes (out of its slot: ha_uh2_closing), so a done() below that sends to the member dials anew. Then:
 ;   - a dial: the member rests (unless the upstream fails fast: then every request fails with the dial's error, none
-;     goes again, no member rests - up_fail's rule). (C4d) But beside a connection of the member's that is open for the same
+;     goes again, no member rests - up_fail's rule), (C5) its errno told with HTTPASM_ERROR_CONNECT. (C4d) But beside a connection of the member's that is open for the same
 ;     streams, one more than its server would have says nothing of the member: its requests wait for a stream there
 ;     (UST_STAYS), whatever the kind but UH2_ABORT;
 ;   - the open streams fail with the error - or, under UF_NONE and UF_UNSENT, on a connection that answered before (it
@@ -4504,6 +4504,7 @@ ha_uh2_fail:
 .judged:
     cmp     r15d, UF_DIAL
     jne     .detach
+    DIAL_ERROR ebp
     mov     rax, [r14 + upool.upstream]
     test    dword [rax + upstream.flags], HTTPASM_UPSTREAM_FAIL_FAST
     jz      .rest

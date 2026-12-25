@@ -666,18 +666,20 @@ struc client
     .max_input:         resq 1  ; httpasm_client_limit's bound on the input's octets (0: none)
     .deadline:          resq 1  ; the current send's end, CLOCK_MONOTONIC milliseconds (0: none)
     .total:             resd 1  ; httpasm_client_limit's milliseconds for each send (0: none)
-    .timeout:           resd 1  ; the connect's timeout_ms: each wait's bound (0: none), which a
-                                ; deadline's poll keeps as SO_RCVTIMEO and SO_SNDTIMEO do
+    .timeout:           resd 1  ; the connect's timeout_ms, or (C5) httpasm_client_timeout's: each wait's
+                                ; bound (0: none), which a deadline's poll keeps as SO_RCVTIMEO and SO_SNDTIMEO do
+    .quic:              resq 1  ; (M4 step 9) the QUIC block (struc qclient, client_quic.asm): the client speaks
+                                ; HTTP/3 over it, .fd its UDP socket; 0: a TCP client
+    .secret:            resq 1  ; (M5's client, C5) a request's own credentials stand among wbuf's first octets, up to here: wiped once its
+                                ; head left, before wbuf grows, and as the connection is given up (client_unsecret); 0: none
     .opened:            resd 1  ; (C5) httpasm_client_open was called: a client has one connection in its life
     ; (C5) What httpasm_client_cancel, on another thread, and the calls it ends tell each other (client.asm: httpasm_client_cancel
     ; says in which order, and why):
     .cancelled:         resd 1  ; 1, for good: every call from then on ends with -ECANCELED
     .cancelling:        resd 1  ; how many cancels are between their look at .fd and their last use of it: no close meanwhile
     .dialling:          resd 1  ; 1 from before .fd is known until its connect is over
-    .quic:              resq 1  ; (M4 step 9) the QUIC block (struc qclient, client_quic.asm): the client speaks
-                                ; HTTP/3 over it, .fd its UDP socket; 0: a TCP client
-    .secret:            resq 1  ; (M5's client, C5) a request's own credentials stand among wbuf's first octets, up to here: wiped once its
-                                ; head left, before wbuf grows, and as the connection is given up (client_unsecret); 0: none
+    .answered:          resd 1  ; (C5) 1 once a request was answered: a TLS failure met before the next is an end like any other then (ct_idle)
+    alignb 8
 endstruc
 
 ; -----------------------------------------------------------------------------
@@ -1538,7 +1540,7 @@ struc utunnel
     .last:              resq 1  ; the last question's number, by which the next one and the way's end are told whose dial they are; 0: none was
                                 ; asked, or the end was told
     .asked:             resd 1  ; CONNECTs written so far
-    .pad:               resd 1
+    .interim:           resd 1  ; octets of the interim answers to the one that is due (tunnel_steps .head has their bound)
     .out:               resq 1  ; the message that is due or was sent (malloc'd: a secret may be in it), or 0
     .out_size:          resq 1  ; its block's octets: what is wiped
     .out_length:        resq 1  ; its own
@@ -2228,6 +2230,15 @@ US_HELD             equ 13      ; (C4c) a race's TCP side, connected: its TLS ha
 US_PINNED           equ 14      ; (C5) idle, but for one request alone, which names it: IN, as US_IDLE (pinned.asm). Above the
                                 ; handshake's states too, so that an answer's event compares no more than before: the range
                                 ; compares look for it where they look for a handshake
+; DIAL_ERROR r32: (C5) a failed dial's error as its requests hear it: an errno gets HTTPASM_ERROR_CONNECT, by which it is told apart from
+; the same errno of a connection that was open; a TLS failure's code, a proxy's, and one that has the bit already, say by themselves
+; what they are. In: a negative error. Clobbers the flags.
+%macro DIAL_ERROR 1
+    cmp     %1, -4096
+    jle     %%told
+    sub     %1, HTTPASM_ERROR_CONNECT
+%%told:
+%endmacro
 ; Defaults of httpasm_upstream_options (DESIGN.md, phase G: Caddy's settings for the homelab's
 ; applications, which fastrun's activators depend on)
 HA_UP_CONNECT_MS    equ 3000

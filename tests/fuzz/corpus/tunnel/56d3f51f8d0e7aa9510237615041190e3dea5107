@@ -1,0 +1,21 @@
+ HTTP/1.1 407 No
+onnection:+close
+Content-Length: 0
+
+þHTTP/1.1 407 No
+Conzection: close
+Content-Length: 0
+
+þHTTP/1.1 407 
+
+Connection: close
+Content-Length: 0
+
+þHTTP/1.1 407 No
+Conqection: close
+Content-Length: 1
+
+þHTTP/1.1 407 N
+þHTTP/1.1 407 Noent-Length: 0
+
+þ

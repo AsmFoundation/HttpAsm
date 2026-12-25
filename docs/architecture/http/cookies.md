@@ -78,7 +78,8 @@ Every request asks for its cookies, from any thread, and they change rarely. So 
   it changes something, and even again after; a reader who saw it odd, or another number the second time,
   starts over. After 64 tries it waits for the writers' lock instead.
 - **A stale pointer never faults.** What readers walk lies in blocks that stay the store's own until it is
-  destroyed, and a cookie's block becomes only another cookie's block of the same size.
+  destroyed, and a cookie's block becomes only another cookie's block of the same size. (`tests/native/cookies` runs a
+  reader and a writer in every order of their instructions: see [The native checks](../../proof/native.md).)
 - **A cookie's last access is kept to the second,** so threads that send the same cookies do not write to them
   each time.
 
@@ -112,8 +113,10 @@ wrote, the container answers 56 otherwise. The ones that matter:
 | The first of two attributes counts | The last |
 | The first of Expires and Max-Age counts | Max-Age |
 | An Expires or Max-Age it cannot read refuses the cookie | It is ignored |
+| `Version` and `Port` are RFC 2965's: they change what is sent back, and to which ports | Attributes like any that is unknown |
 | Names are the same whatever their case | They differ |
 | Cookies go out domain by domain | Longer paths first, then older ones, over all domains |
 | Http sets, and replaces, Secure cookies | It does neither (beyond the RFC) |
+| A control character stays in a value | The cookie is refused (beyond the RFC) |
 
-The tests hold every row of this table, and more, against the container that runs.
+The tests hold that number and every row of this table, and more, against the container that runs.

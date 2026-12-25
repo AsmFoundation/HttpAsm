@@ -304,21 +304,14 @@ align 16
 httpasm_decoder_move:
     cmp     rsi, [rdx + cd.wanted]
     jb      .refused
-    push    rbx
+    sub     rsp, 8
     cmp     dword [rdx + cd.coding], HTTPASM_CODING_BR
     je      .brotli
     ja      .zstd
-    ; gzip and deflate: as it is
-    mov     rbx, rsi
-    mov     rax, rdi
-    push    rax
-    sub     rsp, 8
+    ; gzip and deflate: as it is, cd.room too, which neither looks at
     mov     rsi, rdx
     mov     rdx, [rdx + cd.wanted]
     call    ha_coding_copy
-    add     rsp, 8
-    pop     rax
-    mov     [rax + cd.room], rbx
     jmp     .moved
 .zstd:
     call    ha_coding_zstd_move
@@ -326,7 +319,7 @@ httpasm_decoder_move:
 .brotli:
     call    ha_coding_brotli_move
 .moved:
-    pop     rbx
+    add     rsp, 8
     xor     eax, eax
     ret
 .refused:
