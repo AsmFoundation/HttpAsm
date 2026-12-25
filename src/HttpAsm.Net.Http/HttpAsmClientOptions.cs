@@ -514,7 +514,7 @@ public sealed class HttpAsmClientOptions
     /// <remarks>
     /// <para>
     /// It is asked for each request, a redirect's too, where that one leads (<see cref="IWebProxy.IsBypassed"/>, then <see cref="IWebProxy.GetProxy"/>); the
-    /// address it names says how the proxy is spoken to: http, https, socks4, socks4a or socks5. The proxy looks the server's name up, not this
+    /// address it names says how the proxy is spoken to: http, https, socks4, socks4a, socks5 or socks5h, curl's name for the same. The proxy looks the server's name up, not this
     /// machine, except for socks4, which knows addresses alone. HTTP/3 goes through no proxy.
     /// </para>
     /// <para>

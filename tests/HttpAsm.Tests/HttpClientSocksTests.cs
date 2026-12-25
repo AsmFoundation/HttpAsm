@@ -97,7 +97,7 @@ public sealed class HttpClientSocksTests
         through.AssertNoFailures();
     }
 
-    /// <summary>A name that nobody here can look up reaches its server through SOCKS 4a and 5, for the proxy looks it up.</summary>
+    /// <summary>A name that nobody here can look up reaches its server through SOCKS 4a and 5, for the proxy looks it up. So it does through curl's name for SOCKS 5, which says that and nothing else; .NET 10's handler knows no such scheme, .NET 11's does.</summary>
     /// <param name="which">Whose handler.</param>
     /// <param name="scheme">The proxy's scheme.</param>
     /// <returns>The test.</returns>
@@ -106,6 +106,7 @@ public sealed class HttpClientSocksTests
     [InlineData(SideBySideHandler.Workers, "socks4a")]
     [InlineData(SideBySideHandler.DotNet, "socks5")]
     [InlineData(SideBySideHandler.Workers, "socks5")]
+    [InlineData(SideBySideHandler.Workers, "socks5h")]
     public async Task LeavesTheNameToTheProxy(SideBySideHandler which, string scheme)
     {
         Platform.RequireLinuxX64();

@@ -30,9 +30,10 @@ internal sealed class ProxyServer
             "http" or "https" => Native.ProxyConnect,
             "socks4" => Native.ProxySocks4,
             "socks4a" => Native.ProxySocks4A,
-            "socks5" => Native.ProxySocks5,
+            // (curl's second name for it says that the proxy looks the server's name up, as every one does here. .NET 11's handler takes it too, and its HttpClient.DefaultProxy hands it on from ALL_PROXY; .NET 10's refuses it.)
+            "socks5" or "socks5h" => Native.ProxySocks5,
             _ => throw new NotSupportedException(
-                $"HttpAsmHandler goes through http, https, socks4, socks4a and socks5 proxies; '{uri.Scheme}' is not a scheme it knows."),
+                $"HttpAsmHandler goes through http, https, socks4, socks4a, socks5 and socks5h proxies; '{uri.Scheme}' is not a scheme it knows."),
         };
         Uri = uri;
         Host = HttpConnectionHandler.HostOf(uri);
