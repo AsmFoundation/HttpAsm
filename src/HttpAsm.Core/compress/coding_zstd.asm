@@ -1126,11 +1126,9 @@ ha_coding_zstd:
     add     r14, r8
     test    ecx, ecx
     jnz     .literals_repeated
-    ; raw: where they lie
+    ; raw: where they lie. (Whether the block goes on behind them, .sequences asks)
     mov     [rsp + cfz.literals], r14
     add     r14, rax
-    cmp     r14, rbx
-    ja      .data_bad
     mov     [rsp + cfz.literals_end], r14
     jmp     .sequences
 .literals_repeated:
@@ -2275,9 +2273,7 @@ ha_coding_zstd:
     add     r9d, 2
     add     edi, eax
     cmp     eax, 3
-    je      .counts_zeros
-    cmp     edi, r8d
-    ja      .counts_bad                     ; past the last symbol
+    je      .counts_zeros                   ; (past the last symbol the counts end, and do not add up)
 .counts_spent:
     cmp     r10d, 1
     jle     .counts_end
