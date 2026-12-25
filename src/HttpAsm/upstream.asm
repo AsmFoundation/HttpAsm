@@ -6115,8 +6115,17 @@ up_ending:
     mov     rax, [rdi + conn.worker]
     cmp     dword [rax + worker.stopping], 0
     jne     .closes
+    ; (C5) How long its server keeps it idle (Keep-Alive: timeout=N; up_idle goes by it). What an earlier answer said of that holds
+    ; where this one says nothing, as with .NET's client.
+    movzx   ecx, word [rdi + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.idle_seconds]
+    test    ecx, ecx
+    jz      .as_told
+    mov     [rdi + UPX + upx.idle_seconds], ecx
+.as_told:
     cmp     qword [rdi + UPX + upx.pinned], 0
     jne     .kept                           ; (C5) its lifetime ends a connection between two exchanges: a pinned one is in the middle of its own
+    cmp     dword [rdi + UPX + upx.idle_seconds], 1
+    je      .closes                         ; a second, less the one that up_idle keeps clear of the server's close: none
     ; (C1) nor past its lifetime (httpasm_upstream_options.lifetime_ms, counted from its dial)
     mov     rdx, [rdi + UPX + upx.pool]
     mov     rcx, [rdx + upool.upstream]
@@ -6155,6 +6164,15 @@ up_idle:
     mov     rax, [rbx + UPX + upx.pool]
     mov     rax, [rax + upool.upstream]
     mov     esi, [rax + upstream.keepalive_ms]
+    ; (C5) A second before the server's own time is over, where that is sooner: its close would meet the request that comes then.
+    mov     ecx, [rbx + UPX + upx.idle_seconds]
+    test    ecx, ecx
+    jz      .own
+    dec     ecx
+    imul    ecx, ecx, 1000                  ; (65,535 at most)
+    cmp     esi, ecx
+    cmova   esi, ecx
+.own:
     ; (C1) The idle timer ends no later than the lifetime: what is left of it, when shorter (the
     ; connection is younger than its lifetime here, or it would not have been kept).
     mov     ecx, [rax + upstream.lifetime_ms]

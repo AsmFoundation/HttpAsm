@@ -146,8 +146,8 @@ It was so in everything here that speaks QUIC: the server, both HTTP/3 clients, 
 - **A field over several lines** among those that frame an answer (`Content-Length`, `Transfer-Encoding`, `Connection`) counts by all of its lines, as RFC 9112 5.2 has it; the answer had been refused with `HTTPASM_ERROR_OBS_FOLD`. So does one among an
   answer's trailers.
 - **Blanks behind a chunk's size,** to which some servers pad it, are read, as .NET's handler, curl and browsers read them.
-- **A server's `Keep-Alive: timeout=N` is heard** by the blocking client, and by `HttpAsmHandler` over `HttpAsmClientEngine.Blocking`: a connection that idled for N-1 seconds carries no further request, where a POST had met the server's close and failed.
-  `httpasm_client_send` answers `-ENOTCONN` for it. `timeout=1` ends the connection behind its answer; `timeout=0` and `max=0` do so in every client here.
+- **A server's `Keep-Alive: timeout=N` is heard,** by the upstream client, the blocking one, and `HttpAsmHandler` over either: a connection that idled for N-1 seconds is closed, or carries no further request, where a POST had met the server's close and
+  failed. (`httpasm_client_send` answers `-ENOTCONN` for it.) `timeout=1`, `timeout=0` and `max=0` end the connection behind its answer.
 
 A request with any of the first two is refused as before: there two readers of one message must not differ. Not released yet.
 

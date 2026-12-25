@@ -110,7 +110,8 @@ bursts keeps as many as its largest burst had requests.
 ## Connections
 
 - **HTTP/1.1:** one request at a time on each, `max_connections` a member and worker at most (64), kept idle for
-  `keepalive_ms` (5 seconds).
+  `keepalive_ms` (5 seconds) - or for a second less than its server says that it keeps one (`Keep-Alive: timeout=N`), where that is
+  sooner: a request that met the server's close would be lost, and one that may not be repeated could not go again.
 - **A content has the time it needs,** a request's as well as an answer's. `response_timeout_ms` (30 seconds) bounds the wait for an answer's head, and
   how long a content may stand still.
 - **HTTP/2 and HTTP/3:** one connection to a member on each worker that sends to it. With `HTTPASM_UPSTREAM_ONE_WORKER`

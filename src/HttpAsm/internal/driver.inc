@@ -2226,6 +2226,8 @@ struc upx
     .pinned:            resq 1  ; (C5) the number under which the answer in hand pinned it, or the one it waits with (US_PINNED); 0: not pinned
     .interim:           resq 1  ; (C5) the octets of the interim (1xx) heads before the answer in hand so far (up_parse's bound)
     .reads:             resq 1  ; (C5) the reads of its socket that this turn's reader has left, and one more (UP_TURN); 0 outside a reader: nobody counts
+    .idle_seconds:      resd 1  ; (C5) how long its server keeps it idle, by the last of its answers whose Keep-Alive told; 0: none has
+    alignb 8
 endstruc
 ; (C5) The reads of its socket that one turn of an upstream connection makes at the most. A server may send faster than its octets are
 ; read, and for as long as it likes, what costs it next to nothing and the caller hears nothing of: frames without content, session

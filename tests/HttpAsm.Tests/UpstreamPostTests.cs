@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -108,6 +109,73 @@ public sealed class UpstreamPostTests
         {
             Native.UpstreamDestroy(up);
         }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A server that says how long it keeps an idle connection (Keep-Alive: timeout=N) finds it closed a second before that, so that no request meets its close. What it
+    /// said last counts, and an answer that says nothing takes nothing back; the upstream's own keepalive_ms ends it sooner, never later. A second is none at all, and neither is max=0.
+    /// </summary>
+    /// <param name="said">The Keep-Alive of each answer to one request after the other, all over one connection ("-": none).</param>
+    /// <param name="keepaliveMs">The upstream's own.</param>
+    /// <param name="least">How many milliseconds behind its last answer the connection is there at least.</param>
+    /// <param name="most">When it is gone; a machine that stands still for a second gets two more tries.</param>
+    [Theory]
+    [InlineData("timeout=3, max=5", 60_000, 2_000, 3_000)]
+    [InlineData("timeout=60|timeout=2", 60_000, 1_000, 2_000)]
+    [InlineData("timeout=2|-", 60_000, 1_000, 2_000)]
+    [InlineData("timeout=2|timeout=30", 1_500, 1_500, 25_000)]
+    [InlineData("timeout=1", 60_000, 0, 1_000)]
+    [InlineData("-|timeout=1", 60_000, 0, 1_000)]
+    [InlineData("timeout=9, max=0", 60_000, 0, 1_000)]
+    public void LeavesAnIdleConnectionBeforeItsServerDoes(string said, uint keepaliveMs, int least, int most)
+    {
+        Platform.RequireLinuxX64();
+        string[] words = said.Split('|');
+        double lived = 0;
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            var gone = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var upstream = new RawUpstream((socket, number) =>
+            {
+                long answered = 0;
+                foreach (string word in words)
+                {
+                    RawUpstream.ReadHead(socket);
+                    answered = Stopwatch.GetTimestamp();
+                    socket.Send(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n{(word == "-" ? "" : $"Keep-Alive: {word}\r\n")}\r\n{number}"));
+                }
+
+                if (socket.Receive(new byte[1]) == 0)
+                {
+                    gone.TrySetResult(Stopwatch.GetElapsedTime(answered).TotalMilliseconds);
+                }
+            });
+            using var engine = new PostEngine(workers: 1);
+            nint up = TestProxy.Upstream(upstream.Port, o => o with { KeepaliveMs = keepaliveMs });
+            try
+            {
+                foreach (string _ in words)
+                {
+                    Assert.Equal(0, engine.Post(up, "GET", "/"));
+                    Assert.Equal("1", engine.Wait(1)[0].Body);
+                }
+
+                Assert.True(gone.Task.Wait(30_000, TestContext.Current.CancellationToken), "the connection was kept");
+                lived = gone.Task.Result;
+            }
+            finally
+            {
+                Native.UpstreamDestroy(up);
+            }
+
+            Assert.True(lived >= least - 20, $"closed after {lived:F0} ms");     // (the worker's clock is up to a tick behind)
+            if (lived < most)
+            {
+                return;
+            }
+        }
+
+        Assert.Fail($"closed after {lived:F0} ms, three times");
     }
 
     /// <summary>
