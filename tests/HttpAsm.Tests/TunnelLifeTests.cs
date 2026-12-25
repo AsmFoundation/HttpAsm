@@ -708,7 +708,8 @@ public sealed class TunnelLifeTests
                     }
                 }
 
-                // HTTP/1.1's dial goes with its request; one that is shared stays for whoever comes next, until its server's end.
+                // HTTP/1.1's dial goes with its request; one that is shared stays for whoever comes next: for five seconds (UpstreamH2TlsTests.GivesUpADialItsFirstRequestLeft),
+                // or until its server's end, which comes first here.
                 if (stop || (!streams && step != Step.OriginsTls))
                 {
                     Assert.True(ended.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken), $"the connection stayed open: streams {streams}, stop {stop}");

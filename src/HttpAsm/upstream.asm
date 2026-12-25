@@ -6835,6 +6835,12 @@ ha_up_expire:
     mov     rax, [r12 + UPX + upx.h2]
     test    rax, rax
     jz      .dial_failed
+    mov     rcx, [rax + uh2.left_due]
+    test    rcx, rcx
+    jz      .dial_kept
+    cmp     rcx, [rbx + worker.now_ms]
+    jbe     .dial_left
+.dial_kept:
     test    dword [rax + uh2.flags], UH2F_RACE
     jz      .dial_failed
     mov     rdi, r12
@@ -6855,6 +6861,10 @@ ha_up_expire:
     mov     rdi, r12
     mov     esi, -ETIMEDOUT
     call    up_fail
+    jmp     .timers
+.dial_left:
+    mov     rdi, r12
+    call    ha_uh2_give_up                  ; (C5) one of HTTP/2's whose first request left it a while ago: no failure, nobody's
     jmp     .timers
 .idle_over:
     mov     rdi, r12

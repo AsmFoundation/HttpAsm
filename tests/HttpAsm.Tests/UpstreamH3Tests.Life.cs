@@ -344,6 +344,55 @@ public sealed unsafe partial class UpstreamH3Tests
     }
 
     /// <summary>
+    /// (C5) A dial whose server says nothing is given up five seconds after the request that began it was cancelled, long before its window, a minute, or QUIC's idle timeout,
+    /// half of one: one that waits on it hears nothing of that and begins the next, from a socket of its own; with nobody waiting none is begun until a request comes, which does not
+    /// find the old one there.
+    /// </summary>
+    /// <param name="others">A second request waits on the dial.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void GivesUpADialItsFirstRequestLeft(bool others)
+    {
+        Platform.RequireLinuxX64();
+        using var silent = new UdpProbe();
+        using var config = new H3UpstreamConfig();
+        using var engine = new H2Engine();
+        nint upstream = config.Upstream(silent.Port, o => o with { ConnectTimeoutMs = 60_000 });
+        try
+        {
+            H2Call first = engine.Send(upstream, "GET", "/first");
+            H2Call? second = others ? engine.Send(upstream, "GET", "/second") : null;
+            Assert.True(SpinWait.SpinUntil(() => silent.Clients == 1, 10_000), "the dial never came");
+            var clock = Stopwatch.StartNew();
+            Assert.Equal(0, engine.Cancel(first));
+            first.Wait();
+            Assert.Equal(Ecanceled, first.Error);
+            if (second == null)
+            {
+                Pause.AtLeast(6_000);
+                Assert.Equal(1, silent.Clients);
+                second = engine.Send(upstream, "GET", "/second");
+                Assert.True(SpinWait.SpinUntil(() => silent.Clients == 2, 3_000), "it waits on the old dial");
+            }
+            else
+            {
+                Assert.True(SpinWait.SpinUntil(() => silent.Clients == 2, 15_000), "the dial went on");
+                Assert.InRange(clock.ElapsedMilliseconds, 4_900, 12_000);
+            }
+
+            Assert.Equal(-1, second.Status);
+            Assert.Equal(0, second.Error);
+            Assert.Equal(0, engine.Cancel(second));
+            second.Wait();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
     /// The worker's stop: an idle connection closes at once (H3_NO_ERROR), a request on its way is answered within the
     /// stop's grace, one the origin never answers and one still dialling end -ECANCELED, a streamed body its reader never
     /// took too; and an upstream destroyed under its connections lets them finish.

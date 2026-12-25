@@ -1919,12 +1919,14 @@ struc uh2
     .secret:            resq 1  ; (C5) requests' credentials (UST_SECRET) stand among the output's first octets, up to here, in HEADERS that wait or
                                 ; that left: wiped as the output empties (uh2_flush), grows or goes (connection.asm); 0: none. (The output
                                 ; is one buffer for as long as the connection lives: nothing else would ever write over them for sure)
+    .left_due:          resq 1  ; (C5) while it dials: when it is given up, the request that began it having left (uh2_left); 0: that one waits yet
 endstruc
 ; Sizes of both multiplexed protocols (C4a: here from uh2.asm)
 UH2_LIST_SIZE       equ 65536       ; our SETTINGS_MAX_HEADER_LIST_SIZE: .NET's MaxResponseHeadersLength, 64 KiB
 UH2_SPACE           equ 65536       ; the decoder's strings: a list within UH2_LIST_SIZE fits
 UH2_FIELDS          equ HTTPASM_CLIENT_FIELDS       ; a section's records (conn.fields' room)
 UH2_UNSERVED_AGAIN  equ 3           ; (C5) a request that its server did not process goes again this many times: .NET's MaxConnectionFailureRetries
+UH2_LEFT_MS         equ 5000        ; (C5) a dial goes on this long without the request that began it: .NET's PendingConnectionTimeoutOnRequestCompletion
 UH2_REQUEST_FIELDS  equ HTTPASM_CLIENT_FIELDS - 4   ; a request head's fields parsed back: room for 4 pseudo-fields
 ; uh2.flags
 UH2F_SETTINGS_SEEN  equ 1       ; the server's preface (its first SETTINGS) came
@@ -2355,6 +2357,7 @@ extern ha_uh2_fail          ; (rdi = conn, esi = error, edx = kind UF_*): up_fai
 extern ha_uh2_closing       ; (rdi = conn): up_close's part: out of its slot, the gathered block freed
 extern ha_uh2_stop          ; (rdi = conn): the worker stops (or its upstream lost its owners)
 extern ha_uh2_cancel        ; (rdi = conn, rsi = context) -> eax 1: it carried the posted request, now cancelled
+extern ha_uh2_give_up       ; (rdi = conn, dialling): (C5) uh2.left_due came: the dial ends, who waits on it begins another
 extern ha_uh2_cancel_detached ; (rdi = worker, rsi = context): (C4h) the same for a stream whose end came first: on no connection
 extern ha_uh2_control       ; (rdi = usend): (C3a step 2) stream_control's resume or read of an HTTP/2 stream
 extern ha_uh2_drain         ; (rdi = usend): (C3a step 2) stream_control's drain of an HTTP/2 stream

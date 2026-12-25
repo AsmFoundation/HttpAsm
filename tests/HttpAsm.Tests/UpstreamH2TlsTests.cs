@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text;
 
 namespace HttpAsm.Tests;
@@ -14,7 +15,7 @@ namespace HttpAsm.Tests;
 /// connections); a member requiring HTTP/2 refused by such a server, its requests failed, none sent again; an
 /// HTTP/1.1-dialled connection adopted when its server chooses h2; the server's KeyUpdate followed mid-connection; its
 /// close_notify ending the connection; a record that does not open failing it with the TLS failure's code; and create's
-/// rules for the new member. (Step 5) The registry's rows these prove: HTTP/2 over TLS only by ALPN (RFC 9113 3.3), and
+/// rules for the new member. (C5) A dial that hangs ending five seconds after the request that began it left it. (Step 5) The registry's rows these prove: HTTP/2 over TLS only by ALPN (RFC 9113 3.3), and
 /// the server name sent on such a connection (9.2).
 /// Heap=checked: CI runs the class again under glibc's checked allocator (tests/run-linux.sh's run_heap).
 /// </summary>
@@ -26,6 +27,12 @@ public sealed unsafe class UpstreamH2TlsTests
 
     /// <summary>-EPROTO.</summary>
     private const int Eproto = -71;
+
+    /// <summary>-ETIMEDOUT.</summary>
+    private const int Etimedout = -110;
+
+    /// <summary>-ECANCELED.</summary>
+    private const int Ecanceled = -125;
 
     /// <summary>Each protocol list as an engine's configuration points at it, kept for the process's life: a server
     /// configuration reads its list by pointer for as long as its connection runs, and the bridges end on their own
@@ -764,6 +771,230 @@ public sealed unsafe class UpstreamH2TlsTests
             Native.UpstreamDestroy(upstream);
         }
     }
+
+    /// <summary>
+    /// (C5) A dial that hangs - its server takes the connection and says nothing to TLS's hello - goes on for five seconds once the request that began it was
+    /// cancelled, as .NET's handler lets such an attempt, and then ends, in a window of a minute. Who came to wait on it meanwhile hears nothing of that and is
+    /// answered over the next connection, one for all of them; with nobody waiting none is dialled, until a request comes. The member does not rest, as it would
+    /// after a dial that failed: the next one begins at once without HTTPASM_UPSTREAM_FAIL_FAST too. (Until 2026-12-25 it went on to the end of its window, and
+    /// where a program sets none, as HttpAsmHandler's default is, every request to that server waited on it for good.)
+    /// </summary>
+    /// <param name="others">Two more requests wait on the dial when its first is cancelled.</param>
+    /// <param name="failFast">With HTTPASM_UPSTREAM_FAIL_FAST.</param>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void GivesUpADialItsFirstRequestLeft(bool others, bool failFast)
+    {
+        Platform.RequireLinuxX64();
+        var clock = Stopwatch.StartNew();
+        long ended = 0;
+        using RawH2Origin origin = Echoing();
+        using var wire = new ScriptedProxy(hop =>
+        {
+            if (hop.Number > 1)
+            {
+                hop.Relay(origin.Port);
+                return;
+            }
+
+            hop.Socket.ReceiveTimeout = 0;                          // (silent for as long as it takes the client to go)
+            hop.ReadToEnd();
+            Volatile.Write(ref ended, clock.ElapsedMilliseconds);
+        });
+        using var config = new HttpsClientConfig(["h2"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(wire.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer,
+            change: o => o with { ConnectTimeoutMs = 60_000, Flags = failFast ? UpstreamAbi.FailFast : 0 });
+        try
+        {
+            H2Call first = engine.Send(upstream, "GET", "/first");
+            H2Call[] waiting = others ? [engine.Send(upstream, "GET", "/second"), engine.Send(upstream, "GET", "/third")] : [];
+            Assert.True(SpinWait.SpinUntil(() => wire.Connections == 1, 10_000), "the dial never came");
+            Pause.AtLeast(50);
+            long left = clock.ElapsedMilliseconds;
+            Assert.Equal(0, engine.Cancel(first));
+            first.Wait();
+            Assert.Equal(Ecanceled, first.Error);
+            foreach (H2Call call in waiting)
+            {
+                call.Wait();
+            }
+
+            Assert.Equal(others ? [(0, "/second"), (0, "/third")] : [], waiting.Select(c => (c.Error, c.BodyText)));
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref ended) != 0, 15_000), "the dial went on");
+            Assert.InRange(Volatile.Read(ref ended) - left, 4_900, 12_000);
+            Assert.Equal(others ? 2 : 1, wire.Connections);
+            H2Call next = engine.Send(upstream, "GET", "/next");
+            next.Wait();
+            Assert.Equal((0, "/next"), (next.Error, next.BodyText));
+            Assert.Equal(2, wire.Connections);
+            origin.AssertNoFailures();
+            wire.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C5) What ends no dial: the cancel of a request that only came to wait on it, however long its server is silent, for the one that began it waits still; and the
+    /// cancel of that one, when the server speaks within the five seconds: who waits is answered over it.
+    /// </summary>
+    /// <param name="first">The request that began the dial is the one cancelled.</param>
+    /// <param name="silentMs">How long after it the server says nothing.</param>
+    [Theory]
+    [InlineData(false, 6_000)]
+    [InlineData(true, 2_000)]
+    [InlineData(true, 3_500)]
+    public void KeepsADialThatMayServeYet(bool first, int silentMs)
+    {
+        Platform.RequireLinuxX64();
+        using RawH2Origin origin = Echoing();
+        using var speaks = new ManualResetEventSlim();
+        using var wire = new ScriptedProxy(hop =>
+        {
+            speaks.Wait(20_000);
+            hop.Relay(origin.Port);
+        });
+        using var config = new HttpsClientConfig(["h2"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(wire.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer, change: o => o with { ConnectTimeoutMs = 60_000 });
+        try
+        {
+            H2Call[] calls = [engine.Send(upstream, "GET", "/0"), engine.Send(upstream, "GET", "/1")];
+            Assert.True(SpinWait.SpinUntil(() => wire.Connections == 1, 10_000), "the dial never came");
+            Pause.AtLeast(50);
+            H2Call cancelled = calls[first ? 0 : 1], stays = calls[first ? 1 : 0];
+            Assert.Equal(0, engine.Cancel(cancelled));
+            cancelled.Wait();
+            Assert.Equal(Ecanceled, cancelled.Error);
+            Pause.AtLeast(silentMs);
+            Assert.Equal(-1, stays.Status);
+            speaks.Set();
+            stays.Wait();
+            Assert.Equal((0, first ? "/1" : "/0"), (stays.Error, stays.BodyText));
+            Assert.Equal(1, wire.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C5) A dial's own window, where it ends before the five seconds, is its member's failure as ever: the request that waits hears it, though the one that began the
+    /// dial was cancelled.
+    /// </summary>
+    [Fact]
+    public void FailsALeftDialAtItsOwnWindow()
+    {
+        Platform.RequireLinuxX64();
+        using var wire = new ScriptedProxy(hop =>
+        {
+            hop.Socket.ReceiveTimeout = 0;
+            hop.ReadToEnd();
+        });
+        using var config = new HttpsClientConfig(["h2"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(wire.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer, change: o => o with { ConnectTimeoutMs = 1_000 });
+        try
+        {
+            var clock = Stopwatch.StartNew();
+            H2Call first = engine.Send(upstream, "GET", "/first"), second = engine.Send(upstream, "GET", "/second");
+            Assert.True(SpinWait.SpinUntil(() => wire.Connections == 1, 10_000), "the dial never came");
+            Assert.Equal(0, engine.Cancel(first));
+            first.Wait();
+            second.Wait();
+            Assert.Equal((Ecanceled, DialError.Of(Etimedout)), (first.Error, second.Error));
+            Assert.InRange(clock.ElapsedMilliseconds, 990, 4_500);
+            Assert.Equal(1, wire.Connections);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C5) One connection more (HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS) that hangs, and whose request the first one takes when a stream ends there: it is given
+    /// up as one whose request was cancelled, five seconds later. (.NET's handler: "Request served by another connection".) Else none more would ever be dialled.
+    /// </summary>
+    [Fact]
+    public void GivesUpADialWhoseRequestWasServedElsewhere()
+    {
+        Platform.RequireLinuxX64();
+        var clock = Stopwatch.StartNew();
+        long ended = 0;
+        using var release = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((3, 1));                                 // SETTINGS_MAX_CONCURRENT_STREAMS 1
+            while (peer.ReadRequest() is { } request)
+            {
+                if (request.Pseudo(":path") == "/held")
+                {
+                    release.Wait(10_000);
+                }
+
+                peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes(request.Pseudo(":path")));
+            }
+        }, tls: _ => Engine("h2"));
+        using var wire = new ScriptedProxy(hop =>
+        {
+            if (hop.Number != 2)
+            {
+                hop.Relay(origin.Port);
+                return;
+            }
+
+            hop.Socket.ReceiveTimeout = 0;
+            hop.ReadToEnd();
+            Volatile.Write(ref ended, clock.ElapsedMilliseconds);
+        });
+        using var config = new HttpsClientConfig(["h2"]);
+        using var engine = new H2Engine();
+        nint upstream = Upstream(wire.Port, UpstreamAbi.MemberTls | UpstreamAbi.MemberH2c, config.Pointer, UpstreamAbi.MultipleHttp2Connections,
+            change: o => o with { ConnectTimeoutMs = 60_000, KeepaliveMs = 60_000 });
+        try
+        {
+            H2Call warm = engine.Send(upstream, "GET", "/warm");
+            warm.Wait();
+            Assert.Equal("/warm", warm.BodyText);
+            H2Call held = engine.Send(upstream, "GET", "/held"), other = engine.Send(upstream, "GET", "/other");
+            Assert.True(SpinWait.SpinUntil(() => wire.Connections == 2, 10_000), "no other connection was dialled");
+            Pause.AtLeast(50);
+            long left = clock.ElapsedMilliseconds;
+            release.Set();
+            held.Wait();
+            other.Wait();
+            Assert.Equal(((0, "/held"), (0, "/other")), ((held.Error, held.BodyText), (other.Error, other.BodyText)));
+            Assert.Equal(0, Volatile.Read(ref ended));
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref ended) != 0, 15_000), "the dial went on");
+            Assert.InRange(Volatile.Read(ref ended) - left, 4_900, 12_000);
+            Assert.Equal(2, wire.Connections);
+            origin.AssertNoFailures();
+            wire.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>An origin over TLS that chooses h2 and answers each request with its target.</summary>
+    /// <returns>It.</returns>
+    private static RawH2Origin Echoing() => new((peer, _) =>
+    {
+        peer.Handshake();
+        while (peer.ReadRequest() is { } request)
+        {
+            peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes(request.Pseudo(":path")));
+        }
+    }, tls: _ => Engine("h2"));
 
     /// <summary>Serves a connection whose server chose http/1.1: each request's head read raw and answered "h1 " and its
     /// target, kept alive, until the client closes.</summary>

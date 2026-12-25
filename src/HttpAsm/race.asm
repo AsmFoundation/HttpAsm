@@ -512,7 +512,8 @@ ha_race_hold:
 .end:
 
 ; -----------------------------------------------------------------------------
-; ha_race_tls: TCP's side holds no longer: TLS's handshake starts, its timer the dial's window again.
+; ha_race_tls: TCP's side holds no longer: TLS's handshake starts, its timer the dial's window again - (C5) or what is left of its time, when
+;   the request that began the race left it meanwhile (uh2_left).
 ;   In: rdi = conn (US_HELD). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_race_tls:function hidden (ha_race_tls.end - ha_race_tls)
@@ -524,6 +525,13 @@ ha_race_tls:
     mov     rax, [rax + upool.upstream]
     mov     esi, [rax + upstream.connect_ms]
     add     rsi, [rbx + UPX + upx.born_ms]
+    mov     rcx, [rbx + UPX + upx.h2]
+    mov     rcx, [rcx + uh2.left_due]
+    test    rcx, rcx
+    jz      .window
+    cmp     rsi, rcx
+    cmova   rsi, rcx
+.window:
     call    ha_up_heap_set
     mov     rdi, rbx
     pop     rbx

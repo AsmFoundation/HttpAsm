@@ -10414,7 +10414,7 @@ typedef enum httpasm_upstream_proxy_kind {
  *
  * It may be called until every server whose workers carried the upstream's requests has stopped (httpasm_server_stop
  * returned), and not after: context has to last as long. Releasing the upstream ends no dial, and one of HTTP/2's outlives
- * the requests that began it, to the end of its window.
+ * the request that began it, by five seconds at most (connect_timeout_ms).
  *
  * Footgun: it runs inside the worker's loop, for several dials at once when several workers dial: be quick, and answer
  * from another thread what takes time. Return 1 without ever answering, and the dial holds its requests to the end of
@@ -10471,7 +10471,12 @@ typedef struct httpasm_upstream_options {
     uint32_t member_count;              /* 1 to 64 */
     httpasm_upstream_policy policy;
     uint32_t connect_timeout_ms;        /* a dial that takes longer fails (the member rests);
-                                           default 3000 */
+                                           default 3000. (C5) HTTP/2's and HTTP/3's requests share
+                                           one: when the request that began it is cancelled it goes
+                                           on for the others, or for the next, but five seconds at
+                                           most, as .NET's handler has it. Then it ends without
+                                           failing: the member does not rest, and the requests that
+                                           wait for it begin another, their own */
     uint32_t response_timeout_ms;       /* the response head must come within this of the request
                                            leaving, and a body must keep moving within it, the
                                            request's as well as the answer's; default 30000 */

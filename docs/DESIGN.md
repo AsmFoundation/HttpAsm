@@ -13668,7 +13668,7 @@ What a program catches, held to .NET's handler case by case (`HttpClientProxyTes
 | a reset in CONNECT's place is `Unknown` | `ResponseEnded`, as a close is (`TellsWhatAProxyDidInsteadOfAnswering`) | the library tells a close and a reset alike, and both say that no answer came |
 | a CONNECT that the proxy closed on is sent sixteen times | once (the same) | a new connection's close is the proxy's word on the request |
 | an https proxy hears nothing of the protocol it is asked in | hears http/1.1 by ALPN (`SaysWhatItAsksAProxyIn`) | a proxy that speaks HTTP/2 too must know (RFC 7301) |
-| goes on with a dial for five seconds after its only request was cancelled | ends it at once (`EndsARequestThatWaitsBehindAProxy`) | nobody waits for it |
+| goes on with a dial for five seconds after its only request was cancelled | HTTP/1.1's ends at once (`EndsARequestThatWaitsBehindAProxy`), HTTP/2's goes on as long (`BeginsAnewWhereAWayCameToNothing`) | nobody waits for the one; the next request may use the other |
 | is refused by a proxy that wants credentials at each request it reads and at each tunnel | once for the handler's life (`SendsUnaskedWhatTheProxyTook`, `SharesItBetweenRequestsAndTunnels`) | whatever goes through a proxy is one space (RFC 7617 2.2) |
 | names "/" as Digest's uri in a CONNECT | names the CONNECT's own target (`LetsTheUserThrough`) | RFC 7616 3.4.6; curl does |
 | writes what it tells a proxy into the program's request, and sends it once more with what it tells the server | each sending has its own, and the program's request stays as it was (`AnswersTheProxyAndTheServer`, `PutsItsCredentialsInThePlaceOfTheProgramsField`) | a proxy that counts refuses the copy, and in the middle of a server's NTLM that ends the request |
@@ -13676,3 +13676,22 @@ What a program catches, held to .NET's handler case by case (`HttpClientProxyTes
 | leaves what NTLM tells an https proxy unbound | binds it to the proxy's certificate (`BindsItsMessagesToTheProxysCertificate`) | as what it tells a server (RFC 5929) |
 | asks the program's credentials twice for one answer | once (`AsksForCredentialsByTheProxysAddress`) | they may ask a person |
 | a tunnel's request given up while the program's credentials think waits for them | ends at once (`IsGivenUpWhileTheCredentialsThink`) | the dial asks them, not the request |
+
+**C5, the wire read again** (2026-12-25, branch `c5-r-wire`: f038d4a9, 6338b46c and what follows them). Somebody who had written none of it read the tunnels, the connections that wait for a request, the idle workers, and what
+C5 changed in the two clients, and looked for what no test asked. Each finding is a test that failed before its mend.
+
+- **A timer that was another state's.** An open upstream connection has one timer, whatever it does. While a whole request left, that was still the timer of what the connection had done before: what was left of the dial's window, or
+  of the keep-alive's. A content that took longer failed with -ETIMEDOUT as it moved (`GivesARequestTheTimeItNeedsToLeave`). Now `up_write` sets the response window wherever the socket is full, as an upload's pieces always did.
+  HTTP/2 had the fault in another shape: a stream's window went by the server's frames alone, and a server that opened its windows wide sends none before its answer (`GivesAContentTheTimeItNeedsToLeave`). HTTP/3's goes by
+  acknowledgments, which come.
+- **What is said while nobody listens.** `on_tunnel`'s answer may take as long as somebody types a password, and nobody reads the proxy's connection meanwhile. What came over it was then taken for the answer to the CONNECT that had
+  not gone yet: the 408 with which HAProxy closes on a client that is silent for too long, or whatever lay behind a refusal's content (`TakesNothingSaidMeanwhileForAnAnswer`). `tunnel_look` looks before it goes, as `up_dispatch` and
+  `ha_pin_take` do before a request takes a connection that idled (RFC 9112 9.2). Anything there moves the dial to another connection.
+- **A dial that nobody who began it waits for.** HTTP/2's requests join a dial that is on its way, and it went on to the end of its window whoever was cancelled meanwhile. `HttpAsmHandler` sets no window, for .NET's handler has none. So
+  one proxy that said nothing to a CONNECT, or one server that said nothing to a hello, held every later request to that origin for good, each until its own timeout. Now the dial has five seconds more once its oldest
+  request leaves it (`uh2_left`: cancelled, or taken by another connection), and then it is given up (`ha_uh2_give_up`). That is .NET's rule and its number (`PendingConnectionTimeoutOnRequestCompletion`).
+  - *Why not at once:* the others that wait may be served by it still, and so may the next request: a retry that finds the handshake half done is the usual case. HTTP/1.1's dial has one request, and ends with it.
+  - *Why it is no failure:* a member's failure is judged by its own window, which its caller chose. Who waits here chose nothing, and only found this dial on its way. So the member does not rest, no request hears an error, no attempt
+    counts, and the first of those that wait begins the next dial, which has a first request again.
+  - *A race* (C4c) keeps its requests on QUIC's side, which has a window of ten seconds; the time is TCP's side's, which is dialled anew at once when somebody waits. A dial of HTTP/3 alone has it for itself.
+  - *Looked at and left:* a time for each request that waits, as if each had begun the dial. A server slower than that would never be reached by requests that come faster.

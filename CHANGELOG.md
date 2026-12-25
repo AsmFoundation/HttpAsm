@@ -16,6 +16,12 @@ A QUIC connection could lose the place of a stream that was over. It took an ack
 at a time, and a client had one stream fewer of its own. Of a connection that allows a hundred requests at a time one of the hundred was gone each time; one that allows a single request stood still, and every later one waited until its timeout.
 It was so in everything here that speaks QUIC: the server, both HTTP/3 clients, and the core for whoever drives it. The place is free now when the call that tells the stream's end returns, wherever the stream stood in line. Not released yet.
 
+### Fixed: a connect that hangs held every later request to its server (2026-12-25)
+
+HTTP/2's requests to a server wait for one connect, and it went on to the end of its window when the request that began it was cancelled. Where no window is set for a connect (`HttpAsmHandler` sets none by default, as .NET's handler), a server that
+took the connection and then said nothing, or a proxy that said nothing to a CONNECT, held every later request to that server until its own timeout, for as long as the connection stood. Such a connect ends now five seconds after the request that
+began it was cancelled, or was served by another connection, as with .NET's handler; the requests that wait for it begin another, and hear nothing of it. In the C ABI too, for HTTP/2 and HTTP/3 (`connect_timeout_ms`). Not released yet.
+
 ### Added: redirects, cookies, credentials, proxies and content codings in the `HttpClient` handler (2026-12-25)
 
 `HttpAsmHandler` does above the connection what an application expects of .NET's handler. Each part began as .NET's own code (dotnet/runtime v10.0.16, MIT: `THIRD-PARTY-NOTICES.txt`); what computes in it is the

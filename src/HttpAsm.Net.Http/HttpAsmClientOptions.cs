@@ -51,6 +51,8 @@ public sealed class HttpAsmClientOptions
     /// proxy, what the proxy asks and hears, the tunnel, and the server's TLS handshake in it. A name that has to be looked up first gets as long again for that,
     /// where .NET's handler counts both together.
     /// </summary>
+    /// <remarks>(C5) A connect that hangs and that HTTP/2's or HTTP/3's requests share ends without this too: five seconds after the request that began it was cancelled,
+    /// or went over another connection, as .NET's handler ends one. The requests that wait for it hear nothing of that, and begin another.</remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set to zero, to a negative span other than
     /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>
     public TimeSpan ConnectTimeout
