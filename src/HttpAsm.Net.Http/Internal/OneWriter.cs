@@ -2,8 +2,8 @@ namespace HttpAsm.Net.Http.Internal;
 
 /// <summary>
 /// (M5's client, C5) Who is at a request's content: the streams that a content writes itself into (<see cref="UploadBody"/>, <see cref="RequestBody"/>) take one writer at a time, as every stream does, and this is what holds them to it. A second write
-/// beside one that goes on is refused by name (<see cref="InvalidOperationException"/>); a flush beside a write - a timer's, that sends what a content wrote so far - is left to the writer, who does it as it leaves; and the content's end
-/// waits for a write that nobody waited for.
+/// beside one that goes on is refused by name (<see cref="InvalidOperationException"/>); a flush beside a write - a timer's, that sends what a content wrote so far, or a worker's - is left to the writer, who does it as it leaves, and one beside
+/// another flush to whoever does that; and the content's end waits for a write that nobody waited for.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -25,11 +25,15 @@ internal struct OneWriter
     /// <summary>A write goes on, and somebody asked for a flush meanwhile: the writer owes it (<see cref="LeaveWrite"/>).</summary>
     private const int WritingFlushOwed = 2;
 
-    /// <summary>A flush goes on: it waits for nothing, so whoever comes meanwhile waits for it awake.</summary>
+    /// <summary>A flush goes on: it waits for nothing, so a write that comes meanwhile waits for it awake.</summary>
     private const int Flushing = 3;
 
+    /// <summary>A flush goes on, and somebody asked for another meanwhile: whoever flushes owes it (<see cref="LeaveFlush"/>). It cannot be passed over, though nothing was written since: a worker asks for one because room came for what a flush had left, and
+    /// the one that goes on may have looked a moment before there was any.</summary>
+    private const int FlushingFlushOwed = 4;
+
     /// <summary>The content ended (<see cref="TryEnd"/>): nobody comes in any more.</summary>
-    private const int Ended = 4;
+    private const int Ended = 5;
 
     /// <summary>One of the states above.</summary>
     private int _state;
@@ -59,15 +63,24 @@ internal struct OneWriter
 
     /// <summary>A write ends, or the flush that its writer owed is done: called again after it, until nothing is owed.</summary>
     /// <returns>True where somebody asked for a flush meanwhile: the caller is still in, flushes, and calls this again.</returns>
-    internal bool LeaveWrite()
+    internal bool LeaveWrite() => Leave(Writing);
+
+    /// <summary>A flush ends, or the one that was asked for beside it is done: called again after that, until nothing is owed.</summary>
+    /// <returns>True where somebody asked for a flush meanwhile: the caller is still in, flushes again, and calls this again.</returns>
+    internal bool LeaveFlush() => Leave(Flushing);
+
+    /// <summary>Whoever is in leaves, unless a flush is owed.</summary>
+    /// <param name="mine">What it does there, <see cref="Writing"/> or <see cref="Flushing"/>.</param>
+    /// <returns>True where one is: the caller is in still, as before, and owes it no more once it has done it.</returns>
+    private bool Leave(int mine)
     {
-        if (Interlocked.CompareExchange(ref _state, Free, Writing) == Writing)
+        if (Interlocked.CompareExchange(ref _state, Free, mine) == mine)
             return false;
-        Volatile.Write(ref _state, Writing);                                // (WritingFlushOwed: nobody else changes that)
+        Volatile.Write(ref _state, mine);                                   // (a flush is owed: nobody else changes that)
         return true;
     }
 
-    /// <summary>A flush begins, unless somebody else sees to it: the writer who is in, or a flush that goes on already - what was written before this call, was written before that one came in.</summary>
+    /// <summary>A flush begins, unless somebody else sees to it: whoever is in, a writer or another flush, does it as it leaves.</summary>
     /// <returns>True where the caller flushes, and then leaves (<see cref="LeaveFlush"/>); false where there is nothing for it to do, behind the content's end too, as with .NET's streams.</returns>
     internal bool TryEnterFlush()
     {
@@ -81,14 +94,15 @@ internal struct OneWriter
                     if (Interlocked.CompareExchange(ref _state, WritingFlushOwed, Writing) == Writing)
                         return false;
                     break;                                                  // (the writer left between the two looks: again)
+                case Flushing:
+                    if (Interlocked.CompareExchange(ref _state, FlushingFlushOwed, Flushing) == Flushing)
+                        return false;
+                    break;                                                  // (that flush was over by the second look: again)
                 default:
                     return false;
             }
         }
     }
-
-    /// <summary>A flush ends.</summary>
-    internal void LeaveFlush() => Volatile.Write(ref _state, Free);         // (nobody changes Flushing but whoever set it)
 
     /// <summary>No new write is let in from here on. The one that goes on may finish.</summary>
     internal void Close() => _closing = true;

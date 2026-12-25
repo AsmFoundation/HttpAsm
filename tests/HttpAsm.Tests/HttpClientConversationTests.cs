@@ -517,6 +517,226 @@ public sealed class HttpClientConversationTests
         server.AssertNoFailures();
     }
 
+    /// <summary>
+    /// Whoever flushes does not wait for the server to take what was flushed: what cannot leave yet stays, and goes with what is written after it. So a content of 20,000 octets that flushes each of them is through before its server gives room for the first one, and then
+    /// they come in a few frames, each in its place. (Until 2026-12-26 every flush handed over a piece of its own, of which there are four, and the fifth octet waited until the first one had left.)
+    /// </summary>
+    /// <param name="awaited">The content awaits each write and each flush; else it does both as older ones do, without.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FlushWithoutWaitingForRoom(bool awaited)
+    {
+        Platform.RequireLinuxX64();
+        using var said = new ManualResetEventSlim();
+        byte[] came = [];
+        int frames = 0;
+        using var server = new RawH2Origin((peer, _) =>
+        {
+            int stream = SecondWithoutRoom(peer);
+            Assert.True(said.Wait(20_000), "the content waits for room");
+            peer.SendU32(H2Peer.WindowUpdate, stream, 1 << 20);
+            using var all = new MemoryStream();
+            for (bool ends = false; !ends; frames++)
+            {
+                H2Frame frame = peer.ExpectFrame(H2Peer.Data);
+                all.Write(frame.Payload);
+                ends = (frame.Flags & H2Peer.EndStream) != 0;
+            }
+
+            came = all.ToArray();
+            peer.Respond(stream, 200, []);
+            peer.WaitForClose();
+        });
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 })) { DefaultRequestVersion = HttpVersion.Version20, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact };
+        string address = $"http://127.0.0.1:{server.Port}/";
+        (await client.GetAsync(address, Ends)).Dispose();
+        byte[] octets = new byte[20_000];
+        new Random(1226).NextBytes(octets);
+        (await client.PostAsync(address, new Flushing(octets, awaited, said), Ends)).Dispose();
+        Assert.Equal(octets, came);
+        Assert.InRange(frames, 1, 8);
+        server.AssertNoFailures();
+    }
+
+    /// <summary>What a flush left, for nothing could leave, goes as soon as something does, though the content says nothing more: it waits for its server, which waits for everything that was flushed.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task SendWhatAFlushLeftAsSoonAsThereIsRoom()
+    {
+        Platform.RequireLinuxX64();
+        using var said = new ManualResetEventSlim();
+        byte[] came = [];
+        using var server = new RawH2Origin((peer, _) =>
+        {
+            int stream = SecondWithoutRoom(peer);
+            Assert.True(said.Wait(20_000), "the content waits for room");
+            Assert.True(peer.NoDataFor(10 * UploadBody.Patience));          // (by now the handler's timer has gone off, and found no room either: it is not what sends the rest below)
+            peer.SendU32(H2Peer.WindowUpdate, stream, 1 << 20);
+            using var all = new MemoryStream();
+            while (all.Length < 100)
+            {
+                all.Write(peer.ExpectFrame(H2Peer.Data).Payload);
+            }
+
+            came = all.ToArray();
+            peer.Respond(stream, 200, []);
+            peer.WaitForClose();
+        });
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 })) { DefaultRequestVersion = HttpVersion.Version20, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact };
+        string address = $"http://127.0.0.1:{server.Port}/";
+        (await client.GetAsync(address, Ends)).Dispose();
+        var content = new Spoken();
+        Task<HttpResponseMessage> sending = client.PostAsync(address, content, Ends);
+        byte[] octets = [.. Enumerable.Range(0, 100).Select(i => (byte)i)];
+        foreach (byte octet in octets)
+        {
+            await content.SayAsync([octet]).WaitAsync(TimeSpan.FromSeconds(10), Ends);
+        }
+
+        said.Set();
+        (await sending).Dispose();
+        content.End();
+        Assert.Equal(octets, came);
+        server.AssertNoFailures();
+    }
+
+    /// <summary>
+    /// What a content did not flush waits for more to go with it, though the pieces before it come back: only what was flushed, and had to stay, goes with one of those. (Whoever writes much without a flush would have it leave in as many small pieces as the worker has
+    /// turns.) Three octets leave in pieces of their own here, a fourth one stays and has its piece filled up behind it, and the seven after that are nobody's to send while the four come back. The content is through when its method comes back, so the handler's timer
+    /// does not run beside it.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task KeepWhatNobodyFlushed()
+    {
+        Platform.RequireLinuxX64();
+        const int must = 3 + UploadBody.PieceSize, rest = 7;
+        using var said = new ManualResetEventSlim();
+        using var heard = new ManualResetEventSlim();
+        int came = 0;
+        bool early = true;
+        using var server = new RawH2Origin((peer, _) =>
+        {
+            int stream = SecondWithoutRoom(peer);
+            Assert.True(said.Wait(20_000), "the content waits for room");
+            peer.SendU32(H2Peer.WindowUpdate, stream, 1 << 30);
+            peer.SendU32(H2Peer.WindowUpdate, 0, 1 << 30);
+            while (came < must)
+            {
+                came += peer.ExpectFrame(H2Peer.Data).Payload.Length;
+            }
+
+            early = came != must || !peer.NoDataFor(10 * UploadBody.Patience);
+            heard.Set();
+            for (bool ends = false; !ends;)
+            {
+                H2Frame frame = peer.ExpectFrame(H2Peer.Data);
+                came += frame.Payload.Length;
+                ends = (frame.Flags & H2Peer.EndStream) != 0;
+            }
+
+            peer.Respond(stream, 200, []);
+            peer.WaitForClose();
+        });
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 })) { DefaultRequestVersion = HttpVersion.Version20, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact };
+        string address = $"http://127.0.0.1:{server.Port}/";
+        (await client.GetAsync(address, Ends)).Dispose();
+        var content = new Blocking(stream =>
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                stream.WriteByte(1);
+                stream.Flush();
+            }
+
+            stream.Write(new byte[UploadBody.PieceSize - 1]);
+            said.Set();
+            stream.Write(new byte[rest]);                                   // (it waits for the first of the four to come back)
+            Assert.True(heard.Wait(20_000), "the server never had all that was sent");
+        });
+        (await Task.Run(() => client.PostAsync(address, content, Ends), Ends)).Dispose();
+        Assert.False(early, "what nobody flushed came");
+        Assert.Equal(must + rest, came);
+        server.AssertNoFailures();
+    }
+
+    /// <summary>A content that writes on its caller's thread, and is through when that comes back.</summary>
+    /// <param name="writes">What it does with the request's stream.</param>
+    private sealed class Blocking(Action<Stream> writes) : HttpContent
+    {
+        /// <summary>Writes.</summary>
+        /// <param name="stream">The handler's stream.</param>
+        /// <param name="context">Unused.</param>
+        /// <returns>A task that is through.</returns>
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            writes(stream);
+            return Task.CompletedTask;
+        }
+
+        /// <summary>Nobody knows its length.</summary>
+        /// <param name="length">0.</param>
+        /// <returns>False.</returns>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    /// <summary>Answers a connection's first request, and hears the second one's head: by then the client knows that its server gives a new stream no room at all.</summary>
+    /// <param name="peer">The connection.</param>
+    /// <returns>The second request's stream.</returns>
+    private static int SecondWithoutRoom(H2Peer peer)
+    {
+        peer.Handshake((4, 0));                                             // SETTINGS_INITIAL_WINDOW_SIZE
+        peer.Respond(peer.Next().Stream, 200, []);
+        peer.AutoGrant = false;
+        return peer.ExpectFrame(H2Peer.Headers).Stream;
+    }
+
+    /// <summary>A content that flushes behind each octet it writes, and before the first one.</summary>
+    /// <param name="octets">Them.</param>
+    /// <param name="awaited">It awaits each write and flush.</param>
+    /// <param name="said">Set once the last one was flushed.</param>
+    private sealed class Flushing(byte[] octets, bool awaited, ManualResetEventSlim said) : HttpContent
+    {
+        /// <summary>Writes and flushes.</summary>
+        /// <param name="stream">The handler's stream.</param>
+        /// <param name="context">Unused.</param>
+        /// <returns>When it is through.</returns>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            await stream.FlushAsync(Ends);
+            for (int i = 0; i < octets.Length; i++)
+            {
+                if (awaited)
+                {
+                    await stream.WriteAsync(octets.AsMemory(i, 1), Ends);
+                    await stream.FlushAsync(Ends);
+                }
+                else
+                {
+                    stream.Write(octets, i, 1);
+                    stream.Flush();
+                }
+            }
+
+            said.Set();
+        }
+
+        /// <summary>Nobody knows its length.</summary>
+        /// <param name="length">0.</param>
+        /// <returns>False.</returns>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
     /// <summary>Reads some octets of an answer.</summary>
     /// <param name="answer">The answer's stream.</param>
     /// <param name="count">How many.</param>

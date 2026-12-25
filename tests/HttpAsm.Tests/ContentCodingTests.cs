@@ -692,6 +692,46 @@ public sealed unsafe class ContentCodingTests
     }
 
     /// <summary>
+    /// Members, frames, blocks and meta-blocks by the hundred thousand, every one of them empty: a content without an octet, and one eight times as long takes about eight times as long. (aiohttp: CVE-2026-128131, whose client went over
+    /// what lay behind each of them once more, for seconds.)
+    /// </summary>
+    /// <param name="name">What there are so many of.</param>
+    /// <param name="coding">The coding.</param>
+    /// <param name="unit">One of them, its octets in hexadecimal digits.</param>
+    /// <param name="before">What stands before them.</param>
+    /// <param name="behind">What stands behind them.</param>
+    [Theory]
+    [InlineData("gzip's members", Coding.Gzip, "1F8B08000000000000030300 0000000000000000")]
+    [InlineData("gzip's stored blocks", Coding.Gzip, "000000FFFF", "1F8B0800000000000003", "0300 0000000000000000")]
+    [InlineData("zstd's frames", Coding.Zstd, "28B52FFD 20 00 010000")]
+    [InlineData("zstd's frames that are passed over", Coding.Zstd, "502A4D18 00000000")]
+    [InlineData("zstd's blocks", Coding.Zstd, "000000", "28B52FFD 00 50", "010000")]
+    [InlineData("br's meta-blocks", Coding.Br, "06", "6300", "03")]
+    public void TakesEmptyStreamsInItsStride(string name, uint coding, string unit, string before = "", string behind = "")
+    {
+        Platform.RequireLinuxX64();
+        (double few, double many) = (Least(16_384), Least(8 * 16_384));
+        Assert.True(many < 32 * few, $"{name}: {few:F3} ms, and {many:F3} ms for eight times as many");
+
+        double Least(int units)
+        {
+            byte[] body = [.. Octets(before), .. Enumerable.Repeat(Octets(unit), units).SelectMany(octets => octets), .. Octets(behind)];
+            double least = double.MaxValue;
+            for (int i = 0; i < 5; i++)
+            {
+                long from = System.Diagnostics.Stopwatch.GetTimestamp();
+                CodingEnd end = CodingDecoder.Decode(coding, body);
+                least = Math.Min(least, System.Diagnostics.Stopwatch.GetElapsedTime(from).TotalMilliseconds);
+                Assert.True(end is { Answer: Coding.Done, Content.Length: 0 } && end.Used == body.Length, $"{name}: {end.Answer} after {end.Used} of {body.Length}");
+            }
+
+            return least;
+        }
+
+        static byte[] Octets(string digits) => Convert.FromHexString(digits.Replace(" ", "", StringComparison.Ordinal));
+    }
+
+    /// <summary>
     /// "deflate" is the ZLIB format (RFC 9110 8.4.1.2) with every window it can name and the check of its header, its method and
     /// its Adler-32; a preset dictionary is refused as one. A body that does not begin as one is raw DEFLATE.
     /// </summary>
@@ -2937,6 +2977,18 @@ public sealed unsafe class ContentCodingTests
         {
             CodingEnd end = CodingDecoder.Decode(Coding.Zstd, [.. Header(10, 10), .. block]);
             Assert.True(end.Answer == Coding.BadCheck && end.Content.Length == 0, $"{end.Answer} after {end.Content.Length}");
+        }
+
+        // an empty block that ends the frame, behind as many octets as the header says, one less and one more. (The reference, streaming, looks at the
+        // size only behind a last block that has octets, and takes the second)
+        foreach ((int octets, int answer, int given) in new[] { (10, Coding.Done, 10), (9, Coding.BadCheck, 9), (11, Coding.BadCheck, 0) })
+        {
+            byte[] frame = [.. Header(10, 10), .. ZstdCraft.Raw(new byte[octets], last: false), .. ZstdCraft.Raw([])];
+            foreach (int piece in new[] { int.MaxValue, 1 })
+            {
+                CodingEnd end = CodingDecoder.Decode(Coding.Zstd, frame, _ => piece);
+                Assert.True(end.Answer == answer && end.Content.Length == given, $"{octets} octets for 10, pieces of {piece}: {end.Answer} after {end.Content.Length}");
+            }
         }
     }
 

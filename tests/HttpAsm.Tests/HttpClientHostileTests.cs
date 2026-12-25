@@ -47,16 +47,21 @@ public sealed class HttpClientHostileTests : IDisposable
     /// </summary>
     /// <param name="which">Whose handler.</param>
     /// <param name="version">The version it is spoken to in.</param>
+    /// <param name="blocks">Whether the program blocks its thread for the answer (<see cref="HttpClient.Send(HttpRequestMessage)"/>) and for each read of it.</param>
     /// <returns>The test.</returns>
     [Theory]
     [InlineData(SideBySideHandler.Workers, "1.1")]
     [InlineData(SideBySideHandler.Blocking, "1.1")]
     [InlineData(SideBySideHandler.Workers, "2.0")]
     [InlineData(SideBySideHandler.Workers, "3.0")]
-    public async Task EndsAsAProgramExpectsWhateverAServerAnswers(SideBySideHandler which, string version)
+    [InlineData(SideBySideHandler.Workers, "1.1", true)]
+    [InlineData(SideBySideHandler.Blocking, "1.1", true)]
+    [InlineData(SideBySideHandler.Workers, "2.0", true)]
+    [InlineData(SideBySideHandler.Workers, "3.0", true)]
+    public async Task EndsAsAProgramExpectsWhateverAServerAnswers(SideBySideHandler which, string version, bool blocks = false)
     {
         Platform.RequireLinuxX64();
-        List<string> wrong = await LiesAsync(which, version, Range());
+        List<string> wrong = await LiesAsync(which, version, Range(blocks), blocks);
         Assert.True(wrong.Count == 0, $"{wrong.Count} went wrong:\n{string.Join("\n", wrong)}");
     }
 
@@ -65,6 +70,7 @@ public sealed class HttpClientHostileTests : IDisposable
     /// <returns>The test.</returns>
     [Theory]
     [InlineData("http")]
+    [InlineData("https")]
     [InlineData("socks5")]
     [InlineData("socks4a")]
     public async Task EndsAsAProgramExpectsWhateverAProxyAnswers(string scheme)
@@ -174,6 +180,9 @@ public sealed class HttpClientHostileTests : IDisposable
     [InlineData("10.0.0.1", "sid=evil; Domain=0.0.1; Path=/", "9.0.0.1")]
     [InlineData("10.0.0.1", "sid=evil; Domain=.0.0.1; Path=/", "9.0.0.1")]
     [InlineData("1.10.0.0.1.test", "sid=evil; Domain=10.0.0.1; Path=/", "10.0.0.1")]
+    [InlineData("evil.0x7f000001", "sid=evil; Domain=0x7f000001; Path=/", "127.0.0.1")]
+    [InlineData("evil.0x7f000001", "sid=evil; Domain=0x7f000001; Path=/", "0x7f000001")]
+    [InlineData("evil.0x7f000001", "sid=evil; Domain=127.0.0.1; Path=/", "127.0.0.1")]
     [InlineData("evil.site.test", "sid=evil; Domain=site.test; Domain=evil.site.test; Path=/", "site.test")]
     [InlineData("evil.site.test", "sid=evil; Domain=\"site.test\"; Path=/", "site.test")]
     [InlineData("evil.site.test", "=sid=evil; Domain=site.test; Path=/", "site.test")]
@@ -748,6 +757,129 @@ public sealed class HttpClientHostileTests : IDisposable
     }
 
     /// <summary>
+    /// A head that another reader would take for something else is refused whole, over every version: a control octet in a value, at which one of them stops and the other reads on, a name that is none, a second length, and, where frames say what they are,
+    /// a field that speaks of the connection. The request fails, and the next one is answered. (aiohttp: CVE-2026-34520; Go: CVE-2026-78660.)
+    /// </summary>
+    /// <param name="name">A field's name, beside a status and the content's length.</param>
+    /// <param name="value">Its value.</param>
+    /// <param name="line">Whether it is wrong as a line of HTTP/1.1, too.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("x", "a\0b")]
+    [InlineData("x", "a\rb")]
+    [InlineData("x", "a\nb: c")]
+    [InlineData("x", "a\u0001b")]
+    [InlineData("x", "a\u007Fb")]
+    [InlineData("x ", "a")]
+    [InlineData("x y", "a")]
+    [InlineData("x\0", "a")]
+    [InlineData("\u00E9", "a")]
+    [InlineData("", "a")]
+    [InlineData(":status", "204")]
+    [InlineData("content-length", "3")]
+    [InlineData("X", "a", false)]
+    [InlineData("connection", "close", false)]
+    [InlineData("keep-alive", "timeout=5", false)]
+    [InlineData("proxy-connection", "close", false)]
+    [InlineData("transfer-encoding", "chunked", false)]
+    [InlineData("upgrade", "h2c", false)]
+    public async Task RefusesAHeadThatOthersReadOtherwise(string name, string value, bool line = true)
+    {
+        Platform.RequireLinuxX64();
+        using var one = new ScriptedUpstream(request => request.Target == "/then" ? UpstreamReply.Ok("ok") : UpstreamReply.Raw($"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n{name}: {value}\r\n\r\nno"));
+        using var two = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                if (request.Pseudo(":path") == "/then")
+                {
+                    peer.SendRaw(Liar.Truth2(request.Stream, "ok"));
+                    continue;
+                }
+
+                peer.SendHeaders(request.Stream, false, (":status", "200"), ("content-length", "2"), (name, value));
+                peer.SendData(request.Stream, "no"u8, true);
+            }
+        });
+        using var three = new RawH3Origin((peer, request) =>
+        {
+            if (request.Path == "/then")
+            {
+                peer.Answer(request.Stream, "ok"u8.ToArray());
+                return;
+            }
+
+            peer.Write(request.Stream, [.. peer.Head(request.Stream, (":status", "200"), ("content-length", "2"), (name, value)), .. H3Peer.Data("no"u8.ToArray())], fin: true);
+        }, RawH3Origin.NoSettings, credential: HttpClientHttp3Tests.CredentialOf(pki));
+        foreach ((SideBySideHandler which, string version) in new[] { (SideBySideHandler.Workers, "1.1"), (SideBySideHandler.Blocking, "1.1"), (SideBySideHandler.Workers, "2.0"), (SideBySideHandler.Workers, "3.0") })
+        {
+            if (version == "1.1" && !line)
+            {
+                continue;
+            }
+
+            using HttpClient client = SideBySide.Client(which, root: version == "3.0" ? pki.Root : null);
+            string at = version switch { "1.1" => $"http://127.0.0.1:{one.Port}", "2.0" => $"http://127.0.0.1:{two.Port}", _ => $"https://127.0.0.1:{three.Port}" };
+            string said = await ProxyCases.AskAsync(client, $"{at}/", version, HttpVersionPolicy.RequestVersionExact);
+            Assert.True(said == "HttpRequestException: InvalidResponse", $"{which} over {version}: {said}");
+            Assert.Equal($"{version} 200 ok", await ProxyCases.AskAsync(client, $"{at}/then", version, HttpVersionPolicy.RequestVersionExact));
+        }
+    }
+
+    /// <summary>
+    /// Sixty thousand octets of one thing over and over, in every field of an answer that the handler reads: each is done with as soon as a short one, for whoever reads it goes on from where it is, and never back to where it was. (Go: CVE-2026-97044, a
+    /// host's name; urllib3: CVE-2021-33503, an address full of "@".)
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <returns>The test.</returns>
+    /// <remarks>A second is some hundred times what each takes, and less than any of them would with the octets' square. (No address here is a name that somebody could have: such a one is looked up, which takes as long as a name server does.)</remarks>
+    [Theory]
+    [InlineData(SideBySideHandler.Workers)]
+    [InlineData(SideBySideHandler.Blocking)]
+    public async Task ReadsALongFieldInNoTime(SideBySideHandler which)
+    {
+        Platform.RequireLinuxX64();
+        string[] fields =
+        [
+            "302 Found\r\nLocation: ", "302 Found\r\nLocation: /", "302 Found\r\nLocation: http://", "302 Found\r\nLocation: http://127.0.0.1:1", "200 OK\r\nSet-Cookie: ", "200 OK\r\nSet-Cookie: a=b; ", "200 OK\r\nSet-Cookie: a=b; Domain=",
+            "200 OK\r\nSet-Cookie: a=b; Path=/", "200 OK\r\nSet-Cookie: a=b; Expires=", "401 Unauthorized\r\nWWW-Authenticate: ", "401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"", "401 Unauthorized\r\nWWW-Authenticate: Digest nonce=a, ",
+            "200 OK\r\nContent-Encoding: ", "200 OK\r\nConnection: ", "200 OK\r\nKeep-Alive: ", "200 OK\r\nAlt-Svc: ", "200 OK\r\nTransfer-Encoding: ",
+        ];
+        string[] things =
+        [
+            "a", "a.", "1.", "xn--", "-", "@", ":", "[", "]", "/", "\\", "../", "./", "%", "%2e", "\u00E9", "?", "#", "=", "a=", "a=b,", "a=\"b\",", "a=\"b\"; ", "\"", "\\\"", ",", ", ", ";", "; ", " ", "\t", "gzip,", "Basic ", "Digest a=",
+        ];
+        using var server = new ScriptedUpstream(request =>
+        {
+            string[] asked = request.Target.Split('/');
+            return asked is ["", "long", { } field, { } thing] && int.TryParse(thing, NumberStyles.None, CultureInfo.InvariantCulture, out int what)
+                ? UpstreamReply.Raw($"HTTP/1.1 {fields[int.Parse(field, CultureInfo.InvariantCulture)]}{string.Concat(Enumerable.Repeat(things[what], 60_000 / things[what].Length))}\r\nContent-Length: 0\r\n\r\n", close: true) : UpstreamReply.Ok("ok");
+        });
+        using HttpClient client = Client(which, null, null, 0);
+        client.Timeout = TimeSpan.FromSeconds(30);
+        for (int field = 0; field < fields.Length; field++)
+        {
+            for (int thing = 0; thing < things.Length; thing++)
+            {
+                double least = double.MaxValue;
+                string said = "";
+                for (int tries = 0; tries < 3 && least > 1; tries++)            // (a machine that was busy elsewhere is asked again)
+                {
+                    long from = Stopwatch.GetTimestamp();
+                    said = await ProxyCases.AskAsync(client, $"http://127.0.0.1:{server.Port}/long/{field}/{thing}");
+                    least = Math.Min(least, Stopwatch.GetElapsedTime(from).TotalSeconds);
+                }
+
+                Assert.True(least <= 1, $"{fields[field]}{things[thing]}...: {least:F1} s, {said}");
+                Assert.True(said.StartsWith("1.1 ", StringComparison.Ordinal) || said.StartsWith("HttpRequestException", StringComparison.Ordinal), $"{fields[field]}{things[thing]}...: {said}");
+            }
+        }
+
+        Assert.Equal("1.1 200 ok", await ProxyCases.AskAsync(client, $"http://127.0.0.1:{server.Port}/then"));
+    }
+
+    /// <summary>
     /// A content that says nothing for as long as one likes: frames that a decoder of zstd passes over, themselves in zstd, so that two megabytes stand for 64 GiB of them. No read of it comes to an octet, no limit on a content's size ends it, and yet a
     /// read hears its token, a request the client's own timeout, and a copy a disposal from another thread. (Of the kind of CVE-2025-66471, urllib3's, and CVE-2026-22036, undici's.)
     /// </summary>
@@ -1061,12 +1193,13 @@ public sealed class HttpClientHostileTests : IDisposable
     }
 
     /// <summary>The random cases' numbers.</summary>
+    /// <param name="fewer">Whether they are asked in one way more: a quarter as many then, which nobody else asks.</param>
     /// <returns>The first, and how many.</returns>
-    private static (int From, int Count) Range()
+    private static (int From, int Count) Range(bool fewer = false)
     {
         if (Environment.GetEnvironmentVariable("HTTPASM_LIES") is not { Length: > 0 } others)
         {
-            return (0, Lies);
+            return fewer ? (Lies, Lies / 4) : (0, Lies);
         }
 
         string[] range = others.Split(':');
@@ -1077,8 +1210,9 @@ public sealed class HttpClientHostileTests : IDisposable
     /// <param name="which">Whose handler.</param>
     /// <param name="version">The version.</param>
     /// <param name="range">The numbers.</param>
+    /// <param name="blocks">Whether the program blocks its thread.</param>
     /// <returns>What went wrong, a sentence each.</returns>
-    internal async Task<List<string>> LiesAsync(SideBySideHandler which, string version, (int From, int Count) range)
+    internal async Task<List<string>> LiesAsync(SideBySideHandler which, string version, (int From, int Count) range, bool blocks = false)
     {
         var wrong = new ConcurrentQueue<string>();
         var turns = new ConcurrentDictionary<int, int>();
@@ -1108,7 +1242,11 @@ public sealed class HttpClientHostileTests : IDisposable
             using HttpClient client = Client(which, three is null ? null : pki.Root, null, from);
             for (int number = from; number < Math.Min(from + LiesAClient, range.From + range.Count); number++)
             {
-                await AskAsync(client, $"{at}/lie/{number}", $"{at}/ok/{number}", version, number, wrong);
+                await AskOnceAsync(client, $"{at}/lie/{number}", version, number, wrong, blocks);
+
+                // (a server that goes on behind a whole answer, a moment later, speaks into whatever is asked next, and no client of HTTP/1.1 can tell: the truth is asked for once it has said everything)
+                Assert.True(one is null || SpinWait.SpinUntil(() => !one.IsSpeaking, 20_000), $"{number}: the server never came to its end");
+                await FollowAsync(client, $"{at}/ok/{number}", version, number, wrong);
             }
         }
 
@@ -1129,14 +1267,15 @@ public sealed class HttpClientHostileTests : IDisposable
     {
         var wrong = new ConcurrentQueue<string>();
         int lying = -1, turn = 0;
+        bool socks = scheme.StartsWith("socks", StringComparison.Ordinal);
         using var proxy = new ScriptedProxy(hop =>
         {
             int number = Volatile.Read(ref lying);
-            if (scheme != "http" && number < 0)
+            if (socks && number < 0)
             {
                 hop.GrantSocks(hop.ReadSocks());
             }
-            else if (scheme != "http")
+            else if (socks)
             {
                 var liar = new Liar((number * 64) + Interlocked.Increment(ref turn));
                 byte[] heard = new byte[4096];
@@ -1181,13 +1320,13 @@ public sealed class HttpClientHostileTests : IDisposable
                     return;
                 }
             }
-        });
+        }, scheme == "https" ? pki.Server : null);
         for (int from = range.From; from < range.From + range.Count; from += LiesAClient)
         {
             using HttpClient client = Client(which, pki.Root, ProxyCases.At(proxy, scheme, new NetworkCredential("proxyuser", "proxyword")), from);
             for (int number = from; number < Math.Min(from + LiesAClient, range.From + range.Count); number++)
             {
-                string its = scheme == "http" && number % 3 != 0 ? "https" : "http";
+                string its = !socks && number % 3 != 0 ? "https" : "http";
                 Volatile.Write(ref lying, number);
                 await AskOnceAsync(client, $"{its}://lie{number}.test/lie/{number}", "1.1", number, wrong);
                 Volatile.Write(ref lying, -1);
@@ -1226,28 +1365,15 @@ public sealed class HttpClientHostileTests : IDisposable
         return new HttpClient(new HttpAsmHandler(options)) { Timeout = s_patience };
     }
 
-    /// <summary>Asks for one lie, and then for the truth.</summary>
-    /// <param name="client">The client.</param>
-    /// <param name="lie">Where the lie is.</param>
-    /// <param name="truth">Where the truth is.</param>
-    /// <param name="version">The version.</param>
-    /// <param name="number">The lie's number.</param>
-    /// <param name="wrong">What went wrong.</param>
-    /// <returns>The work.</returns>
-    private static async Task AskAsync(HttpClient client, string lie, string truth, string version, int number, ConcurrentQueue<string> wrong)
-    {
-        await AskOnceAsync(client, lie, version, number, wrong);
-        await FollowAsync(client, truth, version, number, wrong);
-    }
-
     /// <summary>One request whose answer is a lie, sent and read in one of the ways that programs have.</summary>
     /// <param name="client">The client.</param>
     /// <param name="url">Where the lie is.</param>
     /// <param name="version">The version.</param>
     /// <param name="number">Its number.</param>
     /// <param name="wrong">What went wrong.</param>
+    /// <param name="blocks">Whether the program blocks a thread for the answer, and for each read.</param>
     /// <returns>The work.</returns>
-    private static async Task AskOnceAsync(HttpClient client, string url, string version, int number, ConcurrentQueue<string> wrong)
+    private static async Task AskOnceAsync(HttpClient client, string url, string version, int number, ConcurrentQueue<string> wrong, bool blocks = false)
     {
         var random = new Random(number);
         int way = random.Next(4);
@@ -1260,11 +1386,17 @@ public sealed class HttpClientHostileTests : IDisposable
 
         var clock = Stopwatch.StartNew();
         using var enough = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        HttpCompletionOption until = way == 0 ? HttpCompletionOption.ResponseContentRead : HttpCompletionOption.ResponseHeadersRead;
         try
         {
-            using HttpResponseMessage response = await client.SendAsync(request, way == 0 ? HttpCompletionOption.ResponseContentRead : HttpCompletionOption.ResponseHeadersRead, Token);
+            using HttpResponseMessage response = blocks ? await Task.Run(() => client.Send(request, until, Token), Token) : await client.SendAsync(request, until, Token);
             enough.CancelAfter(s_patience);                                 // (the client's own time is over with the head: a content that never ends is the program's to give up)
-            if (way == 1)
+            if (blocks)
+            {
+                (int most, int reads) = way switch { 1 => (3000, int.MaxValue), 2 => (random.Next(1, 3000), random.Next(30)), _ => (1, 0) };
+                await Task.Run(() => ReadBlocking(response, most, reads, enough.Token), Token).WaitAsync(TimeSpan.FromSeconds(20), Token);
+            }
+            else if (way == 1)
             {
                 _ = await response.Content.ReadAsByteArrayAsync(enough.Token);
             }
@@ -1289,9 +1421,28 @@ public sealed class HttpClientHostileTests : IDisposable
         {
             // it gave a content up
         }
+        catch (ObjectDisposedException) when (blocks && enough.IsCancellationRequested && !Token.IsCancellationRequested)
+        {
+            // likewise: it disposed the answer, and read on
+        }
         catch (Exception e)
         {
             wrong.Enqueue($"{number}, {clock.ElapsedMilliseconds} ms: {e}");
+        }
+    }
+
+    /// <summary>Reads a content as a program does that blocks its thread. No token ends such a read: whoever has waited enough disposes the answer.</summary>
+    /// <param name="response">The answer.</param>
+    /// <param name="most">The most octets of a read.</param>
+    /// <param name="reads">The most reads.</param>
+    /// <param name="enough">When it has waited enough.</param>
+    private static void ReadBlocking(HttpResponseMessage response, int most, int reads, CancellationToken enough)
+    {
+        using CancellationTokenRegistration ends = enough.Register(response.Dispose);
+        using Stream stream = response.Content.ReadAsStream(CancellationToken.None);
+        byte[] piece = new byte[most];
+        for (; reads > 0 && stream.Read(piece) > 0; reads--)
+        {
         }
     }
 

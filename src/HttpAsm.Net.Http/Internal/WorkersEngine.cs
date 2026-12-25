@@ -580,9 +580,10 @@ internal sealed partial class WorkersEngine : IClientEngine
         HttpRequestException refused;
         try
         {
+            HttpResponseMessage response;
             using (cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending))
             {
-                var response = await pending.Completion!.Task.ConfigureAwait(false);
+                response = await pending.Completion!.Task.ConfigureAwait(false);
                 // (C5) A server over HTTP/2 or HTTP/3 may have answered while it still reads (an answer that came whole ended the content). Whoever wrote a content for that has the answer now.
                 if (!writing.IsCompleted && response.Content is StreamedContent && IsSentFirst(content))
                 {
@@ -594,8 +595,8 @@ internal sealed partial class WorkersEngine : IClientEngine
                         await writing.ConfigureAwait(false);            // (the content's failure, which is told below)
                     }
                 }
-                return response;
             }
+            return UnlessCancelled(response, cancellationToken);
         }
         catch (Exception) when (upload.ContentFailure is { } failure && !cancellationToken.IsCancellationRequested)
         {
@@ -737,15 +738,36 @@ internal sealed partial class WorkersEngine : IClientEngine
         }
         try
         {
+            HttpResponseMessage response;
             using (waiting is null
                        ? cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending)
                        : cancellationToken.UnsafeRegister(static state => ((InTurn)state!).Cancel(), waiting))
-                return await pending.Completion!.Task.ConfigureAwait(false);
+                response = await pending.Completion!.Task.ConfigureAwait(false);
+            return UnlessCancelled(response, cancellationToken);
         }
         finally
         {
             pending.Sent();
         }
+    }
+
+    /// <summary>
+    /// (C5) A request's outcome, once its token's registration is gone and nobody cancels it any more. The head may have come while a cancel was on its way to the worker, which gives up the content behind that head: the program would be
+    /// handed an answer, and find at its first read that it ends by a cancel, where it catches nothing of the kind. Such a request was cancelled, and says so.
+    /// </summary>
+    /// <param name="response">The answer.</param>
+    /// <param name="cancellationToken">The request's token.</param>
+    /// <returns>The answer. One that came whole stays the program's, whatever the token says: there was nothing left to give up.</returns>
+    /// <exception cref="OperationCanceledException">The token was cancelled while the answer's content was on its way. The answer is disposed.</exception>
+    /// <remarks>.NET's handler asks its token at the same place. Until 2026-12-25 this engine did not, and .NET's stress program was handed such an answer for one of some 260 requests that it cancelled.</remarks>
+    private static HttpResponseMessage UnlessCancelled(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested && response.Content is StreamedContent)
+        {
+            response.Dispose();                                     // (what the answer holds goes now, not when the collector comes by)
+            throw Errors.Cancelled(cancellationToken);
+        }
+        return response;
     }
 
     /// <summary>What the caller hears of a request that the library would not take: nothing of it was sent.</summary>
@@ -762,7 +784,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// without content.</param>
     /// <param name="cancellationToken">Ends the request: the worker that holds it is told (httpasm_upstream_cancel), drops
     /// it or closes its connection, and its head() - -ECANCELED - ends the wait; a request that ended first keeps its
-    /// outcome (a streamed body's later reads watch their own tokens).</param>
+    /// outcome (a streamed body's later reads watch their own tokens), (C5) and one whose head alone came first is cancelled all the same (<see cref="UnlessCancelled"/>).</param>
     /// <returns>The response.</returns>
     /// <exception cref="HttpRequestException">The library refused the request (nothing posted), or head() failed it.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled while the request was on its way.</exception>
@@ -805,8 +827,10 @@ internal sealed partial class WorkersEngine : IClientEngine
             // head() then hears -ECANCELED - the lent body is never left in the worker's hands, and the connection is
             // closed rather than kept busy until the answer. (Registered after the post returned: the cancel is pushed
             // after it, and every worker takes it after the post.)
+            HttpResponseMessage response;
             using (cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending))
-                return await pending.Completion!.Task.ConfigureAwait(false);
+                response = await pending.Completion!.Task.ConfigureAwait(false);
+            return UnlessCancelled(response, cancellationToken);
         }
         catch (HttpRequestException) when (pending.GoesLower)
         {
@@ -971,19 +995,31 @@ internal sealed partial class WorkersEngine : IClientEngine
 
     /// <summary>(C2's uploads) A piece for an upload's writer: a kept one of the size asked, or a new one (a pinned
     /// buffer and its native piece).</summary>
-    /// <param name="large">A large piece (<see cref="UploadBody.PieceSize"/>), or a small one
+    /// <param name="large">A large piece (<see cref="UploadBody.PieceSize"/>), if (C5) there is one (<see cref="RentLargePiece"/>), or a small one
     /// (<see cref="UploadBody.FirstPieceSize"/>).</param>
     /// <returns>An empty piece.</returns>
     internal UploadPiece RentPiece(bool large)
     {
-        var pool = large ? _pieces : _smallPieces;
-        if (pool.TryDequeue(out var kept))
-        {
-            Interlocked.Decrement(ref large ? ref _pieceCount : ref _smallPieceCount);
-            kept.Filled = 0;
-            return kept;
-        }
-        return new UploadPiece(large ? UploadBody.PieceSize : UploadBody.FirstPieceSize);
+        if (large && RentLargePiece() is { } piece)
+            return piece;
+        return Kept(_smallPieces, ref _smallPieceCount) ?? new UploadPiece(UploadBody.FirstPieceSize);
+    }
+
+    /// <summary>(C5) A large piece for an upload's writer, a kept one or a new one, unless this process has as many as it may (<see cref="UploadPiece.LargeMost"/>): whoever gets none goes on with a small one.</summary>
+    /// <returns>An empty piece, or null.</returns>
+    internal UploadPiece? RentLargePiece() => Kept(_pieces, ref _pieceCount) ?? UploadPiece.TryLarge();
+
+    /// <summary>A piece that an upload gave back (<see cref="ReturnPiece"/>).</summary>
+    /// <param name="pool">Its size's pool.</param>
+    /// <param name="count">The pieces in it.</param>
+    /// <returns>It, empty; or null when there is none.</returns>
+    private static UploadPiece? Kept(ConcurrentQueue<UploadPiece> pool, ref int count)
+    {
+        if (!pool.TryDequeue(out var kept))
+            return null;
+        Interlocked.Decrement(ref count);
+        kept.Filled = 0;
+        return kept;
     }
 
     /// <summary>(C2's uploads) A piece back from an upload (given back by on_sent, or never lent): kept in its size's

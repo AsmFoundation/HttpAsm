@@ -3069,7 +3069,7 @@ peer_dotnet_grpc() {
       skip "dotnet_grpc: $class" ".NET finds no msquic: Microsoft's package libmsquic, or the folder of its libmsquic.so.2 in HTTPASM_MSQUIC"
     else
       result "dotnet_grpc: $class - $(grep -o 'Total: [0-9]*' "$log" | tail -1 | tr -dc 0-9) cases, over HTTP/1.1, HTTP/2 and HTTP/3" "$status" \
-        "exit $status: $(grep -A3 '\[FAIL\]' "$log" | head -8 | tr '\n' ' ' | head -c 600)"
+        "exit $status: $(sed -n 's/^ *HttpAsm\.Tests\.\(.*\) \[FAIL\].*/\1;/p' "$log" | sort -u | tr '\n' ' ' | head -c 1500) the first: $(grep -A3 '\[FAIL\]' "$log" | head -4 | tr '\n' ' ' | head -c 600)"
     fi
   done
 }

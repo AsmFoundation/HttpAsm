@@ -22,7 +22,7 @@ is a fresh array for each request, whose pages the garbage collector gives back 
 pool that finds no work yields the CPU again and again before it sleeps, 14 to 590 times a MiB of a streamed answer. A third is the machine under a virtual one, which moves
 its memory and its CPUs about as it likes: a round of 2026-12-24's counts only where that machine was quiet too.
 
-Each run is of its day's code: the runs of 2026-12-23 are of commit e16d156a, those of 2026-12-24 of a0a273b6, that of 2026-12-25 of 4b4e33c8. Redirects, cookies, credentials, content
+Each run is of its day's code: the runs of 2026-12-23 are of commit e16d156a, those of 2026-12-24 of a0a273b6, that of 2026-12-25 of 4b4e33c8, those of 2026-12-26 of 6131ce31 and of 6a98a749. Redirects, cookies, credentials, content
 codings and proxies came after the first two. A request that needs none of these costs no more for them: it runs 15,909 of the client's own
 instructions at 91561467, and ran 16,947 before the first of them (280b7e55), counted on 2026-12-25 with small answers over HTTP/1.1.
 
@@ -163,6 +163,22 @@ that - a write of 1 MiB or more lent as it is, a body that never has to stream s
 - **Expecting 100 costs a round trip** for every handler; .NET's arms a timer and an extra task for each request
   besides.
 
+## Uploads that flush
+
+**2026-12-26.** A content that writes small messages and flushes behind each, as a stream of gRPC's messages does. In the clear, four requests in flight, on
+one core: `SocketsHttpHandler`'s CPU over `Workers`':
+
+| The load | HTTP/1.1, EPYC 9V45 | HTTP/1.1, Xeon Platinum 8573C | HTTP/2, EPYC 7763 |
+|---|---:|---:|---:|
+| 1,000,000 octets in messages of 100 | **64.1** (62.2-65.0) | **31.1** (29.9-32.6) | **50.0** (47.2-52.3) |
+| 10,000 octets, one by one | **58.5** (55.5-61.4) | **32.4** (30.8-33.8) | **52.0** (44.8-60.1) |
+
+- **A flush hands over what there is and waits for nobody.** While three pieces are on their way, later messages gather in the next one and leave with the first
+  of them that comes back. So the faster a program writes, the more of its messages go together, where `SocketsHttpHandler` over HTTP/1.1 makes a call to
+  the kernel for each.
+- **Until that day** every fifth flush waited for the worker, and the same loads cost 2.4 to 4 times more than with `SocketsHttpHandler`.
+- **A conversation gains nothing by it:** where each message waits for the answer to the one before, none is ever on its way with another.
+
 ## Streamed bodies
 
 **2026-12-24.** Over HTTP/2 in the clear and over HTTP/3, the two machines and the core of HTTP/3's runs: `SocketsHttpHandler`'s CPU over `Workers`':
@@ -276,6 +292,7 @@ machine under the virtual one was quiet:
 - Over HTTP/3 `Workers` costs less in every scenario of its tables, on one core and on four, on a quiet machine and on a busy one: 1.2 to 6.8
   times less on one quiet core. One long answer read as it comes costs 1.4 times less on the E5-2690 v2, and as much as with `SocketsHttpHandler` on the Platinum.
 - `Workers` is the cheaper with requests in flight together, and over TLS in every scenario.
+- A content that flushes behind each small message costs `Workers` a thirtieth to a sixtieth of what it costs `SocketsHttpHandler`.
 - `Blocking` is the cheapest one request at a time, but it cannot keep many requests waiting: each holds a thread-pool
   thread for its whole exchange.
 - One request at a time in the clear, `Workers` costs more than `SocketsHttpHandler`: each request crosses to a worker

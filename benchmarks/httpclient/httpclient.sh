@@ -43,6 +43,9 @@
 # StreamContent - over a MemoryStream (Content-Length) or over a stream hiding its length (chunked) - and
 # small-upload-stream and small-upload-chunked, 1 KiB with 32 in flight: the request's side of a content that writes
 # itself, which HttpAsmHandler's workers stream in pieces; raw is refused there.
+# (C5, 2026-12-26) flushes, 1,000,000 octets in messages of 100, a flush behind each, 4 requests in flight, and flushes-1,
+# 10,000 octets in messages of one: what a message costs that is to be heard at once - a stream of gRPC's, a log -, per octet; raw is
+# refused there.
 # (C2: Expect: 100-continue, 2026-12-18) expect, 1 KiB as a ByteArrayContent with 32 in flight, and expect-stream, 1 MiB
 # as a StreamContent over a MemoryStream with 4 in flight, every request expecting 100 (Continue)
 # (HTTPCLIENT_BENCH_EXPECT): its head first and its body after httpasm-serve's 100 - a round trip more a request, for
@@ -321,6 +324,9 @@ scenario_args() {
     upload-chunked) echo "/sink 4 7 1048576 keep 0 0 chunked" ;;
     small-upload-stream) echo "/sink 32 4 1024 keep 0 0 stream" ;;
     small-upload-chunked) echo "/sink 32 4 1024 keep 0 0 chunked" ;;
+    # (C5) Messages of so many octets, a flush behind each.
+    flushes) echo "/sink 4 7 1000000 keep 0 0 flushed-100" ;;
+    flushes-1) echo "/sink 4 5 10000 keep 0 0 flushed-1" ;;
     # (C2: Expect: 100-continue) The ninth field: every request expects 100 (Continue) (HTTPCLIENT_BENCH_EXPECT).
     expect) echo "/sink 32 4 1024 keep 0 0 bytes expect" ;;
     expect-stream) echo "/sink 4 7 1048576 keep 0 0 stream expect" ;;
@@ -427,7 +433,7 @@ done
   echo
   for scenario in $scenarios; do
     unit="us/request"; scale=1000000; per=requests
-    case "$scenario" in large|upload|stream-16k|stream-64k|streams|slow-reader|gzip|br|zstd|deflate|plain-json|plain-json-asked) unit="ns/octet"; scale=1000000000; per=octets ;; esac
+    case "$scenario" in large|upload|flushes|flushes-1|stream-16k|stream-64k|streams|slow-reader|gzip|br|zstd|deflate|plain-json|plain-json-asked) unit="ns/octet"; scale=1000000000; per=octets ;; esac
     echo "## $scenario ($unit of the client's CPU)"
     echo
     echo "| round | kind | requests/s | cost | ratio (sockets / kind) |"

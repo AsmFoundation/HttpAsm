@@ -273,6 +273,32 @@ cdz_of_predefined:
     CDZ_PREDEFINED of, 5, 1,1,1,1,1,1,2,2,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,-1,-1,-1,-1,-1
 cdz_ml_predefined:
     CDZ_PREDEFINED ml, 6, 1,4,3,2,2,2,2,2,2,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,-1,-1,-1,-1,-1,-1,-1
+; What makes a state's part of a cell out of a symbol's number x there (.cells_make): x << b, b the bits that are read, has the table's
+; highest bit. For each accuracy from 5 on, by x's own highest bit from 0 up: 2^(b + 16), to multiply x by; and what is
+; added then, b at 8 and the table's size at 16 less
+align 16
+cdz_shares:
+%assign cdz_log 5
+%rep 5
+  %assign cdz_b cdz_log
+  %rep cdz_log + 1
+    dd 1 << (cdz_b + 16), (cdz_b << 8) - (1 << (cdz_log + 16))
+    %assign cdz_b cdz_b - 1
+  %endrep
+  %assign cdz_log cdz_log + 1
+%endrep
+; The inverse of the step from a cell to the next one, modulo a table's cells, for each accuracy from 5 on
+cdz_inverses:
+%assign cdz_log 5
+%rep 5
+  %assign cdz_step (1 << (cdz_log - 1)) + (1 << (cdz_log - 3)) + 3
+  %assign cdz_x 1
+  %rep 4                                    ; (the lowest bit is right, and each time twice as many are)
+    %assign cdz_x (cdz_x * (2 - cdz_step * cdz_x)) & ((1 << cdz_log) - 1)
+  %endrep
+    dw cdz_x
+  %assign cdz_log cdz_log + 1
+%endrep
 ; The lowest n bits
 align 16
 cdz_masks:
@@ -511,6 +537,52 @@ align 32
     movdqu  [r12 + cdz_i], xmm0
   %assign cdz_i cdz_i + 16
 %endrep
+%endmacro
+
+; CDZ_CELL lzcnt, row: a table's cell but for its symbol's part: rax. r8 = the cell, r14 = the accuracy's shares, rbx = the symbols' next states. Its
+; symbol, which it leaves in r9, lies in the row r10 at rdx, which goes on by r15 modulo r12 + 1; or in the cell itself.
+; Clobbers rcx
+%macro CDZ_CELL 2
+%if %2
+    movzx   r9d, byte [r10 + rdx]
+    add     edx, r15d
+    and     edx, r12d
+%else
+    mov     r9d, [rdi + r8 * 8]
+%endif
+    movzx   eax, word [rbx + r9 * 2]        ; its number there,
+    lea     ecx, [rax + 1]
+    mov     [rbx + r9 * 2], cx              ;  and the next cell's
+%if %1
+    lzcnt   ecx, eax                        ; (one operation, where bsr is six on AMD's Zen 2 and 3)
+    xor     ecx, 31
+%else
+    bsr     ecx, eax
+%endif
+    imul    eax, [r14 + rcx * 8]
+    add     eax, [r14 + rcx * 8 + 4]
+%endmacro
+; CDZ_CELLS lzcnt, row: the ebp cells of the table at rdi, from r8 on, and out by .cells_made
+%macro CDZ_CELLS 2
+    test    rsi, rsi
+    jz      %%plain
+%%cell:
+    CDZ_CELL %1, %2
+    or      rax, [rsi + r9 * 8]
+    mov     [rdi + r8 * 8], rax
+    inc     r8d
+    cmp     r8d, ebp
+    jb      %%cell
+    jmp     .cells_made
+%%plain:
+    CDZ_CELL %1, %2
+    shl     r9, 32
+    or      rax, r9
+    mov     [rdi + r8 * 8], rax
+    inc     r8d
+    cmp     r8d, ebp
+    jb      %%plain
+    jmp     .cells_made
 %endmacro
 
 ; CDZ_SEQUENCES form: the loop. It leaves by .sequences_left (0, 1) when the bitstream comes near its beginning or as many
@@ -2320,83 +2392,113 @@ ha_coding_zstd:
 ;   without the state's part, or 0 for symbols that stand for themselves -> the table's cells (4.1.1): a symbol of "less
 ;   than 1" has one cell, from the last one down; the others' are spread over what is left by a fixed step. A symbol's
 ;   cells, in their order, stand for its count and up; what is short of a power of two is read. The counts have to add up
-;   to 2^accuracy. Clobbers rax, rcx, rdx, r8-r12, rbp.
+;   to 2^accuracy. Clobbers rax, rcx, rdx, r8-r12, rbp, and cdz.ring, which nobody needs before a block's sequences.
+;
+;   A small block has three such tables, of 32 or 64 cells for some twenty symbols each, and they take as long as much of its
+;   content. So nothing here goes by a symbol's count but the few that have more than eight cells: a loop for each of twenty symbols
+;   ends twenty times where the processor did not expect it. (2.9 ns a cell until 2026-12-26, and libzstd's 1.45, on a Xeon 6975P-C.)
 ; -----------------------------------------------------------------------------
 .cells_make:
     push    rbx
     push    r14
+    push    r15
     mov     r12d, eax                       ; the accuracy
-    mov     r11d, ecx                       ; the symbols
+    mov     r15d, ecx                       ; the symbols
     mov     ecx, eax
     mov     ebp, 1
     shl     ebp, cl                         ; the cells
-    lea     r10d, [rbp - 1]                 ; the last one that is free
+    ; ---- the symbols in a row, each as often as it has cells, eight at a time (what is too many of one is the next one's place),
+    ; and the first state of each. A rare one's cell is not in the row
+    lea     rbx, [r13 + cdz.next]
+    lea     r10, [r13 + cdz.ring]           ; the row: as many octets as cells, and seven that are written behind them
+    lea     r11d, [rbp - 1]                 ; the last cell that is no rare symbol's
+    mov     r14, 0x0101010101010101
+    xor     r8d, r8d                        ; the symbol, eight times over
+    xor     edx, edx                        ; the row's length
     xor     ecx, ecx
-.cells_rare:
-    movzx   eax, word [r13 + cdz.counts + rcx * 2]
-    cmp     ax, -1
-    jne     .cells_first
-    mov     [rdi + r10 * 8], rcx
-    dec     r10d
-    mov     eax, 1
-.cells_first:
-    mov     [r13 + cdz.next + rcx * 2], ax
+.cells_row:
+    movsx   r9d, word [r13 + cdz.counts + rcx * 2]
+    mov     eax, r9d
+    sar     eax, 31                         ; -1 for a rare one, else 0
+    add     r11d, eax
+    xor     r9d, eax                        ; its cells in the row: its count, or none
+    mov     [r10 + rdx], r8
+    cmp     r9d, 8
+    ja      .cells_many
+.cells_laid:
+    add     edx, r9d
+    add     r8, r14
+    sub     r9d, eax
+    mov     [rbx + rcx * 2], r9w            ; (a rare one's only state is 1)
     inc     ecx
-    cmp     ecx, r11d
-    jb      .cells_rare
-    mov     r8d, ebp
-    shr     r8d, 1
-    mov     eax, ebp
-    shr     eax, 3
-    lea     r8d, [r8 + rax + 3]             ; the step
+    cmp     ecx, r15d
+    jb      .cells_row
+    ; ---- what makes a state of a symbol's number, by the number's highest bit: this accuracy's part of cdz_shares, 8 octets for
+    ; each bit from 0 up, behind those of the accuracies from 5 up to it
+    lea     eax, [r12 + 1]
+    imul    eax, r12d
+    lea     r14, [rel cdz_shares - 4 * 5 * 6]
+    lea     r14, [r14 + rax * 4]
     lea     r9d, [rbp - 1]
-    xor     edx, edx
-    xor     ecx, ecx
-.cells_symbol:
-    movsx   ebx, word [r13 + cdz.counts + rcx * 2]
-    test    ebx, ebx
-    jle     .cells_symbol_done
+    cmp     r11d, r9d
+    jne     .cells_rare
+    ; ---- no rare ones: the step, which is odd, comes to each cell once, and to cell n as its (n * inverse)th. So a cell's symbol lies there in the
+    ; row, and one way over the cells does all
+    lea     rax, [rel cdz_inverses - 2 * 5]
+    movzx   r15d, word [rax + r12 * 2]
+    mov     r12d, r9d
+    xor     edx, edx                        ; the place in the row
+    xor     r8d, r8d                        ; the cell
+    HA_CPU_PICK1 HTTPASM_CPU_V3, .cells_v3
+    CDZ_CELLS 0, 1
+.cells_v3:
+    CDZ_CELLS 1, 1
+.cells_many:
+    ; more than eight of it: eight more at the end, and so on down to those that are there. (rax is 0, and is again)
+    push    r9
+    lea     rax, [r10 + rdx]
+.cells_more:
+    sub     r9d, 8
+    mov     [rax + r9], r8
+    cmp     r9d, 8
+    ja      .cells_more
+    pop     r9
+    xor     eax, eax
+    jmp     .cells_laid
+.cells_rare:
+    ; ---- the row spread over the cells by the step; at a rare symbol's cell the row waits, and what is written there does not stay
+    mov     eax, ebp
+    shr     eax, 1
+    mov     ecx, ebp
+    shr     ecx, 3
+    lea     r8d, [rax + rcx + 3]            ; the step
+    xor     edx, edx                        ; the cell
+    xor     ecx, ecx                        ; the place in the row
+    mov     r15d, ebp
 .cells_spread:
-    mov     [rdi + rdx * 8], rcx
-.cells_step:
+    movzx   eax, byte [r10 + rcx]
+    mov     [rdi + rdx * 8], rax
+    cmp     r11d, edx
+    sbb     ecx, -1                         ; (one on, but behind the last cell that is no rare one's)
     add     edx, r8d
     and     edx, r9d
-    cmp     edx, r10d
-    ja      .cells_step
-    dec     ebx
+    dec     r15d
     jnz     .cells_spread
-.cells_symbol_done:
+    ; the rare ones from the last cell down
+    xor     ecx, ecx
+.cells_rare_one:
+    cmp     word [r13 + cdz.counts + rcx * 2], -1
+    jne     .cells_rare_next
+    mov     [rdi + r9 * 8], rcx
+    dec     r9d
+.cells_rare_next:
     inc     ecx
-    cmp     ecx, r11d
-    jb      .cells_symbol
-    ; each cell's next state
+    cmp     r9d, r11d
+    jne     .cells_rare_one
     xor     r8d, r8d
-.cells_cell:
-    mov     r9d, [rdi + r8 * 8]             ; its symbol
-    movzx   eax, word [r13 + cdz.next + r9 * 2]
-    lea     edx, [rax + 1]
-    mov     [r13 + cdz.next + r9 * 2], dx
-    bsr     ecx, eax
-    neg     ecx
-    add     ecx, r12d                       ; the bits
-    shl     eax, cl
-    sub     eax, ebp                        ; what is added to them
-    shl     eax, 16
-    mov     ch, cl
-    mov     cl, 0
-    or      eax, ecx
-    test    rsi, rsi
-    jz      .cells_plain
-    or      rax, [rsi + r9 * 8]
-    jmp     .cells_kept
-.cells_plain:
-    shl     r9, 32
-    or      rax, r9
-.cells_kept:
-    mov     [rdi + r8 * 8], rax
-    inc     r8d
-    cmp     r8d, ebp
-    jb      .cells_cell
+    CDZ_CELLS 0, 0
+.cells_made:
+    pop     r15
     pop     r14
     pop     rbx
     ret

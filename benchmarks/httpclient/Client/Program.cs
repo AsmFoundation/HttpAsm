@@ -16,7 +16,9 @@
 // request's side. HTTPCLIENT_BENCH_UPLOAD_CONTENT (M5's client, C2: streamed uploads, 2026-12-18) picks the content:
 // bytes (the default, C1's ByteArrayContent), stream (a StreamContent over a MemoryStream of that array: its length
 // known, so Content-Length - HttpAsmHandler's workers stream it in pieces) or chunked (a StreamContent over a stream
-// that hides its length: chunked for every handler). raw sends only bytes.
+// that hides its length: chunked for every handler). (C5, 2026-12-26) flushed-M: a content that writes M octets at a time
+// and flushes behind each write, as a program does that says something and wants it heard: a stream of gRPC's messages,
+// a log. raw sends only bytes.
 // HTTPCLIENT_BENCH_EXPECT=1 (C2: Expect: 100-continue, 2026-12-18): every request expects 100 (Continue)
 // (DefaultRequestHeaders.ExpectContinue) - its head first, its body after the server's 100 (httpasm-serve sends one
 // as its /sink starts reading the body), as .NET's handler and HttpAsmHandler's workers send it; raw is refused.
@@ -108,11 +110,12 @@ var readDelay = int.TryParse(Environment.GetEnvironmentVariable("HTTPCLIENT_BENC
 var targets = Target.Parse(args[1], expected, upload);
 // The one array every upload sends (its octets are 'u': the server only counts them).
 var uploadBody = upload > 0 ? Enumerable.Repeat((byte)'u', checked((int)upload)).ToArray() : [];
-// (C2) The upload's content: bytes, stream or chunked (above).
+// (C2) The upload's content: bytes, stream or chunked; (C5) or messages of so many octets, each flushed (above).
 var uploadContent = Environment.GetEnvironmentVariable("HTTPCLIENT_BENCH_UPLOAD_CONTENT") is { Length: > 0 } c ? c : "bytes";
-if (uploadContent is not ("bytes" or "stream" or "chunked"))
+var message = uploadContent.StartsWith("flushed-", StringComparison.Ordinal) && int.TryParse(uploadContent.AsSpan(8), out var mo) && mo > 0 ? mo : 0;
+if (message == 0 && uploadContent is not ("bytes" or "stream" or "chunked"))
 {
-    Console.Error.WriteLine($"httpclient-bench: HTTPCLIENT_BENCH_UPLOAD_CONTENT={uploadContent}: bytes, stream or chunked");
+    Console.Error.WriteLine($"httpclient-bench: HTTPCLIENT_BENCH_UPLOAD_CONTENT={uploadContent}: bytes, stream, chunked or flushed-N");
     return 2;
 }
 // (C3e) HTTP/2 alone for every request, and the workers kinds' worker count (above).
@@ -346,9 +349,10 @@ else if (client is not null)
                 if (upload > 0)
                 {
                     // (C2) The content as HTTPCLIENT_BENCH_UPLOAD_CONTENT says: the shared array itself, or a stream over
-                    // it - of known length (a MemoryStream), or hiding it (chunked).
+                    // it - of known length (a MemoryStream), or hiding it (chunked); (C5) or messages, each flushed.
                     HttpContent content = uploadContent switch
                     {
+                        _ when message > 0 => new FlushedContent(uploadBody, message),
                         "stream" => new StreamContent(new MemoryStream(uploadBody, writable: false)),
                         "chunked" => new StreamContent(new HiddenLengthStream(uploadBody)),
                         _ => new ByteArrayContent(uploadBody),
@@ -608,6 +612,37 @@ internal sealed class Counter : IDisposable
     {
         _commands.Dispose();
         _answers.Dispose();
+    }
+}
+
+/// <summary>
+/// (C5) A content that writes an array in messages of so many octets and flushes behind each, as a program does that says something and wants it
+/// heard. Its length stays its own, as with whoever talks: every handler sends it chunked.
+/// </summary>
+/// <param name="data">The octets.</param>
+/// <param name="message">A message's.</param>
+internal sealed class FlushedContent(byte[] data, int message) : HttpContent
+{
+    /// <summary>Writes and flushes, message after message.</summary>
+    /// <param name="stream">The handler's stream.</param>
+    /// <param name="context">Unused.</param>
+    /// <returns>When the last one was flushed.</returns>
+    protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+    {
+        for (var at = 0; at < data.Length; at += message)
+        {
+            await stream.WriteAsync(data.AsMemory(at, Math.Min(message, data.Length - at)));
+            await stream.FlushAsync();
+        }
+    }
+
+    /// <summary>Tells no length.</summary>
+    /// <param name="length">0.</param>
+    /// <returns>False.</returns>
+    protected override bool TryComputeLength(out long length)
+    {
+        length = 0;
+        return false;
     }
 }
 

@@ -77,6 +77,9 @@ with an `HttpRequestException`. Two things help:
 - **A `NetworkCredential` given to `Credentials` by itself is for every server that asks,** and a server that asks for Basic is told
   the password. A `CredentialCache` names the place and the scheme.
 - **Basic over `http` is a password in the clear,** and the handler sends it there as over `https`, as .NET's does.
+- **Digest does not tell you who the server is.** It may show that it knows the password too (`rspauth` in `Authentication-Info`),
+  and most show nothing. Where a session is kept, a wrong proof ends the session, and the answer reaches you all the same. `https`
+  says who answers.
 - **One handler, one user.** A connection that NTLM or Negotiate opened speaks for its user, and any later request of the handler's
   may go over it. In an application that asks in the name of many users, give each a handler.
 

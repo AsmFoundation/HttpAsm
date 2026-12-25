@@ -207,7 +207,7 @@ other differences: [Content codings](httpclient-moving.md#content-codings).
   already: the content's own memory is lent to the worker whole, one hand-off, nothing copied.
 - **Any other content** - a `StreamContent`, a `JsonContent`, a content of your own - is sent as it writes itself.
   Its writes are gathered into pieces lent to the worker, four at most at once - 64 KiB at first, 1 MiB once the body
-  outgrows that; a write of 1 MiB or more is
+  outgrows that and for as long as it fills them; a write of 1 MiB or more is
   lent as it is, from the writer's own memory, and completes once the worker is done with it, as a write to a
   socket completes once the kernel took it. The body is framed by the content's length, or chunked when it
   declares none. A content that ends inside its first piece, and the whole declared body written at once, go in
@@ -215,6 +215,11 @@ other differences: [Content codings](httpclient-moving.md#content-codings).
 - **A content that waits** - for a recording to go on, for the next part of what it passes on - has what it wrote sent 20 ms after the
   first octet of it, and its request's head as long after it began to wait, though it never flushes; a flush sends both at once.
   (.NET's handler keeps up to 4 KiB over HTTP/1.1 and 32 KiB over HTTP/2 until a flush.)
+- **A content that flushes often** never waits for what it flushed to leave. While three pieces are on their way, whatever else is flushed stays with what is written next, and leaves as soon as one of the three has. So a flush behind each small message costs little ([Uploads that flush](../benchmarks/httpclient.md#uploads-that-flush)).
+  - Footgun: a flush is no border that the server sees. Several may come as one chunk or one frame, as over any network.
+- **What an upload holds** goes by what is on its way: nothing while its content waits, 64 KiB while that writes a little at a time, and 4 MiB
+  where the server reads more slowly than the content writes. So that many such uploads do not take a process's memory, there are never more pieces of 1 MiB than an
+  eighth of it, 256 at the most. An upload that finds none left goes on in pieces of 64 KiB.
 - **A content that waits hears that its request is over** - refused, given up, or answered to its end over HTTP/2 or HTTP/3 - by the
   token that its `SerializeToStreamAsync` was given. A write after that throws an `OperationCanceledException`, or, where the request
   failed, an `IOException` that says why. The send's own token ends the content only until the answer is there.

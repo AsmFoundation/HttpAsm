@@ -135,6 +135,57 @@ public sealed class HttpClientCancelTests
     }
 
     /// <summary>
+    /// (C5) A cancel that comes as late as the head gives up the content behind it, so the request ends as a cancelled one and hands no answer on that nobody can read. An answer that came whole has nothing to give up: it is the program's, content and
+    /// all. The cookie store's question to the program holds the moment, for the worker asks it while it reads the head: the cancel is given there. (.NET's stress program came upon the moment by itself, in one of some 260 requests that it cancelled.)
+    /// </summary>
+    /// <param name="uploads">Whether the request brings a content that streams, which has a way of its own through the engine.</param>
+    /// <param name="limited">Whether the program limits its connections: another one.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task HandsNoAnswerOnThatTheCancelGaveUp(bool uploads, bool limited)
+    {
+        Platform.RequireLinuxX64();
+        foreach (bool whole in new[] { false, true })
+        {
+            using var over = new CancellationTokenSource();
+            int asked = 0;
+            var cookies = new HttpAsmCookies
+            {
+                IsPublicSuffix = _ =>
+                {
+                    asked++;
+                    over.Cancel();
+                    return false;
+                },
+            };
+            using var proxy = new ScriptedProxy(hop =>
+            {
+                TlsOrigin.ReadBody(hop.Stream, hop.ReadHead()!);
+                hop.Send($"HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Domain=site.test\r\nContent-Length: 4\r\n\r\n{(whole ? "abcd" : "ab")}");
+                _ = hop.Stream.Read(new byte[1]);                               // (until the client goes)
+            });
+            using HttpClient client = ProxyCases.Client(SideBySideHandler.Workers, ProxyCases.At(proxy), settings: handler => handler.MaxConnectionsPerServer = limited ? 1 : int.MaxValue, ours: options => options.Cookies = cookies);
+            using var request = new HttpRequestMessage(uploads ? HttpMethod.Post : HttpMethod.Get, "http://www.site.test/") { Content = uploads ? new StreamContent(new MemoryStream(new byte[300_000])) : null };
+            Task<HttpResponseMessage> sending = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, over.Token);
+            if (whole)
+            {
+                using HttpResponseMessage response = await sending;
+                Assert.Equal("abcd", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+            }
+            else
+            {
+                TaskCanceledException cancelled = await Assert.ThrowsAsync<TaskCanceledException>(() => sending);
+                Assert.Equal(over.Token, cancelled.CancellationToken);
+            }
+
+            Assert.Equal(1, asked);
+        }
+    }
+
+    /// <summary>
     /// (C5) A cancel harms the request it is for and no other. The server cancels, from the thread that answers, at one of four moments: before its answer, at once behind it, some microseconds behind it, and
     /// behind it with a garbage collection in between. A request without a token follows each on the same handler and is answered every time: a connection whose cancel came behind its answer must not be
     /// given on.

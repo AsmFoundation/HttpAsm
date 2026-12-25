@@ -221,7 +221,7 @@ typedef int coding_judge(const uint8_t *in, size_t n, coding_end theirs, coding_
 
 /* coding_compare: the body in[0..n) ends in our decoder as in its reference: whole, cut short or broken, by what kind of
  * fault, after the same content, and a whole one with the same octets of input used. Where they may differ:
- *   - more content than there is room for: then nothing but the room's content is compared;
+ *   - more content than there is room for: then nothing but the room's content is compared, unless judge knows why HttpAsm stopped before;
  *   - keeps_back: a reference that reads ahead of what it hands on, and keeps the rest back when it meets a fault: its
  *     content is then the beginning of ours, and the fault may lie behind our room's end;
  *   - a body cut short inside something faulty, of which one of the two reads a part and the other waits for the whole:
@@ -236,7 +236,7 @@ static void coding_compare(uint32_t coding, const uint8_t *in, size_t n, uint64_
     size_t both = theirs.length < ours.length ? theirs.length : ours.length;
     FUZZ_CHECK(memcmp(content, expected, both) == 0, "the contents differ (%zu octets, the reference's %zu)", ours.length, theirs.length);
     if (theirs.answer == HTTPASM_DECODER_OUTPUT) {
-        FUZZ_CHECK(ours.length == FUZZ_OUT_MAX, "the reference filled the room, HttpAsm answered %d after %zu octets", ours.answer, ours.length);
+        FUZZ_CHECK(ours.length == FUZZ_OUT_MAX || (judge != NULL && judge(in, n, theirs, ours)), "the reference filled the room, HttpAsm answered %d after %zu octets", ours.answer, ours.length);
         return;
     }
     if (keeps_back && theirs.answer < 0 && ours.answer == HTTPASM_DECODER_OUTPUT)

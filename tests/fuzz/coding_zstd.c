@@ -26,10 +26,10 @@ static int zstd_begins(uint8_t octet)
     return octet == 0x28 || (octet & 0xF0) == 0x50;
 }
 
-/* zstd_end: a coding_reference, the zstd library's streaming decoder. */
-static coding_end zstd_end(const uint8_t *in, size_t n, uint8_t *out, int gzip)
+/* zstd_stream: what the zstd library's streaming decoder makes of the body in[0..n) with FUZZ_OUT_MAX of room at out; of its first frame when alone is
+ * set. (Of a call that ends in an error it says nothing, though that call had decoded a hundred blocks before: its length is what the calls before it gave.) */
+static coding_end zstd_stream(const uint8_t *in, size_t n, uint8_t *out, int alone)
 {
-    (void)gzip;
     static ZSTD_DCtx *d;
     if (d == NULL)
         d = ZSTD_createDCtx();
@@ -56,7 +56,7 @@ static coding_end zstd_end(const uint8_t *in, size_t n, uint8_t *out, int gzip)
             return end;
         }
         if (r == 0) {
-            if (i.pos == n || !zstd_begins(in[i.pos])) {
+            if (alone || i.pos == n || !zstd_begins(in[i.pos])) {
                 end.answer = HTTPASM_DECODER_DONE;
                 end.used = i.pos;
                 return end;
@@ -64,6 +64,13 @@ static coding_end zstd_end(const uint8_t *in, size_t n, uint8_t *out, int gzip)
         }
     }
     return end;
+}
+
+/* zstd_end: a coding_reference: every frame of a body. */
+static coding_end zstd_end(const uint8_t *in, size_t n, uint8_t *out, int gzip)
+{
+    (void)gzip;
+    return zstd_stream(in, n, out, 0);
 }
 
 /* zstd_empty_block: whether a compressed block of no octets stands among the blocks of the frame in[0..n), before any of the reserved
@@ -100,38 +107,76 @@ static size_t zstd_to_come(const uint8_t *in, size_t n)
     return 0;
 }
 
-/* zstd_frame_at: the frame of the body in[0..n) that a decoder stopped in which gave length octets before: its header in *h, its
- * first octet in *first and the content before it in *before; 0 when it cannot be told. A frame that the reference takes whole and that
- * ends after just so many octets has been passed, but for one with an empty compressed block, which HttpAsm never passes. */
-static int zstd_frame_at(const uint8_t *in, size_t n, size_t length, ZSTD_FrameHeader *h, const uint8_t **first, size_t *before)
+/* zstd_unsized: what the frame in[0..n), whose header is h, holds: the reference's end of it once its header says neither a size nor a check, so that every block that reads
+ * counts, whatever the frame claims. (A size that the room has would also send it another way, in one go.) The content goes to out. */
+static coding_end zstd_unsized(const uint8_t *in, size_t n, const ZSTD_FrameHeader *h, uint8_t *out)
+{
+    static uint8_t frame[FUZZ_MAX + 16];
+    size_t dictionary = (size_t)1 << (in[4] & 3) >> 1, at = 6, log = 10;
+    memcpy(frame, in, 4);
+    frame[4] = in[4] & 3;
+    if (in[4] & 0x20) {                     /* a single segment has no window descriptor: its content's size is its window */
+        while (log < 41 && (uint64_t)1 << log < h->windowSize)
+            log++;
+        frame[5] = (uint8_t)((log - 10) << 3);
+        memcpy(frame + 6, in + 5, dictionary);
+    } else {
+        memcpy(frame + 5, in + 5, 1 + dictionary);
+    }
+    at += dictionary;
+    memcpy(frame + at, in + h->headerSize, n - h->headerSize);
+    return zstd_stream(frame, at + n - h->headerSize, out, 1);
+}
+
+/* The largest window that a frame may name (RFC 9659 3). HttpAsm holds every frame to it, the reference those that it streams (ZSTD_d_windowLogMax). */
+enum { ZSTD_WINDOW_MOST = 8 << 20 };
+
+/* A frame of a body: its header, its octets, the content before it, whether its header says the content's size, and what it holds (zstd_unsized). */
+typedef struct zstd_place {
+    ZSTD_FrameHeader h;
+    const uint8_t *in;
+    size_t n, before;
+    int sized;
+    coding_end holds;
+} zstd_place;
+
+/* zstd_frame_at: the frame of the body in[0..n) that HttpAsm stopped in, which gave length octets before; 0 when there is none that it may have stopped in. It passes no frame that is
+ * broken or cut short, none that holds another number of octets than it says, none with a window that is too large, and none with an empty compressed block. */
+static int zstd_frame_at(const uint8_t *in, size_t n, size_t length, zstd_place *place)
 {
     static uint8_t content[FUZZ_OUT_MAX];
-    for (*before = 0; n != 0; ) {
+    for (place->before = 0; n != 0; ) {
         size_t frame = ZSTD_findFrameCompressedSize(in, n);
-        if (ZSTD_getFrameHeader(h, in, n) != 0)
+        int whole = !ZSTD_isError(frame);
+        if (ZSTD_getFrameHeader(&place->h, in, n) != 0)
             return 0;
-        coding_end one = zstd_end(in, ZSTD_isError(frame) ? n : frame, content, 0);
-        *first = in;
-        if (length < *before + one.length || one.answer != HTTPASM_DECODER_DONE
-            || (length == *before + one.length && h->frameType == ZSTD_frame && zstd_empty_block(in, frame)))
-            return h->frameType == ZSTD_frame;
-        *before += one.length;
+        if (place->h.frameType == ZSTD_frame) {
+            place->in = in;
+            place->n = whole ? frame : n;
+            place->sized = (in[4] & 0x20) != 0 || in[4] >> 6 != 0;
+            place->holds = zstd_unsized(in, place->n, &place->h, content);
+            if (place->holds.answer != HTTPASM_DECODER_DONE || length < place->before + place->holds.length)
+                return 1;
+            if (!whole || (place->sized && place->h.frameContentSize != place->holds.length) || place->h.windowSize > ZSTD_WINDOW_MOST || zstd_empty_block(in, place->n))
+                return length == place->before + place->holds.length;
+            place->before += place->holds.length;
+        }
+        if (!whole)
+            return 0;
         in += frame;
         n -= frame;
     }
     return 0;
 }
 
-/* zstd_judge: a coding_judge. Where the reference parts from RFC 8878 or from us, in the frame that one of the two stops in:
- *   - it looks at a frame's window and at its dictionary in another order;
- *   - it reads a content size of 8 octets that are all ones as none at all;
+/* zstd_judge: a coding_judge. What the reference does otherwise than RFC 8878 and RFC 9659, or than HttpAsm, and how HttpAsm's answer is held all the same, by the frame that it stopped in:
+ *   - it looks at a frame's window and at its dictionary in another order, and at the window not at all where it decodes the frame in one go (a frame that is
+ *     all there and says a size that the room has). HttpAsm refuses every window past the limit, before any octet of the frame;
+ *   - it tells a content of another size than the header's as corruption, once the frame ends; when it streams, not where the last block is a raw one of no octets; and it reads a size of 8 octets that are
+ *     all ones as none. HttpAsm answers HTTPASM_ERROR_CODING_CHECK: at its end for a frame that holds less than it says, and before the first block that passes the size, by that one's header where it can;
  *   - it refuses an RLE block of no octets in a single segment of none, whose blocks have none at the most;
- *   - it passes over a compressed block of no octets, as it does over any empty one, though only when it streams: with the frame whole
- *     before it, it refuses it as HttpAsm does (3.1.1.3: such a block has two sections, an octet each at the least). What it finds wrong
+ *   - it passes over a compressed block of no octets, as it does over any empty one, though only when it streams (3.1.1.3: such a block has two sections, an octet each at the least). What it finds wrong
  *     behind such a block, a check say, it answers without a word of the octets that the same call had given before;
- *   - it tells a content of another size than the header's as corruption, and only at the frame's end: it gives the block that
- *     passes that size (but not the last one of a content that is too short), a raw one as it comes, which HttpAsm refuses by its
- *     header, and goes on to the next as long as there is one;
  *   - it takes an offset past Window_Size (3.1.1.4 does not) as far as its buffer reaches, which takes a frame that is
  *     no single segment and has content before the block that HttpAsm refused. */
 static int zstd_judge(const uint8_t *in, size_t n, coding_end theirs, coding_end ours)
@@ -139,22 +184,25 @@ static int zstd_judge(const uint8_t *in, size_t n, coding_end theirs, coding_end
     if ((ours.answer == -HTTPASM_ERROR_CODING_DICTIONARY && theirs.answer == -HTTPASM_ERROR_CODING_WINDOW)
         || (theirs.answer == -HTTPASM_ERROR_CODING_DICTIONARY && ours.answer == -HTTPASM_ERROR_CODING_WINDOW))
         return ours.length == theirs.length;
-    ZSTD_FrameHeader h;
-    const uint8_t *first;
-    size_t before;
-    if (!zstd_frame_at(in, n, ours.length, &h, &first, &before))
+    zstd_place place;
+    if (!zstd_frame_at(in, n, ours.length, &place))
         return 0;
-    if (h.frameContentSize == ZSTD_CONTENTSIZE_UNKNOWN && first[4] >> 6 == 3)
+    uint64_t size = place.h.frameContentSize;       /* (ZSTD_CONTENTSIZE_UNKNOWN is that size of all ones) */
+    size_t got = ours.length - place.before;
+    if (ours.answer == -HTTPASM_ERROR_CODING_WINDOW && place.h.windowSize > ZSTD_WINDOW_MOST)
+        return got == 0;
+    if (size == 0 && (place.in[4] & 0x20) != 0)
         return 1;
-    if (h.frameContentSize == 0 && (first[4] & 0x20) != 0)
-        return 1;
-    if (ours.answer == -HTTPASM_ERROR_CODING_CHECK && h.frameContentSize != ZSTD_CONTENTSIZE_UNKNOWN)
-        return theirs.answer == -HTTPASM_ERROR_CODING_DATA ? ours.length <= theirs.length + (128 << 10) && theirs.length <= ours.length + (128 << 10)
-                                                           : theirs.answer == HTTPASM_DECODER_INPUT
-                                                                 && theirs.length - before + zstd_to_come(first, n - (size_t)(first - in)) > h.frameContentSize;
-    if (ours.answer == -HTTPASM_ERROR_CODING_DATA && zstd_empty_block(first, n - (size_t)(first - in)))
+    if (ours.answer == -HTTPASM_ERROR_CODING_CHECK && place.sized) {
+        if (place.holds.answer == HTTPASM_DECODER_DONE && place.holds.length <= size)
+            return place.holds.length < size && got == place.holds.length;
+        if (place.holds.answer == HTTPASM_DECODER_INPUT && place.holds.length + zstd_to_come(place.in, place.n) <= size)
+            return 0;
+        return got <= size && size - got < (128 << 10);
+    }
+    if (ours.answer == -HTTPASM_ERROR_CODING_DATA && zstd_empty_block(place.in, place.n))
         return theirs.answer < 0 || theirs.length >= ours.length;
-    return ours.answer == -HTTPASM_ERROR_CODING_DATA && theirs.length >= ours.length && ours.length > before && h.windowSize != h.frameContentSize;
+    return ours.answer == -HTTPASM_ERROR_CODING_DATA && (theirs.answer < 0 || theirs.length >= ours.length) && got > 0 && place.h.windowSize != size;
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)

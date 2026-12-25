@@ -577,7 +577,7 @@ internal sealed class Liar(int seed)
             {
                 0 => Frame2(6, 0, 0, Noise(8)),
                 1 => Frame2(6, Pick([0, 1]), Once(4) ? other : 0, Noise(Once(3) ? random.Next(20) : 8)),
-                2 => Frame2(4, 0, 0, Setting(random.Next(1, 9), Pick([0u, 1u, 100u, 16384u, 65535u, 0x7FFFFFFFu, 0x80000000u, uint.MaxValue]))),
+                2 => Frame2(4, 0, 0, AnySetting()),
                 3 => Frame2(4, Pick([0, 1]), 0, Noise(random.Next(14))),
                 4 => Frame2(8, 0, other, Number(Pick([0u, 1u, 65535u, 0x7FFFFFFFu, 0x80000001u]))),
                 5 => Frame2(3, 0, other, Number((uint)random.Next(16))),
@@ -653,6 +653,16 @@ internal sealed class Liar(int seed)
     /// <param name="value">Its value.</param>
     /// <returns>Its six octets.</returns>
     private static byte[] Setting(int id, uint value) => [0, (byte)id, .. Number(value)];
+
+    /// <summary>One of HTTP/2's settings, or of those that are none, with a value that it may not have. Only MAX_HEADER_LIST_SIZE is no small one here: a server that says it takes no fields is believed for as long as its connection lives, and nobody could ask it for
+    /// the truth any more.</summary>
+    /// <returns>Its octets.</returns>
+    private byte[] AnySetting()
+    {
+        int id = random.Next(1, 9);
+        uint value = Pick([0u, 1u, 100u, 16384u, 65535u, 0x7FFFFFFFu, 0x80000000u, uint.MaxValue]);
+        return Setting(id, id == 6 ? Math.Max(value, 16384) : value);
+    }
 
     /// <summary>A number of 32 bits.</summary>
     /// <param name="value">It.</param>

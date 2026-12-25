@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using HttpAsm.Net.Http;
+using OneWriter = HttpAsm.Net.Http.Internal.OneWriter;
 using RequestBody = HttpAsm.Net.Http.Internal.RequestBody;
 using UploadBody = HttpAsm.Net.Http.Internal.UploadBody;
 
@@ -679,6 +680,38 @@ public sealed class HttpClientUploadTests
             length = 0;
             return false;
         }
+    }
+
+    /// <summary>
+    /// (C5) A flush that is asked for while somebody is at a content's stream is done by that one as it leaves, be it a write or another flush, however often it was asked for. Beside another flush too: that one may have looked for room a moment before a worker made some,
+    /// which is why the worker asks, and what it had left would lie there. Nobody is owed anything behind the content's end.
+    /// </summary>
+    [Fact]
+    public void LeavesAFlushToWhoeverIsAtTheStream()
+    {
+        var at = default(OneWriter);
+        Assert.True(at.TryEnterFlush());
+        Assert.False(at.TryEnterFlush());
+        Assert.False(at.TryEnterFlush());
+        Assert.False(at.TryEnd());
+        Assert.True(at.LeaveFlush());
+        Assert.False(at.TryEnterFlush());
+        Assert.True(at.LeaveFlush());
+        Assert.False(at.LeaveFlush());
+        at.EnterWrite();
+        Assert.Throws<InvalidOperationException>(() => at.EnterWrite());
+        Assert.False(at.TryEnterFlush());
+        Assert.False(at.TryEnterFlush());
+        Assert.False(at.TryEnd());
+        Assert.True(at.LeaveWrite());
+        Assert.False(at.TryEnterFlush());
+        Assert.True(at.LeaveWrite());
+        Assert.False(at.LeaveWrite());
+        Assert.True(at.TryEnterFlush());
+        Assert.False(at.LeaveFlush());
+        Assert.True(at.TryEnd());
+        Assert.False(at.TryEnterFlush());
+        Assert.True(at.TryEnd());
     }
 
     /// <summary>

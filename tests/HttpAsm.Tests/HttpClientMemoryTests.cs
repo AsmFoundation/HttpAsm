@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using HttpAsm.Net.Http;
+using HandlersPiece = HttpAsm.Net.Http.Internal.UploadPiece;
 
 namespace HttpAsm.Tests;
 
@@ -167,6 +168,313 @@ public sealed class HttpClientMemoryTests
         origin.Go();
         string[] got = await Task.WhenAll(all);
         Assert.All(got, text => Assert.Equal(way == "copy" ? "12 octets" : "first, last.", text));
+    }
+
+    /// <summary>
+    /// (C5) A content that waits for its server holds no more of the heap than its way there needs: 50 of them at once, 16 MiB each, to a server that reads nothing for a while - many files to a slow store, a gateway in front of one. In a process whose
+    /// heap has a limit, 128 MiB here, of which four pieces of 1 MiB for each would be 200. They all arrive.
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet)]
+    [InlineData(SideBySideHandler.Workers)]
+    public async Task HoldsManyContentsThatWait(SideBySideHandler which)
+    {
+        Platform.RequireLinuxX64();
+        if (await ProxyChild.RunsElsewhereAsync(typeof(HttpClientMemoryTests), nameof(HoldsManyContentsThatWait), $"{which}", tests: 2, runtime: "DOTNET_GCHeapHardLimit=8000000") || ProxyChild.Case != $"{which}")
+        {
+            return;
+        }
+
+        const int count = 50, length = 16 << 20;
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var origin = new ReadingOrigin(count, waits: true, ct);
+        using (HttpClient client = SideBySide.Client(which))
+        {
+            client.Timeout = TimeSpan.FromSeconds(100);
+            Task<string>[] sent = [.. Enumerable.Range(0, count).Select(_ => origin.SendAsync(client, new StreamContent(new Zeros(length), 65_536), ct))];
+            await origin.Begun.WaitAsync(TimeSpan.FromSeconds(60), ct);
+            await Task.Delay(1000, ct);                                     // (time for each content to go as far as it may: whoever finds no memory for that has heard it by then)
+            int most = HandlersPiece.LargeNow;
+            Assert.True(most <= 16 && (which == SideBySideHandler.DotNet || most > 8), $"{most} large pieces");
+            origin.Go();
+            Assert.All(await Task.WhenAll(sent), said => Assert.Equal($"{length} octets", said));
+        }
+
+        Assert.True(SpinWait.SpinUntil(() => HandlersPiece.LargeNow == 0, 20_000), $"{HandlersPiece.LargeNow} large pieces behind the handler's end");
+    }
+
+    /// <summary>
+    /// (C5) A content that writes a little at a time holds a little, however much it has written: a hundred of them at once, an octet every few milliseconds behind the first 200,000 - what a gateway passes on for as many slow clients. Each octet's way took a
+    /// piece of 1 MiB. In a process of its own, whose pieces nobody else has.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task HoldsLittleForContentsThatTrickle()
+    {
+        Platform.RequireLinuxX64();
+        if (await ProxyChild.RunsElsewhereAsync(typeof(HttpClientMemoryTests), nameof(HoldsLittleForContentsThatTrickle)))
+        {
+            return;
+        }
+
+        const int count = 100, first = 200_001, little = 150, kept = 16;     // (the handler keeps so many large pieces for the next uploads)
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var origin = new ReadingOrigin(count, waits: false, ct);
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers);
+        client.Timeout = TimeSpan.FromSeconds(100);
+        int large = 0, still = count;
+        var trickles = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<string>[] sent = [.. Enumerable.Range(0, count).Select(_ => origin.SendAsync(client, new Trickle(first, little, async () =>
+        {
+            if (Interlocked.Decrement(ref still) == 0)
+            {
+                while (HandlersPiece.LargeNow > kept)                       // (until the first octets are through, and what they took is back)
+                {
+                    await Task.Delay(5, ct);
+                }
+
+                trickles.TrySetResult();
+            }
+
+            await trickles.Task;
+        }, () => InterlockedMost(ref large, HandlersPiece.LargeNow)), ct))];
+        Assert.All(await Task.WhenAll(sent), said => Assert.Equal($"{first + little} octets", said));
+        Assert.True(large <= kept, $"{large} large pieces while they trickled");
+        Assert.True(HandlersPiece.LargeMost == 256 || GC.GetGCMemoryInfo().TotalAvailableMemoryBytes < 2L << 30, $"{HandlersPiece.LargeMost} large pieces at the most");
+    }
+
+    /// <summary>
+    /// (C5) Uploads one after another go in the pieces of those before them: behind twenty of 5 MiB the handler has one window's worth of large ones, not the sixteen that it would keep. In a process of its own, whose pieces nobody else has.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task TakesTheLargePiecesThatItHas()
+    {
+        Platform.RequireLinuxX64();
+        if (await ProxyChild.RunsElsewhereAsync(typeof(HttpClientMemoryTests), nameof(TakesTheLargePiecesThatItHas)))
+        {
+            return;
+        }
+
+        const int count = 20, length = 5 << 20, window = 4;
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var origin = new ReadingOrigin(count, waits: false, ct);
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers);
+        for (int i = 0; i < count; i++)
+        {
+            Assert.Equal($"{length} octets", await origin.SendAsync(client, new StreamContent(new Zeros(length), 65_536), ct));
+            Assert.InRange(HandlersPiece.LargeNow, 1, window);
+        }
+    }
+
+    /// <summary>The larger of two numbers in the place of the first, whoever else does so.</summary>
+    /// <param name="most">The place.</param>
+    /// <param name="now">The number.</param>
+    private static void InterlockedMost(ref int most, int now)
+    {
+        for (int old = Volatile.Read(ref most); now > old; old = Volatile.Read(ref most))
+        {
+            if (Interlocked.CompareExchange(ref most, now, old) == old)
+            {
+                return;
+            }
+        }
+    }
+
+    /// <summary>So many octets at once but for one, which goes behind them - the piece behind a large one is a large one still, for nobody knows better yet -, and then as many more one by one, some milliseconds apart.</summary>
+    /// <param name="first">The first ones, the lone one among them.</param>
+    /// <param name="little">The others.</param>
+    /// <param name="between">Waited for between the two.</param>
+    /// <param name="each">Called behind each of the others.</param>
+    private sealed class Trickle(int first, int little, Func<Task> between, Action each) : HttpContent
+    {
+        /// <inheritdoc/>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            byte[] some = new byte[10_000];
+            for (int left = first - 1; left > 0; left -= some.Length)
+            {
+                await stream.WriteAsync(some);
+            }
+
+            await stream.FlushAsync();
+            await stream.WriteAsync(some.AsMemory(0, 1));
+            await stream.FlushAsync();
+            await between();
+            for (int i = 0; i < little; i++)
+            {
+                await stream.WriteAsync(some.AsMemory(0, 1));
+                each();
+                await Task.Delay(5);
+            }
+        }
+
+        /// <inheritdoc/>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = first + little;
+            return true;
+        }
+    }
+
+    /// <summary>A stream of so many zeros, which holds none of them.</summary>
+    /// <param name="length">How many.</param>
+    private sealed class Zeros(int length) : Stream
+    {
+        /// <summary>How many were read.</summary>
+        private int at;
+
+        /// <inheritdoc/>
+        public override bool CanRead => true;
+
+        /// <inheritdoc/>
+        public override bool CanSeek => true;
+
+        /// <inheritdoc/>
+        public override bool CanWrite => false;
+
+        /// <inheritdoc/>
+        public override long Length => length;
+
+        /// <inheritdoc/>
+        public override long Position { get => at; set => at = (int)value; }
+
+        /// <inheritdoc/>
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            int n = Math.Min(count, length - at);
+            buffer.AsSpan(offset, n).Clear();
+            at += n;
+            return n;
+        }
+
+        /// <inheritdoc/>
+        public override void Flush()
+        {
+        }
+
+        /// <inheritdoc/>
+        /// <exception cref="NotSupportedException">Always.</exception>
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        /// <inheritdoc/>
+        /// <exception cref="NotSupportedException">Always.</exception>
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        /// <inheritdoc/>
+        /// <exception cref="NotSupportedException">Always.</exception>
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    /// <summary>A server that counts the octets of each request's content and says how many came, one request on a connection; it may wait behind every head for the test's word before it reads.</summary>
+    private sealed class ReadingOrigin : IDisposable
+    {
+        /// <summary>Where it listens.</summary>
+        private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+
+        /// <summary>The test's word.</summary>
+        private readonly TaskCompletionSource go = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Every request has begun.</summary>
+        private readonly TaskCompletionSource begun = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>How many requests are still to begin.</summary>
+        private int left;
+
+        /// <summary>Starts it.</summary>
+        /// <param name="count">How many requests come.</param>
+        /// <param name="waits">Whether it waits for the word.</param>
+        /// <param name="ct">Ends it.</param>
+        public ReadingOrigin(int count, bool waits, CancellationToken ct)
+        {
+            left = count;
+            if (!waits)
+            {
+                go.SetResult();
+            }
+
+            listener.Start(count);
+            _ = Task.Run(async () =>
+            {
+                while (true)
+                {
+                    Socket socket = await listener.AcceptSocketAsync(ct);
+                    _ = ServeAsync(socket, ct);
+                }
+            }, ct);
+        }
+
+        /// <summary>Completes once every request has begun.</summary>
+        public Task Begun => begun.Task;
+
+        /// <summary>Lets it read.</summary>
+        public void Go() => go.TrySetResult();
+
+        /// <summary>Stops listening.</summary>
+        public void Dispose()
+        {
+            go.TrySetResult();
+            listener.Dispose();
+        }
+
+        /// <summary>Sends a content here.</summary>
+        /// <param name="client">By whom.</param>
+        /// <param name="content">The content, whose length is known.</param>
+        /// <param name="ct">Gives it up.</param>
+        /// <returns>What this server says.</returns>
+        public async Task<string> SendAsync(HttpClient client, HttpContent content, CancellationToken ct)
+        {
+            using HttpContent its = content;
+            using HttpResponseMessage response = await client.PostAsync($"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/", its, ct);
+            return await response.Content.ReadAsStringAsync(ct);
+        }
+
+        /// <summary>One connection, and its one request.</summary>
+        /// <param name="socket">The connection.</param>
+        /// <param name="ct">Ends it.</param>
+        /// <returns>The work.</returns>
+        private async Task ServeAsync(Socket socket, CancellationToken ct)
+        {
+            using (socket)
+            {
+                byte[] some = new byte[4096];                               // (this server's own memory is of the same heap)
+                int got = 0, end;
+                while ((end = some.AsSpan(0, got).IndexOf("\r\n\r\n"u8)) < 0)
+                {
+                    int n = await socket.ReceiveAsync(some.AsMemory(got), ct);
+                    if (n == 0)
+                    {
+                        return;
+                    }
+
+                    got += n;
+                }
+
+                long length = RawUpstream.ContentLength(Encoding.ASCII.GetString(some, 0, end + 4)), came = got - end - 4;
+                if (Interlocked.Decrement(ref left) == 0)
+                {
+                    begun.TrySetResult();
+                }
+
+                await go.Task;
+                while (came < length)
+                {
+                    int n = await socket.ReceiveAsync(some, ct);
+                    if (n == 0)
+                    {
+                        return;
+                    }
+
+                    came += n;
+                }
+
+                string said = $"{came} octets";
+                await socket.SendAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {said.Length}\r\n\r\n{said}"), ct);
+                _ = await socket.ReceiveAsync(some, ct);                    // (until the client closes)
+            }
+        }
     }
 
     /// <summary>A server whose answers all wait in the middle of their content until every one of them does, and the test gives the word.</summary>

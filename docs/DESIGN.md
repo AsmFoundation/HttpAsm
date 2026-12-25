@@ -12739,6 +12739,9 @@ C0 to C4 had left than in what C5 brought, and most of it was the library saying
 - **What a content throws** while it writes itself is the program's own, which it may catch around its request. .NET's handler puts an I/O failure and an invalid operation inside an `HttpRequestException` and lets everything
   else out as it was thrown. The workers' engine had done so with a content that ends inside its first piece, and had put whatever came later into one: the same content's exception came out in two ways, by how much it
   had written. `RequestBody.ThrowFailure` is the one place for it now.
+- **Cases that nobody thought of.** Whoever writes a feature writes its tests, so nobody asks what happens where two features meet. `HttpClientScenarioTests` makes a case from a number: a handler's settings, a program's requests, and a
+  server that answers each by what it asks for and by how often that was asked. .NET's handler and ours run it, and what the server read and what the program got have to be the same. 139 of its first 400 cases differed, after every part's own
+  tests had passed: an answer's trailers never came to the program, an empty content went without its length, and what may go unasked was asked of a program's `CredentialCache` by another way than the challenge had asked it.
 - **What stays different on purpose:** a new connection that its server closes without a word is asked once and not four times; a reset is a `ResponseEnded` as a close is, where .NET says `Unknown`.
 
 **C5, what a request pays that needs none of it** (2026-12-25, branch `c5-h-redirects`: a421492f and 91561467). Each part had counted its own stage and found it small: an `await` more, a look at a status. But a handler that nobody set anything of, as most are, has all of them, and its requests took 27% more than at
@@ -12807,6 +12810,19 @@ it does for a reader is on the page `docs/architecture/codecs/content-codings.md
   two lengths meet are of 4, 8, ... entries, each size once: 6 MiB are enough (`CDB_TABLE_MOST`'s comment has the proof, the assembler checks the sum, and a test's stream makes the decoder ask for all of it).
 - **zstd decodes a block as one,** from the caller's input where all of it lies there with 32 octets behind it, else gathered. A block that stops halfway would need all of its state kept, for a gain that only a cut inside a
   block of 128 KiB could show. Of a broken block nothing is given out, as the reference does it.
+- **zstd's state tables are made in one way over their cells** (2026-12-26). A block brings up to three, of 32 to 512 cells for some twenty symbols, and in a small body they are a good part of the work: there libzstd was ahead, at 1.45 ns a cell on a
+  Xeon 6975P-C where ours took 2.9. A loop laid out each symbol's cells, so twenty loops ended where a processor does not expect it, and each cell asked whether it was a rare symbol's. Now the symbols are laid in a row, eight cells at a time whatever a symbol's
+  count is; the format's step from cell to cell is odd, so a cell's place in that row is the cell times the step's inverse, and one way over the cells makes the table. Where symbols of "less than 1" stand at the table's end, the row is spread first and the
+  cells numbered behind that, without a branch either. The rivals, at v3: the speed over what it was, with 64 bodies of 1, 4 and 16 KiB and with six files; and ns an octet of a body that is nothing but such tables (libzstd's 94, and 164 on the EPYC).
+
+  | | small bodies, Xeon 6975P-C | two EPYC 7763 | files, Xeon | EPYC | tables alone, Xeon | EPYC |
+  |---|---:|---:|---:|---:|---:|---:|
+  | as it was | 1 | 1 | 1 | 1 | 187 | 212, 212 |
+  | always spread first, then numbered | 1.121 | 1.035, 1.041 | 1.043 | 1.012, 1.012 | 105 | 199, 200 |
+  | one way over the cells | 1.168 | 1.058, 1.057 | 1.053 | 1.013, 1.013 | 68 | 154, 159 |
+  | **the same with `lzcnt`** where the processor has it | 1.162 | 1.076, 1.078 | 1.051 | 1.019, 1.019 | 70 | 144, 144 |
+
+  `bsr` takes six operations on AMD's Zen 2 and 3 and `lzcnt` one; on the Xeon they are one each, and the two rivals level.
 - **zstd's limits are RFC 9659's:** a window over 8 MiB is refused, not followed, since a sender must not use one and a receiver need not hold one. An offset past Window_Size is refused as well (RFC 8878 3.1.1.4), which
   the reference takes as long as its buffer happens to reach so far.
 - **gzip and deflate behave as .NET's do where the RFCs are silent,** found by reading release/10.0 and trying it: what follows the last member and begins no other is left and is no fault; "deflate" is raw when its
@@ -12836,8 +12852,24 @@ of each coding and rooms of 16 KiB, of 64 KiB and of the whole content, two runs
   the most in a coding's mean; of the 468 single ratios half lie within 3.6% of each other, nine in ten within 11%.
 - *At v1 HttpAsm alone is held back:* a rival chooses its code by the CPU, so zlib-ng folds its CRC-32 there while we use tables. In gzip v1 and v2 differ by nothing else.
 - *Stored octets into one room* that takes the whole content: libzstd sees that it does and copies them there at once; ours go into the window and out of it, twice the work. Photographs come without a coding, so nothing was built for it.
-- *v3 is missing.* This CPU has no BMI2, .NET does not run under SDE, and the first machine, a Platinum 8269CY, was gone before the benchmark was written. There, on 24 December, a scratch harness in C had called the libraries beneath
-  .NET's classes directly while the loops took their shape: gzip 1.2 to 2.6 times as fast as zlib-ng, br 1.4 to 2.5 times as Google's Brotli. It is no run of record; one takes a CPU with BMI2 and the command in `codings.cs`'s head.
+- *v3 was missing.* This CPU has no BMI2, and .NET does not run under SDE.
+
+**The same with BMI2 and AVX2** (2026-12-26; four of GitHub's runners, two of them with one kind of processor; `benchmarks/results/2026-12-26-0049-codings.md` has every case). Beside .NET 11's classes and libzstd 1.5.5, HttpAsm at v2 and at v3 in the same
+rounds, the geometric mean over levels, rooms and bodies:
+
+| | | gzip, v2 | v3 | br, v2 | v3 | zstd, v2 | v3 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 64 small bodies (1, 4, 16 KiB) | Xeon 6975P-C | 1.56 | 1.68 | 1.60 | 1.71 | 1.03 | 1.13 |
+| | EPYC 9V45 | 1.44 | 1.49 | 1.73 | 1.91 | 1.09 | 1.17 |
+| | EPYC 7763, twice | 1.33, 1.32 | 1.37, 1.37 | 1.61, 1.61 | 1.73, 1.73 | 0.97, 0.96 | 1.07, 1.07 |
+| pages, scripts, JSON, a book | Xeon 6975P-C | 1.66 | 1.76 | 1.61 | 1.74 | 0.91 | 1.00 |
+| | EPYC 9V45 | 1.41 | 1.42 | 1.80 | 1.91 | 0.94 | 1.01 |
+| | EPYC 7763, twice | 1.43, 1.42 | 1.51, 1.50 | 1.58, 1.58 | 1.72, 1.72 | 0.94, 0.94 | 1.04, 1.04 |
+
+- *BMI2's own part,* v3 beside v2 on one processor: gzip 1 to 6%, br 7 to 8%, zstd 7 to 10%. A rival has its own loops for BMI2 in every column.
+- *zstd is libzstd's equal on files,* and by the file: 0.76 with the book into one room, 1.28 with `lodash.js`.
+- *A v4 is v3 once more,* for no routine here has a version with AVX-512, and yet it came out up to 5% better on the EPYC 9V45. Its samples stand where the rounds' order turns, one behind the other, and that processor remembers what the same code has just decoded. So much is
+  the method's own: read a difference of a few hundredths on small bodies with that in mind.
 
 **What an octet can cost was measured, too.** A body is a stranger's. That a few octets may stand for millions is its reader's to bound, who counts what comes. But a body can also ask for much work and give next to nothing, and that no
 reader sees. So the decoder was given legal ones of that kind (a scratch harness in C, beside zlib-ng 2.2.5, Brotli 1.1.1 and zstd 1.5.7, on the lab): DEFLATE blocks of nothing but a header, empty gzip members and zstd frames, br
@@ -12845,6 +12877,10 @@ literals each of which begins another block, and br context maps whose 16,384 va
 because the list moved an octet at a time. It moves sixteen at a time now, the last of them into a slack before the list: 0.72 seconds beside Google's 0.84 in the same run. Beginning another block of literals fills 80 addresses.
 That went from 363 cycles to 221, eight addresses to a round, and ordinary bodies have a part of it: at quality 11 JSON changes blocks every 113 (twitter.json) or 250 literals (npm-react.json), and took 7% and 5.6% fewer cycles. Of
 the empty bodies we know, none costs more than those maps.
+
+On 26 December twenty-five kinds of body went once more through the decoder, in a block that it keeps, and through .NET's classes and libzstd: what an octet of the body costs, on a Xeon 6975P-C. Dearest in gzip is a block that is nothing but the header of its codes, 60 ns
+(zlib-ng 58); in zstd one of a single sequence whose three tables have 512, 256 and 512 cells, 71 (libzstd 95; ours took 187 the day before); in br a meta-block of one octet and 256 literal codes, 15 (Google's 29). On an EPYC 7763 the three are 118 beside 74, 146 beside 164 and 31 beside 37. Far dearer than its rival's in gzip is only the empty block of the
+fixed codes, 23 against 7, whose tables are copied to the loops' place each time; in zstd it is frames and blocks that hold nothing, 2 to 3 against 0.2 to 2. No kind takes more by the octet the more there is of it.
 
 **What the tests and the fuzzers found in this code,** each held now by a test or a seed that fails without the mend:
 
@@ -12869,13 +12905,13 @@ the empty bodies we know, none costs more than those maps.
 
 **Where the references part from the RFCs, or from what we ask of them,** the fuzzers' judges know it, by the frame's own fields and never by "both failed". Streaming, libzstd passes over a compressed block of no octets, which it
 refuses with the whole frame before it, and where it finds a fault behind one in the same call it says nothing of what that call had decoded; its fast loops take literals whose bitstream has bits left (the fuzzers build it without those loops); it takes an offset past Window_Size as long as its buffer reaches so far; it tells a wrong
-content size late, and reads a size of all ones as none. Google's Brotli keeps back what it had not handed on when it met a fault, and asks for more input while content waits for room.
+content size late, and not at all where the last block is an empty one; it holds no frame to the largest window that is all there and says a size that the room has; it reads a size of all ones as none. Google's Brotli keeps back what it had not handed on when it met a fault, and asks for more input while content waits for room.
 
-*Its proof.* 84 test cases (`ContentCodingTests`, `Crc32Tests`): what zlib, Google's Brotli and libzstd write at every kind of setting, whole, at every cut and into every room, each piece and each room ending at an inaccessible page;
+*Its proof.* 96 test cases (`ContentCodingTests`, `ContentCodingDrawnTests`, `Crc32Tests`): what zlib, Google's Brotli and libzstd write at every kind of setting, whole, at every cut and into every room, each piece and each room ending at an inaccessible page;
 bodies made bit by bit that no encoder writes (`DeflateCraft`, `BrotliCraft`, `ZstdCraft`); each rule of the formats broken alone; and, in each format, more than 4 GiB of content (`CountsPastFourGibibytes`), whose places are chosen, for a
 count that begins anew at 2^32 does harm only where a call ends just behind it, or a window goes round there. Three fuzzers, `coding_deflate`, `coding_brotli` and `coding_zstd`, hold the decoder to those libraries as streaming decoders, and to
 itself: in pieces of any size, carried to another block and to another CPU tier between two of them; 1.71, 1.25 and 0.97 million inputs, the last 20.5 minutes of each without a finding. `tests/native/tiers` holds each tier to the others, on the
-processor and under SDE as a Sapphire Rapids, `tests/native/registers` what a call may change. 280 mutants: 265 caught - 211 at once, 49 by tests written or sharpened for them, 5 by the fuzzers' kept inputs -, 4 retired with instructions that did
+processor and under SDE as a Sapphire Rapids, `tests/native/registers` what a call may change. 311 mutants: 296 caught - 242 at once, 49 by tests written or sharpened for them, 5 by the fuzzers' kept inputs -, 4 retired with instructions that did
 nothing, 11 that change nothing, each said beside its code. Coverage: on the lab every block and every edge but nine in the loops with BMI2, which no test class can run there; on CI's processors the classes run them, and the gate
 listed none of the nine. It has no entry of this part's. Registry: RFC9659-3-1#1, RFC9110-8.4.1.1-1 and RFC9110-8.4.1.3-1; the formats' own RFCs hold no keyword, and so no row. Nothing here is secret: a body's octets are its caller's, and how long they take depends on them,
 as in every decoder.
@@ -14189,7 +14225,7 @@ control: a test that .NET's passes and ours does not is a fault, or has its reas
 
 *Left for C6, by what these tests want:* 148 a `101`, 48 `MaxResponseHeadersLength`, 37 `PlaintextStreamFilter`, 24 `ConnectCallback` itself, 57 what goes with a certificate, 14 CONNECT, 10 version 1.0; and 11 that are ours to mend: a content that writes synchronously alone, under `HttpClient.Send`, and what becomes of an upload whose answer ended first.
 
-*Other projects looked at,* and what for: grpc-dotnet's functional tests run likewise since the same day (below); .NET's `HttpStress` is worth running, Kestrel's interop tests after it; YARP's, SignalR's and `ClientWebSocket`'s want the `101` first. `Microsoft.Extensions.Http`, `Http.Resilience` and Azure's clients test what lies above a
+*Other projects looked at,* and what for: grpc-dotnet's functional tests run likewise since the same day (below), and .NET's `HttpStress` since the next one (at this section's end); Kestrel's interop tests are worth it after them; YARP's, SignalR's and `ClientWebSocket`'s want the `101` first. `Microsoft.Extensions.Http`, `Http.Resilience` and Azure's clients test what lies above a
 handler.
 
 *grpc-dotnet's functional tests* (`tests/grpc-suite`; 450 at v2.85.0, one of them skipped by grpc-dotnet) start services on Kestrel and call them through grpc-dotnet's own client. The shims are the same, put in place by an alias (`Aliases.cs`), since these tests stand in another namespace. Over HTTP/2 .NET's
@@ -14243,3 +14279,48 @@ of a hang: nine requests of 1,500 waited for more than fifteen seconds, all of o
 
 *Looked at and left, for C6:* over HTTP/1.1 nobody listens for an answer, or for the server's close, while a content is still written, with .NET's handler or this one (RFC 9112 9.5 would have a client do it: `RFC9112-9.5-5`). An answer that ends
 whole before the content does ends the upload over HTTP/2 and HTTP/3, where .NET's handler goes on with a program's own content.
+
+**C5, .NET's stress program** (2026-12-25 and 26). `HttpStress` is what .NET's team leaves running against its handler: fifteen kinds of request, drawn by lot, to Kestrel in the same process, each answer looked at, and any request given up at any moment. Its client's half runs over
+ours by the shims of .NET's tests (`tests/dotnet-suite/stress.sh`). It found two things that neither those tests nor ours had asked.
+
+- **A cancel as late as the head.** The worker hears an answer's head and completes the request's task; the caller's thread goes on from there a moment later, gives the token's registration back, and hands the answer on. A cancel between the two went to the worker, which gave the
+  answer's content up: `SendAsync` returned a success, and the first read of it failed with `ECANCELED`. So ended 52 of 195,992 requests, one in some 260 of those that were cancelled, over every version, and none of 121,052 over .NET's handler. Whoever gives the registration back looks at the
+  token behind that now; where it was cancelled the request says so, and the answer is disposed (`WorkersEngine.UnlessCancelled`), unless it came whole, which no cancel takes away. The test cancels inside `HttpAsmCookies.IsPublicSuffix`, which the worker asks while it reads the head: that moment
+  every time, and no luck. Five mutants, all caught.
+- **A flush that waited for the worker.** Each flush handed its octets over as a piece of their own. An upload has four, so the fifth waited until the worker had come round. Two of the fifteen kinds flush every octet of 20,000 at the most, and with 32 requests on four processors the
+  worker's turn on one is milliseconds away: half of all requests took less than 8 ms, and one in a hundred more than four seconds. Now a flush leaves the window's last place alone. With three pieces out, what it would send stays in the piece being filled; what is written next joins it; and
+  the first piece that comes back takes it along, for the worker sends it itself. It would have had to wait behind that one in any case, so nothing leaves later than it could.
+
+*How many pieces a flush may have out* was the one thing to choose. A message and its flush, in microseconds of processor, Kestrel's part among them, on a Xeon 6975P-C and on an EPYC 9V74, all of them by turns in one process (runs of 2026-12-26 on GitHub's runners):
+
+| | .NET's handler | 4, as it was | **3** | 2 | 1 |
+|---|---:|---:|---:|---:|---:|
+| HTTP/1.1, 1 octet | 10.6, 29.4 | 14.8, 31.8 | 0.32, 0.26 | 0.36, 0.25 | 0.36, 0.25 |
+| 16 requests at once | 15.9, 37.1 | 18.5, 44.0 | 0.16, 0.16 | 0.46, 0.33 | 0.43, 0.33 |
+| 10,000 octets | 18.0, 90.4 | 32.1, 42.3 | 20.2, 35.1 | 19.4, 34.5 | 19.1, 33.9 |
+| HTTP/2, 1 octet | 20.6, 38.5 | 21.0, 30.2 | 0.44, 0.33 | 0.47, 0.32 | 0.46, 0.33 |
+| 16 requests at once | 6.1, 5.6 | 20.3, 30.0 | 0.18, 0.16 | 0.43, 0.33 | 0.43, 0.33 |
+| 10,000 octets | 31.8, 51.0 | 30.6, 50.4 | 23.5, 35.6 | 23.9, 35.4 | 23.0, 35.1 |
+| 100 octets, and their echo before the next | 121, 129 | 117, 149 | 116, 151 | 117, 150 | 117, 151 |
+| HTTP/3, 1 octet | 71.3, 98.3 | 13.4, 22.1 | 0.31, 0.34 | 0.47, 0.35 | 0.51, 0.34 |
+| 10,000 octets | 95.7, 139.7 | 57.9, 88.1 | 29.4, 36.0 | 29.7, 36.7 | 29.1, 38.3 |
+
+Three is the best of them or level with it, and has the best reason: over HTTP/3 a piece of more than 8 KiB comes back with its acknowledgment, a round trip later, and with one piece out each message would have waited for the one before it. A conversation, whose every message waits for its
+answer, never has two out and costs what it did.
+
+*What it took* is a word for a flush beside another one (`OneWriter`). The worker may give a place back in the moment in which the content's own flush has looked for one and is not out yet; passed over, that place would have gone unused, and the octets had lain there. Whoever is in does the
+second one too, as a writer always has for a timer's. Of thirteen mutants ten were caught, two of them by a test that they asked for (`KeepWhatNobodyFlushed`: a piece that comes back takes along what was flushed, never what was only written); one went with a line that did nothing; and two change
+nothing that a program could tell, of which one is the column "1".
+
+**Whose memory that was** (2026-12-26). Two readers had seen the tests' process grow with rounds of lies over HTTP/3, to 968 MiB, and could not say for whom. `mallinfo2` says 6 to 13 MB in use after each of 35 rounds, whatever the process holds. With a count put before `malloc`, at the highest moment, some 470 MB,
+all but a fiftieth lay in blocks of 1.5 MiB that the tests' scripted HTTP/3 servers had asked for, one for each connection, and gave back as they went; glibc keeps them for the next. No function of the library's held a two-hundredth of it.
+
+**C5, what an upload holds** (2026-12-26). A fresh reader had asked what a hundred uploads to a server that reads nothing for a while do to a container of 512 MB: each held its window, four pieces of 1 MiB in the pinned heap. Reading that code again showed the other half: an upload that had outgrown its
+first piece of 64 KiB took large ones for good, so a content that passes on what a slow client sends had 1 MiB for each few octets, for the 20 ms in which they wait for more; and beyond the sixteen that the engine keeps each was a new array.
+
+- *Which size a piece has goes by the one before it:* large behind one that left with more in it than a small one holds, small behind any other. A small one that fills still grows by a copy of 64 KiB, so a content that comes to pace again pays that once.
+- *How many large ones there are* is counted for the process, for its memory is one: an eighth of what the collector may use (`GCMemoryInfo.TotalAvailableMemoryBytes`: a container's limit is in it), at least one window, at most 256. An upload that finds none goes on in small ones, 256 KiB for its whole
+  window. Turned down were two pieces for HTTP/1.1 and HTTP/2 in the place of four, which halves the harm and does not bound it, and pieces that grow with how fast they come back: the kernel takes the first megabytes of any upload at once, so when a slow server shows, all four are out.
+- *What it costs* does not show: five loads over HTTP/1.1 and over HTTP/2, the handler before and after in the same rounds, and all ten pairs lie within each other's (`benchmarks/results/2026-12-26-0116-httpclient.md`).
+- *The tests* run in processes of their own: fifty contents of 16 MiB to a server that waits, in a heap of 128 MiB; a hundred that trickle, counting the large pieces while they do; and twenty uploads one after another, which must do with one window's worth of pieces.
+  The last one a mutant asked for. Of eight, seven are caught, and one changes the cost alone: it begins every piece as a small one.

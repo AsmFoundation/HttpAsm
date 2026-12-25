@@ -79,6 +79,8 @@ and of the guesses the processor makes about them.
 - **Its own window.** Decoding always has room past the octet it is to stop at, so the loops look at bounds once a
   symbol. A caller's room of 32 KiB or more is decoded into directly where a gzip body allows it.
 - **Four zstd literals at once,** one from each of a block's four streams.
+- **zstd's tables in one pass.** A zstd block may bring three of its own, and in a small body making them is a good part of
+  the work. Which symbol a cell stands for is worked out from the cell's number, so no loop ends after each symbol.
 
 gzip's checksum folds 64 octets at a time by carry-less multiplication, in the same pass that copies them to the
 caller. The loops that read bits have versions with BMI2, and long copies one with AVX2: see
@@ -86,9 +88,22 @@ caller. The loops that read bits have versions with BMI2, and long copies one wi
 
 ## What it costs
 
-Measured on 2026-12-25 beside what .NET 10's own handler puts around a body, all of them called from C#, on one core of a Xeon
-E5-2690 v2: the other's CPU time over HttpAsm's, so above 1 HttpAsm takes less. Each figure is the mean of 2 levels of the
-coding, 3 sizes of the reader's room and the bodies of its row, in two runs:
+Measured beside what .NET's own handler puts around a body, all of them called from C#, on one core: the other's CPU time over
+HttpAsm's, so above 1 HttpAsm takes less. Each figure is the mean of 2 levels of the coding, 3 sizes of the reader's room and the
+bodies of its row, in two runs.
+
+**2026-12-26,** on processors with BMI2 and AVX2, beside .NET 11's classes and libzstd 1.5.5:
+
+| Bodies | Processor | gzip, beside `GZipStream` (zlib-ng) | br, beside `BrotliStream` (Google's Brotli) | zstd, beside libzstd |
+|---|---|---:|---:|---:|
+| Small ones, of 1, 4 and 16 KiB | Xeon 6975P-C | 1.68 | 1.71 | 1.13 |
+| | EPYC 9V45 | 1.49 | 1.91 | 1.17 |
+| | EPYC 7763 | 1.37 | 1.73 | 1.07 |
+| Pages, scripts, JSON and a book, 64 KB to 7 MB | Xeon 6975P-C | 1.76 | 1.74 | 1.00 |
+| | EPYC 9V45 | 1.42 | 1.91 | 1.01 |
+| | EPYC 7763 | 1.51 | 1.72 | 1.04 |
+
+**2026-12-25,** on a Xeon E5-2690 v2, which has neither, beside .NET 10's classes and libzstd 1.5.7:
 
 | Bodies | gzip, beside `GZipStream` (zlib-ng) | br, beside `BrotliStream` (Google's Brotli) | zstd, beside libzstd 1.5.7 |
 |---|---:|---:|---:|
@@ -97,10 +112,13 @@ coding, 3 sizes of the reader's room and the bodies of its row, in two runs:
 | A photograph, which nothing makes smaller | 1.12 | 1.66 | 0.84 |
 
 - .NET 10 has no zstd, so its rival is the system's library, called as directly as HttpAsm.
-- In gzip the nearest file is 7 MB of JSON that repeats itself at length: level, for copying is nearly all there is to do.
-- libzstd takes half the time with octets that travel as they are, where one room holds the whole content: it copies them once,
+- In gzip the nearest file stands at 1.0 on the older processor and at 1.07 to 1.30 on the others. Most often it is JSON that repeats itself at
+  length: there copying is nearly all there is to do.
+- In zstd it goes by the file: libzstd is ahead with the book into one large room (0.76 to 0.97 on the newer processors), HttpAsm with
+  an RFC's page and a JavaScript library (1.01 to 1.28).
+- On the older processor libzstd takes half the time with octets that travel as they are, where one room holds the whole content: it copies them once,
   and HttpAsm into its window and out of it.
-- That CPU has neither BMI2 nor AVX2. What the loops that use them give was not measured beside .NET's classes.
+- BMI2 and AVX2 are worth 1 to 6% to HttpAsm's gzip, 7 to 8% to its br and 7 to 10% to its zstd, on the processors that have them.
 
 ## Proven by
 

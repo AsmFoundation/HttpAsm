@@ -149,6 +149,21 @@ goes through the open requests once now.
 Every frame that names a stream was carried to it through a list of all that were open: 11 ns for the first of them, 130 for the last of a hundred, some 4,000 for the last of a thousand, at 13 octets of the server's a time. A connection has a table of them
 now, and a frame takes 10 to 14 ns whichever stream it names, with a thousand open as with one. A small request among a hundred costs 200 instructions less for it. Not released yet.
 
+### Fixed: what .NET's stress program found in the `HttpClient` handler (2026-12-26)
+
+.NET's `HttpStress` sends fifteen kinds of request by lot, gives one in ten up at any moment, and looks at every answer (`tests/dotnet-suite/stress.sh`).
+
+- **A request that was cancelled just as its answer's head came** could return that answer, though its content had been given up by then: `SendAsync` succeeded and the first read failed, for one of some 260 requests that were cancelled. It throws the cancel's
+  exception now.
+- **A content that flushes a few octets at a time** waited for the handler's worker with every fifth flush, which on a busy machine is milliseconds. A flush that finds three pieces on their way leaves its octets where the next ones are written, and they go together as soon
+  as one of the three has gone. On one core, a content of a million octets flushed every hundred takes 31 to 64 times less processor time than over .NET's handler with HTTP/1.1, by the machine, and 50 times less with HTTP/2; it had taken 2.4 and 3.7 times more. Not released yet.
+
+### Fixed: what many uploads at once hold (2026-12-26)
+
+- **A content that writes a little at a time holds 64 KiB, not 1 MiB.** Whatever came behind the first 64 KiB of a content took a buffer of 1 MiB until it had left, an octet as well: a gateway that passed on some hundred slow uploads held one for each.
+- **Many uploads to a slow server no longer take a process's memory.** Each may have 4 MiB on its way, so a hundred of them could end a container of 512 MB. All of them together take an eighth of the memory now, and 256 MiB at the most; who comes later goes on with
+  a quarter of a megabyte. Not released yet.
+
 ### Fixed: what grpc-dotnet's own tests found in the `HttpClient` handler (2026-12-25)
 
 - **A message written as its call ended** came back to a gRPC program as an `ObjectDisposedException`, once in a while: the write of a content whose request is over threw that, whatever had ended it, and grpc-dotnet makes an `RpcException` of a
