@@ -223,7 +223,7 @@ struc httpasm_response_head
     .version:           resb 1  ; 10, 11
     .reserved0:         resb 1
     .error:             resw 1  ; HTTPASM_ERROR_* when parsing failed
-    .reserved1:         resw 1
+    .idle_seconds:      resw 1  ; (M5's client, C5) Keep-Alive's timeout: how long the server keeps this connection idle; 0: it does not say
     .connection:        resq 1  ; (M5's client, C5) the connection that waits for the request that names it; 0: none does
     .library:           resq 1  ; (C5) the library's own (httpasm_upstream_end_point)
 endstruc
@@ -245,8 +245,10 @@ struc httpasm_h1_chunked
     .state:             resd 1  ; HTTPASM_CHUNKED_*
     .extension_length:  resd 1  ; chunk-ext octets so far in this chunk-size line
     .size_digits:       resd 1  ; HEXDIGs read in this chunk-size
-    .reserved:          resd 1
+    .flags:             resd 1  ; in: HTTPASM_CHUNKED_PADDED, or 0 (M5's client, C5)
 endstruc
+
+HTTPASM_CHUNKED_PADDED          equ 1       ; .flags: whitespace may end a chunk-size's line (httpasm.h says for whom)
 
 HTTPASM_CHUNKED_SIZE            equ 0       ; reading a chunk-size (the initial state)
 HTTPASM_CHUNKED_EXTENSION       equ 1       ; reading chunk-ext, up to the line's CR
@@ -256,7 +258,7 @@ HTTPASM_CHUNKED_DATA_CR         equ 4       ; the CR after chunk-data
 HTTPASM_CHUNKED_DATA_LF         equ 5       ; the LF after chunk-data
 HTTPASM_CHUNKED_TRAILERS        equ 6       ; the last chunk was read: the trailer section follows
 HTTPASM_CHUNKED_ERROR           equ 7       ; refused; the decoder will not continue
-HTTPASM_CHUNKED_EXTENSION_BWS   equ 8       ; whitespace after chunk-size: only ";" may follow
+HTTPASM_CHUNKED_EXTENSION_BWS   equ 8       ; whitespace after chunk-size: only ";" may follow, or CR with HTTPASM_CHUNKED_PADDED
 
 HA_CHUNK_MAX_EXTENSION          equ 4096    ; chunk-ext octets per line before a 400 (RFC 9112 7.1.1)
 
@@ -267,8 +269,10 @@ struc httpasm_h1_limits
     .max_head:      resd 1      ; octets of the whole head; default 65536 (431 beyond)
     .max_target:    resd 1      ; octets of the request-target; default 8192 (414 beyond)
     .max_fields:    resd 1      ; field lines; the fields array must hold this many; default 128
-    .reserved:      resd 1
+    .flags:         resd 1      ; httpasm_h1_parse_trailers': HTTPASM_H1_JOIN_FOLDS, or 0 (M5's client, C5); nothing else reads it
 endstruc
+
+HTTPASM_H1_JOIN_FOLDS           equ 1       ; .flags: a trailer section is an answer's: its folded lines are joined (httpasm.h says why)
 
 HA_H1_DEFAULT_MAX_HEAD          equ 65536
 HA_H1_DEFAULT_MAX_TARGET        equ 8192

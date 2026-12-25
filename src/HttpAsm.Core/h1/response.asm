@@ -3,8 +3,8 @@
 ;
 ; Sans-I/O like the request parser: one head from the caller's buffer into the caller's
 ; httpasm_response_head and field array, with pointers into the buffer. The buffer is writable:
-; a response's obs-fold is replaced with SP in place (RFC9112-5.2-6), which a server's request
-; parser would refuse instead.
+; a response's obs-fold is replaced with SP in place (RFC9112-5.2-6), before anything looks at the
+; field's value, a framing field's too; a server's request parser would refuse it instead.
 ;
 ; Two flows give every head the same outcome, as in request.asm:
 ;   classic   the head's end first (ha_h1_head_end: the first CRLF CRLF, every LF checked for its
@@ -32,7 +32,8 @@
 ;      and discard (RFC9112-6.3-2.5#4).
 ;   5. Otherwise, until the server closes (item 8).
 ; Persistence (RFC 9112 9.3): HTTP/1.1 unless close; HTTP/1.0 only with keep-alive; never when
-; the body runs until the close.
+; the body runs until the close. (M5's client, C5) Nor when Keep-Alive says that nothing follows (request.asm, .keep_alive);
+; how long it says that the server waits goes to .idle_seconds.
 ; =============================================================================
 default rel
 %include "httpasm_core.inc"
@@ -106,6 +107,7 @@ httpasm_h1_parse_response:
     mov     [r13 + h1ctx.error], eax
     mov     [r13 + h1ctx.status], eax
     mov     [r13 + h1ctx.field_flags], eax
+    mov     [r13 + h1ctx.idle_seconds], eax
     pxor    xmm0, xmm0                      ; a clean head record
     movdqu  [r14], xmm0
     movdqu  [r14 + 16], xmm0
@@ -279,7 +281,7 @@ httpasm_h1_parse_response:
 .no_body:
     mov     r8d, HTTPASM_RESPONSE_HEAD_NO_BODY
 .persistence:
-    test    eax, HA_SEEN_CLOSE
+    test    eax, HA_SEEN_CLOSE | HA_SEEN_LAST
     jnz     .flags_set
     cmp     byte [r14 + httpasm_response_head.version], 11
     je      .persists
@@ -287,6 +289,8 @@ httpasm_h1_parse_response:
     jz      .flags_set
 .persists:
     or      r8d, HTTPASM_RESPONSE_HEAD_KEEP_ALIVE
+    mov     ecx, [r13 + h1ctx.idle_seconds]
+    mov     [r14 + httpasm_response_head.idle_seconds], cx
 .flags_set:
     mov     [r14 + httpasm_response_head.flags], r8d
     mov     rax, rbp
@@ -456,6 +460,7 @@ httpasm_h1_parse_response:
     mov     [r13 + h1ctx.seen], eax
     mov     [r13 + h1ctx.error], eax
     mov     [r13 + h1ctx.status], eax
+    mov     [r13 + h1ctx.idle_seconds], eax
     pxor    xmm0, xmm0
     movdqu  [r14], xmm0
     movdqu  [r14 + 16], xmm0

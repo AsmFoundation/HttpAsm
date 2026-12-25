@@ -1337,6 +1337,7 @@ tunnel_content:
     pxor    xmm0, xmm0
     movdqu  [rbx + conn.chunked], xmm0
     movdqu  [rbx + conn.chunked + 16], xmm0
+    mov     dword [rbx + conn.chunked + httpasm_h1_chunked.flags], HTTPASM_CHUNKED_PADDED   ; (as any answer's)
     mov     ecx, TUNNEL_CONTENT             ; (.scan is 0, as the whole head left it: the search for the trailer section's end uses it next)
     jmp     .set
 .measured:
@@ -1401,7 +1402,7 @@ tunnel_drain:
     ; .trailers), so the limit is never 0, which would be the default one.
     xor     eax, eax
     mov     [rsp + TD_LIMITS], rax          ; (.max_head, .max_target: the defaults)
-    mov     [rsp + TD_LIMITS + 8], rax
+    mov     dword [rsp + TD_LIMITS + httpasm_h1_limits.flags], HTTPASM_H1_JOIN_FOLDS
     mov     r8d, [r12 + utunnel.response + httpasm_client_response.head + httpasm_response_head.field_count]
     mov     eax, HTTPASM_CLIENT_FIELDS
     sub     eax, r8d

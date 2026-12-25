@@ -1700,7 +1700,7 @@ uh2_start:
     mov     dword [rsp + ST_LIMITS + httpasm_h1_limits.max_head], 0xFFFFFFFF
     mov     dword [rsp + ST_LIMITS + httpasm_h1_limits.max_target], 0xFFFFFFFF
     mov     dword [rsp + ST_LIMITS + httpasm_h1_limits.max_fields], UH2_REQUEST_FIELDS
-    mov     dword [rsp + ST_LIMITS + httpasm_h1_limits.reserved], 0
+    mov     dword [rsp + ST_LIMITS + httpasm_h1_limits.flags], 0
     mov     rdi, [r13 + usend.bytes]
     mov     rsi, [r13 + usend.length]
     lea     rdx, [rsp + ST_SCAN]

@@ -680,6 +680,10 @@ struc client
     .dialling:          resd 1  ; 1 from before .fd is known until its connect is over
     .answered:          resd 1  ; (C5) 1 once a request was answered: a TLS failure met before the next is an end like any other then (ct_idle)
     alignb 8
+    .idle_until:        resq 1  ; (C5) from when on the server may close this idle connection, less a second (ha_clock_ms's milliseconds);
+                                ; 0: it never said
+    .idle_seconds:      resd 1  ; (C5) how long it keeps one, by the last of its answers whose Keep-Alive told; 0: none has
+    alignb 8
 endstruc
 
 ; -----------------------------------------------------------------------------

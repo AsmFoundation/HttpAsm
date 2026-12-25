@@ -337,7 +337,10 @@ typedef struct httpasm_response_head {
                                        hq-interop's HTTP/0.9 */
     uint8_t reserved0;
     uint16_t error;                 /* HTTPASM_ERROR_* when parsing failed */
-    uint16_t reserved1;
+    uint16_t idle_seconds;          /* (M5's client, C5: was reserved) "Keep-Alive: timeout=N": the server closes this connection
+                                       once it has idled for N seconds (65,535 at most here), so a request that comes later
+                                       may meet the close on its way. 0: it does not say. With HTTPASM_RESPONSE_HEAD_KEEP_ALIVE only,
+                                       which "max=0" and "timeout=0" take away */
     uint64_t connection;            /* (M5's client, C5) an upstream's answer to a request with HTTPASM_REQUEST_PIN: the
                                        connection it came over, pinned: it waits, once this answer is whole, for the
                                        request that names it, or an unpin ("Pinned connections"). 0: none waits. For on_tunnel: the
@@ -352,15 +355,21 @@ typedef struct httpasm_response_head {
 #define HTTPASM_RESPONSE_HEAD_TUNNEL        0x0010  /* a 2xx to CONNECT */
 #define HTTPASM_RESPONSE_HEAD_KEEP_ALIVE    0x0020  /* the connection may carry another request */
 
-/* The chunked decoder's state between calls (32 octets): zero it before each body. */
+/* The chunked decoder's state between calls (32 octets): zero it before each body, then set flags. */
 typedef struct httpasm_h1_chunked {
     uint64_t remaining;             /* data octets left in the current chunk */
     uint64_t total;                 /* data octets decoded so far */
     uint32_t state;                 /* HTTPASM_CHUNKED_* */
     uint32_t extension_length;
     uint32_t size_digits;
-    uint32_t reserved;
+    uint32_t flags;                 /* in: HTTPASM_CHUNKED_PADDED, or 0 (M5's client, C5: was reserved) */
 } httpasm_h1_chunked;
+
+#define HTTPASM_CHUNKED_PADDED    1   /* flags: SP and HTAB may stand between a chunk-size and its line's end ("1f4  " CRLF). No
+                                         grammar has that, but some servers pad their sizes to a width, and browsers, curl
+                                         and .NET's client read them. For a client's answers, as this library's clients do;
+                                         never for a request: where a proxy and a server disagree on a chunk's line, one of
+                                         them reads a request that the other did not see */
 
 #define HTTPASM_CHUNKED_SIZE      0
 #define HTTPASM_CHUNKED_EXTENSION 1
@@ -370,15 +379,22 @@ typedef struct httpasm_h1_chunked {
 #define HTTPASM_CHUNKED_DATA_LF   5
 #define HTTPASM_CHUNKED_TRAILERS  6   /* the last chunk was read: the trailer section follows */
 #define HTTPASM_CHUNKED_ERROR     7
-#define HTTPASM_CHUNKED_EXTENSION_BWS 8 /* whitespace after chunk-size: only ";" may follow */
+#define HTTPASM_CHUNKED_EXTENSION_BWS 8 /* whitespace after chunk-size: only ";" may follow, or with
+                                            HTTPASM_CHUNKED_PADDED the line's end */
 
 /* What one HTTP/1.1 head may take (16 octets). A zero field takes its default. */
 typedef struct httpasm_h1_limits {
     uint32_t max_head;          /* the head's octets; default 65536 (431 beyond) */
     uint32_t max_target;        /* the request-target's octets; default 8192 (414 beyond) */
     uint32_t max_fields;        /* field lines; the fields array holds this many; default 128 */
-    uint32_t reserved;
+    uint32_t flags;             /* httpasm_h1_parse_trailers': HTTPASM_H1_JOIN_FOLDS, or 0 (M5's client, C5: was
+                                   reserved); nothing else reads it */
 } httpasm_h1_limits;
+
+#define HTTPASM_H1_JOIN_FOLDS   1   /* the trailer section is an answer's: a field over several lines is joined
+                                       in buf, two spaces for each line's end, as RFC 9112 5.2 has a client do.
+                                       Without it one is refused, as it has to be from a client: servers and the
+                                       proxies before them have read such lines differently */
 
 /* Where httpasm_hpack_decode puts a header block's fields (48 octets). Names and values from
  * HPACK's static table point at the library's constant text; all others are copied into space,
@@ -6743,13 +6759,14 @@ int64_t httpasm_h1_parse_request(const uint8_t *buf, size_t len, size_t *scan_fr
  * state becomes HTTPASM_CHUNKED_ERROR and stays so). It stops after the last chunk's line
  * (state HTTPASM_CHUNKED_TRAILERS): the trailer section starts at in[consumed]. chunk-size is
  * refused past 2^63; chunk-ext is skipped (at most 4096 octets per line, no control
- * characters). */
+ * characters). state->flags says how strictly it reads (HTTPASM_CHUNKED_PADDED). */
 int64_t httpasm_h1_chunked_decode(httpasm_h1_chunked *state, uint8_t *in, size_t len,
                                   size_t *produced);
 
 /* The trailer section after the last chunk (its fields flagged HTTPASM_FIELD_FLAG_TRAILER, never
  * merged into the header section). Returns its length (2 when empty), 0 incomplete (scan_from as
- * for a head), -400 or -431. *count receives the number of fields. */
+ * for a head), -400 or -431. *count receives the number of fields. limits->flags says whose it is
+ * (HTTPASM_H1_JOIN_FOLDS: an answer's). */
 int64_t httpasm_h1_parse_trailers(uint8_t *buf, size_t len, size_t *scan_from,
                                   const httpasm_h1_limits *limits, httpasm_field *fields,
                                   uint32_t *count);
@@ -9165,6 +9182,9 @@ int httpasm_client_cancel(httpasm_client *client);
  * which also follows a response that does not keep it, or a request that asked to close - and when it
  * ended since the last call, the server having closed or reset it while it was idle, which this call
  * finds before it sends anything (its own TLS failure too, once a request was answered here).
+ * (M5's client, C5) So it is from one second before the server would close an idle connection, where
+ * its answers say when that is (Keep-Alive: timeout=N; head.idle_seconds): its close would meet the
+ * request on its way. An answer that says N = 1 is its connection's last, and its flags say so.
  * Unsolicited octets are never read as a response (RFC 9112 9.2): octets after a response
  * close the connection once it is returned; octets that came while idle fail the next send
  * with -EPROTO, before anything is sent.

@@ -61,8 +61,9 @@ internal sealed unsafe class NativeFields : IDisposable
 /// <param name="ContentLength">With the CONTENT_LENGTH flag.</param>
 /// <param name="Error">Why it was refused.</param>
 /// <param name="Fields">The field lines.</param>
+/// <param name="IdleSeconds">How long the server keeps the connection idle, by Keep-Alive; 0: it does not say.</param>
 internal sealed record ParsedResponse(
-    long Result, int Status, string? Reason, int Version, uint Flags, ulong ContentLength, ParseError Error, IReadOnlyList<ParsedField> Fields)
+    long Result, int Status, string? Reason, int Version, uint Flags, ulong ContentLength, ParseError Error, IReadOnlyList<ParsedField> Fields, int IdleSeconds)
 {
     /// <summary>The value of the first field with this name (case-insensitive), or null.</summary>
     /// <param name="name">The name.</param>
@@ -267,7 +268,7 @@ internal static unsafe class H1Messages
 
             joined = Encoding.Latin1.GetString(buffer);
             string? reason = head.Reason == null ? null : Encoding.Latin1.GetString(head.Reason, (int)head.ReasonLength);
-            return new ParsedResponse(result, head.Status, reason, head.Version, head.Flags, head.ContentLength, (ParseError)head.Error, parsed);
+            return new ParsedResponse(result, head.Status, reason, head.Version, head.Flags, head.ContentLength, (ParseError)head.Error, parsed, head.IdleSeconds);
         }
     }
 
@@ -282,10 +283,11 @@ internal static unsafe class H1Messages
     /// <param name="piece">How many octets arrive per read.</param>
     /// <param name="state">Receives the decoder's final state.</param>
     /// <param name="rest">Receives the octets after the last chunk's line: the trailer section and beyond.</param>
+    /// <param name="flags">HTTPASM_CHUNKED_PADDED, or 0.</param>
     /// <returns>The data, or null when the decoder refused the framing.</returns>
-    public static byte[]? DecodeChunked(byte[] body, int piece, out ChunkedState state, out byte[] rest)
+    public static byte[]? DecodeChunked(byte[] body, int piece, out ChunkedState state, out byte[] rest, uint flags = 0)
     {
-        state = default;
+        state = new ChunkedState { Flags = flags };
         var buffer = new List<byte>();          // received and not yet consumed
         var data = new List<byte>();
         int offset = 0;

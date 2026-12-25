@@ -16,6 +16,10 @@
  *     CONNECT a tunnel, and keep-alive never with a body that runs until the close;
  *   - (M5's client, C5) a 2xx to CONNECT ignores its framing fields whatever they hold: the same octets with those fields'
  *     names made unknown ones give the same result, the same error, the same flags and the same fields but for their ids;
+ *   - (C5) a folded field counts by its whole value, a framing field too: the same octets with every fold made spaces before
+ *     the parser sees them give the same outcome, to the last octet of the buffer (RFC 9112 5.2), but for the rule that a refusal names;
+ *   - (C5) what Keep-Alive says, read here by a reader of its own (keep_alive below): how long the server waits, with the
+ *     keep-alive flag and never without it, and no such flag where nothing follows;
  *   - resumption: the response arriving in two to five reads (cut where the input's hash
  *     says, fuzz.h), each parse resuming from the scan_from the last left, gives exactly the
  *     one-shot result, and leaves the buffer as the one-shot parse does (an obs-fold is
@@ -57,6 +61,56 @@ static void parse_once(parse *p, uint8_t *buf, size_t len, size_t size, uint32_t
     p->result = httpasm_h1_parse_response(buf, len, &p->scan, NULL, method, &p->head, p->fields);
     if (size != 0)
         memcpy(p->after, buf, size);
+}
+
+/* blank: SP or HTAB. */
+static int blank(uint8_t c)
+{
+    return c == ' ' || c == '\t';
+}
+
+/* keep_alive: what the Keep-Alive fields of a head say: elements between commas, each a name, "=" and digits with blanks where one likes; any other says
+ * nothing. *seconds: the least "timeout" above 0, 65,535 at most; 0: none. Returns whether a "timeout" or a "max" of 0 says that nothing follows. */
+static int keep_alive(const httpasm_field *fields, uint32_t count, uint32_t *seconds)
+{
+    int last = 0;
+    *seconds = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *v = fields[i].value;
+        const size_t n = fields[i].value_length;
+        if (fields[i].name_length != 10 || strncasecmp((const char *)fields[i].name, "keep-alive", 10) != 0)
+            continue;
+        for (size_t from = 0, end; from < n; from = end + 1) {
+            for (end = from; end < n && v[end] != ','; end++)
+                ;
+            size_t equals = from, a = from, b = end, digits = 0;
+            uint32_t number = 0;
+            while (equals < end && v[equals] != '=')
+                equals++;
+            if (equals == end)
+                continue;
+            size_t name_end = equals, d = equals + 1;
+            while (a < name_end && blank(v[a]))
+                a++;
+            while (name_end > a && blank(v[name_end - 1]))
+                name_end--;
+            while (d < b && blank(v[d]))
+                d++;
+            while (b > d && blank(v[b - 1]))
+                b--;
+            for (; d + digits < b && v[d + digits] >= '0' && v[d + digits] <= '9'; digits++)
+                number = number > 65535 ? number : number * 10 + (uint32_t)(v[d + digits] - '0');
+            int timeout = name_end - a == 7 && strncasecmp((const char *)v + a, "timeout", 7) == 0;
+            int max = name_end - a == 3 && strncasecmp((const char *)v + a, "max", 3) == 0;
+            if (digits == 0 || d + digits != b || (!timeout && !max))
+                continue;
+            if (number == 0)
+                last = 1;
+            else if (timeout && (*seconds == 0 || number < *seconds))
+                *seconds = number > 65535 ? 65535 : number;
+        }
+    }
+    return last;
 }
 
 /* check_parse: the invariants of one outcome (this file's header).
@@ -120,6 +174,12 @@ static void check_parse(const parse *p, const uint8_t *buf, size_t size, uint32_
         FUZZ_CHECK((h->flags & HTTPASM_RESPONSE_HEAD_KEEP_ALIVE) == 0, "keep-alive with a body that ends at the close (0x%x)", h->flags);
     if (framing != HTTPASM_RESPONSE_HEAD_CONTENT_LENGTH)
         FUZZ_CHECK(h->content_length == 0, "content_length %llu without its flag", (unsigned long long)h->content_length);
+    uint32_t seconds;
+    int last = keep_alive(p->fields, h->field_count, &seconds);
+    if (h->flags & HTTPASM_RESPONSE_HEAD_KEEP_ALIVE)
+        FUZZ_CHECK(!last && h->idle_seconds == seconds, "kept, for %u seconds, where Keep-Alive says %u%s", h->idle_seconds, seconds, last ? ", and nothing follows" : "");
+    else
+        FUZZ_CHECK(h->idle_seconds == 0, "not kept, for %u seconds", h->idle_seconds);
 }
 
 /* same_parse: whether two outcomes are the same - result and error always; for a head, every
@@ -175,6 +235,45 @@ static void check_ignored(const parse *p, const uint8_t *response, size_t n)
     }
 }
 
+/* unfold: every fold in p[0..n)'s head - a CRLF before a SP or an HTAB - made SP SP, as RFC 9112 5.2 has a user agent do "prior to
+ * interpreting the field value". The head ends at its first empty line; the line that ends the status-line is no fold, for
+ * no field goes on behind it. */
+static void unfold(uint8_t *p, size_t n)
+{
+    size_t line = 0;                            /* the status-line's end first */
+    while (line + 1 < n && (p[line] != '\r' || p[line + 1] != '\n'))
+        line++;
+    line += 2;
+    size_t at = line;
+    while (at + 1 < n) {
+        if (p[at] != '\r' || p[at + 1] != '\n') {
+            at++;
+            continue;
+        }
+        if (at == line)
+            return;                             /* the empty line */
+        if (at + 2 < n && (p[at + 2] == ' ' || p[at + 2] == '\t'))
+            p[at] = p[at + 1] = ' ';            /* (the field's line goes on: line stays) */
+        else
+            line = at + 2;
+        at += 2;
+    }
+}
+
+/* check_unfolded: p, the outcome of response[0..n), beside that of the same octets unfolded (above). */
+static void check_unfolded(const parse *p, const uint8_t *response, size_t n, uint32_t method)
+{
+    static parse other;
+    uint8_t *buf = fuzz_place(response, n);
+    unfold(buf, n);
+    if (memcmp(buf, response, n) == 0)
+        return;                                 /* no fold in it */
+    parse_once(&other, buf, n, n, method, 0);
+    /* Refused, the two may name different rules: a name that its line's end cuts lacks its colon, and unfolded it has blanks before that. */
+    FUZZ_CHECK(p->result < 0 ? other.result == p->result : same_parse(p, &other, n),
+               "%lld (error %u), unfolded %lld (error %u)", (long long)p->result, p->head.error, (long long)other.result, other.head.error);
+}
+
 /* LLVMFuzzerTestOneInput: libFuzzer's entry, once per input. Always returns 0. */
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
@@ -193,6 +292,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         check_parse(&now, buf, n, method);
         if (method == HTTPASM_METHOD_CONNECT && n >= 12 && response[8] == ' ' && response[9] == '2')
             check_ignored(&now, response, n);
+        check_unfolded(&now, response, n, method);
 
         /* Resumption: the response arrives in up to four reads (cut where the input's hash
          * says, fuzz.h), on a fresh copy, each parse resuming from the scan_from the last one
