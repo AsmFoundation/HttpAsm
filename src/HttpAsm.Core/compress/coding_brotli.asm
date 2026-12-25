@@ -68,6 +68,8 @@ CDB_ARENA_STEP  equ 16384                   ; what an arena grows by at the leas
 CDB_BEHIND      equ 512                     ; what the ring has beyond the farthest distance: a copy writes ahead of
                                             ;  itself, and must not write over what the next ones reach
 CDB_WINDOW_FIRST equ 65536 + CDB_BEHIND     ; the window to begin with
+CDB_WINDOW_MOST equ ((1 << 24) - 16 + CDB_BEHIND + 63) & -64 ; and at the most: what the largest that a stream may name
+                                            ;  needs, a multiple of 64 as .more_room asks for it
 CDB_RUN_LEAST   equ 4096                    ; octets decoded at a time: at the least, however small the room is,
 CDB_RUN_MOST    equ 65536                   ;  and at the most: they are to be in the near caches when they are handed on
 CDB_RING        equ 128                     ; the last distances' array: so many commands between two moves back
@@ -1562,11 +1564,16 @@ align 32
     mov     ecx, edx
     shr     rbx, cl
     sub     ebp, ecx
-    ; a window of more than two laps would only take more of the processor's caches
+    ; a window of more than two laps would only take more of the processor's caches; and one of more than the largest needs
+    ; would keep from the tables, in a block that another body grew, what they may come to want: the decoder would ask for more
+    ; than httpasm.h says it ever does
     lea     rax, [rax * 2 + CDB_BEHIND]
     mov     ecx, CDB_WINDOW_FIRST
     cmp     rax, rcx
     cmovb   rax, rcx
+    mov     ecx, CDB_WINDOW_MOST
+    cmp     rax, rcx
+    cmova   rax, rcx
     cmp     [r13 + cd.window_size], rax
     jbe     .meta
     mov     [r13 + cd.window_size], rax
@@ -3153,7 +3160,8 @@ ha_coding_brotli_move:
     mov     rax, [r13 + cd.total]
     cmp     rax, [r13 + cd.from]
     jne     .round
-    ; it did not go round yet: all the room there is, but not more than two laps
+    ; it did not go round yet: all the room there is, but not more than two laps, nor than the largest window needs (as .wbits
+    ; has it)
     mov     rcx, r14
     sub     rcx, rbx
     sub     rcx, CD_SLACK
@@ -3164,6 +3172,9 @@ ha_coding_brotli_move:
     mov     esi, CDB_WINDOW_FIRST
     cmp     rax, rsi
     cmovb   rax, rsi
+    mov     esi, CDB_WINDOW_MOST
+    cmp     rax, rsi
+    cmova   rax, rsi
     cmp     rcx, rax
     cmova   rcx, rax
     jmp     .sized

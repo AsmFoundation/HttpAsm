@@ -1267,7 +1267,8 @@ public sealed unsafe class ContentCodingTests
     /// <summary>
     /// The most that br ever asks for is what httpasm.h says: a window of 16 MiB and 768 prefix codes, 256 of each kind, whose
     /// tables are nearly as large as such tables can be. The stream is whole - a stored meta-block, then 16 MiB of one octet, which
-    /// one command copies -, and the reference takes it as well.
+    /// one command copies -, and the reference takes it as well. Nor does it ask for more behind another 22 MiB, in a block that had
+    /// the most from the beginning, or was given it at the first asking: the window never has what those tables may want.
     /// </summary>
     [Fact]
     public void HoldsAsMuchAsAStreamCanMakeIt()
@@ -1341,6 +1342,41 @@ public sealed unsafe class ContentCodingTests
         // what it asked for on the way, of a caller that has no more
         Assert.Equal((Coding.Room, 23_081_792L), Refused(23_081_791));
         Assert.Equal((Coding.Room, 17_052_480L), Refused(17_052_479));
+
+        // the same behind 22 MiB of one octet, which two more commands copy. (A stored meta-block ends with an octet, so what comes behind it is
+        // the same octets in both streams)
+        static BrotliCraft Repeated(BrotliCraft craft, int length)
+        {
+            craft.Meta(length, last: false).Number(1).Number(1).Number(1).Add(0, 2 + 4 + 2).Number(1).Number(1);
+            craft.Simple(256, 'a');
+            craft.Simple(704, Command);
+            craft.Simple(64, 16);                                           // (one octet back, with an extra bit of 0)
+            return craft.Add(length - 1 - 2118, 24).Add(0, 1);
+        }
+
+        const int Most = 23_081_792;
+        byte[] late = [.. Repeated(Repeated(new BrotliCraft(24), 1 << 24), 6 << 20).Stored(before).ToArray(), .. body.AsSpan(new BrotliCraft(24).Stored(before).ToArray().Length)];
+        reference = BrotliTests.Reference(late, (22 << 20) + before.Length + Length);
+        Assert.NotNull(reference);
+        Assert.Equal((22 << 20) + before.Length + Length, reference.Length);
+        CodingEnd kept = CodingDecoder.Decode(Coding.Br, late, _ => 100_000, 1 << 20, most: Most, first: Most);
+        Assert.Equal((Coding.Done, (long)Most), (kept.Answer, kept.Wanted));
+        Assert.True(reference.AsSpan().SequenceEqual(kept.Content));
+        byte[] content = new byte[reference.Length];
+        using var begun = new CodingRoom(119_616);
+        using var given = new CodingRoom(Most);
+        fixed (byte* octets = late, output = content)
+        {
+            byte* d = begun.End - 119_616;
+            Assert.Equal(0, Native.DecoderInit(d, 119_616, Coding.Br));
+            var io = new DecoderIo { In = octets, InLeft = (nuint)late.Length, Out = output, OutLeft = (nuint)content.Length };
+            Assert.Equal(Coding.Room, Native.DecoderDecode(d, &io));
+            byte* moved = given.End - Most;
+            Assert.Equal(0, Native.DecoderMove(moved, Most, d));
+            Assert.Equal(Coding.Done, Native.DecoderDecode(moved, &io));
+        }
+
+        Assert.True(reference.AsSpan().SequenceEqual(content));
 
         (int, long) Refused(long most)
         {
