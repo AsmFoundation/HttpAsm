@@ -181,7 +181,16 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
                 }
 
                 next = redirect.NextFlags;
-                return UriOf(buffer.Slice(length, (int)redirect.NextLength), redirect, requestUri);
+                Uri? nextUri = UriOf(buffer.Slice(length, (int)redirect.NextLength), redirect, requestUri);
+                // The library compares hosts by their octets, and knows neither IDNA nor an address's other forms: a server that writes its own name "bücher.example", where the request said "xn--bcher-kva.example", sends
+                // nobody away, and the fields that are its origin's go along.
+                if ((next & RedirectNextFlags.Crosses) != 0 && nextUri is not null
+                    && nextUri.Scheme == requestUri.Scheme && nextUri.Port == requestUri.Port && HttpConnectionHandler.HostOf(nextUri) == host)
+                {
+                    next &= ~RedirectNextFlags.Crosses;
+                }
+
+                return nextUri;
             }
         }
         finally

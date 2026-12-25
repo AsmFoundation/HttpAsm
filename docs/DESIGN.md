@@ -13064,10 +13064,12 @@ which request - is its own part's section; this one is what the handler does wit
 content or without it) and `httpasm_redirect_keeps` (does this field go along). It stands inside the codings' stage and outside the credentials', and only while `MaxRedirects` is above 0. An answer that is no redirect costs it one look at the status.
 
 At a redirect the answer goes first, what is left of its content read and dropped within the handler's limits, so that its connection is there for the next hop. Then the program's own `HttpRequestMessage` is changed as .NET's handler changes it - `RequestUri`, `Method`,
-`Content`, the fields that stay behind -, the mark `RequestMarks.CredentialsWithheld` is set where the credentials name no place, and the message is sent again. Three things lie between the library, which reads octets, and .NET's `Uri`, which reads letters:
+`Content`, the fields that stay behind -, the mark `RequestMarks.CredentialsWithheld` is set where the credentials name no place, and the message is sent again. Four things lie between the library, which reads octets, and .NET's `Uri`, which reads letters:
 
 - **A Location's octets go to the library as the server sent them,** never through `Uri`. A program reads the text that .NET's handler would show it (UTF-8 where the octets are that, else Latin-1); the octets are kept beside the answer where they are not all ASCII (`ResponseBuilder.LocationOctets`).
 - **A host with percent-encodings is decoded** before a `Uri` is made of the next address, for `Uri` takes no such host, and the library, which knows no IDNA, writes "bücher.example" so.
+- **A server's own name is its own in any form.** The library compares hosts by their octets, so "bücher.example" in a Location was another origin than the request's "xn--bcher-kva.example", and an address written another way too: the program's
+  Host, Cookie, Referer and Origin stayed behind on the way to the same server. Where the library sees another origin, the handler compares once more what `Uri` made of both.
 - **A link-local address keeps its zone** while a redirect stays at its origin: no request says a zone, so no server can name one, and without it there is no way back.
 
 *Where it departs from .NET's handler.* Each row is a test that runs .NET's handler beside ours (`HttpClientRedirectTests`):
