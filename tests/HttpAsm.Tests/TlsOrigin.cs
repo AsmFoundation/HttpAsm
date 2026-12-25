@@ -210,11 +210,15 @@ internal sealed class TlsOrigin : IDisposable
         }
     }
 
-    /// <summary>Reads one request's head through its blank line, or null when the stream ends before one.</summary>
+    /// <summary>Reads one request's head through its blank line, or null when the stream ends before one. What follows it stays where it is.</summary>
     /// <param name="stream">The connection's stream.</param>
     /// <returns>The head without its blank line, or null.</returns>
+    /// <exception cref="IOException">The connection broke, or said nothing within its socket's time.</exception>
     public static string? ReadHead(Stream stream)
     {
+        if (stream is NetworkStream network)
+            return ReadHead(network.Socket);
+        // (over TLS the stream has the record's octets already, and gives one at a time out of those)
         var head = new List<byte>();
         var one = new byte[1];
         while (true)
@@ -225,6 +229,38 @@ internal sealed class TlsOrigin : IDisposable
             var n = head.Count;
             if (n >= 4 && head[n - 4] == '\r' && head[n - 3] == '\n' && head[n - 2] == '\r' && head[n - 1] == '\n')
                 return Encoding.Latin1.GetString(head.GetRange(0, n - 4).ToArray());
+        }
+    }
+
+    /// <summary>The same in the clear, where a socket shows what came before it gives it out. (Until 2026-12-25 this took one octet a system call too: a head of a mebibyte, <see cref="TunnelAskTests.RefusesWhatIsNoAnswer"/>'s, took a million of them, and on a busy
+    /// machine more than the twenty seconds that its test waits.)</summary>
+    /// <param name="socket">The connection.</param>
+    /// <returns>The head without its blank line, or null.</returns>
+    /// <exception cref="IOException">As the stream's own read has it.</exception>
+    private static string? ReadHead(Socket socket)
+    {
+        var head = new List<byte>();
+        var buffer = new byte[65536];
+        try
+        {
+            while (true)
+            {
+                var came = socket.Receive(buffer, SocketFlags.Peek);
+                if (came == 0)
+                    return null;
+                // (the blank line may have begun in what was taken before)
+                var before = Math.Min(3, head.Count);
+                byte[] seen = [.. head[^before..], .. buffer.AsSpan(0, came)];
+                var end = seen.AsSpan().IndexOf("\r\n\r\n"u8);
+                var taken = socket.Receive(buffer, 0, end < 0 ? came : end + 4 - before, SocketFlags.None);
+                head.AddRange(buffer.AsSpan(0, taken));
+                if (end >= 0)
+                    return Encoding.Latin1.GetString(head.GetRange(0, head.Count - 4).ToArray());
+            }
+        }
+        catch (SocketException e)
+        {
+            throw new IOException(e.Message, e);
         }
     }
 
