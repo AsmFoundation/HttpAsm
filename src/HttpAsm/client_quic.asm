@@ -3159,7 +3159,7 @@ qc_block_free:
 align 16
 qc_block_gone:
     mov     rsi, [rdi + QB_SECRET]
-    call    ha_up_wipe                      ; (a leaf: no octets for 0; rdi kept)
+    call    ha_up_wipe                      ; (a leaf; a count of 0 wipes nothing; rdi kept)
     jmp     free wrt ..plt                  ; (a tail call)
 
 ; -----------------------------------------------------------------------------
