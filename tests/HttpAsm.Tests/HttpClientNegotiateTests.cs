@@ -503,6 +503,25 @@ public sealed partial class HttpClientNegotiateTests
         }
     }
 
+    /// <summary>A refusal with a long content is read to its end, however it is framed, and the conversation goes on over the connection it came by, as with .NET's handler: up to what a handler reads for nothing (MaxResponseDrainSize, 1 MiB).</summary>
+    /// <param name="length">The content's octets.</param>
+    /// <param name="chunked">Whether it is framed by chunks, and by its length otherwise.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(100_000, false)]
+    [InlineData(100_000, true)]
+    [InlineData(1_000_000, false)]
+    [InlineData(1_000_000, true)]
+    public async Task ReadsALongRefusalToItsEnd(int length, bool chunked)
+    {
+        Platform.RequireLinuxX64();
+        string text = new('x', length);
+        string refusal = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: NTLM\r\n" + (chunked ? $"Transfer-Encoding: chunked\r\n\r\n{length:x}\r\n{text}\r\n0\r\n\r\n" : $"Content-Length: {length}\r\n\r\n{text}");
+        (SideBySideRun run, _) = await AgreeAsync(() => new NtlmGuard("NTLM"), Requests(2), script: guard => r => r is { Connection: 1, Index: 1 } ? UpstreamReply.Raw(refusal) : guard.Answer(r));
+        Assert.Equal("200 in, 200 in", run.Program);
+        Assert.All(run.Requests, r => Assert.Equal(1, r.Connection));
+    }
+
     /// <summary>A refusal longer than the handler reads for nothing: .NET's gives the request up; ours, whose first message may go over any connection, closes that one and goes on over another. (The blocking client reads every answer whole, and goes on over the same.)</summary>
     /// <returns>The test.</returns>
     [Fact]

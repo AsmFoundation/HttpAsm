@@ -3,7 +3,6 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http;
 using System.Net.Sockets;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -99,13 +98,60 @@ public sealed class HttpClientCredentialsMemoryTests
         /// <returns>Its octets, in the block.</returns>
         public ReadOnlySpan<byte> this[int index] => new(block + all[index].At, all[index].Length);
 
+        /// <summary>The forms' names, in their order.</summary>
+        public IEnumerable<string> Names => all.Select(form => form.Name);
+
+        /// <summary>
+        /// The parts of a mapping that hold something. A page that was never written, or was given back, is neither in memory nor swapped out: it reads as zeros, or as its file. Most of a large process' memory is such pages, the stacks of
+        /// its threads above all, and in the whole suite's process reading them made one search last for seconds.
+        /// </summary>
+        /// <param name="pages">/proc/self/pagemap: eight octets for each page, whose two highest bits say whether it is swapped out and whether it is in memory.</param>
+        /// <param name="from">The mapping's first address.</param>
+        /// <param name="to">Its end.</param>
+        /// <returns>The parts, in their order; all of it where the kernel tells nothing of its pages.</returns>
+        private static List<(long From, long To)> Written(SafeFileHandle pages, long from, long to)
+        {
+            var parts = new List<(long From, long To)>();
+            ulong[] entries = new ulong[8192];
+            long begin = -1;
+            for (long at = from; at < to; at += entries.Length * (long)Environment.SystemPageSize)
+            {
+                int count = (int)Math.Min(entries.Length, (to - at) / Environment.SystemPageSize);
+                int told = RandomAccess.Read(pages, MemoryMarshal.AsBytes(entries.AsSpan(0, count)), at / Environment.SystemPageSize * sizeof(ulong)) / sizeof(ulong);
+                for (int i = 0; i < count; i++)
+                {
+                    bool written = i >= told || (entries[i] >> 62) != 0;
+                    if (written == (begin >= 0))
+                    {
+                        continue;
+                    }
+
+                    long page = at + (i * (long)Environment.SystemPageSize);
+                    if (!written)
+                    {
+                        parts.Add((begin, page));
+                    }
+
+                    begin = written ? page : -1;
+                }
+            }
+
+            if (begin >= 0)
+            {
+                parts.Add((begin, to));
+            }
+
+            return parts;
+        }
+
         /// <summary>Looks for every form.</summary>
         /// <returns>What was found: the form's name, and the kind of memory with the place in it. No part of a form.</returns>
         public string[] Search()
         {
             var found = new List<string>();
             int longest = all.Max(form => form.Length);
-            using SafeFileHandle memory = File.OpenHandle("/proc/self/mem", FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using SafeFileHandle memory = File.OpenHandle("/proc/self/mem", FileMode.Open, FileAccess.Read, FileShare.ReadWrite),
+                pages = File.OpenHandle("/proc/self/pagemap", FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             foreach (string line in File.ReadAllLines("/proc/self/maps"))
             {
                 // "7f0a12000000-7f0a12021000 rw-p 00000000 00:00 0   [heap]"
@@ -116,34 +162,37 @@ public sealed class HttpClientCredentialsMemoryTests
                 }
 
                 long[] ends = [.. parts[0].Split('-').Select(a => long.Parse(a, NumberStyles.HexNumber, CultureInfo.InvariantCulture))];
-                for (long at = ends[0]; at < ends[1]; at += Piece - longest)
+                foreach ((long first, long end) in Written(pages, ends[0], ends[1]))
                 {
-                    int read;
-                    try
+                    for (long at = first; at < end; at += Piece - longest)
                     {
-                        read = RandomAccess.Read(memory, new Span<byte>(block + Room, (int)Math.Min(Piece, ends[1] - at)), at);
-                    }
-                    catch (IOException)
-                    {
-                        break;                                              // (a region that went meanwhile)
-                    }
-
-                    foreach ((string name, int start, int length) in all)
-                    {
-                        var form = new ReadOnlySpan<byte>(block + start, length);
-                        for (int from = 0, next; (next = new ReadOnlySpan<byte>(block + Room + from, read - from).IndexOf(form)) >= 0; from += next + 1)
+                        int read;
+                        try
                         {
-                            long place = at + from + next;
-                            if (place < (long)block || place >= (long)block + Room + Piece)
+                            read = RandomAccess.Read(memory, new Span<byte>(block + Room, (int)Math.Min(Piece, end - at)), at);
+                        }
+                        catch (IOException)
+                        {
+                            break;                                          // (a region that went meanwhile)
+                        }
+
+                        foreach ((string name, int start, int length) in all)
+                        {
+                            var form = new ReadOnlySpan<byte>(block + start, length);
+                            for (int from = 0, next; (next = new ReadOnlySpan<byte>(block + Room + from, read - from).IndexOf(form)) >= 0; from += next + 1)
                             {
-                                found.Add($"{name} at {place:x} in {(parts.Length > 5 ? parts[5] : "memory without a name")} ({parts[0]})");
+                                long place = at + from + next;
+                                if (place < (long)block || place >= (long)block + Room + Piece)
+                                {
+                                    found.Add($"{name} at {place:x} in {(parts.Length > 5 ? parts[5] : "memory without a name")} ({parts[0]})");
+                                }
                             }
                         }
-                    }
 
-                    if (read < Piece)
-                    {
-                        break;
+                        if (read < Piece)
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -260,18 +309,24 @@ public sealed class HttpClientCredentialsMemoryTests
         public void Dispose() => listener.Dispose();
     }
 
-    /// <summary>Puts one of the forms into an array of .NET's and looks for it: a search that finds nothing must be known to find something.</summary>
-    /// <param name="forms">The forms.</param>
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void FindsWhatIsThere(Forms forms)
+    /// <summary>The search that the next test believes: it finds each form in an array of .NET's, and none where there is none, before and after.</summary>
+    [Fact]
+    public void FindsEachFormWhereItLies()
     {
-        byte[] planted = GC.AllocateUninitializedArray<byte>(512, pinned: true);
-        for (int form = 0; form < 7; form++)
+        Platform.RequireLinuxX64();
+        using var forms = new Forms($"user{Random.Shared.Next()}", Convert.ToHexString(RandomNumberGenerator.GetBytes(20)), "r");
+        Assert.Equal([], forms.Search());
+        string[] names = [.. forms.Names];
+        byte[] planted = GC.AllocateUninitializedArray<byte>(256 * names.Length, pinned: true);
+        for (int form = 0; form < names.Length; form++)
         {
-            forms[form].CopyTo(planted.AsSpan(64));
-            Assert.NotEmpty(forms.Search());
-            CryptographicOperations.ZeroMemory(planted);
+            forms[form].CopyTo(planted.AsSpan((256 * form) + 64));
         }
+
+        string[] found = forms.Search();
+        Assert.All(names, name => Assert.Contains(found, place => place.StartsWith(name + " at ", StringComparison.Ordinal)));
+        CryptographicOperations.ZeroMemory(planted);
+        Assert.Equal([], forms.Search());
     }
 
     /// <summary>
@@ -296,9 +351,6 @@ public sealed class HttpClientCredentialsMemoryTests
         Platform.RequireLinuxX64();
         string user = $"user{Random.Shared.Next()}", password = Convert.ToHexString(RandomNumberGenerator.GetBytes(20));
         using var forms = new Forms(user, password, "r");
-        Assert.Empty(forms.Search());
-        FindsWhatIsThere(forms);
-        Assert.Empty(forms.Search());
         using var server = new QuietServer(scheme == "Basic" ? "Basic realm=\"r\"" : "Digest realm=\"r\", nonce=\"n\", qop=\"auth\"", delay: 15);
         Uri address = server.Address;
         using (HttpClient client = SideBySide.Client(which, h => (h.Credentials, h.PreAuthenticate, h.MaxConnectionsPerServer) = (new NetworkCredential(user, password), kept, 16)))
@@ -324,7 +376,11 @@ public sealed class HttpClientCredentialsMemoryTests
             if (scheme == "Basic" || !kept)
             {
                 Assert.Equal([], forms.Search());
+                return;
             }
+
+            // (the session is there, as good as the password, for as long as it is kept)
+            Assert.NotEmpty(forms.Search());
         }
 
         Assert.Equal([], forms.Search());
@@ -335,7 +391,10 @@ public sealed class HttpClientCredentialsMemoryTests
     /// <param name="scheme">What the server asks for.</param>
     /// <param name="kept">With PreAuthenticate.</param>
     /// <returns>The test.</returns>
-    /// <remarks>The smallest growth of five rounds is the handler's: what .NET's runtime allocates beside it comes and goes.</remarks>
+    /// <remarks>
+    /// The median of fifteen rounds is the handler's. The rest is .NET's runtime, whose compiler takes the heap by the megabyte in the first rounds and gives it back as it likes, whichever handler runs. (Until 2026-12-25 the smallest of five rounds
+    /// was judged, after two: on CI the compiler was at work in all five; and one large gift back would have hidden any leak.)
+    /// </remarks>
     [Theory]
     [InlineData(SideBySideHandler.Workers, "Digest", false)]
     [InlineData(SideBySideHandler.Workers, "Digest", true)]
@@ -379,17 +438,29 @@ public sealed class HttpClientCredentialsMemoryTests
             GC.WaitForPendingFinalizers();
         }
 
-        await Round();
-        await Round();
-        long smallest = long.MaxValue;
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < 8; i++)
         {
-            ulong before = Native.HeapInUse();
             await Round();
-            smallest = Math.Min(smallest, (long)Native.HeapInUse() - (long)before);
         }
 
         // (a session is some 700 octets: one left behind by each request would be 70,000 a round)
-        Assert.True(smallest < 20_000, $"the heap grew by {smallest} octets at least in each round of 100 requests");
+        const int Most = 20_000;
+        long usual = long.MaxValue;
+        // (up to three times, for a slow machine may be compiling still; what leaks does so each time)
+        for (int times = 0; times < 3 && usual >= Most; times++)
+        {
+            long[] grown = new long[15];
+            for (int i = 0; i < grown.Length; i++)
+            {
+                ulong before = Native.HeapInUse();
+                await Round();
+                grown[i] = (long)Native.HeapInUse() - (long)before;
+            }
+
+            Array.Sort(grown);
+            usual = grown[grown.Length / 2];
+        }
+
+        Assert.True(usual < Most, $"the heap grows by {usual} octets in a round of 100 requests, as the median of fifteen has it");
     }
 }
