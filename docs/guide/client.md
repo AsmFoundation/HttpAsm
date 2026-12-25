@@ -56,6 +56,21 @@ decoded and the trailers apart - every pointer valid until the client's next cal
 | TLS codes | `-(HTTPASM_ERROR_TLS_ALERT + alert)`, plus `HTTPASM_ERROR_TLS_PEER` when the server sent the alert |
 | `-EAGAIN` (HTTP/3) | the server did not process the request (H3_REQUEST_REJECTED, or past a GOAWAY): safe to retry |
 
+## What an answer asks for next
+
+The client sends a request and reads its answer. What follows from it is the program's to decide, and each of these is a set of
+functions that send nothing themselves:
+
+| The answer | What helps |
+|---|---|
+| A redirect (3xx) | `httpasm_redirect_next`: where to, by which method, with which fields ([Redirects](../architecture/http/redirects.md)) |
+| Cookies | `httpasm_cookies_*`: a store that any number of threads may ask ([Cookies](../architecture/http/cookies.md)) |
+| A challenge (401, 407) | `httpasm_auth_choose`, `httpasm_basic_write`, `httpasm_digest_*` ([Authentication](../architecture/http/authentication.md)) |
+| A compressed body | `httpasm_decoder_*`: gzip, deflate, br and zstd, undone as they come ([Content codings](../architecture/codecs/content-codings.md)) |
+
+Many requests at once, HTTP/2, and the way through a proxy are the asynchronous client's:
+[The upstream client](../architecture/engine/upstream.md).
+
 ## Bound it
 
 `timeout_ms` bounds the connect and each wait, not their sum. **Without `httpasm_client_limit`, the server sets the
