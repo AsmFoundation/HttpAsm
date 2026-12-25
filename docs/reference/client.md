@@ -129,6 +129,9 @@ int httpasm_client_cancel(httpasm_client *client);
  * which also follows a response that does not keep it, or a request that asked to close - and when it
  * ended since the last call, the server having closed or reset it while it was idle, which this call
  * finds before it sends anything (its own TLS failure too, once a request was answered here).
+ * (M5's client, C5) So it is from one second before the server would close an idle connection, where
+ * its answers say when that is (Keep-Alive: timeout=N; head.idle_seconds): its close would meet the
+ * request on its way. An answer that says N = 1 is its connection's last, and its flags say so.
  * Unsolicited octets are never read as a response (RFC 9112 9.2): octets after a response
  * close the connection once it is returned; octets that came while idle fail the next send
  * with -EPROTO, before anything is sent.

@@ -13695,3 +13695,58 @@ C5 changed in the two clients, and looked for what no test asked. Each finding i
     counts, and the first of those that wait begins the next dial, which has a first request again.
   - *A race* (C4c) keeps its requests on QUIC's side, which has a window of ten seconds; the time is TCP's side's, which is dialled anew at once when somebody waits. A dial of HTTP/3 alone has it for itself.
   - *Looked at and left:* a time for each request that waits, as if each had begun the dial. A server slower than that would never be reached by requests that come faster.
+- **A loop that ends when the socket is empty ends when its peer likes.** Every reader of an upstream connection went on for as long as there was something: `uh2_read`, `up_read`, an idle TLS connection's look (`utls_idle`), a proxy's
+  TLS (`tunnel_read`); and in the server the two seconds of listening behind a connection's last answer (`read_ready`'s drain), under epoll. A peer that sends as fast as it is read, frames that mean nothing at nine octets each, had the
+  worker for itself: another server's answer waited for as long as the first one liked, and so did every timeout, for a cancel is a post to that worker; of PINGs the client held its acknowledgments too, 1.5 GB in one test and more
+  than 8 in another. Since fab14ea8 and 50ab862c a turn makes sixteen reads (`HA_UP_READS`, `HA_LINGER_READS`), and what is left is reported at the next wait, for the readiness is level-triggered under both interfaces. HTTP/3 had
+  counted from the start.
+  - *Where the count is taken:* at the read of the socket itself, below TLS. What lies in a layer above is reported by nobody and has to be taken first.
+  - *Why an idle connection is no such reader:* before a request takes it, `utls_idle` says that nothing more is there, and it may not say so of a connection that it left in the middle. One whose server sends sixteen reads of tickets
+    at a time is closed.
+  - *What it costs:* 4 instructions a request of 2,998 over HTTP/1.1, 14 of 6,116 over TLS, none over HTTP/2 (`benchmarks/upstream/cost.sh count`).
+  - *What it leaves:* such a server still has its share of the worker's time, as one with a large answer has.
+- **A server that says when it leaves is believed.** Node and Apache close an idle connection after five seconds and say so with each answer (`Keep-Alive: timeout=5`); a request that came in the sixth met the close, and a POST
+  failed for it. The upstream's connection remembers what its server said last (`upx.idle_seconds`) and idles a second less, or for `keepalive_ms` where that is sooner. .NET's client keeps the same second.
+- **A place that nobody gives back** (ff1698f0, by the random scenarios of requests that share a connection, over a line that loses 2 % each way). A QUIC stream whose last octets were owed again stood in its send list when the late
+  acknowledgment of them all came. The settling that frees a stream's slot kept it, for a list still named it; the pass over the lists took it off its list, for there was nothing to send; and nobody came back. One request in 2,111
+  waited in vain where a connection allows one stream, and one place of a hundred was gone for good elsewhere, in the server and in both clients, since M4. The lists' links go both ways now, and a stream leaves its list in the
+  call that ends its sending, before it is settled.
+  - *Weighed and dropped:* settling in the pass, whose turn comes when nothing more urgent waits, so the peer's next stream would wait for that; a walk through the list at each acknowledgment, whose time a peer that cancels
+    thousands of streams chooses; a mark and a sweep.
+
+
+**C5, the handler read again** (2026-12-25, 0a16a22c to 3a0ba049). Two readers who had written none of it: somebody who read `HttpAsm.Net.Http` from its first line to its last for what no test asks, and .NET's own tests of its
+handler, run over ours (`tests/dotnet-suite`). `CHANGELOG.md` has what each finding was for a program, its commit what showed it and what the mend is. What they have in common is worth more than the list.
+
+- **Whose end was it?** The writer of an upload ends with an exception when its content fails, and when its request ended meanwhile. The code told the two apart by the exception's type, and `HttpContent.CopyToAsync` had changed that on the way: a
+  server's early answer was thrown away for "Error while copying content to a stream", and a refused connection was told as that whenever the content heard of it first (0a16a22c). What came first is a state, under the gate that
+  ends it (`UploadBody.IsOver`), and no exception says it.
+- **A pooled buffer has one user, and a stream one writer,** whatever a program does. Four mistakes that a program can make - a read given up without a cancel, two tasks that write, a write behind the content's end, a disposal under a copy - put
+  an array into the next request's hands while somebody was still at it: another's octets under a success, or a process that ended in `free()`. Whoever uses a buffer now takes it out of the one place it has (`ReadAheadBuffer`), a content's
+  writes pass a gate that refuses a second (`OneWriter`), a disposal that finds a reader leaves the array to the collector (`PooledBodyContent`). Each costs two interlocked operations. A program's mistake may cost it its own request,
+  never the process, nor anybody else's octets.
+- **What waits holds little.** C2 measured its sizes for answers that come. One that waits for its server held as much, 256 KiB to 1 MiB, and a coded one 384 KiB. No process grew by it, for nobody touches that memory; but .NET counts what is asked
+  for, and a container's limit is the heap's: some 400 answers that waited ended a process in one of 512 MB. An answer that names no length is asked for 64 KiB first, then by what came, 16 KiB where that is little
+  (`PullBody.Next`), and what lies over it asks by the same rule. .NET's handler holds a few kilobytes for each, for its reads go into the socket's own 4 KiB buffer or the caller's.
+- **Who waits may be waiting for the other side.** A content that writes a line and then waits - a recording, an upload that is passed on - was held back until a piece was full, its request's head with it; and a server that speaks
+  only once it has the line never got it. What is written leaves 20 ms after its first octet (`UploadBody.Patience`): more than a disk takes, so a file still goes as one, and less than anybody notices. .NET's handler keeps what fits its buffer, 4 KiB
+  over HTTP/1.1 and 32 KiB over HTTP/2, until a flush.
+- **A read into an empty buffer is a question,** "is there anything?", and the answer has to wait until there is. YARP carries thousands of quiet streams that way without a buffer for any. Ours said yes at once.
+- **What a program is told.** A content hears by its own token that its request is over, for its next write may never come; a send's token means nothing once the answer is there; a late write gets the exception of .NET's streams, by its name; a stream
+  that was disposed says so. Three requests that had failed go: one with `Keep-Alive` or `Proxy-Connection` among its fields, one whose value has a blank at its end, and one that expects a 100 with an empty content, which had waited for
+  the word of a server that nobody had asked.
+
+*Two of the tests' own faults cost more than the finds.*
+
+- **The run on io_uring was none.** `HTTPASM_TEST_IO=uring` has the tests' servers on io_uring, and the upstreams' tests in C's terms. Nobody had told the handler: from C0 to that day each of its tests ran on epoll twice, and the commits say "on
+  epoll and on io_uring". `HandlerBackend.cs` sets the options' default in that run now, before the first test. The first true run, 2,163 cases, found nothing of io_uring's.
+- **A test that asks nothing passes.** `SaysWhetherItCanBeReadAndRefusesWhatIsNoBuffer` was green beside .NET's handler and against the mended streams, and each of ten controls survived it: an answer of twelve octets is kept in a
+  .NET `MemoryStream`, and neither of our streams was ever asked. A control for each change, not one for the whole, is what showed it.
+
+**The storm** (`HttpClientStormTests.LeavesNothingBehind`): requests by the hundred, over few connections, whose numbers say how each ends on both sides, while a garbage collection that moves everything runs all the time. It holds what reading cannot: no
+request hangs, whatever a program or a server is given is that request's own, and nobody keeps anything when all is over. It found the empty content, and two faults of the scripted HTTP/3 server that every random scenario stands on: a write to a
+stream that its client had stopped ended the server's thread, and it parsed an upload again from its first octet with every datagram. The second looked like a client that stood still, until both sides' memory was read in the moment
+of a hang: nine requests of 1,500 waited for more than fifteen seconds, all of one connection, whose server took a quarter of a second for a turn.
+
+*Looked at and left, for C6:* over HTTP/1.1 nobody listens for an answer, or for the server's close, while a content is still written, with .NET's handler or this one (RFC 9112 9.5 would have a client do it: `RFC9112-9.5-5`). An answer that ends
+whole before the content does ends the upload over HTTP/2 and HTTP/3, where .NET's handler goes on with a program's own content.

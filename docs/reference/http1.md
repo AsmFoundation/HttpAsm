@@ -43,7 +43,7 @@ int64_t httpasm_h1_parse_request(const uint8_t *buf, size_t len, size_t *scan_fr
  * state becomes HTTPASM_CHUNKED_ERROR and stays so). It stops after the last chunk's line
  * (state HTTPASM_CHUNKED_TRAILERS): the trailer section starts at in[consumed]. chunk-size is
  * refused past 2^63; chunk-ext is skipped (at most 4096 octets per line, no control
- * characters). */
+ * characters). state->flags says how strictly it reads (HTTPASM_CHUNKED_PADDED). */
 int64_t httpasm_h1_chunked_decode(httpasm_h1_chunked *state, uint8_t *in, size_t len,
                                   size_t *produced);
 ```
@@ -55,7 +55,8 @@ int64_t httpasm_h1_chunked_decode(httpasm_h1_chunked *state, uint8_t *in, size_t
 ```c
 /* The trailer section after the last chunk (its fields flagged HTTPASM_FIELD_FLAG_TRAILER, never
  * merged into the header section). Returns its length (2 when empty), 0 incomplete (scan_from as
- * for a head), -400 or -431. *count receives the number of fields. */
+ * for a head), -400 or -431. *count receives the number of fields. limits->flags says whose it is
+ * (HTTPASM_H1_JOIN_FOLDS: an answer's). */
 int64_t httpasm_h1_parse_trailers(uint8_t *buf, size_t len, size_t *scan_from,
                                   const httpasm_h1_limits *limits, httpasm_field *fields,
                                   uint32_t *count);

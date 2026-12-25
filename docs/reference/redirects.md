@@ -31,7 +31,7 @@ Redirects (M5's client, C5): where an answer sends a client next (RFC 9110 15.4)
  *   - an octet no URI may hold - a control, a space, one of < > \ ^ ` { | } and DQUOTE, anything past 0x7E - is
  *     percent-encoded, each octet by itself, as browsers do it: a letter of UTF-8, or of Latin-1, becomes its own
  *     octets' escapes (.NET's Uri, given Latin-1 octets as a string, writes the two octets such a letter has in
- *     UTF-8);
+ *     UTF-8). Browsers leave a few as they are, which .NET's Uri encodes too: "|" in a path, \ ^ ` { | } in a query;
  *   - a "%" that starts no escape becomes "%25", as .NET's Uri has it (browsers send it as it is, which no
  *     request-target may hold);
  *   - "[", "]" and a second "#" stay as they are: they are reserved, and to encode one would name another resource;
