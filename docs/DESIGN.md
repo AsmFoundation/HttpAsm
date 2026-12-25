@@ -12781,9 +12781,9 @@ it does for a reader is on the page `docs/architecture/codecs/content-codings.md
   allocates: that would call from assembly into a handler's managed code in the middle of a block, and leave open who owns what when it fails. An answer (`HTTPASM_DECODER_ROOM`) keeps the decision, the memory and its
   limit with the caller. So `httpasm_decoder_wanted` is also where a stranger's body meets a bound. What is asked for is what the content needs: br asks at a meta-block's header for its length or for the whole
   window, whichever is less, and at least for twice what there is; zstd for four times as much each time.
-- **A kept block is never asked to grow by the body it grew for.** A handler keeps blocks, and asking for each body anew would undo that. It took three mends: br's decoder begun in a large block parts it as asking would
+- **A kept block is not asked to grow by the body it grew for** - but once, by a br stream whose tables take more than 256 KiB behind more than a lap of its content, which no encoder that we know writes. A handler keeps blocks, and asking for each body anew would undo that. It took three mends: br's decoder begun in a large block parts it as asking would
   have (tables first, up to 256 KiB, then the window), and moves its window up inside the block when the tables run out after all; zstd's parts the block anew at every frame's header, when nothing in it is needed
-  any more. The fuzzers decode every body that grew a second time in its block and refuse an asking.
+  any more. The fuzzers decode every body that grew a second time in its block and refuse an asking, but for that one of br's.
 - **A fault is told last.** Every octet before it is given out first, whatever the cut, so what a caller has read when the error comes does not depend on how the network cut the body. A thing that the input ends inside
   is taken again whole: a symbol with all its extra bits (48 bits for DEFLATE, 54 for a block switch of br), or nothing of it. Its bits wait in the bit buffer, whole octets go back to the caller. So the octets used are
   exact at the end, and a gzip member or a zstd frame behind another one begins at its first octet.
@@ -12866,7 +12866,7 @@ the empty bodies we know, none costs more than those maps.
   comes from a fixed seed.
 
 **Where the references part from the RFCs, or from what we ask of them,** the fuzzers' judges know it, by the frame's own fields and never by "both failed". Streaming, libzstd passes over a compressed block of no octets, which it
-refuses with the whole frame before it; its fast loops take literals whose bitstream has bits left (the fuzzers build it without those loops); it takes an offset past Window_Size as long as its buffer reaches so far; it tells a wrong
+refuses with the whole frame before it, and where it finds a fault behind one in the same call it says nothing of what that call had decoded; its fast loops take literals whose bitstream has bits left (the fuzzers build it without those loops); it takes an offset past Window_Size as long as its buffer reaches so far; it tells a wrong
 content size late, and reads a size of all ones as none. Google's Brotli keeps back what it had not handed on when it met a fault, and asks for more input while content waits for room.
 
 *Its proof.* 84 test cases (`ContentCodingTests`, `Crc32Tests`): what zlib, Google's Brotli and libzstd write at every kind of setting, whole, at every cut and into every room, each piece and each room ending at an inaccessible page;

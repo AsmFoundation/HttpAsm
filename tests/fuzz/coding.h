@@ -11,7 +11,8 @@
  *   - between two calls the CPU tier may change, and the decoder may be carried to another block
  *     (httpasm_decoder_move), of the least octets it says or of more, as it is when it asks for a larger one;
  *   - the first block may be larger than it has to be, as one kept from another body is; and in the block that
- *     a body grew to, the same body asks for nothing;
+ *     a body grew to, the same body asks for nothing - but a br one, once: tables that take more than 256 KiB behind more than a lap
+ *     of its content do not fit there as they did in the block that grew;
  *   - a block holds garbage when the decoder begins in it, another at every run, so that a result
  *     that depends on what was there before differs;
  *   - every call goes on: with input and room it uses some of one or fills some of the other, or
@@ -84,7 +85,7 @@ static inline size_t coding_piece(uint64_t *state, size_t most)
 /* coding_decode: in[0..n) through a decoder of coding, its content to out (FUZZ_OUT_MAX octets of room).
  *   cuts  0: the body in one piece into one room, at the CPU tier that is set; else what begins the
  *         series the pieces, the tiers and the moves come from.
- *   kept  0, or the octets of the block that this body grew to before: it begins with as many, and may not ask for more. */
+ *   kept  0, or the octets of the block that this body grew to before: it begins with as many, and may not ask for more (br: once). */
 static coding_end coding_decode(uint32_t coding, const uint8_t *in, size_t n, uint8_t *out, uint64_t cuts, size_t kept)
 {
     size_t least = httpasm_decoder_room(coding), room = kept != 0 ? kept : least;
@@ -103,7 +104,7 @@ static coding_end coding_decode(uint32_t coding, const uint8_t *in, size_t n, ui
     FUZZ_CHECK(httpasm_decoder_wanted(d) >= least && httpasm_decoder_wanted(d) <= room, "a new decoder of %zu octets wants %zu", room, httpasm_decoder_wanted(d));
     coding_end end = { 0, 0, 0, 0 };
     size_t at = 0;
-    unsigned still = 0;
+    unsigned still = 0, again = 0;
     for (;;) {
         size_t give = n - at, take = FUZZ_OUT_MAX - end.length;
         if (cuts != 0) {
@@ -155,7 +156,7 @@ static coding_end coding_decode(uint32_t coding, const uint8_t *in, size_t n, ui
                 return end;
         } else if (answer == HTTPASM_DECODER_ROOM) {
             size_t wanted = httpasm_decoder_wanted(d);
-            FUZZ_CHECK(kept == 0, "%zu octets wanted in a block of %zu that the same body grew to", wanted, room);
+            FUZZ_CHECK(kept == 0 || (coding == HTTPASM_CODING_BR && again++ == 0), "%zu octets wanted in a block of %zu that the same body grew to", wanted, room);
             FUZZ_CHECK(wanted > room && wanted <= CODING_BLOCK_MAX && wanted % 16 == 0, "%zu octets wanted, there are %zu", wanted, room);
             uint8_t *larger = coding_block(which ^ 1, wanted);
             FUZZ_CHECK(httpasm_decoder_move((httpasm_decoder *)larger, wanted - 16, d) == -22, "a move into too little room");

@@ -40,8 +40,10 @@ grow, because their windows are as large as the body says:
 - **It asks when it needs more**, and the caller gives a larger block (`httpasm_decoder_move`) or gives the body up:
   that is how a caller bounds what a stranger's body can make it hold.
 - **It asks for what the content needs, not for what a header allows:** a page of 60 KiB stays in the block it began
-  in, whatever window its encoder named.
-- **A block serves one body after another.** A body like the one that a block grew for asks for nothing in it.
+  in, whatever window its encoder named - in zstd where the frame says its content's size, as libzstd does when it is given
+  the whole of it at once.
+- **A block serves one body after another.** A body like the one that a block grew for asks for nothing in it. (One kind may ask once more: a
+  br stream with more than 256 KiB of prefix codes, which no known encoder writes.)
 
 **Footgun:** a few octets can stand for millions. The decoder never holds more than its block and stops when the room
 is full, but how much of a body to read is the caller's to bound.
