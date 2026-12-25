@@ -336,6 +336,105 @@ public sealed class HttpClientErrorTests
         }
     }
 
+    /// <summary>
+    /// The same of a request with a content, whatever that is made of: nobody listened, and that is what its program hears. The content's next write is refused then, which HttpContent calls an "Error while copying content to a stream", as if it were
+    /// the content's own; until 2026-12-25 the workers' engine told the program that one as often as it was heard first. So each is asked often.
+    /// </summary>
+    /// <param name="shape">The content (<see cref="Shaped"/>).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("a small stream")]
+    [InlineData("a stream written at once")]
+    [InlineData("a stream written in pieces")]
+    [InlineData("parts")]
+    [InlineData("a program's own")]
+    public async Task TellsThatNobodyListensToAContent(string shape)
+    {
+        Platform.RequireLinuxX64();
+        int port = ScriptedUpstream.ClosedPort();
+        byte[] octets = new byte[3 << 20];
+        foreach (SideBySideHandler which in SideBySide.Every)
+        {
+            using HttpClient client = SideBySide.Client(which);
+            for (int i = 1; i <= 20; i++)
+            {
+                using HttpContent content = Shaped(shape, octets);
+                var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.PostAsync($"http://127.0.0.1:{port}/", content, TestContext.Current.CancellationToken));
+                Assert.True(failure is { HttpRequestError: HttpRequestError.ConnectionError, InnerException: SocketException { SocketErrorCode: SocketError.ConnectionRefused } }, $"{which}, time {i}: {failure}");
+            }
+        }
+    }
+
+    /// <summary>A server that resets the connection while the content is on its way: the request's own failure is what is told here too, every time and by both engines, and not that of the write which met it. (.NET's handler tells the write's: an
+    /// HttpRequestException without a kind, the socket's word two levels inside.)</summary>
+    /// <param name="shape">The content (<see cref="Shaped"/>).</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("a small stream")]
+    [InlineData("a stream written at once")]
+    [InlineData("a stream written in pieces")]
+    [InlineData("parts")]
+    [InlineData("a program's own")]
+    public async Task TellsThatTheConnectionBrokeUnderAContent(string shape)
+    {
+        Platform.RequireLinuxX64();
+        using var server = new RawUpstream((socket, _) =>
+        {
+            RawUpstream.ReadHead(socket);
+            socket.LingerState = new LingerOption(true, 0);                 // (closed with a reset, most of the content still on its way: more than two sockets hold)
+        });
+        byte[] octets = new byte[32 << 20];
+        foreach (SideBySideHandler which in new[] { SideBySideHandler.Workers, SideBySideHandler.Blocking })
+        {
+            using HttpClient client = SideBySide.Client(which);
+            for (int i = 1; i <= 10; i++)
+            {
+                using HttpContent content = Shaped(shape, octets);
+                var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.PostAsync($"http://127.0.0.1:{server.Port}/", content, TestContext.Current.CancellationToken));
+                Assert.True(failure is { HttpRequestError: HttpRequestError.ResponseEnded, InnerException: HttpIOException }, $"{which}, time {i}: {failure}");
+            }
+        }
+    }
+
+    /// <summary>A content of one of the shapes that the workers' engine sends each in its own way: a small one in one post with a piece of the engine's, a large one with its own memory lent for the one write that it is, any other piece by piece.</summary>
+    /// <param name="shape">The shape.</param>
+    /// <param name="octets">What a large one holds.</param>
+    /// <returns>The content.</returns>
+    private static HttpContent Shaped(string shape, byte[] octets) => shape switch
+    {
+        "a small stream" => new StreamContent(new MemoryStream(octets, 0, 1000)),
+        "a stream written at once" => new StreamContent(new MemoryStream(octets)),
+        "a stream written in pieces" => new StreamContent(new InPieces(octets)),
+        "parts" => new MultipartFormDataContent { { new StringContent("a name"), "name" }, { new StreamContent(new InPieces(octets)), "file", "a.bin" } },
+        _ => new Flushing(octets),
+    };
+
+    /// <summary>A memory stream that is copied by reads, as a file's stream is: <see cref="MemoryStream"/> itself is copied in one write, and what derives from it is not.</summary>
+    /// <param name="octets">Its octets.</param>
+    private sealed class InPieces(byte[] octets) : MemoryStream(octets);
+
+    /// <summary>A content that sends its request on its way with a flush before its first octet, and then writes piece by piece, whatever its writes throw going on to its caller.</summary>
+    /// <param name="octets">Its octets.</param>
+    private sealed class Flushing(byte[] octets) : HttpContent
+    {
+        /// <inheritdoc/>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            await stream.FlushAsync(TestContext.Current.CancellationToken);
+            for (int at = 0; at < octets.Length; at += 50_000)
+            {
+                await stream.WriteAsync(octets.AsMemory(at, Math.Min(50_000, octets.Length - at)), TestContext.Current.CancellationToken);
+            }
+        }
+
+        /// <inheritdoc/>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
     /// <summary>A name that nobody has: the kind, and inside it the resolver's own word. (RFC 6761 6.4: "invalid" never resolves.)</summary>
     /// <returns>The test.</returns>
     [Fact]
