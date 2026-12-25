@@ -383,6 +383,15 @@ What a client's Basic and Digest cost beside the code of .NET's own handler for 
 core, in paired rounds; each case's two results are compared before it is timed (its head says what each case is and how to
 run it). The run: [results/2026-12-24-1315-credentials.md](results/2026-12-24-1315-credentials.md).
 
+### Content codings against .NET's: `codings.cs`
+
+What undoing gzip, br and zstd costs a client beside what .NET's own handler puts around a body - `GZipStream` and
+`BrotliStream`, with zlib-ng and Google's Brotli beneath them; for zstd, of which .NET 10 has no stream, the system's
+libzstd -, both called from C#, on one core, in paired rounds, in the process's own CPU time. Whole files and sets of 64 small
+pieces, compressed at the levels servers use, read into rooms of 16 KiB, of 64 KiB and of the whole content, HttpAsm at each of
+the CPU tiers asked for. Both sides' contents are held to what was compressed before a case is timed (its head says how to run
+it). The run: [results/2026-12-25-0839-codings.md](results/2026-12-25-0839-codings.md).
+
 ## Results
 
 **2026-12-11: HTTP/3 against the rivals (M4 step 12f).** `h3.sh`, 5 paired rounds of 8 s, each server on one CPU of the

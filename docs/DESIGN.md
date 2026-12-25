@@ -12781,6 +12781,23 @@ Turned down, measured: a copy by `rep movsb` for stored data (0.208 cycles an oc
 (as fast as 64); copies of 32 octets instead of 64 at once; the code lengths of a DEFLATE header read without a branch on "is this a repeat" (0 to 1% on sets of small bodies, within what the same build differs
 from itself).
 
+**What it costs beside .NET's classes** (2026-12-25; the lab's Xeon E5-2690 v2, one core, the tree of 5ddbee23; `benchmarks/codings.cs`, `benchmarks/results/2026-12-25-0839-codings.md`): the rival's time over ours, the geometric mean over two levels
+of each coding and rooms of 16 KiB, of 64 KiB and of the whole content, two runs together, in brackets the least and the most of the cases.
+
+| | gzip beside `GZipStream`, v1 | v2 | br beside `BrotliStream`, v1 | v2 | zstd beside libzstd 1.5.7, v1 | v2 |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 small bodies (1, 4, 16 KiB) | 1.63 (1.28 to 2.24) | 1.75 (1.42 to 2.31) | 1.72 (1.47 to 1.87) | 1.75 (1.44 to 1.99) | 1.18 (1.10 to 1.29) | 1.18 (1.12 to 1.28) |
+| pages, scripts, JSON, a book | 1.24 (0.90 to 1.77) | 1.41 (1.00 to 1.83) | 1.54 (1.24 to 1.90) | 1.57 (1.24 to 2.00) | 1.14 (0.95 to 1.36) | 1.15 (0.97 to 1.35) |
+| a photograph, rooms of 16 and 64 KiB | 0.90 (0.88 to 0.92) | 1.11 (1.06 to 1.15) | 1.69 (1.45 to 1.90) | 1.72 (1.53 to 1.90) | 1.01 (0.96 to 1.09) | 1.03 (0.96 to 1.10) |
+| the same into one room | 0.94 (0.94 to 0.95) | 1.15 (1.15 to 1.16) | 1.53 (1.53 to 1.53) | 1.56 (1.52 to 1.60) | 0.56 (0.47 to 0.67) | 0.56 (0.48 to 0.66) |
+
+- *The lab had others at work,* a load of 50 to 80 on its 16 CPUs, and never fell quiet for a measurement of its own. So `codings.cs` times the process's own CPU time and not the clock's. Two runs, one behind the other, differ by 2.5% at
+  the most in a coding's mean; of the 468 single ratios half lie within 3.6% of each other, nine in ten within 11%.
+- *At v1 HttpAsm alone is held back:* a rival chooses its code by the CPU, so zlib-ng folds its CRC-32 there while we use tables. In gzip v1 and v2 differ by nothing else.
+- *Stored octets into one room* that takes the whole content: libzstd sees that it does and copies them there at once; ours go into the window and out of it, twice the work. Photographs come without a coding, so nothing was built for it.
+- *v3 is missing.* This CPU has no BMI2, .NET does not run under SDE, and the first machine, a Platinum 8269CY, was gone before the benchmark was written. There, on 24 December, a scratch harness in C had called the libraries beneath
+  .NET's classes directly while the loops took their shape: gzip 1.2 to 2.6 times as fast as zlib-ng, br 1.4 to 2.5 times as Google's Brotli. It is no run of record; one takes a CPU with BMI2 and the command in `codings.cs`'s head.
+
 **What an octet can cost was measured, too.** A body is a stranger's. That a few octets may stand for millions is its reader's to bound, who counts what comes. But a body can also ask for much work and give next to nothing, and that no
 reader sees. So the decoder was given legal ones of that kind (a scratch harness in C, beside zlib-ng 2.2.5, Brotli 1.1.1 and zstd 1.5.7, on the lab): DEFLATE blocks of nothing but a header, empty gzip members and zstd frames, br
 literals each of which begins another block, and br context maps whose 16,384 values all name the end of the list they are moved to the front of. The last ones took 3.7 seconds a megabyte, six times what Google's decoder needs,
