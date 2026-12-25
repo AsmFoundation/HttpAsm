@@ -122,6 +122,10 @@ bursts keeps as many as its largest burst had requests.
   ends after five seconds all the same. That is nobody's failure: the requests that wait begin another, and none of them hears of it. .NET's handler has the
   same rule. Without it a server that takes a connection and then says nothing would hold every later request to it, wherever no window is set
   for a connect.
+- **A server has the worker for a turn at a time.** The worker reads what a connection's socket holds, but sixteen times at the most (64 times over HTTP/3); the rest
+  is reported again at the next wait, after the others had theirs. Read until it is empty, a server that never pauses would keep the worker for itself, with frames
+  that hold nothing and cost it nine octets each: every other request of that worker would wait for it, and so would their cancels. An idle TLS connection whose server
+  has that much to say is closed.
 - **A stream the server stalls fails alone,** at its own response window; a connection silent through a whole window is
   taken for dead, and its waiting requests go to a new one.
 - **A reader that waits holds back its own stream:** a streamed body's window is granted back as its reader takes octets,

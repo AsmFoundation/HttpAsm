@@ -2224,7 +2224,21 @@ struc upx
     .tunnel:            resq 1  ; (C5) its way through a proxy, while the dial is on it (struc utunnel: tunnel.asm); 0: open, or none to go
     .pinned:            resq 1  ; (C5) the number under which the answer in hand pinned it, or the one it waits with (US_PINNED); 0: not pinned
     .interim:           resq 1  ; (C5) the octets of the interim (1xx) heads before the answer in hand so far (up_parse's bound)
+    .reads:             resq 1  ; (C5) the reads of its socket that this turn's reader has left, and one more (UP_TURN); 0 outside a reader: nobody counts
 endstruc
+; (C5) The reads of its socket that one turn of an upstream connection makes at the most. A server may send faster than its octets are
+; read, and for as long as it likes, what costs it next to nothing and the caller hears nothing of: frames without content, session
+; tickets, chunks of one octet with much around it. Read until the socket is empty, such a one kept the worker for itself: every other
+; request of that worker waited, and so did a cancel of its own, for that is a post to the worker. So its reader stops here as if the
+; socket were empty, and what is left there is reported again at the next wait (both backends' readiness is level-triggered). HTTP/3
+; counts its reads itself (uh3.asm's UH3_READS). A read brings 64 KiB at the most in the clear and 19 KiB over TLS, so a transfer pays
+; one wait more for each 300 KiB, if it ever comes to that many reads in a row.
+HA_UP_READS         equ 16
+; UP_TURN: a reader of the connection's octets begins (%1 = a register that holds the conn): its reads are counted from here on. It sets
+; upx.reads back to 0 when it ends.
+%macro UP_TURN 1
+    mov     dword [%1 + UPX + upx.reads], HA_UP_READS + 1
+%endmacro
 ; An answer whose input passes this moves once into a mapping of its own, which then grows with
 ; mremap: the kernel moves page tables, not octets, so a 64 MiB answer is never copied as it grows
 ; (the owner's note on answers past 8 MiB). glibc's realloc does so only above its dynamic mmap

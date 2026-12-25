@@ -3467,6 +3467,8 @@ utls_layer_record:
 ;   engine refuses a longer one at its header), so it is never full here. (C5) A layer over another is filled with that one's
 ;   plaintext, which it reads from the socket until there is none (utls_layer_recv): so this layer's reader waits for the socket
 ;   only once both are empty. A TLS failure of the layer below is told as a broken connection: it says nothing of this one's server.
+;   (C5) A reader's turn (upx.reads) ends here, at the socket itself: whatever lies in a layer by then was taken, and no readiness would
+;   ever tell of it.
 ;   In: rdi = conn (upx.tls set); (C5) utls_layer_fill: rsi = one of its layers. Out: rax = octets read (> 0); 0 at the end of the
 ;   stream;
 ;   -EAGAIN; the socket's -errno. Clobbers rax, rcx, rdx, rsi, rdi, r8-r11 (C5: over a layer, the caller-saved registers). Keeps the
@@ -3480,6 +3482,11 @@ utls_layer_fill:
     mov     rbx, rsi
     cmp     qword [rbx + tlsc.under], 0
     jne     .layer
+    cmp     dword [rdi + UPX + upx.reads], 0
+    je      .uncounted
+    dec     dword [rdi + UPX + upx.reads]
+    jz      .spent                          ; one more than a turn has: as an empty socket
+.uncounted:
     mov     edi, [rdi + conn.fd]
 .again:
     mov     rsi, [rbx + tlsc.tin]
@@ -3499,6 +3506,9 @@ utls_layer_fill:
 .out:
     pop     rbx
     ret
+.spent:
+    mov     rax, -EAGAIN
+    jmp     .out
 .layer:
     mov     rsi, [rbx + tlsc.tin]
     add     rsi, [rbx + tlsc.tin_len]
@@ -3817,7 +3827,8 @@ utls_layer_recv:
 ; utls_idle: an idle TLS connection's records, taken as they come: a session ticket or a key
 ;   update leaves it idle and good (what the engine queues goes out, best effort); application
 ;   data (no request asked for it: RFC 9112 9.2), the server's close_notify or FIN, a TLS failure
-;   or a socket error end it.
+;   or a socket error end it - (C5) and so does a server that fills HA_UP_READS reads with nothing but such records: no server
+;   has so much to say to nobody. (It is not left for the next turn, as a request's is: "good" means that nothing more is there.)
 ;   In: rdi = conn (upx.tls set). Out: eax = 0 (still good: nothing more there now) or -1 (done:
 ;   the caller closes it). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -3830,6 +3841,7 @@ utls_idle:
     sub     rsp, 8                          ; two pushes + 8: aligned for the calls
     mov     rbx, rdi
     mov     r12, [rbx + UPX + upx.tls]
+    UP_TURN rbx
 .record:
     test    dword [r12 + tlsc.flags], TC_PEER_CLOSED | TC_FAILED
     jnz     .done
@@ -3857,6 +3869,8 @@ utls_idle:
     jg      .record
     cmp     rax, -EAGAIN
     jne     .done                           ; the end of the stream, or an error
+    cmp     dword [rbx + UPX + upx.reads], 0
+    je      .done                           ; (C5) spent: it talks on
     xor     eax, eax
     jmp     .out
 .failed:
@@ -3865,6 +3879,7 @@ utls_idle:
 .done:
     mov     eax, -1
 .out:
+    mov     dword [rbx + UPX + upx.reads], 0
     add     rsp, 8
     pop     r12
     pop     rbx
@@ -4091,7 +4106,8 @@ ha_up_linked:
 .end:
 
 ; -----------------------------------------------------------------------------
-; up_read: reads the response until the socket is empty, parsing as octets come (up_parse).
+; up_read: reads the response until the socket is empty, parsing as octets come (up_parse) - (C5) or until it was read
+; HA_UP_READS times: the rest waits for the next turn, as if it came then.
 ; Whole: up_complete. The end of the stream ends a body delimited by the close; anywhere else it
 ; is the upstream's reset, retried elsewhere when nothing of the answer came and the request may
 ; be repeated (may_repeat). A body's octets keep its window open (response_timer).
@@ -4106,6 +4122,7 @@ up_read:
     push    r12
     push    r13
     mov     rbx, rdi
+    UP_TURN rbx
 .room:
     cmp     qword [rbx + UPX + upx.stream_from], 0
     je      .room_known
@@ -4133,6 +4150,8 @@ up_read:
     cmp     eax, 2
     jne     .out
 .into_input:
+    dec     dword [rbx + UPX + upx.reads]   ; (C5: over TLS counted where the records are read: utls_layer_fill)
+    jz      .out
     mov     edi, [rbx + conn.fd]
     mov     rsi, [rbx + conn.rbuf]
     add     rsi, [rbx + conn.rlen]
@@ -4261,6 +4280,7 @@ up_read:
     mov     edx, UF_NONE
     call    up_fail
 .out:
+    mov     dword [rbx + UPX + upx.reads], 0    ; (a closed connection's memory stays until the batch ends)
     pop     r13
     pop     r12
     pop     rbx
@@ -4274,6 +4294,7 @@ up_read_on:
     push    r12
     push    r13                             ; up_read's frame, and its registers
     mov     rbx, rdi
+    UP_TURN rbx
     jmp     up_read.parse
 
 ; =============================================================================

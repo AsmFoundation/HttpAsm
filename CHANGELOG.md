@@ -16,6 +16,12 @@ A QUIC connection could lose the place of a stream that was over. It took an ack
 at a time, and a client had one stream fewer of its own. Of a connection that allows a hundred requests at a time one of the hundred was gone each time; one that allows a single request stood still, and every later one waited until its timeout.
 It was so in everything here that speaks QUIC: the server, both HTTP/3 clients, and the core for whoever drives it. The place is free now when the call that tells the stream's end returns, wherever the stream stood in line. Not released yet.
 
+### Fixed: one server could hold up the requests to all others (2026-12-25)
+
+An asynchronous upstream read a connection until its socket was empty. An HTTP/2 server that never paused - DATA frames without content, PINGs, SETTINGS, frames of a kind nobody knows, nine octets each - kept its worker there: no other request on that
+worker was answered, those to other servers among them, and none heard its timeout, for a cancel is a post to the same worker; of PINGs the client held gigabytes of acknowledgments besides. A TLS server could do the same with session tickets on a
+connection that waited for its next request. A connection has sixteen reads a turn now, and the others go on in between. `HttpAsmHandler` and the reverse proxy, both over this client, had it too. Not released yet.
+
 ### Fixed: a connect that hangs held every later request to its server (2026-12-25)
 
 HTTP/2's requests to a server wait for one connect, and it went on to the end of its window when the request that began it was cancelled. Where no window is set for a connect (`HttpAsmHandler` sets none by default, as .NET's handler), a server that

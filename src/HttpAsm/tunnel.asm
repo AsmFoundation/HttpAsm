@@ -1209,7 +1209,8 @@ tunnel_write:
     jmp     .out
 
 ; -----------------------------------------------------------------------------
-; tunnel_read: what the socket has, or the proxy's TLS layer, into the input, TUNNEL_READ octets at most.
+; tunnel_read: what the socket has, or the proxy's TLS layer, into the input, TUNNEL_READ octets at most. (C5) A proxy whose TLS brings
+;   records without an end that hold no octet of an answer - session tickets - is read as any server is, HA_UP_READS times a turn.
 ;   In: rbx = conn, r12 = its block. Out: eax = 1: some came; 0: none now, more is waited for (US_HANDSHAKE); < 0: the end (-ECONNRESET),
 ;   an error, a TLS failure's code, or -ENOMEM and -EMSGSIZE (no room). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -1243,8 +1244,10 @@ tunnel_read:
     je      .again
     jmp     .judge
 .tls:
+    UP_TURN rbx
     mov     rdi, rbx
     call    ha_up_tls_recv                  ; as a recv: 0 at close_notify, -ECONNRESET at an end without it
+    mov     dword [rbx + UPX + upx.reads], 0
 .judge:
     test    rax, rax
     jg      .some

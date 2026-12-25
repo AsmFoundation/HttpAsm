@@ -890,6 +890,175 @@ public sealed class HttpClientHostileTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// A server that sends without a pause, what costs it next to nothing and says nothing to anybody, keeps the worker that reads it for a turn at a time and no longer: other servers' answers are read in between, and whoever gives the flood up is heard.
+    /// Until 2026-12-25 a turn ended where the socket was empty. Frames without content come faster than they are read, so one such server held up every other request of its worker for as long as it liked, and their timeouts with them.
+    /// (Of the kind of CVE-2019-9518, CVE-2019-9512 and CVE-2019-9515, floods of empty frames, of pings and of settings, which were clients' against servers.)
+    /// </summary>
+    /// <param name="version">The version it speaks.</param>
+    /// <param name="what">What it sends.</param>
+    /// <param name="secure">Whether over TLS.</param>
+    /// <returns>The test.</returns>
+    /// <remarks>The flood ends by itself after twenty seconds, so that a client that hears nothing else until then fails here and does not hang.</remarks>
+    [Theory]
+    [InlineData("2.0", "data")]
+    [InlineData("2.0", "data", true)]
+    [InlineData("2.0", "pings")]
+    [InlineData("2.0", "settings")]
+    [InlineData("2.0", "window updates")]
+    [InlineData("2.0", "frames of a kind nobody knows")]
+    [InlineData("1.1", "chunks")]
+    [InlineData("1.1", "chunks", true)]
+    public async Task KeepsNoWorkerForItself(string version, string what, bool secure = false)
+    {
+        Platform.RequireLinuxX64();
+        byte[] again = what switch
+        {
+            "data" => H2Peer.Frame(H2Peer.Data, 0, 1, []),
+            "pings" => H2Peer.Frame(H2Peer.Ping, 0, 0, new byte[8]),
+            "settings" => H2Peer.Frame(H2Peer.Settings, 0, 0, []),
+            "window updates" => H2Peer.Frame(H2Peer.WindowUpdate, 0, 0, [0, 0, 0, 1]),
+            "chunks" => Encoding.ASCII.GetBytes($"1;{new string('x', 4_000)}\r\nx\r\n"),        // (an octet a chunk, behind nearly as many as a chunk's line may have: 4,096)
+            _ => H2Peer.Frame(0xBB, 0, 0, []),
+        };
+        byte[] many = [.. Enumerable.Repeat(again, 1 + ((1 << 18) / again.Length)).SelectMany(octets => octets)];
+        using var over = new CancellationTokenSource();
+        using ScriptedProxy? open = secure ? null : new ScriptedProxy(hop => Flood(hop.Stream));
+        using TlsOrigin? closed = secure ? new TlsOrigin(pki.Server, connection => Flood(connection.Stream), alpn: [version == "2.0" ? SslApplicationProtocol.Http2 : SslApplicationProtocol.Http11]) : null;
+        using var other = new ScriptedUpstream(_ => UpstreamReply.Ok("ok"));
+        using HttpClient client = OneWorker(null);
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"{(secure ? "https" : "http")}://127.0.0.1:{open?.Port ?? closed!.Port}/") { Version = Version.Parse(version), VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+        using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, Token);
+        using var enough = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        Task reading = response.Content.CopyToAsync(Stream.Null, enough.Token);
+        await HearsOthersAsync(client, other.Port, reading, enough, over);
+
+        void Flood(Stream stream)
+        {
+            if (version == "1.1")
+            {
+                TlsOrigin.ReadHead(stream);
+                stream.Write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"u8);
+            }
+            else
+            {
+                byte[] head = new byte[9];
+                stream.ReadExactly(new byte[24]);                           // (the client's preface, and its frames up to its request, which is on stream 1)
+                do
+                {
+                    stream.ReadExactly(head);
+                    stream.ReadExactly(new byte[(head[0] << 16) | (head[1] << 8) | head[2]]);
+                }
+                while (head[3] != H2Peer.Headers);
+
+                stream.Write([.. H2Peer.Frame(H2Peer.Settings, 0, 0, []), .. H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders, 1, [0x88])]);      // (:status 200)
+            }
+
+            over.CancelAfter(TimeSpan.FromSeconds(20));
+            while (!over.IsCancellationRequested)
+            {
+                stream.Write(many);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The same of session tickets, which a TLS server may send whenever it likes, each of which is a key to derive: in the place of an answer, HTTP/1.1's, HTTP/2's or a proxy's to a CONNECT, the request that waits for it can be given up, and others are
+    /// answered meanwhile; behind an answer, on a connection that waits for its next request, that connection is closed. (Go's client: CVE-2026-32283 and CVE-2026-56862, messages of TLS behind the handshake.)
+    /// </summary>
+    /// <param name="instead">What the client waits for when they come.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("an answer over HTTP/1.1")]
+    [InlineData("an answer over HTTP/2")]
+    [InlineData("an answer of a proxy")]
+    [InlineData("the next request")]
+    public async Task TakesNoTicketsWithoutAnEnd(string instead)
+    {
+        Platform.RequireLinuxX64();
+        bool second = instead.EndsWith("HTTP/2", StringComparison.Ordinal), proxied = instead.EndsWith("proxy", StringComparison.Ordinal), idle = instead == "the next request";
+        using ECDsa key = pki.Server.GetECDsaPrivateKey()!;
+        using var model = new TlsTestServer { Chain = [pki.Server.RawData], VerifyScheme = 0x0403, Signer = octets => key.SignData(octets, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence) };
+        if (!proxied)
+        {
+            byte[] protocol = Encoding.ASCII.GetBytes(second ? "h2" : "http/1.1");
+            model.EncryptedExtensions.Add((16, [0, (byte)(protocol.Length + 1), (byte)protocol.Length, .. protocol]));
+        }
+
+        // As many to a record as a client takes: four that it keeps, and those that it drops may be 32 in a row.
+        byte[] tickets = [.. Enumerable.Repeat(TlsTestServer.TicketMessage(7200, 1, [1], [9], []), 36).SelectMany(message => message)];
+        using var over = new CancellationTokenSource();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        Task flooding = Task.Factory.StartNew(Flood, Token, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        using var other = new ScriptedUpstream(_ => UpstreamReply.Ok("ok"));
+        using HttpClient client = OneWorker(proxied ? new AskedProxy(place => place.Host == "a.test" ? new Uri($"https://127.0.0.1:{port}") : null) : null);
+        using var request = new HttpRequestMessage(HttpMethod.Get, proxied ? "https://a.test/" : $"https://127.0.0.1:{port}/") { Version = second ? HttpVersion.Version20 : HttpVersion.Version11, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+        using var enough = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        Task<HttpResponseMessage> asking = client.SendAsync(request, enough.Token);
+        if (idle)
+        {
+            Assert.Equal("ok", await (await asking).Content.ReadAsStringAsync(Token));
+        }
+
+        // (The one who waits is given up. Where nobody waits the connection goes, which the flood finds.)
+        await HearsOthersAsync(client, other.Port, idle ? flooding : asking, enough, over);
+
+        void Flood()
+        {
+            using Socket socket = listener.AcceptSocket();
+            socket.ReceiveTimeout = 20_000;
+            socket.Send(model.Answer(HttpsTls12Tests.ReadRecord(socket)));  // (the client's hello: one record)
+            while (!model.ClientFinished || model.Data.Count == 0)
+            {
+                model.Take(HttpsTls12Tests.ReadRecord(socket));
+            }
+
+            if (second)
+            {
+                socket.Send(model.Seal(23, H2Peer.Frame(H2Peer.Settings, 0, 0, [])));
+            }
+            else if (idle)
+            {
+                socket.Send(model.Seal(23, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray()));
+            }
+
+            over.CancelAfter(TimeSpan.FromSeconds(20));
+            while (!over.IsCancellationRequested)
+            {
+                socket.Send([.. Enumerable.Range(0, 200).SelectMany(_ => model.Seal(22, tickets))]);
+            }
+        }
+    }
+
+    /// <summary>A client whose requests all share one worker, with our handler's own settings.</summary>
+    /// <param name="proxy">What stands between, or null.</param>
+    /// <returns>It.</returns>
+    private HttpClient OneWorker(IWebProxy? proxy) =>
+        new(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1, Proxy = proxy, Tls = new HttpAsmTlsOptions { TrustedRoots = [pki.Root] } }));
+
+    /// <summary>While one server floods, another one's answers come; and then whoever waits for the first gives it up, which ends its wait.</summary>
+    /// <param name="client">The client.</param>
+    /// <param name="other">The other server's port.</param>
+    /// <param name="waiting">What the flood keeps waiting.</param>
+    /// <param name="enough">Gives it up.</param>
+    /// <param name="over">The flood's own end, which must not have come.</param>
+    /// <returns>The work.</returns>
+    private static async Task HearsOthersAsync(HttpClient client, int other, Task waiting, CancellationTokenSource enough, CancellationTokenSource over)
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{other}/", Token));
+            Assert.False(over.IsCancellationRequested, "the other server's answer was read when the flood had ended by itself");
+        }
+
+        await enough.CancelAsync();
+        await Task.WhenAny(waiting, Task.Delay(TimeSpan.FromSeconds(30), Token));
+        Assert.True(waiting.IsFaulted || waiting.IsCanceled, $"whoever waited waits still: {waiting.Status}");
+        Assert.False(over.IsCancellationRequested, "whoever waited was heard when the flood had ended by itself");
+    }
+
     /// <summary>The random cases' numbers.</summary>
     /// <returns>The first, and how many.</returns>
     private static (int From, int Count) Range()
