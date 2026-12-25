@@ -456,6 +456,7 @@ CS_READY            equ 4       ; the message is complete: the handler may run
 ; -----------------------------------------------------------------------------
 ; A worker.
 ; -----------------------------------------------------------------------------
+HA_POOL_FIRST_BITS  equ 3       ; (M5's client, C5) a worker's own slots for its pools (pools.asm), as a power of two: enough for a server's few upstreams
 struc worker
     .server:            resq 1
     .thread:            resq 1  ; pthread_t
@@ -515,7 +516,14 @@ struc worker
                                 ; ran out of descriptors or memory: pause_accept); 0: watched
     .quic:              resq 1  ; (M4 step 6b) the worker's QUIC state (struc quicw), or 0 without QUIC
     ; Phase G (upstream.asm): the upstreams this worker has called, and its upstream timers.
-    .pools:             resq 1  ; upool list (upool.next), one per upstream this worker has used
+    .pools:             resq 1  ; upool list (upool.next), one per upstream that this worker has a connection to, or a request for
+    ; (M5's client, C5) How they are found, and which of them has something to do (pools.asm).
+    .pool_slots:        resq 1  ; upool *[1 << (64 - .pool_shift)], by the upstream's address: .pool_first, or a block of its own
+    .pools_due:         resq 1  ; those to be looked at when the turn ends (upool.next_due): every one where a request waits among them
+    .orphans:           resq 1  ; ha_orphans as this worker saw it last
+    .pool_shift:        resd 1
+    .pool_count:        resd 1
+    .pool_first:        resq 1 << HA_POOL_FIRST_BITS
     .uheap:             resq 1  ; conn *[uheap_cap]: a min-heap by conn.deadline (upstream timers)
     .uheap_count:       resq 1
     .uheap_cap:         resq 1
@@ -1463,8 +1471,9 @@ HA_CHECK_H2_RESPONSE    equ 3
 ; to it) and its pools in the low half (one per worker that has one: a pool exists while that
 ; worker may still touch the upstream). The upstream is freed by whoever takes the qword to 0, so
 ; neither count can reach 0 alone while the other holds it. A worker frees its pool of an upstream
-; with no owner left once the pool is empty, at the end of a turn (ha_up_expire), closing its idle
-; connections first: nothing can send to such an upstream any more, by the API's contract.
+; once the pool is empty, at the end of a turn (pools.asm; until C5 only that of an upstream with no
+; owner left). Where no owner is left it closes the pool's idle connections first: nothing can send
+; to such an upstream any more, by the API's contract.
 UP_OWNER            equ 1 << 32 ; one owner's share of upstream.refs (a pool's is 1)
 struc upstream
     .members:           resq 1  ; httpasm_upstream_member[member_count], a copy
@@ -1516,6 +1525,8 @@ struc upstream
     .tunnel:            resq 1  ; the same, a dial has a way to go between its connect and a request: TLS to the proxy, CONNECT, SOCKS
     .idle:              resq 1  ; (C5) struc uidle: where its connections idle, told by the workers to those who post (idle.asm); 0 until a posted
                                 ; request came to a worker of a server that has several. Freed with the upstream
+    .retired:           resd 1  ; (C5) 1: no connection of it is kept any more (httpasm_upstream_retire; pools.asm)
+    .retired_pad:       resd 1
 endstruc
 ; (C5) Of each worker, how many of an upstream's connections idle there that no post has gone for yet (idle.asm): an octet each, for a post looks at
 ; sixteen at once. Whole cache lines of their own: many threads write them, and beside them lies nothing that they only read.
@@ -1649,11 +1660,17 @@ endstruc
     or      rax, r8
 %endmacro
     times -(httpasm_address_size != 24) db 0    ; (an assembly-time check: emits nothing)
-; One worker's dealings with one upstream (found by worker.pools on first use; freed with the
-; worker, or once its upstream has no owner and it is empty): its idle connections, the requests
-; waiting for one, the connections open per member. It holds one of the upstream's references.
+; One worker's dealings with one upstream (pools.asm: found by its upstream, made on its first use,
+; freed once it is empty, or with the worker): its idle connections, the requests waiting for one, the
+; connections open per member. It holds one of the upstream's references. What it has of each member
+; (.idle, .open, .h2, .h1) is behind it in the same block.
 struc upool
-    .next:              resq 1  ; the worker's list
+    .next:              resq 1  ; the worker's list, both ways
+    .prev:              resq 1
+    .same:              resq 1  ; (C5) the next pool in its slot of the worker's table
+    .next_due:          resq 1  ; (C5) the next one that is looked at when the turn ends (ha_pool_due), where .due is 1
+    .due:               resd 1
+    .due_pad:           resd 1
     .upstream:          resq 1
     .worker:            resq 1  ; the worker it belongs to
     .idle:              resq 1  ; conn *[member_count]: each member's idle connections, newest
@@ -2329,6 +2346,14 @@ extern ha_tunnel_over       ; (rdi = conn): the dial's window ended in an upstre
 extern ha_tunnel_drop       ; (rdi = conn): its way's block wiped and freed
 extern ha_tunnel_answered   ; (rdi = worker, rsi = struc uanswer): on_tunnel's answer came
 extern ha_tunnel_answer_free    ; (rdi = struc uanswer): wiped and freed
+; pools.asm's entries (C5): a worker's pools
+extern ha_orphans           ; (uint64_t) upstreams that lost their last owner while a worker held them, or were retired: count it up behind that
+extern ha_pools_open        ; (rdi = worker): it begins, without a pool; clobbers rax
+extern ha_pool_find         ; (rdi = worker, rsi = upstream) -> rax its pool, made if there is none, or 0: no memory
+extern ha_pool_due          ; (rdi = pool): it is looked at when the turn ends; clobbers rax, rcx
+extern ha_pool_drop         ; (rdi = pool, empty): it goes, with its reference to the upstream
+extern ha_pools_turn        ; (rdi = worker): the turn's end: what waits is tried again, what no owner holds closes, what is empty goes
+extern ha_upstream_free     ; upstream.asm: (rdi = upstream) nothing holds it any more
 ; pinned.asm's entries (C5): a connection that a request can keep
 extern ha_pin_worker        ; (rdi = server, rsi = a number) -> rax the worker it names, or 0: none can have had it; clobbers rcx, rdx
 extern ha_pin_answer        ; (rdi = conn, a final head whole, its request UST_PIN) -> eax 0, 1 it pins, 2 it would, its content first

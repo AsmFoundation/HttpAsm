@@ -10541,6 +10541,24 @@ httpasm_upstream *httpasm_upstream_create(const httpasm_upstream_options *option
  * nothing. */
 void httpasm_upstream_destroy(httpasm_upstream *upstream);
 
+/* (M5's client, C5) Whether anything beside one owner's reference holds an upstream: 1 while a worker has a connection of
+ * it - one that idles too, until its keep-alive closes it - or a request for it, while a post is on its way to a worker, and
+ * while a proxy routes to it; else 0. For a program that reaches many servers and lets go of those it has nothing to ask any
+ * more: once nobody can post to the upstream, a 0 is final. httpasm_upstream_destroy then frees it there and then, and what its
+ * options named by pointer (tls, tls_options, quic) may go behind that call; released while it was in use it is freed by a
+ * worker later, and those must outlive that. From any thread, while the caller holds its reference. NULL: 0. */
+int httpasm_upstream_in_use(const httpasm_upstream *upstream);
+
+/* (M5's client, C5) From now on no connection of an upstream is kept: those that idle close at the end of their worker's
+ * next turn, every other one once the requests on it are over. Requests go on, and more may be sent and posted, each over a
+ * new connection (one that a worker takes before that turn's end may still find an old one); a connection that is pinned waits
+ * for its request as before. For a program that is done with an upstream while others of its threads still have requests under
+ * way there: httpasm_upstream_destroy does the same, but nobody may send after it. server: its workers are woken to do it now;
+ * NULL: nobody is, and each worker does it at its next turn, whatever that comes for (of several upstreams the last call may
+ * wake them for all). There is no way back. From any thread, while the caller holds its reference and the server runs. Returns
+ * 0, or -EINVAL for a NULL upstream. */
+int httpasm_upstream_retire(httpasm_server *server, httpasm_upstream *upstream);
+
 /* (M5's client, C4c) Where a raced member's HTTP/3 is (RFC 7838), said by the caller: at address, for the
  * alternative's max_age (30 days at most), in place of the member's own address - what an answer's
  * Alt-Svc says by itself of the origin's own host - none named, or tls_options' identity, its server_name where that

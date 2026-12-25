@@ -75,7 +75,8 @@
  * session of the one before, a GET in their early data (h3_origin_early_gets). (C5) And its ways through a proxy
  * (tunnel_steps, tls_tunnel_steps): this program's own (proxy_peer.h) for tunnels - CONNECT refused twice and answered by
  * on_tunnel, SOCKS 5 with a user name, the origin's TLS inside a proxy's -, and the scenario's servers for a proxy that reads
- * the requests, in the clear and over TLS. And a cookie store (cookie_steps), which asks for memory at its creation and as
+ * the requests, in the clear and over TLS. And more upstreams at once than a worker has room for by itself (pool_steps), whose
+ * table grows then. And a cookie store (cookie_steps), which asks for memory at its creation and as
  * it grows: after each refusal it must be as it was, and take the same cookie once memory is there again.
  *
  *   1. Allocation failures. This program defines malloc, calloc and realloc (they interpose on
@@ -3504,6 +3505,49 @@ static int tunnel_steps(uint16_t port, int run, httpasm_server *client)
     return result;
 }
 
+/* pool_steps: (C5) ten upstreams at once on the client's one worker, a connection idling to each: more than it has slots of its own for its pools (pools.asm), so
+ * the table grows - and where there is no memory for that, it goes on with longer chains: every request is answered all the same, and found again are the
+ * first pool and the last. Then one of them is retired, asked once more, and all are released: their connections close at the worker's next turn, and the pools
+ * go. port: the cleartext server's, their origin; run: whether to do any of it (the step is entered either way); client: the server that never listens. Returns 0, or
+ * 16 when an API refused or a request failed. */
+static int pool_steps(uint16_t port, int run, httpasm_server *client)
+{
+    enum { UPSTREAMS = 10 };
+    step_enter("the upstream client: a GET of / over each of ten upstreams, then over the first and the last again, one of them retired");
+    if (!run)
+        return 0;
+    httpasm_upstream_member member;
+    memset(&member, 0, sizeof member);
+    member.address = loopback_address(port);
+    httpasm_upstream_options uo;
+    memset(&uo, 0, sizeof uo);
+    uo.members = &member;
+    uo.member_count = 1;
+    uo.connect_timeout_ms = 500;
+    uo.response_timeout_ms = 1000;
+    uo.try_duration_ms = 300;
+    httpasm_upstream *upstreams[UPSTREAMS];
+    int made = 0, result = 0;
+    while (made < UPSTREAMS && result == 0) {
+        int error = 0;
+        upstreams[made] = httpasm_upstream_create(&uo, &error);
+        if (upstreams[made] == NULL) {
+            result = 16;
+            break;
+        }
+        result = post_wait(client, upstreams[made++], "/", 2);
+    }
+    if (result == 0)
+        result = post_wait(client, upstreams[0], "/", 2);
+    if (result == 0 && httpasm_upstream_retire(client, upstreams[UPSTREAMS - 1]) != 0)
+        result = 16;
+    if (result == 0)
+        result = post_wait(client, upstreams[UPSTREAMS - 1], "/", 2);
+    while (made > 0)
+        httpasm_upstream_destroy(upstreams[--made]);
+    return result;
+}
+
 /* upstream_steps: (M5's merge of phase G, 2026-12-12: the coverage gate's allocation and system-call paths of
  * upstream.asm) phase G's upstream client, its origin this same cleartext server (port): an upstream (its three
  * allocations; short windows, so a request a failure keeps from going out ends within the child's budget); a server
@@ -3516,7 +3560,7 @@ static int tunnel_steps(uint16_t port, int run, httpasm_server *client)
  * client's HTTP/2, from the same server that never listens: an H2C member on this server (h2c_steps) and a scripted
  * origin's frames (origin_steps); then (C4b) its HTTP/3: an H3 member on this server's UDP side (h3_member_steps) and a
  * scripted QUIC origin (h3_origin_steps), only while quic says that side served every step before; then (C5) proxies between it and
- * this server (tunnel_steps). Every allocation and
+ * this server (tunnel_steps), and many upstreams at once (pool_steps). Every allocation and
  * system call on the way fails in turn under the sweeps. Each step is entered whether it runs or not, so the steps after keep their numbers; only run (run != 0)
  * while the server answered every step before (as the fetches: under a failure that keeps it from answering, each wait
  * would run its whole window). Returns 0, or 16 when an API refused or a request failed. */
@@ -3670,6 +3714,9 @@ static int upstream_steps(uint16_t port, int run, int quic)
     int tunnels = tunnel_steps(port, client != NULL && result == 0, client);
     if (result == 0)
         result = tunnels;
+    int pools = pool_steps(port, client != NULL && result == 0, client);
+    if (result == 0)
+        result = pools;
     step_enter("the upstream client: the servers' stop and destroy, the proxy and the upstream released");
     if (front != NULL) {
         httpasm_server_stop(front);

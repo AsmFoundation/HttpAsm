@@ -2750,6 +2750,8 @@ worker_main:
     mov     r12, [rbx + worker.server]
     mov     dword [rbx + worker.up_closed], 0   ; a start again after a stop: upstream calls may start
     mov     dword [rbx + worker.no_pwait2], 0   ; (M5's client, C4a) epoll_pwait2 is tried again at each start
+    mov     rdi, rbx
+    call    ha_pools_open                       ; (C5) no pool yet
     ; (C3e; C4g) A client engine's worker starts as any thread does and schedules itself by what it does (upstream.asm's up_schedule). A
     ; thread inherits its starter's policy: one the program chose, whatever it is, is the program's, and SCHED_BATCH is then never tried.
     mov     dword [rbx + worker.policy], SCHED_OTHER

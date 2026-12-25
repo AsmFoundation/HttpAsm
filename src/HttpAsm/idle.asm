@@ -131,6 +131,8 @@ ha_idle_posted:
     test    dword [rsi + usend.stream], UST_CLAIMED
     jz      .out
     dec     dword [rdi + upool.told]        ; (below 0 where it claimed one of another server's: that one's stays as much too high)
+    cmp     dword [rdi + upool.idle_all], 0
+    je      ha_pool_due                     ; what it came for is gone, and the pool was perhaps kept for it alone: looked at when the turn ends (a tail call)
 .out:
     ret
 .first:

@@ -804,6 +804,8 @@ endstruc
 
 extern httpasm_upstream_create      ; httpasm_upstream * (const httpasm_upstream_options *, int *error)
 extern httpasm_upstream_destroy     ; void (upstream): releases the caller's reference (freed once no proxy or worker holds it)
+extern httpasm_upstream_in_use      ; int (upstream): (C5) 1: something beside one owner's reference holds it; from any thread
+extern httpasm_upstream_retire      ; int (server or NULL, upstream): (C5) no connection of it is kept from now on; from any thread
 extern httpasm_upstream_alternative ; int (upstream, member, httpasm_alt_svc *, httpasm_address *): (C4c) a raced member's HTTP/3 is
                                     ;  there, or (NULL, NULL) at its own address again; from any thread
 extern httpasm_upstream_network_changed ; void (upstream): (C4c) alternatives that do not persist, and every failure, forgotten

@@ -31,7 +31,7 @@
  * (M5's client, C5) An upstream behind a proxy (tunnel_calls): SOCKS' messages and answers, create with all that each kind may name, its
  * refusals, a request to a proxy that reads it, posted, on_tunnel's answer, and the release. Pinned connections' own (pin_calls): both unpins, and what
  * binds a token to a connection and to a certificate. The four posts of a server with several workers (idle_calls), which look for a connection
- * that idles before they take their turn. The blocking client in two steps
+ * that idles before they take their turn; and what lets go of an upstream there: whether it is in use, and its retirement. The blocking client in two steps
  * (client_calls): made, opened in vain, cancelled, closed; and opened to a server whose answer to its TLS hello is no TLS.
  * (M5's client, C5) The fields behind a streamed body (trailer_calls), asked for where they may be: inside on_body's last call, on the worker's own stack.
  *
@@ -771,7 +771,8 @@ static void idle_sent(void *context, httpasm_upstream_piece *piece, int status)
 
 /* idle_calls: (M5's client, C5) the four posts under kept_call on a server of three workers, twice each, one request after the other: the first takes its turn,
  * and each after it looks for a connection that idles and goes for the one there is, whichever worker's turn it is. The origin takes one connection
- * and no more, so a request that went elsewhere would wait for its answer in vain, five seconds. Returns the failures. */
+ * and no more, so a request that went elsewhere would wait for its answer in vain, five seconds. That connection keeps the upstream in use at the end; retired,
+ * it is that until its worker closed it, and no longer. Returns the failures. */
 static int idle_calls(void)
 {
     int failed = 0, error = 0;
@@ -849,6 +850,16 @@ static int idle_calls(void)
             failed++;
         }
     }
+    const uint64_t none[KEPT_ARGS] = { 0 }, it[KEPT_ARGS] = { (uint64_t)upstream }, quietly[KEPT_ARGS] = { 0, (uint64_t)upstream },
+                   woken[KEPT_ARGS] = { (uint64_t)server, (uint64_t)upstream }, nobodys[KEPT_ARGS] = { (uint64_t)server };
+    check("httpasm_upstream_in_use, NULL", (const void *)httpasm_upstream_in_use, none, 0);
+    check("httpasm_upstream_in_use, a connection idling", (const void *)httpasm_upstream_in_use, it, 1);
+    check("httpasm_upstream_retire, NULL", (const void *)httpasm_upstream_retire, nobodys, (int64_t)(uint32_t)-EINVAL);
+    check("httpasm_upstream_retire, nobody woken", (const void *)httpasm_upstream_retire, quietly, 0);
+    check("httpasm_upstream_retire", (const void *)httpasm_upstream_retire, woken, 0);
+    for (int i = 0; i < 5000 && httpasm_upstream_in_use(upstream) != 0; i++)
+        usleep(1000);
+    check("httpasm_upstream_in_use, retired and closed", (const void *)httpasm_upstream_in_use, it, 0);
     httpasm_server_stop(server);
     httpasm_server_destroy(server);
     httpasm_upstream_destroy(upstream);

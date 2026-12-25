@@ -26,6 +26,7 @@ the posts alone.
 | `race.asm` | Which of HTTP/3 and TCP carries an origin's requests |
 | `altsvc.asm` | Where an origin's HTTP/3 is, as its answers say |
 | `sessions.asm` | The TLS sessions and address tokens kept for later HTTP/3 connections |
+| `pools.asm` | A worker's pools: one for each upstream that it has a connection to, or a request for (see [below](#what-a-worker-keeps-of-an-upstream)) |
 | `idle.asm` | Which worker a posted request goes to: one where a connection idles (see [below](#where-a-post-goes)) |
 | `pinned.asm` | The connection that one caller keeps from an answer to the next request (see [below](#a-connection-for-one-caller)) |
 | `tunnel.asm` | The way through a proxy, where the members are proxies (see [Proxies and tunnels](tunnels.md)) |
@@ -121,6 +122,32 @@ bursts keeps as many as its largest burst had requests.
 - **An answer whose end came before its reader** leaves its connection and waits on the worker with what it holds. Reads
   take that as usual, the last one with the end. Until its final status was told a drain or a cancel ends it there, and
   so does the worker's own end.
+
+## What a worker keeps of an upstream
+
+A worker has a pool for each upstream that it has a connection to or a request for, and for no other. So a program that reaches thousands of
+servers in its life pays for those it talks to:
+
+- **Found by the upstream's address,** in a table that doubles whenever the pools outnumber its slots. A request asks one slot, however many
+  upstreams there are. A worker has eight slots of its own, so one that knows few upstreams allocates none.
+- **Looked at when it is due.** A request that waits for a connection, a member's last connection that closed, and a pool that was just made mark it. The
+  end of the worker's turn looks at the marked ones alone, and so does the wait for the next moment.
+- **Gone when it is empty:** at the end of the turn in which its last connection closed, where no request waits. The next request makes it
+  again, one allocation beside its dial.
+
+An upstream itself is its caller's, until `httpasm_upstream_destroy`. Two more calls are for a program that lets go of the servers it has nothing to
+ask any more:
+
+| Call | What it does |
+|---|---|
+| `httpasm_upstream_in_use` | Says whether a worker has anything of an upstream, or a post is on its way to one. Once nobody can post to it any more a 0 is final: destroyed then it goes there and then, and what its options named by pointer may go behind it |
+| `httpasm_upstream_retire` | Keeps no connection of an upstream from then on: those that idle close, each other one once its requests are over. Requests go on, and more may come, each over a new connection |
+
+`HttpAsmHandler` needs both. It forgets a server that nobody asked for in a while, once its connections closed. And a handler that is disposed retires
+all of its upstreams, so what idles closes at once and what is under way ends as it would have.
+
+**Footgun:** an upstream that is destroyed while it is in use goes later, with the last worker that had something of it, and no call says when that was. What
+its options named by pointer has to stay until the server is destroyed.
 
 ## A connection for one caller
 
