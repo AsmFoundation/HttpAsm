@@ -612,8 +612,9 @@ internal sealed class BlockingEngine : IClientEngine
             Reuses = options.ReusesConnections;
             Codings = options.AskedCodings;
             Cookies = options.Cookies;
-            _idleMs = options.IdleTimeout == Timeout.InfiniteTimeSpan ? 0 : (long)options.IdleTimeout.TotalMilliseconds;
-            _lifetimeMs = options.ConnectionLifetime == Timeout.InfiniteTimeSpan ? 0 : (long)options.ConnectionLifetime.TotalMilliseconds;
+            // (a window of less than a millisecond is one, as the workers' engine has it: 0 is none)
+            _idleMs = options.IdleTimeout == Timeout.InfiniteTimeSpan ? 0 : Math.Max(1, (long)options.IdleTimeout.TotalMilliseconds);
+            _lifetimeMs = options.ConnectionLifetime == Timeout.InfiniteTimeSpan ? 0 : Math.Max(1, (long)options.ConnectionLifetime.TotalMilliseconds);
         }
 
         /// <summary>(C1) Whether a client may carry another request (no zero window): when not, each request asks the
