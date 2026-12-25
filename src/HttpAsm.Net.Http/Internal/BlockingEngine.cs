@@ -540,6 +540,10 @@ internal sealed class BlockingEngine : IClientEngine
         private readonly record struct Idle(nint Client, object Handle, long Born, long Since);
 
         private readonly ConcurrentBag<Idle> _idle = new();
+
+        /// <summary>(C5) How many clients there are, idle ones and those that requests have: from <see cref="Rent"/> on, which makes them, until <see cref="Close(nint)"/>.</summary>
+        private int _clients;
+
         private readonly SemaphoreSlim _room;
         private readonly Origin _origin;
         private readonly uint _connectTimeout;
@@ -621,11 +625,12 @@ internal sealed class BlockingEngine : IClientEngine
             {
                 if (!Expired(idle, now))
                     return new Lease(idle.Client, idle.Handle, true, idle.Born);
-                Native.ClientClose(idle.Client);
+                Close(idle.Client);
             }
             var client = Native.ClientCreate();
             if (client == 0)
                 throw Errors.Failure(-12, $"HttpAsm's client could not connect to {_origin.Authority}");
+            Interlocked.Increment(ref _clients);
             // (C5) An answer is read whole here, into the library's memory first: one that no array of .NET's can hold ends as soon as it is known for one, where it would else grow for as long as its server sends. (HttpClient's own bound,
             // MaxResponseContentBufferSize, is as large by default, and sees an answer only once it is here.)
             Native.ClientLimit(client, (nuint)Array.MaxLength, 0);
@@ -656,7 +661,7 @@ internal sealed class BlockingEngine : IClientEngine
             var now = Environment.TickCount64;
             if (_lifetimeMs != 0 && now - lease.Born >= _lifetimeMs)
             {
-                Native.ClientClose(lease.Client);
+                Close(lease.Client);
                 return;
             }
             _idle.Add(new Idle(lease.Client, lease.Handle, lease.Born, now));
@@ -692,6 +697,9 @@ internal sealed class BlockingEngine : IClientEngine
         }
 
         /// <inheritdoc/>
+        protected override bool IsEmpty => Volatile.Read(ref _clients) == 0;
+
+        /// <inheritdoc/>
         /// <remarks>(C1) Every idle client past its windows is closed, the rest kept. A request
         /// renting meanwhile may find the bag empty for those microseconds and dial: never a client used twice.</remarks>
         internal override void LookAfter()
@@ -701,7 +709,7 @@ internal sealed class BlockingEngine : IClientEngine
             while (_idle.TryTake(out var idle))
             {
                 if (Expired(idle, now))
-                    Native.ClientClose(idle.Client);
+                    Close(idle.Client);
                 else
                     keep.Add(idle);
             }
@@ -715,7 +723,15 @@ internal sealed class BlockingEngine : IClientEngine
 
         /// <summary>Closes a client whose connection may not be reused.</summary>
         /// <param name="client">The client.</param>
-        internal void Discard(nint client) => Native.ClientClose(client);
+        internal void Discard(nint client) => Close(client);
+
+        /// <summary>(C5) Closes a client, which is gone from the count then. Every way that one goes leads here, but the end of an engine that nobody disposed (<see cref="CloseForsaken"/>).</summary>
+        /// <param name="client">The client.</param>
+        private void Close(nint client)
+        {
+            Native.ClientClose(client);
+            Interlocked.Decrement(ref _clients);
+        }
 
         /// <inheritdoc/>
         /// <remarks>(C1) Every idle client closes here, and every one given back later.</remarks>
@@ -729,7 +745,7 @@ internal sealed class BlockingEngine : IClientEngine
         private void CloseIdle()
         {
             while (_idle.TryTake(out var idle))
-                Native.ClientClose(idle.Client);
+                Close(idle.Client);
         }
 
         /// <inheritdoc/>

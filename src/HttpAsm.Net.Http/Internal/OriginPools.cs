@@ -45,22 +45,26 @@ internal abstract class OriginPool(Origin origin, OriginPools pools) : Shared
     /// <summary>Whether no connection of it is open that another request could go over, a moment ago at least: a request may come between this look and its answer. One that a request has for itself may be none; that request holds the pool.</summary>
     protected abstract bool IsUnused { get; }
 
-    /// <summary>Whether a request that comes now finds a connection open, or on its way: for whoever does not hold it. False also where it has ended.</summary>
-    internal bool IsOpen => Has(requests: false);
+    /// <summary>Whether it has no connection at all, those that requests have for themselves among them. Where they are apart (the blocking engine) it is one count that says so: a look for idle ones and a look for requests, one after the other, would
+    /// both miss a connection that a request gives back between them.</summary>
+    protected virtual bool IsEmpty => IsUnused;
 
-    /// <summary>Whether anybody is there at all, connections or requests: for whoever does not hold it. False also where it has ended.</summary>
-    internal bool IsInUse => Has(requests: true);
+    /// <summary>Whether a request that comes now finds a connection open, or on its way: for whoever does not hold it. False also where it has ended.</summary>
+    internal bool IsOpen => Has(all: false);
+
+    /// <summary>Whether anybody is connected there at all: for whoever does not hold it. False also where it has ended.</summary>
+    internal bool IsInUse => Has(all: true);
 
     /// <summary>What there was in it a moment ago.</summary>
-    /// <param name="requests">Whether a request under way counts too, whose connection nobody else can have.</param>
+    /// <param name="all">Whether a request's own connection counts too, which no other can have.</param>
     /// <returns>True when there was something.</returns>
-    private bool Has(bool requests)
+    private bool Has(bool all)
     {
         if (!TryHold())
             return false;
         try
         {
-            return !IsUnused || (requests && Holders > 2);                  // (the engine holds it as well, and this one)
+            return !(all ? IsEmpty : IsUnused);
         }
         finally
         {

@@ -29,6 +29,9 @@ public sealed class OriginPoolsTests
         /// <summary>A connection of it is open.</summary>
         internal bool Open { get; set; }
 
+        /// <summary>A request has one for itself.</summary>
+        internal bool IsTaken { get; set; }
+
         /// <summary>How often it was looked after.</summary>
         internal int Looks { get; private set; }
 
@@ -37,6 +40,9 @@ public sealed class OriginPoolsTests
 
         /// <inheritdoc/>
         protected override bool IsUnused => !Open;
+
+        /// <inheritdoc/>
+        protected override bool IsEmpty => !Open && !IsTaken;
 
         /// <inheritdoc/>
         internal override void LookAfter() => Looks++;
@@ -117,12 +123,18 @@ public sealed class OriginPoolsTests
         ];
         Assert.True(engine.Pools.Addresses().SetEquals([server, proxy, told]));
 
-        // Somebody is there as long as a request is, though its connection is for itself alone and another request finds none.
+        // A connection that a request has for itself is one, though another request finds none by it.
+        Assert.DoesNotContain(new[] { server, proxy, told }, engine.Pools.IsOpenAt);
+        Array.ForEach(held, pool => pool.IsTaken = true);
         Assert.All(new[] { server, proxy, told }, address => Assert.True(engine.Pools.IsOpenAt(address)));
         Assert.All(held, pool => Assert.False(engine.Pools.IsOpen(pool.Origin)));
 
         // Behind them, which has a connection open the pool says; and for an origin, its own alone.
-        Array.ForEach(held, pool => pool.LetGo());
+        Array.ForEach(held, pool =>
+        {
+            pool.IsTaken = false;
+            pool.LetGo();
+        });
         Assert.DoesNotContain(new[] { server, proxy, told }, engine.Pools.IsOpenAt);
         held[1].Open = true;
         Assert.Equal((true, false, false), (engine.Pools.IsOpenAt(server), engine.Pools.IsOpenAt(proxy), engine.Pools.IsOpenAt(told)));
