@@ -9,8 +9,8 @@ answers a server or a proxy that asks who is there. Compressed answers come deco
 > **Linux x64 only:** elsewhere the first request throws `PlatformNotSupportedException`, and building the handler still works
 > everywhere. **What `SocketsHttpHandler` has and this handler has not yet:** client certificates and the callbacks of `SslOptions`,
 > `ConnectCallback`, `PlaintextStreamFilter`, `MaxResponseHeadersLength` (a head may have 64 KiB here, .NET's default),
-> `InitialHttp2StreamWindowSize`, the two encoding selectors, and its metrics and traces. An answer's trailer fields do not come to
-> `TrailingHeaders` yet, which gRPC's clients need.
+> `InitialHttp2StreamWindowSize`, the two encoding selectors, its metrics and traces, and answers that switch the protocol (101), as
+> WebSockets need them.
 
 ## Using it
 
@@ -82,8 +82,8 @@ sends none. A request that brings a `Cookie` field of its own is sent with both,
 **A session across runs** is a line each way, with .NET's JSON:
 
 ```csharp
-File.WriteAllText("cookies.json", JsonSerializer.Serialize(cookies));
-HttpAsmCookies cookies = [.. JsonSerializer.Deserialize<HttpAsmCookie[]>(File.ReadAllText("cookies.json"))!];
+File.WriteAllText("cookies.json", JsonSerializer.Serialize(cookies));                                         // at the end of one run
+HttpAsmCookies kept = [.. JsonSerializer.Deserialize<HttpAsmCookie[]>(File.ReadAllText("cookies.json"))!];    // at the start of the next
 ```
 
 Footgun: that file holds every session in the clear, and whoever reads it is logged in. Keep it where you keep passwords.
@@ -153,8 +153,8 @@ Of the schemes that a server offers, the strongest that you have something for i
   or the ticket that `kinit` left (`CredentialCache.DefaultNetworkCredentials`). NTLM takes the package `gss-ntlmssp`, or .NET's own,
   which the switch `System.Net.Security.UseManagedNtlm` turns on.
 - **Over HTTP/2 and HTTP/3,** where a connection carries many requests at once, those two do not exist. A server that offers Digest
-  or Basic beside them is answered with that. One that offers nothing else is asked again over HTTP/1.1, if the request's version
-  policy allows it (`RequestVersionOrLower`).
+  or Basic beside them is answered with that. One that offers nothing else is asked again over HTTP/1.1, if the request may go that
+  low: under `RequestVersionOrLower`, or with version 1.1.
 - **Your request stays yours.** `response.RequestMessage` shows the fields that you wrote, never the credentials that the handler
   sent. An `Authorization` field of your own goes as it is; after a 401 the handler's goes in its place.
 - **The content goes again** with each repeat, whole. One that can be read only once - a `StreamContent` over a network stream -
@@ -170,7 +170,7 @@ Of the schemes that a server offers, the strongest that you have something for i
 | The credentials that the handler sent | stay in `RequestMessage.Headers` | are never there: a log of a request shows no password | - |
 | `PreAuthenticate` with Digest | each request is refused first | a session goes on, counting in the server's number: a round trip less | leave it off |
 | `PreAuthenticate`, and an `Authorization` of the request's own | is overwritten | goes; the handler's only after a 401 | no field of your own |
-| The paths that get Basic's unasked | begin with the same letters: what `/some/page` took goes to `/something` and to `/SOME/` too | lie in or below the folder, as RFC 7617 has it: the neighbour may be somebody else's | - |
+| The paths that get Basic's unasked | begin with the same letters: what `/some/page` took goes to `/something/else` and to `/SOME/` too | lie in or below the folder, as RFC 7617 has it: the neighbour may be somebody else's | - |
 | What you took out of the `CredentialCache` | is sent until a server refuses it | is sent no more | - |
 | Several Digest challenges in one answer | the first is answered | the strongest is | - |
 | A Digest challenge that nobody can answer, before a Basic one | the 401 is the response | Basic is answered | - |
@@ -316,7 +316,7 @@ Set or left alone, and each on purpose:
 
 `SendAsync` completes at the response's head, and the body follows as the caller reads it - the worker reads none of
 it ahead of the caller, so a reader that waits leaves the rest in the server's sending and the kernel's buffers, as
-with .NET's own handler:
+with .NET's own handler. (The `Blocking` engine is another matter: there `SendAsync` completes once the whole answer is in memory.)
 
 - **Reads of the response's stream** smaller than 256 KiB go through a 256 KiB read-ahead: one hand-off from the
   worker for each 256 KiB, then the reads after it are answered from what it brought. A larger read is lent to the
@@ -329,8 +329,11 @@ with .NET's own handler:
   Content-Length; then the connection closes at once), the drain takes longer than `ResponseDrainTimeout`, or the
   body ends with the connection's close. A body disposed while a read of it waits on another thread closes its
   connection. All this is HTTP/1.1's: over HTTP/2 and HTTP/3 the stream alone ends, at once, and the connection goes on.
-- **A body is read once**: a second stream or serialization of its content is refused, as .NET's handler refuses a
-  network body read twice.
+- **A body that streams is read once**: a second stream or serialization of its content is refused, as .NET's handler refuses a
+  network body read twice. (One of less than 85,000 octets that came whole with its head is in memory, and may be read again.)
+- **Trailer fields**, what a server says behind a body, are in `response.TrailingHeaders` once the body was read to its end. gRPC tells
+  there how a call ended: grpc-dotnet's client works over this handler, over HTTP/2 and HTTP/3, in calls and in streams both ways
+  (`GrpcChannelOptions.HttpHandler`).
 - A failure after the head - the server cut the body short, a reset - fails the read that meets it with an
   `HttpIOException` (`ResponseEnded`), as .NET's handler reports it.
 
@@ -432,7 +435,11 @@ using var client = new HttpClient(new HttpAsmHandler(options));
 
 A refused server fails the request with the alert that ended the handshake in the message - `unknown_ca` for a chain
 no trusted root signs, `bad_certificate` for a certificate that names another host, `certificate_expired`. There is no
-option that accepts any certificate. [Validating certificates](certificates.md) has what the engine checks.
+option that accepts any certificate. Whether one was revoked is not asked, as .NET's handler does not ask unless it is told to.
+[Validating certificates](certificates.md) has what the engine checks.
+
+**A server reached by its address:** put the address in the URI and the name in the request's `Host` header
+(`request.Headers.Host = "api.example.com"`). That name is sent, and is the one the certificate must have, as with .NET's handler.
 
 **Some old servers that .NET's handler still talks to are refused.** HttpAsm speaks TLS 1.3, and TLS 1.2 as its rules stand
 today (RFC 9325): key exchange by ECDHE, AES-GCM or ChaCha20-Poly1305, and the extended master secret. A server that has
@@ -448,7 +455,8 @@ August 2016), ends in `handshake_failure`, where .NET's handler goes by the syst
 | `Blocking` | runs whole as one blocking call of the library's client, on a thread-pool thread | for one request at a time - the cheapest there |
 
 Footgun: under `Blocking`, every request in flight holds a thread-pool thread for its whole exchange, and the pool adds
-threads slowly - 256 requests waiting on a slow server complete a few hundred a second, not thousands.
+threads slowly: 256 requests at a time to a server that takes 50 ms for each went through at 143 a second, where that server allows
+5,120 and `Workers` reached them ([the measurement](../benchmarks/httpclient.md#in-the-clear)).
 
 ## With IHttpClientFactory
 
