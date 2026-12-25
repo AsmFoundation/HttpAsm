@@ -1121,6 +1121,42 @@ public sealed unsafe class ContentCodingTests
     }
 
     /// <summary>
+    /// A small block that may make more than the window has free is tried all the same, and done again from its beginning once there is more
+    /// memory. It has to begin with the last offsets that it began with at first (3.1.1.5), wherever it turned out not to fit: in a match,
+    /// or in the literals behind its last sequence, when it has had offsets of its own. With those, the offsets that it repeats would copy
+    /// other octets, and only a checksum would tell.
+    /// </summary>
+    [Fact]
+    public void DoesABlockAgainWithTheOffsetsItBeganWith()
+    {
+        Platform.RequireLinuxX64();
+        byte[] start = new byte[1_000];
+        new Random(3_1_1_5).NextBytes(start);
+        // three offsets; then blocks of a few octets that go back to each of them before they have two of their own, and make more than 66,000 octets, where
+        // the window that a decoder begins with has 65,033 free. (The frame has no content size, so nothing says that they do)
+        byte[] before = [.. Header(null, 17), .. ZstdCraft.Raw(start, last: false),
+                         .. Compressed([.. RawLiterals([]), .. Sequences([new Sequence(0, 5, 100 + 3), new Sequence(0, 5, 200 + 3), new Sequence(0, 5, 300 + 3)])], last: false)];
+        Sequence[] back = [new Sequence(1, 9, 3), new Sequence(1, 9, 3), new Sequence(1, 9, 3), new Sequence(1, 9, 400 + 3), new Sequence(1, 9, 500 + 3)];
+        foreach ((string where, byte[] block) in new[]
+                 {
+                     ("the last literals", Compressed([.. RleLiterals(7, 66_000), .. Sequences(back)])),
+                     ("a match", Compressed([.. RleLiterals(7, 10), .. Sequences([.. back, new Sequence(1, 66_000, 1)])])),
+                     ("a match's literals", Compressed([.. RleLiterals(7, 66_000), .. Sequences([.. back, new Sequence(65_990, 9, 1)])])),
+                 })
+        {
+            byte[] body = [.. before, .. block];
+            byte[]? content = SystemZstd.Decompress(body);
+            Assert.NotNull(content);
+            foreach (int piece in new[] { int.MaxValue, 700, 1 })
+            {
+                CodingEnd end = CodingDecoder.Decode(Coding.Zstd, body, _ => piece, 5_000);
+                Assert.True(end.Answer == Coding.Done && end.Wanted > Rooms[Coding.Zstd], $"{where}, by {piece}: {end.Answer}, {end.Wanted} wanted");
+                Assert.True(content.AsSpan().SequenceEqual(end.Content), $"{where} did not fit, by {piece}: the first {content.AsSpan().CommonPrefixLength(end.Content)} of {content.Length} octets right");
+            }
+        }
+    }
+
+    /// <summary>
     /// A window has eighths (3.1.1.1.2: Window_Size is the power of two and Mantissa eighths of it more): for each of the eight a copy from as far
     /// back as that is taken, and one from an octet farther refused, which libzstd takes as long as its buffer happens to reach so far.
     /// </summary>
