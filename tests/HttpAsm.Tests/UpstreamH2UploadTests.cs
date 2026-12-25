@@ -27,7 +27,7 @@ namespace HttpAsm.Tests;
 [Trait("Heap", "checked")]
 public sealed unsafe class UpstreamH2UploadTests
 {
-    /// <summary>-ECONNRESET: the server reset the stream, or the connection ended under it.</summary>
+    /// <summary>-ECONNRESET: the connection ended under the stream, and the server gave no code.</summary>
     private const int Econnreset = -104;
 
     /// <summary>-ECANCELED: a cancel, or a piece no longer wanted.</summary>
@@ -391,14 +391,14 @@ public sealed unsafe class UpstreamH2UploadTests
     /// <summary>
     /// Every end of a stream with a piece held gives it back with that end's status, and a piece sent later goes back
     /// -ECANCELED: a cancel (httpasm_upstream_cancel: -ECANCELED), the server's RST_STREAM(INTERNAL_ERROR)
-    /// (-ECONNRESET), the connection's end (-ECONNRESET). The piece - 100,000 octets - is held because the origin grants
+    /// (its code), the connection's end (-ECONNRESET). The piece - 100,000 octets - is held because the origin grants
     /// nothing: its first 65,535 octets are in frames when the end comes.
     /// </summary>
     /// <param name="end">How the stream ends: "cancel", "reset" or "close".</param>
     /// <param name="error">The status the piece and head() get.</param>
     [Theory]
     [InlineData("cancel", Ecanceled)]
-    [InlineData("reset", Econnreset)]
+    [InlineData("reset", -(CodeError.StreamReset + 0x2))]
     [InlineData("close", Econnreset)]
     public void GivesHeldPiecesBackWhenItsStreamEnds(string end, int error)
     {
@@ -615,7 +615,7 @@ public sealed unsafe class UpstreamH2UploadTests
     /// of its pieces went back - a piece given back is its caller's, and the body could not go again whole. Before any
     /// went back (the server's initial window 0: nothing of the piece could be framed) the upload goes again as a new
     /// stream and is answered, its body whole; once its pieces went back (the whole body in frames, then the refusal) it
-    /// fails -ECONNRESET, with no second HEADERS.
+    /// fails with the refusal's code, with no second HEADERS.
     /// </summary>
     /// <param name="pieceBack">A piece went back before the refusal.</param>
     [Theory]
@@ -725,7 +725,7 @@ public sealed unsafe class UpstreamH2UploadTests
                 call.WaitSent(2);                                   // both in frames whole: back, 0
                 refuseNow.Set();
                 call.WaitHead();
-                Assert.Equal(Econnreset, call.HeadError);
+                Assert.Equal(CodeError.Reset(H2Peer.RefusedStream), call.HeadError);
                 Assert.Equal([(0, 0), (1, 0)], call.SentPieces);
                 Assert.Single(heads);
             }
@@ -1153,7 +1153,7 @@ public sealed unsafe class UpstreamH2UploadTests
 
     /// <summary>
     /// An upload whose answer streams (its head came first) and whose stream then fails - the server's
-    /// RST_STREAM(INTERNAL_ERROR) - gives back the piece it held with that failure, -ECONNRESET, and its reader hears it
+    /// RST_STREAM(INTERNAL_ERROR) - gives back the piece it held with that failure, the reset's code, and its reader hears it
     /// too. The server's stream window is 10 octets: the first piece fills it, the second (100 octets) waits whole.
     /// </summary>
     [Fact]
@@ -1190,8 +1190,8 @@ public sealed unsafe class UpstreamH2UploadTests
             Assert.Equal(0, call.Send(Pattern(10)));
             Assert.Equal(0, call.Send(Pattern(100), last: true));
             call.WaitSent(2);
-            Assert.Equal([(0, 0), (1, Econnreset)], call.SentPieces);
-            Assert.Equal((0, Econnreset), call.Read(64));
+            Assert.Equal([(0, 0), (1, CodeError.Reset(H2Peer.InternalError))], call.SentPieces);
+            Assert.Equal((0, CodeError.Reset(H2Peer.InternalError)), call.Read(64));
             origin.AssertNoFailures();
         }
         finally

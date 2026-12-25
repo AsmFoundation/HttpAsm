@@ -142,7 +142,7 @@ public sealed class HttpClientDecompressionMemoryTests
                         else
                         {
                             response.Dispose();
-                            await Assert.ThrowsAsync<ObjectDisposedException>(() => waiting);
+                            await Assert.ThrowsAsync<HttpIOException>(() => waiting);
                         }
                     }
 

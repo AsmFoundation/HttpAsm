@@ -672,6 +672,13 @@ internal static unsafe partial class Native
     /// connect returns the errno alone (<see cref="Internal.Errors.OfDial"/>).</summary>
     internal const int ErrorConnect = 0x8000;
 
+    /// <summary>(C5) HTTPASM_ERROR_STREAM_RESET, HTTPASM_ERROR_CONNECTION_ENDED and HTTPASM_ERROR_PROTOCOL: whose error code ended a request over HTTP/2 or HTTP/3, the code added - the server's for the stream or for the
+    /// connection, or the one it was told as it broke a rule. No other error is as large (<see cref="Internal.ProtocolErrors"/>).</summary>
+    internal const int ErrorStreamReset = 0x100000, ErrorConnectionEnded = 0x200000, ErrorProtocol = 0x300000;
+
+    /// <summary>(C5) HTTPASM_ERROR_CODE_OTHER: the code's bits in one of those, and what they are for a code that has no room there: a server's own, for no RFC has one so large.</summary>
+    internal const int ErrorCodeOther = 0x7FFF;
+
     /// <summary>(C1) HTTPASM_ERROR_TLS_ALERT: a TLS failure as an error code, -(this + the alert's description
     /// [+ <see cref="ErrorTlsPeer"/>]).</summary>
     internal const int ErrorTlsAlert = 0x1000;

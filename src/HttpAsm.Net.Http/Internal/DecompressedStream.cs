@@ -157,7 +157,7 @@ internal sealed class DecompressedStream : Stream
         _original.Dispose();
     }
 
-    /// <summary>Ends the content: a read not under way is refused from now on, and one that is is woken, fails with <see cref="ObjectDisposedException"/> when it needs more of the body, and gives back what the
+    /// <summary>Ends the content: a read not under way is refused from now on, and one that is is woken, fails (<see cref="Errors.DisposedMeanwhile"/>) when it needs more of the body, and gives back what the
     /// stream holds. A body not read to its end gives up its connection, or is read to its end by its worker, as without a coding. Idempotent, and safe from any thread.</summary>
     /// <param name="disposing">True from <see cref="IDisposable.Dispose"/>.</param>
     protected override void Dispose(bool disposing)
@@ -330,9 +330,9 @@ internal sealed class DecompressedStream : Stream
     /// <param name="buffer">Where they go; empty: waits until something came, and takes nothing.</param>
     /// <returns>How many; 0 at the content's end, or for a buffer without room.</returns>
     /// <exception cref="InvalidDataException">The content cannot be decoded, for a handler whose <see cref="HttpAsmClientOptions.Decompression"/> was set.</exception>
-    /// <exception cref="HttpIOException">The content cannot be decoded, for any other; or the message was cut short.</exception>
+    /// <exception cref="HttpIOException">The content cannot be decoded, for any other; or the message was cut short, or the content was disposed while this waited.</exception>
     /// <exception cref="InvalidOperationException">Another read is under way.</exception>
-    /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
+    /// <exception cref="ObjectDisposedException">The content was disposed before.</exception>
     public override int Read(Span<byte> buffer)
     {
         if (Enter() is { } refused)
@@ -343,6 +343,11 @@ internal sealed class DecompressedStream : Stream
             while (!TryDecode(buffer, out decoded))
                 Came(_source!.Read(Refill().Span));
             return decoded;
+        }
+        // (As ReadOnAsync's.)
+        catch (ObjectDisposedException) when (Volatile.Read(ref _use) == Closing)
+        {
+            throw Errors.DisposedMeanwhile();
         }
         finally
         {
@@ -420,9 +425,8 @@ internal sealed class DecompressedStream : Stream
     /// <param name="cancellationToken">The read's token.</param>
     /// <returns>As the read's.</returns>
     /// <exception cref="InvalidDataException">As the read's.</exception>
-    /// <exception cref="HttpIOException">As the read's.</exception>
+    /// <exception cref="HttpIOException">As the read's; or the content was disposed while the read waited.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
-    /// <exception cref="ObjectDisposedException">The content was disposed while the read waited.</exception>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<int> ReadOnAsync(Memory<byte> buffer, CancellationToken cancellationToken)
     {
@@ -434,6 +438,11 @@ internal sealed class DecompressedStream : Stream
                 Came(await _source!.ReadAsync(Refill(), cancellationToken).ConfigureAwait(false));
             while (!TryDecode(buffer.Span, out decoded));
             return decoded;
+        }
+        // (Disposed between two reads of the body, the second of which was refused: this one was under way all the same.)
+        catch (ObjectDisposedException) when (Volatile.Read(ref _use) == Closing)
+        {
+            throw Errors.DisposedMeanwhile();
         }
         finally
         {
@@ -519,9 +528,9 @@ internal sealed class DecompressedStream : Stream
     /// <param name="cancellationToken">Cancels it.</param>
     /// <returns>When the end was written.</returns>
     /// <exception cref="InvalidDataException">The content cannot be decoded.</exception>
-    /// <exception cref="HttpIOException">The content cannot be decoded, or the message was cut short.</exception>
+    /// <exception cref="HttpIOException">The content cannot be decoded, the message was cut short, or the content was disposed meanwhile.</exception>
     /// <exception cref="OperationCanceledException">The token was cancelled.</exception>
-    /// <exception cref="ObjectDisposedException">The content was disposed meanwhile.</exception>
+    /// <exception cref="ObjectDisposedException">The target was disposed.</exception>
     private async Task CopyAsync(Stream destination, bool async, CancellationToken cancellationToken)
     {
         byte[]? room = null;
@@ -541,7 +550,8 @@ internal sealed class DecompressedStream : Stream
                         destination.Write(room, 0, decoded);
                     // Nothing else stops a content that goes on for gigabytes out of what came already: its target may be memory, which looks at no token, and no read of the body notices a disposal.
                     Errors.ThrowIfCancelled(cancellationToken);
-                    ObjectDisposedException.ThrowIf(Volatile.Read(ref _use) == Closing, this);
+                    if (Volatile.Read(ref _use) == Closing)
+                        throw Errors.DisposedMeanwhile();
                 }
                 // (C5) No room is held for what is not there yet: the server may take hours, and many such copies may wait at once.
                 var idle = room;
@@ -551,6 +561,11 @@ internal sealed class DecompressedStream : Stream
                     ? await _source!.ReadAsync(Refill(), cancellationToken).ConfigureAwait(false)
                     : _source!.Read(Refill().Span));
             }
+        }
+        // (As a read's: ReadOnAsync.)
+        catch (ObjectDisposedException) when (Volatile.Read(ref _use) == Closing)
+        {
+            throw Errors.DisposedMeanwhile();
         }
         finally
         {

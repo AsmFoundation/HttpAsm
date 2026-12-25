@@ -72,13 +72,28 @@ A dial that fails is told apart from a connection that failed with the request o
 added, so `-(HTTPASM_ERROR_CONNECT + ECONNRESET)` is a server that closed inside the TLS handshake, and `-ECONNRESET` one that
 closed before its answer was whole. Nothing of the request was sent on a connection that never was, whatever its method.
 
-Two bounds hold against a server that never comes to an answer:
+Over HTTP/2 and HTTP/3 most requests that fail end by an error code, and gRPC makes a call's status of it. So the error tells the code
+and whose it was, one number added to the other:
+
+| The error | The code is |
+|---|---|
+| `-(HTTPASM_ERROR_STREAM_RESET + code)` | the server's, for this request: RST_STREAM, RESET_STREAM |
+| `-(HTTPASM_ERROR_CONNECTION_ENDED + code)` | the server's, for the connection: a GOAWAY that the close followed, HTTP/3's CONNECTION_CLOSE |
+| `-(HTTPASM_ERROR_PROTOCOL + code)` | ours, for a rule that the server broke: what it was told as the stream or the connection was ended |
+
+The codes that say what a caller may do have errors of their own, below: that nothing was done, and that the request is wanted over
+HTTP/1.1.
+
+Three bounds hold against a server that never comes to an answer:
 
 - **Its word that it did not take a request counts three times.** The fourth ends the request with `-EAGAIN`: it may
   safely be sent again, whatever its method. The members that could not be reached are not counted, so a request still
   finds the one of a group that lives.
 - **Its interim answers (1xx) may come to 64 KiB** before one final answer, as much as a head may. Past that the request
   fails with `HTTPASM_ERROR_HEAD_TOO_LARGE`.
+- **It has to read its acknowledgments.** An HTTP/2 server that sends SETTINGS or PING on and on and reads none of the
+  answers would have the client hold them without an end. Once a thousand were written and the first of them could not
+  leave, the connection ends with `ENHANCE_YOUR_CALM`. A server that reads may ping as often as it likes.
 
 ## Where a post goes
 
@@ -117,7 +132,9 @@ bursts keeps as many as its largest burst had requests.
 - **HTTP/2 and HTTP/3:** one connection to a member on each worker that sends to it. With `HTTPASM_UPSTREAM_ONE_WORKER`
   every post of the upstream goes to one worker, so there is one connection per origin, as .NET's handler keeps:
   `HttpAsmHandler`'s default, cheaper a request in every scenario measured. Requests past the server's stream limit
-  wait for a stream, or open another connection (`HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS`, `_HTTP3_`).
+  wait for a stream, or open another connection (`HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS`, `_HTTP3_`). An HTTP/2 server
+  says its limit in its first frame; until that is there a hundred streams open at most, the number that RFC 9113 asks every
+  server to allow.
 - **A dial that requests share outlives the one that began it by five seconds at most.** Requests that come while an HTTP/2 or HTTP/3 connection to their
   server is on its way wait for that one. When the request that began it is cancelled it goes on, for it may serve the others yet, or whoever comes next. One that hangs
   ends after five seconds all the same. That is nobody's failure: the requests that wait begin another, and none of them hears of it. .NET's handler has the

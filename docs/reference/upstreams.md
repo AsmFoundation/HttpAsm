@@ -116,11 +116,13 @@ typedef enum httpasm_upstream_member_flags {
                                            CONNECT is refused (-EOPNOTSUPP). GOAWAY sends the streams the server
                                            did not take again on a new connection, as does
                                            REFUSED_STREAM; any other RST_STREAM fails its request with
-                                           -ECONNRESET ((C5) HTTP_1_1_REQUIRED with
+                                           -(HTTPASM_ERROR_STREAM_RESET + the code) ((C5) HTTP_1_1_REQUIRED with
                                            -HTTPASM_ERROR_HTTP11_REQUIRED, a GOAWAY's too, whose streams do not
                                            go again then); a malformed answer fails with
-                                           -(HTTPASM_ERROR_RULE + the rule), and a connection error of
-                                           the server's with -EPROTO (GOAWAY sent first) */
+                                           -(HTTPASM_ERROR_RULE + the rule), and what is on a connection
+                                           whose server broke HTTP/2's rules with -(HTTPASM_ERROR_PROTOCOL +
+                                           the code) (GOAWAY sent first). A request whose answer began goes
+                                           again in no case. */
     HTTPASM_UPSTREAM_MEMBER_H3 = 4      /* (M5's client, C4a) HTTP/3 (RFC 9114) over QUIC by prior
                                            knowledge, the address's port UDP's, under the options'
                                            quic and tls_options: .NET's RequestVersionExact 3.0
@@ -700,6 +702,9 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
  *                  an HTTP/2 member, for a stream)
  *   -ECONNRESET    the upstream closed or reset the connection before the answer was whole
  *   -EPIPE         the same, met by a send
+ *   -(HTTPASM_ERROR_STREAM_RESET, HTTPASM_ERROR_CONNECTION_ENDED or HTTPASM_ERROR_PROTOCOL + an error code)  (M5's client, C5)
+ *                  over HTTP/2 or HTTP/3: the upstream broke the request off or ended the connection, or broke the
+ *                  protocol's rules, by that code
  *   -EMSGSIZE      the answer is larger than max_response
  *   -(HTTPASM_ERROR_PROXY + ...)  (M5's client, C5) the way through a proxy failed: the request may go another way
  *   -(HTTPASM_ERROR_RULE + a rule's HTTPASM_ERROR_*)  an invalid answer (its framing, its head, an interim 101, more
@@ -859,7 +864,8 @@ typedef void (*httpasm_upstream_head)(void *context, httpasm_upstream_stream *st
 ```c
 /* (C2) A streamed body's octets, on the worker: octets[0..length), valid until it returns, and status 0 (more to come),
  * 1 (the body's end: no call follows) or < 0 (the body failed - -ECONNRESET, -ETIMEDOUT, -ECANCELED, -EMSGSIZE,
- * -(HTTPASM_ERROR_RULE + a rule): no call follows). Pushed (the post without HTTPASM_UPSTREAM_STREAM_PULL): called as the worker
+ * -(HTTPASM_ERROR_RULE + a rule), (C5) an HTTP/2 or HTTP/3 error code behind HTTPASM_ERROR_STREAM_RESET and its two neighbours: no
+ * call follows). Pushed (the post without HTTPASM_UPSTREAM_STREAM_PULL): called as the worker
  * decodes the body, each time with what is there; a nonzero return pauses the connection's reads until
  * httpasm_upstream_resume (the return of a call with status != 0 is not read). Pulled: called once for each
  * httpasm_upstream_read, octets that read's buffer and length what was put in it - and once with no read waiting
@@ -1058,7 +1064,7 @@ typedef void (*httpasm_upstream_sent)(void *context, httpasm_upstream_piece *pie
  * connection's windows and given back once in them, the connection carrying other streams while this one waits for
  * pieces. The answer may come and stream while the upload still goes (the server's choice); if it ends first, the
  * stream is reset with CANCEL and the pieces held go back with -ECANCELED. Refused by the server (REFUSED_STREAM, or
- * past GOAWAY's last stream id) it goes again only while no piece went back - else it fails -ECONNRESET. With
+ * past GOAWAY's last stream id) it goes again only while no piece went back - else it fails with the code. With
  * Expect: 100-continue a final answer first refuses the body as above, but the stream is reset with CANCEL and the
  * connection kept.
  * (C4b) To an HTTP/3 member it is a stream the same way, and a piece comes back later: QUIC reads its octets where they

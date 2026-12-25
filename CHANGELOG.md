@@ -56,6 +56,23 @@ library's now, and tests run .NET's handler beside this one. Where the two diffe
 - **`TE: trailers` goes out** in a request, over HTTP/1.1 with the `TE` option in `Connection` that belongs to it (`httpasm_h1_write_request`, and every client over it). It had been refused. Any other `TE` asks for a transfer
   coding that nothing here undoes: the writer refuses it, and the handler leaves it out. Not released yet.
 
+### Changed: a request over HTTP/2 or HTTP/3 tells which error code ended it, and whose it was (2026-12-25)
+
+A break of the C ABI, without an alias. A request that failed there was "the connection ended", whatever the server had said. gRPC's clients make a call's status of the code - `CANCEL`, `REFUSED_STREAM`, `ENHANCE_YOUR_CALM` -, and any program can see
+by it whether asking again makes sense.
+
+| What ended the request | Before | Now |
+|---|---|---|
+| The server reset its stream (`RST_STREAM`, `RESET_STREAM`) | `-ECONNRESET` | `-(HTTPASM_ERROR_STREAM_RESET + the code)` |
+| It ended the connection: a `GOAWAY` that the close followed, HTTP/3's `CONNECTION_CLOSE` | `-ECONNRESET`, `-EPIPE` | `-(HTTPASM_ERROR_CONNECTION_ENDED + the code)` |
+| It broke a rule of the protocol's | `-EPROTO` | `-(HTTPASM_ERROR_PROTOCOL + the code that it was told)` |
+
+- **What says what may be done keeps its number:** `-EAGAIN` (the server did not process the request, however often it was asked) and `-HTTPASM_ERROR_HTTP11_REQUIRED`. So do `-ECONNRESET` and `-EPIPE` for an end without a word, and `-ENOMEM`.
+- **In `HttpAsmHandler`** the `HttpRequestException` (`HttpProtocolError`) has .NET's `HttpProtocolException` inside, the code in its `ErrorCode`, and a content's read throws that one itself. A server that speaks no version which the request may go by
+  is a `VersionNegotiationError`.
+- **A request whose answer had begun goes again in no case.** One whose answer the library held whole did, when the server said behind it that it had processed nothing.
+- **A read whose response is disposed on another thread** ends with an `IOException`, as with .NET's handler: a loop that reads has a catch for that. It was an `ObjectDisposedException`. Not released yet.
+
 ### Changed: requests that follow each other keep to one connection (2026-12-25)
 
 With several workers each worker opened a connection of its own: sixteen handshakes for the first sixteen requests on sixteen CPUs, and one for nearly every request of a program that asks less often than its connections live. An HTTP/1.1 request goes
@@ -99,6 +116,16 @@ Each of these takes a mistake of the program's, and was paid for by a request th
 An asynchronous upstream read a connection until its socket was empty. An HTTP/2 server that never paused - DATA frames without content, PINGs, SETTINGS, frames of a kind nobody knows, nine octets each - kept its worker there: no other request on that
 worker was answered, those to other servers among them, and none heard its timeout, for a cancel is a post to the same worker; of PINGs the client held gigabytes of acknowledgments besides. A TLS server could do the same with session tickets on a
 connection that waited for its next request. A connection has sixteen reads a turn now, and the others go on in between. `HttpAsmHandler` and the reverse proxy, both over this client, had it too. Not released yet.
+
+### Fixed: a new HTTP/2 connection was asked for more than its server allows (2026-12-25)
+
+A server says how many requests it takes at a time in its first frame, and until that came every request went out at once. Of 201 requests at the same moment to a server that takes a hundred on a connection, the second connection got 101; nobody opened
+the third, and the request that was refused waited in vain, or failed, where it was an upload that cannot go twice. A hundred go at first, as with .NET's handler, and the others where the server's word lets them. Not released yet.
+
+### Fixed: an HTTP/2 server that reads nothing filled its client's memory (2026-12-25)
+
+Each PING and each SETTINGS frame of a server's is answered. One that sends them without an end and reads none of the answers had the client hold them all (CVE-2019-9512 and CVE-2019-9515, against which the library's server was proof from the start).
+Once a thousand answers wait behind one that cannot leave, the connection ends, with `ENHANCE_YOUR_CALM`. A server that reads may ping as often as it likes. Not released yet.
 
 ### Fixed: a connect that hangs held every later request to its server (2026-12-25)
 

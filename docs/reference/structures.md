@@ -303,6 +303,25 @@ typedef struct httpasm_request {
 #define HTTPASM_ERROR_HTTP11_REQUIRED     0x20000
 ```
 
+```c
+/* (M5's client, C5) A request over HTTP/2 or HTTP/3 that ended by an error code (RFC 9113 7, RFC 9114 8.1), whichever side
+ * gave it: its error is -(one of these + the code), the code as it is on the wire - 8 for HTTP/2's CANCEL, 0x10c for HTTP/3's
+ * H3_REQUEST_CANCELLED. No other error is as large: for error < 0, -error >= HTTPASM_ERROR_STREAM_RESET says that it is one of
+ * these, and -error & HTTPASM_ERROR_CODE_OTHER is the code. (An HTTP/2 code has 32 bits and an HTTP/3 one 62. Neither RFC has any
+ * from HTTPASM_ERROR_CODE_OTHER on, but a server may make one up: it is told as that number.)
+ * What may be done is told by codes of their own instead: -EAGAIN where the server says that it did not process the request
+ * (REFUSED_STREAM, H3_REQUEST_REJECTED, a GOAWAY that leaves it out) and the library may send it again, but came to the end of its
+ * tries, and -HTTPASM_ERROR_HTTP11_REQUIRED. A connection that ended without a word is -ECONNRESET. */
+#define HTTPASM_ERROR_STREAM_RESET        0x100000  /* the server broke the request's stream off (RST_STREAM, RESET_STREAM):
+                                                     * CANCEL, INTERNAL_ERROR, ENHANCE_YOUR_CALM ... */
+#define HTTPASM_ERROR_CONNECTION_ENDED    0x200000  /* it ended the connection under the request, by a GOAWAY and then the close,
+                                                     * or HTTP/3's CONNECTION_CLOSE; NO_ERROR and H3_NO_ERROR come here too, from
+                                                     * a server that did not wait for the answers it owed */
+#define HTTPASM_ERROR_PROTOCOL            0x300000  /* it broke a rule of the protocol's: the code is the one that it was told, as
+                                                     * the stream or the connection was ended for it */
+#define HTTPASM_ERROR_CODE_OTHER          0x7FFF    /* the code's bits, and in them a code that has no room there */
+```
+
 <a id="httpasm_response"></a>
 
 ### `httpasm_response`

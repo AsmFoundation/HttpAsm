@@ -158,9 +158,20 @@ static void check_request(unsigned k)
                "request %s: X-Fuzz and Expect %s asked", asked[j].path, extra ? "were" : "were not");
 }
 
+/* coded: whether an error is one by which a code ended a request or a connection: the server's, any number at all, or the client's own, and
+ * that is one of the RFCs' (9114 8.1, 9204 6). */
+static int coded(int error)
+{
+    int whose = -error & ~HTTPASM_ERROR_CODE_OTHER, code = -error & HTTPASM_ERROR_CODE_OTHER;
+    return whose == HTTPASM_ERROR_STREAM_RESET || whose == HTTPASM_ERROR_CONNECTION_ENDED
+        || (whose == HTTPASM_ERROR_PROTOCOL && ((code >= 0x101 && code <= 0x10a) || (code >= 0x200 && code <= 0x202)));
+}
+
 /* documented: whether a request's answer is one httpasm.h names for it. */
 static int documented(int answer)
 {
+    if (coded(answer))
+        return 1;
     if (answer == 0 || answer == -EAGAIN || answer == -ECONNRESET || answer == -EPROTO || answer == -ETIMEDOUT
         || answer == -EMSGSIZE || answer == -ENOTCONN || answer == -ENOMEM)
         return 1;
@@ -295,7 +306,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                                                          resume ? session : NULL, resume ? session_length : 0, &error);
     if (client == NULL) {
         FUZZ_CHECK(error == -ETIMEDOUT || error == -ECONNREFUSED || error == -ECONNRESET || error == -EPROTO
-                   || error == -ENOMEM || (error <= -HTTPASM_ERROR_TLS_ALERT && error > -(HTTPASM_ERROR_TLS_ALERT + 0x200)),
+                   || error == -ENOMEM || coded(error) || (error <= -HTTPASM_ERROR_TLS_ALERT && error > -(HTTPASM_ERROR_TLS_ALERT + 0x200)),
                    "the connect failed with %d", error);
     } else {
         httpasm_client_limit(client, limits[(h1 >> 1) & 3], (h1 & 8) ? 300 : 1000);

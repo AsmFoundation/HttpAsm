@@ -258,6 +258,9 @@ with .NET's own handler. (The `Blocking` engine is another matter: there `SendAs
   Content-Length; then the connection closes at once), the drain takes longer than `ResponseDrainTimeout`, or the
   body ends with the connection's close. A body disposed while a read of it waits on another thread closes its
   connection. All this is HTTP/1.1's: over HTTP/2 and HTTP/3 the stream alone ends, at once, and the connection goes on.
+- **A read that waits while its response is disposed on another thread** ends with an `IOException`, as with .NET's handler; one whose
+  token is cancelled with a `TaskCanceledException`, over any protocol. A read that begins after the disposal is a mistake of the
+  program's: `ObjectDisposedException`.
 - Footgun: **a response never disposed holds its connection**, or its stream over HTTP/2 and HTTP/3: its body's rest waits unread, and
   the next request may wait for its place. The garbage collector gives it back once nothing of the response can be reached, as with
   .NET's own handler - but it runs when memory asks for it, not when connections run out. Dispose every response - a `using` - or read
@@ -267,8 +270,8 @@ with .NET's own handler. (The `Blocking` engine is another matter: there `SendAs
 - **Trailer fields**, what a server says behind a body, are in `response.TrailingHeaders` once the body was read to its end. gRPC tells
   there how a call ended: grpc-dotnet's client works over this handler, over HTTP/2 and HTTP/3, in calls and in streams both ways
   (`GrpcChannelOptions.HttpHandler`).
-- A failure after the head - the server cut the body short, a reset - fails the read that meets it with an
-  `HttpIOException` (`ResponseEnded`), as .NET's handler reports it.
+- A failure after the head fails the read that meets it with an `HttpIOException`, as .NET's handler reports it: `ResponseEnded` where the
+  server cut the body short, an `HttpProtocolException` with the error code where it broke off an HTTP/2 or HTTP/3 stream.
 
 ## HTTP versions
 
@@ -489,9 +492,14 @@ exception's message names the library's own code.
 | The connection ended before the answer did | `HttpRequestException`: `ResponseEnded` | `HttpIOException` |
 | What came is no HTTP, or has [a form that is refused](httpclient-moving.md#messages) | `HttpRequestException`: `InvalidResponse` | `HttpIOException` |
 | A head of more than 64 KiB or 128 fields (255 over HTTP/2 and HTTP/3), or 64 KiB of interim answers (1xx) | `HttpRequestException`: `ConfigurationLimitExceeded` | - |
-| The server said four times that it did not take the request; or it left a keep-alive ping unanswered | `HttpRequestException`: `HttpProtocolError` | `HttpIOException` |
+| Over HTTP/2 or HTTP/3 the server broke the request off, or ended the connection, by an error code; or it broke a rule itself | `HttpRequestException`: `HttpProtocolError` | `HttpProtocolException`, the code in its `ErrorCode` |
+| The server said four times that it did not take the request | `HttpRequestException`: `HttpProtocolError` | `HttpProtocolException`: `REFUSED_STREAM` (7) or `H3_REQUEST_REJECTED` (0x10b) |
+| It left a keep-alive ping unanswered | `HttpRequestException`: `HttpProtocolError` | `HttpProtocolException`: `PROTOCOL_ERROR` (1), as .NET's; over HTTP/3, where QUIC gives a silent connection up, `HttpIOException` |
+| It speaks no version that the request may go by: it chose HTTP/1.1 in the TLS handshake where 2.0 exactly was asked for, or resets a request for 3.0 alone with `H3_VERSION_FALLBACK` | `HttpRequestException`: `VersionNegotiationError` | -, or `HttpProtocolException` |
 
-A response's stream throws the `HttpIOException` itself, with the same kind.
+A response's stream throws the exception inside itself. `ErrorCode` is a number of [RFC 9113, section 7](https://www.rfc-editor.org/rfc/rfc9113#section-7) over HTTP/2 -
+`CANCEL` is 8, `ENHANCE_YOUR_CALM` 11 - and of [RFC 9114, section 8.1](https://www.rfc-editor.org/rfc/rfc9114#section-8.1) over HTTP/3, where they begin at 0x100. A
+server's own code from 0x7FFF on is told as 0x7FFF.
 
 ## Footguns
 

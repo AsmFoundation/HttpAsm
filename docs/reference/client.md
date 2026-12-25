@@ -156,14 +156,16 @@ int httpasm_client_cancel(httpasm_client *client);
  * limits) and the connection goes on; so does a request past max_response (-EMSGSIZE) or past
  * total_ms or the connect's timeout_ms without a datagram (-ETIMEDOUT), its stream cancelled
  * (H3_REQUEST_CANCELLED). -EAGAIN: the server did not process it (H3_REQUEST_REJECTED, or past its
- * GOAWAY) - safe to retry; -ECONNRESET: it reset the stream otherwise, or ended it before a final
- * answer. A GOAWAY that leaves the next request unprocessed closes the client once the call it
+ * GOAWAY) - safe to retry; -(HTTPASM_ERROR_STREAM_RESET + the code): it reset the stream otherwise;
+ * -ECONNRESET: it ended the stream before a final answer. A GOAWAY that leaves the next request
+ * unprocessed closes the client once the call it
  * came in ends (-ENOTCONN after); one found before anything is sent fails the call with
  * -ENOTCONN, nothing sent. The connection's end fails the call and closes the client: the
- * server's close (-ECONNRESET - but -ENOTCONN for one found before anything is sent, whatever ended
+ * server's close (-(HTTPASM_ERROR_CONNECTION_ENDED + its code), -ECONNRESET for one that is QUIC's own
+ * or a stateless reset - but -ENOTCONN for one found before anything is sent, whatever ended
  * the connection, once it carried a request: safe to retry), a
- * breach of HTTP/3's or QUIC's rules (-EPROTO: the connection closed with its code, frames out of
- * order H3_FRAME_UNEXPECTED ...), the idle timeout (-ETIMEDOUT). Footgun: between calls nothing runs a
+ * breach of HTTP/3's rules (-(HTTPASM_ERROR_PROTOCOL + the code the connection was closed with, for frames out of
+ * order H3_FRAME_UNEXPECTED ...) or of QUIC's (-EPROTO), the idle timeout (-ETIMEDOUT). Footgun: between calls nothing runs a
  * QUIC client - what the server sends waits in the socket and acknowledgments owed wait for the
  * next call - so one left idle past its idle timeout (30 s, or the server's shorter one) finds its
  * connection over at the next send.
@@ -266,7 +268,9 @@ int httpasm_client_timeout(httpasm_client *client, uint32_t timeout_ms);
  * HTTPASM_TLS_QUIC -, a server_name past 253 octets), -EAFNOSUPPORT (a family other than AF_INET
  * and AF_INET6), -ENOMEM, the socket's -errno, -ETIMEDOUT, -ECONNREFUSED (nothing listens - an
  * ICMP port unreachable - or no QUIC version in common), -ECONNRESET (the server closed, or reset
- * statelessly), -EPROTO (it broke QUIC's or HTTP/3's rules, or chose another protocol), or the TLS
+ * statelessly), -EPROTO (it broke QUIC's rules, or chose another protocol),
+ * -(HTTPASM_ERROR_CONNECTION_ENDED + the code) (its HTTP/3 closed the connection),
+ * -(HTTPASM_ERROR_PROTOCOL + the code) (it broke HTTP/3's rules), or the TLS
  * failure, -(HTTPASM_ERROR_TLS_ALERT + alert [+ HTTPASM_ERROR_TLS_PEER]). Footgun: WITHOUT a trust
  * store in tls, the engine proves the server holds its certificate's key, not who it is - check
  * httpasm_tls13_peer_certificates on httpasm_client_tls before sending what the wrong server must
@@ -291,7 +295,8 @@ httpasm_client *httpasm_client_connect_quic(const httpasm_address *address,
  * framing), each held to the rules httpasm_client_send holds one to. responses[i] is what
  * httpasm_client_send would have filled for requests[i], and responses[i].result that call's
  * answer: 0, a rule's refusal (nothing sent for it), a malformed answer's rule, -EAGAIN (not
- * processed: H3_REQUEST_REJECTED, or past a GOAWAY - safe to retry), -ECONNRESET (reset, ended
+ * processed: H3_REQUEST_REJECTED, or past a GOAWAY - safe to retry), -(HTTPASM_ERROR_STREAM_RESET +
+ * the code) (reset otherwise), -ECONNRESET (ended
  * unanswered, or not sent: past a GOAWAY that came before it opened), -EMSGSIZE (past max_response),
  * -ETIMEDOUT (httpasm_client_limit's total_ms - the whole call's here -, or the connect's timeout_ms
  * without a datagram: every request still open is cancelled, every one unopened fails unsent),

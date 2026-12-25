@@ -1028,7 +1028,7 @@ public sealed unsafe partial class UpstreamRaceTests
                 using var engine = new H2Engine();
                 H2Call post = engine.Send(upstream, "POST", "/", "once"u8.ToArray());
                 post.Wait();
-                Assert.Equal(Econnreset, post.Error);
+                Assert.Equal(CodeError.Ended(H3Codes.InternalError), post.Error);
                 Pause.AtLeast(50);
                 Assert.Equal(1, Volatile.Read(ref seen));
             }, udp: udp);

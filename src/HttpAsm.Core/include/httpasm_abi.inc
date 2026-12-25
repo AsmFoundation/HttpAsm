@@ -185,6 +185,14 @@ HTTPASM_ERROR_PROXY_SOCKS_ANSWER    equ 0x15400     ; an answer that is no SOCKS
 ; H3_VERSION_FALLBACK where no member of the upstream speaks a lower version), and did nothing of it.
 HTTPASM_ERROR_HTTP11_REQUIRED       equ 0x20000
 
+; (M5's client, C5) An HTTP/2 or HTTP/3 error code that ended a request, added to whose it was: the server's for the stream, the server's for the
+; connection, or ours for a rule that the server broke. The largest errors there are. A code that has no room below 0x8000 is told as
+; HTTPASM_ERROR_CODE_OTHER, so that no code reaches into the bits that say something else (HTTPASM_ERROR_CONNECT, _PROXY).
+HTTPASM_ERROR_STREAM_RESET          equ 0x100000
+HTTPASM_ERROR_CONNECTION_ENDED      equ 0x200000
+HTTPASM_ERROR_PROTOCOL              equ 0x300000
+HTTPASM_ERROR_CODE_OTHER            equ 0x7FFF
+
 ; -----------------------------------------------------------------------------
 ; httpasm_response: what a server answers (48 octets), for httpasm_h1_write_response. flags is
 ; in and out: the writer reports how the body must be framed.

@@ -403,12 +403,18 @@ static void attend(struct call *c)
 }
 
 /* documented: whether a request's end is one httpasm.h names for it. A failed dial's errno comes with HTTPASM_ERROR_CONNECT, and
- * ECONNREFUSED is a dial's alone; -EAGAIN is a request's that every server it went to disowned (judge_requests holds it to that). */
+ * ECONNREFUSED is a dial's alone; -EAGAIN is a request's that every server it went to disowned (judge_requests holds it to that). An
+ * error code that ended it is the server's, any number at all, or the client's own, and that is one of the RFCs' (9114 8.1, 9204 6). */
 static int documented(const struct call *c)
 {
     int error = c->error;
     if (error == -ECANCELED)
         return c->gives_up;
+    if (error <= -HTTPASM_ERROR_STREAM_RESET) {
+        int whose = -error & ~HTTPASM_ERROR_CODE_OTHER, code = -error & HTTPASM_ERROR_CODE_OTHER;
+        return whose == HTTPASM_ERROR_STREAM_RESET || whose == HTTPASM_ERROR_CONNECTION_ENDED
+            || (whose == HTTPASM_ERROR_PROTOCOL && ((code >= 0x101 && code <= 0x10a) || (code >= 0x200 && code <= 0x202)));
+    }
     if (error < -HTTPASM_ERROR_CONNECT && error > -(HTTPASM_ERROR_CONNECT + 4096)) {
         error += HTTPASM_ERROR_CONNECT;
         return error == -ECONNREFUSED || error == -ECONNRESET || error == -EPROTO || error == -ETIMEDOUT || error == -ENOMEM;

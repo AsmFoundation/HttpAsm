@@ -787,7 +787,13 @@ internal static class Errors
     internal const int Rule = 0x3000;
 
     /// <summary>(C5) EAGAIN: over HTTP/2 or HTTP/3 the server said every time that it had not processed the request (REFUSED_STREAM, a GOAWAY, H3_REQUEST_REJECTED).</summary>
-    private const int Unprocessed = 11;
+    internal const int Unprocessed = 11;
+
+    /// <summary>(C5) ETIMEDOUT of a connection that was open: the server left a keep-alive ping unanswered, or over HTTP/3 said nothing for as long as QUIC waits.</summary>
+    internal const int Silent = 110;
+
+    /// <summary>(C5) EPROTO: over TLS the server chose another protocol than the request may be carried by, or octets came that nobody asked for.</summary>
+    private const int Eproto = 71;
 
     /// <summary>(C5) -ENOTCONN: the connection that a request had to go over was gone, and nothing was sent.</summary>
     internal const int NotConnected = -107;
@@ -800,17 +806,19 @@ internal static class Errors
     /// <summary>A negative code as text: the errno's name for the usual ones, the rule's number for an HTTP rule, (C1)
     /// the alert's name and sender for a TLS failure.</summary>
     /// <param name="code">A negative code from the library.</param>
+    /// <param name="carried">(C5) The protocols that the request could go over, for an error code of HTTP/2's or HTTP/3's that is in it.</param>
     /// <returns>Its description.</returns>
-    internal static string Describe(int code) => -code switch
+    internal static string Describe(int code, ProtocolKind carried = ProtocolKind.Any) => -code switch
     {
         104 => "the connection was reset (ECONNRESET)",
         32 => "the server had closed the connection (EPIPE)",
-        110 => "timed out (ETIMEDOUT)",
+        Silent => "timed out (ETIMEDOUT)",
         111 => "connection refused (ECONNREFUSED)",
         107 => "the server had closed the connection before the request was sent (ENOTCONN)",
-        71 => "the server sent octets no request asked for, or chose a protocol other than http/1.1 over TLS (EPROTO)",
+        Eproto => "the server sent octets no request asked for, or chose a protocol other than http/1.1 over TLS (EPROTO)",
         90 => "the response is too large (EMSGSIZE)",
         12 => "out of memory (ENOMEM)",
+        125 => "it was given up: a read of it was cancelled, or its handler disposed (ECANCELED)",
         22 => "invalid argument (EINVAL)",
         // (C1) a dial's own failures, which a request now fails with at once (HTTPASM_UPSTREAM_FAIL_FAST)
         97 => "this machine has no such address family (EAFNOSUPPORT)",
@@ -825,6 +833,7 @@ internal static class Errors
         Native.ErrorHttp11Required => "the server takes this request over HTTP/1.1 alone (HTTP_1_1_REQUIRED), and its version policy allows nothing so low: use HttpVersionPolicy.RequestVersionOrLower",
         >= Rule and < Rule + 0x1000 => $"an HTTP rule was broken (HTTPASM_ERROR {-code - Rule})",
         >= Native.ErrorProxy and < 2 * Native.ErrorProxy => $"the way through the proxy failed: {ProxyErrors.Describe(code)}",
+        >= Native.ErrorStreamReset => ProtocolErrors.Describe(code, carried),
         _ => $"error {code}",
     };
 
@@ -835,32 +844,38 @@ internal static class Errors
     /// <param name="code">The library's negative code.</param>
     /// <param name="what">What failed, the message's beginning.</param>
     /// <param name="timed">Whether the program gave its connects a time (<see cref="HttpAsmClientOptions.ConnectTimeout"/>), which is what passed then when a dial ends with ETIMEDOUT.</param>
-    /// <param name="quic">Whether the request could go over HTTP/3 alone: its handshake is no TLS of its own to .NET's handler, but the connection's.</param>
+    /// <param name="carried">The protocols that the request could go over. Where that was HTTP/3 alone the handshake is no TLS of its own to .NET's handler, but the connection's.</param>
     /// <returns>The exception, not thrown yet: an <see cref="HttpRequestException"/>, or where the program's ConnectTimeout passed a <see cref="TaskCanceledException"/> with a
     /// <see cref="TimeoutException"/> inside, as .NET's handler and <see cref="HttpClient.Timeout"/> have it.</returns>
     /// <remarks>What the library does not tell apart is not told apart here: a server that closes before its answer and one that resets the connection are both
     /// <see cref="HttpRequestError.ResponseEnded"/>, where .NET's handler leaves the second <see cref="HttpRequestError.Unknown"/>. The exception inside an
-    /// <see cref="HttpRequestError.HttpProtocolError"/> is the base of .NET's, <see cref="HttpProtocolException"/>, for the code the server gave is not told.</remarks>
-    internal static Exception Failure(int code, string what, bool timed = false, bool quic = false)
+    /// <see cref="HttpRequestError.HttpProtocolError"/> is .NET's <see cref="HttpProtocolException"/>, with the error code in it; or its base, where an HTTP/3 connection went silent, for nobody gave a code then.</remarks>
+    internal static Exception Failure(int code, string what, bool timed = false, ProtocolKind carried = ProtocolKind.Http11)
     {
-        var text = $"{what}: {Describe(code)}.";
-        if (timed && -code == Native.ErrorConnect + 110)
+        // (Whatever else an HTTP/2 server does wrong has a code: EPROTO is left for the choice it made in the handshake.)
+        var isLower = -code == Eproto && carried is ProtocolKind.Http2 or ProtocolKind.Http3Or2;
+        var text = $"{what}: {(isLower ? "the server did not choose HTTP/2 in the TLS handshake (ALPN), and the request's version policy allows nothing lower: use HttpVersionPolicy.RequestVersionOrLower" : Describe(code, carried))}.";
+        if (timed && -code == Native.ErrorConnect + Silent)
             return new TaskCanceledException(text, new TimeoutException("No connection was made within the handler's ConnectTimeout."));
         var kind = KindOf(code);
-        if (quic && kind == HttpRequestError.SecureConnectionError && !IsTlsFailure(code))
+        if (isLower || carried is ProtocolKind.Http3 && -code == Native.ErrorHttp11Required)
+            kind = HttpRequestError.VersionNegotiationError;
+        else if (carried is ProtocolKind.Http3 && kind == HttpRequestError.SecureConnectionError && !IsTlsFailure(code))
             kind = HttpRequestError.ConnectionError;
-        return new HttpRequestException(kind, text, CauseOf(kind, code, text));
+        return new HttpRequestException(kind, text, CauseOf(kind, code, text, carried));
     }
 
     /// <summary>What .NET's handler has inside the exception of a request that failed so: a program that looks there for the socket's word, or for TLS's, finds it over either handler.</summary>
     /// <param name="kind">The kind of failure.</param>
     /// <param name="code">The library's negative code, the way through a proxy taken off it.</param>
     /// <param name="text">The outer exception's message, which this one repeats: the library tells no more.</param>
+    /// <param name="carried">As <see cref="Failure"/>'s.</param>
     /// <returns>The exception, not thrown yet; null for a kind that .NET's has nothing inside of.</returns>
-    internal static Exception? CauseOf(HttpRequestError kind, int code, string text) => kind switch
+    internal static Exception? CauseOf(HttpRequestError kind, int code, string text, ProtocolKind carried = ProtocolKind.Http11) => kind switch
     {
         HttpRequestError.ConnectionError => new SocketException((int)SocketErrorOf(code)),
         HttpRequestError.SecureConnectionError => new AuthenticationException(text),
+        HttpRequestError.HttpProtocolError or HttpRequestError.VersionNegotiationError when ProtocolErrors.CodeOf(code, carried) is { } told => new HttpProtocolException(told, text, null),
         HttpRequestError.ResponseEnded or HttpRequestError.InvalidResponse or HttpRequestError.HttpProtocolError => new HttpIOException(kind, text),
         _ => null,
     };
@@ -883,6 +898,12 @@ internal static class Errors
             throw Cancelled(token);
     }
 
+    /// <summary>(C5) What a read or a copy ends with whose response, or whose stream, another thread disposed while it was under way: an <see cref="IOException"/>, as with .NET's handler over any protocol. A program that reads in a loop and
+    /// disposes elsewhere to stop it has a catch for that around the loop; an <see cref="ObjectDisposedException"/>, which tells of a mistake in the program, would go past it. What is read after the disposal is that mistake.</summary>
+    /// <returns>The exception, not thrown yet; the other one is inside.</returns>
+    internal static HttpIOException DisposedMeanwhile() =>
+        new(HttpRequestError.Unknown, "HttpAsm's client engine: the response's body was disposed while it was read.", new ObjectDisposedException(nameof(StreamedContent)));
+
     /// <summary>What kind of failure a code is, in .NET's words for a failed request.</summary>
     /// <param name="code">The library's negative code, of a request that was sent or a connection that was dialled; a request that the library refused before that is the caller's mistake, and
     /// none of these.</param>
@@ -892,11 +913,12 @@ internal static class Errors
         Native.ErrorConnect + 104 or Native.ErrorConnect + 32 => HttpRequestError.SecureConnectionError,
         >= Native.ErrorConnect and < Native.ErrorConnect + 0x1000 => HttpRequestError.ConnectionError,
         104 or 32 or -NotConnected => HttpRequestError.ResponseEnded,
-        71 => HttpRequestError.InvalidResponse,
-        Unprocessed or 110 => HttpRequestError.HttpProtocolError,           // 110: an open connection went silent, a ping of ours unanswered (KeepAlivePingTimeout)
+        Eproto => HttpRequestError.InvalidResponse,
+        Unprocessed or Silent => HttpRequestError.HttpProtocolError,
         90 or Rule + Native.ErrorHeadTooLarge or Rule + Native.ErrorTooManyFields => HttpRequestError.ConfigurationLimitExceeded,
         >= Native.ErrorTlsAlert and < Native.ErrorTlsAlert + 2 * Native.ErrorTlsPeer => HttpRequestError.SecureConnectionError,
         >= Rule and < Rule + 0x1000 => HttpRequestError.InvalidResponse,
+        Native.ErrorHttp11Required or >= Native.ErrorStreamReset => HttpRequestError.HttpProtocolError,
         _ => HttpRequestError.Unknown,
     };
 

@@ -13677,6 +13677,50 @@ What a program catches, held to .NET's handler case by case (`HttpClientProxyTes
 | asks the program's credentials twice for one answer | once (`AsksForCredentialsByTheProxysAddress`) | they may ask a person |
 | a tunnel's request given up while the program's credentials think waits for them | ends at once (`IsGivenUpWhileTheCredentialsThink`) | the dial asks them, not the request |
 
+**C5, what ended a request over HTTP/2 or HTTP/3** (2026-12-25). .NET's own tests asked for it: a request that failed there has an error code in its exception, the server's or the client's own, and
+gRPC's clients make a call's status of it, where ours said "the connection ended" for all of them. What a program catches is the guide's table, what a caller of the C ABI gets the page `docs/architecture/engine/upstream.md`'s;
+here is why it is so. Read in .NET 10.0.16's sources, and held to its handler by running both (`HttpClientErrorCodeTests`, and `HttpClientStreamScenarioTests`' 3,000 random scenarios).
+
+*One number.* An error stays what it was, one negative number: `-(HTTPASM_ERROR_STREAM_RESET + the code)`, or `_CONNECTION_ENDED`, or `_PROTOCOL`.
+
+- The other way was a function to ask after the failure, as `httpasm_upstream_trailers` is for the fields behind an answer. But an error is heard in five places: `done`, `head`, `on_body`, an upload's `on_sent`, and as the return
+  value of the blocking client. Each has a moment of its own in which the asking would be allowed, and a caller that does not ask hears "the connection ended" again. The number is there wherever the error goes, and costs nothing.
+- **Whose code it is stands in it,** for the three say different things: a stream's code speaks of the request, a connection's of the server's own state, and ours of a server that broke a rule.
+- **Fifteen bits.** The two bits above them are `HTTPASM_ERROR_CONNECT`'s and `HTTPASM_ERROR_PROXY`'s, which are added to other errors. Every registered code fits (the largest is QPACK's 0x202), and what does not, for HTTP/3's codes
+  have 62 bits, is told as 0x7FFF.
+- **What says what to do keeps an error of its own:** `-EAGAIN`, nothing was done and the request may go again; `-HTTPASM_ERROR_HTTP11_REQUIRED`, over HTTP/1.1; `-ECONNRESET` and `-EPIPE`, an end about which nobody said a word;
+  `-ENOMEM`, for the server is told INTERNAL_ERROR then and has broken nothing.
+
+*A GOAWAY ends nothing by itself.* Its code is kept, the newest one's, and told by what the connection's end ends: a close, a reset, a send that failed. What ends for another reason meanwhile, a response window that passed, says that.
+A GOAWAY in the place of the server's preface breaks RFC 9113 3.4, and the server is told so, but the requests hear its code: a server that wants no connection says why there (HTTP_1_1_REQUIRED, INADEQUATE_SECURITY).
+
+*An answer that began is never asked for again.* A REFUSED_STREAM or a GOAWAY that leaves the stream out says that nothing of the request was processed; after its head that is not true of one of the two. The library sent a request again
+whose answer it held whole, for no caller had seen any of it. .NET's does not ("the server lied to us"), and it is right: what the first one did may be done twice.
+
+*A hundred streams at first.* A server's limit comes in its SETTINGS, right behind the connection, and until then the library opened as many streams as there were requests. .NET's test of 201 requests at once found what that does: with
+`HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS` a second connection was given 101 streams by a server that allows 100, refused one, and nothing dialled the third. A refusal is repaired where the request can go again, which an upload
+whose pieces went back to their caller cannot. So a hundred it is, .NET's number and the one that RFC 9113 6.5.2 recommends every server to allow, and the first SETTINGS spread what waits (`uh2_spread`), as the end of a dial does over
+HTTP/3, whose limit is in the handshake.
+
+*Acknowledgments that nobody reads.* A server that sends SETTINGS or PING for ever and reads nothing had the client write its answers for ever: each of nine octets that it sends became one of ours in memory (CVE-2019-9515, CVE-2019-9512). The library's server
+has a budget against such clients; its client had none. It ends the connection now (ENHANCE_YOUR_CALM) once a thousand were written behind one that cannot leave. The first form counted those written since the output was last empty, and was wrong: a
+long upload keeps the output from ever being empty, and gRPC's servers ping at each round trip of one to find their window, so an upload of minutes would have ended as a flood. `CountsNoAcknowledgmentThatLeft` holds that.
+
+*A body disposed under its read* is an `IOException` in the handler, as with .NET's over every protocol, and was an `ObjectDisposedException`: whoever reads in a loop and disposes elsewhere to stop it has a catch for the first.
+
+*What .NET's handler does otherwise,* found by the random scenarios; none of it is taken over, and the guide has the ones that a program can notice:
+
+- It ends the whole connection at the first frame of a type that it does not know, which RFC 9113 4.1 and 5.5 have it pass over.
+- A request with `Expect: 100-continue` that the server refuses does not go again: the refusal ends the wait for the 100, and the program sees a cancellation that nobody asked for.
+- It loses the trailer fields behind a content that it decodes from Brotli: they come with the read that finds nothing left, and that decoder knows by itself where its data ends.
+- A stream that is broken off while the request's content is still on its way is told by its code or as a cancellation, whichever it meets first.
+- It closes a connection that said GOAWAY as soon as its last request is given up, and does not say of that one that it was.
+
+*Traps.*
+
+- An HTTP/1.1 server's `HTTP/1.1 400` reads as the head of a frame of 4,740,180 octets. That is a FRAME_SIZE_ERROR only once a preface came; before it, it is no HTTP/2 at all.
+- The code of a reset may be 0: `HTTPASM_ERROR_STREAM_RESET` by itself is an error, NO_ERROR's.
+
 **C5, the wire read again** (2026-12-25, branch `c5-r-wire`: f038d4a9, 6338b46c and what follows them). Somebody who had written none of it read the tunnels, the connections that wait for a request, the idle workers, and what
 C5 changed in the two clients, and looked for what no test asked. Each finding is a test that failed before its mend.
 

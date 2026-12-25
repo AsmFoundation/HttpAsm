@@ -704,7 +704,7 @@ public sealed unsafe partial class UpstreamH3Tests
             {
                 Assert.Equal((ulong)H3Codes.SettingsError, origin.Origin.CloseCode(2));
                 held.Wait();
-                Assert.Equal(-71, held.Error);
+                Assert.Equal(CodeError.Broken(H3Codes.SettingsError), held.Error);
                 return;
             }
 

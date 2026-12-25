@@ -1251,6 +1251,39 @@ internal static class DialError
     public static int Of(int error) => error - Base;
 }
 
+/// <summary>
+/// (M5's client, C5) How a request hears an HTTP/2 or HTTP/3 error code that ended it (httpasm.h's HTTPASM_ERROR_STREAM_RESET and its neighbours): -(whose code it was + the code).
+/// </summary>
+internal static class CodeError
+{
+    /// <summary>HTTPASM_ERROR_STREAM_RESET: the server broke the request's stream off.</summary>
+    public const int StreamReset = 0x100000;
+
+    /// <summary>HTTPASM_ERROR_CONNECTION_ENDED: the server ended the connection, and said why.</summary>
+    public const int ConnectionEnded = 0x200000;
+
+    /// <summary>HTTPASM_ERROR_PROTOCOL: the server broke a rule, and the code is what it was told.</summary>
+    public const int Protocol = 0x300000;
+
+    /// <summary>HTTPASM_ERROR_CODE_OTHER: what a code of that size and more is told as.</summary>
+    public const int Other = 0x7FFF;
+
+    /// <summary>What a request hears of its stream's reset.</summary>
+    /// <param name="code">The server's code.</param>
+    /// <returns>The error.</returns>
+    public static int Reset(ulong code) => -(StreamReset + (int)Math.Min(code, Other));
+
+    /// <summary>What a request hears of the end of its connection.</summary>
+    /// <param name="code">The server's code.</param>
+    /// <returns>The error.</returns>
+    public static int Ended(ulong code) => -(ConnectionEnded + (int)Math.Min(code, Other));
+
+    /// <summary>What a request hears of a rule that the server broke.</summary>
+    /// <param name="code">The code that the client gave the server for it.</param>
+    /// <returns>The error.</returns>
+    public static int Broken(ulong code) => -(Protocol + (int)Math.Min(code, Other));
+}
+
 /// <summary>httpasm.h's HTTPASM_ERROR_* values (public: theory tests take them as parameters).</summary>
 public enum ParseError
 {

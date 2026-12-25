@@ -14,9 +14,6 @@ public sealed class H3ClientRulesTests
     /// <summary>HTTPASM_ERROR_RULE.</summary>
     private const int Rule = H3ClientTests.Rule;
 
-    /// <summary>-EPROTO: the client's answer when it closed the connection for the server's breach.</summary>
-    private const int Eproto = -71;
-
     /// <summary>-ENOTCONN: every send after the connection's end.</summary>
     private const int Enotconn = -107;
 
@@ -208,14 +205,14 @@ public sealed class H3ClientRulesTests
         }, settings: []);
         using HttpsClientConfig config = H3ClientTests.ClientConfig();
         using AsmClient client = H3ClientTests.Connect(server.Port, config);
-        Assert.Equal(Eproto, client.Send("GET", "/").Result);
+        Assert.Equal(CodeError.Broken((ulong)code), client.Send("GET", "/").Result);
         AssertClosedWith(server, code);
         Assert.Equal(Enotconn, client.Send("GET", "/").Result);
     }
 
     /// <summary>
-    /// A server's unidirectional streams that break HTTP/3 or QPACK close the connection with their codes - whether the
-    /// client finds them during its connect (it fails, -EPROTO) or at its first request: a control stream that does not
+    /// A server's unidirectional streams that break HTTP/3 or QPACK close the connection with their codes, which the call that
+    /// met them answers - the connect, or the first request: a control stream that does not
     /// begin with SETTINGS (H3_MISSING_SETTINGS), a second one (H3_STREAM_CREATION_ERROR), one that ends
     /// (H3_CLOSED_CRITICAL_STREAM), a CANCEL_PUSH or a push stream where no MAX_PUSH_ID allowed a push, a GOAWAY whose ID
     /// rises (H3_ID_ERROR), a second QPACK encoder stream (H3_STREAM_CREATION_ERROR), an insertion into our table of 0
@@ -309,11 +306,11 @@ public sealed class H3ClientRulesTests
         {
             if (client is null)
             {
-                Assert.Equal(Eproto, error);                                // found with the handshake's last flight
+                Assert.Equal(CodeError.Broken((ulong)code), error);         // found with the handshake's last flight
             }
             else
             {
-                Assert.Equal(Eproto, client.Send("GET", "/").Result);
+                Assert.Equal(CodeError.Broken((ulong)code), client.Send("GET", "/").Result);
                 Assert.Equal(Enotconn, client.Send("GET", "/").Result);
             }
         }
@@ -364,13 +361,13 @@ public sealed class H3ClientRulesTests
 
     /// <summary>
     /// The server's resets and refusals: H3_REQUEST_REJECTED (not processed: -EAGAIN, safe to retry, RFC 9114 4.1.1),
-    /// another code (-ECONNRESET), a stream ended with no final answer - none at all, or an interim one alone
+    /// another code (which the call answers), a stream ended with no final answer - none at all, or an interim one alone
     /// (-ECONNRESET); a GOAWAY that leaves the request in flight past it (-EAGAIN at once), after which the client
     /// closes the connection (H3_NO_ERROR) and sends nothing more (-ENOTCONN: RFC9114-5.2-3#1); each request's failure
     /// before it leaving the connection to the next. (M4 step 12a) A response the server's reset cut short - after an
     /// interim answer alone - is never used (RFC 9114 4.1.1-6#2); a reset with an error code HTTP/3 does not define is
-    /// taken as one with H3_NO_ERROR (RFC 9114 8-5): the request's end alone (-ECONNRESET, as for H3_NO_ERROR itself),
-    /// nothing more - the connection serves the next.
+    /// taken as one with H3_NO_ERROR (RFC 9114 8-5): the request's end alone,
+    /// nothing more - the connection serves the next. (C5) The call answers such a code as it is; one of 0x7FFF or more, as that.
     /// </summary>
     [Fact]
     [Requirement("RFC9114-5.2-3#1")]
@@ -394,6 +391,12 @@ public sealed class H3ClientRulesTests
                 case "/unknown":
                     s.Connection.ResetStream(r.Stream, 0x7f7f);                 // no code of HTTP/3's, nor a reserved one
                     break;
+                case "/first-past":
+                    s.Connection.ResetStream(r.Stream, 0x8000);
+                    break;
+                case "/largest":
+                    s.Connection.ResetStream(r.Stream, (1UL << 62) - 1);
+                    break;
                 case "/fin-only":
                     s.Write(r.Stream, []);
                     break;
@@ -412,11 +415,13 @@ public sealed class H3ClientRulesTests
         using AsmClient client = H3ClientTests.Connect(server.Port, config);
         Assert.Equal(-11, client.Send("GET", "/rejected").Result);       // -EAGAIN
         AssertOk(client);
-        Assert.Equal(-104, client.Send("GET", "/internal").Result);      // -ECONNRESET
-        Assert.Equal(-104, client.Send("GET", "/no-error").Result);
-        Assert.Equal(-104, client.Send("GET", "/unknown").Result);       // as H3_NO_ERROR's
+        Assert.Equal(CodeError.Reset(H3Codes.InternalError), client.Send("GET", "/internal").Result);
+        Assert.Equal(CodeError.Reset(H3Codes.NoError), client.Send("GET", "/no-error").Result);
+        Assert.Equal(CodeError.Reset(0x7f7f), client.Send("GET", "/unknown").Result);
+        Assert.Equal(CodeError.Reset(CodeError.Other), client.Send("GET", "/first-past").Result);
+        Assert.Equal(CodeError.Reset(CodeError.Other), client.Send("GET", "/largest").Result);
         AssertOk(client);
-        Assert.Equal(-104, client.Send("GET", "/fin-only").Result);
+        Assert.Equal(-104, client.Send("GET", "/fin-only").Result);      // -ECONNRESET: no code was given
         Assert.Equal(-104, client.Send("GET", "/interim-only").Result);
         AssertOk(client);
         Assert.Equal(-11, client.Send("GET", "/goaway").Result);
@@ -426,7 +431,7 @@ public sealed class H3ClientRulesTests
 
     /// <summary>
     /// (M4 step 9b) httpasm_client_send_many's outcomes, each its own and in its response's result: answered, a malformed
-    /// head (its rule), rejected (-EAGAIN), reset (-ECONNRESET), refused before it was sent (a Host field: its rule - the
+    /// head (its rule), rejected (-EAGAIN), reset (its code), refused before it was sent (a Host field: its rule - the
     /// requests after it still find their streams), a request the time left unanswered (-ETIMEDOUT, its stream cancelled
     /// with H3_REQUEST_CANCELLED) - and the call's answer the first failure in the requests' order; the connection goes
     /// on to the next call. (M4 step 12a) The client's own cancellation (RFC 9114 4.1.1-1#1's MAY) with the code 4.1.1-5#1
@@ -467,7 +472,7 @@ public sealed class H3ClientRulesTests
             ("GET", "/ok", 0u, [("Host", "elsewhere")]), ("GET", "/reset", 0u, none), ("GET", "/stuck", 0u, none),
             ("GET", "/ok", 0u, none),
         ]);
-        Assert.Equal([0, -(Rule + 35), 0, -11, -(Rule + 24), -104, -110, 0], answers.Select(a => a.Result));
+        Assert.Equal([0, -(Rule + 35), 0, -11, -(Rule + 24), CodeError.Reset(H3Codes.InternalError), -110, 0], answers.Select(a => a.Result));
         Assert.Equal(-(Rule + 35), result);
         Assert.All(answers.Where(a => a.Result == 0), a => Assert.Equal((200, "ok"), (a.Status, a.Text)));
         // /stuck took the sixth stream (the Host request opened none): 4 * 5
@@ -565,10 +570,10 @@ public sealed class H3ClientRulesTests
     }
 
     /// <summary>
-    /// The connection's end mid-request: the server's close instead of an answer (-ECONNRESET), and the idle timeout of a
+    /// The connection's end mid-request: the server's close instead of an answer (its code), and the idle timeout of a
     /// server that never answers (its max_idle_timeout 300 ms: -ETIMEDOUT from the connection's end, not from a wait's
     /// bound - so the client is closed after it, -ENOTCONN). (M4 step 12a) A connection that ends without a GOAWAY leaves
-    /// its requests as ones that may have been processed (RFC 9114 5.4-2): -ECONNRESET, never -EAGAIN's safe to retry.
+    /// its requests as ones that may have been processed (RFC 9114 5.4-2): the close's code, never -EAGAIN's safe to retry.
     /// </summary>
     [Fact]
     [Requirement("RFC9114-5.4-2")]
@@ -579,7 +584,7 @@ public sealed class H3ClientRulesTests
         using (var closing = new H3ScriptServer((s, r) => s.Connection.Close(H3Codes.NoError, application: true), settings: []))
         using (AsmClient client = H3ClientTests.Connect(closing.Port, config))
         {
-            Assert.Equal(-104, client.Send("GET", "/").Result);
+            Assert.Equal(CodeError.Ended(H3Codes.NoError), client.Send("GET", "/").Result);
             Assert.Equal(Enotconn, client.Send("GET", "/").Result);
         }
 

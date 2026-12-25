@@ -101,6 +101,11 @@ Each on purpose; where no reason stands beside one, it is that more works this w
 | Whether a server has HTTP/3, for a request that may use it | Is known once an answer says so (`Alt-Svc`) | Is found out by the first request, which tries QUIC beside TCP | Version 2.0 or 1.1 with `RequestVersionOrLower` |
 | `Expect: 100-continue` on a request without content, or with an empty one | Is sent | Is not: there is nothing to wait with | - |
 | `HttpClient.Send`, the synchronous one, for HTTP/2 or HTTP/3 | `NotSupportedException` | Is sent, as any other | - |
+| HTTP/2: a frame of a type that nobody told the client of | Ends the connection, and every request on it fails (`PROTOCOL_ERROR`) | Is passed over, as RFC 9113 (4.1, 5.5) has it | - |
+| HTTP/2: a request with `Expect: 100-continue` that the server refuses (`REFUSED_STREAM`, a `GOAWAY`) before it said 100 | Fails (`TaskCanceledException`) | Goes again, as any other: nothing was done with it | - |
+| HTTP/2: the server closes with a `GOAWAY` four times, each time without the request | The code is the last `GOAWAY`'s: `NO_ERROR`, as a rule | The code is `REFUSED_STREAM`'s: the request may safely go again | - |
+| HTTP/2: a read of a content whose token is cancelled | Ends that read alone: the next one reads on | Ends the content, as over HTTP/1.1 and HTTP/3 with either handler | - |
+| HTTP/3: a request for 3.0 alone, to an origin whose handshake failed before | Fails for ten minutes, without asking the origin | Asks the origin | - |
 | .NET's own switches: `System.Net.SocketsHttpHandler.Http3Support` and the others, the `DOTNET_SYSTEM_NET_HTTP_*` variables | Are obeyed | Are not read | The request's version and policy |
 
 ### Certificates

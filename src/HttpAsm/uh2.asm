@@ -58,6 +58,7 @@ default rel
 ; Errors answered here that driver.inc does not define (upstream.asm defines them for itself the same way)
 ETIMEDOUT           equ 110
 ECONNRESET          equ 104
+EPIPE               equ 32
 EPROTO              equ 71
 EOPNOTSUPP          equ 95
 ENOTCONN            equ 107         ; (step 4) a TLS connection's engine takes no data any more (upstream.asm's)
@@ -128,7 +129,7 @@ section .text
 ; ha_uh2_take: a request for an H2C member (up_dispatch, once member_pick chose it). The member's HTTP/2 connections on
 ;   this worker (upool.h2's list: one, unless HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS) take it: the first with a
 ;   stream free (its open streams and queue below the server's MAX_CONCURRENT_STREAMS - no limit until its SETTINGS
-;   name one) queues it for a stream, started at once when the connection is open and not inside its own turn (else
+;   came) queues it for a stream, started at once when the connection is open and not inside its own turn (else
 ;   that turn's end, or the dial's, starts it). With every one full, (step 3) the flag dials another for it within
 ;   max_connections per member and worker; without the flag, or at that limit, it queues on the connection whose queue
 ;   is shortest (with one connection: that one, as step 1 did). With none, a new connection is dialled for it
@@ -189,7 +190,12 @@ ha_uh2_take:
     add     eax, [rbp + uh2.queued]
     cmp     eax, [rbp + uh2.max_streams]
     jb      .attach
-    test    dword [rbp + uh2.flags], UH2F_LATE
+    ; (C5) Open, and its server's SETTINGS still to come, which they do at once: what is past the first hundred streams waits here to
+    ; hear how many there may be, and is spread then (uh2_spread). Another connection now might be one too many.
+    mov     eax, [rbp + uh2.flags]
+    test    eax, UH2F_SETTINGS_SEEN | UH2F_H3
+    jz      .attach
+    test    eax, UH2F_LATE
     jnz     .next                           ; (C4c) HTTP/3 in the background: no request waits for it
     test    r12, r12
     jz      .shorter
@@ -716,6 +722,7 @@ ha_uh2_connected:
     add     qword [rbx + conn.wlen], UH2_PREFACE_LENGTH
     mov     qword [r12 + uh2.recv_window], UH2_CONN_WINDOW  ; what the preface's WINDOW_UPDATE grants
     call    uh2_open
+    mov     dword [r12 + uh2.max_streams], UH2_STREAMS_FIRST
     call    uh2_settle                      ; the queued streams, the output, the timer, the events
     jmp     .out
 .failed:
@@ -1074,7 +1081,8 @@ uh2_ready:
 
 ; -----------------------------------------------------------------------------
 ; uh2_spread: (C4d) the requests that waited for this connection to open and find every stream its server allows taken. While it was
-;   dialled no limit was known, so all that came joined its queue; now, where the upstream may have another connection, they are
+;   dialled no limit was known - (C5) over HTTP/2 none is until its SETTINGS came, which bring the mark again -, so all that came joined
+;   its queue; now, where the upstream may have another connection, they are
 ;   placed again as if they came at this moment (ha_uh2_take): a stream free elsewhere, a connection on its way, or one more. That
 ;   one takes them all in turn, and spreads what its own limit leaves: one connection more at a time, as .NET's pool opens them. A
 ;   server that allows no stream at all yet would answer another connection likewise: they wait, until it allows some. And again when
@@ -1093,6 +1101,8 @@ uh2_spread:
     mov     r13, [r12 + uh2.queue]
     test    r13, r13
     jz      .over                           ; every one is a stream
+    test    dword [r12 + uh2.flags], UH2F_SETTINGS_SEEN | UH2F_H3
+    jz      .over
     cmp     dword [r12 + uh2.active], 0
     je      .out
     mov     r14, [rbx + UPX + upx.pool]
@@ -1293,6 +1303,7 @@ uh2_flush:
     test    rax, rax
     js      .error
     add     [rbx + conn.wsent], rax
+    add     [r12 + uh2.left], rax
     jmp     .again
 .error:
     cmp     rax, -EINTR
@@ -1333,6 +1344,7 @@ uh2_flush:
     test    rax, rax
     js      .tls_refused
     add     [rbx + conn.wsent], rax
+    add     [r12 + uh2.left], rax
     jmp     .tls
 .tls_full:
     mov     rax, [rbx + UPX + upx.h2]
@@ -2607,8 +2619,9 @@ uh2_read:
 
 ; -----------------------------------------------------------------------------
 ; uh2_frames: every whole frame in the input, in order (uh2_frame); a frame larger than our SETTINGS_MAX_FRAME_SIZE is
-;   a FRAME_SIZE_ERROR (RFC 9113 4.2) as soon as its header is read. The partial frame left moves to the input's
-;   start; then the connection's window is granted again once half of it was taken (uh2_grant).
+;   a FRAME_SIZE_ERROR (RFC 9113 4.2) as soon as its header is read - (C5) but before the server's preface it is no frame at
+;   all (an HTTP/1.1 server's "HTTP/1.1 400" reads as one of 4,740,180 octets): PROTOCOL_ERROR (3.4). The partial frame left
+;   moves to the input's start; then the connection's window is granted again once half of it was taken (uh2_grant).
 ;   In: rbx = conn, r12 = uh2. Out: eax = 0, 1 (closed). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
@@ -2648,7 +2661,10 @@ uh2_frames:
     jz      .frame
     jmp     .out                            ; closed: the input is no longer the connection's concern
 .too_large:
-    mov     edi, H2_FRAME_SIZE_ERROR
+    mov     edi, H2_PROTOCOL_ERROR
+    mov     eax, H2_FRAME_SIZE_ERROR
+    test    dword [r12 + uh2.flags], UH2F_SETTINGS_SEEN
+    cmovnz  edi, eax
     call    uh2_conn_error
     jmp     .out
 .compact:
@@ -2700,7 +2716,8 @@ uh2_grant:
 
 ; -----------------------------------------------------------------------------
 ; uh2_frame: one frame, by its type. While a field block is being gathered only its CONTINUATION frames may come, in a
-;   row on its stream (6.10); the server's first frame is its SETTINGS (3.4); a PUSH_PROMISE answers our ENABLE_PUSH 0
+;   row on its stream (6.10); the server's first frame is its SETTINGS (3.4) - (C5) a GOAWAY there breaks that rule, but it says
+;   why the server wants no connection, and the requests hear its code -; a PUSH_PROMISE answers our ENABLE_PUSH 0
 ;   (8.4) and a CONTINUATION with no block gathered (6.10) are PROTOCOL_ERROR; an extension's frame is ignored (4.1).
 ;   The handlers' contract - In: rbx = conn, r12 = uh2, r13 = the payload, r14d = its length, r15d = the stream, esi =
 ;   the flags; called with rsp 16-aligned. Out: eax = 0 (go on), 1 (the connection closed). Clobbers the caller-saved
@@ -2721,7 +2738,7 @@ uh2_frame:
     test    dword [r12 + uh2.flags], UH2F_SETTINGS_SEEN
     jnz     .dispatch
     cmp     edi, H2_SETTINGS
-    jne     .protocol                       ; the server's preface is a SETTINGS frame (3.4)
+    jne     .no_preface                     ; the server's preface is a SETTINGS frame (3.4)
     test    esi, H2_FLAG_ACK
     jnz     .protocol
 .dispatch:
@@ -2788,6 +2805,22 @@ uh2_frame:
     cmp     r15d, [r12 + uh2.block_stream]
     jne     .protocol
     call    uh2_continuation
+    jmp     .out
+.no_preface:
+    cmp     edi, H2_GOAWAY
+    jne     .protocol
+    cmp     r14d, 8
+    jb      .protocol
+    mov     eax, [r13 + 4]
+    bswap   eax                             ; the server's code
+    mov     esi, -HTTPASM_ERROR_HTTP11_REQUIRED
+    cmp     eax, H2_HTTP_1_1_REQUIRED
+    je      .said                           ; (uh2_goaway's rule)
+    CODE_ERROR rax, HTTPASM_ERROR_CONNECTION_ENDED
+    mov     esi, eax
+.said:
+    mov     edi, H2_PROTOCOL_ERROR
+    call    uh2_conn_end
     jmp     .out
 .protocol:
     mov     edi, H2_PROTOCOL_ERROR
@@ -2913,7 +2946,7 @@ uh2_data:
 .malformed:
     mov     rdi, r15
     mov     esi, H2_PROTOCOL_ERROR
-    mov     edx, -EPROTO
+    mov     edx, -(HTTPASM_ERROR_PROTOCOL + H2_PROTOCOL_ERROR)
     call    uh2_stream_error
     jmp     .out
 .content_length:
@@ -2937,7 +2970,7 @@ uh2_data:
 .stream_flow:
     mov     rdi, r15
     mov     esi, H2_FLOW_CONTROL_ERROR
-    mov     edx, -EPROTO
+    mov     edx, -(HTTPASM_ERROR_PROTOCOL + H2_FLOW_CONTROL_ERROR)
     call    uh2_stream_error
     jmp     .out
 .flow:
@@ -3159,7 +3192,7 @@ uh2_gather:
 ;     answer come to more together than one list may (UH2_LIST_SIZE): HEAD_TOO_LARGE, for a server could send them without an end; a final one is kept,
 ;     HEAD's answer gets NO_BODY whatever it says (RFC 9110 9.3.2), and a content-length past max_response cancels the
 ;     stream now (-EMSGSIZE), before its octets come; with END_STREAM the answer is whole (uh2_answer);
-;   - after the final head, trailers (httpasm_h2_trailers), which must end the stream (8.1: else malformed, -EPROTO);
+;   - after the final head, trailers (httpasm_h2_trailers), which must end the stream (8.1: else malformed: PROTOCOL_ERROR);
 ;     then the answer is whole.
 ;   (C3a step 2) A final head that does not end its stream: a streamed post's goes to head() now (uh2_stream_head: its
 ;   body streams, not bounded by max_response), and its trailers' END_STREAM is the body's end, to its reader (uh2_deliver),
@@ -3349,7 +3382,7 @@ uh2_section:
 .open_trailers:
     mov     rdi, r14
     call    free wrt ..plt
-    mov     edx, -EPROTO                    ; a second HEADERS that does not end the stream
+    mov     edx, -(HTTPASM_ERROR_PROTOCOL + H2_PROTOCOL_ERROR)  ; a second HEADERS that does not end the stream
     jmp     .stream_protocol
 .malformed_block:
     ; eax = -rule: the request answers -(HTTPASM_ERROR_RULE + rule)
@@ -3687,7 +3720,7 @@ uh2_whole_ahead:
 
 ; -----------------------------------------------------------------------------
 ; uh2_priority: PRIORITY (6.3; deprecated, 5.3.2) - uh2_frame's handler contract: ignored, but on stream 0 a
-;   PROTOCOL_ERROR, and a length other than 5 its stream's FRAME_SIZE_ERROR (the request -EPROTO).
+;   PROTOCOL_ERROR, and a length other than 5 its stream's FRAME_SIZE_ERROR (the request hears that code).
 ; -----------------------------------------------------------------------------
 align 16
 uh2_priority:
@@ -3703,7 +3736,7 @@ uh2_priority:
     jz      .out                            ; (eax 0: not a stream of ours open)
     mov     rdi, rax
     mov     esi, H2_FRAME_SIZE_ERROR
-    mov     edx, -EPROTO
+    mov     edx, -(HTTPASM_ERROR_PROTOCOL + H2_FRAME_SIZE_ERROR)
     call    uh2_stream_error
     jmp     .out
 .protocol:
@@ -3716,12 +3749,14 @@ uh2_priority:
 ; -----------------------------------------------------------------------------
 ; uh2_rst: RST_STREAM (6.4) - uh2_frame's handler contract. On stream 0, or an idle one, PROTOCOL_ERROR; a length other
 ;   than 4, FRAME_SIZE_ERROR. A stream that is gone: ignored. REFUSED_STREAM says the server did not process it (8.7):
-;   it goes again, (C5) a few times (uh2_unserved); any other code ends its request with -ECONNRESET (no RST of ours: 5.4.2) - but HTTP_1_1_REQUIRED
+;   it goes again, (C5) a few times (uh2_unserved); any other code ends its request with that code, -(HTTPASM_ERROR_STREAM_RESET + it: no RST
+;   of ours: 5.4.2) - but HTTP_1_1_REQUIRED
 ;   in the place of an answer (C5), as IIS sends it for NTLM and Negotiate: -HTTPASM_ERROR_HTTP11_REQUIRED, for the caller to ask over HTTP/1.1.
-;   (C3a step 2) A streamed body's stream (UST_HEAD: its head went to head()) never goes again, whatever the code - a
-;   second head() would break its contract -: it ends -ECONNRESET, its reader hearing it after what the stream holds
-;   (uh2_end). (C3b) Nor does an upload one of whose pieces went back to its caller (UST_PIECED): its body could not
-;   go again whole.
+;   A stream whose answer began never goes again, whatever the code. (C3a step 2: a streamed body's, for a second head() would
+;   break its contract. (C5) And one whose answer is held whole: a server that says of a request it answered that it did nothing
+;   of it is wrong in one of the two, and .NET's handler does not send it again either.) It ends with the code, its reader
+;   hearing it after what the stream holds (uh2_end). (C3b) Nor does an upload one of whose pieces went back to its caller
+;   (UST_PIECED): its body could not go again whole.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_rst:
@@ -3743,9 +3778,9 @@ uh2_rst:
     bswap   eax
     cmp     eax, H2_REFUSED_STREAM
     jne     .reset
-    ; (Step 2) its head went to head(), or (C3b) a piece of its upload went back to its caller: never sent again - a
-    ; second head() would break its contract, and the body could no longer go whole.
-    test    dword [r15 + usend.stream], UST_HEAD | UST_PIECED
+    test    dword [r15 + usend.h2_flags], UH2S_FINAL
+    jnz     .reset
+    test    dword [r15 + usend.stream], UST_PIECED
     jnz     .reset
     mov     rdi, [rbx + UPX + upx.pool]
     mov     rsi, r15
@@ -3753,12 +3788,14 @@ uh2_rst:
     jmp     .done
 .reset:
     mov     rdi, r15
-    mov     esi, -ECONNRESET
     cmp     eax, H2_HTTP_1_1_REQUIRED
-    jne     .code_known
-    test    dword [r15 + usend.h2_flags], UH2S_FINAL
-    jnz     .code_known                     ; (C5) after its answer's head the code says nothing any more
+    jne     .code
     mov     esi, -HTTPASM_ERROR_HTTP11_REQUIRED
+    test    dword [r15 + usend.h2_flags], UH2S_FINAL
+    jz      .code_known                     ; (C5) after its answer's head it is a code like any other
+.code:
+    CODE_ERROR rax, HTTPASM_ERROR_STREAM_RESET
+    mov     esi, eax
 .code_known:
     call    uh2_end                         ; (step 2: uh2_fail_request's for an answer that did not stream)
 .done:
@@ -3782,7 +3819,8 @@ uh2_rst:
 ;   MAX_CONCURRENT_STREAMS limits the streams we open; INITIAL_WINDOW_SIZE moves every open stream's send window by the
 ;   change (6.9.2: below 0 allowed; past 2^31 - 1, like the value itself, FLOW_CONTROL_ERROR); MAX_FRAME_SIZE outside
 ;   2^14 .. 2^24 - 1 is a PROTOCOL_ERROR, else our frames' largest payload; MAX_HEADER_LIST_SIZE is recorded; others
-;   are ignored. Then the ACK (6.5.3). The pump at the turn's end uses what opened.
+;   are ignored. (C5) The first ends the time in which a hundred streams are all: with no word of streams in it there is no limit, and what
+;   it leaves waiting is spread (UH2F_SPREADS). Then the ACK (6.5.3; one too many: uh2_count_ack). The pump at the turn's end uses what opened.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_settings:
@@ -3797,7 +3835,10 @@ uh2_settings:
     div     ecx
     test    edx, edx
     jnz     .frame_size
-    or      dword [r12 + uh2.flags], UH2F_SETTINGS_SEEN
+    test    dword [r12 + uh2.flags], UH2F_SETTINGS_SEEN
+    jnz     .setting
+    or      dword [r12 + uh2.flags], UH2F_SETTINGS_SEEN | UH2F_SPREADS
+    mov     dword [r12 + uh2.max_streams], 0xFFFFFFFF
 .setting:
     cmp     r14d, 6
     jb      .applied
@@ -3856,6 +3897,9 @@ uh2_settings:
     mov     [r12 + uh2.peer_frame], edx
     jmp     .setting
 .applied:
+    call    uh2_count_ack
+    test    eax, eax
+    jnz     .calm
     mov     rdi, rbx
     mov     esi, H2_FRAME_HEADER
     call    ha_output_reserve
@@ -3883,6 +3927,9 @@ uh2_settings:
     or      rax, 1                          ; (never 0, which says that there is no tunnel)
     mov     [r12 + uh2.path], rax
     jmp     .done
+.calm:
+    mov     edi, H2_ENHANCE_YOUR_CALM
+    jmp     .error
 .frame_size:
     mov     edi, H2_FRAME_SIZE_ERROR
     jmp     .error
@@ -3901,8 +3948,47 @@ uh2_settings:
     ret
 
 ; -----------------------------------------------------------------------------
+; uh2_count_ack: (C5) one acknowledgment more that the server has us write. A SETTINGS or a PING costs it nine octets, and it may send
+;   them for as long as it likes: from one that reads none of the answers they would gather here without an end (CVE-2019-9512, CVE-2019-9515).
+;   So they are counted, and once UH2_ACKS_MOST of them were written and the first of these could not leave, the connection ends
+;   (ENHANCE_YOUR_CALM, as our server ends such a client): twice as many may wait, never more. Those that left count no more: a
+;   server that pings at every round trip of a long upload, as gRPC's do to find their window, gets each answer behind content
+;   that keeps the output full for hours. Nor does it count what a single turn brought: that goes to the socket first.
+;   In: rbx = conn, r12 = uh2; called with rsp 16-aligned. Out: eax = 0 (counted), 1 (too many). Clobbers the
+;   caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+uh2_count_ack:
+    cmp     dword [r12 + uh2.acks], UH2_ACKS_MOST
+    jb      .count
+    sub     rsp, 8                          ; aligned for the call
+    mov     rdi, rbx
+    call    uh2_flush
+    add     rsp, 8
+    test    eax, eax
+    jnz     .counted                        ; a send that failed says so again at the turn's end
+    mov     rax, [r12 + uh2.left]
+    cmp     rax, [r12 + uh2.acks_from]
+    jbe     .too_many                       ; not an octet of the first one went
+    mov     dword [r12 + uh2.acks], 0
+.count:
+    cmp     dword [r12 + uh2.acks], 0
+    jne     .counted
+    mov     rax, [rbx + conn.wlen]          ; the first of a thousand: it begins behind what waits now
+    sub     rax, [rbx + conn.wsent]
+    add     rax, [r12 + uh2.left]
+    mov     [r12 + uh2.acks_from], rax
+.counted:
+    inc     dword [r12 + uh2.acks]
+    xor     eax, eax
+    ret
+.too_many:
+    mov     eax, 1
+    ret
+
+; -----------------------------------------------------------------------------
 ; uh2_ping: PING (6.7) - uh2_frame's handler contract. On a stream, PROTOCOL_ERROR; a length other than 8,
-;   FRAME_SIZE_ERROR. Answered with the same octets and ACK. (C3c) An ACK whose octets name our keep-alive ping's
+;   FRAME_SIZE_ERROR. Answered with the same octets and ACK (one too many: uh2_count_ack). (C3c) An ACK whose octets name our keep-alive ping's
 ;   count (uh2_ping_send) ends that ping's wait (UH2F_PING off; the octets read just now restart the delay); any
 ;   other ACK - none of ours awaited, another payload - is ignored: RFC 9113 6.7 makes no error of it.
 ; -----------------------------------------------------------------------------
@@ -3916,6 +4002,9 @@ uh2_ping:
     xor     eax, eax
     test    esi, H2_FLAG_ACK
     jnz     .ack
+    call    uh2_count_ack
+    test    eax, eax
+    jnz     .calm
     mov     rdi, rbx
     mov     esi, H2_FRAME_HEADER + 8
     call    ha_output_reserve
@@ -3943,6 +4032,9 @@ uh2_ping:
     jne     .out                            ; another payload: not our ping's ACK, ignored
     and     dword [r12 + uh2.flags], ~UH2F_PING
     jmp     .out
+.calm:
+    mov     edi, H2_ENHANCE_YOUR_CALM
+    jmp     .error
 .no_memory:
     mov     edi, H2_INTERNAL_ERROR
     jmp     .error
@@ -4001,10 +4093,11 @@ uh2_ping_send:
 ;   FRAME_SIZE_ERROR. No new stream starts here from now on, and the connection leaves its slot (a request for the
 ;   member dials anew); the streams past its last stream id were not processed, so they go again elsewhere, as the
 ;   queue does (uh2_unserved, uh2_requeue); those at or below it finish here, and the connection closes when none is left
-;   (uh2_settle). A later GOAWAY may only lower the last id. (C3a step 2) A streamed body's stream past it - a server
-;   that answered a stream it says it did not process - is not sent again (its head went to head()): it ends
-;   -ECONNRESET (uh2_end); (C3b) so does an upload one of whose pieces went back to its caller (UST_PIECED). (C5) With the code
+;   (uh2_settle). A later GOAWAY may only lower the last id. (C3a step 2, C5) A stream past it whose answer began - the
+;   server answered what it says it did not process - is not sent again (uh2_rst's rule): it ends with
+;   the GOAWAY's code (uh2_end); (C3b) so does an upload one of whose pieces went back to its caller (UST_PIECED). (C5) With the code
 ;   HTTP_1_1_REQUIRED nothing goes again: streams and queue end -HTTPASM_ERROR_HTTP11_REQUIRED, but the one whose answer had begun.
+;   The newest GOAWAY's code is kept (uh2.goaway_error): a stream that the connection's end meets open hears it (ha_uh2_fail).
 ; -----------------------------------------------------------------------------
 align 16
 uh2_goaway:
@@ -4016,10 +4109,14 @@ uh2_goaway:
     mov     eax, [r13]
     bswap   eax
     and     eax, H2_MAX_WINDOW              ; the last stream id (its reserved bit ignored)
-    cmp     dword [r13 + 4], H2_HTTP_1_1_REQUIRED << 24     ; (big-endian)
+    mov     ecx, [r13 + 4]
+    bswap   ecx                             ; the code
+    cmp     ecx, H2_HTTP_1_1_REQUIRED
     jne     .code_known
     or      dword [r12 + uh2.flags], UH2F_LOWER
 .code_known:
+    CODE_ERROR rcx, HTTPASM_ERROR_CONNECTION_ENDED
+    mov     [r12 + uh2.goaway_error], ecx
     call    uh2_going_away
     xor     eax, eax
     jmp     .out
@@ -4037,7 +4134,8 @@ uh2_goaway:
 ; -----------------------------------------------------------------------------
 ; uh2_going_away: (uh2_goaway's work, for HTTP/3's GOAWAY too: C4a) the server takes no stream past an id: no new one starts
 ;   here from now on (UH2F_GOAWAY, the slot left), the open ones past it - never processed - go again elsewhere ((C5) a few
-;   times: uh2_unserved), or end -ECONNRESET where they may not (a head already delivered, a piece already given back). The
+;   times: uh2_unserved), or end where they may not (an answer that began, a piece already given back): with its code, or
+;   -ECONNRESET over HTTP/3, whose GOAWAY has none. The
 ;   queue goes elsewhere too, and nothing is counted: a server that ends its connections after so many requests moves it often. Over
 ;   HTTP/3 each of those is reset first (H3_REQUEST_CANCELLED): QUIC would go on sending its content. (C5) Under UH2F_LOWER
 ;   none goes again: uh2_goaway says what they hear.
@@ -4076,20 +4174,22 @@ uh2_going_away:
 .unlink:
     mov     rdi, r13
     call    uh2_unlink
+    test    dword [r13 + usend.h2_flags], UH2S_FINAL
+    jnz     .once
+    ; (C5) An upload's pieces that went back do not matter: its caller may have it whole still, for HTTP/1.1.
+    mov     esi, -HTTPASM_ERROR_HTTP11_REQUIRED
     test    dword [r12 + uh2.flags], UH2F_LOWER
-    jnz     .lower
-    test    dword [r13 + usend.stream], UST_HEAD | UST_PIECED
-    jnz     .streamed                       ; (step 2) its head went to head(), (C3b) or a piece: never sent again
+    jnz     .ended
+    test    dword [r13 + usend.stream], UST_PIECED
+    jnz     .once
     mov     rdi, r14
     mov     rsi, r13
     call    uh2_unserved
     jmp     .next
-.lower:
-    ; (C5) An upload's pieces that went back do not matter: its caller may have it whole still, for HTTP/1.1.
-    mov     esi, -HTTPASM_ERROR_HTTP11_REQUIRED
-    test    dword [r13 + usend.stream], UST_HEAD
-    jz      .ended
-.streamed:
+.once:
+    mov     esi, [r12 + uh2.goaway_error]
+    test    esi, esi
+    jnz     .ended
     mov     esi, -ECONNRESET
 .ended:
     mov     rdi, r13
@@ -4108,7 +4208,7 @@ uh2_going_away:
 ; uh2_window: WINDOW_UPDATE (6.9) - uh2_frame's handler contract. A length other than 4 is a FRAME_SIZE_ERROR. On
 ;   stream 0 the connection's send window grows (an increment of 0 a PROTOCOL_ERROR; past 2^31 - 1, FLOW_CONTROL_ERROR);
 ;   on a stream of ours, that stream's (0: its PROTOCOL_ERROR; past the maximum: its FLOW_CONTROL_ERROR - both the
-;   stream's errors, the request -EPROTO); an idle stream's is a PROTOCOL_ERROR, a stream that is gone ignored. The
+;   stream's errors, which its request hears); an idle stream's is a PROTOCOL_ERROR, a stream that is gone ignored. The
 ;   pump at the turn's end sends what opened.
 ; -----------------------------------------------------------------------------
 align 16
@@ -4151,13 +4251,13 @@ uh2_window:
 .stream_protocol:
     mov     rdi, rax
     mov     esi, H2_PROTOCOL_ERROR
-    mov     edx, -EPROTO
+    mov     edx, -(HTTPASM_ERROR_PROTOCOL + H2_PROTOCOL_ERROR)
     call    uh2_stream_error
     jmp     .out
 .stream_flow:
     mov     rdi, rax
     mov     esi, H2_FLOW_CONTROL_ERROR
-    mov     edx, -EPROTO
+    mov     edx, -(HTTPASM_ERROR_PROTOCOL + H2_FLOW_CONTROL_ERROR)
     call    uh2_stream_error
     jmp     .out
 .frame_size:
@@ -4415,14 +4515,27 @@ uh2_stream_error:
 ; -----------------------------------------------------------------------------
 ; uh2_conn_error: a connection error of ours (5.4.1): GOAWAY with the code - its last stream id 0: no stream of the
 ;   server's was processed - sent as far as the socket takes it now, then the connection fails (ha_uh2_fail, UF_NONE:
-;   its requests -EPROTO, or again elsewhere where they may be).
+;   its requests hear the code, -(HTTPASM_ERROR_PROTOCOL + it), or go again elsewhere where they may). But INTERNAL_ERROR says that
+;   there was no memory for an answer of ours: no fault of the server's, and they hear -ENOMEM.
 ;   In: rbx = conn, r12 = uh2, edi = the code. Out: eax = 1 (closed).
 ;   Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_conn_error:
-    push    r13                             ; one push: aligned for the calls
+    mov     esi, -ENOMEM
+    cmp     edi, H2_INTERNAL_ERROR
+    je      uh2_conn_end
+    mov     esi, edi
+    CODE_ERROR rsi, HTTPASM_ERROR_PROTOCOL
+    ; ... and falls into uh2_conn_end.
+
+; uh2_conn_end: ... the same, but its requests hear esi.
+uh2_conn_end:
+    push    r13
+    push    r14
+    sub     rsp, 8                          ; two pushes + 8: aligned for the calls
     mov     r13d, edi
+    mov     r14d, esi
     mov     rdi, rbx
     mov     esi, H2_FRAME_HEADER + 8
     call    ha_output_reserve
@@ -4444,10 +4557,12 @@ uh2_conn_error:
     call    uh2_flush                       ; (what does not go now never will: the connection closes)
 .fail:
     mov     rdi, rbx
-    mov     esi, -EPROTO
+    mov     esi, r14d
     mov     edx, UF_NONE
     call    ha_uh2_fail
     mov     eax, 1
+    add     rsp, 8
+    pop     r14
     pop     r13
     ret
 
@@ -4474,6 +4589,8 @@ uh2_conn_error:
 ;   (C3a step 2) An open stream's failure goes through uh2_end: a streamed body's reader that waits on its caller
 ;   hears it after what the stream holds, the record waiting detached - but at the worker's end (UH2_ABORT) every
 ;   stream ends now, what it holds dropped.
+;   (C5) A connection that the server ended after its GOAWAY fails with the GOAWAY's code, whether its end showed as a close, a reset or a send
+;   that failed: that is what the server had to say of it.
 ;   In: rdi = conn (with its block), esi = the error, edx = the kind. Clobbers the caller-saved registers. Keeps rbx,
 ;   rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -4531,6 +4648,14 @@ ha_uh2_fail:
     mov     rdx, rbx
     call    ha_up_member_rest
 .detach:
+    mov     eax, [r12 + uh2.goaway_error]
+    test    eax, eax
+    jz      .said                           ; (nearly always)
+    cmp     ebp, -ECONNRESET
+    cmove   ebp, eax
+    cmp     ebp, -EPIPE
+    cmove   ebp, eax
+.said:
     mov     r13, [r12 + uh2.streams]
     mov     rax, [r12 + uh2.queue]
     mov     [rsp], rax

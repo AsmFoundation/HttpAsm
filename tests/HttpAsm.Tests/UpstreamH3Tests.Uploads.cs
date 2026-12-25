@@ -567,7 +567,7 @@ public sealed unsafe partial class UpstreamH3Tests
 
     /// <summary>
     /// Every end of a stream with pieces out gives them back with that end's status: the caller's cancel (-ECANCELED, the
-    /// stream reset), the server's reset (-ECONNRESET), the connection's end (-ECONNRESET). The server's STOP_SENDING ends
+    /// stream reset), the server's reset (its code), the connection's end (the close's code). The server's STOP_SENDING ends
     /// the content alone: the pieces come back -ECANCELED, a later one too, and the answer still comes. The origin's window
     /// holds the content, so nothing of the pieces' ends is ever acknowledged.
     /// </summary>
@@ -575,9 +575,9 @@ public sealed unsafe partial class UpstreamH3Tests
     /// <param name="status">What the pieces come back with.</param>
     [Theory]
     [InlineData("cancel", Ecanceled)]
-    [InlineData("reset", Econnreset)]
+    [InlineData("reset", -(CodeError.StreamReset + H3Codes.InternalError))]
     [InlineData("stop", Ecanceled)]
-    [InlineData("close", Econnreset)]
+    [InlineData("close", -(CodeError.ConnectionEnded + H3Codes.NoError))]
     [Requirement("RFC9114-4.1.1-1#1")]
     public void GivesPiecesBackWhenTheirStreamEnds(string end, int status)
     {
@@ -790,7 +790,7 @@ public sealed unsafe partial class UpstreamH3Tests
     /// A request the server says it did not process (H3_REQUEST_REJECTED, RFC 9114 4.1.1) goes again, an upload only while
     /// none of its pieces went back: then on a new stream, whole, from its first piece. The rejection stops both directions,
     /// in either order: a STOP_SENDING with that code read first gives no piece back. Once a piece went back the body cannot
-    /// go again, and the upload fails -ECONNRESET.
+    /// go again, and the upload fails with the rejection's code.
     /// </summary>
     /// <param name="stopFirst">The STOP_SENDING goes before the reset.</param>
     /// <param name="pieceBack">A small piece went first, and back.</param>
@@ -827,7 +827,7 @@ public sealed unsafe partial class UpstreamH3Tests
             if (pieceBack)
             {
                 call.WaitHead();
-                Assert.Equal(Econnreset, call.HeadError);
+                Assert.Equal(CodeError.Reset(H3Codes.RequestRejected), call.HeadError);
                 call.WaitSent(2);
                 Assert.Equal(0, call.SentPieces[0].Status);
                 Assert.True(call.SentPieces[1].Status < 0);

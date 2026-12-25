@@ -251,7 +251,8 @@ public sealed class HttpClientErrorTests
     }
 
     /// <summary>A server that says of a request each time that it did not process it (HTTP/2's REFUSED_STREAM, or a GOAWAY that takes no stream) is asked three times more, by .NET's handler and by
-    /// ours; then the request fails, with the same kind.</summary>
+    /// ours; then the request fails, with the same kind. The code inside is REFUSED_STREAM's in ours whichever way the server said it, for that is what a program needs to know: nothing was done, and it may ask again. .NET's has the last
+    /// GOAWAY's there, which says why the server closed its connection, NO_ERROR as a rule.</summary>
     /// <param name="goAway">The server answers with GOAWAY rather than with RST_STREAM.</param>
     /// <returns>The test.</returns>
     [Theory]
@@ -282,7 +283,8 @@ public sealed class HttpClientErrorTests
             using HttpClient client = SideBySide.Client(which);
             using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{origin.Port}/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
             var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, TestContext.Current.CancellationToken));
-            Assert.True(failure is { HttpRequestError: HttpRequestError.HttpProtocolError, InnerException: HttpIOException { HttpRequestError: HttpRequestError.HttpProtocolError } }, $"{which}: {failure}");
+            long code = goAway && which == SideBySideHandler.DotNet ? H2Peer.NoError : H2Peer.RefusedStream;
+            Assert.True(failure is { HttpRequestError: HttpRequestError.HttpProtocolError, InnerException: HttpProtocolException told } && told.ErrorCode == code, $"{which}: {failure}");
             Assert.True(Volatile.Read(ref asked) == 4, $"{which} asked {asked} times");
         }
     }

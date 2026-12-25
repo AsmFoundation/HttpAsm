@@ -1910,7 +1910,8 @@ struc uh2
                                 ; connection's stream limit (HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS)
     .next_id:           resd 1  ; the next stream's id (odd: a client's, RFC 9113 5.1.1)
     .last_id:           resd 1  ; GOAWAY's last stream id (2^31 - 1 until one came)
-    .max_streams:       resd 1  ; the server's SETTINGS_MAX_CONCURRENT_STREAMS (no limit until it sets one)
+    .max_streams:       resd 1  ; the server's SETTINGS_MAX_CONCURRENT_STREAMS (no limit unless it sets one; (C5) UH2_STREAMS_FIRST from the
+                                ; connection's opening until its first SETTINGS)
     .peer_window:       resd 1  ; its SETTINGS_INITIAL_WINDOW_SIZE: a new stream's send window
     .peer_frame:        resd 1  ; its SETTINGS_MAX_FRAME_SIZE: our frames' largest payload
     .peer_list:         resd 1  ; its SETTINGS_MAX_HEADER_LIST_SIZE (advisory: recorded)
@@ -1931,12 +1932,17 @@ struc uh2
     .first_window:      resd 1  ; (C4h) the window a stream begins with where that is not our SETTINGS': UH2_FAR_WINDOW, once the
                                 ; server is known to be far; 0: as they say
     .ready:             resd 1  ; (C4h) its streams marked UH2S_READY: only inside a turn, whose end answers them
-    .ready_pad:         resd 1
+    .goaway_error:      resd 1  ; (C5) once the server's GOAWAY came (HTTP/2's, which says why), the error its code makes: what the streams
+                                ; hear that end with the connection; 0: none came
     .path:              resq 1  ; (C5) through a proxy's tunnel, where the kernel's round trip ends at the proxy: how long the server took to
                                 ; acknowledge our SETTINGS (us); until it did, less than 0: when they went, its sign turned; 0: no tunnel
     .secret:            resq 1  ; (C5) requests' credentials (UST_SECRET) stand among the output's first octets, up to here, in HEADERS that wait or
                                 ; that left: wiped as the output empties (uh2_flush), grows or goes (connection.asm); 0: none. (The output
                                 ; is one buffer for as long as the connection lives: nothing else would ever write over them for sure)
+    .left:              resq 1  ; (C5) the octets of output that left it since the connection opened: to the socket, or sealed into TLS's records
+    .acks_from:         resq 1  ; (C5) where the first of the acknowledgments that .acks counts begins, in octets of output since then
+    .acks:              resd 1  ; (C5) acknowledgments of the server's SETTINGS and PINGs written from there on (uh2_count_ack)
+    .acks_pad:          resd 1
     .left_due:          resq 1  ; (C5) while it dials: when it is given up, the request that began it having left (uh2_left); 0: that one waits yet
 endstruc
 ; Sizes of both multiplexed protocols (C4a: here from uh2.asm)
@@ -1944,6 +1950,7 @@ UH2_LIST_SIZE       equ 65536       ; our SETTINGS_MAX_HEADER_LIST_SIZE: .NET's 
 UH2_SPACE           equ 65536       ; the decoder's strings: a list within UH2_LIST_SIZE fits
 UH2_FIELDS          equ HTTPASM_CLIENT_FIELDS       ; a section's records (conn.fields' room)
 UH2_UNSERVED_AGAIN  equ 3           ; (C5) a request that its server did not process goes again this many times: .NET's MaxConnectionFailureRetries
+UH2_ACKS_MOST       equ 1000        ; (C5) acknowledgments written behind one that cannot leave: .NET's bound for what waits, and nghttp2's
 UH2_LEFT_MS         equ 5000        ; (C5) a dial goes on this long without the request that began it: .NET's PendingConnectionTimeoutOnRequestCompletion
 UH2_REQUEST_FIELDS  equ HTTPASM_CLIENT_FIELDS - 4   ; a request head's fields parsed back: room for 4 pseudo-fields
 ; uh2.flags
@@ -2108,6 +2115,9 @@ struc uqw
 endstruc
 ; (C4d) The flags with which a member may have several connections for streams on one worker
 UP_MULTIPLE         equ HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS | HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS
+UH2_STREAMS_FIRST   equ 100     ; (C5) the streams an HTTP/2 connection opens before its server said how many it takes: what RFC 9113 6.5.2 asks every
+                                ; server to allow, and .NET's number. One that allows a hundred refuses the 101st, and a refused upload whose pieces
+                                ; went back to their caller cannot go again
 ; ha_uh2_fail's kinds beyond up_fail's own - upstream.asm's UF_NONE (0), UF_DIAL (1) and UF_UNSENT (2), which it takes too
 UH2_TIMEOUT         equ 3       ; the response window passed: its streams fail (-ETIMEDOUT), its queue goes elsewhere
 UH2_ABORT           equ 4       ; the worker ends: every request on it fails with the error, none is sent again
@@ -2295,6 +2305,17 @@ US_PINNED           equ 14      ; (C5) idle, but for one request alone, which na
     jle     %%told
     sub     %1, HTTPASM_ERROR_CONNECT
 %%told:
+%endmacro
+; CODE_ERROR r64, whose: (C5) an HTTP/2 or HTTP/3 error code becomes the error that tells it: -(whose + the code), whose one of
+; HTTPASM_ERROR_STREAM_RESET, _CONNECTION_ENDED and _PROTOCOL. A code past what has room there (QUIC's have 62 bits) is told as
+; HTTPASM_ERROR_CODE_OTHER. In: the code, zero-extended. Out: the error in the same register, as its 32-bit half reads it. Clobbers the flags.
+%macro CODE_ERROR 2
+    cmp     %1, HTTPASM_ERROR_CODE_OTHER
+    jbe     %%fits
+    mov     %1, HTTPASM_ERROR_CODE_OTHER
+%%fits:
+    add     %1, %2
+    neg     %1
 %endmacro
 ; Defaults of httpasm_upstream_options (DESIGN.md, phase G: Caddy's settings for the homelab's
 ; applications, which fastrun's activators depend on)

@@ -2784,7 +2784,7 @@ static int origin_steps(int run, httpasm_server *client)
     if (result == 0)
         result = origin_get(client, &os_acks, 0, 200, 0);
     if (result == 0)
-        result = origin_get(client, &os_goaway, -EPROTO, 0, 0);
+        result = origin_get(client, &os_goaway, -(HTTPASM_ERROR_PROTOCOL + 1), 0, 0);  /* PROTOCOL_ERROR: DATA on stream 0 */
     if (result == 0)
         result = origin_get(client, &os_reset, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_CONTENT_LENGTH), 0, 0);
     if (result == 0)

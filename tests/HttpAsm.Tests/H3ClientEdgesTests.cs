@@ -21,10 +21,10 @@ public sealed class H3ClientEdgesTests
     /// <summary>-EINVAL.</summary>
     private const int Einval = -22;
 
-    /// <summary>-EPROTO: the client's answer when it closed the connection for the server's breach.</summary>
+    /// <summary>-EPROTO: the client's answer when the server broke QUIC's rules, or chose another protocol.</summary>
     private const int Eproto = -71;
 
-    /// <summary>-ECONNRESET: the server ended the connection.</summary>
+    /// <summary>-ECONNRESET: the server ended the connection, and HTTP/3 gave no code.</summary>
     private const int Econnreset = -104;
 
     /// <summary>-ENOTCONN: every send after the connection's end.</summary>
@@ -281,7 +281,7 @@ public sealed class H3ClientEdgesTests
                 AssertOk(client);
                 break;
             default:
-                Assert.Equal(Eproto, client.Send("GET", "/reset-control").Result);
+                Assert.Equal(CodeError.Broken(H3Codes.ClosedCriticalStream), client.Send("GET", "/reset-control").Result);
                 AssertClosedWith(server, H3Codes.ClosedCriticalStream);
                 break;
         }
@@ -364,19 +364,19 @@ public sealed class H3ClientEdgesTests
 
         if (name == "rounds-to-the-end")
         {
-            Assert.Equal(Eproto, client.Send("GET", "/rounds-end").Result);
+            Assert.Equal(CodeError.Broken(H3Codes.QpackEncoderStreamError), client.Send("GET", "/rounds-end").Result);
             AssertClosedWith(server, H3Codes.QpackEncoderStreamError);
             return;
         }
 
         Assert.Equal(0, client.Send("GET", "/first-half").Result);
-        Assert.Equal(Eproto, client.Send("GET", "/second-half").Result);
+        Assert.Equal(CodeError.Broken(H3Codes.QpackEncoderStreamError), client.Send("GET", "/second-half").Result);
         AssertClosedWith(server, H3Codes.QpackEncoderStreamError);
     }
 
     /// <summary>
     /// The server stopping our control stream (STOP_SENDING on stream 2: a control stream may not end, RFC 9114 6.2.1):
-    /// the client closes with H3_CLOSED_CRITICAL_STREAM, the request in flight answering -EPROTO.
+    /// the client closes with H3_CLOSED_CRITICAL_STREAM, the request in flight answering that.
     /// </summary>
     [Fact]
     [Requirement("RFC9114-6.2.1-2#6")]
@@ -386,7 +386,7 @@ public sealed class H3ClientEdgesTests
         using var server = new H3ScriptServer((s, r) => Assert.Equal(0, s.Connection.StopStream(2, H3Codes.NoError)), settings: []);
         using HttpsClientConfig config = H3ClientTests.ClientConfig();
         using AsmClient client = Connect(server, config);
-        Assert.Equal(Eproto, client.Send("GET", "/").Result);
+        Assert.Equal(CodeError.Broken(H3Codes.ClosedCriticalStream), client.Send("GET", "/").Result);
         AssertClosedWith(server, H3Codes.ClosedCriticalStream);
         Assert.Equal(Enotconn, client.Send("GET", "/").Result);
     }
@@ -396,8 +396,8 @@ public sealed class H3ClientEdgesTests
     /// not HTTP/3's: -ECONNRESET); QUIC's idle timeout - the server's 300 ms, and no timeout_ms of the client's to end the
     /// wait first - (-ETIMEDOUT); a close that comes while the client idles, found by the next call's first round
     /// (-ENOTCONN, nothing sent, and again); a close under a call that answered one request of two (that answer
-    /// kept, the other -ECONNRESET); a breach of ours followed by the server's close in the same flight - the client's
-    /// own end stands (-EPROTO), the close changing nothing; the server's stateless reset (RFC 9000 10.3: the token its
+    /// kept, the other the close's code); a breach of the server's followed by its close in the same flight - the client's
+    /// own end stands (H3_FRAME_UNEXPECTED), the close changing nothing; the server's stateless reset (RFC 9000 10.3: the token its
     /// transport parameters gave, at a datagram's end) under a request (-ECONNRESET); and (C5) a GOAWAY that comes while
     /// the client idles and takes no more requests (RFC 9114 5.2: -ENOTCONN, nothing sent, the connection closed), and a
     /// server that refuses the client behind the handshake, before any request: with its alert's code, which a new
@@ -498,12 +498,12 @@ public sealed class H3ClientEdgesTests
             case "under-a-call":
                 (string, string)[] none = [];
                 (int result, ClientResult[] answers) = client.SendMany([("GET", "/a", 0u, none), ("GET", "/b", 0u, none)]);
-                Assert.Equal(Econnreset, result);
+                Assert.Equal(CodeError.Ended(H3Codes.NoError), result);
                 Assert.Equal((0, "ok"), (answers[0].Result, answers[0].Text));
-                Assert.Equal(Econnreset, answers[1].Result);
+                Assert.Equal(CodeError.Ended(H3Codes.NoError), answers[1].Result);
                 break;
             default:
-                Assert.Equal(Eproto, client.Send("GET", "/").Result);
+                Assert.Equal(CodeError.Broken(H3Codes.FrameUnexpected), client.Send("GET", "/").Result);
                 break;
         }
 
@@ -737,7 +737,7 @@ public sealed class H3ClientEdgesTests
         }, settings: []);
         using HttpsClientConfig config = H3ClientTests.ClientConfig();
         using AsmClient client = Connect(server, config);
-        Assert.Equal(Eproto, client.Send("GET", "/").Result);
+        Assert.Equal(CodeError.Broken(H3Codes.FrameUnexpected), client.Send("GET", "/").Result);
         AssertClosedWith(server, H3Codes.FrameUnexpected);
     }
 
@@ -840,7 +840,7 @@ public sealed class H3ClientEdgesTests
 
     /// <summary>A server that allows the client no unidirectional stream (initial_max_streams_uni 0) leaves HTTP/3 no
     /// control stream (RFC 9114 6.2.1): the client closes with H3_GENERAL_PROTOCOL_ERROR - as our server answers a client
-    /// that does the same - and the connect fails (-EPROTO). The close comes at the handshake's end, before it is
+    /// that does the same - and the connect fails with that code. The close comes at the handshake's end, before it is
     /// confirmed: in Handshake packets it goes as APPLICATION_ERROR (0x0c, RFC 9000 10.2.3: an application's code is not
     /// shown there), in 1-RTT ones as itself, and the server takes whichever packet its datagram holds first.</summary>
     [Fact]
@@ -851,7 +851,7 @@ public sealed class H3ClientEdgesTests
         parameters.InitialMaxStreamsUni = 0;
         using var server = new H3ScriptServer(Ok, settings: [], parameters: parameters);
         using HttpsClientConfig config = H3ClientTests.ClientConfig();
-        Assert.Equal(Eproto, AsmClient.ConnectQuic(server.Port, config).Error);
+        Assert.Equal(CodeError.Broken(H3Codes.GeneralProtocolError), AsmClient.ConnectQuic(server.Port, config).Error);
         server.Await(e => e.Kind == QuicApi.EventClosed && (e.Flags & QuicApi.EfPeer) != 0
                           && (e.A == H3Codes.GeneralProtocolError || e.A == 0x0c), "the client's close");
     }

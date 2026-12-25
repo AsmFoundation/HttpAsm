@@ -40,8 +40,8 @@
 ; (ha_uh3_grant); a reader that waits holds the server back at the window's width.
 ;
 ; Errors (RFC 9114 8): a frame out of place or broken, a section QPACK cannot decode, a critical stream's end close the
-; connection with their code (uh3_conn_error), its requests ending -EPROTO; a malformed answer ends alone
-; (H3_MESSAGE_ERROR); the server's reset ends its request -ECONNRESET, but H3_REQUEST_REJECTED goes again, as what GOAWAY
+; connection with their code (uh3_conn_error), which its requests hear; a malformed answer ends alone
+; (H3_MESSAGE_ERROR); the server's reset ends its request with the reset's code, but H3_REQUEST_REJECTED goes again, as what GOAWAY
 ; left untaken does (ha_uh2_goaway).
 ;
 ; Registers: rbx = the connection, r12 = its block, r13 = the worker's HTTP/3 side (struc uqw) in the routines below the
@@ -1578,9 +1578,9 @@ uh3_tickets:
 ; uh3_connected: the handshake completed (CONNECTED: the protocol ALPN chose). "h3" is the one this client speaks: another
 ;   the configuration offered beside it is refused, as TLS over TCP refuses a protocol its member cannot use (UH2_REFUSED,
 ;   -EPROTO, QUIC's no_application_protocol: RFC 9001 8.1). Then our control stream (RFC 9114 6.2.1) - a server that lets us
-;   open no unidirectional stream leaves HTTP/3 none: refused alike, H3_GENERAL_PROTOCOL_ERROR, for the next connection
-;   would meet the same -, and the connection is the engine's (US_H2): its queue's windows run from now, and the turn's
-;   end starts it.
+;   open no unidirectional stream leaves HTTP/3 none: refused alike, H3_GENERAL_PROTOCOL_ERROR ((C5) which is what its requests
+;   hear), for the next connection would meet the same -, and the connection is the engine's (US_H2): its queue's windows run
+;   from now, and the turn's end starts it.
 ;   (C4e) After early data: the server took it (EF_EARLY), and its streams are the connection's as they are, their windows running from
 ;   now; or it did not (EF_REJECTED: the core reset them all), and HTTP/3 starts over - the control stream, and the requests from the
 ;   queue's head, before those that waited -, by the server's new settings alone (RFC 9001 4.6.2).
@@ -1671,10 +1671,12 @@ uh3_connected:
     xor     eax, eax
     jmp     .out
 .no_control:
+    mov     dword [rsp], -(HTTPASM_ERROR_PROTOCOL + HTTPASM_H3_GENERAL_PROTOCOL_ERROR)
     mov     esi, HTTPASM_H3_GENERAL_PROTOCOL_ERROR
     mov     edx, 1                          ; an application's close
     jmp     .refused
 .not_h3:
+    mov     dword [rsp], -EPROTO
     mov     esi, QUIC_NO_APPLICATION_PROTOCOL
     xor     edx, edx                        ; a transport's
 .refused:
@@ -1683,7 +1685,7 @@ uh3_connected:
     xor     r8d, r8d
     call    httpasm_quic_close
     mov     rdi, rbx
-    mov     esi, -EPROTO
+    mov     esi, [rsp]
     mov     edx, UH2_REFUSED
     call    ha_uh2_fail
     mov     eax, 1
@@ -1695,7 +1697,8 @@ uh3_connected:
 ; uh3_closed: the connection ended (CLOSED: a its code, flags HTTPASM_QUIC_EF_*), as the engine hears a connection's end:
 ;   the idle timeout -ETIMEDOUT; a stateless reset, or the server's close, -ECONNRESET - but its CONNECTION_REFUSED (RFC 9000
 ;   5.2.2: a server too busy to accept) and no version in common -ECONNREFUSED; our own core's close -EPROTO: the server
-;   broke QUIC's rules. TLS's alert (CRYPTO_ERROR + the alert, RFC 9001 4.8) its code, -(HTTPASM_ERROR_TLS_ALERT + alert [+
+;   broke QUIC's rules. (C5) Where its HTTP/3 closed an open connection, the code: -(HTTPASM_ERROR_CONNECTION_ENDED + it). TLS's alert
+;   (CRYPTO_ERROR + the alert, RFC 9001 4.8) its code, -(HTTPASM_ERROR_TLS_ALERT + alert [+
 ;   HTTPASM_ERROR_TLS_PEER for the server's]): the next connection would meet the same, so every request on this one fails
 ;   with it (UH2_REFUSED), as TLS over TCP does - (C4e) and no session of the member's is offered again (ha_kept_forget).
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Out: eax = 1 (closed). Clobbers the caller-saved registers.
@@ -1728,12 +1731,20 @@ uh3_closed:
     cmove   esi, edi
     jmp     uh3_lost
 .application:
-    cmp     qword [r15 + httpasm_quic_event.a], HTTPASM_H3_VERSION_FALLBACK
+    mov     rax, [r15 + httpasm_quic_event.a]
+    mov     rdx, rax
+    cmp     dword [rbx + conn.state], US_H2
+    jne     .why                            ; inside the handshake the dial failed, as with a server that closes in TLS's over TCP
+    CODE_ERROR rax, HTTPASM_ERROR_CONNECTION_ENDED
+    mov     esi, eax
+.why:
+    cmp     rdx, HTTPASM_H3_VERSION_FALLBACK
     jne     uh3_lost
     test    dword [r12 + uh2.flags], UH2F_RACE
     jz      uh3_lost
+    mov     r9d, esi                        ; (which the call leaves alone)
     call    ha_race_lowered                 ; (C4c) "The peer should retry over HTTP/1.1" (RFC 9114 8.1): over TCP
-    mov     esi, -ECONNRESET
+    mov     esi, r9d
     jmp     uh3_lost
 .alert:
     lea     esi, [rdx + HTTPASM_ERROR_TLS_ALERT]
@@ -1784,21 +1795,23 @@ uh3_away:
 
 ; -----------------------------------------------------------------------------
 ; uh3_conn_error: a connection error of HTTP/3's or QPACK's (RFC 9114 8; RFC 9204 6): the connection closes with the code as
-;   an application's error - its CONNECTION_CLOSE sent as it closes (ha_uh3_closing) - and what it carried ends -EPROTO, or
-;   goes again where a broken connection's may.
+;   an application's error - its CONNECTION_CLOSE sent as it closes (ha_uh3_closing) - and what it carried ends with it,
+;   -(HTTPASM_ERROR_PROTOCOL + the code), or goes again where a broken connection's may.
 ;   In: rbx, r12, edi = the code; called with rsp 16-aligned. Out: eax = 1 (closed). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 uh3_conn_error:
     sub     rsp, 8
     mov     esi, edi
+    CODE_ERROR rdi, HTTPASM_ERROR_PROTOCOL
+    mov     [rsp], edi
     lea     rdi, [r12 + uh3.side + h3c.conn]
     mov     edx, 1                          ; an application's error
     xor     ecx, ecx                        ; no reason phrase
     xor     r8d, r8d
     call    httpasm_quic_close              ; (-1 when closing already: the first close stands)
     mov     rdi, rbx
-    mov     esi, -EPROTO
+    mov     esi, [rsp]
     mov     edx, UF_NONE
     call    ha_uh2_fail
     mov     eax, 1
@@ -2880,8 +2893,8 @@ uh3_stopped:
 
 ; -----------------------------------------------------------------------------
 ; uh3_reset: the server reset an answer (STREAM_RESET: b its code). Our side ends too (H3_REQUEST_CANCELLED: nothing of the
-;   request is wanted now), and the request ends -ECONNRESET - but one the server says it did not process
-;   (H3_REQUEST_REJECTED, RFC 9114 4.1.1) goes again, (C5) a few times, unless its answer's head was delivered or a piece of its
+;   request is wanted now), and the request ends with that code, -(HTTPASM_ERROR_STREAM_RESET + it) - but one the server says it did not process
+;   (H3_REQUEST_REJECTED, RFC 9114 4.1.1) goes again, (C5) a few times, unless its answer began or a piece of its
 ;   upload went back: REFUSED_STREAM's rule (uh2_rst). (C4c) So does one it would serve over a lower version alone (H3_VERSION_FALLBACK),
 ;   to a raced member: over TCP. (C5) Where the member has none, and no answer began, it ends -HTTPASM_ERROR_HTTP11_REQUIRED.
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Clobbers the caller-saved registers.
@@ -2915,7 +2928,9 @@ uh3_reset:
     jz      .ends
     lock or dword [r15 + usend.stream], UST_LOWER
 .again:
-    test    dword [r15 + usend.stream], UST_HEAD | UST_PIECED
+    test    dword [r15 + usend.h2_flags], UH2S_FINAL
+    jnz     .ends
+    test    dword [r15 + usend.stream], UST_PIECED
     jnz     .ends
     mov     rdi, [rbx + UPX + upx.pool]
     mov     rsi, r15
@@ -2929,12 +2944,14 @@ uh3_reset:
     jmp     .out
 .ends:
     mov     rdi, r15
-    mov     esi, -ECONNRESET
     cmp     r13, HTTPASM_H3_VERSION_FALLBACK
-    jne     .code_known
-    test    dword [r15 + usend.h2_flags], UH2S_FINAL
-    jnz     .code_known
+    jne     .code
     mov     esi, -HTTPASM_ERROR_HTTP11_REQUIRED
+    test    dword [r15 + usend.h2_flags], UH2S_FINAL
+    jz      .code_known
+.code:
+    CODE_ERROR r13, HTTPASM_ERROR_STREAM_RESET
+    mov     esi, r13d
 .code_known:
     call    ha_uh2_end
 .out:

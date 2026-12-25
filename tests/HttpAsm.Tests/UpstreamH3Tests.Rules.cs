@@ -412,7 +412,8 @@ public sealed unsafe partial class UpstreamH3Tests
         {
             using var engine = new H2Engine();
             Assert.Equal("1 /before", Ask(engine, toGood, "/before"));
-            Assert.Equal(Eproto, Get(engine, toBad).Error);
+            Assert.Equal(CodeError.Broken(breach switch { "encoder" => H3Codes.QpackEncoderStreamError, "decoder" => H3Codes.QpackDecoderStreamError, _ => H3Codes.QpackDecompressionFailed }),
+                Get(engine, toBad).Error);
             Assert.Equal("1 /after", Ask(engine, toGood, "/after"));
             End(good, 1);
             Assert.Equal("2 /new", Ask(engine, toGood, "/new"));
@@ -430,7 +431,7 @@ public sealed unsafe partial class UpstreamH3Tests
 
     /// <summary>
     /// A server that breaks HTTP/3's framing, its streams' rules or QPACK's ends the connection with the code RFC 9114 or
-    /// 9204 gives it - the origin reads it in the client's CONNECTION_CLOSE -, and the request -EPROTO.
+    /// 9204 gives it - the origin reads it in the client's CONNECTION_CLOSE -, and the request hears the same.
     /// </summary>
     /// <param name="breach">What the server does.</param>
     /// <param name="code">The code.</param>
@@ -558,7 +559,7 @@ public sealed unsafe partial class UpstreamH3Tests
         Against(origin, upstream =>
         {
             using var engine = new H2Engine();
-            Assert.Equal(Eproto, Get(engine, upstream).Error);
+            Assert.Equal(CodeError.Broken((ulong)code), Get(engine, upstream).Error);
             QuicSeen closed = origin.Await(e => e.Kind == QuicApi.EventClosed, "the close", 1);
             Assert.Equal((ulong)code, closed.A);
             Assert.NotEqual(0u, closed.Flags & QuicApi.EfApplication);
@@ -902,7 +903,7 @@ public sealed unsafe partial class UpstreamH3Tests
                 peer.Flush();
             });
             two.Wait();
-            Assert.Equal(closes ? (-104, "") : (0, "2 /2"), (two.Error, two.BodyText));
+            Assert.Equal(closes ? (CodeError.Ended(H3Codes.InternalError), "") : (0, "2 /2"), (two.Error, two.BodyText));
             for (int i = 0; i < 3; i++)
             {
                 wait[i].Wait();
@@ -994,11 +995,47 @@ public sealed unsafe partial class UpstreamH3Tests
     }
 
     /// <summary>
+    /// (M5's client, C5) A GOAWAY that leaves out a stream whose answer had begun: what the server did of that request nobody can say, so it does not go again. HTTP/3's GOAWAY has no code to tell: -ECONNRESET, to a request whose answer
+    /// was to come whole and to the reader of a streamed one. What comes next goes over a new connection.
+    /// </summary>
+    /// <param name="streamed">The answer streams.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EndsWhatAGoawayLeavesOutInItsAnswer(bool streamed)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH3Origin((peer, request) =>
+        {
+            if (peer.Number > 1)
+            {
+                peer.Answer(request.Stream, "again"u8.ToArray());
+                return;
+            }
+
+            peer.Write(request.Stream, [.. peer.Head(request.Stream, (":status", "200")), .. H3Peer.Data([1, 2, 3])], fin: false);
+            peer.Flush();
+            peer.Write(peer.Control!.Value, H3Wire.Value(H3.Goaway, 0), fin: false);
+        }, settings: RawH3Origin.NoSettings);
+        Against(origin, upstream =>
+        {
+            using var engine = new StreamEngine(1);
+            StreamCall begun = streamed ? engine.Post(upstream, "/begun", pull: true) : engine.PostWhole(upstream, "/begun");
+            begun.WaitHead();
+            Assert.Equal(Econnreset, begun.HeadError == 0 ? begun.ReadToEnd(100) : begun.HeadError);
+            StreamCall next = engine.PostWhole(upstream, "/next");
+            next.WaitHead();
+            Assert.Equal("again", next.WholeBody);
+            Assert.Equal(["/begun", "/next"], origin.Peers().SelectMany(p => p.Requests).Select(r => r.Path));
+        });
+    }
+
+    /// <summary>
     /// A stream the server resets (RFC 9114 4.1.1): H3_REQUEST_REJECTED was not processed and goes again - a POST with its
-    /// body too -; any other code ends the request -ECONNRESET, a GET's and a POST's alike, neither sent a second time: before its
+    /// body too -; any other code ends the request with it, a GET's and a POST's alike, neither sent a second time: before its
     /// head, and in the middle of a streamed body, whose reader first gets what came. (C5) One sent back to TCP
-    /// (H3_VERSION_FALLBACK), which this member does not speak, ends with a code of its own, for its caller to ask over HTTP/1.1 -
-    /// unless its answer had begun.
+    /// (H3_VERSION_FALLBACK), which this member does not speak, ends with an error of its own, for its caller to ask over HTTP/1.1 -
+    /// unless its answer had begun. And one whose answer had begun is not sent again for a rejection either, streamed or not.
     /// </summary>
     [Fact]
     [Requirement("RFC9114-4.1.1-6#2", "RFC9114-4.1.1-6#3")]
@@ -1023,6 +1060,9 @@ public sealed unsafe partial class UpstreamH3Tests
                 case "/lower":
                     peer.Connection.ResetStream(id, UpstreamRaceTests.VersionFallback);
                     break;
+                case "/past":
+                    peer.Connection.ResetStream(id, (1UL << 62) - 1);           // (no room: told as the largest that has)
+                    break;
                 case "/late":
                     peer.Write(id, [.. peer.Head(id, (":status", "200")), .. H3Peer.Data([1, 2, 3])], fin: false);
                     peer.Flush();
@@ -1041,18 +1081,20 @@ public sealed unsafe partial class UpstreamH3Tests
             H2Call post = engine.Send(upstream, "POST", "/rejected", "kept"u8.ToArray());
             post.Wait();
             Assert.Equal((0, "kept"), (post.Error, post.BodyText));
-            Assert.Equal(Econnreset, Get(engine, upstream, "/reset").Error);
+            Assert.Equal(CodeError.Reset(H3Codes.InternalError), Get(engine, upstream, "/reset").Error);
             H2Call once = engine.Send(upstream, "POST", "/reset", "once"u8.ToArray());
             once.Wait();
-            Assert.Equal(Econnreset, once.Error);
+            Assert.Equal(CodeError.Reset(H3Codes.InternalError), once.Error);
             Assert.Equal(-UpstreamPinTests.Http11Required, Get(engine, upstream, "/lower").Error);
-            Assert.Equal(Econnreset, Get(engine, upstream, "/late").Error);
+            Assert.Equal(CodeError.Reset(CodeError.Other), Get(engine, upstream, "/past").Error);
+            Assert.Equal(CodeError.Reset(UpstreamRaceTests.VersionFallback), Get(engine, upstream, "/late").Error);
+            Assert.Equal(CodeError.Reset(H3Codes.RequestRejected), Get(engine, upstream, "/held").Error);
             using var streams = new StreamEngine(1);
             StreamCall call = streams.Post(upstream, "/middle", pull: true);
             call.WaitHead();
             Assert.Equal((0, 200), (call.HeadError, call.Status));
-            Assert.Equal(Econnreset, call.ReadToEnd(100));
-            Assert.Equal(["/rejected", "/rejected", "/rejected", "/reset", "/reset", "/lower", "/late", "/middle"],
+            Assert.Equal(CodeError.Reset(H3Codes.RequestRejected), call.ReadToEnd(100));
+            Assert.Equal(["/rejected", "/rejected", "/rejected", "/reset", "/reset", "/lower", "/past", "/late", "/held", "/middle"],
                 origin.Peers().SelectMany(p => p.Requests).Select(r => r.Path));     // (a connection for each engine's worker)
         });
     }

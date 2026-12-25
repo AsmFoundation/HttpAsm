@@ -966,7 +966,7 @@ public sealed class HttpClientDecompressionTests
             await Task.Delay(100, ct);
             Assert.False(copy.IsCompleted);
             given.Dispose();
-            await Assert.ThrowsAsync<ObjectDisposedException>(() => copy.WaitAsync(TimeSpan.FromSeconds(10), ct));
+            await Assert.ThrowsAsync<HttpIOException>(() => copy.WaitAsync(TimeSpan.FromSeconds(10), ct));
 
             await using Stream stream = await client.GetStreamAsync(url, ct);
             byte[] zeros = new byte[1 << 20];
@@ -978,8 +978,8 @@ public sealed class HttpClientDecompressionTests
     }
 
     /// <summary>
-    /// A disposal from another thread wakes a read or a copy that waits for the body, which fails with <see cref="ObjectDisposedException"/>, whether the response is disposed or its stream; after it nothing can be read, and
-    /// a second disposal does nothing.
+    /// A disposal from another thread wakes a read or a copy that waits for the body, which fails with an <see cref="IOException"/> as with .NET's handler, whether the response is disposed or its stream; after it nothing can be read,
+    /// and that is an <see cref="ObjectDisposedException"/>; a second disposal does nothing.
     /// </summary>
     /// <param name="how">What waits.</param>
     /// <param name="response">Whether the response is disposed, not the stream.</param>
@@ -1019,7 +1019,7 @@ public sealed class HttpClientDecompressionTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => stream.CopyToAsync(Stream.Null, ct));
         IDisposable end = response ? answer : stream;
         end.Dispose();
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => waiting.WaitAsync(TimeSpan.FromSeconds(10), ct));
+        await Assert.ThrowsAsync<HttpIOException>(() => waiting.WaitAsync(TimeSpan.FromSeconds(10), ct));
         Assert.False(stream.CanRead);
         Assert.Throws<ObjectDisposedException>(() => stream.Read(read));
         await Assert.ThrowsAsync<ObjectDisposedException>(() => stream.ReadAsync(read, ct).AsTask());

@@ -1341,7 +1341,7 @@ internal sealed partial class WorkersEngine : IClientEngine
             else if (ProxyErrors.Is(error))
                 pending.Completion?.TrySetException(ProxyErrors.Failure(error, pending.Origin.Way, timed));
             else
-                pending.Completion?.TrySetException(Errors.Failure(error, $"HttpAsm's client engine failed the request {WhereTo(pending.Origin)}", timed, quic: pending.Origin.Kind is ProtocolKind.Http3));
+                pending.Completion?.TrySetException(Errors.Failure(error, $"HttpAsm's client engine failed the request {WhereTo(pending.Origin)}", timed, pending.Origin.Kind));
             return;
         }
         var content = ResponseBuilder.Content(new ReadOnlySpan<byte>(response->Body, checked((int)response->BodyLength)));
