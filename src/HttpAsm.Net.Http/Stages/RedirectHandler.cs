@@ -97,8 +97,7 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
                 request.Options.Set(RequestMarks.CredentialsWithheld, true);
             }
 
-            // Issue the redirected request - unless nobody waits for it any more: an engine that has begun one lets the server carry it out.
-            Errors.ThrowIfCancelled(cancellationToken);
+            // Issue the redirected request. (Not where nobody waits for it any more: HttpConnectionHandler asks the token before every sending.)
             response = await _innerHandler.SendAsync(request, async, cancellationToken).ConfigureAwait(false);
         }
 
