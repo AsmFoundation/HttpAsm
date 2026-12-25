@@ -98,6 +98,8 @@ Measured on one core of a Xeon E5-2690 v2 against .NET's own handler, `SocketsHt
 | 2026-12-19 | **One HTTP/2 connection for an origin; one for each worker is an option.** On four cores one connection cost less CPU in every scenario; a connection a worker brings 1 MiB answers 1.29 times faster. |
 | 2026-12-22 | **HTTP/3 is raced against TCP from an origin's first request on,** where .NET's handler waits for an Alt-Svc answer. TLS over TCP waits for QUIC a little longer than the round trip that the TCP connect measured, so an origin with HTTP/3 computes one handshake (see [The upstream client](engine/upstream.md)). |
 | 2026-12-22 | **Early data is an option, off:** whoever watches the network can repeat what went in it. |
+| 2026-12-24 | **Who asks for a request's cookies takes no lock.** Three stores were built, alike but for their readers. One of four threads needs 191 ns for a request with ten cookies where readers look at a version number, 863 under the writers' spinlock, 443 under a `pthread_rwlock_t`, and 4,612 with .NET's `CookieContainer` (see [Cookies](http/cookies.md)). |
+| 2026-12-24 | **A Location is read as browsers read it, and followed only where that is safe.** Servers write what no grammar allows, so no octet of it is refused. But a way from https to http, another scheme, a user before the host and a host that hides a delimiter are the caller's to judge, and the function says which it was (see [Redirects](http/redirects.md)). |
 | 2026-12-24 | **What nobody disposed goes with the garbage collector,** as with .NET's own handler: a forgotten response gives back its connection or stream, a forgotten handler its threads and connections. |
 
 ## The ASP.NET Core server

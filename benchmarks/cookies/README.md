@@ -41,7 +41,7 @@ beside what .NET's own handler uses for them: `CookieContainer` and `Uri`.
 
 ```sh
 benchmarks/cookies/cookies.sh build                          # the program, the library, the rivals
-benchmarks/cookies/cookies.sh run --markdown report.md       # 21 rounds of 40 ms: some seven minutes
+benchmarks/cookies/cookies.sh run --markdown report.md       # 21 rounds of 40 ms: some six minutes
 benchmarks/cookies/cookies.sh run --only write --threads 4   # a part of it
 ```
 
