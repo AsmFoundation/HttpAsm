@@ -106,6 +106,9 @@ internal sealed class RequestScratch
     /// <summary>(C5) The target's form (HTTPASM_TARGET_*): the origin's, but where <see cref="Encode"/> wrote a whole URI.</summary>
     private byte _targetForm;
 
+    /// <summary>(C5) Where the URI's path and query begin in <see cref="Text"/>: with the target, or behind its authority where that is a whole URI. The cookies are chosen by them.</summary>
+    private int _path;
+
     /// <summary>(C5) Where a hop's credentials begin in <see cref="Text"/>, the last of what is used there; <see cref="_used"/> without any. What <see cref="Wipe"/> wipes.</summary>
     private int _secrets;
 
@@ -170,6 +173,7 @@ internal sealed class RequestScratch
             Append("http://");
             Append(origin.Authority);
         }
+        _path = _used;
         Append(request.RequestUri!.PathAndQuery);
         _targetLength = _used - _target;
         (_authority, _authorityLength) = Append(asked ?? origin.Authority);
@@ -406,7 +410,7 @@ internal sealed class RequestScratch
         Append(separator);
         while (true)
         {
-            var length = cookies.Write(uri, Text.AsSpan(_target, _targetLength), Text.AsSpan(_used));
+            var length = cookies.Write(uri, Text.AsSpan(_path, _target + _targetLength - _path), Text.AsSpan(_used));
             if (length == 0)
             {
                 _used = start;                              // the separator goes with them

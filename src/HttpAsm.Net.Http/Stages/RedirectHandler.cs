@@ -170,7 +170,6 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
                     LocationLength = (uint)location.Length,
                     Next = text + length,
                     NextCapacity = (uint)(size - length),
-                    Flags = request.Content is null ? 0 : Native.RedirectContent,
                     Status = (ushort)response.StatusCode,
                     Method = RequestScratch.MethodIdOf(request.Method),
                     Followed = redirectCount,

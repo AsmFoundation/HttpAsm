@@ -379,6 +379,38 @@ public sealed class HttpClientCookieTests
         }
     }
 
+    /// <summary>
+    /// Behind a proxy that reads the request the head holds the whole URI, where the program set a Host header of its own: the cookies go by the URI's path there too, and by its host, never by that header.
+    /// </summary>
+    /// <param name="host">The program's Host header; null for none.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("other.example")]
+    public async Task GoByThePathBehindAProxyToo(string? host)
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in new[] { SideBySideHandler.DotNet, SideBySideHandler.Workers })
+        {
+            using var proxy = new ScriptedProxy(ProxyCases.Reading((_, _) => "HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/x\r\nContent-Length: 2\r\n\r\nok"));
+            using HttpClient client = ProxyCases.Client(which, ProxyCases.At(proxy));
+            foreach (string target in (string[])["/x/1", "/x/2?q", "/y", "/x"])
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, $"http://a.example{target}");
+                request.Headers.Host = host;
+                if (target == "/x")
+                {
+                    request.Headers.Add("Cookie", "own=1");
+                }
+
+                using HttpResponseMessage response = await client.SendAsync(request, Token);
+            }
+
+            Assert.Equal(["GET http://a.example/x/1 -", "GET http://a.example/x/2?q a=1", "GET http://a.example/y -", "GET http://a.example/x own=1; a=1"],
+                proxy.Heads.Select(head => $"{head[..head.IndexOf(" HTTP/", StringComparison.Ordinal)]} {head.Split("\r\n").FirstOrDefault(line => line.StartsWith("Cookie: ", StringComparison.OrdinalIgnoreCase))?[8..] ?? "-"}"));
+        }
+    }
+
     // ------------------------------------------------------------------------------------------------- whose cookies
 
     /// <summary>
