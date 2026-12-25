@@ -10441,8 +10441,8 @@ typedef struct httpasm_upstream_options {
     uint32_t connect_timeout_ms;        /* a dial that takes longer fails (the member rests);
                                            default 3000 */
     uint32_t response_timeout_ms;       /* the response head must come within this of the request
-                                           leaving, and a body must keep moving within it;
-                                           default 30000 */
+                                           leaving, and a body must keep moving within it, the
+                                           request's as well as the answer's; default 30000 */
     uint32_t keepalive_ms;              /* an idle connection closes after this; default 5000.
                                            Footgun: an activator that stops an idle application
                                            only once its connections close (fastrun's) is kept
