@@ -109,6 +109,40 @@ public sealed class HttpClientFactoryTests
         Assert.Equal(2, handler.Options.Workers);
     }
 
+    /// <summary>A scoped service of the application's, which knows whether somebody ended it.</summary>
+    private sealed class Scoped : IDisposable
+    {
+        /// <summary>Whether it was disposed.</summary>
+        public bool IsOver { get; private set; }
+
+        /// <summary>Ends it.</summary>
+        public void Dispose() => IsOver = true;
+    }
+
+    /// <summary>The delegate's provider is that of a scope which the factory makes for each handler, not the application's own: a scoped service can be resolved there - the application's provider, which validates its scopes here, would refuse it -, is
+    /// that handler's alone, and lives on when the application's provider is disposed. (The parameter's comment says so; until 2026-12-25 it said the opposite.)</summary>
+    [Fact]
+    public void GivesTheDelegateAScopeOfItsHandlers()
+    {
+        var given = new List<Scoped>();
+        var services = new ServiceCollection();
+        services.AddScoped<Scoped>();
+        foreach (string name in (string[])["one", "another"])
+            services.AddHttpClient(name).UseHttpAsm((_, sp) => given.AddRange(sp.GetRequiredService<Scoped>(), sp.GetRequiredService<Scoped>()));
+        using (ServiceProvider provider = services.BuildServiceProvider(validateScopes: true))
+        {
+            Assert.Throws<InvalidOperationException>(provider.GetRequiredService<Scoped>);
+            var factory = provider.GetRequiredService<IHttpMessageHandlerFactory>();
+            factory.CreateHandler("one");
+            factory.CreateHandler("another");
+        }
+
+        Assert.Same(given[0], given[1]);
+        Assert.Same(given[2], given[3]);
+        Assert.NotSame(given[0], given[2]);
+        Assert.All(given, service => Assert.False(service.IsOver));
+    }
+
     /// <summary>One handler for the client's life: the name's handler lifetime is infinite (another name keeps the
     /// factory's two minutes), and every client and handler of the name shares one HttpAsmHandler.</summary>
     [Fact]

@@ -144,8 +144,8 @@ internal sealed class RequestScratch
     /// needs it, since HEAD and CONNECT decide a response's framing.</summary>
     internal ushort MethodId { get; private set; }
 
-    /// <summary>The octets of the request's body, read whole (C0 and C1 carry whole bodies), which the writer frames
-    /// with Content-Length; null for a request without content (no framing at all).</summary>
+    /// <summary>The octets of a body that is at hand whole, which the writer frames
+    /// with Content-Length; null for a request without content (no framing at all), and for one whose content follows in pieces (the library frames that by itself).</summary>
     internal long? BodyLength { get; private set; }
 
     /// <summary>(C1) Whether the request's own Connection field asked to close (HttpRequestHeaders.ConnectionClose): the
@@ -219,7 +219,7 @@ internal sealed class RequestScratch
             // caller's: HTTPASM_ERROR_FRAMING_FIELD). Connection's "close" - HttpRequestHeaders.ConnectionClose - becomes
             // the writer's own close (HTTPASM_REQUEST_CLOSE, see CloseRequested); its other tokens name hop-by-hop
             // fields this client does not send, or an upgrade it does not make yet. Transfer-Encoding - chunked, from
-            // TransferEncodingChunked - goes: a body is read whole and framed by the writer from its octets. Until
+            // TransferEncodingChunked - goes: the writer frames a body by its length where that is known, and in chunks where it is not. Until
             // 2026-12-16 both were passed on, and the writer refused every such request.
             if (string.Equals(header.Key, "Connection", StringComparison.OrdinalIgnoreCase))
             {
@@ -429,7 +429,22 @@ internal sealed class RequestScratch
                 AppendCookies(cookies, uri!, separator);
             first = false;
         }
-        _fields[FieldCount++] = (n, nl, start, _used - start);
+        (start, var length) = Bare(start);
+        _fields[FieldCount++] = (n, nl, start, length);
+    }
+
+    /// <summary>(C5) The value that <see cref="Text"/> ends with, without the blanks around it. They are no part of it (RFC 9110 5.5): whoever reads a field drops them, and the library refuses the whole request for one, where .NET's handler
+    /// sends it. The program knows nothing of them: they come with a key that was read from a file, a list whose last value is empty, cookies with "; " behind each.</summary>
+    /// <param name="start">Where the value begins.</param>
+    /// <returns>Where it begins without them, and its octets then: none for one that is made of blanks.</returns>
+    private (int Offset, int Length) Bare(int start)
+    {
+        var end = _used;
+        while (start < end && Text[start] is (byte)' ' or (byte)'\t')
+            start++;
+        while (end > start && Text[end - 1] is (byte)' ' or (byte)'\t')
+            end--;
+        return (start, end - start);
     }
 
     /// <summary>(C5) The Cookie field of a request that has none of its own; no field where no cookie is for it.</summary>

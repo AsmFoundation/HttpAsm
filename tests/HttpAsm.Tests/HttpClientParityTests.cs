@@ -249,6 +249,68 @@ public sealed class HttpClientParityTests
         Assert.Contains("  x-mine: 1, 2\n", run.Server, StringComparison.Ordinal);
     }
 
+    /// <summary>What programs add to a request with blanks around it, or with nothing behind the last comma, and what a server reads: a field's value ends where its blanks begin (RFC 9110 5.5).</summary>
+    private static readonly (string Name, string[] Values, string Read)[] s_blanks =
+    [
+        ("X-Key", ["abc "], "abc"), ("X-Tabs", ["\t a \t b \t"], "a \t b"), ("X-List", ["a", ""], "a,"), ("X-Lists", ["", ""], ","), ("X-Nothing", [" "], ""), ("Cookie", ["a=1; b=2; "], "a=1; b=2;"),
+        ("User-Agent", [" a/1 "], "a/1"),
+    ];
+
+    /// <summary>(C5) A value with blanks around it goes out, as with .NET's handler, and is what it is without them. (Until 2026-12-25 the library refused every such request, "an HTTP rule was broken": a key read from a file with a space behind it was
+    /// enough.)</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task SendsAValueThatHasBlanksAroundIt()
+    {
+        Platform.RequireLinuxX64();
+        SideBySideRun run = await SideBySide.AgreeAsync(_ => UpstreamReply.Ok("ok"), SideBySide.Send(origin => WithBlanks(new HttpRequestMessage(HttpMethod.Post, origin) { Content = new StringContent("content") })));
+        Assert.All(s_blanks, field => Assert.Equal((field.Name, field.Read), (field.Name, run.Requests[0].Header(field.Name))));
+        Assert.Equal("c", run.Requests[0].Header("X-Of-Content"));
+    }
+
+    /// <summary>(C5) The same over HTTP/2 and HTTP/3, where no value may have such blanks (RFC 9113 8.2.1, RFC 9114 4.2), and with the handler's own cookies behind the program's.</summary>
+    /// <param name="version">The version, exactly.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("1.1")]
+    [InlineData("2.0")]
+    [InlineData("3.0")]
+    public async Task SendsAValueThatHasBlanksAroundItOverEveryProtocol(string version)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        using var origin = new HttpClientHttp3Tests.Http3Origin(pki, exchange => _ = exchange.Respond(200, string.Join('\n', exchange.Fields.Select(field => $"{field.Name.ToLowerInvariant()}: {field.Value}|")), ("Set-Cookie", "kept=1")));
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers, root: pki.Root);
+        string read = "";
+        foreach (string kept in (string[])["", "; kept=1"])
+        {
+            using HttpRequestMessage request = WithBlanks(new HttpRequestMessage(HttpMethod.Post, $"https://localhost:{origin.Port}/")
+            {
+                Version = Version.Parse(version), VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = new StringContent("content"),
+            });
+            using HttpResponseMessage response = await client.SendAsync(request, TestContext.Current.CancellationToken);
+            Assert.Equal((HttpStatusCode.OK, Version.Parse(version)), (response.StatusCode, response.Version));
+            read = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+            Assert.All(s_blanks.Where(field => field.Name != "Cookie"), field => Assert.Contains($"{field.Name.ToLowerInvariant()}: {field.Read}|", read, StringComparison.Ordinal));
+            Assert.Contains("x-of-content: c|", read, StringComparison.Ordinal);
+            Assert.Contains($"cookie: a=1; b=2;{(kept.Length == 0 ? "" : " " + kept)}|", read, StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>A request with every field of <see cref="s_blanks"/>, and one of its content's.</summary>
+    /// <param name="request">The request.</param>
+    /// <returns>The same.</returns>
+    private static HttpRequestMessage WithBlanks(HttpRequestMessage request)
+    {
+        foreach ((string name, string[] values, _) in s_blanks)
+        {
+            Assert.True(request.Headers.TryAddWithoutValidation(name, values), name);
+        }
+
+        request.Content!.Headers.Add("X-Of-Content", "\t c ");
+        return request;
+    }
+
     /// <summary>
     /// (C5) What a request says of a content that is not there, or has no octets, as .NET's handler says it: an empty one its length, whatever the method; none at all "Content-Length: 0" where the method defines content or is one that
     /// the standard does not have, which may, and nothing where it is GET, HEAD, OPTIONS or DELETE. Until 2026-12-25 ours said nothing for an empty content of DELETE's, nor for any method of a program's own.

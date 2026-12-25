@@ -18,9 +18,10 @@ namespace Microsoft.Extensions.DependencyInjection;
 /// handlers - stay in front of it), and sets the client's handler lifetime to <see cref="Timeout.InfiniteTimeSpan"/>:
 /// one handler, with its own worker threads and connection pools, for the client's whole life. The factory's default
 /// two-minute lifetime exists to pick up DNS changes by building a new handler; with HttpAsm that would start a new set
-/// of workers every two minutes, while the handler looks each host name up again once a minute and sends the requests behind that to where
-/// it leads by then, whether connections are open at the address of before or not. Set <see cref="HttpAsmClientOptions.ConnectionLifetime"/>, as .NET advises
-/// with <c>PooledConnectionLifetime</c>, where several servers stand behind one name or one address and the client is to come to each.
+/// of workers every two minutes, for nothing: the handler looks each host name up again once a minute, and sends the requests behind that to where
+/// it leads by then, whether connections are open at the address of before or not. So they follow a name that moves without a
+/// <see cref="HttpAsmClientOptions.ConnectionLifetime"/>, where .NET advises its <c>PooledConnectionLifetime</c> for that. It is
+/// for several servers behind one name or one address, that the client may come to each.
 /// </para>
 /// <para>
 /// The handlers end with the service provider: IHttpClientFactory never disposes a handler it holds active, not even when
@@ -74,8 +75,10 @@ public static class HttpAsmHttpClientBuilderExtensions
     /// <paramref name="configure"/> sets from the application's services (its configuration, a trust store it holds),
     /// one handler for the client's life.</summary>
     /// <param name="builder">The client's builder (<c>AddHttpClient</c>'s).</param>
-    /// <param name="configure">Sets the options of the handler from the services, once, when the factory builds it: the
-    /// provider is the factory's root one, so a scoped service resolved here outlives its scope.</param>
+    /// <param name="configure">Sets the options of the handler from the services, once, when the factory builds it. The
+    /// provider is that of a scope which the factory makes for each handler, so a scoped service resolved here is this handler's
+    /// alone and lives as long as it does. Footgun: with the infinite lifetime the factory never ends that scope, not even with
+    /// the application's provider, so nobody disposes such a service.</param>
     /// <returns><paramref name="builder"/>, for chaining.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="builder"/> or <paramref name="configure"/> is null.</exception>
     public static IHttpClientBuilder UseHttpAsm(this IHttpClientBuilder builder,
