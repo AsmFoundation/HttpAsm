@@ -82,6 +82,24 @@ static int zstd_empty_block(const uint8_t *in, size_t n)
     return 0;
 }
 
+/* zstd_to_come: where the frame in[0..n) is cut short in the middle of a raw block, the octets that this block has still to bring; else 0. */
+static size_t zstd_to_come(const uint8_t *in, size_t n)
+{
+    size_t at = ZSTD_frameHeaderSize(in, n);
+    while (!ZSTD_isError(at) && at + 3 <= n) {
+        uint32_t header = (uint32_t)in[at] | (uint32_t)in[at + 1] << 8 | (uint32_t)in[at + 2] << 16, type = header >> 1 & 3, size = header >> 3;
+        at += 3;
+        if (type == 1)
+            size = 1;
+        if (size > n - at)
+            return type == 0 ? size - (n - at) : 0;
+        if (type == 3 || (header & 1) != 0)
+            return 0;
+        at += size;
+    }
+    return 0;
+}
+
 /* zstd_frame_at: the frame of the body in[0..n) that a decoder stopped in which gave length octets before: its header in *h, its
  * first octet in *first and the content before it in *before; 0 when it cannot be told. A frame that the reference takes whole and that
  * ends after just so many octets has been passed, but for one with an empty compressed block, which HttpAsm never passes. */
@@ -112,7 +130,8 @@ static int zstd_frame_at(const uint8_t *in, size_t n, size_t length, ZSTD_FrameH
  *     before it, it refuses it as HttpAsm does (3.1.1.3: such a block has two sections, an octet each at the least). What it finds wrong
  *     behind such a block, a check say, it answers without a word of the octets that the same call had given before;
  *   - it tells a content of another size than the header's as corruption, and only at the frame's end: it gives the block that
- *     passes that size (but not the last one of a content that is too short), and goes on to the next as long as there is one;
+ *     passes that size (but not the last one of a content that is too short), a raw one as it comes, which HttpAsm refuses by its
+ *     header, and goes on to the next as long as there is one;
  *   - it takes an offset past Window_Size (3.1.1.4 does not) as far as its buffer reaches, which takes a frame that is
  *     no single segment and has content before the block that HttpAsm refused. */
 static int zstd_judge(const uint8_t *in, size_t n, coding_end theirs, coding_end ours)
@@ -131,7 +150,8 @@ static int zstd_judge(const uint8_t *in, size_t n, coding_end theirs, coding_end
         return 1;
     if (ours.answer == -HTTPASM_ERROR_CODING_CHECK && h.frameContentSize != ZSTD_CONTENTSIZE_UNKNOWN)
         return theirs.answer == -HTTPASM_ERROR_CODING_DATA ? ours.length <= theirs.length + (128 << 10) && theirs.length <= ours.length + (128 << 10)
-                                                           : theirs.answer == HTTPASM_DECODER_INPUT && theirs.length - before > h.frameContentSize;
+                                                           : theirs.answer == HTTPASM_DECODER_INPUT
+                                                                 && theirs.length - before + zstd_to_come(first, n - (size_t)(first - in)) > h.frameContentSize;
     if (ours.answer == -HTTPASM_ERROR_CODING_DATA && zstd_empty_block(first, n - (size_t)(first - in)))
         return theirs.answer < 0 || theirs.length >= ours.length;
     return ours.answer == -HTTPASM_ERROR_CODING_DATA && theirs.length >= ours.length && ours.length > before && h.windowSize != h.frameContentSize;
