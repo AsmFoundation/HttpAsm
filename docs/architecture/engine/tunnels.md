@@ -69,7 +69,8 @@ does not convince refuses the proxy there, and the requests hear `HTTPASM_ERROR_
   once. What a caller keeps for a dial it keeps under its last number, until the end is told.
 - **The next CONNECT takes the same connection where the proxy keeps it,** which NTLM needs: up to 64 KiB of the refusal's content are read out for that.
   squid keeps it. tinyproxy closes, and then a new connection takes over the dial with its requests, its place and what is left of its time.
-- **A proxy may close while the answer is on its way.** The same CONNECT goes once more, over a new connection.
+- **A proxy may close while the answer is on its way, or say something:** a 408 (Request Timeout) to a client that is silent for too long. Whatever it says then
+  answers no CONNECT, for none has left. The CONNECT goes over a new connection, and once more where the close met it on its way.
 - **A value that comes too late finds nobody** and is wiped: the dial's time is over, its request was cancelled, the server stops.
 - **After sixteen CONNECTs a refusal stands,** for a callback that gives the same wrong answer for ever.
 - **Interim answers (1xx) are dropped, 64 KiB of them at most** for one CONNECT, as a head may have: a proxy that says nothing else for ever is given up.
