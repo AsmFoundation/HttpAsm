@@ -195,7 +195,16 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
                 }
 
                 next = redirect.NextFlags;
-                return UriOf(buffer.Slice(length, (int)redirect.NextLength), redirect, requestUri);
+                Uri? nextUri = UriOf(buffer.Slice(length, (int)redirect.NextLength), redirect, requestUri);
+                // The library compares hosts by their octets, and knows neither IDNA nor an address's other forms: a server that writes its own name "bücher.example", where the request said "xn--bcher-kva.example", sends
+                // nobody away, and the fields that are its origin's go along.
+                if ((next & RedirectNextFlags.Crosses) != 0 && nextUri is not null
+                    && nextUri.Scheme == requestUri.Scheme && nextUri.Port == requestUri.Port && HttpConnectionHandler.HostOf(nextUri) == host)
+                {
+                    next &= ~RedirectNextFlags.Crosses;
+                }
+
+                return nextUri;
             }
         }
         finally
@@ -234,7 +243,7 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
     /// <param name="next">Its octets, as the library wrote them.</param>
     /// <param name="redirect">Where its host is among them.</param>
     /// <param name="requestUri">The answered request's URI.</param>
-    /// <returns>The URI; null for one whose host <see cref="Uri"/> does not take ("a!b"), which no name lookup could find: the answer is the caller's then.</returns>
+    /// <returns>The URI; null for one whose host <see cref="Uri"/> does not take ("a!b"), or has no name for (<see cref="HttpConnectionHandler.HostOrNull"/>), which no name lookup could find: the answer is the caller's then.</returns>
     private static Uri? UriOf(ReadOnlySpan<byte> next, in HttpAsmRedirect redirect, Uri requestUri)
     {
         ReadOnlySpan<byte> host = next.Slice((int)redirect.Authority, (int)redirect.HostLength);
@@ -252,7 +261,8 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
         string text = named is null
             ? Encoding.ASCII.GetString(next)
             : $"{Encoding.ASCII.GetString(next[..(int)redirect.Authority])}{named}{Encoding.ASCII.GetString(next[(int)(redirect.Authority + redirect.HostLength)..])}";
-        return Uri.TryCreate(text, UriKind.Absolute, out Uri? uri) ? uri : null;
+        // (The name is asked for here, where the answer is still there to be handed back: the next hop would find out with it gone. It costs nothing, for the URI keeps it.)
+        return Uri.TryCreate(text, UriKind.Absolute, out Uri? uri) && HttpConnectionHandler.HostOrNull(uri) is not null ? uri : null;
     }
 
     /// <summary>A host without its percent-encodings, for <see cref="Uri"/> to make A-labels of: servers write "http://bücher.example/" into a Location, and the library, which knows

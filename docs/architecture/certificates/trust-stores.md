@@ -23,7 +23,11 @@ and key; HttpAsm keeps the whole certificate, so its extensions are at hand for 
 | `httpasm_trust_store_load_system` | the system's trust: the distributions' bundles in Go's order - Debian and Ubuntu's `/etc/ssl/certs/ca-certificates.crt`, Fedora's, openSUSE's, CentOS's, Alpine's - and their directories |
 
 - **`SSL_CERT_FILE` and `SSL_CERT_DIR` choose** when set, read with `secure_getenv`, so a setuid program
-  ignores them.
+  ignores them: the first names the file that is read in the place of the bundles, the second folders that are read
+  besides.
+- **Footgun:** where a file was read and `SSL_CERT_DIR` is not set, no folder is. A root put beside the bundle, as a
+  file in `/etc/ssl/certs`, is trusted by OpenSSL (under its hash's name), Go and .NET, and not here until
+  the bundle is made anew (`update-ca-certificates`) or `SSL_CERT_DIR` names the folder.
 - **A damaged bundle trusts nothing:** a file whose PEM is malformed fails the load.
 - **Footgun:** `_load_system` reads the files on every call. Load once and keep the store.
 - **Footgun:** `httpasm_trust_store_free` frees only a store the library loaded, never one built in the

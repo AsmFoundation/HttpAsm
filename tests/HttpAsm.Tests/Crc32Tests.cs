@@ -29,6 +29,50 @@ public sealed unsafe class Crc32Tests
         return ~crc;
     }
 
+    /// <summary>The CRC-32 of two pieces joined, out of each one's own: the first one's times x^(8n), n the second's length, modulo the
+    /// polynomial. So it is known of a content that would take minutes to sum by its definition.</summary>
+    /// <param name="first">The first piece's checksum.</param>
+    /// <param name="second">The second's.</param>
+    /// <param name="length">The second's octets.</param>
+    /// <returns>The checksum of both.</returns>
+    internal static uint Joined(uint first, uint second, long length)
+    {
+        // a product modulo the polynomial, x^0 the highest bit of each factor
+        static uint Times(uint a, uint b)
+        {
+            uint product = 0;
+            for (int bit = 31; bit >= 0; bit--)
+            {
+                product ^= ((a >> bit) & 1) != 0 ? b : 0;
+                b = (b & 1) != 0 ? (b >> 1) ^ 0xEDB88320 : b >> 1;
+            }
+
+            return product;
+        }
+
+        for (uint power = 1u << (31 - 8); length != 0; length >>= 1, power = Times(power, power))
+        {
+            first = (length & 1) != 0 ? Times(first, power) : first;
+        }
+
+        return first ^ second;
+    }
+
+    /// <summary>The CRC-32 of a piece that comes many times, one behind the other.</summary>
+    /// <param name="piece">The piece.</param>
+    /// <param name="times">How many times.</param>
+    /// <returns>The checksum of all.</returns>
+    internal static uint Repeated(ReadOnlySpan<byte> piece, long times)
+    {
+        (uint all, uint some, long length) = (0, Reference(0, piece), piece.Length);
+        for (; times != 0; times >>= 1, some = Joined(some, some, length), length *= 2)
+        {
+            all = (times & 1) != 0 ? Joined(all, some, length) : all;
+        }
+
+        return all;
+    }
+
     /// <summary>The library's.</summary>
     /// <param name="crc">The checksum so far.</param>
     /// <param name="data">The octets, a page at the most: they end at an inaccessible one.</param>
@@ -78,6 +122,7 @@ public sealed unsafe class Crc32Tests
             Assert.Equal(whole, Library(Library(0, data.AsSpan(0, cut)), data.AsSpan(cut)));
         }
 
+        Assert.Equal(Reference(0, [.. data, .. data, .. data, .. data, .. data]), Repeated(data, 5));
         byte[] large = RandomNumberGenerator.GetBytes(200_000);
         fixed (byte* p = large)
         {

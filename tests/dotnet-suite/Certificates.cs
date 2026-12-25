@@ -4,7 +4,9 @@
 // .NET's come out of a package, for names under contoso.com, and its handlers are told to take whatever comes. HttpAsm's handler takes what a trusted root has signed for the name that was asked, and has no way around that.
 // So here a root is made when the first certificate is asked for, and every certificate names the machine itself: Shims.cs trusts the root where a test's callback would have waved the server through, and .NET's own handler, the
 // control, finds nothing changed. The names of contoso.com stay in the certificates too, for the tests that look for them.
+// The server that runs beside the tests (server/) is a process of its own and shows a certificate of the same root: run.sh has the root made once then (WriteRoot) and names its file in HTTPASM_SUITE_ROOT.
 // =============================================================================
+using System.IO;
 using System.Linq;
 using System.Net.NetworkInformation;
 using System.Security.Cryptography;
@@ -24,8 +26,8 @@ namespace System.Net.Test.Common
             /// <summary>Names that no resolver knows and tests ask for all the same, over connections that they make themselves.</summary>
             private static readonly string[] s_invented = ["doesntmatter", "foo", "foo.bar", "foo.com", "example.com", "www.example.com", "host", "server", "dummy", "a"];
 
-            /// <summary>The root of them all, with its key.</summary>
-            private static readonly X509Certificate2 s_root = MakeRoot();
+            /// <summary>The root of them all, with its key: the one of the file that HTTPASM_SUITE_ROOT names, else one that this process makes for itself.</summary>
+            private static readonly X509Certificate2 s_root = Environment.GetEnvironmentVariable("HTTPASM_SUITE_ROOT") is { Length: > 0 } path ? X509CertificateLoader.LoadPkcs12FromFile(path, null) : MakeRoot();
 
             /// <summary>One for each of .NET's five files.</summary>
             private static readonly X509Certificate2
@@ -61,6 +63,17 @@ namespace System.Net.Test.Common
             /// <summary>.NET has another one here, with an elliptic curve's key, for TLS 1.3: all of these have such a key.</summary>
             /// <returns>A copy with its key.</returns>
             public static X509Certificate2 GetSelfSigned13ServerCertificate() => new(s_selfSignedServer);
+
+            /// <summary>Makes a root for several processes, and says it to the machine's owner alone: whoever has the file signs what the tests trust.</summary>
+            /// <param name="path">The file, PKCS #12 without a password.</param>
+            /// <exception cref="IOException">It cannot be written.</exception>
+            internal static void WriteRoot(string path)
+            {
+                using var root = MakeRoot();
+                File.WriteAllBytes(path, []);
+                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                File.WriteAllBytes(path, root.Export(X509ContentType.Pkcs12));
+            }
 
             /// <summary>Makes the root.</summary>
             /// <returns>It, with its key.</returns>

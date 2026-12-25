@@ -32,6 +32,7 @@ the same code serves the library's own loops, a host's loop and a test that hand
 | `asn1/` | ASN.1, DER and PEM, keys, X.509 and its extensions, names, signatures, CRLs, OCSP, trust and CRL stores, path building and validation, service identity, Certificate Transparency, PKCS #12 and PKCS #7 |
 | `crypto/` | Hashes, MACs and KDFs, AES, GCM and CBC, ChaCha20-Poly1305, the curves, RSA, ML-KEM, HPKE, the legacy ciphers |
 | `compress/` | DEFLATE and zlib, Brotli, Zstandard, the content codings' decoder, and their checksums |
+| `net/` | The messages of a SOCKS handshake, and AF_XDP's frames and program |
 | `cpu/` | The CPU detection behind every tier |
 
 ## The library

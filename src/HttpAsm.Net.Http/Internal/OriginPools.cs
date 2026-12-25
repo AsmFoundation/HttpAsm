@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Http;
 
 namespace HttpAsm.Net.Http.Internal;
@@ -94,7 +95,7 @@ internal sealed class OriginPools : Shared
     /// <summary>The time from one look at all pools to the next, ms.</summary>
     private readonly int _period;
 
-    /// <summary>The handler's kept host addresses, looked through with the pools: those whose time is over have nobody else who would take them away. Null: there are none.</summary>
+    /// <summary>The handler's kept host addresses, looked through with the pools: those that nobody needs any more have nobody else who would take them away (<see cref="HostResolver.Sweep"/>). Null: there are none.</summary>
     private readonly HostResolver? _names;
 
     /// <summary>Held by whoever puts a pool in, forgets one, or ends the engine. A request to an origin that has a pool takes no lock.</summary>
@@ -236,9 +237,23 @@ internal sealed class OriginPools : Shared
         _timed = _timer.Change(_period, Timeout.Infinite);
     }
 
+    /// <summary>The addresses at which there is something: what is dialled for each pool, its server or the proxy before it, and behind a SOCKS 4 proxy, which knows no names, the server's too.</summary>
+    /// <returns>They, a moment ago.</returns>
+    internal HashSet<IPAddress> Addresses()
+    {
+        var addresses = new HashSet<IPAddress>();
+        foreach (var (origin, _) in _pools)
+        {
+            addresses.Add(origin.Address);
+            if (origin.Way is { Host: { } told } && IPAddress.TryParse(told, out var server))
+                addresses.Add(server);
+        }
+        return addresses;
+    }
+
     /// <summary>
     /// Looks after all pools, and forgets those that nobody asked for since the last look and that have no connection open. So a place stays for two looks at most once its connections closed, and those close when they idled long enough; the next
-    /// request there begins anew, as the first one did. The addresses whose time is over go as well, and the timer rests when nothing is left.
+    /// request there begins anew, as the first one did. The addresses that nobody needs any more go as well, and the timer rests when nothing is left.
     /// </summary>
     /// <returns>How many it forgot.</returns>
     internal int Look()
@@ -249,7 +264,6 @@ internal sealed class OriginPools : Shared
         var forgotten = 0;
         try
         {
-            var names = _names?.Sweep() ?? false;
             ForEach(static pool => pool.LookAfter());
             foreach (var (_, pool) in _pools)
             {
@@ -260,6 +274,7 @@ internal sealed class OriginPools : Shared
                         forgotten++;
                 }
             }
+            var names = _names?.Sweep(Addresses) ?? false;                  // (behind the pools, whose addresses it asks for)
             lock (_gate)
             {
                 _timed = false;

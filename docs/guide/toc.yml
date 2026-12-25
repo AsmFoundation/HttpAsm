@@ -16,6 +16,13 @@
   href: aspnetcore.md
 - name: HttpClient
   href: httpclient.md
+  items:
+  - name: Coming from SocketsHttpHandler
+    href: httpclient-moving.md
+  - name: Credentials
+    href: httpclient-credentials.md
+  - name: Proxies
+    href: httpclient-proxies.md
 - name: Configuration
   href: configuration.md
 - name: Security

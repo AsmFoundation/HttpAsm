@@ -231,7 +231,7 @@ internal sealed class RequestScratch
             }
             if (string.Equals(header.Key, "Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
                 continue;
-            // (C5) TE says what a client takes in a transfer besides chunked. Trailer fields it does, and gRPC sends "te: trailers" with every call; a transfer coding (TE: gzip) it could not read, so a program's wish for one goes no
+            // (C5) TE says what a client takes in a transfer besides chunked. Trailer fields it does, and gRPC sends "te: trailers" with every call; a transfer coding (TE: gzip) nobody here would undo, so a program's wish for one goes no
             // further than here (the library refuses it: HTTPASM_ERROR_FRAMING_FIELD). The option that belongs into Connection is the writer's, over HTTP/1.1 alone.
             if (string.Equals(header.Key, "TE", StringComparison.OrdinalIgnoreCase))
             {
@@ -573,6 +573,8 @@ internal sealed class RequestScratch
 /// content's ReadAsByteArrayAsync, a second stream - throws <see cref="ObjectDisposedException"/> rather than return
 /// another response's octets from the reused array, as SocketsHttpHandler's network body cannot be read twice
 /// either. A caller that disposes nothing only leaves the array to the collector, as a plain array would be.
+/// (C5) So does one that disposes the body under a copy or a read of it on another thread: that one goes on in the
+/// array, which the pool then never gets (<see cref="Release"/>).
 /// </para>
 /// </remarks>
 internal sealed class PooledBodyContent : HttpContent
@@ -592,8 +594,11 @@ internal sealed class PooledBodyContent : HttpContent
         _length = length;
     }
 
+    /// <summary>(C5) How many copies and reads began in the array and are not over; no longer counted once it is gone. While there is one, a disposal keeps the array from the pool (<see cref="Release"/>).</summary>
+    private int _readers;
+
     /// <summary>The body's octets, or a refusal once given back.</summary>
-    /// <returns>The array's body octets.</returns>
+    /// <returns>The array's body octets. (C5) Footgun: whoever reads them must know by itself that nobody disposes the content meanwhile, as the decoder does; a caller's copy or read asks <see cref="Enter"/>.</returns>
     /// <exception cref="ObjectDisposedException">The body's stream or the content was disposed, and its array given
     /// back.</exception>
     internal ReadOnlyMemory<byte> Body() =>
@@ -601,11 +606,26 @@ internal sealed class PooledBodyContent : HttpContent
             ? array.AsMemory(0, _length)
             : throw new ObjectDisposedException(nameof(PooledBodyContent), "The response's body was read and its stream disposed, or the response disposed: its pooled array was given back.");
 
+    /// <summary>(C5) The body's octets for one copy or one read, which stay what they are until its <see cref="Leave"/>, whoever disposes the answer meanwhile.</summary>
+    /// <returns>As <see cref="Body"/>.</returns>
+    /// <exception cref="ObjectDisposedException">As <see cref="Body"/>: there is nothing to leave then.</exception>
+    private ReadOnlyMemory<byte> Enter()
+    {
+        // Counted first and looked for then, where Release takes the array first and looks at the count then: of a read and a disposal in the same moment, one at the least sees the other.
+        Interlocked.Increment(ref _readers);
+        return Body();
+    }
+
+    /// <summary>(C5) A copy or a read is over, however it ended.</summary>
+    private void Leave() => Interlocked.Decrement(ref _readers);
+
     /// <summary>Gives the array back to the pool, once: the first caller - the stream's disposal or the content's -
     /// takes it, every later one finds it gone.</summary>
+    /// <remarks>(C5) Not where a copy or a read is under way in it - of a program that gives up an answer which it still writes to somebody slow, or whose stream another thread disposes: the pool would hand the array to the next answer, and what is
+    /// left of the copy would be that one's octets, under a success. The collector gets it instead. (Until 2026-12-25 the pool did. .NET's handler copies out of a buffer that it gives to no pool at all.)</remarks>
     private void Release()
     {
-        if (Interlocked.Exchange(ref _array, null) is { Length: > 0 } array)
+        if (Interlocked.Exchange(ref _array, null) is { Length: > 0 } array && Volatile.Read(ref _readers) == 0)
             ArrayPool<byte>.Shared.Return(array);
     }
 
@@ -615,7 +635,7 @@ internal sealed class PooledBodyContent : HttpContent
     /// <returns>When written.</returns>
     /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
     protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
-        stream.WriteAsync(Body()).AsTask();
+        SerializeToStreamAsync(stream, context, CancellationToken.None);
 
     /// <summary>Writes the body to a stream.</summary>
     /// <param name="stream">The target.</param>
@@ -623,16 +643,36 @@ internal sealed class PooledBodyContent : HttpContent
     /// <param name="cancellationToken">Cancels the write.</param>
     /// <returns>When written.</returns>
     /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
-    protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken) =>
-        stream.WriteAsync(Body(), cancellationToken).AsTask();
+    protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+    {
+        var body = Enter();
+        try
+        {
+            await stream.WriteAsync(body, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Leave();
+        }
+    }
 
     /// <summary>Writes the body to a stream, synchronously.</summary>
     /// <param name="stream">The target.</param>
     /// <param name="context">Unused.</param>
     /// <param name="cancellationToken">Unused: the write does not wait on the network.</param>
     /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
-    protected override void SerializeToStream(Stream stream, TransportContext? context, CancellationToken cancellationToken) =>
-        stream.Write(Body().Span);
+    protected override void SerializeToStream(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+    {
+        var body = Enter();
+        try
+        {
+            stream.Write(body.Span);
+        }
+        finally
+        {
+            Leave();
+        }
+    }
 
     /// <summary>Not told, though it is known: whoever asks a content's headers for its length is answered from the answer's Content-Length field, or, once the content is buffered, from its buffer. A
     /// length told here would be kept among the headers as a Content-Length that the server never sent - beside "Transfer-Encoding: chunked", say.</summary>
@@ -709,13 +749,20 @@ internal sealed class PooledBodyContent : HttpContent
         /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
         public override int Read(Span<byte> buffer)
         {
-            var body = content.Body().Span;
-            if (_position >= body.Length)
-                return 0;
-            var n = Math.Min(buffer.Length, body.Length - (int)_position);
-            body.Slice((int)_position, n).CopyTo(buffer);
-            _position += n;
-            return n;
+            var body = content.Enter().Span;
+            try
+            {
+                if (_position >= body.Length)
+                    return 0;
+                var n = Math.Min(buffer.Length, body.Length - (int)_position);
+                body.Slice((int)_position, n).CopyTo(buffer);
+                _position += n;
+                return n;
+            }
+            finally
+            {
+                content.Leave();
+            }
         }
 
         /// <summary>Copies up to count octets from the position on.</summary>
@@ -756,9 +803,16 @@ internal sealed class PooledBodyContent : HttpContent
         /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
         public override async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
         {
-            var rest = content.Body()[(int)Math.Min(_position, content._length)..];
-            _position = content._length;
-            await destination.WriteAsync(rest, cancellationToken).ConfigureAwait(false);
+            var rest = content.Enter()[(int)Math.Min(_position, content._length)..];
+            try
+            {
+                _position = content._length;
+                await destination.WriteAsync(rest, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                content.Leave();
+            }
         }
 
         /// <summary>Writes everything from the position on in one call.</summary>
@@ -767,9 +821,16 @@ internal sealed class PooledBodyContent : HttpContent
         /// <exception cref="ObjectDisposedException">The content was disposed.</exception>
         public override void CopyTo(Stream destination, int bufferSize)
         {
-            var rest = content.Body()[(int)Math.Min(_position, content._length)..];
-            _position = content._length;
-            destination.Write(rest.Span);
+            var rest = content.Enter()[(int)Math.Min(_position, content._length)..];
+            try
+            {
+                _position = content._length;
+                destination.Write(rest.Span);
+            }
+            finally
+            {
+                content.Leave();
+            }
         }
 
         /// <summary>Moves the position.</summary>

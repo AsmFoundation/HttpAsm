@@ -2913,7 +2913,7 @@ up_assign:
 
 ; -----------------------------------------------------------------------------
 ; up_write: writes the rest of the connection's request, until done or the socket is full. Done:
-; the response's turn (US_HEAD), with its timer. Full: OUT is waited for. A failure goes to
+; the response's turn (US_HEAD), with its timer. Full: OUT is waited for, within the response's window from now (C5). A failure goes to
 ; up_fail: again elsewhere when nothing was written, or when the request may be repeated
 ; (may_repeat); otherwise the request fails with the error.
 ;   (C1's write side) A borrowed body (usend.body_length not 0) goes with its head's block in one
@@ -3115,6 +3115,10 @@ up_write:
     movsxd  rax, eax
     jmp     .failed
 .full:
+    ; (C5) A request that moves keeps its window, as an upload does (upload_write). Until then the connection's timer went on being the one of what it did
+    ; before: what was left of the dial's time, or of the keep-alive's, ended a large content in its middle.
+    mov     rdi, rbx
+    call    response_timer
     mov     rdi, rbx
     call    ha_set_interest                 ; OUT (US_SENDING)
     jmp     .out
@@ -3994,7 +3998,7 @@ ha_up_event:
     jne     .tunnel                         ; (C5) to a proxy, and there is more to do before the origin is reached
 .linked:
     ; (C1) A TLS member's connection shakes hands first (utls_start), still inside the dial's
-    ; window: its timer stays the connect timer until the request is sent.
+    ; window: its timer stays the connect timer until the request is sent, or fills the socket.
     mov     rcx, [rcx + upstream.members]
     mov     eax, [rbx + UPX + upx.member]
     imul    eax, eax, httpasm_upstream_member_size

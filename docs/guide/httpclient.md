@@ -6,11 +6,9 @@ as it is. It does for a request what .NET's does: it goes through the machine's 
 answers a server or a proxy that asks who is there. Compressed answers come decoded.
 
 > [!NOTE]
-> **Linux x64 only:** elsewhere the first request throws `PlatformNotSupportedException`, and building the handler still works
-> everywhere. **What `SocketsHttpHandler` has and this handler has not yet:** client certificates and the callbacks of `SslOptions`,
-> `ConnectCallback`, `PlaintextStreamFilter`, `MaxResponseHeadersLength` (a head may have 64 KiB here, .NET's default),
-> `InitialHttp2StreamWindowSize`, the two encoding selectors, and its metrics and traces. An answer's trailer fields do not come to
-> `TrailingHeaders` yet, which gRPC's clients need.
+> **Linux x64 only:** elsewhere the first request throws `PlatformNotSupportedException`, though building the handler works
+> everywhere; `HttpAsmHandler.IsSupported` says it beforehand. What `SocketsHttpHandler` has and this handler has not yet - client certificates, `ConnectCallback`, WebSockets, metrics and
+> traces among it - is [listed](httpclient-moving.md#what-is-not-there-yet).
 
 ## Using it
 
@@ -21,6 +19,53 @@ string page = await client.GetStringAsync("https://example.com/");
 
 One handler for the application's life, as with .NET's own: its pools and its worker threads are its own, so a handler
 per request opens a connection - and starts workers - per request.
+
+An application that has settings for .NET's handler keeps them under their names:
+[Coming from SocketsHttpHandler](httpclient-moving.md) has the line to change, and what behaves otherwise after it.
+
+## With IHttpClientFactory
+
+The `HttpAsm.Extensions.Http` package gives a named or typed client's builder `UseHttpAsm`, beside `AddHttpClient`:
+
+```csharp
+builder.Services.AddHttpClient("api", c => c.BaseAddress = new Uri("https://api.example.com/"))
+    .UseHttpAsm(o => o.ConnectionLifetime = TimeSpan.FromMinutes(5));
+```
+
+- `HttpAsmHandler` becomes the client's primary handler, built from the options the delegate sets; the factory's own
+  handlers stay in front of it. `UseHttpAsm((o, services) => ...)` reads the application's services - its
+  configuration - when the handler is built, `UseHttpAsm()` takes the defaults, and `UseHttpAsm(options)` takes options made before,
+  under HttpAsm's names or .NET's. Footgun: client names that are given the same options share their cookies.
+- **One handler for the client's life:** the handler lifetime becomes infinite. The factory's two-minute rotation would
+  start new worker threads each time; the handler already looks each host name up again once a minute for its new
+  connections, and `ConnectionLifetime` retires old ones where requests must follow a changing address.
+- **The handlers end with the service provider.** The factory never disposes a handler it holds active, not even when
+  its provider is disposed, so `UseHttpAsm` disposes the ones it built then. A client kept past that throws
+  `ObjectDisposedException`; what is under way goes on to its end, and the workers stop behind it.
+- Footgun: the handler's [cookies](#cookies) live as long as it does. In an application that serves many users set `o.Cookies = null`.
+- Footgun: every client name gets a handler, and workers, of its own - one worker per CPU by default. Give a client that
+  sends little fewer `Workers`, or share one name. A `SetHandlerLifetime` after `UseHttpAsm` wins, and then each new
+  handler starts new workers. An old one goes once no client of it is left; an answer that is still read then is read to its
+  end all the same.
+
+## What to set
+
+Most programs need nothing, or one property of `HttpAsmClientOptions`:
+
+| For | Set |
+|---|---|
+| Servers whose certificates a root of your own signs | `Tls = new HttpAsmTlsOptions { TrustedRoots = [...] }` ([HTTPS](#https)) |
+| A proxy; or none, whatever the machine's settings say | `Proxy = new WebProxy(...)`; `Proxy = null` ([Proxies](httpclient-proxies.md)) |
+| A server that asks for a name and a password | `Credentials` ([Credentials](httpclient-credentials.md)) |
+| An application that asks for many users with one client | `Cookies = null` ([Cookies](#cookies)) |
+| Addresses that other people give the program | `MaxRedirects = 0` ([Redirects](#redirects)) |
+| Servers that come and go behind one name or one balancer | `ConnectionLifetime`: a few minutes |
+| A gateway that closes a connection after a time of silence | `IdleTimeout`: less than that |
+| A client that sends little | `Workers`: 1 or 2 threads rather than one for each CPU |
+| HTTP/2 or HTTP/3 | nothing here: the request's version and policy ([HTTP versions](#http-versions)) |
+| A server at an address, with a name of its own | nothing here: the request's `Host` header ([HTTPS](#https)) |
+
+[The options](#the-options) lists all of them, with their defaults.
 
 ## Redirects
 
@@ -42,6 +87,9 @@ A redirect is followed as .NET's handler follows it, up to 50 of them one after 
   (`https://bank.example@evil.example/`) or a scheme that is not HTTP's.
 - **Content goes again** (307, 308) from the same `HttpContent`. Footgun: one that can be read only once - a `StreamContent` over a
   network stream - fails the request there. Call `LoadIntoBufferAsync` on it first where a server may redirect it.
+
+Footgun: a field of your own goes wherever a redirect leads, and so does the content after 307 and 308. An `X-Api-Key` in
+`DefaultRequestHeaders` is sent to whatever host a server names.
 
 `MaxRedirects` sets the limit, and 0 follows none. Footgun: a server chooses where a redirect leads. A program that fetches addresses
 other people give it can be led to one inside its own network; there, follow each yourself once you have judged it:
@@ -67,23 +115,29 @@ using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { 
 
 string? session = cookies["https://shop.example/", "sid"];                       // what a request there would send
 cookies.Add(new HttpAsmCookie("lang", "en", "shop.example") { Secure = true });  // one of your own
-cookies.Clear();                                                                 // logged out everywhere
-cookies.ClearSession();                                                          // as a browser that closes
+```
 
-foreach (HttpAsmCookie cookie in cookies.GetCookies("https://shop.example/"))    // logged out of one site
+**Logging out** is taking cookies out of the store: `cookies.Clear()` takes all of them, `cookies.ClearSession()` those that a browser
+forgets when it closes, and this one site's:
+
+```csharp
+foreach (HttpAsmCookie cookie in cookies.GetCookies("https://shop.example/"))
 {
     cookies.Remove(cookie);
 }
 ```
 
-What is listed or enumerated is a copy, so any thread may do all this while requests are on their way. `Cookies = null` keeps none and
-sends none. A request that brings a `Cookie` field of its own is sent with both, in one field.
+What is listed or enumerated is a copy, so any thread may do all this while requests are on their way. A request that brings a `Cookie`
+field of its own is sent with both, in one field.
+
+Footgun: **one handler sends one set of cookies**, whoever it asks for. An application that shares a client among its users sends one
+user's session with the next one's request. Set `Cookies = null` there, which keeps none and sends none, or give each user a handler.
 
 **A session across runs** is a line each way, with .NET's JSON:
 
 ```csharp
-File.WriteAllText("cookies.json", JsonSerializer.Serialize(cookies));
-HttpAsmCookies cookies = [.. JsonSerializer.Deserialize<HttpAsmCookie[]>(File.ReadAllText("cookies.json"))!];
+File.WriteAllText("cookies.json", JsonSerializer.Serialize(cookies));                                         // at the end of one run
+HttpAsmCookies kept = [.. JsonSerializer.Deserialize<HttpAsmCookie[]>(File.ReadAllText("cookies.json"))!];    // at the start of the next
 ```
 
 Footgun: that file holds every session in the clear, and whoever reads it is logged in. Keep it where you keep passwords.
@@ -96,154 +150,14 @@ own that could not be sent; it takes the place of the one with its name, domain 
 that was not used for longest. Footgun: no list of public suffixes comes with HttpAsm, so a server at `a.co.uk` can set a cookie that
 `b.co.uk` is sent, as with .NET's container; `IsPublicSuffix` takes a function that knows the list.
 
-### Coming from CookieContainer
+For a program that has a `CookieContainer`, [each of its calls](httpclient-moving.md#cookies) has a counterpart here.
 
-| .NET's `CookieContainer` | `HttpAsmCookies` |
-|---|---|
-| `container.GetCookies(uri)["sid"]?.Value` | `cookies[uri, "sid"]` |
-| `container.GetCookieHeader(uri)` | `cookies.GetCookieHeader(uri)` |
-| `container.Add(uri, new Cookie("a", "1"))` | `cookies.Add(new HttpAsmCookie("a", "1", uri.Host))` |
-| `container.SetCookies(uri, "a=1, b=2")` | `cookies.SetCookie(uri, "a=1")` for each |
-| `container.GetAllCookies()` | the store itself: `foreach (HttpAsmCookie cookie in cookies)` |
-| `cookie.Expired = true` | `cookies.Remove(cookie)` |
+## Credentials and proxies
 
-The store has no `System.Net.Cookie` in it, for two reasons. That type cannot say that a cookie is for its host alone: a session saved with
-it and loaded again is sent to every host below that one from then on. And a program deletes a .NET cookie by setting its `Expired`, which
-would compile against a copy, and delete nothing.
-
-A server's cookies are read otherwise in places, by the RFC or as browsers read them; what matters of it is listed
-[beside CookieContainer](../architecture/http/cookies.md#beside-cookiecontainer).
-
-## Credentials
-
-A server that asks who is there (401) is answered once the handler has `Credentials`; without any, the 401 is the response. A
-`CredentialCache` says what is for which server, and by which scheme:
-
-```csharp
-var options = new HttpAsmClientOptions
-{
-    Credentials = new CredentialCache
-    {
-        { new Uri("https://reports.example.com/"), "Digest", new NetworkCredential("ada", password) },
-        { new Uri("https://intranet.example.com/"), "Negotiate", CredentialCache.DefaultNetworkCredentials },
-    },
-    PreAuthenticate = true,
-};
-using var client = new HttpClient(new HttpAsmHandler(options));
-```
-
-Of the schemes that a server offers, the strongest that you have something for is answered, in .NET's order:
-
-| Scheme | What the server is told | What it is good for |
-|---|---|---|
-| `Negotiate` | a Kerberos ticket, or NTLM's messages | the requests over one connection, HTTP/1.1 alone |
-| `NTLM` | that you know the password, in three messages | the same |
-| `Digest` | a hash of the password, the request and a number that the server chose: MD5, SHA-256 or SHA-512/256 | one request |
-| `Basic` | the name and the password, readable for whoever sees the request | one request |
-
-- **A 401 that comes again after the answer is the response:** the server does not want these. An `ICredentials` of your own is
-  asked for one scheme after the other, the strongest first, until it has something.
-- **`PreAuthenticate` saves the refusals.** With Basic and Digest each request is refused once and sent again, unless the handler may
-  send what a place took before. Basic's then go with every request in and below the folder of the path that took them, Digest's
-  with every request to the space that the server named, or to its whole origin where it named none. Where a folder inside another
-  has users of its own, each request carries what is for the inner one.
-- **NTLM and Negotiate prove who is at the other end of a connection.** The handler keeps one for the messages, and over TLS binds
-  them to the server's certificate; from then on that connection is the user's, and the requests over it need no word about
-  credentials. The messages are .NET's (`NegotiateAuthentication`). Kerberos takes the machine's GSS-API library, and a password
-  or the ticket that `kinit` left (`CredentialCache.DefaultNetworkCredentials`). NTLM takes the package `gss-ntlmssp`, or .NET's own,
-  which the switch `System.Net.Security.UseManagedNtlm` turns on.
-- **Over HTTP/2 and HTTP/3,** where a connection carries many requests at once, those two do not exist. A server that offers Digest
-  or Basic beside them is answered with that. One that offers nothing else is asked again over HTTP/1.1, if the request's version
-  policy allows it (`RequestVersionOrLower`).
-- **Your request stays yours.** `response.RequestMessage` shows the fields that you wrote, never the credentials that the handler
-  sent. An `Authorization` field of your own goes as it is; after a 401 the handler's goes in its place.
-- **The content goes again** with each repeat, whole. One that can be read only once - a `StreamContent` over a network stream -
-  fails there with an `HttpRequestException`. Two things help: `PreAuthenticate`, once a request without content was let in; and, with
-  Basic and Digest over `Workers`, `ExpectContinue`, for the server then refuses the head alone and the content goes once.
-- **After a redirect** only a `CredentialCache` is asked. A `NetworkCredential` by itself names no place, and is not sent to wherever
-  a server points.
-
-### Where the answer to a 401 differs from .NET's handler
-
-| | `SocketsHttpHandler` (.NET 10) | `HttpAsmHandler`, and why | For the other way |
-|---|---|---|---|
-| The credentials that the handler sent | stay in `RequestMessage.Headers` | are never there: a log of a request shows no password | - |
-| `PreAuthenticate` with Digest | each request is refused first | a session goes on, counting in the server's number: a round trip less | leave it off |
-| `PreAuthenticate`, and an `Authorization` of the request's own | is overwritten | goes; the handler's only after a 401 | no field of your own |
-| The paths that get Basic's unasked | begin with the same letters: what `/some/page` took goes to `/something` and to `/SOME/` too | lie in or below the folder, as RFC 7617 has it: the neighbour may be somebody else's | - |
-| What you took out of the `CredentialCache` | is sent until a server refuses it | is sent no more | - |
-| Several Digest challenges in one answer | the first is answered | the strongest is | - |
-| A Digest challenge that nobody can answer, before a Basic one | the 401 is the response | Basic is answered | - |
-| A name with a colon, by Basic | is sent, and the server reads another name | is not: the 401 is the response | no colon |
-| Names and passwords where the server asks for UTF-8 | go as they were typed | go in Unicode's form C (RFC 7617): é is one letter, whatever keyboard made it | - |
-| Digest over the content (`auth-int`) | covers the content read as text, which is wrong for anything else | covers the octets that are sent | - |
-| NTLM or Negotiate offered over HTTP/2 or HTTP/3 | the 401 is the response, whatever else is offered | see above | - |
-| A server that closes its connection in the middle of NTLM or Negotiate | the last message goes out all the same, and fails with some other error | `HttpRequestException` that says so (`UserAuthenticationError`) | - |
-
-## Proxies
-
-```csharp
-var options = new HttpAsmClientOptions
-{
-    Proxy = new WebProxy("socks5://proxy.example.com:1080") { Credentials = new NetworkCredential("user", "password") },
-};
-using var client = new HttpClient(new HttpAsmHandler(options));
-```
-
-While nobody sets `Proxy`, the machine's settings decide, as for .NET's handler: `HttpClient.DefaultProxy`, which reads the
-`http_proxy`, `https_proxy`, `all_proxy` and `no_proxy` variables. `Proxy = null` goes to every server directly, whatever they
-say. An `IWebProxy` of your own is asked for every request: `IsBypassed`, then `GetProxy`.
-
-The address says how the proxy is spoken to:
-
-| The proxy | An `http` request | An `https` request |
-|---|---|---|
-| `http://`, `https://` | The proxy reads it and sends it on | Goes through a tunnel (CONNECT), with the server's own TLS inside it |
-| `socks5://`, `socks4a://` | Goes through a tunnel | The same |
-| `socks4://` | Goes through a tunnel, to an IPv4 address | The same |
-
-- **An `https://` proxy is spoken to over TLS,** and its certificate is judged as a server's is: by the system's roots or by
-  `TrustedRoots`, for the name in its address.
-- **The proxy looks the server's name up,** and this machine need not know it. A `socks4://` proxy can only be told an
-  address, so there the name is looked up here.
-- **HTTP versions.** HTTP/2 goes through a tunnel as it goes without a proxy. HTTP/3 goes through none, for it runs over UDP: a
-  request that may go lower does, at once, and one that may not fails (`VersionNegotiationError`).
-- **Connections.** All `http` servers behind an HTTP proxy share the connections to it, and `MaxConnectionsPerOrigin` counts
-  these together. A tunnel leads to one server, and its connections are counted for that one.
-- **`ConnectTimeout` covers the whole way:** the proxy, the tunnel, the server's TLS handshake.
-- **Credentials** are the proxy's own (`IWebProxy.Credentials`), or `DefaultProxyCredentials` where it has none. A SOCKS 5
-  proxy is told the name and the password if it wants them, a SOCKS 4 one the name. They are asked for with every request, so a
-  new password is used from the next one on.
-- **An HTTP proxy that wants to know who asks (407)** is answered with Negotiate, NTLM, Digest or Basic, the strongest of those it
-  offers that there are credentials for. They are looked up by the proxy's address, never by the server's. What it took once goes
-  with every later request and every later tunnel. A second refusal stands: it is the answer of a request that the proxy reads,
-  and the end of a tunnel. A request that the proxy reads is sent again with its content, so one whose content can be read
-  only once fails there unless the proxy took the credentials before, or the request has `ExpectContinue`. Set that for a
-  content of more than 64 KiB too, where it may be the first thing such a proxy sees: squid stops reading a content that it
-  refused there, and the request would wait until its timeout.
-- **When the way fails,** the exception says so as .NET's handler does. A proxy that would not open the tunnel is a
-  `ProxyTunnelError`, with its status in `StatusCode`; one that was not found, not reached or not trusted a
-  `NameResolutionError`, a `ConnectionError` or a `SecureConnectionError`. The message names the proxy. Such a request can
-  safely go again, whatever its method. What a proxy that reads the requests says for itself, a 502 say, is an answer like any
-  other.
-- **The `Blocking` engine goes through no proxy.** It refuses a request that has one before it (`NotSupportedException`): it does
-  not go around it.
-
-### Where the way through a proxy differs from .NET's handler
-
-| | `SocketsHttpHandler` (.NET 10) | `HttpAsmHandler`, and why | For the other way |
-|---|---|---|---|
-| HTTP/2 in the clear behind an HTTP proxy | Fails (`VersionNegotiationError`) | Goes through a tunnel, which carries anything. gRPC in the clear works | Allow a lower version |
-| A SOCKS address without a port | Fails (`ArgumentOutOfRangeException`) | Means 1080, SOCKS' own | Name the port |
-| SOCKS credentials that change | Are asked for at each new connection. The open ones go on as the old user's | Are asked for with every request, and a connection opened for one user never carries another's | - |
-| SOCKS credentials with neither a name nor a password | Are offered | Are none, for SOCKS has no empty name | - |
-| A 2xx to CONNECT that is not 200 | Is a refusal | Opens the tunnel (RFC 9110 9.3.6) | - |
-| A proxy that closes in place of answering a CONNECT | Is asked sixteen times | Is asked once: that was its answer | Send the request again |
-| The `User-Agent` in a CONNECT | Is the last request's, whatever server that went to | Is the first one's to this server | - |
-| A proxy that took the credentials before | Is asked without them again, and refuses each request and each new tunnel once | Gets them at once | - |
-| The proxy and the server both ask | What the proxy was told goes twice. One that counts (Digest) refuses the second | Each is told what is theirs, once | - |
-| A server that asks in NTLM, whose name only the proxy knows | Fails (`SocketException`) | Is named as the URI names it | Set the `Host` header |
-| A connect whose only request was cancelled | Goes on for five seconds | Ends at once | - |
+- **A server that asks who is there (401)** is answered with Basic, Digest, NTLM or Negotiate once `Credentials` are set:
+  [Credentials](httpclient-credentials.md).
+- **The machine's proxy settings hold,** as for .NET's handler, until `Proxy` is set. Requests go through HTTP and SOCKS proxies:
+  [Proxies](httpclient-proxies.md).
 
 ## Content codings
 
@@ -270,25 +184,21 @@ program that knows nothing of it. Once it is set, to whatever, .NET's rule holds
   one that is unknown or not set, and four at the most. The field then names what is left.
 - **A part of a content (206) is never decoded**, since a part of compressed octets decodes to nothing. A request for a range
   therefore asks for `identity`, unless it names codings itself.
-- **What it holds** while a content is read: a buffer of 256 KiB at the most, and a decoder of 127 KiB. br's and zstd's grow
-  with the content, up to the window the server compressed it with: 22 MiB for br and 9 MiB for zstd at the most. Both
-  go back at the content's end. The process keeps decoders of up to 1 MiB for the next answers, one for each
+- **What it holds** while a content is read, for each of its codings: a buffer of 256 KiB at the most, and a decoder of 127 KiB.
+  br's and zstd's grow with the content, up to the window the server compressed it with: 22 MiB for br and 9 MiB for zstd at
+  the most. Both go back at the content's end. The process keeps decoders of up to 1 MiB for the next answers, one for each
   processor, and frees those that two full garbage collections found unused.
 
-### Where it differs from .NET's handler
+Footgun: **an `Accept-Encoding` of your own turns decoding off** while `Decompression` is left alone. A
+`DefaultRequestHeaders.AcceptEncoding` that a program had for another handler brings compressed octets: take it out, or set
+`Decompression`.
 
-Set or left alone, and each on purpose:
+Footgun: **a few compressed octets can stand for gigabytes.** Nothing is decoded before it is read, and
+`HttpClient.MaxResponseContentBufferSize` counts decoded octets: lower it (it is 2 GB) where a program reads strangers' answers whole,
+and count for yourself where you read a stranger's stream.
 
-| | `SocketsHttpHandler` (.NET 10) | `HttpAsmHandler`, and why | For the other way |
-|---|---|---|---|
-| A content that stops in the middle of its coding | hands over the beginning as if it were all | fails: half a document must not pass for a whole one. What came before is read first | read the stream, and catch the exception at its end |
-| `Content-Encoding: gzip, br` | undoes `br`; the program gets gzip | undoes both | set the codings to undo: `Brotli` alone leaves gzip |
-| `zstd` and `x-gzip` | come as they were sent (.NET 11 has zstd) | are decoded; RFC 9110 has `x-gzip` mean `gzip` | leave `Zstandard` out |
-| A request with a `Range` | asks for the codings; then it fails over the part, or hands over what the part's first octets decode to | asks for none, and the part comes as it was sent | none: a part cannot be decoded |
-| Answers without content: to HEAD, 204, 304 | lose their `Content-Encoding` and `Content-Length`, with nothing decoded | keep them: they speak of what a GET would bring | - |
-| A broken `br` content, with the option set | `InvalidOperationException` | `InvalidDataException`, as for every other coding | catch both |
-| A chunked message cut off right behind its `br` stream | is not noticed | fails (`ResponseEnded`), as with every other coding | - |
-| A second copy of a content that was copied already | `ArgumentException` | `InvalidOperationException`, as for every content read twice | `LoadIntoBufferAsync` first |
+Set or left alone, a content that stops in the middle of its coding fails here, where .NET's handler hands over its beginning. That and the
+other differences: [Content codings](httpclient-moving.md#content-codings).
 
 ## Request bodies
 
@@ -308,15 +218,20 @@ Set or left alone, and each on purpose:
   body once the server's 100 came or `Expect100ContinueTimeout` passed, as .NET's handler sends it - and a content
   that writes itself is serialized only then. A server that answers first (a 413, say) gets no body, and the
   content is never serialized: the answer is the response, and the connection closes after it. After a 401 that the
-  handler has [credentials](#credentials) for, the request goes again, and its content with it; only a server that asks by
+  handler has [credentials](httpclient-credentials.md) for, the request goes again, and its content with it; only a server that asks by
   NTLM or Negotiate is sent it each time, for its connection has to go on. `Blocking` sends no expectation: its bodies go with
   their heads.
+  - Footgun: a server that never sends a 100 - an HTTP/1.0 hop, one that answers only once it has the body - costs each such request
+    one `Expect100ContinueTimeout`. Ask only where a refusal before the body saves more than a round trip costs.
+  - Footgun: a final answer before the 100 closes the connection, for the server may still wait for the body, and the next request
+    dials. .NET's handler sends a small body, or any body after a success, to keep its connection.
+  - A 417 (Expectation Failed) is returned as it came, not repeated without the expectation, as .NET's handler returns it.
 
 ## Response bodies
 
 `SendAsync` completes at the response's head, and the body follows as the caller reads it - the worker reads none of
 it ahead of the caller, so a reader that waits leaves the rest in the server's sending and the kernel's buffers, as
-with .NET's own handler:
+with .NET's own handler. (The `Blocking` engine is another matter: there `SendAsync` completes once the whole answer is in memory.)
 
 - **Reads of the response's stream** smaller than 256 KiB go through a 256 KiB read-ahead: one hand-off from the
   worker for each 256 KiB, then the reads after it are answered from what it brought. A larger read is lent to the
@@ -329,8 +244,15 @@ with .NET's own handler:
   Content-Length; then the connection closes at once), the drain takes longer than `ResponseDrainTimeout`, or the
   body ends with the connection's close. A body disposed while a read of it waits on another thread closes its
   connection. All this is HTTP/1.1's: over HTTP/2 and HTTP/3 the stream alone ends, at once, and the connection goes on.
-- **A body is read once**: a second stream or serialization of its content is refused, as .NET's handler refuses a
-  network body read twice.
+- Footgun: **a response never disposed holds its connection**, or its stream over HTTP/2 and HTTP/3: its body's rest waits unread, and
+  the next request may wait for its place. The garbage collector gives it back once nothing of the response can be reached, as with
+  .NET's own handler - but it runs when memory asks for it, not when connections run out. Dispose every response - a `using` - or read
+  its body to the end.
+- **A body that streams is read once**: a second stream or serialization of its content is refused, as .NET's handler refuses a
+  network body read twice. (A small one that came whole with its head is in memory, and may be read again.)
+- **Trailer fields**, what a server says behind a body, are in `response.TrailingHeaders` once the body was read to its end. gRPC tells
+  there how a call ended: grpc-dotnet's client works over this handler, over HTTP/2 and HTTP/3, in calls and in streams both ways
+  (`GrpcChannelOptions.HttpHandler`).
 - A failure after the head - the server cut the body short, a reset - fails the read that meets it with an
   `HttpIOException` (`ResponseEnded`), as .NET's handler reports it.
 
@@ -358,7 +280,7 @@ using var client = new HttpClient(new HttpAsmHandler())
 ```
 
 `HttpResponseMessage.Version` is the answer's own: 3.0, 2.0, 1.1 or 1.0, whatever the request asked for. A request of version 1.0
-goes as one of 1.1 does, and any version that is not among these four is refused.
+goes as one of 1.1, and one of any other version than these four is refused.
 
 - **Over TLS** the server chooses between the protocols offered over TCP (ALPN): `h2` and `http/1.1` where HTTP/1.1 is allowed
   too, `h2` alone where it is not - and a server that cannot speak HTTP/2 then fails the request.
@@ -377,17 +299,19 @@ goes as one of 1.1 does, and any version that is not among these four is refused
   as a round trip and a few milliseconds more, so an origin with HTTP/3 computes one handshake and not two. .NET's
   handler goes lower until an answer names HTTP/3 (Alt-Svc).
 - **Remembered.** Where HTTP/3 worked the next connection is QUIC's alone, with TCP joining when it takes longer than last
-  time. Where it failed - nothing listens there, a network drops UDP - TCP carries everything for ten minutes, .NET's own
-  rest, and then HTTP/3 is tried again in the background; a change of the machine's network ends that rest.
+  time. Where it failed - nothing listens there, a network drops UDP - TCP carries everything for ten minutes, as with
+  .NET's handler, and then HTTP/3 is tried again in the background; a change of the machine's network ends that rest.
 - **Where the server says it is.** `Alt-Svc` moves an origin's HTTP/3 to another port or another host, and says when it is
   gone; the certificate there must name the origin's own host, as everywhere.
-- **`RequestVersionExact` 3.0** makes no TCP connection at all, and fails where HTTP/3 cannot be had - after ten seconds, or
-  `ConnectTimeout`, where nothing answers.
+- **`RequestVersionExact` 3.0** makes no TCP connection at all, and fails where HTTP/3 cannot be had - after ten seconds, or a
+  shorter `ConnectTimeout`, where nothing answers.
 - **Later connections resume.** A connection to an origin resumes the TLS session an earlier one was given: keys are exchanged as always, but no
   certificate is sent or checked again. `Tls.AllowTlsResume` turns that off, as in .NET's handler.
 - **Early data, if you ask for it.** With `EnableEarlyData` the requests that wait for such a connection go in its very first packets, and their
   answers come a round trip sooner: GET, HEAD, OPTIONS and TRACE without content; every other request waits for the handshake.
-  A server that does not want them early gets them again by itself. Read the footgun below first.
+  A server that does not want them early gets them again by itself. Footgun: **it lets a stranger repeat a GET.** Whoever watches the
+  network can record a connection's first packets and send them to the server again, which may answer the request twice, or later than it
+  was meant. Turn it on only for origins where a repeated GET changes nothing that matters.
 - **Past the server's stream limit** requests wait for a stream; `EnableMultipleHttp3Connections` opens more connections for
   them, as its HTTP/2 counterpart does.
 - **From far away,** over HTTP/3 and HTTP/2, a response's receive window grows to 16 MiB while the server waits for it, as `SocketsHttpHandler`'s does over
@@ -397,12 +321,11 @@ goes as one of 1.1 does, and any version that is not among these four is refused
 ### HTTP/2
 
 - **One connection per origin**, as .NET's handler keeps, HTTP/3's too: every HTTP/2 request to an origin goes to one worker, which
-  sends it on that origin's connection. Measured against a connection per worker, it cost less CPU a request in every
-  scenario; a connection per worker carried 1 MiB answers faster on four cores, four threads reading them instead of
-  one ([the measurement](../benchmarks/httpclient.md#http2)). Footgun: that worker's one thread carries every HTTP/2
-  request of the origin. `Http2ConnectionPerWorker = true` gives every worker a connection of its own to the origin
-  instead - for one origin's large downloads on many cores, at more CPU a request, and one connection per worker where
-  RFC 9113 asks a client for one.
+  sends it on that origin's connection, and on any more that `EnableMultipleHttp2Connections` opens. Footgun: that worker's one thread
+  carries them all; several origins spread over the workers, one origin does not. `Http2ConnectionPerWorker = true` gives every worker a
+  connection of its own to the origin instead - for one origin's large downloads on many cores. On four cores it read 1 MiB answers
+  1.29 times faster, and cost more CPU a request in every scenario ([the measurement](../benchmarks/httpclient.md#http2)); and RFC 9113
+  asks a client for one connection.
 - **A server that chooses HTTP/1.1** when offered `h2` as well is spoken to in HTTP/1.1 from its first such answer on,
   offering `http/1.1` alone, as .NET's handler stops offering it `h2`; the origin's requests then spread over the
   workers, as HTTP/1.1's do.
@@ -413,15 +336,27 @@ goes as one of 1.1 does, and any version that is not among these four is refused
   PING, and one whose ACK does not come within `KeepAlivePingTimeout` is taken for broken: its requests fail with an
   `HttpRequestException` - except an idempotent request (not a streamed upload) whose answer had not begun, on a
   connection that had answered before, which goes again on a new one. `KeepAlivePingPolicy` says whether idle
-  connections ping too (`Always`, .NET's default) or only those carrying a request (`WithActiveRequests`). Pings
-  never keep an idle connection open: `IdleTimeout` still closes it.
+  connections ping too (`Always`, .NET's default: a frame each way per delay, for as long as `IdleTimeout` keeps them) or only
+  those carrying a request (`WithActiveRequests`). Pings never keep an idle connection open: `IdleTimeout` still closes it.
 
 ## HTTPS
 
 Every server's certificate chain is validated by HttpAsm's engine: it must reach a trusted root, and the certificate
 must name the request's host - its DNS name, which is also sent as the server name, or its address for an address
-literal. By default the trusted roots are the system's: the distribution's bundle, or the files and directories the
-`SSL_CERT_FILE` and `SSL_CERT_DIR` environment variables name. `TrustedRoots` replaces them - it never adds to them:
+literal. Which roots are trusted is read once, at the handler's first `https` request:
+
+| A root | Is trusted |
+|---|---|
+| in the distribution's bundle, on Debian `/etc/ssl/certs/ca-certificates.crt` | by default |
+| in the file that `SSL_CERT_FILE` names | in the place of the bundle's |
+| in a folder that `SSL_CERT_DIR` names, whatever its file is called | besides |
+| in `TrustedRoots` | in the place of all others |
+
+Footgun: a private root that lies in `/etc/ssl/certs` as a file of its own, as a container's mount leaves it, is not in the bundle, and not
+trusted. .NET's handler reads that folder too. Make the bundle anew (`update-ca-certificates`), or set `SSL_CERT_DIR=/etc/ssl/certs`.
+
+`TrustedRoots` never adds to the system's roots, so a handler that trusts a private one fails every public site (`unknown_ca`), and each
+trust wants a handler of its own:
 
 ```csharp
 var options = new HttpAsmClientOptions
@@ -432,8 +367,12 @@ using var client = new HttpClient(new HttpAsmHandler(options));
 ```
 
 A refused server fails the request with the alert that ended the handshake in the message - `unknown_ca` for a chain
-no trusted root signs, `bad_certificate` for a certificate that names another host, `certificate_expired`. There is no
-option that accepts any certificate. [Validating certificates](certificates.md) has what the engine checks.
+that no trusted root signs, or that misses a certificate between, `bad_certificate` for a certificate that does not name the host,
+`certificate_expired`. There is no option that accepts any certificate. Whether one was revoked is not asked, as .NET's handler does not ask unless it is told to.
+[Validating certificates](certificates.md) has what the engine checks.
+
+**A server reached by its address:** put the address in the URI and the name in the request's `Host` header
+(`request.Headers.Host = "api.example.com"`). That name is sent, and is the one the certificate must have, as with .NET's handler.
 
 **Some old servers that .NET's handler still talks to are refused.** HttpAsm speaks TLS 1.3, and TLS 1.2 as its rules stand
 today (RFC 9325): key exchange by ECDHE, AES-GCM or ChaCha20-Poly1305, and the extended master secret. A server that has
@@ -449,32 +388,8 @@ August 2016), ends in `handshake_failure`, where .NET's handler goes by the syst
 | `Blocking` | runs whole as one blocking call of the library's client, on a thread-pool thread | for one request at a time - the cheapest there |
 
 Footgun: under `Blocking`, every request in flight holds a thread-pool thread for its whole exchange, and the pool adds
-threads slowly - 256 requests waiting on a slow server complete a few hundred a second, not thousands.
-
-## With IHttpClientFactory
-
-The `HttpAsm.Extensions.Http` package gives a named or typed client's builder `UseHttpAsm`, beside `AddHttpClient`:
-
-```csharp
-builder.Services.AddHttpClient("api", c => c.BaseAddress = new Uri("https://api.example.com/"))
-    .UseHttpAsm(o => o.ConnectionLifetime = TimeSpan.FromMinutes(5));
-```
-
-- `HttpAsmHandler` becomes the client's primary handler, built from the options the delegate sets; the factory's own
-  handlers stay in front of it. `UseHttpAsm((o, services) => ...)` reads the application's services - its
-  configuration - when the handler is built, and `UseHttpAsm()` takes the defaults.
-- **One handler for the client's life:** the handler lifetime becomes infinite. The factory's two-minute rotation would
-  start new worker threads each time; the handler already looks each host name up again once a minute for its new
-  connections, and `ConnectionLifetime` retires old ones where requests must follow a changing address.
-- **The handlers end with the service provider.** The factory never disposes a handler it holds active, not even when
-  its provider is disposed, so `UseHttpAsm` disposes the ones it built then. A client kept past that throws
-  `ObjectDisposedException`; what is under way goes on to its end, and the workers stop behind it.
-- Footgun: the handler's cookies live as long as it does, and go with every request of that client, whoever it is made for: in an
-  application that serves many users, one's session is the next one's. Set `o.Cookies = null` there.
-- Footgun: every client name gets a handler, and workers, of its own - one worker per CPU by default. Give a client that
-  sends little fewer `Workers`, or share one name. A `SetHandlerLifetime` after `UseHttpAsm` wins, and then each new
-  handler starts new workers. An old one goes once no client of it is left; an answer that is still read then is read to its
-  end all the same.
+threads slowly: 256 requests at a time to a server that takes 50 ms for each went through at 143 a second, where that server allows
+5,120 and `Workers` reached them ([the measurement](../benchmarks/httpclient.md#in-the-clear)).
 
 ## The options
 
@@ -483,9 +398,9 @@ builder.Services.AddHttpClient("api", c => c.BaseAddress = new Uri("https://api.
 | `MaxRedirects` | 50; 0 follows none | `MaxAutomaticRedirections`, `AllowAutoRedirect` |
 | `Cookies` | a store of its own; null keeps none | `CookieContainer`, `UseCookies` |
 | `Decompression` | gzip, deflate, br and zstd, by the handler's own rule ([Content codings](#content-codings)) | `AutomaticDecompression` (`None`) |
-| `Credentials` | none: a 401 is the response ([Credentials](#credentials)) | `Credentials` |
+| `Credentials` | none: a 401 is the response ([Credentials](httpclient-credentials.md)) | `Credentials` |
 | `PreAuthenticate` | false: Basic and Digest wait to be asked, each time | `PreAuthenticate` (Basic alone) |
-| `Proxy` | the machine's settings ([Proxies](#proxies)); null goes directly | `Proxy` and `UseProxy` |
+| `Proxy` | the machine's settings ([Proxies](httpclient-proxies.md)); null goes directly | `Proxy` and `UseProxy` |
 | `DefaultProxyCredentials` | none | `DefaultProxyCredentials` |
 | `MaxConnectionsPerOrigin` | unlimited | `MaxConnectionsPerServer` |
 | `ConnectTimeout` | infinite (the caller's timeout bounds it) | `ConnectTimeout` |
@@ -508,15 +423,8 @@ builder.Services.AddHttpClient("api", c => c.BaseAddress = new Uri("https://api.
 
 The handler copies the options when it is built: changing them afterwards changes no handler.
 
-**`SocketsHttpHandlerOptions` has the same settings under .NET's names,** the third column's, with .NET's defaults. For an application
-that moves over, whose settings then copy line for line:
-
-```csharp
-var handler = new HttpAsmHandler(new SocketsHttpHandlerOptions { AllowAutoRedirect = false, MaxConnectionsPerServer = 8 });
-```
-
-What `SocketsHttpHandler` has and HttpAsm has not yet is not there either, so a program that sets it does not compile. The one default that
-differs between the two classes is the content codings': .NET's name begins with none.
+**`SocketsHttpHandlerOptions` has the same settings under .NET's names,** the third column's, with .NET's defaults, for an application that
+[moves over](httpclient-moving.md). One default differs between the two classes, the content codings': .NET's name begins with none.
 
 - **No response timeout of its own**, as with .NET's handler: `HttpClient.Timeout` and the request's token end a
   request at once - in the worker, its connection closed rather than kept busy.
@@ -526,14 +434,14 @@ differs between the two classes is the content codings': .NET's name begins with
   request takes the next connection, a POST too. A server that closes just as the request comes is another matter: it may
   have acted on it, so an idempotent request (not a streamed upload) goes again and any other fails with `ResponseEnded`.
   An `IdleTimeout` below the server's own avoids that moment.
-- **`IdleTimeout` or `ConnectionLifetime` at zero** reuses nothing: every request asks the server to close. Without an end they
-  are at `Timeout.InfiniteTimeSpan`, and at anything past 24 days (`TimeSpan.MaxValue`) too, as the two windows of the pings are.
+- **`IdleTimeout` or `ConnectionLifetime` at zero** reuses nothing: every request asks the server to close. `Timeout.InfiniteTimeSpan`
+  sets either no end, and so does anything past 24 days, `TimeSpan.MaxValue` say. The two windows of the pings read them alike.
 - **A server that no request came for in a while is forgotten,** once its connections closed: a program may reach as many in its
   life as it likes, and pays for those that it still asks. The next request there begins as the first one did.
 - **`MaxResponseDrainSize` or `ResponseDrainTimeout` at zero** drains nothing: a response disposed before its end
   closes its connection (over HTTP/2 and HTTP/3, its stream alone, as it does with any limit).
-- **Host names** are resolved once a minute rather than for every request, and a name's IPv4 address is taken first where it has
-  both kinds; a request that fails makes the next one resolve its name again.
+- **Host names** are resolved once a minute rather than for every request, and one address of a name is used: its first IPv4 one, or its
+  first IPv6 one where it has no other. No second address is tried; a request that fails makes the next one resolve the name again.
 
 ## When a request fails
 
@@ -543,21 +451,27 @@ exception's message names the library's own code.
 | What happened | What is thrown | .NET's own exception inside |
 |---|---|---|
 | The request names no absolute URI | `InvalidOperationException` | - |
-| It asks for a version or a scheme that is none of HTTP's, or for `TransferEncodingChunked` in HTTP/1.0 | `NotSupportedException` | - |
+| It asks for a version or a scheme that is none of HTTP's, or for `TransferEncodingChunked` in HTTP/1.0; or it needs HTTP/2, HTTP/3 or a proxy, and the engine is `Blocking` | `NotSupportedException` | - |
 | It sets `TransferEncodingChunked` and has no content | `HttpRequestException`: `Unknown` | `InvalidOperationException` |
+| It cannot be sent: a character past US-ASCII or a control character in a field; a field `Upgrade`, `Keep-Alive` or `Proxy-Connection`; CONNECT | `HttpRequestException`: `Unknown` | - |
+| HTTP/3 alone may carry it, and it goes over `http` or through a proxy | `HttpRequestException`: `VersionNegotiationError` | - |
 | The name does not resolve | `HttpRequestException`: `NameResolutionError` | `SocketException` |
 | Nothing listens there, no route leads there | `HttpRequestException`: `ConnectionError` | `SocketException` |
 | `ConnectTimeout` passed | `TaskCanceledException` | `TimeoutException` |
-| A proxy opened no tunnel ([Proxies](#proxies)) | `HttpRequestException`: `ProxyTunnelError`, an HTTP proxy's status in `StatusCode` | `IOException` of a SOCKS one, else - |
+| A proxy opened no tunnel ([Proxies](httpclient-proxies.md#when-the-way-fails)) | `HttpRequestException`: `ProxyTunnelError`, an HTTP proxy's status in `StatusCode` | `IOException` of a SOCKS one, else - |
 | The TLS handshake failed: the certificate, the alert, a server that closed in it | `HttpRequestException`: `SecureConnectionError` | `AuthenticationException` |
+| The server closed its connection in the middle of NTLM or Negotiate, or did not prove who it is itself | `HttpRequestException`: `UserAuthenticationError` | - |
 | The connection ended before the answer did | `HttpRequestException`: `ResponseEnded` | `HttpIOException` |
-| What came is no HTTP | `HttpRequestException`: `InvalidResponse` | `HttpIOException` |
-| A head of more than 64 KiB, or that much of interim answers (1xx) | `HttpRequestException`: `ConfigurationLimitExceeded` | - |
+| What came is no HTTP, or has [a form that is refused](httpclient-moving.md#messages) | `HttpRequestException`: `InvalidResponse` | `HttpIOException` |
+| A head of more than 64 KiB or 128 fields (255 over HTTP/2 and HTTP/3), or 64 KiB of interim answers (1xx) | `HttpRequestException`: `ConfigurationLimitExceeded` | - |
 | The server said four times that it did not take the request; or it left a keep-alive ping unanswered | `HttpRequestException`: `HttpProtocolError` | `HttpIOException` |
 
 A response's stream throws the `HttpIOException` itself, with the same kind.
 
 ## Footguns
+
+Those of one subject stand where it is told, above, and those of [credentials](httpclient-credentials.md#footguns) and
+[proxies](httpclient-proxies.md#footguns) on their pages. For the handler as a whole:
 
 - **A handler per request** opens a connection, and starts the workers engine's threads, per request. One that nobody disposes
   ends, its threads and its connections with it, only once the garbage collector finds that nobody holds it.
@@ -565,51 +479,7 @@ A response's stream throws the `HttpIOException` itself, with the same kind.
   long as it takes, as with .NET's handler: an answer that is read slowly, an upload, a redirect's next hop. The handler's threads and
   connections go with the last of it. Cancel what should stop. (`HttpClient`'s own disposal cancels the sends that it still waits for,
   and leaves an answer that you have to you.)
-- **`TrustedRoots` replaces the system's roots**: a handler trusting a private root fails every public site
-  (`unknown_ca`). Use one handler per trust.
-- **`Blocking` with many requests waiting** starves (above).
-- **A machine's `http_proxy` holds for this handler too.** A program that says nothing of proxies sends its `http` requests to
-  whoever that variable names, to read and to change. Set `Proxy = null` where nothing may stand between.
-- **An `IWebProxy` that throws means no proxy,** as for .NET's handler: the request goes to the server directly. Where nothing may
-  go around the proxy, catch what can fail inside it, and return the proxy's address all the same.
-- **A user and a password in a proxy's address are not read** (`new WebProxy("socks5://user:password@...")`): set `Credentials`. The
-  machine's variables may hold them.
-- **`TrustedRoots` judges an `https://` proxy too.** A handler that trusts the servers' private root alone refuses a proxy with a
-  public certificate.
-- **A response never disposed holds its connection**, or its stream over HTTP/2 and HTTP/3: its body's rest waits unread, and
-  the next request may wait for its place. The garbage collector gives it back once nothing of the response can be reached, as with
-  .NET's own handler - but it runs when memory asks for it, not when connections run out. Dispose every response - a `using` - or read its
-  body to the end.
-- **A server that never sends a 100** costs every request that expects one `Expect100ContinueTimeout`: an HTTP/1.0
-  hop, or a server that answers only once it has the body. Ask only where a refusal before the body saves more than
-  a round trip costs.
-- **A final answer before the 100 closes the connection**: the server may still wait for the body, so the next
-  request dials. .NET's handler sends a small body, or any body after a success, to keep its connection. A 417
-  (Expectation Failed) is returned as it came, not repeated without the expectation - as .NET's handler returns it.
-- **`KeepAlivePingDelay` under the default policy** pings every pooled HTTP/2 connection while it idles - a frame
-  each way per delay, for as long as `IdleTimeout` keeps it. `WithActiveRequests` pings only connections carrying a
-  request.
-- **One origin's HTTP/2 or HTTP/3 requests run on one worker**: its connection, and any more `EnableMultipleHttp2Connections`
-  or `EnableMultipleHttp3Connections` opens, belong to one worker, whose one thread carries them all - several origins spread over the workers, one origin
-  does not. On four cores that worker read 1 MiB answers 1.29 times slower than four workers each with a connection of
-  its own, and cost less CPU for every answer; `Http2ConnectionPerWorker` gives each worker its own.
-- **`EnableEarlyData` lets a stranger repeat a GET.** Whoever watches the network can record a connection's first packets and send them to the
-  server again, which may answer the request twice, or later than it was meant. Turn it on only for origins where a repeated GET changes
-  nothing that matters.
-- **A `NetworkCredential` given to `Credentials` by itself is for every server that asks,** and a server that asks for Basic is told
-  the password. A `CredentialCache` names the place and the scheme.
-- **Basic over `http` is a password in the clear,** and the handler sends it there as over `https`, as .NET's does.
-- **One handler, one user.** A connection that NTLM or Negotiate opened speaks for its user, and any later request of the handler's
-  may go over it. In an application that asks in the name of many users, give each a handler.
-- **One handler sends one set of cookies**, whoever asks: a server that shares a client among its users sends one user's session
-  with the next one's request. `Cookies = null` there, or a handler for each user.
-- **A field of your own goes wherever a redirect leads:** an `X-Api-Key` in `DefaultRequestHeaders` is sent to whatever host a server
-  names. `Authorization` is not, and `MaxRedirects = 0` leaves the decision to you.
-- **An `Accept-Encoding` of your own turns decoding off** while `Decompression` is left alone. A
-  `DefaultRequestHeaders.AcceptEncoding` that a program had for another handler brings compressed octets: take it out, or
-  set `Decompression`.
-- **A few compressed octets can stand for gigabytes.** Nothing is decoded before it is read, and
-  `HttpClient.MaxResponseContentBufferSize` counts decoded octets: lower it (it is 2 GB) where a program reads strangers'
-  answers whole, and count for yourself where you read a stranger's stream.
+- **One handler is one user:** its [cookies](#cookies) go with every request, and a connection that
+  [NTLM or Negotiate](httpclient-credentials.md#ntlm-and-negotiate) opened speaks for whoever asked first.
 
 What it costs against `SocketsHttpHandler`, measured: [the HttpClient handler's benchmarks](../benchmarks/httpclient.md).

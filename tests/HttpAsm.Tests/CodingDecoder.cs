@@ -5,7 +5,7 @@ namespace HttpAsm.Tests;
 /// <summary>How a body's decoding ended (<see cref="CodingDecoder"/>).</summary>
 /// <param name="Answer">The last answer: <see cref="Coding.Done"/> for a whole body, <see cref="Coding.Input"/> for one cut
 /// short, <see cref="Coding.Room"/> when it wanted more memory than the caller gives, or an error, negated.</param>
-/// <param name="Content">Every octet given out before it.</param>
+/// <param name="Content">Every octet given out before it; none where they were handed on as they came.</param>
 /// <param name="Used">How many octets of the body were used, or taken in, until then.</param>
 /// <param name="Wanted">The memory the decoder wanted in the end (httpasm_decoder_wanted).</param>
 internal sealed record CodingEnd(int Answer, byte[] Content, int Used, long Wanted);
@@ -68,9 +68,11 @@ internal static unsafe class CodingDecoder
     /// <param name="moving">Whether the decoder is carried to another block before every call, one of the least octets it says
     /// it can be carried into.</param>
     /// <param name="first">The octets of the first block; 0: as many as httpasm_decoder_room says.</param>
+    /// <param name="taken">Gets every call's octets, for a content that no array holds; null: they are kept.</param>
     /// <returns>How it ended.</returns>
     /// <exception cref="Xunit.Sdk.XunitException">An answer that is not true, or a decoder that does not go on.</exception>
-    public static CodingEnd Decode(uint coding, byte[] body, Func<int, int>? input = null, int room = 1 << 16, long most = long.MaxValue, bool moving = false, long first = 0)
+    public static CodingEnd Decode(uint coding, byte[] body, Func<int, int>? input = null, int room = 1 << 16, long most = long.MaxValue, bool moving = false, long first = 0,
+                                    Action<ReadOnlySpan<byte>>? taken = null)
     {
         long size = first == 0 ? (long)Native.DecoderRoom(coding) : first;
         var block = new CodingRoom(size);
@@ -106,7 +108,15 @@ internal static unsafe class CodingDecoder
                 int got = room - (int)io.OutLeft;
                 Assert.True(io.InLeft <= (nuint)give && io.OutLeft <= (nuint)room, "more was used than there was");
                 Assert.True(io.In == pieces.End - (nint)io.InLeft && io.Out == rooms.End - (nint)io.OutLeft, "the io's pointers and counts do not go together");
-                content.Write(new ReadOnlySpan<byte>(rooms.End - room, got));
+                if (taken is null)
+                {
+                    content.Write(new ReadOnlySpan<byte>(rooms.End - room, got));
+                }
+                else
+                {
+                    taken(new ReadOnlySpan<byte>(rooms.End - room, got));
+                }
+
                 at += used;
                 still = used + got == 0 ? still + 1 : 0;
                 Assert.True(still < 100, $"the decoder does not go on: {answer}");

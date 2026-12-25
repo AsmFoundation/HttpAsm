@@ -86,13 +86,43 @@ public sealed class OriginPoolsTests
         /// <summary>Holds an origin's pool as a request does.</summary>
         /// <param name="number">The origin's number.</param>
         /// <returns>The pool.</returns>
-        internal Noted Hold(int number) => (Noted)Pools.Hold(At(number), new HttpRequestMessage());
+        internal Noted Hold(int number) => Hold(At(number));
+
+        /// <summary>Holds an origin's pool as a request does.</summary>
+        /// <param name="origin">The origin.</param>
+        /// <returns>The pool.</returns>
+        internal Noted Hold(Origin origin) => (Noted)Pools.Hold(origin, new HttpRequestMessage());
     }
 
     /// <summary>An origin, another object each time.</summary>
     /// <param name="number">Its number.</param>
     /// <returns>It.</returns>
     private static Origin At(int number) => new(IPAddress.Loopback, (ushort)(1_000 + number), "a.example");
+
+    /// <summary>
+    /// The addresses that the pools stand at, for the kept names: what each one dials, a proxy's where one is before the server, and the server's as well where the proxy was told it - SOCKS 4 knows no names, so it was looked up here. A name that a proxy looks up is no address, and what was
+    /// forgotten leaves none.
+    /// </summary>
+    [Fact]
+    public void SaysWhichAddressesItStandsAt()
+    {
+        IPAddress server = IPAddress.Parse("10.0.0.1"), proxy = IPAddress.Parse("10.0.0.2"), told = IPAddress.Parse("10.0.0.3");
+        var engine = new Engine();
+        Assert.Empty(engine.Pools.Addresses());
+        var through = new ProxyServer(new Uri("socks4://proxy.example"), credentials: null);
+        Noted[] held =
+        [
+            engine.Hold(new Origin(server, 80, "a.example")), engine.Hold(new Origin(server, 81, "a.example:81")),
+            engine.Hold(new Origin(proxy, 1080, "b.example", Way: new ProxyWay(through, "10.0.0.3", 80))), engine.Hold(new Origin(proxy, 1080, "c.example", Way: new ProxyWay(through, "c.example", 80))),
+        ];
+        Assert.True(engine.Pools.Addresses().SetEquals([server, proxy, told]));
+
+        Array.ForEach(held, pool => pool.LetGo());
+        engine.Pools.Look();
+        engine.Pools.Look();
+        Assert.Empty(engine.Pools.Addresses());
+        engine.Pools.Dispose();
+    }
 
     /// <summary>One origin has one pool, whoever asks for it and however often, and another one its own.</summary>
     [Fact]

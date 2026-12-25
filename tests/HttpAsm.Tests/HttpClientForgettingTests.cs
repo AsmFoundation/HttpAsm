@@ -8,6 +8,7 @@ using System.Security.Authentication;
 using System.Text;
 using HttpAsm.Net.Http;
 using HttpAsm.Net.Http.Internal;
+using HttpAsm.Net.Http.Stages;
 
 namespace HttpAsm.Tests;
 
@@ -592,31 +593,116 @@ public sealed class HttpClientForgettingTests
         }
     }
 
-    /// <summary>Addresses whose minute is over are let go of, the others stay, and one that is asked for again is looked up.</summary>
+    /// <summary>What an engine without any place says of its addresses.</summary>
+    /// <returns>None.</returns>
+    private static IReadOnlySet<IPAddress> Nowhere() => new HashSet<IPAddress>();
+
+    /// <summary>
+    /// An address goes that nobody needs any more: its time was over, or it was forgotten, for another minute, and the engine has nothing at it. Until then it stays known, so that a request goes on by it though the name server is out; and where the engine has something, for as long as
+    /// that. Nobody asks the engine what it has where no address depends on it.
+    /// </summary>
+    /// <param name="forgotten">Whether a request to it failed, rather than that its minute is over.</param>
     /// <returns>The test.</returns>
-    [Fact]
-    public async Task LetsGoOfAddressesWhoseTimeIsOver()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LetsGoOfAddressesThatNobodyNeeds(bool forgotten)
     {
+        IPAddress[] address = [IPAddress.Parse("10.0.0.1")];
         long now = 1_000;
-        int lookups = 0;
-        var names = new HostResolver((_, _) => Task.FromResult(new[] { new IPAddress(0x0100007FL + (Interlocked.Increment(ref lookups) << 24)) }), () => now);
-        Assert.False(names.Sweep());
-        await names.ResolveAsync("a.test", Ends);
-        now += 30_000;
-        await names.ResolveAsync("b.test", Ends);
-        now += 29_999;
-        Assert.True(names.Sweep());
-        await names.ResolveAsync("a.test", Ends);
-        Assert.Equal(2, lookups);                                           // (both are there still)
-        now += 1;
-        Assert.True(names.Sweep());
-        now += 29_999;
-        await names.ResolveAsync("b.test", Ends);
-        Assert.Equal(2, lookups);
-        now += 1;
-        Assert.False(names.Sweep());
-        await names.ResolveAsync("b.test", Ends);
-        Assert.Equal(3, lookups);
+        bool isOut = false;
+        int asked = 0;
+        var names = new HostResolver((_, _) => isOut ? Task.FromException<IPAddress[]>(new SocketException((int)SocketError.TryAgain)) : Task.FromResult(address), () => now);
+        IReadOnlySet<IPAddress> Somewhere()
+        {
+            asked++;
+            return new HashSet<IPAddress>(address);
+        }
+
+        // Ends the address's time, and has the engine look once.
+        async Task OverAsync()
+        {
+            isOut = false;
+            await names.ResolveAsync("a.test", Ends);
+            isOut = true;
+            Assert.True(names.Sweep(Somewhere));
+            if (forgotten)
+            {
+                names.Forget("a.test");
+            }
+            else
+            {
+                now += 60_000;
+            }
+
+            Assert.True(names.Sweep(Nowhere));
+        }
+
+        Assert.False(names.Sweep(Nowhere));
+        await OverAsync();
+        now += 59_999;
+        Assert.True(names.Sweep(Nowhere));
+        Assert.Equal(0, asked);
+        Assert.Equal(address[0], await names.ResolveAsync("a.test", Ends)); // (known still, and with that for another minute)
+
+        now += 60_000;
+        Assert.True(names.Sweep(Nowhere));
+        now += 600_000;
+        Assert.True(names.Sweep(Somewhere));
+        Assert.Equal(1, asked);
+        Assert.Equal(address[0], await names.ResolveAsync("a.test", Ends));
+
+        now += 60_000;
+        await OverAsync();
+        now += 60_000;
+        Assert.False(names.Sweep(Nowhere));
+        HttpRequestException unknown = await Assert.ThrowsAsync<HttpRequestException>(() => names.ResolveAsync("a.test", Ends).AsTask());
+        Assert.Equal(HttpRequestError.NameResolutionError, unknown.HttpRequestError);
+    }
+
+    /// <summary>
+    /// The address of a name whose connection stands stays known for as long as that does, however often the engine looks: the next request goes over it though the name server has been out for many minutes. That of a name whose place was forgotten goes behind it, and
+    /// the next request there fails, as over .NET's handler, which would have to ask the name server too.
+    /// </summary>
+    /// <param name="which">The engine.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers)]
+    [InlineData(HttpAsmClientEngine.Blocking)]
+    public async Task KnowsTheAddressOfWhatStands(HttpAsmClientEngine which)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki(["*.many.test"]);
+        using var server = new Anywhere("directly", pki);
+        long now = 1_000;
+        bool isOut = false;
+        var names = new HostResolver((name, _) => isOut
+            ? Task.FromException<IPAddress[]>(new SocketException((int)SocketError.TryAgain))
+            : Task.FromResult<IPAddress[]>([IPAddress.Parse(name == "stands.test" ? "127.0.0.2" : "127.0.0.3")]), () => now);
+        HttpAsmClientOptions options = new HttpAsmClientOptions { Workers = 1 }.Clone();
+        using IClientEngine engine = which == HttpAsmClientEngine.Blocking ? new BlockingEngine(options, names) : new WorkersEngine(options, names);
+        using var stage = new HttpConnectionHandler(engine, names, proxy: null, proxyCredentials: null);
+        async Task<string> AskAsync(string name, bool close)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://{name}:{server.Port}/");
+            request.Headers.ConnectionClose = close ? true : null;
+            using HttpResponseMessage response = await stage.SendAsync(request, async: true, Ends);
+            return await response.Content.ReadAsStringAsync(Ends);
+        }
+
+        string connection = await AskAsync("stands.test", close: false);
+        await AskAsync("gone.test", close: true);
+        isOut = true;
+        await ProxyCases.UntilAsync(() => Look(engine) == 1, "the place forgotten whose connection closed");
+        for (int minute = 1; minute <= 5; minute++)
+        {
+            now += 60_000;
+            Assert.Equal(1, Look(engine));
+        }
+
+        Assert.Equal(connection, await AskAsync("stands.test", close: false));
+        HttpRequestException unknown = await Assert.ThrowsAsync<HttpRequestException>(() => AskAsync("gone.test", close: true));
+        Assert.Equal(HttpRequestError.NameResolutionError, unknown.HttpRequestError);
     }
 
     /// <summary>
@@ -667,8 +753,12 @@ public sealed class HttpClientForgettingTests
         }
 
         await ProxyCases.UntilAsync(() => Look(engine) == 0, "the place forgotten");
-        now += 60_000;
-        engine.Pools.Look();
-        Assert.False(names.Sweep());
+        for (int minute = 1; minute <= 2; minute++)
+        {
+            now += 60_000;
+            engine.Pools.Look();
+        }
+
+        Assert.False(names.Sweep(Nowhere));
     }
 }

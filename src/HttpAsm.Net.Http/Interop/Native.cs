@@ -755,6 +755,13 @@ internal static unsafe partial class Native
     [LibraryImport(Library, EntryPoint = "httpasm_client_timeout")]
     internal static partial int ClientTimeout(nint client, uint timeoutMilliseconds);
 
+    /// <summary>(C5) Bounds each later request of a client: past either bound the send fails, and its connection is closed.</summary>
+    /// <param name="client">The client.</param>
+    /// <param name="maxResponse">The most octets of an answer, its head and a chunked body's framing with them: -EMSGSIZE past it, at once where a Content-Length says so; 0: none.</param>
+    /// <param name="totalMilliseconds">The time for the whole of it, request and answer: -ETIMEDOUT; 0: none.</param>
+    [LibraryImport(Library, EntryPoint = "httpasm_client_limit")]
+    internal static partial void ClientLimit(nint client, nuint maxResponse, uint totalMilliseconds);
+
     /// <summary>Sends a request and reads its final response whole on a blocking client.</summary>
     /// <param name="client">The client.</param>
     /// <param name="request">The request (the writer's framing: Content-Length from the body).</param>

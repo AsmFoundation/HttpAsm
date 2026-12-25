@@ -6354,13 +6354,16 @@ int httpasm_decoder_init(httpasm_decoder *d, size_t room, uint32_t coding);
  *   gzip     members back to back, each with its optional fields, the header's CRC-16 and the
  *            content's CRC-32 and length checked. Octets behind a member that do not begin another
  *            are not part of the body, and are left (RFC 1952 has no rule for them; other decoders
- *            pass over them as well).
+ *            pass over them as well). Of 0x1F and an octet other than 0x8B the first is used, for it
+ *            may have come in a call before.
  *   deflate  the ZLIB format, its header and its Adler-32 checked; or raw DEFLATE, which some servers
  *            send under this name (RFC 9110 8.4.1.2), told apart by the first octet, whose low four
  *            bits are 8 in a ZLIB header.
  *   br       one stream, its window 16 MiB at the most.
  *   zstd     frames back to back, skippable ones passed over, each frame's window 8 MiB at the most
- *            (RFC 9659 3), its content's checksum and length checked where it gives them.
+ *            (RFC 9659 3), its content's checksum and length checked where it gives them. Behind a
+ *            whole frame an octet that can begin no other (all but 0x28 and 0x50 to 0x5F) ends the
+ *            body and is left; one that can has to be another's.
  * After HTTPASM_DECODER_DONE a gzip member or a zstd frame may follow in a later call, so a caller
  * that has more input gives it; for br and deflate, whose streams are whole then, every later call
  * answers so again and uses nothing.
@@ -6781,8 +6784,8 @@ int64_t httpasm_h1_write_response(uint8_t *out, size_t cap, httpasm_response *re
  * an authority that names no host is then -HTTPASM_ERROR_AUTHORITY.
  * (C5) A TE field goes as "trailers" alone, which tells the server that trailer fields are welcome (gRPC's servers want it), with
  * the connection option it needs ("Connection: TE", or "close, TE": RFC 9110 10.1.4); requests over HTTP/2 and HTTP/3, which have no
- * Connection field, carry TE alone. Any other value is -HTTPASM_ERROR_FRAMING_FIELD: it would offer a transfer coding, and nothing
- * here reads one but chunked. */
+ * Connection field, carry TE alone. Any other value is -HTTPASM_ERROR_FRAMING_FIELD: it would ask for a transfer coding, and nothing
+ * here undoes one but chunked. */
 int64_t httpasm_h1_write_request(uint8_t *out, size_t cap, const httpasm_request *request);
 
 /* One chunk (len >= 1): hex size CRLF data CRLF. Returns the length, 0 if cap is too small, or
@@ -10092,13 +10095,15 @@ int64_t httpasm_cookies_list(httpasm_cookies *cookies, const httpasm_cookie_requ
                              size_t size, uint32_t *count);
 
 /* ------------------------------------------------------------------------------------------
- * Upstreams (phase G): an asynchronous HTTP/1.1 client inside the server's own workers. A
- * handler sends its exchange's request to an upstream (httpasm_exchange_send) and returns; the
- * worker that read the request drives the upstream connection in its own loop and, when the
- * answer is whole, calls the caller's done() on that same worker, where httpasm_exchange_respond
- * answers the exchange at once: no other thread, no post, no wake. Connections to each member
- * are kept alive and reused per worker; a member whose dial fails rests, and requests go to the
- * others. Linux, like the server.
+ * Upstreams (phase G): an asynchronous HTTP client inside the server's own workers, over
+ * HTTP/1.1, HTTP/2 and HTTP/3 as each member speaks it, in the clear or over TLS, straight or
+ * through a proxy. A handler sends its exchange's request to an upstream (httpasm_exchange_send)
+ * and returns; the worker that read the request drives the upstream connection in its own loop
+ * and, when the answer is whole, calls the caller's done() on that same worker, where
+ * httpasm_exchange_respond answers the exchange at once: no other thread, no post, no wake. Any
+ * other thread posts its request (httpasm_upstream_post and what follows it), and a worker sends
+ * it the same way. Connections to each member are kept alive and reused per worker; a member
+ * whose dial fails rests, and requests go to the others. Linux, like the server.
  * ------------------------------------------------------------------------------------------ */
 
 typedef struct httpasm_upstream httpasm_upstream;   /* opaque; read-only once created */
@@ -10364,7 +10369,8 @@ typedef enum httpasm_upstream_proxy_kind {
  *   0  nobody: the first CONNECT goes with the options' authorization, or without one; a refusal stands, and the
  *      requests that wait for the tunnel hear -(HTTPASM_ERROR_PROXY_STATUS + its status);
  *   1  the value comes: httpasm_upstream_tunnel_authorize(server, tunnel, ...), from inside this call or any time
- *      later, from any thread. The dial waits for it, within its connect_timeout_ms.
+ *      later, from any thread. The dial waits for it, within its connect_timeout_ms. A proxy that closes meanwhile, or says
+ *      something (a 408 to a client that is silent for too long), ends that connection alone: the CONNECT goes over a new one.
  * tunnel is a number for this one question, unlike any other in the process: a value that comes too late, twice or
  * never finds nothing and leaves nothing behind. answer's head.connection is the number of the question whose CONNECT it
  * refuses: what was begun with that one, as NTLM and Negotiate begin, goes on with this one, and several dials may be on
@@ -10440,8 +10446,8 @@ typedef struct httpasm_upstream_options {
     uint32_t connect_timeout_ms;        /* a dial that takes longer fails (the member rests);
                                            default 3000 */
     uint32_t response_timeout_ms;       /* the response head must come within this of the request
-                                           leaving, and a body must keep moving within it;
-                                           default 30000 */
+                                           leaving, and a body must keep moving within it, the
+                                           request's as well as the answer's; default 30000 */
     uint32_t keepalive_ms;              /* an idle connection closes after this; default 5000.
                                            Footgun: an activator that stops an idle application
                                            only once its connections close (fastrun's) is kept

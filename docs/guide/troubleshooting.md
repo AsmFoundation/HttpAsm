@@ -32,19 +32,6 @@
 A client's connect returns `-(HTTPASM_ERROR_TLS_ALERT + alert)`, with `HTTPASM_ERROR_TLS_PEER` added when the server
 sent the alert - it refused something of the client's - rather than the client's engine.
 
-## Proxies, with the HttpClient handler
-
-| `HttpRequestException` or other | Cause | What to do |
-|---|---|---|
-| `ProxyTunnelError`, status 407 | the proxy wants to know who asks | `Credentials` of the proxy, or `DefaultProxyCredentials` |
-| `ProxyTunnelError`, status 403 | the proxy allows no tunnel there: many allow port 443 alone | the proxy's configuration; or let the server be bypassed |
-| `ProxyTunnelError`, status 502, 503 or 504 | the proxy did not reach the server, or does not know its name | whether the server is there from the proxy's side |
-| `ProxyTunnelError`, "none of the ways to say who asks" | a SOCKS 5 proxy wants a name and a password | `Credentials` of the proxy |
-| `ProxyTunnelError`, "speaks no SOCKS" | something else listens at that port, an HTTP proxy often | the scheme in the proxy's address |
-| `SecureConnectionError` that names the proxy | the proxy speaks no TLS, or its certificate is not trusted for the name in its address | `http://` for a proxy without TLS; or trust its root |
-| A request fails or is slow on one machine alone | that machine's `http_proxy`, `https_proxy` or `all_proxy` names a proxy | the variables; `no_proxy`; or `Proxy = null` |
-| `NotSupportedException` that names a proxy | the `Blocking` engine goes through none | `HttpAsmClientEngine.Workers`, or `Proxy = null` |
-
 ## QUIC and HTTP/3
 
 | Symptom | Cause |
@@ -56,8 +43,20 @@ sent the alert - it refused something of the client's - rather than the client's
 
 ## The HttpClient handler
 
+[When a request fails](httpclient.md#when-a-request-fails) lists what is thrown for what. This is what it does not say by itself:
+
 | Symptom | Cause | What to do |
 |---|---|---|
+| `PlatformNotSupportedException` at the first request | the program runs on something else than Linux x64 | .NET's handler where `HttpAsmHandler.IsSupported` is false ([The change](httpclient-moving.md#the-change)) |
+| `SecureConnectionError`, `handshake_failure`, where .NET's handler connects | a server with nothing newer than TLS 1.2 with CBC suites, or without the extended master secret | the server; see [HTTPS](httpclient.md#https) |
+| `SecureConnectionError`, `unknown_ca` | the chain ends at a root that nobody here trusts, or misses an intermediate; or the root lies beside the system's bundle and not in it, as one mounted into `/etc/ssl/certs`; or `TrustedRoots` took the place of the system's roots | the root into the system's bundle, or into `TrustedRoots`; `SSL_CERT_DIR=/etc/ssl/certs`; the server's chain |
+| `SecureConnectionError`, `bad_certificate`, where .NET's handler connects | the certificate names the host in its subject alone, or is signed with SHA-1 | a certificate with a `subjectAltName`, signed with SHA-256 |
+| `InvalidResponse` from a server that other clients read, "an HTTP rule was broken" | its answer has a form that HttpAsm refuses: lines ended by LF alone, a blank before a colon, a control character in a value, two lengths that differ | the server, or what stands before it: see [Messages](httpclient-moving.md#messages) |
+| "refused the request: an HTTP rule was broken", and the server saw nothing | the request cannot be sent: a control character in a field, an `Upgrade`, a `Keep-Alive`, a `Proxy-Connection`, a CONNECT | take it out; see [What is not there yet](httpclient-moving.md#what-is-not-there-yet) |
+| `ResponseEnded` now and then, for a POST | the server closed an idle connection just as the request came. A POST is not sent twice, for the server may have acted on it | `IdleTimeout` below the server's own |
+| Requests wait, though the server is quick | responses that nobody read to the end or disposed hold their connections, up to `MaxConnectionsPerOrigin` or the server's stream limit | `using` around every response |
+| A server is not reached, though its name has another address that answers | one address of a name is asked, and no second one | see [What is not there yet](httpclient-moving.md#what-is-not-there-yet) |
+| A distributed trace ends at this client, `http.client.*` metrics are missing | the handler makes neither yet | a `DelegatingHandler` that does, in front of it |
 | A 3xx answer comes back though redirects are followed | it leads from https to http, names a user or a scheme that is not HTTP's, has no Location, or `MaxRedirects` were followed already | read `response.Headers.Location` and go there yourself if you trust it |
 | A request with a `StreamContent` fails once a server redirects it (307, 308) | the content would have to go again, and its stream can be read once | `await content.LoadIntoBufferAsync()` before the request |
 | A session is lost: the next request goes without the server's cookie | the handler's `Cookies` is null, or another store than the first request's; or the cookie was refused | `cookies.SetCookie(uri, value)` with the answer's Set-Cookie value says which rule stood against it |
@@ -68,8 +67,21 @@ sent the alert - it refused something of the client's - rather than the client's
 | A 401 from a server that offers Negotiate or NTLM | nothing on the machine can make the message: no ticket (`klist`), none for `HTTP/` and the server's canonical name, or no library - Kerberos takes `libgssapi_krb5`, NTLM the package `gss-ntlmssp` or .NET's own | `kinit`; the package; or `AppContext.SetSwitch("System.Net.Security.UseManagedNtlm", true)` before the first request. With that switch `Negotiate` is NTLM alone where `gss-ntlmssp` is not installed, and Kerberos alone where it is |
 | NTLM works at first, and no more after some three hundred connections | `gss-ntlmssp` 1.2.0 keeps three of the process' 1,024 thread keys with every password it is given | .NET's own NTLM (the switch above) |
 | A 401 over HTTP/2 or HTTP/3 alone | the server offers NTLM or Negotiate and nothing else, and the request may not go lower | `HttpVersionPolicy.RequestVersionOrLower` |
-| `HttpRequestError.UserAuthenticationError` | the server closed its connection in the middle of NTLM or Negotiate, or let the request in without proving who it is itself: the message says which | see what stands between you and the server: one that shares its connections breaks both schemes, and one that answers in the server's name fails here on purpose |
-| `HttpRequestError.ConfigurationLimitExceeded` for a small answer | `MaxResponseContentBufferSize` counts what the answer decodes to | raise it, or read the stream |
+| `UserAuthenticationError` | the server closed its connection in the middle of NTLM or Negotiate, or let the request in without proving who it is itself: the message says which | see what stands between you and the server: one that shares its connections breaks both schemes, and one that answers in the server's name fails here on purpose |
+| `ConfigurationLimitExceeded` for a small answer | `MaxResponseContentBufferSize` counts what the answer decodes to; or its head has more than 64 KiB, or more than 128 fields (255 over HTTP/2 and HTTP/3) | raise it, or read the stream; the head's limits stand |
+
+### Proxies
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| `ProxyTunnelError`, status 407 | the proxy wants to know who asks | `Credentials` of the proxy, or `DefaultProxyCredentials` |
+| `ProxyTunnelError`, status 403 | the proxy allows no tunnel there: many allow port 443 alone | the proxy's configuration; or let the server be bypassed |
+| `ProxyTunnelError`, status 502, 503 or 504 | the proxy did not reach the server, or does not know its name | whether the server is there from the proxy's side |
+| `ProxyTunnelError`, "none of the ways to say who asks" | a SOCKS 5 proxy wants a name and a password | `Credentials` of the proxy |
+| `ProxyTunnelError`, "speaks no SOCKS" | something else listens at that port, an HTTP proxy often | the scheme in the proxy's address |
+| `SecureConnectionError` that names the proxy | the proxy speaks no TLS, or its certificate is not trusted for the name in its address | `http://` for a proxy without TLS; or trust its root |
+| A request fails or is slow on one machine alone | that machine's `http_proxy`, `https_proxy` or `all_proxy` names a proxy | the variables; `no_proxy`; or `Proxy = null` |
+| `NotSupportedException` that names a proxy | the `Blocking` engine goes through none | `HttpAsmClientEngine.Workers`, or `Proxy = null` |
 
 ## The tests
 

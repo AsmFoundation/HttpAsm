@@ -8,8 +8,8 @@ namespace Microsoft.Extensions.DependencyInjection;
 
 /// <summary>
 /// <c>UseHttpAsm</c>: IHttpClientFactory's named and typed clients carried by <see cref="HttpAsmHandler"/>, whose
-/// connections, TLS and HTTP/1.1 are HttpAsm's (libhttpasm.so, x86-64 assembly), in place of the factory's default
-/// handler.
+/// connections, TLS, QUIC, HTTP/1.1, HTTP/2 and HTTP/3 are HttpAsm's (libhttpasm.so, x86-64 assembly), in place of the
+/// factory's default handler.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -27,6 +27,10 @@ namespace Microsoft.Extensions.DependencyInjection;
 /// its provider is disposed (.NET 10's factory, checked by HttpAsm's tests), so the first call registers one singleton
 /// in the provider that disposes every <see cref="HttpAsmHandler"/> built for it when the provider is disposed - their
 /// workers stop and their connections close, (C5) behind whatever is still under way there, where they would otherwise run until the process exits.
+/// </para>
+/// <para>
+/// Footgun: the handler's cookies live as long as it does, and go with every request of the client's name, whoever it asks for; .NET's own handler loses them
+/// with the factory's rotation, every two minutes. An application that serves many users sets <see cref="HttpAsmClientOptions.Cookies"/> to null.
 /// </para>
 /// <para>
 /// Footguns: an <see cref="System.Net.Http.HttpClient"/> kept past its provider's disposal fails every later request
@@ -82,7 +86,7 @@ public static class HttpAsmHttpClientBuilderExtensions
         return Use(builder, configure);
     }
 
-    /// <summary>(C5) Carries the client's requests with an <see cref="HttpAsmHandler"/> of options made before, one handler for the client's
+    /// <summary>Carries the client's requests with an <see cref="HttpAsmHandler"/> of options made before, one handler for the client's
     /// life: <see cref="HttpAsmClientOptions"/>, or <see cref="SocketsHttpHandlerOptions"/>, .NET's names for the same, which convert to
     /// them.</summary>
     /// <param name="builder">The client's builder (<c>AddHttpClient</c>'s).</param>
