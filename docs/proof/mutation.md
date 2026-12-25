@@ -118,6 +118,9 @@ Some rounds found what the tests could not see, though the code was right:
   took them by the clock of before the pause, so no threshold could have failed it; the test of a policy the program chose used `SCHED_IDLE`,
   which the kernel itself lets nobody leave; and nothing asked whether an idle worker sleeps, where one that timed every wait would wake a
   thousand times a second for as long as the client lives. Each has a test that says it now.
+- **A cookie store read while another thread changes it:** of twelve mutants of the moments between the two a crowd of threads caught nine, then ten, not the same
+  ones, and never the one that lets a reader mix the lengths of two cookies. What lies between two instructions has to be brought about: `tests/native/cookies` lets
+  each thread stand before every one of its own in turn, and catches each mutant that a caller could notice, on every run (see [The native checks](native.md)).
 - **A fuzzer has blind spots too,** and mutants show them. `h2_reads` was judged alone by the 54 mutants of `uh2.asm` that the windows' tests had met: it catches 29, 28 of them
   by the inputs every test run replays. Two of its checks came from mutants it had let pass: credit is counted from what the reader took, not only against
   the widest window; and a reset must be heard behind every octet sent before it. Two of its seeds did too: what a minute of fuzzing had found, every test run finds now. What it cannot see is speed.
