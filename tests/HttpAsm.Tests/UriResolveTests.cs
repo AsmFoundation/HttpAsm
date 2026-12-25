@@ -238,6 +238,72 @@ public sealed unsafe class UriResolveTests
         }
     }
 
+    /// <summary>
+    /// Long texts are looked through and copied sixteen octets at a time: runs of 0 to 40 octets, with each octet that means something to these loops at each of their places, in a path, a query and a fragment of
+    /// the reference and in what is taken of the base, come out as the model has them. Each text ends at an inaccessible page, and so does the room, which is as large as it has to be.
+    /// </summary>
+    [Fact]
+    public void CopiesRunsOfEveryLength()
+    {
+        Platform.RequireLinuxX64();
+        using var guards = new Guards();
+        string[] met = ["#", "?", "%", "%2", "%41", "%zz", "~", " ", "\\", "/", "/.", "/../", "/%2E/", "@", ":", "\"", "<", ">", "^", "`", "{", "|", "}", "\u007f", "\u0000", "\u00e9"];
+        (string Base, string Reference)[] shapes =
+        [
+            (Base, "/{0}"), (Base, "{0}"), (Base, "?{0}"), (Base, "#{0}"), (Base, "/g?{0}#h"), (Base, "//{0}/g"), ("http://a/{0}", ""), ("http://a/{0}", "g"), ("http://a/b?{0}", "#g"), ("g:{0}", "?h"),
+        ];
+        for (int length = 0; length <= 40; length++)
+        {
+            for (int at = 0; at <= length; at++)
+            {
+                foreach (string one in met)
+                {
+                    string text = new string('a', at) + one + new string('b', length - at);
+                    foreach ((string baseShape, string referenceShape) in shapes)
+                    {
+                        string b = baseShape.Replace("{0}", text, StringComparison.Ordinal), r = referenceShape.Replace("{0}", text, StringComparison.Ordinal);
+                        string? expected = UriModel.Resolve(b, r), got = Resolve(guards, b, r);
+                        Assert.True(expected == got, $"<{b}> <{r}>: {got}, not {expected}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>A long text's last sixteen octets are looked at together, some of them for the second time; a shorter text is not read before its first one for that. Each begins
+    /// right behind an inaccessible page here.</summary>
+    [Fact]
+    public void ReadsNothingBeforeAText()
+    {
+        Platform.RequireLinuxX64();
+        const int page = GuardedBuffer.PageSize;
+        nint pages = Native.Mmap(0, 4 * page, Native.ProtReadWrite, Native.MapPrivateAnonymous, -1, 0);
+        Assert.NotEqual(-1, pages);
+        try
+        {
+            Assert.Equal((0, 0), (Native.Mprotect(pages, page, Native.ProtNone), Native.Mprotect(pages + (2 * page), page, Native.ProtNone)));
+            byte* bp = (byte*)(pages + page), rp = (byte*)(pages + (3 * page));
+            byte[] room = new byte[Native.UriRoom(64, 64)];
+            for (int n = 0; n < 40; n++)
+            {
+                foreach ((string b, string r) in new[] { ($"g:?{new string('x', n)}", ""), ($"g:?{new string('x', n)}#f", "#"), ("g:/b", $"?{new string('y', n)}"), ("g:/b", $"?{new string('y', n)}#z"), ("g:/b", new string('y', n)) })
+                {
+                    Encoding.ASCII.GetBytes(b, new Span<byte>(bp, page));
+                    Encoding.ASCII.GetBytes(r, new Span<byte>(rp, page));
+                    fixed (byte* op = room)
+                    {
+                        long length = Native.UriResolve(op, (nuint)room.Length, bp, (nuint)b.Length, rp, (nuint)r.Length);
+                        Assert.Equal(UriModel.Resolve(b, r), Encoding.ASCII.GetString(op, (int)length));
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _ = Native.Munmap(pages, 4 * page);
+        }
+    }
+
     /// <summary>Forty thousand references and bases made of the grammar's pieces and then mutated - an octet changed, dropped, doubled,
     /// two texts of any length up to some hundred octets - come out as the model has them; and what comes out is a fixed
     /// point: resolved again, it is itself.</summary>
