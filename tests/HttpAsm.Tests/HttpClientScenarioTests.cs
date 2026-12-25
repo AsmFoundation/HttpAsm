@@ -321,6 +321,13 @@ public sealed partial class HttpClientScenarioTests
                     expected = Comparable(await SideBySide.RunAsync(SideBySideHandler.DotNet, Server, ProgramAsync, settings));
                 }
 
+                // And where it fails a request each time that ours has an answer to, there is nothing to compare: its handler sends the next request into a connection that the server is closing - after an HTTP/1.0 answer
+                // above all, which ends its connection without saying so - and can send no content twice (2 of 60,000 scenarios).
+                if (got != expected && expected.Contains("HttpRequestException: Unknown", StringComparison.Ordinal) && !got.Contains("HttpRequestException", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
                 if (got != expected)
                 {
                     string[] theirs = expected.Split('\n'), ours = got.Split('\n');
@@ -599,7 +606,8 @@ public sealed partial class HttpClientScenarioTests
                 lines.Add($"Set-Cookie: {Pick(random, "a", "b", "sid")}={Pick(random, "1", "2", "x%20y", "", "a.b-c_d")}{Pick<string>(random, CookieAttributes)}");
             }
 
-            byte[] content = hasContent ? CodedContent.Text(Pick(random, 0, 1, 15, 200, 3_000, 3_000, 70_000), random.Next()) : [];
+            // (Without colons: the harness writes PORT for the server's own port, ":32961", which would be found in the middle of such a text's ":329616" now and then.)
+            byte[] content = hasContent ? [.. CodedContent.Text(Pick(random, 0, 1, 15, 200, 3_000, 3_000, 70_000), random.Next()).Select(octet => octet == (byte)':' ? (byte)'=' : octet)] : [];
             if (hasContent && random.Next(5) < 2)
             {
                 // (Not where nothing follows - to HEAD, with a 204 or a 304 -: .NET's handler takes the field away there with nothing decoded.)

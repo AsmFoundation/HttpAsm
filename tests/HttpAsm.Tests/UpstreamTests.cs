@@ -160,6 +160,30 @@ public sealed unsafe class UpstreamTests
     }
 
     /// <summary>
+    /// (M5's client, C5) Of the flags of an exchange's request HTTPASM_REQUEST_CLOSE alone is kept (httpasm_exchange_send): a handler may hand on the request it was given with everything its parser said of it, and none of that says
+    /// how the forwarded one is framed. No Content-Length for a DELETE without content, though the client's named one of 0, no expectation, whose 100 nobody here waits for; and the connection closes behind the answer.
+    /// </summary>
+    [Fact]
+    public void KeepsOneFlagOfAnExchangesRequest()
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(_ => UpstreamReply.Ok("gone"));
+        using var forwarder = new Forwarder([upstream.Port]);
+        using var server = new TestServer(forwarder.Handle, workers: 1);
+        using var client = new AsmClient(server.Port);
+        forwarder.Flags = Abi.RequestContentLength | Abi.RequestExpectContinue;
+        Assert.Equal("gone", client.Send("DELETE", "/a").Text);
+        forwarder.Flags |= Abi.RequestClose;
+        Assert.Equal("gone", client.Send("DELETE", "/b").Text);
+        Assert.Equal("gone", client.Send("DELETE", "/c").Text);
+
+        UpstreamRequest[] seen = [.. upstream.Requests];
+        Assert.All(seen, r => Assert.Equal((null, null), (r.Header("Content-Length"), r.Header("Expect"))));
+        Assert.Equal([null, "close", "close"], seen.Select(r => r.Header("Connection")));
+        Assert.Equal([1, 1, 2], seen.Select(r => r.Connection));
+    }
+
+    /// <summary>
     /// A request goes to the upstream and its answer comes back whole: status, end-to-end fields, body. The
     /// request's hop-by-hop fields stay behind, and the forwarder's X-Forwarded-Host reaches the upstream.
     /// </summary>
@@ -1072,6 +1096,9 @@ internal sealed unsafe class Forwarder : IDisposable
     /// <summary>Each handler's thread.</summary>
     public ConcurrentQueue<int> HandlerThreads { get; } = new();
 
+    /// <summary>(M5's client, C5) The flags of every request that <see cref="Send"/> sends (HTTPASM_REQUEST_*): none by default.</summary>
+    public uint Flags { get; set; }
+
     /// <summary>Each done()'s httpasm_exchange_respond result.</summary>
     public ConcurrentQueue<int> Responds { get; } = new();
 
@@ -1163,6 +1190,7 @@ internal sealed unsafe class Forwarder : IDisposable
                 AuthorityLength = (uint)authority.Length,
                 Fields = fields,
                 FieldCount = (uint)fieldCount,
+                Flags = Flags,
             };
             _ = Next(authority);
             for (int i = 0; i < kept.Count; i++)
