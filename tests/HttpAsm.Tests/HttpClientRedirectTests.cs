@@ -366,7 +366,8 @@ public sealed class HttpClientRedirectTests
                     socket.Send("HTTP/1.1 307 Temporary Redirect\r\nLocation: /to\r\nContent-Length: 0\r\n\r\n"u8);
                 }
 
-                while (content.Count < octets.Length && socket.Receive(buffer) is > 0 and int count)
+                // (No octet more than are missing: whoever has read the 307 sends the next head right behind this content, and it would be gone with the content's last piece.)
+                while (content.Count < octets.Length && socket.Receive(buffer, Math.Min(buffer.Length, octets.Length - content.Count), SocketFlags.None) is > 0 and int count)
                 {
                     content.AddRange(buffer.AsSpan(0, count));
                 }
