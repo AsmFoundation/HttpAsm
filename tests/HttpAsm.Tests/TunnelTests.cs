@@ -389,6 +389,61 @@ public sealed class TunnelTests
         Assert.Equal(-(TunnelAbi.Error + 0x3000 + (int)ParseError.HeadTooLarge), call.Error);
     }
 
+    /// <summary>
+    /// What a proxy may say before its answer: interim heads, 64 KiB of them for one CONNECT, as many octets as one head may have; the answer behind them
+    /// opens the tunnel. One octet more, and the dial is over there and then, though the answer lies behind it: a proxy that says "102 Processing"
+    /// for ever would else have a worker read for nothing until the dial's window ends (.NET's handler counts them so too, against its
+    /// MaxResponseHeadersLength). In pieces that end anywhere, for the count goes over reads. Each CONNECT has a count of its own: a refusal behind
+    /// as many, and the next CONNECT on the same connection may be answered so again.
+    /// </summary>
+    /// <param name="more">Octets beyond the 64 KiB.</param>
+    /// <param name="error">What the request hears.</param>
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(1, -(TunnelAbi.Error + 0x3000 + (int)ParseError.HeadTooLarge))]
+    [Requirement("RFC9110-15.2-3#1")]
+    public void BoundsTheInterimAnswers(int more, int error)
+    {
+        Platform.RequireLinuxX64();
+        const string Interim = "HTTP/1.1 102 Processing\r\n\r\n";
+        int whole = 65536 / Interim.Length - 2;
+        string last = "HTTP/1.1 103 Early Hints\r\nX: \r\n\r\n";
+        string heads = string.Concat(Enumerable.Repeat(Interim, whole));
+        last = last.Insert(last.Length - 4, new string('x', 65536 - heads.Length - last.Length + more));    // (of the size that is missing)
+        using var origin = new EchoOrigin(Spoken.Http1);
+        using var proxy = new ScriptedProxy(hop =>
+        {
+            hop.ReadHead();
+            Say("HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n");
+            if (error == 0)
+            {
+                hop.ReadHead();
+                Say("HTTP/1.1 200 OK\r\n\r\n");
+                hop.Relay(origin.Port);
+                return;
+            }
+
+            hop.ReadToEnd();
+
+            void Say(string answer)
+            {
+                string all = heads + last + answer;
+                for (int at = 0; at < all.Length; at += 7001)
+                {
+                    hop.Send(all[at..Math.Min(all.Length, at + 7001)]);
+                }
+            }
+        });
+        using var engine = new H2Engine();
+        using var upstream = new TunnelUpstream { Proxies = [proxy.Port], OnTunnel = ask => TunnelUpstream.Authorize(engine.Server, ask.Tunnel, "Basic x") == 0 ? 1 : 0 }.Open();
+        H2Call call = engine.Send(upstream.Pointer, "GET", "/");
+        call.Wait();
+        Assert.Equal((error, error == 0 ? 2 : 1), (call.Error, upstream.Asks.Count));
+        Assert.Equal(1, proxy.Connections);
+        proxy.AssertNoFailures();
+        Assert.Empty(upstream.Failures);
+    }
+
     /// <summary>A proxy that is not there, and one that says nothing: the connect's own error, and the window's end, each the proxy's. The
     /// window is one for the whole way: the TCP connect took none of it here, and it ends all the same.</summary>
     /// <param name="kind">The proxy's kind.</param>

@@ -1540,7 +1540,7 @@ struc utunnel
     .last:              resq 1  ; the last question's number, by which the next one and the way's end are told whose dial they are; 0: none was
                                 ; asked, or the end was told
     .asked:             resd 1  ; CONNECTs written so far
-    .pad:               resd 1
+    .interim:           resd 1  ; octets of the interim answers to the one that is due (tunnel_steps .head has their bound)
     .out:               resq 1  ; the message that is due or was sent (malloc'd: a secret may be in it), or 0
     .out_size:          resq 1  ; its block's octets: what is wiped
     .out_length:        resq 1  ; its own

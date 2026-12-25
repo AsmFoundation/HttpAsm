@@ -74,7 +74,8 @@ and a request that may not go twice is seen again only where the server said it 
 
 `tunnel` plays a hostile proxy to the upstream client: an input is a dialogue, over as many connections as the client makes of it. Every message to
 the proxy must be the one that is due, octet for octet, and a request may come only over a connection whose last answer granted it, as the harness reads that
-answer itself. An error that says that nothing was sent must be true.
+answer itself. An error that says that the request may go another way must be true, whoever is asked for credentials must hear once how each dial ended, and nothing
+may wait for the end of a window, for the proxy ends every connection.
 
 `pinned` plays a hostile origin to callers who keep a connection from one message to the next, as NTLM needs. A message that names a connection
 must come over that one, right behind the message whose answer named it, once or not at all, and nobody else's request between the two, whatever the origin
