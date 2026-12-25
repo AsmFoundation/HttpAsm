@@ -96,5 +96,5 @@ privilege (see [The datapath](quic/datapath.md)).
 - **C:** `httpasm.h`, every call documented with its contract (see [Reference](../reference/index.md)).
 - **NASM:** `httpasm.inc`, the same calls for assembly programs.
 - **.NET:** `HttpAsm.AspNetCore.Kestrel`, an ASP.NET Core server that replaces Kestrel and serves an app
-  unchanged on HttpAsm's workers (see [ASP.NET Core](../guide/aspnetcore.md)). An `HttpClient` handler is
-  planned, not built.
+  unchanged on HttpAsm's workers (see [ASP.NET Core](../guide/aspnetcore.md)), and `HttpAsm.Net.Http`, an
+  `HttpClient` handler that carries an application's requests over them (see [HttpClient](../guide/httpclient.md)).
