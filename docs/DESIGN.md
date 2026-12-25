@@ -11132,7 +11132,10 @@ more connections where .NET's handler would:
   `usend.h2_tnext` and `h2_tprev`; marked `UH2S_TIMED`), its window's end in `usend.h2_due`. `uh2_time` puts it last,
   its window from now: when its HEADERS leave (`uh2_start`), when its reader asks again (`uh2_wait_server`), and at
   each frame of its own (`uh2_touch`: its head, interim or final, its trailers, its DATA, a WINDOW_UPDATE for its
-  content). It leaves the list when its reader waits on its caller (`uh2_wait_caller`), when it leaves the connection
+  content) - (C5) and at each frame of its content that goes: a server that opens its windows wide at once, as nginx
+  does for a content it buffers, says nothing more before its answer, and a content that took longer to leave than one
+  window failed in the middle, the whole connection taken for silent with it. It leaves the list when its reader waits
+  on its caller (`uh2_wait_caller`), when it leaves the connection
   (`uh2_unlink`), and when it is detached (`uh2_detach`).
 - **The queue's windows.** `uh2_enqueue` gives a request its window from its queueing and counts it (`uh2.queued`);
   every path off the queue keeps the count (the pump, a requeue, a cancel, a failure, an expiry). The requests that

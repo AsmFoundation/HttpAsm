@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using static HttpAsm.Tests.UpstreamH2Tests;
 
@@ -14,7 +15,8 @@ namespace HttpAsm.Tests;
 /// upstream's expect_timeout_ms, a final answer first refusing it with the connection kept. Proven against a raw origin
 /// that writes and reads each frame (<see cref="RawH2Origin"/>) and the library's own HTTP/2 server: both framings
 /// (known length: content-length; unknown: neither it nor Transfer-Encoding), pieces held while the windows are shut,
-/// an upload starved for pieces under a short response window while another stream moves, empty pieces, a length
+/// an upload starved for pieces under a short response window while another stream moves, a content that takes longer to
+/// leave than that window is while its server says nothing, empty pieces, a length
 /// broken both ways, every end of a stream with pieces held (a cancel, the server's reset, the connection's end, the
 /// answer's end by its body or its HEADERS, and after a streamed answer's head its reset and its drain), an answer
 /// streaming while its upload goes (both ways at once), REFUSED_STREAM before and after a piece went back; the 100
@@ -198,6 +200,80 @@ public sealed unsafe class UpstreamH2UploadTests
             call.WaitHead();
             Assert.Equal(0, call.HeadError);
             Assert.Equal("/up first last", AnswerOf(call));
+            Assert.Equal(1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C5) A content has the time it needs, so long as it moves: 32 MiB to a server that takes 3.2 seconds over them pass where the response window
+    /// is one and a half. This server opened its windows wide at once and says nothing before its answer, so no WINDOW_UPDATE tells that it takes the
+    /// content; the socket alone does. (Until 2026-12-25 such a content had one window for all of its way, from its HEADERS: -ETIMEDOUT in the middle
+    /// of it, and the connection, on which nothing had been heard for as long, was closed under every other stream.)
+    /// </summary>
+    /// <param name="mode">A whole body copied, or an upload in three pieces.</param>
+    [Theory]
+    [InlineData(Mode.Copied)]
+    [InlineData(Mode.Upload)]
+    public void GivesAContentTheTimeItNeedsToLeave(Mode mode)
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(32 << 20);
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.AutoGrant = false;
+            peer.Handshake((4, int.MaxValue));                      // SETTINGS_INITIAL_WINDOW_SIZE, the largest there is
+            peer.SendU32(H2Peer.WindowUpdate, 0, int.MaxValue - 65_535);
+            using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            int stream = 0;
+            int taken = 0;
+            for (bool more = true; more;)
+            {
+                H2Frame frame = peer.NextFrame();
+                if (frame.Type != H2Peer.Data)
+                {
+                    continue;
+                }
+
+                stream = frame.Stream;
+                digest.AppendData(frame.Payload);
+                taken += frame.Payload.Length;
+                more = (frame.Flags & H2Peer.EndStream) == 0;
+                if (taken >= 1 << 20)
+                {
+                    taken = 0;
+                    Pause.AtLeast(100);
+                }
+            }
+
+            peer.Respond(stream, 200, Encoding.Latin1.GetBytes(Convert.ToHexString(digest.GetHashAndReset())));
+            peer.WaitForClose();
+        }, receiveBuffer: 65_536);                                  // (a kernel that takes megabytes ahead would hide the wait from the client)
+        using var streams = new StreamEngine(workers: 1);
+        nint upstream = Upstream(origin.Port, o => o with { ResponseTimeoutMs = 1500 });
+        try
+        {
+            StreamCall call;
+            if (mode == Mode.Copied)
+            {
+                call = streams.PostBody(upstream, "POST", "/up", body, false, 0);
+            }
+            else
+            {
+                call = streams.PostUpload(upstream, "/up", body.Length);
+                int third = body.Length / 3;
+                Assert.Equal(0, call.Send(body.AsSpan(0, third)));
+                Assert.Equal(0, call.Send(body.AsSpan(third, third)));
+                Assert.Equal(0, call.Send(body.AsSpan(2 * third), last: true));
+            }
+
+            call.WaitHead();
+            Assert.Equal(0, call.HeadError);
+            Assert.Equal(Digest(body), AnswerOf(call));
             Assert.Equal(1, origin.Connections);
             origin.AssertNoFailures();
         }

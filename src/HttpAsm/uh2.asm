@@ -2165,6 +2165,7 @@ uh2_header:
 ; uh2_send_data: a stream's content into the output as DATA frames - each at most the server's frame size, the
 ;   stream's send window and the connection's (6.9.1), END_STREAM on the last - while the output waiting stays under
 ;   UH2_OUTPUT_HIGH. What the windows hold back goes when WINDOW_UPDATE or SETTINGS open them (the next pump).
+;   (C5) Each frame of it that goes moves the stream's response window (uh2_touch): a content has the time it needs.
 ;   (C3b) An upload's content is its pieces, one at a time (UH2S_PIECE: .h2_data and .h2_data_left are the first
 ;   piece's rest), copied into frames as a lent body is:
 ;   - a piece whose octets are all in frames goes back to its caller (uh2_piece_done: on_sent 0, UST_PIECED), its
@@ -2315,6 +2316,11 @@ uh2_send_data:
     sub     [r12 + uh2.send_window], r14
     lea     rax, [r14 + H2_FRAME_HEADER]
     add     [rbx + conn.wlen], rax
+    ; (C5) It moves, so its response window runs from now. The server need not say that it takes a content: one that opened its windows wide
+    ; at once sends nothing before its answer, and without this the content had one window for all of its way, after which the whole
+    ; connection passed for silent. (A server that stops reading fills the socket, then the output: .held, and the window ends.)
+    mov     rdi, r13
+    call    uh2_touch
     jmp     .frame
 .held:
     ; Held back by the output's mark, not by a window: the turn's end pumps again once the socket took the output
@@ -5595,7 +5601,7 @@ uh2_wait_server:
 
 ; -----------------------------------------------------------------------------
 ; uh2_time: (C3a step 3) a stream starts waiting on the server - its HEADERS went, or its reader asks again -, or a frame
-;   of its own came while it waits: its response window runs from now (response_ms), and it moves to its connection's
+;   of its own came, or (C5) went, while it waits: its response window runs from now (response_ms), and it moves to its connection's
 ;   timer list's end. Every window is as long, so the list stays in the order the windows end and its first ends first
 ;   (uh2_timer, ha_uh2_expire) - two links a frame, no search. (C4b: ha_uh2_time to uh3.asm, whose server may stop a stream
 ;   that waited on its caller.)
@@ -5777,8 +5783,8 @@ uh2_refuse:
 
 ; -----------------------------------------------------------------------------
 ; uh2_touch: (C3a step 3) a frame of a stream's own came - a head (interim ones too), DATA, trailers, a WINDOW_UPDATE
-;   for its content -: one waiting on the server has its window run again from now (uh2_time); one waiting on its
-;   caller has none to move (its frames are held).
+;   for its content -, or (C5) one of its content's went: one waiting on the server has its window run again from now (uh2_time); one
+;   waiting on its caller has none to move (its frames are held).
 ;   In: r12 = uh2, rdi = usend (open). Clobbers rax, rcx, rdx and the flags; keeps rdi.
 ; -----------------------------------------------------------------------------
 global ha_uh2_touch:function hidden
