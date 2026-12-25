@@ -175,7 +175,10 @@ public sealed class HttpAsmClientOptions
             : throw new ArgumentOutOfRangeException(nameof(value), value, "HttpAsmIoBackend.Epoll or .IoUring");
     }
 
-    private HttpAsmIoBackend _ioBackend = HttpAsmIoBackend.Epoll;
+    private HttpAsmIoBackend _ioBackend = DefaultIoBackend;
+
+    /// <summary>(C5) What <see cref="IoBackend"/> is where nobody sets it: epoll, always, in a program. Our tests alone change it, before the first of them, in the run that is to prove io_uring: every handler they make has it then.</summary>
+    internal static HttpAsmIoBackend DefaultIoBackend { get; set; } = HttpAsmIoBackend.Epoll;
 
     /// <summary>
     /// The most of a response body's octets the workers

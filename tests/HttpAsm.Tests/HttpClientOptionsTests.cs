@@ -391,7 +391,7 @@ public sealed class HttpClientOptionsTests
         var options = new HttpAsmClientOptions();
         Assert.Equal(TimeSpan.FromMinutes(1), options.IdleTimeout);
         Assert.Equal(Timeout.InfiniteTimeSpan, options.ConnectionLifetime);
-        Assert.Equal(HttpAsmIoBackend.Epoll, options.IoBackend);
+        Assert.Equal(TestServer.UringRun ? HttpAsmIoBackend.IoUring : HttpAsmIoBackend.Epoll, options.IoBackend);      // (HandlerBackend: epoll, in a program)
 
         options.IdleTimeout = TimeSpan.Zero;
         options.IdleTimeout = Timeout.InfiniteTimeSpan;

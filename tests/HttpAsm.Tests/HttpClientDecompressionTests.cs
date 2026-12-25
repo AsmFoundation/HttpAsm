@@ -971,7 +971,7 @@ public sealed class HttpClientDecompressionTests
             await using Stream stream = await client.GetStreamAsync(url, ct);
             byte[] zeros = new byte[1 << 20];
             await stream.ReadExactlyAsync(zeros, ct);
-            Assert.All(zeros, octet => Assert.Equal(0, octet));
+            Assert.Equal(-1, zeros.AsSpan().IndexOfAnyExcept((byte)0));             // (at once: a million assertions had taken more of the time below than all the rest)
         }
 
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(25), $"it took {clock.Elapsed}");

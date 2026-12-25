@@ -23,7 +23,7 @@ public sealed class HttpClientSettingsTests
         { } t when t == typeof(bool) => !(bool)property.GetValue(Activator.CreateInstance(property.DeclaringType!))!,
         { } t when t == typeof(TimeSpan) => TimeSpan.FromSeconds(77),
         { } t when t == typeof(HttpAsmClientEngine) => HttpAsmClientEngine.Blocking,
-        { } t when t == typeof(HttpAsmIoBackend) => HttpAsmIoBackend.IoUring,
+        { } t when t == typeof(HttpAsmIoBackend) => TestServer.UringRun ? HttpAsmIoBackend.Epoll : HttpAsmIoBackend.IoUring,
         { } t when t == typeof(HttpKeepAlivePingPolicy) => HttpKeepAlivePingPolicy.WithActiveRequests,
         { } t when t == typeof(DecompressionMethods) => DecompressionMethods.Brotli,
         { } t when t == typeof(HttpAsmCookies) => new HttpAsmCookies(),
