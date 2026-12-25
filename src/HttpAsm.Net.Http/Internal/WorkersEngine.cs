@@ -474,7 +474,7 @@ internal sealed class WorkersEngine : IClientEngine
         if (s_writing.TryGetValue(content, out var last) && !last.IsCompleted)
         {
             await last.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            cancellationToken.ThrowIfCancellationRequested();
+            Errors.ThrowIfCancelled(cancellationToken);
         }
         // The fast refusal; a disposal after it reaches the upload's post (PostUploadNow, PostWholeNow), which refuses too.
         if (Volatile.Read(ref _disposed) != 0)
