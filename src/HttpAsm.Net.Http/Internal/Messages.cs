@@ -144,8 +144,8 @@ internal sealed class RequestScratch
     /// needs it, since HEAD and CONNECT decide a response's framing.</summary>
     internal ushort MethodId { get; private set; }
 
-    /// <summary>The octets of the request's body, read whole (C0 and C1 carry whole bodies), which the writer frames
-    /// with Content-Length; null for a request without content (no framing at all).</summary>
+    /// <summary>The octets of a body that is at hand whole, which the writer frames
+    /// with Content-Length; null for a request without content (no framing at all), and for one whose content follows in pieces (the library frames that by itself).</summary>
     internal long? BodyLength { get; private set; }
 
     /// <summary>(C1) Whether the request's own Connection field asked to close (HttpRequestHeaders.ConnectionClose): the
@@ -219,7 +219,7 @@ internal sealed class RequestScratch
             // caller's: HTTPASM_ERROR_FRAMING_FIELD). Connection's "close" - HttpRequestHeaders.ConnectionClose - becomes
             // the writer's own close (HTTPASM_REQUEST_CLOSE, see CloseRequested); its other tokens name hop-by-hop
             // fields this client does not send, or an upgrade it does not make yet. Transfer-Encoding - chunked, from
-            // TransferEncodingChunked - goes: a body is read whole and framed by the writer from its octets. Until
+            // TransferEncodingChunked - goes: the writer frames a body by its length where that is known, and in chunks where it is not. Until
             // 2026-12-16 both were passed on, and the writer refused every such request.
             if (string.Equals(header.Key, "Connection", StringComparison.OrdinalIgnoreCase))
             {

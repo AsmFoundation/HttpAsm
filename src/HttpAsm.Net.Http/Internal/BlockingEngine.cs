@@ -14,13 +14,14 @@ namespace HttpAsm.Net.Http.Internal;
 /// </summary>
 internal interface IClientEngine : IDisposable
 {
-    /// <summary>Sends one request to its origin and returns its whole response.</summary>
-    /// <param name="request">The request, validated by the handler (absolute http URI, HTTP/1.1).</param>
+    /// <summary>Sends one request to its origin and returns its response as soon as its head is there: with its body where that came along, else with one that is read as it comes (<see cref="StreamedContent"/>, which
+    /// the workers' engine alone makes; the blocking one reads every body whole first).</summary>
+    /// <param name="request">The request, judged by the handler: an absolute http or https URI, a version that is one of HTTP's.</param>
     /// <param name="origin">Where it goes.</param>
     /// <param name="hop">(C5) What answers a challenge: the credentials this sending carries, the connection it must go over (in the place of any of
     /// <paramref name="origin"/>'s), and where the engine tells what connection the answer kept. Null for a request that has no credentials to answer with.</param>
     /// <param name="cancellationToken">Cancels the wait for a connection and the exchange.</param>
-    /// <returns>The response, its body read whole.</returns>
+    /// <returns>The response.</returns>
     Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, CancellationToken cancellationToken);
 
     /// <summary>(C3c) Whether the engine carries HTTP/2 and (C4d) HTTP/3 (every <see cref="ProtocolKind"/>): the workers

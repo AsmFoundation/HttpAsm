@@ -125,9 +125,10 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     /// <exception cref="NotSupportedException">The request's scheme or version is none that HTTP has; or it needs HTTP/2, HTTP/3 or a proxy, and the engine is
     /// <see cref="HttpAsmClientEngine.Blocking"/>.</exception>
     /// <exception cref="InvalidOperationException">The loaded libhttpasm.so is not the one this assembly was built
-    /// for, or the request's URI is not absolute.</exception>
+    /// for, or the request's URI is not absolute, or a trusted root is none that the library can use.</exception>
     /// <exception cref="HttpRequestException">The connect or the exchange failed: <see cref="HttpRequestException.HttpRequestError"/> says at what, as .NET's handler says it.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled, or <see cref="HttpAsmClientOptions.ConnectTimeout"/> passed.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled; or <see cref="HttpAsmClientOptions.ConnectTimeout"/> passed, and a <see cref="TimeoutException"/> is inside.</exception>
+    /// <remarks>The first three, and a library of another version, are thrown at the call; whatever else fails the task. What a content, the credentials or a proxy of the program's own throw may come out as it was thrown.</remarks>
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -149,13 +150,13 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     /// <exception cref="ObjectDisposedException">The handler was disposed.</exception>
     /// <exception cref="PlatformNotSupportedException">Not Linux x64.</exception>
     /// <exception cref="NotSupportedException">As <see cref="SendAsync"/>.</exception>
-    /// <exception cref="InvalidOperationException">The library does not match, or the URI is not absolute.</exception>
+    /// <exception cref="InvalidOperationException">As <see cref="SendAsync"/>.</exception>
     /// <exception cref="HttpRequestException">The connect or the exchange failed.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled, or <see cref="HttpAsmClientOptions.ConnectTimeout"/> passed.</exception>
+    /// <exception cref="OperationCanceledException">As <see cref="SendAsync"/>.</exception>
     protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
-        // C0's engines are asynchronous at heart (the blocking one too: its exchange runs on the pool); a synchronous
+        // The engines are asynchronous at heart (the blocking one too: its exchange runs on the pool); a synchronous
         // send waits for that. Footgun, as for any sync-over-async: never call it on a thread the response needs.
         var stages = Stages();
         cancellationToken.ThrowIfCancellationRequested();                   // (nothing is sent for a request given up already: SendAsync says why)
