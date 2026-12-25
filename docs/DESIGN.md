@@ -13301,6 +13301,21 @@ OpenSSH 10.0p2's `ssh -D` in SOCKS 4, 4a and 5; behind them nginx 1.26.3 and htt
 - **tinyproxy closes with a refusal, and does not read on:** the reset may overtake the 407. .NET's other three failures are of requests that tinyproxy reads: an answer that ended too soon, twice, and a content whose connection broke.
 - **Squid's own NTLM helper, `ntlm_fake_auth`,** sends a challenge whose target name lies outside of the message. Ours takes that for no challenge and hands the 407 on; .NET's own NTLM throws `ArgumentOutOfRangeException` out of the request.
 
+**What it costs,** counted (`httpclient.sh` with COUNT=on: the client's own instructions a request, one core of the lab's Xeon E5-2690 v2, HTTP/1.1, the code of 9c105067; `benchmarks/results/2026-12-25-0406-httpclient.md`):
+
+| A request | .NET's handler | Ours | Ours before the proxies |
+|---|---:|---:|---:|
+| without a proxy | 17,137 | 19,597 | 18,710 |
+| that an HTTP proxy reads | 18,090 | 20,471 | |
+| over https, in a tunnel that is kept | 39,630 | 23,405 | |
+| over https, with a connection of its own, directly | 10,045,000 | 3,977,000 | 3,947,000 |
+| the same, by CONNECT through squid | 8,507,000 | 3,951,000 | |
+| the same, through microsocks in SOCKS 5 | 9,508,000 | 3,955,000 | |
+
+- **A request that needs no proxy paid 890 for the question,** most of it one more asynchronous method between the stage and the address's lookup.
+- **A tunnel costs nothing that shows beside the TLS handshake behind it:** what a CONNECT adds is one write and one read. .NET's handler takes 2.2 to 2.5 times as many instructions for a connection, whatever leads there.
+- By the clock of that busy machine ours took less of the CPU in every round: 1.1 to 1.7 times less for a request that a proxy reads, 2.5 to 2.8 in a kept tunnel, 2.2 to 2.9 for a connection through one.
+
 What a program catches, held to .NET's handler case by case (`HttpClientProxyTests`, `HttpClientSocksTests`, `HttpClientProxyAuthenticationTests`):
 
 | What failed | `HttpRequestError` | Inside |
