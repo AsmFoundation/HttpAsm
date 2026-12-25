@@ -1907,7 +1907,7 @@ public sealed class ServerTests
             sender.Start();
         }
 
-        Assert.True(sending.Wait(8_000), "a closing answer did not come, or not its connection's end");
+        Assert.True(sending.Wait(8_000, TestContext.Current.CancellationToken), "a closing answer did not come, or not its connection's end");
         long slowest = 0;
         int answered = 0;
         using (var c = new RawConnection(server.Port))

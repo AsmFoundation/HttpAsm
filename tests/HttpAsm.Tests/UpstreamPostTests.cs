@@ -119,6 +119,7 @@ public sealed class UpstreamPostTests
     /// <param name="keepaliveMs">The upstream's own.</param>
     /// <param name="least">How many milliseconds behind its last answer the connection is there at least.</param>
     /// <param name="most">When it is gone; a machine that stands still for a second gets two more tries.</param>
+    /// <returns>The test.</returns>
     [Theory]
     [InlineData("timeout=3, max=5", 60_000, 2_000, 3_000)]
     [InlineData("timeout=60|timeout=2", 60_000, 1_000, 2_000)]
@@ -127,7 +128,7 @@ public sealed class UpstreamPostTests
     [InlineData("timeout=1", 60_000, 0, 1_000)]
     [InlineData("-|timeout=1", 60_000, 0, 1_000)]
     [InlineData("timeout=9, max=0", 60_000, 0, 1_000)]
-    public void LeavesAnIdleConnectionBeforeItsServerDoes(string said, uint keepaliveMs, int least, int most)
+    public async Task LeavesAnIdleConnectionBeforeItsServerDoes(string said, uint keepaliveMs, int least, int most)
     {
         Platform.RequireLinuxX64();
         string[] words = said.Split('|');
@@ -160,8 +161,9 @@ public sealed class UpstreamPostTests
                     Assert.Equal("1", engine.Wait(1)[0].Body);
                 }
 
-                Assert.True(gone.Task.Wait(30_000, TestContext.Current.CancellationToken), "the connection was kept");
-                lived = gone.Task.Result;
+                await Task.WhenAny(gone.Task, Task.Delay(30_000, TestContext.Current.CancellationToken));
+                Assert.True(gone.Task.IsCompleted, "the connection was kept");
+                lived = await gone.Task;
             }
             finally
             {

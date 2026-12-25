@@ -123,7 +123,7 @@ public sealed class HttpClientMemoryTests
             return;
         }
 
-        const int count = 600;
+        int count = how == "coded copy" ? 900 : 600;                        // (600 of 128 KiB, which such a copy kept once, are 75 MiB of the 128: they passed. .NET's handler ends at 900 coded texts)
         CancellationToken ct = TestContext.Current.CancellationToken;
         bool coded = how.StartsWith("coded ", StringComparison.Ordinal);
         string way = coded ? how[6..] : how;
