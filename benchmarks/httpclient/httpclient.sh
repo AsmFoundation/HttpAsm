@@ -81,6 +81,8 @@
 # DECOMPRESS (C5, 2026-12-24; default 1): how HttpAsmHandler is told to undo content codings where a scenario has them (gzip, br, small-asked and the
 # rest: scenario_args): 1, by its setting, as SocketsHttpHandler is told; default, by leaving that setting alone, which undoes them too, by the rule the
 # handler has while nobody set anything. SocketsHttpHandler undoes nothing unasked, so it is set in both.
+# WARMUP (C5, 2026-12-25; default 2): the seconds before each run's window. .NET compiles its code anew while it runs, on the client's one CPU: windows of a second after 1.2 s of
+# warm-up gave 4.2 ns an octet of gzip, and 2.2 after 4 s, minutes apart on one machine. Who wants a shorter run shortens the window, not this.
 # The server: httpasm-serve (tests/interop/serve.c) in the clear, built here against the worktree's
 # Release library, its workers on SERVER_CPUS: four CPUs against the client's one, so it is never the
 # limit.
@@ -106,6 +108,7 @@ rounds="${ROUNDS:-5}"
 client_cpu="${CLIENT_CPU:-2}"
 server_cpus="${SERVER_CPUS:-8-11}"
 server_workers="${SERVER_WORKERS:-4}"
+warmup="${WARMUP:-2}"
 tls="${TLS:-off}"
 case "$tls" in on|off) ;; *) echo "httpclient.sh: TLS is on or off, not $tls" >&2; exit 2 ;; esac
 # (C3e) HTTP/2 alone, and the workers kinds' worker count (the header says when the two models differ)
@@ -337,7 +340,7 @@ for round in $(seq "$rounds"); do
       case "${above:-}" in decompress) decompressflag="${DECOMPRESS:-1}" ;; credentials) credentialsflag=1 ;; proxy) proxyurl="http://$host:$port" ;; esac
       line="$(HTTPCLIENT_BENCH_DECOMPRESS="$decompressflag" HTTPCLIENT_BENCH_CREDENTIALS="$credentialsflag" HTTPCLIENT_BENCH_PROXY="$proxyurl" HTTPCLIENT_BENCH_CLOSE="$closeflag" HTTPCLIENT_BENCH_EXPECT="$expectflag" HTTPCLIENT_BENCH_UPLOAD="${upload:-0}" HTTPCLIENT_BENCH_READ="${readsize:-0}" \
         HTTPCLIENT_BENCH_READ_DELAY_MS="${readdelay:-0}" HTTPCLIENT_BENCH_UPLOAD_CONTENT="${content:-bytes}" "${keep[@]}" "$dotnet" "$dll" "$kind" "$scheme://$host:$port$path" \
-        "$inflight" "$seconds" "$expected" 2> "$work/err")" || code=$?
+        "$inflight" "$seconds" "$expected" "$warmup" 2> "$work/err")" || code=$?
       read -r _ requests octets failures cpu wall user sys minflt nvcsw nivcsw alloc gen0 gen1 gen2 <<< "$line"
       # A line without the usage and heap fields is a bench older than this script (built before 2026-12-14): its run
       # is no use to the report's usage table, so it stops here rather than print zeros there.
@@ -359,7 +362,7 @@ done
   [ "$tls" = on ] && [ "$h3" = off ] && echo "- over TLS (TLS=on): https to httpasm-serve's P-256 leaf, $([ "$h2" = on ] && echo h2 || echo http/1.1) over ALPN, every kind trusting the bench's root alone"
   [ "$h2" = on ] && echo "- over HTTP/2 alone (H2=on): version 2.0 under RequestVersionExact for every kind ($([ "$tls" = on ] && echo "ALPN's h2" || echo "prior knowledge in the clear")); the workers kinds with $workers worker(s) - workers one HTTP/2 connection per origin (its default), workers-perworker one per worker"
   echo "- tree: $repo ($measured); $(lscpu | awk -F: '/Model name/ {gsub(/^ +/, "", $2); print $2}'), kernel $(uname -r)"
-  echo "- the client on CPU $client_cpu ($kept), httpasm-serve's $server_workers workers on $server_cpus; $rounds rounds of $seconds s after a 2 s warm-up; $("$dotnet" --list-runtimes | grep -m1 'Microsoft.NETCore.App 10\.' | cut -d' ' -f1-2) (the bench's net10.0)"
+  echo "- the client on CPU $client_cpu ($kept), httpasm-serve's $server_workers workers on $server_cpus; $rounds rounds of $seconds s after a $warmup s warm-up; $("$dotnet" --list-runtimes | grep -m1 'Microsoft.NETCore.App 10\.' | cut -d' ' -f1-2) (the bench's net10.0)"
   echo
   for scenario in $scenarios; do
     unit="us/request"; scale=1000000; per=requests
