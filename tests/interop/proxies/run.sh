@@ -10,7 +10,7 @@
 #   Everything runs on loopback, on free ports, in a new folder, which goes at the end together with every process; KEEP=1 leaves the folder. CONFIG
 #   (Release): the build of the library and of the handler that is taken, made if it is not there. NTLM_AUTH: Samba's ntlm_auth, if it is not on the path; without
 #   one squid asks in neither NTLM nor Negotiate. HTTPASM_MANAGED_NTLM=1: both handlers' NTLM is .NET's own, whatever mechanism GSS-API has installed here.
-#   CASES=TEXT: only the cases whose name has TEXT in it.
+#   CASES=TEXT: only the cases whose name has TEXT in it. HTTPASM_REQUIRE_INTEROP=1 (CI): a proxy that is not installed, and a squid without Samba's judge, fail the run.
 #   Exit status: 0 when no case of HttpAsm's failed, 1 when one did, 2 when what every proxy needs is missing or did not start. .NET's handler is there for
 #   comparison: what it fails at is printed and counted too.
 #
@@ -99,6 +99,10 @@ grep -q listening "$work/serve6.out" || fail 'httpasm-serve does not listen on :
 echo "== behind the proxies: $(nginx -v 2>&1 | sed 's/.*version: //'), and httpasm-serve for contents"
 
 status=0
+# skips WHAT WHY: what is left out, which is a failure where everything is wanted: a run that quietly tested nothing would look like one that passed.
+skips() {
+  if [ "${HTTPASM_REQUIRE_INTEROP:-0}" = 1 ]; then echo "FAIL $1: $2 (HTTPASM_REQUIRE_INTEROP=1)"; status=1; else echo "SKIP $1: $2"; fi
+}
 # through NAME PROXY-URI USER:PASSWORD|- HOST [session|refused STATUS|refused socks]: the program's cases through one proxy, its lines printed and counted.
 through() {
   local name="$1" line
@@ -186,7 +190,7 @@ END
     through "squid takes no wrong password, in NTLM" "http://127.0.0.1:$ntlm" user:wrong localhost refused 407
     through "squid takes no wrong password, in Negotiate" "http://127.0.0.1:$negotiate" user:wrong localhost refused 407
   else
-    echo "SKIP squid asks in NTLM and in Negotiate: there is no ntlm_auth"
+    skips "squid asks in NTLM and in Negotiate" "there is no ntlm_auth"
   fi
   through "squid takes no wrong password, in Basic" "http://127.0.0.1:$basic" user:wrong localhost refused 407
   through "squid takes no wrong password, in Digest" "http://127.0.0.1:$digest" user:wrong localhost refused 407
@@ -245,7 +249,7 @@ for proxy in "${wanted[@]}"; do
     ssh) tool=sshd ;;
     *) echo "run.sh: no proxy is called $proxy" >&2; exit 2 ;;
   esac
-  if command -v "$tool" > /dev/null; then "run_$proxy"; else echo "SKIP $proxy: it is not installed"; fi
+  if command -v "$tool" > /dev/null; then "run_$proxy"; else skips "$proxy" "it is not installed"; fi
 done
 touch "$work/all-cases"
 for handler in HttpAsm .NET; do
