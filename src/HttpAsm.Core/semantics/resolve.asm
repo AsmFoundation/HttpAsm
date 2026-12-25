@@ -478,7 +478,7 @@ ha_uri_resolve:
 .not_yet:
     dec     rdx
     cmp     rdx, rsi
-    ja      .last_slash                     ; no "/" at all: nothing of the base's path stays
+    ja      .last_slash                     ; no "/" at all: nothing of the base's path stays (there is no authority then, and what stands before the path is a scheme's ":")
 .merged:
     lea     r12, [rsp + UR_REF]
     mov     rsi, [r12 + uri_parts.path]

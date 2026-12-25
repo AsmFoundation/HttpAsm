@@ -1,6 +1,9 @@
 using System.Globalization;
 using System.Net;
+using System.Net.Http;
 using System.Text;
+using HttpAsm.Net.Http;
+using HttpAsm.Net.Http.Internal;
 using HttpAsm.Net.Http.Stages;
 
 namespace HttpAsm.Tests;
@@ -309,6 +312,44 @@ public sealed class HttpClientTunnelAuthenticationTests
         Assert.Null(await tunnels.AnswerAsync(After(two, one) with { Status = 403 }, Ends));
         Assert.True(tunnels.Over(new TunnelEnd(two, 0, [], [])));
         Assert.Equal(0, tunnels.Dials);
+    }
+
+    /// <summary>
+    /// A proxy that refuses a tunnel for another reason than who asks - it cannot reach the origin (502), or will not (403) -, be it the first CONNECT or the one that says who: nothing is kept of the dial, here over the engine itself, for it is the engine that has to
+    /// tell. A program may ask for such an origin again and again, for as long as it runs.
+    /// </summary>
+    /// <param name="status">What the proxy says.</param>
+    /// <param name="scheme">What it asks for before that; "" for nothing.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(502, "")]
+    [InlineData(502, "Digest realm=\"r\", nonce=\"n\", qop=\"auth\"")]
+    [InlineData(403, "Basic realm=\"r\"")]
+    public async Task KeepsNothingOfADialThatIsRefusedForGood(int status, string scheme)
+    {
+        Platform.RequireLinuxX64();
+        using var through = new ScriptedProxy(hop =>
+        {
+            while (hop.ReadHead() is { } head)
+            {
+                bool asks = scheme.Length > 0 && !head.Contains("\r\nProxy-Authorization: ", StringComparison.OrdinalIgnoreCase);
+                hop.Send($"HTTP/1.1 {(asks ? $"407 Who?\r\nProxy-Authenticate: {scheme}" : $"{status} No")}\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        using var engine = new WorkersEngine(new HttpAsmClientOptions { Workers = 1 });
+        var proxy = new ProxyServer(new Uri($"http://127.0.0.1:{through.Port}"), new NetworkCredential("testusername", "testpassword"));
+        for (int i = 0; i < 5; i++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "http://origin.test/");
+            HttpRequestException refused = await Assert.ThrowsAsync<HttpRequestException>(() =>
+                engine.SendAsync(request, new Origin(IPAddress.Loopback, (ushort)through.Port, "origin.test", Way: new ProxyWay(proxy, "origin.test", 80)), null, Ends));
+            Assert.Equal((HttpStatusCode)status, refused.StatusCode);
+        }
+
+        // (a dial's end is told behind its requests')
+        await ProxyCases.UntilAsync(() => proxy.Authentication!.Dials == 0, "every dial let go of");
+        Assert.Equal(scheme.Length > 0 ? 10 : 5, through.Heads.Count);
+        through.AssertNoFailures();
     }
 
     /// <summary>What a program's credentials throw comes out of the answer, and the dial that follows is none the worse.</summary>

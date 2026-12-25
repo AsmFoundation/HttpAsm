@@ -121,6 +121,7 @@ public sealed unsafe class TunnelCreateTests
         Assert.Equal(Einval, Create(connect, port: 0));
         Assert.Equal(Einval, Create(connect, host: null, port: 0));
         Assert.Equal(Einval, Create(connect, port: 65536));
+        Assert.Equal(Einval, Create(connect, port: 65536 + 80));
         Assert.Equal(Einval, Create(connect, p => p with { Port = 0xFFFF_FFFF }));
         Assert.Equal(Einval, Create(connect, user: "u"));
         Assert.Equal(Einval, Create(connect, p => p with { Password = (byte*)1, PasswordLength = 1 }));
@@ -131,6 +132,7 @@ public sealed unsafe class TunnelCreateTests
             Assert.Equal(Einval, Create(kind, host: null));
             Assert.Equal(Einval, Create(kind, port: 0));
             Assert.Equal(Einval, Create(kind, port: 65536));
+            Assert.Equal(Einval, Create(kind, port: 65536 + 80));                       // (80, to whoever keeps 16 bits of it)
             Assert.Equal(Einval, Create(kind, authorization: "Basic x"));
             Assert.Equal(Einval, Create(kind, fields: [("User-Agent", "x")]));
             Assert.Equal(Einval, Create(kind, proxyTls: http1));

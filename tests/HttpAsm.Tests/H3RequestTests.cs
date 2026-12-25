@@ -326,6 +326,39 @@ public sealed unsafe class H3RequestTests(ITestOutputHelper output)
         Assert.True(cases > 1000);
     }
 
+    /// <summary>
+    /// (M5's client, C5) A connection-specific field makes a message malformed wherever it stands in it, so in its trailer section too, in either version (an HTTP/1.1 hop would write it behind its last chunk and mean it); TE is one but as
+    /// "trailers", in any case of its letters. Until 2026-12-25 only a head's were looked at.
+    /// </summary>
+    /// <param name="name">The field.</param>
+    /// <param name="value">Its value.</param>
+    /// <param name="refused">Whether the section is.</param>
+    [Theory]
+    [InlineData("connection", "close", true)]
+    [InlineData("keep-alive", "timeout=5", true)]
+    [InlineData("proxy-connection", "keep-alive", true)]
+    [InlineData("transfer-encoding", "chunked", true)]
+    [InlineData("upgrade", "h2c", true)]
+    [InlineData("te", "gzip", true)]
+    [InlineData("te", "", true)]
+    [InlineData("te", "trailers", false)]
+    [InlineData("te", "Trailers", false)]
+    [InlineData("content-length", "5", false)]
+    [InlineData("trailer", "x-t", false)]
+    [Requirement("RFC9113-8.2.2-1#2", "RFC9113-8.2.2-2#2", "RFC9114-4.2-3#2", "RFC9114-4.2-4#2")]
+    public void RefusesTrailersThatSpeakOfTheConnection(string name, string value, bool refused)
+    {
+        Platform.RequireLinuxX64();
+        foreach (delegate*<HttpField*, uint, int> trailers in new delegate*<HttpField*, uint, int>[] { &Native.H2Trailers, &Native.H3Trailers })
+        {
+            foreach ((string, string)[] list in new (string, string)[][] { [(name, value)], [("x-t", "1"), (name, value), ("grpc-status", "0")] })
+            {
+                using NativeFields native = new(list);
+                Assert.Equal(refused ? -(int)ParseError.H2ConnectionField : 0, trailers(native.Pointer, native.Count));
+            }
+        }
+    }
+
     /// <summary>A request whose :scheme is http or https - in any case - names its authority, by :authority or Host, or
     /// is malformed in HTTP/3 (missing); another scheme may lack one, and HTTP/2's copy, which states no such rule for a
     /// server, takes them all.</summary>

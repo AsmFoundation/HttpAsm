@@ -132,7 +132,8 @@ ha_tunnel_create:
     mov     r14d, [r12 + httpasm_upstream_proxy.kind]
     dec     r14d                            ; from 0 on
     cmp     r14d, HTTPASM_UPSTREAM_PROXY_SOCKS5 - 1
-    ja      .refused                        ; (unsigned: 0, and every number past the last)
+    ja      .refused                        ; (unsigned: 0, and every number past the last - the next one the octets behind the table would
+                                            ; refuse too, by luck)
     cmp     dword [r12 + httpasm_upstream_proxy.reserved], 0
     jne     .refused
     xor     eax, eax
@@ -170,11 +171,8 @@ ha_tunnel_create:
     not     edx
     test    eax, edx
     jnz     .refused
-    not     eax
-    test    eax, ecx
-    jnz     .refused
     test    ecx, ecx
-    jnz     .origin
+    jnz     .origin                         ; (the origin is all that any must: whether it was named shows there)
     test    esi, esi
     jnz     .refused                        ; FORWARD: requests as they are, to a proxy that reads them - HTTP/1.1, in the clear or
                                             ; over the proxy's own TLS, which .tls says, not the member
@@ -187,8 +185,8 @@ ha_tunnel_create:
     ja      .refused                        ; (0 too)
     mov     eax, [r12 + httpasm_upstream_proxy.port]
     dec     eax
-    cmp     eax, 65534
-    ja      .refused
+    cmp     eax, 65534                      ; (65536 the request writer and SOCKS' trial would refuse too; SOCKS would cut 65537 to
+    ja      .refused                        ; port 1)
 .tls:
     ; TLS to the proxy: a configuration that is one, with no HTTP/2 in its offer - nothing here speaks it to a proxy -, and options
     ; that resume nothing, as the members' (httpasm_upstream_create says why).
@@ -819,9 +817,8 @@ tunnel_steps:
     ja      .too_much
     mov     rsi, rax
     call    tunnel_taken
-    mov     qword [r12 + utunnel.scan], 0
     cmp     qword [rbx + conn.rlen], 0
-    jne     .head
+    jne     .head                           ; (a whole head leaves .scan 0: the next one's end is looked for from its start)
     jmp     .read
 .opened:
     ; Who was asked hears it before anything goes into the tunnel, its fields where they lie: the proxy's own proof may be among them
@@ -1290,13 +1287,10 @@ tunnel_content:
     sub     rcx, [r12 + utunnel.head_length]
     cmp     rcx, TUNNEL_ROOM
     jb      .out
-    xor     ecx, ecx                        ; (no content: none of it left)
-    test    edx, HTTPASM_RESPONSE_HEAD_NO_BODY
-    jnz     .measured
     test    edx, HTTPASM_RESPONSE_HEAD_CHUNKED
     jnz     .chunked
     mov     rcx, [r12 + utunnel.response + httpasm_client_response.head + httpasm_response_head.content_length]
-    cmp     rcx, TUNNEL_CONTENT
+    cmp     rcx, TUNNEL_CONTENT             ; (a status without content has 0 here, whatever its fields say)
     ja      .out
     jmp     .measured
 .chunked:
@@ -1304,8 +1298,7 @@ tunnel_content:
     pxor    xmm0, xmm0
     movdqu  [rbx + conn.chunked], xmm0
     movdqu  [rbx + conn.chunked + 16], xmm0
-    mov     qword [r12 + utunnel.scan], 0   ; (the head's search is over: the trailer section's begins)
-    mov     ecx, TUNNEL_CONTENT
+    mov     ecx, TUNNEL_CONTENT             ; (.scan is 0, as the whole head left it: the search for the trailer section's end uses it next)
     jmp     .set
 .measured:
     and     dword [r12 + utunnel.flags], ~UTF_CHUNKED

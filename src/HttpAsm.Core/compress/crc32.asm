@@ -45,7 +45,8 @@ CRC_POWER crc_128b, 128 - 32
 CRC_POWER crc_64, 64                        ; the last 32 bits past the 64 that Barrett's reduction takes
 
 ; Barrett's multiplier, the quotient of x^64 by the polynomial (33 bits, x^32's first: bit 0): a long
-; division, whose remainder after the first step is the polynomial without x^32.
+; division, whose remainder after the first step is the polynomial without x^32. (Its bit 32 is part of the number and
+; of no use here: it only makes bits above the 32 that .reduce keeps of the product.)
 %assign crc_mu 1
 %assign crc_r 0xEDB88320
 %assign crc_i 1
@@ -217,7 +218,7 @@ section .text
     add     rdi, 64
   %endif
     sub     rdx, 64
-    cmp     rdx, 64
+    cmp     rdx, 64                         ; (.step16 would take the last 64 as well, in four steps)
     jae     .step64
 .lanes:
     ; the four lanes into one: each over the 128 bits to the next

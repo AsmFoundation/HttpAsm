@@ -416,7 +416,10 @@ public sealed class HttpClientProxyQuestionTests
         await answers.WipedAsync();
     }
 
-    /// <summary>Credentials answer a 407 and nothing else: a proxy that refuses with another status is not told who asks, though its answer has a challenge.</summary>
+    /// <summary>
+    /// Credentials answer a 407 and nothing else: a proxy that refuses with another status is not told who asks, though its answer has a challenge, and whatever anybody would say. Whoever answers hears of that refusal all the same, at once and on the worker, for the
+    /// dial's end names the last question alone: what is kept for the dial could not be let go of without it.
+    /// </summary>
     /// <returns>The test.</returns>
     [Fact]
     public async Task AnswersNoOtherRefusal()
@@ -428,8 +431,11 @@ public sealed class HttpClientProxyQuestionTests
         using WorkersEngine engine = Engine();
         var refused = await Assert.ThrowsAsync<HttpRequestException>(() => SendAsync(engine, Server(through, answers.Answer)));
         Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
-        Assert.Equal(0, Assert.Single(answers.Questions).Question.Status);
-        Assert.Empty(answers.Given);
+        Heard[] heard = [.. answers.Questions];
+        Assert.Equal([0, 403], heard.Select(one => one.Question.Status));
+        Assert.Equal(heard[0].Question.Number, heard[1].Question.Refused);
+        Assert.All(heard, one => Assert.False(one.OnPool));
+        Assert.Equal(["CONNECT origin.test:80 HTTP/1.1 | host: origin.test:80"], through.Heads.Select(head => ProxyCases.Text(head)));
     }
 
     /// <summary>The dial's window runs while an answer is thought about: its requests fail when it is over, and the answer that comes later is taken by nobody and wiped.</summary>

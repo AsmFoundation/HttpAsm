@@ -93,6 +93,9 @@ One run of the scenario is a whole life, through the public API as any caller dr
    what a refused read does depends on the read before it. Two entries fail a pair, for paths that only two failures reach: a send into
    a full socket and the next one from the same place, and a send into a full socket and the allocation that would
    have kept what it did not take.
+   And three calls fail by name, right after the scenario's own step has said that they come next, for no count finds them in every run: the first
+   poll of a key update; the connect by which a dial that its proxy refused goes on over another connection; and TCP's connect in a race with QUIC.
+   What was waiting for each must hear of that failure, and of no other.
 4. **Descriptor exhaustion, on each backend:** a server whose process can open only four more descriptors,
    and twelve connections from another process. Accepting must stop at the limit, the server must rest
    (its CPU over a second near zero, where a spinning worker uses all of it), then take the waiting

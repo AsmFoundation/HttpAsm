@@ -337,6 +337,9 @@ internal static unsafe class Program
     /// <returns>The value.</returns>
     private static string Session(int i) => $"cookie0={i:x8}{~i:x8}{i:x8}{~i:x8}; Path=/; Secure; Domain=example.com; Max-Age=86400";
 
+    /// <summary>The value that takes it back, as when somebody signs out.</summary>
+    private const string Gone = "cookie0=; Path=/; Secure; Domain=example.com; Max-Age=0";
+
     /// <summary>A container with a scenario's cookies, its limits no lower than the store's.</summary>
     /// <param name="mine">The request's.</param>
     /// <param name="others">Other hosts'.</param>
@@ -436,8 +439,9 @@ internal static unsafe class Program
 
     /// <summary>One Set-Cookie value after another into a container, as .NET's handler gives them.</summary>
     /// <param name="container">The container.</param>
+    /// <param name="back">Whether each is taken back at once, by a value of its own that belongs to the operation.</param>
     /// <returns>The work.</returns>
-    private static Func<int, long> Receiving(CookieContainer container)
+    private static Func<int, long> Receiving(CookieContainer container, bool back = false)
     {
         var from = new Uri($"https://{Host}{Target}");
         string[] values = [.. Enumerable.Range(0, 64).Select(Session)];
@@ -446,6 +450,10 @@ internal static unsafe class Program
             for (int i = 0; i < n; i++)
             {
                 container.SetCookies(from, values[i % 64]);
+                if (back)
+                {
+                    container.SetCookies(from, Gone);
+                }
             }
 
             return n;
@@ -455,10 +463,11 @@ internal static unsafe class Program
     /// <summary>The same into a library's store.</summary>
     /// <param name="library">The library.</param>
     /// <param name="store">The store.</param>
+    /// <param name="back">Whether each is taken back at once.</param>
     /// <returns>The work.</returns>
-    private static Func<int, long> Receiving(Library library, nint store)
+    private static Func<int, long> Receiving(Library library, nint store, bool back = false)
     {
-        byte* host = Keep(Host), target = Keep(Target);
+        byte* host = Keep(Host), target = Keep(Target), gone = Keep(Gone);
         nint[] values = [.. Enumerable.Range(0, 64).Select(i => (nint)Keep(Session(i)))];
         int length = Session(0).Length;
         return n =>
@@ -469,13 +478,18 @@ internal static unsafe class Program
             {
                 var from = new CookieRequest { Host = host, HostLength = (uint)Host.Length, Target = target, TargetLength = (uint)Target.Length, Now = Now, Flags = 2 };
                 sum += receive(store, &from, (byte*)values[i % 64], (nuint)length);
+                if (back)
+                {
+                    from.Now = Now;         // (an answer of its own, whose caller asks the clock again)
+                    sum += receive(store, &from, gone, (nuint)Gone.Length);
+                }
             }
 
             return sum;
         };
     }
 
-    /// <summary>One Set-Cookie value of an answer, which takes the place of the cookie it set before.</summary>
+    /// <summary>One Set-Cookie value of an answer, which takes the place of the cookie it set before; or, where the host has none, one that sets it and one that takes it back.</summary>
     /// <param name="libraries">The libraries.</param>
     /// <param name="name">The scenario's name.</param>
     /// <param name="what">What it is.</param>
@@ -484,16 +498,36 @@ internal static unsafe class Program
     private static Scenario Receive(List<Library> libraries, string name, string what, int mine)
     {
         CookieContainer container = Container(mine, 0);
-        List<Contender> contenders = [new(".NET", Receiving(container), () => container.GetCookieHeader(new Uri($"https://{Host}/")))];
-        byte* host = Keep(Host), target = Keep("/");
+        Uri from = new($"https://{Host}/");
+        List<Contender> contenders = [new(".NET", Receiving(container, mine == 0), () =>
+            {
+                container.SetCookies(from, Session(0));
+                string there = container.GetCookieHeader(from);
+                if (mine > 0)
+                {
+                    return there;
+                }
+
+                container.SetCookies(from, Gone);
+                return $"{there}, then \"{container.GetCookieHeader(from)}\" of {container.Count}";
+            })];
+        byte* host = Keep(Host), target = Keep("/"), session = Keep(Session(0)), gone = Keep(Gone);
         foreach (Library library in libraries)
         {
             nint store = Store(library, mine, 0);
-            contenders.Add(new(library.Label, Receiving(library, store), () =>
+            contenders.Add(new(library.Label, Receiving(library, store, mine == 0), () =>
             {
                 byte* room = stackalloc byte[8192];
-                var to = new CookieRequest { Host = host, HostLength = (uint)Host.Length, Target = target, TargetLength = 1, Now = Now, Flags = 2 };
-                return Encoding.Latin1.GetString(room, (int)library.Write(store, &to, room, 8192));
+                var at = new CookieRequest { Host = host, HostLength = (uint)Host.Length, Target = target, TargetLength = 1, Now = Now, Flags = 2 };
+                _ = library.Receive(store, &at, session, (nuint)Session(0).Length);
+                string there = Encoding.Latin1.GetString(room, (int)library.Write(store, &at, room, 8192));
+                if (mine > 0)
+                {
+                    return there;
+                }
+
+                _ = library.Receive(store, &at, gone, (nuint)Gone.Length);
+                return $"{there}, then \"{Encoding.Latin1.GetString(room, (int)library.Write(store, &at, room, 8192))}\" of {library.Count(store)}";
             }));
         }
 
@@ -630,6 +664,7 @@ internal static unsafe class Program
             () => Write(libraries, "write, 10", "... with 10", 10, 0),
             () => Write(libraries, "write, 100", "... with 100", 100, 0),
             () => Write(libraries, "write, 10, received", "... with 10, while the last thread receives new values of one of them without a pause", 10, 0, true),
+            () => Receive(libraries, "receive, 0", "two Set-Cookie values: one sets the host's first cookie, one takes it back", 0),
             () => Receive(libraries, "receive, 1", "a Set-Cookie value that takes the place of the host's 1 cookie", 1),
             () => Receive(libraries, "receive, 10", "... of one of 10", 10),
             () => Receive(libraries, "receive, 100", "... of one of 100", 100),

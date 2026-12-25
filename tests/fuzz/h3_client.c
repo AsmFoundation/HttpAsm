@@ -35,7 +35,7 @@
  *   - every request a post took ends, once, within CALL_MS: done(), or head() and the body's final call, with 0 or an error
  *     httpasm.h names - -ECANCELED only for one given up -; no callback after that; every piece lent comes back once;
  *   - an answer taken (0) is one the server wrote on a stream that carried that request, read again apart from the client (h_oracle):
- *     the same status, body and trailers, the stream's FIN sent;
+ *     the same status, body and trailers (a streamed one's as on_body's last call may ask for them), the stream's FIN sent;
  *   - every request the server saw is one the harness asked for (h_check_request), its fields as asked; one that came in early data
  *     is a GET, HEAD, OPTIONS or TRACE without content; a POST or a PATCH is seen a second time only where the server said that it
  *     did not process the first (H3_REQUEST_REJECTED, or past its GOAWAY), and one that ended with -EAGAIN is none that a server may
@@ -47,6 +47,7 @@
  */
 #define FUZZ_CONNECTIONS 6          /* a client that dials more is not heard: its request's time runs out */
 #include "h3_hostile.h"
+#include "streamed.h"
 
 #include <pthread.h>
 #include <semaphore.h>
@@ -82,7 +83,7 @@ struct call {
     int error;                                              /* the final one's: 0, or why */
     unsigned status, version;
     uint32_t trailers;
-    int trailers_told;                                      /* (a streamed answer's are not delivered) */
+    int trailers_told;                                      /* (not to one that gave its body up) */
     uint8_t *copy;                                          /* the body as answered (malloc'd) */
     size_t length, capacity;
     httpasm_upstream_stream *stream;                        /* the answer's body on its way, or the upload; NULL past the final call */
@@ -265,6 +266,8 @@ static int on_body(void *context, const uint8_t *octets, size_t length, int stat
     FUZZ_CHECK(c->heads == 1 && c->finals == 0, "request %s: its body's call after its end, or before its head", c->path);
     FUZZ_CHECK(status <= 1, "request %s: a body's status of %d", c->path, status);
     keep(c, octets, length);
+    c->trailers = take_trailers(c->stream, status, NULL);
+    c->trailers_told = status == 1 && !c->drained;
     if (status != 0) {
         end(c, status < 0 ? status : 0);
     } else if (c->kind == PULLED) {
