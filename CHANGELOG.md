@@ -257,6 +257,7 @@ held the request, a thread of the pool and one of the origin's connections. Both
 - `TransferEncodingChunked = true` sends a content in chunks though it knows its length (`Workers`). It had gone with its `Content-Length`.
 - A `Keep-Alive` or `Proxy-Connection` field of the program's is left out. Every request with one had been refused.
 - A request that no rule allows fails with `HttpRequestError.Unknown` over the `Blocking` engine too: it had been `InvalidResponse`, as if the server were at fault.
+- The message of a broken rule says which one it was in words, beside the library's number for it.
 - A content of no octets goes with its length, whatever the method (an empty `StringContent` with a DELETE), and a request without content says `Content-Length: 0` where HTTP itself does not define its method
   (`PROPFIND`, `QUERY`, one of the program's own): a server that wants a length answers 411 to one without. It had been said of POST, PUT and PATCH alone. In the C ABI a caller says so with
   `HTTPASM_REQUEST_CONTENT_LENGTH` in the request's flags, to `httpasm_client_send` and to the upstream's posts.

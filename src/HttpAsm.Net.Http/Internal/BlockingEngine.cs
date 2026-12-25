@@ -831,10 +831,36 @@ internal static class Errors
         >= Native.ErrorConnect and < Native.ErrorConnect + 0x1000 => Describe(code + Native.ErrorConnect),
         >= Native.ErrorTlsAlert and < Native.ErrorTlsAlert + 2 * Native.ErrorTlsPeer => TlsFailure(-code - Native.ErrorTlsAlert),
         Native.ErrorHttp11Required => "the server takes this request over HTTP/1.1 alone (HTTP_1_1_REQUIRED), and its version policy allows nothing so low: use HttpVersionPolicy.RequestVersionOrLower",
-        >= Rule and < Rule + 0x1000 => $"an HTTP rule was broken (HTTPASM_ERROR {-code - Rule})",
+        >= Rule and < Rule + 0x1000 => $"an HTTP rule was broken{RuleOf(-code - Rule)} (HTTPASM_ERROR {-code - Rule})",
         >= Native.ErrorProxy and < 2 * Native.ErrorProxy => $"the way through the proxy failed: {ProxyErrors.Describe(code)}",
         >= Native.ErrorStreamReset => ProtocolErrors.Describe(code, carried),
         _ => $"error {code}",
+    };
+
+    /// <summary>(C5) A broken rule in words, for whoever has the message and not the library's header: each that an answer can break, and those of a request that a program can write.</summary>
+    /// <param name="rule">The rule's number, one of httpasm.h's HTTPASM_ERROR_*.</param>
+    /// <returns>": " and what is wrong; nothing for a number that no request over this handler ends with.</returns>
+    private static string RuleOf(int rule) => rule switch
+    {
+        1 => ": a line of the head ended with LF alone",
+        6 => ": the target's form does not suit the method",
+        7 => ": the answer does not begin with HTTP/1.x",
+        9 => ": a line of the head begins with whitespace",
+        10 => ": a field's name is empty, or has an octet that none may have",
+        11 => ": there is whitespace before a field's colon",
+        12 => ": a field's value has a control character",
+        Native.ErrorHeadTooLarge => ": the head is too large",
+        Native.ErrorTooManyFields => ": there are too many fields",
+        18 => ": Content-Length is no number, was given twice with two values, or is not what came",
+        20 => ": there is a Transfer-Encoding in HTTP/1.0",
+        24 => ": a field that only the handler may write, for it frames the message or concerns the connection",
+        25 => ": there is no valid status line, or its status is not from 100 to 599",
+        26 => ": the content's chunks are malformed",
+        34 => ": a pseudo-field is unknown, came twice, or stands where none may",
+        35 => ": a pseudo-field that has to be there is missing",
+        36 => ": a field speaks of the connection, which none may over HTTP/2 and HTTP/3",
+        Native.ErrorPeerFieldLimit => ": the request's header fields come to more than its server takes",
+        _ => "",
     };
 
     /// <summary>

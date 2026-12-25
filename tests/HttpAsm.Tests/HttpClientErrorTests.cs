@@ -34,6 +34,33 @@ public sealed class HttpClientErrorTests
         Assert.Equal($"HttpRequestException: {error}", run.Program);
     }
 
+    /// <summary>What was wrong with an answer that broke a rule stands in the exception's message, in words beside the library's number. (Until 2026-12-25 it was the number alone, which httpasm.h explains and nothing that a program's
+    /// owner has at hand.)</summary>
+    /// <param name="answer">What the server sends before it closes.</param>
+    /// <param name="why">The words.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("HTTP/1.1 200 OK\nContent-Length: 0\n\n", "a line of the head ended with LF alone (HTTPASM_ERROR 1)")]
+    [InlineData("HTTP/1.1 200 OK\r\n: x\r\n\r\n", "a field's name is empty, or has an octet that none may have (HTTPASM_ERROR 10)")]
+    [InlineData("HTTP/1.1 200 OK\r\nX-Own : x\r\n\r\n", "there is whitespace before a field's colon (HTTPASM_ERROR 11)")]
+    [InlineData("HTTP/1.1 200 OK\r\nX-Own: a\u0001b\r\n\r\n", "a field's value has a control character (HTTPASM_ERROR 12)")]
+    [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", "Content-Length is no number, was given twice with two values, or is not what came (HTTPASM_ERROR 18)")]
+    [InlineData("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "there is a Transfer-Encoding in HTTP/1.0 (HTTPASM_ERROR 20)")]
+    [InlineData("SSH-2.0-OpenSSH_10.0p2 Debian-7\r\n\r\n", "the answer does not begin with HTTP/1.x (HTTPASM_ERROR 7)")]
+    [InlineData("HTTP/1.1 20x OK\r\nContent-Length: 0\r\n\r\n", "there is no valid status line, or its status is not from 100 to 599 (HTTPASM_ERROR 25)")]
+    [InlineData("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nno size\r\n", "the content's chunks are malformed (HTTPASM_ERROR 26)")]
+    public async Task SaysWhichRuleAnAnswerBroke(string answer, string why)
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in new[] { SideBySideHandler.Workers, SideBySideHandler.Blocking })
+        {
+            using var origin = new ScriptedUpstream(_ => UpstreamReply.Raw(answer, close: true));
+            using HttpClient client = SideBySide.Client(which);
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"http://127.0.0.1:{origin.Port}/", TestContext.Current.CancellationToken));
+            Assert.True(failure.ToString().Contains($"an HTTP rule was broken: {why}", StringComparison.Ordinal), $"{which}: {failure}");
+        }
+    }
+
     /// <summary>A server that takes a new connection and closes it without a word: .NET's handler asks it three times more, ours not again - a connection that carried nothing before says by its close what
     /// the server thinks of the request, where one that stood idle may have been closed for its age, and there both ask again (RFC 9112 9.3.1). The failure is the same.</summary>
     /// <returns>The test.</returns>
