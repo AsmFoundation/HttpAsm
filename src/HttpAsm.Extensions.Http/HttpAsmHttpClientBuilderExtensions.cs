@@ -18,9 +18,9 @@ namespace Microsoft.Extensions.DependencyInjection;
 /// handlers - stay in front of it), and sets the client's handler lifetime to <see cref="Timeout.InfiniteTimeSpan"/>:
 /// one handler, with its own worker threads and connection pools, for the client's whole life. The factory's default
 /// two-minute lifetime exists to pick up DNS changes by building a new handler; with HttpAsm that would start a new set
-/// of workers every two minutes, while the handler already looks each host name up again once a minute for its new
-/// connections and <see cref="HttpAsmClientOptions.ConnectionLifetime"/> retires old ones - set that, as .NET advises
-/// with <c>PooledConnectionLifetime</c>, where requests must follow a changing address.
+/// of workers every two minutes, while the handler looks each host name up again once a minute and sends the requests behind that to where
+/// it leads by then, whether connections are open at the address of before or not. Set <see cref="HttpAsmClientOptions.ConnectionLifetime"/>, as .NET advises
+/// with <c>PooledConnectionLifetime</c>, where several servers stand behind one name or one address and the client is to come to each.
 /// </para>
 /// <para>
 /// The handlers end with the service provider: IHttpClientFactory never disposes a handler it holds active, not even when

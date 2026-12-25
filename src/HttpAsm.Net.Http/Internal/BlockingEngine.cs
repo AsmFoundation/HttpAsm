@@ -34,6 +34,11 @@ internal interface IClientEngine : IDisposable
     /// <exception cref="InvalidOperationException">(https) A trusted root is no anchor the library can use.</exception>
     OriginPool Hold(Origin origin, HttpRequestMessage request);
 
+    /// <summary>(C5) Whether connections are open, or on their way, that a request to an origin can go over: then it need not wait for whoever knows where the origin's name leads by now.</summary>
+    /// <param name="origin">The origin.</param>
+    /// <returns>True when there were a moment ago.</returns>
+    bool IsOpen(Origin origin);
+
     /// <summary>Sends one request to its origin and returns its whole response.</summary>
     /// <param name="request">The request, validated by the handler (absolute http URI, HTTP/1.1).</param>
     /// <param name="origin">Where it goes.</param>
@@ -121,6 +126,9 @@ internal sealed class BlockingEngine : IClientEngine
     /// <exception cref="HttpRequestException">(https) The system's trust anchors did not load.</exception>
     /// <exception cref="InvalidOperationException">(https) A trusted root is no anchor the library can use.</exception>
     public OriginPool Hold(Origin origin, HttpRequestMessage request) => _pools.Hold(origin, request);
+
+    /// <inheritdoc/>
+    public bool IsOpen(Origin origin) => _pools.IsOpen(origin);
 
     /// <inheritdoc/>
     /// <remarks>(C3c) False: the library's blocking client is one HTTP/1.1 connection, as C0 decided ("HTTP/2 and HTTP/3
@@ -668,7 +676,20 @@ internal sealed class BlockingEngine : IClientEngine
             (_idleMs != 0 && now - idle.Since >= _idleMs) || (_lifetimeMs != 0 && now - idle.Born >= _lifetimeMs);
 
         /// <inheritdoc/>
-        protected override bool IsUnused => _idle.IsEmpty;
+        /// <remarks>(C5) An idle client past its windows is none: a request would close it and dial. So it is asked of each, on a copy of the bag, by the engine's look every few seconds, and by a request whose name's minute is over.</remarks>
+        protected override bool IsUnused
+        {
+            get
+            {
+                var now = Environment.TickCount64;
+                foreach (var idle in _idle)
+                {
+                    if (!Expired(idle, now))
+                        return false;
+                }
+                return true;
+            }
+        }
 
         /// <inheritdoc/>
         /// <remarks>(C1) Every idle client past its windows is closed, the rest kept. A request

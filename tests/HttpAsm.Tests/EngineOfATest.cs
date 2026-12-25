@@ -36,6 +36,11 @@ internal abstract class EngineOfATest : IClientEngine
     /// <inheritdoc/>
     public OriginPool Hold(Origin origin, HttpRequestMessage request) => Pools.Hold(origin, request);
 
+    /// <summary>No, unless a test says otherwise.</summary>
+    /// <param name="origin">The origin.</param>
+    /// <returns>Whether connections are open there.</returns>
+    public virtual bool IsOpen(Origin origin) => Pools.IsOpen(origin);
+
     /// <summary>Answers.</summary>
     /// <param name="request">The request.</param>
     /// <param name="origin">Where it goes.</param>

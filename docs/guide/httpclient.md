@@ -37,8 +37,8 @@ builder.Services.AddHttpClient("api", c => c.BaseAddress = new Uri("https://api.
   configuration - when the handler is built, `UseHttpAsm()` takes the defaults, and `UseHttpAsm(options)` takes options made before,
   under HttpAsm's names or .NET's. Footgun: client names that are given the same options share their cookies.
 - **One handler for the client's life:** the handler lifetime becomes infinite. The factory's two-minute rotation would
-  start new worker threads each time; the handler already looks each host name up again once a minute for its new
-  connections, and `ConnectionLifetime` retires old ones where requests must follow a changing address.
+  start new worker threads each time, and the handler needs none: it follows a server that moves by itself ([how](#the-options)).
+  Set `ConnectionLifetime` where several servers stand behind one name or one balancer.
 - **The handlers end with the service provider.** The factory never disposes a handler it holds active, not even when
   its provider is disposed, so `UseHttpAsm` disposes the ones it built then. A client kept past that throws
   `ObjectDisposedException`; what is under way goes on to its end, and the workers stop behind it.
@@ -440,8 +440,15 @@ The handler copies the options when it is built: changing them afterwards change
   life as it likes, and pays for those that it still asks. The next request there begins as the first one did.
 - **`MaxResponseDrainSize` or `ResponseDrainTimeout` at zero** drains nothing: a response disposed before its end
   closes its connection (over HTTP/2 and HTTP/3, its stream alone, as it does with any limit).
-- **Host names** are resolved once a minute rather than for every request, and one address of a name is used: its first IPv4 one, or its
-  first IPv6 one where it has no other. No second address is tried; a request that fails makes the next one resolve the name again.
+- **Host names** are looked up once a minute rather than for every request, and one address of a name is used: its first IPv4 one, or its
+  first IPv6 one where it has no other. No second address is tried; a request that fails makes the next one look the name up again.
+- **A server that moves is followed.** While connections are open no request waits for its name: the one that finds the minute over goes
+  over them, and the lookup beside it says where the next one goes. .NET's handler stays with its connection for as long as that lives.
+  A name server that is out, or that has no such name any more, stops nobody whose connections are open; a request that has to
+  open one waits for it, for 1.8 seconds at most where an address was known before, and then goes there.
+- **A name of several servers** keeps to one of them while connections are open there and the name still has it, for as long as a connection may live
+  (`ConnectionLifetime`). So a name that answers with another server first each time costs no new connections, and a limit brings the
+  requests to every server in turn.
 
 ## When a request fails
 

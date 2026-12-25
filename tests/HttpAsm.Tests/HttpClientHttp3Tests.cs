@@ -620,10 +620,11 @@ public sealed class HttpClientHttp3Tests
     /// worker, whose requests go on meanwhile; one that does not resolve is asked for again when it is named again, a second later;
     /// and a name no resolver takes is not asked for at all.
     /// </summary>
-    /// <param name="how">"slow": the lookup lasts longer than that second; "fails": the first one does; "no name": a uri-host that is no
+    /// <param name="how">"slow": the lookup lasts longer than that second; "too long": longer than a connect may take as well, which no request has to hear of; "fails": the first one does; "no name": a uri-host that is no
     /// DNS name.</param>
     [Theory]
     [InlineData("slow")]
+    [InlineData("too long")]
     [InlineData("fails")]
     [InlineData("no name")]
     public async Task LooksAnotherHostUpOnce(string how)
@@ -641,17 +642,31 @@ public sealed class HttpClientHttp3Tests
             return how == "fails" && looked.Count == 1
                 ? Task.FromException<IPAddress[]>(new SocketException((int)SocketError.HostNotFound))
                 : answers.Task;
-        }));
+        }, limit: how == "too long" ? TimeSpan.FromMilliseconds(100) : null));
+        var unheard = new ConcurrentQueue<string>();
+        void Note(object? sender, UnobservedTaskExceptionEventArgs e) => unheard.Enqueue(e.Exception.ToString());
         Func<Task<string>> ask = Asking(engine, origin.Port);
-        Assert.Equal("2.0 20", await ask());
-        var clock = Stopwatch.StartNew();
-        while (clock.ElapsedMilliseconds < 1_300)                   // (long enough for the value to be read again)
+        TaskScheduler.UnobservedTaskException += Note;
+        try
         {
             Assert.Equal("2.0 20", await ask());
-            await Task.Delay(50, TestContext.Current.CancellationToken);
+            var clock = Stopwatch.StartNew();
+            while (clock.ElapsedMilliseconds < 1_300)               // (long enough for the value to be read again)
+            {
+                Assert.Equal("2.0 20", await ask());
+                await Task.Delay(50, TestContext.Current.CancellationToken);
+            }
+
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        finally
+        {
+            TaskScheduler.UnobservedTaskException -= Note;
         }
 
-        Assert.Equal(how switch { "slow" => 1, "fails" => 2, _ => 0 }, looked.Count);
+        Assert.DoesNotContain(unheard, e => e.Contains("alt.example", StringComparison.Ordinal));   // (a lookup that fails for the engine alone is no failure that a program hears of)
+        Assert.Equal(how switch { "slow" or "too long" => 1, "fails" => 2, _ => 0 }, looked.Count);
         Assert.All(looked, name => Assert.Equal("alt.example", name));
         answers.SetResult([IPAddress.Loopback]);
         if (how == "no name")

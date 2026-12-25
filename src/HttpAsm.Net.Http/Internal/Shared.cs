@@ -16,7 +16,7 @@ internal abstract class Shared
     /// <summary>How many hold it.</summary>
     private int _holders = 1;
 
-    /// <summary>How many hold it just now, the one who asks among them. For the tests: it may be another number by the time it is read.</summary>
+    /// <summary>How many hold it just now, the one who asks among them: it may be another number by the time it is read, so nothing may be ended by it.</summary>
     internal int Holders => Volatile.Read(ref _holders);
 
     /// <summary>One holder more, who lets go of it by <see cref="LetGo"/>.</summary>

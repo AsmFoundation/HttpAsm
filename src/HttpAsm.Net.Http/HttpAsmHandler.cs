@@ -89,7 +89,7 @@ public sealed class HttpAsmHandler : HttpMessageHandler
     {
         ArgumentNullException.ThrowIfNull(options);
         _options = options.Clone();
-        _names = new HostResolver(limit: _options.ConnectTimeout);
+        _names = new HostResolver(limit: _options.ConnectTimeout, connections: _options.ConnectionLifetime);
     }
 
     /// <summary>Whether this process can use the handler at all: Linux on x64, the only build of libhttpasm.so.</summary>

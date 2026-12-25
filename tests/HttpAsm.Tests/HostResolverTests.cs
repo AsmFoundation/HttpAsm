@@ -204,6 +204,215 @@ public sealed class HostResolverTests
         await Assert.ThrowsAsync<HttpRequestException>(() => names.ResolveAsync("a.test", token).AsTask().WaitAsync(Soon, token));
     }
 
+    /// <summary>
+    /// (C5) A name that is taken away while connections are open at its address: the address stays known for the requests that go over those, who ask for the name once a second, and whoever has to connect is told that there is no such name. Once no connection is open, or
+    /// none may live any longer, nobody knows it any more; nor where a request to it failed.
+    /// </summary>
+    /// <param name="ends">What ends it: "closed", "lifetime" or "failure".</param>
+    [Theory]
+    [InlineData("closed")]
+    [InlineData("lifetime")]
+    [InlineData("failure")]
+    public async Task KnowsAnAddressWhoseNameIsGoneWhileConnectionsAreOpen(string ends)
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        long now = 0;
+        int calls = 0;
+        bool open = true;
+        Task<IPAddress[]> says = Task.FromResult<IPAddress[]>([IPAddress.Parse("10.0.0.1")]);
+        var names = new HostResolver((_, _) =>
+        {
+            Interlocked.Increment(ref calls);
+            return Volatile.Read(ref says);
+        }, () => Volatile.Read(ref now), connections: TimeSpan.FromSeconds(ends == "lifetime" ? 90 : 9_000)) { IsOpenAt = _ => Volatile.Read(ref open) };
+        KeptAddress kept = await names.KeptAsync("a.test", token);
+        Volatile.Write(ref says, Task.FromException<IPAddress[]>(new SocketException((int)SocketError.HostNotFound)));
+        Interlocked.Add(ref now, 60_000);
+        for (int second = 0; second < 5; second++)
+        {
+            Assert.False(names.Holds(kept));
+            for (int i = 0; i < 100; i++)
+            {
+                Assert.Same(kept, names.Known("a.test"));
+                names.GoOn("a.test", kept);
+                await AskedAsync(2 + second);
+            }
+
+            Interlocked.Add(ref now, 1_000);
+        }
+
+        async Task RefusedAsync()
+        {
+            HttpRequestException none = await Assert.ThrowsAsync<HttpRequestException>(() => names.ResolveAsync("a.test", token).AsTask().WaitAsync(Soon, token));
+            Assert.Equal(HttpRequestError.NameResolutionError, none.HttpRequestError);
+        }
+
+        await RefusedAsync();
+        Assert.Same(kept, names.Known("a.test"));                           // (somebody had to connect, and those who need not go on)
+        Interlocked.Add(ref now, 1_000);
+        switch (ends)
+        {
+            case "closed":
+                Volatile.Write(ref open, false);
+                break;
+            case "lifetime":
+                Interlocked.Add(ref now, 30_000);
+                break;
+            default:
+                names.Forget("a.test");
+                break;
+        }
+
+        await RefusedAsync();
+        Assert.Null(names.Known("a.test"));
+        Assert.True(kept.IsForgotten);
+        Assert.False(names.Sweep(() => new HashSet<IPAddress>()));          // (nothing is left of it)
+
+        // The lookup that was begun has ended when what was asked for before it is what stands: one runs at a time.
+        async Task AskedAsync(int expected)
+        {
+            while (Volatile.Read(ref calls) < expected || names.IsLookingUp("a.test"))
+            {
+                await Task.Delay(1, token);
+            }
+
+            Assert.Equal(expected, Volatile.Read(ref calls));
+        }
+    }
+
+    /// <summary>
+    /// (C5) Whoever has connections open at a name's address goes on with it when its minute is over, and waits for nobody: one lookup runs beside, for all who come, however long it takes. What it brings counts from then on; and what a request found dead is gone on with by nobody.
+    /// </summary>
+    [Fact]
+    public async Task GoesOnWhileANameIsLookedUpBeside()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        IPAddress before = IPAddress.Parse("10.0.0.1"), after = IPAddress.Parse("10.0.0.2");
+        long now = 0;
+        int calls = 0;
+        var answer = new TaskCompletionSource<IPAddress[]>();
+        Task<IPAddress[]> says = Task.FromResult<IPAddress[]>([before]);
+        var names = new HostResolver((_, _) =>
+        {
+            Interlocked.Increment(ref calls);
+            return Volatile.Read(ref says);
+        }, () => Volatile.Read(ref now));
+        Assert.Null(names.Known("a.test"));
+        KeptAddress kept = await names.KeptAsync("a.test", token);
+        Assert.Same(kept, names.Known("a.test"));
+        names.GoOn("a.test", kept);                                         // (its minute is not over: nothing happens)
+
+        Volatile.Write(ref says, answer.Task);
+        Interlocked.Add(ref now, 60_000);
+        for (int second = 1; second <= 3; second++)
+        {
+            Assert.False(names.Holds(kept));
+            Parallel.For(0, 100, _ =>
+            {
+                Assert.Same(kept, names.Known("a.test"));
+                names.GoOn("a.test", kept);
+                Assert.True(names.Holds(kept));
+            });
+            Interlocked.Add(ref now, 1_000);
+        }
+
+        while (Volatile.Read(ref calls) < 2)
+        {
+            await Task.Delay(1, token);
+        }
+
+        answer.SetResult([after]);
+        while (names.Known("a.test") == kept)
+        {
+            await Task.Delay(1, token);
+        }
+
+        KeptAddress next = names.Known("a.test")!;
+        Assert.Equal((after, true, 2), (next.Address, kept.IsForgotten, Volatile.Read(ref calls)));
+        names.GoOn("a.test", kept);
+        names.Forget("a.test");
+        Assert.Null(names.Known("a.test"));
+        names.GoOn("a.test", next);
+        await Task.Delay(20, token);
+        Assert.Equal((false, 2), (names.Holds(next), Volatile.Read(ref calls)));
+    }
+
+    /// <summary>(C5) A name server that is out is asked once a minute by those who go on without it, and not at every second that they give the address: what it could not say stands for a minute, as where somebody waited for it.</summary>
+    [Fact]
+    public async Task AsksANameServerThatIsOutOnceAMinute()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        long now = 0;
+        int calls = 0;
+        Task<IPAddress[]> says = Task.FromResult<IPAddress[]>([IPAddress.Parse("10.0.0.1")]);
+        var names = new HostResolver((_, _) =>
+        {
+            Interlocked.Increment(ref calls);
+            return Volatile.Read(ref says);
+        }, () => Volatile.Read(ref now));
+        KeptAddress kept = await names.KeptAsync("a.test", token);
+        Volatile.Write(ref says, Task.FromException<IPAddress[]>(new SocketException((int)SocketError.TryAgain)));
+        for (int minute = 1; minute <= 3; minute++)
+        {
+            Interlocked.Add(ref now, 60_000);
+            names.GoOn("a.test", kept);
+            Interlocked.Add(ref now, 2_000);                                // (behind the second that it was given for the lookup)
+            while (!names.Holds(kept) || names.IsLookingUp("a.test"))       // (it holds a moment before the lookup is over, and who asks in that moment is given that one)
+            {
+                await Task.Delay(1, token);
+            }
+
+            for (int second = 3; second < 60; second++)
+            {
+                Interlocked.Add(ref now, 1_000);
+                Assert.Same(kept, names.Known("a.test"));
+                names.GoOn("a.test", kept);
+            }
+
+            Assert.Equal(1 + minute, Volatile.Read(ref calls));
+            Interlocked.Add(ref now, 5_000);
+        }
+    }
+
+    /// <summary>
+    /// (C5) A name of three servers whose answer has another one first each minute. As long as connections are open at the address in use, it stays, for the answer still has it: turning opens no connections, as with .NET's handler, which asks where it connects. Where none is open the first one
+    /// counts, and so it does once a connection may not live any longer: whoever sets that comes to every server. An address that the answer has no more is left at once.
+    /// </summary>
+    /// <param name="open">Whether connections are open.</param>
+    /// <param name="lifetime">How long a connection may live, in seconds; 0: for good.</param>
+    /// <param name="named">How many of the three the answer has.</param>
+    /// <param name="expected">Which server the name leads to, minute by minute.</param>
+    [Theory]
+    [InlineData(true, 0, 3, "1 1 1 1 1 1 1")]
+    [InlineData(false, 0, 3, "1 2 3 1 2 3 1")]
+    [InlineData(true, 0, 1, "1 2 3 1 2 3 1")]
+    [InlineData(true, 0, 2, "1 1 3 3 2 2 1")]
+    [InlineData(true, 120, 3, "1 1 3 3 2 2 1")]
+    [InlineData(true, 30, 3, "1 2 3 1 2 3 1")]
+    [InlineData(null, 0, 3, "1 2 3 1 2 3 1")]
+    public async Task StaysWhereANameStillLeads(bool? open, int lifetime, int named, string expected)
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        long now = 0;
+        int minute = 0;
+        // (the first one of each minute, and behind it those that were first before)
+        var names = new HostResolver((_, _) => Task.FromResult<IPAddress[]>([.. Enumerable.Range(0, named).Select(ago => new IPAddress([10, 0, 0, (byte)(1 + (minute + 3 - ago) % 3)]))]), () => now,
+            connections: lifetime == 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(lifetime)) { Patience = Timeout.InfiniteTimeSpan, IsOpenAt = open is { } is_ ? _ => is_ : null };
+        var led = new List<byte>();
+        KeptAddress? last = null;
+        for (; minute < 7; minute++)
+        {
+            KeptAddress kept = await names.KeptAsync("a.test", token);
+            Assert.True(names.Holds(kept));
+            Assert.Equal(last?.Address.Equals(kept.Address) == true, ReferenceEquals(last, kept));      // (what was made of an address that stays is found by it still)
+            last = kept;
+            led.Add(kept.Address.GetAddressBytes()[3]);
+            now += 60_000;
+        }
+
+        Assert.Equal(expected, string.Join(' ', led));
+    }
+
     /// <summary>(C5) An address that was forgotten is over for everybody who has it (<see cref="HostResolver.Holds"/>), and one that was looked up since is not: whoever made something of the first asks again.</summary>
     [Fact]
     public async Task EndsAForgottenAddressForEverybody()

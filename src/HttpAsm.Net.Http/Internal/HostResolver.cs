@@ -25,27 +25,42 @@ namespace HttpAsm.Net.Http.Internal;
 /// so the last of a crowd waited for all of them.
 /// </para>
 /// <para>
-/// (C5) A name server that is out takes nothing away from a program whose connections stand, as with .NET's handler, which would not even ask it: the address of before goes on being used, by the rules of <see cref="KeptAsync"/>.
+/// (C5) What happens once an address's minute is over, held to what .NET's handler does, which asks for a name where it connects, and at no other time:
 /// </para>
+/// <list type="bullet">
+/// <item><description>A request that finds connections open at the address goes over them and waits for nothing (<see cref="Known"/>, <see cref="GoOn"/>); one lookup runs beside it. So the first request behind the minute still goes to the address of before, and the next one to
+/// where the name leads now. A name server that is slow, or out, is not noticed, nor one that has no such name any more: a server whose name is taken away goes on answering who is connected to it, and nobody new comes.</description></item>
+/// <item><description>A request that has to open one waits for the lookup (<see cref="KeptAsync"/>), as its first one did: a server may have moved since. A name server that says nothing is waited for no longer than <see cref="Patience"/>, and then the address of before is tried.</description></item>
+/// <item><description>A name whose answer turns - its servers share their load by that - costs no connections: an address that the answer still names stays the name's, whatever stands before it, for as long as connections are open there, and no longer than a connection may live
+/// (<see cref="HttpAsmClientOptions.ConnectionLifetime"/>). So a program that ends its connections from time to time, to come to servers that are new, does come to them.</description></item>
+/// </list>
 /// </remarks>
 /// <param name="resolve">The lookup (name, token) to the name's addresses: Dns.GetHostAddressesAsync for both families by
 /// default; a test's own otherwise. (C5) Its token is never cancelled: a lookup is for whoever asks for the name, not for the request alone that began it.</param>
 /// <param name="clock">Milliseconds of a monotonic clock: Environment.TickCount64 by default; a test's own otherwise.</param>
 /// <param name="limit">(C5) See <see cref="Limit"/>; null: none.</param>
-internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddress[]>>? resolve = null, Func<long>? clock = null, TimeSpan? limit = null)
+/// <param name="connections">(C5) How long a connection may live (<see cref="HttpAsmClientOptions.ConnectionLifetime"/>); null: for good.</param>
+internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddress[]>>? resolve = null, Func<long>? clock = null, TimeSpan? limit = null, TimeSpan? connections = null)
 {
     /// <summary>(C5) How long a request waits for the lookup of a name that has no address yet: the handler's <see cref="HttpAsmClientOptions.ConnectTimeout"/>, for the lookup is where the way to a server begins, and .NET's handler counts it in. (Until 2026-12-25 nothing
     /// bounded it but the system's resolver, which gives a name server that says nothing ten seconds and more.)</summary>
     internal TimeSpan Limit { get; } = limit ?? Timeout.InfiniteTimeSpan;
 
     /// <summary>How long a resolution is kept: a minute, as libcurl's DNS cache keeps one (CURLOPT_DNS_CACHE_TIMEOUT's
-    /// default; Java keeps 30 s). A name's change of address reaches new requests within it, or at once after a
+    /// default; Java keeps 30 s). A name's change of address reaches new requests within it - (C5) the second one behind it, where connections are open at the address of before -, or at once after a
     /// failure (<see cref="Forget"/>).</summary>
     internal static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(1);
 
-    /// <summary>(C5) How long a request waits for the lookup of a name that has an address already, whose time is over: 250 ms, what a client gives one address before it tries the next (RFC 8305 8). A name server that answers takes less; one that is out says nothing for many
-    /// seconds, and meanwhile the address of before does. A test sets its own.</summary>
-    internal TimeSpan Patience { get; init; } = TimeSpan.FromMilliseconds(250);
+    /// <summary>(C5) How long a request waits for the lookup of a name that has an address already, where no connection is open there or the last request there failed: 1.8 seconds, as RFC 8767 5 has a resolver wait before it answers with what it knew. A name server
+    /// that answers takes less; one that is out says nothing for many seconds, and the address of before may do. A test sets its own.</summary>
+    internal TimeSpan Patience { get; init; } = TimeSpan.FromSeconds(1.8);
+
+    /// <summary>(C5) How long everybody goes on with an address whose time is over before one of them asks for the lookup again (<see cref="GoOn"/>), ms: requests come by the thousand, and one lookup runs for all.</summary>
+    private const long Beside = 1000;
+
+    /// <summary>(C5) Whether connections are open at an address, whatever for: <see cref="OriginPools"/> says it for its engine. Null: nobody knows, and an answer's first address counts.</summary>
+    /// <remarks>Asked where an answer speaks against the address in use: it names another one before it, once a minute for a name at the most, or it says that there is no such name, once a second.</remarks>
+    internal Func<IPAddress, bool>? IsOpenAt { get; set; }
 
     /// <summary>The lookup.</summary>
     private readonly Func<string, CancellationToken, Task<IPAddress[]>> _resolve =
@@ -53,6 +68,9 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
 
     /// <summary>The clock.</summary>
     private readonly Func<long> _clock = clock ?? (static () => Environment.TickCount64);
+
+    /// <summary>(C5) How long an address stays a name's though its answer has another one first, ms: as long as a connection may live.</summary>
+    internal long ConnectionsMs { get; } = connections is { } time && !HttpAsmClientOptions.IsEndless(time) ? (long)time.TotalMilliseconds : long.MaxValue;
 
     /// <summary>Each name's address and when it stops being used. (C5) One whose time is over stays, for as long as nobody knows a newer one, until nobody needs it any more (<see cref="Sweep"/>).</summary>
     private readonly ConcurrentDictionary<string, KeptAddress> _names = new(StringComparer.Ordinal);
@@ -70,15 +88,30 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
     internal async ValueTask<IPAddress> ResolveAsync(string name, CancellationToken cancellationToken) =>
         (await KeptAsync(name, cancellationToken).ConfigureAwait(false)).Address;
 
-    /// <summary>(C5) The same for a caller that makes something of the address and keeps that: as long as <see cref="Holds"/> says so of what this returns, a lookup would bring the same.</summary>
+    /// <summary>(C5) What is known of a name without asking: its address, whether its time is over or not. For a caller that can see whether connections are open there: then it goes on with that (<see cref="GoOn"/>), else it asks (<see cref="KeptAsync"/>).</summary>
+    /// <param name="name">The host name (a URI's IdnHost: A-labels).</param>
+    /// <returns>The address; null where there is none, or a request to it failed.</returns>
+    internal KeptAddress? Known(string name) => _names.TryGetValue(name, out var kept) && !kept.IsForgotten ? kept : null;
+
+    /// <summary>(C5) A request goes to an address that it knew (<see cref="Known"/>), for connections are open there. Where its time is over, the name is looked up beside: by one request of all that come meanwhile, and nobody waits for it.</summary>
+    /// <param name="name">The name.</param>
+    /// <param name="kept">Its address.</param>
+    internal void GoOn(string name, KeptAddress kept)
+    {
+        var now = _clock();
+        if (kept.TryRenew(now, now + Beside))
+            _ = LookUp(name, beside: true);
+    }
+
+    /// <summary>(C5) A name's address for a caller that makes something of it and keeps that: as long as <see cref="Holds"/> says so of what this returns, a lookup would bring the same.</summary>
     /// <param name="name">The host name (a URI's IdnHost: A-labels).</param>
     /// <param name="cancellationToken">Ends this caller's waiting. The lookup goes on, for others may wait for it, and the next request will.</param>
     /// <returns>The address, with the time it is kept for.</returns>
     /// <exception cref="HttpRequestException">As <see cref="ResolveAsync"/>.</exception>
     /// <exception cref="OperationCanceledException">As <see cref="ResolveAsync"/>.</exception>
     /// <remarks>
-    /// (C5) Where an address was there before, a name server that has nothing to say of it - it cannot be reached, it fails, it takes longer than <see cref="Patience"/> - leaves it as it was, for another <see cref="Lifetime"/>: requests go on over the connections that
-    /// they have (RFC 8767's reason to serve stale data; .NET's handler asks for a name where it connects, and at no other time). What the name server does say is taken as soon as it comes, late as well: another address, or that there is no such name.
+    /// (C5) Where an address was there before, a name server that has nothing to say of it - it cannot be reached, it fails, it takes longer than <see cref="Patience"/> - leaves it as it was, for another <see cref="Lifetime"/> (RFC 8767's reason to serve stale data).
+    /// What the name server does say is taken as soon as it comes, late as well: another address, or that there is no such name.
     /// </remarks>
     internal async ValueTask<KeptAddress> KeptAsync(string name, CancellationToken cancellationToken)
     {
@@ -86,7 +119,7 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
         {
             if (_names.TryGetValue(name, out var kept) && kept.Holds(_clock()))
                 return kept;
-            var lookup = LookUp(name);
+            var lookup = LookUp(name, beside: false);
             if (kept is null)
             {
                 try
@@ -105,10 +138,12 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
             }
             catch (Exception e) when (e is TimeoutException || SaysNothing(e))
             {
-                // For everybody, so that nobody else waits in the next minute; one of those who waited does it.
-                var on = new KeptAddress(kept.Address, _clock() + (long)Lifetime.TotalMilliseconds);
-                if (_names.TryUpdate(name, on, kept))
-                    return on;
+                // For everybody, so that nobody else waits in the next minute. (One that was forgotten is over for whoever has it: another object takes its place, which one of those who waited puts there.)
+                var now = _clock();
+                if (kept.TryRenew(now, now + (long)Lifetime.TotalMilliseconds))
+                    return kept;
+                if (kept.IsForgotten && _names.TryUpdate(name, new KeptAddress(kept.Address, now, now + (long)Lifetime.TotalMilliseconds), kept))
+                    continue;
             }
         }
     }
@@ -119,17 +154,27 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
     private static bool SaysNothing(Exception failure) =>
         failure is HttpRequestException { InnerException: SocketException { SocketErrorCode: not (SocketError.HostNotFound or SocketError.NoData) } };
 
+    /// <summary>(C5) Whether a name is being looked up. For the tests, which wait for one that nobody waits for.</summary>
+    /// <param name="name">The name.</param>
+    /// <returns>True from the request on that asked until what the lookup brought is kept.</returns>
+    internal bool IsLookingUp(string name)
+    {
+        lock (_lookups)
+            return _lookups.ContainsKey(name);
+    }
+
     /// <summary>(C5) The lookup of a name: the one under way, or a new one.</summary>
     /// <param name="name">The name.</param>
+    /// <param name="beside">For nobody who waits (<see cref="GoOn"/>): the name's address holds meanwhile.</param>
     /// <returns>It, begun; what it brings is kept already when it ends.</returns>
-    private Task<KeptAddress> LookUp(string name)
+    private Task<KeptAddress> LookUp(string name, bool beside)
     {
         lock (_lookups)
         {
             if (_lookups.TryGetValue(name, out var begun))
                 return begun;
             // One may have ended between the caller's look and this one: what it brought is there.
-            if (_names.TryGetValue(name, out var kept) && kept.Holds(_clock()))
+            if (!beside && _names.TryGetValue(name, out var kept) && kept.Holds(_clock()))
                 return Task.FromResult(kept);
             var lookup = LookUpAsync(name);
             _lookups.Add(name, lookup);
@@ -169,20 +214,26 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
             var address = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork)
                           ?? addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetworkV6)
                           ?? throw new HttpRequestException(HttpRequestError.NameResolutionError, $"The name '{name}' resolved to no IPv4 or IPv6 address.");
-            var found = new KeptAddress(address, now + (long)Lifetime.TotalMilliseconds);
-            // (What was there may have been given another minute meanwhile, while this lookup took its time: that is over now.)
-            _names.AddOrUpdate(name, found, (_, before) =>
-            {
-                before.End();
-                return found;
-            });
-            return found;
+            return Keep(name, address, addresses, now);
         }
-        catch (Exception e) when (!SaysNothing(e))
+        catch (Exception e) when (SaysNothing(e))
         {
-            // There is no such name any more, or no address of it that anybody could go to: what was known before is wrong now.
-            if (_names.TryRemove(name, out var gone))
+            // It is asked again in a minute, and not by the next request, for as long as somebody goes on with what was known.
+            var now = _clock();
+            if (_names.TryGetValue(name, out var known))
+                known.TryRenew(now, now + (long)Lifetime.TotalMilliseconds, evenBefore: true);
+            throw;
+        }
+        catch
+        {
+            // There is no such name any more, or no address of it that anybody could go to: what was known before is wrong now, for whoever has to connect.
+            // Where connections are open it stays known, or the next request would fail beside them. It holds for a second more, no longer: behind that, who has to connect asks, and fails by the name server's word.
+            var now = _clock();
+            if (_names.TryGetValue(name, out var gone) && !(IsStoodOn(gone, now) && gone.TryRenew(now, now + Beside, evenBefore: true)))
+            {
+                _names.TryRemove(KeyValuePair.Create(name, gone));
                 gone.End();
+            }
             throw;
         }
         finally
@@ -192,14 +243,45 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
         }
     }
 
+    /// <summary>(C5) Keeps what a lookup brought: the address of before for another minute, where it is still one of the name's and nothing speaks for the first one, or a new one.</summary>
+    /// <param name="name">The name.</param>
+    /// <param name="first">The address that the answer has first.</param>
+    /// <param name="answer">All of it.</param>
+    /// <param name="began">When the lookup began: a minute is counted from there.</param>
+    /// <returns>The address that requests go to from now on.</returns>
+    private KeptAddress Keep(string name, IPAddress first, IPAddress[] answer, long began)
+    {
+        var until = began + (long)Lifetime.TotalMilliseconds;
+        if (_names.TryGetValue(name, out var known))
+        {
+            var isFirst = known.Address.Equals(first);
+            // (whoever has it finds its connections by it, so nothing is made anew)
+            if ((isFirst || (answer.Contains(known.Address) && IsStoodOn(known, began))) && known.TryRenew(began, until, evenBefore: true, asFirst: isFirst))
+                return known;
+        }
+        var found = new KeptAddress(first, began, until);
+        _names.AddOrUpdate(name, found, (_, before) =>
+        {
+            before.End();                                                   // (it may hold for a while still, for those who went on with it)
+            return found;
+        });
+        return found;
+    }
+
+    /// <summary>(C5) Whether a name server's word against an address is not for those who go there already: connections are open at it, and they may live on.</summary>
+    /// <param name="known">The address.</param>
+    /// <param name="now">The time.</param>
+    /// <returns>False also where nobody knows of connections (<see cref="IsOpenAt"/>).</returns>
+    private bool IsStoodOn(KeptAddress known, long now) => now - known.Since < ConnectionsMs && IsOpenAt?.Invoke(known.Address) == true;
+
     /// <summary>(C5) Whether an address is still the one that requests go to: its minute is not over, and nobody forgot it.</summary>
-    /// <param name="kept">What <see cref="KeptAsync"/> returned.</param>
-    /// <returns>False: look the name up again.</returns>
+    /// <param name="kept">What <see cref="KeptAsync"/> or <see cref="Known"/> returned.</param>
+    /// <returns>False: ask again.</returns>
     internal bool Holds(KeptAddress kept) => kept.Holds(_clock());
 
     /// <summary>
     /// (C5) Lets go of the addresses that nobody needs any more, which nobody else would take away: those whose time has been over, or that were forgotten, for another <see cref="Lifetime"/>, and at which the engine has nothing. Where it has something, requests go on over that, and the
-    /// address stays known for them, however long the name server is out (<see cref="KeptAsync"/>). A name whose address went is asked for as at the first time.
+    /// address stays known for them, however long the name server is out. A name whose address went is asked for as at the first time.
     /// </summary>
     /// <param name="used">The addresses at which the engine has something; asked for only where there is an address to judge by them, and once.</param>
     /// <returns>Whether any is kept still: for the engine, which calls this as often as it looks after its pools (<see cref="OriginPools.Look"/>), one call at a time, and stops when nothing is left.</returns>
@@ -227,36 +309,78 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
 
 /// <summary>(C5) An address that a name resolved to, and until when it is used.</summary>
 /// <param name="address">It.</param>
-/// <param name="until">When it stops being used, by the clock of its <see cref="HostResolver"/>, in milliseconds.</param>
-internal sealed class KeptAddress(IPAddress address, long until)
+/// <param name="since">When it became the name's, by the clock of its <see cref="HostResolver"/>, in milliseconds.</param>
+/// <param name="until">When it stops being used, by the same clock.</param>
+/// <remarks>Whoever made something of it - an origin, and so the pool that is found by that - asks this object whether it still counts. So an address that a lookup found again stays the same object, and one that failed is over for everybody at once.</remarks>
+internal sealed class KeptAddress(IPAddress address, long since, long until)
 {
-    /// <summary>When it stops being used; the beginning of time once it was forgotten.</summary>
+    /// <summary>What <see cref="_until"/> says of an address that is over for good.</summary>
+    private const long Forgotten = long.MinValue;
+
+    /// <summary>What <see cref="_over"/> says of an address that was used since anybody looked.</summary>
+    private const long Used = long.MaxValue;
+
+    /// <summary>When it stops being used; <see cref="Forgotten"/> once it was.</summary>
     private long _until = until;
 
-    /// <summary>(C5) When <see cref="IsLeft"/> found it over for the first time; null while it is used.</summary>
-    private long? _over;
+    /// <summary><see cref="Since"/>.</summary>
+    private long _since = since;
+
+    /// <summary>When <see cref="IsLeft"/> found it over, and nobody gave it time since; else <see cref="Used"/>.</summary>
+    private long _over = Used;
 
     /// <summary>The address.</summary>
     internal IPAddress Address { get; } = address;
+
+    /// <summary>When an answer last had it in the first place.</summary>
+    internal long Since => Volatile.Read(ref _since);
+
+    /// <summary>A request to it failed, or another lookup brought another one: it is not used any more, whatever comes.</summary>
+    internal bool IsForgotten => Volatile.Read(ref _until) == Forgotten;
 
     /// <summary>Whether it is used still.</summary>
     /// <param name="now">The time, by the same clock.</param>
     /// <returns>False once its time is over, or once it was forgotten (<see cref="End"/>).</returns>
     internal bool Holds(long now) => now < Volatile.Read(ref _until);
 
-    /// <summary>(C5) Whether its time was over already when this was asked a while ago, and is still: whoever asks for its name then has not come for as long. Footgun: for the one who sweeps, one call at a time.</summary>
+    /// <summary>Gives it more time, unless it was forgotten: of several who come at once, one does.</summary>
+    /// <param name="now">The time, by the same clock.</param>
+    /// <param name="until">Until when it is used.</param>
+    /// <param name="evenBefore">Also where its time is not over yet; else that is somebody else's doing, and enough.</param>
+    /// <param name="asFirst">An answer had it in the first place just now.</param>
+    /// <returns>True: it is used until then, by this call.</returns>
+    internal bool TryRenew(long now, long until, bool evenBefore = false, bool asFirst = false)
+    {
+        while (true)
+        {
+            var before = Volatile.Read(ref _until);
+            if (before == Forgotten || (now < before && !evenBefore))
+                return false;
+            if (Interlocked.CompareExchange(ref _until, until, before) != before)
+                continue;
+            Volatile.Write(ref _over, Used);                                // (somebody came for it, however long it was over)
+            if (asFirst)
+                Volatile.Write(ref _since, now);
+            return true;
+        }
+    }
+
+    /// <summary>Whether its time was over already when this was asked a while ago, and nobody gave it more since: whoever asks for its name has not come for as long. Footgun: for the one who sweeps, one call at a time.</summary>
     /// <param name="now">The time, by the same clock.</param>
     /// <param name="ago">How long ago, ms.</param>
     /// <returns>True when nobody will miss it who asks as often as that.</returns>
     internal bool IsLeft(long now, long ago)
     {
         if (Holds(now))
-            _over = null;
-        else
-            _over ??= now;                                                  // (from here on, for one that was forgotten does not say when)
-        return now - _over >= ago;
+            return false;
+        var over = Volatile.Read(ref _over);
+        if (over != Used)
+            return now - over >= ago;
+        // From here on, for one that was forgotten does not say when. (Who gives it time just now may find this written behind that: then it goes a little early the next time, and its name is asked for as at the first.)
+        Volatile.Write(ref _over, now);
+        return false;
     }
 
     /// <summary>Ends its time now, for everybody who has it: a request to it failed, or another lookup brought another one.</summary>
-    internal void End() => Volatile.Write(ref _until, long.MinValue);
+    internal void End() => Volatile.Write(ref _until, Forgotten);
 }

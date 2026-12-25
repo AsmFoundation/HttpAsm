@@ -59,7 +59,7 @@ Going back is the same line again. Only a program with a store of cookies of its
 | `ConnectCallback`, `PlaintextStreamFilter`: a Unix socket, a connection of your own | No such setting |
 | `ClientWebSocket` over the handler, and any other request with `Upgrade` | Is refused, and nothing is sent |
 | CONNECT as a request of your own | Is refused likewise |
-| A server's name with several addresses, of which one may be dead | The first IPv4 address alone is asked, or the first IPv6 one where there is no other, and the request fails where that one does not answer. .NET's handler tries each. The address is kept for a minute, and looked up again after a failure |
+| A server's name with several addresses, of which one may be dead | The first IPv4 address alone is asked, or the first IPv6 one where there is no other, and the request fails where that one does not answer. .NET's handler tries each. The name is looked up again once a minute, and after a failure |
 | TLS sessions, resumed over TCP | Each new connection makes a whole handshake. HTTP/3's connections resume |
 
 ### HTTPS

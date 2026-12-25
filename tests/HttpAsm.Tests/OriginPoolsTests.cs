@@ -117,7 +117,22 @@ public sealed class OriginPoolsTests
         ];
         Assert.True(engine.Pools.Addresses().SetEquals([server, proxy, told]));
 
+        // Somebody is there as long as a request is, though its connection is for itself alone and another request finds none.
+        Assert.All(new[] { server, proxy, told }, address => Assert.True(engine.Pools.IsOpenAt(address)));
+        Assert.All(held, pool => Assert.False(engine.Pools.IsOpen(pool.Origin)));
+
+        // Behind them, which has a connection open the pool says; and for an origin, its own alone.
         Array.ForEach(held, pool => pool.LetGo());
+        Assert.DoesNotContain(new[] { server, proxy, told }, engine.Pools.IsOpenAt);
+        held[1].Open = true;
+        Assert.Equal((true, false, false), (engine.Pools.IsOpenAt(server), engine.Pools.IsOpenAt(proxy), engine.Pools.IsOpenAt(told)));
+        Assert.Equal((false, true), (engine.Pools.IsOpen(new Origin(server, 80, "a.example")), engine.Pools.IsOpen(new Origin(server, 81, "a.example:81"))));
+        held[1].Open = false;
+        held[2].Open = true;
+        Assert.Equal((false, true, true), (engine.Pools.IsOpenAt(server), engine.Pools.IsOpenAt(proxy), engine.Pools.IsOpenAt(told)));
+        Assert.False(engine.Pools.IsOpen(new Origin(server, 82, "a.example:82")));
+        held[2].Open = false;
+
         engine.Pools.Look();
         engine.Pools.Look();
         Assert.Empty(engine.Pools.Addresses());

@@ -145,6 +145,8 @@ public sealed class HttpAsmClientOptions
     /// instances behind one address (a load balancer's), which a kept connection would otherwise never leave.
     /// <see cref="TimeSpan.Zero"/>: no connection is reused.
     /// </summary>
+    /// <remarks>(C5) The instances behind one name are found by it too. A name is looked up once a minute; an address that the answer still has stays in use while connections are open there, though another one stands before it, and
+    /// that for this time at the most: then the first address counts again. An address that the answer has no more is left at once, whatever is set here.</remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set to a negative span other than
     /// <see cref="Timeout.InfiniteTimeSpan"/>.</exception>
     public TimeSpan ConnectionLifetime

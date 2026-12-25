@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using HttpAsm.Net.Http;
 using HttpAsm.Net.Http.Internal;
 using HttpAsm.Net.Http.Stages;
@@ -30,6 +31,12 @@ public sealed class HttpClientPlacesTests
 
         /// <inheritdoc/>
         public override bool SpeaksHttp2 => speaksHttp2;
+
+        /// <summary>Whether connections are open to every origin that it was told of.</summary>
+        public bool IsOpenWhereItWas { get; set; }
+
+        /// <inheritdoc/>
+        public override bool IsOpen(Origin origin) => IsOpenWhereItWas && Told.Contains(origin);
 
         /// <summary>Notes the origin and answers.</summary>
         /// <param name="request">The request.</param>
@@ -289,20 +296,160 @@ public sealed class HttpClientPlacesTests
     }
 
     /// <summary>
-    /// A program whose connection stands goes on while the name server is out, as it does over .NET's handler, which asks for a name where it connects and at no other time; ours asks once a minute. (Until 2026-12-25 every request failed from the end of the name's minute on,
-    /// for as long as the name server was out, or waited with it.)
+    /// A request whose connections are open goes over them when its name's minute is over, and waits for no name server: the name is looked up beside it, and the next request goes where that leads. One that would have to open a connection waits for the answer. So it is without a proxy, behind
+    /// one, whose own name it is, and behind one of SOCKS 4, which is told the server's address too.
     /// </summary>
-    /// <param name="which">.NET's handler, or one of our engines.</param>
-    /// <param name="silent">Whether the name server says nothing at all, rather than that it cannot say.</param>
+    /// <param name="scheme">The proxy's scheme; "" for none.</param>
+    /// <param name="looked">The names that are looked up.</param>
     /// <returns>The test.</returns>
     [Theory]
-    [InlineData(SideBySideHandler.DotNet, false)]
-    [InlineData(SideBySideHandler.DotNet, true)]
-    [InlineData(SideBySideHandler.Workers, false)]
-    [InlineData(SideBySideHandler.Workers, true)]
-    [InlineData(SideBySideHandler.Blocking, false)]
-    [InlineData(SideBySideHandler.Blocking, true)]
-    public async Task GoesOnWhileItsNameServerIsOut(SideBySideHandler which, bool silent)
+    [InlineData("", "a.example")]
+    [InlineData("http", "proxy.example")]
+    [InlineData("socks5", "proxy.example")]
+    [InlineData("socks4", "proxy.example a.example")]
+    public async Task WaitsForNoNameWhereConnectionsAreOpen(string scheme, string looked)
+    {
+        TimeSpan soon = TimeSpan.FromSeconds(20);
+        long now = 0;
+        byte moved = 0;
+        Task speaks = Task.CompletedTask;
+        var asked = new ConcurrentQueue<string>();
+        var names = new HostResolver(async (name, _) =>
+        {
+            asked.Enqueue(name);
+            await Volatile.Read(ref speaks);
+            return [new IPAddress([10, moved, 0, (byte)name.Length])];
+        }, () => Volatile.Read(ref now)) { Patience = soon };
+        using var engine = new ToldEngine();
+        using var stage = new HttpConnectionHandler(engine, names, scheme.Length == 0 ? null : new WebProxy(new Uri($"{scheme}://proxy.example:1080")), proxyCredentials: null);
+        await SendAsync(stage, "http://a.example/");
+        Origin first = engine.Last;
+        Assert.Equal(looked, string.Join(' ', asked));
+
+        // The names lead elsewhere now, but the name server takes its time.
+        var silence = new TaskCompletionSource();
+        Volatile.Write(ref speaks, silence.Task);
+        moved = 1;
+        Interlocked.Add(ref now, 60_000);
+        engine.IsOpenWhereItWas = true;
+        for (int second = 0; second < 3; second++)
+        {
+            await SendAsync(stage, "http://a.example/").WaitAsync(soon, Token);
+            await SendAsync(stage, "http://a.example/").WaitAsync(soon, Token);
+            Interlocked.Add(ref now, 1_000);
+        }
+
+        Assert.All(engine.Told, origin => Assert.Equal(first, origin));
+        engine.IsOpenWhereItWas = false;
+        Task waits = SendAsync(stage, "http://a.example/");
+        await Task.Delay(50, Token);
+        Assert.False(waits.IsCompleted);
+        silence.SetResult();
+        await waits.WaitAsync(soon, Token);
+        Assert.Equal(first with { Address = new IPAddress([10, 1, .. first.Address.GetAddressBytes()[2..]]), Way = first.Way is { Host: "10.0.0.9" } way ? way with { Host = "10.1.0.9" } : first.Way }, engine.Last);
+        Assert.Equal([.. looked.Split(' ').SelectMany(name => new[] { name, name }).Order()], asked.Order());      // (each twice; two that run beside a request have no order)
+    }
+
+    /// <summary>
+    /// A server that moved: its name leads to another address, and its name server takes a while to say so. A request that has to open a connection waits for that, over every handler, and does not go where the server was. One whose connection is open goes over it, as long as that is; ours leaves
+    /// it with the next request behind the lookup, where .NET's stays until the connection ends.
+    /// </summary>
+    /// <param name="which">.NET's handler, or one of our engines.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet)]
+    [InlineData(SideBySideHandler.Workers)]
+    [InlineData(SideBySideHandler.Blocking)]
+    public async Task FollowsAServerThatMoved(SideBySideHandler which)
+    {
+        Platform.RequireLinuxX64();
+        // (one listener is both servers: it says at which address of the loopback it was reached)
+        using var server = new RawUpstream((socket, _) =>
+        {
+            byte[] address = Encoding.ASCII.GetBytes(((IPEndPoint)socket.LocalEndPoint!).Address.ToString());
+            while (RawUpstream.TryReadHead(socket, out string head, out List<byte> _rest))
+            {
+                socket.Send([.. "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"u8, .. address]);
+                if (head.Contains("Connection: close", StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+            }
+        }, IPAddress.Any);
+        long now = 0;
+        IPAddress at = IPAddress.Parse("127.0.0.2");
+        int lookups = 0;
+        async Task<IPAddress[]> LookUpAsync(string name, CancellationToken token)
+        {
+            if (Interlocked.Increment(ref lookups) > 1)
+            {
+                await Task.Delay(300, token);
+            }
+
+            return [Volatile.Read(ref at)];
+        }
+
+        var names = new HostResolver(LookUpAsync, () => Volatile.Read(ref now));
+        HttpAsmClientOptions options = new HttpAsmClientOptions { Workers = 1 }.Clone();
+        using IClientEngine engine = which == SideBySideHandler.Blocking ? new BlockingEngine(options, names) : new WorkersEngine(options, names);
+        using var stage = new HttpConnectionHandler(engine, names, proxy: null, proxyCredentials: null);
+        using var dotNet = new HttpMessageInvoker(new SocketsHttpHandler
+        {
+            UseProxy = false,
+            ConnectCallback = async (context, token) =>
+            {
+                IPAddress address = (await LookUpAsync(context.DnsEndPoint.Host, token))[0];
+                var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
+                await socket.ConnectAsync(address, context.DnsEndPoint.Port, token);
+                return new NetworkStream(socket, ownsSocket: true);
+            },
+        });
+        async Task<string> AskAsync(bool close)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://a.example:{server.Port}/");
+            request.Headers.ConnectionClose = close ? true : null;
+            Task<HttpResponseMessage> sending = which == SideBySideHandler.DotNet ? dotNet.SendAsync(request, Token) : stage.SendAsync(request, async: true, Token).AsTask();
+            using HttpResponseMessage answer = await sending.WaitAsync(TimeSpan.FromSeconds(20), Token);
+            return await answer.Content.ReadAsStringAsync(Token);
+        }
+
+        void Moves(string to)
+        {
+            Volatile.Write(ref at, IPAddress.Parse(to));
+            Interlocked.Add(ref now, 60_000);
+        }
+
+        Assert.Equal("127.0.0.2", await AskAsync(close: true));
+        Moves("127.0.0.3");
+        if (which != SideBySideHandler.DotNet)
+        {
+            await ProxyCases.UntilAsync(() => !engine.IsOpen(new Origin(IPAddress.Parse("127.0.0.2"), (ushort)server.Port, $"a.example:{server.Port}", Host: "a.example")), "the connection closed on this side too");
+        }
+
+        Assert.Equal("127.0.0.3", await AskAsync(close: false));
+        Moves("127.0.0.4");
+        Assert.Equal("127.0.0.3", await AskAsync(close: false));
+        if (which == SideBySideHandler.DotNet)
+        {
+            Assert.Equal("127.0.0.3", await AskAsync(close: false));
+            return;
+        }
+
+        await ProxyCases.UntilAsync(() => names.Known("a.example") is { } known && known.Address.Equals(IPAddress.Parse("127.0.0.4")), "the lookup beside the last request");
+        Assert.Equal("127.0.0.4", await AskAsync(close: false));
+        Assert.Equal((3, 3), (lookups, server.Connections));
+    }
+
+    /// <summary>
+    /// A name of three servers whose answer has another one first each time it is asked, as balanced services have it: a program whose connection stands goes on over that, over every handler. (Until 2026-12-25 ours opened a new one each minute, to the first address of each answer.)
+    /// </summary>
+    /// <param name="which">.NET's handler, or one of our engines.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet)]
+    [InlineData(SideBySideHandler.Workers)]
+    [InlineData(SideBySideHandler.Blocking)]
+    public async Task KeepsItsConnectionWhileItsNameTurns(SideBySideHandler which)
     {
         Platform.RequireLinuxX64();
         using var server = new RawUpstream((socket, _) =>
@@ -310,6 +457,76 @@ public sealed class HttpClientPlacesTests
             while (RawUpstream.TryReadHead(socket, out string _head, out List<byte> _rest))
             {
                 socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray());
+            }
+        }, IPAddress.Any);
+        long now = 0;
+        int lookups = 0;
+        Task<IPAddress[]> LookUpAsync(string name, CancellationToken token)
+        {
+            int first = Interlocked.Increment(ref lookups);
+            return Task.FromResult<IPAddress[]>([.. Enumerable.Range(first, 3).Select(n => new IPAddress([127, 0, 0, (byte)(2 + n % 3)]))]);
+        }
+
+        var names = new HostResolver(LookUpAsync, () => Volatile.Read(ref now));
+        HttpAsmClientOptions options = new HttpAsmClientOptions { Workers = 1 }.Clone();
+        using IClientEngine engine = which == SideBySideHandler.Blocking ? new BlockingEngine(options, names) : new WorkersEngine(options, names);
+        using var stage = new HttpConnectionHandler(engine, names, proxy: null, proxyCredentials: null);
+        using var dotNet = new HttpMessageInvoker(new SocketsHttpHandler
+        {
+            UseProxy = false,
+            ConnectCallback = async (context, token) =>
+            {
+                var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
+                await socket.ConnectAsync(await LookUpAsync(context.DnsEndPoint.Host, token), context.DnsEndPoint.Port, token);
+                return new NetworkStream(socket, ownsSocket: true);
+            },
+        });
+        for (int minute = 0; minute < 8; minute++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://a.example:{server.Port}/");
+            Task<HttpResponseMessage> sending = which == SideBySideHandler.DotNet ? dotNet.SendAsync(request, Token) : stage.SendAsync(request, async: true, Token).AsTask();
+            using HttpResponseMessage answer = await sending.WaitAsync(TimeSpan.FromSeconds(20), Token);
+            Assert.Equal("ok", await answer.Content.ReadAsStringAsync(Token));
+            while (names.IsLookingUp("a.example"))
+            {
+                await Task.Delay(1, Token);
+            }
+
+            Interlocked.Add(ref now, 60_000);
+        }
+
+        Assert.Equal((which == SideBySideHandler.DotNet ? 1 : 8, 1), (lookups, server.Connections));
+    }
+
+    /// <summary>
+    /// A program whose connection stands goes on whatever becomes of its server's name, as it does over .NET's handler, which asks for a name where it connects and at no other time; ours asks once a minute. (Until 2026-12-25 every request failed from the end of the name's minute on,
+    /// for as long as the name server was out, or waited with it.) Where there is no such name any more, the first request that has to connect says so, over each handler.
+    /// </summary>
+    /// <param name="which">.NET's handler, or one of our engines.</param>
+    /// <param name="fault">What the name server says once the connection stands: that it cannot say, or that there is no such name; null where it says nothing at all.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet, SocketError.TryAgain)]
+    [InlineData(SideBySideHandler.DotNet, SocketError.HostNotFound)]
+    [InlineData(SideBySideHandler.DotNet, null)]
+    [InlineData(SideBySideHandler.Workers, SocketError.TryAgain)]
+    [InlineData(SideBySideHandler.Workers, SocketError.HostNotFound)]
+    [InlineData(SideBySideHandler.Workers, null)]
+    [InlineData(SideBySideHandler.Blocking, SocketError.TryAgain)]
+    [InlineData(SideBySideHandler.Blocking, SocketError.HostNotFound)]
+    [InlineData(SideBySideHandler.Blocking, null)]
+    public async Task GoesOnWhateverBecomesOfItsServersName(SideBySideHandler which, SocketError? fault)
+    {
+        Platform.RequireLinuxX64();
+        using var server = new RawUpstream((socket, _) =>
+        {
+            while (RawUpstream.TryReadHead(socket, out string head, out List<byte> _rest))
+            {
+                socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray());
+                if (head.Contains("Connection: close", StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
             }
         });
         long now = 0;
@@ -330,20 +547,37 @@ public sealed class HttpClientPlacesTests
             },
         });
 
-        for (int i = 0; i < 4; i++)
+        async Task<string> AskAsync(bool close)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://a.example:{server.Port}/{i}");
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://a.example:{server.Port}/");
+            request.Headers.ConnectionClose = close ? true : null;
             Task<HttpResponseMessage> sending = which == SideBySideHandler.DotNet ? dotNet.SendAsync(request, Token) : stage.SendAsync(request, async: true, Token).AsTask();
             using HttpResponseMessage answer = await sending.WaitAsync(TimeSpan.FromSeconds(20), Token);
-            Assert.Equal("ok", await answer.Content.ReadAsStringAsync(Token));
+            return await answer.Content.ReadAsStringAsync(Token);
+        }
 
-            // The name server is out from now on, and a minute passes before each request.
-            Volatile.Write(ref says, silent ? new TaskCompletionSource<IPAddress[]>().Task : Task.FromException<IPAddress[]>(new SocketException((int)SocketError.TryAgain)));
+        for (int i = 0; i < 6; i++)
+        {
+            Assert.Equal("ok", await AskAsync(close: i == 5));
+
+            // The name server is out from now on, or knows the name no more, and a minute passes before each request.
+            Volatile.Write(ref says, fault is { } error ? Task.FromException<IPAddress[]>(new SocketException((int)error)) : new TaskCompletionSource<IPAddress[]>().Task);
+            while (fault is not null && names.IsLookingUp("a.example"))
+            {
+                await Task.Delay(1, Token);
+            }
+
             Interlocked.Add(ref now, 60_000);
             engine.Pools.Look();                                            // (which lets go of the addresses that nobody needs)
         }
 
         Assert.Equal(1, server.Connections);
+        if (fault == SocketError.HostNotFound)
+        {
+            await ProxyCases.UntilAsync(() => !engine.IsOpen(new Origin(IPAddress.Loopback, (ushort)server.Port, $"a.example:{server.Port}", Host: "a.example")), "the connection closed on this side too");
+            HttpRequestException none = await Assert.ThrowsAsync<HttpRequestException>(() => AskAsync(close: false));
+            Assert.Equal((HttpRequestError.NameResolutionError, 1), (none.HttpRequestError, server.Connections));
+        }
     }
 
     /// <summary>
@@ -378,8 +612,8 @@ public sealed class HttpClientPlacesTests
         Assert.Empty(engine.Told);
 
         // (what a handler gives its resolver)
-        using var handler = new HttpAsmHandler(new HttpAsmClientOptions { ConnectTimeout = time });
-        Assert.Equal(time, handler.Names.Limit);
+        using var handler = new HttpAsmHandler(new HttpAsmClientOptions { ConnectTimeout = time, ConnectionLifetime = TimeSpan.FromMinutes(2) });
+        Assert.Equal((time, 120_000), (handler.Names.Limit, handler.Names.ConnectionsMs));
     }
 
     /// <summary>

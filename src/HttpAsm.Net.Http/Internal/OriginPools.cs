@@ -42,8 +42,31 @@ internal abstract class OriginPool(Origin origin, OriginPools pools) : Shared
         return IsUnused && TryEnd();
     }
 
-    /// <summary>Whether no connection of it is open, a moment ago at least: a request may come between this look and its answer.</summary>
+    /// <summary>Whether no connection of it is open that another request could go over, a moment ago at least: a request may come between this look and its answer. One that a request has for itself may be none; that request holds the pool.</summary>
     protected abstract bool IsUnused { get; }
+
+    /// <summary>Whether a request that comes now finds a connection open, or on its way: for whoever does not hold it. False also where it has ended.</summary>
+    internal bool IsOpen => Has(requests: false);
+
+    /// <summary>Whether anybody is there at all, connections or requests: for whoever does not hold it. False also where it has ended.</summary>
+    internal bool IsInUse => Has(requests: true);
+
+    /// <summary>What there was in it a moment ago.</summary>
+    /// <param name="requests">Whether a request under way counts too, whose connection nobody else can have.</param>
+    /// <returns>True when there was something.</returns>
+    private bool Has(bool requests)
+    {
+        if (!TryHold())
+            return false;
+        try
+        {
+            return !IsUnused || (requests && Holders > 2);                  // (the engine holds it as well, and this one)
+        }
+        finally
+        {
+            LetGo();
+        }
+    }
 
     /// <summary>What has to be done for it from time to time: idle connections whose time is over closed, where the library does not do that by itself. The one who calls holds it.</summary>
     internal virtual void LookAfter()
@@ -118,8 +141,12 @@ internal sealed class OriginPools : Shared
     /// <param name="over">The engine's end. It must not throw: whoever lets go last knows nothing of it.</param>
     /// <param name="period">The time between two looks, ms (<see cref="Period"/>).</param>
     /// <param name="names">The handler's kept host addresses, or null.</param>
-    internal OriginPools(Func<Origin, HttpRequestMessage, OriginPool> make, Action over, int period, HostResolver? names) =>
+    internal OriginPools(Func<Origin, HttpRequestMessage, OriginPool> make, Action over, int period, HostResolver? names)
+    {
         (_make, _over, _period, _names) = (make, over, period, names);
+        if (names is not null)
+            names.IsOpenAt = IsOpenAt;
+    }
 
     /// <summary>How many there are. For the tests: it stops every request for as long as it counts.</summary>
     internal int Count => _pools.Count;
@@ -237,7 +264,25 @@ internal sealed class OriginPools : Shared
         _timed = _timer.Change(_period, Timeout.Infinite);
     }
 
-    /// <summary>The addresses at which there is something: what is dialled for each pool, its server or the proxy before it, and behind a SOCKS 4 proxy, which knows no names, the server's too.</summary>
+    /// <summary>Whether an origin's connections are open: a pool that is there but has none says no.</summary>
+    /// <param name="origin">The origin, as <see cref="Hold"/> takes it.</param>
+    /// <returns>True when one was, a moment ago.</returns>
+    internal bool IsOpen(Origin origin) => _pools.TryGetValue(origin.Pool, out var pool) && pool.IsOpen;
+
+    /// <summary>Whether connections are open at an address, to any origin: for the names that lead there (<see cref="HostResolver.IsOpenAt"/>). It goes through all pools.</summary>
+    /// <param name="address">The address.</param>
+    /// <returns>True when one was, a moment ago. (Those that requests have for themselves count: the lookup that asks this was begun by one.)</returns>
+    internal bool IsOpenAt(IPAddress address)
+    {
+        foreach (var (origin, pool) in _pools)
+        {
+            if ((origin.Address.Equals(address) || address.Equals(ToldOf(origin))) && pool.IsInUse)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>The addresses at which there is something: what is dialled for each pool, its server or the proxy before it, and what a proxy was told (<see cref="ToldOf"/>).</summary>
     /// <returns>They, a moment ago.</returns>
     internal HashSet<IPAddress> Addresses()
     {
@@ -245,11 +290,16 @@ internal sealed class OriginPools : Shared
         foreach (var (origin, _) in _pools)
         {
             addresses.Add(origin.Address);
-            if (origin.Way is { Host: { } told } && IPAddress.TryParse(told, out var server))
-                addresses.Add(server);
+            if (ToldOf(origin) is { } told)
+                addresses.Add(told);
         }
         return addresses;
     }
+
+    /// <summary>The server's address as the proxy before it was told it: one of SOCKS 4 knows no names, so the server's was looked up here.</summary>
+    /// <param name="origin">The origin.</param>
+    /// <returns>The address; null without a proxy, and where the proxy was told a name.</returns>
+    private static IPAddress? ToldOf(Origin origin) => origin.Way is { Host: { } told } && IPAddress.TryParse(told, out var server) ? server : null;
 
     /// <summary>
     /// Looks after all pools, and forgets those that nobody asked for since the last look and that have no connection open. So a place stays for two looks at most once its connections closed, and those close when they idled long enough; the next

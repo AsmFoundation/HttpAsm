@@ -740,9 +740,10 @@ public sealed class HttpClientForgettingTests
         await ProxyCases.UntilAsync(() => Volatile.Read(ref lookups) == 1, "the other host looked up");
         await ProxyCases.UntilAsync(() => Look(engine) == 0, "the place forgotten");
 
-        // The next one there looks it up for itself: what the first one waits for is not its own.
+        // The next one there asks for itself, though it waits for the same lookup: what the first one asked is not its own.
         await AskAsync();
-        await ProxyCases.UntilAsync(() => Volatile.Read(ref lookups) == 2, "the other host looked up again");
+        await ProxyCases.UntilAsync(() => engine.LookingUp == 2, "the other host asked for again");
+        Assert.Equal(1, Volatile.Read(ref lookups));
         if (found)
         {
             address.SetResult([IPAddress.Loopback]);
@@ -752,7 +753,7 @@ public sealed class HttpClientForgettingTests
             address.SetException(new SocketException((int)SocketError.HostNotFound));
         }
 
-        await ProxyCases.UntilAsync(() => Look(engine) == 0, "the place forgotten");
+        await ProxyCases.UntilAsync(() => Look(engine) == 0 && engine.LookingUp == 0, "the place forgotten, and nobody asking");
         for (int minute = 1; minute <= 2; minute++)
         {
             now += 60_000;

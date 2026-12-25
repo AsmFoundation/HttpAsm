@@ -216,6 +216,9 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// address, and one lookup is enough.</summary>
     private readonly ConcurrentDictionary<(KeptUpstream Pool, string Host), byte> _lookups = new();
 
+    /// <summary>(C5) How many of them are under way. For the tests.</summary>
+    internal int LookingUp => _lookups.Count;
+
     /// <summary>(C4d) This engine as on_alternative's context, and (C5) on_tunnel's, made with the first upstream that has either (<see cref="Self"/>,
     /// under <see cref="_tlsGate"/>) and freed by <see cref="End"/> once no worker runs. Weak: a handler its owner forgot is
     /// not kept alive by it.</summary>
@@ -387,6 +390,9 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// <exception cref="HttpRequestException">As <see cref="CreateUpstream"/>.</exception>
     /// <exception cref="InvalidOperationException">As <see cref="CreateUpstream"/>.</exception>
     public OriginPool Hold(Origin origin, HttpRequestMessage request) => _pools.Hold(Route(origin), request);
+
+    /// <inheritdoc/>
+    public bool IsOpen(Origin origin) => _pools.IsOpen(Route(origin));
 
     /// <inheritdoc/>
     /// <exception cref="HttpRequestException">The library refused the request (nothing posted), or head() failed it.</exception>
@@ -1051,9 +1057,9 @@ internal sealed partial class WorkersEngine : IClientEngine
             if (address is not null)
                 Give(pool, address, named);
         }
-        catch (HttpRequestException)
+        catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
         {
-            // It does not resolve: HTTP/3 stays where it is, and the next answer that names the host asks again.
+            // It does not resolve, or not within the time of a connect: HTTP/3 stays where it is, and the next answer that names the host asks again.
         }
         finally
         {

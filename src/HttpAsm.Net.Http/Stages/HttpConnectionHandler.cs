@@ -275,10 +275,10 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
             {
                 if (!engine.GoesThroughProxies)
                     throw new NotSupportedException($"{uri.Scheme}://{uri.Authority} is behind the proxy {through.Name}, and HttpAsmHandler's blocking engine goes through none: use HttpAsmClientEngine.Workers, or set HttpAsmClientOptions.Proxy to null to go there directly.");
-                found = await ThroughAsync(through, uri, KindBehind(kind, request), cancellationToken).ConfigureAwait(false);
+                found = await ThroughAsync(request, through, uri, KindBehind(kind, request), cancellationToken).ConfigureAwait(false);
             }
             else
-                found = KnownOrigin(uri, tls, kind) ?? await ResolveAsync(uri, kind, cancellationToken).ConfigureAwait(false);
+                found = KnownOrigin(uri, tls, kind) ?? await ResolveAsync(request, uri, kind, cancellationToken).ConfigureAwait(false);
             var origin = Judged(found, request);
             return new(origin, engine.Hold(origin, request));
         }
@@ -371,6 +371,7 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// (C5) A request's origin where a proxy leads to it: the proxy's address and port are what is dialled, and what is spoken with the server stays what it
     /// is without one. An http request is handed to an HTTP proxy as it is, every other one goes through a tunnel.
     /// </summary>
+    /// <param name="request">The request.</param>
     /// <param name="through">The proxy.</param>
     /// <param name="uri">The request's URI.</param>
     /// <param name="kind">What it is carried in.</param>
@@ -381,6 +382,10 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
     /// <remarks>
     /// <para>
+    /// Two names are looked up here at the most: the proxy's, and, for one of SOCKS 4, which can only be told an address, the server's. Where both have been looked up before and connections are open there, the request goes over them, as
+    /// <see cref="ResolveAsync"/> has it without a proxy.
+    /// </para>
+    /// <para>
     /// .NET's kinds of a pool (its GetConnectionKey), told by what is in the origin: directly (Http, Https) - no way; Proxy - a way without a tunnel, its key the
     /// proxy alone; SslProxyTunnel, SocksTunnel and SslSocksTunnel - a tunnel, its key the proxy, the server, the name of its certificate and
     /// (which .NET's has not, for it asks at each connection) the SOCKS user.
@@ -390,28 +395,62 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// where .NET's handler fails it with <see cref="HttpRequestError.VersionNegotiationError"/>.
     /// </para>
     /// </remarks>
-    private async ValueTask<Origin> ThroughAsync(ProxyServer through, Uri uri, ProtocolKind kind, CancellationToken cancellationToken)
+    private async ValueTask<Origin> ThroughAsync(HttpRequestMessage request, ProxyServer through, Uri uri, ProtocolKind kind, CancellationToken cancellationToken)
     {
-        var address = await AddressOfAsync(through.Uri, names, cancellationToken).ConfigureAwait(false);
+        var user = default((string? User, string? Password));
+        if (!through.ReadsRequests)
+        {
+            ThrowIfTooLong(HostOf(uri));                                    // (before anything is looked up)
+            user = SocksUserOf(through);
+        }
+        var proxysName = through.HostIsAddress ? null : through.Uri.IdnHost;
+        var serversName = through.Kind == Native.ProxySocks4 && !IsAddress(uri) ? uri.IdnHost : null;
+        KeptAddress? proxys = proxysName is null ? null : names.Known(proxysName), servers = serversName is null ? null : names.Known(serversName);
+        if ((proxysName is null || proxys is not null) && (serversName is null || servers is not null))
+        {
+            var there = Behind(through, uri, kind, user, proxys?.Address ?? AddressIn(through.Uri), servers?.Address);
+            if (((proxys is null || names.Holds(proxys)) && (servers is null || names.Holds(servers))) || engine.IsOpen(Judged(there, request)))
+            {
+                if (proxys is not null)
+                    names.GoOn(proxysName!, proxys);
+                if (servers is not null)
+                    names.GoOn(serversName!, servers);
+                return there;
+            }
+        }
+        var address = proxysName is null ? AddressIn(through.Uri) : await names.ResolveAsync(proxysName, cancellationToken).ConfigureAwait(false);
+        var server = serversName is null ? null : await ServerForSocks4Async(through, serversName, cancellationToken).ConfigureAwait(false);
+        return Behind(through, uri, kind, user, address, server);
+    }
+
+    /// <summary>(C5) The origin of a URI behind a proxy that is at an address.</summary>
+    /// <param name="through">The proxy.</param>
+    /// <param name="uri">The URI, absolute.</param>
+    /// <param name="kind">What its request is carried in.</param>
+    /// <param name="user">Who a SOCKS proxy is told asks.</param>
+    /// <param name="dialled">The proxy's address.</param>
+    /// <param name="server">The server's, where the proxy can be told nothing else and it had to be looked up; else null.</param>
+    /// <returns>The origin.</returns>
+    /// <exception cref="HttpRequestException">The proxy cannot be told where the request goes: <see cref="HttpRequestError.ProxyTunnelError"/>.</exception>
+    private static Origin Behind(ProxyServer through, Uri uri, ProtocolKind kind, (string? User, string? Password) user, IPAddress dialled, IPAddress? server)
+    {
         var host = HostOf(uri);
         var authority = uri.IsDefaultPort ? host : $"{host}:{uri.Port}";
         var tls = uri.Scheme == Uri.UriSchemeHttps;
         if (through.ReadsRequests && !tls && kind == ProtocolKind.Http11)
-            return new Origin(address, through.Port, authority, Kind: kind, Way: new ProxyWay(through));
+            return new Origin(dialled, through.Port, authority, Kind: kind, Way: new ProxyWay(through));
+        ThrowIfTooLong(host);
+        var told = through.Kind is Native.ProxySocks4 or Native.ProxySocks4A ? Socks4HostOf(through, uri, server) : host;
+        return new Origin(dialled, through.Port, authority, tls, host, IsAddress(uri), kind, new ProxyWay(through, told, (ushort)uri.Port, user.User, user.Password));
+    }
 
-        // (No name in the DNS is as long; but .NET's Uri takes one.)
+    /// <summary>(C5) Refuses a server's name that no proxy can be told. (No name in the DNS is as long; but .NET's Uri takes one.)</summary>
+    /// <param name="host">The name.</param>
+    /// <exception cref="HttpRequestException">It is longer than a tunnel's texts may be: <see cref="HttpRequestError.ProxyTunnelError"/>.</exception>
+    private static void ThrowIfTooLong(string host)
+    {
         if (host.Length > WorkersEngine.TunnelTextMost)
             throw NoTunnel($"the server's name has {host.Length} octets, and a proxy can be told {WorkersEngine.TunnelTextMost}");
-        string? user = null, password = null;
-        var told = host;
-        if (!through.ReadsRequests)
-        {
-            (user, password) = SocksUserOf(through);
-            if (through.Kind != Native.ProxySocks5)
-                told = await Socks4HostAsync(through, uri, cancellationToken).ConfigureAwait(false);
-        }
-        return new Origin(address, through.Port, authority, tls, host, uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6,
-                          kind, new ProxyWay(through, told, (ushort)uri.Port, user, password));
     }
 
     /// <summary>(C5) Who a SOCKS proxy is told asks: its credentials' word, asked for with every request, for a tunnel is opened without one - .NET's handler asks at
@@ -445,32 +484,37 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
         return (user, password.Length == 0 ? null : password);
     }
 
-    /// <summary>(C5) The server as a SOCKS 4 proxy is told it: an IPv4 address, looked up here, or for SOCKS 4a its name.</summary>
+    /// <summary>(C5) Looks a server's name up for a proxy of SOCKS 4, which can only be told an address.</summary>
+    /// <param name="through">The proxy.</param>
+    /// <param name="name">The name.</param>
+    /// <param name="cancellationToken">Cancels the lookup.</param>
+    /// <returns>The address.</returns>
+    /// <exception cref="HttpRequestException">The name did not resolve: <see cref="HttpRequestError.ProxyTunnelError"/>, as .NET's handler fails it.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    private async ValueTask<IPAddress> ServerForSocks4Async(ProxyServer through, string name, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await names.ResolveAsync(name, cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRequestException e)
+        {
+            throw NoTunnel($"the proxy {through.Name} can only be told an address ({through.Uri.Scheme}), and {name} has none that is known here", e);
+        }
+    }
+
+    /// <summary>(C5) The server as a SOCKS 4 proxy is told it: an IPv4 address, or for SOCKS 4a its name.</summary>
     /// <param name="through">The proxy, of either version.</param>
     /// <param name="uri">The request's URI.</param>
-    /// <param name="cancellationToken">Cancels the lookup.</param>
+    /// <param name="server">What the URI's name was looked up to (<see cref="ServerForSocks4Async"/>); null for an address, and for SOCKS 4a.</param>
     /// <returns>The host.</returns>
     /// <exception cref="HttpRequestException">There is no IPv4 address to tell it: <see cref="HttpRequestError.ProxyTunnelError"/>, as .NET's
     /// handler fails it.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    private async ValueTask<string> Socks4HostAsync(ProxyServer through, Uri uri, CancellationToken cancellationToken)
+    private static string Socks4HostOf(ProxyServer through, Uri uri, IPAddress? server)
     {
-        IPAddress address;
-        if (uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6)
-            address = await AddressOfAsync(uri, names, cancellationToken).ConfigureAwait(false);
-        else if (through.Kind == Native.ProxySocks4A)
+        if (server is null && !IsAddress(uri))
             return HostOf(uri);
-        else
-        {
-            try
-            {
-                address = await names.ResolveAsync(uri.IdnHost, cancellationToken).ConfigureAwait(false);
-            }
-            catch (HttpRequestException e)
-            {
-                throw NoTunnel($"the proxy {through.Name} can only be told an address ({through.Uri.Scheme}), and {uri.IdnHost} has none that is known here", e);
-            }
-        }
+        var address = server ?? AddressIn(uri);
         if (address.IsIPv4MappedToIPv6)
             address = address.MapToIPv4();
         return address.AddressFamily == AddressFamily.InterNetwork
@@ -537,27 +581,61 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// the first IPv4 one, else the first IPv6 one), its port, its Host field's value, and (C1) for https the host the
     /// server's certificate must name - the name as resolved (its A-labels), or the address literal itself. (C5) It is kept for the requests that go
     /// there next (<see cref="KnownOrigin"/>).</summary>
-    /// <param name="uri">The absolute URI.</param>
+    /// <param name="request">(C5) The request.</param>
+    /// <param name="uri">Its URI, absolute.</param>
     /// <param name="kind">(C5) What the request may be carried in.</param>
     /// <param name="cancellationToken">Cancels the lookup.</param>
     /// <returns>The origin.</returns>
     /// <exception cref="HttpRequestException">The name did not resolve, or resolved to no IPv4 or IPv6 address.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    private async ValueTask<Origin> ResolveAsync(Uri uri, ProtocolKind kind, CancellationToken cancellationToken)
+    /// <remarks>
+    /// (C1) A name is looked up once a minute, not for every request: until 2026-12-16 each one did (Dns.GetHostAddressesAsync), 83 us a request on worker1, 3.4 times SocketsHttpHandler's whole request.
+    /// (C5) And no request waits for that whose connections are open: it goes over them, by the address that the name had, and the name is looked up beside it (<see cref="HostResolver.GoOn"/>).
+    /// </remarks>
+    private async ValueTask<Origin> ResolveAsync(HttpRequestMessage request, Uri uri, ProtocolKind kind, CancellationToken cancellationToken)
     {
+        if (IsAddress(uri))
+            return Placed(uri, OriginAt(uri, kind, AddressIn(uri)), null);
         var name = uri.IdnHost;
-        // (C1: a name is looked up once a minute, not per request.)
-        var kept = uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6 ? null : await names.KeptAsync(name, cancellationToken).ConfigureAwait(false);
-        var address = kept?.Address ?? AddressIn(uri);
+        if (names.Known(name) is { } known)
+        {
+            var there = OriginAt(uri, kind, known.Address);
+            if (names.Holds(known) || engine.IsOpen(Judged(there, request)))
+            {
+                names.GoOn(name, known);
+                return Placed(uri, there, known);
+            }
+        }
+        var kept = await names.KeptAsync(name, cancellationToken).ConfigureAwait(false);
+        return Placed(uri, OriginAt(uri, kind, kept.Address), kept);
+    }
+
+    /// <summary>(C5) The origin of a URI whose host is at an address, without a proxy.</summary>
+    /// <param name="uri">The URI, absolute.</param>
+    /// <param name="kind">What its request may be carried in.</param>
+    /// <param name="address">The address.</param>
+    /// <returns>The origin.</returns>
+    private static Origin OriginAt(Uri uri, ProtocolKind kind, IPAddress address)
+    {
         var host = HostOf(uri);
         var authority = uri.IsDefaultPort ? host : $"{host}:{uri.Port}";
         // (C1) The TLS identity rides in the origin, so connections to two hosts at one address never share: each
         // connection's certificate was judged for its own host.
-        var origin = new Origin(address, (ushort)uri.Port, authority, uri.Scheme == Uri.UriSchemeHttps, host, HostIsAddress: kept is null, kind);
-        // (C5) An address with a zone is found anew for each request: the interface that the zone names may be another one by then.
-        if (address is { AddressFamily: AddressFamily.InterNetworkV6, ScopeId: not 0 })
+        return new Origin(address, (ushort)uri.Port, authority, uri.Scheme == Uri.UriSchemeHttps, host, IsAddress(uri), kind);
+    }
+
+    /// <summary>(C5) Keeps an origin for the requests that go there next (<see cref="KnownOrigin"/>).</summary>
+    /// <param name="uri">The URI that it was made of.</param>
+    /// <param name="origin">The origin.</param>
+    /// <param name="kept">Its name's address; null for an address literal.</param>
+    /// <returns>The origin, as the engine knows it already where one like it was kept before.</returns>
+    private Origin Placed(Uri uri, Origin origin, KeptAddress? kept)
+    {
+        // An address with a zone is found anew for each request: the interface that the zone names may be another one by then.
+        if (origin.Address is { AddressFamily: AddressFamily.InterNetworkV6, ScopeId: not 0 })
             return origin;
-        ref var slot = ref _places[SlotOf(name, uri.Port, kind)];
+        var name = uri.IdnHost;
+        ref var slot = ref _places[SlotOf(name, uri.Port, origin.Kind)];
         // The object that the engine knows already, where the lookup brought the same address: it finds the connections by the reference then.
         if (Volatile.Read(ref slot) is { } before && before.Origin == origin)
             origin = before.Origin;
@@ -565,19 +643,10 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
         return origin;
     }
 
-    /// <summary>Where a URI's host is: the address it is, or the one that its name resolves to.</summary>
+    /// <summary>Whether a URI's host is an address, and no name that has to be looked up.</summary>
     /// <param name="uri">An absolute URI: a request's, or (C5) a proxy's.</param>
-    /// <param name="names">(C1) The handler's kept host addresses.</param>
-    /// <param name="cancellationToken">Cancels the lookup.</param>
-    /// <returns>The address.</returns>
-    /// <exception cref="HttpRequestException">The name did not resolve, or resolved to no IPv4 or IPv6 address.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    private static ValueTask<IPAddress> AddressOfAsync(Uri uri, HostResolver names, CancellationToken cancellationToken) =>
-        uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6
-            ? new(AddressIn(uri))
-            // (C1) Until 2026-12-16 every request looked its name up here (Dns.GetHostAddressesAsync): 83 us a request on
-            // worker1, 3.4 times SocketsHttpHandler's whole request - the cache keeps each answer a minute.
-            : names.ResolveAsync(uri.IdnHost, cancellationToken);
+    /// <returns>True for an IPv4 or IPv6 literal.</returns>
+    private static bool IsAddress(Uri uri) => uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6;
 
     /// <summary>The address that a URI's host is.</summary>
     /// <param name="uri">An absolute URI whose host is an IPv4 or IPv6 literal.</param>
