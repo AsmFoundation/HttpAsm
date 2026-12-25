@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
+using System.Net.Sockets;
 using HttpAsm.Net.Http;
 using HttpAsm.Net.Http.Internal;
 using HttpAsm.Net.Http.Stages;
@@ -72,7 +73,7 @@ public sealed class HttpClientPlacesTests
         {
             Asked.Enqueue(name);
             return Task.FromResult<IPAddress[]>([AddressOf(name)]);
-        }, () => Now);
+        }, () => Now) { Patience = Timeout.InfiniteTimeSpan };
 
         /// <summary>The address that it gives a name.</summary>
         /// <param name="name">The name.</param>
@@ -302,6 +303,63 @@ public sealed class HttpClientPlacesTests
         Assert.Equal(3, names.Asked.Count);
         Assert.All(engine.Told.TakeLast(2), origin => Assert.Equal(names.AddressOf("a.example"), origin.Address));
         Assert.NotEqual(first, engine.Told.SkipLast(1).Last());
+    }
+
+    /// <summary>
+    /// A program whose connection stands goes on while the name server is out, as it does over .NET's handler, which asks for a name where it connects and at no other time; ours asks once a minute. (Until 2026-12-25 every request failed from the end of the name's minute on,
+    /// for as long as the name server was out, or waited with it.)
+    /// </summary>
+    /// <param name="which">.NET's handler, or one of our engines.</param>
+    /// <param name="silent">Whether the name server says nothing at all, rather than that it cannot say.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet, false)]
+    [InlineData(SideBySideHandler.DotNet, true)]
+    [InlineData(SideBySideHandler.Workers, false)]
+    [InlineData(SideBySideHandler.Workers, true)]
+    [InlineData(SideBySideHandler.Blocking, false)]
+    [InlineData(SideBySideHandler.Blocking, true)]
+    public async Task GoesOnWhileItsNameServerIsOut(SideBySideHandler which, bool silent)
+    {
+        Platform.RequireLinuxX64();
+        using var server = new RawUpstream((socket, _) =>
+        {
+            while (RawUpstream.TryReadHead(socket, out string _head, out List<byte> _rest))
+            {
+                socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray());
+            }
+        });
+        long now = 0;
+        Task<IPAddress[]> says = Task.FromResult<IPAddress[]>([IPAddress.Loopback]);
+        var names = new HostResolver((_, _) => Volatile.Read(ref says), () => Volatile.Read(ref now));
+        HttpAsmClientOptions options = new HttpAsmClientOptions { Workers = 1 }.Clone();
+        using IClientEngine engine = which == SideBySideHandler.Blocking ? new BlockingEngine(options) : new WorkersEngine(options, names);
+        using var stage = new HttpConnectionHandler(engine, names, proxy: null, proxyCredentials: null);
+        using var dotNet = new HttpMessageInvoker(new SocketsHttpHandler
+        {
+            UseProxy = false,
+            ConnectCallback = async (context, token) =>
+            {
+                IPAddress address = (await Volatile.Read(ref says).WaitAsync(token))[0];
+                var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
+                await socket.ConnectAsync(address, context.DnsEndPoint.Port, token);
+                return new NetworkStream(socket, ownsSocket: true);
+            },
+        });
+
+        for (int i = 0; i < 4; i++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"http://a.example:{server.Port}/{i}");
+            Task<HttpResponseMessage> sending = which == SideBySideHandler.DotNet ? dotNet.SendAsync(request, Token) : stage.SendAsync(request, async: true, Token).AsTask();
+            using HttpResponseMessage answer = await sending.WaitAsync(TimeSpan.FromSeconds(20), Token);
+            Assert.Equal("ok", await answer.Content.ReadAsStringAsync(Token));
+
+            // The name server is out from now on, and a minute passes before each request.
+            Volatile.Write(ref says, silent ? new TaskCompletionSource<IPAddress[]>().Task : Task.FromException<IPAddress[]>(new SocketException((int)SocketError.TryAgain)));
+            Interlocked.Add(ref now, 60_000);
+        }
+
+        Assert.Equal(1, server.Connections);
     }
 
     /// <summary>
