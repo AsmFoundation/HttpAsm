@@ -12697,8 +12697,8 @@ measures. What was decided before holds (2026-12-12): everything but the caller'
 
 **Where the code lives.** What only computes is the core's, without a system call or an allocation, and a function of the C ABI, so that any caller has it and a test can feed it every input: decoders, digests, the
 resolving of a reference, a challenge's and a cookie's grammar. What keeps connections is the workers' (`upstream.asm` and a file beside it for tunnels). The handler composes them, one file for each part, in the
-order .NET's has: content codings outermost, then redirects, then credentials, then the exchange, whose head carries the cookies; the proxy is chosen for each hop. A request that needs none of it pays for one look at the
-answer's status, and for nothing else.
+order .NET's has: content codings outermost, then redirects, then credentials, then the exchange, whose head carries the cookies; the proxy is chosen for each hop. A request that needs none of it pays for one look at its
+answer, beside the `await` that the exchange has anyway, and for no `await` of a stage's; where the program has credentials, for one of each stage. (What that comes to is counted: "C5, what a request pays that needs none of it".)
 
 **The handler's side begins as a copy of .NET's source** (the owner's word, 2026-12-24): dotnet/runtime at the tag v10.0.16 (e90aefe1), the release the tests run on, cloned to `refs/dotnet`, which git ignores - never decompiled. Its stages above the connection
 (`RedirectHandler.cs`, `DecompressionHandler.cs`, `AuthenticationHelper*.cs`, `HttpEnvironmentProxy*.cs` and what they use) come into `src/HttpAsm.Net.Http` as they are, under their MIT license and with its notice kept, in a commit of their own; then what computes in them is replaced by
@@ -12738,6 +12738,37 @@ C0 to C4 had left than in what C5 brought, and most of it was the library saying
   else out as it was thrown. The workers' engine had done so with a content that ends inside its first piece, and had put whatever came later into one: the same content's exception came out in two ways, by how much it
   had written. `RequestBody.ThrowFailure` is the one place for it now.
 - **What stays different on purpose:** a new connection that its server closes without a word is asked once and not four times; a reset is a `ResponseEnded` as a close is, where .NET says `Unknown`.
+
+**C5, what a request pays that needs none of it** (2026-12-25, branch `c5-h-redirects`: a421492f and 91561467). Each part had counted its own stage and found it small: an `await` more, a look at a status. But a handler that nobody set anything of, as most are, has all of them, and its requests took 27% more than at
+the end of C4. They take 5% less than then now. What is compared is once more what the client executes itself (`httpclient.sh` with COUNT=on, the middle of three rounds; one core of the lab's Xeon E5-2690 v2, 32 requests in flight, answers of 128 octets with two fields; `benchmarks/results/2026-12-25-0823-httpclient.md`), and beside
+it what a request leaves for the collector:
+
+| Own instructions a request, of a handler that nobody set anything of | `Workers` | KiB left | `Blocking` | `Workers`, HTTP/2 |
+|---|---:|---:|---:|---:|
+| .NET's handler, set to decode, which it does not do by itself | 22,807 | 2.7 | | 30,299 |
+| the end of C4 (280b7e55), with nothing of C5 | 16,952 | 2.4 | 16,642 | 19,682 |
+| C5's stages, one around the other (5bb2294e) | 21,600 | 2.8 | 22,345 | 24,730 |
+| B: one method around the sending, which looks for both a redirect and a coding | 20,226 | 2.7 | | 23,470 |
+| **A: the look where the answer is awaited anyway** (a421492f) | 19,214 | 2.5 | | 21,966 |
+| **and with what the answer's builder notes, and the origins that are kept** (91561467 and what is merged behind it) | 16,104 | 2.3 | 15,733 | 18,874 |
+
+- **A stage costs what its `await` costs, not what it does.** The answer is never there yet, so every stage that awaits it is an object on the heap and a resumption: some 1,050 instructions by the profile, around a look that takes a dozen. Two rivals took the redirects' and the codings' awaits away. B kept one frame for the two. A has none:
+  `HttpConnectionHandler.SendCoreAsync` has to await the engine whatever stands above it, so it asks there, behind its own `catch`, whether the answer concerns anybody (`AnswerStage.Concerns`: a 3xx that may lead on, or a content coding). Only such an answer goes through the stages' own work, which stands as it stood, .NET's loop
+  included (`GoOnAsync`), and pays their frames. A took 1,000 fewer than B over HTTP/1.1 and 1,500 fewer over HTTP/2, and is no longer to read.
+- **Whoever builds an answer sees every field of it, so it notes what a stage would look for.** The library has numbered the fields as it read them. `ResponseBuilder` knows by the number whether a field is the message's or the content's, where each name had gone through a set of strings; it has the names that .NET knows from a table, in
+  .NET's own spelling; and it leaves on the message whether a content coding was among them (`AnswerMessage.IsCoded`), for which the look would have had to ask `HttpContentHeaders`. 800 fewer for an answer with two fields, counted by itself.
+- **Most requests go where one went before.** C4 made an `Origin` for each: the text "host:port", a value of 80 octets that was copied from method to method, and its hash at the pools' table, some 1,500 instructions to find again what the request before had found. `HttpConnectionHandler` keeps the origins of the last places now, 64 of
+  them, in slots by host, port and protocol; a request takes the one that is there, and a place that comes to a taken slot takes it over, so nothing grows and nobody waits. An `Origin` is one object that keeps its own hash. 2,400 fewer, counted by itself, and more than half of that is C4's own. What is kept is a host's name and an
+  address, never a `Uri`, and no longer than the address holds: `HostResolver` says that of an address it gave (`KeptAddress`), and ends its time when a request to it failed or another lookup brought another one. Not kept is what a proxy stands before, for the proxy is asked for each request, and a link-local address, whose zone may be
+  another interface's a moment later.
+
+*What it does not do.* With credentials of the program's the chain stays .NET's, one stage around the other: there a stage between the redirects' and the connection sends the request again, and it alone knows which answer is the last. A request that nobody challenges takes 21,664 there, .NET's 21,038, and 16,013 without them
+(neither codings nor a proxy asked for in either). And the workers' engine posts a request in an asynchronous method, for the sake of contents that it reads before it posts them; a request without a content could go without. Tried as a rival, that took some 860 fewer, and was not built: every request goes out there, and three parts were
+changing it on that day.
+
+*For whoever counts next.* The figures in the parts' own sections below are of the commits that they name, from before this. A difference below five in a hundred is none on a machine as busy as that one was: at a load of 55 to 70, where it had been 35 to 41, the same count gave 16,764 beside C4's 16,975. Ten seconds of warm-up were too few there, for .NET's compiler had not
+replaced its first code everywhere, and single rounds came out at 50,000 and 120,000; thirty were enough at a load of 40, and not above 80. `DOTNET_TC_CallCountingDelayMs=0` hurries it, and changes what .NET's own handler takes, so it is for a comparison of two builds of one handler alone: so counted, the merge of the trailers and the checks of a1910104 cost
+nothing (16,087 before them, 15,923 with them). And an asynchronous local function that uses its method's variables makes an object of them where the method begins, whether it is called or not: `FindOriginAsync` is a method because of that.
 
 **C5, content codings** (2026-12-24 and 25, branch `c5-codecs`: bd8a37e1, 28f32910, debf577b, 831109f4, 8f5dc923, e8435353, 4288b821, 208f281f and what follows them). Stage 1, the library's side: one decoder for gzip, deflate,
 br and zstd that takes a body piece by piece (`compress/coding.asm` with a file for each format beside it, `crc32.asm`; `httpasm_decoder_*`, `httpasm_crc32` and `httpasm_coding` in `httpasm.h`'s section "Content codings"). What
@@ -13158,22 +13189,21 @@ The second was built. `System.Net.Cookie` would have saved two types and cost th
 *.NET's own cases* (v10.0.16: `HttpClientHandlerTest.AutoRedirect.cs`, `.Cookies.cs`, what `RemoteServer.cs`, `IdnaProtocolTests.cs` and `SocketsHttpHandlerTest.cs` ask of redirects and cookies) were gone through one by one, and became cases of these tests. Left out: metrics and
 diagnostics (C6). A redirect that leads from behind a proxy elsewhere is the proxies' part's: `HttpClientProxyAuthenticationTests.TellsNoServerBehindARedirect`.
 
-*What it costs* is counted, not timed: seven others used the lab's machine all the while, so `httpclient.sh` learned to count the client's own instructions over its timed window (`COUNT=on`). One core, HTTP/1.1 in the clear, 32 requests in flight, on a Xeon E5-2690 v2
-(`benchmarks/results/2026-12-25-0003-httpclient.md`; from round to round within one or two in a hundred, the blocking engine's within six):
+*What it costs* is counted, not timed: seven others used the lab's machine all the while, so `httpclient.sh` learned to count the client's own instructions over its timed window (`COUNT=on`). One core, HTTP/1.1 in the clear, 32 requests in flight, on a Xeon E5-2690 v2; when the part was done (0ab7f036; `benchmarks/results/2026-12-25-0003-httpclient.md`, from
+round to round within one or two in a hundred, the blocking engine's within six), and the workers' once more when the stages above the connection had become one look (be082fc7; `benchmarks/results/2026-12-25-0823-httpclient.md`, within seven; .NET's and the blocking engine's rounds did not all settle on that day):
 
-| own instructions a request | .NET's handler | workers | workers before this part | blocking | blocking before |
-|---|---:|---:|---:|---:|---:|
-| that needs neither | 17,496 | 18,679 | 17,573 | 19,530 | 17,961 |
-| that takes a cookie along | 22,042 | 20,104 | | 20,342 | |
-| that is sent on once | 35,767 | 40,982 | | 41,347 | |
+| own instructions a request | .NET's handler | workers | blocking | workers, once the stages were one look |
+|---|---:|---:|---:|---:|
+| that needs neither | 17,496 | 18,679 | 19,530 | 16,013 |
+| that takes a cookie along | 22,042 | 20,104 | 20,342 | 16,588 |
+| that is sent on once | 35,767 | 40,982 | 41,347 | 35,646 |
 
-- **A request that needs neither pays 1,100** over the workers, and 200 octets of garbage: nearly all of it is the frame of one more `await`, which .NET's chain has at the same place; the empty store and the look for Set-Cookie are some 100. Every stage above the connection costs as much. Where the
-  whole chain's figures ask for less, the stages have to share one frame.
-- **A cookie costs 1,400 more than none,** .NET's 4,500.
-- **A redirect costs 3,600 more than two requests that need neither,** .NET's 800. Most of the difference is the library's: by the profile it takes 3,100 to read the request's URI and the Location octet by octet and to write the next URI, which `Uri` then reads again, as it does in .NET's handler.
-  The stage's own time for a redirect is 1.6 microseconds, in a request of some 100, on no hot path: left as it is.
+- **A request that needs neither** paid 1,100 for the two at first (17,573 before the part), nearly all of it the frame of one more `await`. Now it pays a look at the status, one at an empty store and one for a Set-Cookie: "C5, what a request pays that needs none of it", above.
+- **A cookie costs 600 more than none,** where it had cost 1,400, and .NET's 4,500.
+- **A redirect costs 3,600 more than two requests that need neither,** as it did, and .NET's 800. What it is made of has changed: the library took 3,100 of it by the profile, to read the request's URI and the Location octet by octet and to write the next URI, and takes a third of the time for that since 51ba623f; in its place
+  an answer that leads on pays by itself the two frames that every answer had paid. (That is reckoned, not profiled again.) The stage's own time for a redirect was 1.6 microseconds in the first count, in a request of some 100, on no hot path: left as it is.
 
-By the clock of that crowded machine the workers' engine took less CPU than .NET's handler in each of the ten rounds: 1.9 to 2.3 times less for a request that needs neither, 1.2 to 2.1 for a redirect, 1.2 to 2.2 for a cookie.
+By the clock of that crowded machine the workers' engine took less CPU than .NET's handler in each of the first count's ten rounds: 1.9 to 2.3 times less for a request that needs neither, 1.2 to 2.1 for a redirect, 1.2 to 2.2 for a cookie.
 
 **C5, credentials** (2026-12-24, branch `c5-credentials`: 6288371c, e2559a4a, fdb26a10 and what follows them). Stage 1a, what computes: MD5 (`crypto/md5.asm`), the reader of challenges and the choice among them
 (`semantics/challenge.asm`), Basic (`basic.asm`), Digest (`digest.asm`), 26 functions of the C ABI in `httpasm.h`'s section "HTTP authentication" and under "Hashes". What it does for a reader is on the page

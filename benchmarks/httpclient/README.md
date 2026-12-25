@@ -131,6 +131,9 @@ See the dated reports in `benchmarks/results/`; the findings are recorded in doc
 What the content codings' stage costs (C5) is `2026-12-25-0141`: an answer that is not coded and one that is, in each coding, by the handler's own rule and by the option, and the rival sizes of its buffers and of the
 decoders it keeps. It was counted (`COUNT=on`) beside others' work: read its instructions, not its times.
 
+What a request pays that needs nothing of C5, and what a redirect and a cookie cost, is `2026-12-25-0823`: the handler as it comes (`PROXY=default DECOMPRESS=default`, `small-asked`) beside .NET's, beside itself at the end of C4 and beside its rivals, over HTTP/1.1 and HTTP/2. Counted likewise, with `WARMUP=30`: the
+machine was so busy that ten seconds left .NET's compiler behind.
+
 What proxies cost (C5) is `2026-12-25-0406`: a request without one, one that an HTTP proxy reads, one in a kept tunnel, and a connection a request over https, directly, by CONNECT through squid and in SOCKS 5
 through microsocks. Counted likewise. `PROXY=http://127.0.0.1:3128 PROXY_NAME=squid` sends every kind's requests through a proxy that runs already.
 
