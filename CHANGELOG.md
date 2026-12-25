@@ -61,7 +61,9 @@ held the request, a thread of the pool and one of the origin's connections. Both
 - `HttpRequestException.HttpRequestError` says what failed (the name, the connection, TLS, a cut or a broken answer), with .NET's own exception inside; it had been `Unknown` for all of them.
 - A copy of a content to a stream of the program's writes what came as it comes. It had gathered a megabyte first, so an event stream passed on stood still.
 - A `User-Agent` of several products, as .NET's typed `UserAgent` property holds it, goes out with spaces between them. It had gone out with commas, "a/1, (b), c/2".
-- A host name longer than any name is fails its request with an `HttpRequestException`. The resolver's `ArgumentOutOfRangeException` had come out. Not released yet.
+- A host name longer than any name is fails its request with an `HttpRequestException`. The resolver's `ArgumentOutOfRangeException` had come out.
+- What a request's content throws while it writes itself comes out as it was thrown, but for an `IOException` and an `InvalidOperationException`, which stand inside an `HttpRequestException`. The workers engine had put
+  everything into one, so a program's own exception was not caught where it had been. Not released yet.
 
 ### Changed: a blocking client says when nothing was sent (2026-12-25)
 

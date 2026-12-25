@@ -2029,7 +2029,7 @@ ha_qc_send:
 ;   (MAX_STREAMS: the rest open as earlier ones end), and the call returns once every one settled - its answer whole, or
 ;   its failure - or the time ends (httpasm_client_limit's total_ms: the whole call's; the connect's timeout_ms without a
 ;   datagram). Every request goes without content (the approved call carries none: a request with a body is
-;   httpasm_client_send's; POST, PUT and PATCH go with content-length 0, as HTTP/1.1's framing has it). Each response is
+;   httpasm_client_send's; POST, PUT and PATCH go with content-length 0, and whatever has HTTPASM_REQUEST_CONTENT_LENGTH, as HTTP/1.1's framing has it). Each response is
 ;   what httpasm_client_send would have filled, its .result that call's answer for this request alone; the call returns
 ;   0 when every one was answered, else the first failure's answer in the requests' order. count 0 returns 0 and reads
 ;   nothing. Every pointer stays valid until the next call on the client.
@@ -2512,6 +2512,8 @@ qc_open:
     call    .item
     test    r15, r15
     jnz     .length
+    test    dword [r13 + httpasm_request.flags], HTTPASM_REQUEST_CONTENT_LENGTH
+    jnz     .length                         ; (M5's client, C5) content of no octets, or a method that the caller knows better
     mov     eax, [rsp + OP_METHOD]
     cmp     eax, HTTPASM_METHOD_POST
     je      .length
@@ -3157,7 +3159,7 @@ qc_block_free:
 align 16
 qc_block_gone:
     mov     rsi, [rdi + QB_SECRET]
-    call    ha_up_wipe                      ; (a leaf: no octets for 0; rdi kept)
+    call    ha_up_wipe                      ; (a leaf; a count of 0 wipes nothing; rdi kept)
     jmp     free wrt ..plt                  ; (a tail call)
 
 ; -----------------------------------------------------------------------------

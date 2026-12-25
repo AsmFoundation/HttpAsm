@@ -1,7 +1,7 @@
-# The upstream client's probe and smoke test (phase G)
+# The upstream client's probe, smoke test and cost
 
 Phase G's asynchronous upstream client (`src/HttpAsm/upstream.asm`; DESIGN.md section 7, phase G) is proven by the
-.NET suite (`tests/HttpAsm.Tests/UpstreamTests.cs`, on both backends). This folder holds two tools that run it
+.NET suite (`tests/HttpAsm.Tests/UpstreamTests.cs`, on both backends). This folder holds three tools that run it
 outside the suite:
 
 - **`upprobe.c`**: a C program on the public API. HttpAsm's server forwards every request to an upstream with
@@ -18,6 +18,9 @@ outside the suite:
   - fail-over past a dead first member;
   - every member dead (502 after `try_duration`);
   - a clean stop.
+- **`cost.sh`** with **`cost.c`**: what one request costs the client, this tree's library beside those of other commits, over HTTP/1.1,
+  HTTP/2 and HTTP/3, on an open connection and as a dial. `count` tells instructions, exact on a busy machine too; `time` tells
+  microseconds in paired rounds. For a change to a path that every request takes: whoever needs nothing of it should not pay for it.
 
 ```sh
 # the library (any host), then the smoke test in a container (Git Bash shown; cygpath -wa makes Docker paths)
@@ -28,7 +31,12 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$(cygpath -wa benchmarks/upstream):/w" \
 # io_uring: add --security-opt seccomp=unconfined -e UPPROBE_URING=1 (Docker's profile refuses io_uring)
 ```
 
-The homelab measurements against Caddy ran this probe with TLS in Caddy's own container: G1's handler
+```sh
+# on Linux: the commit before a change beside the tree
+benchmarks/upstream/cost.sh count before=HEAD~1 now=here
+```
+
+The homelab measurements against Caddy ran the probe with TLS in Caddy's own container: G1's handler
 (`benchmarks/results/2026-12-01-1044-upstream.md`), then the proxy module (`UPPROBE_PROXY=1`, phase G2's record of
 2026-12-01 in the same folder). The comparison script and the earlier probes it is compared with
 (`gwprobe.c`: inline and deferred forwarding on today's blocking client) are in ContainersAsm's

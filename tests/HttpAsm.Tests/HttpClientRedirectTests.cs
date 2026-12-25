@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
@@ -5,6 +6,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using HttpAsm.Net.Http;
+using HttpAsm.Net.Http.Internal;
 using HttpAsm.Net.Http.Stages;
 
 namespace HttpAsm.Tests;
@@ -348,6 +350,101 @@ public sealed class HttpClientRedirectTests
         }
 
         http2?.AssertNoFailures();
+    }
+
+    /// <summary>
+    /// A content whose own code does not return holds back its second sending and nothing more: the request ends at the caller's word all the same, with the exception of .NET's handler and its next hop never
+    /// sent; and once that code has returned, the same content goes again. (Asked of the handler itself, for HttpClient puts an exception of its own around most.)
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task EndsAtTheCallersWordWhileItsContentIsStillWritten()
+    {
+        Platform.RequireLinuxX64();
+        var asked = new ConcurrentQueue<string>();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            while (peer.ReadFrame() is { } frame)
+            {
+                if (frame.Type == H2Peer.Headers)
+                {
+                    string path = peer.Path(frame.Stream);
+                    asked.Enqueue(path);
+                    if (path == "/from")
+                    {
+                        peer.Respond(frame.Stream, 307, [], ("location", "/to"));
+                    }
+                    else
+                    {
+                        peer.Respond(frame.Stream, 200, "there"u8.ToArray());
+                    }
+                }
+            }
+        });
+        using var client = new HttpMessageInvoker(new HttpAsmHandler());
+        using var content = new StuckContent();
+        HttpRequestMessage Put() => new(HttpMethod.Put, $"http://127.0.0.1:{origin.Port}/from") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = content };
+
+        using var word = new CancellationTokenSource();
+        Task<HttpResponseMessage> sending = client.SendAsync(Put(), word.Token);
+        await content.Stuck.WaitAsync(TimeSpan.FromSeconds(30), Token);
+        await Task.Delay(100, Token);                               // (by now the redirect is read, and its next hop waits for the content)
+        Assert.False(sending.IsCompleted);
+        word.Cancel();
+        Exception? end = await Record.ExceptionAsync(() => sending);
+        Assert.Equal((typeof(TaskCanceledException), word.Token), (end?.GetType(), (end as OperationCanceledException)?.CancellationToken));
+        Assert.Equal(["/from"], asked);
+
+        content.Release();
+        using HttpResponseMessage response = await client.SendAsync(Put(), Token);
+        Assert.Equal((HttpStatusCode.OK, "there"), (response.StatusCode, await response.Content.ReadAsStringAsync(Token)));
+        Assert.Equal(["/from", "/from", "/to"], asked);
+        origin.AssertNoFailures();
+    }
+
+    /// <summary>A content of 2 MiB (more than the engine keeps to itself before it sends a request) whose code stays where it is once it has written them, until it is let go; from then on it returns.</summary>
+    private sealed class StuckContent : HttpContent
+    {
+        /// <summary>Set once the code has written what it writes.</summary>
+        private readonly TaskCompletionSource stuck = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Set once the code may return.</summary>
+        private readonly TaskCompletionSource released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Completes once the code has written what it writes.</summary>
+        public Task Stuck => stuck.Task;
+
+        /// <summary>Lets the code return, now and whenever it is called again.</summary>
+        public void Release() => released.TrySetResult();
+
+        /// <summary>Writes, and stays.</summary>
+        /// <param name="stream">Where to.</param>
+        /// <param name="context">Unused.</param>
+        /// <returns>A task that completes once the code is let go.</returns>
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            try
+            {
+                await stream.WriteAsync(new byte[2 << 20]);
+            }
+            catch (Exception)
+            {
+                // The answer came first and ended the upload. This code has more to do, as a program's may.
+            }
+
+            stuck.TrySetResult();
+            await released.Task;
+        }
+
+        /// <summary>Tells no length.</summary>
+        /// <param name="length">0.</param>
+        /// <returns>False.</returns>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
     }
 
     /// <summary>A stream that takes its time, and counts the reads and seeks that came while another read was under way.</summary>
@@ -925,16 +1022,44 @@ public sealed class HttpClientRedirectTests
         });
         Assert.Equal(["/from"], run.Requests.Select(request => request.Target));
 
-        // The same at the stage alone, where the moment between the two is certain.
+        // The same over an engine from a script, where the moment between the two is certain.
         using var between = new CancellationTokenSource();
-        var inner = new ScriptedStage(_ =>
+        using var engine = new ScriptedEngine(_ =>
         {
             between.Cancel();
             return (302, "/to");
         });
-        await Assert.ThrowsAsync<TaskCanceledException>(async () =>
-            await new RedirectHandler(50, inner, disableAuthOnRedirect: false).SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://a.example/from"), async: true, between.Token));
-        Assert.Single(inner.Asked);
+        var stages = new RedirectHandler(50, new HttpConnectionHandler(engine, new HostResolver()), disableAuthOnRedirect: false);
+        await Assert.ThrowsAsync<TaskCanceledException>(async () => await stages.SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1/from"), async: true, between.Token));
+        Assert.Single(engine.Asked);
+    }
+
+    /// <summary>An engine that answers from a script, for what the stages do between two exchanges.</summary>
+    /// <param name="answer">Says for a URI the status, and the Location or null.</param>
+    private sealed class ScriptedEngine(Func<Uri, (int Status, string? Location)> answer) : IClientEngine
+    {
+        /// <summary>What answers.</summary>
+        private readonly ScriptedStage stage = new(answer);
+
+        /// <summary>The URIs it was asked for, in order.</summary>
+        public List<Uri> Asked => stage.Asked;
+
+        /// <summary>Yes.</summary>
+        public bool SpeaksHttp2 => true;
+
+        /// <summary>Answers.</summary>
+        /// <param name="request">The request.</param>
+        /// <param name="origin">Unused.</param>
+        /// <param name="hop">Unused.</param>
+        /// <param name="cancellationToken">Unused.</param>
+        /// <returns>The answer.</returns>
+        public Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, Origin origin, RequestHop? hop, CancellationToken cancellationToken) =>
+            stage.SendAsync(request, async: true, cancellationToken).AsTask();
+
+        /// <summary>It holds nothing.</summary>
+        public void Dispose()
+        {
+        }
     }
 
     /// <summary>A token cancelled, a timeout that passes, a client disposed while a later hop waits: the request ends then, as at the first hop.</summary>

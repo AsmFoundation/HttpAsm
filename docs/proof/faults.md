@@ -39,6 +39,8 @@ One run of the scenario is a whole life, through the public API as any caller dr
   frames, a frame that breaks the protocol, a body past its content-length, windows taken to their grant,
   a pulled body's octets past its read, and more of them than their first room takes, a lent body answered before
   it all left, an upload whose last piece is empty.
+  Three requests have an `Authorization` of their own - this lent body's, the echoed POST and the one that the handler sends -, for
+  what the library made of it is wiped wherever it is freed, on the ways that a failure takes too.
 - **The upstream client over HTTP/3:** an upstream over IPv6 and one over IPv4, whose member speaks HTTP/3 on
   the same server's UDP side - a request on each (the worker's HTTP/3 side made at the first dial), a 64 KB
   head cut between datagrams, a 2 MiB answer, a 200,000-octet POST echoed, an upload in pieces small (copied)

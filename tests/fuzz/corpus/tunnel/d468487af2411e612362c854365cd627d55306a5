@@ -1,0 +1,7 @@
+HTTP/1.1 407 No
+Transfer-Encoding: chunked
+
+3;Content-Length: 65537
+x=y
+abc
+0bHTCok

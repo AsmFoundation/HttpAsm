@@ -190,9 +190,9 @@ public sealed class HttpClientUploadTests
     }
 
     /// <summary>
-    /// (C2) A content that fails while it writes - after its first 200 KiB - fails its request with an
-    /// HttpRequestException whose inner exception is the content's own, as .NET's handler reports it; the connection the
-    /// upload was on is closed, and the next request goes.
+    /// (C2) A content that fails while it writes - after its first 200 KiB - fails its request with the exception it
+    /// threw (HttpClientErrorTests.TellsWhatAContentThrew has the kinds); the connection the upload was on is closed, and
+    /// the next request goes.
     /// </summary>
     [Fact]
     public async Task FailsARequestWhoseContentFails()
@@ -201,9 +201,8 @@ public sealed class HttpClientUploadTests
         using var upstream = new ScriptedUpstream(r => UpstreamReply.Ok(Digest(r.Body)));
         using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }));
         var uri = new Uri($"http://127.0.0.1:{upstream.Port}/sink");
-        var failure = await Assert.ThrowsAsync<HttpRequestException>(() =>
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
             client.PostAsync(uri, new FailingContent(Pattern(200 * 1024)), TestContext.Current.CancellationToken));
-        Assert.IsType<InvalidDataException>(failure.InnerException);
         byte[] next = Pattern(1000);
         await Expect(client.PostAsync(uri, new StreamContent(new MemoryStream(next)), TestContext.Current.CancellationToken),
             next, HttpAsmClientEngine.Workers, "the next request");
@@ -297,7 +296,7 @@ public sealed class HttpClientUploadTests
 
     /// <summary>
     /// (C2, the lazy post) Before its first piece fills nothing is posted: a content that fails there fails its request
-    /// with its own exception inside, and a request canceled there ends at once - the upstream sees neither, not even a
+    /// with its own exception, and a request canceled there ends at once - the upstream sees neither, not even a
     /// connection.
     /// </summary>
     [Fact]
@@ -307,9 +306,8 @@ public sealed class HttpClientUploadTests
         using var upstream = new ScriptedUpstream(r => UpstreamReply.Ok(Digest(r.Body)));
         using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 1 }));
         var uri = new Uri($"http://127.0.0.1:{upstream.Port}/sink");
-        var failure = await Assert.ThrowsAsync<HttpRequestException>(() =>
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
             client.PostAsync(uri, new FailingContent(Pattern(1000)), TestContext.Current.CancellationToken));
-        Assert.IsType<InvalidDataException>(failure.InnerException);
         var waiting = new GatedContent(Pattern(1000), 500, flush: false);
         using var cancel = new CancellationTokenSource(300);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.PostAsync(uri, waiting, cancel.Token));

@@ -32,6 +32,8 @@ CPU time per request from the process itself.
 `gzip`, `br`, `zstd` and `deflate` read a JSON text of 1 MiB as a server coded it (`gzip -6`, `brotli -q 5`, `zstd -3`), `gzip-16k`, `br-16k` and `zstd-16k` one of 16 KiB with 32
 requests in flight, and `plain-json` the text as it is; `small-asked` and `plain-json-asked` ask for the codings and get none, which shows what the asking and the look at each answer
 cost; `redirect` is sent on once, `cookie` sends one cookie, `private` sends credentials ahead, `forward` goes through an HTTP proxy.
+`digest` does what `private` does by Digest, which .NET's handler never sends ahead; `private-asked` and `digest-asked` send nothing ahead, so that each request is refused first;
+`unasked` is `small` with credentials that nobody asks for.
 Both handlers are set alike for each (`HTTPCLIENT_BENCH_DECOMPRESS`, `_CREDENTIALS`, `_PROXY`), whatever either does by default. The texts are made at the start (python3, gzip, brotli
 and zstd), or come from a folder made before (`FILES`). .NET 10 has no Zstandard: leave `sockets` out there. `DECOMPRESS=default` leaves `HttpAsmHandler`'s own setting for codings alone
 instead of setting it: they are undone then too, by the rule it has while nobody set anything.
@@ -55,6 +57,10 @@ the owner's pick that day.
 
 Each kind's figures come with where its CPU went (`getrusage` around the window): how busy the one CPU was, the
 kernel's share, and per request the minor page faults and the context switches.
+
+`COUNT=on` adds the instructions a request takes, the client's own and the kernel's, which `perf stat` counts over the timed window alone. It is for a machine
+that others use too: there a request's CPU time swings from round to round, and its instructions hardly do. They say who does less, not who is faster by how much.
+`WARMUP=10` with it: under load .NET's compiler needs longer than the usual two seconds to settle. `PERF="sudo -n perf"` where the machine lets root alone count.
 
 ## Running it
 
@@ -120,6 +126,9 @@ count over 100, less the second over 100).
 ## Results
 
 See the dated reports in `benchmarks/results/`; the findings are recorded in docs/DESIGN.md, section 7.
+
+What the content codings' stage costs (C5) is `2026-12-25-0141`: an answer that is not coded and one that is, in each coding, by the handler's own rule and by the option, and the rival sizes of its buffers and of the
+decoders it keeps. It was counted (`COUNT=on`) beside others' work: read its instructions, not its times.
 
 C4g's reports of 2026-12-23 are several runs each, one file a question, each with what its kinds' labels were and what else its machine
 did: the runs of record on a quiet virtual machine (`-1646`: HTTP/3 on one core and on four, HTTP/2, HTTP/1.1) and on a busy host (`-1843`), and the
