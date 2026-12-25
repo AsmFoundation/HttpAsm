@@ -125,7 +125,7 @@ Some rounds found what the tests could not see, though the code was right:
   each thread stand before every one of its own in turn, and catches each mutant that a caller could notice, on every run (see [The native checks](native.md)).
 - **A broken body that breaks two rules:** nearly every rule of a compressed format has another behind it. A body written to break one of them went on to break the next, so with the first check left out it was refused all the
   same, by the same error, and the mutant lived. Of the 52 mutants of the content codings that lived at first, some twenty were of this kind. A body written for one rule has a twin now that differs from it by the fault alone:
-  zlib, Brotli's and zstd's own decoders take the twin and refuse the body, and so must ours.
+  .NET's decoders and zstd's own take the twin and refuse the body, and so must ours.
 - **A decoded answer that somebody else disposes:** its coded octets may lie in an array that the next answer gets, so a disposal under a running read must leave them alone. Tests that dispose at any moment met the one that matters too
   seldom to see a mutant that gave the array away; the test makes that moment now, with one read of forty megabytes and the array rented again under it. Two other tests had been judging somebody else: the target of a copy, which looked at
   the token itself, and the body's own stream, which refuses a second reader as long as it waits.
