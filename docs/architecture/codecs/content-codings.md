@@ -82,11 +82,29 @@ gzip's checksum folds 64 octets at a time by carry-less multiplication, in the s
 caller. The loops that read bits have versions with BMI2, and long copies one with AVX2: see
 [CPU tiers](../cpu-tiers.md).
 
+## What it costs
+
+Measured on 2026-12-25 beside what .NET 10's own handler puts around a body, all of them called from C#, on one core of a Xeon
+E5-2690 v2: the other's CPU time over HttpAsm's, so above 1 HttpAsm takes less. Each figure is the mean of 2 levels of the
+coding, 3 sizes of the reader's room and the bodies of its row, in two runs:
+
+| Bodies | gzip, beside `GZipStream` (zlib-ng) | br, beside `BrotliStream` (Google's Brotli) | zstd, beside libzstd 1.5.7 |
+|---|---:|---:|---:|
+| Small ones, of 1, 4 and 16 KiB | 1.75 | 1.75 | 1.18 |
+| Pages, scripts, JSON and a book, 32 KB to 7 MB | 1.41 | 1.57 | 1.15 |
+| A photograph, which nothing makes smaller | 1.12 | 1.66 | 0.84 |
+
+- .NET 10 has no zstd, so its rival is the system's library, called as directly as HttpAsm.
+- In gzip the nearest file is 7 MB of JSON that repeats itself at length: level, for copying is nearly all there is to do.
+- libzstd takes half the time with octets that travel as they are, where one room holds the whole content: it copies them once,
+  and HttpAsm into its window and out of it.
+- That CPU has neither BMI2 nor AVX2. What the loops that use them give was not measured beside .NET's classes.
+
 ## Proven by
 
 `ContentCodingTests` and `Crc32Tests`: what zlib, Brotli and zstd write at every kind of setting, whole, cut at every
 octet, and into rooms of every size, each piece and each room ending at an inaccessible page; streams built field by
-field that no encoder writes; and every rule of the four formats broken in turn. Three fuzzers, `coding_deflate`,
+field that no encoder writes; contents of more than 4 GiB; and every rule of the four formats broken in turn. Three fuzzers, `coding_deflate`,
 `coding_brotli` and `coding_zstd`, hold the decoder to zlib 1.3.1, Brotli 1.1.0 and zstd 1.5.7: the same octets, the
 same end and the same kind of fault on every input, however it is cut, carried to another block or run on another CPU
 tier. See [Fuzzing](../../proof/fuzzing.md).

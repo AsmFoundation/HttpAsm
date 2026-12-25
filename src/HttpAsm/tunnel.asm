@@ -38,6 +38,7 @@ ECONNRESET          equ 104
 ETIMEDOUT           equ 110
 ENOTCONN            equ 107
 EPROTO              equ 71
+MSG_PEEK            equ 0x02
 ; up_fail's kinds (upstream.asm)
 UF_NONE             equ 0
 UF_DIAL             equ 1
@@ -676,6 +677,7 @@ ha_tunnel_answered:
     call    ha_tunnel_answer_free
     test    dword [r12 + utunnel.flags], UTF_REFUSED
     jnz     tunnel_steps.stands
+    or      dword [r12 + utunnel.flags], UTF_WAITED ; (it took time to say so, as a value does)
     jmp     tunnel_steps.as_told
 .nobody:
     mov     rdi, r14
@@ -744,10 +746,12 @@ tunnel_steps:
     mov     rsi, [r13 + uproxy.value]
     mov     rdx, [r13 + uproxy.value_length]
     call    tunnel_compose
-    test    eax, eax
-    jz      .send
     mov     esi, eax
-    jmp     .ours
+    test    eax, eax
+    jnz     .ours
+    test    dword [r12 + utunnel.flags], UTF_WAITED
+    jz      .send
+    jmp     .waited
 
 .speak:
     ; ---- SOCKS' next message.
@@ -861,7 +865,8 @@ tunnel_steps:
 
 .carry:
     ; ---- The next CONNECT is written (ha_tunnel_answered): on this connection when nothing was refused on it, or its proxy keeps
-    ; it; else on a new one. Its proxy may have closed it while on_tunnel's answer was on its way.
+    ; it; else on a new one. So too where the proxy closed it while on_tunnel's answer was on its way, or said anything: that answers no
+    ; CONNECT, for none was on its way (RFC9112-9.2-3).
     test    dword [r12 + utunnel.flags], UTF_REFUSED
     jz      .waited
     and     dword [r12 + utunnel.flags], ~UTF_REFUSED
@@ -871,7 +876,9 @@ tunnel_steps:
     jnc     .move
 .waited:
     or      dword [r12 + utunnel.flags], UTF_WAITED
-    jmp     .send
+    call    tunnel_look
+    test    eax, eax
+    jz      .send
 .move:
     call    tunnel_move                     ; eax = 0: the dial is the new connection's; else esi, edx (an error, its kind)
     test    eax, eax
@@ -925,8 +932,8 @@ tunnel_steps:
     cmp     dword [r12 + utunnel.step], UTUN_DRAIN
     je      .ask_again
 .broken:
-    ; eax = the error. A connection that waited for on_tunnel's answer may have been closed meanwhile, as any idle one may: the same
-    ; message goes again on a new one, for no octet of an answer came.
+    ; eax = the error. A connection that waited for on_tunnel's answer may be closed as the message leaves, a moment after tunnel_look found it
+    ; open, as any idle one may: the same message goes again on a new one, for no octet of an answer came.
     mov     esi, eax
     mov     edx, UF_DIAL
     test    dword [r12 + utunnel.flags], UTF_WAITED
@@ -1257,6 +1264,38 @@ tunnel_read:
     mov     eax, -ECONNRESET
 .out:
     add     rsp, 8
+    ret
+
+; -----------------------------------------------------------------------------
+; tunnel_look: a connection waited for on_tunnel's answer, and its CONNECT is about to go: whether it is as it was left. Whatever came over it meanwhile
+;   answers nothing (RFC9112-9.2-3), however much it looks like an answer: a proxy's 408 (Request Timeout) to a client that said nothing for too long, or more
+;   behind a refusal than its framing had, a 2xx even. (up_dispatch and ha_pin_take look so before a request takes a connection that idled.)
+;   In: rbx = conn, nothing in its input. Out: eax = 0: as it was; else it ended, or is in step with nobody: the message goes over another.
+;   Clobbers the caller-saved registers.
+; -----------------------------------------------------------------------------
+align 16
+tunnel_look:
+    mov     rdi, rbx
+    cmp     qword [rbx + UPX + upx.tls], 0
+    jne     ha_up_tls_idle                  ; (a tail call; a session ticket or a key update of the proxy's leaves it as it was)
+    push    0                               ; room for the octet of the peek
+    mov     edi, [rbx + conn.fd]
+    mov     rsi, rsp
+    mov     edx, 1
+    mov     r10d, MSG_PEEK | MSG_DONTWAIT
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_recvfrom
+    syscall
+    pop     rcx
+    xor     ecx, ecx
+    cmp     rax, -EAGAIN
+    je      .out                            ; nothing there: the usual answer
+    cmp     rax, -EINTR
+    je      .out                            ; a signal, not the socket: nothing learned
+    inc     ecx                             ; octets, the stream's end, an error
+.out:
+    mov     eax, ecx
     ret
 
 ; tunnel_taken: the input's first octets are read: the rest moves to its start. In: rbx = conn, rsi = how many. Clobbers rax, rcx, rsi, rdi.
