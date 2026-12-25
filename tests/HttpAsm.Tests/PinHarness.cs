@@ -31,6 +31,12 @@ internal sealed record PinMessage(string? Authorization = null, ulong Connection
 
     /// <summary>Runs on the worker inside done() or head(), once the answer is recorded: a test's hold on that moment.</summary>
     public Action<StreamCall>? OnAnswer { get; init; }
+
+    /// <summary>Runs on the worker inside the last callback of all: done(), a head() that has the whole answer or a failure, or a streamed body's last on_body.</summary>
+    public Action<StreamCall>? OnEnd { get; init; }
+
+    /// <summary>A streamed answer's body is read by the caller; false: it is pushed.</summary>
+    public bool Pull { get; init; } = true;
 }
 
 /// <summary>(M5's client, C5) What the streamed posts' engine has for pinned connections.</summary>
@@ -44,7 +50,18 @@ internal sealed unsafe partial class StreamEngine
     /// <returns>The post's result.</returns>
     public int TryMessage(nint server, nint upstream, PinMessage message, out StreamCall call)
     {
-        call = new StreamCall(this, pull: true) { OnAnswer = message.OnAnswer };
+        call = new StreamCall(this, message.Pull)
+        {
+            OnAnswer = message.OnEnd is null ? message.OnAnswer : answered =>
+            {
+                message.OnAnswer?.Invoke(answered);
+                if (answered.Stream == 0)
+                {
+                    message.OnEnd(answered);
+                }
+            },
+            OnFinal = message.OnEnd,
+        };
         byte[] body = message.Body ?? [];
         string method = message.Method ?? (message.Body is null ? "GET" : "POST");
         const string authority = "post.test";
@@ -65,16 +82,17 @@ internal sealed unsafe partial class StreamEngine
             byte* lent = body.Length > 0 && message.Mode is UpstreamExpectTests.Mode.Borrowed or UpstreamExpectTests.Mode.Lent ? call.Own(body) : null;
             nuint length = (nuint)body.Length;
             nint head = StreamCall.HeadCallback, each = StreamCall.BodyCallback;
+            uint pull = message.Pull ? StreamAbi.Pull : 0;
             result = message.Mode switch
             {
                 UpstreamExpectTests.Mode.Copied => Native.UpstreamPost(server, upstream, &request, b, length, head, call.Context),
                 UpstreamExpectTests.Mode.Borrowed => Native.UpstreamPostBorrowed(server, upstream, &request, lent, length, head, call.Context),
                 UpstreamExpectTests.Mode.Streamed =>
-                    Native.UpstreamPostStreamed(server, upstream, &request, b, length, StreamAbi.Pull, head, each, call.Context),
+                    Native.UpstreamPostStreamed(server, upstream, &request, b, length, pull, head, each, call.Context),
                 UpstreamExpectTests.Mode.Lent =>
-                    Native.UpstreamPostStreamed(server, upstream, &request, lent, length, StreamAbi.Pull | StreamAbi.Lent, head, each, call.Context),
+                    Native.UpstreamPostStreamed(server, upstream, &request, lent, length, pull | StreamAbi.Lent, head, each, call.Context),
                 _ => Native.UpstreamPostUpload(server, upstream, &request, message.Mode == UpstreamExpectTests.Mode.Upload ? length : UploadAbi.LengthUnknown,
-                    StreamAbi.Pull, head, each, StreamCall.SentCallback, call.Context, &stream),
+                    pull, head, each, StreamCall.SentCallback, call.Context, &stream),
             };
         }
 
@@ -152,7 +170,7 @@ internal sealed unsafe partial class StreamCall
     /// <summary>Runs on the worker inside done() or head(), once the answer is recorded.</summary>
     public Action<StreamCall>? OnAnswer { get; init; }
 
-    /// <summary>Waits for the answer to its last octet: a streamed body is read to its end.</summary>
+    /// <summary>Waits for the answer to its last octet: a streamed body is read to its end, or comes there by itself.</summary>
     /// <returns>This.</returns>
     public StreamCall Finish()
     {
@@ -160,7 +178,7 @@ internal sealed unsafe partial class StreamCall
         Assert.Empty(Failures);
         if (Stream != 0)
         {
-            Assert.Equal(1, ReadToEnd(1 << 16));
+            Assert.Equal(1, Pull ? ReadToEnd(1 << 16) : WaitEnd());
         }
 
         return this;

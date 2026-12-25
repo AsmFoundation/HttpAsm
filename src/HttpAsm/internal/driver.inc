@@ -1514,7 +1514,17 @@ struc upstream
     .proxy:             resq 1  ; struc uproxy: any kind's; 0: the members are the origin
     .forward:           resq 1  ; the same, an HTTP proxy that reads the requests: up_prepare writes them for it
     .tunnel:            resq 1  ; the same, a dial has a way to go between its connect and a request: TLS to the proxy, CONNECT, SOCKS
+    .idle:              resq 1  ; (C5) struc uidle: where its connections idle, told by the workers to those who post (idle.asm); 0 until a posted
+                                ; request came to a worker of a server that has several. Freed with the upstream
 endstruc
+; (C5) Of each worker, how many of an upstream's connections idle there that no post has gone for yet (idle.asm): an octet each, for a post looks at
+; sixteen at once. Whole cache lines of their own: many threads write them, and beside them lies nothing that they only read.
+struc uidle
+    .count:             resd 1  ; how many workers it has room for: a multiple of 16, and no fewer than the server had whose request made it
+    .pad:               resd 3  ; (the counts begin at a multiple of 16)
+    .units:                     ; uint8_t[.count]
+endstruc
+    times -(uidle.units & 15) db 0  ; (an assembly-time check: emits nothing)
 ; (C5) How an upstream's members lead to the origin: httpasm_upstream_proxy as create took it (ha_tunnel_create), read-only after. The
 ; caller's octets are behind the structure, secrets among them: the block is wiped whole before it is freed.
 struc uproxy
@@ -1671,6 +1681,11 @@ struc upool
                                 ; connection of it chooses h2 again (ha_uh2_adopt clears it)
     .pinned:            resq 1  ; (C5) its connections that wait for a request that names them (US_PINNED, chained as idle ones are,
                                 ; by upx.next_idle and .prev_idle): pinned.asm's. On no idle list, so no other request finds one
+    ; (C5) What its worker tells those who post (idle.asm)
+    .idle_all:          resd 1  ; the connections on its idle lists, every member's
+    .told:              resd 1  ; of these, so many as the worker told of and no request arrived yet that claimed one: what .tells_at's count would be,
+                                ; were none on its way (signed: idle.asm's ha_idle_posted)
+    .tells_at:          resq 1  ; its worker's count (uidle.units); 0: it tells nobody: no posted request came yet, or its server has no other worker
 endstruc
 ; One request on its way (httpasm_exchange_send): serialized once, so a retry on another
 ; connection sends the very same octets, and the caller's request may live on its stack.
@@ -2114,6 +2129,7 @@ UST_SECRET          equ 262144  ; (C5) a secret is in its head (.bytes, .head): 
                                 ; wipes that (uh2.secret, uh3s.secret). Set before the record is known to another thread; gone with the wipe
 UST_PIN             equ 524288  ; (C5) HTTPASM_REQUEST_PIN: a session challenge, or a server's last word, that answers it pins its connection (pinned.asm)
 UST_PIN_SHIFT       equ 9       ; from the request's flag
+UST_CLAIMED         equ 1048576 ; (C5) its post took a connection off its worker's count of those that idle (ha_idle_claim), and comes for it
     times -(HTTPASM_REQUEST_PIN << UST_PIN_SHIFT != UST_PIN) db 0   ; (an assembly-time check: emits nothing)
 ; HA_FREE_OCTETS record: (C5) a request's octets (usend.bytes) go, wiped before where a secret is among them - every free of theirs is this
 ; one, so that no way a request can end leaves one behind. The register given must be one a call keeps. .bytes stays as it was: whoever
@@ -2320,6 +2336,11 @@ extern ha_pin_take          ; (rdi = pool, rsi = usend, .pin set): over that con
 extern ha_pin_released      ; (rdi = worker, rsi = struc unpin): an unpin came
 extern ha_pin_unlink        ; (rdi = conn, US_PINNED): off its pool's list; clobbers rax, rcx, rdx
 extern ha_pin_close         ; (rdi = pool): every connection that waits there closes
+; idle.asm's entries (C5): where a connection idles, told to those who post
+extern ha_idle_claim        ; (rbx = server, rbp = upstream, r12 = a post's record, eax = its turn) -> eax its worker, or the turn; clobbers the caller-saved registers
+extern ha_idle_posted       ; (rdi = pool, rsi = usend; both kept): a posted request came to it; clobbers the other caller-saved registers
+extern ha_idle_soon         ; (rdi = pool): one more connection of it is about to idle; clobbers rax, rcx, rdx, rsi
+extern ha_idle_tell         ; (rdi = pool): its connections changed, or its requests; clobbers rax, rcx, rdx, rsi
 ; uh2.asm's entries (HTTP/2 to an H2C member)
 extern ha_uh2_take          ; (rdi = pool, esi = member, rdx = usend) -> eax 0, or -errno with edx as ha_up_open's
 extern ha_uh2_connected     ; (rdi = conn): its dial ended well: the preface, the queued streams

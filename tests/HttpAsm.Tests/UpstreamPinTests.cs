@@ -46,7 +46,7 @@ public sealed unsafe class UpstreamPinTests
     /// <param name="port">The member's port.</param>
     /// <param name="test">The test's code.</param>
     /// <param name="change">Changes the options, or null.</param>
-    private static void Against(int port, Action<nint> test, Func<UpstreamOptions, UpstreamOptions>? change = null)
+    internal static void Against(int port, Action<nint> test, Func<UpstreamOptions, UpstreamOptions>? change = null)
     {
         nint upstream = TestProxy.Upstream(port, change);
         try

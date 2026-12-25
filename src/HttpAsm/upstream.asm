@@ -31,6 +31,7 @@
 ;     with the same rules, made resumable: a state per step (US_*), advanced as octets arrive.
 ;   - (M5's client, C5) Behind a proxy a dial has a way to go between its connect and what follows one here: tunnel.asm's.
 ;   - (C5) A connection may wait for one request alone, which names it (US_PINNED): pinned.asm's.
+;   - (C5) A posted request goes to a worker where something idles: idle.asm's.
 ;
 ; Retries: a request goes to another connection only when it provably never left (the dial
 ; failed; a kept-alive connection was found closed before it was written), or when it is
@@ -495,6 +496,8 @@ upstream_free:
     call    ha_kept_free                    ; (C4e)
     mov     rdi, rbx
     call    ha_tunnel_free                  ; (C5)
+    mov     rdi, [rbx + upstream.idle]      ; (C5)
+    call    free wrt ..plt
     mov     rdi, rbx
     call    free wrt ..plt
     pop     rbx
@@ -1020,7 +1023,8 @@ up_prepare:
 ;   usually a server that never listens (HTTPASM_SERVER_NO_LISTEN), whose workers exist for this.
 ;   The request is framed and serialized here exactly as httpasm_exchange_send frames it
 ;   (up_prepare), so the caller's request and body may go when this returns. The record names its
-;   worker - the next in turn (server.post_next: every poster's lock xadd, so requests spread over
+;   worker - (C5) one where a connection to this upstream idles (idle.asm), or the next in turn
+;   (server.post_next: every poster's lock xadd, so requests spread over
 ;   the workers, each keeping its own connections), or (C3c) under HTTPASM_UPSTREAM_ONE_WORKER the
 ;   upstream's own (upstream.turn, taken at create: every post of it on one worker) - and carries the
 ;   post's own reference to the
@@ -1138,6 +1142,7 @@ httpasm_upstream_post:
     jnz     .turn
     mov     eax, 1
     lock xadd [rbx + server.post_next], eax
+    call    ha_idle_claim                   ; (C5) from its turn on, the first where something idles
 .turn:
     xor     edx, edx
     div     dword [rbx + server.worker_count]   ; edx = the turn among the workers (at least 1)
@@ -1395,6 +1400,7 @@ httpasm_upstream_post_streamed:
     jnz     .turn
     mov     eax, 1
     lock xadd [rbx + server.post_next], eax
+    call    ha_idle_claim                   ; (C5) from its turn on, the first where something idles
 .turn:
     xor     edx, edx
     div     dword [rbx + server.worker_count]
@@ -1652,6 +1658,7 @@ httpasm_upstream_post_upload:
     jnz     .turn
     mov     eax, 1
     lock xadd [rbx + server.post_next], eax
+    call    ha_idle_claim                   ; (C5) from its turn on, the first where something idles
 .turn:
     xor     edx, edx
     div     dword [rbx + server.worker_count]
@@ -1812,6 +1819,7 @@ ha_up_posted:
     inc     dword [rbx + worker.sched_count]    ; (C4g) up_schedule's
     mov     rdi, r14
     mov     rsi, r13
+    call    ha_idle_posted                  ; (C5) (rdi and rsi kept)
     cmp     qword [r13 + usend.pin], 0
     jne     .named
     call    up_dispatch
@@ -2540,6 +2548,8 @@ up_dispatch:
     mov     rdi, r12
     call    up_fail_request
 .out:
+    mov     rdi, rbx
+    call    ha_idle_tell                    ; (C5) what idles here now that it was placed, or was not
     add     rsp, 16
     pop     r15
     pop     r14
@@ -4617,6 +4627,8 @@ stream_drop:
     jmp     .out
 .ended:
     lock or dword [r12 + usend.stream], UST_FINAL
+    mov     rdi, rbx
+    call    up_ending                       ; (C5) before its caller hears of it
     mov     rdi, [r12 + usend.context]
     xor     esi, esi                        ; no octets: the caller gave them up
     xor     edx, edx
@@ -4657,6 +4669,7 @@ stream_answer:
     test    r13d, r13d
     jz      .status
     lock or dword [r12 + usend.stream], UST_FINAL
+    call    up_ending                       ; (C5) (rdi) before the reader hears of it
 .status:
     mov     rsi, [r12 + usend.lent]
     mov     rdx, [r12 + usend.lent_filled]
@@ -4926,6 +4939,8 @@ stream_push:
     jmp     .out
 .last:
     lock or dword [r12 + usend.stream], UST_FINAL
+    mov     rdi, rbx
+    call    up_ending                       ; (C5) before on_body hears of it
     mov     rdi, [r12 + usend.context]
     mov     rsi, [rbx + conn.rbuf]
     add     rsi, [rbx + UPX + upx.stream_from]
@@ -5973,31 +5988,9 @@ up_complete:
     add     rax, [rbx + conn.fields]
     mov     [rbx + UPX + upx.response + httpasm_client_response.trailers], rax
 .persistence:
-    xor     r14d, r14d                      ; 1: kept alive, (C5) 2: and pinned
-    mov     rax, [rbx + conn.rlen]
-    cmp     rax, [rbx + UPX + upx.consumed]
-    ja      .decided                        ; stray octets: the connection cannot be trusted
-    cmp     dword [rbx + conn.state], US_UNTIL_CLOSE
-    je      .decided
-    test    dword [rbx + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_KEEP_ALIVE
-    jz      .decided
-    cmp     dword [r12 + usend.close], 0
-    jne     .decided
-    mov     rax, [rbx + conn.worker]
-    cmp     dword [rax + worker.stopping], 0
-    jne     .decided
-    ; (C1) nor past its lifetime (httpasm_upstream_options.lifetime_ms, counted from its dial)
-    mov     rcx, [r13 + upool.upstream]
-    mov     ecx, [rcx + upstream.lifetime_ms]
-    test    ecx, ecx
-    jz      .keep
-    mov     rdx, [rax + worker.now_ms]
-    sub     rdx, [rbx + UPX + upx.born_ms]
-    cmp     rdx, rcx
-    jae     .past
-.keep:
-    mov     r14d, 1
-.decided:
+    mov     rdi, rbx
+    call    up_ending
+    mov     r14d, eax                       ; 1: kept alive, (C5) 2: and pinned
     cmp     qword [rbx + UPX + upx.pinned], 0
     jne     .pinned
 .told:
@@ -6048,11 +6041,6 @@ up_complete:
 .wait:
     call    ha_pin_wait                     ; (C5) idle but for the request that names it
     jmp     .reused
-.past:
-    ; (C5) Its lifetime ends a connection between two exchanges: a pinned one is still in the middle of its own.
-    cmp     qword [rbx + UPX + upx.pinned], 0
-    jne     .keep
-    jmp     .decided
 .pinned:
     ; (C5) Kept, its answer says the number (again: the head may have been parsed anew above); not kept, it says none, where it can still.
     test    r14d, r14d
@@ -6082,6 +6070,50 @@ up_complete:
     ret
 
 ; -----------------------------------------------------------------------------
+; up_ending: an answer is whole: whether its connection is kept alive after it. (Of up_complete until C5.) (C5) One that idles then says so
+;   here, before the answer's caller hears of its end: a program that asks one request after the other posts its next one at that moment
+;   (idle.asm). So a streamed body's last on_body is preceded by this, and up_complete, which comes after it, asks once more.
+;   In: rdi = conn (its answer whole: upx.consumed; the request still in upx.send). Out: eax = 1: kept alive; 0: it closes. Clobbers rax, rcx,
+;   rdx, rsi, rdi.
+; -----------------------------------------------------------------------------
+align 16
+up_ending:
+    mov     rax, [rdi + conn.rlen]
+    cmp     rax, [rdi + UPX + upx.consumed]
+    ja      .closes                         ; stray octets: the connection cannot be trusted
+    cmp     dword [rdi + conn.state], US_UNTIL_CLOSE
+    je      .closes
+    test    dword [rdi + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_KEEP_ALIVE
+    jz      .closes
+    mov     rax, [rdi + UPX + upx.send]
+    cmp     dword [rax + usend.close], 0
+    jne     .closes
+    mov     rax, [rdi + conn.worker]
+    cmp     dword [rax + worker.stopping], 0
+    jne     .closes
+    cmp     qword [rdi + UPX + upx.pinned], 0
+    jne     .kept                           ; (C5) its lifetime ends a connection between two exchanges: a pinned one is in the middle of its own
+    ; (C1) nor past its lifetime (httpasm_upstream_options.lifetime_ms, counted from its dial)
+    mov     rdx, [rdi + UPX + upx.pool]
+    mov     rcx, [rdx + upool.upstream]
+    mov     ecx, [rcx + upstream.lifetime_ms]
+    test    ecx, ecx
+    jz      .idles
+    mov     rax, [rax + worker.now_ms]
+    sub     rax, [rdi + UPX + upx.born_ms]
+    cmp     rax, rcx
+    jae     .closes
+.idles:
+    mov     rdi, rdx
+    call    ha_idle_soon                    ; (a leaf)
+.kept:
+    mov     eax, 1
+    ret
+.closes:
+    xor     eax, eax
+    ret
+
+; -----------------------------------------------------------------------------
 ; up_idle: a kept connection between two requests: onto its member's idle list, its timer the keep-alive. (Of up_complete until C5: an
 ;   unpinned connection joins the others here too, ha_pin_released.)
 ;   In: rdi = conn (on no list, its input empty; younger than its lifetime). Clobbers the caller-saved registers.
@@ -6094,6 +6126,8 @@ up_idle:
     mov     rbx, rdi
     mov     dword [rbx + conn.state], US_IDLE
     call    idle_push
+    mov     rdi, [rbx + UPX + upx.pool]
+    call    ha_idle_tell                    ; (C5)
     mov     rax, [rbx + UPX + upx.pool]
     mov     rax, [rax + upool.upstream]
     mov     esi, [rax + upstream.keepalive_ms]
@@ -6360,6 +6394,8 @@ up_close:
     mov     rcx, [rcx + upool.open]
     mov     eax, [rbx + UPX + upx.member]
     dec     dword [rcx + rax * 4]
+    mov     rdi, [rbx + UPX + upx.pool]
+    call    ha_idle_tell                    ; (C5) one that idled does no longer
     cmp     qword [rbx + UPX + upx.tunnel], 0
     je      .linked
     mov     rdi, rbx
@@ -6393,6 +6429,7 @@ up_retire:
 align 16
 idle_push:
     mov     rcx, [rdi + UPX + upx.pool]
+    inc     dword [rcx + upool.idle_all]
     mov     rcx, [rcx + upool.idle]
     mov     edx, [rdi + UPX + upx.member]
     lea     rcx, [rcx + rdx * 8]            ; its member's head
@@ -6409,6 +6446,8 @@ idle_push:
 ; idle_unlink: off its member's idle list. In: rdi = conn (on the list). Clobbers rax, rcx, rdx.
 align 16
 idle_unlink:
+    mov     rax, [rdi + UPX + upx.pool]
+    dec     dword [rax + upool.idle_all]
     mov     rax, [rdi + UPX + upx.prev_idle]
     mov     rcx, [rdi + UPX + upx.next_idle]
     test    rax, rax

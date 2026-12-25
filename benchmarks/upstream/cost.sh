@@ -7,14 +7,16 @@
 #                                                            length, and the difference of their totals over that of their requests, so nothing of the start or the end is in it.
 #                                                            Exact and repeatable, on a busy machine too. A dash: that library cannot send such a request.
 #        benchmarks/upstream/cost.sh time NAME=COMMIT...     microseconds a request, the client's CPU time and the wall's: paired rounds, the libraries in turns, the order turned from one round to
-#                                                            the next. The first library is the one that the others are compared with. Needs a quiet machine.
+#                                                            the next. The first library is the one that the others are compared with. Needs a quiet machine. And how many connections were
+#                                                            open at the end of a run.
 # COMMIT is anything git knows, or "here": the tree as it lies there. A commit's library is built once (benchmarks/.build/cost, not kept by git).
 #
 #   ROUNDS=15          time: how many rounds
 #   TOTAL=60000        time: requests of a run on open connections (a tenth of that where each is a dial)
-#   CLIENT_CPU=, SERVER_CPU=   time: the CPU of the client's one worker, and the server's; by default the last two that this process may use
+#   CLIENT_CPU=, SERVER_CPU=   time: the CPU of the client's worker, and the server's; by default the last two that this process may use. A list (0-3,8) for rows with more workers
+#   SERVER_WORKERS=1   the server's workers
 #   PORT=21433         the first of two ports
-#   KINDS="..."        only these rows: MODE/INFLIGHT[/close][/auth][/pin], cost.c's words
+#   KINDS="..."        only these rows: MODE/INFLIGHT[/close][/auth][/pin][/workers=N], cost.c's words
 # Needs Linux on x64, the .NET SDK, cc and openssl; count: valgrind.
 # Exit status: 0; 1 when something did not build, start or answer as it should; 2 for a wrong call.
 # =============================================================================
@@ -22,8 +24,8 @@ set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$here" || exit 2
 step="${1:-}"; shift || true
-case "$step" in count|time) ;; *) sed -n '2,25p' "$0"; exit 2 ;; esac
-[ $# -gt 0 ] || { sed -n '2,25p' "$0"; exit 2; }
+case "$step" in count|time) ;; *) sed -n '2,22p' "$0"; exit 2 ;; esac
+[ $# -gt 0 ] || { sed -n '2,22p' "$0"; exit 2; }
 work="$here/benchmarks/.build/cost"; port="${PORT:-21433}"
 mkdir -p "$work"
 export NuGetAudit=false
@@ -62,13 +64,13 @@ cc -O2 -std=c11 -D_DEFAULT_SOURCE -I "$ours/include" tests/interop/serve.c -L "$
 [ -f "$work/key.pem" ] || openssl req -x509 -newkey rsa:2048 -nodes -keyout "$work/key.pem" -out "$work/cert.pem" -subj /CN=localhost -days 30 2>/dev/null || exit 1
 mapfile -t cpus < <(taskset -pc $$ | sed 's/.*: //' | tr ',' '\n' | awk -F- '{ for (i = $1; i <= ($2 == "" ? $1 : $2); i++) print i }')
 server_cpu="${SERVER_CPU:-${cpus[-1]}}"; client_cpu="${CLIENT_CPU:-${cpus[-2]:-${cpus[-1]}}}"
-taskset -c "$server_cpu" "$work/serve" --port "$port" --workers 1 > "$work/serve1.log" 2>&1 & one=$!
-taskset -c "$server_cpu" "$work/serve" --port $((port + 1)) --workers 1 --cert "$work/cert.pem" --key "$work/key.pem" --h3 on --flight 4096 > "$work/serve2.log" 2>&1 & two=$!
+taskset -c "$server_cpu" "$work/serve" --port "$port" --workers "${SERVER_WORKERS:-1}" > "$work/serve1.log" 2>&1 & one=$!
+taskset -c "$server_cpu" "$work/serve" --port $((port + 1)) --workers "${SERVER_WORKERS:-1}" --cert "$work/cert.pem" --key "$work/key.pem" --h3 on --flight 4096 > "$work/serve2.log" 2>&1 & two=$!
 trap 'kill $one $two 2>/dev/null; wait $one $two 2>/dev/null' EXIT
 for _ in $(seq 100); do grep -q listening "$work/serve1.log" && grep -q listening "$work/serve2.log" && break; sleep 0.1; done
 kill -0 $one 2>/dev/null && kill -0 $two 2>/dev/null || { cat "$work/serve1.log" "$work/serve2.log" >&2; exit 1; }
 
-# run NAME KIND TOTAL [PREFIX...]: the client of a library sends that many requests of a kind; its line (wall and CPU, microseconds a request), or a dash where the library cannot.
+# run NAME KIND TOTAL [PREFIX...]: the client of a library sends that many requests of a kind; its line (wall and CPU, microseconds a request, and connections), or a dash where the library cannot.
 run() {
   local name=$1 kind=$2 total=$3 mode inflight at; shift 3
   IFS=/ read -r -a words <<< "$kind"; mode=${words[0]}; inflight=${words[1]}
@@ -116,10 +118,10 @@ names = sys.argv[2:]
 runs, bad = {}, 0
 for line in open(sys.argv[1]):
     r, kind, name, *rest = line.split()
-    if len(rest) != 2:
+    if len(rest) != 3:
         bad += 1
         continue
-    runs.setdefault(kind, {})[int(r), name] = float(rest[0]), float(rest[1])
+    runs.setdefault(kind, {})[int(r), name] = float(rest[0]), float(rest[1]), int(rest[2])
 for which, title in ((1, "CPU"), (0, "Wall")):
     print(f"\n| {title} time a request, us | " + " | ".join(names) + " | " + " | ".join(f"{n} over {names[0]}" for n in names[1:]) + " |")
     print("|---|" + "---:|" * (2 * len(names) - 1))
@@ -130,6 +132,11 @@ for which, title in ((1, "CPU"), (0, "Wall")):
             pairs = [each[r, n][which] / each[r, names[0]][which] for r in rounds if (r, n) in each and (r, names[0]) in each]
             cells.append(f"{statistics.median(pairs):.3f} ({min(pairs):.3f} to {max(pairs):.3f})" if pairs else "-")
         print(f"| {kind} | " + " | ".join(cells) + " |")
+print("\n| Connections open at the end, median (range) | " + " | ".join(names) + " |")
+print("|---|" + "---:|" * len(names))
+for kind, each in runs.items():
+    counts = [[v[2] for (_, n), v in each.items() if n == name] for name in names]
+    print(f"| {kind} | " + " | ".join(f"{statistics.median(c):g} ({min(c)} to {max(c)})" if c else "-" for c in counts) + " |")
 if bad:
     print(f"{bad} runs failed", file=sys.stderr)
     sys.exit(1)
