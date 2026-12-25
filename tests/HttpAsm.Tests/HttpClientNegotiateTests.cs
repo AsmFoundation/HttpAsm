@@ -252,7 +252,7 @@ public sealed partial class HttpClientNegotiateTests
         }
     }
 
-    /// <summary>A server that closes every connection in the middle: the conversation begins four times, as often as .NET's handler begins it, and then the request fails.</summary>
+    /// <summary>A server that closes every connection in the middle: the conversation begins four times, as often as .NET's handler begins it, and then the request fails, and says that the server went without an answer.</summary>
     /// <returns>The test.</returns>
     /// <remarks>.NET's begins anew only where it finds the connection closed before it sends: on a busy machine the close may come a moment later, and it gives up at once.</remarks>
     [Fact]
@@ -266,6 +266,11 @@ public sealed partial class HttpClientNegotiateTests
             Assert.StartsWith("HttpRequestException", run.Program, StringComparison.Ordinal);
             int connections = run.Requests.Max(r => r.Connection);
             Assert.Equal((which, 4), (which, which == SideBySideHandler.DotNet && connections is >= 1 and < 4 ? 4 : connections));
+            if (which != SideBySideHandler.DotNet)
+            {
+                // Whether the connection was found gone before a message was sent over it or went away under one: no answer came either way.
+                Assert.Equal((which, "HttpRequestException: ResponseEnded"), (which, run.Program));
+            }
         }
     }
 

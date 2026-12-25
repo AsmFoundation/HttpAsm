@@ -119,6 +119,10 @@ internal sealed unsafe class RawH3Origin : IDisposable
     /// it opens as the handshake ends, and a ticket comes first. Set it before the connection it is for begins.</summary>
     public bool TellsEarly { get; set; }
 
+    /// <summary>(C5) The error of QUIC's (RFC 9000 20.1) that each connection is closed with as soon as its first datagram came, inside its handshake (10.2.3: in an Initial packet). Null: none is. Set it before the connection it is
+    /// for begins.</summary>
+    public ulong? RefusesWith { get; set; }
+
     /// <summary>The empty SETTINGS most tests' control stream carries.</summary>
     public static (ulong Id, ulong Value)[] NoSettings { get; } = [];
 
@@ -452,6 +456,10 @@ internal sealed unsafe class RawH3Origin : IDisposable
         peer = new H3Peer(this, peers.Count + 1, accepted, from, first);
         peers.Add(peer);
         TellEarly(peer);
+        if (RefusesWith is { } error)
+        {
+            Assert.Equal(0, accepted.Close(error, application: false));
+        }
     }
 
     /// <summary>A connection's SETTINGS before its handshake ends, when they are asked for so (<see cref="TellsEarly"/>): with the datagram that

@@ -157,6 +157,12 @@ A refused server fails the request with the alert that ended the handshake in th
 no trusted root signs, `bad_certificate` for a certificate that names another host, `certificate_expired`. There is no
 option that accepts any certificate. [Validating certificates](certificates.md) has what the engine checks.
 
+**Some old servers that .NET's handler still talks to are refused.** HttpAsm speaks TLS 1.3, and TLS 1.2 as its rules stand
+today (RFC 9325): key exchange by ECDHE, AES-GCM or ChaCha20-Poly1305, and the extended master secret. A server that has
+nothing newer than CBC suites, or whose TLS library does not know the extended master secret (OpenSSL's does since 1.1.0, of
+August 2016), ends in `handshake_failure`, where .NET's handler goes by the system's OpenSSL and connects. No option changes that:
+[TLS 1.2](../architecture/tls/tls12.md) has the rules, each with its document.
+
 ## Response bodies
 
 `SendAsync` completes at the response's head, and the body follows as the caller reads it - the worker reads none of

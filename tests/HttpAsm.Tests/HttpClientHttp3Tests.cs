@@ -93,6 +93,32 @@ public sealed class HttpClientHttp3Tests
     /// <returns>The client (dispose it).</returns>
     private static HttpClient Theirs() => new(new SocketsHttpHandler { SslOptions = { RemoteCertificateValidationCallback = (_, _, _, _) => true } });
 
+    /// <summary>
+    /// (C5) A handshake over HTTP/3 that its server breaks off has the kind that .NET's handler gives it: one ended by a TLS alert is TLS's, one ended for a reason of QUIC's own is the connection's. (.NET's ConnectHelper reads a kind from the
+    /// exception: QUIC's AuthenticationException, which an alert makes, is a SecureConnectionError, and every other end of its handshake a ConnectionError.)
+    /// </summary>
+    /// <param name="error">The error that the server's CONNECTION_CLOSE has.</param>
+    /// <param name="kind">The kind.</param>
+    [Theory]
+    [InlineData(0x0150UL, HttpRequestError.SecureConnectionError)]                  // CRYPTO_ERROR with the alert internal_error
+    [InlineData(0x000aUL, HttpRequestError.ConnectionError)]                        // PROTOCOL_VIOLATION
+    [InlineData(0x0002UL, HttpRequestError.ConnectionError)]                        // CONNECTION_REFUSED
+    public async Task TellsWhoBrokeAHandshakeOff(ulong error, HttpRequestError kind)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        using var origin = new RawH3Origin((_, _) => { }) { RefusesWith = error };
+        using HttpClient client = Ours(pki.Root);
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"https://localhost:{origin.Port}/")
+        {
+            Version = HttpVersion.Version30,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        };
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, TestContext.Current.CancellationToken));
+        Assert.True(failure.HttpRequestError == kind, failure.ToString());
+        Assert.Null(origin.Failure);
+    }
+
     /// <summary>A GET with this version and policy: the answer's version and body, or the exception's type and its error.</summary>
     /// <param name="client">The client.</param>
     /// <param name="url">The URL.</param>
