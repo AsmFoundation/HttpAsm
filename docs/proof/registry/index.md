@@ -2,18 +2,18 @@
 
 Each document HttpAsm implements is pinned by its SHA-256, and every MUST, SHOULD and MAY in its text, with each grammar block, is a row of the requirement registry. A row is proven by a test that names it, deferred by a rule that gives its reason, or open. These pages are written by `specs/pages.cs` from the registry, the tests' names and the deferral rules, and change only when those do.
 
-**In all:** 103 documents, 5,678 rows: 3,285 proven, 2,285 deferred, 108 open. 13 documents give no rows: test data proves them.
+**In all:** 103 documents, 5,678 rows: 3,286 proven, 2,284 deferred, 108 open. 13 documents give no rows: test data proves them.
 
 ## Milestone 1: HTTP/1.1 and HTTP/2
 
 | Document | Title | Rows | Proven | Deferred | Open |
 |---|---|---:|---:|---:|---:|
-| [RFC 9110](rfc9110.md) | HTTP Semantics | 509 | 148 | 361 | 0 |
+| [RFC 9110](rfc9110.md) | HTTP Semantics | 509 | 149 | 360 | 0 |
 | [RFC 9112](rfc9112.md) | HTTP/1.1 | 160 | 119 | 41 | 0 |
 | [RFC 9113](rfc9113.md) | HTTP/2 | 302 | 230 | 72 | 0 |
 | [RFC 7541](rfc7541.md) | HPACK: Header Compression for HTTP/2 | 20 | 20 | 0 | 0 |
 | [RFC 6585](rfc6585.md) | Additional HTTP Status Codes | 12 | 2 | 10 | 0 |
-| **All** | | **1,003** | **519** | **484** | **0** |
+| **All** | | **1,003** | **520** | **483** | **0** |
 
 ## Milestone 2: TLS 1.3 and cryptography
 

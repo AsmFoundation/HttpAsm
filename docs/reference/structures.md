@@ -148,7 +148,7 @@ typedef struct httpasm_request {
 #define HTTPASM_ERROR_TE_NOT_CHUNKED        21  /* chunked missing, repeated, or not final */
 #define HTTPASM_ERROR_TE_UNKNOWN            22  /* a coding not implemented yet: 501 */
 #define HTTPASM_ERROR_EXPECT                23  /* an expectation other than 100-continue: 417 */
-#define HTTPASM_ERROR_FRAMING_FIELD         24  /* a writer was given a field it owns */
+#define HTTPASM_ERROR_FRAMING_FIELD         24  /* a writer was given a field it owns, or a TE but a request's "trailers" */
 #define HTTPASM_ERROR_STATUS                25  /* a status outside 100-599, or a bad status-line */
 #define HTTPASM_ERROR_CHUNK                 26  /* malformed chunked framing */
 #define HTTPASM_ERROR_AUTHORITY             27  /* an authority with octets Host may not hold */
