@@ -409,6 +409,7 @@ public sealed class H3ClientEdgesTests
     [InlineData("idle-timeout")]
     [InlineData("while-idle")]
     [InlineData("under-a-call")]
+    [InlineData("under-a-call-by-a-large-code")]
     [InlineData("after-a-breach")]
     [InlineData("stateless-reset")]
     [InlineData("goaway-while-idle")]
@@ -432,10 +433,10 @@ public sealed class H3ClientEdgesTests
                 case "stateless-reset":
                     s.SendStatelessReset();                                 // the request's answer
                     break;
-                case "under-a-call" when r.Path == "/b":
+                case "under-a-call" or "under-a-call-by-a-large-code" when r.Path == "/b":
                     // /a's answer out first: a connection that closes sends nothing it had queued but the close
                     s.Flush();
-                    Assert.Equal(0, s.Connection.Close(H3Codes.NoError, application: true));
+                    Assert.Equal(0, s.Connection.Close(name == "under-a-call" ? H3Codes.NoError : 1UL << 40, application: true));
                     break;
                 case "after-a-breach":
                     // the breach (DATA before any head: H3_FRAME_UNEXPECTED) in one datagram, the close in the next: the
@@ -496,11 +497,13 @@ public sealed class H3ClientEdgesTests
                 Assert.Equal(0, heard);
                 break;
             case "under-a-call":
+            case "under-a-call-by-a-large-code":
                 (string, string)[] none = [];
                 (int result, ClientResult[] answers) = client.SendMany([("GET", "/a", 0u, none), ("GET", "/b", 0u, none)]);
-                Assert.Equal(CodeError.Ended(H3Codes.NoError), result);
+                int ended = name == "under-a-call" ? CodeError.Ended(H3Codes.NoError) : CodeError.Ended(1UL << 40);  // (told as HTTPASM_ERROR_CODE_OTHER)
+                Assert.Equal(ended, result);
                 Assert.Equal((0, "ok"), (answers[0].Result, answers[0].Text));
-                Assert.Equal(CodeError.Ended(H3Codes.NoError), answers[1].Result);
+                Assert.Equal(ended, answers[1].Result);
                 break;
             default:
                 Assert.Equal(CodeError.Broken(H3Codes.FrameUnexpected), client.Send("GET", "/").Result);

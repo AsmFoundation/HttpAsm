@@ -294,6 +294,50 @@ public sealed class UpstreamErrorCodeTests
     }
 
     /// <summary>
+    /// A server that sent two thousand PINGs and then reset the connection, before its client read the first of them: the acknowledgments find nobody. That is the end of the connection as any other reset, and no flood.
+    /// </summary>
+    [Fact]
+    public void HearsOfAResetBehindAThousandPings()
+    {
+        Platform.RequireLinuxX64();
+        using var open = new ManualResetEventSlim();
+        using var held = new ManualResetEventSlim();
+        using var gone = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            peer.Next();
+            peer.Sync();                                                    // (the client has our SETTINGS, and nothing of it is on its way)
+            open.Set();
+            Assert.True(held.Wait(10_000), "the worker was never held");
+            peer.SendRaw([.. Enumerable.Repeat(H2Peer.Frame(H2Peer.Ping, 0, 0, [1, 2, 3, 4, 5, 6, 7, 8]), 2_000).SelectMany(frame => frame)]);
+            peer.Abort();
+            gone.Set();
+        });
+        using var engine = new H2Engine();
+        nint upstream = UpstreamH2Tests.Upstream(origin.Port);
+        try
+        {
+            H2Call call = engine.Send(upstream, "GET", "/");
+            Assert.True(open.Wait(10_000, TestContext.Current.CancellationToken), "the request never came");
+            using (engine.Gather())
+            {
+                held.Set();
+                Assert.True(gone.Wait(10_000, TestContext.Current.CancellationToken), "the server never went");
+                Pause.AtLeast(20);
+            }
+
+            call.Wait();
+            Assert.Contains(call.Error, new[] { -104, -32 });               // ECONNRESET, EPIPE
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
     /// A server that pings all through a long upload, as gRPC's servers do to find their window, and reads what comes: its acknowledgments leave with the content, however many they are, though the content keeps the client's output from
     /// ever running empty. That is no flood. (The first count, of those written since the output was last empty, took it for one.)
     /// </summary>
@@ -358,6 +402,7 @@ public sealed class UpstreamErrorCodeTests
     [InlineData("GOAWAY 2", -(CodeError.ConnectionEnded + 0x2))]
     [InlineData("GOAWAY 0", -CodeError.ConnectionEnded)]
     [InlineData("GOAWAY 13", -UpstreamPinTests.Http11Required)]
+    [InlineData("GOAWAY 2147483648", -(CodeError.ConnectionEnded + CodeError.Other))]
     [InlineData("a GOAWAY cut short", -(CodeError.Protocol + 0x1))]
     [InlineData("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", -(CodeError.Protocol + 0x1))]
     [Requirement("RFC9113-3.4-9#1")]
