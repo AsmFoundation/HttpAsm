@@ -31,7 +31,8 @@ the request has one of its own. What the proxy says for itself, a 407 (Proxy Aut
    follow (`tunnel.asm` ends, and `upstream.asm` goes on where it goes on without a proxy).
 
 To the rest of the client all of this is one dial. One timer runs over it, `connect_timeout_ms`, to the end of the origin's own handshake. It
-has one place among its member's connections, and one cancel or stop ends it wherever it is.
+has one place among its member's connections, and one cancel or stop ends it wherever it is. (Where HTTP/2's requests share it, the cancel of
+the one that began it leaves it [five seconds more](upstream.md#connections).)
 
 **Any 2xx opens the tunnel,** whatever its Content-Length and Transfer-Encoding say (RFC 9112 6.3): the octet behind its head is the tunnel's first.
 .NET's own handler takes a 200 alone.

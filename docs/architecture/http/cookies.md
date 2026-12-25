@@ -37,7 +37,8 @@ must cover the host it came from. Nothing is above an address, in whatever form 
   to itself.
 - **Other public suffixes are the caller's to name.** A site under `co.uk` must not set a cookie for all of
   `co.uk`. No list of such domains comes with the library, because one built in is old before the program is;
-  a callback (`public_suffix`) asks the caller about every Domain of two labels or more.
+  a callback (`public_suffix`) asks the caller about every Domain of two labels or more. An absolute name's
+  trailing dot is left out: a Domain of `co.uk.` from `a.co.uk.` is asked about as `co.uk`.
 
 **Footgun:** without that callback, a server at `a.co.uk` can set a cookie that `b.co.uk` is sent.
 
@@ -71,6 +72,10 @@ names a time past their expiry.
 **Footgun:** a domain and each name below it are counted apart. A server whose name has twenty labels may set 180 cookies for each
 domain above it, and so push out what other servers set; .NET's `CookieContainer` has the same weakness. A program that keeps
 sessions and asks strangers' servers too uses two stores.
+
+**Footgun:** the second limit counts the cookies that name a domain. Browsers, whose number 180 is, count a whole
+site's, by their list of public suffixes. So a server with many names under its own keeps 180 for each here, and
+can push every other site's cookies out of a store. Give a server that you do not trust a store of its own.
 
 ## Readers take no lock
 

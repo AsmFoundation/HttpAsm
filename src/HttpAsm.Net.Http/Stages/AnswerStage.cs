@@ -4,33 +4,47 @@ using System.Net;
 namespace HttpAsm.Net.Http.Stages;
 
 /// <summary>
-/// (C5) The outermost stage of a handler without credentials, in the place of the codings' and the redirects': most answers need neither, and a stage that awaits each of them to find that out costs a request some
-/// thousand instructions. So this one awaits nothing. It hands the request to the connection's stage together with itself, and that one, which has the answer in its hands anyway, asks it one question
+/// (C5) A stage that <see cref="AnswerStage"/> stands around: it waits for the answer anyway, and has it in its hands before anybody above. The connection's, or the credentials' around that one, which sends a request as often as a server refuses it and alone knows which
+/// answer is the last.
+/// </summary>
+internal interface IAnswerSource
+{
+    /// <summary>Sends a request, and asks the stages above about its answer where it is in hand.</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="above">Whom to ask (<see cref="AnswerStage.Concerns"/>), and who goes on with an answer that concerns it (<see cref="AnswerStage.GoOnAsync"/>): behind all that this stage does with it, for it may lead to another place.</param>
+    /// <param name="async">False for a caller that blocks its own thread until the answer.</param>
+    /// <param name="cancellationToken">Cancels it.</param>
+    /// <returns>The answer that the caller gets.</returns>
+    /// <exception cref="HttpRequestException">A sending failed, or a stage's own work.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, AnswerStage above, bool async, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// (C5) The outermost stage of a handler, in the place of the codings' and the redirects': most answers need neither, and a stage that awaits each of them to find that out costs a request some
+/// thousand instructions. So this one awaits nothing. It hands the request to the stage inside those two together with itself, and that one, which has the answer in its hands anyway, asks it one question
 /// (<see cref="Concerns"/>); only an answer that leads on, or that is coded, goes through the stages' own work (<see cref="GoOnAsync"/>).
 /// </summary>
-/// <remarks>
-/// With credentials the chain is .NET's, one stage around the other: there a stage between these two and the connection sends the request again, and which answer is the last it alone knows.
-/// </remarks>
 internal sealed class AnswerStage : HttpMessageHandlerStage
 {
-    /// <summary>Sends the request, and asks this stage about its answer.</summary>
-    private readonly HttpConnectionHandler _connection;
+    /// <summary>Sends the request, and asks this stage about its answer: the connection's stage, or the credentials' where the handler has some.</summary>
+    private readonly IAnswerSource _source;
 
-    /// <summary>Goes where a 3xx leads, each later hop over the connection's stage without a question; null: none is followed.</summary>
+    /// <summary>Goes where a 3xx leads, each later hop over the same stage without a question; null: none is followed.</summary>
     private readonly RedirectHandler? _redirects;
 
     /// <summary>Undoes the last answer's codings; null: none is undone.</summary>
     private readonly DecompressionHandler? _codings;
 
     /// <summary>A stage for these two, one of them at the least: a handler that has neither sends to the connection's stage itself.</summary>
-    /// <param name="connection">Sends the request.</param>
-    /// <param name="redirects">The redirects' stage, around <paramref name="connection"/>; or null.</param>
+    /// <param name="source">Sends the request.</param>
+    /// <param name="redirects">The redirects' stage, around <paramref name="source"/>; or null.</param>
     /// <param name="codings">The codings' stage, around either; or null.</param>
-    internal AnswerStage(HttpConnectionHandler connection, RedirectHandler? redirects, DecompressionHandler? codings)
+    internal AnswerStage(IAnswerSource source, RedirectHandler? redirects, DecompressionHandler? codings)
     {
         Debug.Assert(redirects is not null || codings is not null);
 
-        _connection = connection;
+        _source = source;
         _redirects = redirects;
         _codings = codings;
     }
@@ -39,7 +53,7 @@ internal sealed class AnswerStage : HttpMessageHandlerStage
     internal override ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, bool async, CancellationToken cancellationToken)
     {
         _codings?.Ask(request);
-        return _connection.SendAsync(request, this, async, cancellationToken);
+        return _source.SendAsync(request, this, async, cancellationToken);
     }
 
     /// <summary>Whether an answer needs more than to be handed over: asked of every one, so a look at its status and one for the field that names codings.</summary>

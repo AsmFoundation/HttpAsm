@@ -41,9 +41,6 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
     /// <summary>Whether the handler's credentials stop at the first redirect (<see cref="RequestMarks.CredentialsWithheld"/>).</summary>
     private readonly bool _disableAuthOnRedirect;
 
-    /// <summary>The engine's pools, held for all the hops of a request; null where somebody around this stage does.</summary>
-    private readonly OriginPools? _pools;
-
     /// <summary>The texts and the room of one redirect are on the stack up to this many octets: enough for a request's URI and a Location of some 500 octets together.</summary>
     private const int OnStack = 2048;
 
@@ -52,9 +49,7 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
     /// <param name="innerHandler">Sends each hop.</param>
     /// <param name="disableAuthOnRedirect">Whether the handler's credentials are for the first hop alone: so where they name no place, being no
     /// <see cref="CredentialCache"/>, and would answer whatever server a redirect leads to.</param>
-    /// <param name="pools">The engine's pools, which <see cref="SendAsync"/> holds from the first hop to the last: a handler that is disposed between two of them still has an engine for the next one. Null where whoever sends holds them by himself,
-    /// as the connection's stage does that has an <see cref="AnswerStage"/> above it.</param>
-    public RedirectHandler(int maxAutomaticRedirections, HttpMessageHandlerStage innerHandler, bool disableAuthOnRedirect, OriginPools? pools = null)
+    public RedirectHandler(int maxAutomaticRedirections, HttpMessageHandlerStage innerHandler, bool disableAuthOnRedirect)
     {
         Debug.Assert(innerHandler != null);
         Debug.Assert(maxAutomaticRedirections > 0);
@@ -62,7 +57,6 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
         _maxAutomaticRedirections = maxAutomaticRedirections;
         _innerHandler = innerHandler;
         _disableAuthOnRedirect = disableAuthOnRedirect;
-        _pools = pools;
     }
 
     /// <inheritdoc/>
@@ -78,16 +72,8 @@ internal sealed class RedirectHandler : HttpMessageHandlerStage
     /// </remarks>
     internal override async ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, bool async, CancellationToken cancellationToken)
     {
-        _pools?.Enter();
-        try
-        {
-            HttpResponseMessage response = await _innerHandler.SendAsync(request, async, cancellationToken).ConfigureAwait(false);
-            return MayLeadOn(response.StatusCode) ? await FollowAsync(request, response, async, cancellationToken).ConfigureAwait(false) : response;
-        }
-        finally
-        {
-            _pools?.LetGo();
-        }
+        HttpResponseMessage response = await _innerHandler.SendAsync(request, async, cancellationToken).ConfigureAwait(false);
+        return MayLeadOn(response.StatusCode) ? await FollowAsync(request, response, async, cancellationToken).ConfigureAwait(false) : response;
     }
 
     /// <summary>Goes where an answer leads, and on from there: the stage's work, begun with an answer that somebody else waited for (<see cref="AnswerStage"/>).</summary>

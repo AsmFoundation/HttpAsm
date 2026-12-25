@@ -947,7 +947,8 @@ client_receive:
 ;   closed or reset it -, as after any other end of it: the request was not sent, and a new
 ;   connection may have it, whatever its method. (Until 2026-12-25 this was -ECONNRESET too, which
 ;   says of a request that left that the server may have acted on it: no caller could tell the two
-;   apart.) -EPROTO when it sent octets no request asked for (the connection closes; they are never
+;   apart.) (C5) And when the time for which the server keeps an idle one is over but for a second, where its answers say how
+;   long that is (Keep-Alive: timeout=N). -EPROTO when it sent octets no request asked for (the connection closes; they are never
 ;   read as a response): not sent either.
 ;   Octets that follow a response close the connection the same way, after that response is
 ;   returned (RFC 9112 9.2).
@@ -1024,6 +1025,14 @@ httpasm_client_send:
     ; tells the caller it was never sent, so retrying it on a new connection is safe. One non-blocking
     ; peek; the usual answer is EAGAIN. HTTPS: the records read instead (ct_idle), which the
     ; server may send while idle - tickets, KeyUpdates - with the same answers for the rest.
+    ; (C5) A server that said how long it keeps an idle connection (Keep-Alive: timeout=N) is taken at its word, less a second:
+    ; its close may be on its way by then and would meet this request, so the connection is as good as gone before it.
+    cmp     qword [rbx + client.idle_until], 0
+    je      .in_time
+    call    ha_clock_ms
+    cmp     rax, [rbx + client.idle_until]
+    jae     .gone
+.in_time:
     cmp     qword [rbx + client.tls], 0
     je      .peek
     call    ct_idle
@@ -1335,6 +1344,7 @@ httpasm_client_send:
     pxor    xmm0, xmm0
     movdqu  [rbx + client.chunked], xmm0
     movdqu  [rbx + client.chunked + 16], xmm0
+    mov     dword [rbx + client.chunked + httpasm_h1_chunked.flags], HTTPASM_CHUNKED_PADDED ; (C5) an answer's sizes may be padded
     mov     rax, [rsp + S_HEAD]
     mov     [rsp + S_BODY_END], rax
 .chunk:
@@ -1386,7 +1396,7 @@ httpasm_client_send:
     mov     qword [rsp + S_SCAN], 0
     mov     dword [rsp + S_LIMITS + httpasm_h1_limits.max_head], 0
     mov     dword [rsp + S_LIMITS + httpasm_h1_limits.max_target], 0
-    mov     dword [rsp + S_LIMITS + httpasm_h1_limits.reserved], 0
+    mov     dword [rsp + S_LIMITS + httpasm_h1_limits.flags], HTTPASM_H1_JOIN_FOLDS
     mov     dword [rsp + S_NO_ROOM], 0
     mov     eax, HA_CLIENT_FIELDS
     sub     eax, [r15 + httpasm_client_response.head + httpasm_response_head.field_count]
@@ -1489,7 +1499,26 @@ httpasm_client_send:
     test    dword [r15 + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_KEEP_ALIVE
     jz      .hang_up
     test    dword [rsp + S_REQUEST + httpasm_request.flags], HTTPASM_REQUEST_CLOSE
-    jz      .done
+    jnz     .hang_up
+    ; (C5) How long the server waits for another (Keep-Alive: timeout=N), less a second, counts from now on. What an earlier answer
+    ; said of it holds where this one says nothing, as with .NET's client.
+    movzx   r12d, word [r15 + httpasm_client_response.head + httpasm_response_head.idle_seconds]
+    test    r12d, r12d
+    jnz     .waits
+    mov     r12d, [rbx + client.idle_seconds]
+    test    r12d, r12d
+    jz      .done                           ; it never said
+.waits:
+    mov     [rbx + client.idle_seconds], r12d
+    dec     r12d
+    jz      .no_time
+    imul    r12d, r12d, 1000
+    call    ha_clock_ms
+    add     rax, r12
+    mov     [rbx + client.idle_until], rax
+    jmp     .done
+.no_time:                                   ; a second less is none: the caller hears it as of a server that closes
+    and     dword [r15 + httpasm_client_response.head + httpasm_response_head.flags], ~HTTPASM_RESPONSE_HEAD_KEEP_ALIVE
 .hang_up:
     call    client_hangup
 .done:

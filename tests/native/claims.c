@@ -8,23 +8,27 @@
  *   posts at once    a post stands before an instruction, a second one is made, whole; the first goes on, stands before a later one, and a third is made. For every two of its instructions from the
  *                    one on that takes its turn: what comes before is known to nobody else. With something idle for each of them, at one worker and at several, and with too little; the other requests
  *                    left on their way, or with the origin before the first goes on, so that their workers have told all there is to tell.
- *   a close          the origin closes an idle connection, and the worker that had told of it stands before an instruction of its handling of that, while two requests are posted for what is left.
+ *   a close          the origin closes an idle connection, and the worker that had told of it stands before an instruction of its handling of that, while two requests are posted for what is left;
+ *                    or one is posted as the worker begins, which goes for the connection that is closed already, and the other while it stands, when it may have taken back what it had told.
  *   the first two    an upstream's counts are made by the first worker that a request comes to. That one stands before each instruction of its request's way until they are made, while another
  *                    worker's first request comes and is sent.
  *
  * For each order: every request is answered; there is a connection more for each request that found none idle, and no other; and then each count is what idles there, no less and no more. The counts are
  * read where they are: the library asks this program for their memory (posix_memalign).
  *
- * What a single instruction does without its lock prefix no order of instructions shows. So at last the CPUs are let loose: two workers that make an upstream's counts at the same time, over and
- * over; and eight requests under way at all times, each next one posted from the callback that ends the one before, on four workers, with an origin that keeps its connections, and with one that closes
- * them after some answers. Then the same must hold: never more connections than requests, and in the end each count what idles there.
+ * What a single instruction does without its lock prefix no order of instructions shows. So at last the CPUs are let loose: four workers that make an upstream's counts at the same time, over and
+ * over; and storms, requests under way at all times on four workers, each next one posted from the callback that ends the one before: eight at a time; four at a time over eight connections, so that
+ * any worker's count may be taken from while that worker adds to it; and eight again to an origin that closes its connections after some answers. Then the same must hold: never more connections than
+ * requests, and in the end each count what idles there.
  *
  * How one is made to stand: its thread runs with the trap flag, SIGTRAP after every instruction, whose handler counts those of the library, and at the one that is meant does what the others do. A
  * post made there is another thread's as far as the library can tell: no call of it asks who calls, and before an instruction of the library's nobody is inside the C library. A post is stepped from
  * an int3 on, which this program puts where it takes its turn: the thousand instructions before that go at their own speed. A worker is reached by a signal of its own while it waits for events.
  * A control comes first, which must fail: something taken by a look, and a write that asks nobody whether it is still there. Some order takes it twice.
  *
- * Usage: claims [epoll|uring [STRIDE]]     the client's backend; every STRIDE-th second stand (3 unless said; 1: all of them)
+ * Usage: claims [epoll|uring [STRIDE [REQUESTS]]]
+ *   STRIDE    every STRIDE-th second stand, 3 unless said: no moment between a look at a count and what is made of it is shorter than three instructions, so none is passed over; 1: all of them
+ *   REQUESTS  how many a chain of a storm's has, 10,000 unless said
  * Exit status: 0; 1 when an order failed (printed: which, and where one stood); 2 on a setup error.
  * Build: tests/native/build.sh.
  */
@@ -67,11 +71,12 @@ enum {
     INT3 = 0xCC,
     PAGE = 4096,
     TRACE_MOST = 1 << 14,
-    PATIENCE = 3000,            /* ms: for what comes by itself after a request's end */
+    LOOKS = 1000,               /* for what comes by itself after a request's end: so many times the others are let go on, */
+    PATIENCE = 5000,            /* and then so many times a millisecond is slept */
     ANSWER_WITHIN = 5000,       /* ms */
     ALARM = 900,                /* s: a run that takes longer hangs */
-    FIRSTS = 2000,              /* upstreams whose counts two workers make at the same time */
-    STORM = 15000,              /* each chain's requests */
+    FIRSTS = 2000,              /* upstreams whose counts all workers make at the same time */
+    CLOSES = 5,                 /* a storm's origin that closes connections does so behind every so many-th answer */
 };
 #define NEVER LONG_MAX
 
@@ -86,6 +91,7 @@ static struct {
     atomic_long at;                             /* instructions of the text's so far */
     atomic_long stand[STANDS];                  /* it stands before these, the first and the second; NEVER: before none */
     atomic_int stood;                           /* how many times it has */
+    atomic_int gone_on;                         /* and how many of these are over: what the others do there is done */
     uint8_t *where[STANDS];                     /* and where, for a report */
     void (*meanwhile)(void);                    /* what others do then */
     uint8_t **trace;                            /* each instruction's address goes here, or NULL */
@@ -112,6 +118,18 @@ static _Noreturn void unready(const char *what, long long said)
 {
     fprintf(stderr, "claims: %s: %s: %lld (errno %d)\n", running, what, said, errno);
     exit(2);
+}
+
+/* patient: a moment for the others, whose work is waited for; 0 when there were enough of them. They are counted, not timed: a machine that stood still for three seconds has not let the others go on
+ * either, and it is the one that waits who wakes first. */
+static int patient(int *moments)
+{
+    static const struct timespec millisecond = { 0, 1000000 };
+    if (++*moments <= LOOKS)
+        sched_yield();
+    else
+        nanosleep(&millisecond, NULL);
+    return *moments < LOOKS + PATIENCE;
 }
 
 static int64_t milliseconds(void)
@@ -280,8 +298,8 @@ static sem_t ended;                             /* one for each request that is 
 /* httpasm_upstream_done_fn. A chain's next request is posted here, on the worker, which is the first moment at which there can be one. */
 static void done(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error);
 
-/* post: request number i, to an upstream. Whoever is stepped may be made to call this. */
-static void post(httpasm_upstream *to, int i)
+/* post_for: request number i, to an upstream, whose end answers. */
+static void post_for(httpasm_upstream *to, int i, httpasm_upstream_done answers)
 {
     static const char targets[] = "/0/1/2/3/4/5/6/7";
     httpasm_request request;
@@ -292,10 +310,13 @@ static void post(httpasm_upstream *to, int i)
     request.target_length = 2;
     request.authority = (const uint8_t *)"origin.test";
     request.authority_length = 11;
-    int r = httpasm_upstream_post(server, to, &request, NULL, 0, done, &requests[i]);
+    int r = httpasm_upstream_post(server, to, &request, NULL, 0, answers, &requests[i]);
     if (r != 0)
         failed("a post was refused: %d", r);
 }
+
+/* post: the same, and done() hears of its end. Whoever is stepped may be made to call this. */
+static void post(httpasm_upstream *to, int i) { post_for(to, i, done); }
 
 static void done(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
 {
@@ -382,6 +403,19 @@ static void turn_to(long w)
         skip_turn();
 }
 
+/* state_of_the_stepped: what worker 0 does now, as the kernel says it: 'S', it sleeps. */
+static char state_of_the_stepped(void)
+{
+    char line[256];
+    FILE *state = fopen(state_of_stepped, "r");                 /* "TID (name) S ..." */
+    const char *end = state != NULL && fgets(line, sizeof line, state) != NULL ? strrchr(line, ')') : NULL;
+    if (state != NULL)
+        fclose(state);
+    if (end == NULL)
+        unready(state_of_stepped, 0);
+    return end[2];
+}
+
 /* idle_at: how many connections worker w has; between orders all of them idle. */
 static int idle_at(int w)
 {
@@ -401,8 +435,7 @@ static int idle_in_all(void)
 /* settled: once all is quiet each count is what idles there, and there were so many connections in all. */
 static void settled(long expected)
 {
-    int64_t until = milliseconds() + PATIENCE;
-    for (unsigned tries = 1;; tries++) {
+    for (int moments = 0;;) {
         const volatile uint8_t *c = counts();
         int right = c != NULL, idle[WORKERS];
         for (int w = 0; w < WORKERS; w++) {
@@ -411,13 +444,11 @@ static void settled(long expected)
         }
         if (right)
             break;
-        if (milliseconds() > until) {
+        if (!patient(&moments)) {
             if (c == NULL)
                 failed("there are no counts, or two workers' own");
             failed("the counts are %d %d %d %d, and %d %d %d %d connections idle there", c[0], c[1], c[2], c[3], idle[0], idle[1], idle[2], idle[3]);
         }
-        if (tries % 64 == 0)
-            sched_yield();
     }
     if (accepted != expected)
         failed("%+ld connections more or fewer than there had to be", accepted - expected);
@@ -426,7 +457,6 @@ static void settled(long expected)
 /* close_one: the origin closes an idle connection of worker w's, and then the client does. */
 static void close_one(int w)
 {
-    int64_t until = milliseconds() + PATIENCE;
     long before = gone;
     int i = 0;
     while (i < CONNECTIONS && (connections[i].socket < 0 || !pthread_equal(connections[i].thread, thread_of[w])))
@@ -434,11 +464,9 @@ static void close_one(int w)
     if (i == CONNECTIONS)
         failed("no connection idles at worker %d", w);
     shut(&connections[i]);
-    while (gone == before) {
-        if (milliseconds() > until)
-            failed("the client never closed a connection that the origin had closed");
-        sched_yield();
-    }
+    for (int moments = 0; gone == before;)
+        if (!patient(&moments))
+            failed("the client never closed a connection that the origin had closed (its worker: %ld instructions, state %c)", (long)steps.at, state_of_the_stepped());
 }
 
 /* arrange: so many connections idle at each worker. One more at a worker: as many requests at once as idle in all, and one that finds none, in that worker's turn. */
@@ -497,6 +525,7 @@ static void on_trap(int signal, siginfo_t *info, void *context)
             steps.where[stood] = at;
             atomic_store(&steps.stood, ++stood);
             steps.meanwhile();
+            atomic_store(&steps.gone_on, stood);
             errno = saved;
             if (stood == STANDS || atomic_load(&steps.stand[stood]) == NEVER)
                 registers[REG_EFL] &= ~(greg_t)TRAP_FLAG;       /* the rest at its own speed */
@@ -534,39 +563,37 @@ static void stand_before(long first, long second, void (*meanwhile)(void))
 {
     atomic_store(&steps.at, 0);
     atomic_store(&steps.stood, 0);
+    atomic_store(&steps.gone_on, 0);
     atomic_store(&steps.stand[0], first);
     atomic_store(&steps.stand[1], second);
     steps.meanwhile = meanwhile;
 }
 
 /* still: waits until the stepped worker waits for events: the kernel says that it sleeps, and its count is the same before and after. (That it stands still for a while says nothing on a machine that
- * is busy.) Returns the count. */
+ * is busy. Nor is it at rest while it stands: what is done there may wait for something, too.) Returns the count. */
 static long still(void)
 {
     static const struct timespec moment = { 0, 20000 };
     for (;; nanosleep(&moment, NULL)) {
         long at = atomic_load(&steps.at);
-        char line[256];
-        FILE *state = fopen(state_of_stepped, "r");             /* "TID (name) S ..." */
-        const char *end = state != NULL && fgets(line, sizeof line, state) != NULL ? strrchr(line, ')') : NULL;
-        if (state != NULL)
-            fclose(state);
-        if (end == NULL)
-            unready(state_of_stepped, 0);
-        if (end[2] == 'S' && atomic_load(&steps.at) == at)
+        if (state_of_the_stepped() == 'S' && atomic_load(&steps.at) == at && atomic_load(&steps.gone_on) == atomic_load(&steps.stood))
             return at;
     }
 }
 
-/* stood_in_the_end: whether the stepped worker came to its stand, now that it has done what it had to do; if not, it is stepped no longer. */
-static int stood_in_the_end(void)
+/* stood_in_the_end: whether the stepped worker came to its stand, or its last one, now that it has done what it had to do; if not, it is stepped no longer. What the others do there is done when this
+ * returns: the rest is this thread's to do then. (Until 2026-12-25 it returned as the worker came to its stand, and the post that was being made there was made once more here, now and then, on a machine
+ * that was busy: a request more, and a connection for it, that no rule of the library's had asked for.) */
+static int stood_in_the_end(int last)
 {
-    if (steps.stood == 0 && still() <= steps.stand[0]) {        /* (the same: it would stand before the first thing it does next) */
-        atomic_store(&steps.stand[0], NEVER);
-        if (steps.stood == 0)
+    if (steps.stood <= last && still() <= steps.stand[last]) {  /* (the same: it would stand before the first thing it does next) */
+        atomic_store(&steps.stand[last], NEVER);
+        if (steps.stood <= last)
             pthread_kill(thread_of[0], SIGUSR2);
     }
-    return steps.stood;
+    while (atomic_load(&steps.gone_on) < atomic_load(&steps.stood))
+        sched_yield();
+    return steps.stood > last;
 }
 
 /* ---- Posts at once. */
@@ -676,50 +703,69 @@ static void posts_at_once(long stride)
 
 /* ---- A close, and the first two workers. */
 
-/* two_posts: what others do while a worker stands that closes a connection. */
-static void two_posts(void)
+struct closing {
+    const char *name;
+    int idle[WORKERS];          /* what idles before; one of worker 0's closes */
+    int turn;                   /* the first post's */
+    int apart;                  /* it is made as the worker hears of the close, and the second one where it stands; else both are made there */
+    int dials;                  /* how many of the two find nothing, whatever the order */
+};
+static const struct closing closing_ways[] = {
+    { "one of three connections closes, two posts together", { 3, 0, 0, 0 }, 1, 0, 0 },
+    { "the only connection closes, two posts together", { 1, 0, 0, 0 }, 1, 0, 2 },
+    { "one connection of two workers' closes, a post for it, and another", { 1, 1, 0, 0 }, 2, 1, 1 },
+};
+
+/* rest_of_two, one_of_two: what others do while a worker stands that closes a connection. */
+static void rest_of_two(void)
 {
-    post(upstream, 0);
-    post(upstream, 1);
-    next = 2;
+    while (next < 2)
+        post(upstream, next++);
+}
+static void one_of_two(void)
+{
+    if (next < 2)
+        post(upstream, next++);
 }
 
-/* close_order: worker 0 has so many idle, one of which the origin closes; the worker stands before the instruction-th of what it does about that. Returns whether it stood. */
-static int close_order(int idle, long instruction)
+/* close_order: the worker stands before the instruction-th of what it does about its connection's close. Returns whether it stood. */
+static int close_order(const struct closing *way, long instruction)
 {
-    snprintf(running, sizeof running, "one of %d idle connections closes, and two posts come, before the worker's instruction %ld", idle, instruction);
-    const int at_first[WORKERS] = { idle };
-    arrange(at_first);
-    turn_to(1);
+    snprintf(running, sizeof running, "%s, before the worker's instruction %ld", way->name, instruction);
+    arrange(way->idle);
+    turn_to(way->turn);
     long before = accepted;
     prepare(2, 0);
     atomic_store(&gate, 2);
     next = 0;
-    stand_before(NEVER, NEVER, two_posts);
+    stand_before(NEVER, NEVER, way->apart ? one_of_two : rest_of_two);
     pthread_kill(thread_of[0], SIGUSR1);
     while (steps.at == 0)                                       /* (the signal woke it) */
         sched_yield();
-    atomic_store(&steps.stand[0], still() + instruction);       /* (it waits for events again: its count goes on with this one) */
+    long begins = still();                                      /* it waits for events again: its count goes on with this one */
+    if (way->apart)
+        atomic_store(&steps.stand[1], begins + 1 + instruction);
+    atomic_store(&steps.stand[0], way->apart ? begins : begins + instruction);
     close_one(0);
-    int stood = stood_in_the_end();
-    if (stood == 0)
-        two_posts();
+    int stood = stood_in_the_end(way->apart);
+    rest_of_two();
     posts += 2;
     finish(2);
-    settled(before + (idle - 1 < 2 ? 2 - (idle - 1) : 0));
+    settled(before + way->dials);
     return stood;
 }
 
-/* closes: that worker before each of its instructions, from its wait for events to its next one. */
-static void closes(int idle)
+/* closes: that worker before each of its instructions, from its wait for events to its next one, or before so many of them. Returns how many there were. */
+static long closes(const struct closing *way, long most)
 {
     int64_t begun = milliseconds();
     long orders = 0;
-    while (close_order(idle, orders))
+    while (orders < most && close_order(way, orders))
         orders++;
     if (orders < 50)
         unready("a worker's instructions for a close", orders);
-    printf("claims: one of %d idle connections closes: %ld orders of its worker's instructions with two posts, in %ld ms\n", idle, orders, (long)(milliseconds() - begun));
+    printf("claims: %s: %ld orders of its worker's instructions, in %ld ms\n", way->name, orders, (long)(milliseconds() - begun));
+    return orders;
 }
 
 static int made;                /* the counts were there before the other worker's first request was posted */
@@ -741,19 +787,15 @@ static void renew(void)
         httpasm_upstream_destroy(upstream);
         for (int w = 0; w < WORKERS; w++)
             skip_turn();
-        int64_t until = milliseconds() + PATIENCE;
+        int moments = 0;
         for (int i = 0; i < CONNECTIONS; i++)
-            while (connections[i].socket >= 0) {
-                if (milliseconds() > until)
+            while (connections[i].socket >= 0)
+                if (!patient(&moments))
                     failed("a connection outlived its upstream");
-                sched_yield();
-            }
         for (int i = 0; i < BLOCKS; i++)
-            while (atomic_load(&blocks[i]) != NULL) {
-                if (milliseconds() > until)
+            while (atomic_load(&blocks[i]) != NULL)
+                if (!patient(&moments))
                     failed("the counts outlived their upstream");
-                sched_yield();
-            }
     }
     upstream = make_upstream(port, 0);
 }
@@ -776,7 +818,7 @@ static int first_order(long instruction)
     post(upstream, 0);
     while (steps.stood == 0 && atomic_load(&over[0]) == 0)
         sched_yield();
-    int stood = stood_in_the_end();                             /* (its request went out: what it does until the answer is the last that is looked at) */
+    int stood = stood_in_the_end(0);                            /* (its request went out: what it does until the answer is the last that is looked at) */
     if (stood == 0)
         post(upstream, 1);
     posts += 2;
@@ -785,7 +827,21 @@ static int first_order(long instruction)
     return stood;
 }
 
-/* firsts: the first worker before each of its instructions until it has made the counts; and then both at their own speed, many times. */
+/* together: a request that went nowhere is over, one on each worker: here they wait for each other, and then each posts one to the new upstream, whose turns are one for each worker again. So all of
+ * them are awake as their first request comes, and make its counts within a moment. */
+static atomic_int met;
+static void together(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
+{
+    (void)exchange;
+    (void)response;
+    (void)error;
+    atomic_fetch_add(&met, 1);
+    while (atomic_load(&met) < WORKERS)
+        sched_yield();
+    post(upstream, (int)((struct request *)context - requests));
+}
+
+/* firsts: the first worker before each of its instructions until it has made the counts; and then all of them at their own speed, many times. */
 static void firsts(void)
 {
     int64_t begun = milliseconds();
@@ -797,50 +853,54 @@ static void firsts(void)
     printf("claims: an upstream's first two requests: %ld orders of the first worker's instructions with the second's, in %ld ms\n", orders, (long)(milliseconds() - begun));
     begun = milliseconds();
     for (long i = 0; i < FIRSTS; i++) {
-        snprintf(running, sizeof running, "an upstream's first two requests at the same time, the %ld-th", i);
+        snprintf(running, sizeof running, "an upstream's first requests at the same time, the %ld-th", i);
         renew();
+        turn_to(0);
         long before = accepted;
-        prepare(2, 0);
-        atomic_store(&gate, 2);
-        post(upstream, 0);
-        post(upstream, 1);
-        posts += 2;
-        finish(2);
-        settled(before + 2);
+        prepare(WORKERS, 0);
+        atomic_store(&gate, WORKERS);
+        atomic_store(&met, 0);
+        for (int w = 0; w < WORKERS; w++)
+            post_for(nowhere, w, together);
+        posts += 2 * WORKERS;
+        finish(WORKERS);
+        settled(before + WORKERS);
     }
-    printf("claims: an upstream's first two requests at the same time: %d times in %ld ms\n", FIRSTS, (long)(milliseconds() - begun));
+    printf("claims: an upstream's first requests, one of each worker's, at the same time: %d times in %ld ms\n", FIRSTS, (long)(milliseconds() - begun));
 }
 
 /* ---- The storms. */
 
-/* storm: REQUESTS chains of STORM requests each, all under way together; the origin closes a connection behind every so many-th answer (0: behind none). */
-static void storm(int answers)
+/* storm: so many chains of requests, all under way together, over at least so many connections, which idle at the beginning; the origin closes one behind every so many-th answer (0: behind none). */
+static void storm(int chains, long each, int spread, int answers)
 {
-    snprintf(running, sizeof running, answers == 0 ? "a storm" : "a storm whose origin closes a connection behind every %d-th answer", answers);
+    snprintf(running, sizeof running, "a storm of %d chains over %d connections%s", chains, spread, answers != 0 ? ", which the origin closes now and then" : "");
     stand_before(NEVER, NEVER, NULL);
     renew();
+    const int a_piece[WORKERS] = { spread / WORKERS, spread / WORKERS, spread / WORKERS, spread / WORKERS };
+    arrange(a_piece);
     long before = accepted;
     int64_t begun = milliseconds();
-    prepare(REQUESTS, STORM - 1);
+    prepare(chains, each - 1);
     atomic_store(&gate, 1);
     atomic_store(&closing, answers);
-    for (int i = 0; i < REQUESTS; i++)
+    for (int i = 0; i < chains; i++)
         post(upstream, i);
-    for (int i = 0; i < REQUESTS; i++)
+    for (int i = 0; i < chains; i++)
         while (sem_wait(&ended) != 0)
             ;
     atomic_store(&closing, 0);
-    for (int i = 0; i < REQUESTS; i++)
+    for (int i = 0; i < chains; i++)
         if (requests[i].error != 0 || requests[i].status != 0)
             failed("a request of chain %d: error %d, status %d", i, requests[i].error, requests[i].status);
-    posts += (long)REQUESTS * STORM;
+    posts += chains * each;
     long took = (long)(milliseconds() - begun);
     struct timespec moment = { 0, 50000000 };
     nanosleep(&moment, NULL);                                   /* (what the origin closed is closed on both sides) */
-    settled(accepted);
-    if (idle_in_all() > REQUESTS || (answers == 0 && accepted > before + REQUESTS))
-        failed("%ld connections, of which %d are left, for %d requests at a time", accepted - before, idle_in_all(), REQUESTS);
-    printf("claims: %s: %d requests at a time, %ld in all, over %ld connections, in %ld ms\n", running, REQUESTS, (long)REQUESTS * STORM, accepted - before, took);
+    settled(answers == 0 ? before : accepted);
+    if (idle_in_all() > spread)
+        failed("%d connections are left, for %d requests at a time", idle_in_all(), chains);
+    printf("claims: %s: %ld requests in %ld ms, and %ld more connections\n", running, chains * each, took, accepted - before);
 }
 
 /* ---- The control. */
@@ -917,7 +977,7 @@ static int listen_on(uint16_t *where, int listens)
 int main(int argc, char **argv)
 {
     int uring = argc > 1 && strcmp(argv[1], "uring") == 0;
-    long stride = argc > 2 ? atol(argv[2]) : 3;
+    long stride = argc > 2 ? atol(argv[2]) : 3, each = argc > 3 ? atol(argv[3]) : 10000;
     struct sigaction action = { .sa_sigaction = on_trap, .sa_flags = SA_SIGINFO };
     sigaddset(&action.sa_mask, SIGUSR1);                        /* (one of these inside a trap's handler would find the handler's flags, not the thread's) */
     sigaddset(&action.sa_mask, SIGUSR2);
@@ -929,8 +989,8 @@ int main(int argc, char **argv)
     signal(SIGALRM, on_alarm);
     alarm(ALARM);
     setvbuf(stdout, NULL, _IOLBF, 0);           /* (a line is there when it is said, into a file too) */
-    if (stride < 1)
-        unready("the stride", stride);
+    if (stride < 1 || each < 1)
+        unready("the stride, or a chain's requests", stride);
     if (!control()) {
         fprintf(stderr, "claims: no order took the control's one twice: this check sees nothing\n");
         return 1;
@@ -969,11 +1029,14 @@ int main(int argc, char **argv)
         playing = &at_once[i];
         posts_at_once(stride);
     }
-    closes(3);
-    closes(1);
+    /* (Of the third way so many as the first has: a whole close. What the worker does then is the first post's dial.) */
+    long whole = closes(&closing_ways[0], NEVER);
+    closes(&closing_ways[1], NEVER);
+    closes(&closing_ways[2], whole);
     firsts();
-    storm(0);
-    storm(50);
+    storm(REQUESTS, each, REQUESTS, 0);
+    storm(REQUESTS / 2, each * 2, REQUESTS, 0);
+    storm(REQUESTS, each, REQUESTS, CLOSES);
     printf("claims: %s: no request but had its answer, no connection that was not needed, and each count what idles there\n", uring ? "io_uring" : "epoll");
     httpasm_server_stop(server);
     httpasm_server_destroy(server);

@@ -161,18 +161,9 @@ public sealed class HttpClientDecompressionMemoryTests
             }
         }
 
-        await Round();
-        long smallest = long.MaxValue;
-        for (int i = 0; i < 5; i++)
-        {
-            ulong before = Native.HeapInUse();
-            await Round();
-            smallest = Math.Min(smallest, (long)Native.HeapInUse() - (long)before);
-        }
-
         // (A decoder is 129,536 octets at the least, so a round that kept its twenty is 2.6 MB. What .NET itself holds until a collection - the origin's threads and sockets, one of each a connection - was
         // some 120,000 octets a round, measured with contents that were not coded as well.)
-        Assert.True(smallest < 1_000_000, $"the heap grew by {smallest} octets at least in each round of 20 contents");
+        await HeapRounds.AssertNoGrowthAsync(1_000_000, Round);
     }
 
     /// <summary>Begins to read contents, and keeps nothing of them but what it returns.</summary>

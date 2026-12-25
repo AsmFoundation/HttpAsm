@@ -277,7 +277,8 @@ struc ha_quic_stream
     .rec_end:           resq 1
     .held_last:         resd 1      ; (C4g) the last of its held chunks (chunk + 1; 0: none held): what comes past a
                                     ; gap comes in order, so its place is nearly always behind this one
-    .pad_c4h:           resd 1
+    .prev_send:         resd 1      ; (M5's client) the one before it in its send list (slot + 1), so that it can leave from
+                                    ; any place in it - while it is not the list's first: the first one's says nothing
     .credit_at:         resq 1      ; (C4h) when the last MAX_STREAM_DATA for half a window consumed went (us; 0: none
                                     ; yet, longer ago than two round trips): the next is timed from it (ha_quic_window_next)
     .pad5a:             resb 512 - 256 - 16 - 4 - 4 - 8 ; (the slot is 512 octets: HA_QUIC_STREAM_SHIFT)

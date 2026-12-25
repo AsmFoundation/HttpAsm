@@ -619,6 +619,50 @@ public sealed partial class HttpClientAuthenticationTests
         }
     }
 
+    /// <summary>A content that writes something else each time, as one that has the time in it.</summary>
+    private sealed class Changing : HttpContent
+    {
+        /// <summary>How often it was written.</summary>
+        private int times;
+
+        /// <inheritdoc/>
+        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context) => stream.WriteAsync(Encoding.ASCII.GetBytes($"written {++times} times")).AsTask();
+
+        /// <inheritdoc/>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Where a session is kept whose server wants contents covered, a request's first sending is covered already. A content that can be read once is sent then, though it was read for its digest before: it is kept in memory meanwhile. And one that writes something else each
+    /// time is sent as it was when it was hashed.
+    /// </summary>
+    /// <param name="which">Whose handler. (.NET's keeps no session.)</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.Workers)]
+    [InlineData(SideBySideHandler.Blocking)]
+    public async Task CoversAContentThatIsReadOnce(SideBySideHandler which)
+    {
+        Platform.RequireLinuxX64();
+        const string Fields = "WWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth-int\"\r\n";
+        byte[] octets = [.. Enumerable.Range(0, 70_000).Select(i => (byte)(i * 7))];
+        SideBySideRun run = await SideBySide.RunAsync(which, () => Asks(Fields), async (client, origin) =>
+        {
+            Assert.Equal("in", await client.GetStringAsync(origin, Ends));
+            using HttpResponseMessage once = await client.PostAsync(origin, new StreamContent(new ReadOnce(octets)), Ends);
+            using HttpResponseMessage changing = await client.PostAsync(origin, new Changing(), Ends);
+            return $"{(int)once.StatusCode} {(int)changing.StatusCode}";
+        }, h => (h.Credentials, h.PreAuthenticate) = (Right(), true));
+        Assert.Equal("200 200", run.Program);
+        Assert.Equal(["GET", "GET", "POST", "POST"], run.Requests.Select(r => r.Method));
+        Assert.Equal(octets, run.Requests[2].Body);
+        Assert.Equal("written 1 times"u8.ToArray(), run.Requests[3].Body);
+    }
+
     // ---- what goes unasked: PreAuthenticate
 
     /// <summary>A program's credentials by place: the server's port is known only once it listens, so the cache is filled by the program.</summary>
@@ -1199,6 +1243,44 @@ public sealed partial class HttpClientAuthenticationTests
             Assert.Equal("401 200 401 ", run.Program);
             Assert.Equal([false, false, true, false], run.Requests.Select(r => r.Header("Authorization") is not null));
         }
+    }
+
+    /// <summary>
+    /// A message that a redirect has changed names the last place from then on, and a program that sends messages itself (<see cref="HttpMessageInvoker"/>) may send it again as it is: straight to where a server pointed. Credentials that name no place stay away from there the
+    /// second time too, and whatever else that place answers is gone on with as ever.
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet)]
+    [InlineData(SideBySideHandler.Workers)]
+    [InlineData(SideBySideHandler.Blocking)]
+    public async Task WithholdsFromAMessageThatIsSentAgain(SideBySideHandler which)
+    {
+        Platform.RequireLinuxX64();
+        int asked = 0;
+        using var there = new ScriptedUpstream(_ => Interlocked.Increment(ref asked) switch
+        {
+            1 => Refused("WWW-Authenticate: Basic realm=\"r\"\r\n"),
+            2 => UpstreamReply.Raw("HTTP/1.1 302 Found\r\nLocation: /on\r\nContent-Length: 0\r\n\r\n"),
+            _ => UpstreamReply.Ok("there"),
+        });
+        using var here = new ScriptedUpstream(_ => UpstreamReply.Raw($"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{there.Port}/\r\nContent-Length: 0\r\n\r\n"));
+        using var client = new HttpMessageInvoker(which == SideBySideHandler.DotNet
+            ? new SocketsHttpHandler { Credentials = Right() }
+            : new HttpAsmHandler(new HttpAsmClientOptions { Credentials = Right(), Engine = which == SideBySideHandler.Workers ? HttpAsmClientEngine.Workers : HttpAsmClientEngine.Blocking }));
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{here.Port}/");
+        using (HttpResponseMessage first = await client.SendAsync(request, Ends))
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, first.StatusCode);
+        }
+
+        Assert.Equal(there.Port, request.RequestUri!.Port);
+        using HttpResponseMessage second = await client.SendAsync(request, Ends);
+        Assert.Equal("there", await second.Content.ReadAsStringAsync(Ends));
+        Assert.Equal(["/", "/", "/on"], there.Requests.Select(r => r.Target));
+        Assert.All(there.Requests, r => Assert.Null(r.Header("Authorization")));
+        Assert.Single(here.Requests);
     }
 
     // ---- the connection under it

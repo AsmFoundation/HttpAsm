@@ -6,6 +6,8 @@
 ; Rules, by registry row (specs/requirements.tsv):
 ;   - chunk-size = 1*HEXDIG, at most 16 digits and below 2^63: a larger numeral is refused,
 ;     never wrapped (RFC9112-7.1-3).
+;   - (M5's client, C5) whitespace after a chunk-size leads to a chunk-ext (its BWS), and to the line's end only where the
+;     state's flags say HTTPASM_CHUNKED_PADDED: an answer's, some servers padding their sizes, and no request's.
 ;   - chunk-ext is skipped (RFC9112-7.1.1-3: unrecognized extensions are ignored), up to
 ;     HA_CHUNK_MAX_EXTENSION octets per line (RFC9112-7.1.1-4 asks for a limit). It must not
 ;     hold a control character other than HTAB, so a CR or LF in it cannot split the line
@@ -337,7 +339,7 @@ httpasm_h1_chunked_decode:
     inc     r15
     jmp     .next
 
-.extension_bws:                             ; chunk-ext = *( BWS ";" ... ): whitespace, then ";"
+.extension_bws:                             ; chunk-ext = *( BWS ";" ... ): whitespace, then ";" - or a padded size's CR
     cmp     cl, ';'
     jne     .extension_bws_space
     mov     dword [rbx + httpasm_h1_chunked.state], HTTPASM_CHUNKED_EXTENSION
@@ -347,7 +349,10 @@ httpasm_h1_chunked_decode:
     je      .extension_octet
     cmp     cl, 9
     je      .extension_octet
-    jmp     .malformed                      ; "5 x" or "5 " CRLF: not chunk-ext's grammar
+    cmp     cl, 0x0D
+    jne     .malformed                      ; "5 x": not chunk-ext's grammar
+    test    dword [rbx + httpasm_h1_chunked.flags], HTTPASM_CHUNKED_PADDED
+    jz      .malformed                      ; "5 " CRLF: nor that, but a server's padding
 .to_size_lf:
     mov     dword [rbx + httpasm_h1_chunked.state], HTTPASM_CHUNKED_SIZE_LF
     inc     r15
@@ -447,6 +452,8 @@ httpasm_h1_chunked_decode:
 ;   Returns the section's length (>= 2: an empty section is just CRLF), 0 when incomplete
 ;   (*scan_from as in httpasm_h1_parse_request), or -400 (malformed, a bare LF, obs-fold) /
 ;   -431 (over limits->max_head octets, or more than limits->max_fields fields).
+;   (M5's client, C5) limits->flags may say HTTPASM_H1_JOIN_FOLDS, for an answer's section: each fold is made SP SP in buf and its
+;   field read whole, which a user agent MUST (RFC9112-5.2-6); a request's stays refused (RFC9112-5.2-4).
 ;   On a refusal edx also holds the rule (HTTPASM_ERROR_*: BARE_LF, HEAD_TOO_LARGE, or the one
 ;   ha_h1_fields named), which the C signature has no place for: httpasm_client_send returns it,
 ;   as its contract promises -HTTPASM_ERROR_* for an invalid response (it returned -400 and -431
@@ -472,6 +479,7 @@ httpasm_h1_parse_trailers:
     mov     [rsp + h1ctx.fields], r8
     mov     r8d, HA_H1_DEFAULT_MAX_HEAD
     mov     r13d, HA_H1_DEFAULT_MAX_FIELDS
+    mov     r15d, HA_H1_TRAILER
     test    r12, r12
     jz      .limits_set
     mov     eax, [r12 + httpasm_h1_limits.max_head]
@@ -480,6 +488,9 @@ httpasm_h1_parse_trailers:
     mov     eax, [r12 + httpasm_h1_limits.max_fields]
     test    eax, eax
     cmovnz  r13d, eax
+    test    dword [r12 + httpasm_h1_limits.flags], HTTPASM_H1_JOIN_FOLDS
+    mov     eax, HA_H1_ANSWER_TRAILER
+    cmovnz  r15d, eax
 .limits_set:
     mov     rdi, rbx
     mov     rcx, rdx                        ; scan_from
@@ -496,7 +507,7 @@ httpasm_h1_parse_trailers:
     mov     [rsp + h1ctx.head_end], rax
     mov     [rsp + h1ctx.max_fields], r13d
     mov     dword [rsp + h1ctx.count], 0
-    mov     dword [rsp + h1ctx.mode], HA_H1_TRAILER
+    mov     [rsp + h1ctx.mode], r15d
     mov     dword [rsp + h1ctx.seen], 0
     mov     dword [rsp + h1ctx.error], 0
     mov     dword [rsp + h1ctx.status], 0

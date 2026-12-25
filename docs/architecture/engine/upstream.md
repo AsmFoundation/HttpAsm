@@ -117,6 +117,11 @@ bursts keeps as many as its largest burst had requests.
   every post of the upstream goes to one worker, so there is one connection per origin, as .NET's handler keeps:
   `HttpAsmHandler`'s default, cheaper a request in every scenario measured. Requests past the server's stream limit
   wait for a stream, or open another connection (`HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS`, `_HTTP3_`).
+- **A dial that requests share outlives the one that began it by five seconds at most.** Requests that come while an HTTP/2 or HTTP/3 connection to their
+  server is on its way wait for that one. When the request that began it is cancelled it goes on, for it may serve the others yet, or whoever comes next. One that hangs
+  ends after five seconds all the same. That is nobody's failure: the requests that wait begin another, and none of them hears of it. .NET's handler has the
+  same rule. Without it a server that takes a connection and then says nothing would hold every later request to it, wherever no window is set
+  for a connect.
 - **A stream the server stalls fails alone,** at its own response window; a connection silent through a whole window is
   taken for dead, and its waiting requests go to a new one.
 - **A reader that waits holds back its own stream:** a streamed body's window is granted back as its reader takes octets,

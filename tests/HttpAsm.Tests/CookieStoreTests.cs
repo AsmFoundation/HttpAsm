@@ -246,6 +246,31 @@ public sealed class CookieStoreTests
     }
 
     /// <summary>
+    /// A host may be an absolute name ("a.co.example."), and a domain above it is one then, too. The caller's list writes no such name, so it is asked without the trailing ".": asked about "co.example." it would say no, and any server under it that is
+    /// reached by its absolute name - a redirect of its own is enough - would set a cookie for all the others.
+    /// </summary>
+    [Fact]
+    [Requirement("RFC6265-5.3-p2")]
+    public void AsksAboutAnAbsoluteSuffixWithoutItsDot()
+    {
+        Platform.RequireLinuxX64();
+        var asked = new List<string>();
+        using var pair = new Pair(isSuffix: d =>
+        {
+            asked.Add(d);
+            return d == "co.example";
+        });
+        Assert.Equal(SetCookieAnswer.PublicSuffix, pair.Receive("http://a.co.example./", "a=b; Domain=co.example."));
+        Assert.Equal("", pair.Write("http://b.co.example./"));
+        Assert.Equal(SetCookieAnswer.Kept, pair.Receive("http://b.a.co.example./", "a=b; Domain=.A.CO.Example."));
+        Assert.Equal(("a=b", ""), (pair.Write("http://c.a.co.example./"), pair.Write("http://c.a.co.example/")));
+        // the host that is the suffix itself keeps its cookie, for itself alone
+        Assert.Equal(SetCookieAnswer.Kept, pair.Receive("http://co.example./", "c=d; Domain=co.example."));
+        Assert.Equal(("c=d", ""), (pair.Write("http://co.example./"), pair.Write("http://b.co.example./")));
+        Assert.Equal(["a.co.example", "co.example"], asked.Distinct().Order(StringComparer.Ordinal));
+    }
+
+    /// <summary>
     /// Where a cookie is sent by its path (5.1.4, 5.4's step 1): the one it names, else the default-path of the request that brought it; the same path,
     /// one below it, and never one that only begins alike; a request's query is no part of its path.
     /// </summary>
@@ -627,6 +652,34 @@ public sealed class CookieStoreTests
         Assert.Equal(4, pair.List(null, 8000).Count);
     }
 
+    /// <summary>
+    /// The limit of a domain counts the cookies that name it, not a site's: a server with many names under its own keeps as many for each, and enough of them push every other site's cookies out of a full store (httpasm.h's footgun; browsers
+    /// count a site's, by their list of public suffixes).
+    /// </summary>
+    [Fact]
+    public void CountsWhatNamesADomainAndNotASite()
+    {
+        Platform.RequireLinuxX64();
+        using var pair = new Pair(maxCookies: 60, maxPerDomain: 10);
+        for (int i = 0; i < 20; i++)
+        {
+            pair.Receive($"https://{i}.other.example/", "sid=1; Secure", 1000);
+        }
+
+        const string host = "a.b.c.d.e.evil.example";
+        for (string domain = host; domain != "example"; domain = domain[(domain.IndexOf('.') + 1)..])
+        {
+            for (int i = 0; i < 15; i++)
+            {
+                Assert.Equal(SetCookieAnswer.Kept, pair.Receive($"https://{host}/", $"c{i}=1; Domain={domain}", 2000));
+            }
+        }
+
+        List<KeptCookie> kept = pair.List(null, 3000);
+        Assert.All(kept, cookie => Assert.EndsWith("evil.example", cookie.Domain, StringComparison.Ordinal));
+        Assert.Equal(Enumerable.Repeat(10, 6), kept.GroupBy(cookie => cookie.Domain).Select(cookies => cookies.Count()));
+    }
+
     /// <summary>What is longer than the store keeps is not kept at all, by its name and value together or by its path, its own or the default one; half of it
     /// would be another cookie.</summary>
     [Fact]
@@ -829,7 +882,33 @@ public sealed class CookieStoreTests
         Assert.Equal(4, pair.List(null, 6000).Count);
     }
 
-    /// <summary>A cookie that could not go out in a field and come back the same is none: every octet in every place, spaces at the ends, a ";", a "=" in the name, a
+    /// <summary>
+    /// Whatever answers made a store keep, its list fills another store with, and names for remove. So for a path with a ";" in it, which no Path attribute can say but a request's own can have ("/app;v=1/login", a servlet container's
+    /// "/app;jsessionid=1/"): the cookies of such a site that name no Path have it for theirs (5.1.4), sessions above all.
+    /// </summary>
+    /// <param name="target">The request's target.</param>
+    [Theory]
+    [InlineData("/app;v=1/login")]
+    [InlineData("/app;jsessionid=1/")]
+    [InlineData("/;/x")]
+    [InlineData("/a;b;c/d=e,f/g?h;i/j")]
+    [Requirement("RFC6265-5.1.4-p1")]
+    public void KnowsAgainWhateverAnswersBrought(string target)
+    {
+        Platform.RequireLinuxX64();
+        using Pair pair = new(), other = new();
+        Assert.Equal(SetCookieAnswer.Kept, pair.Receive($"https://a.example{target}", "sid=1"));
+        KeptCookie kept = Assert.Single(pair.List());
+        Assert.Equal(CookieModel.DefaultPath(target), kept.Path);
+        Assert.Contains(';', kept.Path);
+        Assert.Equal(SetCookieAnswer.Kept, other.Set(kept));
+        Assert.Equal(pair.List(), other.List());
+        Assert.Equal("sid=1", other.Write($"https://a.example{target}"));
+        Assert.True(pair.Remove(kept.Name, kept.Domain, kept.Path));
+        Assert.Equal("", pair.Write($"https://a.example{target}"));
+    }
+
+    /// <summary>A cookie that could not go out in a field and come back the same is none: every octet in every place, spaces at the ends, a ";" but in the path, a "=" in the name, a
     /// path that does not begin with "/", a domain of no name; and a flag nobody defined.</summary>
     [Fact]
     public void RefusesACookieThatCouldNotBeSent()
@@ -847,7 +926,7 @@ public sealed class CookieStoreTests
                 bool end = at is 0 or 4;
                 Assert.Equal(control || c is ';' or '=' || (space && end), store.Set(good with { Name = "name".Insert(at, $"{c}") }) == invalid);
                 Assert.Equal(control || c == ';' || (space && end), store.Set(good with { Value = "valu".Insert(at, $"{c}") }) == invalid);
-                Assert.Equal(control || c == ';' || (at == 0 && c != '/') || (space && end), store.Set(good with { Path = "/pat".Insert(at, $"{c}") }) == invalid);
+                Assert.Equal(control || (at == 0 && c != '/') || (space && end), store.Set(good with { Path = "/pat".Insert(at, $"{c}") }) == invalid);
                 Assert.Equal(control || c is ';' or ' ' || (space && end), store.Set(good with { Domain = "a.ex".Insert(at, $"{c}") }) == invalid);
             }
         }

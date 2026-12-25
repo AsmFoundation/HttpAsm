@@ -164,6 +164,7 @@ static int expected(uint8_t *buf, size_t n, httpasm_response_head *h, httpasm_fi
     }
     httpasm_h1_chunked state;
     memset(&state, 0, sizeof state);
+    state.flags = HTTPASM_CHUNKED_PADDED;       /* (M5's client, C5) as the client reads an answer's */
     size_t produced = 0;
     int64_t used = httpasm_h1_chunked_decode(&state, buf + at, n - at, &produced);
     if (used < 0 || state.state != HTTPASM_CHUNKED_TRAILERS)
@@ -171,7 +172,7 @@ static int expected(uint8_t *buf, size_t n, httpasm_response_head *h, httpasm_fi
     *body_length = produced;
     static httpasm_field trailers[HTTPASM_CLIENT_FIELDS];
     uint32_t count = 0;
-    httpasm_h1_limits trailer_limits = { .max_fields = HTTPASM_CLIENT_FIELDS - h->field_count };
+    httpasm_h1_limits trailer_limits = { .max_fields = HTTPASM_CLIENT_FIELDS - h->field_count, .flags = HTTPASM_H1_JOIN_FOLDS };
     size_t scan = 0;
     return httpasm_h1_parse_trailers(buf + at + used, n - at - (size_t)used, &scan, &trailer_limits, trailers, &count) > 0;
 }

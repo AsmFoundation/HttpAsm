@@ -1023,9 +1023,14 @@ httpasm_cookies_receive:
     call    ha_host_is_address
     test    eax, eax
     jnz     .domain_done
+    ; An absolute name's trailing "." is left out, as in an identity's: "a.co.uk." is below "co.uk.", which no list has, so it would say no.
     mov     rdi, [rbx + ck.context]
     lea     rsi, [rbp + cp.domain]
     mov     edx, [rbp + cp.length]
+    xor     eax, eax
+    cmp     byte [rsi + rdx - 1], '.'
+    sete    al
+    sub     rdx, rax                        ; (two labels: more than the "." is left)
     call    [rbx + ck.public_suffix]
     test    eax, eax
     jz      .domain_done
@@ -1156,7 +1161,7 @@ httpasm_cookies_set:
     ; its value: what a field may hold, but for the ";" that would end it
     mov     rsi, [rbp + cp.cookie + httpasm_cookie.value]
     mov     ecx, [rbp + cp.cookie + httpasm_cookie.value_length]
-    mov     edx, ';'
+    mov     edx, (';' << 8) | ';'
     call    ck_octets
     jc      .invalid
     ; one label is no domain to share: the cookie is that host's alone, as one it set itself would be
@@ -1220,7 +1225,7 @@ ck_given:
     mov     ecx, [rbp + cp.cookie + httpasm_cookie.name_length]
     test    ecx, ecx
     jz      .invalid
-    mov     edx, '='
+    mov     edx, (';' << 8) | '='
     call    ck_octets
     jc      .out
     mov     rsi, [rbp + cp.cookie + httpasm_cookie.domain]
@@ -1237,7 +1242,7 @@ ck_given:
     ja      .invalid
     mov     [rbp + cp.length], ecx
     mov     r12, rsi
-    mov     edx, ' '
+    mov     edx, (';' << 8) | ' '
     call    ck_octets
     jc      .out
     mov     rsi, r12
@@ -1257,7 +1262,9 @@ ck_given:
     jz      .invalid
     cmp     byte [rsi], '/'
     jne     .invalid
-    mov     edx, ';'
+    ; No Path attribute can say a ";", but a request's path can hold one ("/app;v=1/login"), and so the default-path of a cookie that names none: what the store has taken from
+    ; an answer it must know again.
+    xor     edx, edx                        ; (NUL, a control: refused anyway)
     call    ck_octets
     ret
 .invalid:
@@ -1266,7 +1273,7 @@ ck_given:
     ret
 
 ; ck_octets: CF set when a part of a cookie could not go into a field, or would not come back from a Set-Cookie value as it is: a control
-; character or a ";" in it, the octet in edx, or whitespace at an end. In: rsi = it, rcx = its octets (0: well). Clobbers the caller-saved registers.
+; character in it, one of the two octets in dl and dh, or whitespace at an end. In: rsi = it, rcx = its octets (0: well). Clobbers the caller-saved registers.
 align 16
 ck_octets:
     test    rcx, rcx
@@ -1284,7 +1291,7 @@ ck_octets:
     xor     r8d, r8d
 .octet:
     movzx   eax, byte [rsi + r8]
-    cmp     al, ';'
+    cmp     al, dh
     je      .bad
     cmp     al, dl
     je      .bad

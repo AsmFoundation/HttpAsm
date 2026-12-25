@@ -231,25 +231,23 @@ public sealed class HttpAsmHandler : HttpMessageHandler
             // Innermost first; .NET's order (HttpMessageHandlerStage's remarks). Each part of C5 puts its stage in its place here.
             var connection = _connection = new HttpConnectionHandler(engine, _names, proxy, proxyCredentials);
             HttpMessageHandlerStage stages = connection;
-            // -- credentials: around the connection, so that each hop of a redirect is challenged and answered on its own. (The outermost stage that sends more than once holds the engine meanwhile; the connection's does so where that is the
-            // answers' stage, below.)
-            var follows = _options.MaxRedirects > 0;
+            // -- credentials: around the connection, so that each hop of a redirect is challenged and answered on its own. (This stage or the connection's, whichever waits for the first answer, holds the engine until nothing more comes of it.)
             if (_options.Credentials is { } credentials)
-                stages = _authentication = new AuthenticationHandler(connection, credentials, _options.PreAuthenticate, follows ? null : engine.Pools);
+                stages = _authentication = new AuthenticationHandler(connection, credentials, _options.PreAuthenticate, engine.Pools);
 
             // -- redirects: around the credentials
             RedirectHandler? redirects = null;
-            if (follows)
-                stages = redirects = new RedirectHandler(_options.MaxRedirects, stages, disableAuthOnRedirect: _options.Credentials is not (null or CredentialCache), _options.Credentials is null ? null : engine.Pools);
+            if (_options.MaxRedirects > 0)
+                stages = redirects = new RedirectHandler(_options.MaxRedirects, stages, disableAuthOnRedirect: _options.Credentials is not (null or CredentialCache));
 
             // -- content codings: outermost, so that what a redirect or a challenge carried is never decoded
             DecompressionHandler? codings = null;
             if ((_options.Decompression & DecompressionHandler.Known) != 0)
                 stages = codings = new DecompressionHandler(_options.Decompression, _options.DecompressionIsSet, stages);
 
-            // -- and where no credentials stand between, one stage for both, which costs a request that needs neither one look
-            if (_options.Credentials is null && (redirects is not null || codings is not null))
-                stages = new AnswerStage(connection, redirects, codings);
+            // -- and one stage for both, which costs a request that needs neither one look, in the credentials' stage or in the connection's
+            if (redirects is not null || codings is not null)
+                stages = new AnswerStage((IAnswerSource?)_authentication ?? connection, redirects, codings);
 
             Volatile.Write(ref _stages, stages);
             return stages;

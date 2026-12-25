@@ -12697,8 +12697,8 @@ measures. What was decided before holds (2026-12-12): everything but the caller'
 
 **Where the code lives.** What only computes is the core's, without a system call or an allocation, and a function of the C ABI, so that any caller has it and a test can feed it every input: decoders, digests, the
 resolving of a reference, a challenge's and a cookie's grammar. What keeps connections is the workers' (`upstream.asm` and a file beside it for tunnels). The handler composes them, one file for each part, in the
-order .NET's has: content codings outermost, then redirects, then credentials, then the exchange, whose head carries the cookies; the proxy is chosen for each hop. A request that needs none of it pays for one look at the
-answer's status, and for nothing else.
+order .NET's has: content codings outermost, then redirects, then credentials, then the exchange, whose head carries the cookies; the proxy is chosen for each hop. A request that needs none of it pays for one look at its
+answer, beside the `await` that the exchange has anyway, and for no `await` of a stage's; where the program has credentials, for one of each stage. (What that comes to is counted: "C5, what a request pays that needs none of it".)
 
 **The handler's side begins as a copy of .NET's source** (the owner's word, 2026-12-24): dotnet/runtime at the tag v10.0.16 (e90aefe1), the release the tests run on, cloned to `refs/dotnet`, which git ignores - never decompiled. Its stages above the connection
 (`RedirectHandler.cs`, `DecompressionHandler.cs`, `AuthenticationHelper*.cs`, `HttpEnvironmentProxy*.cs` and what they use) come into `src/HttpAsm.Net.Http` as they are, under their MIT license and with its notice kept, in a commit of their own; then what computes in them is replaced by
@@ -12738,6 +12738,37 @@ C0 to C4 had left than in what C5 brought, and most of it was the library saying
   else out as it was thrown. The workers' engine had done so with a content that ends inside its first piece, and had put whatever came later into one: the same content's exception came out in two ways, by how much it
   had written. `RequestBody.ThrowFailure` is the one place for it now.
 - **What stays different on purpose:** a new connection that its server closes without a word is asked once and not four times; a reset is a `ResponseEnded` as a close is, where .NET says `Unknown`.
+
+**C5, what a request pays that needs none of it** (2026-12-25, branch `c5-h-redirects`: a421492f and 91561467). Each part had counted its own stage and found it small: an `await` more, a look at a status. But a handler that nobody set anything of, as most are, has all of them, and its requests took 27% more than at
+the end of C4. They take 5% less than then now. What is compared is once more what the client executes itself (`httpclient.sh` with COUNT=on, the middle of three rounds; one core of the lab's Xeon E5-2690 v2, 32 requests in flight, answers of 128 octets with two fields; `benchmarks/results/2026-12-25-0823-httpclient.md`), and beside
+it what a request leaves for the collector:
+
+| Own instructions a request, of a handler that nobody set anything of | `Workers` | KiB left | `Blocking` | `Workers`, HTTP/2 |
+|---|---:|---:|---:|---:|
+| .NET's handler, set to decode, which it does not do by itself | 22,807 | 2.7 | | 30,299 |
+| the end of C4 (280b7e55), with nothing of C5 | 16,952 | 2.4 | 16,642 | 19,682 |
+| C5's stages, one around the other (5bb2294e) | 21,600 | 2.8 | 22,345 | 24,730 |
+| B: one method around the sending, which looks for both a redirect and a coding | 20,226 | 2.7 | | 23,470 |
+| **A: the look where the answer is awaited anyway** (a421492f) | 19,214 | 2.5 | | 21,966 |
+| **and with what the answer's builder notes, and the origins that are kept** (91561467 and what is merged behind it) | 16,104 | 2.3 | 15,733 | 18,874 |
+
+- **A stage costs what its `await` costs, not what it does.** The answer is never there yet, so every stage that awaits it is an object on the heap and a resumption: some 1,050 instructions by the profile, around a look that takes a dozen. Two rivals took the redirects' and the codings' awaits away. B kept one frame for the two. A has none:
+  `HttpConnectionHandler.SendCoreAsync` has to await the engine whatever stands above it, so it asks there, behind its own `catch`, whether the answer concerns anybody (`AnswerStage.Concerns`: a 3xx that may lead on, or a content coding). Only such an answer goes through the stages' own work, which stands as it stood, .NET's loop
+  included (`GoOnAsync`), and pays their frames. A took 1,000 fewer than B over HTTP/1.1 and 1,500 fewer over HTTP/2, and is no longer to read.
+- **Whoever builds an answer sees every field of it, so it notes what a stage would look for.** The library has numbered the fields as it read them. `ResponseBuilder` knows by the number whether a field is the message's or the content's, where each name had gone through a set of strings; it has the names that .NET knows from a table, in
+  .NET's own spelling; and it leaves on the message whether a content coding was among them (`AnswerMessage.IsCoded`), for which the look would have had to ask `HttpContentHeaders`. 800 fewer for an answer with two fields, counted by itself.
+- **Most requests go where one went before.** C4 made an `Origin` for each: the text "host:port", a value of 80 octets that was copied from method to method, and its hash at the pools' table, some 1,500 instructions to find again what the request before had found. `HttpConnectionHandler` keeps the origins of the last places now, 64 of
+  them, in slots by host, port and protocol; a request takes the one that is there, and a place that comes to a taken slot takes it over, so nothing grows and nobody waits. An `Origin` is one object that keeps its own hash. 2,400 fewer, counted by itself, and more than half of that is C4's own. What is kept is a host's name and an
+  address, never a `Uri`, and no longer than the address holds: `HostResolver` says that of an address it gave (`KeptAddress`), and ends its time when a request to it failed or another lookup brought another one. Not kept is what a proxy stands before, for the proxy is asked for each request, and a link-local address, whose zone may be
+  another interface's a moment later.
+
+*What it does not do.* With credentials of the program's the chain stays .NET's, one stage around the other: there a stage between the redirects' and the connection sends the request again, and it alone knows which answer is the last. A request that nobody challenges takes 21,664 there, .NET's 21,038, and 16,013 without them
+(neither codings nor a proxy asked for in either). And the workers' engine posts a request in an asynchronous method, for the sake of contents that it reads before it posts them; a request without a content could go without. Tried as a rival, that took some 860 fewer, and was not built: every request goes out there, and three parts were
+changing it on that day.
+
+*For whoever counts next.* The figures in the parts' own sections below are of the commits that they name, from before this. A difference below five in a hundred is none on a machine as busy as that one was: at a load of 55 to 70, where it had been 35 to 41, the same count gave 16,764 beside C4's 16,975. Ten seconds of warm-up were too few there, for .NET's compiler had not
+replaced its first code everywhere, and single rounds came out at 50,000 and 120,000; thirty were enough at a load of 40, and not above 80. `DOTNET_TC_CallCountingDelayMs=0` hurries it, and changes what .NET's own handler takes, so it is for a comparison of two builds of one handler alone: so counted, the merge of the trailers and the checks of a1910104 cost
+nothing (16,087 before them, 15,923 with them). And an asynchronous local function that uses its method's variables makes an object of them where the method begins, whether it is called or not: `FindOriginAsync` is a method because of that.
 
 **C5, content codings** (2026-12-24 and 25, branch `c5-codecs`: bd8a37e1, 28f32910, debf577b, 831109f4, 8f5dc923, e8435353, 4288b821, 208f281f and what follows them). Stage 1, the library's side: one decoder for gzip, deflate,
 br and zstd that takes a body piece by piece (`compress/coding.asm` with a file for each format beside it, `crc32.asm`; `httpasm_decoder_*`, `httpasm_crc32` and `httpasm_coding` in `httpasm.h`'s section "Content codings"). What
@@ -12818,11 +12849,18 @@ the empty bodies we know, none costs more than those maps.
 - A zstd decoder carried to another block after its window had gone round left octets behind. The laps of its ring end where the next block may not fit, at another place each time, and the move took the last lap's end for the end of
   both. No error, other content, and only a checksum would have told. It came up after 122,460 inputs of the fuzzer, whose random pieces carry the decoder now and then; `CarriesAWindowThatWentRound` carries it before every call.
 - A decoder begun in a block larger than it asked for said it could be carried into the least one, and would have written past that one's end.
+- **zstd gave out wrong octets, and said nothing.** A block that may make more than the window has free is tried all the same when it is small, and done again from its beginning with more memory. But its last offsets were kept before its last
+  literals were found not to fit, so the second time it began with the offsets it had ended with, and what it repeated of them came from elsewhere. Only a frame's checksum tells, where it has one. The fuzzer had not come there; frames of some
+  hundred KB, drawn at random and cut at random, did five times in 8,675 runs. What a block changes counts now once all of it is there. `DoesABlockAgainWithTheOffsetsItBeganWith` holds it.
 - A zstd decoder that had been given more memory to gather a block in parted it anew for the next frame, as it should, but its move still gave each part what the earlier frame had asked for. Behind a frame of 128 KiB blocks, in the middle of
   one with a window of 64 KiB, `httpasm_decoder_move` into as many octets as `httpasm_decoder_wanted` said wrote up to 130 KB past them. A reader who had written none of the code found it; the fuzzers carry a decoder at any time, and had not
   come upon two such frames. The handler moves a decoder only where it asks, and never met it. `CarriesAFrameThatGathersLessThanTheOneBefore` makes the two frames.
 - br asked for 23,343,936 octets where `httpasm.h` names 23,081,792 as the most: in a block of just so many, which another body had grown, a stream of the largest window took all but the tables' first part for that window, and behind more than
   16 MiB of content nothing of it could go to the tables any more. A window never has more now than the largest needs (`CDB_WINDOW_MOST`). The end of `HoldsAsMuchAsAStreamCanMakeIt` holds it. The handler keeps no block of more than 1 MiB.
+- **A br body could go on for minutes and give nothing.** A category with one block type has one block, of 16,777,216 symbols (RFC 7932 10). We counted 2^31 - 1 for it, "more than a meta-block has octets", which is true of literals alone: a
+  command may give nothing, a word of four letters by the change that leaves four out. So 2,298 octets, br inside br, kept a request for 129.5 s, and what ended it was a look for the next block's type in a table that nobody had written. The
+  first symbol past the block is refused now. `CountsTheBlockOfALoneType` holds both sides of the count. What the RFC allows stays: 2^24 - 1 commands a meta-block without an octet of content, some 30 ns an octet of the stream on the lab, so
+  what bounds a hostile body is a reader that hears its caller between two pieces.
 - A body cut short inside an entry of two joined symbols gave one octet less than zlib, though the literal was all there.
 - A test that failed once in three runs was itself wrong: it carried br's decoder into the least block it could live in, and its content was other octets in every run, so that its codes took more memory in some. What a test draws
   comes from a fixed seed.
@@ -12957,7 +12995,7 @@ the draft that is to follow RFC 6265 (draft-ietf-httpbis-rfc6265bis-22, 2025-12-
 *Where a Location leads.* `httpasm_uri_resolve` is RFC 3986 5.2, into a room of three times the two texts' octets and four: one pass over each text finds its parts, another writes them. The RFC's examples decide what a
 reference means. What no grammar allows is read, never refused, each reading chosen between .NET, the browsers and the RFC:
 
-- **An octet no URI holds is percent-encoded by itself.** Browsers do so, and the server gets back the octets it sent. .NET reads a field as Latin-1 text and writes a `Uri`'s characters in UTF-8, so an `E9` becomes
+- **An octet no URI holds is percent-encoded by itself.** Browsers do so - but for a few that they leave, a `|` in a path and more of its kind in a query, which .NET's `Uri` encodes too -, and the server gets back the octets it sent. .NET reads a field as Latin-1 text and writes a `Uri`'s characters in UTF-8, so an `E9` becomes
   `%C3%A9`: a resource that a Latin-1 server does not have. UTF-8 in a Location comes out the same everywhere.
 - **A `%` that starts no escape becomes `%25`,** as RFC 3986 2.4 has it and .NET's `Uri` does. Browsers send it as it is, which no request-target may hold.
 - **Reserved characters stay** (`[`, `]`, a second `#`): RFC 3986 2.2 says that an encoded one names another resource.
@@ -13016,7 +13054,9 @@ never did either; and no lifetime is cut to 400 days, a browser's rule for its u
 - **Public suffixes:** a Domain of one label is one, and the caller is asked about every other, on the thread that receives and with no lock held. No list ships: built in, it is old before the program is. .NET 10 refuses one
   label too, and has nothing for the others.
 - **SameSite is told, not judged:** a library does not know which site is being visited.
-- **Limits:** 3,000 cookies and 4,096 octets are RFC 6265 6.1's least; 180 of a domain is Chromium's and Firefox's; .NET keeps 300 and 20. What is too long is not kept at all, never cut.
+- **Limits:** 3,000 cookies and 4,096 octets are RFC 6265 6.1's least; 180 is Chromium's and Firefox's number; .NET keeps 300 and 20. The two browsers count a site's, by the public suffix list; here the cookies that name one domain are counted, so
+  a server with many names under its own keeps 180 for each: 21 answers of one with twenty labels below its site pushed 100 other sites' sessions out of a store. A footgun that the header tells
+  (`CookieStoreTests.CountsWhatNamesADomainAndNotASite`). What is too long is not kept at all, never cut.
 - **A cookie is its name, domain and path,** as RFC 6265 has it. The draft adds the host-only-flag, which lets a host keep two cookies that a server cannot tell apart.
 
 *Where .NET's `CookieContainer` departs from RFC 6265.* Of the 217 cases that the RFC's author wrote it answers 56 otherwise, the store none. `CookieContainerTests` holds that number and each line here against the .NET
@@ -13151,22 +13191,21 @@ The second was built. `System.Net.Cookie` would have saved two types and cost th
 *.NET's own cases* (v10.0.16: `HttpClientHandlerTest.AutoRedirect.cs`, `.Cookies.cs`, what `RemoteServer.cs`, `IdnaProtocolTests.cs` and `SocketsHttpHandlerTest.cs` ask of redirects and cookies) were gone through one by one, and became cases of these tests. Left out: metrics and
 diagnostics (C6). A redirect that leads from behind a proxy elsewhere is the proxies' part's: `HttpClientProxyAuthenticationTests.TellsNoServerBehindARedirect`.
 
-*What it costs* is counted, not timed: seven others used the lab's machine all the while, so `httpclient.sh` learned to count the client's own instructions over its timed window (`COUNT=on`). One core, HTTP/1.1 in the clear, 32 requests in flight, on a Xeon E5-2690 v2
-(`benchmarks/results/2026-12-25-0003-httpclient.md`; from round to round within one or two in a hundred, the blocking engine's within six):
+*What it costs* is counted, not timed: seven others used the lab's machine all the while, so `httpclient.sh` learned to count the client's own instructions over its timed window (`COUNT=on`). One core, HTTP/1.1 in the clear, 32 requests in flight, on a Xeon E5-2690 v2; when the part was done (0ab7f036; `benchmarks/results/2026-12-25-0003-httpclient.md`, from
+round to round within one or two in a hundred, the blocking engine's within six), and the workers' once more when the stages above the connection had become one look (be082fc7; `benchmarks/results/2026-12-25-0823-httpclient.md`, within seven; .NET's and the blocking engine's rounds did not all settle on that day):
 
-| own instructions a request | .NET's handler | workers | workers before this part | blocking | blocking before |
-|---|---:|---:|---:|---:|---:|
-| that needs neither | 17,496 | 18,679 | 17,573 | 19,530 | 17,961 |
-| that takes a cookie along | 22,042 | 20,104 | | 20,342 | |
-| that is sent on once | 35,767 | 40,982 | | 41,347 | |
+| own instructions a request | .NET's handler | workers | blocking | workers, once the stages were one look |
+|---|---:|---:|---:|---:|
+| that needs neither | 17,496 | 18,679 | 19,530 | 16,013 |
+| that takes a cookie along | 22,042 | 20,104 | 20,342 | 16,588 |
+| that is sent on once | 35,767 | 40,982 | 41,347 | 35,646 |
 
-- **A request that needs neither pays 1,100** over the workers, and 200 octets of garbage: nearly all of it is the frame of one more `await`, which .NET's chain has at the same place; the empty store and the look for Set-Cookie are some 100. Every stage above the connection costs as much. Where the
-  whole chain's figures ask for less, the stages have to share one frame.
-- **A cookie costs 1,400 more than none,** .NET's 4,500.
-- **A redirect costs 3,600 more than two requests that need neither,** .NET's 800. Most of the difference is the library's: by the profile it takes 3,100 to read the request's URI and the Location octet by octet and to write the next URI, which `Uri` then reads again, as it does in .NET's handler.
-  The stage's own time for a redirect is 1.6 microseconds, in a request of some 100, on no hot path: left as it is.
+- **A request that needs neither** paid 1,100 for the two at first (17,573 before the part), nearly all of it the frame of one more `await`. Now it pays a look at the status, one at an empty store and one for a Set-Cookie: "C5, what a request pays that needs none of it", above.
+- **A cookie costs 600 more than none,** where it had cost 1,400, and .NET's 4,500.
+- **A redirect costs 3,600 more than two requests that need neither,** as it did, and .NET's 800. What it is made of has changed: the library took 3,100 of it by the profile, to read the request's URI and the Location octet by octet and to write the next URI, and takes a third of the time for that since 51ba623f; in its place
+  an answer that leads on pays by itself the two frames that every answer had paid. (That is reckoned, not profiled again.) The stage's own time for a redirect was 1.6 microseconds in the first count, in a request of some 100, on no hot path: left as it is.
 
-By the clock of that crowded machine the workers' engine took less CPU than .NET's handler in each of the ten rounds: 1.9 to 2.3 times less for a request that needs neither, 1.2 to 2.1 for a redirect, 1.2 to 2.2 for a cookie.
+By the clock of that crowded machine the workers' engine took less CPU than .NET's handler in each of the first count's ten rounds: 1.9 to 2.3 times less for a request that needs neither, 1.2 to 2.1 for a redirect, 1.2 to 2.2 for a cookie.
 
 **C5, credentials** (2026-12-24, branch `c5-credentials`: 6288371c, e2559a4a, fdb26a10 and what follows them). Stage 1a, what computes: MD5 (`crypto/md5.asm`), the reader of challenges and the choice among them
 (`semantics/challenge.asm`), Basic (`basic.asm`), Digest (`digest.asm`), 26 functions of the C ABI in `httpasm.h`'s section "HTTP authentication" and under "Hashes". What it does for a reader is on the page
@@ -13370,7 +13409,8 @@ int httpasm_tls_server_end_point(const uint8_t *certificate, size_t length, uint
 
 *The stage* (`AuthenticationHandler`) stands directly around the connection's, and only while the program gave credentials. Its loops are .NET's, by name and order (`AuthenticationHelper`): the outer one answers for a request (Basic, Digest), the inner one for a
 connection (NTLM, Negotiate), and both run once more, further in, for a proxy that reads requests. All sendings of one request to one place share a **hop** (`RequestHop`): what its credentials are, which connection the next sending must go over, which one the
-last answer kept, and why the last sending failed. A redirect's next hop gets a new one, so nothing meant for one place reaches another.
+last answer kept, and why the last sending failed. A redirect's next hop gets a new one, so nothing meant for one place reaches another. A request that nobody refuses waits in one asynchronous method for all that lies above the wire: the outer loop's, which sends, sees that
+nothing was refused, and asks the stage of the redirects and the codings (`AnswerStage`, which stands around whatever is an `IAnswerSource`) whether the answer needs more. Only a refusal enters the inner loop.
 
 - **A parameter, not a mark on the request.** .NET's handler writes the credentials into `request.Headers`; from there they show in every log of `RequestMessage`, and its redirects' stage has to take them out again. A mark in `request.Options` would cost each request a dictionary and let the
   program read them. A handler without credentials passes null and pays for nothing.
@@ -13394,7 +13434,8 @@ last answer kept, and why the last sending failed. A redirect's next hop gets a 
 The program's `ICredentials` is asked scheme by scheme, the strongest first, each once (.NET's asks twice).
 
 *Kept for the next request* (`PreAuthCredentialCache`), with `PreAuthenticate` for origins and always for a proxy: Basic with the space around the path that took it, Digest sessions with the space the challenge named. Read without a lock, replaced whole. Where the program's credentials are a
-`CredentialCache`, it is asked at each request whether it still has that object for that place. A session goes on with the server's next nonce, ends at a wrong proof, and all of them are wiped when the handler is disposed. Of several that cover a request those of the closest space go: the longest
+`CredentialCache`, it is asked at each request whether it still has that object for that place. A session goes on with the server's next nonce, ends at a wrong proof, and all of them are wiped when the handler is disposed. A server has
+sixty-four at the most, the oldest goes; a thousand servers have some, and at the next one all are asked once more. Of several that cover a request those of the closest space go: the longest
 path for Basic, as with .NET's handler, the longest that its domain names for Digest. The newest went at first, and a mutant of that order asked for a test that showed what was wrong with it: with an `ICredentials` of the program's own, a site whose one folder has users of its own refused a request at
 every change of place, for as long as anybody read it.
 
@@ -13454,6 +13495,23 @@ take Windows or somebody's server on the internet. The judges are written from t
 code over all three messages, the service's name, the binding to the TLS connection). A request is given up at every moment of its conversation, and nothing may ever come where it may not (`LeavesNothingBehindWhereItIsGivenUp`: made strict, it found the row "closed" of the table above).
 From outside (`tests/interop/credentials/run.sh`, `HttpClientCredentialsInteropTests`): an MIT Kerberos realm of its own, Apache's mod_auth_gssapi, mod_auth_digest and mod_auth_basic, gss-ntlmssp's NTLM, lighttpd's Digest and nginx's Basic, with .NET's handler and curl beside; among them a server whose
 last word is wrong, over whose connection nothing more goes.
+
+*What it costs,* counted (`httpclient.sh` with `COUNT=on`: the client's own instructions a request, one core of the lab's Xeon E5-2690 v2, HTTP/1.1, 32 requests in flight, answers of 128 octets; `benchmarks/results/2026-12-25-0736-httpclient.md`, the code of 3f1bb270, and `2026-12-25-0400-httpclient.md`, that of
+e028a8ca, for "at first"). Each figure is the least of its four rounds, .NET's the least of both files: the rest of the team built and tested on that machine meanwhile, and a round in which .NET's compiler had not come to its end yet counted up to seven times as much.
+
+| A request | .NET's handler | `Workers` | `Blocking` | `Workers` at first |
+|---|---:|---:|---:|---:|
+| without credentials | 17,075 | 15,331 | 15,194 | 19,488 |
+| with some that nobody asks for | 20,236 | 17,194 | 17,850 | 24,469 |
+| with Basic, sent along (`PreAuthenticate`) | 23,362 | 19,866 | 19,866 | 26,491 |
+| with Basic, refused first | 40,837 | 36,002 | 37,868 | 45,732 |
+| with Digest by SHA-256 under `PreAuthenticate`, where .NET's is refused first all the same | 85,548 | 33,374 | 33,642 | 40,115 |
+| with Digest, refused first | 85,316 | 66,342 | 65,665 | 74,022 |
+
+- **Credentials that nobody asks for cost 1,900 instructions a request,** .NET's 3,200, and 5,000 at first: the chain was built as .NET's is, and three asynchronous methods waited for each answer - the hop's end, the loop of Basic and Digest, the loop of NTLM and Negotiate. Each is some 1,050 instructions for
+  nothing but the wait (by the redirects' part's profile). The first of these rows lost its own two the same way (the redirects' and the codings' stages), so all of the table fell.
+- **A refusal costs a second request and some 5,300 instructions,** .NET's 6,700.
+- **A kept Digest session costs a request 13,500 more than Basic sent along,** where .NET's handler, refused before every request, pays 62,000.
 
 **C5, proxies: the design** (2026-12-24, before its code). Between a worker and an origin may stand an HTTP proxy, in the clear or over TLS, or a SOCKS one. A member is what is dialled, so here it is the proxy, and its
 flags go on saying what is spoken with the origin. How the one leads to the other is a pointer in the options. `tunnel.asm` has all of it, between a dial's connect and what follows the connect today.
@@ -13610,7 +13668,7 @@ What a program catches, held to .NET's handler case by case (`HttpClientProxyTes
 | a reset in CONNECT's place is `Unknown` | `ResponseEnded`, as a close is (`TellsWhatAProxyDidInsteadOfAnswering`) | the library tells a close and a reset alike, and both say that no answer came |
 | a CONNECT that the proxy closed on is sent sixteen times | once (the same) | a new connection's close is the proxy's word on the request |
 | an https proxy hears nothing of the protocol it is asked in | hears http/1.1 by ALPN (`SaysWhatItAsksAProxyIn`) | a proxy that speaks HTTP/2 too must know (RFC 7301) |
-| goes on with a dial for five seconds after its only request was cancelled | ends it at once (`EndsARequestThatWaitsBehindAProxy`) | nobody waits for it |
+| goes on with a dial for five seconds after its only request was cancelled | HTTP/1.1's ends at once (`EndsARequestThatWaitsBehindAProxy`), HTTP/2's goes on as long (`BeginsAnewWhereAWayCameToNothing`) | nobody waits for the one; the next request may use the other |
 | is refused by a proxy that wants credentials at each request it reads and at each tunnel | once for the handler's life (`SendsUnaskedWhatTheProxyTook`, `SharesItBetweenRequestsAndTunnels`) | whatever goes through a proxy is one space (RFC 7617 2.2) |
 | names "/" as Digest's uri in a CONNECT | names the CONNECT's own target (`LetsTheUserThrough`) | RFC 7616 3.4.6; curl does |
 | writes what it tells a proxy into the program's request, and sends it once more with what it tells the server | each sending has its own, and the program's request stays as it was (`AnswersTheProxyAndTheServer`, `PutsItsCredentialsInThePlaceOfTheProgramsField`) | a proxy that counts refuses the copy, and in the middle of a server's NTLM that ends the request |
@@ -13618,3 +13676,22 @@ What a program catches, held to .NET's handler case by case (`HttpClientProxyTes
 | leaves what NTLM tells an https proxy unbound | binds it to the proxy's certificate (`BindsItsMessagesToTheProxysCertificate`) | as what it tells a server (RFC 5929) |
 | asks the program's credentials twice for one answer | once (`AsksForCredentialsByTheProxysAddress`) | they may ask a person |
 | a tunnel's request given up while the program's credentials think waits for them | ends at once (`IsGivenUpWhileTheCredentialsThink`) | the dial asks them, not the request |
+
+**C5, the wire read again** (2026-12-25, branch `c5-r-wire`: f038d4a9, 6338b46c and what follows them). Somebody who had written none of it read the tunnels, the connections that wait for a request, the idle workers, and what
+C5 changed in the two clients, and looked for what no test asked. Each finding is a test that failed before its mend.
+
+- **A timer that was another state's.** An open upstream connection has one timer, whatever it does. While a whole request left, that was still the timer of what the connection had done before: what was left of the dial's window, or
+  of the keep-alive's. A content that took longer failed with -ETIMEDOUT as it moved (`GivesARequestTheTimeItNeedsToLeave`). Now `up_write` sets the response window wherever the socket is full, as an upload's pieces always did.
+  HTTP/2 had the fault in another shape: a stream's window went by the server's frames alone, and a server that opened its windows wide sends none before its answer (`GivesAContentTheTimeItNeedsToLeave`). HTTP/3's goes by
+  acknowledgments, which come.
+- **What is said while nobody listens.** `on_tunnel`'s answer may take as long as somebody types a password, and nobody reads the proxy's connection meanwhile. What came over it was then taken for the answer to the CONNECT that had
+  not gone yet: the 408 with which HAProxy closes on a client that is silent for too long, or whatever lay behind a refusal's content (`TakesNothingSaidMeanwhileForAnAnswer`). `tunnel_look` looks before it goes, as `up_dispatch` and
+  `ha_pin_take` do before a request takes a connection that idled (RFC 9112 9.2). Anything there moves the dial to another connection.
+- **A dial that nobody who began it waits for.** HTTP/2's requests join a dial that is on its way, and it went on to the end of its window whoever was cancelled meanwhile. `HttpAsmHandler` sets no window, for .NET's handler has none. So
+  one proxy that said nothing to a CONNECT, or one server that said nothing to a hello, held every later request to that origin for good, each until its own timeout. Now the dial has five seconds more once its oldest
+  request leaves it (`uh2_left`: cancelled, or taken by another connection), and then it is given up (`ha_uh2_give_up`). That is .NET's rule and its number (`PendingConnectionTimeoutOnRequestCompletion`).
+  - *Why not at once:* the others that wait may be served by it still, and so may the next request: a retry that finds the handshake half done is the usual case. HTTP/1.1's dial has one request, and ends with it.
+  - *Why it is no failure:* a member's failure is judged by its own window, which its caller chose. Who waits here chose nothing, and only found this dial on its way. So the member does not rest, no request hears an error, no attempt
+    counts, and the first of those that wait begins the next dial, which has a first request again.
+  - *A race* (C4c) keeps its requests on QUIC's side, which has a window of ten seconds; the time is TCP's side's, which is dialled anew at once when somebody waits. A dial of HTTP/3 alone has it for itself.
+  - *Looked at and left:* a time for each request that waits, as if each had begun the dial. A server slower than that would never be reached by requests that come faster.

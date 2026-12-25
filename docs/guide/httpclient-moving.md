@@ -198,7 +198,7 @@ A server's cookies are read otherwise in places, by the RFC or as browsers read 
 | A proxy that took the credentials before | Is asked without them again, and refuses each request and each new tunnel once | Gets them at once | - |
 | The proxy and the server both ask | What the proxy was told goes twice. One that counts (Digest) refuses the second | Each is told what is theirs, once | - |
 | A server that asks in NTLM, whose name only the proxy knows | Fails (`SocketException`) | Is named as the URI names it | Set the `Host` header |
-| A connect whose only request was cancelled | Goes on for five seconds | Ends at once | - |
+| A connect whose only request was cancelled | Goes on for five seconds | HTTP/1.1's ends at once. HTTP/2's goes on as long, for the next request may use it | - |
 
 ### Content codings
 

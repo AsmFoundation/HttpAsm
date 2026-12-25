@@ -5805,6 +5805,7 @@ up_parse:
     pxor    xmm0, xmm0
     movdqu  [rbx + conn.chunked], xmm0
     movdqu  [rbx + conn.chunked + 16], xmm0
+    mov     dword [rbx + conn.chunked + httpasm_h1_chunked.flags], HTTPASM_CHUNKED_PADDED   ; (C5) an answer's sizes may be padded
     mov     [rbx + UPX + upx.body_end], rax ; the decoded body's end: right after the head
     mov     dword [rbx + conn.state], US_CHUNKED
 .chunk:
@@ -5856,7 +5857,7 @@ up_parse:
     ; checks the rule when it is assembled), so room is always left.
     mov     dword [rsp + UP_LIMITS + httpasm_h1_limits.max_head], 0
     mov     dword [rsp + UP_LIMITS + httpasm_h1_limits.max_target], 0
-    mov     dword [rsp + UP_LIMITS + httpasm_h1_limits.reserved], 0
+    mov     dword [rsp + UP_LIMITS + httpasm_h1_limits.flags], HTTPASM_H1_JOIN_FOLDS
     mov     eax, HTTPASM_CLIENT_FIELDS
     sub     eax, [rbx + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.field_count]
     mov     [rsp + UP_LIMITS + httpasm_h1_limits.max_fields], eax
@@ -6791,6 +6792,12 @@ ha_up_expire:
     mov     rax, [r12 + UPX + upx.h2]
     test    rax, rax
     jz      .dial_failed
+    mov     rcx, [rax + uh2.left_due]
+    test    rcx, rcx
+    jz      .dial_kept
+    cmp     rcx, [rbx + worker.now_ms]
+    jbe     .dial_left
+.dial_kept:
     test    dword [rax + uh2.flags], UH2F_RACE
     jz      .dial_failed
     mov     rdi, r12
@@ -6811,6 +6818,10 @@ ha_up_expire:
     mov     rdi, r12
     mov     esi, -ETIMEDOUT
     call    up_fail
+    jmp     .timers
+.dial_left:
+    mov     rdi, r12
+    call    ha_uh2_give_up                  ; (C5) one of HTTP/2's whose first request left it a while ago: no failure, nobody's
     jmp     .timers
 .idle_over:
     mov     rdi, r12

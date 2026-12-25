@@ -57,11 +57,14 @@ public sealed class HttpAsmCookies : IEnumerable<HttpAsmCookie>
     /// <summary>EINVAL and ENOMEM, as the library answers them.</summary>
     private const int Einval = -22, Enomem = -12;
 
-    /// <summary>What a name or an IPv4 address in a URI is made of (<see cref="Uri"/> takes no other octet there): a Domain of these alone is one that a request's host can be.</summary>
-    private static readonly SearchValues<char> s_nameCharacters = SearchValues.Create("-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz");
+    /// <summary>What no part of a cookie may hold: control characters, which no field takes.</summary>
+    private static readonly char[] s_controls = [.. Enumerable.Range(0, 0x20).Where(c => c != '\t').Select(c => (char)c), '\x7F'];
 
-    /// <summary>What no part of a cookie may hold: it would end the cookie, or the field.</summary>
-    private static readonly SearchValues<char> s_never = SearchValues.Create([.. Enumerable.Range(0, 0x20).Where(c => c != '\t').Select(c => (char)c), '\x7F', ';']);
+    /// <summary>What no path may hold. It may hold a ";": a request's can ("/app;v=1/login"), and a cookie that came without a Path is for what lies beside that request.</summary>
+    private static readonly SearchValues<char> s_neverInAPath = SearchValues.Create(s_controls);
+
+    /// <summary>What no name and no value may hold: it would end the cookie, or the field.</summary>
+    private static readonly SearchValues<char> s_never = SearchValues.Create([.. s_controls, ';']);
 
     /// <summary>The library's store; null until the first cookie, and never null again.</summary>
     private Store? _store;
@@ -83,9 +86,9 @@ public sealed class HttpAsmCookies : IEnumerable<HttpAsmCookie>
     /// <summary>3,000: RFC 6265 6.1's own number.</summary>
     private readonly int _capacity = 3000;
 
-    /// <summary>As many are kept of one domain; past it that domain's goes that was not used for longest. 180 by default, as browsers have it.</summary>
-    /// <remarks>Without it one server's cookies could push out every other's. Footgun: a domain and each name below it are counted apart, so a server with many names, <c>a.b.c.example</c> and the domains above it, still can, as with .NET's
-    /// CookieContainer. A program that keeps sessions and asks strangers' servers too uses two stores.</remarks>
+    /// <summary>As many are kept of those that name one <see cref="HttpAsmCookie.Domain"/>; past it the one of them goes that was not used for longest. 180 by default, the browsers' number.</summary>
+    /// <remarks>Without it one server's cookies could push out every other's. Footgun: browsers count a whole site's, by a list of public suffixes. Here a domain and each name below it are counted apart, so a server with many names,
+    /// <c>a.b.c.example</c> and the domains above it, still can, as with .NET's CookieContainer. A program that keeps sessions and asks strangers' servers too uses two stores.</remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below 1.</exception>
     public int PerDomainCapacity
     {
@@ -118,7 +121,7 @@ public sealed class HttpAsmCookies : IEnumerable<HttpAsmCookie>
     /// browsers use is at publicsuffix.org); .NET's CookieContainer asks nobody either.
     /// </para>
     /// <para>
-    /// Asked about a Set-Cookie's Domain that covers its server's host and has two labels or more: in lower case, an IDN as its A-labels. It is asked on the thread that reads the answer,
+    /// Asked about a Set-Cookie's Domain that covers its server's host and has two labels or more: in lower case, an IDN as its A-labels, an absolute name ("co.uk.") without its trailing ".". It is asked on the thread that reads the answer,
     /// which other requests wait for: answer from memory. Where it throws, the cookie is not kept; <see cref="SetCookie(Uri, string)"/> throws the exception on, a handler has nobody to tell.
     /// </para>
     /// </remarks>
@@ -408,27 +411,23 @@ public sealed class HttpAsmCookies : IEnumerable<HttpAsmCookie>
     }
 
     /// <summary>A cookie's Domain in the form that a request's host has (<see cref="HttpConnectionHandler.HostOf"/>), which is what the store compares: an IDN as its A-labels, an IPv6 address in its
-    /// brackets. (The letters' case is the store's to pass over.)</summary>
+    /// brackets, an IPv4 one as four numbers. (The letters' case is the store's to pass over.) One that no request's host can be would be kept and never sent, without a word to whoever gave it.</summary>
     /// <param name="cookie">The cookie.</param>
     /// <returns>The host; null when no request's host can be it (<see cref="WhyNoDomain"/>).</returns>
     private static string? HostText(HttpAsmCookie cookie)
     {
         string domain = cookie.Domain;
-        if (domain is null or "" || domain[0] == '.')
+        if (domain is null or "" or { Length: > HostMost } || domain[0] == '.')
         {
             return null;
         }
 
-        if (!domain.AsSpan().ContainsAnyExcept(s_nameCharacters))
-        {
-            return domain;
-        }
-
-        // What is left is an address in IPv6's form or a name with letters of its own, and Uri reads both as it reads a request's - but reads more than a host, too: a
-        // port, a path, a user.
+        // Which hosts a request can have Uri says, so it is asked about every Domain, a plain name too: "127.1" and "0x7F000001" are 127.0.0.1 to it, and so to every request; "a..b" and "a.b._c" are none. But it reads
+        // more than a host: a port, a path, a user.
         string literal = domain.Contains(':', StringComparison.Ordinal) && domain[0] != '[' ? $"[{domain}]" : domain;
         return !literal.AsSpan().ContainsAny("/\\?#@") && (literal[0] != '[' || literal[^1] == ']') && Uri.TryCreate($"http://{literal}/", UriKind.Absolute, out Uri? uri)
-            ? HttpConnectionHandler.HostOf(uri)
+               && HttpConnectionHandler.HostOrNull(uri) is { Length: <= HostMost } host
+            ? host
             : null;
     }
 
@@ -439,6 +438,7 @@ public sealed class HttpAsmCookies : IEnumerable<HttpAsmCookie>
     {
         null or "" => "The cookie has no Domain: give the host it is for (\"shop.example\").",
         ['.', ..] => "The cookie's Domain begins with a \".\": leave it out. What makes a cookie go to the hosts below its Domain too is HostOnly = false.",
+        { Length: > HostMost } => $"The cookie's Domain is longer than any host name ({HostMost} octets): nobody has cookies for it.",
         _ => "The cookie's Domain is no host: give a name or an address alone (\"shop.example\", \"::1\"), without scheme, port or path. Cookies are for a host whatever its port; Path says for which paths, Secure that it is https alone.",
     };
 
@@ -490,7 +490,7 @@ public sealed class HttpAsmCookies : IEnumerable<HttpAsmCookie>
 
         foreach ((string what, string text) in ((string, string)[])[("Name", cookie.Name), ("Value", cookie.Value), ("Path", cookie.Path)])
         {
-            int at = text.AsSpan().IndexOfAny(s_never);
+            int at = text.AsSpan().IndexOfAny(what == "Path" ? s_neverInAPath : s_never);
             if (at >= 0)
             {
                 return string.Create(CultureInfo.InvariantCulture, $"The cookie's {what} holds U+{(int)text[at]:X4} at index {at}, where a Cookie field would end the cookie or itself. {Encode}");

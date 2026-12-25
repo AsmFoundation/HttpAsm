@@ -64,6 +64,13 @@ and every refusal told as what it is. On 2026-12-25 all 182 cases passed over `H
 that wanted credentials ended with the request's timeout, and three requests that tinyproxy read itself ended early. In CI every case over `HttpAsmHandler` must
 pass.
 
+**`HttpClient` and servers that ask who is there:** `tests/interop/credentials/run.sh` makes a Kerberos realm of its own with MIT's KDC and starts Apache, which asks
+by Kerberos, by NTLM (gss-ntlmssp's), Digest and Basic, lighttpd with Digest by MD5 and SHA-256, and nginx with Basic. `HttpClient` goes to each of them over
+`HttpAsmHandler`, with either of its engines, and over .NET's own handler. The cases: a user let in by a password and by the ticket they have already, in the clear and
+over TLS, the tokens bound to the server's certificate; a user whom the realm does not know; sixty requests at once on eight connections; contents that the server
+hashes; over HTTP/2 a server that asks by Kerberos alone, which is asked again over HTTP/1.1; and somebody in between who breaks the server's own proof, after which nothing
+more goes over that connection. 19 cases with GSS-API's NTLM, and the five that need no Kerberos once more with .NET's own. In CI every case must pass, and a missing server fails the run.
+
 **Post-handshake authentication over HTTP/2:** OpenSSL's `s_server`, the system's 3.0 and 3.5.9, asks for a client
 certificate after the handshake, once after choosing `h2` and once after `http/1.1`. Our client refuses the request
 after `h2`, as RFC 9113 9.2.3 requires, and answers it after `http/1.1`.

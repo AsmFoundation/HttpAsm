@@ -475,7 +475,10 @@ public sealed class HttpClientForgettingTests
         }
     }
 
-    /// <summary>A place that was forgotten costs nothing, in the C library's memory and in .NET's: what many of them left behind is less than a tenth of what one of them takes as long as it is known.</summary>
+    /// <summary>
+    /// A place that was forgotten costs nothing, in the C library's memory and in .NET's: what many of them left behind is less than a tenth of what one of them takes as long as it is known. Judged by the middle one of the last five rounds, as <see cref="HeapRounds"/> judges the one heap
+    /// by seven: the runtime takes and gives back as it likes, and what leaks does so in every round.
+    /// </summary>
     /// <param name="way">The way.</param>
     /// <param name="engine">The engine.</param>
     /// <returns>The test.</returns>
@@ -506,21 +509,20 @@ public sealed class HttpClientForgettingTests
         // (The first round is .NET's, which compiles what it runs.)
         await AfterAsync(0);
         (long native, long managed) = await AfterAsync(many);
-        var said = new StringBuilder();
-        for (int round = 2; round < 5; round++)
+        var left = new List<(double Native, double Managed)>();
+        for (int round = 2; round < 32; round++)
         {
             (long nativeLater, long managedLater) = await AfterAsync(round * many);
-            double octets = (nativeLater - native) / (double)many, managedOctets = (managedLater - managed) / (double)many;
-            if (octets < 50 && managedOctets < 50)
+            left.Add(((nativeLater - native) / (double)many, (managedLater - managed) / (double)many));
+            (native, managed) = (nativeLater, managedLater);
+            if (left.Count >= 5 && Middle(one => one.Native) < 50 && Middle(one => one.Managed) < 50)
             {
                 return;
             }
-
-            said.Append(CultureInfo.InvariantCulture, $" {octets:0}+{managedOctets:0}");
-            (native, managed) = (nativeLater, managedLater);
         }
 
-        Assert.Fail($"octets left of each of {many} places, round by round (the C library's and .NET's):{said}");
+        double Middle(Func<(double Native, double Managed), double> of) => left[^5..].Select(of).Order().ElementAt(2);
+        Assert.Fail(string.Create(CultureInfo.InvariantCulture, $"octets left of each of {many} places, round by round (the C library's and .NET's): {string.Join(' ', left.Select(one => $"{one.Native:0}+{one.Managed:0}"))}"));
     }
 
     /// <summary>Nobody has to make a handler look: it does so by itself, as often as .NET's does, and begins again with the next place when it had nothing left to look at.</summary>

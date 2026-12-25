@@ -37,6 +37,7 @@ the fault-injection suite fails every allocation of a server's whole life in tur
 | The 0-RTT replay filter | Shared by a server's threads: thread-safe |
 | The online verifier | A reader-writer lock: validations read its cache, additions write it |
 | A cookie store | Every call from any threads at once, but its destruction. A request's cookies are read without a lock (see [Cookies](http/cookies.md)) |
+| An upstream | Posts from any threads at once, but its release, after which nobody may post to it. A post takes an idle connection off its worker's count with one locked instruction (see [Where a post goes](engine/upstream.md#where-a-post-goes)) |
 | `httpasm_cpu_limit` | Any thread, at any time: every tier computes the same results |
 
 A worker never waits for another thread: answers posted from other threads reach it through a lock-free

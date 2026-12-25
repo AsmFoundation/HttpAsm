@@ -1,0 +1,9 @@
+1
+r‘00a=1; Domain=b.a.example.
+r”00b=1; Domain=b.a.example.
+w‘00
+w”00
+rD00c=1; Domain=b.a.example.
+r“00d=1; Domain=a.example.
+w—00
+lA00

@@ -456,20 +456,32 @@ public sealed class HttpClientStreamingTests
     }
 
     /// <summary>
-    /// The handler's disposal ends a body still on its way: the stop's grace passes, the body's read fails with an
-    /// IOException, never hangs, and nothing crashes the process.
+    /// The handler's disposal ends no body, not even one whose server says nothing more (C5; until 2026-12-25 it did, after five seconds): the read that waits goes on waiting, until the program gives it up. Then the connection closes at once, for nobody
+    /// will ask again.
     /// </summary>
     [Fact]
-    public async Task EndsABodyWhenTheHandlerIsDisposed()
+    public async Task LeavesABodyToItsReaderWhenTheHandlerIsDisposed()
     {
         Platform.RequireLinuxX64();
+        var closed = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var origin = new StreamOrigin((socket, _) =>
         {
             socket.Send([.. Head(100_000), .. Data(1000, 9)]);
+            int more = 0;
+            try
+            {
+                more = socket.Receive(new byte[1]);
+            }
+            catch (SocketException)
+            {
+                // (reset: closed as well)
+            }
+
+            closed.TrySetResult(more);
             return StreamOrigin.Next.Hold;
         });
         var client = Client();
-        var response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/", HttpCompletionOption.ResponseHeadersRead,
+        using var response = await client.GetAsync($"http://127.0.0.1:{origin.Port}/", HttpCompletionOption.ResponseHeadersRead,
             TestContext.Current.CancellationToken);
         var stream = await response.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken);
         var buffer = new byte[4096];
@@ -479,10 +491,14 @@ public sealed class HttpClientStreamingTests
             got += await stream.ReadAsync(buffer, TestContext.Current.CancellationToken);
         }
 
-        Task<int> waiting = stream.ReadAsync(buffer, TestContext.Current.CancellationToken).AsTask();
-        await Task.Run(client.Dispose, TestContext.Current.CancellationToken);                  // the stop's grace: about 5 s
-        await Assert.ThrowsAnyAsync<IOException>(() => waiting.WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken));
-        response.Dispose();
+        using var given = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        Task<int> waiting = stream.ReadAsync(buffer, given.Token).AsTask();
+        client.Dispose();
+        await Task.Delay(300, TestContext.Current.CancellationToken);
+        Assert.False(waiting.IsCompleted || closed.Task.IsCompleted);
+        await given.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting.WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken));
+        Assert.Equal(0, await closed.Task.WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken));
     }
 
     /// <summary>

@@ -79,6 +79,7 @@ where the code could be wrong and the suite would stay green.
 | Where an answer leads | `resolve.asm`, `resolve.inc` and `redirect.asm`: a URI's parts and how they are found, dot segments, what is encoded, what each status makes of the next request, every refusal | 209 | 204 caught: 203 at once, among them 75 of the 78 written for the code once it had been worked over for speed, and 1 by a test of two calls in a row, since what the first left on the stack had hidden it. 3 retired with checks that decided nothing. 2 change no answer, one of them the time alone |
 | The grammar of cookies | `cookie.asm`: a Set-Cookie value's parts and attributes, a date in any order of its parts, the matches of domains and paths | 91 | 90 caught: 88 at once, 2 by tests written for them. 1 retired with a check that decided nothing |
 | The cookie store | `cookies.asm`: its memory and its hash, what goes at a limit and at an expiry, what http may not do, how a reader finds out that somebody wrote, the lock | 221 | 219 caught: of the first 205, 183 at once, 20 by tests written for them and 2 by the program that brings about each moment between a reader and a writer; of 16 more, for those moments, that program catches 14. The other 2 change nothing that a caller sees, each said beside its code |
+| How a stream leaves its send list | `quic_flow.asm`'s `ha_quic_unlist` - both links, the list's two ends, one that is in no list - and the four places that call it | 15 | All caught, eight of them by a fault in memory and five by hanging |
 
 ## What the mutants found
 

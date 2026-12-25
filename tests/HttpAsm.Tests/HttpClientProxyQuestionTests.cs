@@ -170,7 +170,7 @@ public sealed class HttpClientProxyQuestionTests
 
     /// <summary>
     /// Whoever answered a dial hears once how it ended, whatever ended it: with the number of its last question, under which something may have been kept for it, and with the answer that opened the tunnel, whose fields may prove that the proxy
-    /// knows the credentials too, or say what to send next time.
+    /// knows the credentials too, or say what to send next time. The handler's disposal ends none: the dial goes on, and its request with it.
     /// </summary>
     /// <param name="how">How it ends.</param>
     /// <returns>The test.</returns>
@@ -188,6 +188,8 @@ public sealed class HttpClientProxyQuestionTests
         CancellationToken ct = TestContext.Current.CancellationToken;
         using var origin = new ScriptedUpstream(_ => UpstreamReply.Ok("ok"));
         using var waits = new SemaphoreSlim(0);
+        using var gone = new ManualResetEventSlim();
+        bool opens = how is "opens" or "opens at once" or "the handler goes";
         using var through = new ScriptedProxy(hop =>
         {
             // (closed at a second CONNECT, the same one would come once more over a new connection: a proxy may close what it kept at any time)
@@ -195,15 +197,21 @@ public sealed class HttpClientProxyQuestionTests
             {
                 if (asked == (how is "opens at once" or "closes" ? 1 : 2))
                 {
+                    if (how == "the handler goes")
+                    {
+                        waits.Release();
+                        gone.Wait(20_000);
+                    }
+
                     switch (how)
                     {
-                        case "opens" or "opens at once":
+                        case "opens" or "opens at once" or "the handler goes":
                             hop.Send("HTTP/1.1 200 OK\r\nProxy-Authentication-Info: nextnonce=\"n\"\r\nX: y\r\nproxy-authenticate: Negotiate b2s=\r\nProxy-Authentication-Info: rspauth=\"r\"\r\n\r\n");
                             hop.Relay(origin.Port);
                             return;
                         case "closes":
                             return;
-                        case "is given up" or "runs out of time" or "the handler goes":
+                        case "is given up" or "runs out of time":
                             waits.Release();
                             hop.ReadToEnd();
                             return;
@@ -217,7 +225,6 @@ public sealed class HttpClientProxyQuestionTests
         WorkersEngine engine = Engine(change: options => options.ConnectTimeout = how == "runs out of time" ? TimeSpan.FromMilliseconds(500) : TimeSpan.FromSeconds(30));
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
         Task<string> sending = ProxyCases.OutcomeAsync(SendAsync(engine, Server(through, answers.Answer, over: answers.Over), cancel: cancel));
-        Task disposing = Task.CompletedTask;
         if (how is "is given up" or "the handler goes")
         {
             Assert.True(await waits.WaitAsync(10_000, ct), "the second CONNECT never came");
@@ -228,26 +235,27 @@ public sealed class HttpClientProxyQuestionTests
             }
             else
             {
-                disposing = Task.Run(engine.Dispose, ct);
+                engine.Dispose();
+                Assert.False(sending.IsCompleted);
+                Assert.Empty(answers.Ends);
+                gone.Set();
             }
         }
 
         Assert.Equal(how switch
         {
-            "opens" or "opens at once" => "ok",
+            _ when opens => "ok",
             "is refused" => "HttpRequestException: ProxyTunnelError, status 407",
             "closes" => "HttpRequestException: ResponseEnded",
-            "is given up" or "runs out of time" => nameof(TaskCanceledException),
-            _ => "HttpRequestException: Unknown",
+            _ => nameof(TaskCanceledException),
         }, await sending.WaitAsync(TimeSpan.FromSeconds(20), ct));
         await ProxyCases.UntilAsync(() => !answers.Ends.IsEmpty, "the end told");
-        await disposing.WaitAsync(TimeSpan.FromSeconds(20), ct);
         engine.Dispose();                                                   // (whatever was to be told is told by then)
 
         TunnelEnd end = Assert.Single(answers.Ends);
-        Assert.Equal((answers.Questions.Last().Question.Number, how.StartsWith("opens", StringComparison.Ordinal) ? 200 : 0), (end.Last, end.Status));
-        Assert.Equal(how.StartsWith("opens", StringComparison.Ordinal) ? ["Negotiate b2s="] : [], end.Challenges.Select(Encoding.Latin1.GetString));
-        Assert.Equal(how.StartsWith("opens", StringComparison.Ordinal) ? ["nextnonce=\"n\"", "rspauth=\"r\""] : [], end.Information.Select(Encoding.Latin1.GetString));
+        Assert.Equal((answers.Questions.Last().Question.Number, opens ? 200 : 0), (end.Last, end.Status));
+        Assert.Equal(opens ? ["Negotiate b2s="] : [], end.Challenges.Select(Encoding.Latin1.GetString));
+        Assert.Equal(opens ? ["nextnonce=\"n\"", "rspauth=\"r\""] : [], end.Information.Select(Encoding.Latin1.GetString));
         through.AssertNoFailures();
     }
 
@@ -520,15 +528,15 @@ public sealed class HttpClientProxyQuestionTests
     }
 
     /// <summary>
-    /// An engine that is disposed lets the requests on their way finish for a few seconds, and so an answer still counts then. One that never comes is waited for no longer than that: the request fails, the credentials' token is cancelled, and what
-    /// they say afterwards goes nowhere.
+    /// An engine that is disposed waits for no question, and takes no answer away: what a program's credentials say counts whenever they say it, and the engine ends behind the request that asked. Where nobody waits for it any more, because the caller gave its request up, the credentials' token is
+    /// cancelled, and what they say afterwards goes nowhere.
     /// </summary>
-    /// <param name="answers">Whether the answer comes in time.</param>
+    /// <param name="answers">Whether the answer comes while its request waits.</param>
     /// <returns>The test.</returns>
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task AnswersUntilItsWorkersAreGone(bool answers)
+    public async Task AnswersThoughTheEngineWasDisposed(bool answers)
     {
         Platform.RequireLinuxX64();
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -537,7 +545,10 @@ public sealed class HttpClientProxyQuestionTests
         using var asked = new SemaphoreSlim(0);
         var answer = new TaskCompletionSource<byte[]?>(TaskCreationOptions.RunContinuationsAsynchronously);
         CancellationToken given = default;
+        var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         WorkersEngine engine = Engine();
+        engine.Ended = ended.SetResult;
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
         Task<string> sending = SendAsync(engine, Server(through, (question, token) =>
         {
             if (question.Status == 0)
@@ -548,24 +559,25 @@ public sealed class HttpClientProxyQuestionTests
             given = token;
             asked.Release();
             return new(answer.Task);
-        }));
+        }), cancel: cancel);
         Assert.True(await asked.WaitAsync(10_000, ct), "the question never came");
-        Task disposing = Task.Run(engine.Dispose, ct);
+        engine.Dispose();
         await Task.Delay(200, ct);
-        Assert.False(disposing.IsCompleted || given.IsCancellationRequested);
+        Assert.False(ended.Task.IsCompleted || given.IsCancellationRequested || sending.IsCompleted);
         byte[] value = "right"u8.ToArray();
         if (answers)
         {
             answer.SetResult(value);
             Assert.Equal("ok", await sending);
-            await disposing.WaitAsync(TimeSpan.FromSeconds(10), ct);
         }
         else
         {
-            await disposing.WaitAsync(TimeSpan.FromSeconds(10), ct);
-            await Assert.ThrowsAsync<HttpRequestException>(() => sending);
-            answer.SetResult(value);
+            await cancel.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sending);
         }
+
+        await ended.Task.WaitAsync(TimeSpan.FromSeconds(20), ct);
+        answer.TrySetResult(value);
 
         await ProxyCases.UntilAsync(() => given.IsCancellationRequested, "the credentials told that nobody waits");
         await ProxyCases.UntilAsync(() => value.All(octet => octet == 0), "the value wiped");

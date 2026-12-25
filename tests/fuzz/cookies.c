@@ -5,7 +5,8 @@
  *   octet 0   the call: "r" receives the rest of the line as a Set-Cookie value; "w" writes a request's Cookie value; "l" lists a request's
  *             cookies, "a" all; "s" sets and "d" removes the cookie that the rest names as name|value|domain|path|flags|expiry;
  *             "c" clears, "e" ends the session; anything else receives
- *   octet 1   the request's host, 2 its scheme and target, 3 how far the clock moves before the call (a little back, too)
+ *   octet 1   the request's host (0xD0 to 0xDF: as an absolute name, a "." behind it), 2 its scheme and target, 3 how far the clock moves before the call (a
+ *             little back, too)
  * After every call it requires the store's answer to be the model's, and all it keeps: the same cookies, with the same times, in the same order.
  * What it writes ends at an inaccessible page, and a room one octet too small is told so. (Everything is freed: LeakSanitizer looks.)
  */
@@ -142,7 +143,7 @@ static int receive(model *m, const request *r, piece value)
             return HTTPASM_SET_COOKIE_DOMAIN;
         if (!suffix && !cm_address(r->host)) {
             piece low = own(domain, 1);
-            suffix = is_suffix(&asked, low.p, low.n);
+            suffix = is_suffix(&asked, low.p, low.n - (low.p[low.n - 1] == '.'));
             free((void *)(uintptr_t)low.p);
         }
         if (suffix) {
@@ -263,11 +264,11 @@ static void check_write(httpasm_cookies *store, model *m, const request *r)
     FUZZ_CHECK(got == (int64_t)n && memcmp(out, value, n) == 0, "%lld octets \"%.*s\", not %zu \"%.*s\"", (long long)got, got == (int64_t)n ? (int)n : 0, out, n, (int)n, value);
 }
 
-/* bad: whether a text could not be a part of a cookie that a program gives. */
-static int bad(piece p, uint8_t also)
+/* bad: whether a text could not be a part of a cookie that a program gives: a control is in it, one of two octets (0: none), or whitespace round it. */
+static int bad(piece p, uint8_t one, uint8_t other)
 {
     for (size_t i = 0; i < p.n; i++)
-        if ((p.p[i] < 0x20 && p.p[i] != '\t') || p.p[i] == 0x7F || p.p[i] == ';' || p.p[i] == also)
+        if ((p.p[i] < 0x20 && p.p[i] != '\t') || p.p[i] == 0x7F || p.p[i] == one || p.p[i] == other)
             return 1;
     return cm_trim(p).n != p.n;
 }
@@ -314,7 +315,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             continue;
         uint8_t what = line.p[0];
         now += steps[line.p[3] % 8];
-        request r = { text(hosts[line.p[1] % 16]), text(targets[line.p[2] / 2 % 8]), line.p[2] & 1, now };
+        const char *host = hosts[line.p[1] % 16];
+        char absolute[32];
+        if (line.p[1] >> 4 == 0xD) {
+            snprintf(absolute, sizeof absolute, "%s.", host);
+            host = absolute;
+        }
+        request r = { text(host), text(targets[line.p[2] / 2 % 8]), line.p[2] & 1, now };
         line.p += 4;
         line.n -= 4;
         httpasm_cookie_request c = asked(&r);
@@ -339,7 +346,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                                  .path = path.n ? path.p : NULL, .path_length = (uint32_t)path.n, .flags = flags.n ? flags.p[0] : 0, .expires = expiry.n ? now + (int64_t)(expiry.p[0] - '4') * 1000 : 0,
                                  .created = expiry.n > 1 ? now - expiry.p[1] : 0, .accessed = expiry.n > 2 ? now - expiry.p[2] * 100 : 0 };
             piece d = domain.n > 0 && domain.p[0] == '.' ? (piece){ domain.p + 1, domain.n - 1 } : domain, p = path.n ? path : text("/");
-            int wrong = name.n == 0 || bad(name, '=') || d.n == 0 || d.n > 255 || bad(d, ' ') || p.p[0] != '/' || bad(p, ';');
+            int wrong = name.n == 0 || bad(name, ';', '=') || d.n == 0 || d.n > 255 || bad(d, ';', ' ') || p.p[0] != '/' || bad(p, 0, 0);
             if (what == 'd') {
                 int there = 0;
                 for (size_t i = 0; i < m.n && !there; i++)
@@ -350,7 +357,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
                 int removed = httpasm_cookies_remove(store, &g);
                 FUZZ_CHECK(removed == (wrong ? 0 : there), "%d removed, not %d (wrong %d)", removed, there, wrong);
             } else {
-                wrong |= bad(value, ';') || (g.flags & ~(uint32_t)HTTPASM_COOKIE_FLAGS) != 0;
+                wrong |= bad(value, ';', 0) || (g.flags & ~(uint32_t)HTTPASM_COOKIE_FLAGS) != 0;
                 int answer = httpasm_cookies_set(store, &g, now), right;
                 if (wrong)
                     right = -22;

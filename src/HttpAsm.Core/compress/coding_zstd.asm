@@ -1391,10 +1391,6 @@ ha_coding_zstd:
 .sequences_done:
     test    rbp, rbp
     jnz     .data_bad                       ; not read to its first bit
-    mov     rax, [r11]
-    mov     [r13 + cdz.offsets], rax
-    mov     eax, [r11 + 8]
-    mov     [r13 + cdz.offsets + 8], eax
 .last_literals:
     ; the literals that no sequence took
     mov     rdx, [rsp + cfz.literals_end]
@@ -1405,8 +1401,17 @@ ha_coding_zstd:
     mov     rdi, r12
     mov     rsi, r15
     mov     r12, rax
-    call    ha_coding_copy
-    ; ---- the block is whole: only now does anything of it count
+    call    ha_coding_copy                  ; (keeps r11)
+    ; ---- the block is whole: only now does anything of it count, the last offsets too. (A block that does not fit is done again
+    ; from its beginning, once there is more memory, and has to find the offsets that it began with; and the literals behind its
+    ; last sequence are the last thing that may not fit)
+    cmp     dword [rsp + cfz.sequences], 0
+    je      .offsets_kept                   ; it had no sequences. (Else they are done, and one less than none is left)
+    mov     rax, [r11]
+    mov     [r13 + cdz.offsets], rax
+    mov     eax, [r11 + 8]
+    mov     [r13 + cdz.offsets + 8], eax
+.offsets_kept:
     mov     r14, [rsp + cfz.input]
     cmp     dword [r13 + cdz.have], 0
     jne     .data_gathered

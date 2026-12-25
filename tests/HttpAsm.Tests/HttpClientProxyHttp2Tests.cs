@@ -203,6 +203,52 @@ public sealed class HttpClientProxyHttp2Tests
     }
 
     /// <summary>
+    /// A way that comes to nothing holds nobody for good. Where the proxy says nothing to the CONNECT, or the server nothing to the TLS hello in the tunnel, the request that began it is given up by its program sooner or later, and one that
+    /// comes after gets its answer over a way of its own. (.NET's handler ends an attempt five seconds after the request that began it was over.)
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="opens">Whether the first tunnel opens, with nobody who speaks at its other end.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet, false)]
+    [InlineData(SideBySideHandler.Workers, false)]
+    [InlineData(SideBySideHandler.DotNet, true)]
+    [InlineData(SideBySideHandler.Workers, true)]
+    public async Task BeginsAnewWhereAWayCameToNothing(SideBySideHandler which, bool opens)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki(["origin.test"]);
+        await using Server server = await ServeAsync(HttpProtocols.Http1AndHttp2, pki.Server);
+        using var through = new ScriptedProxy(hop =>
+        {
+            hop.ReadHead();
+            if (hop.Number > 1 || opens)
+            {
+                hop.Send("HTTP/1.1 200 OK\r\n\r\n");
+            }
+
+            if (hop.Number == 1)
+            {
+                hop.Socket.ReceiveTimeout = 0;                              // (silent for as long as it takes the client to go)
+                hop.ReadToEnd();
+                return;
+            }
+
+            hop.Relay(server.Port);
+        });
+        using HttpClient client = ProxyCases.Client(which, ProxyCases.At(through), pki.Root);
+        using (var soon = new CancellationTokenSource(500))
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "https://origin.test/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.SendAsync(request, soon.Token));
+        }
+
+        Assert.Equal("2.0 200 HTTP/2 https origin.test", await ProxyCases.AskAsync(client, "https://origin.test/", "2.0", HttpVersionPolicy.RequestVersionExact));
+        Assert.Equal(2, through.Connections);
+        through.AssertNoFailures();
+    }
+
+    /// <summary>
     /// Behind a proxy no server's word about its HTTP/3 is listened to (RFC 7838 leaves that to the client): the requests after an answer with Alt-Svc go as the ones before, and nothing goes past the proxy.
     /// </summary>
     /// <returns>The test.</returns>

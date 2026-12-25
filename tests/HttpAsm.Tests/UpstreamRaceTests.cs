@@ -1322,6 +1322,53 @@ public sealed unsafe partial class UpstreamRaceTests
     }
 
     /// <summary>
+    /// (C5) Both sides hang - nothing listens over UDP that would say so, and TCP's server is silent to TLS's hello -, and the request that began the race is cancelled:
+    /// TCP's side is given up five seconds later, and dialled anew at once for the request that waits, which goes over it before QUIC's ten seconds end. (Until 2026-12-25 it
+    /// waited for those, and then for the end of TCP's window: a minute here, none at all in HttpAsmHandler.)
+    /// </summary>
+    /// <param name="atOnce">The cancel meets TCP's side as it holds its handshake for QUIC's answer, as nearly as a test can say; else its handshake.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DialsTcpAnewWhenTheRequestThatBeganTheRaceLeft(bool atOnce)
+    {
+        Platform.RequireLinuxX64();
+        using var over = new ManualResetEventSlim();
+        (RawH2Origin tcp, UdpProbe udp) = OnePort(() => Tcp("h2", hold: index =>
+        {
+            if (index == 1)
+            {
+                over.Wait(30_000);
+            }
+        }), t => t.Port, port => new UdpProbe(port));
+        using (tcp)
+        using (udp)
+        {
+            Race(tcp.Port, upstream =>
+            {
+                using var engine = new H2Engine();
+                H2Call first = engine.Send(upstream, "GET", "/first"), second = engine.Send(upstream, "GET", "/second");
+                Until(() => tcp.Connections == 1, "TCP's dial");
+                if (!atOnce)
+                {
+                    Pause.AtLeast(50);
+                }
+
+                var clock = Stopwatch.StartNew();
+                engine.Cancel(first);
+                first.Wait();
+                Assert.Equal(Ecanceled, first.Error);
+                second.Wait();
+                Assert.Equal((0, 20, "h2 /second"), (second.Error, second.Version, second.BodyText));
+                Assert.InRange(clock.ElapsedMilliseconds, 4_900, 9_500);
+                Assert.Equal((2, 1), (tcp.Connections, udp.Clients));
+            }, o => o with { ConnectTimeoutMs = 60_000 });
+            tcp.AssertNoFailures();
+            over.Set();
+        }
+    }
+
+    /// <summary>
     /// The worker stops while both sides dial: a request TCP can answer within the stop's grace is answered, one no side answers
     /// ends -ECANCELED, and the stop ends.
     /// </summary>

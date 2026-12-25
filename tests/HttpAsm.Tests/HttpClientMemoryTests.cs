@@ -36,9 +36,9 @@ public sealed class HttpClientMemoryTests
             DefaultRequestVersion = Version.Parse(version),
             DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact,
         };
-        async Task Round(int count)
+        async Task Round()
         {
-            for (int i = 0; i < count; i++)
+            for (int i = 0; i < 50; i++)
             {
                 using (HttpResponseMessage given = await client.GetAsync("/body", HttpCompletionOption.ResponseHeadersRead, ct))
                 {
@@ -50,16 +50,7 @@ public sealed class HttpClientMemoryTests
             }
         }
 
-        await Round(50);
-        long smallest = long.MaxValue;
-        for (int i = 0; i < 5; i++)
-        {
-            ulong before = Native.HeapInUse();
-            await Round(50);
-            smallest = Math.Min(smallest, (long)Native.HeapInUse() - (long)before);
-        }
-
-        Assert.True(smallest < 100_000, $"the heap grew by {smallest} octets at least in each round of 50 bodies given up");
+        await HeapRounds.AssertNoGrowthAsync(100_000, Round);
     }
 
     /// <summary>

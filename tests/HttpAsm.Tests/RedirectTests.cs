@@ -353,6 +353,29 @@ public sealed class RedirectTests
         Assert.Equal((158, 158, 109, 45), (same, refused, hosts, mended));
     }
 
+    /// <summary>
+    /// What no URI holds is percent-encoded in each of its parts, as .NET's Uri does it. The browsers leave some of it: a "|" in a path, more than that in a query and a fragment. Their cases that show it are a
+    /// WebSocket's (which is why they are none of <see cref="GoesWhereTheBrowsersGo"/>'s), read by the same rules as a web page's, so each is asked here with https in the place of wss.
+    /// </summary>
+    /// <param name="part">How the one case of a part begins: with that part's first octet, a space.</param>
+    /// <param name="left">What the browsers leave there, and this does not.</param>
+    [Theory]
+    [InlineData("wss://host/ ", "|")]
+    [InlineData("wss://host/dir/? ", "\\^`{|}")]
+    [InlineData("wss://host/dir/# ", "\\^{|}")]
+    public void EncodesWhatTheBrowsersLeave(string part, string left)
+    {
+        Platform.RequireLinuxX64();
+        using JsonDocument cases = JsonDocument.Parse(File.ReadAllText(Vectors.Path("wpt/urltestdata.json")));
+        // (its raw text: some other case's lone surrogate is no string to .NET)
+        JsonElement one = cases.RootElement.EnumerateArray().Single(e => e.ValueKind == JsonValueKind.Object && e.GetProperty("input").GetRawText().StartsWith($"\"{part}", StringComparison.Ordinal));
+        string input = $"https{one.GetProperty("input").GetString()![3..]}", theirs = $"https{one.GetProperty("href").GetString()![3..]}", ours = Next("https://page.invalid/", input).Next;
+        Assert.All(left, c => Assert.Contains(c, theirs));
+        // (a "%" that starts no escape, and the "'" of a query, are Alike's)
+        Assert.Equal(string.Concat(theirs.Select(c => left.Contains(c) ? Uri.HexEscape(c) : $"{c}")).Replace("%&", "%25&", StringComparison.Ordinal).Replace("%27", "'", StringComparison.Ordinal), ours);
+        Assert.Equal(new Uri(input).AbsoluteUri, ours);
+    }
+
     /// <summary>Which origins are one (4.3.1, 4.3.2): the same scheme, host - its letters' case aside - and port, a default one said or not.</summary>
     /// <param name="uri">The request's URI.</param>
     /// <param name="location">The Location.</param>

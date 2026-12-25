@@ -1,8 +1,9 @@
 /*
  * pinned.c - fuzzes a connection that one caller keeps between its messages (pinned.asm: M5's client, C5; httpasm.h, "Pinned connections"), as NTLM
- * and Negotiate need it, against an origin that says whatever the input says. The client: a server of one worker that never listens, and an upstream to a
- * thread of this process. A caller sends up to four messages, each after the answer to the one before and naming the connection that this
- * answer named; somebody else's requests go beside them.
+ * and Negotiate need it, against an origin that says whatever the input says. The client: a server of one worker, or of three, that never listens, and an
+ * upstream to a thread of this process. A caller sends up to four messages, each after the answer to the one before and naming the connection that this
+ * answer named; somebody else's requests go beside them. With three workers a post goes for a connection that idles, whichever has it (idle.asm), and never
+ * for one that waits for its caller.
  *
  * What an authenticated connection says it says in its user's name. So, for every input:
  *   - a message that names a connection comes over that one, right behind the message whose answer named it, once or not at all; not at all when the
@@ -17,7 +18,7 @@
  *
  * The input. Its first octet: 1, the callers' answers are streamed; 2, their messages have content; 4, held for a 100 (Continue); 8, somebody else's
  * request beside each message; 16, a pool of one connection; 32, the next message is sent from inside the callback that ended the last; 64, what a caller
- * would give back it closes instead. The second: two bits for each answer that names a connection: 0, the next message names it; 1, it is given back
+ * would give back it closes instead; 128, the client has three workers. The second: two bits for each answer that names a connection: 0, the next message names it; 1, it is given back
  * first, and the next message names it all the same; 2, it is forgotten, and the next message goes anywhere (in a pool of one connection there would be
  * nowhere: 1 then); 3, two messages name it at once. The rest is what the origin says: a piece for each message as its head is there, and
  * one more once its content is. A piece ends with 0xFE and an octet: 0, the connection stays; 1, it ends (FIN); 2, a reset. 0xFE and 3: a pause, and the
@@ -46,11 +47,11 @@
 /* The requests of one input by their number, which their target says ("/7"): the caller's messages, the second one that names the same connection as each of
  * them, and somebody else's. */
 enum { STEPS = 4, DOUBLES = STEPS, STRANGERS = 2 * STEPS, IDS = 3 * STEPS };
-enum { STREAMED = 1, CONTENT = 2, HELD = 4, BESIDE = 8, NARROW = 16, INSIDE = 32, CLOSES = 64 };        /* the first octet's bits */
+enum { STREAMED = 1, CONTENT = 2, HELD = 4, BESIDE = 8, NARROW = 16, INSIDE = 32, CLOSES = 64, SEVERAL = 128 };         /* the first octet's bits */
 enum { NAMES, GIVES_BACK, FORGETS, TWICE };                                             /* the second's */
 
-static httpasm_server *server;
-static httpasm_upstream *upstreams[2];          /* [1]: a pool of one connection */
+static httpasm_server *servers[2], *server;     /* one worker, three workers; and the input's */
+static httpasm_upstream *upstreams[2][2];       /* each server's own two, for servers that share one share its counts of idle connections; [1]: a pool of one connection */
 
 /* ---- The input in flight. */
 
@@ -357,7 +358,7 @@ static void sends(int id, int names)
     struct call *call = &calls[id];
     atomic_store(&call->names, names);
     atomic_store(&call->posted, 1);
-    httpasm_upstream *upstream = upstreams[(flags & NARROW) != 0];
+    httpasm_upstream *upstream = upstreams[(flags & SEVERAL) != 0][(flags & NARROW) != 0];
     const int posted = message && (flags & STREAMED)
                        ? httpasm_upstream_post_streamed(server, upstream, &r, bears ? content : NULL, bears ? sizeof content : 0, 0, head, body, call)
                        : httpasm_upstream_post(server, upstream, &r, bears ? content : NULL, bears ? sizeof content : 0, done, call);
@@ -383,7 +384,7 @@ static void goes_on(int id)
         sends(DOUBLES + id + 1, names);
 }
 
-/* set_up: once: the listener, the client's worker, an upstream with room and one without. */
+/* set_up: once: the listener, the two clients, an upstream with room and one without for each. */
 static void set_up(void)
 {
     listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -395,11 +396,14 @@ static void set_up(void)
     httpasm_server_options o;
     memset(&o, 0, sizeof o);
     o.flags = HTTPASM_SERVER_NO_LISTEN;
-    o.workers = 1;
     int error = 0;
-    server = httpasm_server_create(&o, &error);
-    FUZZ_CHECK(server != NULL && httpasm_server_start(server) == 0, "the client's server: %d", error);
-    for (int narrow = 0; narrow < 2; narrow++) {
+    for (int several = 0; several < 2; several++) {
+        o.workers = several ? 3 : 1;
+        servers[several] = httpasm_server_create(&o, &error);
+        FUZZ_CHECK(servers[several] != NULL && httpasm_server_start(servers[several]) == 0, "the client's server: %d", error);
+    }
+    for (int which = 0; which < 4; which++) {
+        const int several = which >> 1, narrow = which & 1;
         httpasm_upstream_member member;
         memset(&member, 0, sizeof member);
         member.address.family = AF_INET;
@@ -413,8 +417,8 @@ static void set_up(void)
         u.max_connections = narrow ? 1 : 0;
         u.flags = HTTPASM_UPSTREAM_FAIL_FAST;
         u.connect_timeout_ms = u.response_timeout_ms = u.expect_timeout_ms = 3000;      /* (nothing waits for them: the origin ends what goes no further) */
-        upstreams[narrow] = httpasm_upstream_create(&u, &error);
-        FUZZ_CHECK(upstreams[narrow] != NULL, "the upstream: %d", error);
+        upstreams[several][narrow] = httpasm_upstream_create(&u, &error);
+        FUZZ_CHECK(upstreams[several][narrow] != NULL, "the upstream: %d", error);
     }
     sem_init(&event, 0, 0);
     for (size_t i = 0; i < sizeof connections / sizeof connections[0]; i++)
@@ -493,6 +497,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     if (size < 2 || size > FUZZ_MAX)
         return 0;
     flags = data[0];
+    server = servers[(flags & SEVERAL) != 0];
     choices = data[1];
     offered = offers(data + 2, size - 2);
     memset(pieces, 0, sizeof pieces);

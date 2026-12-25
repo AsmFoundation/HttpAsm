@@ -239,6 +239,7 @@ static int expected(uint8_t *buf, size_t n, uint32_t method, httpasm_response_he
     }
     httpasm_h1_chunked state;
     memset(&state, 0, sizeof state);
+    state.flags = HTTPASM_CHUNKED_PADDED;       /* (M5's client, C5) as the client reads an answer's */
     size_t produced = 0;
     int64_t used = httpasm_h1_chunked_decode(&state, buf + at, n - at, &produced);
     if (used < 0 || state.state != HTTPASM_CHUNKED_TRAILERS)
@@ -247,7 +248,7 @@ static int expected(uint8_t *buf, size_t n, uint32_t method, httpasm_response_he
     /* The trailers take the client's records the head left (httpasm.h, HTTPASM_CLIENT_FIELDS):
      * this oracle once gave them the head's 128, and a 10-minute campaign (2026-11-27) found the
      * client taking 133 trailer fields the oracle refused. */
-    httpasm_h1_limits trailer_limits = { .max_fields = HTTPASM_CLIENT_FIELDS - h->field_count };
+    httpasm_h1_limits trailer_limits = { .max_fields = HTTPASM_CLIENT_FIELDS - h->field_count, .flags = HTTPASM_H1_JOIN_FOLDS };
     size_t scan = 0;
     int64_t t = httpasm_h1_parse_trailers(buf + at + used, n - at - (size_t)used, &scan, &trailer_limits, trailers, trailer_count);
     return t > 0;

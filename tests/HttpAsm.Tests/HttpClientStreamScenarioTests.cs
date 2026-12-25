@@ -504,8 +504,6 @@ public sealed partial class HttpClientStreamScenarioTests : IDisposable
                 .Replace("https://127.0.0.1:PORT", "http://127.0.0.1:PORT", StringComparison.Ordinal)
                 .Replace("  :scheme: https", "  :scheme: http", StringComparison.Ordinal)
                 .Replace("\nHTTP/3.0 ", "\nHTTP/2.0 ", StringComparison.Ordinal);
-            // Until ours gives the program an answer's trailers (2026-12-25): this line goes with that.
-            text = text.Replace("behind it: x-behind: last", "behind it: ", StringComparison.Ordinal);
             // Until ours tells a stream that its server broke off from a connection that ended (2026-12-25): this line goes with that.
             text = text.Replace("HttpProtocolError", "ResponseEnded", StringComparison.Ordinal);
             if (isTheMeasure)
@@ -964,10 +962,11 @@ public sealed partial class HttpClientStreamScenarioTests : IDisposable
             }
 
             byte[] content = hasContent ? CodedContent.Text(Pick(random, 0, 1, 15, 200, 3_000, 3_000, 70_000), random.Next()) : [];
+            string coding = "";
             if (hasContent && random.Next(5) < 2)
             {
                 // (Not where nothing follows - to HEAD, with a 204 or a 304 -: .NET's handler takes the field away there with nothing decoded.)
-                string coding = Pick(random, "gzip", "deflate", "br");
+                coding = Pick(random, "gzip", "deflate", "br");
                 content = CodedContent.Code(coding, content);
                 fields.Add(("content-encoding", coding));
             }
@@ -983,7 +982,8 @@ public sealed partial class HttpClientStreamScenarioTests : IDisposable
             {
                 Fields = order,
                 Content = content,
-                Trailers = hasContent && random.Next(6) == 0 ? [("x-behind", "last")] : [],
+                // (Behind br and deflate .NET's handler may not get so far as to see it: HttpClientTrailerTests.ComeWithTheMessagesEndAndNotTheCodings.)
+                Trailers = hasContent && random.Next(6) == 0 && coding is "" or "gzip" ? [("x-behind", "last")] : [],
                 Interim = random.Next(12) switch
                 {
                     0 => [(103, [("link", "</a.css>; rel=preload"), ("set-cookie", "early=1")])],

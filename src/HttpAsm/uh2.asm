@@ -1460,8 +1460,8 @@ uh2_pump:
 ;   an answer that goes on for hours, or for its handshake - waits here from now on, where a stream is free. Where a member may have
 ;   several connections, a request joins one of their queues when it comes; without this it would stay behind that one's streams
 ;   whichever connection had room first. One of the same protocol: what waits on a raced member's TCP is not HTTP/3's to take.
-;   In: rbx = conn (open), r12 = uh2 (no request waits on it, no GOAWAY came). Out: rax = the request, now first on this queue, or 0: none waits, or
-;   this connection has no stream for it. Clobbers rcx, rdx, rsi, rdi.
+;   In: rbx = conn (open), r12 = uh2 (no request waits on it, no GOAWAY came); called with rsp 16-aligned. Out: rax = the request, now first on this
+;   queue, or 0: none waits, or this connection has no stream for it. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 uh2_share:
@@ -1493,6 +1493,10 @@ uh2_share:
     mov     [rcx + uh2.queue_tail], rdx
 .off:
     dec     dword [rcx + uh2.queued]
+    push    rsi                             ; one push: aligned for the call
+    mov     rdi, [rcx + uh2.conn]
+    call    uh2_left                        ; (C5) that one's first: a dial that hangs is not kept for the others
+    pop     rsi
     mov     rdi, r12
     call    uh2_enqueue                     ; (a leaf: rax, rcx)
     mov     rax, rsi
@@ -1700,7 +1704,7 @@ uh2_start:
     mov     dword [rsp + ST_LIMITS + httpasm_h1_limits.max_head], 0xFFFFFFFF
     mov     dword [rsp + ST_LIMITS + httpasm_h1_limits.max_target], 0xFFFFFFFF
     mov     dword [rsp + ST_LIMITS + httpasm_h1_limits.max_fields], UH2_REQUEST_FIELDS
-    mov     dword [rsp + ST_LIMITS + httpasm_h1_limits.reserved], 0
+    mov     dword [rsp + ST_LIMITS + httpasm_h1_limits.flags], 0
     mov     rdi, [r13 + usend.bytes]
     mov     rsi, [r13 + usend.length]
     lea     rdx, [rsp + ST_SCAN]
@@ -4852,7 +4856,8 @@ ha_uh2_stop:
 ; ha_uh2_cancel: (up_cancel) the posted request whose done() would get this context, when this connection carries it:
 ;   waiting for a stream, it leaves the queue; open, its stream is reset (RST_STREAM CANCEL: RFC 9113 8.7) - the
 ;   connection and its other streams go on. Either way done() hears -ECANCELED now, and an open connection's turn settles
-;   (the reset sent, a queued request taking the stream's room); one still dialling sends nothing before its preface.
+;   (the reset sent, a queued request taking the stream's room); one still dialling sends nothing before its preface, and (C5) does not
+;   go on for ever without the request that began it (uh2_left).
 ;   An exchange's request (usend.exchange set) is never a post's. (C3a step 2) A streamed body's stream hears it in
 ;   on_body, at once whatever it holds (stream_finish, as C2's cancel); one whose end came first is detached, on no
 ;   connection: up_cancel looks for it after them all (ha_uh2_cancel_detached).
@@ -4886,8 +4891,13 @@ ha_uh2_cancel:
     mov     rdx, [r13 + usend.h2_next]
     mov     [rax], rdx
     cmp     [r12 + uh2.queue_tail], r13
-    jne     .cancel
+    jne     .unqueued
     mov     [r12 + uh2.queue_tail], rcx     ; the one before is the tail now (0: the queue is empty)
+.unqueued:
+    or      rcx, [r12 + uh2.streams]        ; (C4e: what went in early data came before all that waits)
+    jnz     .cancel
+    mov     rdi, rbx
+    call    uh2_left
     jmp     .cancel
 .streams:
     mov     r13, [r12 + uh2.streams]
@@ -4902,6 +4912,11 @@ ha_uh2_cancel:
     mov     r13, [r13 + usend.h2_next]
     jmp     .stream
 .reset:
+    cmp     r13, [r12 + uh2.streams]
+    jne     .not_first
+    mov     rdi, rbx
+    call    uh2_left                        ; (one that went in early data: the handshake it began may hang)
+.not_first:
     mov     edi, H2_RST_STREAM
     mov     esi, [r13 + usend.h2_id]
     mov     edx, H2_CANCEL
@@ -4923,6 +4938,109 @@ ha_uh2_cancel:
 .none:
     xor     eax, eax
 .out:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.end:
+
+; -----------------------------------------------------------------------------
+; uh2_left: (C5) the oldest request of a connection leaves it: cancelled, or another connection takes it. While that one still dials, it is the
+;   request the dial began for. An HTTP/1.1 dial goes with its request. This one has others waiting on it perhaps, and may yet serve them,
+;   or whoever comes next: it has UH2_LEFT_MS more, within its own window. Without an end it would hold every request to the origin that comes
+;   after, where the caller sets no window (HttpAsmHandler, as .NET's handler, has none) and the dial hangs: a proxy that says nothing to
+;   the CONNECT, a server that says nothing to TLS's hello. .NET ends such an attempt as long after its request.
+;   Of a race (C4c), TCP's side is meant: QUIC's, where the requests wait, has a window of its own (ha_race_window), which a dial of HTTP/3 alone has
+;   not. One that holds its handshake (US_HELD) keeps the hold's moment: ha_race_tls counts what is left.
+;   In: rdi = conn (with its block). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+align 16
+uh2_left:
+    cmp     dword [rdi + conn.state], US_H2
+    je      .out                            ; open: what leaves it leaves a stream free
+    mov     rax, [rdi + UPX + upx.h2]
+    mov     ecx, [rax + uh2.flags]
+    and     ecx, UH2F_RACE | UH2F_H3
+    cmp     ecx, UH2F_RACE | UH2F_H3
+    jne     .this
+    mov     rdi, [rax + uh2.rival]
+    test    rdi, rdi
+    jz      .out
+    mov     rax, [rdi + UPX + upx.h2]
+.this:
+    cmp     qword [rax + uh2.left_due], 0
+    jne     .out                            ; its time runs already
+    mov     rcx, [rdi + conn.worker]
+    mov     rsi, [rcx + worker.now_ms]
+    add     rsi, UH2_LEFT_MS
+    mov     [rax + uh2.left_due], rsi
+    cmp     dword [rdi + conn.state], US_HELD
+    je      .out
+    cmp     rsi, [rdi + conn.deadline]
+    jae     .out                            ; its own window ends sooner, and is the member's failure then
+    jmp     ha_up_heap_set                  ; (a tail call)
+.out:
+    ret
+
+; -----------------------------------------------------------------------------
+; ha_uh2_give_up: (C5: ha_up_expire) a dial hangs still, UH2_LEFT_MS after the request that began it left it (uh2_left): it ends, and nothing else
+;   does. That is no failure of the member's, which has its own window to be judged by: it does not rest. And no request hears of it, for who
+;   waits here only found this dial on its way: each is placed anew without an attempt counted (uh2_place), the first beginning another dial.
+;   Of a race whose requests wait on QUIC's side, TCP's side is dialled anew at once, by the moment for a known origin's (UH2F_RIVAL_DUE).
+;   Through a proxy on_tunnel hears that its way is over, as at every close (ha_up_close).
+;   HTTP/3's (a member of it alone) offers its session no more, as after a dial that failed: that may be what its server is silent about.
+;   In: rdi = conn (dialling, off the heap). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
+; -----------------------------------------------------------------------------
+global ha_uh2_give_up:function hidden (ha_uh2_give_up.end - ha_uh2_give_up)
+align 16
+ha_uh2_give_up:
+    push    rbx
+    push    r12
+    push    r13                             ; three pushes: aligned for the calls
+    mov     rbx, rdi
+    mov     r12, [rbx + UPX + upx.h2]
+    test    dword [r12 + uh2.flags], UH2F_H3
+    jz      .detach
+    cmp     qword [r12 + uh3.session], 0
+    je      .detach
+    call    ha_kept_forget                  ; (rdi)
+    call    ha_uh2_unstart                  ; what went in its early data waits, before the others
+.detach:
+    mov     r13, [r12 + uh2.queue]
+    xor     ecx, ecx
+    mov     [r12 + uh2.queue], rcx
+    mov     [r12 + uh2.queue_tail], rcx
+    mov     [r12 + uh2.queued], ecx
+    mov     r12, [r12 + uh2.rival]          ; (the close unties the two)
+    mov     rdi, rbx
+    call    ha_up_close                     ; out of its slot: what is placed below finds it no more
+    test    r12, r12
+    jz      .alone
+    mov     rax, [r12 + UPX + upx.h2]
+    mov     rcx, [rax + uh2.queue]
+    or      rcx, [rax + uh2.streams]        ; (what went in early data waits there too)
+    jz      .alone                          ; nobody waits: QUIC's side goes on by itself, for whoever comes next
+    or      dword [rax + uh2.flags], UH2F_RIVAL_DUE
+    mov     rdi, r12
+    mov     rax, [r12 + conn.worker]
+    mov     rsi, [rax + worker.now_ms]
+    call    ha_up_heap_set
+.alone:
+    mov     r12, [rbx + UPX + upx.pool]
+.each:
+    test    r13, r13
+    jz      .placed
+    mov     rsi, r13
+    mov     r13, [r13 + usend.h2_next]
+    mov     rdi, r12
+    call    uh2_place
+    jmp     .each
+.placed:
+    mov     rdi, r12
+    call    ha_up_pool_kick                 ; a request that waits for a connection may take its room
+    mov     rdi, r12
+    mov     esi, [rbx + UPX + upx.member]
+    call    uh2_room_made
     pop     r13
     pop     r12
     pop     rbx

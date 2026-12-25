@@ -8,6 +8,8 @@
  *   - agreement with an oracle written from the decoder's documented grammar (oracle() below):
  *     the same verdict (malformed, incomplete in the same state, or at the trailer section after
  *     the same number of octets), the same data octets, the same total and remaining counts;
+ *     (M5's client, C5) read strictly, as a request is, and with HTTPASM_CHUNKED_PADDED, as an answer is, whose trailer
+ *     section joins its folds (HTTPASM_H1_JOIN_FOLDS): the outcome of the same section unfolded by somebody else (unfold);
  *   - streaming: the body arriving in two to five reads (cut where the input's hash says),
  *     each decoded as it comes, gives the one-shot result: the same verdict, data, octets
  *     consumed and final state;
@@ -52,14 +54,15 @@ static int hex(uint8_t c)
  *   chunk      = chunk-size [ chunk-ext ] CRLF chunk-data CRLF
  *   chunk-size = 1*16HEXDIG, below 2^63 (a 17th digit, or a value past 2^63, is malformed)
  *   chunk-ext  = BWS-or-";" then anything but CTLs (HTAB allowed) up to CR; whitespace after the
- *                size may only be followed by more whitespace and a ";"; the octets after the
- *                size up to the CR count at most 4096
+ *                size may only be followed by more whitespace and a ";" - or, when flags say
+ *                HTTPASM_CHUNKED_PADDED, by the CR; the octets after the size up to the CR count at most 4096
  *   last-chunk = a size of 0: decoding stops after its LF (the trailer section follows)
  * It records the state the library's decoder would be left in, so an incomplete body is
  * compared state for state. */
-static void oracle(const uint8_t *in, size_t n, decoded *d)
+static void oracle(const uint8_t *in, size_t n, uint32_t flags, decoded *d)
 {
     memset(&d->state, 0, sizeof d->state);
+    d->state.flags = flags;
     d->produced = d->consumed = 0;
     d->malformed = 0;
     httpasm_h1_chunked *s = &d->state;
@@ -91,10 +94,15 @@ static void oracle(const uint8_t *in, size_t n, decoded *d)
             continue;
         }
         case HTTPASM_CHUNKED_EXTENSION_BWS:
+            if (c == '\r' && (flags & HTTPASM_CHUNKED_PADDED) != 0) {
+                s->state = HTTPASM_CHUNKED_SIZE_LF;
+                pos++;
+                continue;
+            }
             if (c == ';')
                 s->state = HTTPASM_CHUNKED_EXTENSION;
             else if (c != ' ' && c != '\t')
-                goto malformed;              /* "5 x", and "5 " CRLF: no ";" after the BWS */
+                goto malformed;              /* "5 x", and "5 " CRLF of a request: no ";" after the BWS */
             if (++s->extension_length > MAX_EXTENSION)
                 goto malformed;
             pos++;
@@ -163,10 +171,12 @@ malformed:
  * then at n, each read placed alone against the guard page (a read past it crashes), as a
  * connection hands over what each read() brought. A read the decoder does not take whole ends
  * the body: it reached the trailer section (or refused the framing).
- *   cuts   strictly increasing offsets in (0, n); count may be 0 (one call for the whole body). */
-static void decode(const uint8_t *in, size_t n, const size_t *cuts, size_t count, decoded *d)
+ *   cuts   strictly increasing offsets in (0, n); count may be 0 (one call for the whole body).
+ *   flags  the state's (HTTPASM_CHUNKED_PADDED, or 0). */
+static void decode(const uint8_t *in, size_t n, const size_t *cuts, size_t count, uint32_t flags, decoded *d)
 {
     memset(&d->state, 0, sizeof d->state);
+    d->state.flags = flags;
     d->produced = d->consumed = 0;
     d->malformed = 0;
     size_t from = 0;
@@ -216,13 +226,37 @@ typedef struct trailers {
 } trailers;
 
 /* parse_trailers: parses buf[0..len) from a fresh scan_from (or the one in t->scan when resume
- * is nonzero), into a zeroed outcome. */
-static void parse_trailers(trailers *t, uint8_t *buf, size_t len, int resume)
+ * is nonzero), into a zeroed outcome; joined: as an answer's section (HTTPASM_H1_JOIN_FOLDS), else as a request's. */
+static void parse_trailers(trailers *t, uint8_t *buf, size_t len, int resume, int joined)
 {
+    static const httpasm_h1_limits answers = { .flags = HTTPASM_H1_JOIN_FOLDS };
     size_t scan = resume ? t->scan : 0;
     memset(t, 0, sizeof *t);
     t->scan = scan;
-    t->result = httpasm_h1_parse_trailers(buf, len, &t->scan, NULL, t->fields, &t->count);
+    t->result = httpasm_h1_parse_trailers(buf, len, &t->scan, joined ? &answers : NULL, t->fields, &t->count);
+}
+
+/* unfold: every CRLF before a SP or an HTAB in the trailer section p[0..n) made SP SP, but one that ends the section's first, empty line. Returns whether there was one. */
+static int unfold(uint8_t *p, size_t n)
+{
+    size_t line = 0, at = 0;
+    int folds = 0;
+    while (at + 1 < n) {
+        if (p[at] != '\r' || p[at + 1] != '\n') {
+            at++;
+            continue;
+        }
+        if (at == line)
+            break;                              /* the empty line: the section's end */
+        if (at + 2 < n && (p[at + 2] == ' ' || p[at + 2] == '\t')) {
+            p[at] = p[at + 1] = ' ';            /* (the field's line goes on: line stays) */
+            folds = 1;
+        } else {
+            line = at + 2;
+        }
+        at += 2;
+    }
+    return folds;
 }
 
 /* check_trailers: the invariants of one trailer parse over buf[0..size). */
@@ -263,31 +297,29 @@ static int same_trailers(const trailers *a, const trailers *b)
         && (a->result <= 0 || memcmp(a->fields, b->fields, a->count * sizeof a->fields[0]) == 0);
 }
 
-/* LLVMFuzzerTestOneInput: libFuzzer's entry, once per input. Always returns 0. */
-int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+/* judge: one input at every tier, read as flags (the state's) say. */
+static void judge(const uint8_t *data, size_t size, uint32_t flags)
 {
     static decoded expected, whole, pieces, bytes, first;
     static trailers tfirst, tnow, tsplit;
     static size_t single[BYTEWISE_MAX];
-    if (size > FUZZ_MAX)
-        return 0;
     uint64_t hash = fuzz_hash(data, size);
     size_t cuts[4], count = fuzz_cuts(hash, size, cuts, 4);
-    oracle(data, size, &expected);
+    oracle(data, size, flags, &expected);
 
     for (size_t t = 0; t < FUZZ_TIERS; t++) {
         httpasm_cpu_limit(fuzz_caps[t]);
-        decode(data, size, NULL, 0, &whole);
+        decode(data, size, NULL, 0, flags, &whole);
         FUZZ_CHECK(same_decode(&expected, &whole), "the oracle: malformed %d, %zu data octets, consumed %zu, state %u; the decoder: %d, %zu, %zu, %u",
                    expected.malformed, expected.produced, expected.consumed, expected.state.state,
                    whole.malformed, whole.produced, whole.consumed, whole.state.state);
-        decode(data, size, cuts, count, &pieces);
+        decode(data, size, cuts, count, flags, &pieces);
         FUZZ_CHECK(same_decode(&whole, &pieces), "in %zu reads: malformed %d, %zu data octets; whole: %d, %zu",
                    count + 1, pieces.malformed, pieces.produced, whole.malformed, whole.produced);
         if (size >= 2 && size <= BYTEWISE_MAX) {
             for (size_t i = 0; i + 1 < size; i++)
                 single[i] = i + 1;
-            decode(data, size, single, size - 1, &bytes);
+            decode(data, size, single, size - 1, flags, &bytes);
             FUZZ_CHECK(same_decode(&whole, &bytes), "byte at a time: malformed %d, %zu data octets; whole: %d, %zu",
                        bytes.malformed, bytes.produced, whole.malformed, whole.produced);
         }
@@ -301,16 +333,26 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             continue;
         const uint8_t *section = data + whole.consumed;
         size_t n = size - whole.consumed;
+        const int joined = flags != 0;          /* (an answer's body has an answer's trailers) */
         uint8_t *buf = fuzz_place(section, n);
-        parse_trailers(&tnow, buf, n, 0);
+        parse_trailers(&tnow, buf, n, 0, joined);
         check_trailers(&tnow, buf, n);
+        if (joined) {
+            /* The same section with its folds unmade by somebody else, read as strictly as a request's: the same outcome. */
+            buf = fuzz_place(section, n);
+            if (unfold(buf, n)) {
+                parse_trailers(&tsplit, buf, n, 0, 0);
+                FUZZ_CHECK(same_trailers(&tnow, &tsplit), "trailers with folds: %lld, unfolded: %lld", (long long)tnow.result, (long long)tsplit.result);
+            }
+            buf = fuzz_place(section, n);
+        }
         size_t tcuts[4], tcount = fuzz_cuts(hash >> 7, n, tcuts, 4);
         if (tcount != 0) {
-            parse_trailers(&tsplit, buf, tcuts[0], 0);
+            parse_trailers(&tsplit, buf, tcuts[0], 0, joined);
             for (size_t k = 1; tsplit.result == 0 && k < tcount; k++)
-                parse_trailers(&tsplit, buf, tcuts[k], 1);
+                parse_trailers(&tsplit, buf, tcuts[k], 1, joined);
             if (tsplit.result == 0)
-                parse_trailers(&tsplit, buf, n, 1);
+                parse_trailers(&tsplit, buf, n, 1, joined);
             check_trailers(&tsplit, buf, n);
             FUZZ_CHECK(same_trailers(&tnow, &tsplit), "trailers in %zu reads: %lld, whole: %lld", tcount + 1,
                        (long long)tsplit.result, (long long)tnow.result);
@@ -320,5 +362,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         else
             FUZZ_CHECK(same_trailers(&tfirst, &tnow), "trailers: tier %zu: %lld, v1: %lld", t + 1, (long long)tnow.result, (long long)tfirst.result);
     }
+}
+
+/* LLVMFuzzerTestOneInput: libFuzzer's entry, once per input. Always returns 0. */
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    if (size > FUZZ_MAX)
+        return 0;
+    judge(data, size, 0);
+    judge(data, size, HTTPASM_CHUNKED_PADDED);
     return 0;
 }

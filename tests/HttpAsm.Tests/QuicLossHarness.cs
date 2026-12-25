@@ -170,6 +170,25 @@ internal static unsafe class QuicLoss
     /// <returns>The bits.</returns>
     public static uint ConnOwed(QuicEndpoint e) => *(uint*)(e.Connection + ConnOwedAt);
 
+    /// <summary>(M5's client) .peer_opened and .retired: how many streams the peer opened and how many of those gave their slot back,
+    /// two counts each, bidirectional streams' and unidirectional ones'; .local_free: the slots free for streams of ours.</summary>
+    private const int PeerOpenedAt = 5504, RetiredAt = 5552, LocalFreeAt = 5748;
+
+    /// <summary>
+    /// (M5's client) The peer's streams of one kind: those that left their slot let the peer open as many more (MAX_STREAMS, RFC 9000
+    /// 4.6), so one that is over and never counted as given back takes credit from the peer for the connection's life.
+    /// </summary>
+    /// <param name="e">The connection.</param>
+    /// <param name="unidirectional">Its unidirectional streams, else its bidirectional ones.</param>
+    /// <returns>How many it opened, and how many of those gave their slot back.</returns>
+    public static (ulong Opened, ulong Retired) PeersStreams(QuicEndpoint e, bool unidirectional = false) =>
+        (*(ulong*)(e.Connection + PeerOpenedAt + (unidirectional ? 8 : 0)), *(ulong*)(e.Connection + RetiredAt + (unidirectional ? 8 : 0)));
+
+    /// <summary>(M5's client) The slots free for streams of ours, of config.streams in all.</summary>
+    /// <param name="e">The connection.</param>
+    /// <returns>The count.</returns>
+    public static uint FreeSlots(QuicEndpoint e) => *(uint*)(e.Connection + LocalFreeAt);
+
     /// <summary>The largest packet number of ours the peer acknowledged in a space (ha_quic_space.largest_acked): in a client's
     /// Handshake space, what ends its anti-deadlock timeout (RFC 9002 6.2.2.1-3#1).</summary>
     /// <param name="e">The connection.</param>
