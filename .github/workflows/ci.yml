@@ -232,6 +232,18 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo
           echo "AVX-512: $(grep -m1 -o -w -E 'avx512[a-z_0-9]*' /proc/cpuinfo | sort -u | tr '\n' ' ')"
 
+      - &tools
+        name: The external test tools and the references (tests/tools.sh), cached by their pins
+        # Every job that runs tools.sh fetched some 25 archives from their hosts, each time: on 2026-12-25 one of the hosts answered
+        # 503 to one runner for two minutes, and a run of a commit that had just passed failed before its first test. tools.sh checks
+        # each file's pinned hash whatever way it came. Without the emulator's unpacked tree (250 MB: tools.sh unpacks it from its archive)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            tests/.tools
+            !tests/.tools/sde
+          key: tools-${{ hashFiles('tests/tools.sh') }}
+
       - &openssl
         name: The certificate compression interop peer's build (OpenSSL 3.5.9 with zlib, Brotli and zstd), cached by its pins
         # tests/interop/openssl/build.sh reuses a work dir whose stamp names the pinned archives'
@@ -302,6 +314,7 @@ jobs:
       - *checkout
       - *dotnet
       - *build
+      - *tools
       - *openssl
 
       - name: The archives that peers are built from, each pinned (tests/tools.sh)
@@ -377,6 +390,7 @@ jobs:
       - *checkout
       - *dotnet
       - *build
+      - *tools
       - *openssl
       - *xdp
 
@@ -462,6 +476,7 @@ jobs:
       - *checkout
       - *dotnet
       - *build
+      - *tools
 
       - name: Fuzzing tools - clang with libFuzzer
         # The runner image's clang may come without its sanitizer runtimes (libclang-rt-*-dev);
