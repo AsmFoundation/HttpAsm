@@ -13251,7 +13251,7 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
   by the origin's first answer through the tunnel. `:scheme` goes by the member, not by there being a layer. The value, the user and the password are wiped with every block that held them, a FORWARD request's octets
   among them, and no branch, address or system call depends on one.
 - **Without a proxy** a dial and a post meet one compare each, and a TLS connection one at each read and write of its socket: measured before and after.
-- **Found on the way.** Our parser refuses a 2xx to CONNECT whose Content-Length it cannot read ("x", "5, 6"), where RFC 9112 6.3 has a client ignore the field: to be put right here. .NET's handler (release/10.0) opens a
+- **Found on the way.** Our parser had refused a 2xx to CONNECT whose Content-Length it cannot read ("x", "5, 6"), where RFC 9112 6.3 has a client ignore the field: it ignores it now. .NET's handler (release/10.0) opens a
   tunnel for a 200 alone, and sends no HTTP/2 in the clear through an HTTP proxy (VersionNegotiationError).
 
 **C5, proxies in the handler** (2026-12-24, branch `c5-h-proxies`). The section above gives a caller of the C ABI tunnels; the handler chooses for each request which way it goes, as .NET's does, and says what became of it in .NET's words. .NET's
