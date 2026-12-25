@@ -69,6 +69,23 @@ public sealed unsafe class UpstreamPinTests
     /// <param name="what">What did not happen, for the message.</param>
     internal static void Until(Func<bool> condition, string what) => Assert.True(SpinWait.SpinUntil(condition, 20_000), what);
 
+    /// <summary>
+    /// Waits for a test's own threads, two minutes for each, and fails once one takes longer - but never before the last of them has ended. The upstream and the
+    /// server they post to go with the test, and a thread that posts to them afterwards takes the whole process along: a whole run ended in a segmentation fault
+    /// that way, on a machine whose processors others had (2026-12-25).
+    /// </summary>
+    /// <param name="threads">The threads, started. Each looks at <paramref name="over"/> between two of its steps, and no step waits without an end.</param>
+    /// <param name="over">Set when nobody waits for them in time any more.</param>
+    /// <param name="what">What took too long, for the message.</param>
+    /// <exception cref="Xunit.Sdk.XunitException">A thread took longer than its two minutes.</exception>
+    internal static void AwaitAll(Thread[] threads, ref bool over, string what)
+    {
+        bool inTime = threads.All(thread => thread.Join(120_000));
+        Volatile.Write(ref over, true);
+        Array.ForEach(threads, thread => thread.Join());
+        Assert.True(inTime, what);
+    }
+
     // ---- the exchange -----------------------------------------------------------------------------------------------------------------
 
     /// <summary>
@@ -1630,6 +1647,7 @@ public sealed unsafe class UpstreamPinTests
         var failures = new ConcurrentQueue<Exception>();
         var endings = new ConcurrentDictionary<int, int>();
         int entered = 0;
+        bool over = false;
         Against(origin.Port, up =>
         {
             Thread[] threads = [.. Enumerable.Range(0, 12).Select(t => new Thread(() =>
@@ -1637,7 +1655,7 @@ public sealed unsafe class UpstreamPinTests
                 var random = new Random(t);
                 try
                 {
-                    for (int i = 0; i < 60; i++)
+                    for (int i = 0; i < 60 && !Volatile.Read(ref over); i++)
                     {
                         Exchange(up, $"{t}.{i}", random);
                     }
@@ -1652,11 +1670,7 @@ public sealed unsafe class UpstreamPinTests
                 thread.Start();
             }
 
-            foreach (Thread thread in threads)
-            {
-                Assert.True(thread.Join(120_000), "an exchange never ended");
-            }
-
+            AwaitAll(threads, ref over, "the exchanges took too long");
             Assert.Empty(failures);
             Assert.Empty(session.Violations);
             Assert.All(endings.Keys, e => Assert.Contains(e, new[] { 0, Enotconn, Econnreset, Epipe, Ecanceled, Etimedout }));
