@@ -10,6 +10,34 @@ to 4 and M5's client phases C0 and C1 - is recorded in docs/DESIGN.md, its decis
 
 ## [Unreleased]
 
+### Added: redirects, cookies, credentials and content codings in the `HttpClient` handler (2026-12-25)
+
+`HttpAsmHandler` does above the connection what an application expects of .NET's handler. Each part began as .NET's own code (dotnet/runtime v10.0.16, MIT: `THIRD-PARTY-NOTICES.txt`); what computes in it is the
+library's now, and tests run .NET's handler beside this one. Where the two differ it is on purpose, and [the guide](docs/guide/httpclient.md) says where, and why.
+
+- **Compressed answers are read as text:** gzip, deflate, Brotli and Zstandard, asked for and undone where nobody says otherwise (.NET's handler does so once it is told). A request that names its own
+  `Accept-Encoding` gets its answer as it came. `HttpAsmClientOptions.Decompression` sets the codings, and .NET's rule with them.
+- **Redirects are followed,** 50 at the most (`MaxRedirects`; 0: none). A `Host`, `Cookie`, `Referer` or `Origin` that the program wrote stays at its origin, and a Location with a user before its host is the program's
+  to judge.
+- **Cookies are kept and sent,** in a store of its own: `HttpAsmCookies`, a collection of `HttpAsmCookie` records that a program reads by URI (`cookies[uri, "sid"]`), changes from any thread, and saves with
+  `JsonSerializer`. `Cookies = null` keeps none.
+- **A server that asks who is there is answered** (`Credentials`, `PreAuthenticate`): Basic, Digest with MD5, SHA-256 and SHA-512/256, NTLM and Negotiate. With `PreAuthenticate` a Digest session goes on, where .NET's
+  handler is refused before every request. No credentials show in the program's request, and no octet of a password stays in memory while an answer is waited for.
+- `SocketsHttpHandlerOptions` has the same settings under .NET's names and with .NET's defaults, for an application that moves over: `new HttpAsmHandler(new SocketsHttpHandlerOptions { AllowAutoRedirect = false })`.
+- **An application that moves up** sees three defaults change with this: redirects are followed, cookies are kept, and compressed answers come decoded. `MaxRedirects = 0`, `Cookies = null` and
+  `Decompression = DecompressionMethods.None` are what was. Not released yet.
+
+### Added: what computes them, in the library's C ABI (2026-12-25)
+
+- **Content codings, decoded in pieces** of any size on either side: `httpasm_decoder_init`, `_decode`, `_room`, `_wanted`, `_move` over gzip, zlib and raw DEFLATE, Brotli and Zstandard; `httpasm_coding` reads a
+  coding's name, `httpasm_crc32` is gzip's checksum.
+- **References and redirects:** `httpasm_uri_resolve` (RFC 3986 5.2), `httpasm_redirect_next` and `httpasm_redirect_keeps` (RFC 9110 15.4: what the next request is, and which fields go along).
+- **Cookies** (RFC 6265): the store, `httpasm_cookies_*`, which any number of threads read without a lock; a Set-Cookie value read by itself, `httpasm_cookie_read`, and the rules it stands on.
+- **HTTP authentication:** challenges read and the strongest chosen (`httpasm_challenge_next`, `httpasm_auth_choose`), Basic (RFC 7617) and Digest (RFC 7616) with sessions that many threads count on in, and MD5.
+- **A connection that a request can keep,** for the schemes that authenticate one: `HTTPASM_REQUEST_PIN`, `httpasm_upstream_unpin` and `_unpin_close`; `httpasm_upstream_end_point` and `httpasm_tls_server_end_point`
+  bind a token to its TLS connection (RFC 5929).
+- **Upstreams behind a proxy:** an HTTP one, in the clear or over TLS, by CONNECT or in absolute-form, and SOCKS 4, 4a and 5; `httpasm_upstream_tunnel_authorize` answers a proxy that asks who is there. Not released yet.
+
 ### Added: a blocking client that another thread can stop (2026-12-24)
 
 A call of the blocking client over TCP ended when its server answered, closed, or let the client's own time limits pass; nothing else could end it. `httpasm_client_cancel`, called from any

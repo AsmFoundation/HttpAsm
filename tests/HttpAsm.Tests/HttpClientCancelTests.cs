@@ -218,6 +218,39 @@ public sealed class HttpClientCancelTests
     }
 
     /// <summary>
+    /// (C5) A request that its program gives up between a challenge and the sending with credentials does not go again: its server would carry out an order that nobody waits for. (The workers' engine posted it, and the
+    /// cancel ended the wait for its answer alone: only the first sending of a request asked its token.)
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet)]
+    [InlineData(SideBySideHandler.Workers)]
+    [InlineData(SideBySideHandler.Blocking)]
+    public async Task SendsNothingMoreForARequestGivenUpAtItsChallenge(SideBySideHandler which)
+    {
+        Platform.RequireLinuxX64();
+        using var upstream = new ScriptedUpstream(_ => UpstreamReply.Raw("HTTP/1.1 401 Who\r\nWWW-Authenticate: Basic realm=\"r\"\r\nContent-Length: 0\r\n\r\n"));
+        using var given = new CancellationTokenSource();
+        using HttpClient client = SideBySide.Client(which, handler => handler.Credentials = new GivesUp(given));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.PostAsync($"http://127.0.0.1:{upstream.Port}/", new StringContent("an order"), given.Token));
+        await Task.Delay(200, TestContext.Current.CancellationToken);           // (a second one would be there by now)
+        Assert.Single(upstream.Requests);
+    }
+
+    /// <summary>A program that gives its request up at the very moment it is asked for its password.</summary>
+    /// <param name="request">The request's token.</param>
+    private sealed class GivesUp(CancellationTokenSource request) : ICredentials
+    {
+        /// <inheritdoc/>
+        public NetworkCredential GetCredential(Uri uri, string authType)
+        {
+            request.Cancel();
+            return new NetworkCredential("a user", "a password");
+        }
+    }
+
+    /// <summary>
     /// (C5) Whatever a token ends, ends with a <see cref="TaskCanceledException"/> that carries it, as under .NET's handler: a request given up before it was sent, one that waits for its turn or for its answer, a body
     /// that is read. Only a blocking Send with a token that is cancelled already throws the base class, under all three. Asked of the handlers themselves, for HttpClient puts an exception of its own around most.
     /// </summary>

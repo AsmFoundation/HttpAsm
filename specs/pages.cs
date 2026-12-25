@@ -381,8 +381,9 @@ internal static class Pages
         ["RFC1952"] = "`ContentCodingTests` (what gzip and .NET's zlib-ng write, undone octet for octet however it is cut; every "
             + "combination of a member's optional fields; members back to back; each check broken), `Crc32Tests` (section 8's CRC held "
             + "to its definition) and the fuzzer `coding_deflate`, which holds the decoder to zlib's verdicts.",
-        ["RFC3986"] = "Being built with milestone 5's redirects: the examples of its section 5.4, normal and abnormal, and .NET's Uri on "
-            + "random references.",
+        ["RFC3986"] = "`UriResolveTests`: every example of its section 5.4, normal and abnormal, read from the pinned text; the RFC's own "
+            + "pseudocode in C# on every octet in every part and on 40,000 mutated references; and .NET's `Uri` on random ones, each place "
+            + "where it reads otherwise written down. The `redirect` fuzzer holds the resolver to uriparser as well.",
         ["UNICODE32-DATA"] = "RFC 4518's tables are built from it by `specs/ldapprep.cs`, which CI runs with `--check`: the "
             + "inputs proven consistent, every code point read back, NFKC held to .NET's on 200,000 strings. `NameTests` "
             + "holds the library's preparation to an oracle written apart (`tests/oracles/ldapprep.py`) over Python's own "

@@ -408,6 +408,9 @@ A server's cookies are read otherwise in places, by the RFC or as browsers read 
 |---|---|---|
 | `MaxRedirects` | 50; 0 follows none | `MaxAutomaticRedirections`, `AllowAutoRedirect` |
 | `Cookies` | a store of its own; null keeps none | `CookieContainer`, `UseCookies` |
+| `Decompression` | gzip, deflate, br and zstd, by the handler's own rule ([Content codings](#content-codings)) | `AutomaticDecompression` (`None`) |
+| `Credentials` | none: a 401 is the response ([Credentials](#credentials)) | `Credentials` |
+| `PreAuthenticate` | false: Basic and Digest wait to be asked, each time | `PreAuthenticate` (Basic alone) |
 | `MaxConnectionsPerOrigin` | unlimited | `MaxConnectionsPerServer` |
 | `ConnectTimeout` | infinite (the caller's timeout bounds it) | `ConnectTimeout` |
 | `IdleTimeout` | one minute | `PooledConnectionIdleTimeout` |
@@ -426,11 +429,18 @@ A server's cookies are read otherwise in places, by the RFC or as browsers read 
 | `KeepAlivePingDelay` | infinite (no pings) | `KeepAlivePingDelay` |
 | `KeepAlivePingTimeout` | 20 seconds | `KeepAlivePingTimeout` |
 | `KeepAlivePingPolicy` | `Always` | `KeepAlivePingPolicy` |
-| `Decompression` | gzip, deflate, br and zstd, by the handler's own rule ([Content codings](#content-codings)) | `AutomaticDecompression` (`None`) |
-| `Credentials` | none: a 401 is the response ([Credentials](#credentials)) | `Credentials` |
-| `PreAuthenticate` | false: Basic and Digest wait to be asked, each time | `PreAuthenticate` (Basic alone) |
 
 The handler copies the options when it is built: changing them afterwards changes no handler.
+
+**`SocketsHttpHandlerOptions` has the same settings under .NET's names,** the third column's, with .NET's defaults. For an application
+that moves over, whose settings then copy line for line:
+
+```csharp
+var handler = new HttpAsmHandler(new SocketsHttpHandlerOptions { AllowAutoRedirect = false, MaxConnectionsPerServer = 8 });
+```
+
+What `SocketsHttpHandler` has and HttpAsm has not yet is not there either, so a program that sets it does not compile. The one default that
+differs between the two classes is the content codings': .NET's name begins with none.
 
 - **No response timeout of its own**, as with .NET's handler: `HttpClient.Timeout` and the request's token end a
   request at once - in the worker, its connection closed rather than kept busy.

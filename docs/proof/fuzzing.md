@@ -1,7 +1,7 @@
 # Fuzzing
 
 Every parser in HttpAsm takes bytes from the network, a file or a peer it does not trust. Each one has a
-fuzzer, and so do the whole server and client: 77 fuzzers in `tests/fuzz/`.
+fuzzer, and so do the whole server and client: 79 fuzzers in `tests/fuzz/`.
 
 ## How a fuzzer runs
 
