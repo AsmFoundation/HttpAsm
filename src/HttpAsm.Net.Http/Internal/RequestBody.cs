@@ -57,13 +57,21 @@ internal sealed class RequestBody : Stream
     /// <summary>(C5) Who writes: two at once would give the array back to the pool twice, and another request would send what lies in it.</summary>
     private OneWriter _writer;
 
+    /// <summary>
+    /// (C5) The request's own token, which each write looks at. The older of the two ways in which a content writes itself knows no token (SerializeToStreamAsync(Stream, TransportContext)), and most programs' own contents have that one alone:
+    /// it is a write that tells them that their request is over. Until 2026-12-25 none did here, and a request that was cancelled, by HttpClient.Timeout too, ended when its content had written its last octet.
+    /// </summary>
+    private readonly CancellationToken _cancellation;
+
     /// <summary>A body for a content that declares <paramref name="declared"/> octets (null: unknown).</summary>
     /// <param name="declared">The content's <see cref="System.Net.Http.Headers.HttpContentHeaders.ContentLength"/>.</param>
     /// <param name="keeping">True to keep the content's first write as it is (a content of the four types).</param>
-    private RequestBody(long? declared, bool keeping)
+    /// <param name="cancellation">(C5) The request's own token.</param>
+    private RequestBody(long? declared, bool keeping, CancellationToken cancellation)
     {
         _declared = declared;
         _keeping = keeping;
+        _cancellation = cancellation;
     }
 
     /// <summary>
@@ -80,7 +88,7 @@ internal sealed class RequestBody : Stream
     /// <exception cref="OperationCanceledException">The token was canceled during the serialization.</exception>
     internal static async ValueTask<RequestBody> ReadAsync(HttpContent content, CancellationToken cancellationToken)
     {
-        var body = new RequestBody(content.Headers.ContentLength, Keeps(content));
+        var body = new RequestBody(content.Headers.ContentLength, Keeps(content), cancellationToken);
         try
         {
             await content.CopyToAsync(body, cancellationToken).ConfigureAwait(false);
@@ -152,8 +160,10 @@ internal sealed class RequestBody : Stream
     /// <exception cref="HttpRequestException">The body would pass <see cref="Array.MaxLength"/> octets.</exception>
     /// <exception cref="ObjectDisposedException">(C5) The content had ended already.</exception>
     /// <exception cref="InvalidOperationException">(C5) Another write goes on still.</exception>
+    /// <exception cref="OperationCanceledException">(C5) The request was cancelled.</exception>
     private void Take(ReadOnlyMemory<byte> memory)
     {
+        Errors.ThrowIfCancelled(_cancellation);
         if (memory.IsEmpty)
             return;
         _writer.EnterWrite();
@@ -210,8 +220,10 @@ internal sealed class RequestBody : Stream
     /// <exception cref="HttpRequestException">The body would pass <see cref="Array.MaxLength"/> octets.</exception>
     /// <exception cref="ObjectDisposedException">(C5) The content had ended already.</exception>
     /// <exception cref="InvalidOperationException">(C5) Another write goes on still.</exception>
+    /// <exception cref="OperationCanceledException">(C5) The request was cancelled.</exception>
     public override void Write(ReadOnlySpan<byte> buffer)
     {
+        Errors.ThrowIfCancelled(_cancellation);
         if (buffer.IsEmpty)
             return;
         _writer.EnterWrite();
@@ -230,6 +242,7 @@ internal sealed class RequestBody : Stream
     /// <param name="offset">The first octet's index.</param>
     /// <param name="count">The octets' count.</param>
     /// <exception cref="HttpRequestException">The body would pass <see cref="Array.MaxLength"/> octets.</exception>
+    /// <exception cref="OperationCanceledException">(C5) The request was cancelled.</exception>
     public override void Write(byte[] buffer, int offset, int count) => Take(buffer.AsMemory(offset, count));
 
     /// <summary>Takes octets, completing at once.</summary>

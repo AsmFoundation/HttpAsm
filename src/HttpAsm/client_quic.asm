@@ -1444,8 +1444,8 @@ qc_rejected:
 ;   -ECONNRESET; no version in common (or a Retry or Version Negotiation a client may not accept) -ECONNREFUSED; TLS's
 ;   alert (CRYPTO_ERROR + alert, RFC 9001 4.8) -(HTTPASM_ERROR_TLS_ALERT + alert [+ HTTPASM_ERROR_TLS_PEER for the
 ;   server's]) - and the saved session forgotten, as the TCP client forgets a fatally failed connection's (RFC 9846 6:
-;   its PSKs "SHOULD be discarded"); the server's close otherwise -ECONNRESET (its H3_NO_ERROR after a GOAWAY too); our
-;   core's own close -EPROTO (the server broke QUIC's rules).
+;   its PSKs "SHOULD be discarded"); (C5) its HTTP/3's close the code, -(HTTPASM_ERROR_CONNECTION_ENDED + it: H3_NO_ERROR after a
+;   GOAWAY too); the server's close otherwise -ECONNRESET; our core's own close -EPROTO (the server broke QUIC's rules).
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
@@ -1468,10 +1468,9 @@ qc_closed:
     mov     edx, -ECONNREFUSED
     test    ecx, HTTPASM_QUIC_EF_REFUSED
     jnz     .set
-    mov     edx, -ECONNRESET
-    test    ecx, HTTPASM_QUIC_EF_APPLICATION
-    jnz     .set                            ; the server's application closed it (ours names its end before)
     mov     rax, [r15 + httpasm_quic_event.a]
+    test    ecx, HTTPASM_QUIC_EF_APPLICATION
+    jnz     .application                    ; the server's application closed it (ours names its end before)
     sub     rax, HTTPASM_QUIC_CRYPTO_ERROR
     cmp     rax, 0xFF
     ja      .transport
@@ -1484,6 +1483,10 @@ qc_closed:
     mov     [r12 + qclient.error], edx
     call    qc_drop_session
     jmp     .out
+.application:
+    CODE_ERROR rax, HTTPASM_ERROR_CONNECTION_ENDED
+    mov     edx, eax
+    jmp     .set
 .transport:
     mov     edx, -ECONNRESET
     test    ecx, HTTPASM_QUIC_EF_PEER
@@ -1511,8 +1514,8 @@ qc_gone:
 ; -----------------------------------------------------------------------------
 ; qc_fail: a connection error of HTTP/3's or QPACK's (RFC 9114 8; RFC 9204 6): the connection closes with the code as
 ;   an application's error (CONNECTION_CLOSE 0x1d) - its frame goes with the next qc_flush -, QC_FAILED ends every wait
-;   and every event after it but CLOSED, and its end is -EPROTO for the client's calls (unless one was named: the
-;   first stands, as the core's first close does).
+;   and every event after it but CLOSED, and its end is the code for the client's calls, -(HTTPASM_ERROR_PROTOCOL + it: unless one
+;   was named: the first stands, as the core's first close does).
 ;   In: rbx, r12, edi = the code; called with rsp 16-aligned. Keeps rbx, rbp, r12-r15. Clobbers the caller-saved
 ;   registers.
 ; -----------------------------------------------------------------------------
@@ -1522,7 +1525,9 @@ qc_fail:
     or      dword [r12 + h3c.flags], QC_FAILED
     cmp     dword [r12 + qclient.error], 0
     jne     .close
-    mov     dword [r12 + qclient.error], -EPROTO
+    mov     eax, edi
+    CODE_ERROR rax, HTTPASM_ERROR_PROTOCOL
+    mov     [r12 + qclient.error], eax
 .close:
     mov     esi, edi
     lea     rdi, [r12 + h3c.conn]
@@ -2746,7 +2751,7 @@ qc_open:
     sub     eax, HTTPASM_ERROR_RULE         ; httpasm_h3_request's -rule: -(HTTPASM_ERROR_RULE + rule)
     jmp     .unsent
 .too_large:
-    mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
+    mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT)
 .unsent:
     mov     rcx, [rsp + OP_RESPONSE]
     mov     [rcx + httpasm_client_response.result], eax
@@ -3197,7 +3202,8 @@ qc_request_stopped:
 ; -----------------------------------------------------------------------------
 ; qc_request_reset: the server reset a response's stream (STREAM_RESET: b its code) before the request settled:
 ;   H3_REQUEST_REJECTED says it was not processed (RFC 9114 4.1.1: safe to retry, -EAGAIN), any other code ends the
-;   exchange (-ECONNRESET). Our side is reset too (qc_slot_fail). A stream of no slot, or settled, changes nothing.
+;   exchange with it, -(HTTPASM_ERROR_STREAM_RESET + the code). Our side is reset too (qc_slot_fail). A stream of no slot, or settled,
+;   changes nothing.
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -3209,10 +3215,13 @@ qc_request_reset:
     cmp     dword [rax + qcslot.settled], 0
     jne     .out
     mov     rdi, rax
-    mov     esi, -ECONNRESET
-    mov     eax, -EAGAIN
-    cmp     qword [r15 + httpasm_quic_event.b], HTTPASM_H3_REQUEST_REJECTED
-    cmove   esi, eax
+    mov     rax, [r15 + httpasm_quic_event.b]
+    mov     esi, -EAGAIN
+    cmp     rax, HTTPASM_H3_REQUEST_REJECTED
+    je      .code_known
+    CODE_ERROR rax, HTTPASM_ERROR_STREAM_RESET
+    mov     esi, eax
+.code_known:
     mov     edx, HTTPASM_H3_REQUEST_CANCELLED
     jmp     qc_slot_fail                    ; (a tail call)
 .out:

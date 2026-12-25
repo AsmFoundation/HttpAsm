@@ -423,7 +423,7 @@ public sealed class HttpAsmCookies : IEnumerable<HttpAsmCookie>
         }
 
         // Which hosts a request can have Uri says, so it is asked about every Domain, a plain name too: "127.1" and "0x7F000001" are 127.0.0.1 to it, and so to every request; "a..b" and "a.b._c" are none. But it reads
-        // more than a host: a port, a path, a user.
+        // more than a host: a port, a path, a user. (Of the five characters below it refuses the backslash by itself, today.)
         string literal = domain.Contains(':', StringComparison.Ordinal) && domain[0] != '[' ? $"[{domain}]" : domain;
         return !literal.AsSpan().ContainsAny("/\\?#@") && (literal[0] != '[' || literal[^1] == ']') && Uri.TryCreate($"http://{literal}/", UriKind.Absolute, out Uri? uri)
                && HttpConnectionHandler.HostOrNull(uri) is { Length: <= HostMost } host
@@ -656,7 +656,7 @@ public sealed class HttpAsmCookies : IEnumerable<HttpAsmCookie>
             fixed (byte* output = room)
             {
                 HttpAsmCookieRequest to = Request(HttpConnectionHandler.HostOf(uri), host, path, target.Length, IsSecure(uri), Now);
-                long length = to.HostLength == 0 ? 0 : Native.CookiesWrite(_cookies, &to, output, (nuint)room.Length);
+                long length = to.HostLength == 0 ? 0 : Native.CookiesWrite(_cookies, &to, output, (nuint)room.Length);  // (no host that a cookie could be for: the library would say 0 too)
                 GC.KeepAlive(this);
                 return checked((int)length);
             }

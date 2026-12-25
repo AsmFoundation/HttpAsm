@@ -7,13 +7,13 @@
  *
  * The secret is 36 letters drawn anew for each case. This program knows it only masked (secret_masked), and looks for it in
  * three pieces of 12, any of which counts: free() writes into a freed block's first octets, so a block that was not wiped may have
- * lost its first piece and still hold the others. What the caller hands in is wiped the moment the call that took it returned, as
+ * lost its first piece and still hold the others. And no freed block is handed out again before it was looked at (free, below). What the caller hands in is wiped the moment the call that took it returned, as
  * httpasm.h has a caller do; the proxy that hears the secret forgets it (pp_forget) before anyone looks.
  *
  * The cases: CONNECT with the options' credentials, granted at once and after a refusal, in the clear and over TLS to the proxy; CONNECT
  * whose value on_tunnel brings, from inside the call; an answer nobody waits for (a wrong number), and one the stop finds on
  * its way; SOCKS 5's password and SOCKS 4's user id; requests to a proxy that reads them, with the options' credentials and with one of
- * their own, answered, streamed, uploaded, refused for a field no request may have, given up for want of memory at each of their allocations,
+ * their own, answered, streamed, uploaded, refused for a field no request may have, given up for want of memory at each of their allocations - a gateway's among them -,
  * cancelled while their answer was awaited, and posted when the worker had ended, as were answers for on_tunnel; and an upstream whose create refused an origin after it had
  * copied everything.
  *
@@ -68,9 +68,10 @@ static uint8_t secret_masked[SECRET];
 static uint8_t coded_masked[CODED];
 static int coded;
 
-/* malloc: the C library's, but for the one of this thread's calls that fail_in counts down to (0: none), which finds no memory. (It interposes on every
- * malloc of the process, libhttpasm.so's too, and the blocks are the C library's own, so its free and realloc serve them.) */
+/* malloc and calloc: the C library's, but for the one of this thread's calls that fail_in counts down to (0: none), which finds no memory. (They interpose on every
+ * call of the process, libhttpasm.so's too, and the blocks are the C library's own, which gets them back.) */
 extern void *__libc_malloc(size_t n);
+extern void *__libc_calloc(size_t n, size_t size);
 static _Thread_local int fail_in;
 static _Atomic size_t grown;    /* the last block of more than a megabyte that anybody asked for: what an HTTP/2 output with secrets in it has grown to (own_moved) */
 void *malloc(size_t n)
@@ -82,6 +83,71 @@ void *malloc(size_t n)
     if (n > 1 << 20)
         atomic_store(&grown, n);
     return __libc_malloc(n);
+}
+
+void *calloc(size_t n, size_t size)
+{
+    if (fail_in > 0 && --fail_in == 0) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return __libc_calloc(n, size);
+}
+
+/* free and realloc: a freed block keeps what it held until the next look at memory is over (expect). The C library hands it out again at the first chance, and its next owner
+ * writes over what is there, so it hung on that whether one that had gone back as it was would be found: until 2026-12-25 this program passed though the requests to a
+ * proxy were wiped nowhere. realloc always moves its block, as the C library's may at any time: what it leaves behind is looked at as well. */
+extern void __libc_free(void *p);
+#define KEPT 65536
+static void *kept[KEPT];        /* the blocks freed since the last look, in turn */
+static size_t kept_count;
+static int kept_over;           /* there were more: one went back that nobody looked at */
+static pthread_mutex_t kept_lock = PTHREAD_MUTEX_INITIALIZER;
+void free(void *p)
+{
+    if (p == NULL)
+        return;
+    pthread_mutex_lock(&kept_lock);
+    const int keeps = kept_count < KEPT;
+    if (keeps)
+        kept[kept_count++] = p;
+    else
+        kept_over = 1;
+    pthread_mutex_unlock(&kept_lock);
+    if (!keeps)
+        __libc_free(p);
+}
+
+void *realloc(void *p, size_t n)
+{
+    void *moved = NULL;
+    if (n > 0 || p == NULL) {
+        moved = __libc_malloc(n);
+        if (moved == NULL)
+            return NULL;                        /* (the old block stays its owner's) */
+        if (p != NULL)
+            memcpy(moved, p, malloc_usable_size(p) < n ? malloc_usable_size(p) : n);
+    }
+    free(p);
+    return moved;
+}
+
+/* kept_now: how many blocks wait. kept_go: the first n of them go back to the C library: they were looked at. */
+static size_t kept_now(void)
+{
+    pthread_mutex_lock(&kept_lock);
+    const size_t n = kept_count;
+    pthread_mutex_unlock(&kept_lock);
+    return n;
+}
+static void kept_go(size_t n)
+{
+    pthread_mutex_lock(&kept_lock);
+    for (size_t i = 0; i < n; i++)
+        __libc_free(kept[i]);
+    kept_count -= n;
+    memmove(kept, kept + n, kept_count * sizeof kept[0]);
+    pthread_mutex_unlock(&kept_lock);
 }
 
 /* The scenario's servers' flags: HTTPASM_SERVER_URING, or 0. */
@@ -233,17 +299,23 @@ static void seen(long counts[FORMS][PIECES], int tell)
 }
 
 /* expect: every piece of the secret is in memory exactly so many times, and none in Huffman's code, now or at one of nine looks more: a worker frees a
- * request once its done() returned, which this thread does not see. when: what the case is at. */
+ * request once its done() returned, which this thread does not see. The blocks freed before the look go back once it found nothing. when: what the case is at. */
 static void expect(const char *when, long copies)
 {
     long counts[FORMS][PIECES];
+    if (kept_over)
+        fail("more blocks were freed between two looks than can be kept", KEPT);
+    kept_over = 0;
     for (int tries = 0; tries < 10; tries++) {
         int right = 1;
+        const size_t freed = kept_now();
         seen(counts, 0);
         for (int piece = 0; piece < PIECES; piece++)
             right &= counts[PLAIN][piece] == copies && counts[HUFFMAN][piece] == 0;
-        if (right)
+        if (right) {
+            kept_go(freed);
             return;
+        }
         usleep(20000);
     }
     printf("leftovers: FAILED: %s, %s: its pieces are there %ld, %ld and %ld times, not %ld; coded, %ld, %ld and %ld times\n", case_name, when,
@@ -543,13 +615,18 @@ static const pp_refusal refusals[2] = {
     { refused_and_closed, sizeof refused_and_closed - 1, 1 },
 };
 
-/* control: a copy freed as it is must be found, all but what free() writes over it: the secret's own octets, and those Huffman's code makes of it. */
+/* control: a copy freed as it is must be found, all but what free() writes over it, though somebody asks for as much right behind it and writes there: the secret's own octets, and those Huffman's code makes of it. */
 static void control(void)
 {
     case_name = "the control";
     draw();
     expect("before it", 0);
     free(revealed("Basic "));
+    volatile uint8_t *next = malloc(strlen("Basic ") + SECRET);
+    if (next == NULL)
+        abort();
+    wipe((void *)next, strlen("Basic ") + SECRET);
+    free((void *)next);
     long counts[FORMS][PIECES];
     seen(counts, 0);
     if (counts[PLAIN][PIECES - 1] != 1)
@@ -864,6 +941,74 @@ static void ended_worker(int unused)
         if (chain.authorized != -ECANCELED)
             fail("an answer for on_tunnel to a worker that ended was not refused", chain.authorized);
     }
+    pp_stop();
+    finish(upstream);
+}
+
+/* What a gateway's handler sends on, and through which upstream; whether memory is short there, how many tries found none, and what the last one was answered. */
+static struct {
+    httpasm_upstream *upstream;
+    httpasm_request request;
+    int is_short, refused, sent;
+} passing;
+
+/* passed: done() of the request that a gateway sent on: its status goes back, 502 without one. */
+static void passed(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
+{
+    (void)context;
+    (void)error;
+    httpasm_exchange_respond(exchange, response != NULL ? response->head.status : 502, NULL, 0, (const uint8_t *)"ok", 2);
+}
+
+/* passes: a gateway's handler: what came goes on through the upstream. Where memory is to be short each of the send's allocations fails in its turn, on the worker's thread, whose they are, until a send is taken. */
+static void passes(void *context, httpasm_exchange *exchange)
+{
+    (void)context;
+    passing.refused = -1;
+    do {
+        fail_in = passing.is_short ? ++passing.refused + 1 : 0;
+        passing.sent = httpasm_exchange_send(exchange, passing.upstream, &passing.request, NULL, 0, passed, NULL);
+        fail_in = 0;
+    } while (passing.sent == -ENOMEM);
+    if (passing.sent != 0)
+        httpasm_exchange_respond(exchange, 500, NULL, 0, NULL, 0);
+}
+
+/* gateway: a server that sends its requests on through an HTTP proxy, with the options' credentials: one that finds no memory, at each of its allocations in turn - the head's first room and its second, the record, the worker's own pool for this
+ * upstream, whose turn comes when all of the request is written -, and one that goes well. unused: every case has one argument. */
+static void gateway(int unused)
+{
+    (void)unused;
+    begin("a gateway's request");
+    pp_script script = { .reads = 1 };
+    int port = pp_start(&script), error = 0;
+    httpasm_upstream_proxy p = tunnel(HTTPASM_UPSTREAM_PROXY_FORWARD);
+    uint8_t *value = revealed("Basic ");
+    p.authorization = value;
+    p.authorization_length = 6 + SECRET;
+    httpasm_upstream *upstream = through((uint16_t)port, &p, &error);
+    hidden(value, "Basic ");
+    static uint8_t wide[6000];
+    memset(wide, 'w', sizeof wide);
+    httpasm_field field = { (const uint8_t *)"X-Wide", wide, 6, sizeof wide, 0, 0, 0 };
+    memset(&passing, 0, sizeof passing);
+    passing.upstream = upstream;
+    passing.request = get("/", &field, 1);
+    passing.is_short = 1;
+    httpasm_server *front = serve(passes, 0);
+    httpasm_upstream *to_front = made(httpasm_server_port(front), NULL, &error);
+    /* (The first send that is taken may have found no memory for its connection: then done() heard it, and the asker gets the 502.) */
+    const int first = ask(to_front, "/");
+    if ((first != 200 && first != 502) || passing.sent != 0 || passing.refused < 4)
+        fail("a gateway's request short of memory ended otherwise", passing.refused);
+    expect("a gateway's request short of memory", 1);
+    passing.is_short = 0;
+    if (ask(to_front, "/") != 200)
+        fail("a gateway's request was not answered", passing.sent);
+    expect("a gateway's request answered", 1);
+    httpasm_server_stop(front);
+    httpasm_server_destroy(front);
+    httpasm_upstream_destroy(to_front);
     pp_stop();
     finish(upstream);
 }
@@ -1448,7 +1593,8 @@ static void narrow(int fd)
 }
 
 /* own_moved: an HTTP/2 output of which a part left while the rest waits moves to its room's beginning when more must fit. What it moved away from is behind its end then, where
- * nothing may ever be written again. A hundred requests, 6 MB, while the server reads nothing; it reads 2 of them; fifty more, for which the room behind the first hundred is too small; then the
+ * nothing may ever be written again. A hundred requests, 6 MB, while the server reads nothing (its SETTINGS name no limit: until they come a connection carries a hundred requests and no
+ * more); it reads 2 of them; fifty more, for which the room behind the first hundred is too small; then the
  * server reads the rest. The requests are cancelled, their connection lives on, its output empty: nothing of them may be there. way: every case has one argument. */
 static void own_moved(int way)
 {
@@ -1463,8 +1609,11 @@ static void own_moved(int way)
     size_t room = 0, all = 0;
     for (int i = 0; i < posts; i++) {
         if (i == 1) {
+            static const uint8_t settings[] = { 0, 0, 0, 0x04, 0, 0, 0, 0, 0 };
             fd = accept(listener, NULL, NULL);
             narrow(fd);
+            if (write(fd, settings, sizeof settings) != (ssize_t)sizeof settings)
+                fail("the server's SETTINGS did not go", errno);
         } else if (i == 100) {
             usleep(100000);                     /* (the worker has them all) */
             room = atomic_load(&grown);
@@ -1575,7 +1724,7 @@ static const struct {
     int with;
 } cases[] = {
     { options_connect, 0 }, { options_connect, 1 }, { asked_connect, 0 }, { unheard, 0 }, { socks, 5 }, { socks, 4 }, { forward, 0 }, { forward, 1 },
-    { ended_worker, 0 }, { refused_create, 0 },
+    { ended_worker, 0 }, { gateway, 0 }, { refused_create, 0 },
     { own, HTTP1 }, { own, HTTP1_TLS }, { own, HTTP2 }, { own, HTTP2_TLS }, { own, HTTP3 },
     { own_unread, HTTP1 }, { own_unread, HTTP1_TLS }, { own_unread, HTTP2 }, { own_unread, HTTP2_TLS }, { own_unread, HTTP3 },
     { own_blocking, HTTP1 }, { own_blocking, HTTP1_TLS }, { own_blocking, HTTP3 }, { own_moved, HTTP2 },

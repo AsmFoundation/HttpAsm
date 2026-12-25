@@ -82,6 +82,10 @@ say, is an answer like any other.
   machine's variables may hold them.
 - **`TrustedRoots` judges an `https://` proxy too.** A handler that trusts the servers' private root alone refuses a proxy with a
   public certificate.
+- **A `Proxy-Authorization` that your program writes goes where its request goes,** as with .NET's handler: to the origin, through a tunnel or
+  with no proxy at all, and to the proxy only where that one reads the request. `Credentials` tell the proxy alone.
+- **One handler is one user at a proxy too.** A tunnel that was opened in one user's name carries the next request to its server, whoever
+  the credentials name by then.
 
 Where this differs from .NET's handler: [Coming from SocketsHttpHandler](httpclient-moving.md#proxies). What goes over the wire:
 [Proxies and tunnels](../architecture/engine/tunnels.md).

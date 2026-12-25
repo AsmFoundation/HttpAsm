@@ -330,6 +330,66 @@ public sealed class HttpClientAuthenticationVersionsTests
         }
     }
 
+    /// <summary>The server says so of a request whose content can be read once, and was: nothing of it goes over HTTP/1.1, and the program hears what the server said (13, HTTP_1_1_REQUIRED), by which it may ask that way itself.</summary>
+    /// <param name="throws">The content says that it was read; or it writes nothing the second time.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SendsNoContentLowerThatCanBeReadOnce(bool throws)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki();
+        await using Origin origin = await StartAsync(pki.Server, context =>
+        {
+            if (context.Request.Protocol == "HTTP/2")
+            {
+                context.Features.Get<IHttpResetFeature>()!.Reset(0xD);
+            }
+
+            return Task.CompletedTask;
+        });
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers, root: pki.Root);
+        using HttpContent content = throws ? new StreamContent(new OneWay("the content"u8.ToArray())) : new Spent("the content"u8.ToArray());
+        using var request = new HttpRequestMessage(HttpMethod.Post, origin.Uri) { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionOrLower, Content = content };
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, Ends));
+        Assert.True(failure is { HttpRequestError: HttpRequestError.HttpProtocolError, InnerException: HttpProtocolException { ErrorCode: 0xd } }, failure.ToString());
+        Assert.Equal((string[])["HTTP/2 -"], origin.Seen);
+    }
+
+    /// <summary>A stream that can be read once: it does not seek.</summary>
+    /// <param name="octets">What it gives.</param>
+    private sealed class OneWay(byte[] octets) : MemoryStream(octets)
+    {
+        /// <inheritdoc/>
+        public override bool CanSeek => false;
+    }
+
+    /// <summary>A content that writes its octets the first time it is asked, and nothing from then on.</summary>
+    /// <param name="octets">The octets.</param>
+    private sealed class Spent(byte[] octets) : HttpContent
+    {
+        /// <summary>What it has still.</summary>
+        private byte[] left = octets;
+
+        /// <inheritdoc/>
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            byte[] now = left;
+            left = [];
+            return stream.WriteAsync(now, Ends).AsTask();
+        }
+
+        /// <summary>It does not know its length.</summary>
+        /// <param name="length">0.</param>
+        /// <returns>False.</returns>
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
     /// <summary>The server says so to a handler that was disposed meanwhile: the request goes over HTTP/1.1 all the same, on a connection that is made for it then, and the engine ends behind that.</summary>
     /// <param name="kind">Its content: none, one that is sent from its own memory, or one that writes itself.</param>
     /// <returns>The test.</returns>

@@ -38,7 +38,9 @@
 ; idempotent (RFC 9110 9.2.2) and was sent on a reused connection that closed before any octet
 ; of the answer came (RFC 9112 9.3.1 allows a user agent to retry those). A failed dial rests its
 ; member for fail_ms, on every worker. While no member can take a request it waits, tried again
-; every HA_UP_TICK_MS (Caddy's lb_try_interval) until try_ms passed since its first attempt.
+; every HA_UP_TICK_MS (Caddy's lb_try_interval) until try_ms passed since its first attempt. (C5) How long it
+; had waited before that, for a connection or for a stream, does not count: an old request may go again as a new one may.
+; What a server says that it did not process goes again by a count, whatever time that takes (uh2_unserved).
 ;
 ; done() never runs inside httpasm_exchange_send: a failure found there (a write to a reused
 ; connection that fails at once) waits on worker.up_later and is delivered at the end of the
@@ -278,11 +280,13 @@ httpasm_upstream_create:
     dec     ecx
     jnz     .unused
     mov     edi, r14d
-    mov     esi, 8
+    mov     esi, 8 + UP_FIELD_LIMITS
     call    calloc wrt ..plt
     mov     [r13 + upstream.down_until], rax
     test    rax, rax
     jz      .fail
+    lea     rax, [rax + r14 * 8]
+    mov     [r13 + upstream.field_limits], rax  ; (C5)
 
     ; The settings: each zero one takes its default.
     mov     [r13 + upstream.member_count], r14d
@@ -573,6 +577,32 @@ httpasm_upstream_retire:
 .out:
     ret
 .end:
+
+; -----------------------------------------------------------------------------
+; uint64_t httpasm_upstream_field_limit(const httpasm_upstream *upstream, uint32_t member)
+;   (C5) How large a request's fields a member's server takes (httpasm.h). In: rdi = upstream or 0, esi = member. Out: rax = the limit, -1:
+;   none known. Clobbers rcx, rdx, rsi.
+; -----------------------------------------------------------------------------
+global httpasm_upstream_field_limit:function (httpasm_upstream_field_limit.end - httpasm_upstream_field_limit)
+align 16
+httpasm_upstream_field_limit:
+    mov     rax, -1
+    test    rdi, rdi
+    jz      .out
+    cmp     esi, [rdi + upstream.member_count]
+    jae     .out
+    mov     rdx, [rdi + upstream.field_limits]
+    mov     esi, esi                        ; (zero-extended)
+    shl     rsi, 4                          ; UP_FIELD_LIMITS
+    mov     rax, [rdx + rsi]
+    mov     rcx, [rdx + rsi + 8]
+    cmp     rax, rcx
+    cmovb   rax, rcx                        ; complements: the larger is the smaller limit's
+    not     rax
+.out:
+    ret
+.end:
+    times -(UP_FIELD_LIMITS != 16) db 0     ; (an assembly-time check: emits nothing)
 
 ; -----------------------------------------------------------------------------
 ; ha_up_wipe: (C5) octets that held a secret, zeroed before their memory goes back.
@@ -1884,7 +1914,7 @@ ha_up_posted:
     cmp     dword [rbx + worker.stopping], 0
     jne     .cancel
     mov     rax, [rbx + worker.now_ms]
-    mov     [r13 + usend.started], rax      ; try_ms counts from the worker's taking it
+    mov     [r13 + usend.started], rax      ; its wait counts from here; try_ms from its first attempt (up_dispatch, uh2_start)
     mov     rdi, rbx
     mov     rsi, [r13 + usend.upstream]
     call    ha_pool_find
@@ -2371,10 +2401,12 @@ up_dispatch:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 16                         ; a peek's octet
+    sub     rsp, 16                         ; a peek's octet; when its wait began, 8 above it
     mov     rbx, rdi                        ; pool
     mov     r12, rsi                        ; usend
     mov     r14, [rbx + upool.worker]
+    mov     rax, [r12 + usend.started]
+    mov     [rsp + 8], rax
     ; A retry (it was tried and lost a connection) starts nothing new once its window closed: it
     ; fails with the failure it met, as Caddy stops at lb_try_duration. Its first try always runs.
     cmp     dword [r12 + usend.attempts], 0
@@ -2395,6 +2427,13 @@ up_dispatch:
     test    eax, eax
     js      .none
     mov     r15d, eax
+    ; (C5) This may be its first attempt: its try window begins now. (Set before it is given away, for whoever takes it may end it at once;
+    ; where nobody does, .wait puts back what it was.)
+    cmp     dword [r12 + usend.attempts], 0
+    jne     .tried
+    mov     rax, [r14 + worker.now_ms]
+    mov     [r12 + usend.started], rax
+.tried:
     ; (C3a) An H2C member's requests are streams on its HTTP/2 connection - the one this worker keeps, or a new
     ; one dialled for it (ha_uh2_take answers as up_open does) - never an idle HTTP/1.1 connection's. (Step 4)
     ; So are a TLS member's while its connections may speak HTTP/2 (member_h2).
@@ -2502,6 +2541,8 @@ up_dispatch:
 .none:
     mov     r15d, edx                       ; 1: every member resting; 2: every one at max_conns
 .wait:
+    mov     rax, [rsp + 8]
+    mov     [r12 + usend.started], rax
     mov     rcx, [rbx + upool.upstream]
     mov     edx, [rcx + upstream.try_ms]
     cmp     r15d, 2
@@ -3144,7 +3185,8 @@ up_write:
 ; -----------------------------------------------------------------------------
 ; may_repeat: whether a request that may have left can go again on another connection: its
 ; connection was reused (a kept-alive one closing under it is the usual cause) and its method is
-; idempotent (RFC 9110 9.2.2: GET, HEAD, PUT, DELETE, OPTIONS, TRACE), as RFC 9112 9.3.1 allows.
+; idempotent (RFC 9110 9.2.2: GET, HEAD, PUT, DELETE, OPTIONS, TRACE), as RFC 9112 9.3.1 allows. (C5) One that can is marked
+; (UST_BROKE): its next server may speak HTTP/2 or HTTP/3 and refuse it, and this one may have done what it asks for.
 ;   In: rdi = conn (with a request). Out: eax = 1 or 0. Clobbers rcx.
 ; -----------------------------------------------------------------------------
 align 16
@@ -3162,6 +3204,9 @@ may_repeat:
     mov     eax, (1 << HTTPASM_METHOD_GET) | (1 << HTTPASM_METHOD_HEAD) | (1 << HTTPASM_METHOD_PUT) | (1 << HTTPASM_METHOD_DELETE) | (1 << HTTPASM_METHOD_OPTIONS) | (1 << HTTPASM_METHOD_TRACE)
     shr     eax, cl
     and     eax, 1
+    jz      .out
+    mov     rcx, [rdi + UPX + upx.send]
+    lock or dword [rcx + usend.stream], UST_BROKE
 .out:
     ret
 
@@ -3888,9 +3933,11 @@ utls_idle:
 ;   as the socket takes it now; then the engine wiped and the block freed (its keys are secrets),
 ;   upx.tls cleared. (C5) Every layer so, from the top down: each one's goodbye goes through those below it.
 ;   In: rdi = conn (upx.tls set, its socket still open). Clobbers the caller-saved registers.
-;   Keeps rbx, rbp, r12-r15.
+;   Keeps rbx, rbp, r12-r15. (C5: ha_up_tls_free to uh2.asm, whose connection says it before its FIN.)
 ; -----------------------------------------------------------------------------
+global ha_up_tls_free:function hidden
 align 16
+ha_up_tls_free:
 utls_free:
     push    rbx
     push    r12
@@ -6097,7 +6144,7 @@ up_ending:
     cmp     rax, [rdi + UPX + upx.consumed]
     ja      .closes                         ; stray octets: the connection cannot be trusted
     cmp     dword [rdi + conn.state], US_UNTIL_CLOSE
-    je      .closes
+    je      .closes                         ; (mutation testing: the next look says so as well: to a content that the close ends the parser gives no keep-alive)
     test    dword [rdi + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_KEEP_ALIVE
     jz      .closes
     mov     rax, [rdi + UPX + upx.send]
@@ -6105,7 +6152,7 @@ up_ending:
     jne     .closes
     mov     rax, [rdi + conn.worker]
     cmp     dword [rax + worker.stopping], 0
-    jne     .closes
+    jne     .closes                         ; (and here: kept, it would idle until the worker's end closes it, a moment later)
     ; (C5) How long its server keeps it idle (Keep-Alive: timeout=N; up_idle goes by it). What an earlier answer said of that holds
     ; where this one says nothing, as with .NET's client.
     movzx   ecx, word [rdi + UPX + upx.response + httpasm_client_response.head + httpasm_response_head.idle_seconds]

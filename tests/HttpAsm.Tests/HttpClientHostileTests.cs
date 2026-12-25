@@ -782,7 +782,8 @@ public sealed class HttpClientHostileTests : IDisposable
             await Task.Delay(200, Token);
             Assert.False(copy.IsCompleted);
             given.Dispose();
-            await Assert.ThrowsAsync<ObjectDisposedException>(() => copy.WaitAsync(TimeSpan.FromSeconds(10), Token));
+            HttpIOException ended = await Assert.ThrowsAsync<HttpIOException>(() => copy.WaitAsync(TimeSpan.FromSeconds(10), Token));
+            Assert.IsType<ObjectDisposedException>(ended.InnerException);
         }
 
         using HttpClient hasty = SideBySide.Client(which, handler => handler.AutomaticDecompression = DecompressionMethods.All);

@@ -3,7 +3,7 @@
 For an application whose `HttpClient` runs over .NET's own handler today. One line changes. What behaves otherwise after it is on this
 page, so that nobody has to find it in production.
 
-HttpAsm's tests ask both handlers the same, and .NET's own tests run over this one too. Where the two differ, it is written here with
+HttpAsm's tests ask both handlers the same, and [.NET's own tests](../proof/dotnet-tests.md) run over this one too. Where the two differ, it is written here with
 its reason.
 
 ## The change
@@ -38,8 +38,8 @@ Going back is the same line again. Only a program with a store of cookies of its
    process may use. Give a client that sends little fewer `Workers`.
 5. **Does a name of a server's have several addresses?** Only one of them is asked. Where another one is to take over when it dies, the name
    has to change, or a balancer stand before them.
-6. **Does it trust a private root?** One in the machine's bundle is found. One beside it is not, as a container's mount into `/etc/ssl/certs`
-   leaves it ([HTTPS](httpclient.md#https)).
+6. **Does it trust a private root?** One in the machine's bundle is found, or beside it in `/etc/ssl/certs`, or where `SSL_CERT_FILE` and
+   `SSL_CERT_DIR` say. One in .NET's own store of the user is not ([HTTPS](httpclient.md#https)).
 7. **What if it has a fault?** It is native code inside your process, and what goes wrong there may end the process, where managed code would
    throw. What stands against that is on the pages under [Proof](../proof/index.md).
 
@@ -68,8 +68,7 @@ Going back is the same line again. Only a program with a store of cookies of its
 |---|---|
 | Client certificates, a certificate callback, a choice of TLS versions or suites (`SslOptions`; `HttpClientHandler`'s `ClientCertificates`, `ServerCertificateCustomValidationCallback`, `SslProtocols`) | No such setting. TLS 1.3 and 1.2 are spoken, and `Tls.TrustedRoots` trusts a root of your own |
 | A server that does not send its intermediate certificate | The request fails (`unknown_ca`). .NET's handler fetches what is missing. The server has to send it; or trust the intermediate itself, which is enough here |
-| A trusted root that is not in the machine's bundle: a file beside it in `/etc/ssl/certs`, where a container mounts one, or one in .NET's own store of the user, where `dotnet dev-certs https --trust` puts its certificate | Is not seen (`unknown_ca`) until `SSL_CERT_DIR` names its folder: `/etc/ssl/certs`, or for the development certificate `~/.aspnet/dev-certs/trust` ([HTTPS](httpclient.md#https)) |
-| `SSL_CERT_FILE` with a root of your own | That root alone is trusted. .NET's handler goes on reading `/etc/ssl/certs`, and so does this one with `SSL_CERT_DIR=/etc/ssl/certs` |
+| A trusted root in .NET's own store of the user, where `dotnet dev-certs https --trust` puts its certificate | Is not seen (`unknown_ca`). That command leaves the certificate in a folder too, which `SSL_CERT_DIR` can name beside the system's: `SSL_CERT_DIR=$HOME/.aspnet/dev-certs/trust:/etc/ssl/certs` ([HTTPS](httpclient.md#https)) |
 | A root that comes while the program runs | Is trusted by a new handler. .NET's looks again within minutes |
 
 ### Requests and answers
@@ -78,9 +77,8 @@ Going back is the same line again. Only a program with a store of cookies of its
 |---|---|
 | A `Keep-Alive` or `Proxy-Connection` field of your own, options of your own in `Connection`, a `TE` that asks for more than `trailers` | Are left out. The fields that the options name go; `close` is obeyed |
 | A request of version 1.0 | Goes as one of 1.1 |
-| A content of your own that still writes when its answer has ended, over HTTP/2 or HTTP/3 | Ends with the answer: its token is cancelled, and its next write throws `ObjectDisposedException`. .NET's handler sends it to its end |
+| A content of your own that still writes when its answer has ended, over HTTP/2 or HTTP/3 | Ends with the answer: its token is cancelled, and its next write throws an `OperationCanceledException`. .NET's handler sends it to its end |
 | `TransferEncodingChunked = true` on a content that knows its length | Goes in chunks, but for the `Blocking` engine, which sends its `Content-Length` |
-| A request whose head is larger than an HTTP/2 server says it takes | Is sent all the same. A server may close the connection for it, as Kestrel does, and then every request on it fails. .NET's handler fails that one request alone, as this one does over HTTP/3 |
 | `RequestHeaderEncodingSelector`, `ResponseHeaderEncodingSelector` | Without them .NET's handler sends ASCII and reads Latin-1, and so does this one |
 | `MaxResponseHeadersLength` | A head may have 64 KiB, .NET's default, and 128 fields, over HTTP/2 and HTTP/3 255 |
 | A request over HTTP/2 or HTTP/3 with more than 250 fields, or with more than 64 KiB of names alone | Fails (`ConfigurationLimitExceeded`), and nothing is sent. Over HTTP/1.1 it goes |
@@ -101,6 +99,18 @@ Each on purpose; where no reason stands beside one, it is that more works this w
 | Whether a server has HTTP/3, for a request that may use it | Is known once an answer says so (`Alt-Svc`) | Is found out by the first request, which tries QUIC beside TCP | Version 2.0 or 1.1 with `RequestVersionOrLower` |
 | `Expect: 100-continue` on a request without content, or with an empty one | Is sent | Is not: there is nothing to wait with | - |
 | `HttpClient.Send`, the synchronous one, for HTTP/2 or HTTP/3 | `NotSupportedException` | Is sent, as any other | - |
+| HTTP/2: a frame of a type that nobody told the client of | Ends the connection, and every request on it fails (`PROTOCOL_ERROR`) | Is passed over, as RFC 9113 (4.1, 5.5) has it | - |
+| HTTP/2: a server that breaks a rule of the connection's | Sees the connection close | Hears by a `GOAWAY` which rule it was, then the connection closes (RFC 9113 5.4.1) | - |
+| HTTP/2: a content that comes before its answer's head | Ends the connection, and every request on it fails | Makes that answer malformed: its request alone fails (RFC 9113 8.1.1) | - |
+| HTTP/2: a server that wants HTTP/1.1 for a request (`HTTP_1_1_REQUIRED`) | The request fails, but for one that answers with NTLM or Negotiate | Is asked over HTTP/1.1, where the request may go so low (RFC 9113 7) | A request for 2.0 alone (`RequestVersionExact`) fails |
+| Several requests that wait for one new connection to a server that is not there | Each has an attempt of its own | Hear of the failure together | - |
+| HTTP/2: a request with `Expect: 100-continue` that the server refuses (`REFUSED_STREAM`, a `GOAWAY`) before it said 100 | Fails (`TaskCanceledException`) | Goes again, as any other: nothing was done with it | - |
+| HTTP/2: a request that the server refuses while its content waits by the token it was given | Goes again, or fails (`TaskCanceledException`): whichever is heard first, the refusal or the content's end | Goes again | - |
+| HTTP/2: the server closes with a `GOAWAY` four times, each time without the request | The code is the last `GOAWAY`'s: `NO_ERROR`, as a rule | The code is `REFUSED_STREAM`'s: the request may safely go again | - |
+| HTTP/2: the server refuses a request whose content was read already, and that content writes nothing when it is asked again: a gRPC call that streams its messages does so | Goes again without the content, whole in its server's eyes: a gRPC service hears a call without a message, and answers it | Fails with the refusal, `Unavailable` to a gRPC call: the content has to write as much again as it had | Ask again, with the content made anew |
+| HTTP/2: a read of a content whose token is cancelled | Ends that read alone: the next one reads on | Ends the content, as over HTTP/1.1 and HTTP/3 with either handler | - |
+| HTTP/3: a request for 3.0 alone, to an origin whose handshake failed before | Fails for ten minutes, without asking the origin | Asks the origin | - |
+| HTTP/3: a server that says nothing for as long as QUIC lets a connection idle, half a minute as a rule, with an answer to give | The connection ends, and the request fails | The connection is kept open, as over TCP (RFC 9114 5.1): your timeout counts | `HttpClient.Timeout` |
 | .NET's own switches: `System.Net.SocketsHttpHandler.Http3Support` and the others, the `DOTNET_SYSTEM_NET_HTTP_*` variables | Are obeyed | Are not read | The request's version and policy |
 
 ### Certificates
@@ -125,6 +135,7 @@ An answer that two readers could read two ways is refused, for that is how one a
 | Lines that end with LF alone | Are read | The answer is refused (RFC 9112 2.2 allows both) |
 | Two `Content-Length` fields that differ | One of them is believed | The answer is refused (RFC 9112 6.3) |
 | A content over HTTP/2 or HTTP/3 of another length than its `Content-Length` says | Is handed over | The answer is refused (RFC 9113 8.1.1, RFC 9114 4.1.2) |
+| A trailer field over HTTP/2 or HTTP/3 that speaks of the connection: `Connection`, `Transfer-Encoding`, `Upgrade` | Is handed over | The answer is refused, as it is for such a field in its head (RFC 9113 8.2.2, RFC 9114 4.2) |
 | More than 128 fields, over HTTP/2 and HTTP/3 more than 255 | Are read | The answer is refused (`ConfigurationLimitExceeded`) |
 | A later version of HTTP/1, `HTTP/1.7` | Is told as 1.7 | Is told as 1.1, which it is read as (RFC 9110 2.5) |
 | A control character in a request's field or cookie | Goes out, but for CR, LF and NUL | The request is refused, and nothing is sent |
@@ -136,6 +147,7 @@ An answer that two readers could read two ways is refused, for that is how one a
 | A content of your own is asked to write | Once its request has a connection, or a stream | At once. One that throws before it wrote anything ends its request, and nothing is dialled |
 | A content that disposes the stream it writes to, as a `StreamWriter` around it does | Fails its request | Is fine: the content is over once its method returns |
 | An answer that came whole with its head | Is a stream that reads once | Is a stream over memory: it can seek, and be read again |
+| An answer's stream, read on once it was disposed | Is at its end over HTTP/1.1, and throws `ObjectDisposedException` over HTTP/2 and HTTP/3 | Throws `ObjectDisposedException` |
 
 ### Redirects
 

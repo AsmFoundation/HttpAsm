@@ -125,6 +125,63 @@ internal sealed class BrotliCraft
         return last ? this : Add(0, 1);
     }
 
+    /// <summary>A meta-block of one command (5), which is not the last: an octet, and a copy of all the others from so far back.</summary>
+    /// <param name="output">The stream's octets so far; the meta-block's are added.</param>
+    /// <param name="value">The octet.</param>
+    /// <param name="content">The meta-block's octets, 2,119 to 2^24.</param>
+    /// <param name="distance">How far back the copy reaches: 1, the new octet, to as far as the window and all that came before it allow. Footgun: nobody checks it.</param>
+    /// <returns>This, to go on.</returns>
+    internal BrotliCraft Copied(List<byte> output, byte value, int content, int distance)
+    {
+        const int Command = 384 + (1 << 3) + 7;                             // (an insert of 1, a copy of 2,118 and what 24 extra bits say)
+        Meta(content, last: false).Number(1).Number(1).Number(1).Add(0, 2 + 4 + 2).Number(1).Number(1);
+        Simple(256, value);
+        Simple(704, Command);
+        int bits = int.Log2(distance + 3) - 1;                              // (4, with neither postfix bits nor direct distances)
+        Simple(64, 16 + (2 * (bits - 1)) + (((distance + 3) >> bits) & 1));
+        Add(content - 1 - 2118, 24).Add((distance + 3) & ((1 << bits) - 1), bits);
+        output.Add(value);
+        for (int i = 1; i < content; i++)
+        {
+            output.Add(output[^distance]);
+        }
+
+        distances.Insert(0, distance);                                      // (what a drawn meta-block behind it may name)
+        distances.RemoveAt(4);
+        return this;
+    }
+
+    /// <summary>A meta-block of literals alone, which is not the last, whose header has so many literal codes, each ten bits deep, that their tables fill a decoder's memory for those. (The first writes them all.)</summary>
+    /// <param name="random">The draw.</param>
+    /// <param name="output">The stream's octets so far; the meta-block's, 2,114 to 6,209, are added.</param>
+    /// <param name="codes">How many codes, 2 to 256.</param>
+    /// <returns>This, to go on.</returns>
+    internal BrotliCraft Crowded(Random random, List<byte> output, int codes)
+    {
+        int content = 2_114 + random.Next(4_096);
+        Meta(content, last: false).Number(1).Number(1).Number(1).Add(0, 2).Add(0, 4).Add(0, 2);
+        Number(codes).Add(0, 1).Simple(codes, 0);                           // (7.3: the context map, all zeros and not one bit)
+        Add(0, 1).Number(1);
+        int[] lengths = [.. Enumerable.Range(0, 256).Select(i => i switch { 0 => 1, 1 => 2, < 4 => 9, _ => 10 })];
+        (int Code, int Length)[] octets = [];
+        for (int i = 0; i < codes; i++)
+        {
+            octets = Complex(lengths);
+        }
+
+        Simple(704, 640 + (5 << 3));                                        // (an insert of 2,114 and what 12 extra bits say; the content ends before the copy)
+        Simple(64, 0);
+        Add(content - 2114, 12).Add(0, 5);
+        for (int i = 0; i < content; i++)
+        {
+            int octet = random.Next(4) switch { < 2 => 0, 2 => 1, _ => random.Next(256) };
+            Symbol(octets[octet]);
+            output.Add((byte)octet);
+        }
+
+        return this;
+    }
+
     /// <summary>A number of block types or of trees, 1 to 256 (9.2: the code of NBLTYPES and NTREES).</summary>
     /// <param name="number">It.</param>
     /// <returns>This, to go on.</returns>

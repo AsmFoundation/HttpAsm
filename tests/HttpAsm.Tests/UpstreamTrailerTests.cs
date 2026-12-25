@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 
 namespace HttpAsm.Tests;
@@ -222,6 +223,7 @@ public sealed unsafe class UpstreamTrailerTests
     [InlineData(20, ":status", "200", (int)ParseError.H2Pseudo)]
     [InlineData(20, "connection", "close", (int)ParseError.H2ConnectionField)]
     [InlineData(20, "te", "gzip", (int)ParseError.H2ConnectionField)]
+    [InlineData(20, "te", "trailerz", (int)ParseError.H2ConnectionField)]
     [InlineData(30, "x-control", "a\u0001b", (int)ParseError.FieldValue)]
     [InlineData(30, "x-Upper", "1", (int)ParseError.FieldName)]
     [InlineData(30, ":status", "200", (int)ParseError.H2Pseudo)]
@@ -405,6 +407,192 @@ public sealed unsafe class UpstreamTrailerTests
         });
     }
 
+    /// <summary>
+    /// Over HTTP/2 and HTTP/3 too an answer whose head, content and trailers came in one read is told whole, in one callback, with its trailers in the response: so a server answers every unary gRPC call, and as a stream it took three ways
+    /// between two threads where this is one. With a content and without, its length said, and with a section that has nothing in it. Where a trailer breaks a rule the whole answer fails, for nobody had heard of its head.
+    /// </summary>
+    /// <param name="version">The answer's version.</param>
+    /// <param name="pull">What the post would have streamed by.</param>
+    [Theory]
+    [InlineData(20, false)]
+    [InlineData(20, true)]
+    [InlineData(30, false)]
+    [InlineData(30, true)]
+    public void AreInTheResponseWhereTheyCameWithTheHead(int version, bool pull)
+    {
+        int connections = TrailerWire.Over(version, wire =>
+        {
+            byte[] head = wire.Target == "/length" ? wire.Head(("content-length", "4")) : wire.Head();
+            wire.End([.. head, .. wire.Target == "/no-content" ? [] : wire.Content("body"u8)], wire.Target switch
+            {
+                "/nothing-in-it" => [],
+                "/broken" => [("connection", "close")],
+                _ => [("grpc-status", "0"), ("grpc-message", "")],
+            }, emptySection: wire.Target == "/nothing-in-it");
+        }, (streams, upstream) =>
+        {
+            foreach (string target in new[] { "/", "/length", "/no-content", "/nothing-in-it", "/broken", "/" })
+            {
+                StreamCall call = streams.Post(upstream, target, pull);
+                call.WaitHead();
+                Assert.Equal((target, 0), (target, call.Stream));
+                if (target == "/broken")
+                {
+                    Assert.Equal(-(Rule + (int)ParseError.H2ConnectionField), call.HeadError);
+                }
+                else
+                {
+                    Assert.Equal((target, 0, 200, target == "/no-content" ? "" : "body"), (target, call.HeadError, call.Status, call.WholeBody));
+                    Assert.Equal(target == "/nothing-in-it" ? [] : ["grpc-status: 0", "grpc-message: "], call.Trailers!);
+                }
+
+                Assert.Empty(call.Calls);                                   // (no on_body)
+            }
+        });
+        Assert.Equal(1, connections);
+    }
+
+    /// <summary>
+    /// What came in one read streams all the same where it is not surely a whole answer, or more than one that is held may be: content in two pieces, content that misses its length, which fails its reader as ever, and one octet more than
+    /// max_response, 100 here. With as much as that it is whole.
+    /// </summary>
+    /// <param name="version">The answer's version.</param>
+    [Theory]
+    [InlineData(20)]
+    [InlineData(30)]
+    public void ComeWithAStreamWhereTheAnswerMayNotBeHeld(int version)
+    {
+        TrailerWire.Over(version, wire =>
+        {
+            byte[] head = wire.Target == "/misses" ? wire.Head(("content-length", "5")) : wire.Head();
+            wire.End(wire.Target switch
+            {
+                "/two" => [.. head, .. wire.Content("bo"u8), .. wire.Content("dy"u8)],
+                "/misses" => [.. head, .. wire.Content("body"u8)],
+                _ => [.. head, .. wire.Content(new byte[int.Parse(wire.Target.AsSpan(1), CultureInfo.InvariantCulture)])],
+            }, [("grpc-status", "0")]);
+        }, (streams, upstream) =>
+        {
+            foreach ((string target, bool whole, int length, int end) in new[] { ("/two", false, 4, 1), ("/misses", false, 4, -(Rule + (int)ParseError.ContentLength)), ("/100", true, 100, 0), ("/101", false, 101, 1) })
+            {
+                StreamCall call = streams.Post(upstream, target, pull: true);
+                call.WaitHead();
+                Assert.Equal((target, 0, whole), (target, call.HeadError, call.Stream == 0));
+                if (whole)
+                {
+                    Assert.Equal((target, length), (target, call.WholeBody?.Length));
+                }
+                else
+                {
+                    Assert.Equal((target, end, length), (target, call.ReadToEnd(1000), call.Body.Length));
+                }
+
+                Assert.Equal(end < 0 ? null : ["grpc-status: 0"], call.Trailers);
+            }
+        }, o => o with { MaxResponse = 100 });
+    }
+
+    /// <summary>
+    /// And over HTTP/2 where the frames behind the head are not that one HEADERS that ends everything: a PING between, a section that a CONTINUATION ends, one that does not end its stream (malformed, 8.1), a padding, a priority, one that
+    /// the read cut off, a frame of another kind whose flags say what theirs would - on a WINDOW_UPDATE they mean nothing (4.1) -, and another stream's answer. Each streams, and its trailers come with the end; behind the last three they come only
+    /// once the head was heard.
+    /// </summary>
+    /// <param name="shape">Which.</param>
+    [Theory]
+    [InlineData("ping")]
+    [InlineData("continuation")]
+    [InlineData("no end")]
+    [InlineData("padding")]
+    [InlineData("priority")]
+    [InlineData("cut")]
+    [InlineData("window update")]
+    [InlineData("another's")]
+    public void ComeWithAStreamWhereTheirFrameIsNotTheLast(string shape)
+    {
+        Platform.RequireLinuxX64();
+        using var heard = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            int s = peer.ReadRequest()!.Stream;
+            const int Ends = H2Peer.EndStream | H2Peer.EndHeaders;
+            byte[] head = [.. H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders, s, peer.Block((":status", "200"))), .. H2Peer.Frame(H2Peer.Data, 0, s, "body"u8.ToArray())];
+            byte[] between = shape switch
+            {
+                "window update" => H2Peer.Frame(H2Peer.WindowUpdate, Ends, s, [0, 0, 0, 1]),
+                "another's" => H2Peer.Frame(H2Peer.Headers, Ends, peer.ReadRequest()!.Stream, peer.Block((":status", "204"))),
+                _ => [],
+            };
+            byte[] section = peer.Block(("grpc-status", "0"));
+            byte[] trailers = shape switch
+            {
+                "ping" => [.. H2Peer.Frame(H2Peer.Ping, 0, 0, new byte[8]), .. H2Peer.Frame(H2Peer.Headers, Ends, s, section)],
+                "continuation" => [.. H2Peer.Frame(H2Peer.Headers, H2Peer.EndStream, s, section[..1]), .. H2Peer.Frame(H2Peer.Continuation, H2Peer.EndHeaders, s, section[1..])],
+                "no end" => H2Peer.Frame(H2Peer.Headers, H2Peer.EndHeaders, s, section),
+                "padding" => H2Peer.Frame(H2Peer.Headers, Ends | H2Peer.Padded, s, [3, .. section, 0, 0, 0]),
+                "priority" => H2Peer.Frame(H2Peer.Headers, Ends | 0x20, s, [0, 0, 0, 0, 15, .. section]),
+                _ => H2Peer.Frame(H2Peer.Headers, Ends, s, section),
+            };
+            int now = shape == "cut" ? trailers.Length - 1 : between.Length != 0 ? 0 : trailers.Length;
+            peer.SendRaw([.. head, .. between, .. trailers[..now]]);
+            if (now != trailers.Length)
+            {
+                Assert.True(heard.Wait(10_000), "the head never came");
+                peer.SendRaw(trailers[now..]);
+            }
+
+            peer.WaitForClose();
+        });
+        nint upstream = UpstreamH2Tests.Upstream(origin.Port);
+        using (var streams = new StreamEngine(workers: 1))
+        {
+            StreamCall call = streams.Post(upstream, "/", pull: true);
+            StreamCall? another = shape == "another's" ? streams.Post(upstream, "/another", pull: true) : null;
+            call.WaitHead();
+            Assert.Equal(0, call.HeadError);
+            Assert.NotEqual(0, call.Stream);
+            another?.WaitHead();
+            Assert.Equal(another is null ? null : 204, another?.Status);
+            heard.Set();
+            Assert.Equal(shape == "no end" ? CodeError.Broken(H2Peer.ProtocolError) : 1, call.ReadToEnd(100));
+            if (shape != "no end")
+            {
+                Assert.Equal("body", Encoding.ASCII.GetString(call.Body));
+                Assert.Equal(["grpc-status: 0"], call.Trailers!);
+            }
+
+            Native.UpstreamDestroy(upstream);
+        }
+
+        origin.AssertNoFailures();
+    }
+
+    /// <summary>
+    /// And over HTTP/3 where the end of the stream cuts them off, behind their type or in their fields: a frame that is none, which ends the connection (RFC 9114 7.1). The head had come, and is told; its reader hears the rest. So it is where the
+    /// content before them is cut: what is missing of it is never told as if it had come.
+    /// </summary>
+    /// <param name="cut">How many octets of their frame are there.</param>
+    /// <param name="missing">How many are missing of the content's.</param>
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(4, 0)]
+    [InlineData(0, 1)]
+    public void FailTheReaderWhereTheStreamsEndCutsThem(int cut, int missing)
+    {
+        TrailerWire.Over(30, wire =>
+        {
+            byte[] frame = wire.Head(("grpc-status", "0"));                 // (any section: it is never read)
+            wire.End([.. wire.Head(), .. wire.Content("body"u8)[..^missing], .. frame[..cut]], []);
+        }, (streams, upstream) =>
+        {
+            StreamCall call = streams.Post(upstream, "/", pull: true);
+            call.WaitHead();
+            Assert.Equal(0, call.HeadError);
+            Assert.NotEqual(0, call.Stream);
+            Assert.Equal(CodeError.Broken(H3Codes.FrameError), call.ReadToEnd(100));
+        });
+    }
+
     /// <summary>No stream has none: NULL and 0, whatever the count held; and no count is asked for where it is NULL.</summary>
     [Fact]
     public void AreNoneOfNoStream()
@@ -425,8 +613,8 @@ public sealed unsafe class UpstreamTrailerTests
 public sealed class UpstreamTrailerMemoryTests
 {
     /// <summary>
-    /// Rounds of streams that end in every way that has trailers with it - read to the end by a reader who is there, by one who comes late, drained once ended, cancelled once ended, refused for their trailers - leave the heap as it was: 16,000
-    /// octets of trailers each, twenty of a way in a round, so one way that keeps them shows as 320,000 in every round (<see cref="HeapRounds"/>).
+    /// Rounds of streams that end in every way that has trailers with it - read to the end by a reader who is there, by one who comes late, drained once ended, cancelled once ended, refused for their trailers -, and of answers that came whole with them, sound and not,
+    /// leave the heap as it was: 16,000 octets of trailers each, twenty of a way in a round, so one way that keeps them shows as 320,000 in every round (<see cref="HeapRounds"/>; HTTP/3's whole ones as 150,000).
     /// </summary>
     /// <param name="version">The answers' version.</param>
     [Theory]
@@ -434,23 +622,49 @@ public sealed class UpstreamTrailerMemoryTests
     [InlineData(30)]
     public void KeepNothingOfTheTrailersWhicheverWayTheyWent(int version)
     {
-        string value = new('v', 16_000);
+        string value = new('v', 16_000), shorter = new('v', version == 20 ? 16_000 : 300);  // (what is to come whole over HTTP/3 has to be in one packet, with whatever else goes: less of it, and more often)
         using var sent = new SemaphoreSlim(0);
+        var heard = new Gate();
         TrailerWire.Over(version, wire =>
         {
+            if (wire.Target.StartsWith("/whole", StringComparison.Ordinal))
+            {
+                wire.End([.. wire.Head(), .. wire.Content("0123456789"u8)], wire.Target == "/whole-refused" ? [("x-long", shorter), ("connection", "close")] : [("x-long", shorter)]);
+                return;
+            }
+
             wire.Send(wire.Head());
+            heard.Pass();
             wire.End(wire.Content("0123456789"u8), wire.Target == "/refused" ? [("x-long", value), ("connection", "close")] : [("x-long", value)]);
             sent.Release();
         }, (streams, upstream) =>
         {
             void Round()
             {
+                for (int i = 0; i < (version == 20 ? 20 : 500); i++)
+                {
+                    foreach (string way in new[] { "/whole", "/whole-refused" })
+                    {
+                        StreamCall call = streams.Post(upstream, way, pull: true);
+                        call.WaitHead();
+                        Assert.Equal((way, 0), (way, call.Stream));
+                        Assert.Equal(way == "/whole" ? 0 : -(0x3000 + (int)ParseError.H2ConnectionField), call.HeadError);
+                        if (way == "/whole")
+                        {
+                            Assert.Equal([$"x-long: {shorter}"], call.Trailers!);
+                        }
+
+                        streams.Retire(call);
+                    }
+                }
+
                 for (int i = 0; i < 20; i++)
                 {
                     foreach (string way in new[] { "/read", "/late", "/drained", "/cancelled", "/refused" })
                     {
                         StreamCall call = streams.Post(upstream, way, pull: true);
                         call.WaitHead();
+                        heard.Open();
                         if (way != "/read")
                         {
                             Assert.True(sent.Wait(10_000, TestContext.Current.CancellationToken), "the origin never sent the rest");
@@ -543,13 +757,14 @@ internal sealed class TrailerWire
     /// <param name="version">The version: 11 (in the clear, chunked), 20 (in the clear, prior knowledge) or 30.</param>
     /// <param name="script">Writes an answer.</param>
     /// <param name="test">The test: the engine and the upstream.</param>
+    /// <param name="change">Changes the upstream's options, over HTTP/2 and HTTP/3; null: as they are.</param>
     /// <returns>How many connections the origin took.</returns>
-    public static int Over(int version, Action<TrailerWire> script, Action<StreamEngine, nint> test)
+    public static int Over(int version, Action<TrailerWire> script, Action<StreamEngine, nint> test, Func<UpstreamOptions, UpstreamOptions>? change = null)
     {
         Platform.RequireLinuxX64();
         using var origin = new TrailerOrigin(version, script);
         using H3UpstreamConfig? http3 = version == 30 ? new H3UpstreamConfig() : null;
-        nint upstream = version switch { 11 => TestProxy.Upstream(origin.Port), 20 => UpstreamH2Tests.Upstream(origin.Port), _ => http3!.Upstream(origin.Port) };
+        nint upstream = version switch { 11 => TestProxy.Upstream(origin.Port), 20 => UpstreamH2Tests.Upstream(origin.Port, change), _ => http3!.Upstream(origin.Port, change) };
         using (var streams = new StreamEngine(workers: 1))
         {
             try

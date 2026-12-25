@@ -72,7 +72,7 @@ public sealed unsafe partial class UpstreamH3Tests
 
     /// <summary>
     /// A stream whose FIN cuts a DATA frame's head - its type alone, behind the answer's - is a frame error, the
-    /// connection's (RFC 9114 7.1): a streamed post hears its head, then -EPROTO, for what follows a head in its datagram is
+    /// connection's (RFC 9114 7.1): a streamed post hears its head, then that code, for what follows a head in its datagram is
     /// read whole only when it is.
     /// </summary>
     [Fact]
@@ -87,7 +87,7 @@ public sealed unsafe partial class UpstreamH3Tests
             using var streams = new StreamEngine(1);
             StreamCall call = Headed(streams, upstream, "/");
             Assert.Equal(200, call.Status);
-            Assert.Equal(Eproto, call.ReadToEnd(100));
+            Assert.Equal(CodeError.Broken(H3Codes.FrameError), call.ReadToEnd(100));
             Assert.Equal((ulong)H3Codes.FrameError, origin.CloseCode());
         });
     }
@@ -339,7 +339,7 @@ public sealed unsafe partial class UpstreamH3Tests
 
     /// <summary>
     /// How a connection's end reads, by who ended it and why (RFC 9000 10.2, 20.1): the server's CONNECTION_REFUSED is
-    /// -ECONNREFUSED, another transport error of its -ECONNRESET, a close of HTTP/3's -ECONNRESET - H3_VERSION_FALLBACK too,
+    /// -ECONNREFUSED, another transport error of its -ECONNRESET, a close of HTTP/3's its code - H3_VERSION_FALLBACK too,
     /// from a member that has no TCP to go back to -, the stateless reset of a server that knows the connection no longer (10.3)
     /// -ECONNRESET, and our own close - the server broke QUIC's rules, here with a frame of no known type - -EPROTO, its code
     /// FRAME_ENCODING_ERROR.
@@ -349,8 +349,9 @@ public sealed unsafe partial class UpstreamH3Tests
     [Theory]
     [InlineData("refused", Econnrefused)]
     [InlineData("transport", Econnreset)]
-    [InlineData("application", Econnreset)]
-    [InlineData("lower", Econnreset)]
+    [InlineData("application", -(CodeError.ConnectionEnded + H3Codes.InternalError))]
+    [InlineData("lower", -(CodeError.ConnectionEnded + 0x110))]
+    [InlineData("a code with no room", -(CodeError.ConnectionEnded + CodeError.Other))]
     [InlineData("reset", Econnreset)]
     [InlineData("ours", Eproto)]
     [Requirement("RFC9000-12.4-16")]
@@ -377,6 +378,9 @@ public sealed unsafe partial class UpstreamH3Tests
                 case "lower":
                     peer.Connection.Close(UpstreamRaceTests.VersionFallback, application: true);
                     break;
+                case "a code with no room":
+                    peer.Connection.Close((1UL << 62) - 1, application: true);
+                    break;
                 default:
                     peer.Forge([0x21]);
                     break;
@@ -393,6 +397,50 @@ public sealed unsafe partial class UpstreamH3Tests
             {
                 Assert.Equal(0x07UL, origin.CloseCode());
             }
+        });
+    }
+
+    /// <summary>
+    /// (M5's client, C5) Two hundred and fifty streams open on one connection, nearly as many as ours has room for, answered in an order drawn by lot: each request has its own answer. (An event finds its stream in a table whose buckets two share
+    /// here.)
+    /// </summary>
+    [Fact]
+    public void FindsEachStreamAmongHundreds()
+    {
+        Platform.RequireLinuxX64();
+        const int Count = 250;
+        var asked = new List<(ulong Stream, string Path)>();
+        using var origin = new RawH3Origin((peer, request) =>
+        {
+            if (request.Path == "/known")
+            {
+                peer.Answer(request.Stream, []);
+                return;
+            }
+
+            asked.Add((request.Stream, request.Path));
+            if (asked.Count == Count)
+            {
+                (ulong Stream, string Path)[] drawn = [.. asked];
+                new Random(1113).Shuffle(drawn);
+                foreach ((ulong stream, string path) in drawn)
+                {
+                    peer.Answer(stream, Encoding.ASCII.GetBytes(path));
+                }
+            }
+        }, parameters: p => p with { InitialMaxStreamsBidi = 2 * Count }, streams: 2 * Count + 8);
+        Against(origin, upstream =>
+        {
+            using var engine = new H2Engine();
+            engine.Send(upstream, "GET", "/known").Wait();                  // (so that all the others find one connection open)
+            H2Call[] calls = [.. Enumerable.Range(0, Count).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
+            for (int i = 0; i < Count; i++)
+            {
+                calls[i].Wait();
+                Assert.Equal((0, $"/{i}"), (calls[i].Error, calls[i].BodyText));
+            }
+
+            Assert.Single(origin.Peers());
         });
     }
 
@@ -453,7 +501,7 @@ public sealed unsafe partial class UpstreamH3Tests
 
     /// <summary>
     /// A server that lets its client open no unidirectional stream leaves HTTP/3 without the client's control stream (RFC 9114
-    /// 6.2: it should allow three): its requests fail -EPROTO at once, and no other connection is tried, which would meet the
+    /// 6.2: it should allow three): its requests fail with H3_GENERAL_PROTOCOL_ERROR at once, and no other connection is tried, which would meet the
     /// same. The close comes as the handshake ends, so the server reads QUIC's APPLICATION_ERROR first, in a Handshake packet
     /// (RFC 9000 10.2.3: an application's own code stays out of those).
     /// </summary>
@@ -467,7 +515,7 @@ public sealed unsafe partial class UpstreamH3Tests
             using var engine = new H2Engine();
             H2Call call = engine.Send(upstream, "GET", "/");
             call.Wait();
-            Assert.Equal(Eproto, call.Error);
+            Assert.Equal(CodeError.Broken(H3Codes.GeneralProtocolError), call.Error);
             Assert.Equal(0x0cUL, origin.CloseCode());
             Assert.Single(origin.Peers());
         });

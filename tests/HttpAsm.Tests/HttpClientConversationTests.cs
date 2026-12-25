@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Logging;
+using UploadBody = HttpAsm.Net.Http.Internal.UploadBody;
 
 namespace HttpAsm.Tests;
 
@@ -345,6 +346,177 @@ public sealed class HttpClientConversationTests
         Assert.EndsWith("\r\n\r\n5\r\nhello\r\n0\r\n\r\n", await server, StringComparison.Ordinal);
     }
 
+    /// <summary>What ends a request, what waits for room in it then, and over which handler: ours, or .NET's.</summary>
+    public static TheoryData<string, string, bool> Endings
+    {
+        get
+        {
+            var rows = new TheoryData<string, string, bool>();
+            foreach (string end in (string[])["cancelled", "reset", "closed"])
+            {
+                foreach (string waiting in (string[])["nothing", "nothing, with the content's token", "a large write", "one of many"])
+                {
+                    rows.Add(end, waiting, true);
+                    rows.Add(end, waiting, false);
+                }
+            }
+
+            return rows;
+        }
+    }
+
+    /// <summary>
+    /// What a write hears whose request ends under it, over HTTP/2: a cancel's exception where the request was cancelled, the server's code where that reset it, an I/O failure's where the connection closed. By a write that comes after it and by one that waits, the server
+    /// giving no room for more; and as .NET's handler has it, which gRPC's client goes by. A write with the token that the content was given hears the same, although that token is cancelled at the request's end whatever that was.
+    /// </summary>
+    /// <param name="end">What ends the request.</param>
+    /// <param name="waiting">What waits already: nothing (and whose token the writes after the end have), one large write, or one of many small ones.</param>
+    /// <param name="ours">Our handler, or .NET's.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [MemberData(nameof(Endings))]
+    public async Task TellAWriteWhatBecameOfItsRequest(string end, string waiting, bool ours)
+    {
+        Platform.RequireLinuxX64();
+        using var goes = new ManualResetEventSlim();
+        using var server = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            peer.AutoGrant = false;
+            int stream = peer.ExpectFrame(H2Peer.Headers).Stream;
+            Assert.True(goes.Wait(20_000));
+            if (end == "reset")
+            {
+                peer.SendU32(H2Peer.RstStream, stream, H2Peer.InternalError);
+            }
+
+            if (end != "closed")
+            {
+                peer.WaitForClose();
+            }
+        });
+        using HttpClient client = SideBySide.Client(ours ? SideBySideHandler.Workers : SideBySideHandler.DotNet);
+        using var stop = new CancellationTokenSource();
+        var said = new Spoken();
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{server.Port}/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = said };
+        Task<HttpResponseMessage> sending = client.SendAsync(request, stop.Token);
+        await said.SayAsync([]);
+        async Task SayOnAsync()
+        {
+            while (true)
+            {
+                await said.SayAsync(new byte[10_000]);
+            }
+        }
+
+        Task writes = waiting switch { "a large write" => said.SayAsync(new byte[4_000_000]), "one of many" => SayOnAsync(), _ => Task.CompletedTask };
+        bool itsToken = waiting.EndsWith("token", StringComparison.Ordinal);
+        if (waiting is "a large write" or "one of many")
+        {
+            await Task.Delay(200, Ends);                                    // (the windows are 65,535 octets, and stay so)
+            Assert.False(writes.IsCompleted);
+        }
+
+        goes.Set();
+        if (end == "cancelled")
+        {
+            await stop.CancelAsync();
+        }
+
+        Exception ended = await Assert.ThrowsAnyAsync<Exception>(() => sending.WaitAsync(TimeSpan.FromSeconds(10), Ends));
+        Assert.True(end == "cancelled" ? ended is OperationCanceledException : ended is HttpRequestException, ended.ToString());
+        Exception? told = null;
+        for (int i = 0; told is null; i++)
+        {
+            Assert.True(i < 2000, "two thousand times something was said into a request that is over");
+            told = await Record.ExceptionAsync(() => writes.WaitAsync(TimeSpan.FromSeconds(10), Ends));
+            writes = said.SayAsync([1], itsToken ? said.Given : null);
+        }
+
+        Assert.True(end switch
+        {
+            "cancelled" => told is OperationCanceledException,
+            "reset" => told is HttpProtocolException { ErrorCode: H2Peer.InternalError },
+            _ => told is IOException and not HttpProtocolException,
+        }, told.ToString());
+        await Record.ExceptionAsync(() => writes);
+        if (ours)
+        {
+            // A write whose own token is cancelled as well: that is its end where nothing failed, and the failure is where something did.
+            var gone = new CancellationToken(canceled: true);
+            told = await Assert.ThrowsAnyAsync<Exception>(() => said.SayAsync([1], gone));
+            Assert.True(end == "cancelled" ? told is OperationCanceledException { CancellationToken: var its } && its == gone : told is IOException, told.ToString());
+        }
+
+        said.End();
+        server.AssertNoFailures();
+    }
+
+    /// <summary>What a content writes waits a moment for more to go with it (<see cref="UploadBody.Patience"/>), and then the handler's own timer sends it. Where the request ends within that moment, and its content holds on without a word, the timer goes off into a request that
+    /// is over. That is nobody's to hear, least of all as an exception on a thread of the pool, which ends the program.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task LetsItsTimerFindARequestThatIsOver()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            peer.WaitForClose();
+        });
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers);
+        for (int i = 0; i < 10; i++)
+        {
+            using var stop = new CancellationTokenSource();
+            var said = new Spoken();
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{server.Port}/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = said };
+            Task<HttpResponseMessage> sending = client.SendAsync(request, stop.Token);
+            await said.SayAsync([1], flushes: false);
+            await stop.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sending.WaitAsync(TimeSpan.FromSeconds(10), Ends));
+            await Task.Delay(3 * UploadBody.Patience, Ends);
+            said.End();
+            await said.Outcome.WaitAsync(TimeSpan.FromSeconds(10), Ends);
+        }
+
+        server.AssertNoFailures();
+    }
+
+    /// <summary>A flush with nothing to send hears that its request failed, as a write does: a content that waits for something of its own, and only says from time to time that it is there, has nothing else to hear it by.</summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task HearAFailureByAFlush()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            peer.SendU32(H2Peer.RstStream, peer.ExpectFrame(H2Peer.Headers).Stream, H2Peer.InternalError);
+            peer.WaitForClose();
+        });
+        using HttpClient client = SideBySide.Client(SideBySideHandler.Workers);
+        var said = new Spoken();
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{server.Port}/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = said };
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, Ends));
+        for (int i = 0; ; i++)
+        {
+            Assert.True(i < 2000, "two thousand flushes into a request that failed, and none of them was told");
+            try
+            {
+                await said.SayAsync([]);
+                await Task.Delay(1, Ends);
+            }
+            catch (IOException told)
+            {
+                Assert.Equal(H2Peer.InternalError, Assert.IsType<HttpProtocolException>(told).ErrorCode);
+                break;
+            }
+        }
+
+        said.End();
+        server.AssertNoFailures();
+    }
+
     /// <summary>Reads some octets of an answer.</summary>
     /// <param name="answer">The answer's stream.</param>
     /// <param name="count">How many.</param>
@@ -356,8 +528,8 @@ public sealed class HttpClientConversationTests
         return Encoding.ASCII.GetString(octets);
     }
 
-    /// <summary>Says something into a request that is over until it is told so: at once, or as soon as the handler knows. By ours with the exception of .NET's streams that were disposed, whatever ended the request: a content's own task that writes on may
-    /// count on it. (.NET's handler has that one, a cancel's or an I/O failure's, as it happens.)</summary>
+    /// <summary>Says something into a request that is over until it is told so: at once, or as soon as the handler knows. By ours with the exception of a cancel, answered or given up as the request is; whoever writes on beside an answer, gRPC's client for one, takes that
+    /// for the request's end. (.NET's handler has that one, a disposed stream's or an I/O failure's, as it happens.)</summary>
     /// <param name="said">The request's content.</param>
     /// <param name="ours">Our handler, or .NET's.</param>
     /// <returns>When it was told.</returns>
@@ -373,7 +545,7 @@ public sealed class HttpClientConversationTests
             }
             catch (Exception e) when (e is IOException or OperationCanceledException or ObjectDisposedException)
             {
-                Assert.True(!ours || e.GetType() == typeof(ObjectDisposedException), e.ToString());
+                Assert.True(!ours || e is OperationCanceledException { CancellationToken.CanBeCanceled: true }, e.ToString());
                 break;
             }
         }
@@ -441,17 +613,25 @@ public sealed class HttpClientConversationTests
         /// <summary>Completed as the content's writing ended, without its failure if it had one.</summary>
         private readonly TaskCompletionSource outcome = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        /// <summary>The token that the handler gave the content with its stream.</summary>
+        public CancellationToken Given { get; private set; }
+
         /// <summary>Completed once the content was written to its end, or failed.</summary>
         public Task Outcome => outcome.Task;
 
         /// <summary>Writes octets into the request, and sends them on.</summary>
         /// <param name="octets">They.</param>
+        /// <param name="token">The write's token: <see cref="Given"/>, as contents do that copy a stream, or one of its own; the test's where there is none.</param>
+        /// <param name="flushes">Whether it sends them on, or leaves that to the handler.</param>
         /// <returns>When the handler took them.</returns>
-        public async Task SayAsync(byte[] octets)
+        public async Task SayAsync(byte[] octets, CancellationToken? token = null, bool flushes = true)
         {
             Stream stream = await began.Task.WaitAsync(TimeSpan.FromSeconds(10), Ends);
-            await stream.WriteAsync(octets, Ends);
-            await stream.FlushAsync(Ends);
+            await stream.WriteAsync(octets, token ?? Ends);
+            if (flushes)
+            {
+                await stream.FlushAsync(Ends);
+            }
         }
 
         /// <summary>Everything was said.</summary>
@@ -477,6 +657,7 @@ public sealed class HttpClientConversationTests
         {
             try
             {
+                Given = cancellationToken;
                 await stream.FlushAsync(Ends);
                 began.TrySetResult(stream);
                 await over.Task.WaitAsync(listens ? cancellationToken : CancellationToken.None);

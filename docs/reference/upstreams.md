@@ -2,7 +2,7 @@
 
 Upstreams (phase G): an asynchronous HTTP client inside the server's own workers, over HTTP/1.1, HTTP/2 and HTTP/3 as each member speaks it, in the clear or over TLS, straight or through a proxy. A handler sends its exchange's request to an upstream (httpasm\_exchange\_send) and returns; the worker that read the request drives the upstream connection in its own loop and, when the answer is whole, calls the caller's done() on that same worker, where httpasm\_exchange\_respond answers the exchange at once: no other thread, no post, no wake. Any other thread posts its request (httpasm\_upstream\_post and what follows it), and a worker sends it the same way. Connections to each member are kept alive and reused per worker; a member whose dial fails rests, and requests go to the others. Linux, like the server.
 
-**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_flags`](#httpasm_upstream_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_alternative_fn`](#httpasm_upstream_alternative_fn) · [`httpasm_upstream_proxy_kind`](#httpasm_upstream_proxy_kind) · [`httpasm_upstream_tunnel_fn`](#httpasm_upstream_tunnel_fn) · [`httpasm_upstream_proxy`](#httpasm_upstream_proxy) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_in_use`](#httpasm_upstream_in_use) · [`httpasm_upstream_retire`](#httpasm_upstream_retire) · [`httpasm_upstream_alternative`](#httpasm_upstream_alternative) · [`httpasm_upstream_network_changed`](#httpasm_upstream_network_changed) · [`httpasm_upstream_unpin`](#httpasm_upstream_unpin) · [`httpasm_upstream_unpin_close`](#httpasm_upstream_unpin_close) · [`httpasm_upstream_end_point`](#httpasm_upstream_end_point) · [`httpasm_upstream_tunnel_authorize`](#httpasm_upstream_tunnel_authorize) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post) · [`httpasm_upstream_post_borrowed`](#httpasm_upstream_post_borrowed) · [`httpasm_upstream_cancel`](#httpasm_upstream_cancel) · [`httpasm_upstream_stream`](#httpasm_upstream_stream) · [`httpasm_upstream_head`](#httpasm_upstream_head) · [`httpasm_upstream_body`](#httpasm_upstream_body) · [`httpasm_upstream_trailers`](#httpasm_upstream_trailers) · [`httpasm_upstream_post_streamed`](#httpasm_upstream_post_streamed) · [`httpasm_upstream_resume`](#httpasm_upstream_resume) · [`httpasm_upstream_read`](#httpasm_upstream_read) · [`httpasm_upstream_drain`](#httpasm_upstream_drain) · [`httpasm_upstream_piece`](#httpasm_upstream_piece) · [`httpasm_upstream_sent`](#httpasm_upstream_sent) · [`httpasm_upstream_post_upload`](#httpasm_upstream_post_upload) · [`httpasm_upstream_send`](#httpasm_upstream_send)
+**In this section:** [`httpasm_upstream`](#httpasm_upstream) · [`httpasm_upstream_policy`](#httpasm_upstream_policy) · [`httpasm_upstream_member_flags`](#httpasm_upstream_member_flags) · [`httpasm_upstream_flags`](#httpasm_upstream_flags) · [`httpasm_upstream_member`](#httpasm_upstream_member) · [`httpasm_upstream_alternative_fn`](#httpasm_upstream_alternative_fn) · [`httpasm_upstream_proxy_kind`](#httpasm_upstream_proxy_kind) · [`httpasm_upstream_tunnel_fn`](#httpasm_upstream_tunnel_fn) · [`httpasm_upstream_proxy`](#httpasm_upstream_proxy) · [`httpasm_upstream_options`](#httpasm_upstream_options) · [`httpasm_upstream_create`](#httpasm_upstream_create) · [`httpasm_upstream_destroy`](#httpasm_upstream_destroy) · [`httpasm_upstream_in_use`](#httpasm_upstream_in_use) · [`httpasm_upstream_retire`](#httpasm_upstream_retire) · [`httpasm_upstream_field_limit`](#httpasm_upstream_field_limit) · [`httpasm_upstream_alternative`](#httpasm_upstream_alternative) · [`httpasm_upstream_network_changed`](#httpasm_upstream_network_changed) · [`httpasm_upstream_unpin`](#httpasm_upstream_unpin) · [`httpasm_upstream_unpin_close`](#httpasm_upstream_unpin_close) · [`httpasm_upstream_end_point`](#httpasm_upstream_end_point) · [`httpasm_upstream_tunnel_authorize`](#httpasm_upstream_tunnel_authorize) · [`httpasm_upstream_done`](#httpasm_upstream_done) · [`httpasm_exchange_send`](#httpasm_exchange_send) · [`httpasm_upstream_post`](#httpasm_upstream_post) · [`httpasm_upstream_post_borrowed`](#httpasm_upstream_post_borrowed) · [`httpasm_upstream_cancel`](#httpasm_upstream_cancel) · [`httpasm_upstream_stream`](#httpasm_upstream_stream) · [`httpasm_upstream_head`](#httpasm_upstream_head) · [`httpasm_upstream_body`](#httpasm_upstream_body) · [`httpasm_upstream_trailers`](#httpasm_upstream_trailers) · [`httpasm_upstream_post_streamed`](#httpasm_upstream_post_streamed) · [`httpasm_upstream_resume`](#httpasm_upstream_resume) · [`httpasm_upstream_read`](#httpasm_upstream_read) · [`httpasm_upstream_drain`](#httpasm_upstream_drain) · [`httpasm_upstream_piece`](#httpasm_upstream_piece) · [`httpasm_upstream_sent`](#httpasm_upstream_sent) · [`httpasm_upstream_post_upload`](#httpasm_upstream_post_upload) · [`httpasm_upstream_send`](#httpasm_upstream_send)
 
 > [!NOTE]
 > The declarations and their comments below are `httpasm.h`'s own. A label such as `(M4 step 6a)` names the
@@ -116,11 +116,13 @@ typedef enum httpasm_upstream_member_flags {
                                            CONNECT is refused (-EOPNOTSUPP). GOAWAY sends the streams the server
                                            did not take again on a new connection, as does
                                            REFUSED_STREAM; any other RST_STREAM fails its request with
-                                           -ECONNRESET ((C5) HTTP_1_1_REQUIRED with
+                                           -(HTTPASM_ERROR_STREAM_RESET + the code) ((C5) HTTP_1_1_REQUIRED with
                                            -HTTPASM_ERROR_HTTP11_REQUIRED, a GOAWAY's too, whose streams do not
                                            go again then); a malformed answer fails with
-                                           -(HTTPASM_ERROR_RULE + the rule), and a connection error of
-                                           the server's with -EPROTO (GOAWAY sent first) */
+                                           -(HTTPASM_ERROR_RULE + the rule), and what is on a connection
+                                           whose server broke HTTP/2's rules with -(HTTPASM_ERROR_PROTOCOL +
+                                           the code) (GOAWAY sent first). A request whose answer began goes
+                                           again in no case. */
     HTTPASM_UPSTREAM_MEMBER_H3 = 4      /* (M5's client, C4a) HTTP/3 (RFC 9114) over QUIC by prior
                                            knowledge, the address's port UDP's, under the options'
                                            quic and tls_options: .NET's RequestVersionExact 3.0
@@ -207,7 +209,10 @@ typedef enum httpasm_upstream_flags {
                                            handler stops offering h2 to it); (C4d) a raced member's
                                            (H3 beside TLS) go to every worker by themselves from
                                            then on, each within its share of max_connections, until
-                                           the member speaks HTTP/2 or HTTP/3; and max_connections
+                                           the member speaks HTTP/2 or HTTP/3 - (C5) where that share
+                                           is 64 or more: with less they stay on the one worker, for
+                                           a request waits for a connection of its worker's own,
+                                           though another one's idles; and max_connections
                                            counts on that one worker, the member's every connection.
                                            httpasm_exchange_send stays on its exchange's worker */
     HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS = 16, /* (C4a) .NET's EnableMultipleHttp3Connections: an
@@ -425,7 +430,10 @@ typedef struct httpasm_upstream_options {
                                            tries it meanwhile, on any worker; default 30000 */
     uint32_t try_duration_ms;           /* while no member can take a request, it is tried again
                                            every 250 ms for this long, then fails with
-                                           -ECONNREFUSED; default 5000 */
+                                           -ECONNREFUSED; default 5000. (M5's client, C5) One that a
+                                           connection failed under goes again, where it may, for as
+                                           long from its first attempt on: the time it waited for a
+                                           connection or a stream before that does not count */
     uint32_t max_connections;           /* per member and worker, idle ones included: past it,
                                            requests wait for one (and fail with -ETIMEDOUT after
                                            response_timeout_ms); default 64 */
@@ -557,6 +565,21 @@ int httpasm_upstream_in_use(const httpasm_upstream *upstream);
  * wake them for all). There is no way back. From any thread, while the caller holds its reference and the server runs. Returns
  * 0, or -EINVAL for a NULL upstream. */
 int httpasm_upstream_retire(httpasm_server *server, httpasm_upstream *upstream);
+```
+
+<a id="httpasm_upstream_field_limit"></a>
+
+### `httpasm_upstream_field_limit`
+
+```c
+/* (M5's client, C5) How large a request's head a member's server takes, as the last connection to it heard: HTTP/2's
+ * SETTINGS_MAX_HEADER_LIST_SIZE or HTTP/3's SETTINGS_MAX_FIELD_SECTION_SIZE, of a member that speaks both the smaller one, in the octets
+ * that the two protocols count: each field's name and value and 32 more, the pseudo-fields' too. UINT64_MAX: no server said so yet,
+ * or the last one named no limit; so for NULL, and for a member that the upstream does not have. A request past it ends with
+ * -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT), and this is the number to tell whoever wrote it. Over HTTP/2 the first
+ * requests on a new connection go by it too, for they leave before that server's own word comes; over HTTP/3 those in early data do, by
+ * what came with their session (RFC 9114 7.2.4.2). From any thread, while the caller holds its reference. */
+uint64_t httpasm_upstream_field_limit(const httpasm_upstream *upstream, uint32_t member);
 ```
 
 <a id="httpasm_upstream_alternative"></a>
@@ -698,14 +721,23 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
  *   -ETIMEDOUT     the response head, or a body's next octets, did not come in time (or the
  *                  request waited past response_timeout_ms for a connection - (C3a step 3) to
  *                  an HTTP/2 member, for a stream)
- *   -ECONNRESET    the upstream closed or reset the connection before the answer was whole
+ *   -ECONNRESET    the upstream closed or reset the connection before the answer was whole - (C5) or that happened to a request
+ *                  that could go again, and the servers it went to then refused it as -EAGAIN below says: the first may have
+ *                  done what it asks for
  *   -EPIPE         the same, met by a send
+ *   -(HTTPASM_ERROR_STREAM_RESET, HTTPASM_ERROR_CONNECTION_ENDED or HTTPASM_ERROR_PROTOCOL + an error code)  (M5's client, C5)
+ *                  over HTTP/2 or HTTP/3: the upstream broke the request off or ended the connection, or broke the
+ *                  protocol's rules, by that code
  *   -EMSGSIZE      the answer is larger than max_response
  *   -(HTTPASM_ERROR_PROXY + ...)  (M5's client, C5) the way through a proxy failed: the request may go another way
  *   -(HTTPASM_ERROR_RULE + a rule's HTTPASM_ERROR_*)  an invalid answer (its framing, its head, an interim 101, more
  *                  than 64 KiB of 1xx before it: HTTPASM_ERROR_HEAD_TOO_LARGE)
+ *   -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT)  (M5's client, C5) over HTTP/2 or HTTP/3: the request's fields come to
+ *                  more than the server takes (httpasm_upstream_field_limit says how much that is): nothing was sent, and
+ *                  the connection serves the others
  *   -EAGAIN        (M5's client, C5) every server it went to over HTTP/2 or HTTP/3 said that it had not processed it, the
- *                  first and three more, or until try_duration_ms passed: it may safely be sent again, whatever its method
+ *                  first and three more, however long each took to say so - or the first alone, for an upload whose content its
+ *                  caller has (httpasm_upstream_post_upload): it may safely be sent again, whatever its method
  *   -HTTPASM_ERROR_HTTP11_REQUIRED (M5's client, C5) the server wants the request over HTTP/1.1
  *   -ENOTCONN, -EBUSY (C5) the pinned connection the request named is gone, or its answer is not
  *                  whole yet: nothing was sent
@@ -859,7 +891,8 @@ typedef void (*httpasm_upstream_head)(void *context, httpasm_upstream_stream *st
 ```c
 /* (C2) A streamed body's octets, on the worker: octets[0..length), valid until it returns, and status 0 (more to come),
  * 1 (the body's end: no call follows) or < 0 (the body failed - -ECONNRESET, -ETIMEDOUT, -ECANCELED, -EMSGSIZE,
- * -(HTTPASM_ERROR_RULE + a rule): no call follows). Pushed (the post without HTTPASM_UPSTREAM_STREAM_PULL): called as the worker
+ * -(HTTPASM_ERROR_RULE + a rule), (C5) an HTTP/2 or HTTP/3 error code behind HTTPASM_ERROR_STREAM_RESET and its two neighbours: no
+ * call follows). Pushed (the post without HTTPASM_UPSTREAM_STREAM_PULL): called as the worker
  * decodes the body, each time with what is there; a nonzero return pauses the connection's reads until
  * httpasm_upstream_resume (the return of a call with status != 0 is not read). Pulled: called once for each
  * httpasm_upstream_read, octets that read's buffer and length what was put in it - and once with no read waiting
@@ -925,6 +958,9 @@ const httpasm_field *httpasm_upstream_trailers(const httpasm_upstream_stream *st
  * DATA alone, its data in one frame at most, the last with END_STREAM - and the request's own content has all gone (a
  * GET's at its HEADERS): head() gets it whole, the body lent from the connection's input until it returns. Measured on
  * small answers against .NET's handler, streaming such a body cost a read posted back and an on_body call each time.
+ * (C5) Its trailers may be behind the data in that read, one HEADERS frame that ends the stream: so a server answers a unary
+ * gRPC call. Then too head() gets it whole, with them in the response - but for data past max_response, which streams. HTTP/3's
+ * answers go by the same rules.
  * Footgun: pushed, on_body's octets come as fast as the server sends - copy and return, or pause; a pause holds the
  * connection, which the server's own sending then waits on. */
 int httpasm_upstream_post_streamed(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
@@ -1058,7 +1094,8 @@ typedef void (*httpasm_upstream_sent)(void *context, httpasm_upstream_piece *pie
  * connection's windows and given back once in them, the connection carrying other streams while this one waits for
  * pieces. The answer may come and stream while the upload still goes (the server's choice); if it ends first, the
  * stream is reset with CANCEL and the pieces held go back with -ECANCELED. Refused by the server (REFUSED_STREAM, or
- * past GOAWAY's last stream id) it goes again only while no piece went back - else it fails -ECONNRESET. With
+ * past GOAWAY's last stream id) it goes again only while no piece went back - (C5) else it ends -EAGAIN: nothing was done
+ * with it, and a caller that has its whole body still, or can make it once more, may post it anew. With
  * Expect: 100-continue a final answer first refuses the body as above, but the stream is reset with CANCEL and the
  * connection kept.
  * (C4b) To an HTTP/3 member it is a stream the same way, and a piece comes back later: QUIC reads its octets where they

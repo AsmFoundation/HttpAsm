@@ -55,6 +55,10 @@ decoded and the trailers apart - every pointer valid until the client's next cal
 | `-ECANCELED` | another thread gave the call up (below) |
 | TLS codes | `-(HTTPASM_ERROR_TLS_ALERT + alert)`, plus `HTTPASM_ERROR_TLS_PEER` when the server sent the alert |
 | `-EAGAIN` (HTTP/3) | the server did not process the request (H3_REQUEST_REJECTED, or past a GOAWAY): safe to retry |
+| `-(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT)` (HTTP/3) | the request's fields come to more than the server takes: nothing was sent |
+| `-(HTTPASM_ERROR_STREAM_RESET + code)` (HTTP/3) | the server broke the request off by an error code of [RFC 9114, section 8.1](https://www.rfc-editor.org/rfc/rfc9114#section-8.1) |
+| `-(HTTPASM_ERROR_CONNECTION_ENDED + code)` (HTTP/3) | it closed the connection by that code |
+| `-(HTTPASM_ERROR_PROTOCOL + code)` (HTTP/3) | it broke a rule of HTTP/3's or QPACK's, and the connection was closed by that code; `-EPROTO` where the rule was QUIC's |
 
 ## What an answer asks for next
 

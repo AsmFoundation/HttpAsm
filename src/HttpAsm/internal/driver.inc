@@ -22,6 +22,7 @@
 SYS_read            equ 0
 SYS_write           equ 1
 SYS_close           equ 3
+SYS_ioctl           equ 16
 SYS_socket          equ 41
 SYS_accept4         equ 288
 SYS_sendto          equ 44
@@ -78,6 +79,7 @@ MSG_NOSIGNAL        equ 0x4000
 MSG_DONTWAIT        equ 0x40    ; this one call never blocks (io_uring: fails with EAGAIN, never waits)
 SHUT_RD             equ 0   ; a listener's: it stops listening, whoever holds copies (begin_stop)
 SHUT_WR             equ 1
+SIOCOUTQ            equ 0x5411  ; (M5's client, C5) how many octets a TCP socket has that the peer's did not acknowledge, its FIN one of them
 EAGAIN              equ 11
 EBUSY               equ 16      ; (M5's client, C2) a stream's resume or read already on its way
 EINTR               equ 4
@@ -1532,7 +1534,11 @@ struc upstream
                                 ; request came to a worker of a server that has several. Freed with the upstream
     .retired:           resd 1  ; (C5) 1: no connection of it is kept any more (httpasm_upstream_retire; pools.asm)
     .retired_pad:       resd 1
+    .field_limits:      resq 1  ; (C5) uint64_t[member_count][2], behind .down_until's in one block: how large a request's fields each member's
+                                ; server takes, by its last word over HTTP/2 and over HTTP/3, as the number's complement; 0: it named no
+                                ; limit. Any worker's to write and read, with plain 8-octet stores and loads (ha_uh2_limit_at)
 endstruc
+UP_FIELD_LIMITS     equ 16      ; a member's octets there
 ; (C5) Of each worker, how many of an upstream's connections idle there that no post has gone for yet (idle.asm): an octet each, for a post looks at
 ; sixteen at once. Whole cache lines of their own: many threads write them, and beside them lies nothing that they only read.
 struc uidle
@@ -1790,7 +1796,8 @@ struc usend
     ; connection and waits detached, on its worker's list (worker.up_detached), with what it holds and its end (.h2_end).
     .h2_next:           resq 1  ; the connection's queue or open list; (step 2) detached, its worker's list
     .h2_prev:           resq 1  ; (step 2) detached: the worker's list backwards (0: the first), so any record leaves
-                                ; it at once
+                                ; it at once; (C5) on the open list the same
+    .h2_chain:          resq 1  ; (C5) open: the next stream of its bucket (uh2.table), or 0
     .h2_conn:           resq 1  ; the connection it is on, or 0 (detached too)
     .h2_head:           resq 1  ; the final head's kept section (its records, then their strings: uh2_keep), or 0
     .h2_trailers:       resq 1  ; the trailers' kept section, or 0; (C5) a streamed body's too, until its end was told
@@ -1858,12 +1865,22 @@ UH2S_READY_BIT      equ 10
 UH2S_READY          equ 1 << UH2S_READY_BIT ; (C4h) open, and the plain read taken holds octets of this turn: answered as it ends (uh2_ready; counted in
                                 ; uh2.ready)
 UH2S_EARLY          equ 512     ; (C4e) it went in early data (0-RTT): a 425 (Too Early) is not its answer, it goes again
+; (C5) The buckets of a connection's table of open streams (uh2.table): a power of two. A client's ids go up by 2 over HTTP/2, and usend.h2_id by 4 over HTTP/3: no two of 256 open ones, or of 128, that
+; came one after the other share a bucket, which is as many as servers allow for the most part.
+UH2_BUCKETS         equ 256
+
+; UH2_BUCKET register: a stream's id (usend.h2_id) becomes its bucket's index.
+%macro UH2_BUCKET 1
+    shr     %1, 1
+    and     %1, UH2_BUCKETS - 1
+%endmacro
+
 ; (C3a) The connection's block of an HTTP/2 upstream connection (upx.h2: one calloc, with HPACK's two tables, the
 ; request head's records and the decoder's strings behind the structure; freed with the connection's memory by
 ; ha_conn_free, so a routine that closed the connection may still read it until the batch ends).
 struc uh2
     .conn:              resq 1  ; the connection
-    .streams:           resq 1  ; the streams open (HEADERS sent, no answer yet), oldest first (usend.h2_next)
+    .streams:           resq 1  ; the streams open (HEADERS sent, no answer yet), oldest first (usend.h2_next, .h2_prev; the youngest: .streams_tail)
     .queue:             resq 1  ; requests waiting for a stream - the dial, the server's MAX_CONCURRENT_STREAMS -,
     .queue_tail:        resq 1  ; oldest first
     .send_window:       resq 1  ; signed: the connection's window for our DATA
@@ -1910,10 +1927,12 @@ struc uh2
                                 ; connection's stream limit (HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS)
     .next_id:           resd 1  ; the next stream's id (odd: a client's, RFC 9113 5.1.1)
     .last_id:           resd 1  ; GOAWAY's last stream id (2^31 - 1 until one came)
-    .max_streams:       resd 1  ; the server's SETTINGS_MAX_CONCURRENT_STREAMS (no limit until it sets one)
+    .max_streams:       resd 1  ; the server's SETTINGS_MAX_CONCURRENT_STREAMS (no limit unless it sets one; (C5) UH2_STREAMS_FIRST from the
+                                ; connection's opening until its first SETTINGS)
     .peer_window:       resd 1  ; its SETTINGS_INITIAL_WINDOW_SIZE: a new stream's send window
     .peer_frame:        resd 1  ; its SETTINGS_MAX_FRAME_SIZE: our frames' largest payload
-    .peer_list:         resd 1  ; its SETTINGS_MAX_HEADER_LIST_SIZE (advisory: recorded)
+    .peer_list:         resd 1  ; its SETTINGS_MAX_HEADER_LIST_SIZE: no request's fields past it are sent (uh2_headers_out). (C5) Until its
+                                ; first SETTINGS what the last connection's server said (upstream.field_limits); -1: no limit
     .block_stream:      resd 1  ; the stream whose field block is being gathered (0: none)
     .block_flags:       resd 1  ; that block's HEADERS flags (END_STREAM)
     ; (C4a) What the upstream's settings say for this connection, so uh2_timer need not ask its protocol: HTTP/2's are
@@ -1931,20 +1950,39 @@ struc uh2
     .first_window:      resd 1  ; (C4h) the window a stream begins with where that is not our SETTINGS': UH2_FAR_WINDOW, once the
                                 ; server is known to be far; 0: as they say
     .ready:             resd 1  ; (C4h) its streams marked UH2S_READY: only inside a turn, whose end answers them
-    .ready_pad:         resd 1
+    .goaway_error:      resd 1  ; (C5) once the server's GOAWAY came (HTTP/2's, which says why), the error its code makes: what the streams
+                                ; hear that end with the connection; 0: none came
     .path:              resq 1  ; (C5) through a proxy's tunnel, where the kernel's round trip ends at the proxy: how long the server took to
                                 ; acknowledge our SETTINGS (us); until it did, less than 0: when they went, its sign turned; 0: no tunnel
     .secret:            resq 1  ; (C5) requests' credentials (UST_SECRET) stand among the output's first octets, up to here, in HEADERS that wait or
                                 ; that left: wiped as the output empties (uh2_flush), grows or goes (connection.asm); 0: none. (The output
                                 ; is one buffer for as long as the connection lives: nothing else would ever write over them for sure)
+    .left:              resq 1  ; (C5) the octets of output that left it since the connection opened: to the socket, or sealed into TLS's records. Over
+                                ; HTTP/3 a count of the acknowledgments that came for contents behind their answers (uh3.lingering)
+    .acks_from:         resq 1  ; (C5) where the first of the acknowledgments that .acks counts begins, in octets of output since then
+    .acks:              resd 1  ; (C5) acknowledgments of the server's SETTINGS and PINGs written from there on (uh2_count_ack)
+    .acks_pad:          resd 1
     .left_due:          resq 1  ; (C5) while it dials: when it is given up, the request that began it having left (uh2_left); 0: that one waits yet
+    .lingered:          resq 1  ; (C5) with no stream open: .left and one more as its window began, where a content was on its way behind its answer
+                                ; then (uh2_lingers); 0: none was. Once it closes in stages (UH2F_PARTED): what was on its way at the last look that found it changed
+    .content_end:       resq 1  ; (C5) where the last request's content that was framed whole ends, in octets of output since the connection opened
+                                ; (uh2_parts); 0: no request of it had one. Not HTTP/3's
+    .streams_tail:      resq 1  ; (C5) the youngest open stream, behind which the next one goes; 0: none is open
+    .table:             resq UH2_BUCKETS ; (C5) the open streams once more, by their ids (UH2_BUCKET), each bucket's through usend.h2_chain, the youngest
+                                ; first: a frame finds the one it names among thousands without a walk over the others (uh2_find)
 endstruc
 ; Sizes of both multiplexed protocols (C4a: here from uh2.asm)
 UH2_LIST_SIZE       equ 65536       ; our SETTINGS_MAX_HEADER_LIST_SIZE: .NET's MaxResponseHeadersLength, 64 KiB
 UH2_SPACE           equ 65536       ; the decoder's strings: a list within UH2_LIST_SIZE fits
 UH2_FIELDS          equ HTTPASM_CLIENT_FIELDS       ; a section's records (conn.fields' room)
 UH2_UNSERVED_AGAIN  equ 3           ; (C5) a request that its server did not process goes again this many times: .NET's MaxConnectionFailureRetries
+UH2_ACKS_MOST       equ 1000        ; (C5) acknowledgments written behind one that cannot leave: .NET's bound for what waits, and nghttp2's
 UH2_LEFT_MS         equ 5000        ; (C5) a dial goes on this long without the request that began it: .NET's PendingConnectionTimeoutOnRequestCompletion
+UH2_LINGER_LEAST    equ 5000        ; (C5) ms that a connection with no stream open waits at the least for the next octets of a content to leave that goes
+                                    ; on behind its answer (uh2_lingers), however short the keep-alive: over HTTP/3 what was lost is sent again after a
+                                    ; few round trips, and later each time (RFC 9002 6.2)
+UH2_PARTED_LOOK     equ 250         ; (C5) ms from one look after a connection that closes in stages to the next (ha_uh2_expire): nothing else says that
+                                    ; the server's kernel has all of it
 UH2_REQUEST_FIELDS  equ HTTPASM_CLIENT_FIELDS - 4   ; a request head's fields parsed back: room for 4 pseudo-fields
 ; uh2.flags
 UH2F_SETTINGS_SEEN  equ 1       ; the server's preface (its first SETTINGS) came
@@ -1973,7 +2011,7 @@ UH2F_H3             equ 8192    ; (C4a) HTTP/3 over QUIC: the block is a struc u
 UH2F_PING_IDLE      equ 16384   ; (C4a: from upstream.flags) its pings go on while no stream is open:
                                 ; HTTPASM_UPSTREAM_PING_ALWAYS with a ping_delay_ms of the caller's
 UH2F_REFUSED        equ 32768   ; (C4a) HTTP/3: the kernel reported an ICMP refusal while a datagram was sent - judged at the
-                                ; turn's end while the handshake runs (nothing listens there), ignored after it
+                                ; turn's end while the handshake runs (nothing listens there), ignored after it but for UH2F_GONE
 UH2F_RACE           equ 65536   ; (C4c) a raced member's, over QUIC or TCP. Its dial's timer, its opening and its failure are
                                 ; race.asm's first, and its answers may say where the member's HTTP/3 is (altsvc.asm)
 UH2F_LATE           equ 131072  ; (C4c) HTTP/3 shaking hands in the background: TCP serves, no request waits for it (its
@@ -1989,6 +2027,12 @@ UH2F_SECURE         equ 4194304 ; (C5) its member speaks TLS: its requests' :sch
                                 ; layer, which may be a proxy's before an origin in the clear
 UH2F_LOWER          equ 8388608 ; (C5) its GOAWAY's code was HTTP_1_1_REQUIRED: what the server did not take is not sent again, for the next
                                 ; connection of HTTP/2 would hear the same: it ends -HTTPASM_ERROR_HTTP11_REQUIRED
+UH2F_PARTED         equ 16777216 ; (C5) it closes in stages (uh2_parts): our FIN went behind the last content, what comes is discarded, and it
+                                ; closes once its server has
+UH2F_CONTENT        equ 67108864 ; (C5) a stream may be open whose content is not all sent: uh2_pump goes through them once a turn. Without it there is none, however
+                                ; many are open
+UH2F_GONE           equ 33554432 ; (C5) HTTP/3: the server is gone: its port refused what was sent, and again a probe later, and nothing was heard since
+                                ; (uh3_refused). The rest of a content waits for it no longer (uh2_lingers); a request still does, for its own window
 
 ; -----------------------------------------------------------------------------
 ; (M5's client, C4a) HTTP/3 in the upstream client (uh3.asm; docs/DESIGN.md section 7, "C4a's design"): a connection to a
@@ -2032,6 +2076,7 @@ struc uh3
                                 ; SETTINGS must name one no lower (RFC 9114 7.2.4.2); -1: nothing to hold it to. Set at a dial that
                                 ; may send early data, else as the handshake ends; nothing reads it between
     .giver:             resq 1  ; (C4e) its number among those that gave its member something to keep (ukept.givers); 0: it gave nothing
+    .refused_ms:        resq 1  ; (C5) worker time: the first refusal of a datagram since the last one that was heard; 0: none (uh3_refused)
 endstruc
 ; An HTTP/3 stream's state (usend.h3_stream), a block of the connection's: its response's reader, and the octets of its
 ; request QUIC reads until they are acknowledged - which may outlive the request (uh3.lingering).
@@ -2108,6 +2153,9 @@ struc uqw
 endstruc
 ; (C4d) The flags with which a member may have several connections for streams on one worker
 UP_MULTIPLE         equ HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS | HTTPASM_UPSTREAM_MULTIPLE_HTTP3_CONNECTIONS
+UH2_STREAMS_FIRST   equ 100     ; (C5) the streams an HTTP/2 connection opens before its server said how many it takes: what RFC 9113 6.5.2 asks every
+                                ; server to allow, and .NET's number. One that allows a hundred refuses the 101st, and a refused upload whose pieces
+                                ; went back to their caller cannot go again
 ; ha_uh2_fail's kinds beyond up_fail's own - upstream.asm's UF_NONE (0), UF_DIAL (1) and UF_UNSENT (2), which it takes too
 UH2_TIMEOUT         equ 3       ; the response window passed: its streams fail (-ETIMEDOUT), its queue goes elsewhere
 UH2_ABORT           equ 4       ; the worker ends: every request on it fails with the error, none is sent again
@@ -2140,7 +2188,7 @@ UST_UNWANTED        equ 4096    ; (C2: Expect) a final answer came before the se
                                 ; still to go: a failure, a cancel, a reset, its answer's end (uh2_upload_stop)
 UST_PIECED          equ 8192    ; (C3b) a piece of this upload went back to its caller: its body can no longer go
                                 ; again whole, so a refused HTTP/2 stream (REFUSED_STREAM, past GOAWAY's last id)
-                                ; fails -ECONNRESET rather than going again
+                                ; ends -EAGAIN rather than going again: its caller may send it anew
 UST_LOWER           equ 16384   ; (C4c) HTTP/3 could not serve it - H3_VERSION_FALLBACK, or a connection that ended
                                 ; unanswered -: it goes over TCP, past a raced member's HTTP/3 connections (race.asm)
 UST_STAYS           equ 32768   ; (C4d) a connection more was dialled for it beside full ones, and was not to be had: it waits
@@ -2155,6 +2203,8 @@ UST_SECRET          equ 262144  ; (C5) a secret is in its head (.bytes, .head): 
 UST_PIN             equ 524288  ; (C5) HTTPASM_REQUEST_PIN: a session challenge, or a server's last word, that answers it pins its connection (pinned.asm)
 UST_PIN_SHIFT       equ 9       ; from the request's flag
 UST_CLAIMED         equ 1048576 ; (C5) its post took a connection off its worker's count of those that idle (ha_idle_claim), and comes for it
+UST_BROKE           equ 2097152 ; (C5) it went again because its connection broke under it, as its method allows: that server may have done what it
+                                ; asks for, so whoever refuses it after that says too little for -EAGAIN (uh2_unserved)
     times -(HTTPASM_REQUEST_PIN << UST_PIN_SHIFT != UST_PIN) db 0   ; (an assembly-time check: emits nothing)
 ; HA_FREE_OCTETS record: (C5) a request's octets (usend.bytes) go, wiped before where a secret is among them - every free of theirs is this
 ; one, so that no way a request can end leaves one behind. The register given must be one a call keeps. .bytes stays as it was: whoever
@@ -2296,6 +2346,17 @@ US_PINNED           equ 14      ; (C5) idle, but for one request alone, which na
     sub     %1, HTTPASM_ERROR_CONNECT
 %%told:
 %endmacro
+; CODE_ERROR r64, whose: (C5) an HTTP/2 or HTTP/3 error code becomes the error that tells it: -(whose + the code), whose one of
+; HTTPASM_ERROR_STREAM_RESET, _CONNECTION_ENDED and _PROTOCOL. A code past what has room there (QUIC's have 62 bits) is told as
+; HTTPASM_ERROR_CODE_OTHER. In: the code, zero-extended. Out: the error in the same register, as its 32-bit half reads it. Clobbers the flags.
+%macro CODE_ERROR 2
+    cmp     %1, HTTPASM_ERROR_CODE_OTHER
+    jbe     %%fits
+    mov     %1, HTTPASM_ERROR_CODE_OTHER
+%%fits:
+    add     %1, %2
+    neg     %1
+%endmacro
 ; Defaults of httpasm_upstream_options (DESIGN.md, phase G: Caddy's settings for the homelab's
 ; applications, which fastrun's activators depend on)
 HA_UP_CONNECT_MS    equ 3000
@@ -2340,6 +2401,7 @@ extern ha_up_rest           ; (rdi = pool, esi = member): (C4c) it rests, whatev
 extern ha_up_heap_set       ; (rdi = conn, rsi = monotonic ms): its one timer
 extern ha_up_stream_release ; (rdi = usend): (C3a step 2) a streamed body's final record freed unless queued
 extern ha_up_tls_start      ; (rdi = conn, its dial done): (C4c) utls_start - its TLS handshake begins; may fail it
+extern ha_up_tls_free       ; (rdi = conn, upx.tls set): (C5) utls_free - close_notify as far as the socket takes it, then the layer and its keys go
 extern ha_up_tls_flush      ; (rdi = conn): (C3a step 4) utls_flush - a TLS connection's sealed records to the socket
 extern ha_up_tls_recv       ; (rdi = conn, rsi = where, rdx = room): (C3a step 4) utls_recv - plaintext into the input
 extern ha_up_piece_answer   ; (rdi = usend, rsi = piece, edx = status): (C3b) piece_answer - a lent piece back to its
@@ -2393,6 +2455,7 @@ extern ha_idle_tell         ; (rdi = pool): its connections changed, or its requ
 ; uh2.asm's entries (HTTP/2 to an H2C member)
 extern ha_uh2_take          ; (rdi = pool, esi = member, rdx = usend) -> eax 0, or -errno with edx as ha_up_open's
 extern ha_uh2_connected     ; (rdi = conn): its dial ended well: the preface, the queued streams
+extern ha_uh2_limit_at      ; (rbx = conn, r12 = block) -> rax: (C5) where upstream.field_limits has its member's, in its protocol; a leaf
 extern ha_uh2_event         ; (rdi = conn, esi = events): US_H2's readiness
 extern ha_uh2_expire        ; (rdi = conn): its timer came (off the heap already)
 extern ha_uh2_fail          ; (rdi = conn, esi = error, edx = kind UF_*): up_fail's work for it

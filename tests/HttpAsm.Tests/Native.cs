@@ -3833,6 +3833,13 @@ internal static unsafe partial class Native
     [LibraryImport(Libc, EntryPoint = "unsetenv", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int UnsetEnv(string name);
 
+    /// <summary>int mkfifo(const char *pathname, mode_t mode): a pipe with a name, whose open waits until its other side is opened too.</summary>
+    /// <param name="path">Its path.</param>
+    /// <param name="mode">Its permissions, less the umask's.</param>
+    /// <returns>0, or -1 with errno set.</returns>
+    [LibraryImport(Libc, EntryPoint = "mkfifo", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int MakeFifo(string path, uint mode);
+
     /// <summary>The io_uring_setup system call's number on x86-64.</summary>
     internal const long SysIoUringSetup = 425;
 
@@ -3919,6 +3926,14 @@ internal static unsafe partial class Native
     /// <returns>0, or -1 with errno set.</returns>
     [LibraryImport(Libc, EntryPoint = "setsockopt", SetLastError = true)]
     internal static partial int SetSocketOption(int fd, int level, int name, in int value, int length);
+
+    /// <summary>int ioctl(int fd, unsigned long request, int *octets) - (M5's client, C5) what one of a TCP socket's queues holds.</summary>
+    /// <param name="fd">The socket.</param>
+    /// <param name="request">SIOC*Q*.</param>
+    /// <param name="octets">Receives the octets.</param>
+    /// <returns>0, or -1 with errno set.</returns>
+    [LibraryImport(Libc, EntryPoint = "ioctl", SetLastError = true)]
+    internal static partial int SocketQueue(int fd, nuint request, out int octets);
 
     /// <summary>int getsockname(int fd, struct sockaddr *addr, socklen_t *addrlen): what a socket is bound to.</summary>
     /// <param name="fd">The socket.</param>

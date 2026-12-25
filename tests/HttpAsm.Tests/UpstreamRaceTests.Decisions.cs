@@ -1308,6 +1308,63 @@ public sealed unsafe partial class UpstreamRaceTests
     }
 
     /// <summary>
+    /// (M5's client, C5) A batch of requests that comes to an HTTP/3 connection which opened in the background and has begun none yet takes the streams it may have, two here, and the rest goes over others, as behind one that is in use: nobody waits
+    /// for a stream there while the member may have one more connection.
+    /// </summary>
+    [Fact]
+    public void SpreadsABatchBehindAConnectionThatBeganNothing()
+    {
+        Platform.RequireLinuxX64();
+        using var opened = new SemaphoreSlim(0);
+        var held = new List<(H3Peer Peer, ulong Stream)>();
+        (RawH2Origin tcp, RawH3Origin udp) = OnePort(() => Tcp("h2"), t => t.Port,
+            port => Udp(port, (peer, request) => held.Add((peer, request.Stream)), connected: _ => opened.Release(), parameters: p => p with { InitialMaxStreamsBidi = 2 }));
+        using (tcp)
+        using (udp)
+        {
+            udp.Asleep = true;
+            Race(tcp.Port, upstream =>
+            {
+                using var engine = new H2Engine();
+                Assert.Equal("h2 /1", Get(engine, upstream, "/1").BodyText);
+                udp.Asleep = false;
+                Opened(opened, "HTTP/3, in the background");
+                nint nowhere = TestProxy.Upstream(ScriptedUpstream.ClosedPort(), o => o with { Flags = UpstreamAbi.FailFast });
+                try
+                {
+                    var calls = new H2Call[6];
+                    engine.Send(nowhere, "GET", "/", then: _ =>                          // (posted from a worker's callback, they come to it all at once)
+                    {
+                        for (int i = 0; i < calls.Length; i++)
+                        {
+                            calls[i] = engine.Send(upstream, "GET", $"/{i}");
+                        }
+                    }).Wait();
+                    Until(() => udp.Peers().Sum(p => p.Requests.Count) == calls.Length, "a stream for each of the six");
+                    Assert.Equal(3, udp.Peers().Count);
+                    udp.Do(_ =>
+                    {
+                        foreach ((H3Peer peer, ulong stream) in held)
+                        {
+                            peer.Answer(stream, "h3"u8.ToArray());
+                            peer.Flush();
+                        }
+                    });
+                    foreach (H2Call call in calls)
+                    {
+                        call.Wait();
+                        Assert.Equal((0, "h3"), (call.Error, call.BodyText));
+                    }
+                }
+                finally
+                {
+                    Native.UpstreamDestroy(nowhere);
+                }
+            }, o => o with { Flags = o.Flags | UpstreamAbi.MultipleHttp3Connections }, udp: udp);
+        }
+    }
+
+    /// <summary>
     /// HTTP/3 that opens ends a rest: TCP alone was dialled, HTTP/3 shaking hands in the background, and hung up, so the member
     /// rests with its request waiting; HTTP/3 opens, and the request goes there at once.
     /// </summary>

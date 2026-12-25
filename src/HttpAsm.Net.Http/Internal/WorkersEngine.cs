@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.NetworkInformation;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using HttpAsm.Net.Http.Interop;
@@ -528,9 +529,10 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// <param name="content">Its content (not one of the kept types).</param>
     /// <param name="cancellationToken">Ends the request in its worker (httpasm_upstream_cancel), and the content's
     /// serialization.</param>
+    /// <param name="before">(C5) The content's last sending, whose server did nothing with it: this one asks the content for the same once more. Null for the first.</param>
     /// <returns>The response.</returns>
     /// <exception cref="HttpRequestException">The library refused the request, head() failed it, or its content broke
-    /// its declared length or failed (<see cref="RequestBody.ThrowFailure"/>: what else it may have thrown comes out as it is).</exception>
+    /// its declared length or failed (<see cref="RequestBody.ThrowFailure"/>: what else it may have thrown comes out as it is). (C5) The last one's failure, where the content did not come as far as it had come then.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled.</exception>
     /// <remarks>
     /// The request's GC handle has three references here: the send's (until its task completed and its token's
@@ -540,9 +542,13 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// later writes refused, once the request ended - which, (C5) where the answer streams, is that body's end: over HTTP/2 and
     /// HTTP/3 the content goes on beside it until then. .NET's own kinds are sent first (<see cref="IsSentFirst"/>), and the same
     /// content sent once more, as a redirect or a challenge asks, waits for its last sending: <see cref="s_writing"/>.
+    /// <para>
+    /// (C5) A server over HTTP/2 or HTTP/3 may say that it did nothing with a request: a refusal of its stream, or a GOAWAY that leaves it out, as every server sends that retires a connection. The library sends such a request again by itself while
+    /// it has the whole content still. The pieces of an upload go back to their writer as they leave, so there the content is asked once more, as .NET's handler asks any (<see cref="Refusal"/>). Until 2026-12-25 such a request failed.
+    /// </para>
     /// </remarks>
     private async Task<HttpResponseMessage> SendUploadAsync(HttpRequestMessage request, Origin origin, KeptUpstream pool, RequestHop? hop, HttpContent content,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Refusal? before = null)
     {
         // (C5) The same content once more: its last sending may still be in the program's stream (s_writing). However that one ended,
         // it is over; what it threw was observed there.
@@ -567,10 +573,11 @@ internal sealed partial class WorkersEngine : IClientEngine
         // the library's word (UploadBody.MayWriteAsync), as .NET's handler serializes it only after the 100. (C5) Not one whose
         // content says that it is empty: the library writes no expectation there (RFC 9110 10.1.1 has none without content), so
         // its word would never come.
-        var upload = new UploadBody(this, pending, origin, declared, declared != 0 && request.Headers.ExpectContinue == true, chunked);
+        var upload = new UploadBody(this, pending, origin, declared, declared != 0 && request.Headers.ExpectContinue == true, chunked, before?.Written ?? -1);
         pending.Upload = upload;
         pending.AddHandleReference();               // the upload's: released once its writer ended and its pieces came back
         var writing = upload.WriteAllAsync(content);
+        HttpRequestException refused;
         try
         {
             using (cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending))
@@ -582,7 +589,7 @@ internal sealed partial class WorkersEngine : IClientEngine
                     await writing.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                     if (upload.ContentFailure is not null || cancellationToken.IsCancellationRequested)
                     {
-                        response.Dispose();
+                        response.Dispose();                             // (it ends in its worker by itself, told by the content's failure or by the token: this lets go of what the answer holds now, not when the collector comes by)
                         Errors.ThrowIfCancelled(cancellationToken);
                         await writing.ConfigureAwait(false);            // (the content's failure, which is told below)
                     }
@@ -592,14 +599,18 @@ internal sealed partial class WorkersEngine : IClientEngine
         }
         catch (Exception) when (upload.ContentFailure is { } failure && !cancellationToken.IsCancellationRequested)
         {
+            // (C5) It was asked for the same once more and did not come as far: it can be read once. Then the refusal is what became of the request, and tells the program that it may be sent again.
+            if (upload.FellShort)
+                ExceptionDispatchInfo.Throw(before!.Failure);
             // The content failed or broke its declared length, and its writer ended the request in the worker: the
             // content's failure is the request's. (Until 2026-12-25 whatever it was went into an HttpRequestException.)
             RequestBody.ThrowFailure(failure);
             throw;                                                      // (never reached: the compiler does not read [DoesNotReturn])
         }
-        catch (HttpRequestException) when (pending.GoesLower)
+        catch (HttpRequestException e) when (pending.GoesLower || (pending.IsUnprocessed && upload.WentBack && (before?.Times ?? 0) < RefusalsBorne))
         {
             // (C5) Below, once this sending let go of what it holds.
+            refused = e;
         }
         finally
         {
@@ -610,17 +621,41 @@ internal sealed partial class WorkersEngine : IClientEngine
                 s_writing.AddOrUpdate(content, writing);        // (before the caller has the answer, and with it a reason to send this content again)
             pending.Sent();
         }
+        // (C5) The server did nothing with the request: it goes again, once its content is through with this sending. Where that goes on all the same (ContentsEnd), the program hears the refusal.
+        await writing.WaitAsync(IsSentFirst(content) ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(ContentsEnd), cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        Errors.ThrowIfCancelled(cancellationToken);
+        if (!writing.IsCompleted)
+            ExceptionDispatchInfo.Throw(refused);
+        before = new Refusal(refused, (before?.Times ?? 0) + 1, upload.Written);
+        if (!pending.GoesLower)
+            return await SendUploadAsync(request, origin, pool, hop, content, cancellationToken, before).ConfigureAwait(false);
         origin = origin with { Kind = ProtocolKind.Http11 };
         var below = (KeptUpstream)_pools.Hold(origin, request);
         try
         {
-            return await SendUploadAsync(request, origin, below, hop, content, cancellationToken).ConfigureAwait(false);
+            return await SendUploadAsync(request, origin, below, hop, content, cancellationToken, before).ConfigureAwait(false);
         }
         finally
         {
             below.LetGo();
         }
     }
+
+    /// <summary>(C5) A sending whose server did nothing with the request, though its content had left already.</summary>
+    /// <param name="Failure">What the program hears where the request does not go again after all.</param>
+    /// <param name="Times">How many such sendings there were by now.</param>
+    /// <param name="Written">The octets that the content wrote. It has to write as many the next time: a content that comes to an end sooner has given away what it had - a gRPC call's messages, a stream that
+    /// can be read once - and its request would arrive without them, whole in its server's eyes.</param>
+    private sealed record Refusal(HttpRequestException Failure, int Times, long Written);
+
+    /// <summary>(C5) How often a content is asked once more whose server did nothing with it: .NET's number (its MaxConnectionFailureRetries), and the library's for what it sends again by itself.</summary>
+    private const int RefusalsBorne = 3;
+
+    /// <summary>
+    /// (C5) How long a content may take, ms, to come to its end behind a refusal, before the program hears that instead. Its writes are refused then and its token is cancelled, which ends nearly every content at once. What goes on waits for its program, as a gRPC
+    /// call does that talks both ways, and cannot be asked from its beginning. .NET's own kinds have as long as the caller's token allows, as with its handler.
+    /// </summary>
+    private const int ContentsEnd = 1000;
 
     /// <summary>
     /// (C5) The contents whose request had its answer, or its failure, while they were still writing themselves, each with that writing's end. Over HTTP/2 and HTTP/3 an answer may come before the content's end. It
@@ -1524,8 +1559,10 @@ internal sealed partial class WorkersEngine : IClientEngine
                 pending.Completion?.TrySetCanceled(pending.Token);
             else if (ProxyErrors.Is(error))
                 pending.Completion?.TrySetException(ProxyErrors.Failure(error, pending.Origin.Way, timed));
+            else if (-error == Errors.Rule + Native.ErrorPeerFieldLimit)
+                pending.Completion?.TrySetException(Errors.TooLargeFor(WhereTo(pending.Origin), Native.UpstreamFieldLimit(pending.Pool.Upstream, 0)));
             else
-                pending.Completion?.TrySetException(Errors.Failure(error, $"HttpAsm's client engine failed the request {WhereTo(pending.Origin)}", timed, quic: pending.Origin.Kind is ProtocolKind.Http3));
+                pending.Completion?.TrySetException(Errors.Failure(error, $"HttpAsm's client engine failed the request {WhereTo(pending.Origin)}", timed, pending.Origin.Kind));
             return;
         }
         var content = ResponseBuilder.Content(new ReadOnlySpan<byte>(response->Body, checked((int)response->BodyLength)));
@@ -1537,7 +1574,8 @@ internal sealed partial class WorkersEngine : IClientEngine
 
     /// <inheritdoc/>
     /// <remarks>It returns at once, however much is under way: the idle connections are closing by then, by workers that were woken for it. With nothing under way the engine has ended when it returns, its threads and its connections with it.
-    /// Safe beside requests and other disposals on other threads, and inside a content's or the credentials' own code.</remarks>
+    /// Safe beside requests and other disposals on other threads, and inside a content's or the credentials' own code. One thing it waits for, five seconds at the most: a content whose answer came before its end, and which the server
+    /// has not taken yet - its program holds it for sent.</remarks>
     public void Dispose()
     {
         Volatile.Write(ref _disposer, Environment.CurrentManagedThreadId);
@@ -1556,7 +1594,7 @@ internal sealed partial class WorkersEngine : IClientEngine
 
     /// <summary>
     /// (C5) The engine's end: the workers stop, the server and what is left of the upstreams go, and TLS's set-up, which those read, last. Called when nobody holds the engine any more, or when nobody can reach it: so nothing is under way, and
-    /// the stop, which would give a request five seconds to finish, has none to wait for. A second call does nothing.
+    /// the stop, which would give a request five seconds to finish, has none to wait for - but the end of a content whose answer came first. A second call does nothing.
     /// </summary>
     /// <remarks>Footgun: never on a worker's thread, which the stop joins.</remarks>
     private void End()
@@ -1690,12 +1728,17 @@ internal sealed partial class WorkersEngine : IClientEngine
         /// </summary>
         internal bool GoesLower => _http11Required && Origin.Kind is ProtocolKind.Either or ProtocolKind.Any;
 
+        /// <summary>(C5) Whether the server said that it did nothing with the failed request, which may go again therefore, whatever its method. The library did send it again, three times, where it could; an upload whose pieces went back
+        /// (<see cref="UploadBody.WentBack"/>) it cannot.</summary>
+        internal bool IsUnprocessed { get; private set; }
+
         /// <summary>(C5) head() heard a failure: noted for the hop, whose stages tell a connection that was gone from a request that was
-        /// lost, and for <see cref="GoesLower"/>.</summary>
+        /// lost, and for <see cref="GoesLower"/> and <see cref="IsUnprocessed"/>.</summary>
         /// <param name="error">It.</param>
         internal void Failed(int error)
         {
             _http11Required = error == -Native.ErrorHttp11Required;
+            IsUnprocessed = error == -Errors.Unprocessed;
             if (Hop is not null)
                 Hop.Error = error;
         }

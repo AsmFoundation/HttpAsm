@@ -854,6 +854,8 @@ static int idle_calls(void)
                    woken[KEPT_ARGS] = { (uint64_t)server, (uint64_t)upstream }, nobodys[KEPT_ARGS] = { (uint64_t)server };
     check("httpasm_upstream_in_use, NULL", (const void *)httpasm_upstream_in_use, none, 0);
     check("httpasm_upstream_in_use, a connection idling", (const void *)httpasm_upstream_in_use, it, 1);
+    check("httpasm_upstream_field_limit", (const void *)httpasm_upstream_field_limit, it, -1);
+    check("httpasm_upstream_field_limit, NULL", (const void *)httpasm_upstream_field_limit, none, -1);
     check("httpasm_upstream_retire, NULL", (const void *)httpasm_upstream_retire, nobodys, (int64_t)(uint32_t)-EINVAL);
     check("httpasm_upstream_retire, nobody woken", (const void *)httpasm_upstream_retire, quietly, 0);
     check("httpasm_upstream_retire", (const void *)httpasm_upstream_retire, woken, 0);

@@ -672,6 +672,13 @@ internal static unsafe partial class Native
     /// connect returns the errno alone (<see cref="Internal.Errors.OfDial"/>).</summary>
     internal const int ErrorConnect = 0x8000;
 
+    /// <summary>(C5) HTTPASM_ERROR_STREAM_RESET, HTTPASM_ERROR_CONNECTION_ENDED and HTTPASM_ERROR_PROTOCOL: whose error code ended a request over HTTP/2 or HTTP/3, the code added - the server's for the stream or for the
+    /// connection, or the one it was told as it broke a rule. No other error is as large (<see cref="Internal.ProtocolErrors"/>).</summary>
+    internal const int ErrorStreamReset = 0x100000, ErrorConnectionEnded = 0x200000, ErrorProtocol = 0x300000;
+
+    /// <summary>(C5) HTTPASM_ERROR_CODE_OTHER: the code's bits in one of those, and what they are for a code that has no room there: a server's own, for no RFC has one so large.</summary>
+    internal const int ErrorCodeOther = 0x7FFF;
+
     /// <summary>(C1) HTTPASM_ERROR_TLS_ALERT: a TLS failure as an error code, -(this + the alert's description
     /// [+ <see cref="ErrorTlsPeer"/>]).</summary>
     internal const int ErrorTlsAlert = 0x1000;
@@ -685,6 +692,9 @@ internal static unsafe partial class Native
 
     /// <summary>HTTPASM_ERROR_TOO_MANY_FIELDS: likewise, for one with too many fields.</summary>
     internal const int ErrorTooManyFields = 14;
+
+    /// <summary>HTTPASM_ERROR_PEER_FIELD_LIMIT: a request that was not sent, for its fields come to more than its server said that it takes (<see cref="UpstreamFieldLimit"/>).</summary>
+    internal const int ErrorPeerFieldLimit = 43;
 
     /// <summary>HTTPASM_SERVER_URING: every worker on its own io_uring (epoll when the kernel refuses).</summary>
     internal const ushort ServerUring = 0x0001;
@@ -835,6 +845,13 @@ internal static unsafe partial class Native
     /// <returns>1 or 0; a 0 holds until something is posted to it.</returns>
     [LibraryImport(Library, EntryPoint = "httpasm_upstream_in_use")]
     internal static partial int UpstreamInUse(nint upstream);
+
+    /// <summary>(C5) How large a request's fields a member's server takes, as its last connection heard: each one's name and value and 32 octets more.</summary>
+    /// <param name="upstream">The upstream, not destroyed.</param>
+    /// <param name="member">Which member.</param>
+    /// <returns>The octets; <see cref="ulong.MaxValue"/> where none said so.</returns>
+    [LibraryImport(Library, EntryPoint = "httpasm_upstream_field_limit")]
+    internal static partial ulong UpstreamFieldLimit(nint upstream, uint member);
 
     /// <summary>(C5) From now on no connection of an upstream is kept: those that idle close, each other one once its requests are over; requests go on, and more may be posted, each over a new connection. There is no way back.</summary>
     /// <param name="server">The server, whose workers are woken to do it now; 0: each does it at its next turn, whenever that comes.</param>

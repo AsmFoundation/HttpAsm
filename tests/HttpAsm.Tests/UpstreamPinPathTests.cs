@@ -14,8 +14,8 @@ namespace HttpAsm.Tests;
 /// </summary>
 public sealed unsafe class UpstreamPinPathTests
 {
-    /// <summary>Linux's errno's, as the library gives them.</summary>
-    private const int Enotconn = -107, Econnreset = -104;
+    /// <summary>Linux's errno, as the library gives it: the connection that a message named is gone.</summary>
+    private const int Enotconn = -107;
 
     /// <summary>An origin that plays a session scheme (<see cref="SessionOrigin"/>) over TLS, each connection the library's own server engine.</summary>
     /// <param name="credential">Its key and certificate.</param>
@@ -498,13 +498,13 @@ public sealed unsafe class UpstreamPinPathTests
                 Assert.Equal(-UpstreamPinTests.Http11Required, Send("/upload", Mode.Upload, UpstreamPinTests.Pattern(length)).Finish().HeadError);
             }
 
-            Assert.Equal(Econnreset, Send("/other").Finish().HeadError);
-            Assert.Equal(Econnreset, Send("/after").Finish().HeadError);
+            Assert.Equal(CodeError.Reset(H2Peer.InternalError), Send("/other").Finish().HeadError);
+            Assert.Equal(CodeError.Reset(H2Peer.Http11Required), Send("/after").Finish().HeadError);
             StreamCall streamed = Send("/after", Mode.Streamed);
             streamed.WaitHead();
             if (streamed.HeadError == 0)
             {
-                Assert.Equal(Econnreset, streamed.ReadToEnd(4096));
+                Assert.Equal(CodeError.Reset(H2Peer.Http11Required), streamed.ReadToEnd(4096));
             }
 
             Assert.Equal("ok", Send("/ok").Finish().Text);
@@ -576,7 +576,7 @@ public sealed unsafe class UpstreamPinPathTests
             Assert.Equal((0, 200, "taken"), (taken.Finish().HeadError, taken.Status, taken.Text));
             begun.WaitHead();
             Assert.Equal((0, 200), begun.Outcome);
-            Assert.Equal(Econnreset, begun.ReadToEnd(4096));
+            Assert.Equal(CodeError.Ended(H2Peer.Http11Required), begun.ReadToEnd(4096));
             Assert.All([left, upload, .. queued], c => Assert.Equal((-UpstreamPinTests.Http11Required, -1), c.Finish().Outcome));
             Assert.Equal(1, origin.Connections);
             Assert.Equal("again", Send("/later").Finish().Text);

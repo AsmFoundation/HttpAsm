@@ -4,7 +4,8 @@
 //
 // The relay is a SOCKS 5 proxy inside the process. The handler goes through it as through any proxy, the relay hears which server is meant, asks the test's callback for a connection there, and carries the octets both ways.
 // So everything above the connection is the handler's own, over a real socket; what is about the callback itself (what the caller hears of an exception it throws, when it is asked, how its stream is written) is not, and those
-// tests fail by differences that verdicts.tsv names.
+// tests fail by differences that verdicts.tsv names. Two things of a callback's a relay has to do as .NET's handler does them, or it says of the handler what is not so: a handler that is disposed leaves the answers that are being
+// read alone, and with them the connections; and a connection that nobody waits for any more is given up, which the callback hears by its token while it still opens it.
 // =============================================================================
 using System.IO;
 using System.Net.Sockets;
@@ -43,8 +44,7 @@ namespace System.Net.Http.Functional.Tests
         /// <summary>The proxy's address, for the handler's settings.</summary>
         internal Uri Address { get; }
 
-        /// <summary>Ends the relay with its handler: no new connection is taken. Those there are go on until either end closes, for so does the handler: what was begun before its disposal goes on behind it, and its connections close then. (A thousand of .NET's tests dispose their client and read
-        /// the answer behind that. Until 2026-12-25 the relay closed everything here, and an answer that lasts as long as its connection seemed to be over.)</summary>
+        /// <summary>No new connection is taken. Those there are go on until either side closes them: the handler has been disposed by then, and what is being read of its answers is not over by that.</summary>
         public void Dispose() => _listener.Dispose();
 
         /// <summary>.NET's own maker of what a callback is told: its constructor is no program's to call.</summary>
@@ -76,7 +76,7 @@ namespace System.Net.Http.Functional.Tests
         {
             using var closing = socket;
             socket.NoDelay = true;
-            using var gone = new CancellationTokenSource();                     // (one end closed)
+            using var gone = new CancellationTokenSource();
             await using var near = new NetworkStream(socket, ownsSocket: false);
             Stream far = null;
             try
@@ -96,6 +96,8 @@ namespace System.Net.Http.Functional.Tests
                 await near.ReadExactlyAsync(octets.AsMemory(0, length + 2), gone.Token).ConfigureAwait(false);
                 var host = kind == 3 ? Encoding.ASCII.GetString(octets, 0, length) : new IPAddress(octets.AsSpan(0, length)).ToString();
                 var port = octets[length] << 8 | octets[length + 1];
+                using var enough = new CancellationTokenSource();
+                var watch = WatchAsync(socket, gone, enough.Token);
                 try
                 {
                     far = await _connect(Context(new DnsEndPoint(host, port), _request()), gone.Token).ConfigureAwait(false);
@@ -104,8 +106,14 @@ namespace System.Net.Http.Functional.Tests
                 }
                 catch (Exception)
                 {
-                    await near.WriteAsync(new byte[] { 5, 1, 0, 1, 0, 0, 0, 0, 0, 0 }, gone.Token).ConfigureAwait(false);     // "general SOCKS server failure"
+                    await near.WriteAsync(new byte[] { 5, 1, 0, 1, 0, 0, 0, 0, 0, 0 }, gone.Token).ConfigureAwait(false);      // "general SOCKS server failure"
                     return;
+                }
+                finally
+                {
+                    // (whoever reads the socket next is alone with it)
+                    enough.Cancel();
+                    await watch.ConfigureAwait(false);
                 }
                 await near.WriteAsync(new byte[] { 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 }, gone.Token).ConfigureAwait(false);
                 // From the server until its end, which the handler sees as one; from the handler until it closes, which closes the test's stream, as a handler does that has it itself.
@@ -123,6 +131,28 @@ namespace System.Net.Http.Functional.Tests
                 gone.Cancel();
                 if (far is not null)
                     await far.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>Hears that the handler gave up a connection that is not there yet: it closes its socket, and has said nothing on it since it named the server.</summary>
+        /// <param name="socket">The socket; nothing of what comes there is taken from it.</param>
+        /// <param name="gone">Cancelled then, which the test's callback hears.</param>
+        /// <param name="enough">Ends the watch: the callback is done.</param>
+        /// <returns>The work, which never fails.</returns>
+        private static async Task WatchAsync(Socket socket, CancellationTokenSource gone, CancellationToken enough)
+        {
+            try
+            {
+                if (await socket.ReceiveAsync(new byte[1], SocketFlags.Peek, enough).ConfigureAwait(false) == 0)
+                    gone.Cancel();
+            }
+            catch (OperationCanceledException)
+            {
+                // The connection is there, or the callback failed.
+            }
+            catch (SocketException)
+            {
+                gone.Cancel();                                              // (closed with a reset)
             }
         }
 

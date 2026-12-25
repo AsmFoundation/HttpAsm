@@ -355,7 +355,7 @@ public sealed class H3ClientTests
         ClientResult welcome = client.Send("GET", "/", "", 0, ("TE", "trailers"));
         Assert.Equal((0, 200), (welcome.Result, welcome.Status));
         Assert.Equal(-(Rule + 10), client.Send("GET", "/", "", 0, ("bad name", "x")).Result);          // FIELD_NAME
-        Assert.Equal(-(Rule + 13), client.Send("GET", "/", "", 0, ("x-big", new string('v', 1100))).Result);   // HEAD_TOO_LARGE
+        Assert.Equal(ErrorRule.Of(ParseError.PeerFieldLimit), client.Send("GET", "/", "", 0, ("x-big", new string('v', 1100))).Result);
         Assert.Equal(-(Rule + 4), client.Send("GET", "/a b").Result);                                   // TARGET
         ClientResult after = client.Send("GET", "/?n=3");
         Assert.Equal(0, after.Result);

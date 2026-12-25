@@ -167,7 +167,7 @@ public sealed class HqClientTests
 
     /// <summary>
     /// A request the server answers with another status than 2xx - over hq-interop its stream's reset, the status as the
-    /// code - fails alone with -ECONNRESET (the reset carries no HTTP/3 meaning to read), and the connection serves on;
+    /// code - fails alone with that (C5), and the connection serves on;
     /// a 204 is an empty body ended by the FIN: an answer, status 200.
     /// </summary>
     [Fact]
@@ -179,7 +179,7 @@ public sealed class HqClientTests
         using var server = new TestServer(Answer, workers: 1, edit: quic.Options());
         using HttpsClientConfig config = H3ClientTests.ClientConfig(Hq);
         using AsmClient client = H3ClientTests.Connect(server.Port, config);
-        Assert.Equal(-104, client.Send("GET", "/status/404").Result);         // -ECONNRESET
+        Assert.Equal(CodeError.Reset(404), client.Send("GET", "/status/404").Result);
         ClientResult empty = client.Send("GET", "/status/204");
         Assert.Equal((0, 200), (empty.Result, empty.Status));
         Assert.Empty(empty.Body);

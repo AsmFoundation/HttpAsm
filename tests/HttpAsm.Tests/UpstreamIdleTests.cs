@@ -45,7 +45,7 @@ public sealed unsafe class UpstreamIdleTests
 
     /// <summary>
     /// An origin that says over which connection each request came. /N is answered with N octets, /N/chunked with as many in chunks; one whose target
-    /// begins with /held/ waits until the test releases it.
+    /// begins with /held/ waits until the test releases it, and one that begins with /long/ gets its head and "first" at once, and " and last" then.
     /// </summary>
     private sealed class Origin : IDisposable
     {
@@ -55,7 +55,7 @@ public sealed unsafe class UpstreamIdleTests
         /// <summary>The connection each target came over.</summary>
         private readonly ConcurrentDictionary<string, int> came = new();
 
-        /// <summary>What the answer to each /held/ target waits for.</summary>
+        /// <summary>What the answer to each /held/ target waits for, and what the rest of a /long/ one's does.</summary>
         private readonly ConcurrentDictionary<string, ManualResetEventSlim> gates = new();
 
         /// <summary>The connections, by number.</summary>
@@ -148,7 +148,7 @@ public sealed unsafe class UpstreamIdleTests
             return connection;
         }
 
-        /// <summary>Lets the answer to a /held/ target go, whether it came already or not.</summary>
+        /// <summary>Lets the answer to a /held/ target go, or the rest of a /long/ one's, whether the request came already or not.</summary>
         /// <param name="target">The target.</param>
         public void Release(string target) => gates.GetOrAdd(target, _ => new ManualResetEventSlim()).Set();
 
@@ -203,6 +203,14 @@ public sealed unsafe class UpstreamIdleTests
                 }
 
                 came[target] = number;
+                if (target.StartsWith("/long/", StringComparison.Ordinal))
+                {
+                    socket.Send("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n"u8);
+                    gates.GetOrAdd(target, _ => new ManualResetEventSlim()).Wait(60_000);
+                    socket.Send("9\r\n and last\r\n0\r\n\r\n"u8);
+                    continue;
+                }
+
                 if (target.StartsWith("/held/", StringComparison.Ordinal))
                 {
                     gates.GetOrAdd(target, _ => new ManualResetEventSlim()).Wait(60_000);
@@ -427,6 +435,45 @@ public sealed unsafe class UpstreamIdleTests
 
         Assert.Equal((1, 1), (proxy.Connections, origin.Connections));
         proxy.AssertNoFailures();
+    }
+
+    /// <summary>
+    /// An answer that goes on for as long as it likes, as a stream of events does, has its connection for itself: what is under way is told to nobody. So a program beside it that asks one thing after the other keeps to one connection more, however many
+    /// workers there are and whichever of them has the long one. Once that is over its connection idles as any does, and two requests at once dial nothing.
+    /// </summary>
+    /// <param name="workers">The engine's workers.</param>
+    /// <param name="first">The worker with the long answer.</param>
+    /// <param name="inside">Each next request comes from inside the callback.</param>
+    [Theory]
+    [InlineData(1, 0, false)]
+    [InlineData(1, 0, true)]
+    [InlineData(2, 0, true)]
+    [InlineData(2, 1, false)]
+    [InlineData(16, 0, false)]
+    [InlineData(16, 15, true)]
+    public void KeepsToOneConnectionBesideALongAnswer(int workers, int first, bool inside)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new Origin();
+        using var engine = new StreamEngine((uint)workers);
+        UpstreamPinTests.Against(origin.Port, up =>
+        {
+            Skip(engine, first);
+            StreamCall stream = engine.Message(up, new PinMessage(Mode: Mode.Streamed) { Flags = 0, Target = "/long/1", Pull = false });
+            stream.WaitHead();
+            int connection = origin.Over("/long/1");
+            string[] targets = [.. Enumerable.Range(0, 200).Select(i => $"/{i % 5 * 700}/{i}")];
+            var chain = new Chain(targets.Length, inside, (place, then) => engine.Message(up, new PinMessage { Flags = 0, Target = targets[place], OnEnd = then }));
+            Assert.All(chain.Calls(), call => Assert.Equal((0, 200), call.Finish().Outcome));
+            Assert.DoesNotContain(connection, targets.Select(origin.Over));
+            Assert.Equal(2, origin.Connections);
+
+            origin.Release("/long/1");
+            Assert.Equal((0, 200), stream.Finish().Outcome);
+            Assert.Equal("first and last", stream.Text);
+            Burst(engine, up, origin, "both", 2);
+            Assert.Equal(2, origin.Connections);
+        }, Patient);
     }
 
     // ---- the rule -----------------------------------------------------------------------------------------------------------------------

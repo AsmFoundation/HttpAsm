@@ -36,3 +36,7 @@ specs/itu/
 # What .NET's own handler tests said of each handler, and their builds' logs (tests/dotnet-suite/run.sh)
 tests/dotnet-suite/results/
 tests/dotnet-suite/build-*.log
+
+# And what grpc-dotnet's functional tests said (tests/grpc-suite/run.sh)
+tests/grpc-suite/results/
+tests/grpc-suite/build-*.log

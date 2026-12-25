@@ -393,6 +393,53 @@ public sealed class HttpClientHttp2Tests
     }
 
     /// <summary>
+    /// (C5) A request whose header fields come to more than its server says that it takes fails alone, before anything of it was sent, with the server's number in the exception's message, over either handler; one that was under way on the same
+    /// connection has its answer, and the next one goes over it. (Until 2026-12-25 ours sent it, and a server that ends the connection for that, as Kestrel does, ended every other request on it.)
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task RefusesAHeadThatIsTooLargeForItsServer()
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        foreach (SideBySideHandler which in new[] { SideBySideHandler.DotNet, SideBySideHandler.Workers })
+        {
+            using var origin = new RawH2Origin((peer, _) =>
+            {
+                peer.Handshake((6, 4321));
+                peer.Respond(peer.Next().Stream, 200, "first"u8.ToArray());
+                H2Request held = peer.Next(), next = peer.Next();
+                peer.Respond(next.Stream, 200, Encoding.ASCII.GetBytes($"{next.Get("x-large")?.Length}"));
+                peer.Respond(held.Stream, 200, "held"u8.ToArray());
+                peer.WaitForClose();
+            });
+            using HttpClient client = SideBySide.Client(which);
+            async Task<string> AskAsync(int octets)
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{origin.Port}/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
+                if (octets > 0)
+                {
+                    request.Headers.Add("x-large", new string('x', octets));
+                }
+
+                using HttpResponseMessage response = await client.SendAsync(request, ct);
+                return await response.Content.ReadAsStringAsync(ct);
+            }
+
+            Assert.Equal((which, "first"), (which, await AskAsync(0)));
+            Task<string> held = AskAsync(0);
+            await Task.Delay(100, ct);                                      // (the server has it: what follows comes behind it)
+            var refused = await Assert.ThrowsAsync<HttpRequestException>(() => AskAsync(4321));
+            Assert.Equal((which, HttpRequestError.Unknown), (which, refused.HttpRequestError));
+            Assert.Contains("4321", refused.Message, StringComparison.Ordinal);
+            Assert.Equal((which, "3000"), (which, await AskAsync(3000)));
+            Assert.Equal((which, "held"), (which, await held));
+            Assert.Equal((which, 1), (which, origin.Connections));
+            origin.AssertNoFailures();
+        }
+    }
+
+    /// <summary>
     /// (C3c step 2) KeepAlivePingDelay - 1 s, .NET's least - pings the connection of a request held by a silent server,
     /// as SocketsHttpHandler does with the same option: a keep-alive PING after a second of silence or more, then the
     /// answer once the origin acknowledged it, for both handlers. By default (an infinite delay) ours sends none.
@@ -441,8 +488,8 @@ public sealed class HttpClientHttp2Tests
     /// <summary>
     /// (C3c step 2) A keep-alive ping that goes unanswered within KeepAlivePingTimeout (1 s, after a delay of 1 s)
     /// breaks the connection, and the request held on it fails - an HttpRequestException from ours, as from
-    /// SocketsHttpHandler with the same options, (C5) and of the same kind - after the delay and the timeout, not the
-    /// caller's own timeout.
+    /// SocketsHttpHandler with the same options, (C5) and of the same kind, PROTOCOL_ERROR in it - after the delay and the timeout,
+    /// not the caller's own timeout.
     /// </summary>
     [Fact]
     public async Task BreaksAConnectionWhosePingGoesUnansweredAsDotNetDoes()
@@ -473,7 +520,7 @@ public sealed class HttpClientHttp2Tests
         {
             var clock = Stopwatch.StartNew();
             Exception failure = await Assert.ThrowsAnyAsync<Exception>(() => H2Get(client, port, ct));
-            Assert.True(failure is HttpRequestException { HttpRequestError: HttpRequestError.HttpProtocolError }, $"{(client == ours ? "ours" : "theirs")}: {failure}");
+            Assert.True(failure is HttpRequestException { HttpRequestError: HttpRequestError.HttpProtocolError, InnerException: HttpProtocolException { ErrorCode: H2Peer.ProtocolError } }, $"{(client == ours ? "ours" : "theirs")}: {failure}");
             Assert.InRange(clock.ElapsedMilliseconds, 1_500, 10_000);
         }
 

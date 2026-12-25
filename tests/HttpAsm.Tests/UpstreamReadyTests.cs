@@ -10,7 +10,7 @@ namespace HttpAsm.Tests;
 /// <remarks>That the worker took a read before the frames came is a second request's word: posted after the read, on the same worker, it reaches the origin after it.</remarks>
 public sealed class UpstreamReadyTests
 {
-    /// <summary>-ECONNRESET: the stream was reset, or its connection lost.</summary>
+    /// <summary>-ECONNRESET: the stream's connection was lost.</summary>
     private const int Econnreset = -104;
 
     /// <summary>One HTTP/2 frame (RFC 9113 4.1).</summary>
@@ -188,7 +188,12 @@ public sealed class UpstreamReadyTests
         nint upstream = UpstreamH2Tests.Upstream(origin.Port);
         try
         {
-            int failure = how == "past" ? -(0x3000 + 18) : Econnreset;  // (HTTPASM_ERROR_RULE + HTTPASM_ERROR_CONTENT_LENGTH)
+            int failure = how switch
+            {
+                "reset" => CodeError.Reset(H2Peer.InternalError),
+                "past" => -(0x3000 + 18),                           // (HTTPASM_ERROR_RULE + HTTPASM_ERROR_CONTENT_LENGTH)
+                _ => Econnreset,
+            };
             StreamCall call = streams.Post(upstream, "/fails", pull: true);
             call.WaitHead();
             Assert.Equal(0, call.StartRead(1_000, fill));

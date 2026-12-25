@@ -787,7 +787,13 @@ internal static class Errors
     internal const int Rule = 0x3000;
 
     /// <summary>(C5) EAGAIN: over HTTP/2 or HTTP/3 the server said every time that it had not processed the request (REFUSED_STREAM, a GOAWAY, H3_REQUEST_REJECTED).</summary>
-    private const int Unprocessed = 11;
+    internal const int Unprocessed = 11;
+
+    /// <summary>(C5) ETIMEDOUT of a connection that was open: the server left a keep-alive ping unanswered, or over HTTP/3 said nothing for as long as QUIC waits.</summary>
+    internal const int Silent = 110;
+
+    /// <summary>(C5) EPROTO: over TLS the server chose another protocol than the request may be carried by, or octets came that nobody asked for.</summary>
+    private const int Eproto = 71;
 
     /// <summary>(C5) -ENOTCONN: the connection that a request had to go over was gone, and nothing was sent.</summary>
     internal const int NotConnected = -107;
@@ -800,32 +806,61 @@ internal static class Errors
     /// <summary>A negative code as text: the errno's name for the usual ones, the rule's number for an HTTP rule, (C1)
     /// the alert's name and sender for a TLS failure.</summary>
     /// <param name="code">A negative code from the library.</param>
+    /// <param name="carried">(C5) The protocols that the request could go over, for an error code of HTTP/2's or HTTP/3's that is in it.</param>
     /// <returns>Its description.</returns>
-    internal static string Describe(int code) => -code switch
+    internal static string Describe(int code, ProtocolKind carried = ProtocolKind.Any) => -code switch
     {
         104 => "the connection was reset (ECONNRESET)",
         32 => "the server had closed the connection (EPIPE)",
-        110 => "timed out (ETIMEDOUT)",
+        Silent => "timed out (ETIMEDOUT)",
         111 => "connection refused (ECONNREFUSED)",
         107 => "the server had closed the connection before the request was sent (ENOTCONN)",
-        71 => "the server sent octets no request asked for, or chose a protocol other than http/1.1 over TLS (EPROTO)",
+        Eproto => "the server sent octets no request asked for, or chose a protocol other than http/1.1 over TLS (EPROTO)",
         90 => "the response is too large (EMSGSIZE)",
         12 => "out of memory (ENOMEM)",
+        125 => "it was given up: a read of it was cancelled, or its handler disposed (ECANCELED)",
         22 => "invalid argument (EINVAL)",
         // (C1) a dial's own failures, which a request now fails with at once (HTTPASM_UPSTREAM_FAIL_FAST)
         97 => "this machine has no such address family (EAFNOSUPPORT)",
         99 => "this machine has no address to connect from (EADDRNOTAVAIL)",
         101 => "the network is unreachable (ENETUNREACH)",
         113 => "no route to the host (EHOSTUNREACH)",
-        Unprocessed => "the server said each time, the first and three more, that it had not processed the request, which may safely be sent again (EAGAIN)",
+        Unprocessed => "the server said, as often as the request was sent, that it had not processed it: it may safely be sent again (EAGAIN)",
         // (C5) a dial's: the errno says it, but for a server that closed, which says more where it is told when
         Native.ErrorConnect + 104 or Native.ErrorConnect + 32 => "the server closed the connection inside the handshake (ECONNRESET)",
         >= Native.ErrorConnect and < Native.ErrorConnect + 0x1000 => Describe(code + Native.ErrorConnect),
         >= Native.ErrorTlsAlert and < Native.ErrorTlsAlert + 2 * Native.ErrorTlsPeer => TlsFailure(-code - Native.ErrorTlsAlert),
         Native.ErrorHttp11Required => "the server takes this request over HTTP/1.1 alone (HTTP_1_1_REQUIRED), and its version policy allows nothing so low: use HttpVersionPolicy.RequestVersionOrLower",
-        >= Rule and < Rule + 0x1000 => $"an HTTP rule was broken (HTTPASM_ERROR {-code - Rule})",
+        >= Rule and < Rule + 0x1000 => $"an HTTP rule was broken{RuleOf(-code - Rule)} (HTTPASM_ERROR {-code - Rule})",
         >= Native.ErrorProxy and < 2 * Native.ErrorProxy => $"the way through the proxy failed: {ProxyErrors.Describe(code)}",
+        >= Native.ErrorStreamReset => ProtocolErrors.Describe(code, carried),
         _ => $"error {code}",
+    };
+
+    /// <summary>(C5) A broken rule in words, for whoever has the message and not the library's header: each that an answer can break, and those of a request that a program can write.</summary>
+    /// <param name="rule">The rule's number, one of httpasm.h's HTTPASM_ERROR_*.</param>
+    /// <returns>": " and what is wrong; nothing for a number that no request over this handler ends with.</returns>
+    private static string RuleOf(int rule) => rule switch
+    {
+        1 => ": a line of the head ended with LF alone",
+        6 => ": the target's form does not suit the method",
+        7 => ": the answer does not begin with HTTP/1.x",
+        9 => ": a line of the head begins with whitespace",
+        10 => ": a field's name is empty, or has an octet that none may have",
+        11 => ": there is whitespace before a field's colon",
+        12 => ": a field's value has a control character",
+        Native.ErrorHeadTooLarge => ": the head is too large",
+        Native.ErrorTooManyFields => ": there are too many fields",
+        18 => ": Content-Length is no number, was given twice with two values, or is not what came",
+        20 => ": there is a Transfer-Encoding in HTTP/1.0",
+        24 => ": a field that only the handler may write, for it frames the message or concerns the connection",
+        25 => ": there is no valid status line, or its status is not from 100 to 599",
+        26 => ": the content's chunks are malformed",
+        34 => ": a pseudo-field is unknown, came twice, or stands where none may",
+        35 => ": a pseudo-field that has to be there is missing",
+        36 => ": a field speaks of the connection, which none may over HTTP/2 and HTTP/3",
+        Native.ErrorPeerFieldLimit => ": the request's header fields come to more than its server takes",
+        _ => "",
     };
 
     /// <summary>
@@ -835,32 +870,48 @@ internal static class Errors
     /// <param name="code">The library's negative code.</param>
     /// <param name="what">What failed, the message's beginning.</param>
     /// <param name="timed">Whether the program gave its connects a time (<see cref="HttpAsmClientOptions.ConnectTimeout"/>), which is what passed then when a dial ends with ETIMEDOUT.</param>
-    /// <param name="quic">Whether the request could go over HTTP/3 alone: its handshake is no TLS of its own to .NET's handler, but the connection's.</param>
+    /// <param name="carried">The protocols that the request could go over. Where that was HTTP/3 alone the handshake is no TLS of its own to .NET's handler, but the connection's.</param>
     /// <returns>The exception, not thrown yet: an <see cref="HttpRequestException"/>, or where the program's ConnectTimeout passed a <see cref="TaskCanceledException"/> with a
     /// <see cref="TimeoutException"/> inside, as .NET's handler and <see cref="HttpClient.Timeout"/> have it.</returns>
     /// <remarks>What the library does not tell apart is not told apart here: a server that closes before its answer and one that resets the connection are both
     /// <see cref="HttpRequestError.ResponseEnded"/>, where .NET's handler leaves the second <see cref="HttpRequestError.Unknown"/>. The exception inside an
-    /// <see cref="HttpRequestError.HttpProtocolError"/> is the base of .NET's, <see cref="HttpProtocolException"/>, for the code the server gave is not told.</remarks>
-    internal static Exception Failure(int code, string what, bool timed = false, bool quic = false)
+    /// <see cref="HttpRequestError.HttpProtocolError"/> is .NET's <see cref="HttpProtocolException"/>, with the error code in it; or its base, where an HTTP/3 connection went silent, for nobody gave a code then.</remarks>
+    internal static Exception Failure(int code, string what, bool timed = false, ProtocolKind carried = ProtocolKind.Http11)
     {
-        var text = $"{what}: {Describe(code)}.";
-        if (timed && -code == Native.ErrorConnect + 110)
+        // (Whatever else an HTTP/2 server does wrong has a code: EPROTO is left for the choice it made in the handshake.)
+        var isLower = -code == Eproto && carried is ProtocolKind.Http2 or ProtocolKind.Http3Or2;
+        var text = $"{what}: {(isLower ? "the server did not choose HTTP/2 in the TLS handshake (ALPN), and the request's version policy allows nothing lower: use HttpVersionPolicy.RequestVersionOrLower" : Describe(code, carried))}.";
+        if (timed && -code == Native.ErrorConnect + Silent)
             return new TaskCanceledException(text, new TimeoutException("No connection was made within the handler's ConnectTimeout."));
         var kind = KindOf(code);
-        if (quic && kind == HttpRequestError.SecureConnectionError && !IsTlsFailure(code))
+        if (isLower || carried is ProtocolKind.Http3 && -code == Native.ErrorHttp11Required)
+            kind = HttpRequestError.VersionNegotiationError;
+        else if (carried is ProtocolKind.Http3 && kind == HttpRequestError.SecureConnectionError && !IsTlsFailure(code))
             kind = HttpRequestError.ConnectionError;
-        return new HttpRequestException(kind, text, CauseOf(kind, code, text));
+        return new HttpRequestException(kind, text, CauseOf(kind, code, text, carried));
     }
+
+    /// <summary>
+    /// (C5) What a program catches for a request that was not sent because its header fields come to more than its server says that it takes (HTTP/2's SETTINGS_MAX_HEADER_LIST_SIZE, HTTP/3's SETTINGS_MAX_FIELD_SECTION_SIZE). It is
+    /// the request's fault and nobody else's, so it has no kind, as with .NET's handler, and the message has the number: whoever wrote the request has to know how much is too much.
+    /// </summary>
+    /// <param name="where">Where the request went.</param>
+    /// <param name="limit">The server's limit; <see cref="ulong.MaxValue"/> where another connection's server has meanwhile said that it has none.</param>
+    /// <returns>The exception, not thrown yet.</returns>
+    internal static HttpRequestException TooLargeFor(string where, ulong limit) =>
+        new($"HttpAsm's client engine refused the request {where}: its header fields are too large together. This server takes {(limit == ulong.MaxValue ? "fewer" : limit)} octets, each field's name and value and 32 more counted for it.");
 
     /// <summary>What .NET's handler has inside the exception of a request that failed so: a program that looks there for the socket's word, or for TLS's, finds it over either handler.</summary>
     /// <param name="kind">The kind of failure.</param>
     /// <param name="code">The library's negative code, the way through a proxy taken off it.</param>
     /// <param name="text">The outer exception's message, which this one repeats: the library tells no more.</param>
+    /// <param name="carried">As <see cref="Failure"/>'s.</param>
     /// <returns>The exception, not thrown yet; null for a kind that .NET's has nothing inside of.</returns>
-    internal static Exception? CauseOf(HttpRequestError kind, int code, string text) => kind switch
+    internal static Exception? CauseOf(HttpRequestError kind, int code, string text, ProtocolKind carried = ProtocolKind.Http11) => kind switch
     {
         HttpRequestError.ConnectionError => new SocketException((int)SocketErrorOf(code)),
         HttpRequestError.SecureConnectionError => new AuthenticationException(text),
+        HttpRequestError.HttpProtocolError or HttpRequestError.VersionNegotiationError when ProtocolErrors.CodeOf(code, carried) is { } told => new HttpProtocolException(told, text, null),
         HttpRequestError.ResponseEnded or HttpRequestError.InvalidResponse or HttpRequestError.HttpProtocolError => new HttpIOException(kind, text),
         _ => null,
     };
@@ -883,6 +934,12 @@ internal static class Errors
             throw Cancelled(token);
     }
 
+    /// <summary>(C5) What a read or a copy ends with whose response, or whose stream, another thread disposed while it was under way: an <see cref="IOException"/>, as with .NET's handler over any protocol. A program that reads in a loop and
+    /// disposes elsewhere to stop it has a catch for that around the loop; an <see cref="ObjectDisposedException"/>, which tells of a mistake in the program, would go past it. What is read after the disposal is that mistake.</summary>
+    /// <returns>The exception, not thrown yet; the other one is inside.</returns>
+    internal static HttpIOException DisposedMeanwhile() =>
+        new(HttpRequestError.Unknown, "HttpAsm's client engine: the response's body was disposed while it was read.", new ObjectDisposedException(nameof(StreamedContent)));
+
     /// <summary>What kind of failure a code is, in .NET's words for a failed request.</summary>
     /// <param name="code">The library's negative code, of a request that was sent or a connection that was dialled; a request that the library refused before that is the caller's mistake, and
     /// none of these.</param>
@@ -892,11 +949,12 @@ internal static class Errors
         Native.ErrorConnect + 104 or Native.ErrorConnect + 32 => HttpRequestError.SecureConnectionError,
         >= Native.ErrorConnect and < Native.ErrorConnect + 0x1000 => HttpRequestError.ConnectionError,
         104 or 32 or -NotConnected => HttpRequestError.ResponseEnded,
-        71 => HttpRequestError.InvalidResponse,
-        Unprocessed or 110 => HttpRequestError.HttpProtocolError,           // 110: an open connection went silent, a ping of ours unanswered (KeepAlivePingTimeout)
+        Eproto => HttpRequestError.InvalidResponse,
+        Unprocessed or Silent => HttpRequestError.HttpProtocolError,
         90 or Rule + Native.ErrorHeadTooLarge or Rule + Native.ErrorTooManyFields => HttpRequestError.ConfigurationLimitExceeded,
         >= Native.ErrorTlsAlert and < Native.ErrorTlsAlert + 2 * Native.ErrorTlsPeer => HttpRequestError.SecureConnectionError,
         >= Rule and < Rule + 0x1000 => HttpRequestError.InvalidResponse,
+        Native.ErrorHttp11Required or >= Native.ErrorStreamReset => HttpRequestError.HttpProtocolError,
         _ => HttpRequestError.Unknown,
     };
 

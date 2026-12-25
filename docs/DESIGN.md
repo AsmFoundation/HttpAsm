@@ -4071,7 +4071,8 @@ CI's 30-second campaigns found the other (the HPACK encoder's names, above) the 
         unreadable or malformed files and paths past 4,095 octets left out, a named file that
         does not read or is malformed failing the load), `_load_first` (SSL_CERT_FILE, else the
         first of a list of bundles that reads; then SSL_CERT_DIR's directories, else - only
-        without a bundle - the first of a list of directories that opens; secure_getenv, so a
+        without a bundle - the first of a list of directories that opens; since 2026-12-25 a file
+        and directories count both, "C5, the machine's roots" in section 7; secure_getenv, so a
         setuid program ignores them; a malformed bundle trusts nothing) and `_load_system`
         (`_load_first` over Go's list: Debian's, Fedora's, openSUSE's, OpenELEC's, CentOS's and
         Alpine's bundles, then /etc/ssl/certs and /etc/pki/tls/certs). Each file is measured as it
@@ -10479,7 +10480,7 @@ with the library's own engine, inside the worker's loop like the rest of the exc
 - **The handler.** https URIs through both engines (the blocking one with `httpasm_client_connect_tls`).
   `HttpAsmClientOptions.Tls` (`HttpAsmTlsOptions`) holds the trust: `TrustedRoots` null, the default, takes the
   system's anchors (`httpasm_trust_store_load_system`: the distribution's bundle, or what `SSL_CERT_FILE` and
-  `SSL_CERT_DIR` name), read once per handler; a collection replaces them, as .NET's `CustomRootTrust` does, never
+  `SSL_CERT_DIR` name; since C5 the folder beside the bundle too), read once per handler; a collection replaces them, as .NET's `CustomRootTrust` does, never
   adds to them. Every server's chain is validated by the engine and held to the host - its DNS name, sent as the
   server name, or an address literal, sent as none and named by the certificate itself. There is no option that
   accepts any certificate: the validation callback is a caller's callback, which the design keeps .NET's and brings
@@ -12781,9 +12782,9 @@ it does for a reader is on the page `docs/architecture/codecs/content-codings.md
   allocates: that would call from assembly into a handler's managed code in the middle of a block, and leave open who owns what when it fails. An answer (`HTTPASM_DECODER_ROOM`) keeps the decision, the memory and its
   limit with the caller. So `httpasm_decoder_wanted` is also where a stranger's body meets a bound. What is asked for is what the content needs: br asks at a meta-block's header for its length or for the whole
   window, whichever is less, and at least for twice what there is; zstd for four times as much each time.
-- **A kept block is never asked to grow by the body it grew for.** A handler keeps blocks, and asking for each body anew would undo that. It took three mends: br's decoder begun in a large block parts it as asking would
+- **A kept block is not asked to grow by the body it grew for** - but once, by a br stream whose tables take more than 256 KiB behind more than a lap of its content, which no encoder that we know writes. A handler keeps blocks, and asking for each body anew would undo that. It took three mends: br's decoder begun in a large block parts it as asking would
   have (tables first, up to 256 KiB, then the window), and moves its window up inside the block when the tables run out after all; zstd's parts the block anew at every frame's header, when nothing in it is needed
-  any more. The fuzzers decode every body that grew a second time in its block and refuse an asking.
+  any more. The fuzzers decode every body that grew a second time in its block and refuse an asking, but for that one of br's.
 - **A fault is told last.** Every octet before it is given out first, whatever the cut, so what a caller has read when the error comes does not depend on how the network cut the body. A thing that the input ends inside
   is taken again whole: a symbol with all its extra bits (48 bits for DEFLATE, 54 for a block switch of br), or nothing of it. Its bits wait in the bit buffer, whole octets go back to the caller. So the octets used are
   exact at the end, and a gzip member or a zstd frame behind another one begins at its first octet.
@@ -12866,7 +12867,7 @@ the empty bodies we know, none costs more than those maps.
   comes from a fixed seed.
 
 **Where the references part from the RFCs, or from what we ask of them,** the fuzzers' judges know it, by the frame's own fields and never by "both failed". Streaming, libzstd passes over a compressed block of no octets, which it
-refuses with the whole frame before it; its fast loops take literals whose bitstream has bits left (the fuzzers build it without those loops); it takes an offset past Window_Size as long as its buffer reaches so far; it tells a wrong
+refuses with the whole frame before it, and where it finds a fault behind one in the same call it says nothing of what that call had decoded; its fast loops take literals whose bitstream has bits left (the fuzzers build it without those loops); it takes an offset past Window_Size as long as its buffer reaches so far; it tells a wrong
 content size late, and reads a size of all ones as none. Google's Brotli keeps back what it had not handed on when it met a fault, and asks for more input while content waits for room.
 
 *Its proof.* 84 test cases (`ContentCodingTests`, `Crc32Tests`): what zlib, Google's Brotli and libzstd write at every kind of setting, whole, at every cut and into every room, each piece and each room ending at an inaccessible page;
@@ -12985,6 +12986,82 @@ been stopped by somebody else: `Stream.Null` hears a token itself, and the body'
 - `HttpContent.ReadAsStream` after `ReadAsStreamAsync` throws: a content is one or the other for its whole life.
 - A connection whose dropped rest is still being sent cannot carry the next request. A test that wants that connection again waits with a pause that grows, not with one that is long enough on a quiet machine.
 - A mutant that frees native memory early ends the test process, with a signal and no test's name.
+
+**C5, an answer's trailers, and gRPC** (2026-12-25, branch `c5-h-codecs`: d2c0c3b4 and what follows it). The fields behind a body - behind HTTP/1.1's last chunk, in the HEADERS behind HTTP/2's and HTTP/3's DATA - are in
+`HttpResponseMessage.TrailingHeaders`. Until then the library told them with an answer that came whole and dropped a streamed one's, and the handler read neither. The random scenarios beside .NET's handler found it (59 of the first 400), and it
+was no small thing: gRPC says in a trailer (`grpc-status`) whether a call succeeded, so every call over the handler was a failed one.
+
+*The library's side* is a question, `httpasm_upstream_trailers`, asked inside on_body's call with status 1 and nowhere else. Whoever does not ask pays nothing, and what the records point at stays where it lies: HTTP/1.1's in the connection's input,
+which nothing moves once the answer was found whole; HTTP/2's and HTTP/3's in the block that every section is kept in anyway, which stays with the stream now until its reader heard the end, and goes with the stream's state on every way out. Turned
+down: a parameter more for on_body, a change for every caller and for what few answers have; and a callback when they come, for over HTTP/2 and HTTP/3 they come when the server sends them, and a slow reader would hear of the end before the middle.
+
+*The handler's side* takes two threads (`Internal/Trailers.cs`). The worker copies the fields out inside that call. The reader puts them into the message, on its own thread and before the read returns that hands the program the last of the content, so
+that a program finds them however it read - by the stream, a copy, a decoding stream over it, `HttpClient`'s own buffering - and never sees a message change under it. The worker cannot do both: it holds the body until the body's end, and a body that
+knew its message would keep a forgotten response alive for good (C4h's rule); only the reader's side, `BodyHold`, knows the message. Where there is no memory for the copy the body fails: an end told without its trailers would say that none came.
+
+*.NET's rules for them,* read in its three connections: over HTTP/1.1 the 33 names that say how a message is framed, routed, kept or authenticated are left out, over the other two versions every name is let in; a value is Latin-1, but a Location that
+is UTF-8 as that; a request's own names (`TE`) are kept as any other. `HttpClientTrailerTests` asks .NET for the names it knows, so that the next version's are compared by themselves.
+
+*Where it departs from .NET's handler:*
+
+| | .NET's handler | Ours | Because |
+|---|---|---|---|
+| a trailer over HTTP/2 or HTTP/3 that speaks of the connection: `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`, a `TE` but `trailers` | is let in | makes the answer malformed: the read fails (`InvalidResponse`) | RFC 9113 8.2.2 and RFC 9114 4.2: "any message containing" one; in the head both handlers refuse it |
+| an answer that came whole with its head, before the program read it | has none yet | has them | nothing is left to wait for |
+| trailers behind a content in `br`, and in `deflate` where the program reads its stream | are lost over HTTP/2, and over HTTP/1.1 where they come later than the content | are there | its decoders read no further than their coding's end, ours to the message's (found by a random scenario, the 4,859th) |
+| an answer over HTTP/2 or HTTP/3 whose octets are not as many as its `Content-Length` says | is taken | fails (`InvalidResponse`) | a client must not accept a malformed answer (RFC 9113 8.1.1, RFC 9114 4.1.2); four of .NET's own trailer tests send one (`tests/dotnet-suite/verdicts.tsv`) |
+| a program's `TE` over HTTP/1.1 | goes as it was written, without its connection option | its `trailers` alone goes, with the option | RFC 9110 10.1.4; and neither handler undoes a transfer coding |
+| a content whose octets are at hand, to a server that sends each back while it reads | is awaited to its end before the program has the answer: past the windows the two wait for each other for good | goes on by itself behind the answer's head | the library keeps the rest of it (C3) |
+| an answer disposed while its content still goes | the server hears at the content's next word | the server hears at once | nobody wants the rest |
+| a content that breaks behind its answer's head, over HTTP/3 | the reader is not told, and waits on | the read fails, as over HTTP/2 | an answer to half a request is none |
+
+*A rule that was not kept,* found on the way: the first row's was ours for heads alone. `httpasm_h2_trailers` and `httpasm_h3_trailers` look for those fields now, for the client's answers and for the server's requests, whose trailers a gateway would
+have written behind an HTTP/1.1 body as its own.
+
+*gRPC* (`HttpClientGrpcTests`): grpc-dotnet's own client (2.85.0) on the handler, its own server on Kestrel, 11 cases over HTTP/2 in the clear, over TLS and over HTTP/3, each run over .NET's handler too: unary calls with metadata both ways, a message
+of 4 MiB there and back, a thousand messages from either side, a conversation in turns and one with both sides talking at once, a call that fails at once (an answer that is all head) and one behind two messages, one that fails while its client talks, a
+deadline, a cancel in the middle that the server hears of, two hundred calls at once. Three things more stood in its way, none of them gRPC's alone:
+
+- **`te: trailers`,** which it sends with every call, was refused: the request writer took no `TE` at all, since a sender of one has to name it in `Connection` (RFC 9110 10.1.4) and that field is the writer's. It writes both now. "trailers" alone goes: any
+  other value asks for a transfer coding, and nothing here undoes one but chunked: the content would come as it was coded. So the handler sends the `trailers` of a program's `TE` and no coding, over HTTP/1.1 as over the others; .NET's sends the
+  whole field there, without its option, and would hand over the coded octets too.
+- **An answer's head ended the request's content.** A server that sends back what it reads waited for the rest of it for good. The content goes on beside a streamed answer now, until either ends. .NET's own kinds of content are sent to their end
+  before the program has the answer, as with .NET's handler (their `HttpContent.AllowDuplex` is false, which only .NET can read, so the handler names the four types): a program disposes the file under a `StreamContent` once it has its answer.
+- **A flush before the first octet** sent nothing, for the post is lazy (C2: a small content goes in one hand-off with its head). It posts the head now. Who flushes with nothing to say yet wants the server to hear of the request, which may speak first.
+
+What stays grpc-dotnet's own, for `SocketsHttpHandler` alone and by its type, is a channel's `State` and `ConnectAsync`, and the balancing between the addresses of a name that stands on them.
+
+*What it costs.* An answer without trailers pays nothing for the question whether it has some: 15,987 instructions of the client's own a small request over HTTP/1.1 with the trailers merged, 16,087 before them (medians, one run, `benchmarks/results/2026-12-25-0823-httpclient.md`). What a gRPC call costs is the next record's.
+
+*Its proof:* `UpstreamTrailerTests` for the library (every way to read an answer, over the three versions, sections sound and broken) and `UpstreamTrailerMemoryTests`, which holds that a section goes with its stream; `HttpClientTrailerTests`, `HttpClientConversationTests` and `HttpClientGrpcTests` for the handler, .NET's beside it; all on epoll and io_uring. The random scenarios beside .NET's handler compare trailers since, some behind every coding. Eight fuzzers, ten minutes each, found nothing. 82 mutants, 42 of the library and 40 of the handler: 80 are caught, and two change nothing.
+
+**C5, an answer that came whole with its trailers** (2026-12-25). C3e tells an answer in one callback whose content came in the read that has its head. It asked for an END_STREAM on the DATA, and an answer with trailers has it on the section behind
+them. So the answer to every unary gRPC call was streamed, though its server writes it at once: `head()` to the program, a read posted back to the worker, `on_body` to the program again, three hand-offs between two threads where one does; and
+a call cost more over `HttpAsmHandler` than over .NET's handler.
+
+- *Held back, not read ahead.* HPACK's sections are decoded in the order in which they come, for each may change the table that the next one is read by. So nobody can look into the trailers from the head's place. `uh2_whole_ahead` reads
+  their frame's header alone - HEADERS, this stream's, END_STREAM and END_HEADERS, all of it in this read - and then no `head()` is called. The frames that follow find an answer held whole, as that of a post without `on_body`: `uh2_data` gathers
+  the content, and the trailers' section answers it (`uh2_section`). HTTP/3 does the same where the rest of the event is one DATA frame, or none, and a HEADERS frame to the FIN (`uh3_section`); a section can always be read there once it is here,
+  for this client allows its server no dynamic table.
+- *Why a head may wait at all:* because the answer's end is in the same read. Held back for frames that are still to come, it would keep a program from what its server said for as long as the server likes: an event stream has its head long before its
+  first word.
+- *What streams all the same:* a content in two frames; more of it than `max_response`, which bounds an answer held whole; a content that misses its Content-Length; a section that a CONTINUATION goes on with; another stream's frame between; a request
+  whose own content still goes. And trailers with a padding or a priority: their frame may have no room for the octets that its flags announce, an error of the connection (RFC 9113 6.2) that is found where the frame is read.
+- *What changes for a caller:* trailers that break a rule fail the whole answer, for nobody had heard of its head; before, its reader was told. And the content is copied once, where a stream's is lent.
+
+*What it costs, and what it saves.* Instructions a request on worker1's Xeon E5-2690 v2, the client's own code and the kernel's for it, medians of seven rounds with the machine to itself, the client on one CPU, everything compiled at once (`DOTNET_TieredCompilation=0`, `DOTNET_ReadyToRun=0`).
+
+| A unary call over HTTP/2: own + kernel | .NET's handler | Before | Now |
+|---|---|---|---|
+| one at a time | 133,138 + 207,781 = 340,919 | 117,590 + 251,542 = 369,132 | 104,544 + 211,123 = 315,667 |
+| context switches of it | 15.4 | 18.7 | 7.4 |
+| 32 at once | 65,953 + 8,477 = 74,430 | 61,133 + 17,000 = 78,133 | 51,502 + 11,469 = 62,971 |
+
+An answer without trailers pays nothing that shows (own instructions, medians of five rounds beside other work): 128 octets over HTTP/2 20,508 before and 20,494 now, over HTTP/3 25,598 and 25,520; 1 MiB over HTTP/3 5,827,297 and 5,832,936.
+
+*Its proof:* `UpstreamTrailerTests` and `UpstreamH3Tests` have each shape that is told whole and each that streams, over both versions, pulled and pushed, on epoll and io_uring; `HttpClientGrpcTests` runs grpc-dotnet's own client over HTTP/2 and HTTP/3;
+`UpstreamTrailerMemoryTests` holds that nothing of such an answer stays, sound or refused. Of 30 mutants 28 are caught, and two change nothing: the value that says "held back" is any but 0, and an octet read behind a frame that was cut is part of no
+length. One lived at first and was the worst of them: a content cut by the stream's end was lent as a whole answer, with octets that never came. The code refused it, no test did (`FailTheReaderWhereTheStreamsEndCutsThem`).
 
 **C5, redirects and cookies** (2026-12-24, branch `c5-redirects`: 38dd9036, 96edbab5 and what follows them). Stage 1, what needs no handler: a Location resolved and judged (`semantics/resolve.asm`, `redirect.asm`), the
 grammar of cookies (`cookie.asm`), and a cookie store that threads share (`src/HttpAsm/cookies.asm`); 17 functions of the C ABI in `httpasm.h`'s sections "Redirects" and "Cookies". What they do for a reader is on the
@@ -13396,6 +13473,8 @@ int httpasm_tls_server_end_point(const uint8_t *certificate, size_t length, uint
 - **Traps.**
   - *A freed block that nobody sees proves nothing.* The C library gives a large block a mapping of its own at first, and `free` unmaps it: four of the wipes could be taken out and `leftovers` stayed clean. In a program that has
     freed one before, the next such block is the heap's, and stays. The check takes everything from one heap now (`mallopt`: no mappings, no trimming, one arena).
+  - *Nor does one that somebody else got.* The next owner of a freed block writes over what it held. Of the first twelve mutants of a proxy's wipes `leftovers` let six live, among them the two that mark no request to a proxy as one with a secret. It
+    keeps every freed block aside now until its next look is over, and its `realloc` always moves (2026-12-25): five of the six are caught, and the sixth is said twice in the code.
   - *A check that nothing stays needs proof that the case happened.* The kernel widened a socket's send buffer, took 4 of 6 MB, and the output that was to move grew instead. The case says so itself now. And a server that
     reads a request before it answers has acknowledged all of it by then: what becomes of octets on their way took an origin that answers at a request's first octet.
   - *A register that a new call clobbers.* `ha_request_secret`, called in `qc_open`, took `rdx` with it, which the next lines used for the place of DATA's frame head: a request with credentials and a body broke HTTP/3's
@@ -13403,6 +13482,68 @@ int httpasm_tls_server_end_point(const uint8_t *certificate, size_t length, uint
   - *A test that looks at /proc/self/maps and then reads* crashes where a worker gives a mapping back between the two (3 runs of 8): it reads through /proc/self/mem.
   - *EPIPE is ECONNRESET's twin* for whoever sends while the peer is gone; a list of the errors that a request may end with needs both.
   - *A design proven against servers of one's own has the holes of one's own reading.* The server's last word, and a way to close, were missing until the handler's side met a real Kerberos realm.
+
+**C5: a posted request goes where a connection idles** (2026-12-25, branch `c5-credentials`: 8ba8f204 and what follows it). The check of the handler against real sites had found that the workers engine opens a connection at each worker
+before it uses one twice.
+
+- **What was wrong, counted** (the lead's program, 16 CPUs, a handler with a program's defaults). Each worker has connections of its own, and `httpasm_upstream_post` gave an HTTP/1.1 request to the next worker in turn:
+
+  | 20 requests, one after the other | Connections | `https://www.debian.org/`, ms a request |
+  |---|---:|---|
+  | .NET's handler | 1 | 816, then 220 (another, farther place of that site) |
+  | the blocking engine | 1 | 353, then 97 to 104 |
+  | the workers engine | **16** | sixteen handshakes: 57 to 149, once 1,003; then 19 |
+
+  Five hops of a redirect at httpbin.org took 571 ms with .NET's handler, 564 with the blocking engine and 1,687 with the workers. And a program that asks less often than its idle connections live, times its workers, never found
+  one: on 16 CPUs a request every five seconds was a handshake each. HTTP/1.1 is `HttpClient`'s default version. HTTP/2 and HTTP/3 have had one worker for an origin since C3e.
+- **What it does now** (`idle.asm`). An upstream has a count for each worker: how many connections to it idle there that no post has gone for yet. A post takes one off the first count that has any, from its turn on, around the end, and
+  goes to that worker; its record says so. Where every count is 0 it takes its turn. So each post goes for a connection of its own: one request at a time keeps to one connection whatever the number of workers, and a program that
+  asks in bursts keeps as many as its largest had requests, as with .NET's handler.
+- **What a worker tells, and when.** It keeps for itself what it said (`upool.told`), and writes a count only when that differs from what idles. A request that claimed a connection ends its claim when it arrives, so nothing on its way is
+  told twice. The moment matters: a program that asks one request after the other posts the next one from inside `done()`, or as soon as that lets it. So the connection is told of *before* the answer's caller hears of the end; the
+  question whether it will be kept (`up_ending`) was cut out of `up_complete` for that, since a streamed answer's last `on_body` comes earlier.
+- **Three rivals behind the same calls,** built and measured beside each other. The task had asked for a bit a worker.
+
+  | | What it says | 16 requests at once on 4 workers | Why not |
+  |---|---|---:|---|
+  | turns | nothing | 41 connections | what was wrong |
+  | a bit, silent while a request waits there | "something idles here and nothing is under way" | 45 | nobody writes a shared line under load, which was the reason for it; but a post then dials beside connections that idle |
+  | a bit | "something idles here" | 36 | posts that come at once go for one connection where a worker has several, and which worker has how many is not said |
+  | **a count** | how many idle here that nobody goes for | **16** | |
+
+  The three beside what was before, 3 paired rounds of a C client with four workers on two CPUs of the lab, while others used the rest of it: one request at a time took 53.7 us of CPU, and 33.4, 32.6 and 32.4 with them;
+  98.8 us from its post to its answer, and 69.3 to 69.8. Sixteen at once took 16.9 us of CPU each, and 18.1, 19.4 and 15.0: the bits' posts that dial beside connections that idle are to be seen.
+- **Where the counts are.** Not in the upstream itself, 1,024 of them for the most workers that a handler may have: that would be a kilobyte an origin for a machine of 16 CPUs. The worker that takes the first posted request makes as many as its
+  server has workers (64 octets up to 48 of them, 128 up to 112), in cache lines of their own. A post looks at sixteen at once. An upstream that only a gateway uses (`httpasm_exchange_send`, which stays on its worker) has none, nor has one
+  of a server with one worker: there a request pays for asking.
+- **What is told to nobody:** a connection that closes behind its answer, for whichever reason. One that is pinned (above): it is on no idle list, a request that names it takes nobody's place, and given back it is told of as any other. What idles next where
+  requests wait for a connection (`max_connections`): it is theirs. A proxy's tunnel is told of as a connection like any other, once an answer came through it.
+- **A hint, no promise.** Where the server closed the connection meanwhile the request dials there, as it would have in its turn. Servers that share an upstream share its counts, and a post to one may go for a connection of the
+  other's worker of the same number. The accounts stay right even so: what one worker believes too much the other believes too little, and the counts are what both have together. A server that stops takes back what it told. (One case is left as it is: a post of the other's that had claimed one
+  of its connections in that moment leaves the count one too high for good, and a burst may then dial once where it had a connection.)
+- **Turned down:** a pool that all workers share needs a lock, or moves sockets between event loops. The last worker only, one word, sends every request of a busy program to one worker. A post from a worker's own thread that looks at that worker first
+  would save a wake, but `HttpAsmHandler` posts from the thread pool.
+- **How it is proven:**
+  - *Tests,* both backends: `UpstreamIdleTests` has the rule written down once more in C# and holds the engine against it, 600 steps drawn by lot for each of six numbers of workers from 2 to 70, a post's connection known before it is posted.
+    Every way to post and to take an answer, one after the other over one connection, in the clear and over TLS, the next one from inside the callback too; bursts by one thread and by eight; storms of cancels and closed connections, after which as
+    many requests at once as connections idle dial none; a stop in the middle, and a start; two servers. `HttpClientConnectionsTests` runs one program under .NET's handler and both engines of ours and counts the same connections for all.
+    `HasNoMoreConnectionsThanRequestsAtOnce` posts from eight callbacks on all workers: when a post finds nothing idle, each connection there is has one of the seven other requests, so a ninth is a race that was lost.
+  - *Every order* (`tests/native/claims.c`, both backends). There is no lock, so what can be wrong lies between two instructions, and 240 tests with bursts of eight threads passed over eight of the first 38 mutants: an exchange that failed and is
+    taken for one that did not, a count taken that is 0 by now, no third look, a missing lock prefix, a worker that keeps counts of its own beside the upstream's. The program makes one of those who take part stand before each of its
+    instructions in turn, by the trap flag, while others do what they do: a post, while one and then another is made whole; a worker whose connection closes, while two posts come; the first worker of an upstream, while another one
+    makes the counts too. After each order there is a connection more only for a request that found none idle, and each count, read where it is, is what idles there. A lock prefix shows in no order of instructions: for those, three storms
+    of 80,000 requests that four workers post from their callbacks, and 2,000 upstreams whose counts all four workers make at once.
+  - *Mutants:* 69. 59 are caught, 11 of them by `claims` alone, for nothing else sees what lies between two instructions. One shows only where the memory for the counts is refused, and the fault program sees it. One writes behind the counts, where a server with more workers shares the upstream of one with fewer, and lives: the tests have their answers, and the C library's checked heap says nothing. Seven change the cost alone, or nothing, as the comments beside the code say. One needs two processors inside one instruction (a missing lock prefix where a count is taken back), and lived twice. One shows only where the same upstream is a gateway's and a poster's (a worker that tells of one connection at a time).
+  - *Coverage, faults, fuzzers:* no block and no edge of `idle.asm` is without a test. The fault program fails the one call for memory that the counts need, and the request goes by its turn then. `h2_client`, `h2_reads`, `tunnel` and `pinned`, ten minutes each behind the change, found nothing (37,571, 184,060, 6,840 and 171,561 runs).
+- **What it costs, and what it gains** (`benchmarks/results/2026-12-25-0613-idle-workers.md`): one request at a time on four workers takes 32.4 us of the client's CPU where it took 53.7, and has its answer after 69.3 us where that was 98.8; sixteen at once take 15.0 us each instead of 16.9, over 16 connections instead of 41. With one worker there is nothing to gain, and a request pays 43 to 47 instructions more over HTTP/1.1 (of 2,806 to 6,068) and 11 to 23 over HTTP/2 and HTTP/3.
+- **Traps.**
+  - *A test that counts connections counts the past too.* What lay in the origin's listening queue when a server was stopped is accepted, and counted, after its restart. A connection of the test's own, behind all others in that queue, says when the
+    past is over.
+  - *Two dials are accepted in either order,* and a queue that several threads fill has not the order of the posts: whoever asserts on "the third" has to give it its number before it is posted.
+  - *A thread that does nothing for a while is not at rest* on a machine with four times as many runnable threads as CPUs. The native program first took a worker for one that waits when its count of instructions had not moved for 40 us, and
+    stepped it into the next order; it asks the kernel now (`/proc/self/task/TID/stat`: S). And three seconds on the clock are no patience: the whole machine may have stood still for them. It counts the milliseconds that it slept.
+  - *A slot that is free is not a connection that is gone:* the origin's thread had given it to the next one before the other thread looked. Count what ended.
+  - *A test for "every worker takes its part" that asks one request after the other* now shows the opposite, and should: it has to hold its requests at once (`UpstreamRaceWorkersTests`).
 
 **C5, credentials in the handler** (2026-12-25, branch `c5-h-credentials`: 68a48f24, 10c7475d and what follows them). The library reads challenges, computes Basic and Digest and keeps a connection for a request (its two sections above);
 .NET's `NegotiateAuthentication` makes NTLM's and Kerberos' messages. This one is what the handler does with both: when it answers, with what, over which connection, what it keeps for the next request, and what it leaves behind.
@@ -13513,70 +13654,113 @@ e028a8ca, for "at first"). Each figure is the least of its four rounds, .NET's t
 - **A refusal costs a second request and some 5,300 instructions,** .NET's 6,700.
 - **A kept Digest session costs a request 13,500 more than Basic sent along,** where .NET's handler, refused before every request, pays 62,000.
 
-**C5, proxies: the design** (2026-12-24, before its code). Between a worker and an origin may stand an HTTP proxy, in the clear or over TLS, or a SOCKS one. A member is what is dialled, so here it is the proxy, and its
-flags go on saying what is spoken with the origin. How the one leads to the other is a pointer in the options. `tunnel.asm` has all of it, between a dial's connect and what follows the connect today.
+**C5, proxies** (2026-12-24, stage 1 built: everything below the handler). Between a worker and an origin may stand an HTTP proxy, in the clear or over TLS, or a SOCKS one. A member is what is dialled, so here it is the proxy, and
+its flags go on saying what is spoken with the origin. How the one leads to the other is a pointer in the options, `httpasm_upstream_options.proxy` (`httpasm_upstream_proxy`, id 118: `httpasm.h` has it in full; the page
+"Proxies and tunnels" says it in plain words). `tunnel.asm` has all of it, between a dial's connect and what follows a connect without one; the codecs are the core's `net/socks.asm`, a flag of the request writer
+(`HTTPASM_REQUEST_ABSOLUTE`), and a mode of the response parser for a 2xx to CONNECT.
 
-```c
-typedef struct httpasm_upstream_proxy {     /* id 118; httpasm_upstream_options.proxy, copied by create; NULL: no proxy */
-    httpasm_upstream_proxy_kind kind;       /* HTTPASM_UPSTREAM_PROXY_FORWARD 1, _CONNECT 2, _SOCKS4 3, _SOCKS4A 4, _SOCKS5 5 */
-    uint32_t port;                          /* the origin as the proxy is told it, its port and its host: a name, an IPv4 */
-    const uint8_t *host;                    /*   address, an IPv6 one in brackets. FORWARD: 0 and NULL */
-    const uint8_t *authorization;           /* FORWARD, CONNECT: Proxy-Authorization's value */
-    const uint8_t *user, *password;         /* SOCKS 5's (RFC 1929); user is SOCKS 4's user id too */
-    const httpasm_field *fields;            /* CONNECT's other fields: User-Agent */
-    uint32_t host_length, authorization_length, user_length, password_length, field_count, reserved;
-    const httpasm_tls13_client_config *tls;             /* FORWARD, CONNECT: TLS to the proxy itself; NULL: in the clear */
-    const httpasm_tls13_client_options *tls_options;    /*   under the proxy's name */
-    httpasm_upstream_tunnel_fn on_tunnel;   /* CONNECT: asked before each one; NULL: nobody is */
-    void *tunnel_context;
-} httpasm_upstream_proxy;
-typedef int (*httpasm_upstream_tunnel_fn)(void *context, httpasm_upstream *upstream, uint64_t tunnel, const httpasm_client_response *refusal);
-int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, const uint8_t *value, size_t length);
-```
+*What was decided, and why:*
 
-- **FORWARD is no tunnel.** Requests to any http origin share the connections to the proxy. The head is written in absolute-form (RFC 9112 3.2.2) from the request's own authority and target - one already absolute stays as
-  it is -, with `authorization` unless the request has a Proxy-Authorization of its own. A 407 is an ordinary answer on an ordinary connection: what the part `credentials` builds for a 401, the connection that a request
-  keeps included, serves here unchanged.
-- **The others make a tunnel to one origin,** in which the member speaks what it speaks without a proxy. The proxy resolves the name; SOCKS 4 knows addresses alone, and create refuses it a name. CONNECT's head is
-  written once, by create, through the library's own writer and its checks; its answer is read by our response parser with its limits. Any 2xx opens the tunnel, and the octets behind it are the tunnel's first. SOCKS'
-  messages are the core's (`httpasm_socks_next`, id 119: octets in, the next message out), for tests and a fuzzer to feed. HTTP/3 does not pass: create answers -EOPNOTSUPP for a member that speaks it.
-- **A refused tunnel is the dial's matter, not the request's.** `on_tunnel` is called on the worker before each CONNECT: with `refusal` NULL for a dial's first, then with the proxy's answer to the last one, any but a 2xx,
-  its status and its fields. It returns 0 - a first CONNECT goes as the options say, a refused one stays refused - or 1: `httpasm_upstream_tunnel_authorize` brings the value (NULL: as 0) at once or later, from any thread, and the
-  dial waits for it.
+- **FORWARD is no tunnel.** Requests to any http origin share the connections to the proxy. The head is written in absolute-form (RFC 9112 3.2.2) from the request's own authority and target, with `authorization` unless the
+  request has a Proxy-Authorization of its own. A 407 is an ordinary answer on an ordinary connection: what the part `credentials` builds for a 401, the connection that a request keeps included, serves here unchanged.
+- **The others make a tunnel to one origin,** in which the member speaks what it speaks without a proxy. The proxy resolves the name; SOCKS 4 knows addresses alone, and create refuses it a name. CONNECT's head is written once, by
+  create, through the library's own writer and its checks; SOCKS' handshake is tried once by create, without a server. HTTP/3 does not pass: create answers -EOPNOTSUPP for a member that speaks it, and so an alternative
+  service heard through a proxy leads nobody around it.
+- **A refused tunnel is the dial's matter, not the request's.** `on_tunnel` is called on the worker before each CONNECT: with `answer` NULL for a dial's first, then with the proxy's answer to the last one. It returns 0 - a first CONNECT goes as
+  the options say, a refused one stays refused - or 1: `httpasm_upstream_tunnel_authorize` brings the value (NULL: as 0) from inside the call or later, from any thread, and the dial waits for it.
   - *Why not hand the 407 out as the request's answer:* over HTTP/2 many requests wait for one dial; what a proxy says must never pass for the origin's answer; and NTLM needs its three messages on one connection, which
     the dial holds already, so the connection kept for a request (`credentials`) is not needed here.
   - *Why ask before the first:* a Digest value is good for one CONNECT (squid 6.13 took one twice and refused the next, `stale=true`), and a caller who knows what the proxy wants saves the refusal that .NET's handler,
     which sends nothing unasked, pays for every tunnel.
-  - `tunnel` is a number, new each time: an answer that comes late, twice or never finds nothing and leaks nothing.
-  - The next CONNECT takes the same connection where the proxy keeps it (squid does), else a new one (tinyproxy 1.11.2 closes), to which the dial moves with its requests, its window and its place. After 16 CONNECTs
-    a refusal stands.
-- **States.** A dial stays one dial from the connect to the end of the origin's handshake: one timer, `connect_timeout_ms` for all of it, one place on the timer heap and on the member's list. So cancels, stops, limits and
-  failures find it as they find a TLS handshake today, and conn.state says what it says there: US_HANDSHAKE while it waits for octets, US_HS_SEND for room. No compare of the states changes. The step is in a block of its
-  own (`upx.tunnel`, gone once the tunnel is open): the proxy's TLS; CONNECT asked for, sent, its answer's head, a refusal's content (read out, 64 KiB at most, to keep the connection); SOCKS 5's methods, user name and
-  request; SOCKS 4's request. One write a step, and its answer whole before the next: microsocks 1.0.5 loses a request that comes with the greeting.
-- **The second TLS layer.** A layer (`struc tlsc`) names the one below it, 0 for the socket; `upx.tls` is the top one. Only two of its routines touch the socket: `utls_flush` seals a layer's records into the one below
-  instead, and `utls_fill` reads that one's plaintext instead. Nothing above changes. "All out" is said when both have nothing left, and a read ends when both are empty, so no octet waits for an event that does not come.
-  A close says goodbye from the top down. Towards an origin in the clear, a TLS proxy's layer is the only one.
-- **Keyed by what.** A pool is one upstream's on one worker, as ever: so an upstream is a proxy and an origin for a tunnel, a proxy alone for FORWARD. Several proxies to one origin are several members, which rest and take
-  turns. The origin's TLS configuration and name stay in the options, the proxy's are here. The handler's key grows by the proxy (.NET's: kind, host, port, TLS name, proxy, identity).
-- **What a request hears.** HTTPASM_ERROR_PROXY (0x10000) marks all that failed before a request could go:
+  - The question's number is the process's next, the asking worker's index in its low 24 bits: an answer needs no lock and no table to find its worker, and one that comes late, twice or never finds nothing and leaks nothing. The worker looks
+    through its open connections for the dial, which costs what a dial can bear.
+  - *Each question names the one before it* (the answer's `head.connection`), for several dials may be on their way at once, and what NTLM began with one question goes on with the next. And `on_tunnel` hears once how the way of a dial that asked ended, with
+    the number 0: the 2xx and its fields, or a status of 0 when no tunnel came of it. So whoever keeps something for a dial knows when to let it go, and Digest's next nonce and Negotiate's last token are heard, which .NET's handler checks. A caller whom
+    the proxy does not convince returns something else than 0 at the 2xx, and nothing goes into the tunnel: -(HTTPASM_ERROR_PROXY + EACCES). "Once, whatever ended it" is two facts: the last question's number lies in the dial's block and goes
+    with the telling (`tunnel_told`), and a block goes in one place (`ha_tunnel_drop`). (Asked for by the handler's `ProxyAuthentication`, agreed with the lead; the first form told neither.)
+  - The next CONNECT takes the same connection where the proxy keeps it, its content read out first (64 KiB at most; `on_tunnel` hears by the refusal's KEEP_ALIVE flag which it will be), else a new one, to which the dial moves with its
+    requests, its place on the member's list and what is left of its window (`tunnel_move`). After 16 CONNECTs a refusal stands. A connection that waited for the answer may have been closed meanwhile, as any idle one may: the same CONNECT
+    goes once more on a new one.
+- **A dial stays one dial** from the connect to the end of the origin's handshake: one timer, `connect_timeout_ms` for all of it, one place on the timer heap and on the member's list. conn.state says what it says at a TLS handshake (US_HANDSHAKE
+  while it waits for octets, US_HS_SEND for room), so no compare of the states changed; the step is in a block of its own (`upx.tunnel`), gone once the tunnel is open.
+- **One message, then its whole answer,** SOCKS 5's three among them: microsocks 1.0.5 loses a request that comes with the greeting. And nothing for the origin before the grant (RFC 9931 8): a refusing proxy would read it as a request.
+- **The second TLS layer** is a pointer from a layer to the one below, 0 for the socket (`tlsc.under`); `upx.tls` is the top one. Two routines touch the socket, `utls_flush` and `utls_fill`, and they go to the layer below instead. "All
+  out" is said when both have nothing left, and a read ends when both are empty, so no octet waits for an event that does not come. A close says goodbye from the top down. A break of the lower one in an open tunnel is told as -ECONNRESET:
+  its TLS code would pass for the origin's.
+- **How far the origin is** the kernel cannot say, for its round trip ends at the proxy. HTTP/2's windows go by how long the server took to acknowledge our SETTINGS (`uh2.path`), or by how long that is out already.
+- **`:scheme` goes by the member** (`UH2F_SECURE`), not by there being a layer, which may be the proxy's before an origin in the clear.
+- **What a proxy may say for nothing is bounded:** a refusal's content by 64 KiB, and the interim answers to one CONNECT by 64 KiB together, as one head is (.NET's handler counts them so too). A proxy that says "102 Processing" for ever would else hold a
+  worker's CPU to the end of the dial's window.
+- **HTTPASM_ERROR_PROXY (0x10000)** is a bit of every code that says that the way through the proxy failed and that the request may go another way, whatever its method: nothing of it was sent on this way. This side's own failures (no memory, no
+  descriptor) do not have it. (The first words were "nothing of the request was sent to the origin". The fuzzer found the exception: an HTTP/2 origin that says GOAWAY has seen the request, which goes again, by a way that may fail.)
+- **Secrets.** The value, the user name and the password are in one block of the upstream, wiped with it. A message that carries one is wiped before it is freed; a request that does is marked `UST_SECRET`, and every free of a request's octets
+  goes through `HA_FREE_OCTETS`, which wipes them then. No branch, address or system call depends on an octet: `tunnel_value` looks at each and decides once.
 
-| What failed | The error, less its sign | What follows |
-|---|---|---|
-| the proxy: not reached, closed, silent to the window's end | HTTPASM_ERROR_PROXY + the errno | a failed dial: the request fails (FAIL_FAST), or the proxy rests |
-| its TLS: its certificate, an alert | HTTPASM_ERROR_PROXY + the TLS code (0x1000 + the alert) | whoever waits fails, none goes again |
-| CONNECT refused | HTTPASM_ERROR_PROXY_STATUS (0x14000) + the status | the same |
-| an answer that is no HTTP | HTTPASM_ERROR_PROXY + HTTPASM_ERROR_RULE (0x3000) + the rule | the same |
-| SOCKS 5, SOCKS 4 refused | HTTPASM_ERROR_PROXY_SOCKS5 (0x15000), _SOCKS4 (0x15100) + the reply's code | the same |
-| SOCKS 5: no method, the user; an answer that is no SOCKS | _METHOD (0x15200) + the method, _USER (0x15300) + the status; _ANSWER (0x15400) | the same |
-| inside the open tunnel; this side's own (no memory, no descriptor) | as without a proxy | as without a proxy |
+*What differs from .NET's handler (release/10.0), on purpose:* any 2xx opens a tunnel, not 200 alone (RFC 9110 9.3.6); a caller is asked before the first CONNECT; HTTP/2 in the clear goes through an HTTP proxy's tunnel, where .NET refuses
+(VersionNegotiationError); SOCKS 4a's address that is none is 0.0.0.1, where .NET writes 0.0.0.255 (both are "0.0.0.x with nonzero x"); a SOCKS user id with a NUL is refused; a verdict is told as soon as its octet is there, where .NET waits for five
+octets of a reply. The version octet of RFC 1929's answer is not looked at, as curl does not.
 
-- **What else differs from a connection without a proxy.** How far the origin is the kernel cannot say: its round trip ends at the proxy, and HTTP/2's windows would take an origin across an ocean for a near one. They go
-  by the origin's first answer through the tunnel. `:scheme` goes by the member, not by there being a layer. The value, the user and the password are wiped with every block that held them, a FORWARD request's octets
-  among them, and no branch, address or system call depends on one.
-- **Without a proxy** a dial and a post meet one compare each, and a TLS connection one at each read and write of its socket: measured before and after.
-- **Found on the way.** Our parser had refused a 2xx to CONNECT whose Content-Length it cannot read ("x", "5, 6"), where RFC 9112 6.3 has a client ignore the field: it ignores it now. .NET's handler (release/10.0) opens a
-  tunnel for a 200 alone, and sends no HTTP/2 in the clear through an HTTP proxy (VersionNegotiationError).
+*Measured* (`benchmarks/results/2026-12-25-0547-proxies.md`, on the lab, a VM of 16 CPUs of a Xeon E5-2690 v2; instructions of the client's own, which `benchmarks/upstream/cost.sh count` tells exactly on a machine that others use):
+
+- **Through a proxy.** A request over an open tunnel costs what one without a proxy costs: over HTTP/1.1 2,955 instructions against 2,965, over TLS 6,079 against 6,076, over HTTP/2 the same number. One that a proxy reads costs 75 more, and
+  a TLS layer to the proxy below the origin's 3,228, a layer's own price. A dial with its request takes 4,672 without a proxy, 5,966 with a CONNECT, 7,494 with SOCKS 5's three messages.
+- **Without one,** before this part and after it: 7 to 28 instructions a request, once 39, of 2,739 at the least and 16,627 at the most; a dial 15 of 4,606.
+- **Beside .NET's handler** the whole client is measured, so that is in the handler's side of this part.
+
+*Proven by:*
+
+- **Tests,** 276 on epoll and as many on io_uring: SocksTests (63: the codec against a server's side written from the RFCs, every message cut everywhere), TunnelCreateTests (6), TunnelTests (79), TunnelAskTests (70) and TunnelLifeTests (58), against
+  proxies that a test scripts octet by octet, origins in the clear and over OpenSSL's TLS; .NET's own handler says what CONNECT's head, the absolute form and SOCKS 5's messages have to be where the two agree.
+- **Other people's proxies,** 58 cases (`tests/interop/run.sh`, up_proxy): squid 6.13 in the clear and over TLS, tinyproxy 1.11.2, microsocks 1.0.5 and OpenSSH 10.0's `ssh -D`, nginx 1.26.3 behind them; five of them are curl's own requests, which prove the setup.
+- **Faults** (`tests/native/faults`): five steps of the sweep go through a proxy, and each of their allocations and system calls is failed in its turn. The whole sweep fails each of 3,189 calls for memory in turn, from 798 places in 66 steps, and 83 system calls one at a time in 6,782 runs: every one of them ended by itself. CI sweeps every push.
+- **Secrets:** `tests/native/leftovers` searches the process's memory after ten ways of a proxy's credentials through the client, each in a process of its own and all in one, on both backends, and finds no copy; `tests/ct/run.sh` finds no branch and no address that depends on a value, a
+  user name or a password, from the call that takes them to the socket, and names two slips made on purpose. `tests/native/registers` holds every entry point's saved registers.
+- **Fuzzers:** `socks` 31,986,646, `h1_response` 15,340,508 and `h1_write` 1,178,220 runs, whose new flags are this part's; `tunnel`, a hostile proxy before the whole client, 105,286 dialogues. What they found was a promise, not a fault: see HTTPASM_ERROR_PROXY above.
+- **Mutants:** 197. Of the codecs' 57 the tests catch 55, and two change nothing. Of the way's 118 they catch 111, 21 of them by tests written for that; three change nothing, and four went with checks that decided nothing. Of its 22 wipes `leftovers` misses 21, each when it is left out alone; the last one changes nothing, for the code says it twice.
+- **Coverage:** every block and every edge of `socks.asm` and of `tunnel.asm`, and every line of this part elsewhere, but for one branch that nothing reaches (`tunnel_write`'s `.closed`: a layer that failed is not written to), listed with its reason.
+
+*Found on the way:*
+
+- Our response parser refused a 2xx to CONNECT whose Content-Length it could not read ("x", "5, 6"), where RFC 9112 6.3 has a client ignore the field. Put right with the codecs.
+- A SOCKS server's second answer that came with its first was not looked at, and a proxy that closed while `on_tunnel`'s answer was on its way failed the dial. Both found by tests, both fixed.
+- **The dynamic linker writes vector registers to the stack** when it binds a function at its first call. `tests/native/leftovers.c` found a proxy's credentials there: its own proxy's, which had just opened a record. libhttpasm.so is linked with every
+  function bound at load (`-z now`), so no call of its own goes that way; the test is linked alike.
+- A socket of the loopback takes 2.6 MB before EAGAIN. A test of a full socket that sends 1 MiB tests nothing.
+
+*Traps:*
+
+- .NET's `SslStream.Dispose` sends no close_notify: a scripted server has to call `ShutdownAsync`, or its client is right to call an answer that ends with the connection cut. And `ShutdownAsync` lets OpenSSL's own exception out
+  (`Interop.OpenSsl.SslException`), whose type nobody outside .NET can name: past every `catch (IOException)` it ended a whole test run on CI, without a failed test. What a test's own thread throws has to be caught there, all of it.
+- "The k-th call fails, k from 1 to 48, and eight more of each place" misses a call that one instruction makes for every dial there is, when only a certain dial makes it so: the connect that `tunnel_move` needs, and TCP's in a race. The step
+  that knows names it (`tests/native/faults.c`, `connect_check`).
+- A child of the Coverage build writes its marks when it exits. On the lab, whose disk others kept busy, that once took more than 20 s: 16 children counted as hung in the scenario's last step, the cookie store. The files' times showed the gap.
+  Marks of thousands of processes belong in memory (`/dev/shm`).
+- `TcpListener.Stop` returns while the accept of another thread may still hold the socket: a connection made then is reset, and not refused.
+- squid and microsocks take ::1 for "localhost".
+- The posts' stack knows a record without a done() by the marks in its place: 1 an upload's piece, 2 `on_tunnel`'s answer, 3 an unpin (`HA_POST_*`). A new kind of record needs a new mark, and a look at every place that compares them.
+
+*Not built:* GSSAPI for SOCKS 5 (RFC 1961), which RFC 1928 asks of every client; UDP ASSOCIATE, and so HTTP/3 through a proxy; HTTP/2 to the proxy itself; TLS sessions with a proxy. A request's own Proxy-Authorization is judged by the request writer as
+any field is, whose scan stops at the first octet that no value may hold.
+
+*For stage 2:* an upstream is a proxy and an origin for a tunnel, a proxy alone for FORWARD, so the handler's key for an origin grows by the proxy. Several addresses of one proxy are several members, which rest and take turns. An `on_tunnel` that ends in
+.NET returns 1 and answers from the thread pool.
+
+**C5: what HTTP/1.1 servers really send** (2026-12-25; found by .NET's own tests of its handlers, run on ours). Three things that our client refused or did not hear, and that .NET's takes. The client's side alone: a server stays as strict as it was.
+
+- **A folded framing field** (`Content-Length`, `Transfer-Encoding` or `Connection` over two lines) was refused, since its rule had run on the first line when the second one came. RFC 9112 5.2 has a user agent put spaces in the fold's place *before* it
+  interprets the value, whichever field it is. So `ha_h1_fields` joins an answer's continuation lines where a line's value ends (`.value_checked`), and the value is trimmed, checked and judged once, whole. A folded field costs nothing to one that is not:
+  one octet behind each line's end is looked at, in the classic flow alone, for the one-pass flow leaves every head with a fold to it. The rule can be said in one sentence, so the fuzzer holds the parser to it: a head and the same head unfolded by somebody else
+  give the same outcome, to the last octet of the buffer. An answer's trailer section goes the same way since `TrailingHeaders` shows it to programs. Its parser cannot know whose section it reads, so its caller says it (`httpasm_h1_limits.flags`, where a reserved member was: `HTTPASM_H1_JOIN_FOLDS`); a request's folds stay refused, in its head and behind its chunks.
+- **Blanks behind a chunk's size** (`"1f4  "` CRLF). No grammar has them; servers that pad their sizes to a width have sent them for decades, and .NET, curl and the browsers read them. `httpasm_h1_chunked.flags` says who reads: `HTTPASM_CHUNKED_PADDED` for an
+  answer, set by the blocking client, the upstream client and a proxy's refusal; a request's decoder has it not, for there a proxy in front may have read another size, and that is how a request is smuggled. (Blanks before an extension are the grammar's own BWS, and were read all along.)
+- **`Keep-Alive: timeout=N, max=M`.** Node and Apache close a connection that idled for five seconds, and say so. Ours was kept for `IdleTimeout`, a minute: a request in the sixth second met the close, and one that may not be repeated failed. The
+  parser tells the time (`idle_seconds`, where a reserved member was: the least of several, 65,535 at most) and takes the keep-alive flag away at a 0 of either word; both clients go by it, less a second, as .NET's does (a second or less is none: closed behind
+  the answer), and what was said once holds until something else is. `max` above 0 is not counted: the last answer says 0, or `Connection: close`.
+
+*Not taken over* (.NET takes them, we refuse them, and the owner decides with C6): lines that end with LF alone, blanks before a field's colon, control characters in a value.
+
+*Proven by:* `H1MessageTests` (`FramesByAFoldedFieldsWholeValue`, `ReadsPaddedSizesOnlyWhereItIsTold`, `HearsHowLongAServerWaits`), `ClientTests`, `UpstreamTests`, `UpstreamPostTests`, `TunnelAskTests` and `ServerTests` for who asks for what; the fuzzers `h1_response`
+(both rules by readers of their own), `chunked` (its oracle both ways), `client` and `fetch`: 65,983,514, 35,373,713, 15,542,378 and 13,666,704 runs in twenty minutes each, and nothing; 64 mutants, all caught, three of them by rows written for them (a padded size that ends in anything, `MAX=0` in capitals).
 
 **C5, proxies in the handler** (2026-12-24, branch `c5-h-proxies`). The section above gives a caller of the C ABI tunnels; the handler chooses for each request which way it goes, as .NET's does, and says what became of it in .NET's words. .NET's
 `HttpConnectionPoolManager` was there for two things and is gone: its choice of a proxy is `HttpConnectionHandler.ProxyOf`, what it keeps connections apart by is `Origin`. Its lists of proxies to be tried one after another are left out: only Windows' and macOS' settings
@@ -13677,6 +13861,66 @@ What a program catches, held to .NET's handler case by case (`HttpClientProxyTes
 | asks the program's credentials twice for one answer | once (`AsksForCredentialsByTheProxysAddress`) | they may ask a person |
 | a tunnel's request given up while the program's credentials think waits for them | ends at once (`IsGivenUpWhileTheCredentialsThink`) | the dial asks them, not the request |
 
+**C5, what ended a request over HTTP/2 or HTTP/3** (2026-12-25). .NET's own tests asked for it: a request that failed there has an error code in its exception, the server's or the client's own, and
+gRPC's clients make a call's status of it, where ours said "the connection ended" for all of them. What a program catches is the guide's table, what a caller of the C ABI gets the page `docs/architecture/engine/upstream.md`'s;
+here is why it is so. Read in .NET 10.0.16's sources, and held to its handler by running both (`HttpClientErrorCodeTests`, and `HttpClientStreamScenarioTests`' 3,000 random scenarios).
+
+*One number.* An error stays what it was, one negative number: `-(HTTPASM_ERROR_STREAM_RESET + the code)`, or `_CONNECTION_ENDED`, or `_PROTOCOL`.
+
+- The other way was a function to ask after the failure, as `httpasm_upstream_trailers` is for the fields behind an answer. But an error is heard in five places: `done`, `head`, `on_body`, an upload's `on_sent`, and as the return
+  value of the blocking client. Each has a moment of its own in which the asking would be allowed, and a caller that does not ask hears "the connection ended" again. The number is there wherever the error goes, and costs nothing.
+- **Whose code it is stands in it,** for the three say different things: a stream's code speaks of the request, a connection's of the server's own state, and ours of a server that broke a rule.
+- **Fifteen bits.** The two bits above them are `HTTPASM_ERROR_CONNECT`'s and `HTTPASM_ERROR_PROXY`'s, which are added to other errors. Every registered code fits (the largest is QPACK's 0x202), and what does not, for HTTP/3's codes
+  have 62 bits, is told as 0x7FFF.
+- **What says what to do keeps an error of its own:** `-EAGAIN`, nothing was done and the request may go again; `-HTTPASM_ERROR_HTTP11_REQUIRED`, over HTTP/1.1; `-ECONNRESET` and `-EPIPE`, an end about which nobody said a word;
+  `-ENOMEM`, for the server is told INTERNAL_ERROR then and has broken nothing.
+
+*A GOAWAY ends nothing by itself.* Its code is kept, the newest one's, and told by what the connection's end ends: a close, a reset, a send that failed. What ends for another reason meanwhile, a response window that passed, says that.
+A GOAWAY in the place of the server's preface breaks RFC 9113 3.4, and the server is told so, but the requests hear its code: a server that wants no connection says why there (HTTP_1_1_REQUIRED, INADEQUATE_SECURITY).
+
+*An answer that began is never asked for again.* A REFUSED_STREAM or a GOAWAY that leaves the stream out says that nothing of the request was processed; after its head that is not true of one of the two. The library sent a request again
+whose answer it held whole, for no caller had seen any of it. .NET's does not ("the server lied to us"), and it is right: what the first one did may be done twice.
+
+*A hundred streams at first.* A server's limit comes in its SETTINGS, right behind the connection, and until then the library opened as many streams as there were requests. .NET's test of 201 requests at once found what that does: with
+`HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS` a second connection was given 101 streams by a server that allows 100, refused one, and nothing dialled the third. A refusal is repaired where the request can go again, which an upload
+whose pieces went back to their caller cannot. So a hundred it is, .NET's number and the one that RFC 9113 6.5.2 recommends every server to allow, and the first SETTINGS spread what waits (`uh2_spread`), as the end of a dial does over
+HTTP/3, whose limit is in the handshake.
+
+*Acknowledgments that nobody reads.* A server that sends SETTINGS or PING for ever and reads nothing had the client write its answers for ever: each of nine octets that it sends became one of ours in memory (CVE-2019-9515, CVE-2019-9512). The library's server
+has a budget against such clients; its client had none. It ends the connection now (ENHANCE_YOUR_CALM) once a thousand were written behind one that cannot leave. The first form counted those written since the output was last empty, and was wrong: a
+long upload keeps the output from ever being empty, and gRPC's servers ping at each round trip of one to find their window, so an upload of minutes would have ended as a flood. `CountsNoAcknowledgmentThatLeft` holds that.
+
+*A request that is larger than its server takes.* `SETTINGS_MAX_HEADER_LIST_SIZE` is advisory (RFC 9113 10.5.1), and the library noted it and passed it over. A server that holds to it may end the connection for a request past it: `scout` saw a
+slow neighbour's request end with the large one. Now such a request fails alone, before an octet of it goes, as over HTTP/3 since C4 and with .NET's handler.
+
+- **An error of its own** (`HTTPASM_ERROR_PEER_FIELD_LIMIT`), over HTTP/3 as well: `HEAD_TOO_LARGE` is what `done()` hears of an answer, and nobody could tell the two apart. The number that a program's owner needs is asked for
+  (`httpasm_upstream_field_limit`), for it has up to 62 bits.
+- **It is kept for the member's next HTTP/2 connection,** one for all workers: the first requests leave before a server's SETTINGS are there. .NET's pool keeps it too, and for good; here a server that names none any more ends it with its
+  first SETTINGS. HTTP/3's begins with the defaults, as RFC 9114 7.2.4.2 has it for a connection without early data, and goes by a remembered limit in early data alone, by the session's (C4e). The first form remembered it for both, as .NET's
+  handler does, and two of C4e's tests refused it: a request that the server would have taken failed for the word of a connection that was gone.
+- *Weighed:* a request past a limit that is only remembered, held back until the server's own word comes. It would be right where a server has raised its limit since, and that is known a moment later anyway; it costs a request that
+  waits in a state of its own.
+- *What it costs:* one compare a request; where a server names a limit, a walk over the request's fields.
+
+*A server that allows no stream yet* - HTTP/3's may say so in its handshake - would answer a second connection likewise, so what waits for it waits (C4d). That was asked of what waited as the connection opened, and not of what came behind:
+each such request dialled one more, up to the limit. And it was asked by whether a stream was open, so a server that served some and then took no more was taken for one of these, and whoever waited there was left to its timeout. The
+question is whether it ever gave one (`uh2.next_id`).
+
+*A body disposed under its read* is an `IOException` in the handler, as with .NET's over every protocol, and was an `ObjectDisposedException`: whoever reads in a loop and disposes elsewhere to stop it has a catch for the first.
+
+*What .NET's handler does otherwise,* found by the random scenarios; none of it is taken over, and the guide has the ones that a program can notice:
+
+- It ends the whole connection at the first frame of a type that it does not know, which RFC 9113 4.1 and 5.5 have it pass over.
+- A request with `Expect: 100-continue` that the server refuses does not go again: the refusal ends the wait for the 100, and the program sees a cancellation that nobody asked for.
+- It loses the trailer fields behind a content that it decodes from Brotli: they come with the read that finds nothing left, and that decoder knows by itself where its data ends.
+- A stream that is broken off while the request's content is still on its way is told by its code or as a cancellation, whichever it meets first.
+- It closes a connection that said GOAWAY as soon as its last request is given up, and does not say of that one that it was.
+
+*Traps.*
+
+- An HTTP/1.1 server's `HTTP/1.1 400` reads as the head of a frame of 4,740,180 octets. That is a FRAME_SIZE_ERROR only once a preface came; before it, it is no HTTP/2 at all.
+- The code of a reset may be 0: `HTTPASM_ERROR_STREAM_RESET` by itself is an error, NO_ERROR's.
+
 **C5, the wire read again** (2026-12-25, branch `c5-r-wire`: f038d4a9, 6338b46c and what follows them). Somebody who had written none of it read the tunnels, the connections that wait for a request, the idle workers, and what
 C5 changed in the two clients, and looked for what no test asked. Each finding is a test that failed before its mend.
 
@@ -13705,6 +13949,15 @@ C5 changed in the two clients, and looked for what no test asked. Each finding i
     at a time is closed.
   - *What it costs:* 4 instructions a request of 2,998 over HTTP/1.1, 14 of 6,116 over TLS, none over HTTP/2 (`benchmarks/upstream/cost.sh count`).
   - *What it leaves:* such a server still has its share of the worker's time, as one with a large answer has.
+- **A frame that looks for its stream.** The open streams of a connection stood in one list, oldest first, and whoever had an id walked it (`uh2_find`; its comment promised a measurement that nobody had made). On two of GitHub's runners a WINDOW_UPDATE of 13 octets
+  took the worker 11 ns for the first stream, 130 for the last of a hundred, 3.0 to 4.5 us for the last of a thousand and 18 us for the last of four thousand. Two more walks went with it: each new stream went to the list's end link by link, and after every turn
+  `uh2_pump` asked each open stream whether it had content to send, though most requests have none. Now a connection has a table of 256 buckets beside its list (`uh2.table`), the list has its other end and links both ways, and the pump goes through it
+  only while some stream has content to send (`UH2F_CONTENT`). The same frame takes 10 to 14 ns up to a thousand open streams, and 20 to 70 for the oldest of four thousand, which has fifteen others before it in its bucket.
+  - *Why 256 buckets that never grow:* a client's ids go up by two (over HTTP/3 by four), so 256 streams that came one after another have a bucket each (over HTTP/3 two share one). Servers allow a hundred to 250, and ours opens no more than 256 on an HTTP/3
+    connection. The table is 2 KiB of the block that a connection has anyway, some 95 KiB with its two field tables and the decoder's room.
+  - *What it costs* (instructions a request, `benchmarks/upstream/cost.sh count`): over HTTP/2 6,537 before and 6,584 now for one at a time, 5,843 and 5,809 with 32 in flight, 5,996 and 5,792 with a hundred; over HTTP/3 16,710 and 16,749, 9,328 and 9,181,
+    9,352 and 9,178. HTTP/1.1 pays 27 of 3,086 for a request's record that is a link longer.
+  - *What the tests hold:* three thousand streams that end by lot, half of them before as many others begin; and that a frame for a stream costs less than twenty times one that names none, whichever it names, with two thousand open.
 - **A server that says when it leaves is believed.** Node and Apache close an idle connection after five seconds and say so with each answer (`Keep-Alive: timeout=5`); a request that came in the sixth met the close, and a POST
   failed for it. The upstream's connection remembers what its server said last (`upx.idle_seconds`) and idles a second less, or for `keepalive_ms` where that is sooner. .NET's client keeps the same second.
 - **A place that nobody gives back** (ff1698f0, by the random scenarios of requests that share a connection, over a line that loses 2 % each way). A QUIC stream whose last octets were owed again stood in its send list when the late
@@ -13713,7 +13966,90 @@ C5 changed in the two clients, and looked for what no test asked. Each finding i
   call that ends its sending, before it is settled.
   - *Weighed and dropped:* settling in the pass, whose turn comes when nothing more urgent waits, so the peer's next stream would wait for that; a walk through the list at each acknowledgment, whose time a peer that cancels
     thousands of streams chooses; a mark and a sweep.
+- **Time that a request waits is not time that it was tried.** `try_ms` is Caddy's `lb_try_duration`: how long a request may look for a server that takes it. It counted from the worker's taking the request, and HTTP/2's wait for a stream may be longer
+  than that by itself. So an old request failed where a new one went again: behind a GOAWAY, behind a connection that broke, behind a refusal. Now the window begins with the first attempt - a member picked (`up_dispatch`), a stream begun
+  (`uh2_start`) - and an attempt that comes to nothing at once gives back what the window was, else a member that is refused at each tick would be tried for ever.
+  - *What waited on a connection that opened a stream was tried nowhere* (`uh2_waited`): it is placed anew and nothing counts, however many connections the server ends that way. Where the connection never opened one it does count, for
+    the next may be like it: a server that takes connections and serves none is given up when the window closes.
+  - *What a server says that it did not process* (`uh2_unserved`) goes again three times, however long it took to say so. The window had been a second bound there, and only punished a slow server. The count stays the bound, .NET's own
+    (`MaxConnectionFailureRetries`): without it one request that ends its connection each time would end one after the other.
+  - *Shown by* eleven tests of the library's, whose windows are 60 to 600 ms, and by one of the handler's over its five seconds, .NET's beside it. Each rule taken away by itself: twelve mutants, all caught. (Three had lived at first: the window
+    that begins with every stream, the one that a refused dial begins anew, and the one that began while a request waited and then lost its stream.)
+- **A connection with no stream open may have a content on its way.** A client goes on sending what its server did not stop (RFC 9114 4.1; RFC 9113 8.1 has the server ask), and the engine takes a request for over once its answer is there and its content is
+  taken. The rest of it lies then in QUIC's send buffers until it is acknowledged, or in HTTP/2's output, 1 MiB at the most, until the socket has room. Three places closed on it, for they asked for open streams alone: the keep-alive's timer, the turn's
+  end behind a GOAWAY or a lifetime (`uh2_settle`), and the next request that finds the lifetime over (`uh2_retire`). They ask `uh2_lingers` now.
+  - *How long it stays:* for as long as something goes. The window is the keep-alive's, but five seconds at the least (`UH2_LINGER_LEAST`), for a loss needs some round trips; each octet that leaves over HTTP/2, each acknowledgment over HTTP/3, begins it
+    anew, and behind the last one the keep-alive proper begins. What the server says meanwhile begins nothing: one that pings and reads nothing is left.
+  - *What the socket has is not with the server yet* (`uh2_parts`). `strace` showed it, where a test's server said PING while it read: the client had written everything, said close_notify and closed, and the server got 1.3 MB of 5.4. Linux answers
+    what comes for a closed socket, or lies in it unread, with a reset, and drops up to 4 MiB that it still had to send; and a server that reads a content says WINDOW_UPDATE all the while. So the connection closes in stages, as RFC 9112 9.6 has a server
+    do it: FIN behind the content, what comes read and discarded, the close once the server closed. Only where some of a content may be on its way: the kernel says how much is unacknowledged (`SIOCOUTQ`), and `uh2.content_end` where in the output the
+    last content ended. All other connections close as they did, for one comparison, or one system call where a request of theirs had a content.
+  - *When it stops waiting:* nothing tells that the server's kernel has all, so a look every 250 ms does. The window is the one above, begun anew while less is on its way than at the last look. With everything there the server still has that long to read
+    it and close, for a reset then would end many a server's reading too; a worker that stops does not wait for that. A stop does wait for the content itself, within its grace, and so does the handler's disposal.
+  - *A server that is gone* (`uh3_refused`). Over TCP its end is the connection's. Over HTTP/3 nothing says so but ICMP, which the kernel tells a connected socket as ECONNREFUSED, and which the engine passed over behind the handshake: a path may
+    refuse one datagram and carry the next. So a client that stopped after its server had ended waited out its five seconds for a port that was nobody's. The fault program found it, whose scenario ends so: each of its runs took five seconds more, and
+    its last part 4,816 s where it had taken 430. A refusal counts now with another one 20 ms later at the least and nothing heard between: QUIC's next probe that met the same. The rest of a content is given up by it, and no request: that has a
+    window of its own.
+  - *What is not mended by it:* a content that its caller is still writing when the answer ends is cut short with RST_STREAM(CANCEL) over HTTP/2, and reset over HTTP/3. .NET's handler goes on with it until the server says that it wants no more.
+  - *Shown by* `UpstreamLingerTests`, `HttpClientDisposeTests.DeliversAContentThatWasAnsweredEarly` and three of `UpstreamH3Tests`' own.
 
+
+**C5, the machine's roots** (2026-12-25). `httpasm_trust_store_load_system` read the distribution's bundle, and `/etc/ssl/certs` only where there was none, "for the folder would repeat it". A container's mount proves that wrong: a cluster's own root lies beside
+the bundle as a file of its own. .NET's handler trusted a server under it, OpenSSL did where the file has its hash's name, and ours answered `unknown_ca`. The guide had to warn of it, on the page that says how to move from .NET's handler.
+
+- **The rule** is that of the system's other programs: a file and directories, and both count. `SSL_CERT_FILE` stands in the place of the one, `SSL_CERT_DIR` in the place of the others. One that is set to nothing names nothing with .NET, and is as if it were not set with Go: here it names nothing,
+  for a deployment that sets it means something by it.
+- **Each variable takes away its own half and nothing else.** On Debian the bundle is a file of `/etc/ssl/certs`, so `SSL_CERT_DIR=/my/roots` leaves every public root trusted beside the two that somebody may have meant. The first form of this let the bundle go with its folder, and its reason was read, not tried: OpenSSL and
+  .NET look for the file at a place of their own, `cert.pem` in OpenSSL's folder, where Debian was thought to have none. `tests/interop/roots` was written to hold the rule beside .NET's handler, and that kept the bundle. Eight distributions' images and .NET's own three asked: `cert.pem` leads to the bundle on Debian 12 and 13, Ubuntu
+  24.04, Alpine 3.22, Fedora 42, Rocky Linux 9 and in .NET's, on Ubuntu, Alpine and Azure Linux; on Ubuntu 22.04 and openSUSE Leap 15.6 there is none, and there the bundle goes for them. Go keeps it everywhere. So here it stays everywhere: a server that another program on the machine reaches is no `unknown_ca` here, and whoever wants their own roots alone has `TrustedRoots`, or both variables.
+- **Nothing that lies in a folder may hold a load up or fail it.** Whoever may write there need not be whoever starts the program. A pipe without a writer held the first `https` request for good, since the open waited for one; a link to a device without an end fed the load up to its bound and
+  failed it, and so did a file past 64 MiB. An entry is opened without waiting and asked what it is then; only a regular file counts, as with .NET. What a caller names itself is read whatever it is. CRLs are the exception to the size: they do come that large, and one that was left out in silence is
+  one that nobody checks against, so there it stays a failure.
+- **No root at all is an error,** where an empty folder had made a store of none: every server was `unknown_ca`, and nothing said that the machine trusts nobody.
+- **What it costs:** 3.6 ms in the place of 1.0, once in a handler's life, with its first `https` request (120 roots, 244 entries in the folder, on a runner of GitHub's). The folder has each root twice, by its name and by its hash's, a link to the first. A link that leads to another entry of the same
+  folder is passed over by where it says it leads: with all of them read it is 4.9 ms. One store for all handlers was not tried.
+- **Not taken over:** .NET's handler sees a root that comes while the program runs, for it looks at the folder again; here a new handler does. And its store of the user's own (`~/.dotnet/corefx`), which no other program reads.
+- **Shown by** `TrustStoreTests.LoadsAFileAndTheDirectories` (each setting of the two variables over lists of its own), `IsHeldUpByNothingInADirectory` (pipes, devices, sockets, links to nothing and to themselves, a file past the bound) and `LoadsTheSystemStore`; `CrlStoreTests`; 23 mutants, of which 22 are caught and one
+  changes the cost alone (two lived at first: no test had a bundle past the bound, and two links of one led to the same root); the fault program, whose scenario has a link now, with `fstat` and `readlinkat` failed in turn; and `tests/interop/roots/run.sh`, which lays a copy of the machine's folder over it in a namespace of
+  its own and asks four servers, each under another root, over .NET's handler and ours with either engine, for nine settings of the variables: both trust the same.
+
+**C5, .NET's own tests** (2026-12-25; 033495d5, f2ef04d9 and what followed them). What .NET's handler does is written down in its own tests, down to the exception of a cut connection. They run over ours (`tests/dotnet-suite`), with .NET's own handler beside it as the
+control: a test that .NET's passes and ours does not is a fault, or has its reason in `verdicts.tsv`.
+
+- **Why these tests.** .NET's team keeps them in a shared folder (`Common/tests/System/Net/Http`) and names no handler in them, for they run over `SocketsHttpHandler`, WinHTTP's and the phones'. With those of `System.Net.Http/tests/FunctionalTests` they are 118 classes, of which .NET's handler passes 4,313 tests here.
+  Our own tests hold both handlers side by side as well, but ask what we thought of; these ask what .NET's team met in ten years.
+- **How ours gets under them.** The tests stand in `System.Net.Http.Functional.Tests` and write `SocketsHttpHandler` without a namespace. C# looks in the innermost one first, so `Shims.cs` has classes of that name there. Not a line of theirs is changed, and none is copied into this repository: they are compiled out of a clone at
+  the tag of the runtime, held to its commit.
+- **A shim must not be clever.** A setting that we lack throws by its name at the first request (`NotThereYet`), so that what is missing is told apart from what is broken. Two things stand in for what we lack, since hundreds of tests need them to say anything else: a SOCKS proxy in the test's process for `ConnectCallback` (`Relay.cs`),
+  and trust in one root for "accept any certificate" (`Certificates.cs`).
+- **The judge lies too, and each time against us.** Of the 183 tests that the first whole run over one worker left open some hundred were the relay's: it closed its connections when the handler was disposed, and many of .NET's tests dispose their client before they read the answer. Some thirty were the test servers',
+  which took a `WINDOW_UPDATE` for a frame that nobody expected; 15 had a machine's own address or port in their names, so that no other machine's list knew them. None of it showed over .NET's handler, for which these servers were written. So `servers.py` changes them in five places, for both handlers: a reserved setting in HTTP/3's
+  SETTINGS, HPACK's and QPACK's compression, names in capitals over HTTP/2 and HTTP/3, and a client's credit, all of which no RFC lets a server refuse or asks of a client.
+- **A reason names its failure.** The first lines of `verdicts.tsv` went by a test's name alone, and a second fault in the same test hid behind them. Each has the words now that its failure must have. That showed two at once: a cancelled request over the blocking engine waited for its content, and had stood under
+  "that engine reads a content whole"; and one reason was wrong, a certificate's callback under "refused before anything is dialled".
+- **The ways through the handler** are names: `httpasm` (one worker: most of the tests' servers take one connection), `httpasm-N`, `httpasm-uring[-N]`, `httpasm-blocking`. One worker passes 3,605, sixteen 3,604, one on io_uring 3,603; the three apart are .NET's own dice (a server of theirs draws HTTP/1.0 one time in ten; an answer comes whole with its
+  head, or not). The blocking engine passes 1,906 of the 2,370 that ask for nothing it has not.
+- **The outer loop is part of it.** Its name says "external servers", and half of its methods never ask one; the other half ask .NET's own test server, whose source is in the clone (`server/`).
+- **Which exception.** Many of these tests want no more than that one came. `Heard.cs` writes down which: of 584 tests with exceptions a program catches the same over both handlers with 550. Of the other 34 ten are more exact with ours, ten are a connect that took too long, whose exception names no token where .NET's names one that no program has,
+  and the rest are the relay's or an order.
+- **What passes and proves nothing.** A handler that sends nothing and fails every request (`httpasm-broken`) passes 505 of the 2,310 tests that ask for HTTP/1.1 or for no version and pass over ours. 390 of them were given no exception: they look at a message, a setting or a content, and need no answer. 100 were given exceptions, the same ones by .NET's handler and by ours. 15 were given others by ours, and are among those that `Heard.cs` told apart.
+- **On CI** (`dotnet-suite`, three machines: one worker, four on io_uring, the blocking engine). The control is a file there (`control.tsv`), not a run: it says the same each time (two runs of .NET's handler over all tests differed in none), and would take the time twice. What fails without a reason is run up to ten times more, over both handlers, and is
+  red only where it fails again and never over .NET's. Turned down: a list of tests that may fail, which grows and which nobody reads; and trying again without the control, by which a race of ours that shows one time in ten would pass. On GitHub's runners the three took 24, 26 and 24 minutes.
+
+*Left for C6, by what these tests want:* 148 a `101`, 48 `MaxResponseHeadersLength`, 37 `PlaintextStreamFilter`, 24 `ConnectCallback` itself, 57 what goes with a certificate, 14 CONNECT, 10 version 1.0; and 11 that are ours to mend: a content that writes synchronously alone, under `HttpClient.Send`, and what becomes of an upload whose answer ended first.
+
+*Other projects looked at,* and what for: grpc-dotnet's functional tests run likewise since the same day (below); .NET's `HttpStress` is worth running, Kestrel's interop tests after it; YARP's, SignalR's and `ClientWebSocket`'s want the `101` first. `Microsoft.Extensions.Http`, `Http.Resilience` and Azure's clients test what lies above a
+handler.
+
+*grpc-dotnet's functional tests* (`tests/grpc-suite`; 450 at v2.85.0, one of them skipped by grpc-dotnet) start services on Kestrel and call them through grpc-dotnet's own client. The shims are the same, put in place by an alias (`Aliases.cs`), since these tests stand in another namespace. Over HTTP/2 .NET's
+handler passes 449 and ours 441; over HTTP/3, for which their servers had to be told that Windows 11 is not the only system with QUIC, 444 and 441. What they found is in "What a program is told" below: the exception of a write whose request is over.
+
+- *One that asks too soon.* `ClientStream_HttpClientWithTimeout_Success` failed over ours in 29 of 40 processes that ran it alone, and never over .NET's handler. It waits until its server has heard of the client's timeout, writes once more, and asks the call for its status: by then grpc-dotnet has to have caught its own
+  request's exception. A probe of twenty timeouts in a process says who hears first: over .NET's handler the program, by 0.1 to 1 ms in 16 of 18 cases, over ours by less, and in 4 of 18 the server. Our worker wakes a thread of .NET's pool for it, where .NET's cancel runs on one already. No order was ever promised there, so the test's line in
+  `verdicts.tsv` says so. (To end the program's wait on the cancelling thread, before the worker has heard of it, was looked at and left: a content's memory is lent to the worker until that gives it back.)
+
+*Traps.* xunit prints "began" and "ended" from another thread than the test's, so a line of a test's own may stand at its neighbour: `InOrder.cs` sets the switch that reports on the test's thread. xunit's console runs what fits any of `-class` and `-method`: with both, the whole class. A .NET host made by `Host.CreateDefaultBuilder` watches the folder it is
+started in with all below it: a minute on a busy disk. NuGet takes the next version up where the one asked for is on no feed: two packages are named for that. And a report that begins with a pattern of classes compares log by log: a class' inner loop held to the control's inner and outer ones had 655 tests "absent" once.
 
 **C5, the handler read again** (2026-12-25, 0a16a22c to 3a0ba049). Two readers who had written none of it: somebody who read `HttpAsm.Net.Http` from its first line to its last for what no test asks, and .NET's own tests of its
 handler, run over ours (`tests/dotnet-suite`). `CHANGELOG.md` has what each finding was for a program, its commit what showed it and what the mend is. What they have in common is worth more than the list.
@@ -13731,9 +14067,15 @@ handler, run over ours (`tests/dotnet-suite`). `CHANGELOG.md` has what each find
 - **Who waits may be waiting for the other side.** A content that writes a line and then waits - a recording, an upload that is passed on - was held back until a piece was full, its request's head with it; and a server that speaks
   only once it has the line never got it. What is written leaves 20 ms after its first octet (`UploadBody.Patience`): more than a disk takes, so a file still goes as one, and less than anybody notices. .NET's handler keeps what fits its buffer, 4 KiB
   over HTTP/1.1 and 32 KiB over HTTP/2, until a flush.
+- **What a content wrote is gone once it left.** A server that retires a connection says by its GOAWAY which requests it did not take, and one that has too much to do refuses a stream. Both mean that the request may go again, whatever its method (RFC 9113
+  8.7, RFC 9114 4.1.1), and the library sends it again while it has the content. The pieces of an upload go back to their writer as they leave, so there only the content can say it again. .NET's handler asks it, up to three times; ours failed the
+  request. A drawn scenario found it on CI, where a small content had taken longer than `UploadBody.Patience` to write itself. The library ends such an upload with -EAGAIN now. (Behind a GOAWAY that had been the GOAWAY's own code, the same number that
+  a request hears whose connection ended under it: nobody could tell the one from the other.) And the handler asks the content once more, but not all that .NET's does. That one sends again whatever the content has left: grpc-dotnet gives the
+  messages of a streaming call away as they are written, its content writes none the second time, and the service hears a whole call without a message and says OK. So a content has to write as many octets again as it had, and to come to its end behind
+  the refusal, within a second unless it is one of .NET's own kinds; else the program hears the refusal, by which it may ask again itself. `HttpClientRefusedContentTests` holds both, .NET's handler beside ours.
 - **A read into an empty buffer is a question,** "is there anything?", and the answer has to wait until there is. YARP carries thousands of quiet streams that way without a buffer for any. Ours said yes at once.
-- **What a program is told.** A content hears by its own token that its request is over, for its next write may never come; a send's token means nothing once the answer is there; a late write gets the exception of .NET's streams, by its name; a stream
-  that was disposed says so. Three requests that had failed go: one with `Keep-Alive` or `Proxy-Connection` among its fields, one whose value has a blank at its end, and one that expects a 100 with an empty content, which had waited for
+- **What a program is told.** A content hears by its own token that its request is over, for its next write may never come; a send's token means nothing once the answer is there; a late write gets the exception that .NET's handler has for it over HTTP/2 and
+  HTTP/3, a cancel's or the failure's own, for gRPC's client goes by the first (its tests found that ours had a third); a stream that was disposed says so. Three requests that had failed go: one with `Keep-Alive` or `Proxy-Connection` among its fields, one whose value has a blank at its end, and one that expects a 100 with an empty content, which had waited for
   the word of a server that nobody had asked.
 
 *Two of the tests' own faults cost more than the finds.*

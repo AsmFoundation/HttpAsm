@@ -74,9 +74,10 @@ public sealed unsafe partial class UpstreamH3Tests
     /// consumed, so what lies past the window stays with the client.</summary>
     /// <param name="answer">The script.</param>
     /// <param name="window">The streams' window.</param>
+    /// <param name="settings">Its SETTINGS, or null: it opens no control stream.</param>
     /// <returns>The origin.</returns>
-    private static RawH3Origin Tight(Action<H3Peer, H3ScriptRequest> answer, int window) =>
-        new(answer, parameters: p => p with { InitialMaxStreamDataBidiRemote = (ulong)window }, early: true) { Consumes = false };
+    private static RawH3Origin Tight(Action<H3Peer, H3ScriptRequest> answer, int window, (ulong Id, ulong Value)[]? settings = null) =>
+        new(answer, settings, p => p with { InitialMaxStreamDataBidiRemote = (ulong)window }, early: true) { Consumes = false };
 
     /// <summary>
     /// An upload's pieces arrive whole and in order, and go back in order with 0. A known length is content-length and one
@@ -567,7 +568,7 @@ public sealed unsafe partial class UpstreamH3Tests
 
     /// <summary>
     /// Every end of a stream with pieces out gives them back with that end's status: the caller's cancel (-ECANCELED, the
-    /// stream reset), the server's reset (-ECONNRESET), the connection's end (-ECONNRESET). The server's STOP_SENDING ends
+    /// stream reset), the server's reset (its code), the connection's end (the close's code). The server's STOP_SENDING ends
     /// the content alone: the pieces come back -ECANCELED, a later one too, and the answer still comes. The origin's window
     /// holds the content, so nothing of the pieces' ends is ever acknowledged.
     /// </summary>
@@ -575,9 +576,9 @@ public sealed unsafe partial class UpstreamH3Tests
     /// <param name="status">What the pieces come back with.</param>
     [Theory]
     [InlineData("cancel", Ecanceled)]
-    [InlineData("reset", Econnreset)]
+    [InlineData("reset", -(CodeError.StreamReset + H3Codes.InternalError))]
     [InlineData("stop", Ecanceled)]
-    [InlineData("close", Econnreset)]
+    [InlineData("close", -(CodeError.ConnectionEnded + H3Codes.NoError))]
     [Requirement("RFC9114-4.1.1-1#1")]
     public void GivesPiecesBackWhenTheirStreamEnds(string end, int status)
     {
@@ -786,24 +787,301 @@ public sealed unsafe partial class UpstreamH3Tests
         }, Patient);
     }
 
+    /// <summary>What would close a connection while the content of its last request still goes on behind the answer.</summary>
+    public enum Closes
+    {
+        /// <summary>Its keep-alive, far shorter than the content takes.</summary>
+        Keepalive,
+
+        /// <summary>The end of its lifetime.</summary>
+        Lifetime,
+
+        /// <summary>A request that comes behind the end of its lifetime, and goes over another one.</summary>
+        LifetimeAndRequest,
+
+        /// <summary>Its server's GOAWAY, right behind the answer.</summary>
+        Goaway,
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A connection whose last request's content is on its way still, though the answer is there, is neither idle nor over: a client goes on sending what its server did not stop (RFC 9114 4.1), and the server gets the request whole
+    /// over that one connection. It closes behind it: at once where its lifetime is over or a GOAWAY came, else when the keep-alive has run from the last acknowledgment on. The server takes 64 KiB every 100 ms here.
+    /// (Until 2026-12-25 each of these closed the connection in the middle of the content.)
+    /// </summary>
+    /// <param name="what">What would close it.</param>
+    /// <param name="content">How the content goes: whole, copied, or in pieces.</param>
+    [Theory]
+    [InlineData(Closes.Keepalive, Content.Copied)]
+    [InlineData(Closes.Keepalive, Content.Upload)]
+    [InlineData(Closes.Lifetime, Content.Upload)]
+    [InlineData(Closes.LifetimeAndRequest, Content.Copied)]
+    [InlineData(Closes.LifetimeAndRequest, Content.Upload)]
+    [InlineData(Closes.Goaway, Content.Copied)]
+    [InlineData(Closes.Goaway, Content.Upload)]
+    [Requirement("RFC9114-4.1-15#4")]
+    public void SendsTheRestOfAContentBehindItsAnswer(Closes what, Content content)
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = UpstreamH2Tests.Pattern(400_000);
+        using RawH3Origin origin = Tight((peer, request) =>
+        {
+            if (request.Path == "/next")
+            {
+                peer.Answer(request.Stream, "next"u8.ToArray());
+            }
+        }, 65_536, RawH3Origin.NoSettings);
+        Against(origin, upstream =>
+        {
+            using var streams = new StreamEngine(1);
+            StreamCall call;
+            if (content == Content.Upload)
+            {
+                call = streams.PostUpload(upstream, "/up", body.Length);
+                Assert.Equal(0, call.Send(body.AsSpan(0, 150_000)));
+                Assert.Equal(0, call.Send(body.AsSpan(150_000), last: true));
+                streams.WaitTaken(upstream);
+            }
+            else
+            {
+                call = streams.PostBody(upstream, "POST", "/up", body, borrowed: false, 0);
+            }
+
+            Until(() => origin.Peers().Count == 1 && origin.Peers()[0].Raw(0).Length >= 60_000, "the first window");
+            origin.Do(peer =>
+            {
+                peer.Answer(0, "early"u8.ToArray());
+                if (what == Closes.Goaway)
+                {
+                    peer.Write(peer.Control!.Value, H3Wire.Value(H3.Goaway, 4), fin: false);
+                }
+            });
+            call.WaitHead();
+            Assert.Equal((0, "early"), (call.HeadError, TextOf(call)));
+
+            var clock = Stopwatch.StartNew();
+            H3Peer server = origin.Peers()[0];
+            bool asked = false;
+            for (int consumed = 0; !server.Ended(0) && clock.ElapsedMilliseconds < 20_000;)
+            {
+                Pause.AtLeast(100);
+                int come = server.Raw(0).Length;
+                origin.Do(peer => _ = peer.Connection.Consumed(0, (ulong)(come - consumed)));
+                consumed = come;
+                if (what == Closes.LifetimeAndRequest && !asked && clock.ElapsedMilliseconds > 250)
+                {
+                    asked = true;
+                    Headed(streams, upstream, "/next");
+                }
+            }
+
+            Assert.True(server.Ended(0), $"the server never had the whole request ({server.Raw(0).Length} octets of it): {origin.Describe()}");
+            Assert.True(clock.ElapsedMilliseconds > 400, $"the content came within {clock.ElapsedMilliseconds} ms: nothing was tried");
+            Assert.Equal(UpstreamH2Tests.Digest(body), UpstreamH2Tests.Digest(server.Request(0).Body));
+            clock.Restart();
+            Assert.Equal((ulong)H3Codes.NoError, origin.CloseCode(1));
+            if (what == Closes.Keepalive)
+            {
+                Assert.InRange(clock.ElapsedMilliseconds, 50, 4_000);           // (from the last acknowledgment on, which the loop above sees up to 100 ms late, and not UH2_LINGER_LEAST any more)
+            }
+
+            Assert.Equal(what == Closes.LifetimeAndRequest ? 2 : 1, origin.Peers().Count);
+        }, o => o with
+        {
+            KeepaliveMs = what == Closes.Keepalive ? 200u : 30_000,
+            LifetimeMs = what is Closes.Lifetime or Closes.LifetimeAndRequest ? 200u : 0,
+        });
+    }
+
+    /// <summary>(M5's client, C5) A server that stops the rest of a content behind its answer (STOP_SENDING, RFC 9114 4.1) leaves the connection idle from then on: it closes with its keep-alive, and not with the window that a content which goes on has.</summary>
+    [Fact]
+    public void IdlesOnceItsServerStopsTheRest()
+    {
+        Platform.RequireLinuxX64();
+        using RawH3Origin origin = Tight((peer, request) => peer.Answer(request.Stream, "early"u8.ToArray()), 16_384);
+        Against(origin, upstream =>
+        {
+            using var streams = new StreamEngine(1);
+            StreamCall call = streams.PostBody(upstream, "POST", "/up", UpstreamH2Tests.Pattern(200_000), borrowed: false, 0);
+            call.WaitHead();
+            Assert.Equal((0, "early"), (call.HeadError, TextOf(call)));
+            Pause.AtLeast(300);                                             // (longer than the keep-alive: the content keeps the connection)
+            Assert.Equal(1, (int)Native.UpstreamInUse(upstream));
+            origin.Do(peer => peer.Connection.StopStream(0, H3Codes.NoError));
+            var clock = Stopwatch.StartNew();
+            Assert.Equal((ulong)H3Codes.NoError, origin.CloseCode(1));
+            Assert.InRange(clock.ElapsedMilliseconds, 100, 3_000);
+        }, o => o with { KeepaliveMs = 200 });
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A server that answers and does not take the rest of the content keeps no connection: it closes five seconds behind the last acknowledgment (UH2_LINGER_LEAST), however short the keep-alive is, for what was lost needs some round
+    /// trips. This one takes one window more after two seconds, and then nothing.
+    /// </summary>
+    [Fact]
+    public void LeavesAServerThatNeverTakesTheRest()
+    {
+        Platform.RequireLinuxX64();
+        using RawH3Origin origin = Tight((peer, request) => peer.Answer(request.Stream, "early"u8.ToArray()), 16_384);
+        Against(origin, upstream =>
+        {
+            using var streams = new StreamEngine(1);
+            StreamCall call = streams.PostBody(upstream, "POST", "/up", UpstreamH2Tests.Pattern(200_000), borrowed: false, 0);
+            call.WaitHead();
+            Assert.Equal((0, "early"), (call.HeadError, TextOf(call)));
+            Pause.AtLeast(2_000);
+            H3Peer server = origin.Peers()[0];
+            int come = server.Raw(0).Length;
+            origin.Do(peer => _ = peer.Connection.Consumed(0, (ulong)come));
+            Until(() => server.Raw(0).Length > come, "a little more of the content");
+            var clock = Stopwatch.StartNew();
+            Assert.Equal((ulong)H3Codes.NoError, origin.CloseCode(1));
+            Assert.InRange(clock.ElapsedMilliseconds, 4_500, 9_000);
+            Assert.False(server.Ended(0));
+        }, o => o with { KeepaliveMs = 200 });
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A server that is gone is not waited for. Once its port refused two probes of QUIC's in a row - ICMP, which the kernel tells whoever is connected there - the rest of a content holds nobody: neither a client that stops,
+    /// nor a connection past its keep-alive. This server answers at the request's head and hears nothing from then on, so some of the content is always on its way; then its process ends. (Until 2026-12-25 either waited five seconds, as
+    /// for a server that is there and takes nothing: <see cref="LeavesAServerThatNeverTakesTheRest"/>.)
+    /// </summary>
+    /// <param name="stops">The client stops; else it goes on, and the connection closes by itself.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LeavesAServerThatIsGone(bool stops)
+    {
+        Platform.RequireLinuxX64();
+        bool deaf = false;
+        var origin = new RawH3Origin((peer, request) =>
+        {
+            peer.Answer(request.Stream, "early"u8.ToArray());
+            Volatile.Write(ref deaf, true);
+        }, early: true);
+        using var client = new H3UpstreamConfig();
+        nint upstream = client.Upstream(origin.Port, o => o with { KeepaliveMs = 200 });
+        try
+        {
+            using var streams = new StreamEngine(1);
+            try
+            {
+                origin.Lose = (fromClient, _) => fromClient && Volatile.Read(ref deaf);
+                StreamCall call = streams.PostBody(upstream, "POST", "/up", UpstreamH2Tests.Pattern(100_000), borrowed: false, 0);
+                call.WaitHead();
+                Assert.Equal((0, "early"), (call.HeadError, TextOf(call)));
+                Assert.Equal(1, (int)Native.UpstreamInUse(upstream));
+            }
+            finally
+            {
+                origin.Dispose();
+            }
+
+            var clock = Stopwatch.StartNew();
+            if (stops)
+            {
+                streams.Dispose();
+            }
+            else
+            {
+                Until(() => Native.UpstreamInUse(upstream) == 0, "the connection's end");
+            }
+
+            Assert.InRange(clock.ElapsedMilliseconds, 0, 3_000);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) One refusal proves nothing, behind an answer as well: a server whose port is nobody's for some milliseconds, again and again while the rest of a content comes, has all of it in the end, over the one connection. The
+    /// connection's lifetime is over by then, so that nothing keeps it but the content. And a server that was gone for long enough and is heard again is waited for again: the client stops with the rest of the content on its way.
+    /// </summary>
+    /// <param name="gone">The second: the port is nobody's once, for several of QUIC's probes, and the connection has no lifetime.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OutlastsAPortThatIsNobodysForAMoment(bool gone)
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = UpstreamH2Tests.Pattern(200_000);
+        using RawH3Origin origin = Tight((_, _) => { }, 16_384);
+        using var port = new VanishingPort(origin.Port);
+        using var client = new H3UpstreamConfig();
+        nint upstream = client.Upstream(port.Port, o => o with { KeepaliveMs = 30_000, LifetimeMs = gone ? 0u : 100 });
+        try
+        {
+            using var streams = new StreamEngine(1);
+            Thread? stops = null;
+            StreamCall call = streams.PostBody(upstream, "POST", "/up", body, borrowed: false, 0);
+            Until(() => origin.Peers().Count == 1 && origin.Peers()[0].Raw(0).Length >= 16_000, "the first window");
+            origin.Do(peer => peer.Answer(0, "early"u8.ToArray()));
+            call.WaitHead();
+            Assert.Equal((0, "early"), (call.HeadError, TextOf(call)));
+            Pause.AtLeast(150);                                             // (its lifetime is over)
+
+            // A window more, and the client answers with a burst, which meets a port that is nobody's: every other one of them, or the second alone and what QUIC sends again after it.
+            H3Peer server = origin.Peers()[0];
+            var clock = Stopwatch.StartNew();
+            for (int consumed = 0, windows = 0; !server.Ended(0) && clock.ElapsedMilliseconds < 20_000;)
+            {
+                int come = server.Raw(0).Length;
+                if (come > consumed)
+                {
+                    windows++;
+                    if (gone ? windows == 2 : windows % 2 == 0)
+                    {
+                        port.Vanish(gone ? 400 : 3);
+                    }
+                    else if (gone && windows == 5)
+                    {
+                        stops = new Thread(streams.Dispose) { IsBackground = true };
+                        stops.Start();
+                    }
+
+                    origin.Do(peer => _ = peer.Connection.Consumed(0, (ulong)(come - consumed)));
+                    consumed = come;
+                }
+
+                Pause.AtLeast(40);
+            }
+
+            Assert.Equal(gone, stops is not null);
+            Assert.True(stops?.Join(10_000) ?? true, "the stop never ended");
+            port.AssertNoFailure();
+            Assert.True(port.Gaps >= (gone ? 1 : 3), $"the port was nobody's {port.Gaps} times: nothing was tried");
+            Assert.True(server.Ended(0), $"the server never had the whole request ({server.Raw(0).Length} octets of it) though its port was away for {port.LongestMs} ms at the most: {origin.Describe()}");
+            Assert.Equal(UpstreamH2Tests.Digest(body), UpstreamH2Tests.Digest(server.Request(0).Body));
+            Assert.Single(origin.Peers());
+            origin.AssertNoFailure();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
     /// <summary>
     /// A request the server says it did not process (H3_REQUEST_REJECTED, RFC 9114 4.1.1) goes again, an upload only while
     /// none of its pieces went back: then on a new stream, whole, from its first piece. The rejection stops both directions,
     /// in either order: a STOP_SENDING with that code read first gives no piece back. Once a piece went back the body cannot
-    /// go again, and the upload fails -ECONNRESET.
+    /// go again, and the upload ends -EAGAIN: (C5) its caller may send it again, and hears so, by a GOAWAY that leaves the stream out as well.
     /// </summary>
     /// <param name="stopFirst">The STOP_SENDING goes before the reset.</param>
     /// <param name="pieceBack">A small piece went first, and back.</param>
+    /// <param name="leftOut">No rejection comes, but a GOAWAY from this stream on.</param>
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, true, true)]
     [Requirement("RFC9114-4.1.1-6#3")]
-    public void SendsARejectedUploadAgainWhileNoPieceWentBack(bool stopFirst, bool pieceBack)
+    public void SendsARejectedUploadAgainWhileNoPieceWentBack(bool stopFirst, bool pieceBack, bool leftOut)
     {
         Platform.RequireLinuxX64();
         byte[] body = UpstreamH2Tests.Pattern(60_000);
-        using RawH3Origin origin = Tight((_, _) => { }, 16_384);
+        using RawH3Origin origin = Tight((_, _) => { }, 16_384, leftOut ? RawH3Origin.NoSettings : null);
         Against(origin, upstream =>
         {
             using var streams = new StreamEngine(1);
@@ -814,6 +1092,12 @@ public sealed unsafe partial class UpstreamH3Tests
             Until(() => origin.Peers().Count == 1 && origin.Peers()[0].Raw(0).Length >= 16_384, "the window filled");
             origin.Do(peer =>
             {
+                if (leftOut)
+                {
+                    peer.Write(peer.Control!.Value, H3Wire.Value(H3.Goaway, 0), fin: false);
+                    return;
+                }
+
                 if (stopFirst)
                 {
                     peer.Connection.StopStream(0, H3Codes.RequestRejected);
@@ -827,7 +1111,7 @@ public sealed unsafe partial class UpstreamH3Tests
             if (pieceBack)
             {
                 call.WaitHead();
-                Assert.Equal(Econnreset, call.HeadError);
+                Assert.Equal(Eagain, call.HeadError);
                 call.WaitSent(2);
                 Assert.Equal(0, call.SentPieces[0].Status);
                 Assert.True(call.SentPieces[1].Status < 0);

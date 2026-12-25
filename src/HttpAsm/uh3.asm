@@ -40,8 +40,8 @@
 ; (ha_uh3_grant); a reader that waits holds the server back at the window's width.
 ;
 ; Errors (RFC 9114 8): a frame out of place or broken, a section QPACK cannot decode, a critical stream's end close the
-; connection with their code (uh3_conn_error), its requests ending -EPROTO; a malformed answer ends alone
-; (H3_MESSAGE_ERROR); the server's reset ends its request -ECONNRESET, but H3_REQUEST_REJECTED goes again, as what GOAWAY
+; connection with their code (uh3_conn_error), which its requests hear; a malformed answer ends alone
+; (H3_MESSAGE_ERROR); the server's reset ends its request with the reset's code, but H3_REQUEST_REJECTED goes again, as what GOAWAY
 ; left untaken does (ha_uh2_goaway).
 ;
 ; Registers: rbx = the connection, r12 = its block, r13 = the worker's HTTP/3 side (struc uqw) in the routines below the
@@ -88,6 +88,8 @@ UH3_SEND_ROOM       equ 65535           ; a burst's room: UDP's largest payload,
 UH3_CLOCK_BURST     equ 8192            ; the clock is read again after a burst past this: sealing and sending it took long
                                         ; enough to lengthen the next one's round-trip samples
 UH3_READS           equ 64              ; reads of the socket in a row before the turn's end sends what is owed for them
+UH3_REFUSED_FOR     equ 20              ; (C5) ms: a datagram refused this long after the first is another probe's: QUIC's timeouts are further apart, for
+                                        ; each allows for the peer's delay of 25 ms (RFC 9002 6.2.1), and the datagrams of one burst are not
 UH3_KEEP            equ 1048576         ; content an ended answer leaves unacknowledged, kept for its acknowledgment at most:
                                         ; more is cancelled (uh2.asm's UH2_OUTPUT_HIGH, what HTTP/2's output may hold)
 UH3_SECTION         equ 131072          ; a HEADERS frame's section at most: twice our SETTINGS_MAX_FIELD_SECTION_SIZE, far
@@ -1033,7 +1035,7 @@ uh3_send:
     mov     dword [r13 + uqw.gso_off], 1
     jmp     .next
 .refused:
-    or      dword [r12 + uh2.flags], UH2F_REFUSED
+    call    uh3_refused
     jmp     .next
 .cut:
     mov     eax, ecx
@@ -1061,6 +1063,30 @@ uh3_send:
     pop     r15
     pop     r14
     pop     rbp
+    ret
+
+; -----------------------------------------------------------------------------
+; uh3_refused: the kernel told an ICMP refusal of a datagram: nobody has the server's port. The handshake is judged by that (UH2F_REFUSED). (C5) Behind
+;   it one refusal proves nothing, for a path may refuse a datagram and carry the next, and a burst brings many at once. Another one UH3_REFUSED_FOR
+;   ms later, with nothing heard between (uh3_read forgets the first then), is QUIC's next probe that met the same: the server is gone (UH2F_GONE).
+;   In: rbx = conn, r12 = its block. A leaf: clobbers rax, rcx.
+; -----------------------------------------------------------------------------
+align 16
+uh3_refused:
+    or      dword [r12 + uh2.flags], UH2F_REFUSED
+    mov     rax, [rbx + conn.worker]
+    mov     rax, [rax + worker.now_ms]
+    mov     rcx, [r12 + uh3.refused_ms]
+    test    rcx, rcx
+    jz      .first
+    sub     rax, rcx
+    cmp     rax, UH3_REFUSED_FOR
+    jb      .out
+    or      dword [r12 + uh2.flags], UH2F_GONE
+.out:
+    ret
+.first:
+    mov     [r12 + uh3.refused_ms], rax
     ret
 
 ; =============================================================================
@@ -1136,8 +1162,9 @@ uh3_turn:
 ;   messages, then each datagram to QUIC (httpasm_quic_receive: opened in place) and its events handled (uh3_events) before
 ;   the next. Anything that came proves the server there: the silence a ping counts starts again, and a ping awaited is
 ;   answered.
-;   An ICMP refusal during the handshake ends the dial (-ECONNREFUSED); after it, it proves nothing the connection's own
-;   timers would not. Another socket error ends the connection: it stays readable, and reading on would spin.
+;   An ICMP refusal during the handshake ends the dial (-ECONNREFUSED); after it, it proves nothing to a request that the
+;   connection's own timers would not, (C5) but the rest of a content is waited for no longer once QUIC's next probe met the same
+;   (uh3_refused). Another socket error ends the connection: it stays readable, and reading on would spin.
 ;   In: rbx, r12, r13; called with rsp 16-aligned. Out: eax = 0, or 1 (closed). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 RD_IOV      equ 0       ; struct iovec: the receive room
@@ -1217,7 +1244,8 @@ uh3_read:
     mov     rax, [rbx + conn.worker]
     mov     rax, [rax + worker.now_ms]
     mov     [r12 + uh2.heard_ms], rax
-    and     dword [r12 + uh2.flags], ~UH2F_PING
+    mov     qword [r12 + uh3.refused_ms], 0
+    and     dword [r12 + uh2.flags], ~(UH2F_PING | UH2F_GONE)
     call    uh3_clock
 .datagram:
     mov     edx, [rsp + RD_SIZE]
@@ -1252,6 +1280,7 @@ uh3_read:
     xor     eax, eax
     jmp     .out
 .refused:
+    call    uh3_refused
     cmp     dword [rbx + conn.state], US_H2
     je      .recv                           ; (told once: the next read finds the datagrams, or none)
     mov     eax, -ECONNREFUSED
@@ -1371,6 +1400,15 @@ uh3_events:
 .settled:
     ; (C4e) The server's SETTINGS came (once: the reader refuses a second): the sessions it gave before them go by them.
     and     dword [r12 + uh3.side + h3c.flags], ~HC_SETTLED     ; (mutation testing: heard again, they would say the same, under a lock)
+    ; (C5) And whoever asks for the limit hears it (httpasm_upstream_field_limit). The member's next connection goes by it in early data alone,
+    ; with its session: without that a server's settings begin at their defaults (RFC 9114 7.2.4.2), where HTTP/2 leaves it open (uh2_create).
+    call    ha_uh2_limit_at
+    mov     rcx, [r12 + uh3.side + h3c.peer_field_limit]
+    not     rcx                             ; (no limit: 0)
+    cmp     [rax], rcx                      ; (the workers share the line)
+    je      .remembered
+    mov     [rax], rcx
+.remembered:
     mov     rdi, rbx
     call    ha_kept_limit
     ; It may have taken early data that went by a limit it had told with the session. It may raise that, not lower it, nor leave it out:
@@ -1578,9 +1616,9 @@ uh3_tickets:
 ; uh3_connected: the handshake completed (CONNECTED: the protocol ALPN chose). "h3" is the one this client speaks: another
 ;   the configuration offered beside it is refused, as TLS over TCP refuses a protocol its member cannot use (UH2_REFUSED,
 ;   -EPROTO, QUIC's no_application_protocol: RFC 9001 8.1). Then our control stream (RFC 9114 6.2.1) - a server that lets us
-;   open no unidirectional stream leaves HTTP/3 none: refused alike, H3_GENERAL_PROTOCOL_ERROR, for the next connection
-;   would meet the same -, and the connection is the engine's (US_H2): its queue's windows run from now, and the turn's
-;   end starts it.
+;   open no unidirectional stream leaves HTTP/3 none: refused alike, H3_GENERAL_PROTOCOL_ERROR ((C5) which is what its requests
+;   hear), for the next connection would meet the same -, and the connection is the engine's (US_H2): its queue's windows run
+;   from now, and the turn's end starts it.
 ;   (C4e) After early data: the server took it (EF_EARLY), and its streams are the connection's as they are, their windows running from
 ;   now; or it did not (EF_REJECTED: the core reset them all), and HTTP/3 starts over - the control stream, and the requests from the
 ;   queue's head, before those that waited -, by the server's new settings alone (RFC 9001 4.6.2).
@@ -1671,10 +1709,12 @@ uh3_connected:
     xor     eax, eax
     jmp     .out
 .no_control:
+    mov     dword [rsp], -(HTTPASM_ERROR_PROTOCOL + HTTPASM_H3_GENERAL_PROTOCOL_ERROR)
     mov     esi, HTTPASM_H3_GENERAL_PROTOCOL_ERROR
     mov     edx, 1                          ; an application's close
     jmp     .refused
 .not_h3:
+    mov     dword [rsp], -EPROTO
     mov     esi, QUIC_NO_APPLICATION_PROTOCOL
     xor     edx, edx                        ; a transport's
 .refused:
@@ -1683,7 +1723,7 @@ uh3_connected:
     xor     r8d, r8d
     call    httpasm_quic_close
     mov     rdi, rbx
-    mov     esi, -EPROTO
+    mov     esi, [rsp]
     mov     edx, UH2_REFUSED
     call    ha_uh2_fail
     mov     eax, 1
@@ -1695,7 +1735,8 @@ uh3_connected:
 ; uh3_closed: the connection ended (CLOSED: a its code, flags HTTPASM_QUIC_EF_*), as the engine hears a connection's end:
 ;   the idle timeout -ETIMEDOUT; a stateless reset, or the server's close, -ECONNRESET - but its CONNECTION_REFUSED (RFC 9000
 ;   5.2.2: a server too busy to accept) and no version in common -ECONNREFUSED; our own core's close -EPROTO: the server
-;   broke QUIC's rules. TLS's alert (CRYPTO_ERROR + the alert, RFC 9001 4.8) its code, -(HTTPASM_ERROR_TLS_ALERT + alert [+
+;   broke QUIC's rules. (C5) Where its HTTP/3 closed an open connection, the code: -(HTTPASM_ERROR_CONNECTION_ENDED + it). TLS's alert
+;   (CRYPTO_ERROR + the alert, RFC 9001 4.8) its code, -(HTTPASM_ERROR_TLS_ALERT + alert [+
 ;   HTTPASM_ERROR_TLS_PEER for the server's]): the next connection would meet the same, so every request on this one fails
 ;   with it (UH2_REFUSED), as TLS over TCP does - (C4e) and no session of the member's is offered again (ha_kept_forget).
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Out: eax = 1 (closed). Clobbers the caller-saved registers.
@@ -1728,12 +1769,20 @@ uh3_closed:
     cmove   esi, edi
     jmp     uh3_lost
 .application:
-    cmp     qword [r15 + httpasm_quic_event.a], HTTPASM_H3_VERSION_FALLBACK
+    mov     rax, [r15 + httpasm_quic_event.a]
+    mov     rdx, rax
+    cmp     dword [rbx + conn.state], US_H2
+    jne     .why                            ; inside the handshake the dial failed, as with a server that closes in TLS's over TCP
+    CODE_ERROR rax, HTTPASM_ERROR_CONNECTION_ENDED
+    mov     esi, eax
+.why:
+    cmp     rdx, HTTPASM_H3_VERSION_FALLBACK
     jne     uh3_lost
     test    dword [r12 + uh2.flags], UH2F_RACE
     jz      uh3_lost
+    mov     r9d, esi                        ; (which the call leaves alone)
     call    ha_race_lowered                 ; (C4c) "The peer should retry over HTTP/1.1" (RFC 9114 8.1): over TCP
-    mov     esi, -ECONNRESET
+    mov     esi, r9d
     jmp     uh3_lost
 .alert:
     lea     esi, [rdx + HTTPASM_ERROR_TLS_ALERT]
@@ -1784,21 +1833,23 @@ uh3_away:
 
 ; -----------------------------------------------------------------------------
 ; uh3_conn_error: a connection error of HTTP/3's or QPACK's (RFC 9114 8; RFC 9204 6): the connection closes with the code as
-;   an application's error - its CONNECTION_CLOSE sent as it closes (ha_uh3_closing) - and what it carried ends -EPROTO, or
-;   goes again where a broken connection's may.
+;   an application's error - its CONNECTION_CLOSE sent as it closes (ha_uh3_closing) - and what it carried ends with it,
+;   -(HTTPASM_ERROR_PROTOCOL + the code), or goes again where a broken connection's may.
 ;   In: rbx, r12, edi = the code; called with rsp 16-aligned. Out: eax = 1 (closed). Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
 uh3_conn_error:
     sub     rsp, 8
     mov     esi, edi
+    CODE_ERROR rdi, HTTPASM_ERROR_PROTOCOL
+    mov     [rsp], edi
     lea     rdi, [r12 + uh3.side + h3c.conn]
     mov     edx, 1                          ; an application's error
     xor     ecx, ecx                        ; no reason phrase
     xor     r8d, r8d
     call    httpasm_quic_close              ; (-1 when closing already: the first close stands)
     mov     rdi, rbx
-    mov     esi, -EPROTO
+    mov     esi, [rsp]
     mov     edx, UF_NONE
     call    ha_uh2_fail
     mov     eax, 1
@@ -2024,12 +2075,12 @@ uh3_give:
 ;   both heads are one write, but for a content that waits for the server's 100 (usend.hold), which its frame's head waits
 ;   with (uh3s.data_head).
 ;   A list past the server's SETTINGS_MAX_FIELD_SECTION_SIZE is not sent (RFC 9114 4.2.2: a client that knows the limit
-;   should not) - the request fails with HEAD_TOO_LARGE, as one past our own room.
+;   should not) - the request fails with PEER_FIELD_LIMIT. (C5: it was HEAD_TOO_LARGE, which says of an answer that it is too large.)
 ;   (C5) A request's credentials stay in the section until the server acknowledged it, for QUIC sends it again from there:
 ;   the block says how far they reach (uh3s.secret), and they are wiped as it is given back.
 ;   In: rbx = conn, r12 = its block, rdi = usend, esi = the list's records, r8d = H2_FLAG_END_STREAM (no content) or 0;
 ;   called with rsp 16-aligned.
-;   Out: eax = 0 (usend.h2_id and .h3_stream set), or nothing sent: -ENOMEM, -(HTTPASM_ERROR_RULE + HEAD_TOO_LARGE), or
+;   Out: eax = 0 (usend.h2_id and .h3_stream set), or nothing sent: -ENOMEM, -(HTTPASM_ERROR_RULE + PEER_FIELD_LIMIT), or
 ;   -ECONNRESET - QUIC opened no stream though it said one may (ha_uh3_room): the connection is closing, its end not told
 ;   yet. Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
@@ -2164,7 +2215,7 @@ ha_uh3_headers:
     pop     rbp
     ret
 .too_large:
-    mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE)
+    mov     eax, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT)
     cmp     qword [r12 + uh3.promised], -1
     je      .out
     mov     eax, -EAGAIN                    ; (C4e) the limit is a remembered one: the server's SETTINGS, on their way, may raise it
@@ -2548,7 +2599,8 @@ uh3_state:
 ; -----------------------------------------------------------------------------
 ; uh3_acked: the server acknowledged a stream's first b octets (ACKED; EF_FIN: the FIN too, our side done). An open
 ;   request's window runs from now while some are still to go - the server is taking its content, as an HTTP/2 WINDOW_UPDATE
-;   says -, and (C4b) an upload's pieces among them go back to their caller; a lingering stream's block goes once all are.
+;   says -, and (C4b) an upload's pieces among them go back to their caller; a lingering stream's block goes once all are, (C5) and
+;   each acknowledgment of one is counted: the window of a connection with no stream open begins anew with it (uh2_timer).
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
 align 16
@@ -2569,10 +2621,12 @@ uh3_acked:
     mov     [rcx], rdi                      ; off the lingering list
     mov     rdi, rax
     call    uh3_give
+.lingering:
+    inc     qword [r12 + uh2.left]
     jmp     .out
 .more:
     test    rdx, rdx
-    jz      .out
+    jz      .lingering
     mov     rdi, rdx
     call    ha_uh2_touch                    ; (keeps rdi, not rdx)
     mov     rdx, rdi
@@ -2880,9 +2934,9 @@ uh3_stopped:
 
 ; -----------------------------------------------------------------------------
 ; uh3_reset: the server reset an answer (STREAM_RESET: b its code). Our side ends too (H3_REQUEST_CANCELLED: nothing of the
-;   request is wanted now), and the request ends -ECONNRESET - but one the server says it did not process
-;   (H3_REQUEST_REJECTED, RFC 9114 4.1.1) goes again, (C5) a few times, unless its answer's head was delivered or a piece of its
-;   upload went back: REFUSED_STREAM's rule (uh2_rst). (C4c) So does one it would serve over a lower version alone (H3_VERSION_FALLBACK),
+;   request is wanted now), and the request ends with that code, -(HTTPASM_ERROR_STREAM_RESET + it) - but one the server says it did not process
+;   (H3_REQUEST_REJECTED, RFC 9114 4.1.1) goes again, (C5) a few times, unless its answer began or a piece of its
+;   upload went back, which ends -EAGAIN: REFUSED_STREAM's rule (uh2_rst). (C4c) So does one it would serve over a lower version alone (H3_VERSION_FALLBACK),
 ;   to a raced member: over TCP. (C5) Where the member has none, and no answer began, it ends -HTTPASM_ERROR_HTTP11_REQUIRED.
 ;   In: rbx, r12, r15 = the event; called with rsp 16-aligned. Clobbers the caller-saved registers.
 ; -----------------------------------------------------------------------------
@@ -2915,26 +2969,39 @@ uh3_reset:
     jz      .ends
     lock or dword [r15 + usend.stream], UST_LOWER
 .again:
-    test    dword [r15 + usend.stream], UST_HEAD | UST_PIECED
+    test    dword [r15 + usend.h2_flags], UH2S_FINAL
     jnz     .ends
+    test    dword [r15 + usend.stream], UST_PIECED
+    jnz     .pieced
     mov     rdi, [rbx + UPX + upx.pool]
     mov     rsi, r15
     cmp     r13, HTTPASM_H3_REQUEST_REJECTED
     je      .rejected
+    mov     rax, [rdi + upool.worker]       ; (C5) its try window begins anew there, however long this server took to say so
+    mov     rax, [rax + worker.now_ms]
+    mov     [rsi + usend.started], rax
     mov     edx, -ECONNRESET
     call    ha_uh2_retry                    ; (to TCP, once: nothing to count)
     jmp     .out
 .rejected:
     call    ha_uh2_unserved
     jmp     .out
+.pieced:
+    ; (C5) Its caller alone can send it again, and hears that it may: as it is, or over a lower version (.ends).
+    mov     rdi, r15
+    mov     esi, -EAGAIN
+    cmp     r13, HTTPASM_H3_REQUEST_REJECTED
+    je      .code_known
 .ends:
     mov     rdi, r15
-    mov     esi, -ECONNRESET
     cmp     r13, HTTPASM_H3_VERSION_FALLBACK
-    jne     .code_known
-    test    dword [r15 + usend.h2_flags], UH2S_FINAL
-    jnz     .code_known
+    jne     .code
     mov     esi, -HTTPASM_ERROR_HTTP11_REQUIRED
+    test    dword [r15 + usend.h2_flags], UH2S_FINAL
+    jz      .code_known
+.code:
+    CODE_ERROR r13, HTTPASM_ERROR_STREAM_RESET
+    mov     esi, r13d
 .code_known:
     call    ha_uh2_end
 .out:
@@ -3354,7 +3421,9 @@ uh3_data:
 ;   - after the final head, trailers (httpasm_h3_trailers), kept until the answer's end was told.
 ;   Where the final head leaves the answer: ended with it, whole now; a streamed post's whose rest of this event is its whole
 ;   body and the end - one DATA frame to the FIN, within its content-length, the request's own content all given -, lent
-;   where it lies and answered whole in one callback (C3e's rule: uh2_whole_ahead); any other streamed post's head() hears it
+;   where it lies and answered whole in one callback (C3e's rule: uh2_whole_ahead); (C5) one whose rest is that DATA frame, or none,
+;   and its trailers' HEADERS to the FIN: held back, for the frames behind it gather it and its trailers answer it whole
+;   (uh3_data, uh3_ended), in one callback too; any other streamed post's head() hears it
 ;   now (ha_uh2_stream_head); an answer held whole past max_response is cancelled before its octets come.
 ;   In: rbx, r12, r13, rdi = usend, rsi = the section, rdx = its octets, r14 = what follows it in the event, rbp = those
 ;   octets, r15 = the event; called with rsp 16-aligned. Out: eax = 0 (the stream goes on), 1 (it is gone), 2 (the connection
@@ -3364,8 +3433,10 @@ SE_USEND    equ 0
 SE_BLOCK    equ 8       ; the kept section
 SE_COUNT    equ 16      ; its records
 SE_END      equ 20      ; 1 when the stream ends with this section
-SE_VALUE    equ 24      ; the DATA frame's length ahead
-SE_FRAME    equ 40      ; + 40: aligned for the calls
+SE_VALUE    equ 24      ; the length of a frame ahead
+SE_DATA     equ 32      ; (C5) the octets of data ahead
+SE_NEXT     equ 40      ; (C5) where the frame behind them begins, from r14
+SE_FRAME    equ 56      ; + 56: aligned for the calls
 align 16
 uh3_section:
     sub     rsp, SE_FRAME
@@ -3479,8 +3550,10 @@ uh3_section:
     jz      .head_now                       ; its end has not come
     test    dword [rdi + usend.h2_flags], UH2S_ENDED_LOCAL
     jz      .head_now                       ; its own content still goes: its caller may still touch it
+    xor     ecx, ecx
+    mov     [rsp + SE_DATA], rcx
     cmp     byte [r14], HTTPASM_H3_FRAME_DATA   ; (an octet at least follows: with none the head ended the stream, above)
-    jne     .head_now
+    jne     .behind                         ; (C5) no data: its trailers, perhaps
     lea     rdi, [r14 + 1]
     lea     rsi, [rbp - 1]
     lea     rdx, [rsp + SE_VALUE]
@@ -3489,10 +3562,12 @@ uh3_section:
     jz      .head_now
     lea     rcx, [rax + 1]
     add     rcx, [rsp + SE_VALUE]
-    cmp     rcx, rbp
-    jne     .head_now                       ; a frame more behind it, or one the FIN cuts: read frame by frame
-    mov     rdi, [rsp + SE_USEND]
     mov     rdx, [rsp + SE_VALUE]
+    mov     [rsp + SE_DATA], rdx
+    cmp     rcx, rbp
+    jb      .behind                         ; (C5) a frame more: its trailers, perhaps
+    ja      .head_now                       ; one the FIN cuts: read frame by frame
+    mov     rdi, [rsp + SE_USEND]
     test    dword [rdi + usend.h2_response + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_CONTENT_LENGTH
     jz      .lent
     cmp     rdx, [rdi + usend.h2_response + httpasm_client_response.head + httpasm_response_head.content_length]
@@ -3507,6 +3582,35 @@ uh3_section:
     call    uh3_finish
     call    ha_uh2_answer
     jmp     .gone
+.behind:
+    ; (C5) The frame at r14 + rcx: its trailers' HEADERS, and nothing behind it? Then no head() yet (uh2_whole_ahead says why it may be so).
+    ; What is wrong with them is found as they are read.
+    cmp     byte [r14 + rcx], HTTPASM_H3_FRAME_HEADERS
+    jne     .head_now
+    mov     [rsp + SE_NEXT], rcx
+    lea     rdi, [r14 + rcx + 1]
+    lea     rsi, [rbp - 1]
+    sub     rsi, rcx                        ; (0 where the FIN cuts it behind its type: no length then)
+    lea     rdx, [rsp + SE_VALUE]
+    call    httpasm_quic_varint_read
+    test    rax, rax
+    jz      .head_now
+    lea     rcx, [rax + 1]
+    add     rcx, [rsp + SE_NEXT]
+    add     rcx, [rsp + SE_VALUE]
+    cmp     rcx, rbp
+    jne     .head_now                       ; something behind it, or it is cut
+    mov     rdi, [rsp + SE_USEND]
+    mov     rdx, [rsp + SE_DATA]
+    test    dword [rdi + usend.h2_response + httpasm_client_response.head + httpasm_response_head.flags], HTTPASM_RESPONSE_HEAD_CONTENT_LENGTH
+    jz      .bounded
+    cmp     rdx, [rdi + usend.h2_response + httpasm_client_response.head + httpasm_response_head.content_length]
+    jne     .head_now                       ; malformed: found as it streams
+.bounded:
+    mov     rcx, [rbx + UPX + upx.pool]
+    mov     rcx, [rcx + upool.upstream]
+    cmp     rdx, [rcx + upstream.max_response]
+    jbe     .goes_on                        ; (more than an answer held whole may have: its caller streams it)
 .head_now:
     mov     rdi, [rsp + SE_USEND]
     call    ha_uh2_stream_head
@@ -3585,6 +3689,9 @@ uh3_section:
     mov     rsi, [rsp + SE_USEND]
     lock or dword [rsi + usend.stream], UST_LOWER
     mov     rdi, [rbx + UPX + upx.pool]
+    mov     rax, [rdi + upool.worker]       ; (C5) its try window begins anew there, however long this server took to say so
+    mov     rax, [rax + worker.now_ms]
+    mov     [rsi + usend.started], rax
     mov     edx, -ECONNRESET
     call    ha_uh2_retry
     jmp     .gone

@@ -8,6 +8,8 @@
   href: generated.md
 - name: Conformance suites
   href: conformance.md
+- name: .NET's own tests
+  href: dotnet-tests.md
 - name: Interop
   href: interop.md
 - name: Fuzzing
@@ -24,6 +26,8 @@
   href: faults.md
 - name: Floods and smuggling
   href: floods.md
+- name: Hostile servers and proxies
+  href: hostile.md
 - name: The native checks
   href: native.md
 - name: Continuous integration

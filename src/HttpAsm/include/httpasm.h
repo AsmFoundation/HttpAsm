@@ -190,6 +190,11 @@ typedef struct httpasm_request {
                                                    to decode, the stream's error
                                                    QPACK_DECOMPRESSION_FAILED (RFC 9204 7.4) -
                                                    the table untouched */
+/* (M5's client, C5) A request that was not sent. */
+#define HTTPASM_ERROR_PEER_FIELD_LIMIT      43  /* its fields come to more than its server said that it
+                                                   takes (HTTP/2's SETTINGS_MAX_HEADER_LIST_SIZE,
+                                                   HTTP/3's SETTINGS_MAX_FIELD_SECTION_SIZE; an
+                                                   upstream's: httpasm_upstream_field_limit) */
 /* (M5's client, C5) HTTP authentication: why no answer to a challenge was made, or what a server
  * failed to prove. */
 #define HTTPASM_ERROR_AUTH_CHALLENGE        60  /* no Digest challenge that can be answered: another
@@ -294,6 +299,24 @@ typedef struct httpasm_request {
  * of the whole connection in a GOAWAY that left the request out, or with H3_VERSION_FALLBACK (RFC 9114 8.1) where the
  * member speaks no lower version. The same request may do over an upstream whose members speak HTTP/1.1 alone. */
 #define HTTPASM_ERROR_HTTP11_REQUIRED     0x20000
+
+/* (M5's client, C5) A request over HTTP/2 or HTTP/3 that ended by an error code (RFC 9113 7, RFC 9114 8.1), whichever side
+ * gave it: its error is -(one of these + the code), the code as it is on the wire - 8 for HTTP/2's CANCEL, 0x10c for HTTP/3's
+ * H3_REQUEST_CANCELLED. No other error is as large: for error < 0, -error >= HTTPASM_ERROR_STREAM_RESET says that it is one of
+ * these, and -error & HTTPASM_ERROR_CODE_OTHER is the code. (An HTTP/2 code has 32 bits and an HTTP/3 one 62. Neither RFC has any
+ * from HTTPASM_ERROR_CODE_OTHER on, but a server may make one up: it is told as that number.)
+ * What may be done is told by codes of their own instead: -EAGAIN where the server says that it did not process the request
+ * (REFUSED_STREAM, H3_REQUEST_REJECTED, a GOAWAY that leaves it out) and the library does not send it again, for it came to the end of its
+ * tries, or its caller has the content (httpasm_upstream_post_upload); and -HTTPASM_ERROR_HTTP11_REQUIRED. A connection that ended
+ * without a word is -ECONNRESET. */
+#define HTTPASM_ERROR_STREAM_RESET        0x100000  /* the server broke the request's stream off (RST_STREAM, RESET_STREAM):
+                                                     * CANCEL, INTERNAL_ERROR, ENHANCE_YOUR_CALM ... */
+#define HTTPASM_ERROR_CONNECTION_ENDED    0x200000  /* it ended the connection under the request, by a GOAWAY and then the close,
+                                                     * or HTTP/3's CONNECTION_CLOSE; NO_ERROR and H3_NO_ERROR come here too, from
+                                                     * a server that did not wait for the answers it owed */
+#define HTTPASM_ERROR_PROTOCOL            0x300000  /* it broke a rule of the protocol's: the code is the one that it was told, as
+                                                     * the stream or the connection was ended for it */
+#define HTTPASM_ERROR_CODE_OTHER          0x7FFF    /* the code's bits, and in them a code that has no room there */
 
 /* What a server answers (48 octets), for httpasm_h1_write_response. flags is in and out. */
 typedef struct httpasm_response {
@@ -2777,22 +2800,31 @@ const httpasm_trust_anchor *httpasm_trust_store_next(const httpasm_trust_store *
 
 /* A store of every certificate in the PEM files and directories named (a directory: each entry
  * not starting with '.' read as a file; an entry that does not read, or whose PEM is malformed,
- * is left out), allocated to fit them exactly (one malloc: httpasm_trust_store_free it). A
+ * is left out, and so is one that is no regular file - a pipe would hold the call until somebody writes - or
+ * has more than 64 MiB; a link to another entry of the directory is passed over, for that one is read
+ * itself), allocated to fit them exactly (one malloc: httpasm_trust_store_free it). A
  * named file that does not read (-3) or whose PEM is malformed (-1), or a named directory that
  * does not open (-3), fails the load. Returns the store, or NULL with *error (when error is not
  * NULL) the reason: -1, -3, or -5 (memory, or more than 64 MiB of text). *error is 0 on success;
  * store->count and store->skipped say what it took and left out. */
 httpasm_trust_store *httpasm_trust_store_load(const char *const *paths, size_t count, int *error);
 
-/* A system's way of finding its trust, over the lists given: the file SSL_CERT_FILE names, else
- * the first of files that reads; then every directory SSL_CERT_DIR names (':'-separated; those
- * that do not open passed over; set but empty: as if unset), else - only when no file was read -
- * the first of dirs that opens (a bundle's directory would repeat it). A file found whose PEM is
- * malformed fails the load (-1: a damaged bundle trusts nothing); one SSL_CERT_FILE names that
- * does not read gives way to the directories; nothing read at all is -3. The variables are read
- * with secure_getenv (a setuid or setgid program ignores them). Returns as
- * httpasm_trust_store_load does. For a platform whose places differ from the distributions'
- * (httpasm_trust_store_load_system's lists), or an application's own first. */
+/* A system's way of finding its trust, over the lists given: a file and directories, which count both
+ * (M5's client, C5: as they do for the system's other programs, OpenSSL's, .NET's and Go's).
+ *   - The file is the first of files that reads. Where SSL_CERT_FILE is set it is the one that it names instead.
+ *   - The directories are all of dirs. Where SSL_CERT_DIR is set they are those that it names instead (':'-separated).
+ *   - A variable that is set takes the place of its half whatever it names: one that is set to nothing ("") names no file, or
+ *     no directory. What it names and does not read counts for nothing. The other half goes on counting, a file of files too that
+ *     lies in one of dirs, as Debian's bundle does. Both are read with secure_getenv: a setuid or setgid program ignores them.
+ *   - Only regular files are read, by whatever name, links followed.
+ *   - A file found whose PEM is malformed fails the load (-1: a damaged bundle trusts nothing); a directory's is left out.
+ *   - Where all of this holds no anchor the answer is NULL and -3, never an empty store: a program would hear of every server that
+ *     it is not trusted, and of nothing that says why.
+ * Returns as httpasm_trust_store_load does. For a platform whose places differ from the distributions'
+ * (httpasm_trust_store_load_system's lists), or an application's own first.
+ * Footgun: neither variable takes the public roots away by itself. SSL_CERT_FILE with a private root adds it to those of the directories, the
+ * public ones on Debian; SSL_CERT_DIR adds to those of the bundle. A program that is to trust one root alone loads that one
+ * (httpasm_trust_store_load), or sets both variables. */
 httpasm_trust_store *httpasm_trust_store_load_first(const char *const *files, size_t file_count,
                                                     const char *const *dirs, size_t dir_count,
                                                     int *error);
@@ -2802,8 +2834,9 @@ httpasm_trust_store *httpasm_trust_store_load_first(const char *const *files, si
  * /etc/pki/tls/certs/ca-bundle.crt (Fedora, RHEL 6), /etc/ssl/ca-bundle.pem (openSUSE),
  * /etc/pki/tls/cacert.pem (OpenELEC), /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem (CentOS,
  * RHEL 7), /etc/ssl/cert.pem (Alpine) - and their directories, /etc/ssl/certs and
- * /etc/pki/tls/certs: so SSL_CERT_FILE and SSL_CERT_DIR choose instead when set. Footgun: it
- * reads the files on every call - load once, keep the store (searches are safe on any threads at
+ * /etc/pki/tls/certs, where a root may lie beside the bundle, as a container's mount leaves it: so SSL_CERT_FILE and
+ * SSL_CERT_DIR choose instead when set. Footgun: it
+ * reads the files on every call, some hundreds on a Debian - load once, keep the store (searches are safe on any threads at
  * once). */
 httpasm_trust_store *httpasm_trust_store_load_system(int *error);
 
@@ -8964,7 +8997,8 @@ typedef struct httpasm_xdp_stats {
 int httpasm_server_xdp_stats(const httpasm_server *server, httpasm_xdp_stats *stats);
 
 /* Stops accepting, lets exchanges in flight finish for up to 5 seconds (deferred ones too, even
- * when their client is gone), closes every connection, and returns when every worker has
+ * when their client is gone; (M5's client, C5) and an upstream's requests, to the end of a content
+ * whose answer came first), closes every connection, and returns when every worker has
  * exited. A deferred exchange may still be answered after that (its answer is dropped, freed by
  * the next start or by httpasm_server_destroy). The server may be started again.
  * The listeners stop listening at once (shut before they are closed), even where another process
@@ -9200,7 +9234,7 @@ int httpasm_client_cancel(httpasm_client *client);
  * (httpasm_h3_response), DATA within its content-length (none for HEAD, 204, 304), trailers kept
  * apart (response->trailers). The request is held to HTTP/1.1's writer's field rules, to
  * HTTP/3's request rules (httpasm_h3_request: an https request needs an authority) and to the
- * server's SETTINGS_MAX_FIELD_SECTION_SIZE (HTTPASM_ERROR_HEAD_TOO_LARGE): refused,
+ * server's SETTINGS_MAX_FIELD_SECTION_SIZE (HTTPASM_ERROR_PEER_FIELD_LIMIT): refused,
  * -(HTTPASM_ERROR_RULE + rule), nothing sent. A malformed response - its head's rule, DATA past or
  * short of content-length or where none may come (HTTPASM_ERROR_CONTENT_LENGTH), a section past
  * 64 KiB (the interim ones' together too), 128 fields or QPACK's integers - fails the request alone,
@@ -9209,14 +9243,16 @@ int httpasm_client_cancel(httpasm_client *client);
  * limits) and the connection goes on; so does a request past max_response (-EMSGSIZE) or past
  * total_ms or the connect's timeout_ms without a datagram (-ETIMEDOUT), its stream cancelled
  * (H3_REQUEST_CANCELLED). -EAGAIN: the server did not process it (H3_REQUEST_REJECTED, or past its
- * GOAWAY) - safe to retry; -ECONNRESET: it reset the stream otherwise, or ended it before a final
- * answer. A GOAWAY that leaves the next request unprocessed closes the client once the call it
+ * GOAWAY) - safe to retry; -(HTTPASM_ERROR_STREAM_RESET + the code): it reset the stream otherwise;
+ * -ECONNRESET: it ended the stream before a final answer. A GOAWAY that leaves the next request
+ * unprocessed closes the client once the call it
  * came in ends (-ENOTCONN after); one found before anything is sent fails the call with
  * -ENOTCONN, nothing sent. The connection's end fails the call and closes the client: the
- * server's close (-ECONNRESET - but -ENOTCONN for one found before anything is sent, whatever ended
+ * server's close (-(HTTPASM_ERROR_CONNECTION_ENDED + its code), -ECONNRESET for one that is QUIC's own
+ * or a stateless reset - but -ENOTCONN for one found before anything is sent, whatever ended
  * the connection, once it carried a request: safe to retry), a
- * breach of HTTP/3's or QUIC's rules (-EPROTO: the connection closed with its code, frames out of
- * order H3_FRAME_UNEXPECTED ...), the idle timeout (-ETIMEDOUT). Footgun: between calls nothing runs a
+ * breach of HTTP/3's rules (-(HTTPASM_ERROR_PROTOCOL + the code the connection was closed with, for frames out of
+ * order H3_FRAME_UNEXPECTED ...) or of QUIC's (-EPROTO), the idle timeout (-ETIMEDOUT). Footgun: between calls nothing runs a
  * QUIC client - what the server sends waits in the socket and acknowledgments owed wait for the
  * next call - so one left idle past its idle timeout (30 s, or the server's shorter one) finds its
  * connection over at the next send.
@@ -9295,7 +9331,9 @@ int httpasm_client_timeout(httpasm_client *client, uint32_t timeout_ms);
  * HTTPASM_TLS_QUIC -, a server_name past 253 octets), -EAFNOSUPPORT (a family other than AF_INET
  * and AF_INET6), -ENOMEM, the socket's -errno, -ETIMEDOUT, -ECONNREFUSED (nothing listens - an
  * ICMP port unreachable - or no QUIC version in common), -ECONNRESET (the server closed, or reset
- * statelessly), -EPROTO (it broke QUIC's or HTTP/3's rules, or chose another protocol), or the TLS
+ * statelessly), -EPROTO (it broke QUIC's rules, or chose another protocol),
+ * -(HTTPASM_ERROR_CONNECTION_ENDED + the code) (its HTTP/3 closed the connection),
+ * -(HTTPASM_ERROR_PROTOCOL + the code) (it broke HTTP/3's rules), or the TLS
  * failure, -(HTTPASM_ERROR_TLS_ALERT + alert [+ HTTPASM_ERROR_TLS_PEER]). Footgun: WITHOUT a trust
  * store in tls, the engine proves the server holds its certificate's key, not who it is - check
  * httpasm_tls13_peer_certificates on httpasm_client_tls before sending what the wrong server must
@@ -9314,7 +9352,8 @@ httpasm_client *httpasm_client_connect_quic(const httpasm_address *address,
  * framing), each held to the rules httpasm_client_send holds one to. responses[i] is what
  * httpasm_client_send would have filled for requests[i], and responses[i].result that call's
  * answer: 0, a rule's refusal (nothing sent for it), a malformed answer's rule, -EAGAIN (not
- * processed: H3_REQUEST_REJECTED, or past a GOAWAY - safe to retry), -ECONNRESET (reset, ended
+ * processed: H3_REQUEST_REJECTED, or past a GOAWAY - safe to retry), -(HTTPASM_ERROR_STREAM_RESET +
+ * the code) (reset otherwise), -ECONNRESET (ended
  * unanswered, or not sent: past a GOAWAY that came before it opened), -EMSGSIZE (past max_response),
  * -ETIMEDOUT (httpasm_client_limit's total_ms - the whole call's here -, or the connect's timeout_ms
  * without a datagram: every request still open is cancelled, every one unopened fails unsent),
@@ -10224,11 +10263,13 @@ typedef enum httpasm_upstream_member_flags {
                                            CONNECT is refused (-EOPNOTSUPP). GOAWAY sends the streams the server
                                            did not take again on a new connection, as does
                                            REFUSED_STREAM; any other RST_STREAM fails its request with
-                                           -ECONNRESET ((C5) HTTP_1_1_REQUIRED with
+                                           -(HTTPASM_ERROR_STREAM_RESET + the code) ((C5) HTTP_1_1_REQUIRED with
                                            -HTTPASM_ERROR_HTTP11_REQUIRED, a GOAWAY's too, whose streams do not
                                            go again then); a malformed answer fails with
-                                           -(HTTPASM_ERROR_RULE + the rule), and a connection error of
-                                           the server's with -EPROTO (GOAWAY sent first) */
+                                           -(HTTPASM_ERROR_RULE + the rule), and what is on a connection
+                                           whose server broke HTTP/2's rules with -(HTTPASM_ERROR_PROTOCOL +
+                                           the code) (GOAWAY sent first). A request whose answer began goes
+                                           again in no case. */
     HTTPASM_UPSTREAM_MEMBER_H3 = 4      /* (M5's client, C4a) HTTP/3 (RFC 9114) over QUIC by prior
                                            knowledge, the address's port UDP's, under the options'
                                            quic and tls_options: .NET's RequestVersionExact 3.0
@@ -10494,7 +10535,10 @@ typedef struct httpasm_upstream_options {
                                            tries it meanwhile, on any worker; default 30000 */
     uint32_t try_duration_ms;           /* while no member can take a request, it is tried again
                                            every 250 ms for this long, then fails with
-                                           -ECONNREFUSED; default 5000 */
+                                           -ECONNREFUSED; default 5000. (M5's client, C5) One that a
+                                           connection failed under goes again, where it may, for as
+                                           long from its first attempt on: the time it waited for a
+                                           connection or a stream before that does not count */
     uint32_t max_connections;           /* per member and worker, idle ones included: past it,
                                            requests wait for one (and fail with -ETIMEDOUT after
                                            response_timeout_ms); default 64 */
@@ -10603,6 +10647,15 @@ int httpasm_upstream_in_use(const httpasm_upstream *upstream);
  * 0, or -EINVAL for a NULL upstream. */
 int httpasm_upstream_retire(httpasm_server *server, httpasm_upstream *upstream);
 
+/* (M5's client, C5) How large a request's head a member's server takes, as the last connection to it heard: HTTP/2's
+ * SETTINGS_MAX_HEADER_LIST_SIZE or HTTP/3's SETTINGS_MAX_FIELD_SECTION_SIZE, of a member that speaks both the smaller one, in the octets
+ * that the two protocols count: each field's name and value and 32 more, the pseudo-fields' too. UINT64_MAX: no server said so yet,
+ * or the last one named no limit; so for NULL, and for a member that the upstream does not have. A request past it ends with
+ * -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT), and this is the number to tell whoever wrote it. Over HTTP/2 the first
+ * requests on a new connection go by it too, for they leave before that server's own word comes; over HTTP/3 those in early data do, by
+ * what came with their session (RFC 9114 7.2.4.2). From any thread, while the caller holds its reference. */
+uint64_t httpasm_upstream_field_limit(const httpasm_upstream *upstream, uint32_t member);
+
 /* (M5's client, C4c) Where a raced member's HTTP/3 is (RFC 7838), said by the caller: at address, for the
  * alternative's max_age (30 days at most), in place of the member's own address - what an answer's
  * Alt-Svc says by itself of the origin's own host - none named, or tls_options' identity, its server_name where that
@@ -10699,14 +10752,23 @@ int httpasm_upstream_tunnel_authorize(httpasm_server *server, uint64_t tunnel, c
  *   -ETIMEDOUT     the response head, or a body's next octets, did not come in time (or the
  *                  request waited past response_timeout_ms for a connection - (C3a step 3) to
  *                  an HTTP/2 member, for a stream)
- *   -ECONNRESET    the upstream closed or reset the connection before the answer was whole
+ *   -ECONNRESET    the upstream closed or reset the connection before the answer was whole - (C5) or that happened to a request
+ *                  that could go again, and the servers it went to then refused it as -EAGAIN below says: the first may have
+ *                  done what it asks for
  *   -EPIPE         the same, met by a send
+ *   -(HTTPASM_ERROR_STREAM_RESET, HTTPASM_ERROR_CONNECTION_ENDED or HTTPASM_ERROR_PROTOCOL + an error code)  (M5's client, C5)
+ *                  over HTTP/2 or HTTP/3: the upstream broke the request off or ended the connection, or broke the
+ *                  protocol's rules, by that code
  *   -EMSGSIZE      the answer is larger than max_response
  *   -(HTTPASM_ERROR_PROXY + ...)  (M5's client, C5) the way through a proxy failed: the request may go another way
  *   -(HTTPASM_ERROR_RULE + a rule's HTTPASM_ERROR_*)  an invalid answer (its framing, its head, an interim 101, more
  *                  than 64 KiB of 1xx before it: HTTPASM_ERROR_HEAD_TOO_LARGE)
+ *   -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT)  (M5's client, C5) over HTTP/2 or HTTP/3: the request's fields come to
+ *                  more than the server takes (httpasm_upstream_field_limit says how much that is): nothing was sent, and
+ *                  the connection serves the others
  *   -EAGAIN        (M5's client, C5) every server it went to over HTTP/2 or HTTP/3 said that it had not processed it, the
- *                  first and three more, or until try_duration_ms passed: it may safely be sent again, whatever its method
+ *                  first and three more, however long each took to say so - or the first alone, for an upload whose content its
+ *                  caller has (httpasm_upstream_post_upload): it may safely be sent again, whatever its method
  *   -HTTPASM_ERROR_HTTP11_REQUIRED (M5's client, C5) the server wants the request over HTTP/1.1
  *   -ENOTCONN, -EBUSY (C5) the pinned connection the request named is gone, or its answer is not
  *                  whole yet: nothing was sent
@@ -10818,7 +10880,8 @@ typedef void (*httpasm_upstream_head)(void *context, httpasm_upstream_stream *st
 
 /* (C2) A streamed body's octets, on the worker: octets[0..length), valid until it returns, and status 0 (more to come),
  * 1 (the body's end: no call follows) or < 0 (the body failed - -ECONNRESET, -ETIMEDOUT, -ECANCELED, -EMSGSIZE,
- * -(HTTPASM_ERROR_RULE + a rule): no call follows). Pushed (the post without HTTPASM_UPSTREAM_STREAM_PULL): called as the worker
+ * -(HTTPASM_ERROR_RULE + a rule), (C5) an HTTP/2 or HTTP/3 error code behind HTTPASM_ERROR_STREAM_RESET and its two neighbours: no
+ * call follows). Pushed (the post without HTTPASM_UPSTREAM_STREAM_PULL): called as the worker
  * decodes the body, each time with what is there; a nonzero return pauses the connection's reads until
  * httpasm_upstream_resume (the return of a call with status != 0 is not read). Pulled: called once for each
  * httpasm_upstream_read, octets that read's buffer and length what was put in it - and once with no read waiting
@@ -10870,6 +10933,9 @@ const httpasm_field *httpasm_upstream_trailers(const httpasm_upstream_stream *st
  * DATA alone, its data in one frame at most, the last with END_STREAM - and the request's own content has all gone (a
  * GET's at its HEADERS): head() gets it whole, the body lent from the connection's input until it returns. Measured on
  * small answers against .NET's handler, streaming such a body cost a read posted back and an on_body call each time.
+ * (C5) Its trailers may be behind the data in that read, one HEADERS frame that ends the stream: so a server answers a unary
+ * gRPC call. Then too head() gets it whole, with them in the response - but for data past max_response, which streams. HTTP/3's
+ * answers go by the same rules.
  * Footgun: pushed, on_body's octets come as fast as the server sends - copy and return, or pause; a pause holds the
  * connection, which the server's own sending then waits on. */
 int httpasm_upstream_post_streamed(httpasm_server *server, httpasm_upstream *upstream, const httpasm_request *request,
@@ -10965,7 +11031,8 @@ typedef void (*httpasm_upstream_sent)(void *context, httpasm_upstream_piece *pie
  * connection's windows and given back once in them, the connection carrying other streams while this one waits for
  * pieces. The answer may come and stream while the upload still goes (the server's choice); if it ends first, the
  * stream is reset with CANCEL and the pieces held go back with -ECANCELED. Refused by the server (REFUSED_STREAM, or
- * past GOAWAY's last stream id) it goes again only while no piece went back - else it fails -ECONNRESET. With
+ * past GOAWAY's last stream id) it goes again only while no piece went back - (C5) else it ends -EAGAIN: nothing was done
+ * with it, and a caller that has its whole body still, or can make it once more, may post it anew. With
  * Expect: 100-continue a final answer first refuses the body as above, but the stream is reset with CANCEL and the
  * connection kept.
  * (C4b) To an HTTP/3 member it is a stream the same way, and a piece comes back later: QUIC reads its octets where they

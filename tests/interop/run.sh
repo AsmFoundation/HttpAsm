@@ -154,8 +154,9 @@
 #
 # And (M5's client, C5) gRPC over the HttpClient handler, the peer "dotnet_grpc": the suite's own classes HttpClientGrpcTests
 # (grpc-dotnet's client on HttpAsmHandler against grpc-dotnet's server on Kestrel: every kind of call, failures, deadlines, cancels),
-# HttpClientTrailerTests (the fields behind an answer, beside .NET's handler) and HttpClientConversationTests (a server that answers
-# while the request's content still goes, beside .NET's handler too), run from the built suite where .NET finds a msquic:
+# HttpClientTrailerTests (the fields behind an answer, beside .NET's handler), HttpClientConversationTests (a server that answers
+# while the request's content still goes, beside .NET's handler too) and HttpClientErrorCodeTests (the error code that ends a request,
+# which a program hears from both handlers alike), run from the built suite where .NET finds a msquic:
 # their HTTP/3 cases need one on Kestrel's side, and .NET's handler's, and the suite's own runs have none.
 #
 # And (M5's client, C5) HTTP authentication, the peer "auth": httpasm-auth (tests/interop/auth.c: refused, it answers the strongest
@@ -3053,14 +3054,14 @@ tls12_dotnet_h3() { :; }
 
 # ===== (M5's client, C5) gRPC over the HttpClient handler, and the trailers it lives by, over HTTP/3 too
 
-# peer_dotnet_grpc: the suite's three classes, from the built suite, a case each. A class that skipped anything found no msquic: that is
-# a peer which is not there, not a pass.
+# peer_dotnet_grpc: the suite's four classes, from the built suite, a case each. A class that skipped anything found no msquic: that is
+# a peer which is not there, not a pass. (The last of them skips nothing: without a msquic it asks our handler alone, as in the suite's own runs.)
 peer_dotnet_grpc() {
   local dotnet class log status suite="$here/tests/HttpAsm.Tests/bin/$config/net10.0/HttpAsm.Tests.dll"
   dotnet="$(command -v dotnet || echo "$HOME/.dotnet/dotnet")"
   [ -x "$dotnet" ] || { skip dotnet_grpc "no dotnet"; return; }
   [ -f "$suite" ] || { skip dotnet_grpc "the suite is not built: dotnet build tests/HttpAsm.Tests -c $config"; return; }
-  for class in HttpClientGrpcTests HttpClientTrailerTests HttpClientConversationTests; do
+  for class in HttpClientGrpcTests HttpClientTrailerTests HttpClientConversationTests HttpClientErrorCodeTests; do
     log="$(logname "dotnet_grpc: $class")"
     timeout 600 env ${HTTPASM_MSQUIC:+LD_LIBRARY_PATH="$HTTPASM_MSQUIC"} "$dotnet" "$suite" -class "HttpAsm.Tests.$class" > "$log" 2>&1
     status=$?

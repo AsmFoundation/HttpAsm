@@ -340,13 +340,14 @@ public sealed class HttpClientParityTests
     /// <param name="engine">Which engine is asked to send it.</param>
     /// <param name="name">A field's name.</param>
     /// <param name="value">Its value.</param>
+    /// <param name="why">The rule, as the message words it.</param>
     /// <returns>The test.</returns>
     [Theory]
-    [InlineData(HttpAsmClientEngine.Workers, "Upgrade", "websocket")]
-    [InlineData(HttpAsmClientEngine.Blocking, "Upgrade", "websocket")]
-    [InlineData(HttpAsmClientEngine.Workers, "X-Own", "a\u0001b")]
-    [InlineData(HttpAsmClientEngine.Blocking, "X-Own", "a\u0001b")]
-    public async Task RefusesWhatNoRequestMayHave(HttpAsmClientEngine engine, string name, string value)
+    [InlineData(HttpAsmClientEngine.Workers, "Upgrade", "websocket", "a field that only the handler may write")]
+    [InlineData(HttpAsmClientEngine.Blocking, "Upgrade", "websocket", "a field that only the handler may write")]
+    [InlineData(HttpAsmClientEngine.Workers, "X-Own", "a\u0001b", "a field's value has a control character")]
+    [InlineData(HttpAsmClientEngine.Blocking, "X-Own", "a\u0001b", "a field's value has a control character")]
+    public async Task RefusesWhatNoRequestMayHave(HttpAsmClientEngine engine, string name, string value, string why)
     {
         Platform.RequireLinuxX64();
         using var upstream = new ScriptedUpstream(_ => UpstreamReply.Ok("ok"));
@@ -358,7 +359,7 @@ public sealed class HttpClientParityTests
             HttpRequestException refused = await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, TestContext.Current.CancellationToken));
             Assert.Equal(HttpRequestError.Unknown, refused.HttpRequestError);
             Assert.Null(refused.InnerException);
-            Assert.Contains("refused the request: an HTTP rule was broken", refused.Message, StringComparison.Ordinal);
+            Assert.Contains($"refused the request: an HTTP rule was broken: {why}", refused.Message, StringComparison.Ordinal);
         }
 
         Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/after", TestContext.Current.CancellationToken));

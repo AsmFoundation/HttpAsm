@@ -10,7 +10,7 @@ with the answer. `HttpAsmHandler`, the handler for .NET's `HttpClient`, runs on 
 | `httpasm_exchange_send` | a request's handler: the worker that read the request sends it on | `done()` on that worker, where the exchange is answered at once |
 | `httpasm_upstream_post` | any thread | whole, to `done()` on the worker |
 | `httpasm_upstream_post_borrowed` | any thread, the body lent rather than copied | the same |
-| `httpasm_upstream_post_streamed` | any thread | the head first, then the body: pushed as it comes, or pulled into buffers the caller lends |
+| `httpasm_upstream_post_streamed` | any thread | the head first, then the body: pushed as it comes, or pulled into buffers the caller lends. What came behind it is told with its end |
 | `httpasm_upstream_post_upload` | any thread, the content following in pieces | as a streamed post's |
 
 A program that only sends creates a server that opens no listener (`HTTPASM_SERVER_NO_LISTEN`), whose workers run for
@@ -64,21 +64,52 @@ What a member speaks is its flags':
    head is read back and encoded with HPACK or QPACK on the worker, for that state is the connection's.
 5. **Answered.** The callbacks run on the worker with pointers into its buffers, valid until they return.
 
+**An answer that came in one read is told in one callback,** a streamed post's as well: `head()` has the content and the trailer
+fields behind it, and no stream follows. So servers send small answers, and every answer to a unary gRPC call. What is not surely whole streams:
+content in two frames, fields that a later read brings, a request whose own content still goes. The head is never held back for something that has yet
+to come.
+
 A request goes again on another connection only when it provably never left, when the server said it did not take it
 (HTTP/2's REFUSED_STREAM, HTTP/3's H3_REQUEST_REJECTED, a GOAWAY), or when it is idempotent and a connection that had
 answered before closed without an octet of its answer.
+
+It may do so for `try_duration_ms`, five seconds, and they count from its first attempt: however long it waited for a connection or a stream before that,
+it was tried nowhere. A burst goes whole through a server that ends its connections after so many requests each.
 
 A dial that fails is told apart from a connection that failed with the request on it: its errno has `HTTPASM_ERROR_CONNECT`
 added, so `-(HTTPASM_ERROR_CONNECT + ECONNRESET)` is a server that closed inside the TLS handshake, and `-ECONNRESET` one that
 closed before its answer was whole. Nothing of the request was sent on a connection that never was, whatever its method.
 
-Two bounds hold against a server that never comes to an answer:
+Over HTTP/2 and HTTP/3 most requests that fail end by an error code, and gRPC makes a call's status of it. So the error tells the code
+and whose it was, one number added to the other:
 
-- **Its word that it did not take a request counts three times.** The fourth ends the request with `-EAGAIN`: it may
+| The error | The code is |
+|---|---|
+| `-(HTTPASM_ERROR_STREAM_RESET + code)` | the server's, for this request: RST_STREAM, RESET_STREAM |
+| `-(HTTPASM_ERROR_CONNECTION_ENDED + code)` | the server's, for the connection: a GOAWAY that the close followed, HTTP/3's CONNECTION_CLOSE |
+| `-(HTTPASM_ERROR_PROTOCOL + code)` | ours, for a rule that the server broke: what it was told as the stream or the connection was ended |
+
+The codes that say what a caller may do have errors of their own, below: that nothing was done, and that the request is wanted over
+HTTP/1.1.
+
+**A server's limit for a request's fields is kept** (HTTP/2's SETTINGS_MAX_HEADER_LIST_SIZE, HTTP/3's SETTINGS_MAX_FIELD_SECTION_SIZE).
+One past it fails alone, with `HTTPASM_ERROR_PEER_FIELD_LIMIT` and nothing sent, for a server that holds to its limit may end the
+connection, and every other request on it. The first requests on a connection leave before its server has said anything: over HTTP/2
+they go by what the member's last connection heard, over HTTP/3 those in early data by what came with their session.
+`httpasm_upstream_field_limit` tells the number.
+
+Three bounds hold against a server that never comes to an answer:
+
+- **Its word that it did not take a request counts three times,** however long it takes to say so. The fourth ends the request with `-EAGAIN`: it may
   safely be sent again, whatever its method. The members that could not be reached are not counted, so a request still
-  finds the one of a group that lives.
+  finds the one of a group that lives. An upload whose pieces went back to its caller ends so at the first such word, for
+  only the caller can send its content again. A request that had gone again because its connection broke ends with `-ECONNRESET`
+  instead: what that first server did with it nobody knows.
 - **Its interim answers (1xx) may come to 64 KiB** before one final answer, as much as a head may. Past that the request
   fails with `HTTPASM_ERROR_HEAD_TOO_LARGE`.
+- **It has to read its acknowledgments.** An HTTP/2 server that sends SETTINGS or PING on and on and reads none of the
+  answers would have the client hold them without an end. Once a thousand were written and the first of them could not
+  leave, the connection ends with `ENHANCE_YOUR_CALM`. A server that reads may ping as often as it likes.
 
 ## Where a post goes
 
@@ -119,7 +150,9 @@ bursts keeps as many as its largest burst had requests.
 - **HTTP/2 and HTTP/3:** one connection to a member on each worker that sends to it. With `HTTPASM_UPSTREAM_ONE_WORKER`
   every post of the upstream goes to one worker, so there is one connection per origin, as .NET's handler keeps:
   `HttpAsmHandler`'s default, cheaper a request in every scenario measured. Requests past the server's stream limit
-  wait for a stream, or open another connection (`HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS`, `_HTTP3_`).
+  wait for a stream, or open another connection (`HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS`, `_HTTP3_`). An HTTP/2 server
+  says its limit in its first frame; until that is there a hundred streams open at most, the number that RFC 9113 asks every
+  server to allow.
 - **A dial that requests share outlives the one that began it by five seconds at most.** Requests that come while an HTTP/2 or HTTP/3 connection to their
   server is on its way wait for that one. When the request that began it is cancelled it goes on, for it may serve the others yet, or whoever comes next. One that hangs
   ends after five seconds all the same. That is nobody's failure: the requests that wait begin another, and none of them hears of it. .NET's handler has the
@@ -136,11 +169,19 @@ bursts keeps as many as its largest burst had requests.
   has that much to say is closed.
 - **A stream the server stalls fails alone,** at its own response window; a connection silent through a whole window is
   taken for dead, and its waiting requests go to a new one.
+- **A connection stays until the last content is with its server.** A server may answer before it has read a request's content, and what was taken of it goes on over HTTP/2
+  and HTTP/3. The keep-alive begins behind that, and neither a GOAWAY nor the end of `lifetime_ms` closes the connection before. A server that takes nothing more is left after five
+  seconds, or after `keepalive_ms` where that is longer. One that is gone is left at once: over HTTP/2 its connection ends with it, over HTTP/3 its port refuses two probes in a row.
+- **An HTTP/2 connection closes in stages where the end of a content may be on its way.** Closed at once, the kernel would answer the server's next `WINDOW_UPDATE`
+  with a reset and drop what it still had to send. So the FIN goes behind the content, what comes is discarded, and the connection is gone once the server has closed.
 - **A reader that waits holds back its own stream:** a streamed body's window is granted back as its reader takes octets,
   while the connection's other streams go on.
 - **An answer whose end came before its reader** leaves its connection and waits on the worker with what it holds. Reads
   take that as usual, the last one with the end. Until its final status was told a drain or a cancel ends it there, and
   so does the worker's own end.
+- **Trailer fields wait with the end.** They lie where they came, HTTP/1.1's in the connection's input, HTTP/2's and HTTP/3's in a block of
+  the stream's, until the caller's last callback. That one may ask for them (`httpasm_upstream_trailers`), and nobody else: once it returned
+  they are gone.
 
 ## What a worker keeps of an upstream
 

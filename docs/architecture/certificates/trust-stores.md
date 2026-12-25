@@ -19,15 +19,19 @@ and key; HttpAsm keeps the whole certificate, so its extensions are at hand for 
 |---|---|
 | `httpasm_trust_store_init`, `_add`, `_add_pem` | in the caller's room (`httpasm_trust_store_room` sizes it) |
 | `httpasm_trust_store_load` | the PEM files and directories named, in memory the library allocates to fit them exactly |
-| `httpasm_trust_store_load_first` | the first of a list of bundles, else of directories, as `SSL_CERT_FILE` and `SSL_CERT_DIR` allow |
+| `httpasm_trust_store_load_first` | the first of a list of bundles that reads, and a list of directories, but for what `SSL_CERT_FILE` and `SSL_CERT_DIR` put in their place |
 | `httpasm_trust_store_load_system` | the system's trust: the distributions' bundles in Go's order - Debian and Ubuntu's `/etc/ssl/certs/ca-certificates.crt`, Fedora's, openSUSE's, CentOS's, Alpine's - and their directories |
 
-- **`SSL_CERT_FILE` and `SSL_CERT_DIR` choose** when set, read with `secure_getenv`, so a setuid program
-  ignores them: the first names the file that is read in the place of the bundles, the second folders that are read
-  besides.
-- **Footgun:** where a file was read and `SSL_CERT_DIR` is not set, no folder is. A root put beside the bundle, as a
-  file in `/etc/ssl/certs`, is trusted by OpenSSL (under its hash's name), Go and .NET, and not here until
-  the bundle is made anew (`update-ca-certificates`) or `SSL_CERT_DIR` names the folder.
+- **The system's trust is a file and directories, and both count,** as they do for OpenSSL, .NET and Go: a container's mount puts a root beside
+  the bundle, not into it. `SSL_CERT_FILE` names another file and `SSL_CERT_DIR` other directories, each in the place of its own half
+  whatever it names; one that is set to nothing names none. Both are read with `secure_getenv`, so a setuid program ignores them.
+- **Neither variable takes the other half away.** Debian's bundle is a file of `/etc/ssl/certs`, and goes on counting where `SSL_CERT_DIR` names
+  another directory, as it does for Go. For OpenSSL and .NET it does so wherever OpenSSL's own `cert.pem` leads to the bundle: on Debian 12 and 13,
+  Ubuntu 24.04, Alpine 3.22, Fedora 42 and Rocky Linux 9, but not on Ubuntu 22.04 or openSUSE Leap 15.6. Roots of one's own and no other are what
+  both variables together say, or `httpasm_trust_store_load`.
+- **Nothing in a directory holds a load up or fails it:** a pipe, a device, a file past 64 MiB and one whose PEM is malformed are left out. A link to
+  another file of the same directory is passed over, since that one is read itself: Debian's has every root by its name and by its hash's.
+- **No root at all is an error (-3),** never an empty store: with one a program hears `unknown_ca` of every server, and nothing that says why.
 - **A damaged bundle trusts nothing:** a file whose PEM is malformed fails the load.
 - **Footgun:** `_load_system` reads the files on every call. Load once and keep the store.
 - **Footgun:** `httpasm_trust_store_free` frees only a store the library loaded, never one built in the

@@ -36,14 +36,11 @@ namespace HttpAsm.Tests;
 [Trait("Heap", "checked")]
 public sealed unsafe class UpstreamH2Tests
 {
-    /// <summary>-ECONNRESET: the server reset the stream, or closed the connection under it.</summary>
+    /// <summary>-ECONNRESET: the server closed the connection under the request, and gave no code.</summary>
     private const int Econnreset = -104;
 
     /// <summary>-EAGAIN: every server said that it had not processed the request.</summary>
     private const int Eagain = -11;
-
-    /// <summary>-EPROTO: a connection error of the server's (our GOAWAY went), or a stream's broken rule.</summary>
-    private const int Eproto = -71;
 
     /// <summary>-ETIMEDOUT: the response window passed.</summary>
     private const int Etimedout = -110;
@@ -430,7 +427,7 @@ public sealed unsafe class UpstreamH2Tests
 
     /// <summary>
     /// RST_STREAM(REFUSED_STREAM) says the server did not process the request (RFC 9113 8.7): it goes again, on the
-    /// same connection as a new stream, and is answered; any other code fails its request with -ECONNRESET, and the
+    /// same connection as a new stream, and is answered; any other code fails its request with that code, and the
     /// connection's other streams are answered as usual.
     /// </summary>
     [Fact]
@@ -470,7 +467,7 @@ public sealed unsafe class UpstreamH2Tests
             resetCall.Wait();
             plainCall.Wait();
             Assert.Equal("again", refusedCall.BodyText);
-            Assert.Equal(Econnreset, resetCall.Error);
+            Assert.Equal(CodeError.Reset(H2Peer.InternalError), resetCall.Error);
             Assert.Equal("plain", plainCall.BodyText);
             Assert.Equal(1, origin.Connections);
             origin.AssertNoFailures();
@@ -629,6 +626,112 @@ public sealed unsafe class UpstreamH2Tests
     }
 
     /// <summary>
+    /// (M5's client, C5) -EAGAIN promises that no server did anything with a request. One whose connection broke under it goes again, where its method may, but what that server had done with it by then
+    /// nobody knows: refused by every other it ends with -ECONNRESET, whether one had refused it before that or none. (The fuzzer h3_client found it told -EAGAIN.)
+    /// </summary>
+    /// <param name="refusedBefore">The server refuses it once before the connection breaks under it.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PromisesNothingForAServerThatLeft(bool refusedBefore)
+    {
+        Platform.RequireLinuxX64();
+        int asked = 0;
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                if (request.Pseudo(":path") == "/first")
+                {
+                    peer.Respond(request.Stream, 200, "served"u8.ToArray());
+                    continue;
+                }
+
+                if (++asked == (refusedBefore ? 2 : 1))
+                {
+                    return;                                 // (the connection closes, and says nothing of the request)
+                }
+
+                peer.SendU32(H2Peer.RstStream, request.Stream, H2Peer.RefusedStream);
+            }
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            H2Call first = engine.Send(upstream, "GET", "/first");
+            first.Wait();
+            Assert.Equal("served", first.BodyText);
+            H2Call again = engine.Send(upstream, "GET", "/again");
+            again.Wait();
+            Assert.Equal((Econnreset, 5), (again.Error, asked));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) The same where the connection that broke spoke HTTP/1.1. Of a group of two, asked in turn, the server of HTTP/1.1 answers one request, takes the next and is gone for good; the one of HTTP/2 refuses that
+    /// four times.
+    /// </summary>
+    [Fact]
+    public void PromisesNothingForAServerOfHttp1ThatLeft()
+    {
+        Platform.RequireLinuxX64();
+        int refused = 0;
+        using var refuses = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            while (peer.ReadRequest() is { } request)
+            {
+                refused += request.Pseudo(":path") == "/again" ? 1 : 0;
+                peer.SendU32(H2Peer.RstStream, request.Stream, H2Peer.RefusedStream);
+            }
+        });
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        bool taken = false;
+        var leaves = new Thread(() =>
+        {
+            using Socket socket = listener.AcceptSocket();
+            listener.Stop();                                // (whoever dials again is refused)
+            _ = RawUpstream.ReadHead(socket);
+            socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nserved"u8);
+            taken = RawUpstream.TryReadHead(socket, out string head, out _) && head.StartsWith("GET /again ", StringComparison.Ordinal);
+        });
+        leaves.Start();
+        var group = stackalloc UpstreamMember[2];
+        group[0] = new UpstreamMember { Address = HttpAsmAddress.Loopback(port) };
+        group[1] = new UpstreamMember { Address = HttpAsmAddress.Loopback(refuses.Port), Flags = UpstreamAbi.MemberH2c };
+        var options = new UpstreamOptions { Members = group, MemberCount = 2, Policy = UpstreamAbi.RoundRobin };
+        int error = 0;
+        nint upstream = Native.UpstreamCreate(&options, &error);
+        Assert.NotEqual(0, upstream);
+        try
+        {
+            using var engine = new H2Engine();
+            H2Call first = engine.Send(upstream, "GET", "/first");
+            first.Wait();
+            Assert.Equal((0, "served"), (first.Error, first.BodyText));
+            H2Call again = engine.Send(upstream, "GET", "/again");
+            again.Wait();
+            Assert.Equal((Econnreset, 4), (again.Error, refused));
+            leaves.Join();
+            Assert.True(taken);
+            refuses.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
     /// (M5's client, C5) The three times more are of what servers said, not of the servers that were not there: a request that found four members of its group dead is refused by the fifth
     /// three times, and answered at the fourth.
     /// </summary>
@@ -678,10 +781,10 @@ public sealed unsafe class UpstreamH2Tests
     }
 
     /// <summary>
-    /// (M5's client, C5) A server that takes its time to say that it did not process a request may outlast the try window: the request ends then with the same -EAGAIN, asked once.
+    /// (M5's client, C5) A server may take its time to say that it did not process a request, each time longer than the try window: it is asked three times more all the same, for what it says is what counts. (Until 2026-12-25 it was asked once.)
     /// </summary>
     [Fact]
-    public void EndsUnprocessedWithItsTryWindow()
+    public void AsksAgainHoweverLongTheServerTakesToRefuse()
     {
         Platform.RequireLinuxX64();
         int asked = 0;
@@ -702,7 +805,279 @@ public sealed unsafe class UpstreamH2Tests
             H2Call call = engine.Send(upstream, "GET", "/");
             call.Wait();
             Assert.Equal(Eagain, call.Error);
-            Assert.Equal(1, asked);
+            Assert.Equal(4, asked);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A request that waited for a stream was tried nowhere, however long that took: when its connection takes no more, by a GOAWAY or by its end, it goes over the next one, whatever its method. (Until 2026-12-25 it failed where it
+    /// had waited longer than the try window, which is five seconds in the HttpClient handler.)
+    /// </summary>
+    /// <param name="says">The server sends a GOAWAY and answers the stream it has; else it closes the connection without a word, and the request on it had its try window.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MovesWhatWaitedToTheNextConnection(bool says)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, number) =>
+        {
+            peer.Handshake((3, 1));                                         // SETTINGS_MAX_CONCURRENT_STREAMS
+            if (number == 1)
+            {
+                peer.Respond(peer.Next().Stream, 200, "first"u8.ToArray());
+                H2Request held = peer.Next();
+                Pause.AtLeast(300);
+                if (!says)
+                {
+                    return;
+                }
+
+                peer.SendGoAway(held.Stream, H2Peer.NoError);
+                peer.Respond(held.Stream, 200, "held"u8.ToArray());
+                peer.WaitForClose();
+                return;
+            }
+
+            while (peer.ReadRequest() is { } request)
+            {
+                peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes(request.Pseudo(":path")));
+            }
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with { TryDurationMs = 100 });
+        try
+        {
+            H2Call first = engine.Send(upstream, "GET", "/first");
+            first.Wait();
+            Assert.Equal((0, "first"), (first.Error, first.BodyText));
+            H2Call held = engine.Send(upstream, "GET", "/held");
+            H2Call[] waits = [.. Enumerable.Range(0, 5).Select(i => engine.Send(upstream, "POST", $"/{i}", "content"u8.ToArray()))];
+            held.Wait();
+            Assert.Equal(says ? (0, "held") : (Econnreset, ""), (held.Error, held.BodyText));
+            for (int i = 0; i < waits.Length; i++)
+            {
+                waits[i].Wait();
+                Assert.Equal((i, 0, $"/{i}"), (i, waits[i].Error, waits[i].BodyText));
+            }
+
+            Assert.Equal(2, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) Nor does its wait count against a request that had its stream at last and lost it: the connection, which had answered others, closes under it without a word, so a GET goes again (RFC 9110 9.2.2), however long ago it came.
+    /// </summary>
+    [Fact]
+    public void SendsAgainWhatWaitedForTheStreamItLost()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, number) =>
+        {
+            peer.Handshake((3, 1));                                         // SETTINGS_MAX_CONCURRENT_STREAMS
+            while (peer.ReadRequest() is { } request)
+            {
+                string path = request.Pseudo(":path")!;
+                if (path == "/held")
+                {
+                    Pause.AtLeast(300);
+                }
+                else if (path == "/waits" && number == 1)
+                {
+                    return;                                                 // (and the connection closes)
+                }
+
+                peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes($"{number} {path}"));
+            }
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with { TryDurationMs = 100 });
+        try
+        {
+            H2Call first = engine.Send(upstream, "GET", "/first");          // (its answer comes behind the server's SETTINGS)
+            first.Wait();
+            H2Call held = engine.Send(upstream, "GET", "/held"), waits = engine.Send(upstream, "GET", "/waits");
+            held.Wait();
+            waits.Wait();
+            Assert.Equal(("1 /first", "1 /held", 0, "2 /waits"), (first.BodyText, held.BodyText, waits.Error, waits.BodyText));
+            Assert.Equal(2, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) The window begins once: a GET whose connections close under it, one after the other and each 60 ms behind it, goes again over the next while its first 100 ms last, and hears the failure then. Four connections that had
+    /// answered before are there for it.
+    /// </summary>
+    [Fact]
+    public void BeginsItsTryWindowOnce()
+    {
+        Platform.RequireLinuxX64();
+        const int Open = 4;
+        int lost = 0;
+        using var held = new Holds();
+        using var origin = new RawH2Origin((peer, index) => ServeHeld(peer, index, held, request =>
+        {
+            if (request.Pseudo(":path") != "/lost")
+            {
+                return true;
+            }
+
+            Interlocked.Increment(ref lost);
+            Pause.AtLeast(60);
+            return false;
+        }));
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with { Flags = o.Flags | UpstreamAbi.MultipleHttp2Connections, MaxConnections = Open, TryDurationMs = 100 });
+        try
+        {
+            H2Call[] all = new H2Call[Open];
+            for (int i = 0; i < Open; i++)
+            {
+                all[i] = engine.Send(upstream, "GET", $"/held/{i}");
+                Assert.Equal(i + 1, held.Arrived($"/held/{i}"));
+            }
+
+            for (int i = 0; i < Open; i++)
+            {
+                held.Release($"/held/{i}");
+                all[i].Wait();
+                Assert.Equal((0, $"{i + 1} /held/{i}"), (all[i].Error, all[i].BodyText));
+            }
+
+            H2Call call = engine.Send(upstream, "GET", "/lost");
+            call.Wait();
+            Assert.Equal(Econnreset, call.Error);
+            Assert.InRange(lost, 1, 2);                                     // (twice, unless this machine took 100 ms for the first)
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) So does one that was tried before: its connection to the first member broke under it, it waited for a stream at the second for longer than its try window, and that one's GOAWAY sends it on. What it met before the wait says
+    /// nothing against another connection.
+    /// </summary>
+    [Fact]
+    public void MovesWhatWasTriedAndWaitedThenToTheNextConnection()
+    {
+        Platform.RequireLinuxX64();
+        using var broken = new RawH2Origin((peer, number) =>
+        {
+            peer.Handshake((3, 1));
+            while (peer.ReadRequest() is { } request)
+            {
+                if (number == 1 && request.Pseudo(":path") == "/tried")
+                {
+                    return;                                                 // (the connection closes under it)
+                }
+
+                peer.Respond(request.Stream, 200, "one"u8.ToArray());
+            }
+        });
+        using var full = new RawH2Origin((peer, number) =>
+        {
+            peer.Handshake((3, 1));
+            while (peer.ReadRequest() is { } request)
+            {
+                if (number == 1 && request.Pseudo(":path") == "/held")
+                {
+                    Pause.AtLeast(400);
+                    peer.SendGoAway(request.Stream, H2Peer.NoError);
+                }
+
+                peer.Respond(request.Stream, 200, "two"u8.ToArray());
+            }
+        });
+        UpstreamMember* group = stackalloc UpstreamMember[2];
+        group[0] = new UpstreamMember { Address = HttpAsmAddress.Loopback(broken.Port), Flags = UpstreamAbi.MemberH2c };
+        group[1] = new UpstreamMember { Address = HttpAsmAddress.Loopback(full.Port), Flags = UpstreamAbi.MemberH2c };
+        var options = new UpstreamOptions { Members = group, MemberCount = 2, Policy = UpstreamAbi.RoundRobin, TryDurationMs = 150 };
+        int error = 0;
+        nint upstream = Native.UpstreamCreate(&options, &error);
+        Assert.NotEqual(0, upstream);
+        try
+        {
+            using var engine = new H2Engine();
+            foreach (string body in new[] { "one", "two", "one" })          // (each member's turn; the next one is the second's)
+            {
+                H2Call warm = engine.Send(upstream, "GET", "/warm");
+                warm.Wait();
+                Assert.Equal((0, body), (warm.Error, warm.BodyText));
+            }
+
+            H2Call held = engine.Send(upstream, "GET", "/held");
+            Pause.AtLeast(50);
+            H2Call tried = engine.Send(upstream, "GET", "/tried");
+            held.Wait();
+            tried.Wait();
+            Assert.Equal((0, "two", 0), (held.Error, held.BodyText, tried.Error));
+            Assert.Contains(tried.BodyText, new[] { "one", "two" });
+            broken.AssertNoFailures();
+            full.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A burst goes whole through a server that retires each connection after its twentieth request, as nginx does after its thousandth: what waits moves from one to the next for as long as that takes, here some ten times the try
+    /// window. (What had begun there and was left out is counted: UH2_UNSERVED_AGAIN times. The client begins up to a hundred streams on a new connection before it has heard how many there may be.)
+    /// </summary>
+    [Fact]
+    public void GoesThroughAServerThatRetiresItsConnections()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((3, 1));                                         // SETTINGS_MAX_CONCURRENT_STREAMS
+            for (int i = 1; i <= 20 && peer.ReadRequest() is { } request; i++)
+            {
+                Pause.AtLeast(10);
+                if (i == 20)
+                {
+                    peer.SendGoAway(request.Stream, H2Peer.NoError);
+                }
+
+                peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes(request.Pseudo(":path")));
+            }
+
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with { TryDurationMs = 60 });
+        try
+        {
+            H2Call first = engine.Send(upstream, "GET", "/first");          // (its answer comes behind the server's SETTINGS: from here on one goes at a time)
+            first.Wait();
+            Assert.Equal((0, "/first"), (first.Error, first.BodyText));
+            H2Call[] calls = [.. Enumerable.Range(0, 59).Select(i => engine.Send(upstream, "POST", $"/{i}", "content"u8.ToArray()))];
+            for (int i = 0; i < calls.Length; i++)
+            {
+                calls[i].Wait();
+                Assert.Equal((i, 0, $"/{i}"), (i, calls[i].Error, calls[i].BodyText));
+            }
+
+            Assert.Equal(3, origin.Connections);
             origin.AssertNoFailures();
         }
         finally
@@ -928,6 +1303,128 @@ public sealed unsafe class UpstreamH2Tests
             Assert.Equal("/a", a.BodyText);
             Assert.Equal("/b", b.BodyText);
             Assert.Equal(multiple ? 2 : 1, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (C5) 250 requests at once for a server that is new: until it said its limit a hundred of them are streams, however many it allows, for the 101st would be refused by one that allows a hundred, and an upload whose pieces went back
+    /// to their caller could not go again. Its SETTINGS free the rest: all of them where it names no limit, or one that is higher; as many as streams end where it allows no more; and with
+    /// HTTPASM_UPSTREAM_MULTIPLE_HTTP2_CONNECTIONS a second connection takes the next hundred, and a third the last fifty, before anything was answered. (Until 2026-12-25 every request was a stream at once, and a second connection that
+    /// was given more than its server's limit opened no third.)
+    /// </summary>
+    /// <param name="limit">What the server allows; null: it does not say.</param>
+    /// <param name="multiple">The flag.</param>
+    /// <param name="connections">The connections that it takes.</param>
+    /// <param name="late">Only the first hundred come before the connection is open; the others once those are streams, and before the SETTINGS.</param>
+    [Theory]
+    [InlineData(null, false, 1, false)]
+    [InlineData(200, false, 1, false)]
+    [InlineData(100, false, 1, false)]
+    [InlineData(null, true, 1, false)]
+    [InlineData(200, true, 2, false)]
+    [InlineData(100, true, 3, false)]
+    [InlineData(null, true, 1, true)]
+    [InlineData(100, true, 3, true)]
+    public void OpensAHundredStreamsUntilItKnowsTheLimit(int? limit, bool multiple, int connections, bool late)
+    {
+        Platform.RequireLinuxX64();
+        const int Requests = 250;
+        using var all = new CountdownEvent(Requests);
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            int most = limit ?? Requests, mine = multiple ? Math.Min(most, Requests - most * (index - 1)) : Requests;     // (the streams at once, and those in all)
+            var streams = new List<int>();
+            void Take(int count)
+            {
+                while (streams.Count < count)
+                {
+                    streams.Add(peer.ExpectFrame(H2Peer.Headers).Stream);
+                    all.Signal();
+                }
+            }
+
+            peer.ReadPreface();
+            Take(Math.Min(100, mine));
+            Assert.True(peer.NoFrameFor(H2Peer.Headers, 200), $"connection {index} opened more streams before it knew how many it may");
+            peer.SendSettings(limit is null ? [] : [(3, (uint)most)]);
+            Take(Math.Min(most, mine));
+            Assert.True(peer.NoFrameFor(H2Peer.Headers, 200), $"connection {index} opened more streams than it may");
+            Assert.True(!multiple || all.Wait(20_000), "some requests found no connection");
+            for (int next = 0; next < mine; next++)
+            {
+                peer.Respond(streams[next], 200, "ok"u8.ToArray());
+                Take(Math.Min(streams.Count + 1, mine));                            // (the stream that ended is the next one's)
+            }
+
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with { Flags = o.Flags | (multiple ? UpstreamAbi.MultipleHttp2Connections : 0) });
+        try
+        {
+            var calls = new List<H2Call>();
+            using (engine.Gather())
+            {
+                calls.AddRange(Enumerable.Range(0, late ? 100 : Requests).Select(_ => engine.Send(upstream, "GET", "/")));
+            }
+
+            if (late)
+            {
+                Assert.True(SpinWait.SpinUntil(() => all.CurrentCount <= Requests - 100, 10_000), "the first hundred never were streams");
+                calls.AddRange(Enumerable.Range(0, Requests - 100).Select(_ => engine.Send(upstream, "GET", "/")));
+            }
+
+            foreach (H2Call call in calls)
+            {
+                call.Wait();
+                Assert.Equal((0, "ok"), (call.Error, call.BodyText));
+            }
+
+            Assert.Equal(connections, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) The first SETTINGS end the hundred streams that a client opens unasked, and later ones that say nothing of the streams leave their limit as it was (RFC 9113 6.5: each parameter replaces its own value, and no other): one at a time
+    /// here, before and after.
+    /// </summary>
+    [Fact]
+    public void KeepsTheStreamLimitThroughOtherSettings()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((3, 1));                                         // SETTINGS_MAX_CONCURRENT_STREAMS
+            peer.Respond(peer.Next().Stream, 200, "first"u8.ToArray());
+            peer.SendSettings((4, 70_000));                                 // SETTINGS_INITIAL_WINDOW_SIZE
+            peer.Sync();
+            H2Request one = peer.Next();
+            Assert.True(peer.NoFrameFor(H2Peer.Headers, 200), "a second stream beside the only one that the server allows");
+            peer.Respond(one.Stream, 200, "one"u8.ToArray());
+            peer.Respond(peer.Next().Stream, 200, "two"u8.ToArray());
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            H2Call first = engine.Send(upstream, "GET", "/");
+            first.Wait();
+            H2Call one = engine.Send(upstream, "GET", "/"), two = engine.Send(upstream, "GET", "/");
+            one.Wait();
+            two.Wait();
+            Assert.Equal(("first", "one", "two"), (first.BodyText, one.BodyText, two.BodyText));
+            Assert.Equal(1, origin.Connections);
             origin.AssertNoFailures();
         }
         finally
@@ -1707,8 +2204,8 @@ public sealed unsafe class UpstreamH2Tests
     /// <summary>
     /// (C3a step 2) A pulled body goes into the buffers httpasm_upstream_read lends - every on_body call names the read's
     /// own buffer, never more than its room - as the origin sends within the windows: the stream's 64 KiB, granted back
-    /// only for octets a read took, each grant a quarter of the window or more, all of them together no more than the
-    /// body and no less than what the origin needed past its first window.
+    /// only for octets a read took, (C4h) or for the room of the read that waits, each grant a quarter of the window or more, all of them together no
+    /// more than the body and that room, and no less than what the origin needed past its first window.
     /// </summary>
     [Fact]
     public void PullsAStreamedBodyIntoTheReadersBuffers()
@@ -1739,7 +2236,7 @@ public sealed unsafe class UpstreamH2Tests
             Assert.All(call.Calls, c => Assert.InRange(c.Length, 0, 10_000));
             Assert.True(done.Wait(10_000, TestContext.Current.CancellationToken), "the origin never finished");
             Assert.All(grants, g => Assert.True(g >= 16384, $"a grant of {g}"));
-            Assert.InRange(grants.Sum(g => (long)g), 200_000 - 65536, 200_000);
+            Assert.InRange(grants.Sum(g => (long)g), 200_000 - 65536, 200_000 + 10_000);
             origin.AssertNoFailures();
         }
         finally
@@ -1914,10 +2411,10 @@ public sealed unsafe class UpstreamH2Tests
 
     /// <summary>
     /// (C3a step 2) A failure meets a streamed body's reader where it waits: one that waits on the server hears it at
-    /// once (pushed and running: on_body(NULL, 0, -ECONNRESET); a read taken: its buffer, no octets); one that waits on
+    /// once (pushed and running: on_body(NULL, 0, the error); a read taken: its buffer, no octets); one that waits on
     /// its caller - paused, or no read taken - hears it after what the stream holds, as it would meet an HTTP/1.1
-    /// connection's reset behind the octets the kernel holds. Each mode: the server's RST_STREAM (CANCEL), or (closed)
-    /// its connection's end. A read that gets what it wants - any octet, or a fill read's whole room - is answered with
+    /// connection's reset behind the octets the kernel holds. Each mode: the server's RST_STREAM (CANCEL: (C5) the code is
+    /// told), or (closed) its connection's end (-ECONNRESET). A read that gets what it wants - any octet, or a fill read's whole room - is answered with
     /// it and the failure left for the next; one short of it gets the failure (a fill read's octets dropped). A resume
     /// delivers the held octets, then the failure on its own - or, paused again by them, at the next resume.
     /// </summary>
@@ -2009,19 +2506,20 @@ public sealed unsafe class UpstreamH2Tests
                 Assert.Equal("after", after.WholeBody);
             }
 
+            int failure = mode == "closed" ? Econnreset : CodeError.Reset(H2Peer.Cancel);
             switch (mode)
             {
                 case "plain" or "closed":
                     Assert.Equal((15000, 0), call.Read(15_000));
                     Assert.Equal((5000, 0), call.Read(15_000));
-                    Assert.Equal((0, Econnreset), call.Read(15_000));
+                    Assert.Equal((0, failure), call.Read(15_000));
                     break;
                 case "fill":
-                    Assert.Equal((0, Econnreset), call.Read(30_000, fill: true));
+                    Assert.Equal((0, failure), call.Read(30_000, fill: true));
                     break;
                 case "full-fill":
                     Assert.Equal((20000, 0), call.Read(20_000, fill: true));
-                    Assert.Equal((0, Econnreset), call.Read(100));
+                    Assert.Equal((0, failure), call.Read(100));
                     break;
                 case "pushed":
                     Assert.Equal(0, call.Resume());
@@ -2033,21 +2531,21 @@ public sealed unsafe class UpstreamH2Tests
                     Assert.Equal(0, call.Resume());
                     break;
                 case "empty":
-                    Assert.Equal((0, Econnreset), call.Read(100));
+                    Assert.Equal((0, failure), call.Read(100));
                     break;
                 case "reading":
-                    Assert.Equal((0, Econnreset), call.WaitRead());
+                    Assert.Equal((0, failure), call.WaitRead());
                     break;
             }
 
-            Assert.Equal(Econnreset, call.WaitEnd());
+            Assert.Equal(failure, call.WaitEnd());
             (int, int)[] expected = mode switch
             {
-                "plain" or "closed" => [(15000, 0), (5000, 0), (0, Econnreset)],
-                "full-fill" => [(20000, 0), (0, Econnreset)],
-                "pushed" or "pushed-on" => [(16384, 0), (3616, 0), (0, Econnreset)],
-                "paused-empty" or "pushed-now" => [(16384, 0), (0, Econnreset)],
-                _ => [(0, Econnreset)],
+                "plain" or "closed" => [(15000, 0), (5000, 0), (0, failure)],
+                "full-fill" => [(20000, 0), (0, failure)],
+                "pushed" or "pushed-on" => [(16384, 0), (3616, 0), (0, failure)],
+                "paused-empty" or "pushed-now" => [(16384, 0), (0, failure)],
+                _ => [(0, failure)],
             };
             Assert.Equal(expected, call.Calls.Select(c => (c.Length, c.Status)));
             if (mode == "reading")
@@ -2127,11 +2625,13 @@ public sealed unsafe class UpstreamH2Tests
         Platform.RequireLinuxX64();
         byte[] body = Pattern(1000);
         var synced = new ManualResetEventSlim();
+        var heard = new ManualResetEventSlim();
         using var origin = new RawH2Origin((peer, _) =>
         {
             peer.Handshake();
             int s = peer.Next().Stream;
             peer.SendHeaders(s, false, (":status", "200"));
+            Assert.True(heard.Wait(10_000), "the head never came");         // (all of it in one read would be a whole answer: UpstreamTrailerTests)
             peer.SendData(s, body, false);
             peer.SendHeaders(s, true, ("x-digest", "abc"));
             peer.Sync();
@@ -2144,6 +2644,7 @@ public sealed unsafe class UpstreamH2Tests
         {
             StreamCall call = streams.Post(upstream, "/trailers", pull: pull, push: (_, _) => 1);
             call.WaitHead();
+            heard.Set();
             Assert.True(synced.Wait(10_000, TestContext.Current.CancellationToken), "the origin never synced");
             if (pull)
             {
@@ -2169,7 +2670,7 @@ public sealed unsafe class UpstreamH2Tests
     /// <summary>
     /// (C3a step 2) A server that sends past a stream's window - 64 KiB while its reader takes nothing - breaks flow
     /// control (RFC 9113 6.9.1): the stream is reset with FLOW_CONTROL_ERROR, and its reader gets what the window held,
-    /// then -EPROTO; the connection carries on.
+    /// then that code; the connection carries on.
     /// </summary>
     [Fact]
     public void ResetsAStreamWhoseServerOverrunsItsWindow()
@@ -2203,7 +2704,7 @@ public sealed unsafe class UpstreamH2Tests
             call.WaitHead();
             Assert.True(synced.Wait(10_000, TestContext.Current.CancellationToken), "no RST_STREAM came");
             Assert.Equal((65536, 0), call.Read(65536, fill: true));
-            Assert.Equal((0, Eproto), call.Read(100));
+            Assert.Equal((0, CodeError.Broken(H2Peer.FlowControlError)), call.Read(100));
             Assert.Equal(body[..65536], call.Body);
             StreamCall next = streams.PostWhole(upstream, "/next");
             next.WaitHead();
@@ -2315,7 +2816,7 @@ public sealed unsafe class UpstreamH2Tests
                     Assert.True(Assert.Single(call.Calls).InReadBuffer, "the read's buffer was not given back");
                     break;
                 case "failed":
-                    Assert.Equal([(0, Econnreset)], call.Calls.Select(c => (c.Length, c.Status)));
+                    Assert.Equal([(0, CodeError.Reset(H2Peer.Cancel))], call.Calls.Select(c => (c.Length, c.Status)));
                     break;
                 default:
                     Assert.Equal([(0, 1)], call.Calls.Select(c => (c.Length, c.Status)));
@@ -2888,7 +3389,7 @@ public sealed unsafe class UpstreamH2Tests
 
     /// <summary>
     /// (C3a step 2) A request whose answer streams is never sent again once its head went to head(): a REFUSED_STREAM, or
-    /// a GOAWAY below its stream after its head, ends it -ECONNRESET - its reader hears it at the next read - rather than
+    /// a GOAWAY below its stream after its head, ends it with that code - its reader hears it at the next read - rather than
     /// posting it again (a second head() would break the contract): the origin sees no second request.
     /// </summary>
     /// <param name="how">The server's word after the head: refused, or goaway.</param>
@@ -2941,7 +3442,7 @@ public sealed unsafe class UpstreamH2Tests
             call.WaitHead();
             Assert.True(synced.Wait(10_000, TestContext.Current.CancellationToken), "the origin never synced");
             Assert.False(again, "the request was sent again");
-            Assert.Equal((0, Econnreset), call.Read(100));
+            Assert.Equal((0, how == "refused" ? CodeError.Reset(H2Peer.RefusedStream) : CodeError.Ended(H2Peer.NoError)), call.Read(100));
             Assert.Equal(1, origin.Connections);
             origin.AssertNoFailures();
         }
@@ -3388,7 +3889,7 @@ public sealed unsafe class UpstreamH2Tests
 
     /// <summary>
     /// A connection error of the server's ends the connection with GOAWAY of the matching code, and fails the request on
-    /// it with -EPROTO: a frame before the server's SETTINGS (or a SETTINGS ACK first), a frame on an even stream,
+    /// it with the same code: a frame before the server's SETTINGS (or a SETTINGS ACK first), a frame on an even stream,
     /// PUSH_PROMISE (push was off),
     /// a CONTINUATION with no field block open, a frame past our SETTINGS_MAX_FRAME_SIZE, ENABLE_PUSH 1, a window past
     /// 2^31 - 1, a MAX_FRAME_SIZE out of range, a WINDOW_UPDATE of 0 on the connection, a field block HPACK cannot
@@ -3607,7 +4108,7 @@ public sealed unsafe class UpstreamH2Tests
         {
             H2Call call = engine.Send(upstream, "POST", "/fault", "content"u8.ToArray());
             call.Wait();
-            Assert.Equal(Eproto, call.Error);
+            Assert.Equal(CodeError.Broken(code), call.Error);
             Assert.True(SpinWait.SpinUntil(() => goAway is not null, 10_000), "no GOAWAY came");
             Assert.Equal(code, goAway);
             origin.AssertNoFailures();
@@ -3620,7 +4121,7 @@ public sealed unsafe class UpstreamH2Tests
 
     /// <summary>
     /// A malformed answer fails its request alone (RFC 9113 8.1.1) - RST_STREAM(PROTOCOL_ERROR), the request
-    /// -(HTTPASM_ERROR_RULE + the rule) or -EPROTO - and the connection serves the next request: no :status, a field
+    /// -(HTTPASM_ERROR_RULE + the rule), or where no rule of HTTP's names it the reset's code - and the connection serves the next request: no :status, a field
     /// with an upper-case name, a connection-specific field, a body short of or past its content-length, DATA before
     /// the head, an interim answer that ends the stream, 101, trailers that do not end the stream, content on a 204,
     /// trailers with a pseudo-field; and a stream's own errors (RFC 9113 5.4.2): PRIORITY of the wrong length
@@ -3638,15 +4139,15 @@ public sealed unsafe class UpstreamH2Tests
     [InlineData("connection-field", -(Rule + 36), 0x1u)]
     [InlineData("short-body", -(Rule + 18), uint.MaxValue)]
     [InlineData("long-body", -(Rule + 18), 0x1u)]
-    [InlineData("data-before-head", Eproto, 0x1u)]
+    [InlineData("data-before-head", -(CodeError.Protocol + 0x1), 0x1u)]
     [InlineData("interim-ends-stream", -(Rule + 25), 0x1u)]
     [InlineData("switching-protocols", -(Rule + 25), 0x1u)]
-    [InlineData("open-trailers", Eproto, 0x1u)]
+    [InlineData("open-trailers", -(CodeError.Protocol + 0x1), 0x1u)]
     [InlineData("content-on-204", -(Rule + 18), 0x1u)]
     [InlineData("trailers-with-pseudo", -(Rule + 34), 0x1u)]
-    [InlineData("priority-length", Eproto, 0x6u)]
-    [InlineData("window-zero-on-stream", Eproto, 0x1u)]
-    [InlineData("stream-window-overflow", Eproto, 0x3u)]
+    [InlineData("priority-length", -(CodeError.Protocol + 0x6), 0x6u)]
+    [InlineData("window-zero-on-stream", -(CodeError.Protocol + 0x1), 0x1u)]
+    [InlineData("stream-window-overflow", -(CodeError.Protocol + 0x3), 0x3u)]
     [InlineData("too-many-fields", -(Rule + 14), 0x8u)]
     [InlineData("strings-too-large", -(Rule + 13), 0x8u)]
     [InlineData("list-too-large", -(Rule + 13), 0x8u)]
@@ -3872,7 +4373,7 @@ public sealed unsafe class UpstreamH2Tests
     /// <summary>
     /// SETTINGS change what follows them (RFC 9113 6.5.2): HEADER_TABLE_SIZE 0 empties the encoder's table from its
     /// next block on (which then starts with the size update the origin's decoder reads), MAX_FRAME_SIZE 20,000 cuts a
-    /// large head at 20,000, ENABLE_PUSH 0 and MAX_HEADER_LIST_SIZE are taken and an unknown setting ignored.
+    /// large head at 20,000, ENABLE_PUSH 0 and a MAX_HEADER_LIST_SIZE that has room for it are taken and an unknown setting ignored.
     /// </summary>
     [Fact]
     public void AppliesTheServersSettings()
@@ -3886,7 +4387,7 @@ public sealed unsafe class UpstreamH2Tests
             peer.Handshake();
             H2Request warm = peer.Next();
             peer.Respond(warm.Stream, 200, "warm"u8.ToArray());
-            peer.SendSettings((1, 0), (2, 0), (5, 20000), (6, 1000), (0x55, 7));
+            peer.SendSettings((1, 0), (2, 0), (5, 20000), (6, 50_000), (0x55, 7));
             H2Frame ack = peer.ExpectFrame(H2Peer.Settings);
             Assert.Equal(H2Peer.Ack, ack.Flags);
             acknowledged.Set();
@@ -3977,6 +4478,288 @@ public sealed unsafe class UpstreamH2Tests
         finally
         {
             Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) SETTINGS_INITIAL_WINDOW_SIZE repeated in one frame acts as if its values came one after the other (RFC 9113 6.5.3, 6.9.2): one that takes an open stream's window past 2^31 - 1 for a moment is a
+    /// FLOW_CONTROL_ERROR, though the next would bring it back, wherever in the frame it stands; a dip below and back is none, and the stream's answer comes. (The windows move once a frame, by what all of it makes of them; they moved with each value, of which 2,730
+    /// fit in a frame.)
+    /// </summary>
+    /// <param name="values">The frame's values, in order. The stream's window is at 2^31 - 1 while the setting is 65,535.</param>
+    /// <param name="error">Whether the frame is a connection error.</param>
+    [Theory]
+    [InlineData("65536 65535", true)]
+    [InlineData("65534 65536 65535", true)]
+    [InlineData("0 65536", true)]
+    [InlineData("65534 65535", false)]
+    [InlineData("65535 0 65534", false)]
+    public void TakesRepeatedWindowSettingsInOrder(string values, bool error)
+    {
+        Platform.RequireLinuxX64();
+        uint? goAway = null;
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            H2Request request = peer.Next();
+            peer.SendU32(H2Peer.WindowUpdate, request.Stream, 0x7FFFFFFFu - (65535u - (uint)request.Body.Length));
+            peer.SendSettings([.. values.Split(' ').Select(value => (4, uint.Parse(value, System.Globalization.CultureInfo.InvariantCulture)))]);
+            if (error)
+            {
+                goAway = peer.ExpectGoAway();
+            }
+            else
+            {
+                peer.Respond(request.Stream, 200, "served"u8.ToArray());
+            }
+
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            H2Call call = engine.Send(upstream, "POST", "/windows", "content"u8.ToArray());
+            call.Wait();
+            if (error)
+            {
+                Assert.Equal(CodeError.Broken(0x3), call.Error);
+                Assert.True(SpinWait.SpinUntil(() => goAway is not null, 10_000), "no GOAWAY came");
+                Assert.Equal(0x3u, goAway);
+            }
+            else
+            {
+                Assert.Equal("served", call.BodyText);
+            }
+
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) Of a SETTINGS frame with several INITIAL_WINDOW_SIZEs the last one alone decides how much content goes: with the window at 0 a frame of 50, 0 and 7 lets exactly 7 octets out, and a later 107 the other 93 of a hundred; of two
+    /// requests each. (A request before them is answered behind the server's SETTINGS: until those come, a client may send 65,535 octets.)
+    /// </summary>
+    [Fact]
+    public void MovesTheWindowsByWhatAFrameMakesOfThem()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(100);
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((4, 0));
+            peer.Respond(peer.Next().Stream, 200, "the window is known"u8.ToArray());
+            peer.AutoGrant = false;
+            var octets = new SortedDictionary<int, List<byte>>();
+            Take(0);
+            Assert.True(peer.NoDataFor(100), "content came with the window at 0");
+            peer.SendSettings((4, 50), (4, 0), (4, 7));
+            Take(7);
+            Assert.True(peer.NoDataFor(100), "more content came than the frame's last value allows");
+            peer.SendSettings((4, 107));
+            Take(body.Length);
+            foreach ((int stream, List<byte> content) in octets)
+            {
+                peer.Respond(stream, 200, Encoding.Latin1.GetBytes($"{content.Count}|{Digest([.. content])}"));
+            }
+
+            peer.WaitForClose();
+
+            // Reads until both requests have come, and so much of each one's content.
+            void Take(int each)
+            {
+                while (octets.Count < 2 || octets.Values.Any(content => content.Count < each))
+                {
+                    H2Frame frame = peer.NextFrame();
+                    if (frame.Type == H2Peer.Headers)
+                    {
+                        octets.Add(frame.Stream, []);
+                    }
+                    else if (frame.Type == H2Peer.Data)
+                    {
+                        octets[frame.Stream].AddRange(frame.Payload);
+                        Assert.InRange(octets[frame.Stream].Count, 0, each);
+                    }
+                }
+            }
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            H2Call first = engine.Send(upstream, "GET", "/first");
+            first.Wait();
+            Assert.Equal("the window is known", first.BodyText);
+            H2Call one = engine.Send(upstream, "PUT", "/one", body), other = engine.Send(upstream, "PUT", "/other", body);
+            one.Wait();
+            other.Wait();
+            Assert.Equal(($"{body.Length}|{Digest(body)}", $"{body.Length}|{Digest(body)}"), (one.BodyText, other.BodyText));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) Three thousand streams open on one connection; half of them end, drawn by lot, the oldest and the youngest among them; as many begin, and then all end, drawn by lot again. One in seven is reset, the others are answered: each request hears its own
+    /// end, and all go over the one connection. (A frame finds its stream in a table of 256 buckets: a dozen share each one here, and leave from its front, its middle and its end.)
+    /// </summary>
+    [Fact]
+    public void FindsEachStreamAmongThousands()
+    {
+        Platform.RequireLinuxX64();
+        const int Many = 3000, Again = 1500;
+        using var halfway = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((3, 100_000));                                   // SETTINGS_MAX_CONCURRENT_STREAMS
+            peer.Respond(peer.Next().Stream, 200, "known"u8.ToArray());
+            var random = new Random(1113);
+            var open = new List<(int Stream, string Path)>();
+            void Take(int count)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    H2Request request = peer.Next();
+                    open.Add((request.Stream, request.Pseudo(":path")));
+                }
+            }
+
+            void End((int Stream, string Path)[] drawn)
+            {
+                random.Shuffle(drawn);
+                foreach ((int stream, string path) in drawn)
+                {
+                    if (IsReset(path))
+                    {
+                        peer.SendU32(H2Peer.RstStream, stream, H2Peer.InternalError);
+                    }
+                    else
+                    {
+                        peer.Respond(stream, 200, Encoding.ASCII.GetBytes(path));
+                    }
+
+                    open.Remove((stream, path));
+                }
+            }
+
+            Take(Many);
+            (int Stream, string Path)[] between = [.. open[1..^1]];
+            random.Shuffle(between);
+            End([open[0], open[^1], .. between[..(Many / 2 - 2)]]);
+            halfway.Set();
+            Take(Again);
+            End([.. open]);
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            engine.Send(upstream, "GET", "/known").Wait();
+            var calls = new List<(string Path, H2Call Call)>();
+            void Ask(int count)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    string path = $"/{calls.Count}";
+                    calls.Add((path, engine.Send(upstream, "GET", path)));
+                }
+            }
+
+            Ask(Many);
+            Assert.True(SpinWait.SpinUntil(() => halfway.IsSet || origin.Failed, 60_000), "the first half did not end");
+            origin.AssertNoFailures();                                      // (its connection closed, and every request would go again)
+            Ask(Again);
+            foreach ((string path, H2Call call) in calls)
+            {
+                call.Wait();
+                Assert.Equal(IsReset(path) ? (path, CodeError.Reset(H2Peer.InternalError), "") : (path, 0, path), (path, call.Error, call.BodyText));
+            }
+
+            origin.AssertNoFailures();
+            Assert.Equal(1, origin.Connections);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+
+        static bool IsReset(string path) => int.Parse(path.AsSpan(1), System.Globalization.CultureInfo.InvariantCulture) % 7 == 0;
+    }
+
+    /// <summary>
+    /// (M5's client, C5) What a frame costs the worker depends neither on how many streams are open nor on the one it names: with two thousand open, WINDOW_UPDATEs for the first, for one in the middle and for the last cost no more than twenty times what frames do that
+    /// nobody has to find a stream for; the least of five times counts, for the machine's noise only adds. (It was some thousand times as much for the last one until 2026-12-25, a walk over all the others: nine octets of a server's and four of credit kept the worker for
+    /// microseconds.)
+    /// </summary>
+    [Fact]
+    public void FindsAStreamWithoutAWalk()
+    {
+        Platform.RequireLinuxX64();
+        const int Many = 2000, Frames = 50_000;
+        double[] least = [double.MaxValue, double.MaxValue, double.MaxValue, double.MaxValue];
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((3, 100_000));
+            peer.Respond(peer.Next().Stream, 200, "known"u8.ToArray());
+            int[] streams = [.. Enumerable.Range(0, Many).Select(_ => peer.Next().Stream)];
+            for (int round = 0; round < 5; round++)
+            {
+                least[0] = Math.Min(least[0], Time(peer, 0xFA, streams[^1]));   // (a type that nobody knows: read, and passed over)
+                least[1] = Math.Min(least[1], Time(peer, H2Peer.WindowUpdate, streams[0]));
+                least[2] = Math.Min(least[2], Time(peer, H2Peer.WindowUpdate, streams[Many / 2]));
+                least[3] = Math.Min(least[3], Time(peer, H2Peer.WindowUpdate, streams[^1]));
+            }
+
+            foreach (int stream in streams)
+            {
+                peer.Respond(stream, 200, "x"u8.ToArray());
+            }
+
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            engine.Send(upstream, "GET", "/known").Wait();
+            H2Call[] calls = [.. Enumerable.Range(0, Many).Select(i => engine.Send(upstream, "GET", $"/{i}"))];
+            foreach (H2Call call in calls)
+            {
+                call.Wait();
+                Assert.Equal("x", call.BodyText);
+            }
+
+            origin.AssertNoFailures();
+            Assert.True(least[1..].Max() < 20 * least[0], $"ns a frame: {string.Join(", ", least.Select(ns => ns.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)))} (no stream's, the first's, the middle's, the last's)");
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+
+        // The time from the first of these frames, four octets of payload each, to the answer of a PING behind them.
+        static double Time(H2Peer peer, int type, int stream)
+        {
+            byte[] frame = H2Peer.Frame(type, 0, stream, [0, 0, 0, 1]);
+            byte[] all = new byte[frame.Length * Frames];
+            for (int i = 0; i < Frames; i++)
+            {
+                frame.CopyTo(all, i * frame.Length);
+            }
+
+            var clock = Stopwatch.StartNew();
+            peer.SendRaw(all);
+            peer.SendFrame(H2Peer.Ping, 0, 0, new byte[8]);
+            peer.ExpectFrame(H2Peer.Ping);
+            return clock.Elapsed.TotalNanoseconds / Frames;
         }
     }
 
@@ -4795,6 +5578,198 @@ public sealed unsafe class UpstreamH2Tests
     }
 
     /// <summary>
+    /// (M5's client, C5) A server that says how large a request's fields may be together (SETTINGS_MAX_HEADER_LIST_SIZE, 1,000 here) is sent none that are larger: that request fails alone with PEER_FIELD_LIMIT, nothing of it sent, and the answer
+    /// that another waits for over the same connection comes. One of just that size goes: a field's name and value count and 32 more, the pseudo-fields' too (RFC 9113 6.5.2). What a server said holds for the first requests on the next
+    /// connection as well, which leave before its own word; that one names no limit, and then the same request goes. httpasm_upstream_field_limit tells what holds.
+    /// </summary>
+    [Fact]
+    public void KeepsToTheServersFieldLimit()
+    {
+        Platform.RequireLinuxX64();
+        const int limit = 1000;
+        using var second = new ManualResetEventSlim();
+        using var said = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            void Answer(H2Request request) => peer.Respond(request.Stream, 200, Encoding.ASCII.GetBytes($"{request.Fields.Sum(f => f.Name.Length + f.Value.Length + 32)}"));
+            if (index == 1)
+            {
+                peer.Handshake((6, limit));
+                Answer(peer.Next());
+                H2Request held = peer.Next();
+                Answer(peer.Next());                                        // (the one that is too large would come here)
+                Answer(held);
+                return;                                                     // and the connection ends
+            }
+
+            peer.ReadPreface();                                             // (no frame yet: H2Peer acknowledges the client's SETTINGS as it reads them, and that is no server's first word)
+            second.Set();
+            Assert.True(said.Wait(10_000), "the test never let the settings go");
+            peer.SendSettings();
+            Answer(peer.Next());
+            Answer(peer.Next());
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        (int Error, string Body) Send(int octets)
+        {
+            H2Call call = engine.Send(upstream, "GET", "/", fields: octets < 0 ? [] : [("x-big", new string('b', octets))]);
+            call.Wait();
+            return (call.Error, call.BodyText);
+        }
+
+        try
+        {
+            Assert.Equal((ulong.MaxValue, ulong.MaxValue), (Native.UpstreamFieldLimit(upstream, 0), Native.UpstreamFieldLimit(0, 0)));
+            (int error, string bare) = Send(-1);                            // (its answer comes behind the server's SETTINGS)
+            Assert.Equal(0, error);
+            int room = limit - int.Parse(bare) - "x-big".Length - 32;
+            Assert.Equal((ulong)limit, Native.UpstreamFieldLimit(upstream, 0));
+            Assert.Equal(ulong.MaxValue, Native.UpstreamFieldLimit(upstream, 1));
+            H2Call held = engine.Send(upstream, "GET", "/");
+            Assert.Equal(ErrorRule.Of(ParseError.PeerFieldLimit), Send(room + 1).Error);
+            Assert.Equal((0, $"{limit}"), Send(room));
+            held.Wait();
+            Assert.Equal((0, bare), (held.Error, held.BodyText));
+            Assert.True(SpinWait.SpinUntil(() => Native.UpstreamInUse(upstream) == 0, 10_000), "the connection was kept");
+
+            H2Call early = engine.Send(upstream, "GET", "/");
+            Assert.True(second.Wait(10_000, TestContext.Current.CancellationToken), "no second connection was made");
+            Assert.Equal(ErrorRule.Of(ParseError.PeerFieldLimit), Send(room + 1).Error);    // its server has said nothing yet
+            said.Set();
+            early.Wait();
+            Assert.Equal((0, bare), (early.Error, early.BodyText));
+            Assert.Equal(ulong.MaxValue, Native.UpstreamFieldLimit(upstream, 0));
+            Assert.Equal((0, $"{limit + 1}"), Send(room + 1));
+            Assert.Equal(2, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) What each member's server said of the size of a request's fields is that member's alone, wherever it stands in the group: here five, whose servers say 1,000, 2,000 and so on.
+    /// </summary>
+    [Fact]
+    public void KeepsEachMembersFieldLimit()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            peer.Handshake((6, (uint)(1000 * index)));                      // SETTINGS_MAX_HEADER_LIST_SIZE
+            while (peer.ReadRequest() is { } request)
+            {
+                peer.Respond(request.Stream, 200, "ok"u8.ToArray());
+            }
+        });
+        const int members = 5;
+        var group = stackalloc UpstreamMember[members];
+        for (int i = 0; i < members; i++)
+        {
+            group[i] = new UpstreamMember { Address = HttpAsmAddress.Loopback(origin.Port), Flags = UpstreamAbi.MemberH2c };
+        }
+
+        var options = new UpstreamOptions { Members = group, MemberCount = members, Policy = UpstreamAbi.RoundRobin };
+        int error = 0;
+        nint upstream = Native.UpstreamCreate(&options, &error);
+        Assert.NotEqual(0, upstream);
+        try
+        {
+            using var engine = new H2Engine();
+            for (int i = 0; i < members; i++)
+            {
+                H2Call call = engine.Send(upstream, "GET", "/");            // (one after the other: each member's turn)
+                call.Wait();
+                Assert.Equal((0, "ok"), (call.Error, call.BodyText));
+            }
+
+            Assert.Equal([1000UL, 2000UL, 3000UL, 4000UL, 5000UL, ulong.MaxValue], Enumerable.Range(0, members + 1).Select(i => Native.UpstreamFieldLimit(upstream, (uint)i)));
+            Assert.Equal(members, origin.Connections);
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) A server that served a request and then takes no more (SETTINGS_MAX_CONCURRENT_STREAMS 0) holds nobody: what waits behind it, for the member has the two connections that it may have,
+    /// goes over a new one as soon as the other closes. (Until 2026-12-25 it waited there until its window passed, for the first had no stream open and was taken for a server that allows none yet.)
+    /// </summary>
+    /// <param name="behind">It waits behind the connection that takes no more; else behind the other one, whose end sends it on.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LeavesAServerThatTakesNoMore(bool behind)
+    {
+        Platform.RequireLinuxX64();
+        using var closed = new ManualResetEventSlim();
+        using var waits = new ManualResetEventSlim();
+        using var origin = new RawH2Origin((peer, index) =>
+        {
+            peer.Handshake((3, 1));
+            H2Request request = peer.Next();
+            if (index == 2)
+            {
+                Assert.True(waits.Wait(10_000), "the third request was not sent");
+            }
+
+            peer.Respond(request.Stream, 200, Encoding.ASCII.GetBytes($"{index} {request.Pseudo(":path")}"));
+            if (index == 1)
+            {
+                peer.SendSettings((3, 0));
+                Assert.Equal(H2Peer.Ack, peer.ExpectFrame(H2Peer.Settings).Flags);
+                closed.Set();
+            }
+
+            if (index != 2)
+            {
+                peer.WaitForClose();                            // (the second one's end is this server's)
+            }
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port, o => o with { Flags = o.Flags | UpstreamAbi.MultipleHttp2Connections, MaxConnections = 2 });
+        try
+        {
+            H2Call first = engine.Send(upstream, "GET", "/first");
+            first.Wait();
+            Assert.Equal("1 /first", first.BodyText);
+            Assert.True(closed.Wait(10_000, TestContext.Current.CancellationToken), "the settings were not acknowledged");
+            H2Call second = engine.Send(upstream, "GET", "/second");
+            Assert.True(SpinWait.SpinUntil(() => origin.Connections == 2, 10_000), "no second connection was made");
+            Pause.AtLeast(100);                                 // (its one stream is the second request's by now)
+            H2Call? other = behind ? engine.Send(upstream, "GET", "/other") : null;     // (the first to wait does so behind the newer connection, the next behind the one with the shorter row)
+            Pause.AtLeast(50);
+            H2Call third = engine.Send(upstream, "GET", "/third");
+            Pause.AtLeast(100);
+            if (other is not null)
+            {
+                Assert.Equal(0, engine.Cancel(other));
+                other.Wait();
+                Assert.Equal(Ecanceled, other.Error);
+            }
+
+            waits.Set();
+            foreach ((H2Call call, string body) in new[] { (second, "2 /second"), (third, "3 /third") })
+            {
+                call.Wait();
+                Assert.Equal((0, body), (call.Error, call.BodyText));
+            }
+
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
     /// An answer past max_response_bytes (1,000 here) with no content-length to tell it early fails its request with
     /// -EMSGSIZE as its DATA passes the limit, the stream cancelled (RST_STREAM CANCEL); the connection serves the next.
     /// </summary>
@@ -5173,7 +6148,7 @@ public sealed unsafe class UpstreamH2Tests
     /// (C3e) The refusals that end the connection stream too, nothing answered from what the frames refuse: a padded DATA
     /// with no room for its pad length, a pad as long as its payload, a frame past our SETTINGS_MAX_FRAME_SIZE - each right
     /// behind the head, each a connection error of the client's (GOAWAY, PROTOCOL_ERROR or FRAME_SIZE_ERROR), the body
-    /// failing with -EPROTO after head() named its stream. One connection each.
+    /// failing with the same code after head() named its stream. One connection each.
     /// </summary>
     /// <param name="shape">Which refusal.</param>
     [Theory]
@@ -5207,7 +6182,7 @@ public sealed unsafe class UpstreamH2Tests
             StreamCall call = streams.Post(upstream, "/bad", pull: true);
             call.WaitHead();
             Assert.NotEqual(0, call.Stream);                        // streamed: nothing whole was taken from those frames
-            Assert.Equal(Eproto, call.ReadToEnd(1024));
+            Assert.Equal(CodeError.Broken(shape == "frame-too-large" ? H2Peer.FrameSizeError : H2Peer.ProtocolError), call.ReadToEnd(1024));
             // The client sends its GOAWAY before it fails the streams, but the origin's thread reads it on its own time:
             // wait for it rather than close the origin under its read (CI met that race: the code never read, the
             // close's error swallowed). As EndsTheConnectionOnItsErrors waits.
@@ -5471,6 +6446,9 @@ internal sealed class RawH2Origin : IDisposable
 
     /// <summary>Asserts that no serving thread failed (an assertion of the origin's included).</summary>
     public void AssertNoFailures() => Assert.True(failures.IsEmpty, string.Join("\n", failures));
+
+    /// <summary>Whether a serving thread failed: a test that waits for what the others do can stop waiting then, and <see cref="AssertNoFailures"/> says why.</summary>
+    public bool Failed => !failures.IsEmpty;
 
     /// <summary>(C4c) Stops listening, the connections there are left as they are: a connect to the port is refused from here
     /// on.</summary>
@@ -5993,6 +6971,23 @@ internal sealed class H2Peer : IDisposable
     /// <returns>The frame.</returns>
     /// <exception cref="IOException">The client closed first, or a field block of its did not decode.</exception>
     public H2Frame NextFrame() => ReadFrame() ?? throw new IOException("The client closed before a frame came.");
+
+    /// <summary>(M5's client, C5) Reads frames until they brought so many octets of content, and keeps them for the next read, in order: room for as much of the client's output, and for no more.</summary>
+    /// <param name="octets">How many.</param>
+    /// <returns>How many they brought: so many, and what else the last of them had.</returns>
+    /// <exception cref="IOException">The client closed before so many came.</exception>
+    public int ReadAhead(int octets)
+    {
+        int come = 0;
+        while (come < octets)
+        {
+            H2Frame frame = ReadRaw() ?? throw new IOException("The client closed before so much content came.");
+            kept.Enqueue(frame);
+            come += frame.Type == Data ? frame.Payload.Length : 0;
+        }
+
+        return come;
+    }
 
     /// <summary>Reads frames until one of this type comes (the others kept for later reads, in order).</summary>
     /// <param name="type">The type.</param>

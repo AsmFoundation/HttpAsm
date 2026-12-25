@@ -216,10 +216,21 @@ other differences: [Content codings](httpclient-moving.md#content-codings).
   first octet of it, and its request's head as long after it began to wait, though it never flushes; a flush sends both at once.
   (.NET's handler keeps up to 4 KiB over HTTP/1.1 and 32 KiB over HTTP/2 until a flush.)
 - **A content that waits hears that its request is over** - refused, given up, or answered to its end over HTTP/2 or HTTP/3 - by the
-  token that its `SerializeToStreamAsync` was given; a write after that throws `ObjectDisposedException`. The send's own token
-  ends the content only until the answer is there.
+  token that its `SerializeToStreamAsync` was given. A write after that throws an `OperationCanceledException`, or, where the request
+  failed, an `IOException` that says why. The send's own token ends the content only until the answer is there.
   - Footgun: over HTTP/1.1 nobody looks for the answer before the content's end, as with .NET's handler. A server that answers early,
     or closes, is heard with the content's next write.
+- **What was sent arrives, though the answer came first.** Over HTTP/2 and HTTP/3 a server may answer before it has read a content. The connection stays
+  until the server has all of it. A `Dispose` right behind such an answer waits for that, five seconds at the most. (.NET's handler closes the
+  connection, and the server may lose what it had not read yet.)
+- **A content may be asked for the same again:** after a redirect or a challenge, and where a server over HTTP/2 or HTTP/3 says that it did
+  nothing with a request whose content had begun to leave. Servers do when they retire a connection (`GOAWAY`) or have too much to do. The request goes again
+  then, three times at the most, whatever its method, and its `SerializeToStreamAsync` is called once more, as by .NET's handler.
+  - A content that cannot say it again - a `StreamContent` over a stream that does not seek, a gRPC call that streams its messages - fails its request with
+    that refusal, by which the program may open its source anew and ask again. So does one that writes less than it had written, or that does not
+    come to its end within a second of the refusal.
+  - Footgun: a content of your own that passes on what it has left when it is asked again sends its server the rest for the whole. Give it a length
+    (`Content-Length`), which is held to, or have it throw.
 - **A content that writes more or fewer octets than it declared** fails its request with an
   `HttpRequestException`, as .NET's handler fails it. What a content throws comes out of the request as it does there: an
   `IOException` and an `InvalidOperationException` inside an `HttpRequestException`, any other as it was thrown.
@@ -258,17 +269,30 @@ with .NET's own handler. (The `Blocking` engine is another matter: there `SendAs
   Content-Length; then the connection closes at once), the drain takes longer than `ResponseDrainTimeout`, or the
   body ends with the connection's close. A body disposed while a read of it waits on another thread closes its
   connection. All this is HTTP/1.1's: over HTTP/2 and HTTP/3 the stream alone ends, at once, and the connection goes on.
+- **A read that waits while its response is disposed on another thread** ends with an `IOException`, as with .NET's handler; one whose
+  token is cancelled with a `TaskCanceledException`, over any protocol. A read that begins after the disposal is a mistake of the
+  program's: `ObjectDisposedException`.
 - Footgun: **a response never disposed holds its connection**, or its stream over HTTP/2 and HTTP/3: its body's rest waits unread, and
   the next request may wait for its place. The garbage collector gives it back once nothing of the response can be reached, as with
   .NET's own handler - but it runs when memory asks for it, not when connections run out. Dispose every response - a `using` - or read
   its body to the end.
 - **A body that streams is read once**: a second stream or serialization of its content is refused, as .NET's handler refuses a
   network body read twice. (A small one that came whole with its head is in memory, and may be read again.)
-- **Trailer fields**, what a server says behind a body, are in `response.TrailingHeaders` once the body was read to its end. gRPC tells
-  there how a call ended: grpc-dotnet's client works over this handler, over HTTP/2 and HTTP/3, in calls and in streams both ways
-  (`GrpcChannelOptions.HttpHandler`).
-- A failure after the head - the server cut the body short, a reset - fails the read that meets it with an
-  `HttpIOException` (`ResponseEnded`), as .NET's handler reports it.
+- **Trailer fields**, what a server says behind a body, are in `response.TrailingHeaders` once the body was read to its end. A server may
+  want to hear that they are welcome: `request.Headers.TE.Add(new("trailers"))` tells it. HTTP/1.1's come without those that are too late there
+  to mean anything (`Content-Length`, `Set-Cookie` and their like), as with .NET's handler.
+- A failure after the head fails the read that meets it with an `HttpIOException`, as .NET's handler reports it: `ResponseEnded` where the
+  server cut the body short, an `HttpProtocolException` with the error code where it broke off an HTTP/2 or HTTP/3 stream.
+
+**gRPC** tells in a trailer field how a call ended. grpc-dotnet's client works over this handler, over HTTP/2 and HTTP/3, in calls and in
+streams both ways:
+
+```csharp
+using var channel = GrpcChannel.ForAddress("https://api.example.com",
+    new GrpcChannelOptions { HttpHandler = new HttpAsmHandler(), DisposeHttpClient = true });
+```
+
+`HttpVersion = HttpVersion.Version30` beside these two asks for HTTP/3.
 
 ## HTTP versions
 
@@ -362,12 +386,19 @@ literal. Which roots are trusted is read once, at the handler's first `https` re
 | A root | Is trusted |
 |---|---|
 | in the distribution's bundle, on Debian `/etc/ssl/certs/ca-certificates.crt` | by default |
+| in a file of its own beside it in `/etc/ssl/certs`, as a container's mount leaves it, whatever its name | by default |
 | in the file that `SSL_CERT_FILE` names | in the place of the bundle's |
-| in a folder that `SSL_CERT_DIR` names, whatever its file is called | besides |
+| in a folder that `SSL_CERT_DIR` names | in the place of those in `/etc/ssl/certs` |
 | in `TrustedRoots` | in the place of all others |
 
-Footgun: a private root that lies in `/etc/ssl/certs` as a file of its own, as a container's mount leaves it, is not in the bundle, and not
-trusted. .NET's handler reads that folder too. Make the bundle anew (`update-ca-certificates`), or set `SSL_CERT_DIR=/etc/ssl/certs`.
+The two variables mean what they mean to .NET's handler, and each stands in the place of its own half alone:
+
+- **`SSL_CERT_DIR=/my/roots` adds a folder of your own** to the bundle. What else lies in `/etc/ssl/certs` as a file of its own no longer counts:
+  `SSL_CERT_DIR=/my/roots:/etc/ssl/certs` keeps that too.
+- **`SSL_CERT_FILE` with a root of your own adds it** to those of the folder, which on Debian are the public ones.
+- **Your own roots and no other** are what `TrustedRoots` says, or both variables together.
+
+A handler that finds no root at all says so with its first `https` request.
 
 `TrustedRoots` never adds to the system's roots, so a handler that trusts a private one fails every public site (`unknown_ca`), and each
 trust wants a handler of its own:
@@ -445,7 +476,9 @@ The handler copies the options when it is built: changing them afterwards change
 [moves over](httpclient-moving.md). One default differs between the two classes, the content codings': .NET's name begins with none.
 
 - **No response timeout of its own**, as with .NET's handler: `HttpClient.Timeout` and the request's token end a
-  request at once - in the worker, its connection closed rather than kept busy.
+  request at once - in the worker, its connection closed rather than kept busy. Footgun: both count until the answer is
+  handed over, and with `ResponseHeadersRead` or `GetStreamAsync` that is at its head. From there a server that says nothing
+  more holds its reader until the token of that read is cancelled: give each `ReadAsync` one.
 - **A connect that fails fails its request at once** ([what a program catches](#when-a-request-fails)); the next request
   dials again.
 - **A connection that the server closed while it idled fails no request.** Its end is seen before anything is sent, and the
@@ -493,10 +526,16 @@ exception's message names the library's own code.
 | The server closed its connection in the middle of NTLM or Negotiate, or did not prove who it is itself | `HttpRequestException`: `UserAuthenticationError` | - |
 | The connection ended before the answer did | `HttpRequestException`: `ResponseEnded` | `HttpIOException` |
 | What came is no HTTP, or has [a form that is refused](httpclient-moving.md#messages) | `HttpRequestException`: `InvalidResponse` | `HttpIOException` |
-| A head of more than 64 KiB or 128 fields (255 over HTTP/2 and HTTP/3), or 64 KiB of interim answers (1xx) | `HttpRequestException`: `ConfigurationLimitExceeded` | - |
-| The server said four times that it did not take the request; or it left a keep-alive ping unanswered | `HttpRequestException`: `HttpProtocolError` | `HttpIOException` |
+| The request's header fields come to more than an HTTP/2 or HTTP/3 server says that it takes. Nothing was sent, and the message has the number | `HttpRequestException` | - |
+| A head of more than 64 KiB or 128 fields (255 over HTTP/2 and HTTP/3), or 64 KiB of interim answers (1xx); under `Blocking` a content of more than 2 GB | `HttpRequestException`: `ConfigurationLimitExceeded` | - |
+| Over HTTP/2 or HTTP/3 the server broke the request off, or ended the connection, by an error code; or it broke a rule itself | `HttpRequestException`: `HttpProtocolError` | `HttpProtocolException`, the code in its `ErrorCode` |
+| The server said that it did nothing with the request: four times, or once of a [content that cannot be asked again](#request-bodies) | `HttpRequestException`: `HttpProtocolError` | `HttpProtocolException`: `REFUSED_STREAM` (7) or `H3_REQUEST_REJECTED` (0x10b) |
+| It left a keep-alive ping unanswered | `HttpRequestException`: `HttpProtocolError` | `HttpProtocolException`: `PROTOCOL_ERROR` (1), as .NET's; over HTTP/3, where QUIC gives a silent connection up, `HttpIOException` |
+| It speaks no version that the request may go by: it chose HTTP/1.1 in the TLS handshake where 2.0 exactly was asked for, or resets a request for 3.0 alone with `H3_VERSION_FALLBACK` | `HttpRequestException`: `VersionNegotiationError` | -, or `HttpProtocolException` |
 
-A response's stream throws the `HttpIOException` itself, with the same kind.
+A response's stream throws the exception inside itself. `ErrorCode` is a number of [RFC 9113, section 7](https://www.rfc-editor.org/rfc/rfc9113#section-7) over HTTP/2 -
+`CANCEL` is 8, `ENHANCE_YOUR_CALM` 11 - and of [RFC 9114, section 8.1](https://www.rfc-editor.org/rfc/rfc9114#section-8.1) over HTTP/3, where they begin at 0x100. A
+server's own code from 0x7FFF on is told as 0x7FFF.
 
 ## Footguns
 

@@ -187,6 +187,11 @@ typedef struct httpasm_request {
                                                    to decode, the stream's error
                                                    QPACK_DECOMPRESSION_FAILED (RFC 9204 7.4) -
                                                    the table untouched */
+/* (M5's client, C5) A request that was not sent. */
+#define HTTPASM_ERROR_PEER_FIELD_LIMIT      43  /* its fields come to more than its server said that it
+                                                   takes (HTTP/2's SETTINGS_MAX_HEADER_LIST_SIZE,
+                                                   HTTP/3's SETTINGS_MAX_FIELD_SECTION_SIZE; an
+                                                   upstream's: httpasm_upstream_field_limit) */
 /* (M5's client, C5) HTTP authentication: why no answer to a challenge was made, or what a server
  * failed to prove. */
 #define HTTPASM_ERROR_AUTH_CHALLENGE        60  /* no Digest challenge that can be answered: another
@@ -301,6 +306,26 @@ typedef struct httpasm_request {
  * of the whole connection in a GOAWAY that left the request out, or with H3_VERSION_FALLBACK (RFC 9114 8.1) where the
  * member speaks no lower version. The same request may do over an upstream whose members speak HTTP/1.1 alone. */
 #define HTTPASM_ERROR_HTTP11_REQUIRED     0x20000
+```
+
+```c
+/* (M5's client, C5) A request over HTTP/2 or HTTP/3 that ended by an error code (RFC 9113 7, RFC 9114 8.1), whichever side
+ * gave it: its error is -(one of these + the code), the code as it is on the wire - 8 for HTTP/2's CANCEL, 0x10c for HTTP/3's
+ * H3_REQUEST_CANCELLED. No other error is as large: for error < 0, -error >= HTTPASM_ERROR_STREAM_RESET says that it is one of
+ * these, and -error & HTTPASM_ERROR_CODE_OTHER is the code. (An HTTP/2 code has 32 bits and an HTTP/3 one 62. Neither RFC has any
+ * from HTTPASM_ERROR_CODE_OTHER on, but a server may make one up: it is told as that number.)
+ * What may be done is told by codes of their own instead: -EAGAIN where the server says that it did not process the request
+ * (REFUSED_STREAM, H3_REQUEST_REJECTED, a GOAWAY that leaves it out) and the library does not send it again, for it came to the end of its
+ * tries, or its caller has the content (httpasm_upstream_post_upload); and -HTTPASM_ERROR_HTTP11_REQUIRED. A connection that ended
+ * without a word is -ECONNRESET. */
+#define HTTPASM_ERROR_STREAM_RESET        0x100000  /* the server broke the request's stream off (RST_STREAM, RESET_STREAM):
+                                                     * CANCEL, INTERNAL_ERROR, ENHANCE_YOUR_CALM ... */
+#define HTTPASM_ERROR_CONNECTION_ENDED    0x200000  /* it ended the connection under the request, by a GOAWAY and then the close,
+                                                     * or HTTP/3's CONNECTION_CLOSE; NO_ERROR and H3_NO_ERROR come here too, from
+                                                     * a server that did not wait for the answers it owed */
+#define HTTPASM_ERROR_PROTOCOL            0x300000  /* it broke a rule of the protocol's: the code is the one that it was told, as
+                                                     * the stream or the connection was ended for it */
+#define HTTPASM_ERROR_CODE_OTHER          0x7FFF    /* the code's bits, and in them a code that has no room there */
 ```
 
 <a id="httpasm_response"></a>

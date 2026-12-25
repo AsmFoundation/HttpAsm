@@ -622,7 +622,7 @@ public sealed unsafe partial class UpstreamH3Tests
             for (int i = 0; i <= waiting; i++)
             {
                 large[i].Wait();
-                Assert.Equal(told == 400 ? (-12301, "") : (0, $"2 /large/{i + 1}"), (large[i].Error, large[i].BodyText));
+                Assert.Equal(told == 400 ? (-(Rule + (int)ParseError.PeerFieldLimit), "") : (0, $"2 /large/{i + 1}"), (large[i].Error, large[i].BodyText));
             }
 
             Assert.Equal("2 /next", Ask(engine, upstream, "/next"));
@@ -735,7 +735,7 @@ public sealed unsafe partial class UpstreamH3Tests
             {
                 Assert.Equal((ulong)H3Codes.SettingsError, origin.Origin.CloseCode(2));
                 held.Wait();
-                Assert.Equal(-71, held.Error);
+                Assert.Equal(CodeError.Broken(H3Codes.SettingsError), held.Error);
                 return;
             }
 

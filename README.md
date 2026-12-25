@@ -64,7 +64,7 @@ it, and so can a host's own loop or a test. It belongs to the
   smuggling requests.
 - **HTTP/2** - client and server: frames, streams, flow control, HPACK (its Huffman code
   generated from RFC 7541) and server push; h2c, and h2 by ALPN;
-  [h2spec](https://github.com/summerwind/h2spec) 146/146, and 17 published floods served or cut
+  [h2spec](https://github.com/summerwind/h2spec) 146/146, and 20 floods served or cut
   with ENHANCE_YOUR_CALM.
 - **HTTP/3 and QUIC** - client and server: QUIC's transport, its TLS handshake and its loss
   recovery (RFC 9000, 9001, 9002), HTTP/3 and QPACK (RFC 9114, 9204), and server push built once
@@ -103,16 +103,21 @@ it, and so can a host's own loop or a test. It belongs to the
 
 | Check | Result | What it covers |
 |---|---|---|
-| The requirement registry | 5,008 requirements, 74 documents | every row proven by a test that names it, or deferred with a reason |
+| The requirement registry | 5,678 requirements, 103 documents | every row proven by a test that names it, or deferred with a reason; HTTP caching's 108 are open |
 | [h2spec](https://github.com/summerwind/h2spec) | 146 of 146 | HTTP/2, in cleartext and over TLS |
-| BoGo (BoringSSL's runner) | 658 pass, none fails | TLS, both roles |
-| tlsfuzzer | every script passes | the TLS server: about 20,000 scripted probes a run |
+| [h3spec](https://github.com/kazu-yamamoto/h3spec) | 83 of 86 run, none fails | HTTP/3 and QUIC; the other three are skipped, each with its reason |
+| BoGo (BoringSSL's runner) | about 1,080 pass, none fails | TLS, both roles |
+| tlsfuzzer | every script passes | the TLS server: about 46,000 scripted probes a run |
 | RFC 8448 | five traces, octet for octet | the key schedule, records and handshakes, where RFC 9846 still holds them |
-| Interop | 146 of 146 | curl, OpenSSL, GnuTLS, BoringSSL, rustls, nginx, h2o, Chromium, Firefox |
+| Interop | every case passes | curl, OpenSSL, GnuTLS, BoringSSL, rustls, nginx, h2o, Chromium, Firefox; over QUIC msquic and aioquic too |
+| [The QUIC interop runner](https://github.com/quic-interop/quic-interop-runner) | both roles | against 16 clients and 17 servers, every case; the cause of each failure is on record |
+| .NET's own tests | 3,605 of 4,313 | .NET's tests of its `HttpClient` handler, run over HttpAsm's; each of the others has its reason in writing |
+| gRPC's own tests | 441 of 449 | grpc-dotnet's functional tests over HttpAsm's `HttpClient` handler, over HTTP/2 and again over HTTP/3; the others likewise |
 | [x509-limbo](https://github.com/C2SP/x509-limbo) | 9,778 of 9,807 as expected | X.509 path validation and revocation by CRLs; the other 29 are decisions on record, and every verdict that differs from OpenSSL 3.5.9's is explained |
 | Public chains | 20 servers, 112 roots | real Web PKI chains and Ubuntu's root bundle, under the default rules and RFC 5280's profile |
-| Fuzzing | 47 fuzzers | every parser, at every CPU tier, against a guard page; TLS's 19 ran about 110 million inputs |
-| Floods and smuggling | 17 floods, 1,671 requests | every published HTTP/2 flood; defparam's and PortSwigger's mutations |
+| Fuzzing | 79 fuzzers | every parser, at every CPU tier, against a guard page; whole clients and servers against a hostile peer; QUIC's and HTTP/3's 13 ran 3.4 billion inputs |
+| Floods and smuggling | 20 floods, 1,671 requests | every published HTTP/2 flood; defparam's and PortSwigger's mutations |
+| Hostile servers | 194 published faults of 16 HTTP clients | each asked of the `HttpClient` handler, beside the test that holds it; and servers and proxies that lie at random |
 | Faults | every allocation, 35 system calls | each failed in turn: no crash, hang or spin |
 | Constant time | valgrind and dudect | every function that takes a secret |
 | Coverage gate | every block and branch edge | runs, or is listed with the reason it cannot |

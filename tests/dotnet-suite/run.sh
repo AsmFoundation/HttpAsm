@@ -13,11 +13,11 @@
 #   ("1.1 -", "2.0", "3.0"; "-" stands for a class that asks for none; default: all); DOTNET (default: dotnet); SKIP_BUILD=1; LD_LIBRARY_PATH with a libmsquic.so.2 for the tests over HTTP/3, whose servers are .NET's: without one
 #   .NET skips them;
 #   HANDLERS (default "dotnet httpasm"), what runs, one after the other: dotnet, .NET's own handler, the control; httpasm, ours with one worker, as the tests' servers want it that take one connection; httpasm-N, ours with N
-#   workers, for what shows only when requests and connections are spread; httpasm-blocking, ours over the blocking engine, for which the classes are left out that it cannot pass (BLOCKING_OUT); httpasm-broken,
+#   workers, for what shows only when requests and connections are spread; httpasm-uring and httpasm-uring-N, the same on io_uring; httpasm-blocking, ours over the blocking engine, for which the classes are left out that it cannot pass (BLOCKING_OUT); httpasm-broken,
 #   none at all, for every request fails (Shims.cs, Broken): what passes over it proves nothing by itself (compare.py, vacuous). Without dotnet among them ours is held to the control's last results, and where there are none, to
 #   control.tsv, which has what .NET's handler passes (compare.py says how it is made);
-#   AGAIN=N (default 0): what fails without a reason is run N times more, alone, over the handler and over .NET's own, and is a fault only where it fails again and .NET's never does: a few of these tests fail now and then by
-#   themselves, on a busy machine above all, and CI must not be red for them;
+#   AGAIN=N (default 0): what fails without a reason is run up to N times more, alone, over the handler and over .NET's own, and is a fault only where it fails again and .NET's never does: a few of these tests fail now and
+#   then by themselves, on a busy machine above all, and CI must not be red for them;
 #   LOOP (default "inner outer"), .NET's two sorts of tests: the inner loop is what its team runs at every change, the outer one what waits for seconds or asks a server on the Internet. That server is .NET's own and runs here,
 #   beside the tests (server/); the few that ask other people's are left out (INTERNET).
 # Output: results/HANDLER/CLASS.log and CLASS.outer.log beside this file (git ignores them), and compare.py's report on standard output, about the classes that PATTERN fits.
@@ -48,13 +48,14 @@ export INTERNET="*.Public_Interop_* *.GetAsync_UnicodeHostName_* *.GetAsync_Supp
 
 # way HANDLER: which build a handler's name stands for, in $build, and what Shims.cs is to hear of the rest of it.
 way() {
-  build="${1%%-*}"; unset HTTPASM_SUITE_ENGINE HTTPASM_SUITE_WORKERS
+  build="${1%%-*}"; unset HTTPASM_SUITE_ENGINE HTTPASM_SUITE_WORKERS HTTPASM_SUITE_IO
   case "$1" in
     dotnet|httpasm) ;;
     httpasm-blocking) export HTTPASM_SUITE_ENGINE=blocking ;;
     httpasm-broken) export HTTPASM_SUITE_ENGINE=broken ;;
-    *) [[ "$1" =~ ^httpasm-([1-9][0-9]*)$ ]] || { echo "run.sh: no handler is called $1: dotnet, httpasm, httpasm-N, httpasm-blocking or httpasm-broken" >&2; return 2; }
-       export HTTPASM_SUITE_WORKERS="${BASH_REMATCH[1]}" ;;
+    *) [[ "$1" =~ ^httpasm(-uring)?(-([1-9][0-9]*))?$ ]] || { echo "run.sh: no handler is called $1: dotnet, httpasm, httpasm-N, httpasm-uring, httpasm-uring-N, httpasm-blocking or httpasm-broken" >&2; return 2; }
+       [ -z "${BASH_REMATCH[1]}" ] || export HTTPASM_SUITE_IO=uring
+       [ -z "${BASH_REMATCH[3]}" ] || export HTTPASM_SUITE_WORKERS="${BASH_REMATCH[3]}" ;;
   esac
 }
 builds=
@@ -100,6 +101,8 @@ fi
 one() {
   local folder="$here/bin/$2" class="$4" log="$here/results/$1/$4.log" which=(-notrait category=OuterLoop) leave=() round hung process method
   local bin="$folder/HttpAsm.DotNetSuite.$2"
+  # (servers.py: the tests of these classes count the WINDOW_UPDATEs that the servers pass over else)
+  case "$class" in *Http2FlowControl*|*Http2KeepAlivePing*) export HTTPASM_SUITE_WINDOWS=seen ;; *) unset HTTPASM_SUITE_WINDOWS ;; esac
   # (without globbing: the names have a * in them)
   set -f
   if [ "$3" = outer ]; then
@@ -135,11 +138,16 @@ one() {
   echo "[GAVE UP] $class: forty tests hung" >> "$log"
 }
 
-# retry HANDLER BUILD LINE: the methods of one log once more; LINE is the log's name, a tab and their names (compare.py, open).
+# retry HANDLER BUILD TIMES LINE: the methods of one log again, TIMES times or until each of them has failed once more, which settles it (a test that hangs would take its minute each time); LINE is the log's name, a tab and
+# their names (compare.py, open). The logs go into HANDLER.again1, HANDLER.again2 and so on.
 retry() {
-  local log="${3%%$'\t'*}" loop=inner
+  local log="${4%%$'\t'*}" methods="${4#*$'\t'}" loop=inner try
   [[ "$log" != *.outer ]] || loop=outer
-  METHOD="${3#*$'\t'}" one "$1" "$2" "$loop" "${log%.outer}"
+  for try in $(seq 1 "$3"); do
+    mkdir -p "$here/results/$1.again$try"
+    METHOD="$methods" one "$1.again$try" "$2" "$loop" "${log%.outer}"
+    ! python3 -X utf8 "$here/compare.py" failed "$here/results/$1.again$try/$log.log" $methods || break
+  done
 }
 export -f one retry
 
@@ -170,11 +178,9 @@ for handler in $handlers; do
   [ -f "$here/bin/dotnet/HttpAsm.DotNetSuite.dotnet.dll" ] || compile dotnet HttpAsm.DotNetSuite.csproj -p:HandlerUnderTest=dotnet
   for over in "$handler" dotnet; do
     way "$over" || exit 2
-    for try in $(seq 1 "$AGAIN"); do
-      rm -rf "${here:?}/results/$over.again$try"; mkdir -p "$here/results/$over.again$try"
-      xargs -d '\n' -P "$jobs" -I{} bash -c 'retry "$@"' retry "$over.again$try" "$build" {} < "$open"
-    done
+    rm -rf "${here:?}/results/$over.again"*
+    xargs -d '\n' -P "$jobs" -I{} bash -c 'retry "$@"' retry "$over" "$build" "$AGAIN" {} < "$open"
   done
-  python3 -X utf8 "$here/compare.py" again "$here/results" "$here/verdicts.tsv" "$pattern" "$handler" "$AGAIN" || status=1
+  python3 -X utf8 "$here/compare.py" again "$here/results" "$here/verdicts.tsv" "$pattern" "$handler" || status=1
 done
 exit "$status"

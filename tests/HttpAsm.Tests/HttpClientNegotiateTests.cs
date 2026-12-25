@@ -7,6 +7,7 @@ using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using HttpAsm.Net.Http;
 
 namespace HttpAsm.Tests;
 
@@ -232,6 +233,61 @@ public sealed partial class HttpClientNegotiateTests
             }
         }
     }
+
+    /// <summary>
+    /// A server that offers Basic or Digest beside NTLM, as IIS does, to a program that has no other credentials: the answer goes over the connection that the refusal came by, though that one was kept for NTLM's next message and the handler has four workers. Given back
+    /// first it was its pool's only once its worker had heard of that, and some of the answers opened a connection of their own meanwhile.
+    /// </summary>
+    /// <param name="scheme">What is offered beside, and answered.</param>
+    /// <param name="engine">The engine.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("Basic", HttpAsmClientEngine.Workers)]
+    [InlineData("Digest", HttpAsmClientEngine.Workers)]
+    [InlineData("Basic", HttpAsmClientEngine.Blocking)]
+    [InlineData("Digest", HttpAsmClientEngine.Blocking)]
+    public async Task AnswersWhatIsOfferedBesideOverTheSameConnection(string scheme, HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        using var server = new ScriptedUpstream(r => OffersBeside(r, scheme, closes: false));
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 4, Engine = engine, Credentials = new Chosen(asked => asked == scheme ? new NetworkCredential("u", "p") : null) }));
+        for (int i = 0; i < 100; i++)
+        {
+            Assert.Equal("in", await client.GetStringAsync($"http://127.0.0.1:{server.Port}/{i}", Ends));
+        }
+
+        Assert.Equal((1, 200), (server.Connections, server.Requests.Count));
+    }
+
+    /// <summary>The same server, closing behind each refusal without a word of that: the answer goes over another connection, and the program notices nothing.</summary>
+    /// <param name="scheme">What is offered beside, and answered.</param>
+    /// <param name="engine">The engine.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("Basic", HttpAsmClientEngine.Workers)]
+    [InlineData("Digest", HttpAsmClientEngine.Workers)]
+    [InlineData("Basic", HttpAsmClientEngine.Blocking)]
+    [InlineData("Digest", HttpAsmClientEngine.Blocking)]
+    public async Task AnswersOverAnotherConnectionWhereThatOneIsGone(string scheme, HttpAsmClientEngine engine)
+    {
+        Platform.RequireLinuxX64();
+        using var server = new ScriptedUpstream(r => OffersBeside(r, scheme, closes: true));
+        using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Workers = 4, Engine = engine, Credentials = new Chosen(asked => asked == scheme ? new NetworkCredential("u", "p") : null) }));
+        for (int i = 0; i < 30; i++)
+        {
+            Assert.Equal("in", await client.GetStringAsync($"http://127.0.0.1:{server.Port}/{i}", Ends));
+        }
+    }
+
+    /// <summary>The two tests' server: a refusal that offers a scheme beside NTLM, and "in" for its answer.</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="scheme">The scheme.</param>
+    /// <param name="closes">Whether the connection closes behind the refusal, which does not say so.</param>
+    /// <returns>The answer.</returns>
+    private static UpstreamReply OffersBeside(UpstreamRequest request, string scheme, bool closes) =>
+        request.Header("Authorization") is { } said && said.StartsWith(scheme, StringComparison.Ordinal)
+            ? UpstreamReply.Ok("in")
+            : UpstreamReply.Raw($"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {scheme} realm=\"r\"{(scheme == "Digest" ? ", nonce=\"n\", qop=\"auth\"" : "")}\r\nWWW-Authenticate: NTLM\r\nContent-Length: 2\r\n\r\nno") with { Close = closes };
 
     /// <summary>The requests of a run that say that their connection is to close.</summary>
     /// <param name="run">The run.</param>

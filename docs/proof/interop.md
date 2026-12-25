@@ -71,6 +71,17 @@ over TLS, the tokens bound to the server's certificate; a user whom the realm do
 hashes; over HTTP/2 a server that asks by Kerberos alone, which is asked again over HTTP/1.1; and somebody in between who breaks the server's own proof, after which nothing
 more goes over that connection. 19 cases with GSS-API's NTLM, and the five that need no Kerberos once more with .NET's own. In CI every case must pass, and a missing server fails the run.
 
+**`HttpClient` and the machine's roots:** `tests/interop/roots/run.sh` lays a copy of `/etc/ssl/certs` over the machine's, in a mount namespace of its own, with one
+root added to the bundle and another beside it as a file of its own. `HttpClient` asks servers under these and under two more roots, over `HttpAsmHandler` with either of its
+engines and over .NET's own handler, for nine settings of `SSL_CERT_FILE` and `SSL_CERT_DIR`, each in a process of its own. Both handlers have to trust the same roots. In CI
+every case must pass.
+
+**gRPC over the `HttpClient` handler** (and [grpc-dotnet's own tests](dotnet-tests.md#grpcs-own-tests) over it): grpc-dotnet's own client runs on `HttpAsmHandler` against grpc-dotnet's own server on Kestrel, over HTTP/2 in
+the clear and over TLS, and over HTTP/3 with msquic. The cases: calls of every kind with metadata both ways, a message of 4 MiB there and back, a
+thousand messages from either side, both sides talking at once, calls that fail at once and later, a deadline, a cancel in the middle, 200 calls at once.
+Each runs over .NET's handler as well and is held to the same. Beside them run the tests of an answer's trailer fields, of contents that go on while
+their answer comes, and of error codes, over HTTP/3 with msquic too.
+
 **Post-handshake authentication over HTTP/2:** OpenSSL's `s_server`, the system's 3.0 and 3.5.9, asks for a client
 certificate after the handshake, once after choosing `h2` and once after `http/1.1`. Our client refuses the request
 after `h2`, as RFC 9113 9.2.3 requires, and answers it after `http/1.1`.

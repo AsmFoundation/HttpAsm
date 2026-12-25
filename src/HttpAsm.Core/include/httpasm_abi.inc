@@ -141,6 +141,8 @@ HTTPASM_ERROR_QPACK_DECODER_STREAM  equ 40  ; a decoder instruction refused: QPA
 HTTPASM_ERROR_QPACK_LIMIT           equ 41  ; init: a capacity or blocked count past the maximum, or memory too small; an undrained queue
 HTTPASM_ERROR_QPACK_TOO_LARGE       equ 42  ; a field section holds an integer past 62 bits, or is 2 GiB or more: a stream error
                                             ; QPACK_DECOMPRESSION_FAILED (RFC 9204 7.4), the table intact
+; (M5's client, C5) A request that was not sent, for its server had said that it takes none so large.
+HTTPASM_ERROR_PEER_FIELD_LIMIT      equ 43  ; its fields come to more than SETTINGS_MAX_HEADER_LIST_SIZE, over HTTP/3 _MAX_FIELD_SECTION_SIZE
 ; (M5's client, C5) HTTP authentication: why no answer was made, or what a server failed to prove.
 HTTPASM_ERROR_AUTH_CHALLENGE        equ 60  ; no Digest challenge that can be answered
 HTTPASM_ERROR_AUTH_USER             equ 61  ; a user name with a colon or a control character
@@ -184,6 +186,14 @@ HTTPASM_ERROR_PROXY_SOCKS_ANSWER    equ 0x15400     ; an answer that is no SOCKS
 ; (M5's client, C5) An upstream's server serves this request over HTTP/1.1 alone (HTTP/2's HTTP_1_1_REQUIRED, HTTP/3's
 ; H3_VERSION_FALLBACK where no member of the upstream speaks a lower version), and did nothing of it.
 HTTPASM_ERROR_HTTP11_REQUIRED       equ 0x20000
+
+; (M5's client, C5) An HTTP/2 or HTTP/3 error code that ended a request, added to whose it was: the server's for the stream, the server's for the
+; connection, or ours for a rule that the server broke. The largest errors there are. A code that has no room below 0x8000 is told as
+; HTTPASM_ERROR_CODE_OTHER, so that no code reaches into the bits that say something else (HTTPASM_ERROR_CONNECT, _PROXY).
+HTTPASM_ERROR_STREAM_RESET          equ 0x100000
+HTTPASM_ERROR_CONNECTION_ENDED      equ 0x200000
+HTTPASM_ERROR_PROTOCOL              equ 0x300000
+HTTPASM_ERROR_CODE_OTHER            equ 0x7FFF
 
 ; -----------------------------------------------------------------------------
 ; httpasm_response: what a server answers (48 octets), for httpasm_h1_write_response. flags is

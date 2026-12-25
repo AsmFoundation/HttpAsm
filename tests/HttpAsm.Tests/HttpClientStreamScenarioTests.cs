@@ -503,12 +503,10 @@ public sealed partial class HttpClientStreamScenarioTests : IDisposable
                 .Replace("https://127.0.0.1:PORT", "http://127.0.0.1:PORT", StringComparison.Ordinal)
                 .Replace("  :scheme: https", "  :scheme: http", StringComparison.Ordinal)
                 .Replace("\nHTTP/3.0 ", "\nHTTP/2.0 ", StringComparison.Ordinal);
-            // Until ours tells a stream that its server broke off from a connection that ended (2026-12-25): this line goes with that.
-            text = text.Replace("HttpProtocolError", "ResponseEnded", StringComparison.Ordinal);
             if (isTheMeasure)
             {
                 // (Where a server breaks a stream off while the request's content is still on its way, .NET's tells it by the reset or by the end of that sending, whichever it meets first, and the second is a cancellation that nobody asked for.)
-                text = text.Replace("TaskCanceledException, the program's own: False", "HttpRequestException: ResponseEnded, for HttpIOException", StringComparison.Ordinal);
+                text = text.Replace("TaskCanceledException, the program's own: False", "HttpRequestException: HttpProtocolError, for HttpProtocolException, INTERNAL_ERROR", StringComparison.Ordinal);
             }
 
             return DigestValue().Replace(text, m => string.Join(", ", CredentialCheck.Parameters(m.Groups["value"].Value)
@@ -584,7 +582,7 @@ public sealed partial class HttpClientStreamScenarioTests : IDisposable
         private static string Describe(byte[] octets) =>
             octets.Length <= 200 ? $"\"{Encoding.Latin1.GetString(octets)}\"" : $"{octets.Length} octets, {Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(octets))[..16]}";
 
-        /// <summary>An exception as a text: its type and what a program may decide by, and of a cancel whether it says that it was the program's own.</summary>
+        /// <summary>An exception as a text: its type and what a program may decide by - the error code of a stream that the server broke off -, and of a cancel whether it says that it was the program's own.</summary>
         /// <param name="e">The exception.</param>
         /// <param name="token">The program's token.</param>
         /// <returns>The text.</returns>
@@ -592,10 +590,15 @@ public sealed partial class HttpClientStreamScenarioTests : IDisposable
         {
             OperationCanceledException { InnerException: TimeoutException } => "the client waited in vain",
             OperationCanceledException canceled => $"{e.GetType().Name}, the program's own: {canceled.CancellationToken == token}",
-            HttpIOException broken => $"{nameof(HttpIOException)}: {broken.HttpRequestError}",
-            HttpRequestException { InnerException: IOException or FormatException } => $"{SideBySide.Describe(e)}, for {(e.InnerException is HttpIOException ? nameof(HttpIOException) : e.InnerException.GetType().Name)}",
+            HttpIOException broken => $"{e.GetType().Name}: {broken.HttpRequestError}{CodeIn(e)}",
+            HttpRequestException { InnerException: IOException or FormatException } => $"{SideBySide.Describe(e)}, for {e.InnerException.GetType().Name}{CodeIn(e.InnerException)}",
             _ => SideBySide.Describe(e),
         };
+
+        /// <summary>The error code in an exception, as a text that is the same for both protocols, whose numbers are not.</summary>
+        /// <param name="e">The exception.</param>
+        /// <returns>The text; empty without a code.</returns>
+        private static string CodeIn(Exception e) => e is HttpProtocolException { ErrorCode: var code } ? code is 0x2 or 0x102 ? ", INTERNAL_ERROR" : $", 0x{code:x}" : "";
 
         // ------------------------------------------------------------------------------------------------- the program
 
@@ -810,8 +813,6 @@ public sealed partial class HttpClientStreamScenarioTests : IDisposable
             // its head, and another behind it.
             bool isEarly = random.Next(3) == 0 && ask.Content is not (Kind.None or Kind.Failing), stops = random.Next(2) == 0;
             int after = Pick(random, 0, 0, random.Next(ask.Length + 1));
-            // Until ours no longer loses an answer that comes while the request's content still writes itself (2026-12-25), which only a large one does or one that waited for a 100: this line goes with that.
-            isEarly &= ask.Length < 60_000 && !ask.Fields.Any(field => field.Name == "Expect");
             return plan with
             {
                 Continues = request.Field("expect") is not null,

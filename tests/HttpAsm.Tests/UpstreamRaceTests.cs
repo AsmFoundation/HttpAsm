@@ -1008,6 +1008,85 @@ public sealed unsafe partial class UpstreamRaceTests
         }
     }
 
+    /// <summary>
+    /// (M5's client, C5) A server over HTTP/3 may take its time to say that a request belongs to TCP - 421 (Misdirected Request), H3_VERSION_FALLBACK, or an end that comes as an error -: it goes there all the same, once, though it is older than its try
+    /// window by then, which begins anew there. (Until 2026-12-25 it failed.)
+    /// </summary>
+    /// <param name="misdirected">The server answers 421; else it ends the stream with H3_VERSION_FALLBACK.</param>
+    /// <param name="method">The request's method: what the server did not process may go again whatever that is.</param>
+    [Theory]
+    [InlineData(true, "GET")]
+    [InlineData(true, "POST")]
+    [InlineData(false, "POST")]
+    public void GoesOverTcpHoweverLongHttp3TookToSaySo(bool misdirected, string method)
+    {
+        Platform.RequireLinuxX64();
+        int held = 1;
+        (RawH2Origin tcp, RawH3Origin udp) = OnePort(
+            () => Tcp("h2", hold: _ => SpinWait.SpinUntil(() => Volatile.Read(ref held) == 0, 5_000)), t => t.Port, port => Udp(port, (_, _) => { }));
+        using (tcp)
+        using (udp)
+        {
+            Race(tcp.Port, upstream =>
+            {
+                using var engine = new H2Engine();
+                H2Call call = engine.Send(upstream, method, "/late", method == "POST" ? "content"u8.ToArray() : null);
+                Until(() => udp.Peers() is [{ Requests.Count: 1 }], "the request over HTTP/3");
+                Pause.AtLeast(300);
+                Volatile.Write(ref held, 0);
+                udp.Do(peer =>
+                {
+                    if (misdirected)
+                    {
+                        peer.Answer(0, "no"u8.ToArray(), 421);
+                    }
+                    else
+                    {
+                        peer.Connection.ResetStream(0, VersionFallback);
+                    }
+                });
+                call.Wait();
+                Assert.Equal((0, 20, 200), (call.Error, call.Version, call.Status));
+            }, o => o with { TryDurationMs = 100 }, udp: udp);
+        }
+    }
+
+    /// <summary>(M5's client, C5) A member that speaks both protocols has a limit for a request's fields in each, and what the upstream tells is the smaller one, whichever was heard last.</summary>
+    /// <param name="overHttp3">What the server says over HTTP/3, which is heard first.</param>
+    /// <param name="overHttp2">What it says over HTTP/2.</param>
+    [Theory]
+    [InlineData(500, 1000)]
+    [InlineData(2000, 1000)]
+    public void TellsTheSmallerOfBothProtocolsFieldLimits(int overHttp3, int overHttp2)
+    {
+        Platform.RequireLinuxX64();
+        (RawH2Origin tcp, RawH3Origin udp) = OnePort(
+            () => Tcp("h2", serve: (peer, _) =>
+            {
+                peer.Handshake((6, (uint)overHttp2));                       // SETTINGS_MAX_HEADER_LIST_SIZE
+                while (peer.ReadRequest() is { } request)
+                {
+                    peer.Respond(request.Stream, 200, "h2"u8.ToArray());
+                }
+            }, hold: null), t => t.Port,
+            port => new RawH3Origin((peer, request) => peer.Answer(request.Stream, "no"u8.ToArray(), 421), [(H3.MaxFieldSectionSize, (ulong)overHttp3)], port: port));
+        using (tcp)
+        using (udp)
+        {
+            Race(tcp.Port, upstream =>
+            {
+                using var engine = new H2Engine();
+                for (int i = 0; i < 100 && udp.Peers() is not [{ Requests.Count: > 0 }, ..]; i++)
+                {
+                    Assert.Equal((0, "h2"), (Get(engine, upstream) is var call ? call.Error : 0, call.BodyText));       // (421 over HTTP/3, then over TCP: both were heard)
+                    Pause.AtLeast(5);
+                }
+
+                Assert.Equal((ulong)Math.Min(overHttp3, overHttp2), Native.UpstreamFieldLimit(upstream, 0));
+            }, udp: udp);
+        }
+    }
+
     /// <summary>A POST on an HTTP/3 connection that ends before it answered anything may have been processed: it fails, and is
     /// sent once.</summary>
     [Fact]
@@ -1028,7 +1107,7 @@ public sealed unsafe partial class UpstreamRaceTests
                 using var engine = new H2Engine();
                 H2Call post = engine.Send(upstream, "POST", "/", "once"u8.ToArray());
                 post.Wait();
-                Assert.Equal(Econnreset, post.Error);
+                Assert.Equal(CodeError.Ended(H3Codes.InternalError), post.Error);
                 Pause.AtLeast(50);
                 Assert.Equal(1, Volatile.Read(ref seen));
             }, udp: udp);

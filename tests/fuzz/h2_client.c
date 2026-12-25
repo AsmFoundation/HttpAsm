@@ -115,6 +115,22 @@ static void on_done(void *context, httpasm_exchange *exchange, const httpasm_cli
     sem_post(&done_sem);
 }
 
+/* documented: whether a request's end is one httpasm.h names for it over HTTP/2. An error code that ended it is the server's, any number at
+ * all, or the client's own for a rule the server broke: PROTOCOL_ERROR, FLOW_CONTROL_ERROR, FRAME_SIZE_ERROR, COMPRESSION_ERROR or
+ * ENHANCE_YOUR_CALM. */
+static int documented(int error)
+{
+    if (error <= -HTTPASM_ERROR_STREAM_RESET) {
+        int whose = -error & ~HTTPASM_ERROR_CODE_OTHER, code = -error & HTTPASM_ERROR_CODE_OTHER;
+        return whose == HTTPASM_ERROR_STREAM_RESET || whose == HTTPASM_ERROR_CONNECTION_ENDED
+            || (whose == HTTPASM_ERROR_PROTOCOL && (code == 0x1 || code == 0x3 || code == 0x6 || code == 0x9 || code == 0xb));
+    }
+    return error == 0 || error == -EAGAIN || error == -ECONNRESET || error == -EPIPE || error == -ETIMEDOUT || error == -EMSGSIZE
+        || error == -ENOMEM || error == -HTTPASM_ERROR_HTTP11_REQUIRED
+        || (error < -HTTPASM_ERROR_RULE && error > -(HTTPASM_ERROR_RULE + 0x1000))
+        || (error < -HTTPASM_ERROR_CONNECT && error > -(HTTPASM_ERROR_CONNECT + 4096));
+}
+
 /* ---- the server thread */
 
 static int listener;
@@ -485,6 +501,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     answered = 1;
     pthread_join(thread, NULL);
     FUZZ_CHECK(unclosed == 0, "%d connection(s) the client never closed after the server's", unclosed);
+    FUZZ_CHECK(documented(got.error), "the request ended with %d", got.error);
 
     if (got.error == 0 && !got.overflow) {
         walk(sent, sent_length);

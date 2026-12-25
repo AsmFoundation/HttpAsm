@@ -1561,7 +1561,7 @@ static int h3_client_steps(uint16_t port)
     httpasm_request crowded = h3_request("GET", "/");
     crowded.fields = many;
     crowded.field_count = sizeof many / sizeof many[0];
-    whole &= httpasm_client_send(c, &crowded, NULL, 0, &response) == -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_HEAD_TOO_LARGE);
+    whole &= httpasm_client_send(c, &crowded, NULL, 0, &response) == -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_PEER_FIELD_LIMIT);
     uint8_t session[1024];
     (void)httpasm_client_session(c, session, sizeof session);
     httpasm_client_close(c);
@@ -1640,11 +1640,24 @@ struct post_outcome {
     uint64_t connection;        /* (C5) the connection it pinned, or 0 */
 };
 
+/* no_fault_of_the_servers: (M5's client, C5) INTERNAL_ERROR, HTTP/2's and HTTP/3's, is what the client tells a server when it finds no memory for
+ * octets of its own: no rule that a server can break. So no request may hear it as one, -(HTTPASM_ERROR_PROTOCOL + the code); they are to hear
+ * -ENOMEM. Said, and the child ended by a signal, which judge() reports: no outcome that a failure may have. error: what a callback of the client's
+ * was given (0 and above: nothing failed). */
+static void no_fault_of_the_servers(int error)
+{
+    if (error != -(HTTPASM_ERROR_PROTOCOL + 0x2) && error != -(HTTPASM_ERROR_PROTOCOL + HTTPASM_H3_INTERNAL_ERROR))
+        return;
+    fprintf(stderr, "faults: a request heard of an INTERNAL_ERROR as of a rule that its server broke (%d)\n", error);
+    abort();
+}
+
 /* post_done: a posted request's done() (httpasm_upstream_post's), on the worker that carried it: records the outcome
  * and wakes post_wait. The answer's pointers live only during this call: only numbers are kept. */
 static void post_done(void *context, httpasm_exchange *exchange, const httpasm_client_response *response, int error)
 {
     (void)exchange;                                 /* NULL: a posted request has none */
+    no_fault_of_the_servers(error);
     struct post_outcome *o = context;
     pthread_mutex_lock(&o->lock);
     o->error = error;
@@ -1771,6 +1784,7 @@ struct stream_outcome {
  * httpasm.h gives them. */
 static void stream_head(void *context, httpasm_upstream_stream *stream, const httpasm_client_response *response, int error)
 {
+    no_fault_of_the_servers(error);
     struct stream_outcome *o = context;
     pthread_mutex_lock(&o->lock);
     o->headed = 1;
@@ -1796,6 +1810,7 @@ static int stream_body(void *context, const uint8_t *octets, size_t length, int 
 {
     struct stream_outcome *o = context;
     (void)octets;
+    no_fault_of_the_servers(status);
     pthread_mutex_lock(&o->lock);
     o->total += length;
     o->calls++;
@@ -2784,7 +2799,7 @@ static int origin_steps(int run, httpasm_server *client)
     if (result == 0)
         result = origin_get(client, &os_acks, 0, 200, 0);
     if (result == 0)
-        result = origin_get(client, &os_goaway, -EPROTO, 0, 0);
+        result = origin_get(client, &os_goaway, -(HTTPASM_ERROR_PROTOCOL + 1), 0, 0);  /* PROTOCOL_ERROR: DATA on stream 0 */
     if (result == 0)
         result = origin_get(client, &os_reset, -(HTTPASM_ERROR_RULE + HTTPASM_ERROR_CONTENT_LENGTH), 0, 0);
     if (result == 0)
@@ -4016,9 +4031,12 @@ static int tls_h2_member_steps(uint16_t port, const httpasm_tls13_client_options
 /* tls_adopt_steps: (C3d step 4) a TLS member offering h2 and http/1.1 (tls_both_config) at the HTTPS server's port: its
  * first connection started under tls_server_h1_config (select_h1_once: faults_tls_select), so http/1.1 is chosen - the
  * connection dialled for the member's HTTP/2 list leaves it, the member marked HTTP/1.1 on its worker (ha_uh2_downgrade)
- * - and / (Connection: close) answered over HTTP/1.1; then / again, dialled the HTTP/1.1 way for the marked member, and
+ * - and / (Connection: close) answered over HTTP/1.1; and / again, which waited for the same dial: it is dialled the HTTP/1.1
+ * way for the marked member, and
  * the server, under its own configuration again, chooses h2: the connection adopted as HTTP/2 (ha_uh2_adopt: its block
- * made then, the request its queue's first) and opened (ha_uh2_tls_open). select_h1_once is cleared at the end whatever
+ * made then, the request its queue's first) and opened (ha_uh2_tls_open). (C5) Both are posted before either is waited for: with its last
+ * connection a worker lets go of the member's pool, the mark in it, and a second request that came behind the first one's end met a member
+ * that offers both again; adopted was what came sooner than that, one run in many. select_h1_once is cleared at the end whatever
  * came (a dial a failure kept from the server leaves it set). Returns 0, or 17 when an API refused or a request failed. */
 static int tls_adopt_steps(uint16_t port, const httpasm_tls13_client_options *options)
 {
@@ -4029,8 +4047,15 @@ static int tls_adopt_steps(uint16_t port, const httpasm_tls13_client_options *op
     atomic_store(&select_h1_once, 1);
     httpasm_request close_get = request_of("GET", "/", HTTPASM_REQUEST_CLOSE);
     httpasm_request get = request_of("GET", "/", 0);
-    int result = post_expect(client, upstream, &close_get, NULL, 0, 0, 200, 2) == 0
-                 && post_expect(client, upstream, &get, NULL, 0, 0, 200, 2) == 0 ? 0 : 17;
+    struct post_outcome first = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0 };
+    struct post_outcome second = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0 };
+    int result = 17;
+    if (post_begin(client, upstream, &close_get, &first) == 0) {
+        int posted = post_begin(client, upstream, &get, &second);
+        /* (each is waited for, however the other ended: its outcome is on this stack) */
+        int one = post_finish(&first, 200, 2), other = posted == 0 ? post_finish(&second, 200, 2) : 16;
+        result = one == 0 && other == 0 ? 0 : 17;
+    }
     atomic_store(&select_h1_once, 0);
     httpasm_server_stop(client);
     httpasm_server_destroy(client);
@@ -4192,7 +4217,7 @@ static int https_steps(void)
 
 /* The files main makes once (children inherit the names): a PEM file holding the HTTPS
  * certificate, and a directory holding it again (the loads read both; the store holds it once). */
-static char trust_root[64], trust_file[96], trust_dir[96], trust_entry[128];
+static char trust_root[64], trust_file[96], trust_dir[96], trust_entry[128], trust_link[128];
 
 /* The CRL stores' files (M3 step 7d), under trust_root as well: revocation.h's CRL as DER in a
  * file, and as PEM ("X509 CRL") in a directory of its own - the block written over and over to
@@ -4264,6 +4289,7 @@ static int build_trust(void)
     snprintf(trust_file, sizeof trust_file, "%s/bundle.pem", trust_root);
     snprintf(trust_dir, sizeof trust_dir, "%s/certs", trust_root);
     snprintf(trust_entry, sizeof trust_entry, "%s/certs/fuzz.pem", trust_root);
+    snprintf(trust_link, sizeof trust_link, "%s/certs/0a1b2c3d.0", trust_root);
     snprintf(crl_file, sizeof crl_file, "%s/root.crl", trust_root);
     snprintf(crl_dir, sizeof crl_dir, "%s/crls", trust_root);
     snprintf(crl_entry, sizeof crl_entry, "%s/crls/root.pem", trust_root);
@@ -4271,6 +4297,12 @@ static int build_trust(void)
     if (mkdir(trust_dir, 0700) != 0 || (f = fopen(trust_file, "w")) == NULL || fwrite(pem, 1, length, f) != length
         || fclose(f) != 0 || (f = fopen(trust_entry, "w")) == NULL || fwrite(pem, 1, length, f) != length || fclose(f) != 0) {
         perror("faults: the trust stores' files");
+        return -1;
+    }
+    /* (M5's client, C5) A link to that entry by another name, as a Debian's directory has one for each root by its hash: where it leads is asked
+     * (readlinkat), and it is passed over - or read, where that cannot be had: the same certificate again. */
+    if (symlink("fuzz.pem", trust_link) != 0) {
+        perror("faults: a link in the trust stores' directory");
         return -1;
     }
     if (mkdir(crl_dir, 0700) != 0 || (f = fopen(crl_file, "w")) == NULL || fwrite(rv_crl_der, 1, sizeof rv_crl_der, f) != sizeof rv_crl_der
@@ -4309,6 +4341,7 @@ static void remove_trust(void)
     if (trust_root[0] == 0 || getpid() != trust_owner)
         return;
     (void)unlink(trust_entry);
+    (void)unlink(trust_link);
     (void)unlink(trust_file);
     (void)rmdir(trust_dir);
     (void)unlink(crl_entry);
@@ -5826,6 +5859,9 @@ static const struct sweep_entry sweep_entries[] = {
     { SYS_read, EIO, 1, 0, "read EIO (trust stores first)", 0, 1, 0, 0, 0 },
     { SYS_getdents64, EINTR, 1, 0, "getdents64 EINTR (trust stores first)", 0, 1, 0, 0, 0 },
     { SYS_getdents64, EIO, 1, 0, "getdents64 EIO (trust stores first)", 0, 1, 0, 0, 0 },
+    /* (M5's client, C5) what an entry is, and where a link leads */
+    { SYS_fstat, EIO, 1, 0, "fstat EIO (trust stores first)", 0, 1, 0, 0, 0 },
+    { SYS_readlinkat, EIO, 1, 0, "readlinkat EIO (trust stores first)", 0, 1, 0, 0, 0 },
     /* (M4 step 9d) The HTTP/3 client's own calls (client_quic.asm), its step first: its socket's opening (socket,
      * setsockopt's don't-fragment, connect, getsockname: each a connect's failure, -errno), its waits (poll EINTR made
      * again; ENOMEM ends the wait with its error), its datagrams' reads (recvmsg EINTR read again; ENOMEM gives the
@@ -5877,6 +5913,7 @@ static const struct lasting_call lasting_calls[] = {
     { SYS_getrandom, ENOSYS, "getrandom ENOSYS (no TLS handshake can draw)", 0, 0, 0, 0 },
     { SYS_openat, EACCES, "openat EACCES (no trust store reads)", 0, 0, 0, 0 },
     { SYS_getdents64, EIO, "getdents64 EIO (no directory lists)", 0, 0, 0, 0 },
+    { SYS_fstat, EIO, "fstat EIO (no file says what it is)", 0, 0, 0, 0 },
     /* (M4 step 6b) QUIC's: no datagram ever read, none ever sent (both end the QUIC steps unserved), and no
      * microsecond wait - epoll_wait in milliseconds instead, under which QUIC must still be served. The reads
      * again under io_uring, whose polls a resting socket must not arm (worker_main's .uring_udp): one armed

@@ -1,0 +1,13 @@
+<Project>
+  <!-- What run.sh adds to the build of grpc-dotnet's functional tests, whose project file stays as it is but for its frameworks: the version of HTTP that a test uses where it names none (GrpcOver), and for HttpAsm the shims and the
+       handler (GrpcHandler). Every project of that build imports this file, and only one is meant. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'Grpc.AspNetCore.FunctionalTests'">
+    <!-- (grpc-dotnet's own switch, for its runs over HTTP/3) -->
+    <DefineConstants Condition="'$(GrpcOver)' == 'h3'">$(DefineConstants);HTTP3_TESTING</DefineConstants>
+    <LangVersion>preview</LangVersion>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'Grpc.AspNetCore.FunctionalTests' and '$(GrpcHandler)' == 'httpasm'">
+    <Compile Include="$(HttpAsmRoot)tests/dotnet-suite/Shims.cs;$(HttpAsmRoot)tests/dotnet-suite/Relay.cs;$(MSBuildThisFileDirectory)Aliases.cs" />
+    <ProjectReference Include="$(HttpAsmRoot)src/HttpAsm.Net.Http/HttpAsm.Net.Http.csproj" />
+  </ItemGroup>
+</Project>

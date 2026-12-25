@@ -4,7 +4,8 @@
 # On Linux x64, the only platform for now. Until 2026-12-24 one job did all of it in turn, and took 127 to 170 minutes: more than half
 # of that were the suite's eight runs (four tiers, two backends), once for themselves and once for their coverage. Now jobs
 # do it side by side, each on a machine of its own: the tables and constant time (1 and 5 below); the tests in three parts (2, 3); the TLS suites
-# (3b, 3c); interop (3d); coverage, in the tests' three parts, and the gate that judges their marks together (4); the fuzzers in three thirds (6).
+# (3b, 3c); interop (3d); .NET's own tests of its HttpClient handler, a machine for each way through ours (3e); coverage, in the tests' three
+# parts, and the gate that judges their marks together (4); the fuzzers in three thirds (6).
 #
 # What runs:
 #   1. The registry: specs/specs.cs extract --check. The pinned RFC files must match their
@@ -96,6 +97,16 @@
 #      squid, tinyproxy, microsocks and OpenSSH's ssh -D, .NET's own handler beside it, whose
 #      failures are printed and fail nothing. And tests/interop/credentials/run.sh: both handlers
 #      asked who is there by Apache in a Kerberos realm of its own, by gss-ntlmssp, lighttpd and nginx.
+#      And tests/interop/roots/run.sh: which of the machine's roots both handlers trust, whatever
+#      SSL_CERT_FILE and SSL_CERT_DIR say.
+#   3e. tests/dotnet-suite/run.sh (M5's client, C5): .NET's own tests of its HttpClient handlers, some
+#      4,300, compiled out of a clone of dotnet/runtime at the runtime's tag and run over
+#      HttpAsmHandler: with one worker, with four on io_uring, and with the blocking engine. Every
+#      test that .NET's handler passes passes, or has its reason in tests/dotnet-suite/verdicts.tsv.
+#      What .NET's passes is a file there (control.tsv); its handler itself runs only over what
+#      failed without a reason, to tell a fault from a test that fails now and then by itself.
+#      And tests/grpc-suite/run.sh: grpc-dotnet's own functional tests, 449, whose client stands on
+#      the handler, with HTTP/2 and then HTTP/3 as what a test uses that names no version.
 #   4. tests/coverage/run.sh: the Coverage build (every block and branch edge marked by
 #      tests/coverage/instrument.cs), the same runs as step 3 against it, the report, and the
 #      gate: every marker of libhttpasm.so runs under the tests or is listed, with its reason,
@@ -380,6 +391,11 @@ jobs:
           HTTPASM_MANAGED_NTLM: "1"
         run: bash tests/interop/proxies/run.sh
 
+      - name: Interop - the machine's roots as HttpAsmHandler and .NET's own handler trust them, for each setting of SSL_CERT_FILE and SSL_CERT_DIR (M5's client, C5)
+        # (A copy of /etc/ssl/certs with roots of the script's own lies over the machine's, in a mount namespace that ends with the script.)
+        working-directory: tests/HttpAsm.Tests/bin/Release/net10.0
+        run: bash ../../../../interop/roots/run.sh dotnet HttpAsm.Tests.dll -class HttpAsm.Tests.HttpClientSystemRootsTests
+
       - name: Interop - HttpClient's credentials, over HttpAsmHandler and over .NET's own handler, with MIT's Kerberos, Apache, gss-ntlmssp, lighttpd and nginx (M5's client, C5)
         # (Behind everything else, for gss-ntlmssp changes what GSS-API's NTLM and Negotiate do on the whole machine. Twice: with its NTLM, and with .NET's own. The KDC's
         # own service finds no realm and does not run; the script has a realm of its own, on ports of its own.)
@@ -400,6 +416,81 @@ jobs:
           path: ~/.cache/httpasm/interop/logs
           if-no-files-found: ignore
           retention-days: 3
+
+  # .NET's own tests of its HttpClient handlers over HttpAsmHandler (tests/dotnet-suite), one way through the handler on each machine.
+  dotnet-suite:
+    name: ".NET's own handler tests: ${{ matrix.what }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false            # (each way's failures are worth reading, whatever the others say)
+      matrix:
+        include:
+          - { what: "one worker", handler: httpasm }
+          - { what: "four workers on io_uring", handler: httpasm-uring-4 }
+          - { what: "the blocking engine", handler: httpasm-blocking }
+    steps:
+      - *checkout
+      - *dotnet
+
+      - name: .NET's sources, cached by the scripts that pin them (dotnet/runtime at its tag, the folders that the tests are built from; the packages of .NET's own that they want)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            refs/dotnet
+            ~/.nuget/packages/microsoft.dotnet.*
+          key: dotnet-suite-${{ hashFiles('tests/dotnet-suite/run.sh', 'tests/dotnet-suite/*.csproj', 'tests/dotnet-suite/*/*.csproj') }}
+
+      - name: msquic, on which the tests' HTTP/3 servers stand (they are .NET's)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libmsquic
+
+      - name: .NET's own tests over HttpAsmHandler (every test that .NET's handler passes passes, or has its reason in verdicts.tsv; one that fails now and then for .NET's as well is a warning)
+        # Eight classes at a time on four CPUs, for most of the time is waiting: a test of .NET's gives what never comes its minute. Left out here are its
+        # telemetry, which ours has none of yet, and four classes that look at how .NET's handler reads its own connection, twelve such minutes each.
+        env:
+          HANDLERS: ${{ matrix.handler }}
+          JOBS: "8"
+          AGAIN: "10"
+          LEAVE_OUT: "Metrics|Diagnostics|Telemetry|ZeroByteReadTest"
+        # (the step's shell is bash -e: without the "||" a failure would end it before its summary)
+        run: |
+          set -o pipefail; status=0
+          bash tests/dotnet-suite/run.sh 2>&1 | tee dotnet-suite.txt || status=$?
+          { echo "### .NET's own handler tests: ${{ matrix.what }}"; echo; head -c 60000 dotnet-suite.txt; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: What each class said, when one failed
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dotnet-suite-${{ matrix.handler }}
+          path: tests/dotnet-suite/results
+          if-no-files-found: ignore
+          retention-days: 3
+
+  # grpc-dotnet's own functional tests over HttpAsmHandler (tests/grpc-suite): gRPC's client asks more of a handler than any other program does.
+  grpc-suite:
+    name: "grpc-dotnet's own tests"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *dotnet
+
+      - name: msquic, on which the services' HTTP/3 stands (Kestrel's)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libmsquic
+
+      - name: grpc-dotnet's own tests over HttpAsmHandler, over HTTP/2 and over HTTP/3 (every test passes, or has its reason in verdicts.tsv; one that fails now and then for .NET's handler as well is a warning)
+        # (the step's shell is bash -e: without the "||" a failure would end it before its summary)
+        run: |
+          set -o pipefail; status=0
+          AGAIN=5 bash tests/grpc-suite/run.sh 2>&1 | tee grpc-suite.txt || status=$?
+          { echo "### grpc-dotnet's own tests"; echo '```'; head -c 60000 grpc-suite.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
   # The coverage gate, in two: every test against the marked build, each part's marks on a machine of its own, and the
   # job that judges them together.

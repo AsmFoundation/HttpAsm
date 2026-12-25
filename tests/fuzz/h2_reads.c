@@ -44,7 +44,7 @@
  *   - every octet delivered is the one the server sent at that place of that request's body; a plain read is answered with one octet at least,
  *     a fill read with its whole room, or with the body's end;
  *   - a request ends well with exactly what the server sent it, its trailers too, and ends badly only where the script did it something, or it was given up; a reader
- *     hears of a reset behind the octets that came before it (in reads that ask to be filled, behind those that were);
+ *     hears of a reset behind the octets that came before it (in reads that ask to be filled, behind those that were), and hears the reset's code;
  *   - a server that waits for credit gets some within WAIT_MS, or hears that its stream or connection is over;
  *   - what a server sent comes to a reader that wants octets without anything more being sent (operation 8);
  *   - no window past what the client says it holds: a stream's 64 KiB next door (1 MiB of an answer held whole) and 16 MiB far away, and its
@@ -363,7 +363,7 @@ struct carried {
     size_t padding;                 /* and what padded them, which windows count too */
     int headed, ended;              /* its head went; its END_STREAM did */
     int trailers;                   /* and that behind a trailer section of one field */
-    int cut;                        /* reset by the script: what was sent before is its reader's all the same */
+    int cut;                        /* reset by the script, 1 + the code: what was sent before is its reader's all the same */
     int gone;                       /* reset, by either side, or past a GOAWAY: nothing more is sent */
     int excused;                    /* the script did it something: its request may fail, or go again */
 };
@@ -836,7 +836,8 @@ static void run_script(struct connection *s, size_t *at, int *left)
             if (open) {
                 uint8_t code[4] = { 0, 0, 0, codes[v] };
                 frame(s, NGHTTP2_RST_STREAM, 0, t->id, code, sizeof code);
-                t->gone = t->excused = t->cut = 1;
+                t->gone = t->excused = 1;
+                t->cut = 1 + codes[v];
             }
             break;
         case 8:
@@ -1031,6 +1032,9 @@ static void judge(const struct call *c)
         FUZZ_CHECK(whole_somewhere || c->dropped, "request %s ended well with %zu octets and %u trailers, and the server sent %zu, or not those", c->path, c->received, c->trailers, sent);
     else                                                    /* (one the server never heard was on its way to a connection that the script broke) */
         FUZZ_CHECK(excused || (!heard && broken), "request %s failed (%d) after %zu octets of %zu, and nothing was wrong", c->path, c->error, c->received, sent);
+    if (cut != NULL && c->error != 0 && !c->dropped)        /* (REFUSED_STREAM before an answer began sends it again, a few times) */
+        FUZZ_CHECK(c->error == -(HTTPASM_ERROR_STREAM_RESET + cut->cut - 1) || (cut->cut == 1 + NGHTTP2_REFUSED_STREAM && c->error == -EAGAIN),
+                   "request %s: its stream was reset with %d, and it heard %d", c->path, cut->cut - 1, c->error);
     if (cut != NULL && c->error != 0 && !c->dropped && c->kind != WHOLE)
         FUZZ_CHECK(c->received == (c->kind == FILLED ? cut->sent / c->room * c->room : cut->sent), "request %s, reads of %zu: %zu octets came before its reset, and %zu were delivered",
                    c->path, c->room, cut->sent, c->received);

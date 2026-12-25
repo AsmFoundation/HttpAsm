@@ -34,6 +34,33 @@ public sealed class HttpClientErrorTests
         Assert.Equal($"HttpRequestException: {error}", run.Program);
     }
 
+    /// <summary>What was wrong with an answer that broke a rule stands in the exception's message, in words beside the library's number. (Until 2026-12-25 it was the number alone, which httpasm.h explains and nothing that a program's
+    /// owner has at hand.)</summary>
+    /// <param name="answer">What the server sends before it closes.</param>
+    /// <param name="why">The words.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData("HTTP/1.1 200 OK\nContent-Length: 0\n\n", "a line of the head ended with LF alone (HTTPASM_ERROR 1)")]
+    [InlineData("HTTP/1.1 200 OK\r\n: x\r\n\r\n", "a field's name is empty, or has an octet that none may have (HTTPASM_ERROR 10)")]
+    [InlineData("HTTP/1.1 200 OK\r\nX-Own : x\r\n\r\n", "there is whitespace before a field's colon (HTTPASM_ERROR 11)")]
+    [InlineData("HTTP/1.1 200 OK\r\nX-Own: a\u0001b\r\n\r\n", "a field's value has a control character (HTTPASM_ERROR 12)")]
+    [InlineData("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", "Content-Length is no number, was given twice with two values, or is not what came (HTTPASM_ERROR 18)")]
+    [InlineData("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", "there is a Transfer-Encoding in HTTP/1.0 (HTTPASM_ERROR 20)")]
+    [InlineData("SSH-2.0-OpenSSH_10.0p2 Debian-7\r\n\r\n", "the answer does not begin with HTTP/1.x (HTTPASM_ERROR 7)")]
+    [InlineData("HTTP/1.1 20x OK\r\nContent-Length: 0\r\n\r\n", "there is no valid status line, or its status is not from 100 to 599 (HTTPASM_ERROR 25)")]
+    [InlineData("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nno size\r\n", "the content's chunks are malformed (HTTPASM_ERROR 26)")]
+    public async Task SaysWhichRuleAnAnswerBroke(string answer, string why)
+    {
+        Platform.RequireLinuxX64();
+        foreach (SideBySideHandler which in new[] { SideBySideHandler.Workers, SideBySideHandler.Blocking })
+        {
+            using var origin = new ScriptedUpstream(_ => UpstreamReply.Raw(answer, close: true));
+            using HttpClient client = SideBySide.Client(which);
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetStringAsync($"http://127.0.0.1:{origin.Port}/", TestContext.Current.CancellationToken));
+            Assert.True(failure.ToString().Contains($"an HTTP rule was broken: {why}", StringComparison.Ordinal), $"{which}: {failure}");
+        }
+    }
+
     /// <summary>A server that takes a new connection and closes it without a word: .NET's handler asks it three times more, ours not again - a connection that carried nothing before says by its close what
     /// the server thinks of the request, where one that stood idle may have been closed for its age, and there both ask again (RFC 9112 9.3.1). The failure is the same.</summary>
     /// <returns>The test.</returns>
@@ -251,7 +278,8 @@ public sealed class HttpClientErrorTests
     }
 
     /// <summary>A server that says of a request each time that it did not process it (HTTP/2's REFUSED_STREAM, or a GOAWAY that takes no stream) is asked three times more, by .NET's handler and by
-    /// ours; then the request fails, with the same kind.</summary>
+    /// ours; then the request fails, with the same kind. The code inside is REFUSED_STREAM's in ours whichever way the server said it, for that is what a program needs to know: nothing was done, and it may ask again. .NET's has the last
+    /// GOAWAY's there, which says why the server closed its connection, NO_ERROR as a rule.</summary>
     /// <param name="goAway">The server answers with GOAWAY rather than with RST_STREAM.</param>
     /// <returns>The test.</returns>
     [Theory]
@@ -282,8 +310,106 @@ public sealed class HttpClientErrorTests
             using HttpClient client = SideBySide.Client(which);
             using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{origin.Port}/") { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact };
             var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(request, TestContext.Current.CancellationToken));
-            Assert.True(failure is { HttpRequestError: HttpRequestError.HttpProtocolError, InnerException: HttpIOException { HttpRequestError: HttpRequestError.HttpProtocolError } }, $"{which}: {failure}");
+            long code = goAway && which == SideBySideHandler.DotNet ? H2Peer.NoError : H2Peer.RefusedStream;
+            Assert.True(failure is { HttpRequestError: HttpRequestError.HttpProtocolError, InnerException: HttpProtocolException told } && told.ErrorCode == code, $"{which}: {failure}");
             Assert.True(Volatile.Read(ref asked) == 4, $"{which} asked {asked} times");
+        }
+    }
+
+    /// <summary>
+    /// How old a request is says nothing against another connection for it, where no server processed it: .NET's handler counts how often it went, not how long it waited, and so does ours. (Until 2026-12-25 ours failed such a request once five seconds
+    /// had passed since it was sent.)
+    /// </summary>
+    /// <remarks>What happens to it after six seconds, each way at a server of its own, all of them at once. "waits": it waited for a stream, its server allowing one at a time, and the connection ends with a GOAWAY, as nginx's do after a thousand requests. "passed over": it was a stream itself, behind the
+    /// last one that the GOAWAY says was taken. "refused": its stream hears REFUSED_STREAM. "closed": over HTTP/1.1 it waited for the one connection it may have, and the server closes that as the request comes over it.</remarks>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task SendsAgainWhatNobodyProcessedHoweverOldItIs()
+    {
+        Platform.RequireLinuxX64();
+        string[] hows = ["waits", "passed over", "refused", "closed"];
+        SideBySideHandler[] handlers = [SideBySideHandler.DotNet, SideBySideHandler.Workers];                    // (the blocking engine speaks HTTP/1.1 alone, and looks at its own)
+        string[] told = await Task.WhenAll(hows.SelectMany(how => handlers.Select(which => Task.Run(() => AskAsync(how, which)))));
+        Assert.Equal(hows.SelectMany(how => handlers.Select(which => $"{how}, {which}: /held over 1, /late over {(how == "refused" ? 1 : 2)}")), told);
+    }
+
+    /// <summary>One way of <see cref="SendsAgainWhatNobodyProcessedHoweverOldItIs"/>, with one handler.</summary>
+    /// <param name="how">What happens to the request.</param>
+    /// <param name="which">The handler.</param>
+    /// <returns>What came of the request that was under way, and of the one that is asked again.</returns>
+    private static async Task<string> AskAsync(string how, SideBySideHandler which)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using RawH2Origin? streams = how == "closed" ? null : new RawH2Origin((peer, number) => ServeStreams(peer, number, arrived));
+        using RawUpstream? lines = how == "closed" ? new RawUpstream((socket, number) => ServeLines(socket, number, arrived)) : null;
+        using HttpClient client = SideBySide.Client(which, settings => settings.MaxConnectionsPerServer = how == "closed" ? 1 : int.MaxValue);
+        client.BaseAddress = new Uri($"http://127.0.0.1:{streams?.Port ?? lines!.Port}");
+        client.DefaultRequestVersion = how == "closed" ? HttpVersion.Version11 : HttpVersion.Version20;
+        client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact;
+        Assert.Equal("/first over 1", await client.GetStringAsync("/first", ct));
+        Task<string> held = client.GetStringAsync("/held", ct);
+        await arrived.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        string late;
+        try
+        {
+            late = await client.GetStringAsync("/late", ct);
+        }
+        catch (HttpRequestException e)
+        {
+            late = e.Message;
+        }
+
+        return $"{how}, {which}: {await held}, {late}";
+
+        void ServeStreams(H2Peer peer, int number, TaskCompletionSource arrived)
+        {
+            peer.Handshake(how == "waits" ? [(3, 1)] : []);                 // SETTINGS_MAX_CONCURRENT_STREAMS
+            if (number == 1)
+            {
+                Answer(peer.Next());
+                H2Request held = peer.Next();
+                arrived.SetResult();
+                H2Request? late = how == "waits" ? null : peer.Next();
+                Pause.AtLeast(6_000);
+                if (how == "refused")
+                {
+                    peer.SendU32(H2Peer.RstStream, late!.Stream, H2Peer.RefusedStream);
+                }
+                else
+                {
+                    peer.SendGoAway(held.Stream, H2Peer.NoError);
+                }
+
+                Answer(held);
+            }
+
+            while (peer.ReadRequest() is { } request)
+            {
+                Answer(request);
+            }
+
+            void Answer(H2Request request) => peer.Respond(request.Stream, 200, Encoding.Latin1.GetBytes($"{request.Pseudo(":path")} over {number}"));
+        }
+
+        static void ServeLines(Socket socket, int number, TaskCompletionSource arrived)
+        {
+            while (RawUpstream.TryReadHead(socket, out string head, out _))
+            {
+                string path = head.Split(' ')[1];
+                if (path == "/held")
+                {
+                    arrived.SetResult();
+                    Pause.AtLeast(6_000);
+                }
+                else if (path == "/late" && number == 1)
+                {
+                    return;                                                 // (closed without a word)
+                }
+
+                string body = $"{path} over {number}";
+                socket.Send(Encoding.Latin1.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n\r\n{body}"));
+            }
         }
     }
 

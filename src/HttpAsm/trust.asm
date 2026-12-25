@@ -1,7 +1,7 @@
 ; =============================================================================
 ; trust.asm - trust stores from files (M3 step 6b): the C ABI's httpasm_trust_store_load (the PEM
 ; files and directories a caller names), httpasm_trust_store_load_first (the first of a list of
-; bundles, else of a list of directories, as SSL_CERT_FILE and SSL_CERT_DIR allow),
+; bundles and all of a list of directories, but for what SSL_CERT_FILE and SSL_CERT_DIR put in their place),
 ; httpasm_trust_store_load_system (that, over the distributions' places) and
 ; httpasm_trust_store_free. The core's asn1/store.asm holds and searches the anchors; this file
 ; only reads files into one text and sizes the store to it:
@@ -10,7 +10,8 @@
 ;      a newline after each (a file without a final one must not glue its END line to the next
 ;      file's BEGIN line), and measured as it lands - its CERTIFICATE blocks counted, their DER
 ;      summed, every block's syntax checked. A directory entry whose PEM is malformed, or that does
-;      not read, is left out (a directory holds what it holds); a file the caller named fails the
+;      not read, is left out (a directory holds what it holds), and so is one that would hold the load up:
+;      a pipe, a device; a file the caller named fails the
 ;      load. The text is bounded at 64 MiB: a read past it fails the load (-5);
 ;   2. one malloc for the store (64 octets) and its room, httpasm_trust_store_room's for the
 ;      counts the files' measurements summed;
@@ -34,17 +35,31 @@ default rel
 
 extern secure_getenv
 
-SYS_openat      equ 257
+SYS_fstat       equ 5
 SYS_getdents64  equ 217
+SYS_openat      equ 257
+SYS_readlinkat  equ 267
 AT_FDCWD        equ -100
+O_NOCTTY        equ 0x100
+O_NONBLOCK      equ 0x800
 O_DIRECTORY     equ 0x10000
 O_CLOEXEC       equ 0x80000
 ENOTDIR         equ 20
 DT_DIR          equ 4
+DT_LNK          equ 10
+ST_MODE         equ 24                      ; struct stat: st_mode
+ST_SIZE         equ 48                      ; st_size
+ST_OCTETS       equ 144
+S_IFMT          equ 0xF000                  ; st_mode's kind of file
+S_IFREG         equ 0x8000                  ; a regular one
 TL_TEXT_MAX     equ 64 << 20                ; the text read in all, at most
 TL_PATH_MAX     equ 4096                    ; a directory entry's path, its NUL included
 TL_CHUNK        equ 1 << 16                 ; the room ensured before each read
 TL_DENTS        equ 1 << 15                 ; getdents64's buffer
+; What a file may be (tl_read_file)
+TL_ANY          equ 0                       ; a caller named it: whatever it is, a pipe too
+TL_PLACE        equ 1                       ; a place of the system's: a regular file, else as if nothing were there
+TL_ENTRY        equ 2                       ; a directory's entry: the same, and among anchors' no larger than the text may be
 
 ; TL_STACK_DOWN size, reg32: rsp lowered by exactly size, a page (4,032 octets) at a time, each
 ; step touching its page - so a frame larger than the guard gap faults on the guard page instead
@@ -138,28 +153,56 @@ tl_grow:
     ret
 
 ; -----------------------------------------------------------------------------
-; tl_read_file: rdi = a text, rsi = a path (NUL-terminated) -> eax = 0 (the file appended, then a
-;   newline), -3 (it does not open or read: a directory among them, read's EISDIR), -5 (memory,
-;   or the text past TL_TEXT_MAX). On failure the text is as it was. An interrupted read
+; tl_read_file: rdi = a text, rsi = a path (NUL-terminated), edx = what it may be (TL_ANY, TL_PLACE, TL_ENTRY) -> eax = 0
+;   (the file appended, then a newline), -3 (it does not open or read: a directory among them, read's EISDIR; or it is
+;   not what it may be), -5 (memory, or the text past TL_TEXT_MAX). On failure the text is as it was. An interrupted read
 ;   (EINTR) is made again.
+;   (C5) What a caller names is read whatever it is, a pipe until its writer closed it. But nobody named what lies in a directory or
+;   in the system's places, and there a pipe without a writer would hold the load for good and a device would feed it to its bound: only a
+;   regular file counts, as with .NET's loader. It is opened without waiting and asked then: asked by its name before, it could be another
+;   file by the open. An anchors' entry of more than TL_TEXT_MAX octets is passed over like one that does not read. A CRLs' fails the load as it
+;   did: CRLs do come large, and one that was left out is one that nobody checks against.
 ; -----------------------------------------------------------------------------
 align 16
 tl_read_file:
     push    rbx
     push    r12
     push    r13
-    push    r14                             ; (four pushes, 8 more: rsp 16-aligned at the calls)
-    sub     rsp, 8
+    push    r14
+    push    r15                             ; (five pushes and the frame: rsp 16-aligned at the calls)
+    sub     rsp, ST_OCTETS                  ; what fstat tells
     mov     rbx, rdi                        ; the text
+    mov     r15d, edx                       ; what it may be
     mov     r12, [rbx + TX_LENGTH]          ; its length before
+    mov     edx, O_CLOEXEC | O_NONBLOCK | O_NOCTTY  ; (O_RDONLY: 0)
+    mov     ecx, O_CLOEXEC
+    test    r15d, r15d
+    cmovz   edx, ecx
     mov     rdi, AT_FDCWD
-    mov     edx, O_CLOEXEC                  ; (O_RDONLY: 0)
     xor     r10d, r10d
     mov     eax, SYS_openat
     syscall
     test    rax, rax
     js      .unreadable
     mov     r13, rax                        ; the descriptor
+    test    r15d, r15d
+    jz      .chunk
+    mov     rdi, r13
+    mov     rsi, rsp
+    mov     eax, SYS_fstat
+    syscall
+    test    eax, eax
+    js      .failed
+    mov     eax, [rsp + ST_MODE]
+    and     eax, S_IFMT
+    cmp     eax, S_IFREG
+    jne     .failed
+    cmp     r15d, TL_ENTRY
+    jne     .chunk
+    cmp     qword [rbx + TX_KIND], TX_CRLS
+    je      .chunk
+    cmp     qword [rsp + ST_SIZE], TL_TEXT_MAX
+    ja      .failed
 .chunk:
     mov     rdi, rbx
     mov     esi, TL_CHUNK
@@ -209,7 +252,8 @@ tl_read_file:
 .unreadable:
     mov     eax, -3
 .out:
-    add     rsp, 8
+    add     rsp, ST_OCTETS
+    pop     r15
     pop     r14
     pop     r13
     pop     r12
@@ -515,8 +559,8 @@ cl_take:
 
 ; -----------------------------------------------------------------------------
 ; tl_read_named: rdi = a text, rsi = a file the caller named (or SSL_CERT_FILE's, or a bundle of
-;   load_first's list) -> eax = 0 (appended and measured), -1 (its PEM is malformed: the text as
-;   it was), -3 (it does not read), -5 (memory, or the text past its bound).
+;   load_first's list), edx = TL_ANY for the one, TL_PLACE for the others -> eax = 0 (appended and measured), -1 (its PEM is
+;   malformed: the text as it was), -3 (it does not read, or is none that may be read), -5 (memory, or the text past its bound).
 ; -----------------------------------------------------------------------------
 align 16
 tl_read_named:
@@ -540,8 +584,9 @@ tl_read_named:
 ; -----------------------------------------------------------------------------
 ; tl_read_dir: rdi = a text, rsi = a directory's path -> eax = 0 (its entries read: each whose
 ;   name does not start with '.', and is no directory by its d_type, read as a file and measured -
-;   one that does not read (a link to a directory among them), or whose PEM is malformed, left
-;   out; so is one whose path would pass TL_PATH_MAX), 1 (the path is no directory: ENOTDIR), -3
+;   one that does not read (a link to a directory among them), (C5) that is no regular file or too large (TL_ENTRY), or whose PEM is malformed, left
+;   out; so is one whose path would pass TL_PATH_MAX, and (C5) a link to another entry of the directory, which is read by itself: a Debian's
+;   directory has every root twice so, by its name and by its hash's), 1 (the path is no directory: ENOTDIR), -3
 ;   (it does not open: missing, unreadable, empty, or too long to name its entries), -5 (memory,
 ;   or the text past its bound: the load fails). An interrupted getdents64 (EINTR) is made again;
 ;   another error ends the listing with what it had read.
@@ -627,6 +672,29 @@ tl_read_dir:
     je      .entry                          ; ".", "..", hidden files
     cmp     byte [r13 + 18], DT_DIR
     je      .entry
+    cmp     byte [r13 + 18], DT_LNK         ; (a file system that does not tell: read as it is, once more than it need be)
+    jne     .path
+    ; Where the link leads, into the room that the entry's path is made in next: without a '/' it is an entry of this directory - to be passed
+    ; over, unless that one is hidden and so read by nobody. Cut short, or not to be had, it is read and judged by that.
+    mov     rdi, [rbp + RD_FD]
+    lea     rsi, [r13 + 19]
+    mov     rcx, [rbp + RD_BASE]
+    lea     rdx, [rbp + RD_PATH + rcx]
+    mov     r10d, TL_PATH_MAX
+    sub     r10, rcx
+    mov     eax, SYS_readlinkat
+    syscall
+    test    rax, rax
+    jle     .path
+    mov     rdi, [rbp + RD_BASE]
+    lea     rdi, [rbp + RD_PATH + rdi]
+    cmp     byte [rdi], '.'
+    je      .path
+    mov     rcx, rax
+    mov     al, '/'
+    repne   scasb
+    jne     .entry
+.path:
     ; the entry's path: the base, its name, a NUL
     mov     rdi, [rbp + RD_BASE]
     lea     rsi, [r13 + 19]
@@ -643,6 +711,7 @@ tl_read_dir:
     mov     [rbp + RD_MARK], rax
     mov     rdi, rbx
     lea     rsi, [rbp + RD_PATH]
+    mov     edx, TL_ENTRY
     call    tl_read_file
     cmp     eax, -5
     je      .memory
@@ -931,6 +1000,7 @@ tl_load:
     jne     .dir_done
     lea     rdi, [rbp + LD_TEXT]            ; no directory: a file
     mov     rsi, r15
+    mov     edx, TL_ANY
     call    tl_read_named
 .dir_done:
     test    eax, eax
@@ -958,20 +1028,23 @@ tl_load:
 ; httpasm_trust_store *httpasm_trust_store_load_first(const char *const *files, size_t file_count,
 ;                                                     const char *const *dirs, size_t dir_count,
 ;                                                     int *error)
-;   A system's way of finding its trust: the file SSL_CERT_FILE names, or else the first of files
-;   that reads; then every directory SSL_CERT_DIR names (':'-separated; those that do not open
-;   passed over; set but empty: as if unset), or else - only when no file was read - the first of
-;   dirs that opens. A file found whose PEM is malformed fails the load (-1: a damaged bundle
-;   trusts nothing); one SSL_CERT_FILE names that does not read gives way to the directories;
-;   nothing read at all is -3. Returns as httpasm_trust_store_load does.
+;   A system's way of finding its trust, in two halves that count both, as they do for its other programs (C5: OpenSSL, .NET's handler, Go):
+;   - a file: the first of files that reads, or, where SSL_CERT_FILE is set, the one that it names;
+;   - directories: all of dirs, or, where SSL_CERT_DIR is set, those that it names (':'-separated; empty names and those that do not open
+;     passed over).
+;   A variable that is set takes its half's place whatever it names, "" too, which names nothing, and leaves the other half as it is: Debian's bundle
+;   is a file of /etc/ssl/certs, and goes on counting where SSL_CERT_DIR names another directory. Go has it so; OpenSSL and .NET do wherever
+;   OPENSSLDIR/cert.pem leads to the bundle, as on Debian, Ubuntu 24.04, Alpine and Fedora (tests/interop/roots holds .NET's handler beside ours).
+;   A file found whose PEM is malformed fails the load (-1: a damaged bundle trusts nothing). An anchor in none of it is -3, never a
+;   store of none: a program would hear of every server that it is not trusted, and of nothing that says why. Returns as httpasm_trust_store_load does.
 ; -----------------------------------------------------------------------------
 LF_TEXT     equ 0                           ; the text (TX_SIZE)
-LF_FOUND    equ TX_SIZE                     ; a file or directory was read
-LF_DIRS     equ LF_FOUND + 8                ; the arguments kept
+LF_DIRS     equ TX_SIZE                     ; the arguments kept
 LF_DIR_COUNT equ LF_DIRS + 8
 LF_ERROR    equ LF_DIR_COUNT + 8
 LF_DIR      equ LF_ERROR + 8                ; one SSL_CERT_DIR entry, NUL-terminated (TL_PATH_MAX)
-LF_FRAME    equ LF_DIR + TL_PATH_MAX        ; (4,184 since 7d's TX_SIZE of 56: 8 mod 16)
+LF_FRAME    equ LF_DIR + TL_PATH_MAX + 8    ; (8 mod 16)
+    times -(LF_FRAME % 16 != 8) db 0
 
 global httpasm_trust_store_load_first:function (httpasm_trust_store_load_first.end - httpasm_trust_store_load_first)
 align 16
@@ -991,17 +1064,16 @@ httpasm_trust_store_load_first:
     mov     [rbp + LF_ERROR], r8
     lea     rdi, [rbp + LF_TEXT]
     xor     eax, eax
-    mov     ecx, (TX_SIZE + 8) / 8
-    rep     stosq                           ; an empty text, nothing found
+    mov     ecx, TX_SIZE / 8
+    rep     stosq                           ; an empty text
     ; the file: SSL_CERT_FILE's alone, or the list's first that reads
     lea     rdi, [tl_ssl_cert_file]
     call    secure_getenv wrt ..plt
     test    rax, rax
     jz      .files
-    cmp     byte [rax], 0
-    je      .files                          ; set but empty: as if unset
     lea     rdi, [rbp + LF_TEXT]
-    mov     rsi, rax
+    mov     rsi, rax                        ; ("": nothing opens by that name)
+    mov     edx, TL_PLACE
     call    tl_read_named
     jmp     .file_read
 .files:
@@ -1011,6 +1083,7 @@ httpasm_trust_store_load_first:
     jae     .dirs                           ; none reads
     mov     rsi, [r14 + rbx * 8]
     lea     rdi, [rbp + LF_TEXT]
+    mov     edx, TL_PLACE
     call    tl_read_named
     inc     rbx
     cmp     eax, -3
@@ -1020,14 +1093,11 @@ httpasm_trust_store_load_first:
     je      .dirs                           ; (SSL_CERT_FILE's does not read: the directories may)
     test    eax, eax
     jnz     .finish                         ; malformed (-1) or memory (-5)
-    mov     qword [rbp + LF_FOUND], 1
 .dirs:
     lea     rdi, [tl_ssl_cert_dir]
     call    secure_getenv wrt ..plt
     test    rax, rax
     jz      .list_dirs
-    cmp     byte [rax], 0
-    je      .list_dirs
     mov     r12, rax                        ; the variable: each ':'-separated entry in turn
 .entry:
     xor     ecx, ecx
@@ -1050,19 +1120,14 @@ httpasm_trust_store_load_first:
     jz      .entry_next                     ; an empty entry
     lea     rdi, [rbp + LF_TEXT]
     lea     rsi, [rbp + LF_DIR]
-    call    tl_read_dir
+    call    tl_read_dir                     ; (no directory there: passed over)
     cmp     eax, -5
     je      .finish
-    test    eax, eax
-    jnz     .entry_next                     ; no directory there: passed over
-    mov     qword [rbp + LF_FOUND], 1
 .entry_next:
     test    r13d, r13d
     jnz     .entry
     jmp     .found
 .list_dirs:
-    cmp     qword [rbp + LF_FOUND], 0
-    jne     .found                          ; a bundle was read: its directory would repeat it
     xor     ebx, ebx
     mov     r12, [rbp + LF_DIRS]
 .dir:
@@ -1070,23 +1135,30 @@ httpasm_trust_store_load_first:
     jae     .found
     mov     rsi, [r12 + rbx * 8]
     lea     rdi, [rbp + LF_TEXT]
-    call    tl_read_dir
+    call    tl_read_dir                     ; (not there, or no directory: the next)
     inc     rbx
     cmp     eax, -5
     je      .finish
-    test    eax, eax
-    jnz     .dir                            ; not there (or no directory): the next
-    mov     qword [rbp + LF_FOUND], 1
+    jmp     .dir
 .found:
-    xor     eax, eax
-    cmp     qword [rbp + LF_FOUND], 0
-    jne     .finish                         ; (eax 0: the store is built)
-    mov     eax, -3                         ; nothing read
+    xor     eax, eax                        ; (the store is built)
 .finish:
     lea     rdi, [rbp + LF_TEXT]
     mov     rsi, [rbp + LF_ERROR]
     mov     edx, eax
     call    tl_finish
+    test    rax, rax
+    jz      .out
+    cmp     dword [rax + httpasm_trust_store.count], 0
+    jne     .out
+    mov     rdi, rax                        ; nothing was read, or nothing of it is an anchor
+    call    free wrt ..plt
+    mov     rcx, [rbp + LF_ERROR]
+    xor     eax, eax
+    test    rcx, rcx
+    jz      .out
+    mov     dword [rcx], -3
+.out:
     lea     rsp, [rbp + LF_FRAME]
     pop     r15
     pop     r14
@@ -1103,7 +1175,8 @@ httpasm_trust_store_load_first:
 ;   /etc/ssl/certs/ca-certificates.crt (Debian, Ubuntu, Arch, Gentoo), /etc/pki/tls/certs/
 ;   ca-bundle.crt (Fedora, RHEL 6), /etc/ssl/ca-bundle.pem (openSUSE), /etc/pki/tls/cacert.pem
 ;   (OpenELEC), /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem (CentOS, RHEL 7),
-;   /etc/ssl/cert.pem (Alpine) - and their directories, /etc/ssl/certs and /etc/pki/tls/certs.
+;   /etc/ssl/cert.pem (Alpine) - and over their directories, /etc/ssl/certs and /etc/pki/tls/certs, where a root may lie beside the bundle: a
+;   container's mount puts it there.
 ;   The lists are built on the stack (their addresses known only at run time).
 ; -----------------------------------------------------------------------------
 SL_FILES    equ 0                           ; TL_FILES pointers

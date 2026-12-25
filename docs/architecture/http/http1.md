@@ -72,7 +72,8 @@ request meets the server's close on its way.
 
 - `httpasm_h1_write_response`: the status line, the framing fields, Date, the caller's fields.
 - `httpasm_h1_write_request`: the request line, Host first, the fields, the framing. For a proxy that reads the request it writes the whole URI
-  (`HTTPASM_REQUEST_ABSOLUTE`: RFC 9112 3.2.2).
+  (`HTTPASM_REQUEST_ABSOLUTE`: RFC 9112 3.2.2). A `TE` field goes out as `trailers` and nothing else, with the connection option that
+  belongs to it (RFC 9110 10.1.4), for nothing here undoes a transfer coding but chunked.
 - `httpasm_h1_write_chunk` and `httpasm_h1_write_last_chunk`: chunks, and the end with its trailers.
 
 A writer never sends what HttpAsm's own parser would refuse to read: a Content-Length past 2^63 - 1 is

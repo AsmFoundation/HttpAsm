@@ -251,6 +251,44 @@ public sealed class UpstreamPostTests
     }
 
     /// <summary>
+    /// (M5's client, C5) A request that waited for the one connection it may have was tried nowhere, however long that took: where the server closes that connection just as the request comes over it, it goes over another. (Until 2026-12-25 it failed
+    /// where it had waited longer than the try window.)
+    /// </summary>
+    [Fact]
+    public void GoesAgainHoweverLongItWaitedForAConnection()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawUpstream((socket, number) =>
+        {
+            RawUpstream.ReadHead(socket);
+            if (number > 1)
+            {
+                socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext"u8);
+                RawUpstream.WaitForClose(socket);
+                return;
+            }
+
+            Pause.AtLeast(300);
+            socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nheld"u8);
+            RawUpstream.ReadHead(socket);                                   // (and the connection closes without a word)
+        });
+        using var engine = new PostEngine(workers: 1);
+        nint upstream = TestProxy.Upstream(origin.Port, o => o with { MaxConnections = 1, TryDurationMs = 100 });
+        try
+        {
+            Assert.Equal(0, engine.Post(upstream, "GET", "/held"));
+            Assert.Equal(0, engine.Post(upstream, "GET", "/waits"));
+            PostEngine.Done[] both = engine.Wait(2);
+            Assert.Equal([(0, 200, "held"), (0, 200, "next")], both.Select(done => (done.Error, done.Status, done.Body)));
+            Assert.Equal(2, origin.Connections);
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
     /// The server's stop ends every posted request it finds, each in its done() - none left waiting, none lost: the
     /// request in flight that the upstream never answers gets -ECANCELED when the worker ends (after the stop's grace);
     /// one posted while the stop runs is taken and ended at once (the worker is stopping: ha_up_posted); one a done()

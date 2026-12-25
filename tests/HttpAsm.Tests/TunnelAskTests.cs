@@ -477,6 +477,44 @@ public sealed class TunnelAskTests
     }
 
     /// <summary>
+    /// What waited on the connection that a refusal ended goes over to the next one with the dial, and is that one's in everything: the callers read their answers there in small pieces, and one gives its answer up in the middle.
+    /// </summary>
+    [Fact]
+    public void ReadsOverTheConnectionThatTheDialWentOnWith()
+    {
+        Platform.RequireLinuxX64();
+        byte[] content = Encoding.Latin1.GetBytes(new string('c', 300_000));        // (more than a stream's window: its reads open that again, over the connection)
+        using var origin = new EchoOrigin(Spoken.Http2);
+        using var proxy = Guards(origin.Port, "The right one", "HTTP/1.1 407 No\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        using var engine = new StreamEngine(1);
+        using var upstream = new TunnelUpstream
+        {
+            Proxies = [proxy.Port], Member = origin.Member, Authorization = "A wrong one",
+            OnTunnel = ask => ask.Status == 0 ? 0 : TunnelUpstream.Authorize(engine.Server, ask.Tunnel, "The right one") == 0 ? 1 : 0,
+        }.Open();
+        StreamCall[] calls = [.. Enumerable.Range(0, 4).Select(i => engine.Post(upstream.Pointer, $"/{i}", pull: true, body: content))];
+        for (int i = 0; i < calls.Length; i++)
+        {
+            calls[i].WaitHead();                                                    // (the origin answers one after the other, each as far as its reader opens the window)
+            Assert.Equal((i, 0, 200), (i, calls[i].HeadError, calls[i].Status));
+            if (i == calls.Length - 1)
+            {
+                calls[i].Read(1_000);
+                calls[i].Cancel();
+                break;
+            }
+
+            Assert.Equal(1, calls[i].ReadToEnd(10_000));
+            Assert.EndsWith($"/{i} {new string('c', content.Length)}", Encoding.Latin1.GetString(calls[i].Body), StringComparison.Ordinal);
+        }
+
+        Assert.Equal((2, 1), (proxy.Connections, upstream.Asks.Count(a => a.Status != 0)));
+        Assert.Empty(upstream.Failures);
+        proxy.AssertNoFailures();
+        origin.AssertNoFailures();
+    }
+
+    /// <summary>
     /// A refusal's content is read out behind its head, which stays where it is for on_tunnel: with less than 1 KiB of the input's room left there, and where a trailer section does not fit
     /// behind it whole, the connection is not kept. The room is 16 KiB for a dial of HTTP/1.1's, doubled while a head does not fit, and 64 KiB for one of HTTP/2's.
     /// </summary>
