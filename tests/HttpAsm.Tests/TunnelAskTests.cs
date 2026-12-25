@@ -23,6 +23,9 @@ public sealed class TunnelAskTests
     /// <summary>What a 200 to CONNECT looks like.</summary>
     private const string Opens = "HTTP/1.1 200 Connection established\r\n\r\n";
 
+    /// <summary>What a server says, before it closes, to a client that sent no request in its time (HAProxy's words).</summary>
+    private const string TimedOut = "HTTP/1.1 408 Request Time-out\r\nContent-length: 0\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+
     /// <summary>The value of a head's Proxy-Authorization, or null.</summary>
     /// <param name="head">The head.</param>
     /// <returns>It.</returns>
@@ -1061,6 +1064,128 @@ public sealed class TunnelAskTests
         Assert.Equal("Now", ValueOf(proxy.Heads.Last()));
         proxy.AssertNoFailures();
         origin.AssertNoFailures();
+    }
+
+    /// <summary>
+    /// What a proxy says while the answer is awaited is no answer to the CONNECT that has not left yet (RFC 9112 9.2): its 408 (Request Timeout) to a connection over which nothing came in its time, or something behind a refusal that nobody had
+    /// asked for, a 2xx even. The CONNECT goes over a new connection, as one does whose proxy only closed.
+    /// </summary>
+    /// <param name="refused">After a refusal on a connection that the proxy said it keeps, rather than before a dial's first CONNECT.</param>
+    /// <param name="says">What it says.</param>
+    /// <param name="closes">Whether it closes then.</param>
+    /// <param name="tls">Whether all of it goes over TLS to the proxy.</param>
+    /// <param name="value">The answer: a value, or null: none after all, and the CONNECT goes as the options have it.</param>
+    [Theory]
+    [InlineData(false, TimedOut, true, false, "Now")]
+    [InlineData(false, TimedOut, true, true, "Now")]
+    [InlineData(true, TimedOut, true, false, "Now")]
+    [InlineData(true, Opens, false, false, "Now")]
+    [InlineData(true, Opens, false, true, "Now")]
+    [InlineData(false, "H", false, false, "Now")]
+    [InlineData(false, TimedOut, true, false, null)]
+    [InlineData(false, "", true, false, null)]
+    [InlineData(false, "", true, true, null)]
+    [Requirement("RFC9112-9.2-3#1")]
+    public void TakesNothingSaidMeanwhileForAnAnswer(bool refused, string says, bool closes, bool tls, string? value)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new EchoOrigin(Spoken.Http1);
+        using var pki = new TlsTestPki(["proxy.test"]);
+        using var question = new ManualResetEventSlim();
+        using var said = new ManualResetEventSlim();
+        using var proxy = new ScriptedProxy(hop =>
+        {
+            if (hop.Number == 1)
+            {
+                if (refused)
+                {
+                    hop.ReadHead();
+                    hop.Send("HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n");
+                }
+
+                Assert.True(question.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken));    // (what comes sooner is read with the refusal)
+                hop.Send(says);
+                if (closes)
+                {
+                    hop.End();
+                }
+
+                said.Set();
+                hop.ReadToEnd();
+                return;
+            }
+
+            hop.ReadHead();
+            hop.Send(Opens);
+            hop.Relay(origin.Port);
+        }, tls ? pki.Server : null);
+        using var proxyTls = new HttpsClientConfig();
+        using var asked = new BlockingCollection<ulong>();
+        using var upstream = new TunnelUpstream
+        {
+            Proxies = [proxy.Port], ProxyTls = tls ? proxyTls : null, ProxyName = tls ? "proxy.test" : null,
+            OnTunnel = ask =>
+            {
+                if ((refused && ask.Status == 0) || question.IsSet)
+                {
+                    return 0;                                                           // (nothing more is asked but where that was taken for an answer: it stands then)
+                }
+
+                asked.Add(ask.Tunnel, TestContext.Current.CancellationToken);
+                question.Set();
+                return 1;
+            },
+        }.Open();
+        using var engine = new H2Engine();
+        H2Call call = engine.Send(upstream.Pointer, "GET", "/");
+        ulong tunnel = asked.Take(TestContext.Current.CancellationToken);
+        Assert.True(said.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken));
+        Pause.AtLeast(50);                                                              // (it has come by then)
+        Assert.Equal(0, TunnelUpstream.Authorize(engine.Server, tunnel, value));
+        call.Wait();
+        Assert.Equal((0, origin.Echo("GET", "/")), (call.Error, call.BodyText));
+        Assert.Equal(2, proxy.Connections);
+        Assert.Equal(refused ? [null, value] : [value], proxy.Heads.Select(ValueOf));    // (nothing went over the first one any more)
+        Assert.Single(upstream.Ends);
+        Assert.Empty(upstream.Failures);
+        proxy.AssertNoFailures();
+        origin.AssertNoFailures();
+    }
+
+    /// <summary>A proxy that closes in the very moment the CONNECT comes, after a wait for on_tunnel's answer, had closed for the client's silence as far as anybody can tell: the same CONNECT goes once more, over a new
+    /// connection, and only once.</summary>
+    /// <param name="again">Whether it closes so at the second one, too: that is its failure, for that connection had waited for nobody.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SaysOnceMoreWhatMetAClose(bool again)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new EchoOrigin(Spoken.Http1);
+        using var proxy = new ScriptedProxy(hop =>
+        {
+            hop.ReadHead();
+            if (hop.Number == 1 || again)
+            {
+                return;                                                                 // (closed without an octet)
+            }
+
+            hop.Send(Opens);
+            hop.Relay(origin.Port);
+        });
+        using var engine = new H2Engine();
+        using var upstream = new TunnelUpstream
+        {
+            Proxies = [proxy.Port], OnTunnel = ask => TunnelUpstream.Authorize(engine.Server, ask.Tunnel, "Heard") == 0 ? 1 : 0,
+        }.Open();
+        H2Call call = engine.Send(upstream.Pointer, "GET", "/");
+        call.Wait();
+        Assert.Equal(again ? (-(TunnelAbi.Error + Econnreset), "") : (0, origin.Echo("GET", "/")), (call.Error, call.BodyText));
+        Assert.Equal(["Heard", "Heard"], proxy.Heads.Select(ValueOf));
+        Assert.Single(upstream.Asks);
+        Assert.Single(upstream.Ends);
+        Assert.Empty(upstream.Failures);
+        proxy.AssertNoFailures();
     }
 
     /// <summary>An answer that a proxy began and did not end is its failure, after a wait for on_tunnel's answer as well: this CONNECT it had

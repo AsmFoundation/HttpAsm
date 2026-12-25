@@ -10364,7 +10364,8 @@ typedef enum httpasm_upstream_proxy_kind {
  *   0  nobody: the first CONNECT goes with the options' authorization, or without one; a refusal stands, and the
  *      requests that wait for the tunnel hear -(HTTPASM_ERROR_PROXY_STATUS + its status);
  *   1  the value comes: httpasm_upstream_tunnel_authorize(server, tunnel, ...), from inside this call or any time
- *      later, from any thread. The dial waits for it, within its connect_timeout_ms.
+ *      later, from any thread. The dial waits for it, within its connect_timeout_ms. A proxy that closes meanwhile, or says
+ *      something (a 408 to a client that is silent for too long), ends that connection alone: the CONNECT goes over a new one.
  * tunnel is a number for this one question, unlike any other in the process: a value that comes too late, twice or
  * never finds nothing and leaves nothing behind. answer's head.connection is the number of the question whose CONNECT it
  * refuses: what was begun with that one, as NTLM and Negotiate begin, goes on with this one, and several dials may be on
