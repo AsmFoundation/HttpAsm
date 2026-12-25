@@ -450,6 +450,37 @@ public sealed class HttpClientProxyTests
         Assert.All(through.Heads, head => Assert.Equal(3, head.Split("\r\n").Length));
     }
 
+    /// <summary>A User-Agent that no field may have is its request's failure, and is told to no proxy. The next request to that server goes through: ours in a tunnel that was asked for without one, .NET's handler with its own.</summary>
+    /// <param name="which">Whose handler. (.NET's sends a value with a space at an end as it is, and ours refuses it: HttpClient's own setters cut them off.)</param>
+    /// <param name="agent">The first request's.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet, "caf\u00e9")]
+    [InlineData(SideBySideHandler.Workers, "caf\u00e9")]
+    [InlineData(SideBySideHandler.Workers, "one ")]
+    [InlineData(SideBySideHandler.Workers, " one")]
+    public async Task TellsNoProxyAUserAgentThatNoFieldMayHave(SideBySideHandler which, string agent)
+    {
+        Platform.RequireLinuxX64();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var pki = new TlsTestPki(["origin.test"]);
+        using TlsOrigin origin = ProxyCases.Https(pki);
+        using ScriptedProxy through = ScriptedProxy.Tunnels(origin.Port);
+        using HttpClient client = ProxyCases.Client(which, ProxyCases.At(through), pki.Root);
+        using (var refused = new HttpRequestMessage(HttpMethod.Get, "https://origin.test/"))
+        {
+            Assert.True(refused.Headers.TryAddWithoutValidation("User-Agent", agent));
+            await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(refused, ct));
+        }
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://origin.test/a");
+        request.Headers.TryAddWithoutValidation("User-Agent", "two");
+        using HttpResponseMessage response = await client.SendAsync(request, ct);
+        Assert.Equal("GET /a origin.test ", await response.Content.ReadAsStringAsync(ct));
+        Assert.Equal(which == SideBySideHandler.DotNet, Assert.Single(through.Heads).Contains("User-Agent: two", StringComparison.Ordinal));
+        Assert.Equal(which == SideBySideHandler.DotNet, through.Heads.Any(head => head.Contains("User-Agent", StringComparison.OrdinalIgnoreCase)));
+    }
+
     /// <summary>The limit on connections is each server's own where they are tunnels: two https servers are reached at once through one proxy with one connection allowed.</summary>
     /// <param name="which">Whose handler.</param>
     /// <returns>The test.</returns>

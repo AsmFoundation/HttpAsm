@@ -118,6 +118,31 @@ public sealed class HttpClientSocksTests
         Assert.Equal(("xn--bcher-kva.test", true, 80), (asked.Host, asked.Named, asked.Port));
     }
 
+    /// <summary>An IPv4 address in IPv6's form (::ffff:0:0/96) is one to SOCKS 4, which can be told no other address; SOCKS 5 is told what the URL says.</summary>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="scheme">The proxy's scheme.</param>
+    /// <param name="told">The address that the proxy hears.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet, "socks4", "127.0.0.1")]
+    [InlineData(SideBySideHandler.Workers, "socks4", "127.0.0.1")]
+    [InlineData(SideBySideHandler.DotNet, "socks4a", "127.0.0.1")]
+    [InlineData(SideBySideHandler.Workers, "socks4a", "127.0.0.1")]
+    [InlineData(SideBySideHandler.DotNet, "socks5", "::ffff:127.0.0.1")]
+    [InlineData(SideBySideHandler.Workers, "socks5", "::ffff:127.0.0.1")]
+    public async Task TellsAMappedAddressAsTheVersionCan(SideBySideHandler which, string scheme, string told)
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new ScriptedUpstream(_ => UpstreamReply.Ok("ok"));
+        var heard = new ConcurrentQueue<ProxyHop.SocksHeard>();
+        using ScriptedProxy through = Socks(origin.Port, heard);
+        using HttpClient client = ProxyCases.Client(which, ProxyCases.At(through, scheme));
+        Assert.Equal("ok", await client.GetStringAsync($"http://[::ffff:127.0.0.1]:{origin.Port}/", TestContext.Current.CancellationToken));
+        ProxyHop.SocksHeard asked = Assert.Single(heard);
+        Assert.Equal((told, false, origin.Port), (asked.Host, asked.Named, asked.Port));
+        through.AssertNoFailures();
+    }
+
     /// <summary>What can go wrong before a tunnel is asked for or while it is: .NET's own rows (TestExceptionalAsync), and the ones beside them.</summary>
     /// <returns>The rows: the handler, the scheme, the server's host, the user and the password ("" for no credentials), and whether the proxy is asked at all.</returns>
     public static TheoryData<SideBySideHandler, string, string, string, string, bool> Failures()

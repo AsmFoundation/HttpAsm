@@ -17,8 +17,8 @@ namespace HttpAsm.Tests;
 /// Where ours departs from .NET's handler on purpose the scenarios keep off, and say so where they do; those cases are in the tests of the feature, with .NET's side of each held too.
 /// </para>
 /// <para>
-/// HTTPASM_SCENARIOS=FROM:COUNT has the first case run these in place of its own, and tell every one that differs rather than the first: some thousands after a change to a stage, by hand. A number says the same scenario
-/// for as long as nobody changes the generator below.
+/// HTTPASM_SCENARIOS=FROM:COUNT has the first case of each way to the server run these in place of its own, and tell every one that differs rather than the first: some thousands after a change to a stage, by hand. A number
+/// says the same scenario for as long as nobody changes the generator below, whichever way its requests go.
 /// </para>
 /// </remarks>
 public sealed partial class HttpClientScenarioTests
@@ -54,12 +54,36 @@ public sealed partial class HttpClientScenarioTests
     [InlineData(5)]
     [InlineData(6)]
     [InlineData(7)]
-    public async Task ThreeHandlersAgree(int part)
+    public Task ThreeHandlersAgree(int part) => AgreeAsync(Way.Directly, part, part == 0);
+
+    /// <summary>
+    /// The same behind a proxy, whose way there every feature of a handler has to go along with: a redirect's next place, a challenge's next sending, a connection that is kept or is not. Over the engine that goes through proxies, and
+    /// .NET's handler.
+    /// </summary>
+    /// <param name="reads">The proxy reads the requests, each of which names the whole URI to it then: it is the server itself here, so nothing stands between that would change what either says. Else a SOCKS 5 one, whose tunnel carries them
+    /// as they would go directly.</param>
+    /// <param name="part">Which scenarios, as <see cref="ThreeHandlersAgree"/> has them.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(true, 1)]
+    [InlineData(true, 2)]
+    [InlineData(false, 0)]
+    [InlineData(false, 3)]
+    [InlineData(false, 4)]
+    public Task TwoHandlersAgreeBehindAProxy(bool reads, int part) => AgreeAsync(reads ? Way.ReadByAProxy : Way.OverSocks, part, part == 0);
+
+    /// <summary>One case: its scenarios one after the other, or those that HTTPASM_SCENARIOS names.</summary>
+    /// <param name="way">How the requests reach the server.</param>
+    /// <param name="part">Which: this many times <see cref="InACase"/> and the ones behind.</param>
+    /// <param name="first">The first case of this way, which runs all that HTTPASM_SCENARIOS names.</param>
+    /// <returns>The case.</returns>
+    private static async Task AgreeAsync(Way way, int part, bool first)
     {
         Platform.RequireLinuxX64();
         if (Environment.GetEnvironmentVariable("HTTPASM_SCENARIOS") is { } others)
         {
-            if (part > 0)
+            if (!first)
             {
                 return;                                                     // (the first case runs them all)
             }
@@ -68,7 +92,7 @@ public sealed partial class HttpClientScenarioTests
             var differences = new SortedDictionary<int, string>();
             await Parallel.ForEachAsync(Enumerable.Range(range[0], range[1]), new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = Ends }, async (seed, _) =>
             {
-                if (await new Scenario(seed).DifferenceAsync() is { } difference)
+                if (await new Scenario(seed, way).DifferenceAsync() is { } difference)
                 {
                     lock (differences)
                     {
@@ -82,7 +106,7 @@ public sealed partial class HttpClientScenarioTests
 
         for (int seed = part * InACase; seed < (part + 1) * InACase; seed++)
         {
-            string? difference = await new Scenario(seed).DifferenceAsync();
+            string? difference = await new Scenario(seed, way).DifferenceAsync();
             Assert.True(difference is null, difference);
         }
     }
@@ -108,6 +132,19 @@ public sealed partial class HttpClientScenarioTests
                 Assert.True(++seed < InACase, $"a handler that {what} passes a whole case's scenarios");
             }
         }
+    }
+
+    /// <summary>How a scenario's requests reach the server.</summary>
+    private enum Way
+    {
+        /// <summary>Nothing stands between.</summary>
+        Directly,
+
+        /// <summary>The server is the proxy as well: it reads what a proxy is asked.</summary>
+        ReadByAProxy,
+
+        /// <summary>A SOCKS 5 proxy carries them.</summary>
+        OverSocks,
     }
 
     /// <summary>How a program's request has its content.</summary>
@@ -185,6 +222,12 @@ public sealed partial class HttpClientScenarioTests
         /// <summary>The number.</summary>
         private readonly int seed;
 
+        /// <summary>How its requests reach the server.</summary>
+        private readonly Way way;
+
+        /// <summary>The port of the SOCKS proxy that carries them, while the scenario runs.</summary>
+        private int socks;
+
         /// <summary>The handler's settings.</summary>
         private readonly Action<SocketsHttpHandler> settings;
 
@@ -202,9 +245,11 @@ public sealed partial class HttpClientScenarioTests
 
         /// <summary>Makes the scenario of a number.</summary>
         /// <param name="seed">The number.</param>
-        public Scenario(int seed)
+        /// <param name="way">How its requests reach the server, which changes nothing else about it.</param>
+        public Scenario(int seed, Way way = Way.Directly)
         {
             this.seed = seed;
+            this.way = way;
             var random = new Random(seed);
             twoHosts = random.Next(3) == 0;
 
@@ -223,7 +268,13 @@ public sealed partial class HttpClientScenarioTests
                 handler.UseCookies = cookies;
                 handler.AutomaticDecompression = codings;
                 handler.MaxResponseDrainSize = drained;
-                handler.UseProxy = false;
+                handler.UseProxy = way != Way.Directly;
+                handler.Proxy = way switch
+                {
+                    Way.Directly => null,
+                    Way.ReadByAProxy => new AskedProxy(uri => new Uri($"http://127.0.0.1:{uri.Port}")),
+                    _ => new AskedProxy(_ => new Uri($"socks5://127.0.0.1:{socks}")),
+                };
                 handler.PreAuthenticate = first;
                 handler.Credentials = who switch
                 {
@@ -305,13 +356,21 @@ public sealed partial class HttpClientScenarioTests
                 Pick(random, HttpVersion.Version11, HttpVersion.Version11, HttpVersion.Version20, HttpVersion.Version30), Pick(random, Reading.Whole, Reading.Whole, Reading.AfterTheHead, Reading.ByTheStream, Reading.NotAtAll));
         }
 
-        /// <summary>Runs the scenario with the three handlers.</summary>
+        /// <summary>Runs the scenario with the three handlers, behind a proxy with the two that go through one.</summary>
         /// <param name="otherwise">What only ours is told, for the test of the test; null for nothing.</param>
         /// <returns>What one of ours did otherwise than .NET's in each of three runs, beginning with the first line that says so; null: nothing.</returns>
         public async Task<string?> DifferenceAsync(Action<HttpAsm.Net.Http.HttpAsmClientOptions>? otherwise = null)
         {
+            // (each run's server listens on a port of its own, which the client names)
+            using ScriptedProxy? relay = way != Way.OverSocks ? null : new ScriptedProxy(hop =>
+            {
+                ProxyHop.SocksHeard heard = hop.ReadSocks();
+                hop.GrantSocks(heard);
+                hop.Relay(heard.Port);
+            });
+            socks = relay?.Port ?? 0;
             string expected = Comparable(await SideBySide.RunAsync(SideBySideHandler.DotNet, Server, ProgramAsync, settings));
-            foreach (SideBySideHandler which in new[] { SideBySideHandler.Workers, SideBySideHandler.Blocking })
+            foreach (SideBySideHandler which in way == Way.Directly ? new[] { SideBySideHandler.Workers, SideBySideHandler.Blocking } : [SideBySideHandler.Workers])
             {
                 string got = Comparable(await SideBySide.RunAsync(which, Server, ProgramAsync, settings, otherwise));
                 // .NET's handler itself does not do the same each time: a connection that its server closes in the moment of the next request fails that request now and then (2 of the first 2,000 scenarios, on a busy
@@ -322,8 +381,9 @@ public sealed partial class HttpClientScenarioTests
                 }
 
                 // And where it fails a request each time that ours has an answer to, there is nothing to compare: its handler sends the next request into a connection that the server is closing - after an HTTP/1.0 answer
-                // above all, which ends its connection without saying so - and can send no content twice (2 of 60,000 scenarios).
-                if (got != expected && expected.Contains("HttpRequestException: Unknown", StringComparison.Ordinal) && !got.Contains("HttpRequestException", StringComparison.Ordinal))
+                // above all, which ends its connection without saying so - and can send no content twice (2 of 60,000 scenarios). Behind the SOCKS proxy that end comes a moment later, and is ResponseEnded (2 of 4,000).
+                if (got != expected && !got.Contains("HttpRequestException", StringComparison.Ordinal)
+                    && (expected.Contains("HttpRequestException: Unknown", StringComparison.Ordinal) || (way == Way.OverSocks && expected.Contains("HttpRequestException: ResponseEnded", StringComparison.Ordinal))))
                 {
                     continue;
                 }
@@ -333,7 +393,7 @@ public sealed partial class HttpClientScenarioTests
                     string[] theirs = expected.Split('\n'), ours = got.Split('\n');
                     int at = theirs.Zip(ours).TakeWhile(lines => lines.First == lines.Second).Count();
                     return $"""
-                        scenario {seed}, {which}: {said}
+                        scenario {seed}, {which}, {way}: {said}
                         guarded: {string.Join(", ", guarded.Select(g => $"{g.Key} {g.Value}"))}
                         line {at}, .NET's: {theirs.ElementAtOrDefault(at)}
                         line {at}, ours:   {ours.ElementAtOrDefault(at)}
@@ -464,8 +524,10 @@ public sealed partial class HttpClientScenarioTests
             var gate = new Lock();
             var times = new Dictionary<string, int>();
             var challenges = new Dictionary<string, string>();
-            return request =>
+            return asked =>
             {
+                // What it was asked as a proxy it answers as the server: the place is the same, and so is what a Digest covers.
+                UpstreamRequest request = way == Way.ReadByAProxy && asked.Target.StartsWith("http://", StringComparison.Ordinal) ? asked with { Target = asked.Target[asked.Target.IndexOf('/', 7)..] } : asked;
                 lock (gate)
                 {
                     int time = times.GetValueOrDefault(request.Target);

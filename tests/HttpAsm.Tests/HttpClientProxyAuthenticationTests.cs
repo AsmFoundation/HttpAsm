@@ -341,6 +341,40 @@ public sealed class HttpClientProxyAuthenticationTests
     }
 
     /// <summary>
+    /// Where a request goes is chosen once for each place, however often its credentials send it there: a program's <see cref="IWebProxy"/> that names another proxy each time it is asked, as one that shares the work out among several does, takes no request's
+    /// next sending away from the proxy of its first one - where, in NTLM, the connection waits that the next message has to go over.
+    /// </summary>
+    /// <param name="which">Whose handler.</param>
+    /// <param name="scheme">The server's scheme.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet, "Basic")]
+    [InlineData(SideBySideHandler.Workers, "Basic")]
+    [InlineData(SideBySideHandler.DotNet, "NTLM")]
+    [InlineData(SideBySideHandler.Workers, "NTLM")]
+    public async Task ChoosesItsWayOnceForAPlace(SideBySideHandler which, string scheme)
+    {
+        Platform.RequireLinuxX64();
+        using var pki = new TlsTestPki(["origin.test"]);
+        ProxyCases.Guard guard = ProxyCases.Asks(scheme, isProxy: false);
+        using TlsOrigin origin = ProxyCases.Https(pki, guard.Answer);
+        using ScriptedProxy first = ScriptedProxy.Tunnels(origin.Port), second = ScriptedProxy.Tunnels(origin.Port);
+        int asked = 0;
+        using var proxy = new AskedProxy(_ => new Uri($"http://127.0.0.1:{(Interlocked.Increment(ref asked) % 2 == 1 ? first : second).Port}"));
+        using HttpClient client = ProxyCases.Client(which, proxy, pki.Root, settings: handler => handler.Credentials = guard.Right);
+        client.DefaultRequestHeaders.Host = "origin.test";                  // (the name that .NET's NTLM takes for the service without looking it up)
+        Assert.Equal("1.1 200 in", await ProxyCases.AskAsync(client, "https://origin.test/"));
+        Assert.Equal((1, 1, 0), (Volatile.Read(ref asked), first.Connections, second.Connections));
+
+        // The next request is another one, and is asked for anew.
+        Assert.Equal("1.1 200 in", await ProxyCases.AskAsync(client, "https://origin.test/"));
+        Assert.Equal((2, 1, 1), (Volatile.Read(ref asked), first.Connections, second.Connections));
+        Assert.Empty(guard.Violations);
+        first.AssertNoFailures();
+        second.AssertNoFailures();
+    }
+
+    /// <summary>
     /// A server that asks in NTLM or Negotiate behind a proxy that reads the requests: between the program and it there are two connections, and what one proves the other need not know. So the 401 is the program's, unless it says that the proxy keeps the two together
     /// (Proxy-Support, RFC 4559 6). In a tunnel the connection is the program's own, and is answered without a word of the proxy's.
     /// </summary>
