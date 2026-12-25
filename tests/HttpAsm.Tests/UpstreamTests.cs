@@ -808,6 +808,9 @@ internal sealed class ScriptedUpstream : IDisposable
     /// <summary>Connections the other side closed (a read met the end of its stream).</summary>
     private int peerCloses;
 
+    /// <summary>Replies whose pieces are on their way.</summary>
+    private int speaking;
+
     /// <summary>Starts listening and accepting.</summary>
     /// <param name="script">Decides each request's reply (called on the connection's thread).</param>
     public ScriptedUpstream(Func<UpstreamRequest, UpstreamReply> script)
@@ -826,6 +829,9 @@ internal sealed class ScriptedUpstream : IDisposable
 
     /// <summary>How many connections the forwarder closed (each seen as the end of its stream).</summary>
     public int PeerCloses => Volatile.Read(ref peerCloses);
+
+    /// <summary>Whether a reply in pieces is on its way still. A client may have had enough of it by then: what comes behind an answer's end would be the beginning of the next one, had that been asked for already.</summary>
+    public bool IsSpeaking => Volatile.Read(ref speaking) != 0;
 
     /// <summary>Every request read, in the order they came (across connections).</summary>
     public ConcurrentQueue<UpstreamRequest> Requests { get; } = new();
@@ -987,14 +993,22 @@ internal sealed class ScriptedUpstream : IDisposable
 
                 if (reply.Pieces is { } pieces)
                 {
-                    for (int i = 0; i < pieces.Length; i++)
+                    Interlocked.Increment(ref speaking);
+                    try
                     {
-                        if (i > 0)
+                        for (int i = 0; i < pieces.Length; i++)
                         {
-                            Pause.AtLeast(reply.GapMs);
-                        }
+                            if (i > 0)
+                            {
+                                Pause.AtLeast(reply.GapMs);
+                            }
 
-                        socket.Send(pieces[i]);
+                            socket.Send(pieces[i]);
+                        }
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref speaking);
                     }
                 }
                 else if (reply.Bytes is { } octets)

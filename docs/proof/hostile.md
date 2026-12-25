@@ -14,8 +14,9 @@ on [Fuzzing](fuzzing.md).
 dozen, contents in codings they are not in, frames where none belong. Most of what it says is nearly right, since what is
 altogether wrong ends at a client's first look at it.
 
-`HttpClientHostileTests` asks it 200 numbers in each of seven ways: as a server over HTTP/1.1, by both engines of the handler, over
-HTTP/2 and over HTTP/3, and as a proxy that speaks HTTP, SOCKS5 or SOCKS4a. Two things have to hold for each number:
+`HttpClientHostileTests` asks it 200 numbers in each of eight ways: as a server over HTTP/1.1, by both engines of the handler, over
+HTTP/2 and over HTTP/3, and as a proxy that speaks HTTP, HTTP over TLS, SOCKS5 or SOCKS4a. A program that blocks its thread asks the
+server 50 more in each of the first four. Two things have to hold for each number:
 
 - **The request ends as a program expects:** with an answer, or with one of the exceptions that it catches of any request.
 - **The next request gets its own answer.** It is an honest one, and goes through the same handler, which may have one connection. So a
@@ -66,6 +67,7 @@ name them by their CVE numbers. A test without a class is one of `HttpClientHost
 | The fault | Whose | What the handler does | Held by |
 |---|---|---|---|
 | Octets behind an answer | undici 2026-6733 | They are nobody's: the connection goes, at once or when they come later | `GivesNobodyWhatNobodyAskedFor` |
+| Control octets, and fields that speak of the connection | aiohttp 2026-34520; Go 2026-78660 | An answer with a control octet in a value, a name that is none, or a second length is refused over every version, and over HTTP/2 and HTTP/3 one that says `Connection` or `Transfer-Encoding` | `RefusesAHeadThatOthersReadOtherwise` |
 | Lengths | undici 2026-1525; hyper 2020-35863, 2021-32715; Go 2015-5739 | One that is no number, or two, or past 63 bits is refused, and one that the content does not come to fails | `TakesNoLengthForAnother` |
 | Splitting a request | urllib3 2019-11236, 2020-26137; undici 2022-31150, 2022-35948, 2023-23936; Go 2023-29406; aiohttp 2023-49082; Guzzle 2026-49214; curl 2014-8150 | A line's end, a NUL or a DEL in a path, a field, a cookie or a user's name is refused, and nothing is sent | `LetsNobodySplitARequest` |
 | The content that a 303 took away | urllib3 2023-45803; curl 2022-32221, 2023-28322 | The GET says nothing of it | `HttpClientRedirectTests.AGetSaysNothingOfTheContentItLost` |
@@ -79,9 +81,10 @@ name them by their CVE numbers. A test without a class is one of `HttpClientHost
 | The fault | Whose | What the handler does | Held by |
 |---|---|---|---|
 | Heads, lines and trailers without an end | curl 2023-38039; Go 2022-41723, 2023-24534, 2023-45288; aiohttp 2026-22815; urllib3 2026-97689; .NET 2026-50651 | They are given up at 64 KiB, as sent and as they would lie in memory | `GivesUpWhatHasNoEnd`, `GivesUpAFieldSectionThatGrows`; `HttpClientErrorTests.GivesUpOnAServerThatNeverComesToItsAnswer` |
+| Names and addresses without an end | Go 2026-97044; urllib3 2021-33503 | 60,000 octets of any one thing are read in no more time than their number takes, in every field that the handler reads | `ReadsALongFieldInNoTime` |
 | Codings by the dozen | curl 2022-32206, 2023-23916; urllib3 2025-66418; undici 2026-22036, 2026-109869 | Four are undone, and the field names the rest | `HttpClientDecompressionTests.UndoesAListOfCodings` |
 | Bombs | urllib3 2025-66471, 2026-44432; undici 2026-84890; httplib2 2026-59939 | Nothing is decoded before it is read. A limit, a token, a timeout and a disposal are heard in between, though the content puts nothing out | `HttpClientDecompressionTests.ABombStopsWhereItIsTold`; `HearsItsCallerWhereNothingComesOut` |
-| Many streams in one content, and octets behind it | aiohttp 2026-128131; urllib3 2026-97688 | gzip's members and zstd's frames are one content, and the rest is dropped | `HttpClientDecompressionTests.ReadsWhatStandsBehindTheFirstStream` |
+| Many streams in one content, and octets behind it | aiohttp 2026-128131; urllib3 2026-97688 | gzip's members and zstd's frames are one content, however many of them hold nothing, and the rest is dropped | `HttpClientDecompressionTests.ReadsWhatStandsBehindTheFirstStream`, `ContentCodingTests.TakesEmptyStreamsInItsStride` |
 | A decoder's own faults | .NET 2020-8927; Brotli 2026-111497; curl 2010-0734, 2025-0725; undici 2024-38372 | See below | `EndsABrStreamThatHasNoEnd`; `HttpClientDecompressionTests.FailsWhatCannotBeDecoded` |
 | Cookies by the thousand | curl 2022-32205; Guzzle 2026-67353; aiohttp 2026-128125; Go 2025-58186 | The store keeps 180 of a domain and 3,000 in all, each of 4,096 octets | `CookieStoreTests.KeepsAsManyAsTheRfcAsksFor`, `CookieStoreTests.RefusesWhatIsTooLong` |
 | What a cookie is made of | curl 2022-35252; undici 2026-9679 | The server gets back what it wrote, or nothing of it, and no later request is harmed | `TakesNoHarmFromACookieOfAnyOctets`; `HttpClientCookieTests.GivesAServerItsOctetsBack` |
@@ -89,10 +92,8 @@ name them by their CVE numbers. A test without a class is one of `HttpClientHost
 | HTTP/2's settings and pushes | Go 2026-33814; curl 2024-2398, 2026-18924 | A frame size out of its range and a push that nobody allowed end the connection | `UpstreamH2Tests.EndsTheConnectionOnItsErrors` |
 | Floods | curl 2026-11352; Go 2026-32283, 2026-56862; and those of 2019 against servers, 2019-9512, 2019-9515, 2019-9518 | A server that never pauses has a turn of its worker at a time: other servers' answers are read in between, and whoever gives the request up is heard | `KeepsNoWorkerForItself`, `TakesNoTicketsWithoutAnEnd` |
 
-Four kinds stand outside the tables:
+Two kinds stand outside the tables:
 
-- Control octets and wrong framing fields in an answer (aiohttp 2026-34520, Go 2026-78660) are refused, and hosts of 30,000 letters (Go 2026-97044,
-  urllib3 2021-33503) cost no more than their length. A probe asked both, once, and no test of these names does.
 - A line of a chunk's extensions (Go 2023-39326) ends at 64 KiB. A server that sends one octet behind each such line is heard until the
   program's timeout, as with .NET's handler.
 - A connection in the clear for an https request (curl 2026-4873, 2026-111950): an origin's key holds its scheme.

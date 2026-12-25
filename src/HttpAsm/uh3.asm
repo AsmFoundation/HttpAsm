@@ -292,8 +292,9 @@ ha_uh3_timeout:
 ; -----------------------------------------------------------------------------
 ; ha_uh3_expire: (ha_up_expire: each turn's end) every HTTP/3 connection whose QUIC deadline came runs its timers -
 ;   an acknowledgment owed, a loss by time, a probe, the pacer's leave, the idle timeout, events an array had no room for -,
-;   its events are handled and its turn ends (uh3_turn: what is due leaves, the next deadline goes on the heap). Each
-;   connection at most once a call, whatever its next deadline says: one due again is the next turn's, which comes at once.
+;   its events are handled and its turn ends (uh3_turn: what is due leaves, the next deadline goes on the heap). At most as
+;   many turns a call as connections had a deadline when it began, the earliest first, so one that is due again at once waits
+;   for all that were due before it, and a call has an end: what is due then is the next turn's, which comes at once.
 ;   In: rdi = worker (worker.uquic set). Clobbers the caller-saved registers. Keeps rbx, rbp, r12-r15.
 ; -----------------------------------------------------------------------------
 global ha_uh3_expire:function hidden (ha_uh3_expire.end - ha_uh3_expire)

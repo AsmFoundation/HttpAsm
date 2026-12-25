@@ -1040,13 +1040,13 @@ public sealed class TunnelAskTests
             {
                 if (refused)
                 {
-                    // The refusal has to be read before the reset, which throws away what waits in the socket: then nobody would ask. Its question says that it was. (Until 2026-12-25 a pause
-                    // of 100 ms stood here, and on a machine without time the test waited for that question for ever.)
                     hop.ReadHead();
                     hop.Send("HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n");
-                    questioned.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken);
                 }
 
+                // It goes once the question was asked: a reset before that throws away the refusal that waits in the socket, or fails the dial itself, and then nobody would ask. (Until 2026-12-25 a pause of
+                // 100 ms stood behind the refusal, and until 2026-12-26 nothing without one: on a machine without time the test waited for a question that never came.)
+                questioned.Wait(TunnelAbi.Patience, TestContext.Current.CancellationToken);
                 if (reset)
                 {
                     hop.Reset();
