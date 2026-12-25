@@ -322,7 +322,8 @@ jobs:
         # ntlm_auth, which judges NTLM and Negotiate for squid by a password of its command line and needs no winbindd (without what it recommends:
         # that would put winbind into the machine's own logins)
         run: |
-          sudo apt-get update -q && sudo apt-get install -y -q gnutls-bin nginx h2o ninja-build nghttp2-client nghttp2-server libnss3-tools libmsquic apache2 lighttpd squid tinyproxy microsocks
+          sudo apt-get update -q
+          sudo apt-get install -y -q gnutls-bin nginx h2o ninja-build nghttp2-client nghttp2-server libnss3-tools libmsquic apache2 lighttpd squid tinyproxy microsocks
           sudo apt-get install -y -q --no-install-recommends winbind
 
       - name: Interop peers' builds (BoringSSL's bssl, rustls's examples, Playwright's browsers), cached by their pins
