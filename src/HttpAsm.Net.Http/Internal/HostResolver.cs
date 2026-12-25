@@ -402,7 +402,7 @@ internal sealed class KeptAddress(IPAddress address, long since, long until)
     {
         for (var before = Volatile.Read(ref _until); now < before; before = Volatile.Read(ref _until))
         {
-            // (somebody gave it time just now, or ended it: then that is what is judged)
+            // (somebody gave it time just now, or ended it: then that is what is judged. Mutation testing: no test meets the nanoseconds in which that can happen.)
             if (Interlocked.CompareExchange(ref _until, now, before) == before)
                 return;
         }

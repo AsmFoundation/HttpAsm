@@ -257,6 +257,7 @@ internal sealed partial class WorkersEngine
     {
         try
         {
+            // (Mutation testing: without this the library refuses the value too, for it is given no server then. It matters in the one moment in which the engine ends.)
             if (!_pools.TryHold())
                 return true;                                        // the engine has ended: nobody waits
             try

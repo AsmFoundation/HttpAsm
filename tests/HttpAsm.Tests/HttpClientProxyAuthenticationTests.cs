@@ -456,6 +456,37 @@ public sealed class HttpClientProxyAuthenticationTests
         through.AssertNoFailures();
     }
 
+    /// <summary>What the credentials threw is what a tunnel hears that the proxy refused for want of them. One that it refuses for another reason is told that reason, and not what a program's vault said of an earlier one.</summary>
+    /// <param name="which">Whose handler.</param>
+    /// <returns>The test.</returns>
+    /// <exception cref="FormatException">Never out of the test: it is what the credentials throw.</exception>
+    [Theory]
+    [InlineData(SideBySideHandler.DotNet)]
+    [InlineData(SideBySideHandler.Workers)]
+    public async Task TellsAnotherRefusalAsItIs(SideBySideHandler which)
+    {
+        Platform.RequireLinuxX64();
+        using var through = new ScriptedProxy(hop =>
+        {
+            while (hop.ReadHead() is { } head)
+            {
+                hop.Send(head.StartsWith("CONNECT closed.test:", StringComparison.Ordinal)
+                    ? "HTTP/1.1 403 No\r\nContent-Length: 0\r\n\r\n"
+                    : "HTTP/1.1 407 Who?\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        var credentials = new AskedCredentials((_, _) => throw new FormatException("the vault is shut"));
+        using HttpClient client = ProxyCases.Client(which, ProxyCases.At(through, credentials: credentials));
+        for (int i = 0; i < 2; i++)
+        {
+            FormatException thrown = await Assert.ThrowsAsync<FormatException>(() => client.GetAsync("https://origin.test/", Ends));
+            Assert.Equal("the vault is shut", thrown.Message);
+            Assert.Equal("HttpRequestException: ProxyTunnelError, status 403", await ProxyCases.AskAsync(client, "https://closed.test/"));
+        }
+
+        through.AssertNoFailures();
+    }
+
     /// <summary>A request that its program gives up while it is asked for the proxy's password does not go again: a server would carry out an order that nobody waits for.</summary>
     /// <param name="which">Whose handler.</param>
     /// <returns>The test.</returns>

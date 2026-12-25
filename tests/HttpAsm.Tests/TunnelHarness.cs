@@ -21,7 +21,7 @@ namespace HttpAsm.Tests;
 internal sealed class ScriptedProxy : IDisposable
 {
     /// <summary>The listener.</summary>
-    private readonly TcpListener listener = new(IPAddress.Loopback, 0);
+    private readonly TcpListener listener;
 
     /// <summary>The test's code for one connection.</summary>
     private readonly Action<ProxyHop> serve;
@@ -41,10 +41,12 @@ internal sealed class ScriptedProxy : IDisposable
     /// <summary>Starts listening and accepting.</summary>
     /// <param name="serve">Serves one connection; it is closed when this returns.</param>
     /// <param name="certificate">The certificate to speak TLS with, or null for the clear.</param>
-    public ScriptedProxy(Action<ProxyHop> serve, X509Certificate2? certificate = null)
+    /// <param name="at">The address it listens at, one of this machine's; null: 127.0.0.1.</param>
+    public ScriptedProxy(Action<ProxyHop> serve, X509Certificate2? certificate = null, IPAddress? at = null)
     {
         this.serve = serve;
         this.certificate = certificate;
+        listener = new TcpListener(at ?? IPAddress.Loopback, 0);
         listener.Start();
         Port = ((IPEndPoint)listener.LocalEndpoint).Port;
         Task.Factory.StartNew(Accept, TaskCreationOptions.LongRunning);

@@ -877,38 +877,53 @@ public sealed class HttpClientProxyTests
     [InlineData(SideBySideHandler.Workers, "no TLS", "https://origin.test/")]
     [InlineData(SideBySideHandler.DotNet, "no TLS", "http://origin.test/")]
     [InlineData(SideBySideHandler.Workers, "no TLS", "http://origin.test/")]
+    [InlineData(SideBySideHandler.DotNet, "no word", "https://origin.test/")]
+    [InlineData(SideBySideHandler.Workers, "no word", "https://origin.test/")]
+    [InlineData(SideBySideHandler.DotNet, "no word", "http://origin.test/")]
+    [InlineData(SideBySideHandler.Workers, "no word", "http://origin.test/")]
     public async Task TrustsAnHttpsProxyAsAnyServer(SideBySideHandler which, string how, string url)
     {
         Platform.RequireLinuxX64();
         using var pki = new TlsTestPki(["localhost"], rootName: "CN=the proxy's root");
         using var other = new TlsTestPki([how == "another name" ? "origin.test" : "localhost"], [], how == "another root" ? "CN=nobody's root" : "CN=the proxy's root");
-        using var through = new ScriptedProxy(how == "no TLS"
+        using var through = new ScriptedProxy(how is "no TLS" or "no word"
             ? hop =>
             {
                 hop.Read(5);                                                 // (a ClientHello's first octets)
-                hop.Send("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                if (how == "no TLS")
+                {
+                    hop.Send("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
             }
-            : ProxyCases.Reading((_, _) => ProxyCases.Ok("told")), how == "no TLS" ? null : other.Server);
+            : ProxyCases.Reading((_, _) => ProxyCases.Ok("told")), how is "no TLS" or "no word" ? null : other.Server);
         using HttpClient client = ProxyCases.Trusting(which, ProxyCases.At(through, "https", host: "localhost"), how == "another name" ? other.Root : pki.Root);
-        Assert.Equal("HttpRequestException: SecureConnectionError", await ProxyCases.AskAsync(client, url));
+        // (The library has one word for a proxy that closes before a tunnel is open, be it inside its own handshake or in the place of an answer to CONNECT: there the handler says what the second one means.)
+        bool ended = which == SideBySideHandler.Workers && how == "no word" && url.StartsWith("https", StringComparison.Ordinal);
+        Assert.Equal($"HttpRequestException: {(ended ? "ResponseEnded" : "SecureConnectionError")}", await ProxyCases.AskAsync(client, url));
         Assert.Empty(through.Heads);
     }
 
-    /// <summary>An https proxy that a program names by its address is held to a certificate for that address, and is told no name in the TLS handshake (RFC 6066 3 allows none).</summary>
+    /// <summary>An https proxy that a program names by its address, of either kind, is held to a certificate for that address, and is told no name in the TLS handshake (RFC 6066 3 allows none).</summary>
     /// <param name="which">Whose handler.</param>
+    /// <param name="host">The address as the program writes it.</param>
     /// <param name="named">Whether its certificate names the address.</param>
     /// <returns>The test.</returns>
     [Theory]
-    [InlineData(SideBySideHandler.DotNet, true)]
-    [InlineData(SideBySideHandler.Workers, true)]
-    [InlineData(SideBySideHandler.DotNet, false)]
-    [InlineData(SideBySideHandler.Workers, false)]
-    public async Task TrustsAnHttpsProxyByItsAddress(SideBySideHandler which, bool named)
+    [InlineData(SideBySideHandler.DotNet, "127.0.0.1", true)]
+    [InlineData(SideBySideHandler.Workers, "127.0.0.1", true)]
+    [InlineData(SideBySideHandler.DotNet, "127.0.0.1", false)]
+    [InlineData(SideBySideHandler.Workers, "127.0.0.1", false)]
+    [InlineData(SideBySideHandler.DotNet, "[::1]", true)]
+    [InlineData(SideBySideHandler.Workers, "[::1]", true)]
+    [InlineData(SideBySideHandler.DotNet, "[::1]", false)]
+    [InlineData(SideBySideHandler.Workers, "[::1]", false)]
+    public async Task TrustsAnHttpsProxyByItsAddress(SideBySideHandler which, string host, bool named)
     {
         Platform.RequireLinuxX64();
-        using var pki = new TlsTestPki(["localhost"], [named ? IPAddress.Loopback : IPAddress.Parse("10.1.2.3")]);
-        using var through = new ScriptedProxy(ProxyCases.Reading((_, _) => ProxyCases.Ok("told")), pki.Server);
-        using HttpClient client = ProxyCases.Trusting(which, ProxyCases.At(through, "https"), pki.Root);
+        IPAddress address = IPAddress.Parse(host.Trim('[', ']'));
+        using var pki = new TlsTestPki(["localhost"], [named ? address : IPAddress.Parse("10.1.2.3")]);
+        using var through = new ScriptedProxy(ProxyCases.Reading((_, _) => ProxyCases.Ok("told")), pki.Server, address);
+        using HttpClient client = ProxyCases.Trusting(which, ProxyCases.At(through, "https", host: host), pki.Root);
         Assert.Equal(named ? "1.1 200 told" : "HttpRequestException: SecureConnectionError", await ProxyCases.AskAsync(client, "http://origin.test/"));
         if (named)
         {

@@ -94,6 +94,9 @@ public sealed class HttpClientForgettingTests
         /// <summary>A field that every answer has, "" for none.</summary>
         internal string Field { get; set; } = "";
 
+        /// <summary>What the content of an answer waits for whose head goes out while this is set; null: nothing.</summary>
+        internal Task? Holds { get; set; }
+
         /// <summary>Accepts until it is disposed.</summary>
         /// <returns>Its end.</returns>
         private async Task AcceptAsync()
@@ -148,7 +151,15 @@ public sealed class HttpClientForgettingTests
                     }
                     else
                     {
-                        await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {number.Length}\r\n{Field}{(closes ? "Connection: close\r\n" : "")}\r\n{number}"));
+                        string answer = $"HTTP/1.1 200 OK\r\nContent-Length: {number.Length}\r\n{Field}{(closes ? "Connection: close\r\n" : "")}\r\n";
+                        if (Holds is { } holds)
+                        {
+                            await stream.WriteAsync(Encoding.ASCII.GetBytes(answer));
+                            answer = "";
+                            await holds;
+                        }
+
+                        await stream.WriteAsync(Encoding.ASCII.GetBytes(answer + number));
                         if (closes)
                         {
                             break;
@@ -258,6 +269,17 @@ public sealed class HttpClientForgettingTests
         /// <returns>The number of the connection that it went over.</returns>
         internal async Task<string> AskAsync(int place, bool close, string version = "1.1")
         {
+            using HttpResponseMessage response = await HeadAsync(place, close, version);
+            return await response.Content.ReadAsStringAsync(Ends);
+        }
+
+        /// <summary>Asks for a place, and has its answer's head: the number is its content's.</summary>
+        /// <param name="place">Its number, as in <see cref="AskAsync"/>.</param>
+        /// <param name="close">Whether the connection closes behind the answer.</param>
+        /// <param name="version">The version that is asked for.</param>
+        /// <returns>The answer.</returns>
+        internal async Task<HttpResponseMessage> HeadAsync(int place, bool close, string version = "1.1")
+        {
             string name = $"n{place.ToString(CultureInfo.InvariantCulture)}.many.test";
             using var request = new HttpRequestMessage(HttpMethod.Get, way switch
             {
@@ -269,9 +291,9 @@ public sealed class HttpClientForgettingTests
             // (over TLS a request's own Host is the server that its connection is made for)
             request.Headers.Host = way == "over TLS" ? name : null;
             request.Headers.ConnectionClose = close ? true : null;
-            using HttpResponseMessage response = await client.SendAsync(request, Ends);
+            HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, Ends);
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-            return await response.Content.ReadAsStringAsync(Ends);
+            return response;
         }
 
         /// <summary>Looks until nothing is left of any place: a worker hears a little later than the program that a connection closed.</summary>
@@ -348,6 +370,35 @@ public sealed class HttpClientForgettingTests
     }
 
     /// <summary>
+    /// What a server chose is known for as long as the answer lasts by which it said so, though the place that its later requests went to was forgotten meanwhile: the next one offers it HTTP/1.1 alone, and nothing that it has just turned down.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task KnowsWhatAServerChoseWhileItsAnswerLasts()
+    {
+        Platform.RequireLinuxX64();
+        using var walk = new Walk("over TLS", HttpAsmClientEngine.Workers);
+        var holds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        walk.Server.Alpn = [SslApplicationProtocol.Http11];
+        walk.Server.Holds = holds.Task;
+        using HttpResponseMessage lasts = await walk.HeadAsync(1, close: false, "2.0");
+        walk.Server.Holds = null;
+        Assert.Equal("2", await walk.AskAsync(1, close: true, "2.0"));
+        Assert.Equal(2, walk.Engine.Pools.Count);
+        await ProxyCases.UntilAsync(() => Look(walk.Engine) == 1, "the place forgotten that its later requests went to");
+
+        walk.Server.Alpn = [SslApplicationProtocol.Http2, SslApplicationProtocol.Http11];
+        Assert.Equal("3", await walk.AskAsync(1, close: true, "2.0"));
+        holds.SetResult();
+        Assert.Equal("1", await lasts.Content.ReadAsStringAsync(Ends));
+
+        // Behind both it is asked again.
+        await walk.ForgetAsync();
+        await Assert.ThrowsAsync<HttpRequestException>(() => walk.AskAsync(1, close: false, "2.0"));
+        Assert.Equal(["http/1.1", "http/1.1", "http/1.1", "h2"], walk.Server.Protocols);
+    }
+
+    /// <summary>
     /// Requests that come while the engine looks lose nothing: three places, whose connections close behind most requests, and somebody who looks all the time. Each request has its answer, and each place is forgotten many times over.
     /// </summary>
     /// <param name="way">The way.</param>
@@ -355,6 +406,7 @@ public sealed class HttpClientForgettingTests
     /// <returns>The test.</returns>
     [Theory]
     [MemberData(nameof(Ways))]
+    [Trait("Heap", "checked")]                                              // again under glibc's checked allocator (run_heap)
     public async Task LosesNoRequestWhileItForgets(string way, HttpAsmClientEngine engine)
     {
         Platform.RequireLinuxX64();
@@ -446,6 +498,7 @@ public sealed class HttpClientForgettingTests
     [InlineData("directly", HttpAsmClientEngine.Blocking)]
     [InlineData("over TLS", HttpAsmClientEngine.Workers)]
     [InlineData("over TLS", HttpAsmClientEngine.Blocking)]
+    [Trait("Heap", "checked")]                                              // again under glibc's checked allocator (run_heap)
     public async Task EndsWhileItLooks(string way, HttpAsmClientEngine engine)
     {
         Platform.RequireLinuxX64();
