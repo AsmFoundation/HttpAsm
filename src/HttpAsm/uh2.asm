@@ -4080,14 +4080,23 @@ uh2_rst:
 ;   payload that is not whole settings, FRAME_SIZE_ERROR. Each setting applies in order (6.5.2): HEADER_TABLE_SIZE caps
 ;   our encoder's table from its next block on; ENABLE_PUSH other than 0 is a PROTOCOL_ERROR from a server;
 ;   MAX_CONCURRENT_STREAMS limits the streams we open; INITIAL_WINDOW_SIZE moves every open stream's send window by the
-;   change (6.9.2: below 0 allowed; past 2^31 - 1, like the value itself, FLOW_CONTROL_ERROR); MAX_FRAME_SIZE outside
+;   change (6.9.2: below 0 allowed; past 2^31 - 1, like the value itself, FLOW_CONTROL_ERROR), (C5) in one walk over the streams at the frame's
+;   end, whatever number of values it holds: 2,730 fit in one, a server that allows them has a thousand streams of ours open, and a walk for each
+;   had such a server keep the worker with frames that cost it nothing; MAX_FRAME_SIZE outside
 ;   2^14 .. 2^24 - 1 is a PROTOCOL_ERROR, else our frames' largest payload; MAX_HEADER_LIST_SIZE bounds a request's fields
 ;   (uh2_headers_out), here and at the beginning of the member's next connection; others are ignored. (C5) The first ends the time in which a hundred streams are all: with no word of streams in it there is no limit, and what
 ;   it leaves waiting is spread (UH2F_SPREADS). Then the ACK (6.5.3; one too many: uh2_count_ack). The pump at the turn's end uses what opened.
 ; -----------------------------------------------------------------------------
+SW_OLD      equ 0                           ; the server's INITIAL_WINDOW_SIZE before the frame
+SW_HIGH     equ 8                           ; the frame's highest one, or -1: it has none
+SW_FRAME    equ 24                          ; (aligned for the calls)
+
 align 16
 uh2_settings:
-    sub     rsp, 8                          ; aligned for the calls
+    sub     rsp, SW_FRAME
+    mov     eax, [r12 + uh2.peer_window]
+    mov     [rsp + SW_OLD], rax
+    mov     qword [rsp + SW_HIGH], -1
     test    r15d, r15d
     jnz     .protocol
     test    esi, H2_FLAG_ACK
@@ -4141,18 +4150,11 @@ uh2_settings:
 .window:
     cmp     edx, H2_MAX_WINDOW
     ja      .flow
-    mov     eax, [r12 + uh2.peer_window]
     mov     [r12 + uh2.peer_window], edx
-    sub     rdx, rax                        ; the change, signed (both zero-extended 32-bit values)
-    mov     rax, [r12 + uh2.streams]
-.each:
-    test    rax, rax
-    jz      .setting
-    add     [rax + usend.h2_send_window], rdx
-    cmp     qword [rax + usend.h2_send_window], H2_MAX_WINDOW
-    jg      .flow
-    mov     rax, [rax + usend.h2_next]
-    jmp     .each
+    cmp     [rsp + SW_HIGH], rdx            ; (signed, and -1 below every value: rdx is the zero-extended one)
+    jge     .setting
+    mov     [rsp + SW_HIGH], rdx
+    jmp     .setting
 .frame:
     cmp     edx, H2_MIN_FRAME_SIZE
     jb      .protocol
@@ -4161,6 +4163,27 @@ uh2_settings:
     mov     [r12 + uh2.peer_frame], edx
     jmp     .setting
 .applied:
+    ; The windows of the open streams: taken one after the other (6.5.3) the values move a window to and fro, and it ends where the last one has it. It
+    ; may not pass 2^31 - 1 on the way, which the highest of them decides.
+    mov     rcx, [rsp + SW_HIGH]
+    test    rcx, rcx
+    js      .moved                          ; none named: the walk is spared (it would add 0 to each window)
+    mov     eax, [r12 + uh2.peer_window]
+    sub     rcx, [rsp + SW_OLD]             ; the most that a window gains on the way, and what it gains in the end: signed
+    sub     rax, [rsp + SW_OLD]
+    mov     rdx, [r12 + uh2.streams]
+.each:
+    test    rdx, rdx
+    jz      .moved
+    mov     rsi, [rdx + usend.h2_send_window]
+    lea     rdi, [rsi + rcx]
+    add     rsi, rax
+    cmp     rdi, H2_MAX_WINDOW
+    jg      .flow
+    mov     [rdx + usend.h2_send_window], rsi
+    mov     rdx, [rdx + usend.h2_next]
+    jmp     .each
+.moved:
     ; (C5) What it says of the size of a request's fields the next connection begins with. (Compared first: the workers share the line.)
     call    ha_uh2_limit_at
     mov     ecx, [r12 + uh2.peer_list]
@@ -4219,7 +4242,7 @@ uh2_settings:
 .error:
     call    uh2_conn_error
 .out:
-    add     rsp, 8
+    add     rsp, SW_FRAME
     ret
 
 ; -----------------------------------------------------------------------------
@@ -4560,7 +4583,7 @@ uh2_window:
 
 ; -----------------------------------------------------------------------------
 ; uh2_find: the open stream with this id, or 0 (never opened, or gone). A walk of the open list: its length is the
-;   streams at once, which the server's MAX_CONCURRENT_STREAMS bounds (C3e measures whether a table pays).
+;   streams at once, which the server's MAX_CONCURRENT_STREAMS bounds. (What a table would save has not been measured.)
 ;   In: r12 = uh2, edi = the id. Out: rax = the usend, or 0. Clobbers nothing else.
 ; -----------------------------------------------------------------------------
 global ha_uh2_find:function hidden

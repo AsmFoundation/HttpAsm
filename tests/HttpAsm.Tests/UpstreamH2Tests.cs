@@ -4482,6 +4482,131 @@ public sealed unsafe class UpstreamH2Tests
     }
 
     /// <summary>
+    /// (M5's client, C5) SETTINGS_INITIAL_WINDOW_SIZE repeated in one frame acts as if its values came one after the other (RFC 9113 6.5.3, 6.9.2): one that takes an open stream's window past 2^31 - 1 for a moment is a
+    /// FLOW_CONTROL_ERROR, though the next would bring it back, wherever in the frame it stands; a dip below and back is none, and the stream's answer comes. (The windows move once a frame, by what all of it makes of them; they moved with each value, of which 2,730
+    /// fit in a frame.)
+    /// </summary>
+    /// <param name="values">The frame's values, in order. The stream's window is at 2^31 - 1 while the setting is 65,535.</param>
+    /// <param name="error">Whether the frame is a connection error.</param>
+    [Theory]
+    [InlineData("65536 65535", true)]
+    [InlineData("65534 65536 65535", true)]
+    [InlineData("0 65536", true)]
+    [InlineData("65534 65535", false)]
+    [InlineData("65535 0 65534", false)]
+    public void TakesRepeatedWindowSettingsInOrder(string values, bool error)
+    {
+        Platform.RequireLinuxX64();
+        uint? goAway = null;
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake();
+            H2Request request = peer.Next();
+            peer.SendU32(H2Peer.WindowUpdate, request.Stream, 0x7FFFFFFFu - (65535u - (uint)request.Body.Length));
+            peer.SendSettings([.. values.Split(' ').Select(value => (4, uint.Parse(value, System.Globalization.CultureInfo.InvariantCulture)))]);
+            if (error)
+            {
+                goAway = peer.ExpectGoAway();
+            }
+            else
+            {
+                peer.Respond(request.Stream, 200, "served"u8.ToArray());
+            }
+
+            peer.WaitForClose();
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            H2Call call = engine.Send(upstream, "POST", "/windows", "content"u8.ToArray());
+            call.Wait();
+            if (error)
+            {
+                Assert.Equal(CodeError.Broken(0x3), call.Error);
+                Assert.True(SpinWait.SpinUntil(() => goAway is not null, 10_000), "no GOAWAY came");
+                Assert.Equal(0x3u, goAway);
+            }
+            else
+            {
+                Assert.Equal("served", call.BodyText);
+            }
+
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
+    /// (M5's client, C5) Of a SETTINGS frame with several INITIAL_WINDOW_SIZEs the last one alone decides how much content goes: with the window at 0 a frame of 50, 0 and 7 lets exactly 7 octets out, and a later 107 the other 93 of a hundred; of two
+    /// requests each. (A request before them is answered behind the server's SETTINGS: until those come, a client may send 65,535 octets.)
+    /// </summary>
+    [Fact]
+    public void MovesTheWindowsByWhatAFrameMakesOfThem()
+    {
+        Platform.RequireLinuxX64();
+        byte[] body = Pattern(100);
+        using var origin = new RawH2Origin((peer, _) =>
+        {
+            peer.Handshake((4, 0));
+            peer.Respond(peer.Next().Stream, 200, "the window is known"u8.ToArray());
+            peer.AutoGrant = false;
+            var octets = new SortedDictionary<int, List<byte>>();
+            Take(0);
+            Assert.True(peer.NoDataFor(100), "content came with the window at 0");
+            peer.SendSettings((4, 50), (4, 0), (4, 7));
+            Take(7);
+            Assert.True(peer.NoDataFor(100), "more content came than the frame's last value allows");
+            peer.SendSettings((4, 107));
+            Take(body.Length);
+            foreach ((int stream, List<byte> content) in octets)
+            {
+                peer.Respond(stream, 200, Encoding.Latin1.GetBytes($"{content.Count}|{Digest([.. content])}"));
+            }
+
+            peer.WaitForClose();
+
+            // Reads until both requests have come, and so much of each one's content.
+            void Take(int each)
+            {
+                while (octets.Count < 2 || octets.Values.Any(content => content.Count < each))
+                {
+                    H2Frame frame = peer.NextFrame();
+                    if (frame.Type == H2Peer.Headers)
+                    {
+                        octets.Add(frame.Stream, []);
+                    }
+                    else if (frame.Type == H2Peer.Data)
+                    {
+                        octets[frame.Stream].AddRange(frame.Payload);
+                        Assert.InRange(octets[frame.Stream].Count, 0, each);
+                    }
+                }
+            }
+        });
+        using var engine = new H2Engine();
+        nint upstream = Upstream(origin.Port);
+        try
+        {
+            H2Call first = engine.Send(upstream, "GET", "/first");
+            first.Wait();
+            Assert.Equal("the window is known", first.BodyText);
+            H2Call one = engine.Send(upstream, "PUT", "/one", body), other = engine.Send(upstream, "PUT", "/other", body);
+            one.Wait();
+            other.Wait();
+            Assert.Equal(($"{body.Length}|{Digest(body)}", $"{body.Length}|{Digest(body)}"), (one.BodyText, other.BodyText));
+            origin.AssertNoFailures();
+        }
+        finally
+        {
+            Native.UpstreamDestroy(upstream);
+        }
+    }
+
+    /// <summary>
     /// GOAWAY with requests still waiting for a stream (the limit 1 holds two of three): the queue goes to a new
     /// connection with the stream the server did not take, a second GOAWAY naming a higher last stream changes nothing
     /// (RFC 9113 6.8: it may only fall), and the one stream taken is answered where it is.
