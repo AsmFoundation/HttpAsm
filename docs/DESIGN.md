@@ -12732,6 +12732,68 @@ C0 to C4 had left than in what C5 brought, and most of it was the library saying
   had written. `RequestBody.ThrowFailure` is the one place for it now.
 - **What stays different on purpose:** a new connection that its server closes without a word is asked once and not four times; a reset is a `ResponseEnded` as a close is, where .NET says `Unknown`.
 
+**C5, content codings in the handler** (2026-12-24 and 25, branch `c5-h-codecs`: 1bb147d6 and what follows it). How a body is decoded is the library's part's section; this one is what the handler does with the decoder, and the
+guide's "Content codings" what a program sees of it.
+
+*The stage* is .NET's `DecompressionHandler.cs` taken over: the outermost one, so that what a redirect or a challenge carried is never decoded; .NET's rule for the request, .NET's content that stands in the coded one's place. Its
+streams are not taken: where .NET makes a GZipStream, a ZLibOrDeflateStream or a BrotliStream, one `Internal/DecompressedStream.cs` serves all four codings over the library's decoder (`Internal/ContentDecoder.cs`). An answer that is
+not coded costs the stage one look at its fields.
+
+**Two rules, by whether a program set `Decompression`.** Undoing codings that nobody asked for is the owner's departure from .NET ("And decompress"), so it must not break a program that knows nothing of it; one that sets the option
+knows .NET's rule, and gets that.
+
+- *Nobody set it.* The codings are asked for in the head as it is encoded (`RequestScratch.Encode`), never in the program's `HttpRequestMessage`. .NET's handler writes into the message; done unasked, a message sent again, or cloned
+  and sent, would look as if its program had named codings itself, and its second answer would come coded. Turned down: a mark in the request's `Options`, a dictionary more for every request, and lost on a clone. A request that names
+  codings is sent as it is, and its answer comes as it was sent. HEAD asks for none: its answer would tell the coded length, or none.
+- *A program set it.* .NET's rule, the message changed with it: programs look at `request.Headers.AcceptEncoding` afterwards.
+
+*Where it departs from .NET's handler,* under both rules. Each row is a test that runs .NET's handler beside ours (`HttpClientDecompressionParityTests`):
+
+| | .NET's handler | Ours | Because |
+|---|---|---|---|
+| a content that stops in the middle of its coding, in a message that is whole | hands its beginning over as if it were all, unless the process sets `System.IO.Compression.UseStrictValidation` | fails, what came before it read first | half a document must not pass for a whole one, and nobody can notice later |
+| `Content-Encoding: gzip, br` | undoes br, hands gzip over | undoes both, from the last on: up to one unknown or not set, four at the most | the field says how to come to the content; four, since each is a decoder and its memory, and one field's length would say how many |
+| zstd, x-gzip | not known (zstd from .NET 11 on) | undone | RFC 8878; RFC 9110 8.4.1.3 |
+| a request with a Range | asks for the codings; then fails over the part, or hands over the text's beginning where the range begins at 0 | asks for `identity` unless it names codings itself; a 206 is never decoded | a part of coded octets decodes to nothing (the Fetch standard's rule) |
+| an answer without content: to HEAD, a 204, a 304 | loses Content-Encoding and Content-Length | keeps them | they speak of what a GET would bring |
+| broken br | `InvalidOperationException` | `InvalidDataException`, as for gzip and deflate | .NET's own page for the stream says so too |
+| a chunked message cut behind its br stream | not noticed: that stream stops at its end | fails, as with gzip and deflate | a cut message is a cut message |
+| a second copy of a content | `ArgumentException` | `InvalidOperationException`, in words | the content's own rule |
+
+And as what a broken content fails follows the rule: where nobody set the option it is an `HttpIOException` (`ResponseEnded` for one that stops, `InvalidResponse` for a broken one, the `InvalidDataException` inside), which HttpClient's
+methods turn into the `HttpRequestException` that their callers catch already; where a program set it, .NET's bare `InvalidDataException`, which those methods let through.
+
+**One word of state decides who may touch the native memory.** The decoder's block is freed, or given to the next answer, where the content ends, and that under a call that runs would end the process. So a stream is Idle, InUse, Closing or
+Closed, changed by compare-and-exchange alone. A read or a copy takes it; a second one is refused by name. A disposal, from any thread, closes an idle stream and gives back what it holds; one in use it marks Closing, and wakes its read by
+disposing the body, and the read gives everything back as it ends. No lock, for a read waits across an `await`. One exception: a body that came whole lies in a pooled array and nothing waits there, so the disposal only marks - giving the array
+back would hand it to the next answer while the decoder reads it (`ADisposalLeavesAReadItsOctets` makes that moment on every run).
+
+**Where the octets go.** The decoder writes into the reader's own buffer, on the reader's thread, and nothing is decoded ahead of the reader: a content that grows to a thousand times its size costs what is read of it. The coded octets come into a
+rented buffer as large as what the workers engine lends at once (`WorkersEngine.AheadSize`, 256 KiB), so that the worker's own read lands there; a body that came whole is decoded where it lies. What came is handed on before more is waited for:
+a server that flushes its coded stream has its reader served up to there. After the coded stream's end the message is read on, for a second gzip member or zstd frame may follow; octets that begin neither end the content, and what may still come is
+given up there, as by a disposal.
+
+**The decoder's memory** is native, for the decoder points into itself. One first size for every coding (129,536 octets: zstd's, the largest of the four), so that any kept block serves any answer; br and zstd ask for more as their windows need it,
+and `Decode` moves them. Kept for the next answers: a place for each processor, the renter's own first, none over 1 MiB, and none that no answer needed between two full garbage collections - .NET's own array pool trims by the same rule, through a
+finalizer that registers itself again. A decoder that nobody gave back frees its block in its finalizer.
+
+*Found on the way, in what was there:* **a disposal between two reads passed for the body's end** (`PullBody.Deliver`; since C2, bodies without a coding too). The disposal has the worker read the rest and drop it, and the end of that drain was
+written where the reader's own end is told; a reader that came back between the two saw a clean end after 16,341 of 200,000 octets. Only the answer to a read says the end now (`HttpClientStreamingTests.ADisposalIsNoEnd`).
+
+*.NET's own cases* (v10.0.16: `HttpClientHandlerTest.Decompression.cs`, whole, and what `RemoteServer.cs`, `HttpClientHandlerTest.cs` and `SocketsHttpHandlerTest.cs` ask of codings) are tests here under .NET's names, each run by .NET's handler and by ours
+over both engines against one scripted server. Left out: that a setter throws once the handler has sent (a handler copies its options), and `SupportsAutomaticDecompression`, which is HttpClientHandler's.
+
+*Its proof:* 242 tests - 76 beside .NET's handler; 151 of the handler's own rule, of pieces, members, faults, cuts, tokens and disposals, a bomb of a hundred gigabytes, HTTP/2 and HTTP/3; 15 of what is left in memory, wherever a content ends and whoever ends
+it - and 62 mutants of its C#, 61 caught, the last one equivalent. Ten had escaped at first (4cc04d10 has what became of each); the disposal that gives a pooled array away was one, met too seldom by tests that dispose at any moment, and some had
+been stopped by somebody else: `Stream.Null` hears a token itself, and the body's stream refuses a second reader where it waits. Registry: RFC9110-8.4-2, -8.4.1-2, -8.4.1.3-1, -12.5.3-5, -12.5.3-6.
+
+*Traps.*
+
+- A test that measures the process's memory measures its own server too: a thread kept for each connection is some 8 KiB, and .NET holds some 6,000 octets of a connection until a collection. Serve many from one thread, collect first, compare rounds.
+- `HttpContent.ReadAsStream` after `ReadAsStreamAsync` throws: a content is one or the other for its whole life.
+- A connection whose dropped rest is still being sent cannot carry the next request. A test that wants that connection again waits with a pause that grows, not with one that is long enough on a quiet machine.
+- A mutant that frees native memory early ends the test process, with a signal and no test's name.
+
 **C5, redirects and cookies in the handler** (2026-12-24, branch `c5-h-redirects`: 14c34059, 7d5e7a3a and what follows them). What the library decides - whether and where an answer leads, what the next request is, which cookies are for
 which request - is its own part's section; this one is what the handler does with it.
 
