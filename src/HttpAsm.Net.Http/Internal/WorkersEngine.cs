@@ -580,9 +580,10 @@ internal sealed partial class WorkersEngine : IClientEngine
         HttpRequestException refused;
         try
         {
+            HttpResponseMessage response;
             using (cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending))
             {
-                var response = await pending.Completion!.Task.ConfigureAwait(false);
+                response = await pending.Completion!.Task.ConfigureAwait(false);
                 // (C5) A server over HTTP/2 or HTTP/3 may have answered while it still reads (an answer that came whole ended the content). Whoever wrote a content for that has the answer now.
                 if (!writing.IsCompleted && response.Content is StreamedContent && IsSentFirst(content))
                 {
@@ -594,8 +595,8 @@ internal sealed partial class WorkersEngine : IClientEngine
                         await writing.ConfigureAwait(false);            // (the content's failure, which is told below)
                     }
                 }
-                return response;
             }
+            return UnlessCancelled(response, cancellationToken);
         }
         catch (Exception) when (upload.ContentFailure is { } failure && !cancellationToken.IsCancellationRequested)
         {
@@ -737,15 +738,36 @@ internal sealed partial class WorkersEngine : IClientEngine
         }
         try
         {
+            HttpResponseMessage response;
             using (waiting is null
                        ? cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending)
                        : cancellationToken.UnsafeRegister(static state => ((InTurn)state!).Cancel(), waiting))
-                return await pending.Completion!.Task.ConfigureAwait(false);
+                response = await pending.Completion!.Task.ConfigureAwait(false);
+            return UnlessCancelled(response, cancellationToken);
         }
         finally
         {
             pending.Sent();
         }
+    }
+
+    /// <summary>
+    /// (C5) A request's outcome, once its token's registration is gone and nobody cancels it any more. The head may have come while a cancel was on its way to the worker, which gives up the content behind that head: the program would be
+    /// handed an answer, and find at its first read that it ends by a cancel, where it catches nothing of the kind. Such a request was cancelled, and says so.
+    /// </summary>
+    /// <param name="response">The answer.</param>
+    /// <param name="cancellationToken">The request's token.</param>
+    /// <returns>The answer. One that came whole stays the program's, whatever the token says: there was nothing left to give up.</returns>
+    /// <exception cref="OperationCanceledException">The token was cancelled while the answer's content was on its way. The answer is disposed.</exception>
+    /// <remarks>.NET's handler asks its token at the same place. Until 2026-12-25 this engine did not, and .NET's stress program was handed such an answer for one of some 260 requests that it cancelled.</remarks>
+    private static HttpResponseMessage UnlessCancelled(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested && response.Content is StreamedContent)
+        {
+            response.Dispose();                                     // (what the answer holds goes now, not when the collector comes by)
+            throw Errors.Cancelled(cancellationToken);
+        }
+        return response;
     }
 
     /// <summary>What the caller hears of a request that the library would not take: nothing of it was sent.</summary>
@@ -762,7 +784,7 @@ internal sealed partial class WorkersEngine : IClientEngine
     /// without content.</param>
     /// <param name="cancellationToken">Ends the request: the worker that holds it is told (httpasm_upstream_cancel), drops
     /// it or closes its connection, and its head() - -ECANCELED - ends the wait; a request that ended first keeps its
-    /// outcome (a streamed body's later reads watch their own tokens).</param>
+    /// outcome (a streamed body's later reads watch their own tokens), (C5) and one whose head alone came first is cancelled all the same (<see cref="UnlessCancelled"/>).</param>
     /// <returns>The response.</returns>
     /// <exception cref="HttpRequestException">The library refused the request (nothing posted), or head() failed it.</exception>
     /// <exception cref="OperationCanceledException">The token was canceled while the request was on its way.</exception>
@@ -805,8 +827,10 @@ internal sealed partial class WorkersEngine : IClientEngine
             // head() then hears -ECANCELED - the lent body is never left in the worker's hands, and the connection is
             // closed rather than kept busy until the answer. (Registered after the post returned: the cancel is pushed
             // after it, and every worker takes it after the post.)
+            HttpResponseMessage response;
             using (cancellationToken.UnsafeRegister(static state => ((Pending)state!).Cancel(), pending))
-                return await pending.Completion!.Task.ConfigureAwait(false);
+                response = await pending.Completion!.Task.ConfigureAwait(false);
+            return UnlessCancelled(response, cancellationToken);
         }
         catch (HttpRequestException) when (pending.GoesLower)
         {
