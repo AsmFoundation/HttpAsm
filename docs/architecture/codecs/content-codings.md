@@ -86,7 +86,7 @@ caller. The loops that read bits have versions with BMI2, and long copies one wi
 
 `ContentCodingTests` and `Crc32Tests`: what zlib, Brotli and zstd write at every kind of setting, whole, cut at every
 octet, and into rooms of every size, each piece and each room ending at an inaccessible page; streams built field by
-field that no encoder writes; and every rule of the four formats broken in turn. Three fuzzers, `coding_deflate`,
+field that no encoder writes; contents of more than 4 GiB; and every rule of the four formats broken in turn. Three fuzzers, `coding_deflate`,
 `coding_brotli` and `coding_zstd`, hold the decoder to zlib 1.3.1, Brotli 1.1.0 and zstd 1.5.7: the same octets, the
 same end and the same kind of fault on every input, however it is cut, carried to another block or run on another CPU
 tier. See [Fuzzing](../../proof/fuzzing.md).

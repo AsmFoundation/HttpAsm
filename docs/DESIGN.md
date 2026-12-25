@@ -12801,11 +12801,13 @@ the empty bodies we know, none costs more than those maps.
 refuses with the whole frame before it; its fast loops take literals whose bitstream has bits left (the fuzzers build it without those loops); it takes an offset past Window_Size as long as its buffer reaches so far; it tells a wrong
 content size late, and reads a size of all ones as none. Google's Brotli keeps back what it had not handed on when it met a fault, and asks for more input while content waits for room.
 
-*Its proof.* 83 test cases (`ContentCodingTests`, `Crc32Tests`): what zlib, Google's Brotli and libzstd write at every kind of setting, whole, at every cut and into every room, each piece and each room ending at an inaccessible page;
-bodies made bit by bit that no encoder writes (`DeflateCraft`, `BrotliCraft`, `ZstdCraft`); each rule of the formats broken alone. Three fuzzers, `coding_deflate`, `coding_brotli` and `coding_zstd`, hold the decoder to those libraries as
-streaming decoders, and to itself: in pieces of any size, carried to another block and to another CPU tier between two of them. `tests/native/tiers` holds each tier to the others, on the processor and under SDE as a Sapphire Rapids,
-`tests/native/registers` what a call may change. 271 mutants: 256 caught - 211 at once, 40 by tests written or sharpened for them, 5 by the fuzzers' kept inputs -, 4 retired with instructions that did nothing, 11 that change nothing, each
-said beside its code. Registry: RFC9659-3-1#1, RFC9110-8.4.1.1-1 and RFC9110-8.4.1.3-1; the formats' own RFCs hold no keyword, and so no row. Nothing here is secret: a body's octets are its caller's, and how long they take depends on them,
+*Its proof.* 84 test cases (`ContentCodingTests`, `Crc32Tests`): what zlib, Google's Brotli and libzstd write at every kind of setting, whole, at every cut and into every room, each piece and each room ending at an inaccessible page;
+bodies made bit by bit that no encoder writes (`DeflateCraft`, `BrotliCraft`, `ZstdCraft`); each rule of the formats broken alone; and, in each format, more than 4 GiB of content (`CountsPastFourGibibytes`), whose places are chosen, for a
+count that begins anew at 2^32 does harm only where a call ends just behind it, or a window goes round there. Three fuzzers, `coding_deflate`, `coding_brotli` and `coding_zstd`, hold the decoder to those libraries as streaming decoders, and to
+itself: in pieces of any size, carried to another block and to another CPU tier between two of them; 1.71, 1.25 and 0.97 million inputs, the last 20.5 minutes of each without a finding. `tests/native/tiers` holds each tier to the others, on the
+processor and under SDE as a Sapphire Rapids, `tests/native/registers` what a call may change. 280 mutants: 265 caught - 211 at once, 49 by tests written or sharpened for them, 5 by the fuzzers' kept inputs -, 4 retired with instructions that did
+nothing, 11 that change nothing, each said beside its code. Coverage: on the lab every block and every edge but nine in the loops with BMI2, which no test class can run there; on CI's processors the classes run them, and the gate
+listed none of the nine. It has no entry of this part's. Registry: RFC9659-3-1#1, RFC9110-8.4.1.1-1 and RFC9110-8.4.1.3-1; the formats' own RFCs hold no keyword, and so no row. Nothing here is secret: a body's octets are its caller's, and how long they take depends on them,
 as in every decoder.
 
 **Traps.**
@@ -12817,6 +12819,8 @@ as in every decoder.
 - A small body decoded again and again is learnt by heart by the branch predictor, and a change may look worse there that is better on bodies met once. Small bodies are measured in sets of 64.
 - The lab gives a process's cycle counters to root alone. While the others work, two copies of one library differed by up to 10% in their least time and by up to 6% in cycles, in instructions not at all.
 - .NET does not run under Intel's SDE. So on the lab the loops with BMI2 and AVX2 are held by `tests/native/tiers` and by the fuzzers' replays under it; on CI's processors by the test classes, too.
+- libFuzzer's plain merge kept 7,500 inputs of 28 MB, for it tells apart how often an edge ran as well; a set cover over the edges alone (`-set_cover_merge=1 -use_counters=0`) keeps 581 of 2.4 MB, and they still catch the five mutants
+  that only the inputs catch.
 
 **C5, content codings in the handler** (2026-12-24 and 25, branch `c5-h-codecs`: 1bb147d6 and what follows it). How a body is decoded is the library's part's section; this one is what the handler does with the decoder, and the
 guide's "Content codings" what a program sees of it.
