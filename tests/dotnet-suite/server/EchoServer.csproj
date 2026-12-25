@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!--
+    .NET's own test server (its Common/tests/System/Net/Prerequisites/NetCoreServer), which its "outer loop" asks on the Internet: here it runs beside the tests, over ASP.NET Core. Its handlers are compiled out of the same clone as the
+    tests; Program.cs in the place of its own opens the three ports that the tests ask for (Configuration.Http.cs) and shows the suite's certificate.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>HttpAsm.DotNetSuite.Server</AssemblyName>
+    <RootNamespace>HttpAsm.DotNetSuite</RootNamespace>
+    <Runtime Condition="'$(Runtime)' == ''">$(MSBuildThisFileDirectory)../../../refs/dotnet/</Runtime>
+    <CommonTestPath>$(Runtime)src/libraries/Common/tests/System/Net/</CommonTestPath>
+    <NetCoreServer>$(CommonTestPath)Prerequisites/NetCoreServer/</NetCoreServer>
+    <BaseIntermediateOutputPath>../obj/server/</BaseIntermediateOutputPath>
+    <OutputPath>../bin/server/</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarningLevel>0</WarningLevel>
+    <EnableNETAnalyzers>false</EnableNETAnalyzers>
+    <RunAnalyzers>false</RunAnalyzers>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs;../Certificates.cs" />
+    <Compile Include="$(CommonTestPath)WebSockets/WebSocketEchoHelper.cs;$(CommonTestPath)WebSockets/WebSocketEchoOptions.cs" />
+    <Compile Include="$(NetCoreServer)Handlers/*.cs;$(NetCoreServer)Helpers/*.cs;$(NetCoreServer)GenericHandler.cs;$(NetCoreServer)Startup.cs" />
+    <EmbeddedResource Include="$(NetCoreServer)swagger.json" LogicalName="NetCoreServer.swagger.json" />
+  </ItemGroup>
+</Project>

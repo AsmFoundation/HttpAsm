@@ -40,6 +40,9 @@ namespace System.Net.Http.Functional.Tests
         /// <summary>HTTPASM_SUITE_ENGINE=blocking runs everything over the blocking engine, which speaks HTTP/1.1 alone.</summary>
         private static readonly HttpAsmClientEngine s_engine = Environment.GetEnvironmentVariable("HTTPASM_SUITE_ENGINE") == "blocking" ? HttpAsmClientEngine.Blocking : HttpAsmClientEngine.Workers;
 
+        /// <summary>HTTPASM_SUITE_ENGINE=broken puts <see cref="Broken"/> in HttpAsm's place.</summary>
+        private static readonly bool s_broken = Environment.GetEnvironmentVariable("HTTPASM_SUITE_ENGINE") == "broken";
+
         /// <summary>HttpAsm's settings, under .NET's names and with .NET's defaults.</summary>
         private readonly SocketsHttpHandlerOptions _options = new();
 
@@ -268,7 +271,7 @@ namespace System.Net.Http.Functional.Tests
                         _relay = new Relay(ConnectCallback, () => _last);
                         options.Proxy = new WebProxy(_relay.Address);
                     }
-                    _invoker = new HttpMessageInvoker(new HttpAsmHandler(options), disposeHandler: true);
+                    _invoker = new HttpMessageInvoker(s_broken ? new Broken() : new HttpAsmHandler(options), disposeHandler: true);
                 }
                 return _invoker;
             }
@@ -384,6 +387,36 @@ namespace System.Net.Http.Functional.Tests
             invoker?.Dispose();
             _relay?.Dispose();
             base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>
+    /// A handler that sends nothing: a request waits until its token is cancelled, and fails after three seconds otherwise. A test that passes over it says nothing about any handler but which exception came, and compare.py (vacuous) looks at that:
+    /// a run over it is the suite's own negative control.
+    /// </summary>
+    internal sealed class Broken : HttpMessageHandler
+    {
+        /// <summary>How long a request waits for its token: longer than the tests take that cancel one, and short, since three thousand others wait for nothing.</summary>
+        private static readonly TimeSpan s_patience = TimeSpan.FromSeconds(3);
+
+        /// <summary>Fails.</summary>
+        /// <param name="request">Nobody looks at it.</param>
+        /// <param name="cancellationToken">Ends the wait.</param>
+        /// <returns>Never anything.</returns>
+        /// <exception cref="OperationCanceledException">The token was cancelled in time.</exception>
+        /// <exception cref="HttpRequestException">It was not.</exception>
+        protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken) => SendAsync(request, cancellationToken).GetAwaiter().GetResult();
+
+        /// <summary>The same for a caller that awaits it.</summary>
+        /// <param name="request">Nobody looks at it.</param>
+        /// <param name="cancellationToken">Ends the wait.</param>
+        /// <returns>Never anything.</returns>
+        /// <exception cref="OperationCanceledException">The token was cancelled in time.</exception>
+        /// <exception cref="HttpRequestException">It was not.</exception>
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            await Task.Delay(s_patience, cancellationToken).ConfigureAwait(false);
+            throw new HttpRequestException(HttpRequestError.Unknown, "The suite's broken handler: nothing was sent.");
         }
     }
 
