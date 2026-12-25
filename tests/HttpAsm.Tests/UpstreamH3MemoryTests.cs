@@ -30,8 +30,8 @@ public sealed class UpstreamH3MemoryTests
     /// <summary>
     /// Requests that are done keep nothing: rounds of 100 GETs, 100 uploads - of small pieces enough for three blocks of
     /// copies, and a lent one - and 100 bodies the server refuses to read (413 and a STOP_SENDING) on one connection to the
-    /// library's own server leave the heap as it was. A block a request leaves behind is a hundred of them in every round, so
-    /// the smallest growth of five rounds is judged: the runtime's own allocations come in some of them. Every stream's block
+    /// library's own server leave the heap as it was. A block a request leaves behind is a hundred of them in every round,
+    /// which the runtime's own allocations cannot hide (<see cref="HeapRounds"/>). Every stream's block
     /// goes back to the connection's pool with its request's last acknowledgment, every block of copies and every kept rest is
     /// freed.
     /// </summary>
@@ -52,9 +52,9 @@ public sealed class UpstreamH3MemoryTests
         {
             using var streams = new StreamEngine(1);
             byte[] body = UpstreamH2Tests.Pattern(45_000), refused = UpstreamH2Tests.Pattern(200_000);
-            void Round(int count)
+            void Round()
             {
-                for (int i = 0; i < count; i++)
+                for (int i = 0; i < 100; i++)
                 {
                     StreamCall get = streams.Post(upstream, "/get", pull: true);
                     Assert.Equal(("ok", 200), (Answer(get), get.Status));
@@ -76,16 +76,7 @@ public sealed class UpstreamH3MemoryTests
                 }
             }
 
-            Round(100);
-            long smallest = long.MaxValue;
-            for (int i = 0; i < 5; i++)
-            {
-                ulong before = Native.HeapInUse();
-                Round(100);
-                smallest = Math.Min(smallest, (long)Native.HeapInUse() - (long)before);
-            }
-
-            Assert.True(smallest < 32_768, $"the heap grew by {smallest} octets at least in each round of 300 requests");
+            HeapRounds.AssertNoGrowth(32_768, Round);
         }
         finally
         {
