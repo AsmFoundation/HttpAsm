@@ -353,7 +353,7 @@ typedef int (*httpasm_upstream_tunnel_fn)(void *context, httpasm_upstream *upstr
  * name too, but for the two TLS ones, which are kept as they are and must outlive the upstream. Zero what a kind does
  * not have: create refuses it (-EINVAL), as it refuses an origin, a field or a value that no request may have.
  * What a request hears when the way fails has HTTPASM_ERROR_PROXY in it (its block above has every code in words): nothing of it
- * went to the origin. connect_timeout_ms covers the whole way, from the connect to the end of the origin's TLS
+ * was sent on that way. connect_timeout_ms covers the whole way, from the connect to the end of the origin's TLS
  * handshake. A proxy that is not reached, or closes, or is silent, is a failed dial (HTTPASM_UPSTREAM_FAIL_FAST, or
  * the member rests); one that refuses fails the requests that wait for the tunnel, for another connection would
  * hear the same.
@@ -609,8 +609,8 @@ int httpasm_upstream_unpin(httpasm_server *server, uint64_t connection);
 ### `httpasm_upstream_unpin_close`
 
 ```c
-/* Closes a pinned connection instead, from any thread: at once where it waits, when that is whole where its answer is still on
- * its way - its reader hears nothing of it. For a server whose last word does not prove who it is, and for a
+/* Closes a pinned connection instead, from any thread: at once where it waits; where its answer is still on its way, when
+ * that is whole, and its reader hears nothing of it. For a server whose last word does not prove who it is, and for a
  * conversation that nobody goes on with: given back, the connection would be the next request's, which would take that
  * server's word for granted, or be a stranger among somebody's messages. Whoever waits for room has its place. Returns
  * and footgun: as httpasm_upstream_unpin. */
@@ -727,7 +727,7 @@ int httpasm_exchange_send(httpasm_exchange *exchange, httpasm_upstream *upstream
  * started, or stopped - or the worker in turn already ended: nothing posted, done never called); -(HTTPASM_ERROR_RULE + a rule) (the
  * writer refused the request: nothing posted, done never called); -ENOMEM.
  * (C2: the owner's pick of 2026-12-18, "The rest of C2") HTTPASM_REQUEST_EXPECT_CONTINUE in the request's flags -
- * the only flag kept besides HTTPASM_REQUEST_CLOSE - with content (a length above 0; for an upload, unknown or above
+ * kept as HTTPASM_REQUEST_CLOSE is, and (C5) _CONTENT_LENGTH, no other but _PIN - with content (a length above 0; for an upload, unknown or above
  * 0): the head leaves alone, with Expect: 100-continue, and the body follows once the server's 100 (Continue) came
  * or the upstream's expect_timeout_ms passed, as .NET's handler sends it. A final answer that comes first is the
  * request's answer: the body is never sent, and the connection closes after the answer (the server may still wait
