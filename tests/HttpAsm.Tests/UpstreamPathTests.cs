@@ -86,6 +86,71 @@ public sealed unsafe class UpstreamPathTests
     }
 
     /// <summary>
+    /// (M5's client, C5) The interim answers before one final answer have a head's bound together, 64 KiB: eight of 8 KiB pass, for each request on the connection anew; with one octet more the
+    /// request ends (HEAD_TOO_LARGE) and the connection with it, for its framing is no use any more. So does one whose server sends nothing but interim answers: it had been read for as long as the
+    /// response window lasts, at full speed.
+    /// </summary>
+    [Fact]
+    public void BoundsInterimAnswersTogether()
+    {
+        Platform.RequireLinuxX64();
+        using var origin = new RawUpstream((socket, _) =>
+        {
+            while (RawUpstream.TryReadHead(socket, out string head, out List<byte> _))
+            {
+                string target = head.Split(' ')[1];
+                if (target == "/ever")
+                {
+                    byte[] many = Encoding.Latin1.GetBytes(string.Concat(Enumerable.Repeat("HTTP/1.1 102 Processing\r\n\r\n", 1_000)));
+                    while (true)
+                    {
+                        socket.Send(many);                                  // (until the client closes: the socket's error ends this thread)
+                    }
+                }
+
+                socket.Send(Interim(65_536 + (target == "/past" ? 1 : 0), 8));
+                if (target != "/past")
+                {
+                    socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfinal"u8);
+                }
+            }
+        });
+        using var engine = new PostEngine(workers: 1);
+        nint up = TestProxy.Upstream(origin.Port);
+        try
+        {
+            var outcomes = new List<PostEngine.Done>();
+            foreach (string target in new[] { "/a", "/b", "/past", "/c", "/ever", "/d" })
+            {
+                Assert.Equal(0, engine.Post(up, "GET", target));
+                outcomes.Add(engine.Wait(1)[0]);
+            }
+
+            int tooLarge = ErrorRule.Of(ParseError.HeadTooLarge);
+            Assert.Equal([0, 0, tooLarge, 0, tooLarge, 0], outcomes.Select(o => o.Error));
+            Assert.All(outcomes.Where(o => o.Error == 0), o => Assert.Equal("final", o.Body));
+            Assert.Equal(3, origin.Connections);                            // (each that failed closed its own)
+        }
+        finally
+        {
+            Native.UpstreamDestroy(up);
+        }
+    }
+
+    /// <summary>Interim answers of so many octets in all.</summary>
+    /// <param name="octets">Their octets together.</param>
+    /// <param name="heads">How many answers: the first ones are as long as each other, and the last takes what is left.</param>
+    /// <returns>The octets, for one send.</returns>
+    internal static byte[] Interim(int octets, int heads)
+    {
+        const string start = "HTTP/1.1 103 Early Hints\r\nX-H: ", end = "\r\n\r\n";
+        int each = octets / heads;
+        return Encoding.Latin1.GetBytes(string.Concat(Enumerable.Range(0, heads)
+            .Select(i => (i < heads - 1 ? each : octets - each * (heads - 1)) - start.Length - end.Length)
+            .Select(value => start + new string('v', value) + end)));
+    }
+
+    /// <summary>
     /// Answers the client cannot take fail their request in done(), each with its reason: a malformed status-line
     /// (the parser's rule), a malformed chunk size, a trailer line without its colon, a 2xx to CONNECT (a tunnel, never
     /// carried here), and a chunked body and one the close delimits that grow past max_response (-EMSGSIZE). A status
@@ -466,7 +531,7 @@ public sealed unsafe class UpstreamPathTests
                 var clock = System.Diagnostics.Stopwatch.StartNew();
                 Assert.Equal(0, engine.Post(up, "GET", $"/{i}"));
                 var done = Assert.Single(engine.Wait(1));
-                Assert.Equal(atOnce ? -101 : -111, done.Error);              // -ENETUNREACH, -ECONNREFUSED
+                Assert.Equal(DialError.Of(atOnce ? -101 : -111), done.Error);   // -ENETUNREACH, -ECONNREFUSED
                 Assert.True(clock.ElapsedMilliseconds < 1_000, $"the failure took {clock.ElapsedMilliseconds} ms");
             }
         }
@@ -520,7 +585,7 @@ public sealed unsafe class UpstreamPathTests
         try
         {
             Assert.Equal(0, engine.Post(up, "GET", "/"));
-            Assert.Equal(Etimedout, engine.Wait(1)[0].Error);
+            Assert.Equal(DialError.Of(Etimedout), engine.Wait(1)[0].Error);
         }
         finally
         {
@@ -761,7 +826,7 @@ public sealed unsafe class UpstreamPathTests
             Assert.Equal(0, engine.Post(silent, "GET", "/times-out"));
             PostEngine.Done[] done = engine.Wait(2);
             Assert.Equal(Etimedout, done[0].Error);                         // the response timeout, first
-            Assert.Equal(Econnrefused, done[1].Error);                      // the waiting one, at its window's end
+            Assert.Equal(DialError.Of(Econnrefused), done[1].Error);        // the waiting one, at its window's end
         }
         finally
         {
@@ -782,7 +847,7 @@ public sealed unsafe class UpstreamPathTests
         nint up = TestProxy.Upstream(ScriptedUpstream.ClosedPort(), o => o with { TryDurationMs = 500, FailDurationMs = 10_000 });
         Assert.Equal(0, engine.Post(up, "GET", "/"));
         Native.UpstreamDestroy(up);                                         // no owner left: only the worker's pool
-        Assert.Equal(Econnrefused, engine.Wait(1)[0].Error);
+        Assert.Equal(DialError.Of(Econnrefused), engine.Wait(1)[0].Error);
     }
 
     /// <summary>

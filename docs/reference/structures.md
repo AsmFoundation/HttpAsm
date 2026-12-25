@@ -89,7 +89,8 @@ typedef struct httpasm_request {
  * view alone. */
 #define HTTPASM_REQUEST_PUSHED          0x0200
 /* (M5's client, C5) For a post to an upstream alone, which no parser sets: when its answer is a challenge of NTLM or
- * Negotiate, the connection is pinned, for the request that answers it ("Pinned connections"). */
+ * Negotiate, or has the server's last word in one, the connection is pinned, for the request that answers it, or until
+ * the caller has judged it ("Pinned connections"). */
 #define HTTPASM_REQUEST_PIN             0x0400
 /* (M5's client, C5) For httpasm_h1_write_request alone, which no parser sets: the request goes to an HTTP
  * proxy, whose request-line names the whole URI (RFC 9112 3.2.2). A target in origin-form is written behind
@@ -221,19 +222,41 @@ typedef struct httpasm_request {
 ```
 
 ```c
+/* (M5's client, C5) No connection to the origin came of an asynchronous upstream's dial. Every code that has this bit, its
+ * sign left out - (-error & HTTPASM_ERROR_CONNECT) != 0 -, is an errno besides, and says that nothing of the request was
+ * sent on the connection that failed, so that the request may go again, whatever its method. (If the library had sent it
+ * before, over an earlier connection, it sent it again with the same right alone: the server had said that it had not
+ * processed it, or its method may be repeated.) The same errno without the bit is that of a connection that was open and
+ * failed with the request on it. No other code has the bit.
+ *   ECONNREFUSED                      nothing listens there - or, without HTTPASM_UPSTREAM_FAIL_FAST, no member could
+ *                                     take the request within try_duration_ms
+ *   EHOSTUNREACH, ENETUNREACH, ...    the connect's own
+ *   ETIMEDOUT                         connect_timeout_ms passed, in the connect or in the TLS or QUIC handshake after it
+ *   ECONNRESET, EPIPE                 the server closed or reset the connection inside the handshake
+ * A handshake that TLS ended says so by its alert (HTTPASM_ERROR_TLS_ALERT), and what lies in a proxy's way by
+ * HTTPASM_ERROR_PROXY. The blocking client's connects return the errno alone: there is no request they could mean. */
+#define HTTPASM_ERROR_CONNECT             0x8000
+```
+
+```c
 /* (M5's client, C5) The way through a proxy failed (httpasm_socks_read, and an upstream behind a proxy). Every
  * code that has this bit, its sign left out - (-error & HTTPASM_ERROR_PROXY) != 0 -, says two things: that what
- * failed lies between this client and the origin, and that nothing of the request was sent towards the origin,
- * so the same request may go another way, whatever its method. No other code has the bit.
+ * failed lies between this client and the origin, and that the same request may go another way, whatever its
+ * method, for nothing of it was sent towards the origin. (Or it was, over an earlier connection, and the library
+ * sent it again, which it does with the same right alone: the origin had said that it had not processed it - HTTP/2's
+ * GOAWAY and REFUSED_STREAM, RFC 9113 8.7 - or its method may be repeated, RFC 9110 9.2.2. Then it is the last way that
+ * failed, and an origin may have seen the request's fields.) No other code has the bit.
  * Added to a code below 0x4000 it leaves that code its meaning, with the proxy where the origin would be:
  *   ECONNREFUSED                      nothing listens at the proxy's address and port
  *   EHOSTUNREACH, ENETUNREACH         no route leads to the proxy
  *   ETIMEDOUT                         the tunnel was not open in time: the proxy is silent, or waits itself
  *   ECONNRESET, EPIPE                 the proxy closed the connection before the tunnel was open
+ *   EACCES                            on_tunnel would not have the tunnel that the proxy had opened
  *   HTTPASM_ERROR_TLS_ALERT + alert   no TLS connection to the proxy itself: its certificate is not trusted, or
  *                                     is another name's, or the two have no version or cipher in common; with
  *                                     HTTPASM_ERROR_TLS_PEER it is the proxy that ended it
- *   HTTPASM_ERROR_RULE + rule         what it answered to CONNECT is no HTTP/1.1 response
+ *   HTTPASM_ERROR_RULE + rule         what it answered to CONNECT is no HTTP/1.1 response, or never became one:
+ *                                     HTTPASM_ERROR_HEAD_TOO_LARGE, 64 KiB of interim (1xx) answers and no other
  * The others say what the proxy itself said: */
 #define HTTPASM_ERROR_PROXY               0x10000
 /* + the status with which it refused CONNECT:
@@ -335,7 +358,8 @@ typedef struct httpasm_response_head {
     uint16_t reserved1;
     uint64_t connection;            /* (M5's client, C5) an upstream's answer to a request with HTTPASM_REQUEST_PIN: the
                                        connection it came over, pinned: it waits, once this answer is whole, for the
-                                       request that names it ("Pinned connections"). 0: none waits */
+                                       request that names it, or an unpin ("Pinned connections"). 0: none waits. For on_tunnel: the
+                                       number of the question whose CONNECT it answers */
     uint64_t library;               /* (C5) the library's own (httpasm_upstream_end_point) */
 } httpasm_response_head;
 ```

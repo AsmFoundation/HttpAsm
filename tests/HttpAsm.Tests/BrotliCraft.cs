@@ -418,7 +418,7 @@ internal sealed class BrotliCraft
     /// <summary>A command (5) by its symbol: its lengths' least values and extra bits.</summary>
     /// <param name="symbol">The symbol, 0 to 703.</param>
     /// <returns>The least insert length, its extra bits, the least copy length, its extra bits.</returns>
-    private static (int Insert, int InsertBits, int Copy, int CopyBits) Command(int symbol)
+    internal static (int Insert, int InsertBits, int Copy, int CopyBits) Command(int symbol)
     {
         int insert = Cells[symbol >> 6].Insert + ((symbol >> 3) & 7);
         int copy = Cells[symbol >> 6].Copy + (symbol & 7);

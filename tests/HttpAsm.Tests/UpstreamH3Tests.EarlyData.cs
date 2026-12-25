@@ -734,7 +734,7 @@ public sealed unsafe partial class UpstreamH3Tests
             origin.Origin.Deaf = true;
             H2Call get = engine.Send(upstream, "GET", "/get"), post = engine.Send(upstream, "POST", "/post", "content"u8.ToArray());
             Pause.AtLeast(500);
-            Assert.Equal(failFast ? (-110, -110) : (int.MinValue, int.MinValue), (failFast ? get.Error : int.MinValue, failFast ? post.Error : int.MinValue));
+            Assert.Equal(failFast ? (DialError.Of(-110), DialError.Of(-110)) : (int.MinValue, int.MinValue), (failFast ? get.Error : int.MinValue, failFast ? post.Error : int.MinValue));
             origin.Origin.Deaf = false;
             get.Wait();
             post.Wait();

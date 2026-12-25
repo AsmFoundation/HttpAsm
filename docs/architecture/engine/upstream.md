@@ -65,6 +65,18 @@ A request goes again on another connection only when it provably never left, whe
 (HTTP/2's REFUSED_STREAM, HTTP/3's H3_REQUEST_REJECTED, a GOAWAY), or when it is idempotent and a connection that had
 answered before closed without an octet of its answer.
 
+A dial that fails is told apart from a connection that failed with the request on it: its errno has `HTTPASM_ERROR_CONNECT`
+added, so `-(HTTPASM_ERROR_CONNECT + ECONNRESET)` is a server that closed inside the TLS handshake, and `-ECONNRESET` one that
+closed before its answer was whole. Nothing of the request was sent on a connection that never was, whatever its method.
+
+Two bounds hold against a server that never comes to an answer:
+
+- **Its word that it did not take a request counts three times.** The fourth ends the request with `-EAGAIN`: it may
+  safely be sent again, whatever its method. The members that could not be reached are not counted, so a request still
+  finds the one of a group that lives.
+- **Its interim answers (1xx) may come to 64 KiB** before one final answer, as much as a head may. Past that the request
+  fails with `HTTPASM_ERROR_HEAD_TOO_LARGE`.
+
 ## Connections
 
 - **HTTP/1.1:** one request at a time on each, `max_connections` a member and worker at most (64), kept idle for
@@ -91,8 +103,10 @@ request asks for it with `HTTPASM_REQUEST_PIN`:
    a number. Once the answer is whole the connection waits, in the worker's care and on no list that a request is placed from.
 2. **The next message names that number,** and goes over that connection or over none. It never goes elsewhere, for a second token means nothing to a
    connection that did not see the first. A connection that is gone is an error of its own, and nothing was sent.
-3. **Any other answer pins nothing,** and the connection goes back to its pool. So it does when the caller gives it back
-   (`httpasm_upstream_unpin`), having no answer to the challenge.
+3. **The server's last word pins too:** a token of one of the two schemes under any other status. With it the server proves who it is, as Kerberos has it, and
+   nobody else's request may go over the connection before its caller has judged that. The caller gives the connection back (`httpasm_upstream_unpin`), or, when
+   the proof is wrong, closes it (`httpasm_upstream_unpin_close`).
+4. **Any other answer pins nothing,** and the connection goes back to its pool. So it does when the caller gives it back, having no answer to a challenge.
 
 The number is the worker's place and a count that never comes twice, so one that is over names nothing, rather than some later connection. There is no
 handle to free. A caller that forgets has forgotten a number: the wait ends by itself when the server closes, when the worker stops, when the

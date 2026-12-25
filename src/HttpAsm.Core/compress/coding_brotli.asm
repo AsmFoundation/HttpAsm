@@ -209,7 +209,8 @@ struc cdb
     .tails:         resw 16     ;  the last node of each length's list,
     .lists:         resw 16 + CDB_ALPHABET_COMMANDS     ; the lists: 16 heads, then a node for each symbol, each with
                                 ;  the next one's number. So the symbols of a length are in order as they are read
-    .front:         resb 256    ; (a context map's inverse move-to-front)
+    .front_slack:   resb 16
+    .front:         resb 256    ; (a context map's inverse move-to-front, which writes into the slack before it)
     alignb 16
     .clen_table:    resq 1 << CDB_CLEN_ROOT
     .contexts:      resq CDB_CONTEXTS   ; the literals' tables of the current block type, by context: addresses, the only
@@ -1703,8 +1704,7 @@ align 32
     jmp     .ended
 
 .meta_empty:
-    cmp     edx, ebp
-    ja      .hungry
+    ; (both bits are ones, so both are there: what is missing reads as zeros)
     shr     rbx, 2
     sub     ebp, 2
 .ended:
@@ -1949,7 +1949,10 @@ align 32
     dec     ebp
     test    eax, 1
     jz      .map_next
-    ; each value is a place in a list of all octets; what stands there is meant, and goes to the list's front
+    ; each value is a place in a list of all octets; what stands there is meant, and goes to the list's front. Those before
+    ; it move one place up, 16 at once from the farthest on, the last of them into the slack before the list as well. (A map of
+    ; 16,384 values that all name the list's end fits in 460 octets of a body: one place at a time, a megabyte of such maps took
+    ; 3.7 seconds)
     lea     rdi, [r13 + cdb.front]
     mov     rax, 0x0706050403020100
     mov     rdx, 0x0808080808080808
@@ -1972,10 +1975,10 @@ align 32
     test    eax, eax
     jz      .front_next
 .front_shift:
-    movzx   r9d, byte [rdi + rax - 1]
-    mov     [rdi + rax], r9b
-    dec     eax
-    jnz     .front_shift
+    movdqu  xmm0, [rdi + rax - 16]
+    movdqu  [rdi + rax - 15], xmm0
+    sub     eax, 16
+    ja      .front_shift
     mov     [rdi], r8b
 .front_next:
     inc     rsi
@@ -2682,26 +2685,37 @@ align 32
     shl     eax, 6
     add     eax, [r13 + cdb.maps]
     lea     rsi, [r13 + rax]                ; its 64 contexts' codes
+    lea     rdi, [r13 + cdb.contexts]
     xor     ecx, ecx
 .use_context:
-    movzx   eax, byte [rsi + rcx]
+    ; (eight to a round: JSON at quality 11 goes on with another block every 100 to 250 literals)
+%assign cdb_i 0
+%rep 8
+    movzx   eax, byte [rsi + rcx + cdb_i]
     mov     eax, [r13 + cdb.literal_tables + rax * 4]
     add     rax, r13
-    mov     [r13 + cdb.contexts + rcx * 8], rax
-    inc     ecx
+    mov     [rdi + rcx * 8 + cdb_i * 8], rax
+  %assign cdb_i cdb_i + 1
+%endrep
+    add     ecx, 8
     cmp     ecx, 64
     jb      .use_context
-.use_sum:
-    ; 64 + 4a + b: the context a | b, both of them 0 to 3
-    lea     eax, [rcx - 64]
-    shr     eax, 2
-    or      eax, ecx
-    and     eax, 3
-    mov     rax, [r13 + cdb.contexts + rax * 8]
-    mov     [r13 + cdb.contexts + rcx * 8], rax
-    inc     ecx
-    cmp     ecx, CDB_CONTEXTS
-    jb      .use_sum
+    ; 64 + 4a + b: the context a | b, both of them 0 to 3. By pairs: 0 1 2 3, 1 1 3 3, 2 3 2 3, 3 3 3 3
+    movdqu  xmm0, [rdi]
+    movdqu  xmm1, [rdi + 16]
+    movdqa  xmm2, xmm0
+    punpckhqdq xmm2, xmm2
+    movdqa  xmm3, xmm1
+    punpckhqdq xmm3, xmm3
+    add     rdi, 64 * 8
+    movdqu  [rdi], xmm0
+    movdqu  [rdi + 16], xmm1
+    movdqu  [rdi + 32], xmm2
+    movdqu  [rdi + 48], xmm3
+    movdqu  [rdi + 64], xmm1
+    movdqu  [rdi + 80], xmm1
+    movdqu  [rdi + 96], xmm3
+    movdqu  [rdi + 112], xmm3
     ; are they all the same one? Then no context has to be made out
     movd    xmm0, dword [rsi]
     punpcklbw xmm0, xmm0

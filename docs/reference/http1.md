@@ -73,7 +73,8 @@ int64_t httpasm_h1_parse_trailers(uint8_t *buf, size_t len, size_t *scan_from,
  * head->error names the rule) or -431. A 1xx comes back with HTTPASM_RESPONSE_HEAD_NO_BODY; read
  * the final response after it. Any 2xx to CONNECT opens the tunnel (HTTPASM_RESPONSE_HEAD_TUNNEL): the
  * octets behind the head are the tunnel's, and a Content-Length or Transfer-Encoding among its fields is
- * ignored (RFC 9112 6.3), whatever it holds. */
+ * ignored (RFC 9112 6.3), whatever it holds. (C5) A status line that ends with its code, without the space a
+ * server must send behind it (RFC 9112 4), is read as one with an empty reason. */
 int64_t httpasm_h1_parse_response(uint8_t *buf, size_t len, size_t *scan_from,
                                   const httpasm_h1_limits *limits, uint32_t request_method,
                                   httpasm_response_head *head, httpasm_field *fields);

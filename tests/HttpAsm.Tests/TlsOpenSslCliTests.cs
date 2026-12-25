@@ -258,7 +258,9 @@ public sealed class TlsOpenSslCliTests
         SClientRun run = SClient(Make("p256"), $"-groups {name}", ["hello from s_client\n"]);
         Assert.Contains("hello from s_client", run.Out);
         Assert.Contains("Protocol version: TLSv1.3", run.Err);
-        Assert.Contains($"Server Temp Key: {summary}", run.Err);
+        // (3.0 prints "Server Temp Key", 3.5 "Peer Temp Key")
+        Assert.True(run.Err.Contains($"Server Temp Key: {summary}", StringComparison.Ordinal)
+            || run.Err.Contains($"Peer Temp Key: {summary}", StringComparison.Ordinal), run.Err);
         Assert.Equal(2, run.Negotiated.Progress);
         Assert.Equal(group, run.Negotiated.Group);
     }

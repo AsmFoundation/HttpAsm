@@ -17,8 +17,9 @@ namespace HttpAsm.Net.Http.Stages;
 /// </para>
 /// <para>
 /// Unlike .NET's it is no <see cref="HttpMessageHandler"/>: nothing outside this assembly ever sees a stage, and calling
-/// that class's Send from another handler is closed to other assemblies than .NET's own. And it has nothing to dispose: what
-/// holds connections is the engine, which <see cref="HttpAsmHandler"/> owns.
+/// that class's Send from another handler is closed to other assemblies than .NET's own. And none disposes the one inside it: what
+/// holds connections is the engine, which <see cref="HttpAsmHandler"/> owns, as it owns the one stage that keeps something
+/// of its own (<see cref="AuthenticationHandler"/>).
 /// </para>
 /// </remarks>
 internal abstract class HttpMessageHandlerStage

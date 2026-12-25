@@ -666,18 +666,20 @@ struc client
     .max_input:         resq 1  ; httpasm_client_limit's bound on the input's octets (0: none)
     .deadline:          resq 1  ; the current send's end, CLOCK_MONOTONIC milliseconds (0: none)
     .total:             resd 1  ; httpasm_client_limit's milliseconds for each send (0: none)
-    .timeout:           resd 1  ; the connect's timeout_ms: each wait's bound (0: none), which a
-                                ; deadline's poll keeps as SO_RCVTIMEO and SO_SNDTIMEO do
+    .timeout:           resd 1  ; the connect's timeout_ms, or (C5) httpasm_client_timeout's: each wait's
+                                ; bound (0: none), which a deadline's poll keeps as SO_RCVTIMEO and SO_SNDTIMEO do
+    .quic:              resq 1  ; (M4 step 9) the QUIC block (struc qclient, client_quic.asm): the client speaks
+                                ; HTTP/3 over it, .fd its UDP socket; 0: a TCP client
+    .secret:            resq 1  ; (M5's client, C5) a request's own credentials stand among wbuf's first octets, up to here: wiped once its
+                                ; head left, before wbuf grows, and as the connection is given up (client_unsecret); 0: none
     .opened:            resd 1  ; (C5) httpasm_client_open was called: a client has one connection in its life
     ; (C5) What httpasm_client_cancel, on another thread, and the calls it ends tell each other (client.asm: httpasm_client_cancel
     ; says in which order, and why):
     .cancelled:         resd 1  ; 1, for good: every call from then on ends with -ECANCELED
     .cancelling:        resd 1  ; how many cancels are between their look at .fd and their last use of it: no close meanwhile
     .dialling:          resd 1  ; 1 from before .fd is known until its connect is over
-    .quic:              resq 1  ; (M4 step 9) the QUIC block (struc qclient, client_quic.asm): the client speaks
-                                ; HTTP/3 over it, .fd its UDP socket; 0: a TCP client
-    .secret:            resq 1  ; (M5's client, C5) a request's own credentials stand among wbuf's first octets, up to here: wiped once its
-                                ; head left, before wbuf grows, and as the connection is given up (client_unsecret); 0: none
+    .answered:          resd 1  ; (C5) 1 once a request was answered: a TLS failure met before the next is an end like any other then (ct_idle)
+    alignb 8
 endstruc
 
 ; -----------------------------------------------------------------------------
@@ -1538,7 +1540,7 @@ struc utunnel
     .last:              resq 1  ; the last question's number, by which the next one and the way's end are told whose dial they are; 0: none was
                                 ; asked, or the end was told
     .asked:             resd 1  ; CONNECTs written so far
-    .pad:               resd 1
+    .interim:           resd 1  ; octets of the interim answers to the one that is due (tunnel_steps .head has their bound)
     .out:               resq 1  ; the message that is due or was sent (malloc'd: a secret may be in it), or 0
     .out_size:          resq 1  ; its block's octets: what is wiped
     .out_length:        resq 1  ; its own
@@ -1570,12 +1572,13 @@ struc uanswer
     .octets:                    ; the value: a secret (ha_tunnel_answer_free wipes it)
 endstruc
 UANSWER_WORKER      equ 24      ; a number's lowest bits: the index of the worker that asked
-; (C5) An unpin on its way to the worker (httpasm_upstream_unpin): a record on the posts' stack too, told by its mark. Its number is made
-; as a question's is, with the top bit set: a question's never has it, so neither is ever taken for the other (pinned.asm).
+; (C5) An unpin on its way to the worker (httpasm_upstream_unpin, _unpin_close): a record on the posts' stack too, told by its mark. Its number is
+; made as a question's is, with the top bit set: a question's never has it, so neither is ever taken for the other (pinned.asm).
 struc unpin
     .next:              resq 1
     .number:            resq 1
     .mark:              resq 1  ; HA_POST_UNPIN
+    .close:             resq 1  ; 1: the connection closes; 0: it goes back to its pool
 endstruc
 UNPIN_TOP           equ 63      ; that bit
 ; (C4e) One member's keeping place, every worker's: TLS sessions and address tokens, each used once, the newest first. All are of the
@@ -1720,7 +1723,7 @@ struc usend
     .drain_left:        resq 1  ; the body's octets the drain may still drop: the worker's, copied from
                                 ; .read_capacity when it takes the drain and counted down as it drops (stream_drop)
     .drain_ms:          resd 1  ; the drain's window, ms: the post's payload
-    .drain_pad:         resd 1  ; (the record's size stays a multiple of 8)
+    .unserved:          resd 1  ; (C5) how many times a server said that it had not processed this request (uh2_unserved's bound)
     ; (C2: the owner's pick of 2026-12-18, "The rest of C2") An upload (httpasm_upstream_post_upload: UST_UPLOAD):
     ; its body follows the post in pieces, each the caller's httpasm_upstream_piece, lent until on_sent.
     .on_sent:           resq 1  ; void (*)(void *context, httpasm_upstream_piece *, int status), or 0
@@ -1783,7 +1786,8 @@ struc usend
                                 ; reader hears it after what the stream holds (the response below stays 8-aligned)
     .h2_window:         resd 1  ; (C4h) the receive window it keeps, the one it began with or what it grew to: a WINDOW_UPDATE
                                 ; goes once it is worth a quarter of this (uh2_credit)
-    .h2_window_pad:     resd 1
+    .h2_interim:        resd 1  ; (C5) what the interim (1xx) heads of its answer came to so far, as SETTINGS_MAX_HEADER_LIST_SIZE counts a
+                                ; list (uh2_section's and uh3_section's bound)
     .h2_credit_us:      resq 1  ; (C4h) when its last WINDOW_UPDATE went (monotonic us; 0: none yet, as the machine's start
                                 ; longer ago than a round trip): the next is timed from it
     ; (C4a) Over HTTP/3 the same fields serve: .h2_id is the QUIC stream's ID + 1 (a client's first is 0, and 0 says "no
@@ -1900,6 +1904,7 @@ endstruc
 UH2_LIST_SIZE       equ 65536       ; our SETTINGS_MAX_HEADER_LIST_SIZE: .NET's MaxResponseHeadersLength, 64 KiB
 UH2_SPACE           equ 65536       ; the decoder's strings: a list within UH2_LIST_SIZE fits
 UH2_FIELDS          equ HTTPASM_CLIENT_FIELDS       ; a section's records (conn.fields' room)
+UH2_UNSERVED_AGAIN  equ 3           ; (C5) a request that its server did not process goes again this many times: .NET's MaxConnectionFailureRetries
 UH2_REQUEST_FIELDS  equ HTTPASM_CLIENT_FIELDS - 4   ; a request head's fields parsed back: room for 4 pseudo-fields
 ; uh2.flags
 UH2F_SETTINGS_SEEN  equ 1       ; the server's preface (its first SETTINGS) came
@@ -2107,7 +2112,7 @@ UST_RELAYED         equ 131072  ; (C4e) it carries Early-Data (an intermediary's
 UST_SECRET          equ 262144  ; (C5) a secret is in its head (.bytes, .head): a proxy's credentials (ha_tunnel_line), or the caller's
                                 ; own (ha_request_secret). HA_FREE_OCTETS wipes it, and whoever writes that head anew for HTTP/2 or HTTP/3
                                 ; wipes that (uh2.secret, uh3s.secret). Set before the record is known to another thread; gone with the wipe
-UST_PIN             equ 524288  ; (C5) HTTPASM_REQUEST_PIN: a session challenge that answers it pins its connection (pinned.asm)
+UST_PIN             equ 524288  ; (C5) HTTPASM_REQUEST_PIN: a session challenge, or a server's last word, that answers it pins its connection (pinned.asm)
 UST_PIN_SHIFT       equ 9       ; from the request's flag
     times -(HTTPASM_REQUEST_PIN << UST_PIN_SHIFT != UST_PIN) db 0   ; (an assembly-time check: emits nothing)
 ; HA_FREE_OCTETS record: (C5) a request's octets (usend.bytes) go, wiped before where a secret is among them - every free of theirs is this
@@ -2178,6 +2183,7 @@ struc upx
     .alt_ms:            resq 1
     .tunnel:            resq 1  ; (C5) its way through a proxy, while the dial is on it (struc utunnel: tunnel.asm); 0: open, or none to go
     .pinned:            resq 1  ; (C5) the number under which the answer in hand pinned it, or the one it waits with (US_PINNED); 0: not pinned
+    .interim:           resq 1  ; (C5) the octets of the interim (1xx) heads before the answer in hand so far (up_parse's bound)
 endstruc
 ; An answer whose input passes this moves once into a mapping of its own, which then grows with
 ; mremap: the kernel moves page tables, not octets, so a 64 MiB answer is never copied as it grows
@@ -2224,6 +2230,15 @@ US_HELD             equ 13      ; (C4c) a race's TCP side, connected: its TLS ha
 US_PINNED           equ 14      ; (C5) idle, but for one request alone, which names it: IN, as US_IDLE (pinned.asm). Above the
                                 ; handshake's states too, so that an answer's event compares no more than before: the range
                                 ; compares look for it where they look for a handshake
+; DIAL_ERROR r32: (C5) a failed dial's error as its requests hear it: an errno gets HTTPASM_ERROR_CONNECT, by which it is told apart from
+; the same errno of a connection that was open; a TLS failure's code, a proxy's, and one that has the bit already, say by themselves
+; what they are. In: a negative error. Clobbers the flags.
+%macro DIAL_ERROR 1
+    cmp     %1, -4096
+    jle     %%told
+    sub     %1, HTTPASM_ERROR_CONNECT
+%%told:
+%endmacro
 ; Defaults of httpasm_upstream_options (DESIGN.md, phase G: Caddy's settings for the homelab's
 ; applications, which fastrun's activators depend on)
 HA_UP_CONNECT_MS    equ 3000
@@ -2402,6 +2417,7 @@ extern ha_uh2_deliver       ; (rdi = usend, rsi = data, edx = octets, ecx = nonz
 extern ha_uh2_stream_error  ; (rdi = usend, esi = code (H2_*), edx = error) -> eax 0
 extern ha_uh2_end           ; (rdi = usend off the lists, esi = error): its reader hears the failure
 extern ha_uh2_retry         ; (rdi = pool, rsi = usend off the lists, edx = error): it goes again
+extern ha_uh2_unserved      ; (C5) (rdi = pool, rsi = usend off the lists): its server did not process it: again, a few times, then -EAGAIN
 extern ha_uh2_continue      ; (rdi = usend holding its content): the content goes
 extern ha_uh2_refuse        ; (rdi = usend holding its content): it never goes
 extern ha_uh2_upload_stop   ; (rdi = usend, esi = status): an upload's pieces back

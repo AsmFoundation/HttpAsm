@@ -144,7 +144,7 @@ case "$name" in
     mapfile -t refs < <(find src/HttpAsm/obj/Fuzz -name '*.o' -not -path '*/stubs/*' -not -name 'cpu_abi.o' | sort; nghttp2_objects)
     includes=(-I "$work/refs/nghttp2-1.71.0/lib/includes")
     ;;
-  server|client|server_tls|client_tls|fetch|crl_load|online|quic_server|quic_heap|quic_table|quic_client|h3_client|cookies|tunnel)
+  server|client|server_tls|client_tls|fetch|crl_load|online|quic_server|quic_heap|quic_table|quic_client|h3_client|cookies|tunnel|pinned)
     # The whole library, not only cpu_abi.o: the drivers (server.c), the client (client.c), the
     # fetcher over it and the CRL file loader (fetch.c, crl_load.c: M3 step 7d), the online
     # verification over the fetcher (online.c: 7d's second part) are what these fuzzers are for. The SDK's
@@ -156,7 +156,8 @@ case "$name" in
     # connection ID table through its hidden test entry points (quic_driver.o). (M4 step 9d) quic_client,
     # the HTTP/3 client (client_quic.o over client.o) against a hostile server of the library's own QUIC; (M5's
     # client, C4f) h3_client, the upstream client over HTTP/3 (uh3.o over uh2.o) against the same; (C5) cookies, the
-    # cookie store (cookies.o); tunnel, the upstream client's way through a proxy (tunnel.o over socks.o) against a hostile one.
+    # cookie store (cookies.o); tunnel, the upstream client's way through a proxy (tunnel.o over socks.o) against a hostile one; pinned,
+    # its connections that one caller keeps (pinned.o) against a hostile origin.
     mapfile -t refs < <(find src/HttpAsm/obj/Fuzz -name '*.o' -not -path '*/stubs/*' -not -name 'cpu_abi.o' | sort)
     case "$name" in server_tls) twin=server ;; client_tls) twin=client ;; esac
     ;;

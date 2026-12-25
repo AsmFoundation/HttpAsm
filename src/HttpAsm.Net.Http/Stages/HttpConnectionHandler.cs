@@ -24,10 +24,22 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// <remarks><paramref name="async"/> changes nothing yet: the engines are asynchronous at heart (the blocking one too: its
     /// exchange runs on the pool), and a synchronous caller waits for that.</remarks>
     internal override ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, bool async, CancellationToken cancellationToken) =>
-        new(SendCoreAsync(request, cancellationToken));
+        new(SendCoreAsync(request, null, cancellationToken));
+
+    /// <summary>The same for a request that may be challenged and sent again: its credentials' stage (<see cref="AuthenticationHandler"/>) calls this one, for each sending.</summary>
+    /// <param name="request">The request.</param>
+    /// <param name="hop">What the sendings of this request to this place share. Whatever is chosen for the first one - the proxy above all - holds for the others: a connection that waits for the next message is found nowhere else.</param>
+    /// <param name="async">As <see cref="SendAsync(HttpRequestMessage, bool, CancellationToken)"/> takes it.</param>
+    /// <param name="cancellationToken">Cancels it.</param>
+    /// <returns>The response.</returns>
+    /// <exception cref="HttpRequestException">As <see cref="SendCoreAsync"/>.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    internal ValueTask<HttpResponseMessage> SendAsync(HttpRequestMessage request, RequestHop hop, bool async, CancellationToken cancellationToken) =>
+        new(SendCoreAsync(request, hop, cancellationToken));
 
     /// <summary>Finds a request's protocol and its origin and hands it to the engine: one exchange, whatever stage asked for it.</summary>
     /// <param name="request">The request.</param>
+    /// <param name="hop">What answers a challenge, or null: a request that no credentials stand behind.</param>
     /// <param name="cancellationToken">Cancels it.</param>
     /// <returns>The response.</returns>
     /// <exception cref="InvalidOperationException">(An https request) A trusted root of the options is no anchor the library can use.</exception>
@@ -38,7 +50,7 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// https request), or the engine's exchange failed - a TLS failure with its alert named. (C1) A failure forgets the
     /// host's kept address, so the next request looks the name up again.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
-    private async Task<HttpResponseMessage> SendCoreAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    private async Task<HttpResponseMessage> SendCoreAsync(HttpRequestMessage request, RequestHop? hop, CancellationToken cancellationToken)
     {
         // Absolute, and of a scheme the handler speaks: HttpAsmHandler judged the caller's URI, and a redirect names no other.
         var uri = request.RequestUri!;
@@ -53,6 +65,9 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
                 throw new NotSupportedException($"HttpAsmHandler's blocking engine speaks HTTP/1.1 alone; HTTP/{request.Version} with {request.VersionPolicy} allows nothing so low: use HttpAsmClientEngine.Workers.");
             kind = ProtocolKind.Http11;
         }
+        // (C5) A server that challenged with NTLM or Negotiate over HTTP/2 or HTTP/3 is answered over HTTP/1.1, where the policy allows that.
+        if (hop is { Http11: true })
+            kind = ProtocolKind.Http11;
         var origin = (await ResolveAsync(uri, names, cancellationToken).ConfigureAwait(false)) with { Kind = kind };
         // (C1) Over https, a request's own Host header names the server as .NET's handler takes it: the name sent
         // (SNI) and the one the certificate must carry - the connection still goes to the URI's address. Its port, if
@@ -64,9 +79,12 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
                 Host = HostOf(named),
                 HostIsAddress = named.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6,
             };
+        // Asked for every sending, and not for the caller's first one alone (HttpAsmHandler): a redirect's next hop, the request that goes again with its credentials, one whose host's name took a while. The
+        // workers' engine posts a request at once and hears of its cancel behind that: the server would carry out what nobody waits for.
+        Errors.ThrowIfCancelled(cancellationToken);
         try
         {
-            return await engine.SendAsync(request, origin, cancellationToken).ConfigureAwait(false);
+            return await engine.SendAsync(request, origin, hop, cancellationToken).ConfigureAwait(false);
         }
         catch (HttpRequestException) when (uri.HostNameType is not (UriHostNameType.IPv4 or UriHostNameType.IPv6))
         {
@@ -162,5 +180,5 @@ internal sealed class HttpConnectionHandler(IClientEngine engine, HostResolver n
     /// HTTP/1.1 writer refused as an authority (HTTPASM_ERROR_AUTHORITY: "::1:8080" is no uri-host).</summary>
     /// <param name="uri">An absolute URI.</param>
     /// <returns>The host.</returns>
-    private static string HostOf(Uri uri) => uri.HostNameType == UriHostNameType.IPv6 ? uri.Host : uri.IdnHost;
+    internal static string HostOf(Uri uri) => uri.HostNameType == UriHostNameType.IPv6 ? uri.Host : uri.IdnHost;
 }

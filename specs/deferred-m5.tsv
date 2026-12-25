@@ -9,12 +9,6 @@
 # Columns (tab-separated): match (a row id, or a glob with * over ids), actor (empty: any), keyword (empty: any), milestone (where the work belongs), reason.
 #
 # match	actor	keyword	milestone	reason
-RFC6265-3-p3#2			C5	being built (stage 2, the handler): which answers' Set-Cookie fields it hands to the store
-RFC6265-3-p3#3			C5	being built (stage 2, the handler): which answers' Set-Cookie fields it hands to the store
-RFC6265-5.4-p2			C5	being built (stage 2, the handler): one Cookie field a request
-RFC6265-5.4-p3			C5	being built (stage 2, the handler): none where cookies are off
-RFC6265-5.4-p4			C5	being built (stage 2, the handler): the store's cookie-string (CookieStoreTests) as the field's value
-RFC6265-7.2-p2#*			C5	being built (stage 2, the handler): cookies turned off
 RFC6265-1-p5			app	what cookies a server sets, and in which form, is its application's: the library writes the fields it is given
 RFC6265-2.2-*			spec	notation of section 4's grammar, which is for who writes cookies; section 5's algorithms, which read them, name their whitespace themselves
 RFC6265-3-p3#1			app	as 1-p5: a Set-Cookie field goes out with whichever answer the application puts it in
@@ -29,7 +23,6 @@ RFC6265-6.3-*			app	no IDNA here: a request's host and a Domain are compared as 
 RFC6265-7.2-p3			option	nothing persists: the store is memory alone, and goes with it; a program that keeps cookies across sessions lists them, and sets those it wants again (httpasm_cookies_list, httpasm_cookies_set)
 RFC6265-7.3-p1			app	as 1-p5
 RFC6265-8.*			app	as 1-p5: what a server puts into its cookies, and what it relies on them for
-RFC7616-3.8-p2			C5	being built: the request sent again with a Proxy-Authorization field is the handler's (the part "credentials", stage 2); what stands in the field is written as Authorization's (httpasm_digest_write, DigestAuthTests)
 RFC7616-3.3-p15#2			app	what a server's nonce looks like: this client takes any octets a field may hold and gives them back as they came (DigestAuthTests.AnswersAsTheModelDoes)
 RFC7616-3.3-p36			app	how a server spells its challenge: this client reads each parameter with quotes and without (ChallengeTests, DigestAuthTests)
 RFC7616-3.3-p37			app	as 3.3-p36: stale and algorithm are read in quotes too
@@ -45,7 +38,6 @@ RFC7616-5.2-*			app	how a server names its realm
 RFC7616-5.4-*			app	how long a server's nonce is good, and for whom
 RFC7616-6.1-p2			spec	what the registration of a hash algorithm must say
 RFC7616-*	server		app	a server's side of Digest: HttpAsm's server hands authentication to its application, as RFC 9110 11 leaves it there
-RFC7617-2.2-p2#*			C5	being built: credentials sent unasked are the handler's (the part "credentials", stage 2); which requests may carry them says httpasm_basic_covers (BasicAuthTests)
 RFC7617-2-p5			app	a server owes the realm; this client answers a Basic challenge without one all the same (BasicAuthTests.AnswersWhateverElseAChallengeSays)
 RFC7617-4-p3			app	whether an origin that asks for Basic is reached over https is the caller's; httpasm.h says at httpasm_basic_write what a field in the clear gives away
 RFC4559-6-p4			C5	being built: the proxy's Proxy-Support field is asked for by the handler (the part "credentials", stage 2)

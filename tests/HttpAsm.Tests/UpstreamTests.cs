@@ -327,7 +327,7 @@ public sealed unsafe class UpstreamTests
 
     /// <summary>
     /// With every member refusing, the request is tried again every 250 ms until try_duration passed (300 ms
-    /// here), then fails with -ECONNREFUSED: done() answers 502.
+    /// here), then fails with ECONNREFUSED (<see cref="DialError"/>): done() answers 502.
     /// </summary>
     [Fact]
     public void GivesUpWhenNoMemberTakesItWithinTheTryDuration()
@@ -342,7 +342,7 @@ public sealed unsafe class UpstreamTests
         Assert.Equal(502, c.ReadResponse().Status);
 
         Assert.InRange(clock.ElapsedMilliseconds, 250, 4000);
-        Assert.Equal([Econnrefused], forwarder.Errors);
+        Assert.Equal([DialError.Of(Econnrefused)], forwarder.Errors);
     }
 
     /// <summary>

@@ -391,7 +391,7 @@ public sealed unsafe partial class UpstreamRaceTests
                     foreach (H2Call call in calls)
                     {
                         call.Wait();
-                        late |= call.Error == Econnrefused;
+                        late |= call.Error == DialError.Of(Econnrefused);
                         Assert.True(late || (call.Error, call.BodyText) == (0, "h3 /a"), $"{call.Error} {call.BodyText}");
                     }
 
@@ -717,8 +717,8 @@ public sealed unsafe partial class UpstreamRaceTests
 
     // ----------------------------------------------------------------------------------------------------- ends and failures
 
-    /// <summary>TCP's server accepts and never speaks TLS, QUIC's never speaks at all: the request fails, -ETIMEDOUT, when the
-    /// dial's window ends - TLS's after its hold too.</summary>
+    /// <summary>TCP's server accepts and never speaks TLS, QUIC's never speaks at all: the request fails, ETIMEDOUT as a dial's (<see cref="DialError"/>), when
+    /// the dial's window ends - TLS's after its hold too.</summary>
     [Fact]
     public void EndsWithTheDialsWindowWhereNeitherSideSpeaks()
     {
@@ -731,7 +731,7 @@ public sealed unsafe partial class UpstreamRaceTests
             {
                 using var engine = new H2Engine();
                 var clock = Stopwatch.StartNew();
-                Assert.Equal(Etimedout, Get(engine, upstream).Error);
+                Assert.Equal(DialError.Of(Etimedout), Get(engine, upstream).Error);
                 Assert.InRange(clock.ElapsedMilliseconds, 600, 3_000);
             }, o => o with { ConnectTimeoutMs = 700 });
         }
@@ -1257,7 +1257,7 @@ public sealed unsafe partial class UpstreamRaceTests
                 Assert.Equal("h3 /next", Get(engine, upstream, "/next").BodyText);
                 Assert.InRange(clock.ElapsedMilliseconds, 0, 1_000);        // a member at rest rests 30 s
                 one.Wait();
-                Assert.Equal(Econnreset, one.Error);
+                Assert.Equal(DialError.Of(Econnreset), one.Error);
                 Assert.Equal(dialled, tcp.Connections);
             }, o => o with { ConnectTimeoutMs = 9_000, Flags = 0, TryDurationMs = 1_500 }, udp: udp);
         }

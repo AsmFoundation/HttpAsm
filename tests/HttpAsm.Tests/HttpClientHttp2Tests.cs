@@ -441,7 +441,8 @@ public sealed class HttpClientHttp2Tests
     /// <summary>
     /// (C3c step 2) A keep-alive ping that goes unanswered within KeepAlivePingTimeout (1 s, after a delay of 1 s)
     /// breaks the connection, and the request held on it fails - an HttpRequestException from ours, as from
-    /// SocketsHttpHandler with the same options - after the delay and the timeout, not the caller's own timeout.
+    /// SocketsHttpHandler with the same options, (C5) and of the same kind - after the delay and the timeout, not the
+    /// caller's own timeout.
     /// </summary>
     [Fact]
     public async Task BreaksAConnectionWhosePingGoesUnansweredAsDotNetDoes()
@@ -472,7 +473,7 @@ public sealed class HttpClientHttp2Tests
         {
             var clock = Stopwatch.StartNew();
             Exception failure = await Assert.ThrowsAnyAsync<Exception>(() => H2Get(client, port, ct));
-            Assert.True(failure is HttpRequestException, $"{(client == ours ? "ours" : "theirs")}: {failure}");
+            Assert.True(failure is HttpRequestException { HttpRequestError: HttpRequestError.HttpProtocolError }, $"{(client == ours ? "ours" : "theirs")}: {failure}");
             Assert.InRange(clock.ElapsedMilliseconds, 1_500, 10_000);
         }
 
@@ -628,7 +629,7 @@ public sealed class HttpClientHttp2Tests
                 Version = HttpVersion.Version20,
                 VersionPolicy = HttpVersionPolicy.RequestVersionOrLower,
             };
-            using HttpResponseMessage response = await engine.SendAsync(request, origin, ct);
+            using HttpResponseMessage response = await engine.SendAsync(request, origin, null, ct);
             return $"{response.Version} {await response.Content.ReadAsStringAsync(ct)}";
         }
 

@@ -151,7 +151,7 @@ public sealed class ClientCancelTests
 
     /// <summary>
     /// What the connects report the opening answers: no address, a family nobody knows, nobody listening - each the client's one opening. A configuration that init never filled is refused before anything is
-    /// tried, so the same client is opened with a good one afterwards.
+    /// tried, so the same client is opened with a good one afterwards. And the connect that is over TLS by its name does not connect in the clear where its caller has no configuration for it.
     /// </summary>
     [Fact]
     public unsafe void AnswersWhatTheConnectsReport()
@@ -182,10 +182,65 @@ public sealed class ClientCancelTests
         var early = new TlsClientOptions { Flags = 1 };                                 // HTTPASM_TLS_RESUME_EARLY_DATA: a request before the handshake ends, which this client has none of
         Assert.Equal(Einval, Native.ClientOpen(client, &address, Patient, &empty, null));
         Assert.Equal(Einval, Native.ClientOpen(client, &address, Patient, server.Config!.Pointer, &early));
+        int error = 0;
+        Assert.Equal(0, Native.ClientConnectTls(&address, Patient, null, null, &error));
+        Assert.Equal((Einval, 0), (error, server.Connections));
+        Assert.Equal(0, Native.ClientConnectTls(&address, Patient, null, null, null));  // (nobody asks why)
         Assert.Equal(0, server.Connections);
         Assert.Equal(0, Native.ClientOpen(client, &address, Patient, server.Config.Pointer, null));
         Assert.True(Native.ClientTls(client) is not null);
         Native.ClientClose(client);
+    }
+
+    /// <summary>An opening that fails in its handshake leaves no connection: the server hears the end of it while the client is still there, which may be for long, since only its owner frees it.</summary>
+    [Fact]
+    public void LeavesNoConnectionBehindAFailedHandshake()
+    {
+        Platform.RequireLinuxX64();
+        const int UnexpectedMessage = -(0x1000 + 10);                           // -(HTTPASM_ERROR_TLS_ALERT + the alert that we send)
+        using var ended = new ManualResetEventSlim();
+        using var server = new RawUpstream((socket, _) =>
+        {
+            try
+            {
+                socket.Receive(new byte[4096]);
+                socket.Send("HTTP/1.1 400 Bad Request\r\n\r\n"u8.ToArray());      // (what speaks HTTP in the clear at that port says to a ClientHello)
+                RawUpstream.WaitForClose(socket);
+            }
+            finally
+            {
+                ended.Set();
+            }
+        });
+        using var config = new HttpsClientConfig(["http/1.1"]);
+        using AsmClient client = AsmClient.Make();
+        Assert.Equal(UnexpectedMessage, client.Open(server.Port, config, Patient));
+        Assert.True(ended.Wait(10_000, TestContext.Current.CancellationToken), "the connection stayed open");
+        Assert.Equal(Enotconn, client.Send("GET", "/").Result);
+        Assert.Equal(Eisconn, client.Open(server.Port, config, Patient));
+    }
+
+    /// <summary>
+    /// A cancel comes back at once from a connection that is gone. The kernel says ENOTCONN to a shutdown both of a connection that was reset and of one whose connect has not begun, and only the second is
+    /// worth another try.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task ComesBackFromAConnectionThatIsGone()
+    {
+        Platform.RequireLinuxX64();
+        using var server = new RawUpstream((socket, _) =>
+        {
+            RawUpstream.ReadHead(socket);
+            socket.Send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"u8.ToArray());
+            socket.LingerState = new LingerOption(true, 0);                     // (its close, when this returns, is a reset)
+        });
+        using AsmClient client = AsmClient.Make();
+        Assert.Equal(0, client.Open(server.Port, null, Patient));
+        Assert.Equal((0, "ok"), Answer(client.Send("GET", "/")));
+        Pause.AtLeast(200);                                                     // (so that the reset is there; where it is not yet, the same must hold)
+        Assert.Equal(0, await OnAThread(client.Cancel).WaitAsync(TimeSpan.FromMilliseconds(Prompt), TestContext.Current.CancellationToken));
+        Assert.Equal(Ecanceled, client.Send("GET", "/").Result);
     }
 
     /// <summary>
@@ -330,7 +385,7 @@ public sealed class ClientCancelTests
     /// Many cancels at once from many threads, while the client's own thread sends one request after another and closes its connection under them; and beside them connections of nobody's client, made and given
     /// back as fast as they go, so that a socket's number is another one's the moment it is free. No cancel may touch one of those: each carries an octet both ways before it goes.
     /// </summary>
-    /// <remarks>What it looks for is a client_socket_close that does not wait for the cancels: it needs luck and many rounds for that; tests/native/cancel.c brings the same about in one try.</remarks>
+    /// <remarks>What it looks for is a client_socket_close that does not wait for the cancels. It needs luck for that: with such a one, one run in three failed on the lab. tests/native/cancel.c brings the same about in one try.</remarks>
     [Fact]
     public void TouchesNoOtherSocket()
     {

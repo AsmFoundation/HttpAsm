@@ -19,7 +19,8 @@
 #include <brotli/decode.h>
 #include <brotli/encode.h>
 
-/* brotli_end: a coding_reference, the Brotli library's streaming decoder. */
+/* brotli_end: a coding_reference, the Brotli library's streaming decoder. It asks for more input as soon as it has used all there is,
+ * also when the room is full and content waits: then it has more to give, and so its answer is told as HttpAsm tells it. */
 static coding_end brotli_end(const uint8_t *in, size_t n, uint8_t *out, int gzip)
 {
     (void)gzip;
@@ -28,6 +29,8 @@ static coding_end brotli_end(const uint8_t *in, size_t n, uint8_t *out, int gzip
     size_t in_left = n, out_left = FUZZ_OUT_MAX, total = 0;
     BrotliDecoderResult r = BrotliDecoderDecompressStream(s, &in_left, &in, &out_left, &out, &total);
     BrotliDecoderErrorCode error = BrotliDecoderGetErrorCode(s);
+    if (r == BROTLI_DECODER_RESULT_NEEDS_MORE_INPUT && out_left == 0 && BrotliDecoderHasMoreOutput(s))
+        r = BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT;
     BrotliDecoderDestroyInstance(s);
     coding_end end = { HTTPASM_DECODER_INPUT, total, 0, 0 };
     if (r == BROTLI_DECODER_RESULT_SUCCESS) {
