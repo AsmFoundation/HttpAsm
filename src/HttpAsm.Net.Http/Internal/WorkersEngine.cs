@@ -1298,7 +1298,8 @@ internal sealed partial class WorkersEngine : IClientEngine
         }
         catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
         {
-            // It does not resolve, or not within the time of a connect: HTTP/3 stays where it is, and the next answer that names the host asks again.
+            // It does not resolve, or not within the time of a connect: HTTP/3 stays where it is, and the next answer that names the host asks again. (Nobody looks at this task. That one failed is told to a program that listens for
+            // tasks which nobody looked at, TaskScheduler.UnobservedTaskException. That one was cancelled is told to nobody: the second name here is for the summary's word alone.)
         }
         finally
         {

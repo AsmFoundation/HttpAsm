@@ -116,7 +116,7 @@ public sealed class HttpClientSocksTests
         using HttpClient client = ProxyCases.Client(which, ProxyCases.At(through, scheme));
         Assert.Equal("xn--bcher-kva.test", await client.GetStringAsync("http://b\u00fccher.test/", TestContext.Current.CancellationToken));
         ProxyHop.SocksHeard asked = Assert.Single(heard);
-        Assert.Equal(("xn--bcher-kva.test", true, 80), (asked.Host, asked.Named, asked.Port));
+        Assert.Equal((scheme == "socks4a" ? 4 : 5, "xn--bcher-kva.test", true, 80), (asked.Version, asked.Host, asked.Named, asked.Port));
     }
 
     /// <summary>An IPv4 address in IPv6's form (::ffff:0:0/96) is one to SOCKS 4, which can be told no other address; SOCKS 5 is told what the URL says.</summary>

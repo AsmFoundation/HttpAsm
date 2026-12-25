@@ -27,9 +27,6 @@ namespace System.Net.Http.Functional.Tests
         /// <summary>The request that was sent last: the one that a new connection is for, where a test asks (a handler that dials knows it; a proxy does not).</summary>
         private readonly Func<HttpRequestMessage> _request;
 
-        /// <summary>Cancelled when the handler is disposed.</summary>
-        private readonly CancellationTokenSource _over = new();
-
         /// <summary>Begins to listen.</summary>
         /// <param name="connect">The callback.</param>
         /// <param name="request">Tells the request that was sent last.</param>
@@ -46,12 +43,9 @@ namespace System.Net.Http.Functional.Tests
         /// <summary>The proxy's address, for the handler's settings.</summary>
         internal Uri Address { get; }
 
-        /// <summary>Ends the relay: no new connection is taken, and those there are close.</summary>
-        public void Dispose()
-        {
-            _over.Cancel();
-            _listener.Dispose();
-        }
+        /// <summary>Ends the relay with its handler: no new connection is taken. Those there are go on until either end closes, for so does the handler: what was begun before its disposal goes on behind it, and its connections close then. (A thousand of .NET's tests dispose their client and read
+        /// the answer behind that. Until 2026-12-25 the relay closed everything here, and an answer that lasts as long as its connection seemed to be over.)</summary>
+        public void Dispose() => _listener.Dispose();
 
         /// <summary>.NET's own maker of what a callback is told: its constructor is no program's to call.</summary>
         /// <param name="endPoint">The server.</param>
@@ -67,7 +61,7 @@ namespace System.Net.Http.Functional.Tests
             try
             {
                 while (true)
-                    _ = ServeAsync(await _listener.AcceptAsync(_over.Token).ConfigureAwait(false));
+                    _ = ServeAsync(await _listener.AcceptAsync().ConfigureAwait(false));
             }
             catch (Exception)
             {
@@ -82,7 +76,7 @@ namespace System.Net.Http.Functional.Tests
         {
             using var closing = socket;
             socket.NoDelay = true;
-            using var gone = CancellationTokenSource.CreateLinkedTokenSource(_over.Token);
+            using var gone = new CancellationTokenSource();                     // (one end closed)
             await using var near = new NetworkStream(socket, ownsSocket: false);
             Stream far = null;
             try
@@ -110,7 +104,7 @@ namespace System.Net.Http.Functional.Tests
                 }
                 catch (Exception)
                 {
-                    await near.WriteAsync(new byte[] { 5, 1, 0, 1, 0, 0, 0, 0, 0, 0 }, _over.Token).ConfigureAwait(false);     // "general SOCKS server failure"
+                    await near.WriteAsync(new byte[] { 5, 1, 0, 1, 0, 0, 0, 0, 0, 0 }, gone.Token).ConfigureAwait(false);     // "general SOCKS server failure"
                     return;
                 }
                 await near.WriteAsync(new byte[] { 5, 0, 0, 1, 0, 0, 0, 0, 0, 0 }, gone.Token).ConfigureAwait(false);

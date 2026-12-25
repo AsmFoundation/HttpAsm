@@ -38,7 +38,7 @@ public sealed class HttpAsmClientOptions
     /// <para>
     /// (C5) Requests over HTTP/1.1 wait for a connection of any of the <see cref="Workers"/>, go in the order they came, and do not ask their contents for an octet before they have one, as with .NET's handler. A request that leaves the protocol to its server (2.0 or 3.0 under
     /// <see cref="HttpVersionPolicy.RequestVersionOrLower"/>, over TLS) is another matter: while the limit gives each worker fewer than 64 connections, one worker carries that origin, for nobody knows before the first answer whether each request takes a connection. Where
-    /// the server chooses HTTP/1.1, that worker's one thread is the ceiling: 40,000 small answers a second on a processor of 2013 (December 2026), where .NET's handler has 130,000 over 20 connections.
+    /// the server chooses HTTP/1.1, that worker's one thread is the ceiling: 40,000 small answers a second on a processor of 2013 (December 2026), where .NET's handler has 126,000 over 16 connections and eight CPUs.
     /// </para>
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">Set below 1.</exception>

@@ -155,6 +155,13 @@ public sealed class HttpClientLimitTests
             Assert.All(await Task.WhenAll(held), answer => Assert.Equal("let go", answer));
             Assert.Equal("/more", await more);
         }
+
+        /// <summary>Behind the last answer the handler is disposed, and its engine ends: no request that is over holds it still, whoever sent it, nor a connection that waited for one. (Of .NET's handler nobody can tell.)</summary>
+        internal void IsOver()
+        {
+            Handler.Dispose();
+            HttpClientDisposeTests.Until(() => HttpClientDisposeTests.HasEnded(Handler), "the engine did not end behind its last request");
+        }
     }
 
     /// <summary>A content of unknown length, in three parts that go out as they are written. It may break, with an exception that neither handler puts into one of its own.</summary>
@@ -264,6 +271,7 @@ public sealed class HttpClientLimitTests
         place.LetGo(limit);                                             // (the server's thread for the one that is gone among them)
         await Task.WhenAll(held);
         await place.HasEveryPlaceAsync();
+        place.IsOver();
     }
 
     /// <summary>
@@ -362,6 +370,8 @@ public sealed class HttpClientLimitTests
         {
             Assert.Equal($"/{i}", await waiting[i]);
         }
+
+        place.IsOver();
     }
 
     /// <summary>
@@ -452,6 +462,7 @@ public sealed class HttpClientLimitTests
             }
         }, Ends)));
         await place.HasEveryPlaceAsync();
+        place.IsOver();
     }
 
     /// <summary>
@@ -478,6 +489,7 @@ public sealed class HttpClientLimitTests
         place.LetGo(limit);
         Assert.All(await Task.WhenAll(await holds), answer => Assert.Equal("let go", answer));
         await place.HasEveryPlaceAsync();
+        place.IsOver();
     }
 
     /// <summary>Asks for answers that are too long to come whole, and lets them go once their heads came. Apart, so that nothing of them is reachable from the test.</summary>
@@ -520,6 +532,7 @@ public sealed class HttpClientLimitTests
 
         Assert.Empty(guard.Violations);
         Assert.InRange(place.Origin.Connections, 1, limit);
+        place.IsOver();
     }
 
     /// <summary>
@@ -555,5 +568,6 @@ public sealed class HttpClientLimitTests
         Assert.All(await Task.WhenAll(more), answer => Assert.Equal("in", answer));
         Assert.Empty(guard.Violations);
         Assert.Equal(limit, place.Origin.Connections);
+        place.IsOver();
     }
 }

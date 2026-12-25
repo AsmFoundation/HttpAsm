@@ -8,7 +8,7 @@ namespace HttpAsm.Net.Http.Internal;
 /// <remarks>
 /// <para>
 /// Why here, and not in the library, whose workers count connections too: a request stays with the worker that it was posted to. One that waited there would wait for a connection of that worker's, though another's idled: as long as an event stream lasts, where such streams
-/// hold all that this worker may have. And one worker that has the whole limit, which is exact as well, is one thread for all of the origin's requests: a program that allowed twenty connections had a third of what .NET's handler gives it (2026-12-25, benchmarks/results).
+/// hold all that this worker may have. And one worker that has the whole limit, which is exact as well, is one thread for all of the origin's requests: a program that allowed sixteen connections had three tenths of the answers that .NET's handler gives it (2026-12-25, benchmarks/results).
 /// So nothing is posted here that would wait, and every worker may open as many as the limit is.
 /// </para>
 /// <para>

@@ -166,6 +166,10 @@ public sealed class HttpClientCancelTests
                     cancel.Cancel();
                     cancels.Release();
                     cancel = null;
+                    if (round / Moments % 2 == 0)
+                    {
+                        Thread.Sleep(1);                            // (a worker that wakes to both reads the answer first)
+                    }
                 }
 
                 socket.Send(answer);
@@ -212,8 +216,9 @@ public sealed class HttpClientCancelTests
             Assert.Equal("ok", await client.GetStringAsync(origin, TestContext.Current.CancellationToken));
         }
 
-        // (A client of the blocking engine is cancelled before the answer is sent; the workers' engine tells a worker, which may have read the answer first: 366 of the 2,000 it was on a loaded machine.)
-        int least = engine == HttpAsmClientEngine.Blocking ? Rounds / Moments : 20;
+        // (A client of the blocking engine is cancelled before the answer is sent; the workers' engine tells a worker, which may read an answer first that comes at once: with none of them a millisecond later 343 to 500 of the 2,000 were cancelled on a quiet machine, and 19 on one whose host took most of
+        // its processors.)
+        int least = engine == HttpAsmClientEngine.Blocking ? Rounds / Moments : Rounds / Moments / 4;
         Assert.True(cancelled >= least && answered > 20, $"{cancelled} cancelled, {answered} answered: the cancels were not around the answers");
     }
 

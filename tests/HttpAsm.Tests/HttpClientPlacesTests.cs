@@ -301,13 +301,17 @@ public sealed class HttpClientPlacesTests
     /// </summary>
     /// <param name="scheme">The proxy's scheme; "" for none.</param>
     /// <param name="looked">The names that are looked up.</param>
+    /// <param name="host">The Host header that the requests have, over https, where it says whose certificate is asked for: their connections are found by that name too. Null for none, over http.</param>
     /// <returns>The test.</returns>
     [Theory]
-    [InlineData("", "a.example")]
-    [InlineData("http", "proxy.example")]
-    [InlineData("socks5", "proxy.example")]
-    [InlineData("socks4", "proxy.example a.example")]
-    public async Task WaitsForNoNameWhereConnectionsAreOpen(string scheme, string looked)
+    [InlineData("", "a.example", null)]
+    [InlineData("", "a.example", "b.example")]
+    [InlineData("http", "proxy.example", null)]
+    [InlineData("http", "proxy.example", "b.example")]
+    [InlineData("socks5", "proxy.example", null)]
+    [InlineData("socks4", "proxy.example a.example", null)]
+    [InlineData("socks4", "proxy.example a.example", "b.example")]
+    public async Task WaitsForNoNameWhereConnectionsAreOpen(string scheme, string looked, string? host)
     {
         TimeSpan soon = TimeSpan.FromSeconds(20);
         long now = 0;
@@ -322,7 +326,8 @@ public sealed class HttpClientPlacesTests
         }, () => Volatile.Read(ref now)) { Patience = soon };
         using var engine = new ToldEngine();
         using var stage = new HttpConnectionHandler(engine, names, scheme.Length == 0 ? null : new WebProxy(new Uri($"{scheme}://proxy.example:1080")), proxyCredentials: null);
-        await SendAsync(stage, "http://a.example/");
+        Task AskAsync() => SendAsync(stage, host is null ? "http://a.example/" : "https://a.example/", host);
+        await AskAsync();
         Origin first = engine.Last;
         Assert.Equal(looked, string.Join(' ', asked));
 
@@ -334,14 +339,15 @@ public sealed class HttpClientPlacesTests
         engine.IsOpenWhereItWas = true;
         for (int second = 0; second < 3; second++)
         {
-            await SendAsync(stage, "http://a.example/").WaitAsync(soon, Token);
-            await SendAsync(stage, "http://a.example/").WaitAsync(soon, Token);
+            await AskAsync().WaitAsync(soon, Token);
+            await AskAsync().WaitAsync(soon, Token);
             Interlocked.Add(ref now, 1_000);
         }
 
         Assert.All(engine.Told, origin => Assert.Equal(first, origin));
+        HttpClientDisposeTests.Until(() => asked.Count == 2 * looked.Split(' ').Length, "not every name that leads there was asked for beside the requests, once");
         engine.IsOpenWhereItWas = false;
-        Task waits = SendAsync(stage, "http://a.example/");
+        Task waits = AskAsync();
         await Task.Delay(50, Token);
         Assert.False(waits.IsCompleted);
         silence.SetResult();
@@ -918,6 +924,78 @@ public sealed class HttpClientPlacesTests
         Assert.Same(told[0], told[4]);
         Assert.Equal((names.AddressOf("proxy.example"), (ushort)3128, "a.example"), (told[1].Address, told[1].Port, told[1].Authority));
         Assert.Equal(["a.example", "proxy.example"], names.Asked);
+    }
+
+    /// <summary>
+    /// A failure behind a proxy that looks the server's name up itself says nothing of the address that this side has for that name, from requests that go there directly: they go on by it, and the proxy's own name alone is looked up again.
+    /// </summary>
+    /// <returns>The test.</returns>
+    [Fact]
+    public async Task LeavesTheServersNameToItsProxy()
+    {
+        var names = new Names();
+        var proxy = new WaveringProxy(new Uri("http://proxy.example:3128"));
+        bool fails = false;
+        using var engine = new ToldEngine(request => fails ? throw NobodyThere() : new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request });
+        using var stage = new HttpConnectionHandler(engine, names.Resolver, proxy, proxyCredentials: null);
+        await AskAsync(through: false);
+        fails = true;
+        Assert.IsType<HttpRequestException>(await Record.ExceptionAsync(() => AskAsync(through: true)));
+        fails = false;
+        await AskAsync(through: false);
+        await AskAsync(through: true);
+        Assert.Equal(["a.example", "proxy.example", "proxy.example"], names.Asked);
+
+        Task AskAsync(bool through)
+        {
+            proxy.StandsBefore = through;
+            return SendAsync(stage, "http://a.example/");
+        }
+    }
+
+    /// <summary>
+    /// What the blocking engine says of its connections: one that a request has for itself is somebody's who is connected there, and none that another request could go over; one that idles is both; one that its server closed behind an answer is neither. One that idled past its time is none to go over,
+    /// though nobody has closed it yet; and once the engine's next look has, nobody is connected there any more.
+    /// </summary>
+    /// <returns>The test.</returns>
+    /// <remarks>Such an engine looks as often as every half of the time that a connection may idle, from the first request on: every two seconds here. Its second request takes a second, so that connection's time is over in the middle between two looks.</remarks>
+    [Fact]
+    public async Task KnowsWhoseConnectionsAreOpen()
+    {
+        Platform.RequireLinuxX64();
+        using var goes = new ManualResetEventSlim();
+        using var server = new ScriptedUpstream(request =>
+        {
+            if (request.Target == "/closes")
+            {
+                return UpstreamReply.Raw("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", close: true);
+            }
+
+            goes.Wait(20_000);
+            return UpstreamReply.Ok("ok");
+        });
+        using var engine = new BlockingEngine(new HttpAsmClientOptions { IdleTimeout = TimeSpan.FromSeconds(4) }, new HostResolver());
+        var origin = new Origin(IPAddress.Loopback, (ushort)server.Port, $"127.0.0.1:{server.Port}");
+        (bool ForARequest, bool ForAnybody) Open() => (engine.IsOpen(origin), engine.Pools.IsOpenAt(IPAddress.Loopback));
+        Assert.Equal((false, false), Open());
+
+        using var first = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{server.Port}/closes");
+        (await engine.SendAsync(first, origin, null, Token)).Dispose();
+        Assert.True(engine.Pools.Has(origin));                              // (the place is there still, and no look has gone through it yet)
+        Assert.Equal((false, false), Open());
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{server.Port}/");
+        Task<HttpResponseMessage> asked = Task.Run(() => engine.SendAsync(request, origin, null, Token), Token);      // (it blocks whoever asks)
+        await ProxyCases.UntilAsync(() => server.Requests.Count == 2, "the second request");
+        Assert.Equal((false, true), Open());
+        await Task.Delay(1_000, Token);
+        goes.Set();
+        using HttpResponseMessage answer = await asked;
+        Assert.Equal((true, true), Open());
+
+        await ProxyCases.UntilAsync(() => !engine.IsOpen(origin), "the connection past its time");
+        Assert.Equal((false, true), Open());
+        await ProxyCases.UntilAsync(() => !engine.Pools.IsOpenAt(IPAddress.Loopback), "the connection closed");
     }
 
     /// <summary>A proxy that stands before a server, or not, as a test says.</summary>
