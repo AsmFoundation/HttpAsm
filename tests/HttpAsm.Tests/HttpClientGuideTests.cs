@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Grpc.Net.Client;
 using HttpAsm.Net.Http;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -148,6 +149,7 @@ public sealed partial class HttpClientGuideTests
         Assert.Equal((0, 8, DecompressionMethods.None), (moved.Options.MaxRedirects, moved.Options.MaxConnectionsPerOrigin, moved.Options.Decompression));
         AskingForCredentials("secret");
         ThroughAProxy();
+        ForGrpc();
         OverHttp3();
         var application = new Application(new ServiceCollection());
         Register(application);
@@ -234,7 +236,7 @@ public sealed partial class HttpClientGuideTests
     /// <summary>A client that asks in HTTP/3 where the server has it.</summary>
     private static void OverHttp3()
     {
-        // [httpclient.md 7]
+        // [httpclient.md 8]
         using var client = new HttpClient(new HttpAsmHandler())
         {
             DefaultRequestVersion = HttpVersion.Version30,
@@ -246,7 +248,7 @@ public sealed partial class HttpClientGuideTests
     /// <summary>A root of the program's own. It reads a file that the test does not have, so it compiles and no more.</summary>
     internal static void TrustARoot()
     {
-        // [httpclient.md 8]
+        // [httpclient.md 9]
         var options = new HttpAsmClientOptions
         {
             Tls = new HttpAsmTlsOptions { TrustedRoots = [X509CertificateLoader.LoadCertificateFromFile("internal-root.cer")] },
@@ -282,6 +284,15 @@ public sealed partial class HttpClientGuideTests
             PreAuthenticate = true,
         };
         using var client = new HttpClient(new HttpAsmHandler(options));
+        // [/]
+    }
+
+    /// <summary>A gRPC channel over the handler, which dials with the first call.</summary>
+    private static void ForGrpc()
+    {
+        // [httpclient.md 7]
+        using var channel = GrpcChannel.ForAddress("https://api.example.com",
+            new GrpcChannelOptions { HttpHandler = new HttpAsmHandler(), DisposeHttpClient = true });
         // [/]
     }
 

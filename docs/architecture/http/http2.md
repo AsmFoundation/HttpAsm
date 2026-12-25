@@ -22,7 +22,7 @@ The rules by section of RFC 9113 - h2spec's 146 cases exercise them all:
 | 5.4, 6.8 | connection errors write GOAWAY and close, stream errors RST_STREAM; every close is preceded by a GOAWAY; a graceful stop first sends GOAWAY with 2^31 - 1 while streams finish, then the last stream's |
 | 6.9 | flow control both ways, windows signed (a SETTINGS change can make them negative), 2^31 - 1 the most; an answer's body waits for window and resumes on WINDOW_UPDATE |
 | 8.1 | a request ends with END_STREAM or trailers; Content-Length must equal the DATA; an answer before the request's end is followed by RST_STREAM(NO_ERROR) |
-| 8.2, 8.3 | the field and pseudo-field rules (one text with HTTP/3's), cookies joined, connection-specific fields refused in answers too; a malformed head gets 400, then RST_STREAM(PROTOCOL_ERROR) |
+| 8.2, 8.3 | the field and pseudo-field rules (one text with HTTP/3's), cookies joined, connection-specific fields refused in answers and behind a body too; a malformed head gets 400, then RST_STREAM(PROTOCOL_ERROR) |
 | 8.4 | push: see [Server push](push.md); a client's PUSH_PROMISE is a PROTOCOL_ERROR |
 
 ## What the server advertises

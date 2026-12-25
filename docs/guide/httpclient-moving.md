@@ -131,6 +131,7 @@ An answer that two readers could read two ways is refused, for that is how one a
 | Lines that end with LF alone | Are read | The answer is refused (RFC 9112 2.2 allows both) |
 | Two `Content-Length` fields that differ | One of them is believed | The answer is refused (RFC 9112 6.3) |
 | A content over HTTP/2 or HTTP/3 of another length than its `Content-Length` says | Is handed over | The answer is refused (RFC 9113 8.1.1, RFC 9114 4.1.2) |
+| A trailer field over HTTP/2 or HTTP/3 that speaks of the connection: `Connection`, `Transfer-Encoding`, `Upgrade` | Is handed over | The answer is refused, as it is for such a field in its head (RFC 9113 8.2.2, RFC 9114 4.2) |
 | More than 128 fields, over HTTP/2 and HTTP/3 more than 255 | Are read | The answer is refused (`ConfigurationLimitExceeded`) |
 | A later version of HTTP/1, `HTTP/1.7` | Is told as 1.7 | Is told as 1.1, which it is read as (RFC 9110 2.5) |
 | A control character in a request's field or cookie | Goes out, but for CR, LF and NUL | The request is refused, and nothing is sent |

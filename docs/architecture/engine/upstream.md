@@ -10,7 +10,7 @@ with the answer. `HttpAsmHandler`, the handler for .NET's `HttpClient`, runs on 
 | `httpasm_exchange_send` | a request's handler: the worker that read the request sends it on | `done()` on that worker, where the exchange is answered at once |
 | `httpasm_upstream_post` | any thread | whole, to `done()` on the worker |
 | `httpasm_upstream_post_borrowed` | any thread, the body lent rather than copied | the same |
-| `httpasm_upstream_post_streamed` | any thread | the head first, then the body: pushed as it comes, or pulled into buffers the caller lends |
+| `httpasm_upstream_post_streamed` | any thread | the head first, then the body: pushed as it comes, or pulled into buffers the caller lends. What came behind it is told with its end |
 | `httpasm_upstream_post_upload` | any thread, the content following in pieces | as a streamed post's |
 
 A program that only sends creates a server that opens no listener (`HTTPASM_SERVER_NO_LISTEN`), whose workers run for
@@ -177,6 +177,9 @@ bursts keeps as many as its largest burst had requests.
 - **An answer whose end came before its reader** leaves its connection and waits on the worker with what it holds. Reads
   take that as usual, the last one with the end. Until its final status was told a drain or a cancel ends it there, and
   so does the worker's own end.
+- **Trailer fields wait with the end.** They lie where they came, HTTP/1.1's in the connection's input, HTTP/2's and HTTP/3's in a block of
+  the stream's, until the caller's last callback. That one may ask for them (`httpasm_upstream_trailers`), and nobody else: once it returned
+  they are gone.
 
 ## What a worker keeps of an upstream
 

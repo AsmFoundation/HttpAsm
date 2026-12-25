@@ -278,11 +278,21 @@ with .NET's own handler. (The `Blocking` engine is another matter: there `SendAs
   its body to the end.
 - **A body that streams is read once**: a second stream or serialization of its content is refused, as .NET's handler refuses a
   network body read twice. (A small one that came whole with its head is in memory, and may be read again.)
-- **Trailer fields**, what a server says behind a body, are in `response.TrailingHeaders` once the body was read to its end. gRPC tells
-  there how a call ended: grpc-dotnet's client works over this handler, over HTTP/2 and HTTP/3, in calls and in streams both ways
-  (`GrpcChannelOptions.HttpHandler`).
+- **Trailer fields**, what a server says behind a body, are in `response.TrailingHeaders` once the body was read to its end. A server may
+  want to hear that they are welcome: `request.Headers.TE.Add(new("trailers"))` tells it. HTTP/1.1's come without those that are too late there
+  to mean anything (`Content-Length`, `Set-Cookie` and their like), as with .NET's handler.
 - A failure after the head fails the read that meets it with an `HttpIOException`, as .NET's handler reports it: `ResponseEnded` where the
   server cut the body short, an `HttpProtocolException` with the error code where it broke off an HTTP/2 or HTTP/3 stream.
+
+**gRPC** tells in a trailer field how a call ended. grpc-dotnet's client works over this handler, over HTTP/2 and HTTP/3, in calls and in
+streams both ways:
+
+```csharp
+using var channel = GrpcChannel.ForAddress("https://api.example.com",
+    new GrpcChannelOptions { HttpHandler = new HttpAsmHandler(), DisposeHttpClient = true });
+```
+
+`HttpVersion = HttpVersion.Version30` beside these two asks for HTTP/3.
 
 ## HTTP versions
 
