@@ -87,7 +87,8 @@ HttpAsm is stricter:
   throws for others.
 - **Another origin:** it sends Host, Cookie, Referer and Origin along.
 - **A user in the Location:** it follows, without the user.
-- **Content that cannot go again:** it throws; here the 3xx is handed back.
+- **Content that cannot go again:** it throws; here the 3xx is handed back, if the caller said so of the content. (HttpAsm's
+  `HttpClient` handler learns it only when the content fails, and throws as well.)
 
 The next URI is written otherwise in two places. .NET reads a Location as text, so a Latin-1 `é` becomes `%C3%A9`
 there, where browsers and HttpAsm keep the octet that was sent. And it decodes an escape that need not be one
