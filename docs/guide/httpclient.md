@@ -8,8 +8,8 @@ as it is.
 > **Its phases so far.** HTTP/1.1 in the clear and over TLS 1.3 or 1.2, HTTP/2, and HTTP/3 over https, for the requests
 > that ask for them (below), to IPv4 and IPv6 addresses and to names that resolve to one (a name's IPv4 address first when
 > it has both); response bodies streamed as the caller reads them and decompressed on the way, request bodies sent whole or
-> streamed as they are written, connections pooled per origin, a server that asks who is there answered. Redirects, cookies and
-> proxies come next; a request that needs one is refused with an exception naming what is missing, never served some other way. Linux x64
+> streamed as they are written, connections pooled per origin; redirects followed, cookies kept and sent, a server that
+> asks who is there answered. Proxies come next: until then `Proxy` is not looked at, and every request goes to its origin directly. Linux x64
 > only: elsewhere the first request throws `PlatformNotSupportedException`, and building the handler still works
 > everywhere.
 
@@ -122,6 +122,8 @@ builder.Services.AddHttpClient("api", c => c.BaseAddress = new Uri("https://api.
 - **The handlers end with the service provider.** The factory never disposes a handler it holds active, not even when
   its provider is disposed, so `UseHttpAsm` disposes the ones it built then: their workers stop and their connections
   close. A client kept past that throws `ObjectDisposedException`.
+- Footgun: the handler's cookies live as long as it does, and go with every request of that client, whoever it is made for: in an
+  application that serves many users, one's session is the next one's. Set `o.Cookies = null` there.
 - Footgun: every client name gets a handler, and workers, of its own - one worker per CPU by default. Give a client that
   sends little fewer `Workers`, or share one name. A `SetHandlerLifetime` after `UseHttpAsm` wins, and then each new
   handler starts new workers.
@@ -308,10 +310,104 @@ Of the schemes that a server offers, the strongest that you have something for i
 | NTLM or Negotiate offered over HTTP/2 or HTTP/3 | the 401 is the response, whatever else is offered | see above | - |
 | A server that closes its connection in the middle of NTLM or Negotiate | the last message goes out all the same, and fails with some other error | `HttpRequestException` that says so (`UserAuthenticationError`) | - |
 
+## Redirects
+
+A redirect is followed as .NET's handler follows it, up to 50 of them one after another:
+
+| The answer | The next request |
+|---|---|
+| 300, 301, 302 | A POST becomes a GET without content; any other method goes again, with its content |
+| 303 | Any method but GET and HEAD becomes a GET without content |
+| 307, 308 | The same method, with the same content |
+
+- **The answer says where it came from:** `response.RequestMessage` is your request as it went last, its `RequestUri` the last place
+  asked, with the fragment of your own URI where the Location named none.
+- **Your request's fields go along,** but `Authorization` and `Proxy-Authorization`, which never do. To another origin - another scheme,
+  host or port - its own `Host`, `Cookie`, `Referer` and `Origin` stay behind too, where .NET's handler sends them there. The
+  handler's own cookies are looked up again for each place.
+- **Some redirects are yours to judge.** The 3xx answer itself is the response, its Location yours to read, past the limit; from https
+  to http; without a Location; and, unlike with .NET's handler, where the Location has a user before its host
+  (`https://bank.example@evil.example/`) or a scheme that is not HTTP's.
+- **Content goes again** (307, 308) from the same `HttpContent`. Footgun: one that can be read only once - a `StreamContent` over a
+  network stream - fails the request there. Call `LoadIntoBufferAsync` on it first where a server may redirect it.
+
+`MaxRedirects` sets the limit, and 0 follows none. Footgun: a server chooses where a redirect leads. A program that fetches addresses
+other people give it can be led to one inside its own network; there, follow each yourself once you have judged it:
+
+```csharp
+using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { MaxRedirects = 0 }));
+using HttpResponseMessage response = await client.GetAsync(uri);
+if ((int)response.StatusCode is >= 300 and < 400 && response.Headers.Location is { } location)
+{
+    uri = new Uri(uri, location);       // may this program go there?
+}
+```
+
+## Cookies
+
+The handler keeps the cookies that answers set, a redirect's and a refusal's too, and sends each with the requests it is for, by RFC
+6265. They are in a store of HttpAsm's own, `HttpAsmCookies`. Give the handler one of yours to read a session's cookie, to set one, or
+to share what two handlers know:
+
+```csharp
+var cookies = new HttpAsmCookies();
+using var client = new HttpClient(new HttpAsmHandler(new HttpAsmClientOptions { Cookies = cookies }));
+
+string? session = cookies["https://shop.example/", "sid"];                       // what a request there would send
+cookies.Add(new HttpAsmCookie("lang", "en", "shop.example") { Secure = true });  // one of your own
+cookies.Clear();                                                                 // logged out everywhere
+cookies.ClearSession();                                                          // as a browser that closes
+
+foreach (HttpAsmCookie cookie in cookies.GetCookies("https://shop.example/"))    // logged out of one site
+{
+    cookies.Remove(cookie);
+}
+```
+
+What is listed or enumerated is a copy, so any thread may do all this while requests are on their way. `Cookies = null` keeps none and
+sends none. A request that brings a `Cookie` field of its own is sent with both, in one field.
+
+**A session across runs** is a line each way, with .NET's JSON:
+
+```csharp
+File.WriteAllText("cookies.json", JsonSerializer.Serialize(cookies));
+HttpAsmCookies cookies = [.. JsonSerializer.Deserialize<HttpAsmCookie[]>(File.ReadAllText("cookies.json"))!];
+```
+
+Footgun: that file holds every session in the clear, and whoever reads it is logged in. Keep it where you keep passwords.
+
+**When a cookie is not kept,** the handler says nothing, as .NET's. Ask the store: `cookies.SetCookie(uri, value)` judges a Set-Cookie value
+as if a server had sent it, and throws a `CookieException` that names the rule and what to do. `Add` throws one too for a cookie of your
+own that could not be sent; it takes the place of the one with its name, domain and path.
+
+**The limits** are the store's: `Capacity` 3,000, `PerDomainCapacity` 180, `MaxCookieSize` 4,096 octets. Past the first two the cookie goes
+that was not used for longest. Footgun: no list of public suffixes comes with HttpAsm, so a server at `a.co.uk` can set a cookie that
+`b.co.uk` is sent, as with .NET's container; `IsPublicSuffix` takes a function that knows the list.
+
+### Coming from CookieContainer
+
+| .NET's `CookieContainer` | `HttpAsmCookies` |
+|---|---|
+| `container.GetCookies(uri)["sid"]?.Value` | `cookies[uri, "sid"]` |
+| `container.GetCookieHeader(uri)` | `cookies.GetCookieHeader(uri)` |
+| `container.Add(uri, new Cookie("a", "1"))` | `cookies.Add(new HttpAsmCookie("a", "1", uri.Host))` |
+| `container.SetCookies(uri, "a=1, b=2")` | `cookies.SetCookie(uri, "a=1")` for each |
+| `container.GetAllCookies()` | the store itself: `foreach (HttpAsmCookie cookie in cookies)` |
+| `cookie.Expired = true` | `cookies.Remove(cookie)` |
+
+The store has no `System.Net.Cookie` in it, for two reasons. That type cannot say that a cookie is for its host alone: a session saved with
+it and loaded again is sent to every host below that one from then on. And a program deletes a .NET cookie by setting its `Expired`, which
+would compile against a copy, and delete nothing.
+
+A server's cookies are read otherwise in places, by the RFC or as browsers read them; what matters of it is listed
+[beside CookieContainer](../architecture/http/cookies.md#beside-cookiecontainer).
+
 ## The options
 
 | `HttpAsmClientOptions` | Default | `SocketsHttpHandler`'s counterpart |
 |---|---|---|
+| `MaxRedirects` | 50; 0 follows none | `MaxAutomaticRedirections`, `AllowAutoRedirect` |
+| `Cookies` | a store of its own; null keeps none | `CookieContainer`, `UseCookies` |
 | `MaxConnectionsPerOrigin` | unlimited | `MaxConnectionsPerServer` |
 | `ConnectTimeout` | infinite (the caller's timeout bounds it) | `ConnectTimeout` |
 | `IdleTimeout` | one minute | `PooledConnectionIdleTimeout` |
@@ -400,12 +496,15 @@ A response's stream throws the `HttpIOException` itself, with the same kind.
 - **Basic over `http` is a password in the clear,** and the handler sends it there as over `https`, as .NET's does.
 - **One handler, one user.** A connection that NTLM or Negotiate opened speaks for its user, and any later request of the handler's
   may go over it. In an application that asks in the name of many users, give each a handler.
+- **One handler sends one set of cookies**, whoever asks: a server that shares a client among its users sends one user's session
+  with the next one's request. `Cookies = null` there, or a handler for each user.
+- **A field of your own goes wherever a redirect leads:** an `X-Api-Key` in `DefaultRequestHeaders` is sent to whatever host a server
+  names. `Authorization` is not, and `MaxRedirects = 0` leaves the decision to you.
 - **An `Accept-Encoding` of your own turns decoding off** while `Decompression` is left alone. A
   `DefaultRequestHeaders.AcceptEncoding` that a program had for another handler brings compressed octets: take it out, or
   set `Decompression`.
 - **A few compressed octets can stand for gigabytes.** Nothing is decoded before it is read, and
   `HttpClient.MaxResponseContentBufferSize` counts decoded octets: lower it (it is 2 GB) where a program reads strangers'
   answers whole, and count for yourself where you read a stranger's stream.
-- **Redirects are returned, not followed**, until the phase that brings them: a 3xx answer is the response.
 
 What it costs against `SocketsHttpHandler`, measured: [the HttpClient handler's benchmarks](../benchmarks/httpclient.md).

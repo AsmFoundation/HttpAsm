@@ -187,7 +187,16 @@ internal sealed class BlockingEngine : IClientEngine
             var pool = pinned?.Pool ?? _pools.GetOrAdd(origin, static (o, engine) => new ClientPool(o, engine), this);
             // (C5) A client that waited has its room still.
             if (pinned is null)
-                await pool.WaitForRoomAsync(cancellationToken).ConfigureAwait(false);
+            {
+                try
+                {
+                    await pool.WaitForRoomAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw Errors.Cancelled(cancellationToken);              // (the semaphore's own is the base class)
+                }
+            }
             try
             {
                 // The exchange blocks: it runs on a pool thread so the caller's thread is never the one held. Task.Run's
@@ -261,7 +270,7 @@ internal sealed class BlockingEngine : IClientEngine
         CancellationToken cancellationToken)
     {
         var scratch = t_scratch ??= new RequestScratch();
-        scratch.Encode(request, origin, body?.BodyLength, pool.Codings, hop);
+        scratch.Encode(request, origin, body?.BodyLength, pool.Codings, hop, pool.Cookies);
         // (C1) Without reuse (a zero idle timeout or lifetime) each request asks the server to close - (C5) but a message of NTLM's or Negotiate's, whose answer may ask for one more over that
         // connection -, as does a request whose own Connection field asked to (HttpRequestHeaders.ConnectionClose).
         var closes = scratch.CloseRequested || (!pool.Reuses && hop is not { Converses: true });
@@ -302,7 +311,7 @@ internal sealed class BlockingEngine : IClientEngine
                 // the client goes back to the pool, where another thread may use it at once.
                 // A large body into a pooled array its content gives back once read (ResponseBuilder.Content).
                 var copy = ResponseBuilder.Content(new ReadOnlySpan<byte>(answer.Body, checked((int)answer.BodyLength)));
-                var response = ResponseBuilder.Build(request, &answer.Head, copy);
+                var response = ResponseBuilder.Build(request, &answer.Head, copy, pool.Cookies);
                 // (C1) A request that asked to close (no reuse) leaves its client closed whatever the answer said: the
                 // library closes the socket after it, and a client kept would answer the next request -ENOTCONN.
                 // (C5) Nor is one kept, for anybody, whose token was cancelled: the callback may have come behind the answer, and a cancelled client is so for good - the next request's would fail by it.
@@ -325,7 +334,7 @@ internal sealed class BlockingEngine : IClientEngine
             }
             pool.Discard(client);
             if (result == Ecanceled)
-                throw new OperationCanceledException(cancellationToken);
+                throw Errors.Cancelled(cancellationToken);
             // (C5) What the hop hears: of a connection that waited, that it was gone before anything was sent, where the code says so much - -EPROTO does, as the next lines have it.
             if (hop is not null)
                 hop.Error = pinned is not null && result == -71 ? Errors.NotConnected : result;
@@ -582,6 +591,7 @@ internal sealed class BlockingEngine : IClientEngine
             _connectTimeout = options.ConnectTimeout == Timeout.InfiniteTimeSpan ? 0u : (uint)Math.Max(1, (long)options.ConnectTimeout.TotalMilliseconds);     // (0 is none)
             Reuses = options.ReusesConnections;
             Codings = options.AskedCodings;
+            Cookies = options.Cookies;
             _idleMs = options.IdleTimeout == Timeout.InfiniteTimeSpan ? 0 : (long)options.IdleTimeout.TotalMilliseconds;
             _lifetimeMs = options.ConnectionLifetime == Timeout.InfiniteTimeSpan ? 0 : (long)options.ConnectionLifetime.TotalMilliseconds;
         }
@@ -592,6 +602,9 @@ internal sealed class BlockingEngine : IClientEngine
 
         /// <summary>(C5) What the requests' heads ask for (<see cref="HttpAsmClientOptions.AskedCodings"/>).</summary>
         internal string? Codings { get; }
+
+        /// <summary>(C5) The handler's cookies: what is for a request goes with it, and what its answer sets goes there; null for none.</summary>
+        internal HttpAsmCookies? Cookies { get; }
 
         /// <summary>(C5) The engine, for a client that waits inside its guard.</summary>
         internal BlockingEngine Engine => _engine;
@@ -812,6 +825,24 @@ internal static class Errors
             _ => null,
         };
         return new HttpRequestException(kind, text, inner);
+    }
+
+    /// <summary>
+    /// (C5) What a request under way, or a read, ends with whose token was cancelled: a <see cref="TaskCanceledException"/> wherever it was, as .NET's handler has it, for there are programs that catch it by this name.
+    /// Its base class, which <see cref="CancellationToken.ThrowIfCancellationRequested"/> throws, would pass them by.
+    /// </summary>
+    /// <param name="token">The token.</param>
+    /// <returns>The exception, not thrown yet; its message is .NET's own for a cancellation.</returns>
+    /// <remarks>Seen by whoever disposes the <see cref="HttpClient"/> under a request, or has no HttpClient around the handler: a token of the caller's own HttpClient tells with an exception of its own, whatever came.</remarks>
+    internal static TaskCanceledException Cancelled(CancellationToken token) => new(new OperationCanceledException().Message, null, token);
+
+    /// <summary>(C5) Ends what a cancelled token wants ended (<see cref="Cancelled"/>): in the place of the token's own method.</summary>
+    /// <param name="token">The token.</param>
+    /// <exception cref="TaskCanceledException">It is cancelled.</exception>
+    internal static void ThrowIfCancelled(CancellationToken token)
+    {
+        if (token.IsCancellationRequested)
+            throw Cancelled(token);
     }
 
     /// <summary>What kind of failure a code is, in .NET's words for a failed request.</summary>

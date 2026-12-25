@@ -45,6 +45,10 @@ sent the alert - it refused something of the client's - rather than the client's
 
 | Symptom | Cause | What to do |
 |---|---|---|
+| A 3xx answer comes back though redirects are followed | it leads from https to http, names a user or a scheme that is not HTTP's, has no Location, or `MaxRedirects` were followed already | read `response.Headers.Location` and go there yourself if you trust it |
+| A request with a `StreamContent` fails once a server redirects it (307, 308) | the content would have to go again, and its stream can be read once | `await content.LoadIntoBufferAsync()` before the request |
+| A session is lost: the next request goes without the server's cookie | the handler's `Cookies` is null, or another store than the first request's; or the cookie was refused | `cookies.SetCookie(uri, value)` with the answer's Set-Cookie value says which rule stood against it |
+| `CookieException` | a cookie of your own cannot be sent as it is, or a server's is refused | the message names the property, the rule and what to do |
 | A content comes compressed, its `Content-Encoding` still there | the request names an `Accept-Encoding` of its own and `Decompression` was left alone; or the answer is a part (206); or its coding is one the handler does not know | take the header out, or set `Decompression`; see [Content codings](httpclient.md#content-codings) |
 | `InvalidDataException`, or an `HttpRequestException` with one inside: "cannot be decoded as" | the server's octets are not what its `Content-Encoding` says, or stop in the middle: the message says which. .NET's handler hides the second | the server is at fault, or a proxy before it: `Decompression = None` shows the octets as they come |
 | A 401 although `Credentials` are set | the `CredentialCache` has nothing for that place by that scheme; or a redirect led there, and a `NetworkCredential` by itself is not sent on; or the name has a colon, which neither Basic nor Digest can carry | add the place, with the scheme as the server spells it in `WWW-Authenticate`: `Basic`, `Digest`, `NTLM` or `Negotiate` |

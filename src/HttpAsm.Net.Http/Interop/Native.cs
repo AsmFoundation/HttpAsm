@@ -1043,6 +1043,10 @@ internal static unsafe partial class Native
         Check(StructQuicConfig, sizeof(HttpAsmQuicConfig), nameof(HttpAsmQuicConfig));
         Check(StructAltSvc, sizeof(HttpAsmAltSvc), nameof(HttpAsmAltSvc));
         Check(StructDecoderIo, sizeof(HttpAsmDecoderIo), nameof(HttpAsmDecoderIo));
+        Check(StructRedirect, sizeof(HttpAsmRedirect), nameof(HttpAsmRedirect));
+        Check(StructCookieRequest, sizeof(HttpAsmCookieRequest), nameof(HttpAsmCookieRequest));
+        Check(StructCookie, sizeof(HttpAsmStoredCookie), nameof(HttpAsmStoredCookie));
+        Check(StructCookiesOptions, sizeof(HttpAsmCookiesOptions), nameof(HttpAsmCookiesOptions));
         Check(StructContentHash, sizeof(HttpAsmContentHash), nameof(HttpAsmContentHash));
         Check(StructChallenge, sizeof(HttpAsmChallenge), nameof(HttpAsmChallenge));
         Check(StructAuthParam, sizeof(HttpAsmAuthParam), nameof(HttpAsmAuthParam));

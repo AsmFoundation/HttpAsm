@@ -33,10 +33,6 @@
     build here, and is named below; the part that takes it over takes its line out.
   -->
   <ItemGroup>
-    <!-- the part "redirects and cookies" -->
-    <Compile Remove="Stages/RedirectHandler.cs" />
-  </ItemGroup>
-  <ItemGroup>
     <!-- the part "proxies" -->
     <Compile Remove="Stages/HttpConnectionPoolManager.cs" />
   </ItemGroup>
