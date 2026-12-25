@@ -175,7 +175,7 @@ public sealed class HttpClientBodyTests
         byte[] another = System.Buffers.ArrayPool<byte>.Shared.Rent(body.Length);
         another.AsSpan().Fill(0xEE);
         target.Go.Set();
-        await copy.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await copy.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
         System.Buffers.ArrayPool<byte>.Shared.Return(another);
         Assert.Equal(body, target.Taken);
         await Assert.ThrowsAnyAsync<Exception>(() => content.ReadAsByteArrayAsync(ends));
