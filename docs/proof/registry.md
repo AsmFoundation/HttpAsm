@@ -79,7 +79,7 @@ The state today, from the gates' own inputs:
 
 | Milestone | Documents | Rows | Proven | Deferred | Open |
 |---|---:|---:|---:|---:|---:|
-| 1: HTTP/1.1 and HTTP/2 | 5 | 1,003 | 519 | 484 | 0 |
+| 1: HTTP/1.1 and HTTP/2 | 5 | 1,003 | 520 | 483 | 0 |
 | 2: TLS 1.3 and cryptography | 31 (5 without rows) | 1,289 | 845 | 444 | 0 |
 | 3: TLS 1.2 and certificates | 36 (5 without rows) | 1,695 | 834 | 861 | 0 |
 | 4: QUIC and HTTP/3 | 20 | 1,414 | 1,002 | 412 | 0 |

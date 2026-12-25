@@ -28,8 +28,10 @@ int httpasm_h2_request(httpasm_field *fields, uint32_t count, httpasm_request *r
 ### `httpasm_h2_trailers`
 
 ```c
-/* Checks a request's trailer section: no pseudo-field, valid names and values. Flags each
- * record HTTPASM_FIELD_FLAG_TRAILER. 0, or -HTTPASM_ERROR_H2_PSEUDO / -FIELD_NAME / -FIELD_VALUE. */
+/* Checks a trailer section, a request's or a response's: no pseudo-field, valid names and values, and (M5's client, C5) no
+ * connection-specific field, TE only "trailers", as in the head (RFC 9113 8.2.2: "any message containing" one). Flags each
+ * record HTTPASM_FIELD_FLAG_TRAILER. 0, or -HTTPASM_ERROR_H2_PSEUDO / -FIELD_NAME / -FIELD_VALUE /
+ * -H2_CONNECTION_FIELD. */
 int httpasm_h2_trailers(httpasm_field *fields, uint32_t count);
 ```
 
@@ -52,7 +54,7 @@ int httpasm_h3_request(httpasm_field *fields, uint32_t count, httpasm_request *r
 ### `httpasm_h3_trailers`
 
 ```c
-/* HTTP/3's trailer section (RFC 9114 4.3: no pseudo-field), as httpasm_h2_trailers checks it. */
+/* HTTP/3's trailer section (RFC 9114 4.2, 4.3), as httpasm_h2_trailers checks it. */
 int httpasm_h3_trailers(httpasm_field *fields, uint32_t count);
 ```
 

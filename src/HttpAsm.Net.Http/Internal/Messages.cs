@@ -2,7 +2,6 @@ using System.Buffers;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
-using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Unicode;
@@ -32,9 +31,38 @@ namespace HttpAsm.Net.Http.Internal;
 /// requests of each kind have connections of their own, as .NET's handler keeps its HTTP/1.1 and HTTP/2 ones apart.</param>
 /// <param name="Way">(C5) How it is reached through a proxy; null: directly. Part of the key: connections through two proxies, or as two SOCKS users,
 /// never mix, nor with direct ones.</param>
-internal readonly record struct Origin(IPAddress Address, ushort Port, string Authority, bool Tls = false, string Host = "",
-                                       bool HostIsAddress = false, ProtocolKind Kind = ProtocolKind.Http11, ProxyWay? Way = null)
+/// <remarks>(C5) An object that never changes, so that the requests to one place can share it (<see cref="HttpConnectionHandler"/> keeps the last ones): each request's way through the handler carries a reference, and a pool is found by a
+/// hash that was computed once. Until 2026-12-25 it was a struct, made for each request, copied from one asynchronous method to the next, and hashed whole.</remarks>
+internal sealed record Origin(IPAddress Address, ushort Port, string Authority, bool Tls = false, string Host = "",
+                              bool HostIsAddress = false, ProtocolKind Kind = ProtocolKind.Http11, ProxyWay? Way = null)
 {
+    /// <summary>(C5) The hash of all of the above, once somebody asked for it; 0 before.</summary>
+    private int _hash;
+
+    /// <summary>(C5) The copy that <c>with</c> changes: without the hash, which will be another.</summary>
+    /// <param name="other">The original.</param>
+    private Origin(Origin other) => (Address, Port, Authority, Tls, Host, HostIsAddress, Kind, Way) = other;
+
+    /// <summary>(C5) Whether two are the same place, reached the same way: connections to the one may carry requests to the other. The same object says so at once.</summary>
+    /// <param name="other">The other one.</param>
+    /// <returns>True when all that they were made of is equal.</returns>
+    public bool Equals(Origin? other) =>
+        ReferenceEquals(this, other)
+        || (other is not null && GetHashCode() == other.GetHashCode() && Port == other.Port && Kind == other.Kind && Tls == other.Tls && HostIsAddress == other.HostIsAddress && Authority == other.Authority
+            && Host == other.Host && Address.Equals(other.Address) && Equals(Way, other.Way));
+
+    /// <summary>(C5) The hash of all that <see cref="Equals(Origin)"/> compares, computed at the first call. (Two threads may compute it at once: they find the same.)</summary>
+    /// <returns>It.</returns>
+    public override int GetHashCode()
+    {
+        if (_hash == 0)
+        {
+            var hash = HashCode.Combine(Address, Port, Authority, Tls, Host, HostIsAddress, Kind, Way);
+            _hash = hash == 0 ? 1 : hash;
+        }
+        return _hash;
+    }
+
     /// <summary>(C5) What its connections are kept by: the origin itself, but behind a proxy that reads the requests, whose connections carry those
     /// to every http origin: there <see cref="Authority"/> is left out, and the proxy remains.</summary>
     internal Origin Pool => Way is { IsTunnel: false } ? this with { Authority = "" } : this;
@@ -106,6 +134,9 @@ internal sealed class RequestScratch
     /// <summary>(C5) The target's form (HTTPASM_TARGET_*): the origin's, but where <see cref="Encode"/> wrote a whole URI.</summary>
     private byte _targetForm;
 
+    /// <summary>(C5) Where the URI's path and query begin in <see cref="Text"/>: with the target, or behind its authority where that is a whole URI. The cookies are chosen by them.</summary>
+    private int _path;
+
     /// <summary>(C5) Where a hop's credentials begin in <see cref="Text"/>, the last of what is used there; <see cref="_used"/> without any. What <see cref="Wipe"/> wipes.</summary>
     private int _secrets;
 
@@ -147,15 +178,14 @@ internal sealed class RequestScratch
     /// the request's own where it has one, as .NET's handler joins them. Null for none.</param>
     /// <exception cref="HttpRequestException">A header name or value is not ASCII - .NET's own handler refuses the
     /// same.</exception>
-    internal void Encode(HttpRequestMessage request, in Origin origin, long? bodyLength, string? codings, RequestHop? hop, HttpAsmCookies? cookies)
+    internal void Encode(HttpRequestMessage request, Origin origin, long? bodyLength, string? codings, RequestHop? hop, HttpAsmCookies? cookies)
     {
         // (C5) An empty store, which most programs have, costs this one look and no clock.
         if (cookies is not null && cookies.IsEmpty)
             cookies = null;
         _used = 0;
         FieldCount = 0;
-        var method = request.Method.Method;
-        (_method, _methodLength) = Append(method);
+        (_method, _methodLength) = Append(NameOf(request.Method));
         MethodId = MethodIdOf(request.Method);
         // (C1) The request's own Host header, when set (HttpRequestHeaders.Host: virtual hosting by address), is the Host
         // field, as .NET's handler sends it; else the origin's authority. (Until 2026-12-16 the header was dropped.)
@@ -170,6 +200,7 @@ internal sealed class RequestScratch
             Append("http://");
             Append(origin.Authority);
         }
+        _path = _used;
         Append(request.RequestUri!.PathAndQuery);
         _targetLength = _used - _target;
         (_authority, _authorityLength) = Append(asked ?? origin.Authority);
@@ -429,7 +460,7 @@ internal sealed class RequestScratch
         Append(separator);
         while (true)
         {
-            var length = cookies.Write(uri, Text.AsSpan(_target, _targetLength), Text.AsSpan(_used));
+            var length = cookies.Write(uri, Text.AsSpan(_path, _target + _targetLength - _path), Text.AsSpan(_used));
             if (length == 0)
             {
                 _used = start;                              // the separator goes with them
@@ -479,6 +510,26 @@ internal sealed class RequestScratch
         _used += Encoding.ASCII.GetBytes(s, 0, s.Length, Text, offset);
         return (offset, s.Length);
     }
+
+    /// <summary>
+    /// (C5) A method as it goes out: a known one in capital letters, however a program wrote it. Methods are case-sensitive (RFC 9110 9.1), and a server that is asked to "post" answers that it knows no such method; .NET's handler sends these
+    /// ten in capitals, and any other as it is written.
+    /// </summary>
+    /// <param name="method">The request's method.</param>
+    /// <returns>Its name: what whoever signs the request must sign, too (a Digest).</returns>
+    internal static string NameOf(HttpMethod method) => MethodIdOf(method) switch
+    {
+        Native.MethodGet => "GET",
+        Native.MethodHead => "HEAD",
+        Native.MethodPost => "POST",
+        Native.MethodPut => "PUT",
+        Native.MethodDelete => "DELETE",
+        Native.MethodConnect => "CONNECT",
+        Native.MethodOptions => "OPTIONS",
+        Native.MethodTrace => "TRACE",
+        Native.MethodPatch => "PATCH",
+        _ => method == HttpMethod.Query ? "QUERY" : method.Method,          // (the library has no number for QUERY)
+    };
 
     /// <summary>The library's id for a method (httpasm.h's HTTPASM_METHOD_*), or 0 for one it does not number.</summary>
     /// <param name="method">The method.</param>
@@ -770,6 +821,22 @@ internal sealed class SmallBodyContent(byte[] array) : ByteArrayContent(array)
 }
 
 /// <summary>
+/// (C5) An answer as <see cref="ResponseBuilder.Build"/> makes it: .NET's message, and beside it what the stages above the connection ask of every answer. The builder has each field's id in its hand; asked by name, the same
+/// question costs a search among the headers.
+/// </summary>
+/// <param name="status">The answer's status.</param>
+/// <remarks>It says how the head came, and is for the stages, which see an answer before its program does: what a program changes in the message later changes nothing here.</remarks>
+internal sealed class AnswerMessage(HttpStatusCode status) : HttpResponseMessage(status)
+{
+    /// <summary>Whether the head has a Content-Encoding, whatever that says: the codings' stage has work with no other answer (<see cref="DecompressionHandler.IsCoded"/>).</summary>
+    internal bool IsCoded { get; set; }
+
+    /// <summary>The octets of a Location that is not all ASCII: a redirect gives a server the octets back that it sent, and the text made of them does not tell which they were ("é" came as one or as two). Null for any other, which
+    /// the text tells (<see cref="ResponseBuilder.LocationOctets"/>).</summary>
+    internal byte[]? Location { get; set; }
+}
+
+/// <summary>
 /// Builds an <see cref="HttpResponseMessage"/> from a parsed head and a body copied out of native memory: the status,
 /// the version, each field into the response's or its content's headers (as .NET sorts them), the body as the
 /// content.
@@ -801,9 +868,15 @@ internal static class ResponseBuilder
         return new PooledBodyContent(array, body.Length);
     }
 
-    /// <summary>Field names by the library's field id (httpasm_fields.h), decoded once each: a known field's name is
-    /// one string for the process, not one per response.</summary>
-    private static readonly string?[] s_names = new string?[1024];
+    /// <summary>What is known of a field that the library numbers, found out at the first answer that has it and kept for the process: its name is one string then, not one per response, and (C5) nobody looks among the content's
+    /// fields for it again.</summary>
+    /// <param name="Name">Its name. Where .NET knows the field, the very string that .NET's headers have for it: they compare the names they are given with their own, and a string with itself is no work.</param>
+    /// <param name="IsDotNets">Whether .NET knows it: its headers show it under this name then, in whatever letters a server writes it.</param>
+    /// <param name="OfContent">Whether it stands among the content's headers.</param>
+    private sealed record KnownField(string Name, bool IsDotNets, bool OfContent);
+
+    /// <summary>The known fields by the library's field id (httpasm_fields.h).</summary>
+    private static readonly KnownField?[] s_fields = new KnownField?[1024];
 
     /// <summary>The fields .NET keeps on <see cref="HttpContent.Headers"/> rather than the response's own.</summary>
     private static readonly HashSet<string> s_contentHeaders = new(StringComparer.OrdinalIgnoreCase)
@@ -826,7 +899,7 @@ internal static class ResponseBuilder
     internal static unsafe HttpResponseMessage Build(HttpRequestMessage request, HttpAsmResponseHead* head, HttpContent content,
         HttpAsmCookies? cookies)
     {
-        var response = new HttpResponseMessage((HttpStatusCode)head->Status)
+        var response = new AnswerMessage((HttpStatusCode)head->Status)
         {
             RequestMessage = request,
             // The answer's own version, as .NET's handler sets it: (C3c) 20 from an HTTP/2 stream's head
@@ -849,42 +922,39 @@ internal static class ResponseBuilder
             response.ReasonPhrase = usual is not null && Ascii.Equals(reason, usual) ? usual : Encoding.Latin1.GetString(reason);
         }
         response.Content = content;
-        var setsCookies = false;
+        bool setsCookies = false, coded = false;
         for (var i = 0; i < head->FieldCount; i++)
         {
             ref var field = ref head->Fields[i];
-            var name = NameOf(ref field);
+            var name = NameOf(ref field, out var ofContent);
             setsCookies |= field.Id == Native.FieldSetCookie;
+            coded |= field.Id == Native.FieldContentEncoding;
             // Latin-1 keeps every octet a server may send as one character, as .NET's own handler reads values by
             // default; nothing here is interpreted.
             var value = field.Id == Native.FieldLocation
                 ? LocationText(response, new ReadOnlySpan<byte>(field.Value, (int)field.ValueLength))
                 : Encoding.Latin1.GetString(field.Value, (int)field.ValueLength);
-            if (s_contentHeaders.Contains(name))
+            if (ofContent)
                 content.Headers.TryAddWithoutValidation(name, value);
             else
                 response.Headers.TryAddWithoutValidation(name, value);
         }
+        response.IsCoded = coded;
         if (setsCookies)
             cookies?.Receive(request.RequestUri!, head->Fields, (int)head->FieldCount);
         return response;
     }
 
-    /// <summary>(C5) The octets of a Location that is not all ASCII, by its answer and for as long as somebody holds that: a redirect
-    /// gives a server the octets back that it sent, and the text made of them does not tell which they were ("é" came as one or as
-    /// two). Few answers have such a one.</summary>
-    private static readonly ConditionalWeakTable<HttpResponseMessage, byte[]> s_locations = new();
-
     /// <summary>(C5) A Location's text, read as .NET's handler reads this one field: many servers write their addresses in UTF-8,
     /// so octets that are UTF-8 are read as that, and only others as Latin-1.</summary>
-    /// <param name="response">The answer.</param>
+    /// <param name="response">The answer, which keeps the octets that the text does not tell.</param>
     /// <param name="octets">The field's octets.</param>
     /// <returns>The text.</returns>
-    private static string LocationText(HttpResponseMessage response, ReadOnlySpan<byte> octets)
+    private static string LocationText(AnswerMessage response, ReadOnlySpan<byte> octets)
     {
         if (Ascii.IsValid(octets))
             return Encoding.ASCII.GetString(octets);
-        s_locations.TryAdd(response, octets.ToArray());     // (of several the first, which is the one that counts)
+        response.Location ??= octets.ToArray();             // (of several the first, which is the one that counts)
         return (Utf8.IsValid(octets) ? Encoding.UTF8 : Encoding.Latin1).GetString(octets);
     }
 
@@ -893,16 +963,42 @@ internal static class ResponseBuilder
     /// <param name="location">Its first Location, the text.</param>
     /// <returns>The octets.</returns>
     internal static byte[] LocationOctets(HttpResponseMessage response, string location) =>
-        !Ascii.IsValid(location) && s_locations.TryGetValue(response, out var octets) ? octets : Encoding.Latin1.GetBytes(location);
+        !Ascii.IsValid(location) && response is AnswerMessage { Location: { } octets } ? octets : Encoding.Latin1.GetBytes(location);
 
     /// <summary>A field's name: decoded once per known field id, every time for a field the library does not
-    /// number.</summary>
+    /// number - and (C5) for one that .NET does not know either, where a server writes it in other letters than the first one did.</summary>
     /// <param name="field">The field.</param>
+    /// <param name="ofContent">(C5) Whether it goes into the content's headers.</param>
     /// <returns>Its name.</returns>
-    private static unsafe string NameOf(ref HttpAsmField field)
+    private static unsafe string NameOf(ref HttpAsmField field, out bool ofContent)
     {
-        if (field.Id != 0 && field.Id < s_names.Length)
-            return s_names[field.Id] ??= Encoding.ASCII.GetString(field.Name, (int)field.NameLength);
-        return Encoding.ASCII.GetString(field.Name, (int)field.NameLength);
+        var octets = new ReadOnlySpan<byte>(field.Name, (int)field.NameLength);
+        if (field.Id != 0 && field.Id < s_fields.Length)
+        {
+            var known = s_fields[field.Id] ??= Know(Encoding.ASCII.GetString(octets));
+            ofContent = known.OfContent;
+            if (known.IsDotNets || Ascii.Equals(octets, known.Name))
+                return known.Name;
+            return Encoding.ASCII.GetString(octets);
+        }
+        var name = Encoding.ASCII.GetString(octets);
+        ofContent = s_contentHeaders.Contains(name);                        // (Content-MD5: the library has no number for it)
+        return name;
+    }
+
+    /// <summary>(C5) Finds out what is known of a field. .NET tells no list of the fields it knows, so its headers are asked: they show such a one under their own name for it, whatever letters it was added in.</summary>
+    /// <param name="name">The field's name, as an answer has it.</param>
+    /// <returns>What is known.</returns>
+    private static KnownField Know(string name)
+    {
+        var ofContent = s_contentHeaders.Contains(name);
+        using var message = new HttpResponseMessage();
+        HttpHeaders headers = ofContent ? message.Content.Headers : message.Headers;
+        var asked = name.ToUpperInvariant();
+        headers.TryAddWithoutValidation(asked, "");
+        foreach (var header in headers.NonValidated)
+            if (!ReferenceEquals(header.Key, asked))
+                return new(header.Key, IsDotNets: true, ofContent);
+        return new(name, IsDotNets: false, ofContent);
     }
 }

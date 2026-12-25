@@ -368,8 +368,63 @@ public sealed class HttpClientOptionsTests
         options.ConnectionLifetime = TimeSpan.FromSeconds(5);
         options.IoBackend = HttpAsmIoBackend.IoUring;
         Assert.Throws<ArgumentOutOfRangeException>(() => options.IdleTimeout = TimeSpan.FromMilliseconds(-2));
-        Assert.Throws<ArgumentOutOfRangeException>(() => options.ConnectionLifetime = TimeSpan.FromDays(30));
+        Assert.Throws<ArgumentOutOfRangeException>(() => options.ConnectionLifetime = TimeSpan.FromMilliseconds(-2));
         Assert.Throws<ArgumentOutOfRangeException>(() => options.IoBackend = (HttpAsmIoBackend)7);
+    }
+
+    /// <summary>
+    /// (C5) A window without an end that anybody would see, as programs write "never" with <see cref="TimeSpan.MaxValue"/>: the pool's two and the pings' two take it and tell it again, as .NET's handler does, and mean infinite by it from
+    /// <see cref="int.MaxValue"/> milliseconds on; the other three refuse it, as .NET's do. (Until 2026-12-25 all of them refused it.)
+    /// </summary>
+    [Fact]
+    public void TakesWindowsWithoutAnEnd()
+    {
+        using var dotnet = new SocketsHttpHandler();
+        var options = new SocketsHttpHandlerOptions();
+        foreach (TimeSpan never in new[] { TimeSpan.MaxValue, TimeSpan.FromDays(30) })
+        {
+            (dotnet.PooledConnectionIdleTimeout, dotnet.PooledConnectionLifetime, dotnet.KeepAlivePingDelay, dotnet.KeepAlivePingTimeout) = (never, never, never, never);
+            (options.PooledConnectionIdleTimeout, options.PooledConnectionLifetime, options.KeepAlivePingDelay, options.KeepAlivePingTimeout) = (never, never, never, never);
+            Assert.Equal((never, never, never, never), (options.PooledConnectionIdleTimeout, options.PooledConnectionLifetime, options.KeepAlivePingDelay, options.KeepAlivePingTimeout));
+            foreach (Action refused in new Action[]
+            {
+                () => dotnet.ConnectTimeout = never, () => options.ConnectTimeout = never, () => dotnet.Expect100ContinueTimeout = never, () => options.Expect100ContinueTimeout = never,
+                () => dotnet.ResponseDrainTimeout = never, () => options.ResponseDrainTimeout = never,
+            })
+            {
+                Assert.Throws<ArgumentOutOfRangeException>(refused);
+            }
+        }
+
+        Assert.Equal([true, true, true, false, false, false], new[]
+        {
+            Timeout.InfiniteTimeSpan, TimeSpan.MaxValue, TimeSpan.FromMilliseconds(int.MaxValue + 1L), TimeSpan.FromMilliseconds(int.MaxValue), TimeSpan.FromSeconds(1), TimeSpan.Zero,
+        }.Select(HttpAsmClientOptions.IsEndless));
+    }
+
+    /// <summary>(C5) And a handler with such windows works, over either engine: its connection is kept, and used again. One of the two is 50 ms to whoever counts it in 32 bits, as the library's fields do.</summary>
+    /// <param name="engine">The engine.</param>
+    /// <param name="milliseconds">The window; 0 for <see cref="TimeSpan.MaxValue"/>.</param>
+    [Theory]
+    [InlineData(HttpAsmClientEngine.Workers, 0)]
+    [InlineData(HttpAsmClientEngine.Workers, (1L << 32) + 50)]
+    [InlineData(HttpAsmClientEngine.Blocking, 0)]
+    [InlineData(HttpAsmClientEngine.Blocking, (1L << 32) + 50)]
+    public async Task WorksWithWindowsWithoutAnEnd(HttpAsmClientEngine engine, long milliseconds)
+    {
+        Platform.RequireLinuxX64();
+        TimeSpan never = milliseconds == 0 ? TimeSpan.MaxValue : TimeSpan.FromMilliseconds(milliseconds);
+        using var closes = new SemaphoreSlim(0);
+        var heads = new List<string>();
+        using var upstream = KeepAlive(closes, heads);
+        using var client = Client(engine, o => (o.IdleTimeout, o.ConnectionLifetime, o.KeepAlivePingDelay, o.KeepAlivePingTimeout) = (never, never, never, never));
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.Equal("ok", await client.GetStringAsync($"http://127.0.0.1:{upstream.Port}/{i}", TestContext.Current.CancellationToken));
+            await Task.Delay(100, TestContext.Current.CancellationToken);
+        }
+
+        Assert.Equal(1, upstream.Connections);
     }
 
     /// <summary>(C2: the owner's pick of 2026-12-18, "Drain, then reuse") The drain's limits default to .NET's own
@@ -409,8 +464,7 @@ public sealed class HttpClientOptionsTests
     /// <summary>(C3c step 2) .NET's HTTP/2 options keep SocketsHttpHandler's own defaults - one connection past the
     /// server's stream limit, no pings, a 20 s ACK window, and the policy Always (C3c's design had assumed
     /// WithActiveRequests: this comparison found .NET's own) - and its checks: a ping window of a second or more, or
-    /// infinite (and here no more than int.MaxValue milliseconds, the library's fields), a policy
-    /// HttpKeepAlivePingPolicy defines.</summary>
+    /// infinite, a policy HttpKeepAlivePingPolicy defines.</summary>
     [Fact]
     public void ChecksTheHttp2Options()
     {
@@ -434,8 +488,6 @@ public sealed class HttpClientOptionsTests
             Assert.Throws<ArgumentOutOfRangeException>(() => dotnet.KeepAlivePingDelay = wrong);    // .NET's own alike
         }
 
-        Assert.Throws<ArgumentOutOfRangeException>(() => options.KeepAlivePingDelay = TimeSpan.FromDays(30));
-        Assert.Throws<ArgumentOutOfRangeException>(() => options.KeepAlivePingTimeout = TimeSpan.FromDays(30));
         Assert.Throws<ArgumentOutOfRangeException>(() => options.KeepAlivePingPolicy = (HttpKeepAlivePingPolicy)7);
     }
 
