@@ -52,7 +52,8 @@ public sealed class HttpAsmClientOptions
     /// <see cref="Timeout.InfiniteTimeSpan"/>, leaving it to the caller's own timeout (an <see cref="HttpClient"/>'s
     /// 100 s by default), as .NET's handler does. (C4d) A QUIC handshake ends after ten seconds even so, as .NET's does:
     /// an origin that must be HTTP/3 and answers nothing fails its request then. (C5) Through a proxy it covers the whole way: the connection to the
-    /// proxy, what the proxy asks and hears, the tunnel, and the server's TLS handshake in it.
+    /// proxy, what the proxy asks and hears, the tunnel, and the server's TLS handshake in it. A name that has to be looked up first gets as long again for that,
+    /// where .NET's handler counts both together.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">Set to zero, to a negative span other than
     /// <see cref="Timeout.InfiniteTimeSpan"/>, or past <see cref="int.MaxValue"/> milliseconds.</exception>

@@ -363,6 +363,42 @@ public sealed class HttpClientPlacesTests
     }
 
     /// <summary>
+    /// The time that a program gives its connects holds for the lookup of a name too, which is where the way to a server begins: where a name server says nothing, the request ends when it passed, with the exception of every connect whose time passed. (Until 2026-12-25
+    /// the system's resolver alone said when, after ten seconds and more.)
+    /// </summary>
+    /// <param name="ours">Our stage, or .NET's handler.</param>
+    /// <returns>The test.</returns>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EndsALookupWithTheTimeOfAConnect(bool ours)
+    {
+        TimeSpan time = TimeSpan.FromMilliseconds(100);
+        var silence = new TaskCompletionSource<IPAddress[]>();
+        using var engine = new ToldEngine();
+        using var stage = new HttpConnectionHandler(engine, new HostResolver((_, _) => silence.Task, limit: time), proxy: null, proxyCredentials: null);
+        using var dotNet = new HttpMessageInvoker(new SocketsHttpHandler
+        {
+            UseProxy = false,
+            ConnectTimeout = time,
+            ConnectCallback = async (_, token) =>
+            {
+                await silence.Task.WaitAsync(token);
+                return Stream.Null;
+            },
+        });
+        using var request = new HttpRequestMessage(HttpMethod.Get, "http://a.example/");
+        Task<HttpResponseMessage> sending = ours ? stage.SendAsync(request, async: true, Token).AsTask() : dotNet.SendAsync(request, Token);
+        TaskCanceledException late = await Assert.ThrowsAsync<TaskCanceledException>(() => sending.WaitAsync(TimeSpan.FromSeconds(20), Token));
+        Assert.IsType<TimeoutException>(late.InnerException);
+        Assert.Empty(engine.Told);
+
+        // (what a handler gives its resolver)
+        using var handler = new HttpAsmHandler(new HttpAsmClientOptions { ConnectTimeout = time });
+        Assert.Equal(time, handler.Names.Limit);
+    }
+
+    /// <summary>
     /// A request that failed forgets its name's address, and with it every place that was made of it - its other ports, its other protocols -, and no other name's. An address literal has nothing to look up.
     /// </summary>
     /// <returns>The test.</returns>

@@ -31,8 +31,13 @@ namespace HttpAsm.Net.Http.Internal;
 /// <param name="resolve">The lookup (name, token) to the name's addresses: Dns.GetHostAddressesAsync for both families by
 /// default; a test's own otherwise. (C5) Its token is never cancelled: a lookup is for whoever asks for the name, not for the request alone that began it.</param>
 /// <param name="clock">Milliseconds of a monotonic clock: Environment.TickCount64 by default; a test's own otherwise.</param>
-internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddress[]>>? resolve = null, Func<long>? clock = null)
+/// <param name="limit">(C5) See <see cref="Limit"/>; null: none.</param>
+internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddress[]>>? resolve = null, Func<long>? clock = null, TimeSpan? limit = null)
 {
+    /// <summary>(C5) How long a request waits for the lookup of a name that has no address yet: the handler's <see cref="HttpAsmClientOptions.ConnectTimeout"/>, for the lookup is where the way to a server begins, and .NET's handler counts it in. (Until 2026-12-25 nothing
+    /// bounded it but the system's resolver, which gives a name server that says nothing ten seconds and more.)</summary>
+    internal TimeSpan Limit { get; } = limit ?? Timeout.InfiniteTimeSpan;
+
     /// <summary>How long a resolution is kept: a minute, as libcurl's DNS cache keeps one (CURLOPT_DNS_CACHE_TIMEOUT's
     /// default; Java keeps 30 s). A name's change of address reaches new requests within it, or at once after a
     /// failure (<see cref="Forget"/>).</summary>
@@ -61,7 +66,7 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
     /// <param name="cancellationToken">Ends this caller's waiting.</param>
     /// <returns>The address.</returns>
     /// <exception cref="HttpRequestException">The name did not resolve, or resolved to no IPv4 or IPv6 address, or is longer than any name is.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled; or, a <see cref="TaskCanceledException"/> with a <see cref="TimeoutException"/> inside, the lookup took longer than <see cref="Limit"/>.</exception>
     internal async ValueTask<IPAddress> ResolveAsync(string name, CancellationToken cancellationToken) =>
         (await KeptAsync(name, cancellationToken).ConfigureAwait(false)).Address;
 
@@ -70,7 +75,7 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
     /// <param name="cancellationToken">Ends this caller's waiting. The lookup goes on, for others may wait for it, and the next request will.</param>
     /// <returns>The address, with the time it is kept for.</returns>
     /// <exception cref="HttpRequestException">As <see cref="ResolveAsync"/>.</exception>
-    /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/> was cancelled.</exception>
+    /// <exception cref="OperationCanceledException">As <see cref="ResolveAsync"/>.</exception>
     /// <remarks>
     /// (C5) Where an address was there before, a name server that has nothing to say of it - it cannot be reached, it fails, it takes longer than <see cref="Patience"/> - leaves it as it was, for another <see cref="Lifetime"/>: requests go on over the connections that
     /// they have (RFC 8767's reason to serve stale data; .NET's handler asks for a name where it connects, and at no other time). What the name server does say is taken as soon as it comes, late as well: another address, or that there is no such name.
@@ -83,7 +88,17 @@ internal sealed class HostResolver(Func<string, CancellationToken, Task<IPAddres
                 return kept;
             var lookup = LookUp(name);
             if (kept is null)
-                return await lookup.WaitAsync(cancellationToken).ConfigureAwait(false);
+            {
+                try
+                {
+                    return await lookup.WaitAsync(Limit, cancellationToken).ConfigureAwait(false);
+                }
+                catch (TimeoutException e)
+                {
+                    // (the shape of every connect whose time passed: Errors.Failure)
+                    throw new TaskCanceledException($"HttpAsm's client engine could not look the name '{name}' up: timed out.", new TimeoutException("No connection was made within the handler's ConnectTimeout.", e));
+                }
+            }
             try
             {
                 return await lookup.WaitAsync(Patience, cancellationToken).ConfigureAwait(false);
